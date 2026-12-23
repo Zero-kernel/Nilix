@@ -6921,7 +6921,7 @@ impl Vfs {
         } else {
             FinalLink::Follow
         };
-        let check_file = |path: &ResolvedPath| {
+        let check_open = |path: &ResolvedPath, created: bool| {
             path.mount.clear_expire_mark();
             let stat = path.inode.open_stat()?;
             if flags.is_directory() && !stat.is_dir() {
@@ -6945,7 +6945,8 @@ impl Vfs {
             {
                 return Err(FsError::PermDenied);
             }
-            if !flags.is_path()
+            if !created
+                && !flags.is_path()
                 && !context.permits_dac_on_mount(
                     &path.mount,
                     &stat.dac,
@@ -6966,6 +6967,7 @@ impl Vfs {
             };
             Ok((stat, writer_guard))
         };
+        let check_file = |path: &ResolvedPath| check_open(path, false);
         let table = self.resolve_namespace_table(&context)?;
 
         // Single-pass existing-file open fast path: when `authorize` is proven to
@@ -7511,7 +7513,14 @@ impl Vfs {
             let inode = parent
                 .mount
                 .fs
-                .create(&parent.inode, &create_name, mode, &mutation)?;
+                .create(&parent.inode, &create_name, mode, &mutation)
+                .map_err(|err| match err {
+                    // FUSE_CREATE requests exclusivity internally. A competing
+                    // creator invalidates this missing-path plan. Recheck access
+                    // on retry instead of treating the winner as our new file.
+                    FsError::Exists if !flags.is_exclusive() => FsError::Again,
+                    other => other,
+                })?;
             topology::notify_unlocked_mutation();
             (
                 ResolvedPath {
@@ -7648,22 +7657,13 @@ impl Vfs {
             if flags.is_directory() && !stat.mode.is_dir() {
                 return Err(FsError::NotDir);
             }
-            if stat.mode.is_dir() && flags.is_writable() {
-                return Err(FsError::IsDir);
+            // #464 vfs-core-12: the parent authorized creation. The new mode
+            // governs subsequent opens, even when it is 0000. Only a freshly
+            // created regular file qualifies, never an O_CREAT lookup hit.
+            if !stat.mode.is_file() {
+                return Err(FsError::Io);
             }
-            if !flags.is_path()
-                && !context.permits_on_mount(
-                    &resolved.mount,
-                    &stat,
-                    flags.is_readable(),
-                    flags.is_writable(),
-                    false,
-                )
-            {
-                return Err(FsError::PermDenied);
-            }
-            // Creation selected this real inode. Its open hook executes with no
-            // topology/filesystem lock, then identity is checked before opening.
+            // Run the open hook unlocked and revalidate its target before use.
             authorize(&context, &resolved, &stat)?;
             let mut locks = path::ViewLock::new_releasable(&table);
             context.revalidate()?;
@@ -7681,11 +7681,14 @@ impl Vfs {
                 false,
             )?
             .found()?;
+            if !current.same(&resolved) {
+                return Err(FsError::Again);
+            }
             let (cur_stat, guard) = locks
                 .with_released_if(current.mount.fs.is_userspace_blocking(), || {
-                    check_file(&current)
+                    check_open(&current, created)
                 })?;
-            if !current.same(&resolved) || cur_stat.mode_raw() != stat.mode.to_raw() {
+            if cur_stat.mode_raw() != stat.mode.to_raw() {
                 return Err(FsError::Again);
             }
             writer_guard = guard;
@@ -7707,6 +7710,13 @@ impl Vfs {
             .with_writer_guard(writer_guard)
             .with_landlock_allow_truncate(landlock_allow_truncate)
             .try_with_parent_dir(open_parent_dir)?;
+        // The new file started empty. Do not recheck its mode in finish_open
+        // or truncate data written since creation. Policy saw the original flags.
+        let flags = if created {
+            OpenFlags::new(flags.0 & !OpenFlags::O_TRUNC)
+        } else {
+            flags
+        };
         let need_open_context = (flags.is_truncate() && flags.is_writable())
             || resolved
                 .inode
@@ -17421,6 +17431,115 @@ mod tests {
             (absolute.inode.fs_id(), absolute.inode.ino()),
             (replacement.fs_id(), replacement.ino())
         );
+    }
+
+    #[test]
+    fn create_mode_applies_to_later_opens_and_preserves_open_authorization() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        vfs.create_trusted("/work", FileMode::directory(0o777))
+            .unwrap();
+        let user = || {
+            let mut ctx = context_at(&vfs, "/", "/work", 1000);
+            ctx.umask = 0;
+            ctx
+        };
+        let create = OpenFlags::O_CREAT | OpenFlags::O_RDWR;
+        let open = |name: &str, flags| {
+            vfs.open_with_resolve_using(
+                name,
+                OpenFlags::new(flags),
+                0o666,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                user(),
+            )
+        };
+        for (name, mode, extra) in [
+            ("readonly", 0o444, 0),
+            ("exclusive", 0o444, OpenFlags::O_EXCL),
+            ("private", 0, OpenFlags::O_TRUNC),
+        ] {
+            let mut checked = false;
+            let file = vfs
+                .open_authorized(
+                    name,
+                    OpenFlags::new(create | extra),
+                    mode,
+                    ResolveFlags::empty(),
+                    PreparedFileHandle::try_new,
+                    user(),
+                    |_, _, st| {
+                        checked = true;
+                        assert_eq!(st.uid, 1000);
+                        assert_eq!(st.mode.perm & 0o777, mode);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(checked);
+            let inode = lookup(&vfs, name, &user()).unwrap().inode;
+            // A write after creation must survive the delayed open finalizer.
+            inode.write_at(0, b"seed").unwrap();
+            finish_open(file.as_ref()).unwrap();
+            assert_eq!(inode.stat().unwrap().size, 4);
+            let handle = file.as_any().downcast_ref::<FileHandle>().unwrap();
+            assert_eq!(handle.write(b"ok").unwrap(), 2);
+            drop(file);
+            for flags in [
+                create,
+                OpenFlags::O_WRONLY,
+                OpenFlags::O_WRONLY | OpenFlags::O_TRUNC,
+            ] {
+                assert_eq!(open(name, flags).err(), Some(FsError::PermDenied));
+            }
+            assert_eq!(inode.stat().unwrap().size, 4);
+            assert_eq!(
+                open(name, create | OpenFlags::O_EXCL).err(),
+                Some(FsError::Exists)
+            );
+        }
+
+        // O_CREAT on an existing writable file still honors O_TRUNC.
+        let existing = open("existing", create).unwrap();
+        finish_open(existing.as_ref()).unwrap();
+        let inode = lookup(&vfs, "existing", &user()).unwrap().inode;
+        inode.write_at(0, b"old").unwrap();
+        let reopen = open("existing", create | OpenFlags::O_TRUNC).unwrap();
+        assert_eq!(inode.stat().unwrap().size, 3);
+        finish_open(reopen.as_ref()).unwrap();
+        assert_eq!(inode.stat().unwrap().size, 0);
+
+        let mut checked = false;
+        let denied = vfs.open_authorized(
+            "restricted",
+            OpenFlags::new(create),
+            0,
+            ResolveFlags::empty(),
+            PreparedFileHandle::try_new,
+            user(),
+            |_, _, _| {
+                checked = true;
+                Err(FsError::PermDenied)
+            },
+        );
+        assert!(checked && matches!(denied, Err(FsError::PermDenied)));
+
+        // A replacement cannot inherit the original creator's authorization.
+        let stale = vfs.open_authorized(
+            "racing",
+            OpenFlags::new(create),
+            0o444,
+            ResolveFlags::empty(),
+            PreparedFileHandle::try_new,
+            user(),
+            |_, _, _| {
+                vfs.rename_trusted("/work/racing", "/work/old", false)?;
+                vfs.create_trusted("/work/racing", FileMode::regular(0o444))?;
+                Ok(())
+            },
+        );
+        assert!(matches!(stale, Err(FsError::Again)));
     }
 
     #[test]

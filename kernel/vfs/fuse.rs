@@ -530,7 +530,10 @@ impl FileSystem for FuseFs {
             }
             FileType::Regular => {
                 let mut hdr = [0u8; 16];
-                hdr[0..4].copy_from_slice(&(0o102u32).to_le_bytes()); // O_RDWR | O_CREAT
+                // VFS create() must return a new inode. A concurrent creator
+                // can win while the topology lock is dropped for the daemon.
+                let flags = OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_EXCL;
+                hdr[0..4].copy_from_slice(&flags.to_le_bytes());
                 hdr[4..8].copy_from_slice(&raw_mode.to_le_bytes());
                 let payload = Self::make_cstr_payload(&hdr, name)?;
                 match self.call_daemon_with_creds(
