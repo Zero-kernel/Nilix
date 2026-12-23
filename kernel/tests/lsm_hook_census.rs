@@ -24,7 +24,8 @@ mod lsm_hook_census_tests {
     /// wired; never raise it to admit a new unwired hook. Lowered from 8 to 5
     /// when Wave 7 wired `hook_ipc_shm`, `hook_ipc_send`, and `hook_ipc_recv`,
     /// and from 5 to 1 when production livepatch wired `hook_kpatch_*`.
-    const MAX_FEATURE_ABSENT: usize = 1;
+    /// File-backed mmap wires the last remaining hook.
+    const MAX_FEATURE_ABSENT: usize = 0;
 
     fn kernel_root() -> PathBuf {
         for candidate in [".", "kernel"] {

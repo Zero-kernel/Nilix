@@ -1080,6 +1080,32 @@ const MAX_SHARED_OFFSET_REFS: usize = isize::MAX as usize;
 /// Cold/special-endpoint fields for an open file description, allocated lazily
 /// only for special devices (FIFO, PTY, TUN/TAP, FUSE, evdev, loop, `/dev/fd`
 /// reopened peers), `O_PATH`/Landlock parent capture, or deferred `O_TRUNC`
+#[derive(Clone, Copy)]
+pub(crate) struct PinnedLeafName {
+    bytes: [u8; 255],
+    len: u8,
+}
+
+impl PinnedLeafName {
+    pub(crate) fn from_path(path: &str) -> Option<Self> {
+        let leaf = path.trim_end_matches('/').rsplit('/').next()?;
+        if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.len() > 255 {
+            return None;
+        }
+        let mut bytes = [0u8; 255];
+        bytes[..leaf.len()].copy_from_slice(leaf.as_bytes());
+        Some(Self {
+            bytes,
+            len: leaf.len() as u8,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        core::str::from_utf8(&self.bytes[..self.len as usize]).ok()
+    }
+}
+
 /// contexts. Regular file opens keep `SharedFileOffsetInner::extra == None`.
 struct SharedFileExtra {
     fifo_end: Option<crate::ramfs::FifoEnd>,
@@ -1091,6 +1117,7 @@ struct SharedFileExtra {
     loop_open: Option<crate::loopdev::LoopOpenGuard>,
     endpoint_peer: Option<SharedFileOffset>,
     parent_dir: Option<Arc<dyn Inode>>,
+    parent_leaf: Option<PinnedLeafName>,
     pending_context: spin::Mutex<Option<alloc::boxed::Box<crate::context::OperationContext>>>,
     charge: MaybeUninit<HeapCharge>,
 }
@@ -1122,6 +1149,7 @@ impl OwnedSharedFileExtra {
             loop_open: None,
             endpoint_peer: None,
             parent_dir: None,
+            parent_leaf: None,
             pending_context: spin::Mutex::new(None),
             charge: MaybeUninit::uninit(),
         })
@@ -1652,6 +1680,18 @@ impl SharedFileOffset {
     #[inline]
     pub(crate) fn parent_dir(&self) -> Option<&Arc<dyn Inode>> {
         self.extra().and_then(|e| e.parent_dir.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn parent_leaf(&self) -> Option<&str> {
+        self.extra()
+            .and_then(|e| e.parent_leaf.as_ref())
+            .and_then(PinnedLeafName::as_str)
+    }
+
+    #[inline]
+    fn parent_leaf_raw(&self) -> Option<PinnedLeafName> {
+        self.extra().and_then(|e| e.parent_leaf)
     }
 
     #[inline]
@@ -2217,6 +2257,16 @@ impl PreparedFileHandle {
         Ok(self)
     }
 
+    pub(crate) fn try_with_parent_leaf(
+        mut self,
+        leaf: Option<PinnedLeafName>,
+    ) -> Result<Self, FsError> {
+        if let Some(leaf) = leaf {
+            self.ensure_extra()?.parent_leaf = Some(leaf);
+        }
+        Ok(self)
+    }
+
     pub(crate) fn with_writer_guard(
         mut self,
         writer_guard: Option<crate::path::MountWriterGuard>,
@@ -2392,9 +2442,12 @@ impl PreparedFileHandle {
         }
         self.owner = Some(owner);
         if let Some(parent) = src.offset.parent_dir().cloned() {
-            self.ensure_extra()?.parent_dir = Some(parent);
+            let extra = self.ensure_extra()?;
+            extra.parent_dir = Some(parent);
+            extra.parent_leaf = src.offset.parent_leaf_raw();
         } else if let Some(ref mut extra) = self.extra {
             extra.as_mut().parent_dir = None;
+            extra.as_mut().parent_leaf = None;
         }
         Ok(self)
     }
@@ -2719,6 +2772,11 @@ impl FileHandle {
     #[inline(always)]
     pub(crate) fn pinned_parent(&self) -> Option<&Arc<dyn Inode>> {
         self.offset.parent_dir()
+    }
+
+    #[inline(always)]
+    pub(crate) fn pinned_leaf(&self) -> Option<&str> {
+        self.offset.parent_leaf()
     }
 
     #[inline(always)]
@@ -5311,8 +5369,19 @@ impl FileOps for FileHandle {
             .mmap_pin_backing(require_write)
             .map_err(SyscallError::from)?
             .unwrap_or_else(|| Arc::clone(&self.inode));
+        let ima_path_hash = if lsm::ima_mode() != lsm::ImaMode::Disabled
+            && inode_stat.mode.file_type == crate::types::FileType::Regular
+            && Arc::ptr_eq(&mmap_inode, &self.inode)
+        {
+            crate::context::OperationContext::current()
+                .and_then(|ctx| crate::manager::VFS.mmap_ima_identity(self, &ctx))
+                .ok()
+        } else {
+            None
+        };
         let backing = VfsMmapBacking {
             inode: mmap_inode,
+            ima_path_hash,
             _owner: self.offset.owner().clone(),
             writable: self.flags.is_writable(),
             allow_exec,
@@ -5388,6 +5457,7 @@ impl FileOps for FileHandle {
 /// Regular-file backing adapter bridging `vfs::Inode` + `FileLifetime`
 /// into `kernel_core::process::MmapFileBacking`.
 pub(crate) struct VfsMmapBacking {
+    ima_path_hash: Option<u64>,
     inode: Arc<dyn Inode>,
     _owner: FileLifetime,
     writable: bool,
@@ -5426,6 +5496,7 @@ impl VfsMmapBacking {
             allow_exec,
             cached_size: core::sync::atomic::AtomicU64::new(size),
             mount_writer_refs: core::sync::atomic::AtomicUsize::new(0),
+            ima_path_hash: None,
             exec_write_denied: true,
         };
         let arc: Arc<VfsMmapBacking> = Arc::try_new(backing).map_err(|_| SyscallError::ENOMEM)?;
@@ -5476,6 +5547,21 @@ impl Drop for VfsMmapBacking {
 }
 
 impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
+    fn ima_path_hash(&self) -> Option<u64> {
+        self.ima_path_hash
+    }
+
+    fn ima_exec_pin(&self) -> Result<Arc<dyn kernel_core::process::MmapFileBacking>, SyscallError> {
+        let FileLifetime::Mount(mount) = &self._owner else {
+            return Err(SyscallError::EACCES);
+        };
+        Self::try_new_exec_backing(
+            self.inode.clone(),
+            mount.clone(),
+            self.cached_size.load(Ordering::Acquire),
+        )
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
         self.inode.read_at(offset, buf).map_err(SyscallError::from)
     }

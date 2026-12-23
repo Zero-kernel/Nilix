@@ -3045,7 +3045,7 @@ pub(crate) fn parent_still_contains_child(
         return false;
     }
     let mut offset = 0usize;
-    for _ in 0..4096 {
+    loop {
         match parent_dir.readdir(offset) {
             Ok(Some((next_off, entry))) => {
                 if next_off <= offset {

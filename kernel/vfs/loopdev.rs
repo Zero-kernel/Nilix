@@ -377,7 +377,9 @@ impl LoopBlockDevice {
     ) -> Result<(), FsError> {
         // Reject FUSE-backed and loop-on-loop backing files to prevent kernel
         // I/O recursion and userspace-daemon deadlocks.
-        if crate::fuse::is_fuse_inode(backing_inode.as_ref()) {
+        if crate::fuse::is_fuse_inode(backing_inode.as_ref())
+            || crate::virtiofs::is_virtiofs_inode(backing_inode.as_ref())
+        {
             return Err(FsError::Invalid);
         }
         if let Some(ref handle) = backing_handle {

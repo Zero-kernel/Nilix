@@ -17679,6 +17679,7 @@ impl Ext2Fs {
             write_lock: Mutex::new(()),
             dirty: RwLock::new(Ext2DirtyState::new()),
             shared_mmap_count: AtomicUsize::new(0),
+            writable_shared_mmap_count: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
         })
         .map_err(|_| FsError::NoMem)
@@ -20065,6 +20066,7 @@ pub struct Ext2Inode {
     dirty: RwLock<Ext2DirtyState>,
     /// Active `MAP_SHARED` file mappings attached to this inode.
     shared_mmap_count: AtomicUsize,
+    writable_shared_mmap_count: AtomicUsize,
     /// Linux `i_writecount`: `> 0` for writable open FDs, `< 0` while write-denied
     /// by active demand-paged executable mappings.
     write_count: core::sync::atomic::AtomicI32,
@@ -25145,7 +25147,7 @@ impl Inode for Ext2Inode {
     }
 
     fn has_writable_shared_mappings(&self) -> bool {
-        self.shared_mmap_count.load(Ordering::SeqCst) > 0
+        self.writable_shared_mmap_count.load(Ordering::SeqCst) > 0
     }
 
     fn try_get_write_access(&self) -> Result<(), FsError> {
@@ -25185,6 +25187,70 @@ impl Inode for Ext2Inode {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                 Some(c.saturating_sub(1))
             });
+    }
+
+    fn try_mmap_shared_attach(&self, writable: bool) -> Result<(), FsError> {
+        if writable && self.is_write_denied() {
+            return Err(FsError::Busy);
+        }
+        let _write_guard = self.write_lock.lock();
+        if writable && self.is_write_denied() {
+            return Err(FsError::Busy);
+        }
+        self.shared_mmap_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
+            .map_err(|_| FsError::NoMem)?;
+        if writable
+            && self
+                .writable_shared_mmap_count
+                .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| c.checked_add(1))
+                .is_err()
+        {
+            let _ = self
+                .shared_mmap_count
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                    Some(c.saturating_sub(1))
+                });
+            return Err(FsError::NoMem);
+        }
+        Ok(())
+    }
+
+    fn try_mmap_shared_upgrade_writable(&self) -> Result<(), FsError> {
+        if self.is_write_denied() {
+            return Err(FsError::Busy);
+        }
+        let _write_guard = self.write_lock.lock();
+        if self.is_write_denied() {
+            return Err(FsError::Busy);
+        }
+        self.writable_shared_mmap_count
+            .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| c.checked_add(1))
+            .map_err(|_| FsError::NoMem)?;
+        Ok(())
+    }
+
+    fn mmap_shared_detach_with_mode(&self, writable: bool) {
+        if writable {
+            let _ = self.writable_shared_mmap_count.fetch_update(
+                Ordering::SeqCst,
+                Ordering::Acquire,
+                |c| Some(c.saturating_sub(1)),
+            );
+        }
+        let _ = self
+            .shared_mmap_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                Some(c.saturating_sub(1))
+            });
+    }
+
+    fn mmap_shared_rollback_writable(&self) {
+        let _ = self.writable_shared_mmap_count.fetch_update(
+            Ordering::SeqCst,
+            Ordering::Acquire,
+            |c| Some(c.saturating_sub(1)),
+        );
     }
 
     fn mmap_get_page(&self, page_index: u64) -> Result<Arc<PageCacheEntry>, FsError> {
@@ -28444,6 +28510,23 @@ mod ext2_fastpath_tests {
         let file = fs
             .create(&root, "fast_unlink.tmp", FileMode::regular(0o644), &ctx)
             .expect("create file");
+        // Read-only MAP_SHARED on Ext2 must NOT mark the inode as having
+        // writable shared mappings (which would fail IMA/exec write-denial).
+        file.try_mmap_shared_attach(false).unwrap();
+        assert!(!file.has_writable_shared_mappings());
+        file.try_deny_write_access().unwrap();
+        assert_eq!(file.try_mmap_shared_attach(true), Err(FsError::Busy));
+        assert_eq!(file.try_mmap_shared_upgrade_writable(), Err(FsError::Busy));
+        file.allow_write_access();
+        file.try_mmap_shared_upgrade_writable().unwrap();
+        assert!(file.has_writable_shared_mappings());
+        file.mmap_shared_rollback_writable();
+        assert!(!file.has_writable_shared_mappings());
+        file.try_mmap_shared_attach(true).unwrap();
+        assert!(file.has_writable_shared_mappings());
+        file.mmap_shared_detach_with_mode(true);
+        assert!(!file.has_writable_shared_mappings());
+        file.mmap_shared_detach_with_mode(false);
         let ino = file.ino();
         drop(file);
         fs.unlink(&root, "fast_unlink.tmp", ino, Some(false), &ctx)

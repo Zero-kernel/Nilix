@@ -652,3 +652,274 @@ fn stack_reads_need_written_bytes() {
         assert!(!covers(off, size) || written(&frame));
     }
 }
+
+/// The object behind a pointer: its first address and its size.
+struct Object {
+    start: u64,
+    size: u64,
+}
+
+/// The object that `pointer` refers to and the value its register holds. The
+/// object may be anywhere, but does not wrap around the address space.
+fn place(pointer: RegState) -> (Object, u64) {
+    let (size, off) = match pointer {
+        // The frame pointer is the end of the stack, and offsets are negative.
+        RegState::PtrToStack { off, .. } => (BPF_STACK_SIZE as u64, off + BPF_STACK_SIZE as i32),
+        RegState::PtrToCtx { off } => (BPF_STATIC_CTX_SIZE as u64, off),
+        RegState::PtrToMapValue {
+            off, value_size, ..
+        } => (u64::from(value_size), off),
+        RegState::PtrToRingbufMem { off, size, .. } => (u64::from(size), off),
+        _ => unreachable!(),
+    };
+    let start: u64 = kani::any();
+    kani::assume(start.checked_add(size).is_some());
+    (Object { start, size }, at(start, off))
+}
+
+fn any_call_stack() -> VerifierState {
+    let mut frames = [CallFrame::main_entry(), CallFrame::main_entry()];
+    for frame in &mut frames {
+        frame.stack_init = kani::any();
+    }
+    VerifierState {
+        frames: Frames(frames),
+    }
+}
+
+fn written(frame: &CallFrame, byte: usize) -> bool {
+    frame.stack_init[byte / 64] >> (byte % 64) & 1 == 1
+}
+
+/// Where the pointer of a load or store points. Naming the stack frame keeps
+/// each proof small; `unsafe_accesses_are_refused` covers frames that are gone.
+#[derive(Clone, Copy)]
+enum Target {
+    /// Frame 0, which called the current function.
+    CallerStack,
+    /// Frame 1, the current one.
+    OwnStack,
+    Other(Pointer),
+}
+
+/// Rules 7 and 8: every load and store that the verifier accepts lies inside
+/// the object that its pointer refers to.
+///
+/// R1 holds the pointer. A load goes to R0; a store takes R0 or an immediate.
+fn access_stays_inside(target: Target, class: u8, size: u8) {
+    let mut state = any_call_stack();
+    let (pointer, stack) = match target {
+        Target::CallerStack => (stack_pointer(0), Some(0)),
+        Target::OwnStack => (stack_pointer(1), Some(1)),
+        Target::Other(kind) => (any_pointer(kind), None),
+    };
+    kani::assume(in_bounds(pointer));
+    let (object, address) = place(pointer);
+    let source = any_scalar();
+    state.cur_mut().regs[1] = pointer;
+    state.cur_mut().regs[0] = source;
+    let mut values = [0u64; 11];
+    values[1] = address;
+    values[0] = kani::any();
+    let load = class == BPF_LDX;
+    let insn = BpfInsn {
+        code: BPF_MEM | size | class,
+        dst_reg: if load { 0 } else { 1 },
+        src_reg: if load { 1 } else { 0 },
+        off: kani::any(),
+        imm: kani::any(),
+    };
+    // Any one byte of each stack frame.
+    let byte: usize = kani::any();
+    kani::assume(byte < BPF_STACK_SIZE);
+    let before = [0, 1].map(|frame| written(&state.frames[frame], byte));
+
+    if verify_memory(&mut state, insn).is_err() {
+        return;
+    }
+    let mut memory = Memory::default();
+    run_memory(&mut values, insn, &mut memory);
+    let access = memory.0.unwrap();
+    assert!(access.write != load);
+    assert!(access.start >= object.start && access.size <= object.size);
+    assert!(access.start - object.start <= object.size - access.size);
+
+    for frame in 0..2 {
+        let first = (access.start - object.start) as usize;
+        let covered = stack == Some(frame) && first <= byte && byte < first + access.size as usize;
+        let after = written(&state.frames[frame], byte);
+        if load {
+            // Only written stack bytes can be read, and reading writes nothing.
+            assert!(!covered || before[frame]);
+            assert!(after == before[frame]);
+        } else {
+            assert!(after == (before[frame] || covered));
+        }
+    }
+    let result = state.cur().regs[0];
+    if load {
+        assert!(result.is_scalar() && describes(result, values[0], &any_bases()));
+    } else {
+        assert!(result == source);
+        assert!(!matches!(pointer, RegState::PtrToCtx { .. }));
+        assert!(!matches!(
+            pointer,
+            RegState::PtrToMapValue {
+                can_write: false,
+                ..
+            }
+        ));
+    }
+    assert!(state.cur().regs[1] == pointer);
+    assert!(state.cur().pc == 1);
+}
+
+fn stack_pointer(frame: usize) -> RegState {
+    RegState::PtrToStack {
+        frame,
+        off: kani::any(),
+    }
+}
+
+/// Prove `access_stays_inside` for every target and size, for one class.
+macro_rules! prove_accesses {
+    ($class:ident) => {
+        prove_accesses!(@ $class;
+            own_stack_1, own_stack_2, own_stack_4, own_stack_8 = Target::OwnStack;
+            caller_stack_1, caller_stack_2, caller_stack_4, caller_stack_8 = Target::CallerStack;
+            ctx_1, ctx_2, ctx_4, ctx_8 = Target::Other(Pointer::Ctx);
+            map_value_1, map_value_2, map_value_4, map_value_8 = Target::Other(Pointer::MapValue);
+            ringbuf_1, ringbuf_2, ringbuf_4, ringbuf_8 = Target::Other(Pointer::Ringbuf);
+        );
+    };
+    (@ $class:ident; $($b:ident, $h:ident, $w:ident, $dw:ident = $target:expr;)+) => {$(
+        prove_accesses!(@@ $class, $target; $b = BPF_B, $h = BPF_H, $w = BPF_W, $dw = BPF_DW);
+    )+};
+    (@@ $class:ident, $target:expr; $($case:ident = $size:ident),+) => {$(
+        #[kani::proof]
+        #[kani::unwind(9)]
+        fn $case() {
+            super::access_stays_inside($target, $class, $size);
+        }
+    )+};
+}
+
+mod loads_stay_inside_the_object {
+    use super::*;
+    prove_accesses!(BPF_LDX);
+}
+
+mod stores_stay_inside_the_object {
+    use super::*;
+    prove_accesses!(BPF_ST);
+}
+
+mod register_stores_stay_inside_the_object {
+    use super::*;
+    prove_accesses!(BPF_STX);
+}
+
+/// Rule 9: a load or store is refused if its base is not a usable pointer, if
+/// its mode is not `BPF_MEM`, if it would write the frame pointer, or if it
+/// would store a pointer.
+///
+/// The last three do not depend on the size, so those cases use one size.
+fn is_refused(state: &mut VerifierState, code: u8, base: RegState, other: RegState, into: u8) {
+    let load = code & 0x07 == BPF_LDX;
+    state.cur_mut().regs[1] = base;
+    state.cur_mut().regs[0] = other;
+    let insn = BpfInsn {
+        code,
+        dst_reg: if load { into } else { 1 },
+        src_reg: if load { 1 } else { 0 },
+        off: kani::any(),
+        imm: kani::any(),
+    };
+    assert!(verify_memory(state, insn).is_err());
+}
+
+const CLASSES: [u8; 3] = [BPF_LDX, BPF_ST, BPF_STX];
+
+/// No class of access accepts `base`, whatever the size.
+fn base_is_refused(base: RegState) {
+    let mut state = any_call_stack();
+    let number = any_scalar();
+    for class in CLASSES {
+        for size in [BPF_B, BPF_H, BPF_W, BPF_DW] {
+            is_refused(&mut state, BPF_MEM | size | class, base, number, 0);
+        }
+    }
+}
+
+mod unsafe_accesses_are_refused {
+    use super::*;
+    macro_rules! refused {
+        ($($case:ident = $base:expr;)+) => {$(
+            #[kani::proof]
+            #[kani::unwind(9)]
+            fn $case() {
+                base_is_refused($base);
+            }
+        )+};
+    }
+    refused! {
+        uninitialized = RegState::NotInit;
+        known_number = any_number(Some(kani::any()));
+        unknown_number = any_number(None);
+        function = any_opaque(0);
+        map = any_opaque(1);
+        maybe_null_map_value = any_opaque(2);
+        maybe_null_ringbuf = any_opaque(3);
+        missing_frame = stack_pointer(2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn other_modes() {
+        let mut state = any_call_stack();
+        let (base, number) = (any_pointer(Pointer::MapValue), any_scalar());
+        for class in CLASSES {
+            for mode in 0..8 {
+                if mode << 5 != BPF_MEM {
+                    let code = mode << 5 | BPF_DW | class;
+                    is_refused(&mut state, code, base, number, 0);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn load_into_frame_pointer() {
+        let mut state = any_call_stack();
+        for kind in [
+            Pointer::Ctx,
+            Pointer::MapValue,
+            Pointer::Ringbuf,
+            Pointer::Stack,
+        ] {
+            let code = BPF_MEM | BPF_DW | BPF_LDX;
+            is_refused(&mut state, code, any_pointer(kind), any_scalar(), 10);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn store_of_a_pointer() {
+        let mut state = any_call_stack();
+        let base = any_pointer(Pointer::MapValue);
+        let code = BPF_MEM | BPF_DW | BPF_STX;
+        for kind in [
+            Pointer::Ctx,
+            Pointer::MapValue,
+            Pointer::Ringbuf,
+            Pointer::Stack,
+        ] {
+            is_refused(&mut state, code, base, any_pointer(kind), 0);
+        }
+        for kind in 0..4 {
+            is_refused(&mut state, code, base, any_opaque(kind), 0);
+        }
+        is_refused(&mut state, code, base, RegState::NotInit, 0);
+    }
+}
