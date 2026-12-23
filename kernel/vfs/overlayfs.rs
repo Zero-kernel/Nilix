@@ -315,6 +315,47 @@ pub struct OverlayInode {
     _heap_charge: Option<HeapCharge>,
 }
 
+impl OverlayInode {
+    /// True if any backing layer of this overlay mount is a userspace-blocking
+    /// filesystem (FUSE, virtiofs, etc.), inspected recursively up to `depth`.
+    pub(crate) fn is_userspace_backed(&self) -> bool {
+        fn layer_is_userspace_backed(fs: &dyn FileSystem, depth: usize) -> bool {
+            if fs.is_userspace_blocking() || matches!(fs.fs_type(), "fuse" | "virtiofs") {
+                return true;
+            }
+            if depth == 0 {
+                return false;
+            }
+            if let Some(ovl) = fs.root_inode().as_any().downcast_ref::<OverlayInode>() {
+                if let Some(ovl_fs) = ovl.fs.get().and_then(|w| w.upgrade()) {
+                    return ovl_fs
+                        .upper
+                        .as_ref()
+                        .is_some_and(|l| layer_is_userspace_backed(l.fs.as_ref(), depth - 1))
+                        || ovl_fs
+                            .lowers
+                            .as_slice()
+                            .iter()
+                            .any(|l| layer_is_userspace_backed(l.fs.as_ref(), depth - 1));
+                }
+            }
+            false
+        }
+
+        let Some(fs) = self.fs.get().and_then(|w| w.upgrade()) else {
+            return false;
+        };
+        fs.upper
+            .as_ref()
+            .is_some_and(|l| layer_is_userspace_backed(l.fs.as_ref(), 4))
+            || fs
+                .lowers
+                .as_slice()
+                .iter()
+                .any(|l| layer_is_userspace_backed(l.fs.as_ref(), 4))
+    }
+}
+
 impl Drop for OverlayInode {
     fn drop(&mut self) {
         let mut next_parent = self.inner.get_mut().parent.take();

@@ -31,6 +31,22 @@ use lsm::{FileCtx as LsmFileCtx, OpenFlags as LsmOpenFlags, ProcessCtx as LsmPro
 #[path = "open_fault_probe.rs"]
 mod open_fault_probe;
 
+/// Return `true` iff `inode` is backed by a userspace-blocking filesystem
+/// (FUSE, virtiofs, or an OverlayFS mount with a userspace-blocking layer)
+/// that must not be used as an asynchronous kernel accounting target.
+pub(crate) fn is_userspace_backed_inode(inode: &dyn Inode) -> bool {
+    if crate::fuse::is_fuse_inode(inode) || crate::virtiofs::is_virtiofs_inode(inode) {
+        return true;
+    }
+    if let Some(ovl) = inode
+        .as_any()
+        .downcast_ref::<crate::overlayfs::OverlayInode>()
+    {
+        return ovl.is_userspace_backed();
+    }
+    false
+}
+
 /// Cryptographic path identifier for LSM contexts.  Policy decisions must not
 /// be keyed by a forgeable FNV hash: an attacker who can choose a colliding
 /// path could otherwise alias another policy entry.  The first eight bytes of
@@ -1347,6 +1363,9 @@ pub fn register_syscall_callbacks() {
                 .as_any()
                 .downcast_ref::<crate::traits::FileHandle>()
                 .ok_or(SyscallError::EACCES)?;
+            if is_userspace_backed_inode(handle.inode().as_ref()) {
+                return Err(SyscallError::EACCES);
+            }
             let st = handle.inode().stat().map_err(fs_error_to_syscall)?;
             if st.mode.is_dir() {
                 return Err(SyscallError::EISDIR);
