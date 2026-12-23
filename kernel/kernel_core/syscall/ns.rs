@@ -215,37 +215,8 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     }
 
     // PREPARE phase: construct all requested namespaces before locking PROCESS_TABLE.
-    let (prepared_pid_ns, publication_sources) = if flags & CLONE_NEWPID != 0 {
-        let sources = crate::pid_namespace::PidPublicationSources::from_leaf(Arc::clone(
-            &current_pid_children_ns,
-        ))
-        .ok_or(SyscallError::EAGAIN)?;
-        let new_ns = crate::pid_namespace::PidNamespace::new_child(current_pid_children_ns.clone())
-            .map_err(|e| {
-                klog!(
-                    Error,
-                    "[sys_unshare] Failed to prepare PID namespace: {:?}",
-                    e
-                );
-                match e {
-                    crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
-                    | crate::pid_namespace::PidNamespaceError::MaxNamespaces
-                    | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
-                        SyscallError::ENOSPC
-                    }
-                    crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown => {
-                        SyscallError::EAGAIN
-                    }
-                    _ => SyscallError::ENOMEM,
-                }
-            })?;
-        (Some(new_ns), Some(sources))
-    } else {
-        (None, None)
-    };
-
-    // Prepare CLONE_NEWUSER first so any accompanying CLONE_NEWNS / CLONE_NEWTIME
-    // records the newly created user namespace as its owner (matching Linux unshare).
+    // Prepare CLONE_NEWUSER first so any accompanying CLONE_NEW* records and
+    // charges the newly created user namespace as its owner (matching Linux unshare).
     // Linux `create_user_ns()`: require the creator's `(euid, egid)` to be mapped
     // in `current_user_ns` (`EPERM` if unmapped) and read credentials outside the
     // PCB lock via `begin_authorization()` so write contention never drops owner IDs.
@@ -273,6 +244,40 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         )
     } else {
         None
+    };
+
+    let effective_owner_user_ns = prepared_user_ns.as_ref().unwrap_or(&current_user_ns);
+
+    let (prepared_pid_ns, publication_sources) = if flags & CLONE_NEWPID != 0 {
+        let sources = crate::pid_namespace::PidPublicationSources::from_leaf(Arc::clone(
+            &current_pid_children_ns,
+        ))
+        .ok_or(SyscallError::EAGAIN)?;
+        let new_ns = crate::pid_namespace::PidNamespace::new_child_in_user_ns(
+            current_pid_children_ns.clone(),
+            effective_owner_user_ns,
+        )
+        .map_err(|e| {
+            klog!(
+                Error,
+                "[sys_unshare] Failed to prepare PID namespace: {:?}",
+                e
+            );
+            match e {
+                crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
+                | crate::pid_namespace::PidNamespaceError::MaxNamespaces
+                | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
+                    SyscallError::ENOSPC
+                }
+                crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown => {
+                    SyscallError::EAGAIN
+                }
+                _ => SyscallError::ENOMEM,
+            }
+        })?;
+        (Some(new_ns), Some(sources))
+    } else {
+        (None, None)
     };
 
     let (prepared_mount_ns, mut prepared_mount_table_guard, mut prepared_fs, binding_permit) =
@@ -339,14 +344,16 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
 
     let prepared_uts_ns = if flags & CLONE_NEWUTS != 0 {
         Some(
-            crate::uts_namespace::clone_uts_namespace(current_uts_ns.clone()).map_err(
-                |e| match e {
-                    crate::uts_namespace::UtsNsError::MaxDepthExceeded
-                    | crate::uts_namespace::UtsNsError::MaxNamespaces
-                    | crate::uts_namespace::UtsNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
-                    crate::uts_namespace::UtsNsError::OutOfMemory => SyscallError::ENOMEM,
-                },
-            )?,
+            crate::uts_namespace::clone_uts_namespace_in_user_ns(
+                current_uts_ns.clone(),
+                effective_owner_user_ns,
+            )
+            .map_err(|e| match e {
+                crate::uts_namespace::UtsNsError::MaxDepthExceeded
+                | crate::uts_namespace::UtsNsError::MaxNamespaces
+                | crate::uts_namespace::UtsNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
+                crate::uts_namespace::UtsNsError::OutOfMemory => SyscallError::ENOMEM,
+            })?,
         )
     } else {
         None
@@ -354,14 +361,16 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
 
     let prepared_ipc_ns = if flags & CLONE_NEWIPC != 0 {
         Some(
-            crate::ipc_namespace::clone_ipc_namespace(current_ipc_ns.clone()).map_err(
-                |e| match e {
-                    crate::ipc_namespace::IpcNsError::MaxDepthExceeded
-                    | crate::ipc_namespace::IpcNsError::MaxNamespaces
-                    | crate::ipc_namespace::IpcNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
-                    _ => SyscallError::ENOMEM,
-                },
-            )?,
+            crate::ipc_namespace::clone_ipc_namespace_in_user_ns(
+                current_ipc_ns.clone(),
+                effective_owner_user_ns,
+            )
+            .map_err(|e| match e {
+                crate::ipc_namespace::IpcNsError::MaxDepthExceeded
+                | crate::ipc_namespace::IpcNsError::MaxNamespaces
+                | crate::ipc_namespace::IpcNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
+                _ => SyscallError::ENOMEM,
+            })?,
         )
     } else {
         None
@@ -390,8 +399,12 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
 
     let prepared_cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
         Some(
-            crate::cgroup_namespace::clone_cgroup_namespace(current_cgroup_ns.clone(), cgroup_id)
-                .map_err(|e| match e {
+            crate::cgroup_namespace::clone_cgroup_namespace_in_user_ns(
+                current_cgroup_ns.clone(),
+                cgroup_id,
+                effective_owner_user_ns,
+            )
+            .map_err(|e| match e {
                 crate::cgroup_namespace::CgroupNsError::MaxDepthExceeded
                 | crate::cgroup_namespace::CgroupNsError::MaxNamespaces
                 | crate::cgroup_namespace::CgroupNsError::NamespaceIdOverflow => {

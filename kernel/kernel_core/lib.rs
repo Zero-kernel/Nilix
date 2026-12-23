@@ -105,6 +105,7 @@ pub mod livepatch_ops;
 #[cfg(feature = "mitigation_probe")]
 mod mitigation_probe;
 pub mod mount_namespace;
+pub use mount_namespace::namespace_accounting;
 #[cfg(feature = "namespace_probe")]
 pub mod namespace_probe;
 pub mod net_namespace;

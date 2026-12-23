@@ -33,9 +33,10 @@ use spin::RwLock;
 use crate::process::{FileDescriptor, FileOps};
 
 #[path = "namespace_accounting.rs"]
-pub(crate) mod namespace_accounting;
+pub mod namespace_accounting;
 use namespace_accounting::{
-    NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError, NamespaceCreateStage,
+    NamespaceChargeSet, NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError,
+    NamespaceCreateStage, NamespaceKind,
 };
 
 // ============================================================================
@@ -193,10 +194,18 @@ impl MountNamespace {
         parent: Arc<MountNamespace>,
         owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
     ) -> Result<Arc<Self>, MountNsError> {
+        let charge_set =
+            NamespaceChargeSet::from_user_ns(&owner_user_ns, owner_user_ns.network_owner_uid());
         Self::new_child_with_owner_and_context(
             parent,
             owner_user_ns,
-            &NamespaceCreateContext::new(&MNT_NS_COUNT, &NEXT_MNT_NS_ID, MAX_MNT_NS_COUNT),
+            &NamespaceCreateContext::with_quota(
+                &MNT_NS_COUNT,
+                &NEXT_MNT_NS_ID,
+                MAX_MNT_NS_COUNT,
+                NamespaceKind::Mount,
+                charge_set,
+            ),
         )
     }
 

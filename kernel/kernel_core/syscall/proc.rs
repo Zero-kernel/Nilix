@@ -1589,18 +1589,20 @@ fn sys_clone_with_extra(
                 (None, None, None, None)
             };
 
+        let effective_owner_user_ns = new_user_ns.as_ref().unwrap_or(&p_user_ns_for_children);
+
         let new_ipc_ns = if flags & CLONE_NEWIPC != 0 {
             Some(
-                crate::ipc_namespace::clone_ipc_namespace(p_ipc_ns_for_children.clone()).map_err(
-                    |e| match e {
-                        crate::ipc_namespace::IpcNsError::MaxDepthExceeded
-                        | crate::ipc_namespace::IpcNsError::MaxNamespaces
-                        | crate::ipc_namespace::IpcNsError::NamespaceIdOverflow => {
-                            SyscallError::ENOSPC
-                        }
-                        _ => SyscallError::ENOMEM,
-                    },
-                )?,
+                crate::ipc_namespace::clone_ipc_namespace_in_user_ns(
+                    p_ipc_ns_for_children.clone(),
+                    effective_owner_user_ns,
+                )
+                .map_err(|e| match e {
+                    crate::ipc_namespace::IpcNsError::MaxDepthExceeded
+                    | crate::ipc_namespace::IpcNsError::MaxNamespaces
+                    | crate::ipc_namespace::IpcNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
+                    _ => SyscallError::ENOMEM,
+                })?,
             )
         } else {
             None
@@ -1608,16 +1610,16 @@ fn sys_clone_with_extra(
 
         let new_uts_ns = if flags & CLONE_NEWUTS != 0 {
             Some(
-                crate::uts_namespace::clone_uts_namespace(p_uts_ns.clone()).map_err(
-                    |e| match e {
-                        crate::uts_namespace::UtsNsError::MaxDepthExceeded
-                        | crate::uts_namespace::UtsNsError::MaxNamespaces
-                        | crate::uts_namespace::UtsNsError::NamespaceIdOverflow => {
-                            SyscallError::ENOSPC
-                        }
-                        _ => SyscallError::ENOMEM,
-                    },
-                )?,
+                crate::uts_namespace::clone_uts_namespace_in_user_ns(
+                    p_uts_ns.clone(),
+                    effective_owner_user_ns,
+                )
+                .map_err(|e| match e {
+                    crate::uts_namespace::UtsNsError::MaxDepthExceeded
+                    | crate::uts_namespace::UtsNsError::MaxNamespaces
+                    | crate::uts_namespace::UtsNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
+                    _ => SyscallError::ENOMEM,
+                })?,
             )
         } else {
             None
@@ -1626,9 +1628,10 @@ fn sys_clone_with_extra(
         let new_cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
             let cgroup_ns_root = resolved_into_cgroup_id.unwrap_or(p_cgroup_id);
             Some(
-                crate::cgroup_namespace::clone_cgroup_namespace(
+                crate::cgroup_namespace::clone_cgroup_namespace_in_user_ns(
                     p_cgroup_ns.clone(),
                     cgroup_ns_root,
+                    effective_owner_user_ns,
                 )
                 .map_err(|e| match e {
                     crate::cgroup_namespace::CgroupNsError::MaxDepthExceeded
@@ -1644,10 +1647,7 @@ fn sys_clone_with_extra(
         };
 
         let new_net_ns = if flags & CLONE_NEWNET != 0 {
-            let owner_user_ns = new_user_ns
-                .as_ref()
-                .unwrap_or(&p_user_ns_for_children)
-                .clone();
+            let owner_user_ns = effective_owner_user_ns.clone();
             Some(
                 crate::net_namespace::clone_net_namespace_in_user_ns(
                     p_net_ns_for_children.clone(),
@@ -1666,8 +1666,11 @@ fn sys_clone_with_extra(
 
         let new_pid_ns = if flags & CLONE_NEWPID != 0 {
             Some(
-                crate::pid_namespace::PidNamespace::new_child(Arc::clone(&p_pid_ns_for_children))
-                    .map_err(|e| match e {
+                crate::pid_namespace::PidNamespace::new_child_in_user_ns(
+                    Arc::clone(&p_pid_ns_for_children),
+                    effective_owner_user_ns,
+                )
+                .map_err(|e| match e {
                     crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
                     | crate::pid_namespace::PidNamespaceError::MaxNamespaces
                     | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
@@ -2196,9 +2199,14 @@ fn sys_clone_with_extra(
             (None, None, None, None)
         };
 
+    let effective_owner_user_ns = new_user_ns.as_ref().unwrap_or(&parent_user_ns_for_children);
+
     // Handle CLONE_NEWIPC - create new IPC namespace
     let new_ipc_ns = if flags & CLONE_NEWIPC != 0 {
-        match crate::ipc_namespace::clone_ipc_namespace(parent_ipc_ns_for_children.clone()) {
+        match crate::ipc_namespace::clone_ipc_namespace_in_user_ns(
+            parent_ipc_ns_for_children.clone(),
+            effective_owner_user_ns,
+        ) {
             Ok(ns) => {
                 // Audit emission moved to post-commit (after scheduler_permit.commit()).
                 // Namespace creation succeeds here, but the audit SUCCESS record must reflect
@@ -2241,7 +2249,10 @@ fn sys_clone_with_extra(
 
     // Handle CLONE_NEWUTS - create new UTS namespace
     let new_uts_ns = if flags & CLONE_NEWUTS != 0 {
-        match crate::uts_namespace::clone_uts_namespace(parent_uts_ns.clone()) {
+        match crate::uts_namespace::clone_uts_namespace_in_user_ns(
+            parent_uts_ns.clone(),
+            effective_owner_user_ns,
+        ) {
             Ok(ns) => Some(ns),
             Err(
                 crate::uts_namespace::UtsNsError::MaxDepthExceeded
@@ -2257,9 +2268,10 @@ fn sys_clone_with_extra(
     // Handle CLONE_NEWCGROUP - create new cgroup namespace rooted at target/caller's cgroup
     let new_cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
         let cgroup_ns_root = resolved_into_cgroup_id.unwrap_or(parent_cgroup_id);
-        match crate::cgroup_namespace::clone_cgroup_namespace(
+        match crate::cgroup_namespace::clone_cgroup_namespace_in_user_ns(
             parent_cgroup_ns.clone(),
             cgroup_ns_root,
+            effective_owner_user_ns,
         ) {
             Ok(ns) => Some(ns),
             Err(
@@ -2275,10 +2287,7 @@ fn sys_clone_with_extra(
 
     // Handle CLONE_NEWNET - create new network namespace
     let new_net_ns = if flags & CLONE_NEWNET != 0 {
-        let owner_user_ns = new_user_ns
-            .as_ref()
-            .unwrap_or(&parent_user_ns_for_children)
-            .clone();
+        let owner_user_ns = effective_owner_user_ns.clone();
         match crate::net_namespace::clone_net_namespace_in_user_ns(
             parent_net_ns_for_children.clone(),
             owner_user_ns,
@@ -2336,23 +2345,25 @@ fn sys_clone_with_extra(
     let mut parent_cap_table_clone = Some(parent_cap_table_clone);
     let (child_pid, child_arc, new_pid_ns) = if flags & CLONE_NEWPID != 0 {
         // Create a new child PID namespace
-        let new_ns =
-            crate::pid_namespace::PidNamespace::new_child(Arc::clone(&parent_pid_ns_for_children))
-                .map_err(|e| {
-                    // Gate diagnostic println behind debug_assertions.
-                    kprintln!("[sys_clone] Failed to create PID namespace: {:?}", e);
-                    match e {
-                        crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
-                        | crate::pid_namespace::PidNamespaceError::MaxNamespaces
-                        | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
-                            SyscallError::ENOSPC
-                        }
-                        crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown => {
-                            SyscallError::EAGAIN
-                        }
-                        _ => SyscallError::ENOMEM,
-                    }
-                })?;
+        let new_ns = crate::pid_namespace::PidNamespace::new_child_in_user_ns(
+            Arc::clone(&parent_pid_ns_for_children),
+            effective_owner_user_ns,
+        )
+        .map_err(|e| {
+            // Gate diagnostic println behind debug_assertions.
+            kprintln!("[sys_clone] Failed to create PID namespace: {:?}", e);
+            match e {
+                crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
+                | crate::pid_namespace::PidNamespaceError::MaxNamespaces
+                | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
+                    SyscallError::ENOSPC
+                }
+                crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown => {
+                    SyscallError::EAGAIN
+                }
+                _ => SyscallError::ENOMEM,
+            }
+        })?;
         // Gate diagnostic println behind debug_assertions.
         kprintln!(
             "[sys_clone] Created new PID namespace: id={}, level={}",

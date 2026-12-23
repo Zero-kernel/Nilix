@@ -54,7 +54,8 @@ use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 use spin::{Lazy, RwLock};
 
 use crate::mount_namespace::namespace_accounting::{
-    NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError, NamespaceCreateStage,
+    NamespaceChargeSet, NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError,
+    NamespaceCreateStage, NamespaceKind,
 };
 use crate::{FileDescriptor, FileOps, SyscallError, VfsStat};
 
@@ -474,10 +475,18 @@ impl UserNamespace {
     /// * `MaxDepthExceeded` - Maximum nesting depth reached
     /// * `MaxNamespaces` - System-wide namespace limit reached
     pub fn new_child(parent: Arc<UserNamespace>) -> Result<Arc<Self>, UserNsError> {
+        let creator_host_uid = mm::heap_admission::current_host_uid().unwrap_or(0);
+        let charge_set = NamespaceChargeSet::from_user_ns(&parent, creator_host_uid);
         Self::new_child_with_owner_and_context(
             parent,
             None,
-            &NamespaceCreateContext::new(&USER_NS_COUNT, &NEXT_USER_NS_ID, MAX_USER_NS_COUNT),
+            &NamespaceCreateContext::with_quota(
+                &USER_NS_COUNT,
+                &NEXT_USER_NS_ID,
+                MAX_USER_NS_COUNT,
+                NamespaceKind::User,
+                charge_set,
+            ),
         )
     }
 
@@ -488,10 +497,20 @@ impl UserNamespace {
         parent: Arc<UserNamespace>,
         owner_parent_ids: Option<(u32, u32)>,
     ) -> Result<Arc<Self>, UserNsError> {
+        let creator_host_uid = owner_parent_ids
+            .and_then(|(uid, _)| parent.map_uid_from_ns(uid))
+            .unwrap_or_else(|| mm::heap_admission::current_host_uid().unwrap_or(0));
+        let charge_set = NamespaceChargeSet::from_user_ns(&parent, creator_host_uid);
         Self::new_child_with_owner_and_context(
             parent,
             owner_parent_ids,
-            &NamespaceCreateContext::new(&USER_NS_COUNT, &NEXT_USER_NS_ID, MAX_USER_NS_COUNT),
+            &NamespaceCreateContext::with_quota(
+                &USER_NS_COUNT,
+                &NEXT_USER_NS_ID,
+                MAX_USER_NS_COUNT,
+                NamespaceKind::User,
+                charge_set,
+            ),
         )
     }
 

@@ -13,7 +13,8 @@
 extern crate alloc;
 
 use crate::mount_namespace::namespace_accounting::{
-    NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError, NamespaceCreateStage,
+    NamespaceChargeSet, NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError,
+    NamespaceCreateStage, NamespaceKind,
 };
 use crate::{FileDescriptor, FileOps, SyscallError};
 use alloc::string::String;
@@ -152,10 +153,18 @@ impl TimeNamespace {
         parent: Arc<TimeNamespace>,
         owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
     ) -> Result<Arc<Self>, TimeNsError> {
+        let charge_set =
+            NamespaceChargeSet::from_user_ns(&owner_user_ns, owner_user_ns.network_owner_uid());
         Self::new_child_with_context(
             parent,
             owner_user_ns,
-            &NamespaceCreateContext::new(&TIME_NS_COUNT, &NEXT_TIME_NS_ID, MAX_TIME_NS_COUNT),
+            &NamespaceCreateContext::with_quota(
+                &TIME_NS_COUNT,
+                &NEXT_TIME_NS_ID,
+                MAX_TIME_NS_COUNT,
+                NamespaceKind::Time,
+                charge_set,
+            ),
         )
     }
 

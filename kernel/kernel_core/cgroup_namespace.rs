@@ -7,7 +7,8 @@
 extern crate alloc;
 
 use crate::mount_namespace::namespace_accounting::{
-    NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError, NamespaceCreateStage,
+    NamespaceChargeSet, NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError,
+    NamespaceCreateStage, NamespaceKind,
 };
 use crate::{FileDescriptor, FileOps, SyscallError};
 use alloc::sync::Arc;
@@ -110,7 +111,35 @@ impl CgroupNamespace {
         Self::new_child_with_context(
             parent,
             root_cgroup_id,
-            &NamespaceCreateContext::new(&CGROUP_NS_COUNT, &NEXT_CGROUP_NS_ID, MAX_CGROUP_NS_COUNT),
+            &NamespaceCreateContext::with_quota(
+                &CGROUP_NS_COUNT,
+                &NEXT_CGROUP_NS_ID,
+                MAX_CGROUP_NS_COUNT,
+                NamespaceKind::Cgroup,
+                NamespaceChargeSet::for_current_task(),
+            ),
+        )
+    }
+
+    /// Create a child cgroup namespace charged against `owner_user_ns` and its
+    /// ancestor user-namespace creators.
+    pub fn new_child_in_user_ns(
+        parent: Arc<CgroupNamespace>,
+        root_cgroup_id: u64,
+        owner_user_ns: &crate::user_namespace::UserNamespace,
+    ) -> Result<Arc<Self>, CgroupNsError> {
+        let charge_set =
+            NamespaceChargeSet::from_user_ns(owner_user_ns, owner_user_ns.network_owner_uid());
+        Self::new_child_with_context(
+            parent,
+            root_cgroup_id,
+            &NamespaceCreateContext::with_quota(
+                &CGROUP_NS_COUNT,
+                &NEXT_CGROUP_NS_ID,
+                MAX_CGROUP_NS_COUNT,
+                NamespaceKind::Cgroup,
+                charge_set,
+            ),
         )
     }
 
@@ -222,6 +251,14 @@ pub fn clone_cgroup_namespace(
     root_cgroup_id: u64,
 ) -> Result<Arc<CgroupNamespace>, CgroupNsError> {
     CgroupNamespace::new_child(parent, root_cgroup_id)
+}
+
+pub fn clone_cgroup_namespace_in_user_ns(
+    parent: Arc<CgroupNamespace>,
+    root_cgroup_id: u64,
+    owner_user_ns: &crate::user_namespace::UserNamespace,
+) -> Result<Arc<CgroupNamespace>, CgroupNsError> {
+    CgroupNamespace::new_child_in_user_ns(parent, root_cgroup_id, owner_user_ns)
 }
 
 /// Get the root cgroup namespace.

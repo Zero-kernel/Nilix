@@ -65,6 +65,7 @@ pub const CLONE_NEWNET: u64 = 0x4000_0000;
 /// Maximum number of network namespaces allowed system-wide.
 /// Prevents DoS via namespace exhaustion.
 pub const MAX_NET_NS_COUNT: u32 = 4096;
+#[cfg(test)]
 const MAX_NET_NS_PER_UID: usize = MAX_NET_NS_COUNT as usize / 4;
 
 // Copying the UID never acquires a strong reference under a network lock.
@@ -74,6 +75,7 @@ struct NetNsRegistration {
     quota_uid: u32,
 }
 
+#[cfg(test)]
 fn namespace_share_full(registry: &mm::AdmittedMap<u64, NetNsRegistration>, uid: u32) -> bool {
     registry.len() >= MAX_NET_NS_PER_UID
         && registry.values().filter(|row| row.quota_uid == uid).count() >= MAX_NET_NS_PER_UID
@@ -426,11 +428,13 @@ fn is_configurable_host_ip(ip: net::Ipv4Addr) -> bool {
 /// guard.commit();                                 // Transfer count ownership to child
 /// let child = Arc::try_new(child)?;               // On OOM, child drops exactly once
 /// ```
+#[cfg(test)]
 struct NsCountGuard {
     counter: &'static AtomicU32,
     committed: bool,
 }
 
+#[cfg(test)]
 impl NsCountGuard {
     /// Create a new guard, incrementing the counter.
     ///
@@ -455,11 +459,13 @@ impl NsCountGuard {
     ///
     /// Call immediately after constructing the namespace value and before any
     /// operation that may drop it.
+    #[allow(dead_code)]
     fn commit(mut self) {
         self.committed = true;
     }
 }
 
+#[cfg(test)]
 impl Drop for NsCountGuard {
     fn drop(&mut self) {
         if !self.committed {
@@ -637,6 +643,11 @@ pub struct NetNamespace {
     /// LANs that share a MAC still invalidates link-specific ARP and gateway state.
     bound_primary_device: AtomicU32,
 
+    /// Global + per-host-UID namespace quota permit (None for root).
+    /// Dropped automatically after `NetNamespace::drop` completes all
+    /// synchronous network drains and removes this namespace from `NET_NS_BY_ID`.
+    _count_permit: Option<crate::namespace_accounting::NamespaceCountPermit>,
+
     /// exact-lifetime charge for this namespace's Arc allocation.
     /// Root is constructed before runtime admission is published and stores
     /// `None`; every user-reachable child stores `Some`.
@@ -699,6 +710,7 @@ impl NetNamespace {
             eth0_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             lo_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             bound_primary_device: AtomicU32::new(u32::MAX),
+            _count_permit: None,
             _arc_heap_charge: None,
         }
     }
@@ -726,15 +738,23 @@ impl NetNamespace {
             return Err(NetNsError::MaxDepthExceeded);
         }
 
-        // Use guard pattern to ensure count rollback on allocation failure.
-        // The guard increments the count and will auto-decrement on drop unless committed.
+        // Enforce global cap (preserving ROOT_NS_RESERVE for host root) and
+        // per-host-UID quota across the owning user namespace ancestry. The
+        // RAII permit auto-rolls back on any allocation or publication failure
+        // and releases after `NetNamespace::drop` completes synchronous drains.
         let quota_uid = owner_user_ns.network_owner_uid();
-        // An early check avoids allocating the namespace when already full.
-        // Concurrent creators serialize the authoritative check at publication.
-        if namespace_share_full(&NET_NS_BY_ID.read(), quota_uid) {
-            return Err(NetNsError::MaxNamespaces);
-        }
-        let count_guard = NsCountGuard::new(&NET_NS_COUNT, MAX_NET_NS_COUNT)?;
+        let charge_set = crate::namespace_accounting::NamespaceChargeSet::from_user_ns(
+            &owner_user_ns,
+            quota_uid,
+        );
+        let count_permit =
+            crate::namespace_accounting::NamespaceCountPermit::try_acquire_with_quota(
+                &NET_NS_COUNT,
+                MAX_NET_NS_COUNT,
+                crate::namespace_accounting::NamespaceKind::Net,
+                charge_set,
+            )
+            .map_err(|_| NetNsError::MaxNamespaces)?;
 
         // overflow-safe namespace ID allocation
         let id = NEXT_NET_NS_ID
@@ -809,15 +829,13 @@ impl NetNamespace {
             eth0_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             lo_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             bound_primary_device: AtomicU32::new(u32::MAX),
+            _count_permit: Some(count_permit),
             _arc_heap_charge: Some(namespace_charge),
         };
 
-        // Count ownership transfers to NetNamespace::drop before Arc allocation.
-        // Arc::try_new drops its input on OOM, so keeping the guard armed across
-        // that call would decrement once from NetNamespace::drop and once again
-        // from NsCountGuard::drop. From this point every failure drops `child`,
-        // which performs the one authoritative rollback.
-        count_guard.commit();
+        // `_count_permit` now lives inside `child`: if `Arc::try_new` or
+        // registry publication fails, dropping `child` releases both the
+        // global counter and per-UID charges exactly once.
         let child = Arc::try_new(child).map_err(|_| NetNsError::OutOfMemory)?;
 
         // Publish the id -> namespace row consumed
@@ -828,9 +846,6 @@ impl NetNamespace {
         // drops, rolling the namespace count back exactly once.
         {
             let mut registry = NET_NS_BY_ID.write();
-            if namespace_share_full(&registry, quota_uid) {
-                return Err(NetNsError::MaxNamespaces);
-            }
             let row = NetNsRegistration {
                 namespace: Arc::downgrade(&child),
                 quota_uid,
@@ -2459,9 +2474,9 @@ impl Drop for NetNamespace {
             // the row + flows leak until each flow individually times out).
             net::conntrack::ct_drain_ns(self.id.0);
             // The dead Weak already fails device lookup. Keep the UID and
-            // namespace charge until all synchronous network drains finish.
+            // namespace charge until all synchronous network drains finish;
+            // `_count_permit` drops immediately after `Drop::drop` returns.
             NET_NS_BY_ID.write().remove(&self.id.0);
-            NET_NS_COUNT.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }

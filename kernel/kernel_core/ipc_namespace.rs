@@ -31,7 +31,8 @@
 extern crate alloc;
 
 use crate::mount_namespace::namespace_accounting::{
-    NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError, NamespaceCreateStage,
+    NamespaceChargeSet, NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError,
+    NamespaceCreateStage, NamespaceKind,
 };
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -165,7 +166,33 @@ impl IpcNamespace {
     pub fn new_child(parent: Arc<IpcNamespace>) -> Result<Arc<Self>, IpcNsError> {
         Self::new_child_with_context(
             parent,
-            &NamespaceCreateContext::new(&IPC_NS_COUNT, &NEXT_IPC_NS_ID, MAX_IPC_NS_COUNT),
+            &NamespaceCreateContext::with_quota(
+                &IPC_NS_COUNT,
+                &NEXT_IPC_NS_ID,
+                MAX_IPC_NS_COUNT,
+                NamespaceKind::Ipc,
+                NamespaceChargeSet::for_current_task(),
+            ),
+        )
+    }
+
+    /// Create a child IPC namespace charged against `owner_user_ns` and its
+    /// ancestor user-namespace creators.
+    pub fn new_child_in_user_ns(
+        parent: Arc<IpcNamespace>,
+        owner_user_ns: &crate::user_namespace::UserNamespace,
+    ) -> Result<Arc<Self>, IpcNsError> {
+        let charge_set =
+            NamespaceChargeSet::from_user_ns(owner_user_ns, owner_user_ns.network_owner_uid());
+        Self::new_child_with_context(
+            parent,
+            &NamespaceCreateContext::with_quota(
+                &IPC_NS_COUNT,
+                &NEXT_IPC_NS_ID,
+                MAX_IPC_NS_COUNT,
+                NamespaceKind::Ipc,
+                charge_set,
+            ),
         )
     }
 
@@ -409,6 +436,13 @@ pub fn init() -> Arc<IpcNamespace> {
 /// * `MaxDepthExceeded` - Maximum nesting depth reached
 pub fn clone_ipc_namespace(parent: Arc<IpcNamespace>) -> Result<Arc<IpcNamespace>, IpcNsError> {
     IpcNamespace::new_child(parent)
+}
+
+pub fn clone_ipc_namespace_in_user_ns(
+    parent: Arc<IpcNamespace>,
+    owner_user_ns: &crate::user_namespace::UserNamespace,
+) -> Result<Arc<IpcNamespace>, IpcNsError> {
+    IpcNamespace::new_child_in_user_ns(parent, owner_user_ns)
 }
 
 /// Print namespace information for debugging.
