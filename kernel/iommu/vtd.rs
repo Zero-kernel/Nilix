@@ -462,6 +462,20 @@ impl ContextEntry {
         Self { lo: 0, hi: 0 }
     }
 
+    /// Create a quarantined entry (`P=0, FPD=1`) that blocks translation and
+    /// directs VT-d hardware to suppress further fault recording for this SID.
+    pub const fn quarantined() -> Self {
+        Self {
+            lo: Self::FPD,
+            hi: 0,
+        }
+    }
+
+    /// Check if Fault Processing Disable (`FPD`) is set.
+    pub const fn is_fpd(&self) -> bool {
+        self.lo & Self::FPD != 0
+    }
+
     /// Create a context entry with second-level translation.
     ///
     /// # Arguments
@@ -703,8 +717,15 @@ struct AttachmentRecord {
     state: AttachmentState,
 }
 
+const MAX_QUARANTINED_UNATTACHED_SIDS: usize = 64;
+
 struct AttachmentRegistry {
     records: AdmittedMap<u16, AttachmentRecord>,
+    /// Fixed-capacity set of unattached SIDs already quarantined with no live
+    /// hardware context, so repeated faults from hardware that ignores FPD or
+    /// buses without a context table exit early with zero invalidations.
+    quarantined_unattached_sids: [Option<u16>; MAX_QUARANTINED_UNATTACHED_SIDS],
+    quarantined_unattached_cursor: usize,
     /// True only while software can prove that every hardware-present context
     /// was published in `records`. Once lost, completeness is never restored by
     /// opportunistically discovering or detaching one context.
@@ -715,12 +736,194 @@ impl AttachmentRegistry {
     const fn new() -> Self {
         Self {
             records: AdmittedMap::new(HeapClass::Device),
+            quarantined_unattached_sids: [None; MAX_QUARANTINED_UNATTACHED_SIDS],
+            quarantined_unattached_cursor: 0,
             complete: true,
         }
     }
 
     fn mark_incomplete(&mut self) {
         self.complete = false;
+    }
+
+    fn is_unattached_quarantined(&self, source_id: u16) -> bool {
+        self.quarantined_unattached_sids.contains(&Some(source_id))
+    }
+
+    fn mark_unattached_quarantined(&mut self, source_id: u16) {
+        if self.is_unattached_quarantined(source_id) {
+            return;
+        }
+        if let Some(slot) = self
+            .quarantined_unattached_sids
+            .iter_mut()
+            .find(|slot| slot.is_none())
+        {
+            *slot = Some(source_id);
+            return;
+        }
+        let idx = self.quarantined_unattached_cursor % MAX_QUARANTINED_UNATTACHED_SIDS;
+        self.quarantined_unattached_sids[idx] = Some(source_id);
+        self.quarantined_unattached_cursor = (idx + 1) % MAX_QUARANTINED_UNATTACHED_SIDS;
+    }
+
+    fn clear_unattached_quarantined(&mut self, source_id: u16) {
+        for slot in &mut self.quarantined_unattached_sids {
+            if *slot == Some(source_id) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// Outcome of a fault-quarantine pass for one source ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuarantineDisposition {
+    /// First quarantine (or a present/mismatched hardware context was revoked).
+    NewlyQuarantined,
+    /// Source ID was already quarantined with no present hardware context.
+    AlreadyQuarantined,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QuarantinedContextOutcome {
+    /// Hardware DID cleared when the entry had `P=1`.
+    prev_domain: Option<DomainId>,
+    /// True when the context entry was written (setting `P=0, FPD=1`).
+    fpd_written: bool,
+    /// True when the entry was already `P=0, FPD=1` before this pass.
+    already_fpd_silent: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuarantineInvalidation {
+    None,
+    ContextGlobalOnly,
+    DeviceContextAndGlobalIotlb(DomainId),
+    GlobalBoth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QuarantinePlan {
+    disposition: QuarantineDisposition,
+    invalidation: QuarantineInvalidation,
+    ownership_mismatch: bool,
+}
+
+/// Rewrite one context entry to `P=0, FPD=1` (`ContextEntry::quarantined()`).
+///
+/// Safe to invoke on live MMIO/table memory with `table_lock` held, and on
+/// stack-resident `ContextEntry` values in hosted unit tests.
+fn apply_context_quarantine_entry(entry: &mut ContextEntry) -> QuarantinedContextOutcome {
+    if !entry.is_present() {
+        if entry.is_fpd() {
+            return QuarantinedContextOutcome {
+                prev_domain: None,
+                fpd_written: false,
+                already_fpd_silent: true,
+            };
+        }
+        let quarantined = ContextEntry::quarantined();
+        unsafe {
+            write_volatile(&mut entry.lo, quarantined.lo);
+            core::sync::atomic::fence(Ordering::Release);
+            write_volatile(&mut entry.hi, quarantined.hi);
+        }
+        return QuarantinedContextOutcome {
+            prev_domain: None,
+            fpd_written: true,
+            already_fpd_silent: false,
+        };
+    }
+
+    let domain_id = entry.domain_id();
+    let quarantined = ContextEntry::quarantined();
+    unsafe {
+        write_volatile(&mut entry.lo, quarantined.lo);
+        core::sync::atomic::fence(Ordering::Release);
+        write_volatile(&mut entry.hi, quarantined.hi);
+    }
+    QuarantinedContextOutcome {
+        prev_domain: Some(domain_id),
+        fpd_written: true,
+        already_fpd_silent: false,
+    }
+}
+
+/// Update `registry` and decide the minimal sound cache invalidation for a
+/// fault from `source_id` given the hardware context transition `outcome`.
+///
+/// - Fixes `iommu-4`: an unattached SID with `prev_domain == None` is NOT an
+///   ownership mismatch and MUST leave `registry.complete` intact.
+/// - Fixes `iommu-3`: a repeat fault from an already-quarantined SID with no
+///   present context requires zero cache invalidations.
+fn plan_fault_quarantine(
+    registry: &mut AttachmentRegistry,
+    source_id: u16,
+    outcome: QuarantinedContextOutcome,
+) -> QuarantinePlan {
+    if let Some(record) = registry.records.get_mut(&source_id) {
+        let already_quarantined = record.state == AttachmentState::FaultQuarantined;
+        let ownership_mismatch = outcome
+            .prev_domain
+            .is_some_and(|domain| domain != record.domain_id);
+        record.state = AttachmentState::FaultQuarantined;
+        if ownership_mismatch {
+            registry.mark_incomplete();
+        }
+        if already_quarantined && !ownership_mismatch && outcome.prev_domain.is_none() {
+            let invalidation = if outcome.fpd_written {
+                QuarantineInvalidation::ContextGlobalOnly
+            } else {
+                QuarantineInvalidation::None
+            };
+            return QuarantinePlan {
+                disposition: QuarantineDisposition::AlreadyQuarantined,
+                invalidation,
+                ownership_mismatch: false,
+            };
+        }
+        let invalidation = match (ownership_mismatch, outcome.prev_domain) {
+            (false, Some(did)) => QuarantineInvalidation::DeviceContextAndGlobalIotlb(did),
+            _ => QuarantineInvalidation::GlobalBoth,
+        };
+        return QuarantinePlan {
+            disposition: QuarantineDisposition::NewlyQuarantined,
+            invalidation,
+            ownership_mismatch,
+        };
+    }
+
+    // No attachment record exists for `source_id`.
+    if outcome.prev_domain.is_some() {
+        // A hardware context was present without a matching software record:
+        // genuine ownership mismatch -> fail closed and mark incomplete.
+        registry.mark_incomplete();
+        return QuarantinePlan {
+            disposition: QuarantineDisposition::NewlyQuarantined,
+            invalidation: QuarantineInvalidation::GlobalBoth,
+            ownership_mismatch: true,
+        };
+    }
+
+    // Neither a software record nor a present hardware context exists:
+    // consistent unattached state — preserve `registry.complete`.
+    let already_quarantined =
+        registry.is_unattached_quarantined(source_id) || outcome.already_fpd_silent;
+    registry.mark_unattached_quarantined(source_id);
+    let invalidation = if outcome.fpd_written {
+        QuarantineInvalidation::ContextGlobalOnly
+    } else {
+        QuarantineInvalidation::None
+    };
+    QuarantinePlan {
+        disposition: if already_quarantined {
+            QuarantineDisposition::AlreadyQuarantined
+        } else {
+            QuarantineDisposition::NewlyQuarantined
+        },
+        invalidation,
+        ownership_mismatch: false,
     }
 }
 
@@ -2361,6 +2564,7 @@ impl VtdUnit {
                 self.cache_poisoned.store(true, Ordering::Release);
                 return Err(IommuError::HardwareInitFailed);
             }
+            devices.clear_unattached_quarantined(source_id);
         }
 
         // Write context entry: upper dword first, then publish via low dword
@@ -2629,42 +2833,52 @@ impl VtdUnit {
         }
     }
 
-    /// Clear one context entry without allocating. `table_lock` must be held.
-    /// Returns the hardware DID when a present entry was retired.
-    fn clear_context_for_source_locked(&self, source_id: u16) -> IommuResult<Option<DomainId>> {
+    /// Clear one context entry and set `P=0, FPD=1` so VT-d hardware stops
+    /// recording repeated faults from `source_id`. When the bus has no context
+    /// table yet, attempt to allocate one; fall back gracefully on OOM without
+    /// failing quarantine. `table_lock` must be held.
+    fn quarantine_context_for_source_locked(
+        &self,
+        source_id: u16,
+    ) -> IommuResult<QuarantinedContextOutcome> {
         let root_phys = self.root_table_phys.load(Ordering::Acquire);
         if root_phys == 0 || root_phys >= max_direct_map_phys() {
             return Err(IommuError::HardwareInitFailed);
         }
         let root_virt = phys_to_virt(PhysAddr::new(root_phys));
         let root_table = unsafe { &mut *root_virt.as_mut_ptr::<RootTable>() };
-        let bus = usize::from(source_id >> 8);
-        let root_entry = &root_table.entries[bus];
-        if !root_entry.is_present() {
-            return Ok(None);
-        }
-        let context_phys = root_entry.context_table_addr();
-        if !valid_context_table_phys(context_phys) {
-            return Err(IommuError::HardwareInitFailed);
-        }
-        let context_virt = phys_to_virt(PhysAddr::new(context_phys));
-        let context_table = unsafe { &mut *context_virt.as_mut_ptr::<ContextTable>() };
+        let bus = (source_id >> 8) as u8;
+        let root_entry = &root_table.entries[usize::from(bus)];
+        let context_table = if !root_entry.is_present() {
+            match self.ensure_context_table(bus) {
+                Ok(table) => table,
+                Err(IommuError::PageTableAllocFailed) => {
+                    return Ok(QuarantinedContextOutcome {
+                        prev_domain: None,
+                        fpd_written: false,
+                        already_fpd_silent: false,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            let context_phys = root_entry.context_table_addr();
+            if !valid_context_table_phys(context_phys) {
+                return Err(IommuError::HardwareInitFailed);
+            }
+            let context_virt = phys_to_virt(PhysAddr::new(context_phys));
+            unsafe { &mut *context_virt.as_mut_ptr::<ContextTable>() }
+        };
         let index = usize::from(source_id & 0xff);
         let entry = &mut context_table.entries[index];
-        if !entry.is_present() {
-            return Ok(None);
+        let outcome = apply_context_quarantine_entry(entry);
+        if outcome.fpd_written {
+            self.flush_cache_if_needed(
+                entry as *const ContextEntry as *const u8,
+                size_of::<ContextEntry>(),
+            );
         }
-        let domain_id = entry.domain_id();
-        unsafe {
-            write_volatile(&mut entry.lo, ContextEntry::empty().lo);
-            core::sync::atomic::fence(Ordering::Release);
-            write_volatile(&mut entry.hi, 0);
-        }
-        self.flush_cache_if_needed(
-            entry as *const ContextEntry as *const u8,
-            size_of::<ContextEntry>(),
-        );
-        Ok(Some(domain_id))
+        Ok(outcome)
     }
 
     /// Revoke an entire bus root when its child context pointer cannot be
@@ -2692,10 +2906,14 @@ impl VtdUnit {
         Ok(())
     }
 
-    /// Process-context containment for one durable fault SID. The context is
-    /// cleared even when PCI BME could not be disabled (including non-zero
-    /// segments), then device-context and global-IOTLB retirement are required.
-    pub(crate) fn quarantine_fault_source(&self, source_id: u16) -> IommuResult<()> {
+    /// Process-context containment for one durable fault SID. Writes `P=0, FPD=1`
+    /// to silence hardware fault recording, skips redundant cache invalidations
+    /// for already-quarantined SIDs with no present context, and preserves
+    /// `registry.complete` when an unattached SID has no hardware context.
+    pub(crate) fn quarantine_fault_source(
+        &self,
+        source_id: u16,
+    ) -> IommuResult<QuarantineDisposition> {
         let device = PciDeviceId::new(
             self.segment,
             (source_id >> 8) as u8,
@@ -2707,8 +2925,8 @@ impl VtdUnit {
             return Err(IommuError::NotInitialized);
         }
         let mut registry = self.attached_devices.lock();
-        let hardware_domain = match self.clear_context_for_source_locked(source_id) {
-            Ok(domain) => domain,
+        let outcome = match self.quarantine_context_for_source_locked(source_id) {
+            Ok(outcome) => outcome,
             Err(error) => {
                 registry.mark_incomplete();
                 self.cache_poisoned.store(true, Ordering::Release);
@@ -2725,34 +2943,25 @@ impl VtdUnit {
                 if retirement.is_err() {
                     self.cache_poisoned.store(true, Ordering::Release);
                 }
-                return retirement;
+                return retirement.map(|()| QuarantineDisposition::NewlyQuarantined);
             }
         };
-        let ownership_mismatch = match registry.records.get_mut(&source_id) {
-            Some(record) => {
-                let mismatch = hardware_domain.is_some_and(|domain| domain != record.domain_id);
-                record.state = AttachmentState::FaultQuarantined;
-                mismatch
-            }
-            None => true,
-        };
-        if ownership_mismatch {
-            registry.mark_incomplete();
-        }
 
-        let context_result = match (ownership_mismatch, hardware_domain) {
-            (false, Some(did)) => self.invalidate_context_device_raw(did, &device),
-            // If ownership is mismatched or the cleared context entry was already
-            // absent, we cannot prove which DID is cached for this SID, so issue a
-            // global context-cache invalidation.
-            _ => self.invalidate_context_global_raw(),
+        let plan = plan_fault_quarantine(&mut registry, source_id, outcome);
+        let result = match plan.invalidation {
+            QuarantineInvalidation::None => Ok(()),
+            QuarantineInvalidation::ContextGlobalOnly => self.invalidate_context_global_raw(),
+            QuarantineInvalidation::DeviceContextAndGlobalIotlb(did) => self
+                .invalidate_context_device_raw(did, &device)
+                .and(self.invalidate_iotlb_global_raw()),
+            QuarantineInvalidation::GlobalBoth => self
+                .invalidate_context_global_raw()
+                .and(self.invalidate_iotlb_global_raw()),
         };
-        let iotlb_result = self.invalidate_iotlb_global_raw();
-        let result = context_result.and(iotlb_result);
         if result.is_err() {
             self.cache_poisoned.store(true, Ordering::Release);
         }
-        result
+        result.map(|()| plan.disposition)
     }
 
     /// Overflow loses source identity, so contain the complete unit without
@@ -2809,14 +3018,9 @@ impl VtdUnit {
                     Some(record) => record.domain_id != hardware_domain,
                     None => true,
                 };
-                // Revoke hardware PRESENT before metadata claims the context is
-                // quarantined. The table/registry locks exclude lifecycle peers,
-                // and the ordering remains explicit for future lockless readers.
-                unsafe {
-                    write_volatile(&mut entry.lo, ContextEntry::empty().lo);
-                    core::sync::atomic::fence(Ordering::Release);
-                    write_volatile(&mut entry.hi, 0);
-                }
+                // Revoke hardware PRESENT and set FPD=1 before metadata claims
+                // the context is quarantined so faulting devices stop flooding.
+                let _ = apply_context_quarantine_entry(entry);
                 self.flush_cache_if_needed(
                     entry as *const ContextEntry as *const u8,
                     size_of::<ContextEntry>(),
@@ -3941,5 +4145,145 @@ mod tests {
         assert!(fault_interrupt_update_allowed(false, false));
         assert!(fault_interrupt_update_allowed(false, true));
         assert!(!fault_interrupt_update_allowed(true, true));
+    }
+
+    #[test]
+    fn quarantine_sets_fpd_and_second_pass_issues_no_invalidation() {
+        mm::publish_heap_budgets();
+        let mut registry = AttachmentRegistry::new();
+        let sid: u16 = 0x0108;
+        let domain_id: DomainId = 5;
+        registry.records.ensure_capacity_for(1).unwrap();
+        let _ = registry.records.insert_unique_reserved(
+            sid,
+            AttachmentRecord {
+                domain_id,
+                domain: None,
+                state: AttachmentState::Live,
+            },
+        );
+        let mut entry = ContextEntry::new_passthrough(domain_id);
+        assert!(entry.is_present());
+        assert!(!entry.is_fpd());
+
+        let mut inv_count = 0usize;
+        let mut rl = crate::fault::FaultLogRateLimiter::new();
+
+        // Pass 1: clears P, sets FPD=1, invalidates device context + global IOTLB, emits full log.
+        let outcome1 = apply_context_quarantine_entry(&mut entry);
+        assert!(!entry.is_present());
+        assert!(entry.is_fpd());
+        let plan1 = plan_fault_quarantine(&mut registry, sid, outcome1);
+        assert_eq!(plan1.disposition, QuarantineDisposition::NewlyQuarantined);
+        assert_eq!(
+            plan1.invalidation,
+            QuarantineInvalidation::DeviceContextAndGlobalIotlb(domain_id)
+        );
+        assert!(!plan1.ownership_mismatch);
+        assert!(registry.complete);
+        if plan1.invalidation != QuarantineInvalidation::None {
+            inv_count += 1;
+        }
+        assert_eq!(
+            rl.decide(
+                0,
+                sid,
+                plan1.disposition == QuarantineDisposition::NewlyQuarantined
+            ),
+            crate::fault::FaultLogDecision::EmitFull
+        );
+        assert_eq!(inv_count, 1);
+
+        // Pass 2: entry is already P=0, FPD=1 -> zero invalidations and at most one rate-limited log.
+        let outcome2 = apply_context_quarantine_entry(&mut entry);
+        assert!(!entry.is_present());
+        assert!(entry.is_fpd());
+        assert!(outcome2.already_fpd_silent);
+        assert!(!outcome2.fpd_written);
+        let plan2 = plan_fault_quarantine(&mut registry, sid, outcome2);
+        assert_eq!(plan2.disposition, QuarantineDisposition::AlreadyQuarantined);
+        assert_eq!(plan2.invalidation, QuarantineInvalidation::None);
+        if plan2.invalidation != QuarantineInvalidation::None {
+            inv_count += 1;
+        }
+        assert_eq!(inv_count, 1);
+        assert_eq!(
+            rl.decide(
+                0,
+                sid,
+                plan2.disposition == QuarantineDisposition::NewlyQuarantined
+            ),
+            crate::fault::FaultLogDecision::EmitSuppressedNotice
+        );
+
+        // Pass 3: still zero invalidations and log suppressed completely.
+        let outcome3 = apply_context_quarantine_entry(&mut entry);
+        let plan3 = plan_fault_quarantine(&mut registry, sid, outcome3);
+        assert_eq!(plan3.invalidation, QuarantineInvalidation::None);
+        assert_eq!(
+            rl.decide(
+                0,
+                sid,
+                plan3.disposition == QuarantineDisposition::NewlyQuarantined
+            ),
+            crate::fault::FaultLogDecision::Suppress
+        );
+    }
+
+    #[test]
+    fn unattached_sid_fault_keeps_registry_complete_and_preserves_selective_iotlb() {
+        mm::publish_heap_budgets();
+        let mut registry = AttachmentRegistry::new();
+        // One legitimate device attached to domain 7.
+        registry.records.ensure_capacity_for(1).unwrap();
+        let _ = registry.records.insert_unique_reserved(
+            0x0010,
+            AttachmentRecord {
+                domain_id: 7,
+                domain: None,
+                state: AttachmentState::Live,
+            },
+        );
+        assert!(registry.complete);
+
+        // Unattached SID 0x0200 faults with no hardware context (P=0, FPD=0).
+        let mut unattached_entry = ContextEntry::empty();
+        let outcome1 = apply_context_quarantine_entry(&mut unattached_entry);
+        assert!(!unattached_entry.is_present());
+        assert!(unattached_entry.is_fpd());
+        let plan1 = plan_fault_quarantine(&mut registry, 0x0200, outcome1);
+        assert!(!plan1.ownership_mismatch);
+        assert!(
+            registry.complete,
+            "fault from an unattached SID with no hardware context must not mark registry incomplete"
+        );
+        assert_eq!(
+            iotlb_retirement_scope(
+                registry.complete,
+                attachment_records_have_domain(registry.records.values(), 7)
+            ),
+            IotlbRetirementScope::Domain
+        );
+
+        // Second fault from the same unattached SID issues zero invalidations.
+        let outcome2 = apply_context_quarantine_entry(&mut unattached_entry);
+        let plan2 = plan_fault_quarantine(&mut registry, 0x0200, outcome2);
+        assert_eq!(plan2.disposition, QuarantineDisposition::AlreadyQuarantined);
+        assert_eq!(plan2.invalidation, QuarantineInvalidation::None);
+        assert!(registry.complete);
+    }
+
+    #[test]
+    fn unattached_sid_with_present_hw_context_still_marks_incomplete_fail_closed() {
+        let mut registry = AttachmentRegistry::new();
+        assert!(registry.complete);
+        let mut rogue_entry = ContextEntry::new_passthrough(9);
+        let outcome = apply_context_quarantine_entry(&mut rogue_entry);
+        assert!(!rogue_entry.is_present());
+        assert!(rogue_entry.is_fpd());
+        let plan = plan_fault_quarantine(&mut registry, 0x0300, outcome);
+        assert!(plan.ownership_mismatch);
+        assert!(!registry.complete);
+        assert_eq!(plan.invalidation, QuarantineInvalidation::GlobalBoth);
     }
 }

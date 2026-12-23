@@ -1879,20 +1879,41 @@ pub fn drain_dma_fault_work() -> usize {
             |source_id, detail| {
                 // Mandatory isolation first. Logging and optional PCI config
                 // access must never delay revocation of the hardware context.
-                if let Err(error) = unit.quarantine_fault_source(source_id) {
-                    kprintln!(
-                        "[IOMMU] SID {:04x} quarantine retry required on unit {}: {:?}",
-                        source_id,
-                        unit_index,
-                        error
-                    );
-                    return false;
+                let disposition = match unit.quarantine_fault_source(source_id) {
+                    Ok(disposition) => disposition,
+                    Err(error) => {
+                        kprintln!(
+                            "[IOMMU] SID {:04x} quarantine retry required on unit {}: {:?}",
+                            source_id,
+                            unit_index,
+                            error
+                        );
+                        return false;
+                    }
+                };
+
+                let newly_quarantined = disposition == vtd::QuarantineDisposition::NewlyQuarantined;
+                let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
+                match fault::decide_fault_log(unit_index, source_id, newly_quarantined) {
+                    fault::FaultLogDecision::EmitFull => {
+                        log_captured_fault(&record, unit_index, config);
+                    }
+                    fault::FaultLogDecision::EmitSuppressedNotice => {
+                        if config.console_logging || config.isolate_devices {
+                            kprintln!(
+                                "[IOMMU] Unit {}: suppressing repeated DMA faults from already-quarantined SID {:04x}",
+                                unit_index,
+                                source_id
+                            );
+                        }
+                        if config.audit_logging || config.isolate_devices {
+                            fault::log_fault_to_audit(&record, unit_index);
+                        }
+                    }
+                    fault::FaultLogDecision::Suppress => {}
                 }
 
-                let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
-                log_captured_fault(&record, unit_index, config);
-
-                if config.isolate_devices {
+                if newly_quarantined && config.isolate_devices && unit.segment() == 0 {
                     let device = PciDeviceId::new(
                         unit.segment(),
                         record.bus(),
