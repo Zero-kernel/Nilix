@@ -1083,6 +1083,9 @@ fn poke_tracee_word(
     // `PAGE_REF_COUNT.release(old_phys)` MUST wait until after TLB shootdown.
     let mut deferred_release: [Option<(usize, PhysFrame)>; 2] = [None, None];
     let mut deferred_release_len = 0usize;
+    let mut flush_root_phys: u64 = 0;
+    let mut flush_start: usize = usize::MAX;
+    let mut flush_end: usize = 0;
     let mut need_tlb_flush = false;
     let mut written = 0usize;
 
@@ -1217,6 +1220,9 @@ fn poke_tracee_word(
                                             let _ = PAGE_REF_COUNT.restore_unique_claim(old_phys);
                                             return (PresentCheck::Err(SyscallError::EIO), false);
                                         }
+                                        flush_root_phys = root_phys;
+                                        flush_start = flush_start.min(page_base);
+                                        flush_end = flush_end.max(page_base.saturating_add(4096));
                                         need_tlb_flush = true;
                                     }
                                     CowUniqueClaim::Shared => {
@@ -1258,6 +1264,9 @@ fn poke_tracee_word(
                                             deferred_release_len += 1;
                                         }
                                         frame_out = new_frame;
+                                        flush_root_phys = root_phys;
+                                        flush_start = flush_start.min(page_base);
+                                        flush_end = flush_end.max(page_base.saturating_add(4096));
                                         need_tlb_flush = true;
                                     }
                                     CowUniqueClaim::Invalid => {
@@ -1590,7 +1599,7 @@ fn poke_tracee_word(
                                             ),
                                         );
                                     }
-                                    need_tlb_flush = true;
+                                    // Non-present -> present mapping on x86-64 needs no TLB flush.
                                     ChunkOutcome::Advanced(chunk)
                                 }
                                 _ => {
@@ -1644,10 +1653,19 @@ fn poke_tracee_word(
         }
     };
 
-    // Unconditionally flush TLB BEFORE releasing any replaced old CoW frame
-    // references, even when a cross-page write failed on its second page.
+    // Unconditionally flush target address space TLB BEFORE releasing any
+    // replaced old CoW frame references, even when a cross-page write failed.
     if need_tlb_flush {
-        mm::flush_all_address_spaces();
+        let flush_len = flush_end.saturating_sub(flush_start);
+        if flush_root_phys != 0 && flush_len > 0 {
+            mm::flush_address_space_range(
+                PhysAddr::new(flush_root_phys),
+                VirtAddr::new(flush_start as u64),
+                flush_len,
+            );
+        } else {
+            mm::flush_all_address_spaces();
+        }
     }
     if deferred_release_len > 0 {
         let mut frame_alloc = FrameAllocator::new();
@@ -1760,6 +1778,7 @@ where
     let page_off = (user_va & 0xfff) as usize;
 
     let mut deferred_release: Option<(usize, PhysFrame)> = None;
+    let mut flush_root_phys: u64 = 0;
     let mut need_tlb_flush = false;
     let mut tried_fault_in = false;
     let mut retries = 0usize;
@@ -2037,6 +2056,7 @@ where
                                                         );
                                                         return Err(SyscallError::EIO);
                                                     }
+                                                    flush_root_phys = root_phys;
                                                     need_tlb_flush = true;
                                                 }
                                                 CowCommitPlan::ReplaceFrame {
@@ -2054,6 +2074,7 @@ where
                                                         return Err(SyscallError::EIO);
                                                     }
                                                     deferred_release = Some((old_phys, old_frame));
+                                                    flush_root_phys = root_phys;
                                                     need_tlb_flush = true;
                                                 }
                                             }
@@ -2133,7 +2154,14 @@ where
     };
 
     if need_tlb_flush {
-        mm::flush_all_address_spaces();
+        if flush_root_phys != 0 {
+            mm::flush_address_space_page(
+                PhysAddr::new(flush_root_phys),
+                VirtAddr::new(page_base as u64),
+            );
+        } else {
+            mm::flush_all_address_spaces();
+        }
     }
     if let Some((old_phys, old_frame)) = deferred_release {
         if matches!(PAGE_REF_COUNT.release(old_phys), CowPageRelease::Last) {
@@ -6426,10 +6454,61 @@ fn write_remote_vm_chunk(
     }
     validate_remote_user_span(remote_addr, src.len())?;
 
+    // Batch CoW TLB flushes and deferred old-frame releases across pages so a
+    // multi-page `process_vm_writev` emits one targeted range shootdown per
+    // batch rather than one broadcast IPI per 4 KiB page.
+    const COW_FLUSH_BATCH_CAP: usize = 16;
+    let mut deferred_batch: [Option<(usize, PhysFrame)>; COW_FLUSH_BATCH_CAP] =
+        [None; COW_FLUSH_BATCH_CAP];
+    let mut deferred_batch_len = 0usize;
+    let mut batch_root_phys: u64 = 0;
+    let mut batch_flush_start: usize = usize::MAX;
+    let mut batch_flush_end: usize = 0;
+    let mut batch_need_tlb_flush = false;
+
+    let flush_cow_batch = |batch_need_tlb_flush: &mut bool,
+                           batch_root_phys: &mut u64,
+                           batch_flush_start: &mut usize,
+                           batch_flush_end: &mut usize,
+                           deferred_batch: &mut [Option<(usize, PhysFrame)>;
+                                    COW_FLUSH_BATCH_CAP],
+                           deferred_batch_len: &mut usize| {
+        if *batch_need_tlb_flush {
+            let flush_len = batch_flush_end.saturating_sub(*batch_flush_start);
+            if *batch_root_phys != 0 && flush_len > 0 {
+                mm::flush_address_space_range(
+                    PhysAddr::new(*batch_root_phys),
+                    VirtAddr::new(*batch_flush_start as u64),
+                    flush_len,
+                );
+            } else {
+                mm::flush_all_address_spaces();
+            }
+            *batch_need_tlb_flush = false;
+            *batch_root_phys = 0;
+            *batch_flush_start = usize::MAX;
+            *batch_flush_end = 0;
+        }
+        if *deferred_batch_len > 0 {
+            let mut frame_alloc = FrameAllocator::new();
+            for slot in deferred_batch.iter_mut().take(*deferred_batch_len) {
+                if let Some((old_phys, old_frame)) = slot.take() {
+                    if matches!(PAGE_REF_COUNT.release(old_phys), CowPageRelease::Last) {
+                        frame_alloc.deallocate_frame(old_frame);
+                    }
+                }
+            }
+            *deferred_batch_len = 0;
+        }
+    };
+
     let mut written = 0usize;
+    let mut loop_outcome: Result<usize, SyscallError> = Ok(0);
     while written < src.len() {
         let mut deferred_release: Option<(usize, PhysFrame)> = None;
         let mut need_tlb_flush = false;
+        let mut step_root_phys: u64 = 0;
+        let mut step_page_base: usize = 0;
 
         enum StepRes {
             Advanced(usize),
@@ -6562,6 +6641,8 @@ fn write_remote_vm_chunk(
                                         let _ = PAGE_REF_COUNT.restore_unique_claim(old_phys);
                                         return (PresentCheck::Err(SyscallError::EFAULT), false);
                                     }
+                                    step_root_phys = root_phys;
+                                    step_page_base = page_base;
                                     need_tlb_flush = true;
                                 }
                                 CowUniqueClaim::Shared => {
@@ -6594,6 +6675,8 @@ fn write_remote_vm_chunk(
                                     }
                                     deferred_release = Some((old_phys, old_frame));
                                     frame_out = new_frame;
+                                    step_root_phys = root_phys;
+                                    step_page_base = page_base;
                                     need_tlb_flush = true;
                                 }
                                 CowUniqueClaim::Invalid => {
@@ -6890,7 +6973,7 @@ fn write_remote_vm_chunk(
                                         super::memory::MmapEntry::from_len_flags(vma_len, cleared),
                                     );
                                 }
-                                need_tlb_flush = true;
+                                // Non-present -> present mapping on x86-64 needs no TLB flush.
                                 StepRes::Advanced(chunk)
                             }
                             _ => {
@@ -6904,12 +6987,38 @@ fn write_remote_vm_chunk(
         };
 
         if need_tlb_flush {
-            mm::flush_all_address_spaces();
-        }
-        if let Some((old_phys, old_frame)) = deferred_release {
-            let mut frame_alloc = FrameAllocator::new();
-            if matches!(PAGE_REF_COUNT.release(old_phys), CowPageRelease::Last) {
-                frame_alloc.deallocate_frame(old_frame);
+            if batch_need_tlb_flush
+                && ((batch_root_phys != 0 && step_root_phys != batch_root_phys)
+                    || deferred_batch_len >= COW_FLUSH_BATCH_CAP)
+            {
+                flush_cow_batch(
+                    &mut batch_need_tlb_flush,
+                    &mut batch_root_phys,
+                    &mut batch_flush_start,
+                    &mut batch_flush_end,
+                    &mut deferred_batch,
+                    &mut deferred_batch_len,
+                );
+            }
+            if step_root_phys != 0 {
+                batch_root_phys = step_root_phys;
+            }
+            batch_flush_start = batch_flush_start.min(step_page_base);
+            batch_flush_end = batch_flush_end.max(step_page_base.saturating_add(4096));
+            batch_need_tlb_flush = true;
+            if let Some(old_entry) = deferred_release {
+                deferred_batch[deferred_batch_len] = Some(old_entry);
+                deferred_batch_len += 1;
+            }
+            if deferred_batch_len >= COW_FLUSH_BATCH_CAP {
+                flush_cow_batch(
+                    &mut batch_need_tlb_flush,
+                    &mut batch_root_phys,
+                    &mut batch_flush_start,
+                    &mut batch_flush_end,
+                    &mut deferred_batch,
+                    &mut deferred_batch_len,
+                );
             }
         }
 
@@ -6918,28 +7027,46 @@ fn write_remote_vm_chunk(
                 written += n;
             }
             StepRes::NeedsSwapIn(page_base, raw) => {
+                flush_cow_batch(
+                    &mut batch_need_tlb_flush,
+                    &mut batch_root_phys,
+                    &mut batch_flush_start,
+                    &mut batch_flush_end,
+                    &mut deferred_batch,
+                    &mut deferred_batch_len,
+                );
                 match crate::swap::swap_in_remote_page(target_arc, page_base, raw) {
                     Ok(_) => {}
                     Err(crate::swap::SwapInError::Retry) => {
                         if wait_should_abort(caller_pid) {
-                            return if written > 0 {
+                            loop_outcome = if written > 0 {
                                 Ok(written)
                             } else {
                                 Err(SyscallError::EINTR)
                             };
+                            break;
                         }
                         crate::force_reschedule();
                     }
                     Err(crate::swap::SwapInError::Fatal) => {
-                        return if written > 0 {
+                        loop_outcome = if written > 0 {
                             Ok(written)
                         } else {
                             Err(SyscallError::EFAULT)
                         };
+                        break;
                     }
                 }
             }
             StepRes::NeedsHugeSplit(page_base, mm_arc) => {
+                flush_cow_batch(
+                    &mut batch_need_tlb_flush,
+                    &mut batch_root_phys,
+                    &mut batch_flush_start,
+                    &mut batch_flush_end,
+                    &mut deferred_batch,
+                    &mut deferred_batch_len,
+                );
                 match super::memory::split_huge_pages_in_range_gen(
                     target_arc,
                     &mm_arc,
@@ -6950,35 +7077,56 @@ fn write_remote_vm_chunk(
                     Ok(()) => {}
                     Err(SyscallError::EAGAIN) => {
                         if wait_should_abort(caller_pid) {
-                            return if written > 0 {
+                            loop_outcome = if written > 0 {
                                 Ok(written)
                             } else {
                                 Err(SyscallError::EINTR)
                             };
+                            break;
                         }
                         crate::force_reschedule();
                     }
                     Err(err) => {
-                        return if written > 0 { Ok(written) } else { Err(err) };
+                        loop_outcome = if written > 0 { Ok(written) } else { Err(err) };
+                        break;
                     }
                 }
             }
             StepRes::Retry => {
+                flush_cow_batch(
+                    &mut batch_need_tlb_flush,
+                    &mut batch_root_phys,
+                    &mut batch_flush_start,
+                    &mut batch_flush_end,
+                    &mut deferred_batch,
+                    &mut deferred_batch_len,
+                );
                 if wait_should_abort(caller_pid) {
-                    return if written > 0 {
+                    loop_outcome = if written > 0 {
                         Ok(written)
                     } else {
                         Err(SyscallError::EINTR)
                     };
+                    break;
                 }
                 crate::force_reschedule();
             }
             StepRes::Err(e) => {
-                return if written > 0 { Ok(written) } else { Err(e) };
+                loop_outcome = if written > 0 { Ok(written) } else { Err(e) };
+                break;
             }
         }
+        loop_outcome = Ok(written);
     }
-    Ok(written)
+    flush_cow_batch(
+        &mut batch_need_tlb_flush,
+        &mut batch_root_phys,
+        &mut batch_flush_start,
+        &mut batch_flush_end,
+        &mut deferred_batch,
+        &mut deferred_batch_len,
+    );
+    loop_outcome
 }
 
 /// Copy `out.len()` bytes from `remote_addr` in `target_arc`'s verified address

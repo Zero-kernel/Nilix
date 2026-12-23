@@ -37,7 +37,7 @@ use cpu_local::{
 };
 use x86_64::instructions::tlb;
 use x86_64::registers::control::{Cr3, Cr3Flags, Cr4, Cr4Flags};
-use x86_64::VirtAddr;
+use x86_64::{PhysAddr, VirtAddr};
 
 // INVPCID support for efficient TLB invalidation
 use tlb_ops::{invpcid_address, invpcid_supported, KPTI_KERNEL_PCID, KPTI_USER_PCID};
@@ -1850,6 +1850,124 @@ fn flush_all_impl(broadcast: bool) {
     STATS_FULL_FLUSHES.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Determine whether a targeted remote address-space shootdown must flush the
+/// local CPU's TLB in addition to sending IPIs to matching remote CPUs.
+#[inline]
+fn remote_as_needs_local_flush(target_cr3: u64, local_cr3: u64, nonzero_pcid: bool) -> bool {
+    target_cr3 == 0 || local_cr3 == 0 || target_cr3 == local_cr3 || nonzero_pcid
+}
+
+/// Normalize a caller-provided canonical kernel page-table root for targeted
+/// remote shootdowns (`0` forces fail-closed broadcast across all address spaces).
+#[inline]
+fn canonical_target_root(root_phys: PhysAddr, start: VirtAddr, len: usize) -> u64 {
+    let aligned = root_phys.as_u64() & !0x0FFF;
+    if aligned == 0 || range_touches_kernel_half(start, len) {
+        0
+    } else {
+        aligned
+    }
+}
+
+/// Flush a user virtual address range `[start, start + len)` for a specific
+/// address space identified by its canonical kernel page-table root `root_phys`
+/// (e.g. `process.memory_space`), without broadcasting to CPUs running unrelated
+/// address spaces.
+///
+/// Safety and fail-closed guarantees:
+/// - If `root_phys == 0` or `[start, start + len)` touches the shared kernel
+///   high-half or overflows, falls back to [`flush_all_address_spaces`] (`CR3=0`
+///   broadcast).
+/// - Remote CPUs are selected via `dispatch_shootdown_for_cr3(target_cr3, ...)`
+///   so only CPUs running `target_cr3` receive IPIs (falling back to broadcast
+///   if non-zero non-KPTI PCIDs are active).
+/// - Receiver CPUs invalidate both kernel and KPTI user PCID translations via
+///   [`flush_range_local`] / [`flush_page_local`] when active on `target_cr3`,
+///   or fail closed to [`flush_all_local`] on mismatch or mailbox saturation.
+/// - The local CPU only flushes its own TLB when it is running `target_cr3`
+///   (or fails closed when its canonical root is unknown or non-zero PCIDs are
+///   active).
+pub fn flush_address_space_range(root_phys: PhysAddr, start: VirtAddr, len: usize) {
+    assert_single_core_mode();
+
+    let target_cr3 = canonical_target_root(root_phys, start, len);
+    if target_cr3 == 0 {
+        flush_all_address_spaces();
+        return;
+    }
+
+    let range_op = normalize_range(start, len);
+    let _pin = ShootdownCpuPin::new();
+    let local_cr3 = canonical_shootdown_cr3(_pin.cpu_id());
+    let nonzero_pcid = is_nonzero_pcid_active();
+    let local_needs_flush = remote_as_needs_local_flush(target_cr3, local_cr3, nonzero_pcid);
+
+    match range_op {
+        RangeOp::Full => {
+            let shoot = dispatch_shootdown_for_cr3(target_cr3, 0, 0);
+            if local_needs_flush {
+                flush_all_local();
+            }
+            if let Some(ref dispatch) = shoot {
+                if let Some(sender) = tlb_ipi_sender() {
+                    if !wait_for_acks_with_retry(dispatch, sender) {
+                        let unacked = get_unacked_cpus(dispatch);
+                        panic!(
+                            "CRITICAL: Remote AS TLB shootdown gen {} (cr3=0x{:x}) failed! \
+                             CPUs {:?} did not ACK. Cannot continue.",
+                            dispatch.generation, target_cr3, unacked
+                        );
+                    }
+                }
+            }
+            STATS_FULL_FLUSHES.fetch_add(1, Ordering::Relaxed);
+        }
+        RangeOp::Pages {
+            start: aligned_start,
+            len: aligned_len,
+            pages,
+        } => {
+            let shoot = dispatch_shootdown_for_cr3(target_cr3, aligned_start, aligned_len);
+            let needs_full_flush_fallback = shoot
+                .as_ref()
+                .map(|s| !s.fallback_cpus.is_empty())
+                .unwrap_or(false);
+            if local_needs_flush {
+                if needs_full_flush_fallback {
+                    flush_all_local();
+                } else {
+                    flush_range_local(aligned_start, aligned_len);
+                }
+            }
+            if let Some(ref dispatch) = shoot {
+                if let Some(sender) = tlb_ipi_sender() {
+                    if !wait_for_acks_with_retry(dispatch, sender) {
+                        let unacked = get_unacked_cpus(dispatch);
+                        panic!(
+                            "CRITICAL: Remote AS TLB shootdown gen {} (cr3=0x{:x}, \
+                             range 0x{:x}+0x{:x}) failed! CPUs {:?} did not ACK. Cannot continue.",
+                            dispatch.generation, target_cr3, aligned_start, aligned_len, unacked
+                        );
+                    }
+                }
+            }
+            if needs_full_flush_fallback {
+                STATS_FULL_FLUSHES.fetch_add(1, Ordering::Relaxed);
+            } else {
+                STATS_RANGE_FLUSHES.fetch_add(1, Ordering::Relaxed);
+                STATS_PAGES_FLUSHED.fetch_add(pages, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Flush a single user page in a specific address space identified by its
+/// canonical kernel page-table root `root_phys`.
+#[inline]
+pub fn flush_address_space_page(root_phys: PhysAddr, addr: VirtAddr) {
+    flush_address_space_range(root_phys, addr, PAGE_SIZE as usize);
+}
+
 /// Flush a range of pages from the TLB on all CPUs.
 ///
 /// This function should be called after unmapping a range of pages,
@@ -2518,5 +2636,93 @@ mod tests {
             frozen.resends >= 3 && frozen_resends == frozen.resends,
             "frozen TSC fallback must still periodically resend IPIs"
         );
+    }
+
+    #[test]
+    fn remote_address_space_shootdown_targets_only_matching_cpus_and_fails_closed() {
+        // CPU 0 (caller) runs root 0x1000, CPU 1 runs target 0x2000,
+        // CPU 2 runs unrelated 0x3000, CPU 3 runs target 0x2000.
+        let active = [0x1000u64, 0x2000, 0x3000, 0x2000];
+        let target_cr3 =
+            canonical_target_root(PhysAddr::new(0x2000), VirtAddr::new(0x400000), 4096);
+        assert_eq!(target_cr3, 0x2000);
+
+        // Local CPU (0x1000) does not need a local flush for target 0x2000.
+        assert!(!remote_as_needs_local_flush(target_cr3, active[0], false));
+        // Only remote CPUs 1 and 3 running 0x2000 should be targeted; CPU 2 is untouched.
+        let sel = select_target_cpus_from_state(
+            target_cr3,
+            0,
+            0b1111,
+            4,
+            false,
+            |_| true,
+            |cpu| active[cpu],
+        );
+        assert_eq!(sel.kind, TargetSelectionKind::TargetedIpi);
+        assert_eq!(sel.targets.0, (1 << 1) | (1 << 3));
+
+        // Target root 0x4000 not active on ANY CPU -> zero remote IPIs, zero local flush.
+        let idle_sel =
+            select_target_cpus_from_state(0x4000, 0, 0b1111, 4, false, |_| true, |cpu| active[cpu]);
+        assert_eq!(idle_sel.kind, TargetSelectionKind::TargetedZeroIpi);
+        assert!(idle_sel.targets.is_empty());
+        assert!(!remote_as_needs_local_flush(0x4000, active[0], false));
+
+        // Local CPU running target root requires local flush.
+        assert!(remote_as_needs_local_flush(0x1000, active[0], false));
+        // Unknown local root (0) or non-zero PCID fails closed to local flush.
+        assert!(remote_as_needs_local_flush(0x2000, 0, false));
+        assert!(remote_as_needs_local_flush(0x2000, active[0], true));
+
+        // Fail-closed CR3=0 broadcast on zero root_phys, kernel-half address, or overflow.
+        assert_eq!(
+            canonical_target_root(PhysAddr::new(0), VirtAddr::new(0x400000), 4096),
+            0
+        );
+        assert_eq!(
+            canonical_target_root(
+                PhysAddr::new(0x2000),
+                VirtAddr::new(0xffff_8000_0000_0000),
+                4096
+            ),
+            0
+        );
+        assert_eq!(
+            canonical_target_root(
+                PhysAddr::new(0x2000),
+                VirtAddr::new(USER_HALF_END - 4096),
+                8192
+            ),
+            0
+        );
+        assert_eq!(
+            canonical_target_root(PhysAddr::new(0x2000), VirtAddr::new(u64::MAX - 16), 64),
+            0
+        );
+        // Low PCID/flag bits on root_phys are stripped to the canonical 4 KiB root.
+        assert_eq!(
+            canonical_target_root(PhysAddr::new(0x2003), VirtAddr::new(0x400000), 4096),
+            0x2000
+        );
+    }
+
+    #[test]
+    fn remote_address_space_range_normalization_bounds_pages_and_falls_back() {
+        // Multi-page unaligned user write normalizes to exact page-aligned bounds.
+        match normalize_range(VirtAddr::new(0x401234), 0x2500) {
+            RangeOp::Pages { start, len, pages } => {
+                assert_eq!(start, 0x401000);
+                assert_eq!(len, 0x3000);
+                assert_eq!(pages, 3);
+            }
+            RangeOp::Full => panic!("expected page-range flush for 3 pages"),
+        }
+
+        // Large 2 MiB THP collapse exceeds FULL_FLUSH_THRESHOLD -> Full flush for target CR3.
+        assert!(matches!(
+            normalize_range(VirtAddr::new(0x200000), 2 * 1024 * 1024),
+            RangeOp::Full
+        ));
     }
 }
