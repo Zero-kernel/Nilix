@@ -88,6 +88,148 @@ const CAP_SSBD_SUPPORTED: u8 = 1 << 2;
 const CAP_SSB_NO: u8 = 1 << 3;
 const CAP_EIBRS_ACTIVE: u8 = 1 << 4;
 const CAP_INITIALIZED: u8 = 1 << 5;
+const CAP_SPEC_CTRL_SUPPORTED: u8 = 1 << 6;
+
+/// Recognized x86 CPU vendors for speculation/Meltdown capability decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuVendor {
+    Intel,
+    Amd,
+    Hygon,
+    Other,
+}
+
+impl CpuVendor {
+    #[inline]
+    pub const fn from_signature(ebx: u32, edx: u32, ecx: u32) -> Self {
+        let mut sig = [0u8; 12];
+        let b = ebx.to_le_bytes();
+        let d = edx.to_le_bytes();
+        let c = ecx.to_le_bytes();
+        sig[0] = b[0];
+        sig[1] = b[1];
+        sig[2] = b[2];
+        sig[3] = b[3];
+        sig[4] = d[0];
+        sig[5] = d[1];
+        sig[6] = d[2];
+        sig[7] = d[3];
+        sig[8] = c[0];
+        sig[9] = c[1];
+        sig[10] = c[2];
+        sig[11] = c[3];
+        match &sig {
+            b"GenuineIntel" => Self::Intel,
+            b"AuthenticAMD" => Self::Amd,
+            b"HygonGenuine" => Self::Hygon,
+            _ => Self::Other,
+        }
+    }
+
+    #[inline]
+    pub const fn is_amd_or_hygon(self) -> bool {
+        matches!(self, Self::Amd | Self::Hygon)
+    }
+}
+
+/// Active cross-privilege Spectre v2 mitigation mode selected for the CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpectreV2Mode {
+    /// No effective cross-privilege branch protection active for this CPU model.
+    None,
+    /// Compiler retpoline (`-Z retpoline`) on a CPU where RET is not exposed to
+    /// RSBA/RRSBA fallback or AMD Zen 1/2 Retbleed.
+    Retpoline,
+    /// Intel Enhanced IBRS (`IA32_ARCH_CAPABILITIES.IBRS_ALL` + `SPEC_CTRL.IBRS`).
+    EnhancedIbrs,
+    /// AMD Automatic IBRS (`CPUID 0x80000021 EAX[8]` + `IA32_EFER.AUTOIBRS`).
+    AutoIbrs,
+}
+
+/// Pure, unit-testable snapshot of raw CPUID and MSR values used to decode
+/// Spectre/Meltdown hardware capabilities across Intel, AMD, and Hygon CPUs.
+#[derive(Debug, Clone, Copy)]
+pub struct CpuSpecFeatures {
+    pub vendor: CpuVendor,
+    pub max_basic_leaf: u32,
+    pub leaf1_eax: u32,
+    pub leaf7_max_subleaf: u32,
+    pub leaf7_0_edx: u32,
+    pub leaf7_2_edx: u32,
+    pub max_ext_leaf: u32,
+    pub ext_8000_0008_ebx: u32,
+    pub ext_8000_0021_eax: u32,
+    pub arch_capabilities: Option<u64>,
+    /// True when the CPU brand string identifies a generic synthetic virtual
+    /// CPU (`QEMU Virtual CPU`, `Common KVM processor`) that may run atop a
+    /// Meltdown-vulnerable host despite advertising `AuthenticAMD`.
+    pub generic_virtual_cpu: bool,
+}
+
+impl CpuSpecFeatures {
+    /// Compute the x86 display family from CPUID leaf 1 EAX.
+    #[inline]
+    pub const fn display_family(&self) -> u32 {
+        if self.max_basic_leaf < 1 {
+            return 0;
+        }
+        let base_family = (self.leaf1_eax >> 8) & 0xF;
+        if base_family == 0xF {
+            base_family + ((self.leaf1_eax >> 20) & 0xFF)
+        } else {
+            base_family
+        }
+    }
+
+    /// True on AMD Zen 1/Zen 2 (family 0x17) and Hygon Dhyana (family 0x18),
+    /// where `RET` instructions are predicted by the BTB (Retbleed,
+    /// CVE-2022-29900/29901) and compiler retpoline is insufficient.
+    #[inline]
+    pub const fn is_retbleed_zen12(&self) -> bool {
+        let family = self.display_family();
+        match self.vendor {
+            CpuVendor::Amd => family == 0x17,
+            CpuVendor::Hygon => family == 0x18,
+            _ => false,
+        }
+    }
+
+    /// True when hardware explicitly guarantees Speculative Store Bypass
+    /// immunity via Intel `IA32_ARCH_CAPABILITIES.SSB_NO` or AMD/Hygon
+    /// `CPUID 0x80000008 EBX[26]`.
+    #[inline]
+    pub const fn has_ssb_no(&self) -> bool {
+        let intel_ssb_no = if self.max_basic_leaf >= 7 && (self.leaf7_0_edx & (1 << 29)) != 0 {
+            match self.arch_capabilities {
+                Some(cap) => (cap & ARCH_CAP_SSB_NO) != 0,
+                None => false,
+            }
+        } else {
+            false
+        };
+        let amd_ssb_no = self.vendor.is_amd_or_hygon()
+            && self.max_ext_leaf >= 0x8000_0008
+            && (self.ext_8000_0008_ebx & AMD_EXT8_SSB_NO) != 0;
+        intel_ssb_no || amd_ssb_no
+    }
+
+    /// True when the CPU is architecturally immune to Meltdown:
+    /// - Intel/any vendor advertising `IA32_ARCH_CAPABILITIES.RDCL_NO == 1`, or
+    /// - AuthenticAMD / HygonGenuine CPUs (excluding generic synthetic
+    ///   `QEMU Virtual CPU` / `Common KVM processor` models, which may run on
+    ///   a Meltdown-vulnerable Intel host and must keep KPTI enabled).
+    #[inline]
+    pub const fn is_meltdown_immune(&self) -> bool {
+        if meltdown_immune_from_cpuid_and_msr(
+            self.max_basic_leaf,
+            self.leaf7_0_edx,
+            self.arch_capabilities,
+        ) {
+            return true;
+        }
+        self.vendor.is_amd_or_hygon() && !self.generic_virtual_cpu
+    }
+}
 
 /// Packed boot-time hardware Spectre capability/policy summary published by BSP
 /// `spectre::init()`. Eliminates per-switch `CPUID(7, 0)` VM-exits on every CPU
@@ -137,9 +279,14 @@ static PER_CPU_SPEC_CTRL: [CacheAlignedSpecCtrl; cpu_local::MAX_CPUS] =
 /// rejected fail-closed.
 #[derive(Debug, Clone, Copy)]
 struct BspSpectreFloor {
+    spec_ctrl_supported: bool,
     ibrs_supported: bool,
     ibrs_enabled: bool,
     enhanced_ibrs: bool,
+    auto_ibrs_supported: bool,
+    auto_ibrs_enabled: bool,
+    rrsba_dis_s_enabled: bool,
+    retpoline_safe: bool,
     ibpb_supported: bool,
     stibp_supported: bool,
     stibp_enabled: bool,
@@ -152,9 +299,14 @@ static BSP_SPECTRE_FLOOR: Once<BspSpectreFloor> = Once::new();
 
 fn publish_bsp_spectre_floor(status: &MitigationStatus, ssb_no: bool) {
     let _ = BSP_SPECTRE_FLOOR.call_once(|| BspSpectreFloor {
+        spec_ctrl_supported: status.spec_ctrl_supported,
         ibrs_supported: status.ibrs_supported,
         ibrs_enabled: status.ibrs_enabled,
         enhanced_ibrs: status.enhanced_ibrs,
+        auto_ibrs_supported: status.auto_ibrs_supported,
+        auto_ibrs_enabled: status.auto_ibrs_enabled,
+        rrsba_dis_s_enabled: status.rrsba_dis_s_enabled,
+        retpoline_safe: status.retpoline_safe,
         ibpb_supported: status.ibpb_supported,
         stibp_supported: status.stibp_supported,
         stibp_enabled: status.stibp_enabled,
@@ -176,10 +328,19 @@ fn meets_bsp_spectre_floor(ap: &MitigationStatus, ap_ssb_no: bool) -> bool {
     };
 
     // Capability: AP must not lack a feature the BSP reported as present.
+    if floor.spec_ctrl_supported && !ap.spec_ctrl_supported {
+        return false;
+    }
     if floor.ibrs_supported && !ap.ibrs_supported {
         return false;
     }
     if floor.enhanced_ibrs && !ap.enhanced_ibrs {
+        return false;
+    }
+    if floor.auto_ibrs_supported && !ap.auto_ibrs_supported {
+        return false;
+    }
+    if floor.retpoline_safe && !ap.retpoline_safe {
         return false;
     }
     if floor.ibpb_supported && !ap.ibpb_supported {
@@ -197,6 +358,12 @@ fn meets_bsp_spectre_floor(ap: &MitigationStatus, ap_ssb_no: bool) -> bool {
 
     // Enablement: AP must enable every mitigation the BSP successfully enabled.
     if floor.ibrs_enabled && !ap.ibrs_enabled {
+        return false;
+    }
+    if floor.auto_ibrs_enabled && !ap.auto_ibrs_enabled {
+        return false;
+    }
+    if floor.rrsba_dis_s_enabled && !ap.rrsba_dis_s_enabled {
         return false;
     }
     if floor.stibp_enabled && !ap.stibp_enabled {
@@ -221,26 +388,50 @@ fn policy_enabled() -> bool {
 /// Status of speculative execution mitigations.
 #[derive(Debug, Clone, Copy)]
 pub struct MitigationStatus {
-    /// IBRS supported by CPU
+    /// CPU vendor decoded from CPUID leaf 0.
+    pub vendor: CpuVendor,
+    /// `IA32_SPEC_CTRL` MSR (0x48) is implemented by this CPU.
+    /// Tracked separately from `ibpb_supported` because some AMD CPUs
+    /// implement `IA32_PRED_CMD` (IBPB) without `IA32_SPEC_CTRL`.
+    pub spec_ctrl_supported: bool,
+    /// Intel IBRS supported by CPU (`CPUID.(7,0):EDX[26]`).
     pub ibrs_supported: bool,
-    /// IBRS currently enabled
+    /// `IA32_SPEC_CTRL.IBRS` currently enabled (used only for eIBRS).
     pub ibrs_enabled: bool,
-    /// Enhanced IBRS capability (IBRS_ALL); legacy IBRS requires entry writes.
+    /// Enhanced IBRS capability (`IBRS_ALL`); legacy IBRS requires entry writes
+    /// and is NOT enabled persistently in user mode.
     pub enhanced_ibrs: bool,
-    /// IBPB supported by CPU
+    /// AMD Automatic IBRS supported (`CPUID 0x80000021 EAX[8]`).
+    pub auto_ibrs_supported: bool,
+    /// AMD Automatic IBRS currently enabled (`IA32_EFER[21]`).
+    pub auto_ibrs_enabled: bool,
+    /// `IA32_ARCH_CAPABILITIES.RSBA` reported by CPU.
+    pub rsba: bool,
+    /// `IA32_ARCH_CAPABILITIES.RRSBA` reported by CPU.
+    pub rrsba: bool,
+    /// `CPUID.(7,2):EDX[2]` (`RRSBA_CTRL`) supported (`SPEC_CTRL.RRSBA_DIS_S`).
+    pub rrsba_dis_s_supported: bool,
+    /// `IA32_SPEC_CTRL.RRSBA_DIS_S` (bit 6) currently enabled.
+    pub rrsba_dis_s_enabled: bool,
+    /// True iff compiler retpoline provides safe Spectre v2 protection on this
+    /// CPU (false on RSBA/RRSBA Intel CPUs and AMD Zen 1/2 Retbleed CPUs).
+    pub retpoline_safe: bool,
+    /// Active Spectre v2 mitigation mode selected for this CPU.
+    pub spectre_v2_mode: SpectreV2Mode,
+    /// IBPB supported by CPU (`CPUID.(7,0):EDX[26]` or AMD `0x80000008 EBX[12]`).
     pub ibpb_supported: bool,
-    /// STIBP supported by CPU
+    /// STIBP supported by CPU (`CPUID.(7,0):EDX[27]` or AMD `0x80000008 EBX[15]`).
     pub stibp_supported: bool,
-    /// STIBP currently enabled
+    /// STIBP currently enabled globally in `IA32_SPEC_CTRL`.
     pub stibp_enabled: bool,
     /// Compiler retpoline compiled into the bare-metal kernel (`-Z retpoline`)
     /// and verified by the final-ELF indirect-branch coverage oracle.
     pub retpoline_compiler: bool,
-    /// Retpoline required (no hardware mitigation)
+    /// Retpoline required (no persistent hardware eIBRS / AutoIBRS mitigation)
     pub retpoline_required: bool,
     /// SSBD (Speculative Store Bypass Disable) supported
     pub ssbd_supported: bool,
-    /// SSBD enabled
+    /// SSBD enabled globally in `IA32_SPEC_CTRL`
     pub ssbd_enabled: bool,
     /// SWAPGS mitigation enabled (CVE-2019-1125)
     /// Always true - implemented unconditionally in syscall entry/exit
@@ -255,9 +446,19 @@ impl MitigationStatus {
     /// Create an empty (no mitigations) status.
     pub fn empty() -> Self {
         MitigationStatus {
+            vendor: CpuVendor::Other,
+            spec_ctrl_supported: false,
             ibrs_supported: false,
             ibrs_enabled: false,
             enhanced_ibrs: false,
+            auto_ibrs_supported: false,
+            auto_ibrs_enabled: false,
+            rsba: false,
+            rrsba: false,
+            rrsba_dis_s_supported: false,
+            rrsba_dis_s_enabled: false,
+            retpoline_safe: true,
+            spectre_v2_mode: SpectreV2Mode::None,
             ibpb_supported: false,
             stibp_supported: false,
             stibp_enabled: false,
@@ -271,21 +472,38 @@ impl MitigationStatus {
         }
     }
 
-    /// Whether an implemented cross-privilege branch protection path is active.
-    /// This is not a claim of complete speculative-execution immunity.
+    /// Compute the effective cross-privilege Spectre v2 protection mode active
+    /// for this CPU status.
+    #[inline]
+    pub const fn active_spectre_v2_mode(&self) -> SpectreV2Mode {
+        if self.enhanced_ibrs && self.ibrs_enabled {
+            SpectreV2Mode::EnhancedIbrs
+        } else if self.auto_ibrs_supported && self.auto_ibrs_enabled {
+            SpectreV2Mode::AutoIbrs
+        } else if self.retpoline_compiler && self.retpoline_safe {
+            SpectreV2Mode::Retpoline
+        } else {
+            SpectreV2Mode::None
+        }
+    }
+
+    /// Whether an implemented cross-privilege branch protection path matching
+    /// this CPU's microarchitecture is active.
+    ///
+    /// - Intel eIBRS (`IBRS_ALL` + `SPEC_CTRL.IBRS=1`): active.
+    /// - AMD Automatic IBRS (`CPUID 0x80000021 EAX[8]` + `EFER.AUTOIBRS=1`): active.
+    /// - Compiler retpoline (`-Z retpoline`): active ONLY when `retpoline_safe`
+    ///   is true (i.e. CPU does not report `RSBA`/`RRSBA` and is not AMD Zen 1/2
+    ///   or Hygon Dhyana Retbleed where `RET` is predicted by the BTB).
+    /// - Legacy boot-only IBRS and STIBP alone do NOT satisfy this check.
     pub fn hardened(&self) -> bool {
-        // Branch prediction protection
-        // STIBP isolates sibling predictors; by itself it does not establish
-        // cross-privilege branch protection.
-        // Legacy IBRS requires a write on each privilege entry; this kernel
-        // currently writes SPEC_CTRL only at CPU initialization. eIBRS permits
-        // the persistent-enable policy, but still needs observed enablement.
-        (self.enhanced_ibrs && self.ibrs_enabled) || self.retpoline_compiler
+        self.active_spectre_v2_mode() != SpectreV2Mode::None
     }
 
     /// Check if any mitigation was enabled.
     pub fn any_enabled(&self) -> bool {
         self.ibrs_enabled
+            || self.auto_ibrs_enabled
             || self.stibp_enabled
             || self.ssbd_enabled
             || self.swapgs_mitigated
@@ -327,11 +545,17 @@ const IA32_SPEC_CTRL: u32 = 0x48;
 const IA32_PRED_CMD: u32 = 0x49;
 /// IA32_ARCH_CAPABILITIES MSR - Architecture capabilities
 const IA32_ARCH_CAPABILITIES: u32 = 0x10A;
+/// IA32_EFER MSR - Extended Feature Enable Register (AMD AutoIBRS bit 21)
+const IA32_EFER: u32 = 0xC000_0080;
 
 // IA32_SPEC_CTRL bits
 const SPEC_CTRL_IBRS: u64 = 1 << 0; // Indirect Branch Restricted Speculation
 const SPEC_CTRL_STIBP: u64 = 1 << 1; // Single Thread Indirect Branch Predictors
 const SPEC_CTRL_SSBD: u64 = 1 << 2; // Speculative Store Bypass Disable
+const SPEC_CTRL_RRSBA_DIS_S: u64 = 1 << 6; // Disable RRSBA fallback in supervisor mode
+
+// IA32_EFER bits
+const EFER_AUTOIBRS: u64 = 1 << 21; // AMD Automatic IBRS
 
 // IA32_PRED_CMD bits
 const PRED_CMD_IBPB: u64 = 1 << 0; // Indirect Branch Predictor Barrier
@@ -345,55 +569,130 @@ const ARCH_CAP_SSB_NO: u64 = 1 << 4; // Not susceptible to SSB
 const ARCH_CAP_MDS_NO: u64 = 1 << 5; // Not susceptible to MDS
 const ARCH_CAP_RRSBA: u64 = 1 << 19; // Restricted RSB Alternate (eIBRS still needs RSB stuffing)
 
+// CPUID.(7,2):EDX bits
+const LEAF7_2_EDX_RRSBA_CTRL: u32 = 1 << 2; // IA32_SPEC_CTRL.RRSBA_DIS_S/U supported
+
+// AMD / Hygon CPUID 0x80000008 EBX bits
+const AMD_EXT8_IBPB: u32 = 1 << 12;
+const AMD_EXT8_IBRS: u32 = 1 << 14;
+const AMD_EXT8_STIBP: u32 = 1 << 15;
+const AMD_EXT8_SSBD: u32 = 1 << 24;
+const AMD_EXT8_SSB_NO: u32 = 1 << 26;
+
+// AMD / Hygon CPUID 0x80000021 EAX bits
+const AMD_EXT21_AUTO_IBRS: u32 = 1 << 8;
+
 // ============================================================================
 // Detection Functions
 // ============================================================================
 
-/// Detect CPU support for Spectre/Meltdown mitigations.
-pub fn detect() -> MitigationStatus {
-    let max_leaf = cpuid_max_basic_leaf();
-    let (_, _, _, edx) = if max_leaf >= 7 {
-        cpuid_7_0()
+/// Pure, unit-testable CPUID + MSR decoder for Spectre/Meltdown capabilities.
+pub fn decode_mitigation_status(
+    features: &CpuSpecFeatures,
+    retpoline_compiler: bool,
+    rsb_policy_enabled: bool,
+) -> MitigationStatus {
+    let edx = if features.max_basic_leaf >= 7 {
+        features.leaf7_0_edx
     } else {
-        (0, 0, 0, 0)
+        0
     };
 
-    // IBRS/IBPB support (bit 26)
-    let ibrs_ibpb = (edx & (1 << 26)) != 0;
-    // STIBP support (bit 27)
-    let stibp = (edx & (1 << 27)) != 0;
-    // SSBD support (bit 31)
-    let ssbd = (edx & (1 << 31)) != 0;
-    // IA32_ARCH_CAPABILITIES support (bit 29)
-    let has_arch_cap = (edx & (1 << 29)) != 0;
+    // Intel leaf 7, subleaf 0 EDX bits
+    let intel_ibrs_ibpb = (edx & (1 << 26)) != 0;
+    let intel_stibp = (edx & (1 << 27)) != 0;
+    let has_arch_cap = features.max_basic_leaf >= 7 && (edx & (1 << 29)) != 0;
+    let intel_ssbd = (edx & (1 << 31)) != 0;
+
+    // Intel leaf 7, subleaf 2 EDX bit 2: RRSBA_CTRL (SPEC_CTRL.RRSBA_DIS_S)
+    let rrsba_dis_s_supported = features.max_basic_leaf >= 7
+        && features.leaf7_max_subleaf >= 2
+        && (features.leaf7_2_edx & LEAF7_2_EDX_RRSBA_CTRL) != 0;
+
+    // AMD / Hygon extended leaves 0x80000008 EBX and 0x80000021 EAX.
+    // Do NOT OR AMD legacy IBRS (EBX[14]) into `ibrs_supported`: AMD legacy
+    // IBRS is not an eIBRS equivalent and must not be left set persistently.
+    let (amd_ibpb, amd_ibrs, amd_stibp, amd_ssbd, auto_ibrs_supported) =
+        if features.vendor.is_amd_or_hygon() {
+            let ext8 = if features.max_ext_leaf >= 0x8000_0008 {
+                features.ext_8000_0008_ebx
+            } else {
+                0
+            };
+            let ext21 = if features.max_ext_leaf >= 0x8000_0021 {
+                features.ext_8000_0021_eax
+            } else {
+                0
+            };
+            (
+                (ext8 & AMD_EXT8_IBPB) != 0,
+                (ext8 & AMD_EXT8_IBRS) != 0,
+                (ext8 & AMD_EXT8_STIBP) != 0,
+                (ext8 & AMD_EXT8_SSBD) != 0,
+                (ext21 & AMD_EXT21_AUTO_IBRS) != 0,
+            )
+        } else {
+            (false, false, false, false, false)
+        };
+
+    let ibpb_supported = intel_ibrs_ibpb || amd_ibpb;
+    let stibp_supported = intel_stibp || amd_stibp;
+    let ssbd_supported = intel_ssbd || amd_ssbd;
+    // Track IA32_SPEC_CTRL MSR presence separately from IBPB-only AMD parts.
+    let spec_ctrl_supported =
+        intel_ibrs_ibpb || intel_stibp || intel_ssbd || amd_ibrs || amd_stibp || amd_ssbd;
 
     let mut enhanced_ibrs = false;
+    let mut rsba = false;
+    let mut rrsba = false;
 
-    // Check architecture capabilities for better mitigation info
     if has_arch_cap {
-        if let Some(capabilities) = read_arch_capabilities() {
-            enhanced_ibrs = ibrs_ibpb && capabilities & ARCH_CAP_IBRS_ALL != 0;
-            // RDCL_NO means not susceptible to Meltdown
-            // SSB_NO means not susceptible to Speculative Store Bypass
-            // MDS_NO means not susceptible to Microarchitectural Data Sampling
+        if let Some(capabilities) = features.arch_capabilities {
+            enhanced_ibrs = intel_ibrs_ibpb && (capabilities & ARCH_CAP_IBRS_ALL) != 0;
+            rsba = (capabilities & ARCH_CAP_RSBA) != 0;
+            rrsba = (capabilities & ARCH_CAP_RRSBA) != 0;
         }
     }
 
-    MitigationStatus {
-        ibrs_supported: ibrs_ibpb,
+    // Retpoline relies on RET being predicted exclusively from the RSB.
+    // On Intel RSBA/RRSBA parts without eIBRS and on AMD Zen 1/2 (family 0x17)
+    // / Hygon Dhyana (family 0x18) Retbleed parts, RET can fall back to the
+    // indirect branch predictor / BTB, so retpoline alone is not sufficient.
+    let retpoline_safe = !rsba && !rrsba && !features.is_retbleed_zen12();
+
+    let mut status = MitigationStatus {
+        vendor: features.vendor,
+        spec_ctrl_supported,
+        ibrs_supported: intel_ibrs_ibpb,
         ibrs_enabled: false,
         enhanced_ibrs,
-        ibpb_supported: ibrs_ibpb,
-        stibp_supported: stibp,
+        auto_ibrs_supported,
+        auto_ibrs_enabled: false,
+        rsba,
+        rrsba,
+        rrsba_dis_s_supported,
+        rrsba_dis_s_enabled: false,
+        retpoline_safe,
+        spectre_v2_mode: SpectreV2Mode::None,
+        ibpb_supported,
+        stibp_supported,
         stibp_enabled: false,
-        retpoline_compiler: is_retpoline_compiled(),
-        retpoline_required: !enhanced_ibrs,
-        ssbd_supported: ssbd,
+        retpoline_compiler,
+        retpoline_required: !enhanced_ibrs && !auto_ibrs_supported,
+        ssbd_supported,
         ssbd_enabled: false,
         // SWAPGS is unconditional; RSB stuffing is policy-gated.
         swapgs_mitigated: true,
-        rsb_stuffing_enabled: policy_enabled(),
-    }
+        rsb_stuffing_enabled: rsb_policy_enabled,
+    };
+    status.spectre_v2_mode = status.active_spectre_v2_mode();
+    status
+}
+
+/// Detect CPU support for Spectre/Meltdown mitigations.
+pub fn detect() -> MitigationStatus {
+    let features = probe_cpu_spec_features();
+    decode_mitigation_status(&features, is_retpoline_compiled(), policy_enabled())
 }
 
 /// Pure Linux-aligned policy: enable global STIBP on boot only when STIBP is
@@ -401,10 +700,21 @@ pub fn detect() -> MitigationStatus {
 ///
 /// On eIBRS CPUs, STIBP is toggled dynamically per-task in `IA32_SPEC_CTRL`
 /// for seccomp/pledge/`prctl(PR_SET_SPECULATION_CTRL)` tasks (matching Linux's
-/// `STIBP: conditional` policy); on legacy CPUs it remains globally enabled.
+/// `STIBP: conditional` policy); on legacy Intel CPUs it remains globally enabled.
 #[inline]
 pub const fn should_enable_global_stibp(stibp_supported: bool, eibrs_active: bool) -> bool {
     stibp_supported && !eibrs_active
+}
+
+/// Vendor-aware STIBP boot policy: on AMD and Hygon CPUs, STIBP is decided
+/// per-task (`prctl`/`seccomp`) rather than forced globally on boot.
+#[inline]
+pub const fn should_enable_global_stibp_for_vendor(
+    stibp_supported: bool,
+    hw_ibrs_active: bool,
+    is_amd_or_hygon: bool,
+) -> bool {
+    stibp_supported && !hw_ibrs_active && !is_amd_or_hygon
 }
 
 /// Pure Linux-aligned policy: enable global SSBD on boot only when SSBD is
@@ -468,16 +778,10 @@ pub const fn should_issue_conditional_switch_ibpb(
     !eibrs_active || cross_domain_or_spec_ib
 }
 
-/// Returns `true` iff the current CPU advertises `IA32_ARCH_CAPABILITIES.SSB_NO == 1`.
+/// Returns `true` iff the current CPU advertises hardware SSB immunity
+/// (`IA32_ARCH_CAPABILITIES.SSB_NO == 1` or AMD/Hygon `CPUID 0x80000008 EBX[26]`).
 fn cpu_has_ssb_no() -> bool {
-    if cpuid_max_basic_leaf() < 7 {
-        return false;
-    }
-    let (_, _, _, edx) = cpuid_7_0();
-    if (edx & (1 << 29)) == 0 {
-        return false;
-    }
-    read_arch_capabilities().is_some_and(|cap| (cap & ARCH_CAP_SSB_NO) != 0)
+    probe_cpu_spec_features().has_ssb_no()
 }
 
 /// Observe enablement on the current CPU. Capability discovery alone reports
@@ -488,12 +792,19 @@ pub fn current_cpu_status() -> MitigationStatus {
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
             let mut status = detect();
-            if status.ibrs_supported || status.stibp_supported || status.ssbd_supported {
+            if status.spec_ctrl_supported {
                 let value = unsafe { Msr::new(IA32_SPEC_CTRL).read() };
-                status.ibrs_enabled = status.ibrs_supported && value & SPEC_CTRL_IBRS != 0;
-                status.stibp_enabled = status.stibp_supported && value & SPEC_CTRL_STIBP != 0;
-                status.ssbd_enabled = status.ssbd_supported && value & SPEC_CTRL_SSBD != 0;
+                status.ibrs_enabled = status.ibrs_supported && (value & SPEC_CTRL_IBRS) != 0;
+                status.stibp_enabled = status.stibp_supported && (value & SPEC_CTRL_STIBP) != 0;
+                status.ssbd_enabled = status.ssbd_supported && (value & SPEC_CTRL_SSBD) != 0;
+                status.rrsba_dis_s_enabled =
+                    status.rrsba_dis_s_supported && (value & SPEC_CTRL_RRSBA_DIS_S) != 0;
             }
+            if status.auto_ibrs_supported {
+                let efer = unsafe { Msr::new(IA32_EFER).read() };
+                status.auto_ibrs_enabled = (efer & EFER_AUTOIBRS) != 0;
+            }
+            status.spectre_v2_mode = status.active_spectre_v2_mode();
             status
         })
     }
@@ -503,10 +814,10 @@ pub fn current_cpu_status() -> MitigationStatus {
     }
 }
 
-/// Pure, testable Linux-aligned Meltdown immunity decision.
+/// Pure, testable Linux-aligned Meltdown immunity decision for `IA32_ARCH_CAPABILITIES`.
 ///
-/// Matches Linux `arch/x86/kernel/cpu/common.c`: a CPU is considered Meltdown-
-/// immune ONLY when it explicitly advertises CPUID leaf 7, subleaf 0, EDX[29]
+/// Matches Linux `arch/x86/kernel/cpu/common.c`: on Intel/generic CPUs,
+/// Meltdown immunity requires CPUID leaf 7, subleaf 0, EDX[29]
 /// (`IA32_ARCH_CAPABILITIES`) AND MSR `0x10A` bit 0 (`RDCL_NO == 1`). Any
 /// missing leaf, missing MSR bit, or unreadable MSR fails closed (`false`),
 /// keeping KPTI enabled (including on `qemu64` and all pre-Whiskey Lake Intel CPUs).
@@ -525,47 +836,32 @@ pub const fn meltdown_immune_from_cpuid_and_msr(
     }
 }
 
-/// Returns `true` iff the current CPU hardware explicitly reports
-/// `IA32_ARCH_CAPABILITIES.RDCL_NO == 1` (architecturally immune to Meltdown).
-///
-/// Fail-closed: returns `false` on `qemu64`, unknown CPUs, and hosted builds.
+/// Returns `true` iff the current CPU hardware is architecturally immune to
+/// Meltdown: either `IA32_ARCH_CAPABILITIES.RDCL_NO == 1` or a genuine
+/// AMD/Hygon processor (excluding generic synthetic `QEMU Virtual CPU` /
+/// `Common KVM processor` models, which fail closed and keep KPTI enabled).
 pub fn is_meltdown_immune() -> bool {
-    let max_leaf = cpuid_max_basic_leaf();
-    if max_leaf < 7 {
-        return false;
-    }
-    let (_, _, _, edx) = cpuid_7_0();
-    let cap = if (edx & (1 << 29)) != 0 {
-        read_arch_capabilities()
-    } else {
-        None
-    };
-    meltdown_immune_from_cpuid_and_msr(max_leaf, edx, cap)
+    probe_cpu_spec_features().is_meltdown_immune()
 }
 
 /// Get detailed CPU vulnerability information.
 pub fn get_vulnerabilities() -> VulnerabilityInfo {
-    let max_leaf = cpuid_max_basic_leaf();
-    let (_, _, _, edx) = if max_leaf >= 7 {
-        cpuid_7_0()
-    } else {
-        (0, 0, 0, 0)
-    };
-    let has_arch_cap = max_leaf >= 7 && (edx & (1 << 29)) != 0;
+    let features = probe_cpu_spec_features();
+    let has_arch_cap = features.max_basic_leaf >= 7 && (features.leaf7_0_edx & (1 << 29)) != 0;
 
     let mut info = VulnerabilityInfo {
-        meltdown_susceptible: true,
+        meltdown_susceptible: !features.is_meltdown_immune(),
         spectre_v1_susceptible: true, // Always assume susceptible
         spectre_v2_susceptible: true,
-        ssb_susceptible: true,
-        mds_susceptible: true,
+        ssb_susceptible: !features.has_ssb_no(),
+        mds_susceptible: !features.vendor.is_amd_or_hygon(),
     };
 
     if has_arch_cap {
-        if let Some(cap) = read_arch_capabilities() {
-            info.meltdown_susceptible = (cap & ARCH_CAP_RDCL_NO) == 0;
-            info.ssb_susceptible = (cap & ARCH_CAP_SSB_NO) == 0;
-            info.mds_susceptible = (cap & ARCH_CAP_MDS_NO) == 0;
+        if let Some(cap) = features.arch_capabilities {
+            if (cap & ARCH_CAP_MDS_NO) != 0 {
+                info.mds_susceptible = false;
+            }
             // IBRS_ALL describes an available mechanism that still requires
             // enablement; it is not an architectural immunity bit.
         }
@@ -607,22 +903,50 @@ pub struct VulnerabilityInfo {
 /// For SMP systems, call `init_cpu()` on each Application Processor (AP)
 /// during their initialization sequence.
 pub fn init() -> Result<MitigationStatus, SpectreError> {
-    let mut status = detect();
-    let ssb_no = cpu_has_ssb_no();
+    let features = probe_cpu_spec_features();
+    let mut status = decode_mitigation_status(&features, is_retpoline_compiled(), policy_enabled());
+    let ssb_no = features.has_ssb_no();
 
-    // Enable IBRS (Indirect Branch Restricted Speculation)
-    if status.ibrs_supported {
+    // Enable persistent hardware IBRS ONLY for Enhanced IBRS (IBRS_ALL).
+    // Legacy Intel IBRS requires an MSR write on every kernel entry; setting it
+    // once at boot leaves IBRS=1 in user mode (hurting performance) without
+    // protecting kernel returns/indirect branches.
+    if status.enhanced_ibrs {
         if enable_ibrs().is_ok() {
             status.ibrs_enabled = true;
         }
     }
 
-    // Evaluate Linux-aligned eIBRS policy AFTER attempting `enable_ibrs()` so
-    // an unexpected MSR failure fails closed to legacy STIBP/SSBD/IBPB.
-    let eibrs_active = status.enhanced_ibrs && status.ibrs_enabled;
+    // On Intel CPUs with RRSBA + RRSBA_CTRL, disable supervisor RRSBA fallback
+    // via IA32_SPEC_CTRL.RRSBA_DIS_S (bit 6).
+    if status.spec_ctrl_supported && status.rrsba && status.rrsba_dis_s_supported {
+        if enable_rrsba_dis_s().is_ok() {
+            status.rrsba_dis_s_enabled = true;
+        }
+    }
 
-    // Enable STIBP (Single Thread Indirect Branch Predictors)
-    if should_enable_global_stibp(status.stibp_supported, eibrs_active) {
+    // On AMD CPUs with Automatic IBRS (CPUID 0x80000021 EAX[8]), enable
+    // IA32_EFER.AUTOIBRS (bit 21) as the eIBRS equivalent.
+    if status.auto_ibrs_supported && !(status.enhanced_ibrs && status.ibrs_enabled) {
+        if enable_auto_ibrs().is_ok() {
+            status.auto_ibrs_enabled = true;
+        }
+    }
+
+    // Evaluate persistent hardware IBRS policy AFTER attempting enablement so
+    // an unexpected MSR failure fails closed to legacy STIBP/SSBD/IBPB.
+    let hw_ibrs_active = (status.enhanced_ibrs && status.ibrs_enabled)
+        || (status.auto_ibrs_supported && status.auto_ibrs_enabled);
+
+    // Enable global STIBP on legacy Intel CPUs; on eIBRS/AutoIBRS and AMD/Hygon
+    // CPUs, STIBP is decided per task via IA32_SPEC_CTRL.
+    if status.spec_ctrl_supported
+        && should_enable_global_stibp_for_vendor(
+            status.stibp_supported,
+            hw_ibrs_active,
+            status.vendor.is_amd_or_hygon(),
+        )
+    {
         if enable_stibp().is_ok() {
             status.stibp_enabled = true;
         }
@@ -634,11 +958,15 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
     }
 
     // Enable SSBD (Speculative Store Bypass Disable)
-    if should_enable_global_ssbd(status.ssbd_supported, eibrs_active, ssb_no) {
+    if status.spec_ctrl_supported
+        && should_enable_global_ssbd(status.ssbd_supported, hw_ibrs_active, ssb_no)
+    {
         if enable_ssbd().is_ok() {
             status.ssbd_enabled = true;
         }
     }
+
+    status.spectre_v2_mode = status.active_spectre_v2_mode();
 
     let base_msr = (if status.ibrs_enabled {
         SPEC_CTRL_IBRS
@@ -650,6 +978,10 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
         0
     }) | (if status.ssbd_enabled {
         SPEC_CTRL_SSBD
+    } else {
+        0
+    }) | (if status.rrsba_dis_s_enabled {
+        SPEC_CTRL_RRSBA_DIS_S
     } else {
         0
     });
@@ -670,8 +1002,11 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
     if ssb_no {
         caps |= CAP_SSB_NO;
     }
-    if eibrs_active {
+    if hw_ibrs_active {
         caps |= CAP_EIBRS_ACTIVE;
+    }
+    if status.spec_ctrl_supported {
+        caps |= CAP_SPEC_CTRL_SUPPORTED;
     }
     CACHED_SPEC_CAPS.store(caps, Ordering::Release);
 
@@ -717,7 +1052,7 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
 pub fn init_cpu() -> bool {
     // Fail-closed heterogeneous SMP guard (unconditional across all hardening
     // profiles, strictly BEFORE `!policy_enabled()`): if the BSP skipped KPTI
-    // based on hardware RDCL_NO immunity, every AP must also advertise RDCL_NO == 1.
+    // based on hardware Meltdown immunity, every AP must also be Meltdown-immune.
     if !crate::kaslr::is_kpti_enabled() && !is_meltdown_immune() {
         return false;
     }
@@ -725,21 +1060,35 @@ pub fn init_cpu() -> bool {
     if !policy_enabled() {
         return true;
     }
-    let mut status = detect();
-    let ssb_no = cpu_has_ssb_no();
+    let features = probe_cpu_spec_features();
+    let mut status = decode_mitigation_status(&features, is_retpoline_compiled(), policy_enabled());
+    let ssb_no = features.has_ssb_no();
     let floor = bsp_spectre_floor();
 
-    // Enable IBRS if supported on this CPU
-    if status.ibrs_supported {
+    // Enable persistent SPEC_CTRL.IBRS only for Enhanced IBRS (IBRS_ALL)
+    if status.enhanced_ibrs {
         status.ibrs_enabled = enable_ibrs().is_ok();
     }
 
-    let eibrs_active = status.enhanced_ibrs && status.ibrs_enabled;
+    if status.spec_ctrl_supported && status.rrsba && status.rrsba_dis_s_supported {
+        status.rrsba_dis_s_enabled = enable_rrsba_dis_s().is_ok();
+    }
+
+    if status.auto_ibrs_supported && !(status.enhanced_ibrs && status.ibrs_enabled) {
+        status.auto_ibrs_enabled = enable_auto_ibrs().is_ok();
+    }
+
+    let hw_ibrs_active = (status.enhanced_ibrs && status.ibrs_enabled)
+        || (status.auto_ibrs_supported && status.auto_ibrs_enabled);
 
     // Enable STIBP per the Linux-aligned policy (also honoring any BSP-enabled
     // floor bit so a stronger heterogeneous AP matches the BSP baseline).
-    let need_stibp = should_enable_global_stibp(status.stibp_supported, eibrs_active)
-        || (status.stibp_supported && floor.is_some_and(|f| f.stibp_enabled));
+    let need_stibp = status.spec_ctrl_supported
+        && (should_enable_global_stibp_for_vendor(
+            status.stibp_supported,
+            hw_ibrs_active,
+            status.vendor.is_amd_or_hygon(),
+        ) || (status.stibp_supported && floor.is_some_and(|f| f.stibp_enabled)));
     if need_stibp {
         status.stibp_enabled = enable_stibp().is_ok();
     }
@@ -751,11 +1100,14 @@ pub fn init_cpu() -> bool {
 
     // Enable SSBD per the Linux-aligned policy (also honoring any BSP-enabled
     // floor bit for stronger heterogeneous APs).
-    let need_ssbd = should_enable_global_ssbd(status.ssbd_supported, eibrs_active, ssb_no)
-        || (status.ssbd_supported && floor.is_some_and(|f| f.ssbd_enabled));
+    let need_ssbd = status.spec_ctrl_supported
+        && (should_enable_global_ssbd(status.ssbd_supported, hw_ibrs_active, ssb_no)
+            || (status.ssbd_supported && floor.is_some_and(|f| f.ssbd_enabled)));
     if need_ssbd {
         status.ssbd_enabled = enable_ssbd().is_ok();
     }
+
+    status.spectre_v2_mode = status.active_spectre_v2_mode();
 
     let ap_msr = (if status.ibrs_enabled {
         SPEC_CTRL_IBRS
@@ -767,6 +1119,10 @@ pub fn init_cpu() -> bool {
         0
     }) | (if status.ssbd_enabled {
         SPEC_CTRL_SSBD
+    } else {
+        0
+    }) | (if status.rrsba_dis_s_enabled {
+        SPEC_CTRL_RRSBA_DIS_S
     } else {
         0
     });
@@ -838,13 +1194,55 @@ pub fn disable_ibrs() -> Result<(), SpectreError> {
     Ok(())
 }
 
+/// Enable AMD Automatic IBRS by setting `IA32_EFER.AUTOIBRS` (bit 21).
+pub fn enable_auto_ibrs() -> Result<(), SpectreError> {
+    let status = detect();
+    if !status.auto_ibrs_supported {
+        return Err(SpectreError::Unsupported("AutoIBRS not supported"));
+    }
+
+    with_spec_ctrl_irqs_disabled(|| unsafe {
+        let mut msr = Msr::new(IA32_EFER);
+        let current = msr.read();
+        let next = current | EFER_AUTOIBRS;
+        msr.write(next);
+        let readback = msr.read();
+        if (readback & EFER_AUTOIBRS) == 0 {
+            return Err(SpectreError::MsrIo("AutoIBRS enable readback failed"));
+        }
+        Ok(())
+    })
+}
+
+/// Enable `IA32_SPEC_CTRL.RRSBA_DIS_S` (bit 6) on CPUs with `RRSBA_CTRL`.
+pub fn enable_rrsba_dis_s() -> Result<(), SpectreError> {
+    let status = detect();
+    if !status.spec_ctrl_supported || !status.rrsba_dis_s_supported {
+        return Err(SpectreError::Unsupported("RRSBA_DIS_S not supported"));
+    }
+
+    with_spec_ctrl_irqs_disabled(|| unsafe {
+        let mut msr = Msr::new(IA32_SPEC_CTRL);
+        let current = msr.read();
+        let next = current | SPEC_CTRL_RRSBA_DIS_S;
+        msr.write(next);
+        let readback = msr.read();
+        if (readback & SPEC_CTRL_RRSBA_DIS_S) == 0 {
+            return Err(SpectreError::MsrIo("RRSBA_DIS_S enable readback failed"));
+        }
+        let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+        PER_CPU_SPEC_CTRL[cpu].0.store(readback, Ordering::Release);
+        Ok(())
+    })
+}
+
 /// Enable STIBP for single-threaded indirect branch prediction isolation.
 ///
 /// STIBP prevents one logical processor from controlling the branch
 /// prediction of a sibling logical processor.
 pub fn enable_stibp() -> Result<(), SpectreError> {
     let status = detect();
-    if !status.stibp_supported {
+    if !status.spec_ctrl_supported || !status.stibp_supported {
         return Err(SpectreError::Unsupported("STIBP not supported"));
     }
 
@@ -868,7 +1266,7 @@ pub fn enable_stibp() -> Result<(), SpectreError> {
 /// Prevents speculative bypass of store operations that could leak data.
 pub fn enable_ssbd() -> Result<(), SpectreError> {
     let status = detect();
-    if !status.ssbd_supported {
+    if !status.spec_ctrl_supported || !status.ssbd_supported {
         return Err(SpectreError::Unsupported("SSBD not supported"));
     }
 
@@ -1070,15 +1468,17 @@ pub fn speculation_ctrl_caps() -> u8 {
         if (base_msr & SPEC_CTRL_SSBD) != 0 {
             out |= SPEC_CAP_SSBD_GLOBAL;
         }
-        if (caps & CAP_STIBP_SUPPORTED) != 0 {
+        let stibp_supported = (caps & CAP_STIBP_SUPPORTED) != 0;
+        let ibpb_supported = (caps & CAP_IBPB_SUPPORTED) != 0;
+        if stibp_supported {
             out |= SPEC_CAP_STIBP_SUPPORTED;
         }
-        if (caps & CAP_IBPB_SUPPORTED) != 0 {
+        if ibpb_supported {
             out |= SPEC_CAP_IBPB_SUPPORTED;
         }
-        if (base_msr & SPEC_CTRL_STIBP) != 0
-            || ((caps & CAP_IBPB_SUPPORTED) != 0 && (caps & CAP_EIBRS_ACTIVE) == 0)
-        {
+        let stibp_globally_forced = !stibp_supported || (base_msr & SPEC_CTRL_STIBP) != 0;
+        let ibpb_globally_forced = !ibpb_supported || (caps & CAP_EIBRS_ACTIVE) == 0;
+        if (ibpb_supported || stibp_supported) && stibp_globally_forced && ibpb_globally_forced {
             out |= SPEC_CAP_IB_GLOBAL;
         }
     } else {
@@ -1110,7 +1510,7 @@ pub fn sync_current_task_spec_ctrl(task_ssbd: bool, task_stibp: bool) {
         return;
     }
     let caps = CACHED_SPEC_CAPS.load(Ordering::Acquire);
-    if (caps & CAP_INITIALIZED) == 0 {
+    if (caps & CAP_INITIALIZED) == 0 || (caps & CAP_SPEC_CTRL_SUPPORTED) == 0 {
         return;
     }
     let desired = desired_task_spec_ctrl(
@@ -1251,11 +1651,20 @@ fn read_arch_capabilities() -> Option<u64> {
     None
 }
 
-/// Execute CPUID leaf 0 to query maximum supported basic leaf without touching
-/// the stack (safe on both bare-metal no-red-zone and hosted red-zone targets).
+/// Execute CPUID leaf 0 to query maximum supported basic leaf and vendor ID
+/// without touching the stack (safe on both bare-metal and hosted targets).
+#[inline]
+fn cpuid_0() -> (u32, CpuVendor) {
+    let res = unsafe { core::arch::x86_64::__cpuid(0) };
+    (
+        res.eax,
+        CpuVendor::from_signature(res.ebx, res.edx, res.ecx),
+    )
+}
+
 #[inline]
 fn cpuid_max_basic_leaf() -> u32 {
-    unsafe { core::arch::x86_64::__cpuid(0).eax }
+    cpuid_0().0
 }
 
 /// Execute CPUID leaf 7, subleaf 0 safely without touching the stack red-zone.
@@ -1265,11 +1674,118 @@ fn cpuid_7_0() -> (u32, u32, u32, u32) {
     (res.eax, res.ebx, res.ecx, res.edx)
 }
 
+/// Execute CPUID leaf 7, subleaf 2 safely without touching the stack red-zone.
+#[inline]
+fn cpuid_7_2() -> (u32, u32, u32, u32) {
+    let res = unsafe { core::arch::x86_64::__cpuid_count(7, 2) };
+    (res.eax, res.ebx, res.ecx, res.edx)
+}
+
+/// Execute CPUID extended leaf `0x8000_0000` to obtain max extended leaf.
+#[inline]
+fn cpuid_max_ext_leaf() -> u32 {
+    let eax = unsafe { core::arch::x86_64::__cpuid(0x8000_0000).eax };
+    if eax >= 0x8000_0000 {
+        eax
+    } else {
+        0
+    }
+}
+
+/// Return `true` when the 48-byte CPUID brand string starts with a generic
+/// synthetic virtual CPU identifier (`QEMU Virtual CPU`, `Common KVM processor`,
+/// `Common 32-bit KVM processor`).
+#[inline]
+pub fn is_generic_virtual_cpu_brand(brand: &[u8]) -> bool {
+    let mut start = 0;
+    while start < brand.len() && (brand[start] == b' ' || brand[start] == 0) {
+        start += 1;
+    }
+    let trimmed = &brand[start..];
+    trimmed.starts_with(b"QEMU Virtual CPU")
+        || trimmed.starts_with(b"Common KVM processor")
+        || trimmed.starts_with(b"Common 32-bit KVM processor")
+}
+
+/// Probe CPUID brand string leaves `0x8000_0002..=0x8000_0004` to detect
+/// generic synthetic QEMU/KVM virtual CPU models.
+fn detect_generic_virtual_cpu(max_ext_leaf: u32) -> bool {
+    if max_ext_leaf < 0x8000_0004 {
+        return false;
+    }
+    let mut brand = [0u8; 48];
+    for (idx, leaf) in [0x8000_0002u32, 0x8000_0003u32, 0x8000_0004u32]
+        .iter()
+        .enumerate()
+    {
+        let res = unsafe { core::arch::x86_64::__cpuid(*leaf) };
+        let off = idx * 16;
+        brand[off..off + 4].copy_from_slice(&res.eax.to_le_bytes());
+        brand[off + 4..off + 8].copy_from_slice(&res.ebx.to_le_bytes());
+        brand[off + 8..off + 12].copy_from_slice(&res.ecx.to_le_bytes());
+        brand[off + 12..off + 16].copy_from_slice(&res.edx.to_le_bytes());
+    }
+    is_generic_virtual_cpu_brand(&brand)
+}
+
+/// Probe all basic/extended CPUID leaves and `IA32_ARCH_CAPABILITIES` needed
+/// for Spectre/Meltdown detection.
+fn probe_cpu_spec_features() -> CpuSpecFeatures {
+    let (max_basic_leaf, vendor) = cpuid_0();
+    let leaf1_eax = if max_basic_leaf >= 1 {
+        unsafe { core::arch::x86_64::__cpuid(1).eax }
+    } else {
+        0
+    };
+    let (leaf7_max_subleaf, _, _, leaf7_0_edx) = if max_basic_leaf >= 7 {
+        cpuid_7_0()
+    } else {
+        (0, 0, 0, 0)
+    };
+    let leaf7_2_edx = if max_basic_leaf >= 7 && leaf7_max_subleaf >= 2 {
+        cpuid_7_2().3
+    } else {
+        0
+    };
+    let max_ext_leaf = cpuid_max_ext_leaf();
+    let ext_8000_0008_ebx = if max_ext_leaf >= 0x8000_0008 {
+        unsafe { core::arch::x86_64::__cpuid(0x8000_0008).ebx }
+    } else {
+        0
+    };
+    let ext_8000_0021_eax = if max_ext_leaf >= 0x8000_0021 {
+        unsafe { core::arch::x86_64::__cpuid(0x8000_0021).eax }
+    } else {
+        0
+    };
+    let arch_capabilities = if max_basic_leaf >= 7 && (leaf7_0_edx & (1 << 29)) != 0 {
+        read_arch_capabilities()
+    } else {
+        None
+    };
+    let generic_virtual_cpu = detect_generic_virtual_cpu(max_ext_leaf);
+
+    CpuSpecFeatures {
+        vendor,
+        max_basic_leaf,
+        leaf1_eax,
+        leaf7_max_subleaf,
+        leaf7_0_edx,
+        leaf7_2_edx,
+        max_ext_leaf,
+        ext_8000_0008_ebx,
+        ext_8000_0021_eax,
+        arch_capabilities,
+        generic_virtual_cpu,
+    }
+}
+
 /// Check current SPEC_CTRL MSR value, returning `0` if the CPU does not
-/// implement `IA32_SPEC_CTRL` (avoiding `#GP` on CPUs like `qemu64`).
+/// implement `IA32_SPEC_CTRL` (avoiding `#GP` on CPUs like `qemu64` or
+/// IBPB-only AMD processors).
 pub fn read_spec_ctrl() -> u64 {
     let status = detect();
-    if !(status.ibrs_supported || status.stibp_supported || status.ssbd_supported) {
+    if !status.spec_ctrl_supported {
         return 0;
     }
     #[cfg(target_os = "none")]
@@ -1424,5 +1940,202 @@ mod status_tests {
         status.retpoline_compiler = true;
         assert!(status.hardened());
         assert_eq!(status.summary(), "Branch protection active");
+    }
+
+    /// Encode x86 CPUID leaf 1 EAX from display family (works for families <= 0xFF).
+    const fn leaf1_eax_for_family(family: u32) -> u32 {
+        if family >= 0xF {
+            (0xF << 8) | ((family - 0xF) << 20)
+        } else {
+            family << 8
+        }
+    }
+
+    #[test]
+    fn amd_extended_cpuid_decodes_zen2_zen3_zen4_and_ibpb_only() {
+        // AMD Zen 2 (EPYC Rome, family 0x17): IBPB/IBRS/STIBP/SSBD in 0x80000008 EBX,
+        // no Intel leaf-7 speculation bits, no AutoIBRS.
+        let zen2 = CpuSpecFeatures {
+            vendor: CpuVendor::Amd,
+            max_basic_leaf: 16,
+            leaf1_eax: leaf1_eax_for_family(0x17),
+            leaf7_max_subleaf: 0,
+            leaf7_0_edx: 0,
+            leaf7_2_edx: 0,
+            max_ext_leaf: 0x8000_001F,
+            ext_8000_0008_ebx: AMD_EXT8_IBPB | AMD_EXT8_IBRS | AMD_EXT8_STIBP | AMD_EXT8_SSBD,
+            ext_8000_0021_eax: 0,
+            arch_capabilities: None,
+            generic_virtual_cpu: false,
+        };
+        assert!(zen2.is_meltdown_immune());
+        assert!(!zen2.has_ssb_no());
+        assert!(zen2.is_retbleed_zen12());
+        let st2 = decode_mitigation_status(&zen2, true, true);
+        assert!(st2.ibpb_supported);
+        assert!(st2.stibp_supported);
+        assert!(st2.ssbd_supported);
+        assert!(st2.spec_ctrl_supported);
+        // AMD legacy IBRS must NOT be OR'd into persistent ibrs_supported.
+        assert!(!st2.ibrs_supported);
+        assert!(!st2.auto_ibrs_supported);
+        // Zen 2 is Retbleed-susceptible: retpoline alone cannot mark hardened().
+        assert!(!st2.retpoline_safe);
+        assert!(!st2.hardened());
+        assert_eq!(st2.spectre_v2_mode, SpectreV2Mode::None);
+        // AMD STIBP is per-task, not globally forced on boot.
+        assert!(!should_enable_global_stibp_for_vendor(
+            st2.stibp_supported,
+            false,
+            st2.vendor.is_amd_or_hygon()
+        ));
+
+        // AMD Zen 3 (EPYC Milan, family 0x19): IBPB/STIBP/SSBD + SSB_NO in 0x80000008 EBX.
+        let zen3 = CpuSpecFeatures {
+            vendor: CpuVendor::Amd,
+            max_basic_leaf: 16,
+            leaf1_eax: leaf1_eax_for_family(0x19),
+            leaf7_max_subleaf: 0,
+            leaf7_0_edx: 0,
+            leaf7_2_edx: 0,
+            max_ext_leaf: 0x8000_0021,
+            ext_8000_0008_ebx: AMD_EXT8_IBPB
+                | AMD_EXT8_IBRS
+                | AMD_EXT8_STIBP
+                | AMD_EXT8_SSBD
+                | AMD_EXT8_SSB_NO,
+            ext_8000_0021_eax: 0,
+            arch_capabilities: None,
+            generic_virtual_cpu: false,
+        };
+        assert!(zen3.is_meltdown_immune());
+        assert!(zen3.has_ssb_no());
+        assert!(!zen3.is_retbleed_zen12());
+        let st3 = decode_mitigation_status(&zen3, true, true);
+        assert!(st3.ibpb_supported && st3.stibp_supported && st3.ssbd_supported);
+        assert!(st3.retpoline_safe);
+        assert!(st3.hardened());
+        assert_eq!(st3.spectre_v2_mode, SpectreV2Mode::Retpoline);
+
+        // AMD Zen 4 (EPYC Genoa, family 0x19): adds AutoIBRS in 0x80000021 EAX[8].
+        let zen4 = CpuSpecFeatures {
+            ext_8000_0021_eax: AMD_EXT21_AUTO_IBRS,
+            ..zen3
+        };
+        let mut st4 = decode_mitigation_status(&zen4, false, true);
+        assert!(st4.auto_ibrs_supported);
+        assert!(!st4.retpoline_required);
+        assert!(!st4.hardened()); // requires EFER.AUTOIBRS observed enabled
+        st4.auto_ibrs_enabled = true;
+        st4.spectre_v2_mode = st4.active_spectre_v2_mode();
+        assert!(st4.hardened());
+        assert_eq!(st4.spectre_v2_mode, SpectreV2Mode::AutoIbrs);
+
+        // AMD IBPB-only processor: must NOT claim IA32_SPEC_CTRL is present.
+        let ibpb_only = CpuSpecFeatures {
+            vendor: CpuVendor::Amd,
+            max_basic_leaf: 13,
+            leaf1_eax: leaf1_eax_for_family(0x19),
+            leaf7_max_subleaf: 0,
+            leaf7_0_edx: 0,
+            leaf7_2_edx: 0,
+            max_ext_leaf: 0x8000_0008,
+            ext_8000_0008_ebx: AMD_EXT8_IBPB,
+            ext_8000_0021_eax: 0,
+            arch_capabilities: None,
+            generic_virtual_cpu: false,
+        };
+        let st_ibpb_only = decode_mitigation_status(&ibpb_only, true, true);
+        assert!(st_ibpb_only.ibpb_supported);
+        assert!(!st_ibpb_only.spec_ctrl_supported);
+        assert!(!st_ibpb_only.stibp_supported);
+        assert!(!st_ibpb_only.ssbd_supported);
+    }
+
+    #[test]
+    fn spectre_v2_mode_rejects_retpoline_on_rsba_and_accepts_eibrs_and_qemu64() {
+        const INTEL_SPEC_LEAF7: u32 = (1 << 26) | (1 << 27) | (1 << 29) | (1 << 31);
+
+        // Intel Skylake (RSBA set, legacy IBRS only, no IBRS_ALL):
+        // retpoline is unsafe and legacy boot-only IBRS is insufficient.
+        let skylake = CpuSpecFeatures {
+            vendor: CpuVendor::Intel,
+            max_basic_leaf: 22,
+            leaf1_eax: leaf1_eax_for_family(6),
+            leaf7_max_subleaf: 0,
+            leaf7_0_edx: INTEL_SPEC_LEAF7,
+            leaf7_2_edx: 0,
+            max_ext_leaf: 0x8000_0008,
+            ext_8000_0008_ebx: 0,
+            ext_8000_0021_eax: 0,
+            arch_capabilities: Some(ARCH_CAP_RSBA),
+            generic_virtual_cpu: false,
+        };
+        assert!(!skylake.is_meltdown_immune());
+        let st_skl = decode_mitigation_status(&skylake, true, true);
+        assert!(st_skl.rsba);
+        assert!(!st_skl.enhanced_ibrs);
+        assert!(!st_skl.retpoline_safe);
+        assert!(!st_skl.hardened());
+        assert_eq!(st_skl.spectre_v2_mode, SpectreV2Mode::None);
+
+        // Intel Ice Lake (IBRS_ALL + RDCL_NO, no RSBA): eIBRS active when enabled.
+        let icelake = CpuSpecFeatures {
+            arch_capabilities: Some(ARCH_CAP_IBRS_ALL | ARCH_CAP_RDCL_NO | ARCH_CAP_MDS_NO),
+            ..skylake
+        };
+        assert!(icelake.is_meltdown_immune());
+        let mut st_icl = decode_mitigation_status(&icelake, true, true);
+        assert!(st_icl.enhanced_ibrs);
+        assert!(!st_icl.retpoline_required);
+        st_icl.ibrs_enabled = true;
+        st_icl.spectre_v2_mode = st_icl.active_spectre_v2_mode();
+        assert!(st_icl.hardened());
+        assert_eq!(st_icl.spectre_v2_mode, SpectreV2Mode::EnhancedIbrs);
+
+        // Intel Alder Lake (IBRS_ALL + RRSBA + RRSBA_CTRL in leaf 7.2 EDX[2]):
+        // retpoline alone is unsafe; requires eIBRS enabled (+ RRSBA_DIS_S).
+        let alderlake = CpuSpecFeatures {
+            leaf7_max_subleaf: 2,
+            leaf7_2_edx: LEAF7_2_EDX_RRSBA_CTRL,
+            arch_capabilities: Some(ARCH_CAP_IBRS_ALL | ARCH_CAP_RDCL_NO | ARCH_CAP_RRSBA),
+            ..skylake
+        };
+        let mut st_adl = decode_mitigation_status(&alderlake, true, true);
+        assert!(st_adl.rrsba && st_adl.rrsba_dis_s_supported);
+        assert!(!st_adl.retpoline_safe);
+        assert!(!st_adl.hardened()); // eIBRS not yet enabled -> cannot fall back to retpoline
+        st_adl.ibrs_enabled = true;
+        st_adl.rrsba_dis_s_enabled = true;
+        st_adl.spectre_v2_mode = st_adl.active_spectre_v2_mode();
+        assert!(st_adl.hardened());
+        assert_eq!(st_adl.spectre_v2_mode, SpectreV2Mode::EnhancedIbrs);
+
+        // Generic QEMU Virtual CPU (`-cpu qemu64`, AuthenticAMD family 15):
+        // fails closed for Meltdown immunity (keeps KPTI enabled) and accepts retpoline.
+        assert!(is_generic_virtual_cpu_brand(
+            b"QEMU Virtual CPU version 2.5+\0"
+        ));
+        assert!(!is_generic_virtual_cpu_brand(
+            b"AMD EPYC 7763 64-Core Processor\0"
+        ));
+        let qemu64 = CpuSpecFeatures {
+            vendor: CpuVendor::Amd,
+            max_basic_leaf: 13,
+            leaf1_eax: leaf1_eax_for_family(15),
+            leaf7_max_subleaf: 0,
+            leaf7_0_edx: 0,
+            leaf7_2_edx: 0,
+            max_ext_leaf: 0x8000_0008,
+            ext_8000_0008_ebx: 0,
+            ext_8000_0021_eax: 0,
+            arch_capabilities: None,
+            generic_virtual_cpu: true,
+        };
+        assert!(!qemu64.is_meltdown_immune());
+        let st_qemu = decode_mitigation_status(&qemu64, true, true);
+        assert!(st_qemu.retpoline_safe);
+        assert!(st_qemu.hardened());
+        assert_eq!(st_qemu.spectre_v2_mode, SpectreV2Mode::Retpoline);
     }
 }
