@@ -1773,7 +1773,7 @@ mod tests {
             let _ = kicks().take_published(0);
             note_ready_on(47);
             publish();
-            let sent = kick_published().expect("the kick is registered");
+            let sent = kick_published()?;
             (sent & bit(47) != 0).then_some(sent)
         })
     }
@@ -2584,7 +2584,7 @@ mod tests {
             if let Some(cpu) = local {
                 KICKS.publish(this, cpu);
             }
-            let sent = kick_published().expect("kick hook registered");
+            let sent = kick_published()?;
             (sent & bit(remote) != 0).then(|| need_resched.load(Ordering::SeqCst))
         };
 

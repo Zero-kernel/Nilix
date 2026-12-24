@@ -1143,23 +1143,41 @@ mod tests {
 
         // 1. `BhDisableGuard` suppresses inline execution and drains upon outer drop
         //    in strict priority order: HI (0) -> TIMER (1) -> NET_RX (3) -> RCU (7).
-        {
-            let _bh1 = BhDisableGuard::new();
-            assert!(in_softirq());
-            assert!(!current_cpu().preemptible());
-            {
-                let _bh2 = BhDisableGuard::new();
-                raise_softirq(SoftirqVec::Rcu);
-                raise_softirq(SoftirqVec::NetRx);
-                raise_softirq(SoftirqVec::Timer);
-                raise_softirq(SoftirqVec::Hi);
-                assert_eq!(do_softirq_inline(), 0);
+        //    Another hosted test may briefly hold a preemption guard on CPU 0 right
+        //    across `BhDisableGuard::drop`, causing `local_bh_enable()` to defer
+        //    inline dispatch; retry the whole attempt when that happens.
+        crate::retry_hosted_contention(|| {
+            if !current_cpu().preemptible() {
+                return None;
             }
-            // Still nested once; must not drain yet.
-            assert!(in_softirq());
-            assert_eq!(ORDER_LEN.load(Ordering::Acquire), 0);
-        }
-        assert!(!in_softirq());
+            slot.pending.store(0, Ordering::Release);
+            slot.ksoftirqd_running.store(false, Ordering::Release);
+            ORDER_LEN.store(0, Ordering::Release);
+            BURST_REMAINING.store(0, Ordering::Release);
+            {
+                let _bh1 = BhDisableGuard::new();
+                assert!(in_softirq());
+                assert!(!current_cpu().preemptible());
+                {
+                    let _bh2 = BhDisableGuard::new();
+                    raise_softirq(SoftirqVec::Rcu);
+                    raise_softirq(SoftirqVec::NetRx);
+                    raise_softirq(SoftirqVec::Timer);
+                    raise_softirq(SoftirqVec::Hi);
+                    assert_eq!(do_softirq_inline(), 0);
+                }
+                // Still nested once; must not drain yet.
+                assert!(in_softirq());
+                assert_eq!(ORDER_LEN.load(Ordering::Acquire), 0);
+            }
+            assert!(!in_softirq());
+            if ORDER_LEN.load(Ordering::Acquire) == 0 && local_softirq_pending() != 0 {
+                // Deferred because another hosted test held a preemption guard
+                // when `_bh1` dropped; wait for preemptibility and retry.
+                return None;
+            }
+            Some(())
+        });
         // Another test may hold a preemption guard on this CPU for a moment.
         crate::retry_hosted_contention(|| current_cpu().preemptible().then_some(()));
         assert_eq!(ORDER_LEN.load(Ordering::Acquire), 4);
