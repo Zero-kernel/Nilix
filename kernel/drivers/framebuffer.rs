@@ -365,6 +365,15 @@ impl FramebufferWriter {
         self.deferred
     }
 
+    /// True when the framebuffer console is either deferred (above 4 GiB) or
+    /// currently drawing through the low boot identity map (`fb_base < PHYS_OFFSET`),
+    /// and therefore MUST be relocated to a dedicated high-half MMIO mapping
+    /// before switching to user address spaces.
+    #[inline]
+    pub fn needs_relocation(&self) -> bool {
+        self.deferred || (self.initialized && self.fb_base < PHYS_OFFSET)
+    }
+
     /// Switch an active framebuffer to its high-half MMIO mapping, or activate
     /// a deferred above-4-GiB framebuffer once its high-half mapping exists.
     pub fn activate_relocated(&mut self, virt: u64, mapped_len: usize) -> bool {
@@ -986,6 +995,12 @@ pub fn is_initialized() -> bool {
 /// Check if framebuffer initialization is deferred until high-half MMIO relocation
 pub fn is_deferred() -> bool {
     FB_DEFERRED.load(Ordering::Acquire)
+}
+
+/// True when the framebuffer console needs high-half MMIO relocation (either
+/// deferred above 4 GiB or currently drawing through the low identity map).
+pub fn needs_relocation() -> bool {
+    crate::vga_buffer::with_display(|| WRITER.lock().needs_relocation()).unwrap_or(true)
 }
 
 /// Whether the console VT is in `KD_GRAPHICS` mode (silences fbcon text drawing
@@ -2090,6 +2105,22 @@ mod tests {
         // Overflow -> rejected.
         assert_eq!(early_access_strategy(u64::MAX - 16, 64), None);
 
+        // Straddling 1 GiB (e.g. 0x3F80_0000 with 16 MiB aperture and 3 MiB drawn):
+        // early_access_strategy picks LowIdentityMap, so needs_relocation() MUST be
+        // true even though phys + drawn <= 1 GiB.
+        assert_eq!(
+            early_access_strategy(0x3F80_0000, 0x0100_0000),
+            Some(EarlyFramebufferAccess::LowIdentityMap(0x3F80_0000))
+        );
+        {
+            let mut straddle_writer = Box::new(FramebufferWriter::new());
+            straddle_writer.fb_base = 0x3F80_0000;
+            straddle_writer.initialized = true;
+            assert!(straddle_writer.needs_relocation());
+            straddle_writer.fb_base = 0x1000_0000 + PHYS_OFFSET;
+            assert!(!straddle_writer.needs_relocation());
+        }
+
         // Initializing a writer with an unmapped 64-bit physical BAR must NOT
         // dereference `info.base` (which would fault in this hosted process);
         // it must record geometry and wait for `activate_relocated()`.
@@ -2112,6 +2143,7 @@ mod tests {
             "above-4GiB framebuffer must not activate before high-half relocation"
         );
         assert!(writer.is_deferred());
+        assert!(writer.needs_relocation());
         assert_eq!(writer.fb_base, 0);
 
         // A mapping smaller than the required drawn byte size (`stride * height * 4`)

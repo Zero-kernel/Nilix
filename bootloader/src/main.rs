@@ -3810,7 +3810,22 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 let mut fb = gop.frame_buffer();
                 let fb_base = fb.as_mut_ptr() as u64;
                 let fb_size = fb.size();
-                if fb_base == 0 || fb_size == 0 {
+                let required_bytes = (stride as usize)
+                    .checked_mul(4)
+                    .and_then(|row_bytes| row_bytes.checked_mul(height));
+                let geometry_valid = width > 0
+                    && height > 0
+                    && stride >= width as u32
+                    && fb_base != 0
+                    && (fb_base & 0xfff) == 0
+                    && fb_size != 0
+                    && fb_base.checked_add(fb_size as u64).is_some()
+                    && required_bytes.is_some_and(|req| req > 0 && req <= fb_size);
+                if !geometry_valid {
+                    warn!(
+                        "Skipping unusable GOP handle ({}x{}, stride={}, base=0x{:x}, size={})",
+                        width, height, stride, fb_base, fb_size
+                    );
                     continue;
                 }
 

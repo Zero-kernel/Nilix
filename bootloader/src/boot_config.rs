@@ -550,23 +550,30 @@ pub fn apply_components_to_cmdline_checked(
     force_append: bool,
     limit: usize,
 ) -> Result<String, &'static str> {
-    let normalized_base = clamp_cmdline_tokens_checked(base, limit)?;
     if components.is_empty() {
-        return Ok(normalized_base);
+        return clamp_cmdline_tokens_checked(base, limit);
     }
-    let has_explicit_pkgs = normalized_base
+    let has_explicit_pkgs = base
         .split_ascii_whitespace()
         .any(|t| t.starts_with("nilix.pkgs="));
     if !force_append && !has_explicit_pkgs {
-        return Ok(normalized_base);
+        return clamp_cmdline_tokens_checked(base, limit);
     }
 
+    // Strip any existing `nilix.pkgs=` token BEFORE enforcing `limit` so
+    // deselecting components from an oversized cmdline can immediately fit.
     let mut stripped = String::new();
-    for tok in normalized_base.split_ascii_whitespace() {
+    for tok in base.split_ascii_whitespace() {
         if tok.starts_with("nilix.pkgs=") {
             continue;
         }
+        if !tok.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+            return Err("invalid non-ASCII command line token");
+        }
         let sep = usize::from(!stripped.is_empty());
+        if stripped.len() + sep + tok.len() > limit {
+            return Err("command line exceeds byte limit");
+        }
         if sep > 0 {
             stripped.push(' ');
         }
@@ -709,7 +716,18 @@ pub fn apply_boot_tries_policy_with_limit(
         &rollback_tok,
         max_cmdline_bytes,
     ) {
-        cfg.entries[kg_idx].cmdline = updated;
+        let default_enabled: Vec<bool> = cfg.components.iter().map(|c| c.default_enabled).collect();
+        if apply_components_to_cmdline_checked(
+            &updated,
+            &cfg.components,
+            &default_enabled,
+            false,
+            max_cmdline_bytes,
+        )
+        .is_ok()
+        {
+            cfg.entries[kg_idx].cmdline = updated;
+        }
     }
     cfg.warning = Some(format!(
         "AUTO-ROLLBACK: {} exhausted tries -> {}",
@@ -995,6 +1013,27 @@ entry Staged Self KG
         let ok = apply_components_to_cmdline_checked(&cmdline, &[], &[], false, MAX_CMDLINE_BYTES)
             .expect("cmdline within 256-byte limit should succeed");
         assert!(ok.contains("profile=secure"));
+
+        // Deselecting components from an oversized `nilix.pkgs=...` cmdline must
+        // strip the old `nilix.pkgs=` token before enforcing `limit` so it recovers.
+        let comps = vec![
+            BootComponent {
+                id: String::from("a"),
+                label: String::from("A"),
+                default_enabled: true,
+            },
+            BootComponent {
+                id: String::from("very_long_optional_component_name"),
+                label: String::from("Long"),
+                default_enabled: false,
+            },
+        ];
+        let oversized_pkgs = "console=ttyS0 nilix.pkgs=a,very_long_optional_component_name";
+        assert!(oversized_pkgs.len() > 35);
+        let recovered =
+            apply_components_to_cmdline_checked(oversized_pkgs, &comps, &[true, false], true, 35)
+                .expect("deselecting long component should fit within 35 bytes");
+        assert_eq!(recovered, "console=ttyS0 nilix.pkgs=a");
     }
 
     #[test]
@@ -1014,15 +1053,20 @@ entry Staged Self KG
         );
 
         // Auto-rollback respects the effective UEFI LoadOptions budget (`max_menu_bytes`)
-        // so appending `nilix.rollback_from=...` never pushes a valid entry over limit.
+        // including subsequent default component expansion (`nilix.pkgs=...`),
+        // so appending optional `nilix.rollback_from=...` never disqualifies a
+        // bootable known-good entry.
         let mut cfg = parse_boot_config(
-            b"schema 2\ndefault g0042\nknown_good g0001\nentry New\n    id g0042\n    kernel \\k1.elf\n    tries 1\nentry Stable\n    id g0001\n    kernel \\k0.elf\n    cmdline console=ttyS0 profile=secure\n",
+            b"schema 2\ndefault g0042\nknown_good g0001\ncomponent base Base\nentry New\n    id g0042\n    kernel \\k1.elf\n    tries 1\nentry Stable\n    id g0001\n    kernel \\k0.elf\n    cmdline console=ttyS0 nilix.pkgs=a\n",
         )
         .unwrap();
         let tries = BootTriesState::parse_strict(b"g0042 0\n").unwrap();
-        let rolled = apply_boot_tries_policy_with_limit(&mut cfg, &tries, 40);
+        // `console=ttyS0 nilix.pkgs=a` (26) + ` nilix.rollback_from=g0042` (26) = 52 bytes,
+        // which fits 52 bytes before component expansion, but expanding `nilix.pkgs=a` ->
+        // `nilix.pkgs=base` needs 55 bytes. Rollback must skip the optional marker.
+        let rolled = apply_boot_tries_policy_with_limit(&mut cfg, &tries, 52);
         assert_eq!(rolled.as_deref(), Some("g0042"));
         assert_eq!(cfg.default_index, 1);
-        assert_eq!(cfg.entries[1].cmdline, "console=ttyS0 profile=secure");
+        assert_eq!(cfg.entries[1].cmdline, "console=ttyS0 nilix.pkgs=a");
     }
 }

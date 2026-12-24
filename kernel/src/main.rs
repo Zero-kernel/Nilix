@@ -685,22 +685,23 @@ fn relocate_framebuffer() {
     let Some((phys, drawn)) = drivers::framebuffer::get_drawn_region() else {
         return;
     };
-    if phys
-        .checked_add(drawn as u64)
-        .is_some_and(|end| end <= 0x4000_0000)
-    {
+    if !drivers::framebuffer::needs_relocation() {
         return; // drawn through the high-half direct map already
     }
     let mapped = drawn <= FRAMEBUFFER_VIRT_SIZE
-        && unsafe {
-            mm::map_mmio(
-                x86_64::VirtAddr::new(FRAMEBUFFER_VIRT_BASE),
-                x86_64::PhysAddr::new(phys),
-                drawn,
-                &mut mm::FrameAllocator::new(),
-            )
-        }
-        .is_ok();
+        && x86_64::PhysAddr::try_new(phys)
+            .ok()
+            .is_some_and(|phys_addr| {
+                unsafe {
+                    mm::map_mmio(
+                        x86_64::VirtAddr::new(FRAMEBUFFER_VIRT_BASE),
+                        phys_addr,
+                        drawn,
+                        &mut mm::FrameAllocator::new(),
+                    )
+                }
+                .is_ok()
+            });
     if mapped {
         drivers::framebuffer::relocate(FRAMEBUFFER_VIRT_BASE, drawn);
         klog_always!("      ✓ Framebuffer mapped in the high half");
