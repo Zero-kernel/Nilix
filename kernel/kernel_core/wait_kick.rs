@@ -1804,12 +1804,23 @@ mod tests {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         register_cpu_kick(record_kick);
-        KICKED.store(0, Ordering::SeqCst);
         kicks().mark_halted(44);
-        note_ready_on(44);
-        crate::reschedule_if_needed();
+        let observed = crate::retry_hosted_contention(|| {
+            KICKED.store(0, Ordering::SeqCst);
+            let _ = kicks().take_pending(0);
+            let _ = kicks().take_published(0);
+            note_ready_on(44);
+            crate::reschedule_if_needed();
+            let got = kicked();
+            if got == 0 && has_pending_wake_kicks(cpu_local::current_cpu_id()) {
+                // Another test using a private `WaitKicks` cleared CPU 0's global
+                // `SCHED_FLAG_WAKE_KICK` before `reschedule_if_needed()`; retry.
+                return None;
+            }
+            Some(got)
+        });
         assert_eq!(
-            kicked(),
+            observed,
             bit(44),
             "the syscall-return hook sends the recorded kick"
         );
