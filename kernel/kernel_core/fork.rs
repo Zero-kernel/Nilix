@@ -50,6 +50,8 @@ pub enum ForkError {
     ProcessCreationFailed,
     /// Cgroup pids.max limit exceeded
     CgroupPidsLimitExceeded,
+    /// Per-(user_ns, uid) RLIMIT_NPROC limit exceeded (`EAGAIN`)
+    NprocLimitExceeded,
     /// Cgroup files.max limit exceeded — the child's inherited fd count
     /// would exceed the cgroup's FD budget. Mapped to EAGAIN (fork(2) must never
     /// return EMFILE), matching the pids.max behavior.
@@ -565,8 +567,9 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         parent_ns,
         parent_exe,
         parent_mm,
+        parent_nproc_admission,
     ) = {
-        let parent = parent_process.lock();
+        let mut parent = parent_process.lock();
         // N-2: Reject fork() / non-CLONE_VM clone() while a seccomp TSYNC
         // installation is in progress on this thread group so a sibling cannot
         // spawn an unfiltered child inside the install window.
@@ -586,6 +589,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         if !crate::cgroup::check_fork_allowed(check_cg) {
             return Err(ForkError::CgroupPidsLimitExceeded);
         }
+        let nproc_admission = parent.snapshot_nproc_admission();
         let root = if parent.memory_space == 0 {
             let (cr3, _) = Cr3::read();
             cr3.start_address().as_u64() as usize
@@ -609,8 +613,18 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             (child_pid_ns, child_mount_ns),
             parent.exe_path.clone(),
             Arc::clone(&parent.mm),
+            nproc_admission,
         )
     };
+
+    // Enforce per-(user_ns, uid) RLIMIT_NPROC strictly BEFORE PID allocation.
+    // The RAII charge rolls back automatically if any subsequent step fails.
+    let nproc_charge = crate::process::NprocCharge::try_acquire(
+        parent_nproc_admission.0,
+        parent_nproc_admission.1,
+        parent_nproc_admission.2,
+    )
+    .map_err(|_| ForkError::NprocLimitExceeded)?;
 
     // 创建子进程（此时未持有父进程锁，避免死锁），复用父进程 Arc 与命名空间快照
     let set_tid_slice = &clone_config.set_tid[..clone_config.set_tid_len];
@@ -627,6 +641,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         crate::process::ProcessCreateError::InvalidPid => ForkError::InvalidPid,
         _ => ForkError::ProcessCreationFailed,
     })?;
+    child_process.lock().nproc_charge = Some(nproc_charge);
 
     // PREPARE: policy, PID-namespace visibility, and scheduler placement
     // inputs are snapshotted in ONE parent PCB lock before any cgroup charge or

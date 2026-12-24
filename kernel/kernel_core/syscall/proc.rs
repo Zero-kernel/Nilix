@@ -172,6 +172,7 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
             use crate::fork::ForkError;
             match e {
                 ForkError::CgroupPidsLimitExceeded
+                | ForkError::NprocLimitExceeded
                 | ForkError::CgroupFilesLimitExceeded
                 | ForkError::MmapTransientState
                 | ForkError::CredentialBusy
@@ -1473,6 +1474,7 @@ fn sys_clone_with_extra(
                     use crate::fork::ForkError;
                     return Err(match e {
                         ForkError::CgroupPidsLimitExceeded
+                        | ForkError::NprocLimitExceeded
                         | ForkError::CgroupFilesLimitExceeded
                         | ForkError::MmapTransientState
                         | ForkError::CredentialBusy
@@ -1734,6 +1736,7 @@ fn sys_clone_with_extra(
                 use crate::fork::ForkError;
                 return Err(match e {
                     ForkError::CgroupPidsLimitExceeded
+                    | ForkError::NprocLimitExceeded
                     | ForkError::CgroupFilesLimitExceeded
                     | ForkError::MmapTransientState
                     | ForkError::CredentialBusy
@@ -2058,6 +2061,7 @@ fn sys_clone_with_extra(
                 use crate::fork::ForkError;
                 return Err(match e {
                     ForkError::CgroupPidsLimitExceeded
+                    | ForkError::NprocLimitExceeded
                     | ForkError::CgroupFilesLimitExceeded
                     | ForkError::MmapTransientState
                     | ForkError::CredentialBusy
@@ -2344,6 +2348,15 @@ fn sys_clone_with_extra(
         None
     };
 
+    // Enforce per-(user_ns, uid) RLIMIT_NPROC strictly BEFORE PID/namespace allocation.
+    let (parent_nproc_key, parent_rlim_nproc, parent_nproc_bypass) =
+        parent_arc.lock().snapshot_nproc_admission();
+    let nproc_charge = crate::process::NprocCharge::try_acquire(
+        parent_nproc_key,
+        parent_rlim_nproc,
+        parent_nproc_bypass,
+    )?;
+
     // Handle CLONE_NEWPID - create child in new PID namespace
     let thread_shared_preinstalled = (flags
         & (CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND))
@@ -2445,6 +2458,7 @@ fn sys_clone_with_extra(
         })?;
         (child_pid, child_arc, None)
     };
+    child_arc.lock().nproc_charge = Some(nproc_charge);
 
     // NEVER re-enter PROCESS_TABLE via get_process while
     // holding a published child's PCB lock — live scanners take PROCESS_TABLE then
@@ -7453,6 +7467,7 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
     validate_mapped_uid(&user_ns, uid)?;
     let mut inner_err = None;
     let mut changed = false;
+    let mut new_real_uid = None;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
         match apply_accounted_uid(creds, &user_ns, &owner, |c| {
@@ -7461,6 +7476,9 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
             Ok(true) => {
                 changed = true;
                 let new = creds.local_uids(&user_ns);
+                if new[0] != old[0] {
+                    new_real_uid = Some(new[0]);
+                }
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
@@ -7475,6 +7493,9 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
+            if let Some(ruid) = new_real_uid {
+                crate::process::transfer_current_group_nproc_on_real_uid_change(ruid);
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -7537,6 +7558,7 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
     validate_mapped_uid(&user_ns, euid)?;
     let mut inner_err = None;
     let mut changed = false;
+    let mut new_real_uid = None;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
         match apply_accounted_uid(creds, &user_ns, &owner, |c| {
@@ -7545,6 +7567,9 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
             Ok(true) => {
                 changed = true;
                 let new = creds.local_uids(&user_ns);
+                if new[0] != old[0] {
+                    new_real_uid = Some(new[0]);
+                }
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
@@ -7559,6 +7584,9 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
+            if let Some(ruid) = new_real_uid {
+                crate::process::transfer_current_group_nproc_on_real_uid_change(ruid);
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -7623,6 +7651,7 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     validate_mapped_uid(&user_ns, suid)?;
     let mut inner_err = None;
     let mut changed = false;
+    let mut new_real_uid = None;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
         match apply_accounted_uid(creds, &user_ns, &owner, |c| {
@@ -7631,6 +7660,9 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
             Ok(true) => {
                 changed = true;
                 let new = creds.local_uids(&user_ns);
+                if new[0] != old[0] {
+                    new_real_uid = Some(new[0]);
+                }
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
@@ -7645,6 +7677,9 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
+            if let Some(ruid) = new_real_uid {
+                crate::process::transfer_current_group_nproc_on_real_uid_change(ruid);
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
