@@ -645,8 +645,13 @@ pub fn init_global() -> Result<(), RngError> {
 ///
 /// `true` if CSPRNG is initialized and ready, `false` otherwise
 #[inline]
+fn has_healthy_hw_rng_source() -> bool {
+    (probe_hw_rng_caps() & (HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED)) != 0
+}
+
+#[inline]
 pub fn is_ready() -> bool {
-    RNG_INITIALIZED.load(Ordering::Acquire)
+    RNG_INITIALIZED.load(Ordering::Acquire) && has_healthy_hw_rng_source()
 }
 
 /// Fill buffer with random bytes from the per-CPU CSPRNG
@@ -730,13 +735,16 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
                     // Interim VM-clone defence: mix a fresh health-checked
                     // hardware word at the start of every request (discarding
                     // any pre-snapshot buffer) so restored snapshots diverge
-                    // immediately even without VMGENID. Fail closed if all
-                    // hardware entropy sources have been permanently disabled.
+                    // immediately even without VMGENID. Fail closed on every
+                    // chunk if all hardware entropy sources have been
+                    // permanently disabled.
                     let fresh_word = if mix_fresh {
                         match draw_fresh_hw_word_checked() {
                             Ok(w) => w,
                             Err(err) => return ChunkStatus::Err(err),
                         }
+                    } else if !has_healthy_hw_rng_source() {
+                        return ChunkStatus::Err(RngError::InsufficientEntropy);
                     } else {
                         None
                     };
@@ -795,6 +803,8 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
                     } else {
                         let fresh_word = if mix_fresh {
                             draw_fresh_hw_word_checked()?
+                        } else if !has_healthy_hw_rng_source() {
+                            return Err(RngError::InsufficientEntropy);
                         } else {
                             None
                         };
@@ -1098,7 +1108,7 @@ fn draw_fresh_hw_word_checked() -> Result<Option<u64>, RngError> {
     match draw_fresh_hw_word() {
         Ok(w) => Ok(Some(w)),
         Err(err) => {
-            if (probe_hw_rng_caps() & (HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED)) == 0 {
+            if !has_healthy_hw_rng_source() {
                 Err(err)
             } else {
                 Ok(None)
@@ -1196,7 +1206,14 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
         &mut caps,
         || {
             with_rng_irqs_disabled(|| {
-                let w = rdseed64()?;
+                let w = match rdseed64() {
+                    Ok(w) => w,
+                    // Another CPU permanently disabled RDSEED mid-fill: signal
+                    // source failure (`0`) so `fill_entropy_with_sources` wipes
+                    // any partial RDSEED prefix and restarts cleanly on RDRAND.
+                    Err(RngError::RdSeedUnsupported) => return Ok(0),
+                    Err(err) => return Err(err),
+                };
                 match accept_per_cpu_raw_word(true, w) {
                     RawWordCheck::Accepted => Ok(w),
                     RawWordCheck::Stuck => {
@@ -1209,7 +1226,11 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
         },
         || {
             with_rng_irqs_disabled(|| {
-                let w = rdrand64()?;
+                let w = match rdrand64() {
+                    Ok(w) => w,
+                    Err(RngError::RdRandUnsupported) => return Ok(0),
+                    Err(err) => return Err(err),
+                };
                 match accept_per_cpu_raw_word(false, w) {
                     RawWordCheck::Accepted => Ok(w),
                     RawWordCheck::Stuck => {
