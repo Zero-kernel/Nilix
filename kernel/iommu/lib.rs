@@ -1915,28 +1915,27 @@ pub fn drain_dma_fault_work() -> usize {
                     fault::FaultLogDecision::Suppress => {}
                 }
 
-                if outcome.needs_bme_disable && config.isolate_devices && unit.segment() == 0 {
+                if outcome.needs_bme_disable
+                    && outcome.bme_epoch != 0
+                    && config.isolate_devices
+                    && unit.segment() == 0
+                {
                     let device = PciDeviceId::new(
                         unit.segment(),
                         record.bus(),
                         record.device(),
                         record.function(),
                     );
-                    match unit.disable_bus_mastering(&device) {
-                        Ok(()) => {
-                            if outcome.bme_epoch != 0 {
-                                unit.mark_fault_bme_disabled(source_id, outcome.bme_epoch);
-                            }
-                        }
-                        Err(error) => {
-                            if log_decision != fault::FaultLogDecision::Suppress {
-                                kprintln!(
-                                    "[IOMMU] BME isolation unavailable for segment {} SID {:04x}: {:?}; retiring context",
-                                    unit.segment(),
-                                    source_id,
-                                    error
-                                );
-                            }
+                    if let Err(error) =
+                        unit.disable_quarantined_bme(source_id, outcome.bme_epoch, &device)
+                    {
+                        if log_decision != fault::FaultLogDecision::Suppress {
+                            kprintln!(
+                                "[IOMMU] BME isolation unavailable for segment {} SID {:04x}: {:?}; retiring context",
+                                unit.segment(),
+                                source_id,
+                                error
+                            );
                         }
                     }
                 }
