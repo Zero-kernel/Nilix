@@ -914,12 +914,16 @@ pub fn try_dispatch_tier0_leaf(
     // checking `verify_seqlock`, `slow_event_seq`, and `per_cpu` flags ONCE here
     // (after the tag dispatch) keeps live register pressure low (zero spills).
     if !slot.verify_seqlock()
-        || cpu_local::syscall_slow_event_seq() != slot.event_seq
+        || cpu_local::syscall_combined_event_seq(slot.tgid) != slot.event_seq
         || per_cpu
             .need_resched
             .load(core::sync::atomic::Ordering::Acquire)
         || per_cpu
             .sched_pending_flags
+            .load(core::sync::atomic::Ordering::Acquire)
+            != 0
+        || per_cpu
+            .local_fast_flags
             .load(core::sync::atomic::Ordering::Acquire)
             != 0
     {
@@ -4857,7 +4861,7 @@ fn try_dispatch_tier1_leaf(
                         {
                             Err(SyscallError::EFAULT)
                         } else if blocked_sig_seq == crate::process::blocked_signal_seq()
-                            && event_seq == crate::process::syscall_slow_event_seq()
+                            && event_seq == crate::process::syscall_combined_event_seq(tgid)
                         {
                             // No pending signals (not even blocked ones) in the system since
                             // the slot was populated: zero-lock EAGAIN fast path.
@@ -5996,7 +6000,7 @@ fn try_dispatch_tier1_leaf(
             err.as_i64()
         }
     };
-    if crate::process::syscall_slow_event_seq() != event_seq {
+    if crate::process::syscall_combined_event_seq(tgid) != event_seq {
         increment_counter(TraceCounter::SyscallEntry, 1);
         let restart_nr = if ret == SyscallError::ERESTARTNOINTR.as_i64() {
             Some((syscall_num, true))
@@ -6007,7 +6011,7 @@ fn try_dispatch_tier1_leaf(
             None
         };
         return Some(finish_syscall_tail_raw(
-            ret, false, restart_nr, None, false, event_seq,
+            ret, false, restart_nr, None, false, tgid, event_seq,
         ));
     }
     let exit_idle = (cpu_local::syscall_fast_blockers()
@@ -6022,6 +6026,7 @@ fn try_dispatch_tier1_leaf(
                 && p.sched_pending_flags
                     .load(core::sync::atomic::Ordering::Acquire)
                     == 0
+                && !p.local_periodic_tick_pending()
         });
     if !exit_idle {
         crate::scheduler_hook::reschedule_if_needed_syscall_return();
@@ -6068,8 +6073,8 @@ pub extern "C" fn syscall_dispatcher_tier1_or_full(
     if syscall_num == 15 {
         if let Some((cpu, pid)) = current_syscall_caller() {
             if let Some((rax, clean_post_seq)) = try_dispatch_rt_sigreturn_fast(cpu, pid) {
-                if let Some(post_seq) = clean_post_seq {
-                    if crate::process::syscall_slow_event_seq() == post_seq {
+                if let Some((post_tgid, post_seq)) = clean_post_seq {
+                    if crate::process::syscall_combined_event_seq(post_tgid) == post_seq {
                         if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {
                             crate::scheduler_hook::reschedule_if_needed_syscall_return();
                         }
@@ -6078,7 +6083,7 @@ pub extern "C" fn syscall_dispatcher_tier1_or_full(
                     }
                 }
                 increment_counter(TraceCounter::SyscallEntry, 1);
-                return finish_syscall_tail_raw(rax, false, None, None, false, 0);
+                return finish_syscall_tail_raw(rax, false, None, None, false, 0, 0);
             }
         }
     } else if syscall_num == 62 {
@@ -6110,6 +6115,7 @@ fn deny_missing_syscall_context(entry_proc: Option<ProcessArc>, entry_event_seq:
         None,
         entry_proc,
         false,
+        0,
         entry_event_seq,
     )
 }
@@ -6312,6 +6318,7 @@ fn syscall_dispatcher_full(
                             None,
                             None,
                             false,
+                            0,
                             entry_event_seq,
                         );
                     }
@@ -6389,6 +6396,7 @@ fn syscall_dispatcher_full(
                         None,
                         get_process(pid),
                         false,
+                        0,
                         entry_event_seq,
                     );
                 }
@@ -6403,6 +6411,7 @@ fn syscall_dispatcher_full(
                         Some((syscall_num, false)),
                         get_process(pid),
                         false,
+                        0,
                         entry_event_seq,
                     );
                 }
@@ -6428,6 +6437,7 @@ fn syscall_dispatcher_full(
                 None,
                 entry_proc,
                 false,
+                0,
                 entry_event_seq,
             );
         }
@@ -6445,7 +6455,15 @@ fn syscall_dispatcher_full(
                 );
             }
             let ret = -(e as i64);
-            return finish_syscall_tail_raw(ret, false, None, entry_proc, false, entry_event_seq);
+            return finish_syscall_tail_raw(
+                ret,
+                false,
+                None,
+                entry_proc,
+                false,
+                0,
+                entry_event_seq,
+            );
         }
         seccomp::SeccompAction::Log => {
             // Log the violation but continue
@@ -6497,6 +6515,7 @@ fn syscall_dispatcher_full(
                     None,
                     entry_proc,
                     false,
+                    0,
                     entry_event_seq,
                 );
             }
@@ -6506,7 +6525,15 @@ fn syscall_dispatcher_full(
             let errno = lsm_error_to_syscall(err);
             let ret = errno.as_i64();
             let _ = lsm::hook_syscall_exit(&ctx, ret as isize);
-            return finish_syscall_tail_raw(ret, false, None, entry_proc, false, entry_event_seq);
+            return finish_syscall_tail_raw(
+                ret,
+                false,
+                None,
+                entry_proc,
+                false,
+                0,
+                entry_event_seq,
+            );
         }
         Some(ctx)
     } else {
@@ -7790,6 +7817,7 @@ fn finish_syscall(
         restart_nr,
         entry_proc,
         fast_clean_tail && dispatched && !voluntary_yield,
+        audit_pid as u64,
         entry_event_seq,
     )
 }
@@ -7846,6 +7874,7 @@ fn finish_syscall_tail(
     restart_nr: Option<(u64, bool)>,
     entry_proc: Option<ProcessArc>,
     fast_clean_tail: bool,
+    entry_tgid: u64,
     entry_event_seq: u64,
 ) -> i64 {
     // Compute the syscall's return value (→ RAX). Captured here because signal
@@ -7862,6 +7891,7 @@ fn finish_syscall_tail(
         restart_nr,
         entry_proc,
         fast_clean_tail,
+        entry_tgid,
         entry_event_seq,
     )
 }
@@ -7876,11 +7906,12 @@ fn finish_syscall_tail_raw(
     mut restart_nr: Option<(u64, bool)>,
     mut entry_proc: Option<ProcessArc>,
     fast_clean_tail: bool,
+    entry_tgid: u64,
     entry_event_seq: u64,
 ) -> i64 {
     if fast_clean_tail
         && ret_val != SyscallError::ERESTARTNOINTR.as_i64()
-        && crate::process::syscall_slow_event_seq() == entry_event_seq
+        && crate::process::syscall_combined_event_seq(entry_tgid) == entry_event_seq
     {
         drop(entry_proc);
         if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {
