@@ -2129,13 +2129,15 @@ impl CpuQuotaState {
         self.has_finite_limit.load(Ordering::Acquire)
     }
 
-    /// Clear any active quota registration on cgroup deletion.
+    /// Clear any active quota registration on cgroup deletion, finalizing any
+    /// in-progress throttle interval first so concurrent `cpu.stat` readers
+    /// never observe `throttled_usec` decrease.
     fn clear_on_delete(&self) {
+        let now_ns = crate::get_ticks().saturating_mul(1_000_000);
         with_quota_irq_lock(|| {
             let mut inner = self.inner.lock();
             inner.configured_max_ns = None;
-            inner.throttled_until_ns = 0;
-            inner.throttled_start_ns = 0;
+            inner.finalize_throttle_segment(now_ns);
             inner.throttled_in_period = false;
             self.cached_throttled_until_ns.store(0, Ordering::Release);
             if self.has_finite_limit.swap(false, Ordering::AcqRel) {

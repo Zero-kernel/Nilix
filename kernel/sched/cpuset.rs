@@ -214,14 +214,49 @@ fn bump_cpuset_generation() {
 ///
 /// Updates every slot in place with a single atomic store so live cpusets never
 /// transiently publish `0` to concurrent lock-free scheduler admission checks.
-fn sync_fast_mask_cache_locked(registry: &CpusetRegistry) {
-    for (idx, slot) in CPUSET_FAST_MASK_CACHE.iter().enumerate() {
-        let mask = registry
-            .sets
-            .get(&CpusetId(idx as u32))
-            .map(|node| node.effective_cpus())
-            .unwrap_or(0);
-        slot.store(mask, Ordering::Release);
+/// When `narrowing` is `true`, updates descendants strictly before ancestors
+/// (highest depth down to 0) so lock-free readers never observe a narrowed
+/// parent alongside a still-wider child; when widening, updates ancestors
+/// before descendants.
+fn sync_fast_mask_cache_locked(registry: &CpusetRegistry, narrowing: bool) {
+    let mut depths = [0u8; CPUSET_FAST_CACHE_SLOTS];
+    let mut masks = [0u64; CPUSET_FAST_CACHE_SLOTS];
+    let mut max_depth = 0u8;
+    for idx in 0..CPUSET_FAST_CACHE_SLOTS {
+        if let Some(node) = registry.sets.get(&CpusetId(idx as u32)) {
+            depths[idx] = node.depth;
+            masks[idx] = node.effective_cpus();
+            if node.depth > max_depth {
+                max_depth = node.depth;
+            }
+        }
+    }
+    if narrowing {
+        for depth in (0..=max_depth).rev() {
+            for idx in 0..CPUSET_FAST_CACHE_SLOTS {
+                if masks[idx] != 0 && depths[idx] == depth {
+                    CPUSET_FAST_MASK_CACHE[idx].store(masks[idx], Ordering::Release);
+                }
+            }
+        }
+        for idx in 0..CPUSET_FAST_CACHE_SLOTS {
+            if masks[idx] == 0 {
+                CPUSET_FAST_MASK_CACHE[idx].store(0, Ordering::Release);
+            }
+        }
+    } else {
+        for depth in 0..=max_depth {
+            for idx in 0..CPUSET_FAST_CACHE_SLOTS {
+                if masks[idx] != 0 && depths[idx] == depth {
+                    CPUSET_FAST_MASK_CACHE[idx].store(masks[idx], Ordering::Release);
+                }
+            }
+        }
+        for idx in 0..CPUSET_FAST_CACHE_SLOTS {
+            if masks[idx] == 0 {
+                CPUSET_FAST_MASK_CACHE[idx].store(0, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -241,7 +276,7 @@ pub fn init() {
     // Initialize registry with root
     let mut registry = CpusetRegistry::new();
     registry.sets.insert(CpusetId::ROOT, root);
-    sync_fast_mask_cache_locked(&registry);
+    sync_fast_mask_cache_locked(&registry, false);
     *CPUSET_REGISTRY.write() = Some(registry);
     ROOT_CPUSET_MASK.store(online_mask, Ordering::Release);
     CPUSET_INITIALIZED.store(true, Ordering::Release);
@@ -522,10 +557,18 @@ pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(
         }
 
         cpuset.set_cpus(cpus);
-        if id == CpusetId::ROOT {
-            ROOT_CPUSET_MASK.store(cpus, Ordering::Release);
+        let narrowing = removed != 0;
+        if narrowing {
+            sync_fast_mask_cache_locked(registry, true);
+            if id == CpusetId::ROOT {
+                ROOT_CPUSET_MASK.store(cpus, Ordering::Release);
+            }
+        } else {
+            if id == CpusetId::ROOT {
+                ROOT_CPUSET_MASK.store(cpus, Ordering::Release);
+            }
+            sync_fast_mask_cache_locked(registry, false);
         }
-        sync_fast_mask_cache_locked(registry);
         bump_cpuset_generation();
         removed
     };
