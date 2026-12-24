@@ -1895,7 +1895,8 @@ pub fn drain_dma_fault_work() -> usize {
                 let newly_quarantined =
                     outcome.disposition == vtd::QuarantineDisposition::NewlyQuarantined;
                 let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
-                match fault::decide_fault_log(unit_index, source_id, newly_quarantined) {
+                let log_decision = fault::decide_fault_log(unit_index, source_id, newly_quarantined);
+                match log_decision {
                     fault::FaultLogDecision::EmitFull => {
                         log_captured_fault(&record, unit_index, config);
                     }
@@ -1922,14 +1923,20 @@ pub fn drain_dma_fault_work() -> usize {
                         record.function(),
                     );
                     match unit.disable_bus_mastering(&device) {
-                        Ok(()) => unit.mark_fault_bme_disabled(source_id),
+                        Ok(()) => {
+                            if outcome.bme_epoch != 0 {
+                                unit.mark_fault_bme_disabled(source_id, outcome.bme_epoch);
+                            }
+                        }
                         Err(error) => {
-                            kprintln!(
-                                "[IOMMU] BME isolation unavailable for segment {} SID {:04x}: {:?}; retiring context",
-                                unit.segment(),
-                                source_id,
-                                error
-                            );
+                            if log_decision != fault::FaultLogDecision::Suppress {
+                                kprintln!(
+                                    "[IOMMU] BME isolation unavailable for segment {} SID {:04x}: {:?}; retiring context",
+                                    unit.segment(),
+                                    source_id,
+                                    error
+                                );
+                            }
                         }
                     }
                 }

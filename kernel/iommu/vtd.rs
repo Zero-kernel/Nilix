@@ -718,10 +718,14 @@ struct AttachmentRecord {
     /// Pending quarantine cache invalidation that failed on an earlier pass
     /// and must be retried until hardware acknowledges it.
     pending_quarantine_inv: QuarantineInvalidation,
-    /// Set when `detach_device` clears a quarantine `FPD=1` (`hi=0, did=0`)
-    /// entry so retries after an invalidation timeout still flush `DID=0`.
+    /// Set when `attach_device` or `detach_device` must retire a quarantine
+    /// `FPD=1` (`hi=0, did=0`) entry so retries after an invalidation timeout
+    /// still flush `DID=0`.
     fpd_flush_pending: bool,
-    /// True once PCI Bus Master Enable has been disabled for this SID.
+    /// Monotonic attachment generation tagging BME-disable completion so a
+    /// concurrent detach+reattach cannot inherit a stale BME mark.
+    bme_epoch: u64,
+    /// True once PCI Bus Master Enable has been disabled for this epoch.
     bme_disabled: bool,
 }
 
@@ -731,6 +735,7 @@ const MAX_QUARANTINED_UNATTACHED_SIDS: usize = 64;
 struct UnattachedQuarantineEntry {
     source_id: u16,
     pending_inv: QuarantineInvalidation,
+    bme_epoch: u64,
     bme_disabled: bool,
 }
 
@@ -742,9 +747,16 @@ struct AttachmentRegistry {
     quarantined_unattached_sids:
         [Option<UnattachedQuarantineEntry>; MAX_QUARANTINED_UNATTACHED_SIDS],
     quarantined_unattached_cursor: usize,
+    /// Sticky once more than 64 distinct unattached SIDs have been quarantined,
+    /// preventing round-robin eviction from re-classifying evicted SIDs as
+    /// `NewlyQuarantined` and bypassing the fault log rate limiter.
+    unattached_overflow_seen: bool,
     /// Aggregated pending invalidation from any evicted unattached slot so a
     /// failed invalidation is never dropped on 64-slot overflow.
     overflow_quarantine_inv: QuarantineInvalidation,
+    /// Monotonic epoch counter for `AttachmentRecord`/`UnattachedQuarantineEntry`
+    /// BME-disable tracking (starts at 1; 0 is reserved for unmatched fallback).
+    next_bme_epoch: u64,
     /// True only while software can prove that every hardware-present context
     /// was published in `records`. Once lost, completeness is never restored by
     /// opportunistically discovering or detaching one context.
@@ -757,9 +769,17 @@ impl AttachmentRegistry {
             records: AdmittedMap::new(HeapClass::Device),
             quarantined_unattached_sids: [None; MAX_QUARANTINED_UNATTACHED_SIDS],
             quarantined_unattached_cursor: 0,
+            unattached_overflow_seen: false,
             overflow_quarantine_inv: QuarantineInvalidation::None,
+            next_bme_epoch: 1,
             complete: true,
         }
+    }
+
+    fn alloc_bme_epoch(&mut self) -> u64 {
+        let epoch = self.next_bme_epoch;
+        self.next_bme_epoch = self.next_bme_epoch.wrapping_add(1).max(1);
+        epoch
     }
 
     fn mark_incomplete(&mut self) {
@@ -779,7 +799,7 @@ impl AttachmentRegistry {
         source_id: u16,
         pending_inv: QuarantineInvalidation,
         bme_disabled: bool,
-    ) {
+    ) -> u64 {
         if let Some(slot) = self
             .quarantined_unattached_sids
             .iter_mut()
@@ -788,11 +808,13 @@ impl AttachmentRegistry {
         {
             slot.pending_inv = pending_inv;
             slot.bme_disabled = bme_disabled;
-            return;
+            return slot.bme_epoch;
         }
+        let bme_epoch = self.alloc_bme_epoch();
         let entry = UnattachedQuarantineEntry {
             source_id,
             pending_inv,
+            bme_epoch,
             bme_disabled,
         };
         if let Some(slot) = self
@@ -801,8 +823,9 @@ impl AttachmentRegistry {
             .find(|slot| slot.is_none())
         {
             *slot = Some(entry);
-            return;
+            return bme_epoch;
         }
+        self.unattached_overflow_seen = true;
         let idx = self.quarantined_unattached_cursor % MAX_QUARANTINED_UNATTACHED_SIDS;
         if let Some(evicted) = self.quarantined_unattached_sids[idx] {
             self.overflow_quarantine_inv =
@@ -810,6 +833,7 @@ impl AttachmentRegistry {
         }
         self.quarantined_unattached_sids[idx] = Some(entry);
         self.quarantined_unattached_cursor = (idx + 1) % MAX_QUARANTINED_UNATTACHED_SIDS;
+        bme_epoch
     }
 
     fn clear_unattached_quarantined(&mut self, source_id: u16) -> bool {
@@ -860,15 +884,20 @@ impl AttachmentRegistry {
         }
     }
 
-    fn mark_bme_disabled(&mut self, source_id: u16) {
+    fn mark_bme_disabled(&mut self, source_id: u16, expected_epoch: u64) {
+        if expected_epoch == 0 {
+            return;
+        }
         if let Some(record) = self.records.get_mut(&source_id) {
-            record.bme_disabled = true;
+            if record.bme_epoch == expected_epoch {
+                record.bme_disabled = true;
+            }
         }
         if let Some(slot) = self
             .quarantined_unattached_sids
             .iter_mut()
             .flatten()
-            .find(|e| e.source_id == source_id)
+            .find(|e| e.source_id == source_id && e.bme_epoch == expected_epoch)
         {
             slot.bme_disabled = true;
         }
@@ -888,6 +917,7 @@ pub(crate) enum QuarantineDisposition {
 pub(crate) struct QuarantineSourceOutcome {
     pub(crate) disposition: QuarantineDisposition,
     pub(crate) needs_bme_disable: bool,
+    pub(crate) bme_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -932,6 +962,7 @@ struct QuarantinePlan {
     invalidation: QuarantineInvalidation,
     ownership_mismatch: bool,
     needs_bme_disable: bool,
+    bme_epoch: u64,
 }
 
 /// Rewrite one context entry to `P=0, FPD=1` (`ContextEntry::quarantined()`).
@@ -1008,6 +1039,7 @@ fn plan_fault_quarantine(
             };
         let invalidation = merge_quarantine_invalidation(record.pending_quarantine_inv, step_inv);
         record.pending_quarantine_inv = invalidation;
+        let bme_epoch = record.bme_epoch;
         if ownership_mismatch {
             registry.mark_incomplete();
         }
@@ -1022,6 +1054,7 @@ fn plan_fault_quarantine(
             invalidation,
             ownership_mismatch,
             needs_bme_disable,
+            bme_epoch,
         };
     }
 
@@ -1030,7 +1063,7 @@ fn plan_fault_quarantine(
         // A hardware context was present without a matching software record:
         // genuine ownership mismatch -> fail closed and mark incomplete.
         registry.mark_incomplete();
-        registry.upsert_unattached_quarantined(
+        let bme_epoch = registry.upsert_unattached_quarantined(
             source_id,
             QuarantineInvalidation::GlobalBoth,
             false,
@@ -1040,13 +1073,15 @@ fn plan_fault_quarantine(
             invalidation: QuarantineInvalidation::GlobalBoth,
             ownership_mismatch: true,
             needs_bme_disable: true,
+            bme_epoch,
         };
     }
 
     // Neither a software record nor a present hardware context exists:
     // consistent unattached state — preserve `registry.complete`.
     let existing = registry.find_unattached_quarantined(source_id);
-    let already_quarantined = existing.is_some() || outcome.already_fpd_silent;
+    let already_quarantined =
+        existing.is_some() || outcome.already_fpd_silent || registry.unattached_overflow_seen;
     let prev_inv = existing.map_or(QuarantineInvalidation::None, |e| e.pending_inv);
     let prev_bme_disabled = existing.is_some_and(|e| e.bme_disabled);
     let step_inv = if outcome.fpd_written {
@@ -1058,7 +1093,8 @@ fn plan_fault_quarantine(
         merge_quarantine_invalidation(prev_inv, registry.overflow_quarantine_inv),
         step_inv,
     );
-    registry.upsert_unattached_quarantined(source_id, invalidation, prev_bme_disabled);
+    let bme_epoch =
+        registry.upsert_unattached_quarantined(source_id, invalidation, prev_bme_disabled);
     QuarantinePlan {
         disposition: if already_quarantined {
             QuarantineDisposition::AlreadyQuarantined
@@ -1068,6 +1104,7 @@ fn plan_fault_quarantine(
         invalidation,
         ownership_mismatch: false,
         needs_bme_disable: !prev_bme_disabled,
+        bme_epoch,
     }
 }
 
@@ -2572,6 +2609,7 @@ impl VtdUnit {
             if devices.records.contains_key(&source_id) {
                 return Err(IommuError::DeviceAlreadyAttached);
             }
+            let bme_epoch = devices.alloc_bme_epoch();
             let recorded = devices
                 .records
                 .insert_unique_reserved(
@@ -2582,6 +2620,7 @@ impl VtdUnit {
                         state: AttachmentState::Poisoned(ContextDisposition::PresentOrUnknown),
                         pending_quarantine_inv: QuarantineInvalidation::None,
                         fpd_flush_pending: false,
+                        bme_epoch,
                         bme_disabled: false,
                     },
                 )
@@ -2696,6 +2735,7 @@ impl VtdUnit {
             if devices.records.contains_key(&source_id) {
                 return Err(IommuError::DeviceAlreadyAttached);
             }
+            let bme_epoch = devices.alloc_bme_epoch();
             if devices
                 .records
                 .insert_unique_reserved(
@@ -2706,6 +2746,7 @@ impl VtdUnit {
                         state: AttachmentState::Preparing,
                         pending_quarantine_inv: QuarantineInvalidation::None,
                         fpd_flush_pending: false,
+                        bme_epoch,
                         bme_disabled: false,
                     },
                 )
@@ -2737,7 +2778,18 @@ impl VtdUnit {
         if (had_fpd || was_unattached_quarantined) && domain.id() != 0 {
             // Prior quarantine wrote `P=0, FPD=1` with `hi=0 (DID=0)`; retire
             // any cached `DID=0` entry on Caching-Mode hardware as well.
+            // Persist `fpd_flush_pending` on failure so subsequent detach still
+            // retires the cached `DID=0` quarantine entry even though the context
+            // is now present.
             let fpd_res = self.invalidate_context_device_raw(0, device);
+            if fpd_res.is_err() {
+                let mut devices = self.attached_devices.lock();
+                if let Some(record) = devices.records.get_mut(&source_id) {
+                    if record.domain_id == domain.id() {
+                        record.fpd_flush_pending = true;
+                    }
+                }
+            }
             context_result = context_result.and(fpd_res);
         }
         let iotlb_result = self.invalidate_iotlb_domain_raw(domain.id());
@@ -2785,7 +2837,7 @@ impl VtdUnit {
         // Allocation-free transition into a state that remains visible to
         // concurrent map/unmap scans. A prior ClearedNeedsFlush state is a
         // retry: skip table mutation and only repeat cache retirement.
-        let (previous_state, context_already_cleared, mut need_fpd_flush) = {
+        let (previous_state, context_already_cleared, mut need_fpd_flush, pending_q_inv) = {
             let mut devices = self.attached_devices.lock();
             let record = devices
                 .records
@@ -2798,7 +2850,12 @@ impl VtdUnit {
             let (next, already_cleared) =
                 begin_detach_state(previous).ok_or(IommuError::HardwareInitFailed)?;
             record.state = next;
-            (previous, already_cleared, record.fpd_flush_pending)
+            (
+                previous,
+                already_cleared,
+                record.fpd_flush_pending,
+                record.pending_quarantine_inv,
+            )
         };
 
         // Disable bus mastering BEFORE clearing the context entry
@@ -2904,7 +2961,8 @@ impl VtdUnit {
 
         // Cache commands are retryable after a prior timeout once the command
         // register becomes idle. Run both and retain ClearedNeedsFlush on any
-        // ambiguous acknowledgement.
+        // ambiguous acknowledgement, including any wider quarantine invalidation
+        // that previously failed (such as GlobalBoth after ownership mismatch).
         let mut context_result = self.invalidate_context_device_raw(domain_id, device);
         if need_fpd_flush && domain_id != 0 {
             // Quarantine wrote `hi = 0` (`did = 0`) with `FPD = 1`; retire any
@@ -2913,7 +2971,24 @@ impl VtdUnit {
             let fpd_res = self.invalidate_context_device_raw(0, device);
             context_result = context_result.and(fpd_res);
         }
-        let iotlb_result = self.invalidate_iotlb_domain_raw(domain_id);
+        let mut iotlb_result = self.invalidate_iotlb_domain_raw(domain_id);
+        match pending_q_inv {
+            QuarantineInvalidation::None => {}
+            QuarantineInvalidation::ContextGlobalOnly => {
+                context_result = context_result.and(self.invalidate_context_global_raw());
+            }
+            QuarantineInvalidation::DeviceContextAndGlobalIotlb(q_did) => {
+                if q_did != domain_id {
+                    context_result =
+                        context_result.and(self.invalidate_context_device_raw(q_did, device));
+                }
+                iotlb_result = iotlb_result.and(self.invalidate_iotlb_global_raw());
+            }
+            QuarantineInvalidation::GlobalBoth => {
+                context_result = context_result.and(self.invalidate_context_global_raw());
+                iotlb_result = iotlb_result.and(self.invalidate_iotlb_global_raw());
+            }
+        }
         if let Some(AttachmentState::Poisoned(disposition)) =
             detach_completion_state(context_result.is_ok(), iotlb_result.is_ok())
         {
@@ -3093,9 +3168,12 @@ impl VtdUnit {
         Ok(())
     }
 
-    /// Record that PCI Bus Master Enable has been disabled for `source_id`.
-    pub(crate) fn mark_fault_bme_disabled(&self, source_id: u16) {
-        self.attached_devices.lock().mark_bme_disabled(source_id);
+    /// Record that PCI Bus Master Enable has been disabled for `source_id` at
+    /// `expected_epoch`. Stale completions after detach+reattach are ignored.
+    pub(crate) fn mark_fault_bme_disabled(&self, source_id: u16, expected_epoch: u64) {
+        self.attached_devices
+            .lock()
+            .mark_bme_disabled(source_id, expected_epoch);
     }
 
     /// Process-context containment for one durable fault SID. Writes `P=0, FPD=1`
@@ -3144,9 +3222,11 @@ impl VtdUnit {
                 } else {
                     self.cache_poisoned.store(true, Ordering::Release);
                 }
+                let bme_epoch = registry.records.get(&source_id).map_or(0, |r| r.bme_epoch);
                 return retirement.map(|()| QuarantineSourceOutcome {
                     disposition: QuarantineDisposition::NewlyQuarantined,
                     needs_bme_disable: true,
+                    bme_epoch,
                 });
             }
         };
@@ -3170,6 +3250,7 @@ impl VtdUnit {
         result.map(|()| QuarantineSourceOutcome {
             disposition: plan.disposition,
             needs_bme_disable: plan.needs_bme_disable,
+            bme_epoch: plan.bme_epoch,
         })
     }
 
@@ -4011,6 +4092,7 @@ mod tests {
                 state: AttachmentState::Preparing,
                 pending_quarantine_inv: QuarantineInvalidation::None,
                 fpd_flush_pending: false,
+                bme_epoch: 1,
                 bme_disabled: false,
             },
             AttachmentRecord {
@@ -4019,6 +4101,7 @@ mod tests {
                 state: AttachmentState::DetachingPresent,
                 pending_quarantine_inv: QuarantineInvalidation::None,
                 fpd_flush_pending: false,
+                bme_epoch: 2,
                 bme_disabled: false,
             },
             AttachmentRecord {
@@ -4027,6 +4110,7 @@ mod tests {
                 state: AttachmentState::Poisoned(ContextDisposition::ClearedNeedsFlush),
                 pending_quarantine_inv: QuarantineInvalidation::None,
                 fpd_flush_pending: false,
+                bme_epoch: 3,
                 bme_disabled: false,
             },
         ];
@@ -4391,6 +4475,7 @@ mod tests {
                 state: AttachmentState::Live,
                 pending_quarantine_inv: QuarantineInvalidation::None,
                 fpd_flush_pending: false,
+                bme_epoch: 1,
                 bme_disabled: false,
             },
         );
@@ -4425,9 +4510,15 @@ mod tests {
             QuarantineInvalidation::DeviceContextAndGlobalIotlb(domain_id)
         );
         assert!(retry_plan.needs_bme_disable);
-        // Acknowledge invalidation and BME disable.
+        // Acknowledge invalidation and verify stale BME epoch is ignored before
+        // acknowledging with the matching epoch.
         registry.complete_quarantine_invalidation(sid, retry_plan.invalidation);
-        registry.mark_bme_disabled(sid);
+        registry.mark_bme_disabled(sid, retry_plan.bme_epoch.wrapping_add(1));
+        assert!(
+            !registry.records.get(&sid).unwrap().bme_disabled,
+            "stale BME epoch must not mark a replacement attachment disabled"
+        );
+        registry.mark_bme_disabled(sid, retry_plan.bme_epoch);
         assert_eq!(
             rl.decide(
                 0,
@@ -4489,6 +4580,7 @@ mod tests {
                 state: AttachmentState::Live,
                 pending_quarantine_inv: QuarantineInvalidation::None,
                 fpd_flush_pending: false,
+                bme_epoch: 1,
                 bme_disabled: false,
             },
         );
@@ -4520,6 +4612,24 @@ mod tests {
         assert_eq!(plan2.disposition, QuarantineDisposition::AlreadyQuarantined);
         assert_eq!(plan2.invalidation, QuarantineInvalidation::None);
         assert!(registry.complete);
+
+        // Cycling 65+ distinct unattached SIDs without FPD hardware support
+        // triggers sticky overflow classification so evicted SIDs never keep
+        // re-entering NewlyQuarantined and bypassing rate limiting.
+        let no_fpd_outcome = QuarantinedContextOutcome {
+            prev_domain: None,
+            fpd_written: false,
+            already_fpd_silent: false,
+        };
+        for idx in 0..=MAX_QUARANTINED_UNATTACHED_SIDS {
+            let sid = 0x1000u16.wrapping_add(idx as u16);
+            let _ = plan_fault_quarantine(&mut registry, sid, no_fpd_outcome);
+        }
+        let repeat_evicted = plan_fault_quarantine(&mut registry, 0x1000, no_fpd_outcome);
+        assert_eq!(
+            repeat_evicted.disposition,
+            QuarantineDisposition::AlreadyQuarantined
+        );
     }
 
     #[test]
