@@ -3494,13 +3494,31 @@ static PER_CPU_AUDIT_FALLBACK_EVENTS: [PerCpuAuditEvents<FALLBACK_AUDIT_BATCH>;
     MAX_AUDIT_CPUS - FAST_AUDIT_CPUS] =
     [const { PerCpuAuditEvents::new() }; MAX_AUDIT_CPUS - FAST_AUDIT_CPUS];
 
+/// Maximum staged events hashed in a single IRQ-off `AUDIT_RING` critical
+/// section on the foreground emit path (`<= ~0.5 ms` even on scalar SHA-256),
+/// ensuring timers, watchdogs, and TLB shootdown IPIs are never starved when
+/// multiple CPUs have full per-CPU staging rings.
+const EMIT_DRAIN_QUANTUM: usize = 128;
+
+#[cfg(test)]
+static TEST_CURRENT_AUDIT_CPU: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_MAX_EMIT_IRQ_OFF_DRAIN: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
 #[inline]
 fn current_audit_cpu() -> usize {
     #[cfg(target_os = "none")]
     {
         cpu_local::current_cpu_id()
     }
-    #[cfg(not(target_os = "none"))]
+    #[cfg(all(not(target_os = "none"), test))]
+    {
+        TEST_CURRENT_AUDIT_CPU.load(Ordering::Relaxed)
+    }
+    #[cfg(all(not(target_os = "none"), not(test)))]
     {
         0
     }
@@ -3554,6 +3572,7 @@ fn drain_all_per_cpu_with_token_bounded(
         let mut cur = meta.head.load(Ordering::Relaxed);
         let mut used_sha_ni = false;
         let mut committed = 0usize;
+        let mut hit_cutoff = false;
         let mut preser = PreSerializedKeyedEvent::new_reusable();
         let mut sw_scratch: Option<kernel_crypto::sha256::SwHmacBatchScratch> = None;
         while cur != observed_tail && committed < max_events {
@@ -3570,6 +3589,7 @@ fn drain_all_per_cpu_with_token_bounded(
             // above. `AUDIT_RING` guarantees a single consumer.
             let ev = unsafe { (*ring_ptr.add(cur & mask)).assume_init_ref() };
             if ev.accept_seq >= cutoff_seq {
+                hit_cutoff = true;
                 break;
             }
             if ring.push_staged_in_session(ev, &mut preser, token, sha_scratch, &mut sw_scratch) {
@@ -3584,8 +3604,9 @@ fn drain_all_per_cpu_with_token_bounded(
         if committed > 0 {
             meta.head.store(cur, Ordering::Release);
         }
-        let drained_to_tail = cur == observed_tail;
-        if drained_to_tail && clear_if_empty {
+        let queue_empty = cur == observed_tail;
+        let drained_to_cutoff = queue_empty || hit_cutoff;
+        if queue_empty && clear_if_empty {
             if meta
                 .prod_state
                 .compare_exchange(
@@ -3601,7 +3622,7 @@ fn drain_all_per_cpu_with_token_bounded(
                     .store((cur << 2) | AUDIT_TAG_UNMARKED, Ordering::Release);
             }
         }
-        return (used_sha_ni, committed, drained_to_tail);
+        return (used_sha_ni, committed, drained_to_cutoff);
     }
 
     // Zero-copy in-place multi-CPU k-way merge: `AUDIT_RING` guarantees a
@@ -3756,13 +3777,180 @@ fn drain_all_per_cpu_with_token_bounded(
     (used_sha_ni, total_committed, drained_to_tail)
 }
 
-#[inline]
-fn drain_all_per_cpu_with_token(
-    ring: &mut AuditRing,
-    token: Option<&kernel_crypto::sha256::ShaNiBatchToken<'_>>,
-    sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
-) -> bool {
-    drain_all_per_cpu_with_token_bounded(ring, token, sha_scratch, usize::MAX, true).0
+/// Drain staged per-CPU audit events in bounded `EMIT_DRAIN_QUANTUM` IRQ-off
+/// quantums (releasing `AUDIT_RING` and re-enabling interrupts between
+/// quantums), retrying `try_stage` after each quantum until the caller's own
+/// per-CPU ring has free space or all pending staged events are drained.
+fn drain_until_staged_bounded<F>(mut try_stage: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    const MAX_RELIEF_QUANTUMS: usize = 8192;
+    const MAX_CONTEND_SPINS: usize = 64;
+    let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
+    let mut used_sha_ni_any = false;
+    let mut staged = false;
+    let mut contend_spins = 0usize;
+
+    for _ in 0..MAX_RELIEF_QUANTUMS {
+        let step = without_interrupts_if_bare_metal(|| {
+            let Some(mut ring) = AUDIT_RING.0.try_lock() else {
+                return None;
+            };
+            let res = if let Some(ref mut r) = *ring {
+                drain_all_per_cpu_locked_bounded_ex(r, &mut sha_scratch, EMIT_DRAIN_QUANTUM, true)
+            } else {
+                (false, 0, true)
+            };
+            Some(res)
+        });
+
+        match step {
+            Some((used, committed, drained_to_cutoff)) => {
+                contend_spins = 0;
+                if used {
+                    used_sha_ni_any = true;
+                }
+                #[cfg(test)]
+                TEST_MAX_EMIT_IRQ_OFF_DRAIN.fetch_max(committed, Ordering::Relaxed);
+                if try_stage() {
+                    staged = true;
+                    break;
+                }
+                if drained_to_cutoff || committed == 0 {
+                    break;
+                }
+            }
+            None => {
+                core::hint::spin_loop();
+                if try_stage() {
+                    staged = true;
+                    break;
+                }
+                contend_spins += 1;
+                if contend_spins >= MAX_CONTEND_SPINS {
+                    let (used, committed, drained_to_cutoff) =
+                        without_interrupts_if_bare_metal(|| {
+                            let mut ring = AUDIT_RING.lock();
+                            if let Some(ref mut r) = *ring {
+                                drain_all_per_cpu_locked_bounded_ex(
+                                    r,
+                                    &mut sha_scratch,
+                                    EMIT_DRAIN_QUANTUM,
+                                    true,
+                                )
+                            } else {
+                                (false, 0, true)
+                            }
+                        });
+                    contend_spins = 0;
+                    if used {
+                        used_sha_ni_any = true;
+                    }
+                    #[cfg(test)]
+                    TEST_MAX_EMIT_IRQ_OFF_DRAIN.fetch_max(committed, Ordering::Relaxed);
+                    if try_stage() {
+                        staged = true;
+                        break;
+                    }
+                    if drained_to_cutoff || committed == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if used_sha_ni_any {
+        kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
+    }
+    staged
+}
+
+/// Commit a single pre-serialized event directly into `AUDIT_RING` after
+/// draining prior staged per-CPU events strictly in bounded `EMIT_DRAIN_QUANTUM`
+/// IRQ-off quantums (never an unbounded `usize::MAX` drain with IRQs off).
+fn commit_event_bounded(
+    event: AuditEvent,
+    preser: &mut PreSerializedKeyedEvent,
+) -> Result<(), AuditError> {
+    let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
+    let mut used_sha_ni_any = pre_drain_staged_bounded(&mut sha_scratch);
+    let mut pending_event = Some(event);
+
+    let result = loop {
+        let (done, used, committed) = without_interrupts_if_bare_metal(|| {
+            let mut ring = AUDIT_RING.lock();
+            if let Some(ref mut r) = *ring {
+                if r.hmac_key.is_set() {
+                    // SAFETY: Executing under `without_interrupts_if_bare_metal`
+                    // holding `AUDIT_RING`. The callback only drains at most
+                    // `EMIT_DRAIN_QUANTUM` leaf per-CPU slots and computes
+                    // in-memory HMACs without re-enabling IRQs, rescheduling,
+                    // migrating CPUs, or mutating `CR0.TS`/`CR0.EM`.
+                    unsafe {
+                        kernel_crypto::sha256::with_sha_ni_batch_irqs_disabled(|token| {
+                            let (mut u, committed, drained_to_cutoff) =
+                                drain_all_per_cpu_with_token_bounded(
+                                    r,
+                                    token,
+                                    &mut sha_scratch,
+                                    EMIT_DRAIN_QUANTUM,
+                                    true,
+                                );
+                            if drained_to_cutoff {
+                                let ev = pending_event.take().expect("audit event pending");
+                                if r.push_preserialized_in_session(
+                                    ev,
+                                    preser,
+                                    token,
+                                    &mut sha_scratch,
+                                ) {
+                                    u = true;
+                                }
+                                (Some(Ok(())), u, committed)
+                            } else {
+                                (None, u, committed)
+                            }
+                        })
+                    }
+                } else {
+                    let (_, committed, drained_to_cutoff) = drain_all_per_cpu_with_token_bounded(
+                        r,
+                        None,
+                        &mut sha_scratch,
+                        EMIT_DRAIN_QUANTUM,
+                        true,
+                    );
+                    if drained_to_cutoff {
+                        let ev = pending_event.take().expect("audit event pending");
+                        let _ = r.push_preserialized_in_session(ev, preser, None, &mut sha_scratch);
+                        (Some(Ok(())), false, committed)
+                    } else {
+                        (None, false, committed)
+                    }
+                }
+            } else {
+                (Some(Err(AuditError::Uninitialized)), false, 0)
+            }
+        });
+        if used {
+            used_sha_ni_any = true;
+        }
+        #[cfg(test)]
+        TEST_MAX_EMIT_IRQ_OFF_DRAIN.fetch_max(committed, Ordering::Relaxed);
+        let _ = committed;
+        if let Some(res) = done {
+            break res;
+        }
+        // Re-enable IRQs & release AUDIT_RING between quantums.
+        core::hint::spin_loop();
+    };
+
+    if used_sha_ni_any {
+        kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
+    }
+    result
 }
 
 /// Convenience wrapper entering a scoped SHA-NI batch only when pending CPUs
@@ -4215,27 +4403,17 @@ pub fn emit_syscall_fast(
         }
     }
 
-    // Bounded foreground relief drain: if our per-CPU ring is still full,
-    // drain only the oldest 128 events into `AUDIT_RING` (strictly ascending
-    // `accept_seq`, preserving R35-AUDIT-1 linearizability) and re-stage this
-    // event instead of synchronously hashing all 4096 queued slots on this CPU.
-    let mut relief_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
-    let used_sha_ni = without_interrupts_if_bare_metal(|| {
-        if let Some(mut ring) = AUDIT_RING.0.try_lock() {
-            if let Some(ref mut r) = *ring {
-                return drain_all_per_cpu_locked_bounded(r, &mut relief_scratch, 128);
-            }
-        }
-        false
-    });
-    if used_sha_ni {
-        kernel_crypto::sha256::ShaNiScratch::scrub(&mut relief_scratch);
-    }
-    if try_stage_local() {
+    // Bounded multi-quantum foreground relief drain: drain at most
+    // `EMIT_DRAIN_QUANTUM` (128) oldest events per IRQ-off critical section,
+    // releasing `AUDIT_RING` and re-enabling interrupts between quantums until
+    // our own per-CPU staging ring regains free space (even when older staged
+    // events sit on other CPUs' rings).
+    if drain_until_staged_bounded(&try_stage_local) {
         return Ok(());
     }
 
-    // Slow path (buffer full when no idle peer drained in time): reuse `emit()`.
+    // Slow path (buffer still full after draining all staged events): commit
+    // via `emit()`, which also drains strictly in bounded quantums.
     emit(
         AuditKind::Syscall,
         outcome,
@@ -4316,7 +4494,7 @@ pub fn emit(
         let pending =
             PendingAuditEvent::from_parts(resolved_ts, kind, outcome, subject, object, args, errno);
         let try_stage_local = |pending: &PendingAuditEvent| -> bool {
-            interrupts::without_interrupts(|| {
+            without_interrupts_if_bare_metal(|| {
                 let c = current_audit_cpu();
                 if c >= MAX_AUDIT_CPUS {
                     return false;
@@ -4347,127 +4525,20 @@ pub fn emit(
             }
         }
 
-        // Bounded relief drain (128 oldest events) before staging `pending`,
-        // avoiding a full 4096-event synchronous stall on this CPU.
-        let mut relief_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
-        let relief_sha_ni = interrupts::without_interrupts(|| {
-            if let Some(mut ring) = AUDIT_RING.0.try_lock() {
-                if let Some(ref mut r) = *ring {
-                    return drain_all_per_cpu_locked_bounded(r, &mut relief_scratch, 128);
-                }
-            }
-            false
-        });
-        if relief_sha_ni {
-            kernel_crypto::sha256::ShaNiScratch::scrub(&mut relief_scratch);
-        }
-        if try_stage_local(&pending) {
+        // Drain staged events in bounded `EMIT_DRAIN_QUANTUM` IRQ-off quantums,
+        // releasing `AUDIT_RING` and re-enabling interrupts between quantums
+        // until our own CPU's staging ring regains space (even when older
+        // staged events belong to other CPUs' rings).
+        if drain_until_staged_bounded(|| try_stage_local(&pending)) {
             return Ok(());
         }
 
-        // Current CPU's batch is full. Before blocking on `AUDIT_RING.lock()`,
-        // check whether another CPU is ALREADY draining all per-CPU buffers
-        // (including ours!). If `AUDIT_RING` is currently held, spin briefly
-        // and re-stage into our freshly drained per-CPU slot instead of piling
-        // multiple CPUs into redundant 1-event ring flushes behind the lock.
-        let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
-        let mut maybe_guard: Option<(Result<(), AuditError>, bool)> = None;
-        const TRY_FLUSH_SPINS: usize = 64;
-        for _ in 0..TRY_FLUSH_SPINS {
-            let attempt = interrupts::without_interrupts(|| {
-                let mut ring = AUDIT_RING.0.try_lock()?;
-                let res = if let Some(ref mut r) = *ring {
-                    let event = pending.into_audit_event();
-                    let mut preser = PreSerializedKeyedEvent::build(&event);
-                    let used = if r.hmac_key.is_set() {
-                        // SAFETY: Executing under `interrupts::without_interrupts` holding
-                        // `AUDIT_RING`. The callback only drains leaf per-CPU staging rings
-                        // and computes in-memory HMACs; it never re-enables IRQs, reschedules,
-                        // migrates CPUs, or mutates `CR0.TS`/`CR0.EM`.
-                        unsafe {
-                            kernel_crypto::sha256::with_sha_ni_batch_irqs_disabled(|token| {
-                                let mut u =
-                                    drain_all_per_cpu_with_token(r, token, &mut sha_scratch);
-                                if r.push_preserialized_in_session(
-                                    event,
-                                    &mut preser,
-                                    token,
-                                    &mut sha_scratch,
-                                ) {
-                                    u = true;
-                                }
-                                u
-                            })
-                        }
-                    } else {
-                        let _ = drain_all_per_cpu_with_token(r, None, &mut sha_scratch);
-                        r.push_preserialized_in_session(event, &mut preser, None, &mut sha_scratch)
-                    };
-                    (Ok(()), used)
-                } else {
-                    (Err(AuditError::Uninitialized), false)
-                };
-                Some(res)
-            });
-            if let Some(done) = attempt {
-                maybe_guard = Some(done);
-                break;
-            }
-            core::hint::spin_loop();
-            if try_stage_local(&pending) {
-                return Ok(());
-            }
-        }
-
-        let (emitted, used_sha_ni) = match maybe_guard {
-            Some(done) => done,
-            None => {
-                // Bounded try-lock window elapsed: commit via blocking `AUDIT_RING.lock()`.
-                let event = pending.into_audit_event();
-                let mut preser = PreSerializedKeyedEvent::build(&event);
-                interrupts::without_interrupts(|| {
-                    let mut ring = AUDIT_RING.lock();
-                    if let Some(ref mut r) = *ring {
-                        let used = if r.hmac_key.is_set() {
-                            // SAFETY: Executing under `interrupts::without_interrupts` holding
-                            // `AUDIT_RING`. The callback only drains leaf per-CPU staging rings
-                            // and computes in-memory HMACs; it never re-enables IRQs, reschedules,
-                            // migrates CPUs, or mutates `CR0.TS`/`CR0.EM`.
-                            unsafe {
-                                kernel_crypto::sha256::with_sha_ni_batch_irqs_disabled(|token| {
-                                    let mut u =
-                                        drain_all_per_cpu_with_token(r, token, &mut sha_scratch);
-                                    if r.push_preserialized_in_session(
-                                        event,
-                                        &mut preser,
-                                        token,
-                                        &mut sha_scratch,
-                                    ) {
-                                        u = true;
-                                    }
-                                    u
-                                })
-                            }
-                        } else {
-                            let _ = drain_all_per_cpu_with_token(r, None, &mut sha_scratch);
-                            r.push_preserialized_in_session(
-                                event,
-                                &mut preser,
-                                None,
-                                &mut sha_scratch,
-                            )
-                        };
-                        (Ok(()), used)
-                    } else {
-                        (Err(AuditError::Uninitialized), false)
-                    }
-                })
-            }
-        };
-        if used_sha_ni {
-            // Scrub saved XMM/chaining buffers outside AUDIT_RING.lock().
-            kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
-        }
+        // All staged rings were drained and staging still could not accept this
+        // event: commit directly via bounded-quantum `commit_event_bounded`
+        // (never an unbounded `usize::MAX` IRQ-off drain).
+        let event = pending.into_audit_event();
+        let mut preser = PreSerializedKeyedEvent::build(&event);
+        let emitted = commit_event_bounded(event, &mut preser);
         if emitted.is_ok() {
             // Monotonic global emission counter, never an identity. lint-fetch-add: allow
             AUDIT_TOTAL_EMITTED.fetch_add(1, Ordering::Relaxed);
@@ -4481,49 +4552,7 @@ pub fn emit(
     // so the global lock critical section only patches chain metadata and runs
     // the 4 spill-free SHA-256 compressions.
     let mut preser = PreSerializedKeyedEvent::build(&event);
-    let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
-
-    // Emit with interrupts disabled to prevent deadlock. Drain bulk staged
-    // events in bounded IRQ-off quantums first so local interrupts are never
-    // starved across thousands of staged records.
-    let pre_used_sha_ni = pre_drain_staged_bounded(&mut sha_scratch);
-
-    // Strictly preserved in the HMAC chain before this immediate event.
-    let (emitted, used_sha_ni) = interrupts::without_interrupts(|| {
-        let mut ring = AUDIT_RING.lock();
-        if let Some(ref mut r) = *ring {
-            let used = if r.hmac_key.is_set() {
-                // SAFETY: Executing under `interrupts::without_interrupts` holding
-                // `AUDIT_RING`. The callback only drains leaf per-CPU staging rings
-                // and computes in-memory HMACs; it never re-enables IRQs, reschedules,
-                // migrates CPUs, or mutates `CR0.TS`/`CR0.EM`.
-                unsafe {
-                    kernel_crypto::sha256::with_sha_ni_batch_irqs_disabled(|token| {
-                        let mut u = drain_all_per_cpu_with_token(r, token, &mut sha_scratch);
-                        if r.push_preserialized_in_session(
-                            event,
-                            &mut preser,
-                            token,
-                            &mut sha_scratch,
-                        ) {
-                            u = true;
-                        }
-                        u
-                    })
-                }
-            } else {
-                let _ = drain_all_per_cpu_with_token(r, None, &mut sha_scratch);
-                r.push_preserialized_in_session(event, &mut preser, None, &mut sha_scratch)
-            };
-            (Ok(()), used || pre_used_sha_ni)
-        } else {
-            (Err(AuditError::Uninitialized), pre_used_sha_ni)
-        }
-    });
-    if used_sha_ni {
-        // Scrub saved XMM/chaining buffers outside AUDIT_RING.lock().
-        kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
-    }
+    let emitted = commit_event_bounded(event, &mut preser);
     if emitted.is_ok() {
         // Monotonic global emission counter, never an identity. lint-fetch-add: allow
         AUDIT_TOTAL_EMITTED.fetch_add(1, Ordering::Relaxed);
@@ -4851,8 +4880,8 @@ pub fn emit_security_allow(
 fn pre_drain_staged_bounded(
     sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
 ) -> bool {
-    const PRE_DRAIN_QUANTUM: usize = 256;
-    const MAX_PRE_DRAIN_ROUNDS: usize = 256;
+    const PRE_DRAIN_QUANTUM: usize = EMIT_DRAIN_QUANTUM;
+    const MAX_PRE_DRAIN_ROUNDS: usize = 512;
     let mut used_any = false;
     if PENDING_CPU_MASK.load(Ordering::Acquire) == 0 {
         return false;
@@ -4861,7 +4890,7 @@ fn pre_drain_staged_bounded(
         if PENDING_CPU_MASK.load(Ordering::Acquire) == 0 {
             break;
         }
-        let (used, committed, drained_to_tail) = interrupts::without_interrupts(|| {
+        let (used, committed, drained_to_tail) = without_interrupts_if_bare_metal(|| {
             let mut ring = AUDIT_RING.lock();
             if let Some(ref mut r) = *ring {
                 drain_all_per_cpu_locked_bounded_ex(r, sha_scratch, PRE_DRAIN_QUANTUM, false)
@@ -4872,6 +4901,8 @@ fn pre_drain_staged_bounded(
         if used {
             used_any = true;
         }
+        #[cfg(test)]
+        TEST_MAX_EMIT_IRQ_OFF_DRAIN.fetch_max(committed, Ordering::Relaxed);
         if drained_to_tail || committed == 0 {
             break;
         }
@@ -6429,5 +6460,141 @@ mod tests {
         assert_eq!(ring.buf[0].as_ref().unwrap().id, 4);
         assert_eq!(ring.buf[1].as_ref().unwrap().id, 5);
         assert_eq!(ring.prev_hash, prev_hash_before);
+    }
+
+    #[cfg(not(target_os = "none"))]
+    #[test]
+    fn test_emit_overflow_drains_in_bounded_irq_off_quantums_across_cpus() {
+        let _guard = PER_CPU_TEST_LOCK.lock();
+
+        // Drain any residual staged events before setting up the test ring.
+        let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
+        let mut cleanup_ring = AuditRing::with_capacity(256).expect("cleanup ring");
+        let _ = drain_all_per_cpu_locked(&mut cleanup_ring, &mut sha_scratch);
+
+        let key = [0x5Au8; 32];
+        let mut test_ring = AuditRing::with_capacity(2048).expect("test ring");
+        test_ring.set_key(&key).expect("set key");
+
+        // Install the test ring into AUDIT_RING and preserve prior global flags.
+        let prev_ring = AUDIT_RING.lock().replace(test_ring);
+        let prev_init = AUDIT_INITIALIZED.swap(true, Ordering::SeqCst);
+        let prev_enabled = AUDIT_ENABLED.swap(true, Ordering::SeqCst);
+        let prev_active = AUDIT_ACTIVE.swap(true, Ordering::SeqCst);
+        let prev_bg = BG_DRAIN_ACTIVE.swap(false, Ordering::SeqCst);
+
+        // 1. Fill staging rings on CPUs 0..4 (1024 older events total) with no idle drainer.
+        let mut ts = 1_000u64;
+        for cpu in 0..4usize {
+            let subject = AuditSubject::new(100 + cpu as u32, 1000, 1000, None);
+            for slot in 0..FALLBACK_AUDIT_BATCH {
+                let pending = PendingAuditEvent::from_parts(
+                    ts,
+                    AuditKind::Syscall,
+                    AuditOutcome::Success,
+                    subject,
+                    AuditObject::None,
+                    &[39, cpu as u64, slot as u64],
+                    0,
+                );
+                assert!(
+                    try_stage_on_cpu_irqs_disabled(cpu, |dst| unsafe {
+                        dst.write(pending);
+                    }),
+                    "staging slot {slot} on CPU {cpu} must succeed"
+                );
+                ts += 1;
+            }
+        }
+
+        // 2. Emit 257 events on CPU 4 via emit_syscall_fast(): the first 256 fill CPU 4's
+        //    ring, and the 257th must drain older events from CPUs 0..4 in bounded quantums
+        //    (<= EMIT_DRAIN_QUANTUM per IRQ-off critical section) until CPU 4 regains space.
+        TEST_CURRENT_AUDIT_CPU.store(4, Ordering::Relaxed);
+        TEST_MAX_EMIT_IRQ_OFF_DRAIN.store(0, Ordering::Relaxed);
+        for i in 0..257u64 {
+            emit_syscall_fast(
+                39,
+                &[4, i, 0, 0, 0, 0],
+                false,
+                AuditOutcome::Success,
+                0,
+                104,
+                1000,
+                1000,
+                ts,
+            )
+            .expect("emit_syscall_fast on CPU 4");
+            ts += 1;
+        }
+        let max_fast_quantum = TEST_MAX_EMIT_IRQ_OFF_DRAIN.load(Ordering::Relaxed);
+        assert!(
+            max_fast_quantum > 0 && max_fast_quantum <= EMIT_DRAIN_QUANTUM,
+            "fast emit IRQ-off drain must be bounded to <= {EMIT_DRAIN_QUANTUM}, got {max_fast_quantum}"
+        );
+
+        // 3. Also exercise the non-stageable immediate emit() path (AuditOutcome::Denied)
+        //    while multiple CPUs hold > EMIT_DRAIN_QUANTUM staged events.
+        for cpu in 0..2usize {
+            let subject = AuditSubject::new(200 + cpu as u32, 1000, 1000, None);
+            for slot in 0..200usize {
+                let pending = PendingAuditEvent::from_parts(
+                    ts,
+                    AuditKind::Syscall,
+                    AuditOutcome::Success,
+                    subject,
+                    AuditObject::None,
+                    &[257, cpu as u64, slot as u64],
+                    0,
+                );
+                assert!(try_stage_on_cpu_irqs_disabled(cpu, |dst| unsafe {
+                    dst.write(pending);
+                }));
+                ts += 1;
+            }
+        }
+        TEST_MAX_EMIT_IRQ_OFF_DRAIN.store(0, Ordering::Relaxed);
+        emit(
+            AuditKind::Security,
+            AuditOutcome::Denied,
+            AuditSubject::new(404, 1000, 1000, None),
+            AuditObject::None,
+            &[1, 2],
+            -13,
+            ts,
+        )
+        .expect("immediate Denied emit");
+        let max_direct_quantum = TEST_MAX_EMIT_IRQ_OFF_DRAIN.load(Ordering::Relaxed);
+        assert!(
+            max_direct_quantum > 0 && max_direct_quantum <= EMIT_DRAIN_QUANTUM,
+            "direct emit IRQ-off drain must be bounded to <= {EMIT_DRAIN_QUANTUM}, got {max_direct_quantum}"
+        );
+
+        // Drain any remaining events and verify complete ordering and HMAC integrity.
+        let mut drained = alloc::vec::Vec::with_capacity(2048);
+        {
+            let mut ring_guard = AUDIT_RING.lock();
+            let ring = ring_guard.as_mut().expect("installed test ring");
+            let _ = drain_all_per_cpu_locked(ring, &mut sha_scratch);
+            let _ = ring.drain_into(&mut drained).expect("drain test ring");
+        }
+        let expected_total = 4 * FALLBACK_AUDIT_BATCH + 257 + 400 + 1;
+        assert_eq!(drained.len(), expected_total);
+        for pair in drained.windows(2) {
+            assert!(
+                pair[0].timestamp < pair[1].timestamp,
+                "events must commit in strict happens-before order"
+            );
+        }
+        assert_eq!(drained.last().unwrap().outcome, AuditOutcome::Denied);
+        assert!(verify_chain_hmac(&drained, &key));
+
+        // Restore global audit test state cleanly.
+        TEST_CURRENT_AUDIT_CPU.store(0, Ordering::Relaxed);
+        BG_DRAIN_ACTIVE.store(prev_bg, Ordering::SeqCst);
+        AUDIT_ACTIVE.store(prev_active, Ordering::SeqCst);
+        AUDIT_ENABLED.store(prev_enabled, Ordering::SeqCst);
+        AUDIT_INITIALIZED.store(prev_init, Ordering::SeqCst);
+        *AUDIT_RING.lock() = prev_ring;
     }
 }
