@@ -16538,6 +16538,7 @@ impl Vfs {
         &self,
         remove_names: &[&str],
         prepared: Vec<crate::devfs::PreparedBlockDevEntry>,
+        removed_scratch: Vec<(Arc<dyn Inode>, Option<u64>)>,
     ) -> Result<(), FsError> {
         let devfs = self
             .devfs
@@ -16545,7 +16546,7 @@ impl Vfs {
             .as_ref()
             .cloned()
             .ok_or(FsError::NotFound)?;
-        devfs.commit_block_device_replacement(remove_names, prepared)
+        devfs.commit_block_device_replacement(remove_names, prepared, removed_scratch)
     }
 
     pub fn register_block_device(

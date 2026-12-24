@@ -331,11 +331,12 @@ impl DevFs {
         &self,
         remove_names: &[&str],
         prepared: Vec<PreparedBlockDevEntry>,
+        mut removed_inodes: Vec<(Arc<dyn Inode>, Option<u64>)>,
     ) -> Result<(), FsError> {
-        let mut removed_inodes: Vec<(Arc<dyn Inode>, Option<u64>)> = Vec::new();
-        removed_inodes
-            .try_reserve_exact(remove_names.len())
-            .map_err(|_| FsError::NoMem)?;
+        removed_inodes.clear();
+        if removed_inodes.capacity() < remove_names.len() {
+            return Err(FsError::NoMem);
+        }
         {
             let mut entries = self.root.entries.write();
             // Verify capacity and absence of collisions against surviving entries
@@ -372,7 +373,7 @@ impl DevFs {
                             bdev.unlinked.store(true, Ordering::Release);
                             bdev.ino
                         });
-                    // lint-fallible: PREALLOCATED(try_reserve_exact(remove_names.len()) above)
+                    // lint-fallible: PREALLOCATED(capacity >= remove_names.len() checked above)
                     removed_inodes.push((removed, evict_ino));
                 }
             }
