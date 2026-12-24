@@ -2520,7 +2520,9 @@ mod tests {
     fn wait_kick_flush_promotes_to_kick_published_when_wake_preempt_is_armed() {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let this = cpu_local::current_cpu_id();
-        let remote = if this == 0 { 1 } else { 0 };
+        // Use a high CPU slot reserved for `wait_kick::tests` (`>= 40`) so no
+        // concurrent process/steal-hint test can ever republish our sentinel.
+        let remote = if this == 47 { 46 } else { 47 };
         register_cpu_kick(record_kick);
         let _ = KICKS.take_published(this);
         let _ = KICKS.take_pending(this);
@@ -2551,7 +2553,9 @@ mod tests {
     fn wait_kick_take_published_clears_wake_preempt_preventing_spurious_broadcast() {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let this = cpu_local::current_cpu_id();
-        let remote = if this == 0 { 1 } else { 0 };
+        // Use a high CPU slot reserved for `wait_kick::tests` (`>= 40`) so no
+        // concurrent process/steal-hint test can ever republish our sentinel.
+        let remote = if this == 47 { 46 } else { 47 };
         register_cpu_kick(record_kick);
         let _ = KICKS.take_published(this);
         cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
@@ -2581,7 +2585,9 @@ mod tests {
     fn wait_kick_published_remote_only_does_not_arm_local_need_resched() {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let this = cpu_local::current_cpu_id();
-        let remote = if this == 0 { 1 } else { 0 };
+        // Use a high CPU slot reserved for `wait_kick::tests` (`>= 40`) so no
+        // concurrent process/steal-hint test can ever republish our sentinel.
+        let remote = if this == 47 { 46 } else { 47 };
         // Ensure a kick callback is registered (idempotent across tests).
         register_cpu_kick(record_kick);
         // The tests that clear `need_resched` hold this lock.
