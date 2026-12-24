@@ -563,48 +563,89 @@ pub fn init() {
 /// Mask uninitialized caller argument registers beyond a syscall's actual arity
 /// before audit staging so logs never carry garbage registers and trailing-zero
 /// compaction can keep 0/1-arg syscalls inside 2 inner SHA-256 blocks.
-#[inline(always)]
-fn mask_audited_syscall_args(syscall_num: u64, args: [u64; 6]) -> [u64; 6] {
-    match syscall_num {
-        // 0-arg: fork, vfork, setsid, vhangup, fips_enable, kpatch_{enable,disable}_all,
-        // kcov_{enable,disable,reset}
-        57 | 58 | 112 | 153 | 506 | 514 | 515 | 521 | 522 | 524 => [0, 0, 0, 0, 0, 0],
-        // 1-arg: setuid, setgid, setfsuid, setfsgid, chroot, acct, swapoff, iopl,
-        // unshare, userfaultfd, fchroot, cgroup_{destroy,attach},
-        // kpatch_{enable,disable,unload}, kcov_init
-        105 | 106 | 122 | 123 | 161 | 163 | 168 | 172 | 272 | 323 | 472 | 501 | 502 | 510 | 511
-        | 512 | 520 => [args[0], 0, 0, 0, 0, 0],
-        // 2-arg: kill, chmod, fchmod, setpgid, setreuid, setregid, setgroups, capset,
-        // sched_setparam, pivot_root, setrlimit, settimeofday, umount2, swapon,
-        // sethostname, setdomainname, delete_module, tkill, clock_settime, setns,
-        // fsopen, clone3, landlock_restrict_self, cgroup_create, kpatch_load,
-        // cgroup_delegate, move_net_device, kcov_dump
-        62 | 90 | 91 | 109 | 113 | 114 | 116 | 126 | 142 | 155 | 160 | 164 | 166 | 167 | 170
-        | 171 | 176 | 200 | 227 | 308 | 430 | 435 | 446 | 500 | 509 | 513 | 518 | 523 => {
-            [args[0], args[1], 0, 0, 0, 0]
-        }
-        // 3-arg: execve, chown, fchown, lchown, syslog, setresuid, setresgid,
-        // rt_sigqueueinfo, mknod, setpriority, sched_setscheduler, ioperm,
-        // init_module, tgkill, fchmodat, open_by_handle_at, finit_module,
-        // sched_setattr, seccomp, bpf, open_tree, fsmount, fspick, pidfd_getfd,
-        // landlock_create_ruleset, cgroup_set_limit
-        59 | 92 | 93 | 94 | 103 | 117 | 119 | 129 | 133 | 141 | 144 | 173 | 175 | 234 | 268
-        | 304 | 313 | 314 | 317 | 321 | 428 | 432 | 433 | 438 | 444 | 503 => {
-            [args[0], args[1], args[2], 0, 0, 0]
-        }
-        // 4-arg: ptrace, reboot, kexec_load, mknodat, rt_tgsigqueueinfo, prlimit64,
-        // pidfd_send_signal, fchmodat2, audit_export, spawn_image
-        101 | 169 | 246 | 259 | 297 | 302 | 424 | 452 | 508 | 517 => {
-            [args[0], args[1], args[2], args[3], 0, 0]
-        }
-        // 5-arg: clone, prctl, mount, add_key, keyctl, fchownat, perf_event_open,
-        // kexec_file_load, execveat, move_mount, fsconfig, mount_setattr,
-        // open_tree_attr
-        56 | 157 | 165 | 248 | 250 | 260 | 298 | 320 | 322 | 429 | 431 | 442 | 467 => {
-            [args[0], args[1], args[2], args[3], args[4], 0]
-        }
-        _ => args,
+const SYSCALL_ARITY: [u8; 525] = {
+    const ARITY_1: &[usize] = &[
+        3, 12, 22, 32, 37, 60, 63, 67, 74, 75, 80, 81, 84, 87, 95, 99, 100, 105, 106, 121, 122,
+        123, 124, 135, 145, 146, 147, 151, 159, 161, 163, 168, 172, 201, 205, 207, 211, 213, 218,
+        225, 226, 231, 241, 272, 284, 291, 294, 306, 323, 331, 447, 472, 501, 502, 505, 507, 510,
+        511, 512, 520,
+    ];
+    const ARITY_2: &[usize] = &[
+        4, 5, 6, 11, 21, 33, 35, 36, 48, 50, 62, 68, 73, 76, 77, 79, 82, 83, 85, 86, 88, 90, 91,
+        96, 97, 98, 109, 113, 114, 115, 116, 125, 126, 127, 130, 131, 132, 136, 137, 138, 140, 142,
+        143, 148, 149, 150, 155, 158, 160, 164, 166, 167, 170, 171, 176, 197, 198, 199, 200, 206,
+        224, 227, 228, 229, 235, 244, 252, 255, 273, 283, 287, 290, 293, 300, 305, 308, 319, 330,
+        425, 430, 434, 435, 446, 448, 500, 504, 509, 513, 518, 523,
+    ];
+    const ARITY_3: &[usize] = &[
+        0, 1, 2, 7, 8, 10, 16, 19, 20, 26, 27, 28, 29, 30, 31, 38, 41, 42, 43, 46, 47, 49, 51, 52,
+        59, 64, 65, 71, 72, 78, 89, 92, 93, 94, 103, 117, 118, 119, 120, 129, 133, 139, 141, 144,
+        154, 173, 175, 187, 194, 195, 196, 203, 204, 209, 210, 217, 222, 234, 238, 245, 251, 254,
+        258, 261, 263, 266, 268, 269, 274, 282, 292, 304, 309, 313, 314, 317, 318, 321, 324, 325,
+        428, 432, 433, 436, 438, 444, 453, 461, 462, 503, 516,
+    ];
+    const ARITY_4: &[usize] = &[
+        13, 14, 17, 18, 40, 53, 61, 66, 69, 101, 128, 169, 179, 191, 192, 193, 220, 221, 223, 230,
+        232, 233, 240, 246, 249, 256, 257, 259, 262, 264, 267, 276, 277, 278, 280, 285, 286, 288,
+        289, 297, 302, 307, 315, 329, 334, 424, 427, 437, 439, 443, 445, 450, 451, 452, 454, 456,
+        457, 458, 459, 460, 466, 470, 508, 517,
+    ];
+    const ARITY_5: &[usize] = &[
+        23, 25, 54, 55, 56, 70, 157, 165, 188, 189, 190, 208, 216, 239, 242, 243, 247, 248, 250,
+        260, 265, 271, 295, 296, 298, 299, 301, 303, 312, 316, 320, 322, 332, 429, 431, 440, 442,
+        449, 465, 467, 468, 469,
+    ];
+    const ARITY_6: &[usize] = &[
+        9, 44, 45, 202, 237, 270, 275, 279, 281, 310, 311, 326, 327, 328, 333, 426, 441, 455, 463,
+        464,
+    ];
+    let mut table = [0u8; 525];
+    let mut i = 0;
+    while i < ARITY_1.len() {
+        table[ARITY_1[i]] = 1;
+        i += 1;
     }
+    i = 0;
+    while i < ARITY_2.len() {
+        table[ARITY_2[i]] = 2;
+        i += 1;
+    }
+    i = 0;
+    while i < ARITY_3.len() {
+        table[ARITY_3[i]] = 3;
+        i += 1;
+    }
+    i = 0;
+    while i < ARITY_4.len() {
+        table[ARITY_4[i]] = 4;
+        i += 1;
+    }
+    i = 0;
+    while i < ARITY_5.len() {
+        table[ARITY_5[i]] = 5;
+        i += 1;
+    }
+    i = 0;
+    while i < ARITY_6.len() {
+        table[ARITY_6[i]] = 6;
+        i += 1;
+    }
+    table
+};
+
+#[inline(always)]
+fn mask_audited_syscall_args(syscall_num: u64, mut args: [u64; 6]) -> [u64; 6] {
+    let arity = if (syscall_num as usize) < SYSCALL_ARITY.len() {
+        SYSCALL_ARITY[syscall_num as usize] as usize
+    } else {
+        0
+    };
+    let mut i = arity;
+    while i < 6 {
+        args[i] = 0;
+        i += 1;
+    }
+    args
 }
 
 #[cfg(not(feature = "kcov"))]
@@ -7688,6 +7729,9 @@ fn audit_syscall_exit(
     // and lazy `get_ticks()` only when an audit event is actually emitted).
     let (outcome, errno) = match result {
         Ok(_) => (AuditOutcome::Success, 0),
+        Err(e @ (SyscallError::EPERM | SyscallError::EACCES)) => {
+            (AuditOutcome::Denied, e.as_i64() as i32)
+        }
         Err(e) => (AuditOutcome::Error, e.as_i64() as i32),
     };
     if audit::should_audit_syscall(syscall_num, args[0], args[2], errno) {
@@ -9704,6 +9748,7 @@ mod extended_syscall_tests {
         assert_eq!(mask_audited_syscall_args(452, dirty), [1, 2, 3, 4, 0, 0]); // fchmodat2
         assert_eq!(mask_audited_syscall_args(472, dirty), [1, 0, 0, 0, 0, 0]); // fchroot
         assert_eq!(mask_audited_syscall_args(429, dirty), [1, 2, 3, 4, 5, 0]); // move_mount
+        assert_eq!(mask_audited_syscall_args(300, dirty), [1, 2, 0, 0, 0, 0]); // fanotify_init
         assert_eq!(mask_audited_syscall_args(521, dirty), [0, 0, 0, 0, 0, 0]); // kcov_enable
     }
 }
