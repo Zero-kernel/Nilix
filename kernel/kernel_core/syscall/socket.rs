@@ -3681,59 +3681,107 @@ fn finish_tcp_v4_connect_tx_and_wait(
         return Err(SyscallError::EINPROGRESS);
     }
 
-    // Phase 3: Blocking connect - wait for connection to complete
-    // Poll the TCP state with the specified timeout
-    let start_ticks = crate::time::get_ticks();
-    let timeout_ticks = TCP_CONNECT_TIMEOUT_NS / 1_000_000; // Convert ns to ms (1 tick = ~1ms)
+    // Phase 3: Blocking connect - sleep on the socket's TCP state wait queue
+    // until SYN-ACK (`Established`), RST/abort (`Closed`/`None`), signal
+    // (`EINTR`), or timeout (`ETIMEDOUT`). Never spin or `hlt` in `Running`.
+    wait_tcp_connect_complete(
+        net::socket_table(),
+        socket,
+        tfo_sent,
+        TCP_CONNECT_TIMEOUT_NS,
+        |waiters, epoch, remaining_ns| waiters.wait_since(epoch, Some(remaining_ns)),
+    )
+}
+
+fn wait_tcp_connect_complete<F>(
+    table: &net::SocketTable,
+    socket: &net::SocketArc,
+    tfo_sent: usize,
+    timeout_ns: u64,
+    mut wait_fn: F,
+) -> SyscallResult
+where
+    F: FnMut(&net::WaitQueueArc, u64, u64) -> net::WaitOutcome,
+{
+    let start_ns = crate::time::monotonic_ns();
+    let deadline_ns = start_ns.saturating_add(timeout_ns);
 
     loop {
-        // Check if connection established or failed
+        // Snapshot the wait queue and its wake epoch strictly BEFORE inspecting
+        // `tcp_state()` so a concurrent SYN-ACK / RST / abort transition cannot
+        // wake between the state check and sleeping in `wait_since`.
+        let waiters = socket.tcp_waiters();
+        let epoch = waiters.as_ref().map(|w| w.wake_epoch());
+
         match socket.tcp_state() {
             Some(net::TcpState::Established) => return Ok(tfo_sent),
             Some(net::TcpState::Closed) => {
-                // Clean up resources on connection refused
-                net::socket_table().abort_tcp_connect(socket);
-                return Err(SyscallError::ECONNREFUSED);
+                let pe = socket.take_pending_error();
+                table.abort_tcp_connect(socket);
+                return Err(if pe == 110 {
+                    SyscallError::ETIMEDOUT
+                } else {
+                    SyscallError::ECONNREFUSED
+                });
             }
             None => {
-                // TCB was cleaned up by RST or error
-                // Return connection refused since the connection attempt failed
-                return Err(SyscallError::ECONNREFUSED);
+                let pe = socket.take_pending_error();
+                return Err(if pe == 110 {
+                    SyscallError::ETIMEDOUT
+                } else {
+                    SyscallError::ECONNREFUSED
+                });
             }
-            _ => {} // Still connecting (SYN_SENT)
+            _ => {} // Still connecting (`SynSent` / `SynReceived`)
         }
 
-        // Check timeout
-        let elapsed = crate::time::get_ticks() - start_ticks;
-        if elapsed > timeout_ticks {
-            // Clean up TCB, port binding, and 4-tuple on timeout
-            // This prevents resource exhaustion from abandoned connection attempts
-            net::socket_table().abort_tcp_connect(socket);
+        let now_ns = crate::time::monotonic_ns();
+        let remaining_ns = deadline_ns.saturating_sub(now_ns);
+        if remaining_ns == 0 {
+            table.abort_tcp_connect(socket);
             return Err(SyscallError::ETIMEDOUT);
         }
 
-        // Honor a pending kill + deliverable handler signal EACH iteration. This
-        // is a Running-state spin (never Blocked), so the deferred-kill model — which only
-        // acts at the RPL==3 safe point — could not reach the task for up to
-        // TCP_CONNECT_TIMEOUT (5s): SIGKILL/EINTR were delayed the whole window. Abort the
-        // connect attempt and return EINTR so the task unwinds to its safe point.
         if let Some(pid) = current_pid() {
             if super::should_interrupt_blocking_wait(pid) {
-                net::socket_table().abort_tcp_connect(socket);
+                table.abort_tcp_connect(socket);
                 return Err(SyscallError::EINTR);
             }
         }
 
-        // Yield CPU and halt until next timer tick to prevent tight-spin CPU livelock.
-        // The old pause+force_reschedule busy-waited if SYN-ACK was lost and never retransmitted
-        // (no RTO timer when SYN sent but TCB destroyed by spurious RST / net device error), spinning
-        // at 100% CPU for up to TCP_CONNECT_TIMEOUT. Match the proven poll/nanosleep pattern:
-        // reschedule_if_needed (drains deferred work + switches if NEED_RESCHED set by tick) + hlt
-        // (yields CPU until next IRQ, typically the 1kHz timer). Defense-in-depth against lost-SYN
-        // scenarios not yet covered by TCP RTO logic.
-        crate::reschedule_if_needed();
-        unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+        let Some(waiters) = waiters else {
+            // TCB disappeared concurrently right after `tcp_state()`; re-check.
+            continue;
+        };
+        let epoch = epoch.unwrap_or(0);
+        match wait_fn(&waiters, epoch, remaining_ns) {
+            net::WaitOutcome::Woken => {}
+            net::WaitOutcome::TimedOut => {
+                if matches!(socket.tcp_state(), Some(net::TcpState::Established)) {
+                    return Ok(tfo_sent);
+                }
+                table.abort_tcp_connect(socket);
+                return Err(SyscallError::ETIMEDOUT);
+            }
+            net::WaitOutcome::Interrupted => {
+                table.abort_tcp_connect(socket);
+                return Err(SyscallError::EINTR);
+            }
+            net::WaitOutcome::Closed => {
+                if matches!(socket.tcp_state(), Some(net::TcpState::Established)) {
+                    return Ok(tfo_sent);
+                }
+                let pe = socket.take_pending_error();
+                table.abort_tcp_connect(socket);
+                return Err(if pe == 110 {
+                    SyscallError::ETIMEDOUT
+                } else {
+                    SyscallError::ECONNREFUSED
+                });
+            }
+            net::WaitOutcome::NoProcess => {
+                return Err(SyscallError::EINPROGRESS);
+            }
         }
     }
 }
@@ -11947,5 +11995,131 @@ mod tests {
         assert_eq!(saw_ctrl, Some((0, false)));
 
         table.close(sock.id);
+    }
+
+    #[test]
+    fn blocking_tcp_connect_sleeps_on_wait_queue_and_handles_wake_rst_timeout_eintr() {
+        mm::publish_heap_budgets();
+        let table = net::SocketTable::new();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = net::SocketLabel {
+            creator: ctx.clone(),
+            secmark: 0,
+        };
+        let make_syn_sent = |port: u16| {
+            let sock = table
+                .create_tcp_socket(label.clone(), cap::NamespaceId(706))
+                .expect("create tcp socket");
+            let (_syn, tfo) = table
+                .connect_with_fastopen_opts(
+                    &sock,
+                    &ctx,
+                    cap::CapId::INVALID,
+                    net::Ipv4Addr([10, 0, 2, 15]),
+                    net::Ipv4Addr([10, 0, 2, 2]),
+                    port,
+                    &[],
+                    false,
+                )
+                .expect("initiate SynSent");
+            assert_eq!(tfo, 0);
+            sock.set_tcp_state_for_hosted_test(net::TcpState::SynSent);
+            assert_eq!(sock.tcp_state(), Some(net::TcpState::SynSent));
+            assert!(sock.tcp_waiters().is_some());
+            sock
+        };
+
+        // 0. SYN-ACK transitioning `SynSent -> Established` wakes `tcp_waiters`
+        //    and completes blocking connect after a single sleep.
+        {
+            let sock = make_syn_sent(4490);
+            let mut sleeps = 0usize;
+            let res =
+                wait_tcp_connect_complete(&table, &sock, 0, 5_000_000_000, |w, epoch, rem| {
+                    sleeps += 1;
+                    assert_eq!(w.wake_epoch(), epoch);
+                    assert!(rem > 0 && rem <= 5_000_000_000);
+                    sock.set_tcp_state_for_hosted_test(net::TcpState::Established);
+                    sock.wake_tcp_waiters();
+                    assert!(w.wake_epoch() > epoch);
+                    net::WaitOutcome::Woken
+                });
+            assert_eq!(res, Ok(0));
+            assert_eq!(sleeps, 1);
+            table.close(sock.id);
+        }
+
+        // 1. Timeout sleeps once on `tcp_waiters`, aborts the TCB, and returns ETIMEDOUT.
+        {
+            let sock = make_syn_sent(4491);
+            let mut sleeps = 0usize;
+            let res =
+                wait_tcp_connect_complete(&table, &sock, 0, 5_000_000_000, |w, epoch, rem| {
+                    sleeps += 1;
+                    assert_eq!(w.wake_epoch(), epoch);
+                    assert!(rem > 0 && rem <= 5_000_000_000);
+                    net::WaitOutcome::TimedOut
+                });
+            assert_eq!(res, Err(SyscallError::ETIMEDOUT));
+            assert_eq!(sleeps, 1);
+            assert_eq!(sock.tcp_state(), None);
+            table.close(sock.id);
+        }
+
+        // 2. Signal interruption aborts the TCB and returns EINTR.
+        {
+            let sock = make_syn_sent(4492);
+            let mut sleeps = 0usize;
+            let res =
+                wait_tcp_connect_complete(&table, &sock, 0, 5_000_000_000, |_w, _ep, _rem| {
+                    sleeps += 1;
+                    net::WaitOutcome::Interrupted
+                });
+            assert_eq!(res, Err(SyscallError::EINTR));
+            assert_eq!(sleeps, 1);
+            assert_eq!(sock.tcp_state(), None);
+            table.close(sock.id);
+        }
+
+        // 3. Abort / RST closes and wakes `state_waiters`, advancing its epoch so
+        //    no wakeup is lost before sleeping, and connect returns ECONNREFUSED.
+        {
+            let sock = make_syn_sent(4493);
+            let mut sleeps = 0usize;
+            let res =
+                wait_tcp_connect_complete(&table, &sock, 0, 5_000_000_000, |w, epoch, _rem| {
+                    sleeps += 1;
+                    table.abort_tcp_connect(&sock);
+                    assert!(
+                        w.wake_epoch() > epoch,
+                        "abort_tcp_connect must advance state_waiters wake_epoch"
+                    );
+                    assert!(
+                        w.is_closed(),
+                        "abort_tcp_connect must close state_waiters to wake sleepers"
+                    );
+                    net::WaitOutcome::Closed
+                });
+            assert_eq!(res, Err(SyscallError::ECONNREFUSED));
+            assert_eq!(sleeps, 1);
+            assert_eq!(sock.tcp_state(), None);
+            table.close(sock.id);
+        }
+
+        // 4. `wake_tcp_waiters()` advances `wake_epoch` so `wait_since(old_epoch, ...)`
+        //    returns `Woken` immediately without parking (lost-wakeup protection).
+        {
+            let sock = make_syn_sent(4494);
+            let waiters = sock.tcp_waiters().expect("tcp_waiters");
+            let epoch_before = waiters.wake_epoch();
+            sock.wake_tcp_waiters();
+            assert!(waiters.wake_epoch() > epoch_before);
+            assert_eq!(
+                waiters.wait_since(epoch_before, Some(1_000_000_000)),
+                net::WaitOutcome::Woken
+            );
+            table.abort_tcp_connect(&sock);
+            table.close(sock.id);
+        }
     }
 }

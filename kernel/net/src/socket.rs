@@ -4618,11 +4618,19 @@ impl SocketState {
     }
 
     /// Get a clone of the TCP state waiters (for blocking connect/wakeups).
-    fn tcp_waiters(&self) -> Option<WaitQueueArc> {
+    pub fn tcp_waiters(&self) -> Option<WaitQueueArc> {
         self.tcp
             .lock()
             .as_ref()
             .map(|tcp| tcp.state_waiters.clone())
+    }
+
+    #[cfg(not(target_os = "none"))]
+    pub fn set_tcp_state_for_hosted_test(&self, state: TcpState) {
+        if let Some(tcp) = self.tcp.lock().as_mut() {
+            tcp.control.active_open_pending = false;
+            tcp.control.state = state;
+        }
     }
 
     /// Wake TCP state waiters (called when state transitions occur).
