@@ -332,37 +332,59 @@ impl DevFs {
         remove_names: &[&str],
         prepared: Vec<PreparedBlockDevEntry>,
     ) -> Result<(), FsError> {
-        let mut entries = self.root.entries.write();
-        // Verify capacity and absence of collisions against surviving entries
-        // BEFORE mutating `entries`, so any failure leaves devfs completely intact.
-        let mut removed_existing = 0usize;
-        for &rname in remove_names {
-            if entries.contains_key(rname) {
-                removed_existing += 1;
+        let mut removed_inodes: Vec<(Arc<dyn Inode>, Option<u64>)> = Vec::new();
+        removed_inodes
+            .try_reserve_exact(remove_names.len())
+            .map_err(|_| FsError::NoMem)?;
+        {
+            let mut entries = self.root.entries.write();
+            // Verify capacity and absence of collisions against surviving entries
+            // BEFORE mutating `entries`, so any failure leaves devfs completely intact.
+            let mut removed_existing = 0usize;
+            for &rname in remove_names {
+                if entries.contains_key(rname) {
+                    removed_existing += 1;
+                }
+            }
+            let final_len = entries
+                .len()
+                .saturating_sub(removed_existing)
+                .checked_add(prepared.len())
+                .ok_or(FsError::NoMem)?;
+            if final_len > entries.capacity() {
+                return Err(FsError::NoMem);
+            }
+            for (i, entry) in prepared.iter().enumerate() {
+                let key = entry.key.as_str();
+                if entries.contains_key(key) && !remove_names.contains(&key) {
+                    return Err(FsError::Exists);
+                }
+                if prepared[..i].iter().any(|prev| prev.key.as_str() == key) {
+                    return Err(FsError::Exists);
+                }
+            }
+            for &rname in remove_names {
+                if let Some(removed) = entries.remove(rname) {
+                    let evict_ino = removed
+                        .as_any()
+                        .downcast_ref::<BlockDevInode>()
+                        .map(|bdev| {
+                            bdev.unlinked.store(true, Ordering::Release);
+                            bdev.ino
+                        });
+                    // lint-fallible: PREALLOCATED(try_reserve_exact(remove_names.len()) above)
+                    removed_inodes.push((removed, evict_ino));
+                }
+            }
+            for entry in prepared {
+                let _ = entries.insert_unique_reserved(entry.key, entry.inode);
             }
         }
-        let final_len = entries
-            .len()
-            .saturating_sub(removed_existing)
-            .checked_add(prepared.len())
-            .ok_or(FsError::NoMem)?;
-        if final_len > entries.capacity() {
-            return Err(FsError::NoMem);
-        }
-        for (i, entry) in prepared.iter().enumerate() {
-            let key = entry.key.as_str();
-            if entries.contains_key(key) && !remove_names.contains(&key) {
-                return Err(FsError::Exists);
+        for (removed, evict_ino) in removed_inodes {
+            drop(removed);
+            if let Some(ino) = evict_ino {
+                crate::manager::evict_exported_file_handle_unlinked(self.fs_id, ino);
             }
-            if prepared[..i].iter().any(|prev| prev.key.as_str() == key) {
-                return Err(FsError::Exists);
-            }
-        }
-        for &rname in remove_names {
-            let _ = entries.remove(rname);
-        }
-        for entry in prepared {
-            let _ = entries.insert_unique_reserved(entry.key, entry.inode);
         }
         Ok(())
     }
@@ -389,13 +411,21 @@ impl DevFs {
 
     /// Unregister a block device from devfs.
     pub fn unregister_block_device(&self, name: &str) -> Result<(), FsError> {
-        let removed = {
+        let (removed, evict_ino) = {
             let mut entries = self.root.entries.write();
-            entries.remove(name).ok_or(FsError::NotFound)?
+            let removed = entries.remove(name).ok_or(FsError::NotFound)?;
+            let evict_ino = removed
+                .as_any()
+                .downcast_ref::<BlockDevInode>()
+                .map(|bdev| {
+                    bdev.unlinked.store(true, Ordering::Release);
+                    bdev.ino
+                });
+            (removed, evict_ino)
         };
-        if let Some(bdev) = removed.as_any().downcast_ref::<BlockDevInode>() {
-            bdev.unlinked.store(true, Ordering::Release);
-            crate::manager::evict_exported_file_handle_unlinked(self.fs_id, bdev.ino);
+        drop(removed);
+        if let Some(ino) = evict_ino {
+            crate::manager::evict_exported_file_handle_unlinked(self.fs_id, ino);
         }
         Ok(())
     }
