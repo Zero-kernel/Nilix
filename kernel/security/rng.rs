@@ -516,7 +516,14 @@ fn probe_single_hw_source_on_current_cpu(is_rdseed: bool) -> Result<[u64; 8], Ra
         }
     });
     match res {
-        Ok(samples) => {
+        Ok(mut samples) => {
+            if (HW_RNG_DISABLED.load(Ordering::Acquire) & bit) != 0 {
+                for w in samples.iter_mut() {
+                    unsafe { core::ptr::write_volatile(w, 0) };
+                }
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                return Err(RawProbeError::StuckSource);
+            }
             let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
             PER_CPU_RAW_WORDS[cpu]
                 .validated_caps
@@ -546,7 +553,7 @@ fn ensure_current_cpu_hw_source_validated(is_rdseed: bool) -> Result<bool, RngEr
     } else {
         HW_RNG_CAP_RDRAND
     };
-    if (probe_hw_rng_caps() & bit) == 0 {
+    if (HW_RNG_DISABLED.load(Ordering::Acquire) & bit) != 0 {
         return Ok(false);
     }
     if (probe_current_cpu_cpuid_caps_irqs_disabled() & bit) == 0 {
@@ -576,12 +583,11 @@ fn ensure_current_cpu_hw_source_validated(is_rdseed: bool) -> Result<bool, RngEr
 }
 
 /// Probe the currently advertised hardware RNG sources on the calling CPU,
-/// clearing any stuck/failing capability bit in `HW_RNG_CAPS`, and return
-/// verified hardware seed material if at least one source passes the 8-word
-/// health check.
+/// marking any stuck/failing source in `HW_RNG_DISABLED`, and return verified
+/// hardware seed material if at least one source passes the 8-word health check.
 fn health_probe_hw_sources() -> Result<[u8; 64], RngError> {
     with_rng_irqs_disabled(|| {
-        let mut caps = probe_hw_rng_caps() & probe_current_cpu_cpuid_caps_irqs_disabled();
+        let mut caps = probe_current_cpu_hw_rng_caps_irqs_disabled();
         let had_any = (caps & (HW_RNG_CAP_RDSEED | HW_RNG_CAP_RDRAND)) != 0;
         if !had_any {
             return Err(RngError::RdRandUnsupported);
@@ -1103,7 +1109,11 @@ fn draw_fresh_hw_word() -> Result<Option<u64>, RngError> {
         if matches!(ensure_current_cpu_hw_source_validated(false), Ok(true)) {
             if let Ok(w) = rdrand64() {
                 match accept_per_cpu_raw_word(false, w) {
-                    RawWordCheck::Accepted => return Ok(Some(w)),
+                    RawWordCheck::Accepted => {
+                        if (HW_RNG_DISABLED.load(Ordering::Acquire) & HW_RNG_CAP_RDRAND) == 0 {
+                            return Ok(Some(w));
+                        }
+                    }
                     RawWordCheck::Stuck => {
                         disable_hw_source(HW_RNG_CAP_RDRAND);
                     }
@@ -1114,7 +1124,11 @@ fn draw_fresh_hw_word() -> Result<Option<u64>, RngError> {
         if matches!(ensure_current_cpu_hw_source_validated(true), Ok(true)) {
             if let Ok(w) = rdseed64() {
                 match accept_per_cpu_raw_word(true, w) {
-                    RawWordCheck::Accepted => return Ok(Some(w)),
+                    RawWordCheck::Accepted => {
+                        if (HW_RNG_DISABLED.load(Ordering::Acquire) & HW_RNG_CAP_RDSEED) == 0 {
+                            return Ok(Some(w));
+                        }
+                    }
                     RawWordCheck::Stuck => {
                         disable_hw_source(HW_RNG_CAP_RDSEED);
                     }
@@ -1122,11 +1136,12 @@ fn draw_fresh_hw_word() -> Result<Option<u64>, RngError> {
                 }
             }
         }
-        let local_healthy = (validated_hw_rng_caps()
-            & probe_current_cpu_cpuid_caps_irqs_disabled()
-            & (HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED))
-            != 0;
-        if local_healthy {
+        let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+        let local_validated = PER_CPU_RAW_WORDS[cpu]
+            .validated_caps
+            .load(Ordering::Acquire)
+            & probe_current_cpu_hw_rng_caps_irqs_disabled();
+        if (local_validated & (HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED)) != 0 {
             Ok(None)
         } else {
             Err(RngError::InsufficientEntropy)
@@ -1256,7 +1271,7 @@ where
 /// `fill_entropy_with_sources_checked` wipes any partial prefix from that
 /// source and cleanly fails over or fails closed.
 fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
-    let initial_caps = probe_hw_rng_caps();
+    let initial_caps = hw_rng_enabled_mask();
     let mut caps = initial_caps;
     let res = fill_entropy_with_sources_checked(
         buf,
@@ -1269,11 +1284,11 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
                 let w = match rdseed64() {
                     Ok(w) => w,
                     // Another CPU permanently disabled RDSEED mid-fill: signal
-                    // source failure (`0`) only if global RDSEED was cleared;
+                    // source failure (`0`) only if global RDSEED was disabled;
                     // a CPU-local lack of RDSEED returns `Err` without poisoning
-                    // global `HW_RNG_CAPS`.
+                    // global `HW_RNG_DISABLED`.
                     Err(RngError::RdSeedUnsupported) => {
-                        if (probe_hw_rng_caps() & HW_RNG_CAP_RDSEED) == 0 {
+                        if (HW_RNG_DISABLED.load(Ordering::Acquire) & HW_RNG_CAP_RDSEED) != 0 {
                             return Ok(0);
                         }
                         return Err(RngError::RdSeedUnsupported);
@@ -1298,7 +1313,7 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
                 let w = match rdrand64() {
                     Ok(w) => w,
                     Err(RngError::RdRandUnsupported) => {
-                        if (probe_hw_rng_caps() & HW_RNG_CAP_RDRAND) == 0 {
+                        if (HW_RNG_DISABLED.load(Ordering::Acquire) & HW_RNG_CAP_RDRAND) != 0 {
                             return Ok(0);
                         }
                         return Err(RngError::RdRandUnsupported);
@@ -1315,7 +1330,7 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
                 }
             })
         },
-        probe_hw_rng_caps,
+        hw_rng_enabled_mask,
     );
     if (initial_caps & HW_RNG_CAP_RDSEED) != 0 && (caps & HW_RNG_CAP_RDSEED) == 0 {
         disable_hw_source(HW_RNG_CAP_RDSEED);
@@ -1435,20 +1450,31 @@ const HW_RNG_CAP_PROBED: u8 = 1 << 0;
 const HW_RNG_CAP_RDRAND: u8 = 1 << 1;
 const HW_RNG_CAP_RDSEED: u8 = 1 << 2;
 
-static HW_RNG_CAPS: AtomicU8 = AtomicU8::new(0);
+/// Bitmask of hardware RNG sources (`HW_RNG_CAP_RDRAND` / `HW_RNG_CAP_RDSEED`)
+/// permanently disabled globally after emitting stuck/degenerate/repeating
+/// outputs. Using a global denylist paired with per-CPU cached CPUID bits
+/// allows heterogeneous APs (e.g., an RDSEED-only AP with an RDRAND-only BSP)
+/// to use their own healthy local hardware sources without `#UD`.
+static HW_RNG_DISABLED: AtomicU8 = AtomicU8::new(0);
 /// Subset of `HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED` that has passed the 8-word
 /// startup health probe and has not subsequently been disabled for stuck output.
 static HW_RNG_VALIDATED: AtomicU8 = AtomicU8::new(0);
 
 #[inline]
+fn hw_rng_enabled_mask() -> u8 {
+    (HW_RNG_CAP_PROBED | HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED)
+        & !HW_RNG_DISABLED.load(Ordering::Acquire)
+}
+
+#[inline]
 fn disable_hw_source(bit: u8) {
-    HW_RNG_CAPS.fetch_and(!bit, Ordering::AcqRel);
+    HW_RNG_DISABLED.fetch_or(bit, Ordering::AcqRel);
     HW_RNG_VALIDATED.fetch_and(!bit, Ordering::AcqRel);
 }
 
 #[inline]
 fn validated_hw_rng_caps() -> u8 {
-    probe_hw_rng_caps() & HW_RNG_VALIDATED.load(Ordering::Acquire)
+    HW_RNG_VALIDATED.load(Ordering::Acquire) & !HW_RNG_DISABLED.load(Ordering::Acquire)
 }
 
 /// Query CPUID leaf 1 / leaf 7 directly on the currently executing CPU.
@@ -1489,24 +1515,18 @@ fn probe_current_cpu_cpuid_caps_irqs_disabled() -> u8 {
     probed
 }
 
+/// Return the currently pinned CPU's locally supported hardware RNG sources
+/// masked against the global stuck-source denylist (`HW_RNG_DISABLED`).
 #[inline]
-fn probe_hw_rng_caps() -> u8 {
-    let cached = HW_RNG_CAPS.load(Ordering::Acquire);
-    if (cached & HW_RNG_CAP_PROBED) != 0 {
-        return cached;
-    }
-
-    let caps = probe_local_cpuid_caps_raw();
-    HW_RNG_CAPS.store(caps, Ordering::Release);
-    caps
+fn probe_current_cpu_hw_rng_caps_irqs_disabled() -> u8 {
+    probe_current_cpu_cpuid_caps_irqs_disabled() & !HW_RNG_DISABLED.load(Ordering::Acquire)
 }
 
 /// Check if RDRAND is supported on the current CPU and not globally disabled.
 #[inline]
 fn rdrand_supported() -> bool {
     with_rng_irqs_disabled(|| {
-        (probe_hw_rng_caps() & probe_current_cpu_cpuid_caps_irqs_disabled() & HW_RNG_CAP_RDRAND)
-            != 0
+        (probe_current_cpu_hw_rng_caps_irqs_disabled() & HW_RNG_CAP_RDRAND) != 0
     })
 }
 
@@ -1514,8 +1534,7 @@ fn rdrand_supported() -> bool {
 #[inline]
 fn rdseed_supported() -> bool {
     with_rng_irqs_disabled(|| {
-        (probe_hw_rng_caps() & probe_current_cpu_cpuid_caps_irqs_disabled() & HW_RNG_CAP_RDSEED)
-            != 0
+        (probe_current_cpu_hw_rng_caps_irqs_disabled() & HW_RNG_CAP_RDSEED) != 0
     })
 }
 
