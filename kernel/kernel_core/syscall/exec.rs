@@ -3439,6 +3439,7 @@ mod exec_exe_path_tests {
 
     #[test]
     fn resolve_exec_chain_carries_canonical_vfs_leaf_path_across_shebangs() {
+        let _serial = crate::HOSTED_IMA_MODE_TEST_LOCK.lock();
         let read = |p: &str| -> Result<ExecReadResult, SyscallError> {
             match p {
                 "/usr/bin/script" => Ok(ExecReadResult {
