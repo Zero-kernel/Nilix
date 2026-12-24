@@ -6173,6 +6173,10 @@ impl FileSystem for RamFs {
         true
     }
 
+    fn supports_file_handle_export(&self) -> bool {
+        true
+    }
+
     fn supports_idmap(&self) -> bool {
         true
     }

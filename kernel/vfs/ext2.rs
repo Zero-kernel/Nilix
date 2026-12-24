@@ -768,6 +768,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
             orphan_retry_epoch: AtomicU64::new(0),
             orphan_scan_epoch: AtomicU64::new(0),
             orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
+            next_inode_generation: core::sync::atomic::AtomicU32::new(1),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -6679,6 +6680,7 @@ pub fn run_ext2_inode_cache_self_test() {
         orphan_retry_epoch: AtomicU64::new(0),
         orphan_scan_epoch: AtomicU64::new(0),
         orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
+        next_inode_generation: core::sync::atomic::AtomicU32::new(1),
         meta_lock: Mutex::new(()),
         journal: Mutex::new(None),
         has_journal: AtomicBool::new(false),
@@ -8929,6 +8931,9 @@ pub struct Ext2Fs {
     /// Resumable scan cursor across `orphan_lock` links when searching for a
     /// closed orphan behind open chain heads.
     orphan_scan_cursor: core::sync::atomic::AtomicU32,
+    /// Monotonic `i_generation` allocator bumped on inode creation and pushed
+    /// past exported generations so recycled inode numbers fail stale handles.
+    next_inode_generation: core::sync::atomic::AtomicU32,
     /// Serialize metadata updates requiring read-modify-write
     meta_lock: Mutex<()>,
     /// Validated internal JBD2 journal. `None` is rigorously read-only: no
@@ -9148,6 +9153,7 @@ impl Ext2Fs {
             orphan_retry_epoch: AtomicU64::new(0),
             orphan_scan_epoch: AtomicU64::new(0),
             orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
+            next_inode_generation: core::sync::atomic::AtomicU32::new(1),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -19136,6 +19142,7 @@ impl Ext2Fs {
         };
         new_inode_raw.set_owner_ids(creator_os, context.uid, gid)?;
         new_inode_raw.links_count = 1;
+        new_inode_raw.generation = fs.alloc_inode_generation(0);
         new_inode_raw.atime = now;
         new_inode_raw.ctime = now;
         new_inode_raw.mtime = now;
@@ -19283,6 +19290,47 @@ struct Ext2ExportHandle {
     generation: u32,
 }
 
+impl Ext2Fs {
+    /// Allocate a non-zero on-disk `i_generation` distinct from `prev_gen`
+    /// and strictly above any previously exported generation during this mount.
+    pub(super) fn alloc_inode_generation(&self, prev_gen: u32) -> u32 {
+        loop {
+            let cur = self.next_inode_generation.load(Ordering::Acquire);
+            let mut candidate = cur.max(1);
+            if candidate == prev_gen {
+                candidate = candidate.wrapping_add(1).max(1);
+            }
+            let next = candidate.wrapping_add(1).max(1);
+            if self
+                .next_inode_generation
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return candidate;
+            }
+        }
+    }
+
+    fn note_exported_generation(&self, exported_gen: u32) {
+        if exported_gen == 0 {
+            return;
+        }
+        let min_next = exported_gen.wrapping_add(1).max(1);
+        let mut cur = self.next_inode_generation.load(Ordering::Acquire);
+        while cur < min_next {
+            match self.next_inode_generation.compare_exchange_weak(
+                cur,
+                min_next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
 impl FileSystem for Ext2Fs {
     fn supports_idmap(&self) -> bool {
         true
@@ -19339,10 +19387,14 @@ impl FileSystem for Ext2Fs {
                     .is_some_and(|p| p.starts_with("loop"))
     }
 
+    fn supports_file_handle_export(&self) -> bool {
+        true
+    }
+
     fn encode_file_handle(
         &self,
         inode: &Arc<dyn Inode>,
-    ) -> Result<Option<Arc<dyn Any + Send + Sync>>, FsError> {
+    ) -> Result<Option<crate::traits::ExportHandleToken>, FsError> {
         if inode.fs_id() != self.fs_id {
             return Ok(None);
         }
@@ -19353,12 +19405,16 @@ impl FileSystem for Ext2Fs {
             return Ok(None);
         }
         let generation = ext2.raw.read().generation;
-        let tok: Arc<dyn Any + Send + Sync> = Arc::try_new(Ext2ExportHandle {
+        self.note_exported_generation(generation);
+        let payload: Arc<dyn Any + Send + Sync> = Arc::try_new(Ext2ExportHandle {
             ino: ext2.ino,
             generation,
         })
         .map_err(|_| FsError::NoMem)?;
-        Ok(Some(tok))
+        Ok(Some(crate::traits::ExportHandleToken {
+            inode_gen: u64::from(generation),
+            payload,
+        }))
     }
 
     fn decode_file_handle(
@@ -26143,6 +26199,7 @@ mod barrier_tests {
             orphan_retry_epoch: AtomicU64::new(0),
             orphan_scan_epoch: AtomicU64::new(0),
             orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
+            next_inode_generation: core::sync::atomic::AtomicU32::new(1),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),

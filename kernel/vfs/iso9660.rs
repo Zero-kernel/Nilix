@@ -629,6 +629,36 @@ struct Iso9660InodeMeta {
     symlink_target: Option<String>,
 }
 
+impl Iso9660InodeMeta {
+    fn try_clone(&self) -> Result<Self, FsError> {
+        let symlink_target = match self.symlink_target.as_deref() {
+            Some(s) => {
+                let mut copy = String::new();
+                copy.try_reserve_exact(s.len())
+                    .map_err(|_| FsError::NoMem)?;
+                // lint-fallible: PREALLOCATED(try_reserve_exact(s.len()) above)
+                copy.push_str(s);
+                Some(copy)
+            }
+            None => None,
+        };
+        Ok(Self {
+            ino: self.ino,
+            parent_ino: self.parent_ino,
+            parent_extent_lba: self.parent_extent_lba,
+            parent_data_len: self.parent_data_len,
+            extent_lba: self.extent_lba,
+            data_len: self.data_len,
+            mode: self.mode,
+            nlink: self.nlink,
+            uid: self.uid,
+            gid: self.gid,
+            mtime: self.mtime,
+            symlink_target,
+        })
+    }
+}
+
 /// Inode backed by an ISO 9660 directory record.
 pub struct Iso9660Inode {
     fs_id: u64,
@@ -1187,19 +1217,27 @@ impl FileSystem for Iso9660Fs {
             .clone()
     }
 
+    fn supports_file_handle_export(&self) -> bool {
+        true
+    }
+
     fn encode_file_handle(
         &self,
         inode: &Arc<dyn Inode>,
-    ) -> Result<Option<Arc<dyn Any + Send + Sync>>, FsError> {
+    ) -> Result<Option<crate::traits::ExportHandleToken>, FsError> {
         if inode.fs_id() != self.fs_id {
             return Ok(None);
         }
         let Some(iso) = inode.as_any().downcast_ref::<Iso9660Inode>() else {
             return Ok(None);
         };
-        let tok: Arc<dyn Any + Send + Sync> =
-            Arc::try_new(iso.meta.clone()).map_err(|_| FsError::NoMem)?;
-        Ok(Some(tok))
+        let cloned = iso.meta.try_clone()?;
+        let payload: Arc<dyn Any + Send + Sync> =
+            Arc::try_new(cloned).map_err(|_| FsError::NoMem)?;
+        Ok(Some(crate::traits::ExportHandleToken {
+            inode_gen: 1,
+            payload,
+        }))
     }
 
     fn decode_file_handle(
@@ -1221,7 +1259,8 @@ impl FileSystem for Iso9660Fs {
             root.as_ref().and_then(|r| r.fs.upgrade())
         }
         .ok_or(FsError::Io)?;
-        fs.make_inode(meta.clone()).map(Some)
+        let cloned = meta.try_clone()?;
+        fs.make_inode(cloned).map(Some)
     }
 
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {

@@ -22,6 +22,15 @@ pub struct DirectoryParent {
     pub attached: bool,
 }
 
+/// Non-owning filesystem reconstruction token paired with an inode generation
+/// tag so `EXPORTED_FILE_HANDLES` can reload evicted inodes while rejecting
+/// recycled inode numbers.
+#[derive(Clone)]
+pub struct ExportHandleToken {
+    pub inode_gen: u64,
+    pub payload: Arc<dyn Any + Send + Sync>,
+}
+
 /// Caching policy for VFS `dcache` and `icache`.
 ///
 /// Backends opting into `WeakInode` or `StrongInode` MUST guarantee that
@@ -138,6 +147,17 @@ pub trait FileSystem: Send + Sync {
     /// The child inode or FsError::NotFound
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError>;
 
+    /// Whether this filesystem supports `name_to_handle_at(303)` /
+    /// `open_by_handle_at(304)` export handles.
+    ///
+    /// Defaults to `false` (returning `EOPNOTSUPP`) so filesystems that
+    /// construct transient/weak inodes without reconstruction tokens (such as
+    /// `fat32`, `fuse`, `virtiofs`, `overlayfs`, `devpts`, and pseudo-FSes)
+    /// never hand out handles that immediately go stale.
+    fn supports_file_handle_export(&self) -> bool {
+        false
+    }
+
     /// Produce a non-owning, mount-independent reconstruction token for `inode`
     /// so `open_by_handle_at` can re-instantiate still-linked inodes even after
     /// their transient `Arc<dyn Inode>` is dropped or evicted from caches.
@@ -147,7 +167,7 @@ pub trait FileSystem: Send + Sync {
     fn encode_file_handle(
         &self,
         _inode: &Arc<dyn Inode>,
-    ) -> Result<Option<Arc<dyn Any + Send + Sync>>, FsError> {
+    ) -> Result<Option<ExportHandleToken>, FsError> {
         Ok(None)
     }
 

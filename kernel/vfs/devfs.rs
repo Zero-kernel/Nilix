@@ -409,6 +409,10 @@ impl FileSystem for DevFs {
         "devfs"
     }
 
+    fn supports_file_handle_export(&self) -> bool {
+        true
+    }
+
     fn root_inode(&self) -> Arc<dyn Inode> {
         Arc::clone(&self.root) as Arc<dyn Inode>
     }

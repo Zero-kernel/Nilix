@@ -4594,6 +4594,7 @@ impl Ext2Fs {
                 context.gid
             };
             raw.set_owner_ids(sb.creator_os, context.uid, gid)?;
+            raw.generation = self.alloc_inode_generation(old_child.generation);
             raw.atime = super::ext2_now_timestamp();
             raw.mtime = raw.atime;
             raw.ctime = raw.atime;

@@ -10635,8 +10635,9 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)
     }
 
-    /// Export an opaque `(fs_id, ino, mnt_id)` file handle for `name_to_handle_at(303)`
-    /// and (when `register == true`) cache weak references in the bounded VFS handle table.
+    /// Export an opaque `(fs_id, ino, handle_gen, mnt_id)` file handle for
+    /// `name_to_handle_at(303)` and (when `register == true`) cache weak
+    /// references in the bounded VFS handle table.
     pub fn export_file_handle(
         &self,
         dirfd: i32,
@@ -10644,7 +10645,7 @@ impl Vfs {
         follow: bool,
         empty_path: bool,
         register: bool,
-    ) -> Result<(u64, u64, i32), kernel_core::syscall::SyscallError> {
+    ) -> Result<(u64, u64, u64, i32), kernel_core::syscall::SyscallError> {
         let name = path.unwrap_or("");
         let context = OperationContext::current_for_path(name)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -10659,7 +10660,7 @@ impl Vfs {
         empty_path: bool,
         register: bool,
         context: &OperationContext,
-    ) -> Result<(u64, u64, i32), kernel_core::syscall::SyscallError> {
+    ) -> Result<(u64, u64, u64, i32), kernel_core::syscall::SyscallError> {
         let name = path.unwrap_or("");
         let base_handle = Self::target_base_handle(context, dirfd, name, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -10724,10 +10725,13 @@ impl Vfs {
             lsm::hook_file_permission(&context.subject, stat.ino, 4)
                 .map_err(|_| kernel_core::syscall::SyscallError::EACCES)?;
         }
+        if !resolved.mount.fs.supports_file_handle_export() {
+            return Err(kernel_core::syscall::SyscallError::EOPNOTSUPP);
+        }
         let fs_id = resolved.inode.fs_id();
         let ino = stat.ino;
         let mnt_id = resolved.mount.id as i32;
-        if register {
+        let handle_gen = if register {
             let export_inode = crate::devfs::unwrap_block_dev_inode(&resolved.inode)
                 .unwrap_or_else(|| Arc::clone(&resolved.inode));
             let mount_fs_id = resolved.mount.fs.fs_id();
@@ -10756,17 +10760,20 @@ impl Vfs {
                 Arc::clone(&resolved.mount),
                 parent_dir,
                 parent_token,
-            )?;
-        }
-        Ok((fs_id, ino, mnt_id))
+            )?
+        } else {
+            0
+        };
+        Ok((fs_id, ino, handle_gen, mnt_id))
     }
 
-    /// Reopen a previously exported `(fs_id, ino)` handle for `open_by_handle_at(304)`.
+    /// Reopen a previously exported `(fs_id, ino, handle_gen)` handle for `open_by_handle_at(304)`.
     pub fn open_exported_file_handle(
         &self,
         mount_fd: i32,
         fs_id: u64,
         ino: u64,
+        handle_gen: u64,
         raw_flags: u32,
         authorization: Option<&kernel_core::process::CredentialAuthorization>,
     ) -> Result<FileDescriptor, kernel_core::syscall::SyscallError> {
@@ -10801,7 +10808,14 @@ impl Vfs {
             None
         };
 
-        self.open_exported_file_handle_using(mount_override, fs_id, ino, raw_flags, context)
+        self.open_exported_file_handle_using(
+            mount_override,
+            fs_id,
+            ino,
+            handle_gen,
+            raw_flags,
+            context,
+        )
     }
 
     pub(crate) fn open_exported_file_handle_using(
@@ -10809,6 +10823,7 @@ impl Vfs {
         mount_override: Option<Arc<crate::path::Mount>>,
         fs_id: u64,
         ino: u64,
+        handle_gen: u64,
         raw_flags: u32,
         context: OperationContext,
     ) -> Result<FileDescriptor, kernel_core::syscall::SyscallError> {
@@ -10825,9 +10840,12 @@ impl Vfs {
             }
         }
 
-        let Some(snap) =
-            crate::manager::snapshot_exported_file_handle(fs_id, ino, mount_override.is_some())
-        else {
+        let Some(snap) = crate::manager::snapshot_exported_file_handle(
+            fs_id,
+            ino,
+            handle_gen,
+            mount_override.is_some(),
+        ) else {
             return Err(kernel_core::syscall::SyscallError::ESTALE);
         };
 
@@ -24848,7 +24866,7 @@ mod tests {
             let probe_fs = probe_inode.fs_id();
             drop(probe_inode);
 
-            let (fs_id, ino, _) = vfs
+            let (fs_id, ino, handle_gen, _) = vfs
                 .export_file_handle_using(
                     -100,
                     Some("/hdl_mnt/probe"),
@@ -24858,9 +24876,9 @@ mod tests {
                     &root_ctx(),
                 )
                 .expect("probe export_file_handle");
-            assert_eq!((fs_id, ino), (probe_fs, probe_ino));
+            assert_eq!((fs_id, ino, handle_gen), (probe_fs, probe_ino, 0));
             assert!(
-                crate::manager::lookup_exported_file_handle(fs_id, ino).is_none(),
+                crate::manager::lookup_exported_file_handle(fs_id, ino, handle_gen).is_none(),
                 "probe export (register=false) must not insert into EXPORTED_FILE_HANDLES"
             );
             vfs.unlink_trusted("/hdl_mnt/probe", Some(false))
@@ -24878,7 +24896,7 @@ mod tests {
             let weak_file = Arc::downgrade(&file);
             drop(file);
 
-            let (fs_id, ino, _) = vfs
+            let (fs_id, ino, handle_gen, _) = vfs
                 .export_file_handle_using(
                     -100,
                     Some("/hdl_mnt/data"),
@@ -24888,9 +24906,19 @@ mod tests {
                     &root_ctx(),
                 )
                 .expect("register export_file_handle");
+            assert!(handle_gen != 0);
             assert!(
-                crate::manager::lookup_exported_file_handle(fs_id, ino).is_some(),
+                crate::manager::lookup_exported_file_handle(fs_id, ino, handle_gen).is_some(),
                 "live linked file handle must resolve via Weak::upgrade"
+            );
+            assert!(
+                crate::manager::lookup_exported_file_handle(fs_id, ino, handle_gen.wrapping_add(1))
+                    .is_none(),
+                "mismatched handle_gen must return None (ESTALE) without disturbing live entry"
+            );
+            assert!(
+                crate::manager::lookup_exported_file_handle(fs_id, ino, handle_gen).is_some(),
+                "live entry must remain intact after mismatched handle_gen lookup"
             );
 
             // Unlinking drops the directory's strong Arc; Weak table entry must NOT keep inode alive.
@@ -24902,7 +24930,7 @@ mod tests {
                 "EXPORTED_FILE_HANDLES must not pin an unlinked inode"
             );
             assert!(
-                crate::manager::lookup_exported_file_handle(fs_id, ino).is_none(),
+                crate::manager::lookup_exported_file_handle(fs_id, ino, handle_gen).is_none(),
                 "lookup of unlinked inode must return None (ESTALE) and prune dead entry"
             );
             (fs_id, ino)
@@ -24916,15 +24944,15 @@ mod tests {
             .create_trusted("/hdl_mnt/keep", FileMode::regular(0o644))
             .expect("create /hdl_mnt/keep");
         drop(keep);
-        let (keep_fs, keep_ino, _) = vfs
+        let (keep_fs, keep_ino, keep_gen, _) = vfs
             .export_file_handle_using(-100, Some("/hdl_mnt/keep"), true, false, true, &root_ctx())
             .expect("register handle on /hdl_mnt/keep");
-        assert!(crate::manager::lookup_exported_file_handle(keep_fs, keep_ino).is_some());
+        assert!(crate::manager::lookup_exported_file_handle(keep_fs, keep_ino, keep_gen).is_some());
 
         vfs.umount2_syscall_with_context("/hdl_mnt", 0, true, Some(root_ctx()))
             .expect("ordinary umount must succeed without EBUSY despite exported file handle");
         assert!(
-            crate::manager::lookup_exported_file_handle(keep_fs, keep_ino).is_none(),
+            crate::manager::lookup_exported_file_handle(keep_fs, keep_ino, keep_gen).is_none(),
             "exported handle must return None (ESTALE) after its mount is unmounted"
         );
     }
@@ -24965,7 +24993,7 @@ mod tests {
             .expect("create /hdl_mv_src/file");
         assert_eq!(mv_file.write_at(0, b"moved").unwrap(), 5);
         drop(mv_file);
-        let (mv_fs, mv_ino, _) = vfs
+        let (mv_fs, mv_ino, mv_gen, _) = vfs
             .export_file_handle_using(
                 -100,
                 Some("/hdl_mv_src/file"),
@@ -24990,6 +25018,7 @@ mod tests {
                 None,
                 mv_fs,
                 mv_ino,
+                mv_gen,
                 OpenFlags::O_RDONLY,
                 cap_root_ctx()
             )
@@ -25010,6 +25039,7 @@ mod tests {
                 Some(Arc::clone(&moved_dir.mount)),
                 mv_fs,
                 mv_ino,
+                mv_gen,
                 OpenFlags::O_RDONLY,
                 cap_root_ctx(),
             )
@@ -25116,7 +25146,7 @@ mod tests {
             .stat_using("/hdl_iso/sub", true, cap_root_ctx())
             .expect("stat /hdl_iso/sub")
             .ino;
-        let (iso_fs_id, iso_ino, _) = vfs
+        let (iso_fs_id, iso_ino, iso_gen, _) = vfs
             .export_file_handle_using(
                 -100,
                 Some("/hdl_iso/sub/hello.txt"),
@@ -25126,6 +25156,19 @@ mod tests {
                 &cap_root_ctx(),
             )
             .expect("export iso9660 handle");
+        // Re-exporting the same live ISO9660 file preserves handle_gen so
+        // earlier handles stay valid.
+        let (_, _, iso_gen_repeat, _) = vfs
+            .export_file_handle_using(
+                -100,
+                Some("/hdl_iso/sub/hello.txt"),
+                true,
+                false,
+                true,
+                &cap_root_ctx(),
+            )
+            .expect("repeat export iso9660 handle");
+        assert_eq!(iso_gen, iso_gen_repeat);
         // Both child and parent Arc<Iso9660Inode> were dropped on return; reopen
         // must reconstruct BOTH the target inode and its parent directory!
         let iso_fd = vfs
@@ -25133,6 +25176,7 @@ mod tests {
                 None,
                 iso_fs_id,
                 iso_ino,
+                iso_gen,
                 OpenFlags::O_RDONLY,
                 cap_root_ctx(),
             )
@@ -25157,6 +25201,7 @@ mod tests {
                 None,
                 iso_fs_id,
                 iso_ino,
+                iso_gen,
                 OpenFlags::O_RDONLY,
                 cap_root_ctx()
             )

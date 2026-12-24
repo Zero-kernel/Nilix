@@ -1626,24 +1626,31 @@ impl FileSystem for SquashFs {
             .clone()
     }
 
+    fn supports_file_handle_export(&self) -> bool {
+        true
+    }
+
     fn encode_file_handle(
         &self,
         inode: &Arc<dyn Inode>,
-    ) -> Result<Option<Arc<dyn Any + Send + Sync>>, FsError> {
+    ) -> Result<Option<crate::traits::ExportHandleToken>, FsError> {
         if inode.fs_id() != self.fs_id {
             return Ok(None);
         }
         let Some(sq) = inode.as_any().downcast_ref::<SquashFsInode>() else {
             return Ok(None);
         };
-        let tok: Arc<dyn Any + Send + Sync> = Arc::try_new(SquashFsExportHandle {
+        let payload: Arc<dyn Any + Send + Sync> = Arc::try_new(SquashFsExportHandle {
             inode_ref: sq.inode_ref,
             parent_ref: sq.parent_ref,
             parent_ino: sq.parent_ino,
             meta: sq.meta,
         })
         .map_err(|_| FsError::NoMem)?;
-        Ok(Some(tok))
+        Ok(Some(crate::traits::ExportHandleToken {
+            inode_gen: 1,
+            payload,
+        }))
     }
 
     fn decode_file_handle(
