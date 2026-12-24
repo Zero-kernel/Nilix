@@ -11527,20 +11527,20 @@ mod tests {
             is_alias: false,
         };
         assert_eq!(
-            parent_region.with_slots(|slots| {
-                slots[1] = Some(installed);
-                slots.len()
-            }),
-            2
+            parent_region.with_slots_ref_try(|slots| slots.len()),
+            Some(2)
         );
+        parent_region.with_slot_mut(1, |slot| {
+            *slot = Some(installed);
+        });
         assert_eq!(
-            child_region.with_slots(|slots| slots[1].map(|p| p.phys_addr)),
+            child_region.with_slot_ref(1, |slot| slot.map(|p| p.phys_addr)),
             Some(0x4000_2000)
         );
         // Clear the synthetic physical address before drop so Drop does not
         // try to release a fake frame to PAGE_REF_COUNT.
-        parent_region.with_slots(|slots| {
-            slots[1] = None;
+        parent_region.with_slot_mut(1, |slot| {
+            *slot = None;
         });
     }
 }
