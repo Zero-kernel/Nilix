@@ -747,7 +747,11 @@ impl DrmKmsDevice {
 
     fn alloc_free_handle(&mut self) -> Result<u32, ()> {
         let mut cand = self.next_handle.max(Self::HANDLE_ID_MIN);
-        let max_probes = Self::MAX_BUFFERS + Self::MAX_FRAMEBUFFERS + 4;
+        // `handle_in_use` checks `buffers` (up to MAX_BUFFERS), both `f.handle`
+        // and `f.fb_id` on every framebuffer (up to 2 * MAX_FRAMEBUFFERS when
+        // dumb handles were closed after `add_fb`), plus `active_fb_handle` and
+        // `active_fb_id`.
+        let max_probes = Self::MAX_BUFFERS + 2 * Self::MAX_FRAMEBUFFERS + 4;
         for _ in 0..max_probes {
             if !self.handle_in_use(cand) {
                 self.next_handle = if cand == u32::MAX {
@@ -774,7 +778,7 @@ impl DrmKmsDevice {
 
     fn alloc_free_fb_id(&mut self) -> Result<u32, ()> {
         let mut cand = self.next_fb_id.max(Self::FB_ID_MIN);
-        let max_probes = Self::MAX_FRAMEBUFFERS + Self::MAX_BUFFERS + 4;
+        let max_probes = Self::MAX_BUFFERS + 2 * Self::MAX_FRAMEBUFFERS + 4;
         for _ in 0..max_probes {
             if !self.fb_id_in_use(cand) {
                 self.next_fb_id = if cand == u32::MAX {
@@ -1212,15 +1216,19 @@ impl DrmKmsDevice {
     /// whose cached pages should now be invalidated.
     pub fn rm_fb_owned(&mut self, owner_id: u64, fb_id: u32) -> Result<Option<(u64, u64)>, ()> {
         let (range, dropped) = self.rm_fb_owned_deferred(owner_id, fb_id)?;
-        drop(dropped);
-        Ok(range)
+        if let Ok(backing) = Arc::try_unwrap(dropped) {
+            drop(backing);
+            Ok(Some(range))
+        } else {
+            Ok(None)
+        }
     }
 
     fn rm_fb_owned_deferred(
         &mut self,
         owner_id: u64,
         fb_id: u32,
-    ) -> Result<(Option<(u64, u64)>, Arc<DrmDumbBacking>), ()> {
+    ) -> Result<((u64, u64), Arc<DrmDumbBacking>), ()> {
         let pos = self
             .framebuffers
             .iter()
@@ -1242,14 +1250,10 @@ impl DrmKmsDevice {
                 .saturating_mul(DRM_DUMB_MMAP_STRIDE),
             removed.backing.meta.size,
         );
-        // Only evict page-cache pages when this framebuffer held the final
-        // reference across all clients, framebuffers, and exported dma-buf fds.
-        let evict = if Arc::strong_count(&removed.backing) == 1 {
-            Some(range)
-        } else {
-            None
-        };
-        Ok((evict, removed.backing))
+        // Caller drops `removed.backing` via `Arc::try_unwrap` outside
+        // `GLOBAL_DRM_DEVICE` so concurrent handle/FB teardowns cannot both
+        // observe `strong_count > 1` and skip page-cache eviction.
+        Ok((range, removed.backing))
     }
 
     fn find_backing_by_backing_id_owned(
@@ -1349,16 +1353,24 @@ impl DrmKmsDevice {
         owner_id: u64,
         handle: u32,
     ) -> Result<Option<(u64, u64)>, ()> {
-        let (range, dropped) = self.destroy_dumb_owned_deferred(owner_id, handle)?;
-        drop(dropped);
-        Ok(range)
+        match self.destroy_dumb_owned_deferred(owner_id, handle)? {
+            Some((range, dropped)) => {
+                if let Ok(backing) = Arc::try_unwrap(dropped) {
+                    drop(backing);
+                    Ok(Some(range))
+                } else {
+                    Ok(None)
+                }
+            }
+            None => Ok(None),
+        }
     }
 
     fn destroy_dumb_owned_deferred(
         &mut self,
         owner_id: u64,
         handle: u32,
-    ) -> Result<(Option<(u64, u64)>, Option<Arc<DrmDumbBacking>>), ()> {
+    ) -> Result<Option<((u64, u64), Arc<DrmDumbBacking>)>, ()> {
         let pos = self
             .buffers
             .iter()
@@ -1366,7 +1378,7 @@ impl DrmKmsDevice {
             .ok_or(())?;
         if self.buffers[pos].handle_refs > 1 {
             self.buffers[pos].handle_refs -= 1;
-            return Ok((None, None));
+            return Ok(None);
         }
         let removed = self.buffers.remove(pos);
         let range = (
@@ -1379,12 +1391,7 @@ impl DrmKmsDevice {
         if self.active_fb_id == 0 && self.active_fb_handle == Some(handle) {
             self.active_fb_handle = None;
         }
-        let evict = if Arc::strong_count(&removed.backing) == 1 {
-            Some(range)
-        } else {
-            None
-        };
-        Ok((evict, Some(removed.backing)))
+        Ok(Some((range, removed.backing)))
     }
 
     /// Claim DRM master modesetting authority if no active master exists.
@@ -1455,22 +1462,25 @@ impl DrmKmsDevice {
         out: &mut [(u64, u64)],
     ) -> (usize, bool) {
         const DEFERRED_CAP: usize = 32;
-        let mut deferred: [Option<Arc<DrmDumbBacking>>; DEFERRED_CAP] =
+        let mut deferred: [Option<((u64, u64), Arc<DrmDumbBacking>)>; DEFERRED_CAP] =
             [const { None }; DEFERRED_CAP];
-        let (count, has_more, _) =
-            self.destroy_batch_for_owner_deferred(owner_id, out, &mut deferred);
-        drop(deferred);
+        let max_items = if out.is_empty() {
+            DEFERRED_CAP
+        } else {
+            DEFERRED_CAP.min(out.len())
+        };
+        let (has_more, deferred_len) =
+            self.destroy_batch_for_owner_deferred(owner_id, &mut deferred[..max_items]);
+        let count = finalize_deferred_backings(&mut deferred[..deferred_len], out);
         (count, has_more)
     }
 
     fn destroy_batch_for_owner_deferred(
         &mut self,
         owner_id: u64,
-        out: &mut [(u64, u64)],
-        deferred: &mut [Option<Arc<DrmDumbBacking>>],
-    ) -> (usize, bool, usize) {
+        deferred: &mut [Option<((u64, u64), Arc<DrmDumbBacking>)>],
+    ) -> (bool, usize) {
         self.release_master(owner_id);
-        let mut count = 0usize;
         let mut deferred_len = 0usize;
         let mut has_more = false;
         let mut active_cleared = false;
@@ -1498,30 +1508,11 @@ impl DrmKmsDevice {
                         .saturating_mul(DRM_DUMB_MMAP_STRIDE),
                     self.buffers[i].backing.meta.size,
                 );
-                let queued_refs = deferred[..deferred_len]
-                    .iter()
-                    .filter(|slot| {
-                        slot.as_ref()
-                            .is_some_and(|b| Arc::ptr_eq(b, &self.buffers[i].backing))
-                    })
-                    .count();
-                let live_refs =
-                    Arc::strong_count(&self.buffers[i].backing).saturating_sub(queued_refs);
-                let needs_slot = live_refs == 1 && !out[..count].contains(&r);
-                if needs_slot && !out.is_empty() && count >= out.len() {
-                    has_more = true;
-                    break;
-                }
                 let removed = self.buffers.swap_remove(i);
                 if self.active_fb_handle == Some(removed.handle) {
                     active_cleared = true;
                 }
-                // Evict only if no other owner handle, FB, or exported dma-buf holds it.
-                if needs_slot && count < out.len() {
-                    out[count] = r;
-                    count += 1;
-                }
-                deferred[deferred_len] = Some(removed.backing);
+                deferred[deferred_len] = Some((r, removed.backing));
                 deferred_len += 1;
             } else {
                 i += 1;
@@ -1542,29 +1533,11 @@ impl DrmKmsDevice {
                             .saturating_mul(DRM_DUMB_MMAP_STRIDE),
                         self.framebuffers[j].backing.meta.size,
                     );
-                    let queued_refs = deferred[..deferred_len]
-                        .iter()
-                        .filter(|slot| {
-                            slot.as_ref()
-                                .is_some_and(|b| Arc::ptr_eq(b, &self.framebuffers[j].backing))
-                        })
-                        .count();
-                    let live_refs = Arc::strong_count(&self.framebuffers[j].backing)
-                        .saturating_sub(queued_refs);
-                    let needs_slot = live_refs == 1 && !out[..count].contains(&r);
-                    if needs_slot && !out.is_empty() && count >= out.len() {
-                        has_more = true;
-                        break;
-                    }
                     let removed = self.framebuffers.swap_remove(j);
                     if self.active_fb_id == removed.fb_id {
                         active_cleared = true;
                     }
-                    if needs_slot && count < out.len() {
-                        out[count] = r;
-                        count += 1;
-                    }
-                    deferred[deferred_len] = Some(removed.backing);
+                    deferred[deferred_len] = Some((r, removed.backing));
                     deferred_len += 1;
                 } else {
                     j += 1;
@@ -1597,7 +1570,7 @@ impl DrmKmsDevice {
                 }
             }
         }
-        (count, has_more, deferred_len)
+        (has_more, deferred_len)
     }
 
     /// Reclaim every dumb buffer and framebuffer owned by `owner_id` in one call
@@ -2344,22 +2317,59 @@ pub fn create_dumb_owned_global(
     })
 }
 
+/// Drop each deferred backing outside `GLOBAL_DRM_DEVICE` via `Arc::try_unwrap`,
+/// recording the mmap eviction range strictly for backings whose final strong
+/// reference was released here (immune to concurrent `Arc::strong_count` races).
+fn finalize_deferred_backings(
+    deferred: &mut [Option<((u64, u64), Arc<DrmDumbBacking>)>],
+    out: &mut [(u64, u64)],
+) -> usize {
+    let mut count = 0usize;
+    for slot in deferred.iter_mut() {
+        if let Some((range, arc)) = slot.take() {
+            if let Ok(backing) = Arc::try_unwrap(arc) {
+                drop(backing);
+                if count < out.len() && !out[..count].contains(&range) {
+                    out[count] = range;
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
 /// Close dumb/GEM `handle` for `owner_id` on `GLOBAL_DRM_DEVICE`, dropping any
 /// final `Arc<DrmDumbBacking>` (and freeing all physical pages) strictly outside
 /// the global device spin lock.
 pub fn destroy_dumb_owned_global(owner_id: u64, handle: u32) -> Result<Option<(u64, u64)>, ()> {
-    let (range, dropped) =
-        with_drm_device(|drm| drm.destroy_dumb_owned_deferred(owner_id, handle))?;
-    drop(dropped);
-    Ok(range)
+    let dropped = with_drm_device(|drm| drm.destroy_dumb_owned_deferred(owner_id, handle))?;
+    match dropped {
+        Some((range, arc)) => {
+            if let Ok(backing) = Arc::try_unwrap(arc) {
+                drop(backing);
+                Ok(Some(range))
+            } else {
+                Ok(None)
+            }
+        }
+        None => Ok(None),
+    }
 }
 
 /// Remove registered framebuffer `fb_id` for `owner_id` on `GLOBAL_DRM_DEVICE`,
 /// dropping any final `Arc<DrmDumbBacking>` strictly outside the global device spin lock.
 pub fn rm_fb_owned_global(owner_id: u64, fb_id: u32) -> Result<Option<(u64, u64)>, ()> {
-    let (range, dropped) = with_drm_device(|drm| drm.rm_fb_owned_deferred(owner_id, fb_id))?;
-    drop(dropped);
-    Ok(range)
+    let (range, dropped) = {
+        let _present = DRM_PRESENT_LOCK.lock();
+        with_drm_device(|drm| drm.rm_fb_owned_deferred(owner_id, fb_id))?
+    };
+    if let Ok(backing) = Arc::try_unwrap(dropped) {
+        drop(backing);
+        Ok(Some(range))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Reclaim a bounded batch of buffers and framebuffers owned by `owner_id` on
@@ -2367,11 +2377,58 @@ pub fn rm_fb_owned_global(owner_id: u64, fb_id: u32) -> Result<Option<(u64, u64)
 /// outside the global device spin lock.
 pub fn destroy_batch_for_owner_global(owner_id: u64, out: &mut [(u64, u64)]) -> (usize, bool) {
     const DEFERRED_CAP: usize = 32;
-    let mut deferred: [Option<Arc<DrmDumbBacking>>; DEFERRED_CAP] = [const { None }; DEFERRED_CAP];
-    let (count, has_more, _) =
-        with_drm_device(|drm| drm.destroy_batch_for_owner_deferred(owner_id, out, &mut deferred));
-    drop(deferred);
+    let mut deferred: [Option<((u64, u64), Arc<DrmDumbBacking>)>; DEFERRED_CAP] =
+        [const { None }; DEFERRED_CAP];
+    let max_items = if out.is_empty() {
+        DEFERRED_CAP
+    } else {
+        DEFERRED_CAP.min(out.len())
+    };
+    let (has_more, deferred_len) = {
+        let _present = DRM_PRESENT_LOCK.lock();
+        with_drm_device(|drm| {
+            drm.destroy_batch_for_owner_deferred(owner_id, &mut deferred[..max_items])
+        })
+    };
+    let count = finalize_deferred_backings(&mut deferred[..deferred_len], out);
     (count, has_more)
+}
+
+/// Retry a deferred VirtIO hardware scanout disable without racing an in-flight
+/// unlocked scanout presentation. If a presentation currently owns
+/// `DRM_PRESENT_LOCK`, it will replace the scanout (clearing `pending_hw_disable`)
+/// or leave the retry to a subsequent caller.
+pub fn retry_pending_hw_disable_global() -> bool {
+    let Some(_present) = DRM_PRESENT_LOCK.try_lock() else {
+        return false;
+    };
+    with_drm_device(|drm| drm.retry_pending_hw_disable())
+}
+
+/// Disable CRTC 0 on `GLOBAL_DRM_DEVICE` serialized against unlocked scanout
+/// presentations, optionally updating `active_mode_blob_id` only if the blob is
+/// still live for `owner_id`.
+pub fn disable_crtc_master_owned_global(
+    owner_id: u64,
+    mode_blob_id: Option<u32>,
+) -> Result<(), DrmScanoutError> {
+    let _present = DRM_PRESENT_LOCK.lock();
+    with_drm_device(|drm| {
+        drm.disable_crtc_master_owned(owner_id)?;
+        if let Some(bid) = mode_blob_id {
+            if bid == 0
+                || drm
+                    .prop_blobs
+                    .iter()
+                    .any(|b| b.blob_id == bid && b.owner_id == owner_id)
+            {
+                drm.active_mode_blob_id = bid;
+            } else {
+                drm.active_mode_blob_id = 0;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Configure CRTC 0 on `GLOBAL_DRM_DEVICE`, executing the scanout pixel copy /
@@ -2425,7 +2482,19 @@ pub fn set_crtc_master_owned_global_with_mode_blob(
         let res = drm.commit_viewport_presentation(&prep, virtio_presented);
         drm.dpms_mode = 0;
         if let Some(bid) = mode_blob_id {
-            drm.active_mode_blob_id = bid;
+            // Re-verify `bid` still exists under `GLOBAL_DRM_DEVICE` so a
+            // concurrent `DESTROYPROPBLOB` during unlocked presentation cannot
+            // be resurrected as `active_mode_blob_id`.
+            if bid == 0
+                || drm
+                    .prop_blobs
+                    .iter()
+                    .any(|b| b.blob_id == bid && b.owner_id == owner_id)
+            {
+                drm.active_mode_blob_id = bid;
+            } else {
+                drm.active_mode_blob_id = 0;
+            }
         }
         res
     });
