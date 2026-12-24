@@ -3919,15 +3919,15 @@ impl PosixMq {
 }
 
 /// Cleanup of one namespace after its last strong reference. Keep only
-/// numeric cursors across scheduler turns. Because the retiring namespace has
-/// zero remaining strong references, no new objects can ever be inserted for
-/// `ns`, so filtering lock-free on immutable `ipc_ns_id` bounds batches strictly
-/// by objects belonging to `ns` regardless of concurrent ID wrap/churn in other
-/// namespaces.
+/// numeric cursors across scheduler turns. Scanning in descending ID order
+/// opposes `alloc_sysv_id`'s ascending sweep (preventing post-wrap lower-ID
+/// churn from refilling the scan window) while bounding both visited entries
+/// (`VISIT_BUDGET`) and matched removals (`CLEANUP_BATCH`) per turn under the
+/// registry read lock.
 pub(crate) struct NamespaceCleanup {
     ns: u64,
     phase: CleanupPhase,
-    after: i32,
+    before: Option<i32>,
 }
 
 #[derive(Clone, Copy)]
@@ -3939,6 +3939,7 @@ enum CleanupPhase {
 }
 
 const CLEANUP_BATCH: usize = 16;
+const CLEANUP_VISIT_BUDGET: usize = 64;
 
 impl NamespaceCleanup {
     pub(crate) fn new(ns: u64) -> Self {
@@ -3946,7 +3947,7 @@ impl NamespaceCleanup {
         Self {
             ns,
             phase: CleanupPhase::Shm,
-            after: 0,
+            before: None,
         }
     }
 
@@ -3959,21 +3960,30 @@ impl NamespaceCleanup {
         use core::ops::Bound::{Excluded, Unbounded};
         let mut batch = [const { None }; CLEANUP_BATCH];
         let mut matched = 0;
+        let mut visited = 0;
         let mut more = false;
         let table = registry.read();
-        for (&id, entry) in table.range((Excluded(self.after), Unbounded)) {
-            if !belongs(entry) {
-                continue;
-            }
-            if matched == CLEANUP_BATCH {
+        let upper = match self.before {
+            Some(b) => Excluded(b),
+            None => Unbounded,
+        };
+        for (&id, entry) in table.range((Unbounded, upper)).rev() {
+            if visited >= CLEANUP_VISIT_BUDGET {
                 more = true;
                 break;
             }
-            // Keep the object alive until after RMID has released the
-            // registry and key locks. Existing waiters see removal.
-            batch[matched] = Some((id, Arc::clone(entry)));
-            self.after = id;
-            matched += 1;
+            if belongs(entry) {
+                if matched == CLEANUP_BATCH {
+                    more = true;
+                    break;
+                }
+                // Keep the object alive until after RMID has released the
+                // registry and key locks. Existing waiters see removal.
+                batch[matched] = Some((id, Arc::clone(entry)));
+                matched += 1;
+            }
+            self.before = Some(id);
+            visited += 1;
         }
         drop(table);
         for (id, pin) in batch.into_iter().flatten() {
@@ -4022,7 +4032,7 @@ impl NamespaceCleanup {
         };
         if done {
             self.phase = next;
-            self.after = 0;
+            self.before = None;
         }
         false
     }
