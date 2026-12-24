@@ -2081,7 +2081,7 @@ impl CpuQuotaInner {
             self.nr_throttled = self.nr_throttled.saturating_add(1);
         }
         if self.throttled_start_ns == 0 {
-            self.throttled_start_ns = now_ns;
+            self.throttled_start_ns = now_ns.max(self.period_start_ns);
         }
     }
 }
@@ -2179,15 +2179,8 @@ impl CpuQuotaState {
             let now_ns = crate::get_ticks().saturating_mul(1_000_000);
             let old_period_ns = inner.configured_period_ns;
             let new_period_ns = period_us.saturating_mul(1_000).max(1);
-            // Refresh any already-expired window under the previous period
-            // before installing the new period so stale usage never carries
-            // over when `cpu.max` lengthens the period after an unthrottled
-            // fast-path probe skipped locking.
-            if inner.configured_max_ns.is_some() && inner.period_started {
-                inner.refresh_window_locked(now_ns, old_period_ns);
-            }
-            inner.configured_period_ns = new_period_ns;
             if max_us == u64::MAX {
+                inner.configured_period_ns = new_period_ns;
                 inner.configured_max_ns = None;
                 if inner.period_started {
                     inner.nr_periods = inner.nr_periods.saturating_add(1);
@@ -2208,6 +2201,14 @@ impl CpuQuotaState {
                 }
                 was_throttled
             } else {
+                // Refresh any already-expired window under the previous period
+                // before installing the new period so stale usage never carries
+                // over when `cpu.max` lengthens the period after an unthrottled
+                // fast-path probe skipped locking.
+                if inner.configured_max_ns.is_some() && inner.period_started {
+                    inner.refresh_window_locked(now_ns, old_period_ns);
+                }
+                inner.configured_period_ns = new_period_ns;
                 let new_max_ns = max_us.saturating_mul(1_000);
                 inner.configured_max_ns = Some(new_max_ns);
                 if !self.has_finite_limit.swap(true, Ordering::AcqRel) {
@@ -2299,6 +2300,7 @@ impl CpuQuotaState {
     fn charge_blocking_debt(&self, debt_ns: u64, now_ns: u64) -> u64 {
         with_quota_irq_lock(|| {
             let mut inner = self.inner.lock();
+            let now_ns = now_ns.max(crate::get_ticks().saturating_mul(1_000_000));
             let Some(max_ns) = inner.configured_max_ns else {
                 self.cached_throttled_until_ns.store(0, Ordering::Release);
                 return 0;
