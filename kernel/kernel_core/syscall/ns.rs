@@ -220,16 +220,30 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     // Linux `create_user_ns()`: require the creator's `(euid, egid)` to be mapped
     // in `current_user_ns` (`EPERM` if unmapped) and read credentials outside the
     // PCB lock via `begin_authorization()` so write contention never drops owner IDs.
+    // Snapshot the caller's effective host UID ONCE via `begin_authorization()`
+    // before preparing any namespace so every namespace created by a multi-flag
+    // `unshare` charges the exact same creator UID without re-reading
+    // credentials or falling back on lock contention.
     let mut user_cred_source = None;
-    let prepared_user_ns = if creating_user_ns {
+    let (creator_host_uid, owner_parent_ids) = {
         let creds_arc = proc_arc.lock().shared_credentials();
-        let (owner_euid, owner_egid) = {
-            let auth = creds_arc.begin_authorization();
-            let c = auth.read();
+        let auth = creds_arc.begin_authorization();
+        let c = auth.read();
+        if creating_user_ns {
             user_cred_source = Some((Arc::clone(&creds_arc), creds_arc.generation()));
-            c.namespace_owner(&current_user_ns)
-                .ok_or(SyscallError::EPERM)?
-        };
+            let owner = c
+                .namespace_owner(&current_user_ns)
+                .ok_or(SyscallError::EPERM)?;
+            let host_uid = current_user_ns
+                .map_uid_from_ns(owner.0)
+                .ok_or(SyscallError::EPERM)?;
+            (host_uid, Some(owner))
+        } else {
+            let host_uid = c.host_effective_ids(&current_user_ns).0.unwrap_or(u32::MAX);
+            (host_uid, None)
+        }
+    };
+    let prepared_user_ns = if let Some((owner_euid, owner_egid)) = owner_parent_ids {
         Some(
             crate::user_namespace::clone_user_namespace_with_owner(
                 current_user_ns.clone(),
@@ -256,6 +270,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         let new_ns = crate::pid_namespace::PidNamespace::new_child_in_user_ns(
             current_pid_children_ns.clone(),
             effective_owner_user_ns,
+            creator_host_uid,
         )
         .map_err(|e| {
             klog!(
@@ -286,9 +301,10 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 .as_ref()
                 .unwrap_or(&current_user_ns)
                 .clone();
-            let new_ns = crate::mount_namespace::clone_namespace_with_owner(
+            let new_ns = crate::mount_namespace::clone_namespace_with_owner_and_creator(
                 current_mount_ns.clone(),
                 owner_user_ns,
+                creator_host_uid,
             )
             .map_err(|e| {
                 klog!(
@@ -347,6 +363,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             crate::uts_namespace::clone_uts_namespace_in_user_ns(
                 current_uts_ns.clone(),
                 effective_owner_user_ns,
+                creator_host_uid,
             )
             .map_err(|e| match e {
                 crate::uts_namespace::UtsNsError::MaxDepthExceeded
@@ -364,6 +381,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             crate::ipc_namespace::clone_ipc_namespace_in_user_ns(
                 current_ipc_ns.clone(),
                 effective_owner_user_ns,
+                creator_host_uid,
             )
             .map_err(|e| match e {
                 crate::ipc_namespace::IpcNsError::MaxDepthExceeded
@@ -382,9 +400,10 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             .unwrap_or(&current_user_ns)
             .clone();
         Some(
-            crate::net_namespace::clone_net_namespace_in_user_ns(
+            crate::net_namespace::clone_net_namespace_in_user_ns_with_creator(
                 current_net_ns.clone(),
                 owner_user_ns,
+                creator_host_uid,
             )
             .map_err(|e| match e {
                 crate::net_namespace::NetNsError::MaxDepthExceeded
@@ -403,6 +422,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 current_cgroup_ns.clone(),
                 cgroup_id,
                 effective_owner_user_ns,
+                creator_host_uid,
             )
             .map_err(|e| match e {
                 crate::cgroup_namespace::CgroupNsError::MaxDepthExceeded
@@ -423,9 +443,10 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             .unwrap_or(&current_user_ns)
             .clone();
         Some(
-            crate::time_namespace::clone_time_namespace_with_owner(
+            crate::time_namespace::clone_time_namespace_with_owner_and_creator(
                 current_time_children_ns.clone(),
                 owner_user_ns,
+                creator_host_uid,
             )
             .map_err(|e| match e {
                 crate::time_namespace::TimeNsError::MaxDepthExceeded

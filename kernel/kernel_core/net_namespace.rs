@@ -734,6 +734,17 @@ impl NetNamespace {
         parent: Arc<NetNamespace>,
         owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
     ) -> Result<Arc<Self>, NetNsError> {
+        let creator_host_uid = crate::namespace_accounting::current_effective_host_uid();
+        Self::new_child_in_user_ns_with_creator(parent, owner_user_ns, creator_host_uid)
+    }
+
+    /// Create a new child network namespace owned by `owner_user_ns`, charging
+    /// a pre-snapshotted `creator_host_uid`.
+    pub fn new_child_in_user_ns_with_creator(
+        parent: Arc<NetNamespace>,
+        owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+        creator_host_uid: u32,
+    ) -> Result<Arc<Self>, NetNsError> {
         if parent.level >= MAX_NET_NS_LEVEL {
             return Err(NetNsError::MaxDepthExceeded);
         }
@@ -743,8 +754,10 @@ impl NetNamespace {
         // RAII permit auto-rolls back on any allocation or publication failure
         // and releases after `NetNamespace::drop` completes synchronous drains.
         let quota_uid = owner_user_ns.network_owner_uid();
-        let charge_set =
-            crate::namespace_accounting::NamespaceChargeSet::for_owner_user_ns(&owner_user_ns);
+        let charge_set = crate::namespace_accounting::NamespaceChargeSet::from_user_ns(
+            &owner_user_ns,
+            creator_host_uid,
+        );
         let count_permit =
             crate::namespace_accounting::NamespaceCountPermit::try_acquire_with_quota(
                 &NET_NS_COUNT,
@@ -752,7 +765,12 @@ impl NetNamespace {
                 crate::namespace_accounting::NamespaceKind::Net,
                 charge_set,
             )
-            .map_err(|_| NetNsError::MaxNamespaces)?;
+            .map_err(|e| match e {
+                crate::namespace_accounting::NamespaceCreateError::OutOfMemory => {
+                    NetNsError::OutOfMemory
+                }
+                _ => NetNsError::MaxNamespaces,
+            })?;
 
         // overflow-safe namespace ID allocation
         let id = NEXT_NET_NS_ID
@@ -2002,6 +2020,16 @@ pub fn clone_net_namespace_in_user_ns(
     owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
 ) -> Result<Arc<NetNamespace>, NetNsError> {
     NetNamespace::new_child_in_user_ns(parent, owner_user_ns)
+}
+
+/// Create a new child network namespace owned by `owner_user_ns` using a
+/// pre-snapshotted `creator_host_uid`.
+pub fn clone_net_namespace_in_user_ns_with_creator(
+    parent: Arc<NetNamespace>,
+    owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+    creator_host_uid: u32,
+) -> Result<Arc<NetNamespace>, NetNsError> {
+    NetNamespace::new_child_in_user_ns_with_creator(parent, owner_user_ns, creator_host_uid)
 }
 
 /// Print namespace information for debugging.

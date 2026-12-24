@@ -155,7 +155,12 @@ impl PidNamespaceCountPermit {
             charge_set,
         )
         .map(Self)
-        .map_err(|_| PidNamespaceError::MaxNamespaces)
+        .map_err(|e| match e {
+            crate::mount_namespace::namespace_accounting::NamespaceCreateError::OutOfMemory => {
+                PidNamespaceError::OutOfMemory
+            }
+            _ => PidNamespaceError::MaxNamespaces,
+        })
     }
 }
 
@@ -874,10 +879,12 @@ impl PidNamespace {
     pub fn new_child_in_user_ns(
         parent: PidNamespaceArc,
         owner_user_ns: &crate::user_namespace::UserNamespace,
+        creator_host_uid: u32,
     ) -> Result<PidNamespaceArc, PidNamespaceError> {
         let charge_set =
-            crate::mount_namespace::namespace_accounting::NamespaceChargeSet::for_owner_user_ns(
+            crate::mount_namespace::namespace_accounting::NamespaceChargeSet::from_user_ns(
                 owner_user_ns,
+                creator_host_uid,
             );
         Self::new_child_with_fault_and_charge(
             parent,

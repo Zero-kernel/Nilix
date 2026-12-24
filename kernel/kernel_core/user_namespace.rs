@@ -496,11 +496,10 @@ impl UserNamespace {
         parent: Arc<UserNamespace>,
         owner_parent_ids: Option<(u32, u32)>,
     ) -> Result<Arc<Self>, UserNsError> {
-        let creator_host_uid = owner_parent_ids
-            .and_then(|(uid, _)| parent.map_uid_from_ns(uid))
-            .unwrap_or_else(
-                crate::mount_namespace::namespace_accounting::current_effective_host_uid,
-            );
+        let creator_host_uid = match owner_parent_ids {
+            Some((uid, _)) => parent.map_uid_from_ns(uid).unwrap_or(u32::MAX),
+            None => crate::mount_namespace::namespace_accounting::current_effective_host_uid(),
+        };
         let charge_set = NamespaceChargeSet::from_user_ns(&parent, creator_host_uid);
         Self::new_child_with_owner_and_context(
             parent,
@@ -535,6 +534,7 @@ impl UserNamespace {
         let (count_permit, id) = context.reserve_id().map_err(|error| match error {
             NamespaceCreateError::MaxCount => UserNsError::MaxNamespaces,
             NamespaceCreateError::IdOverflow => UserNsError::NamespaceIdOverflow,
+            NamespaceCreateError::OutOfMemory => UserNsError::OutOfMemory,
         })?;
 
         context

@@ -153,7 +153,19 @@ impl TimeNamespace {
         parent: Arc<TimeNamespace>,
         owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
     ) -> Result<Arc<Self>, TimeNsError> {
-        let charge_set = NamespaceChargeSet::for_owner_user_ns(&owner_user_ns);
+        let creator_host_uid =
+            crate::mount_namespace::namespace_accounting::current_effective_host_uid();
+        Self::new_child_with_owner_and_creator(parent, owner_user_ns, creator_host_uid)
+    }
+
+    /// Create a new unfrozen child time namespace owned by `owner_user_ns`,
+    /// charging a pre-snapshotted `creator_host_uid`.
+    pub fn new_child_with_owner_and_creator(
+        parent: Arc<TimeNamespace>,
+        owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+        creator_host_uid: u32,
+    ) -> Result<Arc<Self>, TimeNsError> {
+        let charge_set = NamespaceChargeSet::from_user_ns(&owner_user_ns, creator_host_uid);
         Self::new_child_with_context(
             parent,
             owner_user_ns,
@@ -186,6 +198,7 @@ impl TimeNamespace {
         let (count_permit, id) = context.reserve_id().map_err(|error| match error {
             NamespaceCreateError::MaxCount => TimeNsError::MaxNamespaces,
             NamespaceCreateError::IdOverflow => TimeNsError::NamespaceIdOverflow,
+            NamespaceCreateError::OutOfMemory => TimeNsError::OutOfMemory,
         })?;
 
         context
@@ -465,6 +478,16 @@ pub fn clone_time_namespace_with_owner(
     owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
 ) -> Result<Arc<TimeNamespace>, TimeNsError> {
     TimeNamespace::new_child_with_owner(parent, owner_user_ns)
+}
+
+/// Create a new child time namespace owned by `owner_user_ns` using a
+/// pre-snapshotted `creator_host_uid`.
+pub fn clone_time_namespace_with_owner_and_creator(
+    parent: Arc<TimeNamespace>,
+    owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+    creator_host_uid: u32,
+) -> Result<Arc<TimeNamespace>, TimeNsError> {
+    TimeNamespace::new_child_with_owner_and_creator(parent, owner_user_ns, creator_host_uid)
 }
 
 /// Get the root time namespace.

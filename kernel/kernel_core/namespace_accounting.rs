@@ -75,12 +75,12 @@ impl PerUidKindTable {
         self.counts.get(&uid).copied().map(u32::from).unwrap_or(0)
     }
 
-    fn try_charge(&mut self, uids: &[u32], limit: u32) -> Result<(), ()> {
+    fn try_charge(&mut self, uids: &[u32], limit: u32) -> Result<(), NamespaceCreateError> {
         if uids.is_empty() {
             return Ok(());
         }
         if limit == 0 {
-            return Err(());
+            return Err(NamespaceCreateError::MaxCount);
         }
         let mut new_rows_needed = 0usize;
         for &uid in uids {
@@ -88,7 +88,7 @@ impl PerUidKindTable {
                 Some(&cur) => {
                     let cur = u32::from(cur);
                     if cur >= limit || cur >= u32::from(u16::MAX) {
-                        return Err(());
+                        return Err(NamespaceCreateError::MaxCount);
                     }
                 }
                 None => {
@@ -99,7 +99,7 @@ impl PerUidKindTable {
         if new_rows_needed > 0 {
             self.counts
                 .ensure_capacity_for(new_rows_needed)
-                .map_err(|_| ())?;
+                .map_err(|_| NamespaceCreateError::OutOfMemory)?;
         }
         for &uid in uids {
             if let Some(cur) = self.counts.get_mut(&uid) {
@@ -129,20 +129,19 @@ impl PerUidKindTable {
 static PER_UID_NS_COUNTS: [Mutex<PerUidKindTable>; NAMESPACE_KIND_COUNT] =
     [const { Mutex::new(PerUidKindTable::new()) }; NAMESPACE_KIND_COUNT];
 
-/// Resolve the current task's effective host UID consistently across all
-/// namespace creation paths (`CLONE_NEWUSER` and standalone namespace creation),
-/// matching Linux `current_ucounts()` (effective UID). Falls back to
-/// `mm::heap_admission::current_host_uid()` when no process context exists.
+/// Resolve the current task's effective host UID consistently across legacy
+/// namespace constructors without a pre-captured credential snapshot. Never
+/// substitutes the real UID on lock contention; uses blocking credential
+/// authorization and fails closed to `u32::MAX` if unmapped.
 pub(crate) fn current_effective_host_uid() -> u32 {
     if let Some(pid) = crate::process::current_pid() {
-        if let Some(uid) = crate::process::with_process_ref(pid, |proc_arc| {
-            let proc = proc_arc.try_lock()?;
-            let creds = proc.try_credentials_read()?;
-            creds.host_effective_ids(&proc.user_ns).0
-        })
-        .flatten()
-        {
-            return uid;
+        if let Some((creds_arc, user_ns)) = crate::process::with_process_ref(pid, |proc_arc| {
+            let proc = proc_arc.lock();
+            (proc.shared_credentials(), proc.user_ns.clone())
+        }) {
+            let auth = creds_arc.begin_authorization();
+            let c = auth.read();
+            return c.host_effective_ids(&user_ns).0.unwrap_or(u32::MAX);
         }
     }
     mm::heap_admission::current_host_uid().unwrap_or(0)
@@ -278,7 +277,7 @@ impl NamespaceCountPermit {
         limit: u32,
         kind: NamespaceKind,
         charge_set: NamespaceChargeSet,
-    ) -> Result<Self, ()> {
+    ) -> Result<Self, NamespaceCreateError> {
         let effective_global_limit =
             if !charge_set.eligible_for_root_reserve() && limit > ROOT_NS_RESERVE {
                 limit - ROOT_NS_RESERVE
@@ -293,18 +292,15 @@ impl NamespaceCountPermit {
                     None
                 }
             })
-            .map_err(|_| ())?;
+            .map_err(|_| NamespaceCreateError::MaxCount)?;
 
         if charge_set.is_non_root() {
             let mut table = PER_UID_NS_COUNTS[kind as usize].lock();
             let per_user_limit = max_namespaces_per_user(kind);
-            if table
-                .try_charge(charge_set.as_slice(), per_user_limit)
-                .is_err()
-            {
+            if let Err(err) = table.try_charge(charge_set.as_slice(), per_user_limit) {
                 drop(table);
                 counter.fetch_sub(1, Ordering::SeqCst);
-                return Err(());
+                return Err(err);
             }
         }
 
@@ -333,6 +329,7 @@ impl Drop for NamespaceCountPermit {
 pub(crate) enum NamespaceCreateError {
     MaxCount,
     IdOverflow,
+    OutOfMemory,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,10 +422,10 @@ impl NamespaceCreateContext {
                 self.limit,
                 kind,
                 charge_set,
-            ),
-            None => NamespaceCountPermit::try_acquire(self.counter, self.limit),
-        }
-        .map_err(|_| NamespaceCreateError::MaxCount)?;
+            )?,
+            None => NamespaceCountPermit::try_acquire(self.counter, self.limit)
+                .map_err(|_| NamespaceCreateError::MaxCount)?,
+        };
         let id = self
             .next_id
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |next| {

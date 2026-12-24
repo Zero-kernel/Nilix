@@ -1521,14 +1521,27 @@ fn sys_clone_with_extra(
             )
         };
 
-        let new_user_ns = if flags & CLONE_NEWUSER != 0 {
+        let (creator_host_uid, owner_parent_ids) = {
             let creds_arc = parent_arc.lock().shared_credentials();
-            let (owner_euid, owner_egid) = {
-                let auth = creds_arc.begin_authorization();
-                let c = auth.read();
-                c.namespace_owner(&p_user_ns_for_children)
-                    .ok_or(SyscallError::EPERM)?
-            };
+            let auth = creds_arc.begin_authorization();
+            let c = auth.read();
+            if flags & CLONE_NEWUSER != 0 {
+                let owner = c
+                    .namespace_owner(&p_user_ns_for_children)
+                    .ok_or(SyscallError::EPERM)?;
+                let host_uid = p_user_ns_for_children
+                    .map_uid_from_ns(owner.0)
+                    .ok_or(SyscallError::EPERM)?;
+                (host_uid, Some(owner))
+            } else {
+                let host_uid = c
+                    .host_effective_ids(&p_user_ns_for_children)
+                    .0
+                    .unwrap_or(u32::MAX);
+                (host_uid, None)
+            }
+        };
+        let new_user_ns = if let Some((owner_euid, owner_egid)) = owner_parent_ids {
             Some(
                 crate::user_namespace::clone_user_namespace_with_owner(
                     p_user_ns_for_children.clone(),
@@ -1553,9 +1566,10 @@ fn sys_clone_with_extra(
                     .as_ref()
                     .unwrap_or(&p_user_ns_for_children)
                     .clone();
-                let ns = crate::mount_namespace::clone_namespace_with_owner(
+                let ns = crate::mount_namespace::clone_namespace_with_owner_and_creator(
                     p_mount_ns.clone(),
                     owner_user_ns,
+                    creator_host_uid,
                 )
                 .map_err(|e| match e {
                     crate::mount_namespace::MountNsError::MaxDepthExceeded
@@ -1596,6 +1610,7 @@ fn sys_clone_with_extra(
                 crate::ipc_namespace::clone_ipc_namespace_in_user_ns(
                     p_ipc_ns_for_children.clone(),
                     effective_owner_user_ns,
+                    creator_host_uid,
                 )
                 .map_err(|e| match e {
                     crate::ipc_namespace::IpcNsError::MaxDepthExceeded
@@ -1613,6 +1628,7 @@ fn sys_clone_with_extra(
                 crate::uts_namespace::clone_uts_namespace_in_user_ns(
                     p_uts_ns.clone(),
                     effective_owner_user_ns,
+                    creator_host_uid,
                 )
                 .map_err(|e| match e {
                     crate::uts_namespace::UtsNsError::MaxDepthExceeded
@@ -1632,6 +1648,7 @@ fn sys_clone_with_extra(
                     p_cgroup_ns.clone(),
                     cgroup_ns_root,
                     effective_owner_user_ns,
+                    creator_host_uid,
                 )
                 .map_err(|e| match e {
                     crate::cgroup_namespace::CgroupNsError::MaxDepthExceeded
@@ -1649,9 +1666,10 @@ fn sys_clone_with_extra(
         let new_net_ns = if flags & CLONE_NEWNET != 0 {
             let owner_user_ns = effective_owner_user_ns.clone();
             Some(
-                crate::net_namespace::clone_net_namespace_in_user_ns(
+                crate::net_namespace::clone_net_namespace_in_user_ns_with_creator(
                     p_net_ns_for_children.clone(),
                     owner_user_ns,
+                    creator_host_uid,
                 )
                 .map_err(|e| match e {
                     crate::net_namespace::NetNsError::MaxDepthExceeded
@@ -1669,6 +1687,7 @@ fn sys_clone_with_extra(
                 crate::pid_namespace::PidNamespace::new_child_in_user_ns(
                     Arc::clone(&p_pid_ns_for_children),
                     effective_owner_user_ns,
+                    creator_host_uid,
                 )
                 .map_err(|e| match e {
                     crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
@@ -2083,15 +2102,29 @@ fn sys_clone_with_extra(
     // allocation happens only inside the admitted PCB constructor.
     let child_name = parent_name;
 
-    // Handle CLONE_NEWUSER first so any accompanying CLONE_NEWNS records the
-    // newly created user namespace as its owner (matching Linux clone semantics).
-    let new_user_ns = if flags & CLONE_NEWUSER != 0 {
-        let (owner_euid, owner_egid) = {
-            let auth = parent_credentials_arc.begin_authorization();
-            let c = auth.read();
-            c.namespace_owner(&parent_user_ns_for_children)
-                .ok_or(SyscallError::EPERM)?
-        };
+    // Snapshot the caller's effective host UID ONCE before creating any
+    // namespaces so a multi-flag `clone` charges every namespace kind against
+    // the exact same creator UID.
+    let (clone_creator_host_uid, clone_owner_parent_ids) = {
+        let auth = parent_credentials_arc.begin_authorization();
+        let c = auth.read();
+        if flags & CLONE_NEWUSER != 0 {
+            let owner = c
+                .namespace_owner(&parent_user_ns_for_children)
+                .ok_or(SyscallError::EPERM)?;
+            let host_uid = parent_user_ns_for_children
+                .map_uid_from_ns(owner.0)
+                .ok_or(SyscallError::EPERM)?;
+            (host_uid, Some(owner))
+        } else {
+            let host_uid = c
+                .host_effective_ids(&parent_user_ns_for_children)
+                .0
+                .unwrap_or(u32::MAX);
+            (host_uid, None)
+        }
+    };
+    let new_user_ns = if let Some((owner_euid, owner_egid)) = clone_owner_parent_ids {
         match crate::user_namespace::clone_user_namespace_with_owner(
             parent_user_ns_for_children.clone(),
             Some((owner_euid, owner_egid)),
@@ -2147,9 +2180,10 @@ fn sys_clone_with_extra(
                 .as_ref()
                 .unwrap_or(&parent_user_ns_for_children)
                 .clone();
-            match crate::mount_namespace::clone_namespace_with_owner(
+            match crate::mount_namespace::clone_namespace_with_owner_and_creator(
                 parent_mount_ns.clone(),
                 owner_user_ns,
+                clone_creator_host_uid,
             ) {
                 Ok(ns) => {
                     // Eagerly materialize mount namespace tables.
@@ -2222,6 +2256,7 @@ fn sys_clone_with_extra(
         match crate::ipc_namespace::clone_ipc_namespace_in_user_ns(
             parent_ipc_ns_for_children.clone(),
             effective_owner_user_ns,
+            clone_creator_host_uid,
         ) {
             Ok(ns) => {
                 // Audit emission moved to post-commit (after scheduler_permit.commit()).
@@ -2268,6 +2303,7 @@ fn sys_clone_with_extra(
         match crate::uts_namespace::clone_uts_namespace_in_user_ns(
             parent_uts_ns.clone(),
             effective_owner_user_ns,
+            clone_creator_host_uid,
         ) {
             Ok(ns) => Some(ns),
             Err(
@@ -2288,6 +2324,7 @@ fn sys_clone_with_extra(
             parent_cgroup_ns.clone(),
             cgroup_ns_root,
             effective_owner_user_ns,
+            clone_creator_host_uid,
         ) {
             Ok(ns) => Some(ns),
             Err(
@@ -2304,9 +2341,10 @@ fn sys_clone_with_extra(
     // Handle CLONE_NEWNET - create new network namespace
     let new_net_ns = if flags & CLONE_NEWNET != 0 {
         let owner_user_ns = effective_owner_user_ns.clone();
-        match crate::net_namespace::clone_net_namespace_in_user_ns(
+        match crate::net_namespace::clone_net_namespace_in_user_ns_with_creator(
             parent_net_ns_for_children.clone(),
             owner_user_ns,
+            clone_creator_host_uid,
         ) {
             Ok(ns) => {
                 // Audit emission moved to post-commit (after scheduler_permit.commit()).
@@ -2364,6 +2402,7 @@ fn sys_clone_with_extra(
         let new_ns = crate::pid_namespace::PidNamespace::new_child_in_user_ns(
             Arc::clone(&parent_pid_ns_for_children),
             effective_owner_user_ns,
+            clone_creator_host_uid,
         )
         .map_err(|e| {
             // Gate diagnostic println behind debug_assertions.

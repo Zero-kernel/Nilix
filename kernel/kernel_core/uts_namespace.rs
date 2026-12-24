@@ -181,13 +181,14 @@ impl UtsNamespace {
         )
     }
 
-    /// Create a child UTS namespace charged against `owner_user_ns` and its
-    /// ancestor user-namespace creators.
+    /// Create a child UTS namespace charged against `creator_host_uid`,
+    /// `owner_user_ns`, and its ancestor user-namespace creators.
     pub fn new_child_in_user_ns(
         parent: Arc<UtsNamespace>,
         owner_user_ns: &crate::user_namespace::UserNamespace,
+        creator_host_uid: u32,
     ) -> Result<Arc<Self>, UtsNsError> {
-        let charge_set = NamespaceChargeSet::for_owner_user_ns(owner_user_ns);
+        let charge_set = NamespaceChargeSet::from_user_ns(owner_user_ns, creator_host_uid);
         Self::new_child_with_context(
             parent,
             &NamespaceCreateContext::with_quota(
@@ -211,6 +212,7 @@ impl UtsNamespace {
         let (count_permit, id) = context.reserve_id().map_err(|error| match error {
             NamespaceCreateError::MaxCount => UtsNsError::MaxNamespaces,
             NamespaceCreateError::IdOverflow => UtsNsError::NamespaceIdOverflow,
+            NamespaceCreateError::OutOfMemory => UtsNsError::OutOfMemory,
         })?;
 
         context
@@ -361,8 +363,9 @@ pub fn clone_uts_namespace(parent: Arc<UtsNamespace>) -> Result<Arc<UtsNamespace
 pub fn clone_uts_namespace_in_user_ns(
     parent: Arc<UtsNamespace>,
     owner_user_ns: &crate::user_namespace::UserNamespace,
+    creator_host_uid: u32,
 ) -> Result<Arc<UtsNamespace>, UtsNsError> {
-    UtsNamespace::new_child_in_user_ns(parent, owner_user_ns)
+    UtsNamespace::new_child_in_user_ns(parent, owner_user_ns, creator_host_uid)
 }
 
 /// Get the root UTS namespace.

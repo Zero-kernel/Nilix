@@ -121,14 +121,15 @@ impl CgroupNamespace {
         )
     }
 
-    /// Create a child cgroup namespace charged against `owner_user_ns` and its
-    /// ancestor user-namespace creators.
+    /// Create a child cgroup namespace charged against `creator_host_uid`,
+    /// `owner_user_ns`, and its ancestor user-namespace creators.
     pub fn new_child_in_user_ns(
         parent: Arc<CgroupNamespace>,
         root_cgroup_id: u64,
         owner_user_ns: &crate::user_namespace::UserNamespace,
+        creator_host_uid: u32,
     ) -> Result<Arc<Self>, CgroupNsError> {
-        let charge_set = NamespaceChargeSet::for_owner_user_ns(owner_user_ns);
+        let charge_set = NamespaceChargeSet::from_user_ns(owner_user_ns, creator_host_uid);
         Self::new_child_with_context(
             parent,
             root_cgroup_id,
@@ -154,6 +155,7 @@ impl CgroupNamespace {
         let (count_permit, id) = context.reserve_id().map_err(|error| match error {
             NamespaceCreateError::MaxCount => CgroupNsError::MaxNamespaces,
             NamespaceCreateError::IdOverflow => CgroupNsError::NamespaceIdOverflow,
+            NamespaceCreateError::OutOfMemory => CgroupNsError::OutOfMemory,
         })?;
 
         context
@@ -256,8 +258,9 @@ pub fn clone_cgroup_namespace_in_user_ns(
     parent: Arc<CgroupNamespace>,
     root_cgroup_id: u64,
     owner_user_ns: &crate::user_namespace::UserNamespace,
+    creator_host_uid: u32,
 ) -> Result<Arc<CgroupNamespace>, CgroupNsError> {
-    CgroupNamespace::new_child_in_user_ns(parent, root_cgroup_id, owner_user_ns)
+    CgroupNamespace::new_child_in_user_ns(parent, root_cgroup_id, owner_user_ns, creator_host_uid)
 }
 
 /// Get the root cgroup namespace.
