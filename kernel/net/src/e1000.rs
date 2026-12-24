@@ -851,12 +851,13 @@ impl NetDevice for E1000Device {
 
     fn flush_rx_for_ownership_change(&mut self, pool: Option<&BufPool>) -> bool {
         let recycle_one = |this: &mut Self, mut buf: NetBuf| {
-            buf.reset();
             if let Some(pool) = pool {
+                // `BufPool::try_free` -> `free()` performs the single full-page reset.
                 if let Err(foreign) = pool.try_free(buf) {
                     drop(foreign);
                 }
             } else if this.rx_recycle.len() < RX_RING_SIZE {
+                buf.reset();
                 this.rx_recycle.push_back(buf);
             }
         };
@@ -865,8 +866,7 @@ impl NetDevice for E1000Device {
                 recycle_one(self, buf);
             }
             if let Some(pool) = pool {
-                while let Some(mut buf) = self.rx_recycle.pop_front() {
-                    buf.reset();
+                while let Some(buf) = self.rx_recycle.pop_front() {
                     if let Err(foreign) = pool.try_free(buf) {
                         drop(foreign);
                     }
@@ -895,8 +895,7 @@ impl NetDevice for E1000Device {
             }
         }
         if let Some(pool) = pool {
-            while let Some(mut buf) = self.rx_recycle.pop_front() {
-                buf.reset();
+            while let Some(buf) = self.rx_recycle.pop_front() {
                 if let Err(foreign) = pool.try_free(buf) {
                     drop(foreign);
                 }

@@ -194,9 +194,57 @@ pub struct ZeroCopyToken {
 }
 
 #[derive(Debug)]
+enum NetBufBacking {
+    Dma(DmaBuffer),
+    #[cfg(test)]
+    Host {
+        page: alloc::boxed::Box<[u8; DMA_PAGE_SIZE]>,
+        fake_phys: u64,
+    },
+}
+
+impl NetBufBacking {
+    #[inline]
+    fn virt_ptr(&self) -> *mut u8 {
+        match self {
+            Self::Dma(dma) => dma.virt_ptr(),
+            #[cfg(test)]
+            Self::Host { page, .. } => page.as_ptr() as *mut u8,
+        }
+    }
+
+    #[inline]
+    fn phys(&self) -> u64 {
+        match self {
+            Self::Dma(dma) => dma.phys(),
+            #[cfg(test)]
+            Self::Host { fake_phys, .. } => *fake_phys,
+        }
+    }
+
+    #[inline]
+    fn iova(&self) -> u64 {
+        match self {
+            Self::Dma(dma) => dma.iova(),
+            #[cfg(test)]
+            Self::Host { fake_phys, .. } => *fake_phys,
+        }
+    }
+
+    #[inline]
+    fn size(&self) -> usize {
+        match self {
+            Self::Dma(dma) => dma.size(),
+            #[cfg(test)]
+            Self::Host { .. } => DMA_PAGE_SIZE,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct NetBuf {
     /// DMA buffer backing this packet buffer (IOMMU-mapped).
-    dma: DmaBuffer,
+    dma: NetBufBacking,
     /// Total buffer size in bytes.
     total_len: usize,
     /// Reserved headroom (bytes before data can start).
@@ -215,6 +263,10 @@ pub struct NetBuf {
     sg: NetBufFragList,
     /// Optional `MSG_ZEROCOPY` completion token.
     zc_token: Option<ZeroCopyToken>,
+    /// Hosted test-only counter tracking how many times `NetBuf::reset()` ran
+    /// on this buffer instance.
+    #[cfg(test)]
+    reset_count: u64,
 }
 
 // SAFETY: NetBuf owns its memory exclusively and provides synchronized access.
@@ -257,7 +309,7 @@ impl NetBuf {
         }
 
         Some(NetBuf {
-            dma,
+            dma: NetBufBacking::Dma(dma),
             total_len,
             headroom,
             reserved_tailroom: tailroom,
@@ -267,6 +319,8 @@ impl NetBuf {
             rx_offload: RxOffload::None,
             sg: NetBufFragList::new(),
             zc_token: None,
+            #[cfg(test)]
+            reset_count: 0,
         })
     }
 
@@ -556,6 +610,50 @@ impl NetBuf {
         self.rx_offload = RxOffload::None;
         self.sg.clear();
         self.zc_token = None;
+        #[cfg(test)]
+        {
+            self.reset_count = self.reset_count.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_host_for_test(fake_phys: u64) -> Self {
+        let total_len = DEFAULT_HEADROOM + DEFAULT_MTU + DEFAULT_TAILROOM;
+        NetBuf {
+            dma: NetBufBacking::Host {
+                page: alloc::boxed::Box::new([0u8; DMA_PAGE_SIZE]),
+                fake_phys,
+            },
+            total_len,
+            headroom: DEFAULT_HEADROOM,
+            reserved_tailroom: DEFAULT_TAILROOM,
+            data_offset: DEFAULT_HEADROOM,
+            data_len: 0,
+            tx_offload: TxOffload::None,
+            rx_offload: RxOffload::None,
+            sg: NetBufFragList::new(),
+            zc_token: None,
+            reset_count: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_count(&self) -> u64 {
+        self.reset_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_dma_bytes(&self) -> &[u8] {
+        // SAFETY: `self.dma` owns `self.dma.size()` contiguous mapped bytes.
+        unsafe { slice::from_raw_parts(self.dma.virt_ptr(), self.dma.size()) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dirty_all_dma_bytes(&mut self, byte: u8) {
+        // SAFETY: `self.dma` owns `self.dma.size()` contiguous mapped bytes.
+        unsafe {
+            core::ptr::write_bytes(self.dma.virt_ptr(), byte, self.dma.size());
+        }
     }
 
     /// Set the data length directly (for receive operations).
@@ -674,6 +772,30 @@ pub struct BufPool {
 }
 
 impl BufPool {
+    /// Hosted test-only pool backed by heap-allocated 4 KiB pages so unit
+    /// tests can exercise real `BufPool::alloc`/`free`/`try_free` and
+    /// `NetBuf::reset` without bare-metal physical memory mappings.
+    #[cfg(test)]
+    pub(crate) fn new_host_for_test(pool_size: usize) -> Self {
+        let mut buffers = Vec::with_capacity(pool_size);
+        let mut home = Vec::with_capacity(pool_size);
+        for i in 0..pool_size {
+            let fake_phys = 0x1000_0000u64 + (i as u64) * (DMA_PAGE_SIZE as u64);
+            buffers.push(NetBuf::new_host_for_test(fake_phys));
+            home.push(fake_phys);
+        }
+        home.sort_unstable();
+        BufPool {
+            buffers: Mutex::new(buffers),
+            home,
+            pool_empty_allocs: AtomicU64::new(0),
+            mtu: DEFAULT_MTU,
+            headroom: DEFAULT_HEADROOM,
+            tailroom: DEFAULT_TAILROOM,
+            total_allocated: pool_size,
+        }
+    }
+
     /// Create a pool with default buffer layout (MTU=1500, headroom=64, tailroom=64).
     ///
     /// # Arguments
