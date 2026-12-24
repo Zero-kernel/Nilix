@@ -861,13 +861,15 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     if !report.is_secure()
                         || !rng_self_test_ok
                         || !stack_canary_from_csprng
+                        || !security::kptr_strongly_seeded()
                         || !security::rng_is_ready()
                     {
                         panic!(
-                            "Secure profile requires all security protections active (is_secure={}, rng_self_test_ok={}, stack_canary_from_csprng={}, rng_ready={})",
+                            "Secure profile requires all security protections active (is_secure={}, rng_self_test_ok={}, stack_canary_from_csprng={}, kptr_strongly_seeded={}, rng_ready={})",
                             report.is_secure(),
                             rng_self_test_ok,
                             stack_canary_from_csprng,
+                            security::kptr_strongly_seeded(),
                             security::rng_is_ready(),
                         );
                     }
