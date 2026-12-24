@@ -157,14 +157,16 @@ pub enum BusMasterDisableOutcome {
 }
 
 /// Classify a PCI config-space `(vendor_id, command)` readback after clearing
-/// MSE and BME. Treats both `vendor_id == 0xFFFF` and `command == 0xFFFF` as
-/// `DeviceGone` so surprise removal mid-readback never triggers a false panic.
+/// MSE and BME. Only `vendor_id == 0xFFFF` indicates `DeviceGone`; callers read
+/// `command` before `vendor_id` so surprise removal mid-readback produces
+/// `vendor_id == 0xFFFF`, while a failed `command == 0xFFFF` read on a still-
+/// present device fails closed as `StillEnabled`.
 #[inline]
 pub(crate) fn classify_bus_master_readback(
     vendor_id: u16,
     command: u16,
 ) -> BusMasterDisableOutcome {
-    if vendor_id == 0xFFFF || command == 0xFFFF {
+    if vendor_id == 0xFFFF {
         return BusMasterDisableOutcome::DeviceGone;
     }
     let disabled = PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER;
@@ -175,20 +177,21 @@ pub(crate) fn classify_bus_master_readback(
     }
 }
 
-/// Detach `pci_id` from the IOMMU or prove it is already unattached under an
-/// active VT-d unit covering its exact PCI scope.
+/// Detach `pci_id` from the kernel IOMMU domain or prove it is completely
+/// unattached across all domains under an active VT-d unit covering its exact
+/// PCI scope.
 ///
-/// Returns `true` iff `iommu::detach_device(pci_id)` succeeds (`Ok(())`) or
-/// confirms an active covering VT-d unit has no attachment for `pci_id`
-/// (`Err(IommuError::DeviceNotAttached)`). Returns `false` when IOMMU is
-/// disabled, no VT-d unit covers `pci_id` (`DeviceNotFound`), or detachment
-/// fails.
+/// Returns `true` iff `iommu::detach_device(pci_id)` succeeds (`Ok(())`), or
+/// `DeviceNotAttached` is corroborated by `iommu::is_device_isolated_unattached`
+/// confirming the covering active VT-d unit has a complete registry with no
+/// attachment for `pci_id` in any domain (kernel or VM).
 #[inline]
 pub(crate) fn detach_or_verify_iommu_isolated(pci_id: PciDeviceId) -> bool {
-    matches!(
-        iommu::detach_device(pci_id),
-        Ok(()) | Err(iommu::IommuError::DeviceNotAttached)
-    )
+    match iommu::detach_device(pci_id) {
+        Ok(()) => true,
+        Err(iommu::IommuError::DeviceNotAttached) => iommu::is_device_isolated_unattached(pci_id),
+        Err(_) => false,
+    }
 }
 
 /// True iff a present PCI device still has MSE/BME enabled with no IOMMU
@@ -845,7 +848,7 @@ mod tests {
         );
         assert_eq!(
             classify_bus_master_readback(0x1AF4, 0xFFFF),
-            BusMasterDisableOutcome::DeviceGone
+            BusMasterDisableOutcome::StillEnabled
         );
         assert_eq!(
             classify_bus_master_readback(0x1AF4, PCI_COMMAND_BUS_MASTER),

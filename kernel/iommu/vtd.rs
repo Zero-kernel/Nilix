@@ -1557,6 +1557,13 @@ impl VtdUnit {
         attachment_records_have_domain(devices.records.values(), domain_id)
     }
 
+    /// True iff this unit's attachment registry is complete and `device` has no
+    /// active or pending attachment record in any domain (kernel or VM).
+    pub fn is_device_unattached(&self, device: &PciDeviceId) -> bool {
+        let devices = self.attached_devices.lock();
+        devices.complete && !devices.records.contains_key(&device.source_id())
+    }
+
     fn attachment_registry_state(&self, domain_id: DomainId) -> (bool, bool) {
         let devices = self.attached_devices.lock();
         (
