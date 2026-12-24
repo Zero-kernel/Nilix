@@ -1228,6 +1228,151 @@ hostname = "pinned-host"
                 ["apk-tools", "busybox=1.37.0-r19", "musl"],
             )
 
+    def test_configure_pam_common_renders_debian_templates_and_profiles(self) -> None:
+        with tempfile.TemporaryDirectory() as td_raw:
+            rootfs = Path(td_raw)
+            (rootfs / "usr/share/pam").mkdir(parents=True)
+            (rootfs / "usr/share/pam-configs").mkdir(parents=True)
+            (rootfs / "etc/pam.d").mkdir(parents=True)
+
+            templates = {
+                "common-auth": (
+                    "# common-auth\n"
+                    "$auth_primary\n"
+                    "auth\trequisite\t\t\tpam_deny.so\n"
+                    "auth\trequired\t\t\tpam_permit.so\n"
+                    "$auth_additional\n"
+                ),
+                "common-account": (
+                    "# common-account\n"
+                    "$account_primary\n"
+                    "account\trequisite\t\t\tpam_deny.so\n"
+                    "account\trequired\t\t\tpam_permit.so\n"
+                    "$account_additional\n"
+                ),
+                "common-password": (
+                    "# common-password\n"
+                    "$password_primary\n"
+                    "password\trequisite\t\t\tpam_deny.so\n"
+                    "password\trequired\t\t\tpam_permit.so\n"
+                    "$password_additional\n"
+                ),
+                "common-session": (
+                    "# common-session\n"
+                    "$session_primary\n"
+                    "session\trequisite\t\t\tpam_deny.so\n"
+                    "session\trequired\t\t\tpam_permit.so\n"
+                    "$session_additional\n"
+                ),
+                "common-session-noninteractive": (
+                    "# common-session-noninteractive\n"
+                    "$session_nonint_primary\n"
+                    "session\trequisite\t\t\tpam_deny.so\n"
+                    "session\trequired\t\t\tpam_permit.so\n"
+                    "$session_nonint_additional\n"
+                ),
+            }
+            for name, content in templates.items():
+                (rootfs / "usr/share/pam" / name).write_text(content, encoding="utf-8")
+
+            (rootfs / "usr/share/pam-configs/unix").write_text(
+                "Name: Unix authentication\n"
+                "Default: yes\n"
+                "Priority: 256\n"
+                "Auth-Type: Primary\n"
+                "Auth:\n"
+                "\t[success=end default=ignore]\tpam_unix.so nullok try_first_pass\n"
+                "Auth-Initial:\n"
+                "\t[success=end default=ignore]\tpam_unix.so nullok\n"
+                "Account-Type: Primary\n"
+                "Account:\n"
+                "\t[success=end new_authtok_reqd=done default=ignore]\tpam_unix.so\n"
+                "Account-Initial:\n"
+                "\t[success=end new_authtok_reqd=done default=ignore]\tpam_unix.so\n"
+                "Session-Type: Additional\n"
+                "Session:\n"
+                "\trequired\tpam_unix.so\n"
+                "Password-Type: Primary\n"
+                "Password:\n"
+                "\t[success=end default=ignore]\tpam_unix.so obscure use_authtok try_first_pass yescrypt\n"
+                "Password-Initial:\n"
+                "\t[success=end default=ignore]\tpam_unix.so obscure yescrypt\n",
+                encoding="utf-8",
+            )
+            (rootfs / "usr/share/pam-configs/systemd").write_text(
+                "Name: Register user sessions in systemd\n"
+                "Default: yes\n"
+                "Priority: 0\n"
+                "Session-Interactive-Only: yes\n"
+                "Session-Type: Additional\n"
+                "Session:\n"
+                "\toptional\tpam_systemd.so\n",
+                encoding="utf-8",
+            )
+            (rootfs / "usr/share/pam-configs/mkhomedir").write_text(
+                "Name: Create home directory on login\n"
+                "Default: no\n"
+                "Priority: 0\n"
+                "Session-Interactive-Only: yes\n"
+                "Session-Type: Additional\n"
+                "Session:\n"
+                "\toptional\tpam_mkhomedir.so umask=0027\n",
+                encoding="utf-8",
+            )
+            (rootfs / "usr/share/pam-configs/capability").write_text(
+                "Name: Inheritable Capabilities Management\n"
+                "Default: yes\n"
+                "Priority: 0\n"
+                "Auth-Type: Additional\n"
+                "Auth-Final:\n"
+                "\toptional\tpam_cap.so\n",
+                encoding="utf-8",
+            )
+
+            build_glibc_image._configure_pam_common(rootfs)
+
+            for name in templates:
+                out_path = rootfs / "etc/pam.d" / name
+                self.assertTrue(out_path.is_file(), name)
+                self.assertEqual(out_path.stat().st_mode & 0o777, 0o644, name)
+                body = out_path.read_text(encoding="utf-8")
+                self.assertNotIn("$", body, f"unexpanded placeholder in {name}")
+                self.assertNotIn("=end", body, f"unexpanded =end jump in {name}")
+
+            auth_txt = (rootfs / "etc/pam.d/common-auth").read_text(encoding="utf-8")
+            self.assertIn("auth\t[success=1 default=ignore]\tpam_unix.so nullok", auth_txt)
+            self.assertIn("auth\toptional\tpam_cap.so", auth_txt)
+
+            acct_txt = (rootfs / "etc/pam.d/common-account").read_text(encoding="utf-8")
+            self.assertIn(
+                "account\t[success=1 new_authtok_reqd=done default=ignore]\tpam_unix.so",
+                acct_txt,
+            )
+
+            pwd_txt = (rootfs / "etc/pam.d/common-password").read_text(encoding="utf-8")
+            self.assertIn("password\t[success=1 default=ignore]\tpam_unix.so obscure yescrypt", pwd_txt)
+
+            sess_txt = (rootfs / "etc/pam.d/common-session").read_text(encoding="utf-8")
+            self.assertIn("session\t[default=1]\t\t\tpam_permit.so", sess_txt)
+            self.assertIn("session\trequired\tpam_unix.so", sess_txt)
+            self.assertIn("session\toptional\tpam_systemd.so", sess_txt)
+            self.assertNotIn("pam_mkhomedir.so", sess_txt)
+
+            nonint_txt = (rootfs / "etc/pam.d/common-session-noninteractive").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("session\t[default=1]\t\t\tpam_permit.so", nonint_txt)
+            self.assertIn("session\trequired\tpam_unix.so", nonint_txt)
+            self.assertNotIn("pam_systemd.so", nonint_txt)
+
+            # Pre-existing custom `/etc/pam.d/common-auth` is preserved on re-run.
+            (rootfs / "etc/pam.d/common-auth").write_text("# custom\n", encoding="utf-8")
+            build_glibc_image._configure_pam_common(rootfs)
+            self.assertEqual(
+                (rootfs / "etc/pam.d/common-auth").read_text(encoding="utf-8"),
+                "# custom\n",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

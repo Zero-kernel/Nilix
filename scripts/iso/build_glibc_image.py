@@ -990,6 +990,192 @@ def _build_ca_bundle(rootfs: Path) -> None:
         _ensure_symlink(rootfs, "etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt")
 
 
+_PAM_COMMON_FILES: tuple[tuple[str, str, str, str, bool], ...] = (
+    ("common-auth", "auth", "$auth_primary", "$auth_additional", False),
+    ("common-account", "account", "$account_primary", "$account_additional", False),
+    ("common-password", "password", "$password_primary", "$password_additional", False),
+    ("common-session", "session", "$session_primary", "$session_additional", False),
+    (
+        "common-session-noninteractive",
+        "session",
+        "$session_nonint_primary",
+        "$session_nonint_additional",
+        True,
+    ),
+)
+
+_DEFAULT_UNIX_PAM_PROFILE: dict[str, list[str]] = {
+    "name": ["Unix authentication"],
+    "default": ["yes"],
+    "priority": ["256"],
+    "auth-type": ["Primary"],
+    "auth": ["[success=end default=ignore]\tpam_unix.so nullok try_first_pass"],
+    "auth-initial": ["[success=end default=ignore]\tpam_unix.so nullok"],
+    "account-type": ["Primary"],
+    "account": ["[success=end new_authtok_reqd=done default=ignore]\tpam_unix.so"],
+    "account-initial": ["[success=end new_authtok_reqd=done default=ignore]\tpam_unix.so"],
+    "password-type": ["Primary"],
+    "password": ["[success=end default=ignore]\tpam_unix.so obscure use_authtok try_first_pass yescrypt"],
+    "password-initial": ["[success=end default=ignore]\tpam_unix.so obscure yescrypt"],
+    "session-type": ["Additional"],
+    "session": ["required\tpam_unix.so"],
+    "session-initial": ["required\tpam_unix.so"],
+}
+
+
+def _parse_pam_config_profile(path: Path) -> dict[str, list[str]]:
+    """Parse a Debian `/usr/share/pam-configs/*` Deb822 profile stanza."""
+    fields: dict[str, list[str]] = {}
+    current_key: str | None = None
+    for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        if raw_line[0] in (" ", "\t"):
+            if current_key is not None:
+                fields.setdefault(current_key, []).append(raw_line.strip())
+            continue
+        if ":" not in raw_line:
+            current_key = None
+            continue
+        key, val = raw_line.split(":", 1)
+        current_key = key.strip().lower()
+        val_stripped = val.strip()
+        fields.setdefault(current_key, [])
+        if val_stripped:
+            fields[current_key].append(val_stripped)
+    return fields
+
+
+def _configure_pam_common(rootfs: Path) -> None:
+    """Seed `/etc/pam.d/common-{auth,account,password,session,session-noninteractive}`.
+
+    Debian's `libpam-runtime` postinst normally generates these files via
+    `pam-auth-update(8)` from `/usr/share/pam/common-*` templates and
+    `/usr/share/pam-configs/*` profiles. Because rootless `.deb` extraction does
+    not execute maintainer scripts, omitting them leaves every `@include common-*`
+    service (including `/etc/pam.d/other`) broken with `PAM_ABORT` (error 26).
+    """
+    pam_share_dir = _safe_dest_path(rootfs, "usr/share/pam")
+    if not pam_share_dir.is_dir() or pam_share_dir.is_symlink():
+        return
+
+    template_paths = {
+        name: _safe_dest_path(rootfs, f"usr/share/pam/{name}")
+        for name, _, _, _, _ in _PAM_COMMON_FILES
+    }
+    if not any(p.is_file() and not p.is_symlink() for p in template_paths.values()):
+        return
+
+    # Collect installed PAM module filenames when a security directory is populated
+    # so optional profiles referencing an unextracted `.so` cannot break PAM stacks.
+    installed_modules: set[str] = set()
+    for sec_rel in ("usr/lib/x86_64-linux-gnu/security", "lib/x86_64-linux-gnu/security"):
+        sec_dir = _safe_dest_path(rootfs, sec_rel)
+        if sec_dir.is_dir() and not sec_dir.is_symlink():
+            for entry in sec_dir.iterdir():
+                if entry.name.endswith(".so"):
+                    installed_modules.add(entry.name)
+
+    def _module_available(rule: str) -> bool:
+        if not installed_modules:
+            return True
+        match = re.search(r"\b(pam_[A-Za-z0-9_.-]+\.so)\b", rule)
+        return match is None or match.group(1) in installed_modules
+
+    # Parse enabled (`Default: yes`) profiles from `/usr/share/pam-configs/*`.
+    profiles: list[tuple[int, str, dict[str, list[str]]]] = []
+    configs_dir = _safe_dest_path(rootfs, "usr/share/pam-configs")
+    if configs_dir.is_dir() and not configs_dir.is_symlink():
+        for entry in sorted(configs_dir.iterdir(), key=lambda p: p.name):
+            if (
+                entry.name.startswith(".")
+                or ".dpkg-" in entry.name
+                or entry.is_symlink()
+                or not entry.is_file()
+            ):
+                continue
+            parsed = _parse_pam_config_profile(entry)
+            default_vals = parsed.get("default", [])
+            if not default_vals or default_vals[0].lower() != "yes":
+                continue
+            try:
+                priority = int(parsed.get("priority", ["0"])[0])
+            except ValueError:
+                priority = 0
+            profiles.append((-priority, entry.name, parsed))
+    profiles.sort(key=lambda item: (item[0], item[1]))
+
+    enabled_profiles = [p[2] for p in profiles]
+    if not enabled_profiles:
+        enabled_profiles = [_DEFAULT_UNIX_PAM_PROFILE]
+
+    _ensure_dir(rootfs, "etc/pam.d", 0o755)
+    for filename, stack, primary_var, additional_var, noninteractive in _PAM_COMMON_FILES:
+        tpl_path = template_paths[filename]
+        if not tpl_path.is_file() or tpl_path.is_symlink():
+            continue
+        dest = _safe_dest_path(rootfs, f"etc/pam.d/{filename}")
+        if os.path.lexists(dest):
+            continue
+
+        primary_rules: list[str] = []
+        additional_mid: list[str] = []
+        additional_final: list[str] = []
+        for prof in enabled_profiles:
+            if noninteractive and stack == "session":
+                interactive_only = prof.get("session-interactive-only", [""])[0].lower()
+                if interactive_only == "yes":
+                    continue
+            type_field = " ".join(prof.get(f"{stack}-type", []))
+            stack_types = {
+                tok.strip().lower()
+                for tok in re.split(r"[\s,]+", type_field)
+                if tok.strip()
+            }
+            if "primary" in stack_types:
+                if not primary_rules:
+                    raw_lines = prof.get(f"{stack}-initial") or prof.get(stack) or []
+                else:
+                    raw_lines = prof.get(stack) or prof.get(f"{stack}-initial") or []
+                for rule in raw_lines:
+                    if _module_available(rule):
+                        primary_rules.append(f"{stack}\t{rule}")
+            if "additional" in stack_types:
+                if "primary" not in stack_types:
+                    raw_mid = prof.get(stack) or prof.get(f"{stack}-initial") or []
+                    for rule in raw_mid:
+                        if _module_available(rule):
+                            additional_mid.append(f"{stack}\t{rule}")
+                for rule in prof.get(f"{stack}-final") or []:
+                    if _module_available(rule):
+                        additional_final.append(f"{stack}\t{rule}")
+
+        if primary_rules:
+            total_primary = len(primary_rules)
+            rendered_primary = [
+                re.sub(r"=end\b", f"={total_primary - idx}", line)
+                for idx, line in enumerate(primary_rules)
+            ]
+        else:
+            # Mirror pam-auth-update: when no Primary module is configured for a
+            # stack (e.g. `session`), jump past `requisite pam_deny.so` to
+            # `required pam_permit.so` so Additional session modules run cleanly.
+            rendered_primary = [f"{stack}\t[default=1]\t\t\tpam_permit.so"]
+
+        rendered_additional = additional_mid + additional_final
+
+        out_lines: list[str] = []
+        for raw_line in tpl_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = raw_line.strip()
+            if stripped == primary_var:
+                out_lines.extend(rendered_primary)
+            elif stripped == additional_var:
+                out_lines.extend(rendered_additional)
+            else:
+                out_lines.append(raw_line)
+        _write_text(rootfs, f"etc/pam.d/{filename}", "\n".join(out_lines) + "\n", 0o644)
+
+
 def _compile_glib_schemas(rootfs: Path, skip_glib_schemas: bool) -> None:
     """Compile GLib GSettings schemas, MIME database, and GTK icon caches deterministically."""
     schemas_dir = _safe_dest_path(rootfs, "usr/share/glib-2.0/schemas")
@@ -1123,6 +1309,9 @@ def _configure_glibc_rootfs(
 
     # Deterministic CA certificate bundle for curl/TLS/Electron/Rust.
     _build_ca_bundle(rootfs)
+
+    # Seed Debian PAM `common-*` includes (replaces `libpam-runtime` postinst `pam-auth-update`).
+    _configure_pam_common(rootfs)
 
     # Core libc / resolver / user / mount configuration.
     _write_text(
