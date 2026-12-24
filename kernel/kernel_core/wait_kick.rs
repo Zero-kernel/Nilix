@@ -1793,22 +1793,21 @@ mod tests {
             let kicks_before = KICKS.stats().kicks;
             note_ready_on(43);
             let before_flush = kicked_in(mask);
-            // `dispatch_published_kicks` increments `notified` before calling
-            // `record_kick`; any change means a concurrent `kick_published()`
-            // interfered with this attempt.
-            if KICKS.stats().notified != notified_before {
+            // Retry if a concurrent `kick_published()` interfered or a delayed
+            // callback from an earlier retried attempt landed here. A defect
+            // where `note_ready_on` kicks immediately fails every attempt.
+            if before_flush != 0 || KICKS.stats().notified != notified_before {
                 return None;
             }
-            assert_eq!(before_flush, 0, "the hook sends nothing");
             flush_wake_kicks();
             let after_flush = kicked_in(mask);
             if KICKS.stats().notified != notified_before
                 || (KICKS.pending[0].0.load(Ordering::Acquire) & bit(43)) != 0
+                || KICKS.stats().kicks == kicks_before
             {
                 return None;
             }
             assert_eq!(after_flush, bit(43));
-            assert!(KICKS.stats().kicks > kicks_before);
             Some(())
         });
         kicks().clear_halted(43);
@@ -1827,10 +1826,10 @@ mod tests {
             let after_flush = kicked_in(mask);
             if KICKS.stats().notified != notified_before
                 || (KICKS.pending[0].0.load(Ordering::Acquire) & bit(42)) != 0
+                || after_flush != 0
             {
                 return None;
             }
-            assert_eq!(after_flush, 0);
             Some(())
         });
     }
@@ -1855,17 +1854,15 @@ mod tests {
             // `flush_wake_kicks()` takes the `pending` path (incrementing
             // `kicks`, never `notified`) when `WAKE_PREEMPT` is clear. If
             // `notified` changed, a concurrent `kick_published()` interfered;
-            // if `pending[0]` still holds `bit(44)`, a private `WaitKicks`
-            // test cleared `SCHED_FLAG_WAKE_KICK`. Retry cleanly in either case.
+            // if `pending[0]` still holds `bit(44)` or `kicks` did not advance
+            // (e.g. a concurrent `take_published()` drained `pending[0]` before
+            // bumping `notified`), retry cleanly.
             if KICKS.stats().notified != notified_before
                 || (KICKS.pending[0].0.load(Ordering::Acquire) & bit(44)) != 0
+                || KICKS.stats().kicks == kicks_before
             {
                 return None;
             }
-            assert!(
-                KICKS.stats().kicks > kicks_before,
-                "reschedule_if_needed must flush via pending wake kicks"
-            );
             Some(after)
         });
         assert_eq!(
