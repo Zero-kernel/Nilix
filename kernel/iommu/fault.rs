@@ -533,14 +533,14 @@ impl FaultLogRlSlot {
 /// flooding the kernel console or evicting the audit ring.
 pub(crate) struct FaultLogRateLimiter {
     slots: [FaultLogRlSlot; FAULT_LOG_RL_SLOTS],
-    evict_cursor: usize,
+    overflow_notice_emitted: bool,
 }
 
 impl FaultLogRateLimiter {
     pub(crate) const fn new() -> Self {
         Self {
             slots: [const { FaultLogRlSlot::empty() }; FAULT_LOG_RL_SLOTS],
-            evict_cursor: 0,
+            overflow_notice_emitted: false,
         }
     }
 
@@ -551,40 +551,48 @@ impl FaultLogRateLimiter {
         newly_quarantined: bool,
     ) -> FaultLogDecision {
         let unit_u16 = unit_index.min(u16::MAX as usize) as u16;
-        let idx = if let Some(pos) = self
+        if let Some(pos) = self
             .slots
             .iter()
             .position(|s| s.occupied && s.unit_index == unit_u16 && s.source_id == source_id)
         {
-            pos
-        } else if let Some(free) = self.slots.iter().position(|s| !s.occupied) {
+            let slot = &mut self.slots[pos];
+            if newly_quarantined {
+                slot.suppressed = 0;
+                return FaultLogDecision::EmitFull;
+            }
+            let prev = slot.suppressed;
+            slot.suppressed = prev.saturating_add(1);
+            return if prev == 0 {
+                FaultLogDecision::EmitSuppressedNotice
+            } else {
+                FaultLogDecision::Suppress
+            };
+        }
+
+        if let Some(free) = self.slots.iter().position(|s| !s.occupied) {
             self.slots[free] = FaultLogRlSlot {
                 occupied: true,
                 unit_index: unit_u16,
                 source_id,
-                suppressed: 0,
+                suppressed: if newly_quarantined { 0 } else { 1 },
             };
-            free
-        } else {
-            let victim = self.evict_cursor % FAULT_LOG_RL_SLOTS;
-            self.evict_cursor = (victim + 1) % FAULT_LOG_RL_SLOTS;
-            self.slots[victim] = FaultLogRlSlot {
-                occupied: true,
-                unit_index: unit_u16,
-                source_id,
-                suppressed: 0,
+            return if newly_quarantined {
+                FaultLogDecision::EmitFull
+            } else {
+                FaultLogDecision::EmitSuppressedNotice
             };
-            victim
-        };
+        }
 
-        let slot = &mut self.slots[idx];
+        // All 64 per-SID slots are occupied. Never evict an existing slot for a
+        // repeat fault (which would reset its suppression counter and allow a
+        // 65-SID flood to bypass rate limiting); emit at most one global
+        // overflow notice for repeats and suppress thereafter.
         if newly_quarantined {
-            slot.suppressed = 0;
             return FaultLogDecision::EmitFull;
         }
-        let prev = slot.suppressed;
-        slot.suppressed = prev.saturating_add(1);
-        if prev == 0 {
+        if !self.overflow_notice_emitted {
+            self.overflow_notice_emitted = true;
             FaultLogDecision::EmitSuppressedNotice
         } else {
             FaultLogDecision::Suppress
@@ -934,5 +942,26 @@ mod tests {
         }
         // An independent SID on the same unit still gets its own full log.
         assert_eq!(rl.decide(0, 0x0200, true), FaultLogDecision::EmitFull);
+
+        // Overflowing past 64 distinct SIDs must never reset suppression via eviction.
+        let mut rl_over = FaultLogRateLimiter::new();
+        for sid in 0..80u16 {
+            assert_eq!(rl_over.decide(0, sid, true), FaultLogDecision::EmitFull);
+        }
+        let mut notices = 0usize;
+        for _round in 0..3 {
+            for sid in 0..80u16 {
+                match rl_over.decide(0, sid, false) {
+                    FaultLogDecision::EmitSuppressedNotice => notices += 1,
+                    FaultLogDecision::Suppress => {}
+                    FaultLogDecision::EmitFull => panic!("repeat must never emit full"),
+                }
+            }
+        }
+        assert_eq!(
+            notices,
+            FAULT_LOG_RL_SLOTS + 1,
+            "repeats across >64 SIDs must emit at most 64 per-SID + 1 overflow notice"
+        );
     }
 }

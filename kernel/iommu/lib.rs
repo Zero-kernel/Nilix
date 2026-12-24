@@ -1879,8 +1879,8 @@ pub fn drain_dma_fault_work() -> usize {
             |source_id, detail| {
                 // Mandatory isolation first. Logging and optional PCI config
                 // access must never delay revocation of the hardware context.
-                let disposition = match unit.quarantine_fault_source(source_id) {
-                    Ok(disposition) => disposition,
+                let outcome = match unit.quarantine_fault_source(source_id) {
+                    Ok(outcome) => outcome,
                     Err(error) => {
                         kprintln!(
                             "[IOMMU] SID {:04x} quarantine retry required on unit {}: {:?}",
@@ -1892,7 +1892,8 @@ pub fn drain_dma_fault_work() -> usize {
                     }
                 };
 
-                let newly_quarantined = disposition == vtd::QuarantineDisposition::NewlyQuarantined;
+                let newly_quarantined =
+                    outcome.disposition == vtd::QuarantineDisposition::NewlyQuarantined;
                 let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
                 match fault::decide_fault_log(unit_index, source_id, newly_quarantined) {
                     fault::FaultLogDecision::EmitFull => {
@@ -1913,20 +1914,23 @@ pub fn drain_dma_fault_work() -> usize {
                     fault::FaultLogDecision::Suppress => {}
                 }
 
-                if newly_quarantined && config.isolate_devices && unit.segment() == 0 {
+                if outcome.needs_bme_disable && config.isolate_devices && unit.segment() == 0 {
                     let device = PciDeviceId::new(
                         unit.segment(),
                         record.bus(),
                         record.device(),
                         record.function(),
                     );
-                    if let Err(error) = unit.disable_bus_mastering(&device) {
-                        kprintln!(
-                            "[IOMMU] BME isolation unavailable for segment {} SID {:04x}: {:?}; retiring context",
-                            unit.segment(),
-                            source_id,
-                            error
-                        );
+                    match unit.disable_bus_mastering(&device) {
+                        Ok(()) => unit.mark_fault_bme_disabled(source_id),
+                        Err(error) => {
+                            kprintln!(
+                                "[IOMMU] BME isolation unavailable for segment {} SID {:04x}: {:?}; retiring context",
+                                unit.segment(),
+                                source_id,
+                                error
+                            );
+                        }
                     }
                 }
                 true
