@@ -598,6 +598,22 @@ impl CapTable {
         entry.increment_refcount()
     }
 
+    /// Atomically verify that `cap_id` belongs to `CapObject::Pipe` with the
+    /// exact `pipe_id` and increment its reference count under the table lock.
+    ///
+    /// Prevents `/proc/<other_pid>/fd/<n>` reopens of a foreign process's pipe
+    /// from incrementing an unrelated capability in the caller's `CapTable`
+    /// that happens to share the same numeric `CapId`.
+    #[inline]
+    pub fn increment_pipe_refcount(&self, cap_id: CapId, pipe_id: u64) -> Result<(), CapError> {
+        let inner = self.inner.lock();
+        let entry = inner.lookup(cap_id)?;
+        match entry.object {
+            CapObject::Pipe(pipe) if pipe.pipe_id == pipe_id => entry.increment_refcount(),
+            _ => Err(CapError::InvalidCapId),
+        }
+    }
+
     /// U.S2-SLICE-2: Decrement refcount for a capability (close).
     /// Returns true if refcount reached 0 (caller should revoke).
     ///

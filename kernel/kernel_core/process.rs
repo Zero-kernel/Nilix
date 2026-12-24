@@ -13069,6 +13069,16 @@ impl Process {
     }
 
     #[inline]
+    #[must_use = "pipe capability increment fails if the CapId is foreign or revoked"]
+    pub(crate) fn capability_increment_pipe_refcount(
+        &self,
+        cap_id: cap::CapId,
+        pipe_id: u64,
+    ) -> Result<(), cap::CapError> {
+        self.cap_table.increment_pipe_refcount(cap_id, pipe_id)
+    }
+
+    #[inline]
     pub fn capability_lookup(&self, cap_id: cap::CapId) -> Result<cap::CapEntry, cap::CapError> {
         self.cap_table.lookup(cap_id)
     }
@@ -22793,6 +22803,13 @@ pub struct CapabilityTableAuthority {
 
 pub(crate) struct CapabilityTableInheritance {
     table: Arc<CapTable>,
+}
+
+impl CapabilityTableInheritance {
+    #[inline]
+    pub(crate) fn clone_table(&self) -> Arc<CapTable> {
+        Arc::clone(&self.table)
+    }
 }
 
 impl CredentialAuthorization {

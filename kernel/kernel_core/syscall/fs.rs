@@ -3733,16 +3733,12 @@ where
             {
                 return Err(SyscallError::EAGAIN);
             }
-            let existing_pipe_cap = if descriptor.pipe_id().is_some() {
-                descriptor.cap_id()
-            } else {
-                None
-            };
             // Acquire the existing pipe's capability refcount strictly BEFORE
-            // publishing the FD so a sibling close() cannot observe an
-            // unreferenced descriptor or race revocation between lookup and bump.
-            if let Some(cid) = existing_pipe_cap {
-                proc.capability_increment_refcount(cid)
+            // publishing the FD (verifying `pipe_id` matches the caller's own
+            // `CapTable` entry so a foreign `/proc/<pid>/fd/<n>` pipe cannot
+            // increment an unrelated capability sharing the same numeric CapId).
+            if let (Some(pipe_id), Some(cid)) = (descriptor.pipe_id(), descriptor.cap_id()) {
+                proc.capability_increment_pipe_refcount(cid, pipe_id)
                     .map_err(|_| SyscallError::EBADF)?;
             }
             let grant = if mode & S_IFMT == 0o100000
@@ -3846,17 +3842,16 @@ where
     })?;
     let (fd, grant, pty_ep) = {
         let mut proc = process.lock();
-        let existing_pipe_cap = if descriptor.pipe_id().is_some() {
-            descriptor.cap_id()
-        } else {
-            None
-        };
-        // Acquire existing pipe refcount and install any reserved capability
+        // Acquire existing pipe refcount (verifying `pipe_id` matches the
+        // caller's own `CapTable` entry) and install any reserved capability
         // strictly BEFORE `commit_fd` (which is infallible) so a sibling
         // thread closing the new FD immediately after publication sees the
         // live capability slot and never leaks it.
-        if let Some(cid) = existing_pipe_cap {
-            if proc.capability_increment_refcount(cid).is_err() {
+        if let (Some(pipe_id), Some(cid)) = (descriptor.pipe_id(), descriptor.cap_id()) {
+            if proc
+                .capability_increment_pipe_refcount(cid, pipe_id)
+                .is_err()
+            {
                 drop(prepared_cap);
                 return Err(SyscallError::EBADF);
             }
