@@ -1,0 +1,165 @@
+"""Fail-closed checks for hosted libtest inventory and regression policy."""
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+SPEC = importlib.util.spec_from_file_location(
+    'hosted_test_inventory', Path(__file__).resolve().parents[1] / 'tools' / 'hosted_test_inventory.py')
+inventory = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(inventory)
+
+
+def events(names, filtered=0):
+    return [
+        {'type': 'suite', 'event': 'started', 'test_count': len(names)},
+        *({'type': 'test', 'event': 'started', 'name': n} for n in names),
+        *({'type': 'test', 'event': 'ok', 'name': n} for n in names),
+        {'type': 'suite', 'event': 'ok', 'passed': len(names), 'failed': 0,
+         'ignored': 0, 'measured': 0, 'filtered_out': filtered},
+    ]
+
+
+def jsonl(records):
+    return '\n'.join(map(json.dumps, records))
+
+
+def record(all_names, selected=None):
+    return {'all': all_names, 'selected': all_names if selected is None else selected}
+
+
+class InventoryTests(unittest.TestCase):
+    def test_legacy_and_new_declarations_are_equivalent(self):
+        old = ('run_suite ipc 45 17 \\\n'
+               '    --manifest-path kernel/ipc/Cargo.toml --lib --locked -- robust_ futex_\n'
+               'run_standalone_rust_suite census 3 0 kernel tests/census.rs\n')
+        new = old.replace('45 17 ', '').replace('3 0 ', '')
+        self.assertEqual(inventory.suite_specs(old), inventory.suite_specs(new))
+        kind, args = inventory.suite_specs(new)['ipc']
+        self.assertEqual(kind, 'run_suite')
+        self.assertEqual(inventory.split_cargo(args)[1], ['robust_', 'futex_'])
+
+    def test_script_suites_have_unique_names_and_valid_filters(self):
+        script = Path(__file__).resolve().parents[1] / 'tools' / 'hosted_subcrate_tests.sh'
+        specs = inventory.suite_specs(script.read_text())
+        self.assertIn('ipc-robust-futex', specs)
+        self.assertIn('kernel-coverage', specs)
+        for kind, args in specs.values():
+            if kind == 'run_suite':
+                inventory.split_cargo(args)
+
+    def test_discovery_must_be_nonempty_and_unique(self):
+        self.assertEqual(inventory.parse_list('mod::a: test\nmod::b: test\n\n2 tests, 0 benchmarks\n'),
+                         {'mod::a', 'mod::b'})
+        for malformed in ('', '0 tests, 0 benchmarks', 'a: test\na: test',
+                          'a: test\n2 tests, 0 benchmarks', 'a: benchmark',
+                          'a: test\nnot a list entry'):
+            with self.subTest(malformed=malformed), self.assertRaises(inventory.InventoryError):
+                inventory.parse_list(malformed)
+
+    def test_exact_names_and_counts_pass(self):
+        self.assertEqual(inventory.parse_execution(jsonl(events(['a', 'b'], 1)), {'a', 'b'}, 3),
+                         {'a', 'b'})
+
+    def test_missing_duplicate_unknown_skip_bad_count_and_truncation_fail(self):
+        good = events(['a', 'b'], 1)
+        variants = [
+            good[:-1],
+            good[:-2] + good[-1:],
+            good[:4] + [{'type': 'test', 'event': 'ignored', 'name': 'b'}] + good[-1:],
+            good[:4] + [{'type': 'test', 'event': 'ok', 'name': 'c'}] + good[-1:],
+            good[:4] + good[3:4] + good[-1:],
+            good[:-1] + [{**good[-1], 'filtered_out': 0}],
+            good + good[-1:],
+            [{**good[0], 'test_count': 0}] + good[1:],
+        ]
+        for bad in variants:
+            with self.subTest(bad=bad), self.assertRaises(inventory.InventoryError):
+                inventory.parse_execution(jsonl(bad), {'a', 'b'}, 3)
+
+    def test_new_tests_auto_align_but_removal_and_filter_regression_fail(self):
+        base = {'ipc': record(['a', 'b', 'unsafe'], ['a', 'b'])}
+        self.assertEqual(inventory.compare(base, {'ipc': record(['a', 'b', 'c', 'unsafe'],
+                                                                ['a', 'b', 'c'])}, {}), [])
+        for changed in ({}, {'ipc': record(['a', 'c', 'unsafe'], ['a', 'c'])},
+                        {'ipc': record(['a', 'b', 'unsafe'], ['a'])}):
+            with self.subTest(changed=changed), self.assertRaises(inventory.InventoryError):
+                inventory.compare(base, changed, {})
+        self.assertEqual(inventory.compare(base, {'ipc': record(['a', 'unsafe'], ['a'])},
+                                           {'ipc::b': 'reviewed retirement'}), ['ipc::b'])
+        with self.assertRaises(inventory.InventoryError):
+            inventory.compare(base, base, {'ipc::b': 'unnecessary waiver'})
+
+    def test_ci_baseline_is_exact_event_base_and_missing_payload_fails(self):
+        sha = 'a' * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = Path(tmp) / 'event.json'
+            payload.write_text(json.dumps({'pull_request': {'base': {'sha': sha}}}))
+            with patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'pull_request',
+                                         'GITHUB_EVENT_PATH': str(payload),
+                                         'HOSTED_TEST_BASE_REF': 'wrong-local-ref'}, clear=True):
+                self.assertEqual(inventory.ci_base_ref(), sha)
+            with patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'pull_request'}, clear=True):
+                with self.assertRaises(inventory.InventoryError):
+                    inventory.ci_base_ref()
+
+    def test_compile_once_list_and_run_same_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'fake'
+            with patch.object(inventory, 'compile_suite',
+                              return_value=(binary, root, {}, ['safe_'], ['safe_'])) as compile_, \
+                 patch.object(inventory, 'command', side_effect=[
+                     'safe_a: test\nunsafe: test\n',
+                     'safe_a: test\n', jsonl(events(['safe_a'], 1)),
+                 ]) as run:
+                data = inventory.collect_suite(root, root, root, 'debug', 'ipc',
+                                               'run_suite', [], True)
+            compile_.assert_called_once()
+            self.assertEqual(data['passed'], ['safe_a'])
+            self.assertEqual([call.args[0][0] for call in run.call_args_list], [str(binary)] * 3)
+            self.assertEqual((root / 'hosted-summary.tsv').read_text(), 'ipc\t1\t1\n')
+
+    @unittest.skipUnless(shutil.which('git'), 'git required for baseline worktree')
+    def test_baseline_reads_original_policy_and_cleans_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gate = root / inventory.GATE
+            gate.parent.mkdir(parents=True)
+            gate.write_text('run_suite ipc 1 2 --manifest-path ipc/Cargo.toml --lib --locked -- old_\n')
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+            git('init', '-q')
+            git('add', '.')
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                'commit', '-qm', 'base')
+            base = git('rev-parse', 'HEAD')
+            gate.write_text(gate.read_text().replace('old_', 'new_'))
+            target, logs = root / 'target', root / 'logs'
+            target.mkdir()
+            logs.mkdir()
+            with patch.object(inventory, 'collect_suite',
+                              return_value=record(['old_a'])) as collect:
+                observed = inventory.baseline(root, target, logs, 'release', base)
+            args = collect.call_args.args
+            self.assertEqual(args[-2][-1], 'old_')
+            self.assertFalse(args[-1])  # never execute the baseline.
+            self.assertFalse(args[0].exists())
+            self.assertEqual(observed['revision'], base)
+            self.assertEqual(observed['profile'], 'release')
+            self.assertEqual(json.loads((logs / 'hosted-baseline.json').read_text()), observed)
+
+    def test_filters_cannot_override_harness_policy(self):
+        for flag in ('--ignored', '--skip', '--test-threads=1', '--format=terse', '--list'):
+            with self.subTest(flag=flag), self.assertRaises(inventory.InventoryError):
+                inventory.split_cargo(['--lib', '--', flag])
+
+
+if __name__ == '__main__':
+    unittest.main()

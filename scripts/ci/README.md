@@ -149,3 +149,36 @@ A truncated or corrupt stream, or a
 compressor that failed (its output is kept as `*.partial`), leaves the gate
 unable to read its trace, so it reports INCOMPLETE rather than passing. Read a
 retained trace with `zstd -dc tmp.XXXXXX.zst`.
+
+## Hosted test inventory
+
+`make test-hosted-subcrates` keeps the existing hosted-safe allowlists and
+default libtest parallelism. Each suite compiles a native test executable
+once, lists its full and selected test identities, and requires the actual
+JSON start/pass events and final passed/failed/ignored/measured/filtered
+counts to agree exactly. No hand-maintained libtest count is needed.
+The separate RuntimeTest source-discovery oracle and doctest/compile checks
+remain independent.
+
+Hosted Debug and Release on PRs compare with the exact event base SHA; pushes
+compare with the previous revision. The base is checked out in a temporary
+worktree, and its own suite definitions are used to compile/list tests without
+running them. This works with the legacy count-pinned script during migration.
+The baseline requires additional compilation, but its private build directory
+is discarded. The existing workflow uploads the per-suite lists, JSON verdicts,
+`hosted-inventory.json`, `hosted-baseline.json` and the unchanged
+`hosted-summary.tsv` with its other Hosted artifacts.
+
+New tests are accepted automatically. Deleting a previously discovered test
+or filtering out a previously selected test fails the gate with the exact
+suite and test identity. For an intentional removal or rename, a reviewed PR
+can add a new key `suite::fully::qualified::test` and a nonempty reason to
+`scripts/tools/hosted_test_retirements.json` (a JSON object). A key only applies
+on the transition where it is newly introduced and actually missing; existing
+keys cannot waive future regressions. A newly added unnecessary waiver fails.
+There is no global "allow fewer tests" switch.
+
+Local runs and manual workflow dispatch still validate actual execution
+against discovery; set `HOSTED_TEST_BASE_REF=origin/main` (or an exact local
+commit SHA) to additionally compare a base. CI PR/push events with missing or
+invalid baseline information fail closed.

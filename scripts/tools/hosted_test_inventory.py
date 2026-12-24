@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Enumerate libtest binaries, verify executed identities, and compare exact base inventories.
+
+The Bash gate still owns the hosted-safe suite definitions. We read only literal
+suite declarations from the base script (including the pre-inventory format);
+we never source that script or execute its test bodies for baseline discovery.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+
+TOOLCHAIN = '+nightly-2025-12-08'
+GATE = Path('scripts/tools/hosted_subcrate_tests.sh')
+RETIREMENTS = Path('scripts/tools/hosted_test_retirements.json')
+
+
+class InventoryError(ValueError):
+    pass
+
+
+def command(args, cwd, env=None, log=None):
+    result = subprocess.run(args, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+    if log is not None:
+        log.write_text(result.stdout + result.stderr)
+    if result.returncode:
+        raise InventoryError(f'{shlex.join(map(str, args))} exited {result.returncode}\n'
+                             f'{result.stdout[-4000:]}{result.stderr[-4000:]}')
+    return result.stdout
+
+
+def suite_specs(script):
+    """Parse only top-level literal run_suite/run_standalone_rust_suite calls."""
+    specs = {}
+    for line in script.replace('\\\n', ' ').splitlines():
+        if not line.startswith(('run_suite ', 'run_standalone_rust_suite ')):
+            continue
+        kind, name, *args = shlex.split(line)
+        if name in specs or not re.fullmatch(r'[a-z0-9-]+', name):
+            raise InventoryError(f'invalid or duplicate suite {name}')
+        # Compatibility for the first migration from the numeric gate.
+        if len(args) >= 2 and all(x.isdecimal() for x in args[:2]):
+            args = args[2:]
+        if not args:
+            raise InventoryError(f'empty suite {name}')
+        specs[name] = (kind, args)
+    if not specs:
+        raise InventoryError('no base hosted suite declarations found')
+    return specs
+
+
+def split_cargo(args):
+    if '--' in args:
+        i = args.index('--')
+        cargo, filters = args[:i], args[i + 1:]
+    else:
+        cargo, filters = args, []
+    # The current policy uses name-substring filters and --nocapture only.
+    # Never accept options capable of overriding enumeration, skipping tests,
+    # changing the test format, or disabling default parallelism.
+    invalid = [arg for arg in filters if arg.startswith('-') and arg != '--nocapture']
+    if invalid:
+        raise InventoryError(f'unsupported hosted test filter options: {invalid}')
+    return cargo, [arg for arg in filters if arg != '--nocapture'], filters
+
+
+def parse_list(output):
+    names = set()
+    summary = None
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        if line.endswith(': test'):
+            name = line[:-6]
+            if not name or name in names:
+                raise InventoryError(f'invalid or duplicate test name: {name!r}')
+            names.add(name)
+        elif re.fullmatch(r'\d+ tests?, \d+ benchmarks?', line):
+            if summary is not None:
+                raise InventoryError('duplicate list summary')
+            summary = tuple(map(int, re.findall(r'\d+', line)))
+        else:
+            raise InventoryError(f'unexpected libtest list output: {line!r}')
+    if summary is not None and summary != (len(names), 0):
+        raise InventoryError(f'list summary disagrees with names: {summary}')
+    if not names:
+        raise InventoryError('zero tests discovered')
+    return names
+
+
+def parse_execution(output, selected, total):
+    started = set()
+    passed = set()
+    suite_started = False
+    suite_finished = False
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if suite_finished:
+            raise InventoryError('unexpected event after suite completion')
+        kind, status = event.get('type'), event.get('event')
+        if kind == 'suite' and status == 'started':
+            if suite_started or event.get('test_count') != len(selected):
+                raise InventoryError('suite start count does not match inventory')
+            suite_started = True
+        elif kind == 'test' and suite_started:
+            name = event.get('name')
+            if name not in selected:
+                raise InventoryError(f'unexpected test execution: {name}')
+            if status == 'started' and name not in started:
+                started.add(name)
+            elif status == 'ok' and name in started and name not in passed:
+                passed.add(name)
+            elif status == 'timeout' and name in started and name not in passed:
+                # libtest reports a slow test as timeout before its final verdict.
+                continue
+            else:
+                raise InventoryError(f'unexpected test event: {event}')
+        elif kind == 'suite' and status == 'ok' and suite_started:
+            expected = dict(passed=len(selected), failed=0, ignored=0, measured=0,
+                            filtered_out=total - len(selected))
+            if any(event.get(key) != value for key, value in expected.items()):
+                raise InventoryError(f'suite verdict differs from inventory: {event}; expected {expected}')
+            suite_finished = True
+        else:
+            raise InventoryError(f'unexpected libtest event: {event}')
+    if not suite_finished or started != selected or passed != selected:
+        raise InventoryError(f'incomplete execution: missing starts {sorted(selected-started)}, '
+                             f'missing passes {sorted(selected-passed)}')
+    return passed
+
+
+def compile_suite(root, target, logs, profile, name, kind, args):
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target / name))
+    if env.get('RUST_TEST_THREADS'):
+        raise InventoryError('RUST_TEST_THREADS must not be set for hosted tests')
+    flags = ['--release'] if profile == 'release' else []
+    if kind == 'run_standalone_rust_suite':
+        if len(args) != 2:
+            raise InventoryError(f'invalid standalone suite {name}')
+        source_dir, source_file = args
+        cwd = root / source_dir
+        binary = target / name / name
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        # This is the independent RuntimeTest source-discovery oracle, not the
+        # number of libtest functions in this suite. Preserve its existing gate.
+        env['NILIX_TEST_TOTAL'] = '85'
+        command(['rustc', TOOLCHAIN, '--edition=2021', *(['-O'] if flags else []),
+                 '--test', source_file, '-o', str(binary)], cwd, env, logs / f'{name}.build.log')
+        return binary, cwd, env, [], []
+    cargo, filters, run_filters = split_cargo(args)
+    if '--manifest-path' not in cargo:
+        raise InventoryError(f'missing manifest in {name}')
+    manifest = root / cargo[cargo.index('--manifest-path') + 1]
+    output = command(['cargo', TOOLCHAIN, 'test', *flags, '--no-run',
+                      '--message-format=json', *cargo], root, env, logs / f'{name}.build.log')
+    executables = []
+    for line in output.splitlines():
+        if not line.startswith('{'):
+            continue
+        artifact = json.loads(line)
+        if (artifact.get('reason') == 'compiler-artifact' and
+                artifact.get('profile', {}).get('test') is True and artifact.get('executable')):
+            if Path(artifact.get('manifest_path', '')).resolve() != manifest.resolve():
+                raise InventoryError(f'{name}: unexpected test artifact {artifact.get("manifest_path")}')
+            executables.append(Path(artifact['executable']))
+    if len(executables) != 1:
+        raise InventoryError(f'{name}: expected one test executable, got {executables}')
+    # Cargo runs the test from the package root. Hosted targets are native
+    # x86_64 Linux test binaries; no target runner is used by this gate.
+    return executables[0], manifest.parent, env, filters, run_filters
+
+
+def collect_suite(root, target, logs, profile, name, kind, args, execute):
+    print(f'=== hosted sub-crate: {name} ({profile}; {"run" if execute else "inventory only"}) ===',
+          flush=True)
+    binary, cwd, env, filters, run_filters = compile_suite(root, target, logs, profile, name, kind, args)
+    total = parse_list(command([str(binary), '--list'], cwd, env, logs / f'{name}.all.log'))
+    selected = parse_list(command([str(binary), '--list', *filters], cwd, env,
+                                  logs / f'{name}.selected.log'))
+    expected = {n for n in total if not filters or any(f in n for f in filters)}
+    if selected != expected:
+        raise InventoryError(f'{name}: harness selection differs from declared filters')
+    record = {'all': sorted(total), 'selected': sorted(selected)}
+    (logs / f'{name}.inventory.json').write_text(json.dumps(record, indent=2) + '\n')
+    if execute:
+        # --nocapture permits arbitrary stdout mixed into JSON; it was only
+        # used for diagnostic printing by crypto. Capture that output in the
+        # JSON log using --show-output instead (never exclude tests).
+        run_filters = ['--show-output' if f == '--nocapture' else f for f in run_filters]
+        output = command([str(binary), '-Z', 'unstable-options', '--format=json', *run_filters],
+                         cwd, env, logs / f'{name}.log')
+        passed = parse_execution(output, selected, len(total))
+        record['passed'] = sorted(passed)
+        (logs / f'{name}.inventory.json').write_text(json.dumps(record, indent=2) + '\n')
+        with (logs / 'hosted-summary.tsv').open('a') as stream:
+            stream.write(f'{name}\t{len(passed)}\t{len(total)-len(selected)}\n')
+        print(f'OK: {name} matched {len(passed)} passed; {len(total)-len(selected)} filtered out.',
+              flush=True)
+    return record
+
+
+def read_retirements(root):
+    path = root / RETIREMENTS
+    if not path.exists():
+        return {}
+    entries = json.loads(path.read_text())
+    if not isinstance(entries, dict) or not all(
+        isinstance(key, str) and '::' in key and isinstance(reason, str) and reason.strip()
+        for key, reason in entries.items()
+    ):
+        raise InventoryError('retirements must map exact suite::test identities to nonempty reasons')
+    return entries
+
+
+def compare(base, current, retirements):
+    missing = set()
+    for suite, old in base.items():
+        new = current.get(suite, {'all': [], 'selected': []})
+        # A formerly selected test becoming filtered is also a regression.
+        missing.update(f'{suite}::{name}' for name in
+                       (set(old['all']) - set(new['all'])) |
+                       (set(old['selected']) - set(new['selected'])))
+    if missing - retirements.keys():
+        raise InventoryError('hosted test inventory regressed:\n  ' +
+                             '\n  '.join(sorted(missing - retirements.keys())))
+    if retirements.keys() - missing:
+        raise InventoryError('new retirement must name an actually missing baseline test: ' +
+                             ', '.join(sorted(retirements.keys() - missing)))
+    return sorted(missing)
+
+
+def ci_base_ref():
+    event = os.environ.get('GITHUB_EVENT_NAME', '')
+    if event not in ('pull_request', 'push'):
+        return os.environ.get('HOSTED_TEST_BASE_REF') or None
+    path = os.environ.get('GITHUB_EVENT_PATH')
+    if not path:
+        raise InventoryError('CI event payload required for exact base inventory')
+    payload = json.loads(Path(path).read_text())
+    ref = payload['pull_request']['base']['sha'] if event == 'pull_request' else payload['before']
+    if not re.fullmatch(r'[0-9a-f]{40}', ref) or ref == '0' * 40:
+        raise InventoryError(f'invalid CI baseline commit: {ref}')
+    return ref
+
+
+def baseline(root, target, logs, profile, ref):
+    # Resolve a local ref, otherwise fetch only the exact event SHA.
+    if subprocess.run(['git', 'cat-file', '-e', f'{ref}^{{commit}}'], cwd=root,
+                      capture_output=True).returncode:
+        if not re.fullmatch(r'[0-9a-f]{40}', ref):
+            raise InventoryError(f'unknown baseline ref: {ref}')
+        command(['git', 'fetch', '--no-tags', '--depth=1', 'origin', ref], root)
+    sha = command(['git', 'rev-parse', '--verify', f'{ref}^{{commit}}'], root).strip()
+    print(f'Hosted inventory baseline: {sha}', flush=True)
+    base_logs = logs / 'baseline'
+    base_logs.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='nilix-hosted-base-', dir=target) as tmp:
+        worktree = Path(tmp) / 'checkout'
+        command(['git', 'worktree', 'add', '--detach', str(worktree), sha], root)
+        try:
+            specs = suite_specs((worktree / GATE).read_text())
+            inventory = {name: collect_suite(worktree, Path(tmp) / 'target', base_logs,
+                                             profile, name, kind, args, False)
+                         for name, (kind, args) in specs.items()}
+            retirement = read_retirements(worktree)
+        finally:
+            command(['git', 'worktree', 'remove', '--force', str(worktree)], root)
+    data = {'revision': sha, 'profile': profile, 'suites': inventory,
+            'retirements': retirement}
+    (logs / 'hosted-baseline.json').write_text(json.dumps(data, indent=2) + '\n')
+    return data
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['baseline', 'suite', 'finish'])
+    parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--target', type=Path, required=True)
+    parser.add_argument('--logs', type=Path, required=True)
+    parser.add_argument('--profile', choices=['debug', 'release'], required=True)
+    parser.add_argument('--name')
+    parser.add_argument('--kind', choices=['run_suite', 'run_standalone_rust_suite'])
+    opts, args = parser.parse_known_args()
+    if args[:1] == ['--']:
+        args = args[1:]
+    root, target, logs = (p.resolve() for p in (opts.root, opts.target, opts.logs))
+    target.mkdir(parents=True, exist_ok=True)
+    logs.mkdir(parents=True, exist_ok=True)
+    try:
+        if opts.action == 'baseline':
+            if ref := ci_base_ref():
+                baseline(root, target, logs, opts.profile, ref)
+            else:
+                print('No baseline requested; local/dispatch discovery and execution checks remain strict.')
+        elif opts.action == 'suite':
+            collect_suite(root, target, logs, opts.profile, opts.name, opts.kind, args, True)
+        else:
+            specs = suite_specs((root / GATE).read_text())
+            current = {name: json.loads((logs / f'{name}.inventory.json').read_text()) for name in specs}
+            for name, value in current.items():
+                if value.get('passed') != value['selected']:
+                    raise InventoryError(f'{name}: no complete passing execution inventory')
+            base_path = logs / 'hosted-baseline.json'
+            new_retirements = read_retirements(root)
+            data = {'revision': command(['git', 'rev-parse', 'HEAD'], root).strip(),
+                    'profile': opts.profile, 'suites': current, 'retirements': new_retirements}
+            (logs / 'hosted-inventory.json').write_text(json.dumps(data, indent=2) + '\n')
+            if base_path.exists():
+                base = json.loads(base_path.read_text())
+                ref = ci_base_ref()
+                if not ref or base['revision'] != command(
+                        ['git', 'rev-parse', '--verify', f'{ref}^{{commit}}'], root).strip():
+                    raise InventoryError('baseline revision mismatch')
+                if base['profile'] != opts.profile:
+                    raise InventoryError('baseline profile mismatch')
+                # Apply only newly introduced exact-name retirements. An old
+                # entry cannot silently authorize a future regression again.
+                added = {key: value for key, value in new_retirements.items()
+                         if key not in base['retirements']}
+                retired = compare(base['suites'], current, added)
+                print(f'Baseline {base["revision"]} verified; explicitly retired: {retired}')
+            elif ci_base_ref():
+                raise InventoryError('required baseline missing')
+    except (InventoryError, OSError, ValueError, KeyError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

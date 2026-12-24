@@ -76,7 +76,7 @@ hosted tests, QEMU/KVM gates, and security audits rather than assumption.
 | --- | --- |
 | **Latest release** | **Nilix OS 1.6.0** (Stable / Latest): Fedora-style 4-ISO UEFI lineup (`all-in-one`, `workstation-gnome`, `kde-plasma`, `server-cli`) + signed rolling `nkpkg.tar.zst` kernel packages |
 | **Recent kernel work** | `mremap(MREMAP_FIXED\|MREMAP_DONTUNMAP)` (#413); `RENAME_WHITEOUT` (#415); compiler Retpoline (`-Z retpoline`) + final-ELF indirect-branch coverage oracle (#416); `ptrace` hardware debug-register watchpoints (`DR0`–`DR3`/`DR6`/`DR7`) (#418); multi-extent `uid_map`/`gid_map` & `mount_setattr(MOUNT_ATTR_IDMAP)` idmapped mounts (#419); POSIX RT queued signals & per-UID `RLIMIT_SIGPENDING` accounting (#420); Linux 7.x defaults & limits alignment (#370–#373); >256 MiB demand-paged ELF exec & chunked page-cache LRU (#374, #376); nested signal delivery & PTY/TTY job control & CPU itimers (#375, #377); `io_uring` `EPOLL_CTL`/`MSG_RING`/xattr/`FTRUNCATE`/`BIND`/`LISTEN` (#402); `ptrace` `TRACEFORK`/`VFORK`/`CLONE`/`VFORKDONE`/`EXIT` (#404); `O_DIRECT`, `MAP_HUGETLB` `ENOMEM`, `RENAME_EXCHANGE`, `CLOCK_TAI` (#407); sparse `tmpfs` & ext2/ext4 `PUNCH_HOLE`/`SEEK_DATA`/`SEEK_HOLE` (#401); `O_TMPFILE` (#399); `openat2` & `CLOCK_REALTIME` VFS timestamps (#397–#398); cgroup `rmdir` reparenting (#400) |
-| **Verification** | **1,653** count-pinned hosted unit tests per debug/release profile; **85** `RuntimeTest`s; 15-job CI workflow (32-vCPU SMP, musl, mitigation, IOMMU, KCOV fuzz, Retpoline ELF oracle, ABI layout oracle, VFS fallibility lint) plus dedicated 7-dimension KVM Megatest workflow |
+| **Verification** | hosted unit tests with exact test-identity checks per debug/release profile; **85** `RuntimeTest`s; 15-job CI workflow (32-vCPU SMP, musl, mitigation, IOMMU, KCOV fuzz, Retpoline ELF oracle, ABI layout oracle, VFS fallibility lint) plus dedicated 7-dimension KVM Megatest workflow |
 | **Not qualified yet** | Physical bare-metal & physical VT-d hardware qualification ([#261](https://github.com/Zero-kernel/Nilix/issues/261)), broad bare-metal Wi-Fi/GPU/ACPI power-management drivers, production livepatch, and deprivileging Ring-0 services |
 
 Details: [security status](https://github.com/Zero-kernel/Nilix-docs/blob/main/security-audit-status.md) ·
@@ -121,7 +121,7 @@ complete just because its source files exist.
 | Component | What works | Still missing / not qualified |
 | --- | --- | --- |
 | Userspace and distribution | Static musl & dynamic **GNU/glibc 2.41** (Debian 13 Trixie `amd64`), Wayland desktops (**GNOME Shell 48**, **KDE Plasma 6**, **Weston 14**), Firefox ESR, BusyBox OCI containers, Node.js, Rust, declarative `nilixctl` & rolling `nkpkg` packages, 4-ISO official release lineup with built-in rescue disk | Broader desktop/server application matrix, bare-metal installer hardware coverage, deprivileged userspace personality |
-| Tests and fuzzing | 1,653 hosted unit tests (debug + release), 85 `RuntimeTest`s, 7-dimension KVM Megatest, QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV gates, 11 libFuzzer campaigns, Retpoline ELF oracle, ABI layout oracle, VFS fallibility lint | Bare-metal hardware lab CI, 7-profile full stress-v2 acceptance, continuous thermal/performance baselines |
+| Tests and fuzzing | dynamically enumerated hosted unit tests (debug + release), 85 `RuntimeTest`s, 7-dimension KVM Megatest, QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV gates, 11 libFuzzer campaigns, Retpoline ELF oracle, ABI layout oracle, VFS fallibility lint | Bare-metal hardware lab CI, 7-profile full stress-v2 acceptance, continuous thermal/performance baselines |
 
 The [full roadmap](https://github.com/Zero-kernel/Nilix-docs/blob/main/roadmap.md#4-kernel-composition) covers all **25 kernel library
 crates**, threat boundaries, and design documentation. The [VT-d matrix](https://github.com/Zero-kernel/Nilix-docs/blob/main/vtd-support-matrix.md) and
@@ -275,7 +275,7 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI gate
 
 | Workflow | When | Coverage |
 | --- | --- | --- |
-| `CI` | Push/PR to `main`; manual | REUSE license, quality (lint, VFS fallibility, ABI layout oracle, harness tests), rustfmt/clippy, hosted debug/release (1,653 tests each), fuzz tools, kernel build (with Retpoline ELF oracle) & usercopy, QEMU boot/SMP, 32-vCPU SMP, musl, mitigation, IOMMU, KCOV fuzz smoke; change-based job selection with unified `CI result` |
+| `CI` | Push/PR to `main`; manual | REUSE license, quality (lint, VFS fallibility, ABI layout oracle, harness tests), rustfmt/clippy, hosted debug/release (dynamic test inventory), fuzz tools, kernel build (with Retpoline ELF oracle) & usercopy, QEMU boot/SMP, 32-vCPU SMP, musl, mitigation, IOMMU, KCOV fuzz smoke; change-based job selection with unified `CI result` |
 | `Megatest & Regression Gate` | Push/PR to `main`; Sunday 05:00 UTC; manual | 7-dimension KVM Megatest (Dims 1–7) exercising real Debian 13 glibc 2.41 userspace, filesystems, networking, containers, and regressions |
 | `Performance measurements` | PR (path-filtered); manual | Kernel microbenchmark tracking |
 | `Extended tests` | Sunday 03:00 UTC; manual | Ubuntu 22.04/24.04, extended SMP, Ext3/JBD2, seven 900-second stress profiles, IOMMU compatibility |
