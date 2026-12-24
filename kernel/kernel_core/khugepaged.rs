@@ -341,7 +341,11 @@ fn rollback_collapse_wp_512(
                 HUGE_PAGE_2M_SIZE,
             );
         } else {
-            mm::tlb_shootdown::flush_all_address_spaces();
+            mm::tlb_shootdown::flush_address_space_range(
+                PhysAddr::new(orig_root_phys),
+                VirtAddr::new(va_2m as u64),
+                HUGE_PAGE_2M_SIZE,
+            );
         }
     }
 }
@@ -626,7 +630,11 @@ pub fn collapse_huge_2m_page(
     if is_current_as_1a {
         mm::tlb_shootdown::flush_current_as_range(virt_2m, HUGE_PAGE_2M_SIZE);
     } else {
-        mm::tlb_shootdown::flush_all_address_spaces();
+        mm::tlb_shootdown::flush_address_space_range(
+            PhysAddr::new(orig_root_phys),
+            virt_2m,
+            HUGE_PAGE_2M_SIZE,
+        );
     }
 
     // Step 1b: Copy all 512 × 4 KiB frames into `huge_frame` in bounded 32-page
@@ -826,7 +834,11 @@ pub fn collapse_huge_2m_page(
     if is_current_as_commit {
         mm::tlb_shootdown::flush_current_as_range(virt_2m, HUGE_PAGE_2M_SIZE);
     } else {
-        mm::tlb_shootdown::flush_all_address_spaces();
+        mm::tlb_shootdown::flush_address_space_range(
+            PhysAddr::new(orig_root_phys),
+            virt_2m,
+            HUGE_PAGE_2M_SIZE,
+        );
     }
 
     // Free all 512 old 4 KiB data frames in 64-frame batches after releasing

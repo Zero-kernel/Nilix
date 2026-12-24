@@ -58,6 +58,7 @@ use crate::traits::{FileSystem, Inode, PreparedFileHandle};
 use crate::types::{
     DirEntry, FileMode, FileType, FsError, FsStat, OpenFlags, SetAttr, Stat, TimeSpec,
 };
+use kernel_core::wait_key::{WaitOutcome, WaitQueue};
 use kernel_core::{current_credentials, FileDescriptor};
 
 /// Single-instruction ERMS `rep movsb` copy for non-overlapping kernel buffers
@@ -950,6 +951,14 @@ impl FileState {
     }
 
     #[inline]
+    fn allocated_pages_in_range(&self, start_page: u64, end_page: u64) -> u64 {
+        if start_page >= end_page {
+            return 0;
+        }
+        self.pages.range(start_page..end_page).count() as u64
+    }
+
+    #[inline]
     fn page_target_len(page_idx: u64, total_len: u64) -> usize {
         let start = page_idx.saturating_mul(RAMFS_PAGE_SIZE as u64);
         total_len.saturating_sub(start).min(RAMFS_PAGE_SIZE as u64) as usize
@@ -1432,6 +1441,14 @@ impl FileState {
     }
 
     #[inline]
+    fn allocated_pages_in_range(&self, start_page: u64, end_page: u64) -> u64 {
+        if start_page >= end_page {
+            return 0;
+        }
+        self.pages.range(start_page..end_page).count() as u64
+    }
+
+    #[inline]
     #[allow(dead_code)]
     fn page_slice(&self, page_idx: u64) -> Option<&[u8]> {
         let page = self.pages.get(&page_idx)?;
@@ -1902,7 +1919,8 @@ struct SymlinkState {
 
 /// Bounded FIFO (named pipe) ring buffer capacity (1x baseline = 4 KiB;
 /// RAM-scaled guests use Linux's 64 KiB pipe/FIFO default).
-const FIFO_CAPACITY: usize = 4096;
+pub(crate) const PIPE_BUF: usize = 4096;
+const FIFO_CAPACITY: usize = PIPE_BUF;
 const FIFO_CAPACITY_SCALED: usize = 65_536;
 
 #[inline]
@@ -1921,6 +1939,11 @@ struct FifoBuffer {
     len: usize,
     readers: usize,
     writers: usize,
+    // An open can satisfy a blocked peer even if it closes before the peer runs.
+    reader_opens: u64,
+    writer_opens: u64,
+    // The reserved prefix stays in the ring until copyout succeeds.
+    read_pending: bool,
 }
 
 /// Shared FIFO channel owned by a `NodeKind::Fifo` inode and all open
@@ -1928,6 +1951,7 @@ struct FifoBuffer {
 pub(crate) struct FifoChannel {
     key_id: u64,
     inner: spin::Mutex<FifoBuffer>,
+    wait: WaitQueue,
     /// Lifetime charge for the ring buffer + `FifoChannel` Arc.
     _heap_charge: HeapCharge,
 }
@@ -1961,7 +1985,11 @@ impl FifoChannel {
                 len: 0,
                 readers: 0,
                 writers: 0,
+                reader_opens: 0,
+                writer_opens: 0,
+                read_pending: false,
             }),
+            wait: WaitQueue::new_const(),
             _heap_charge: charge,
         })
         .map_err(|_| FsError::NoSpace)
@@ -1969,13 +1997,29 @@ impl FifoChannel {
 
     #[inline]
     fn notify_wait_key(&self) {
+        // Call only after dropping inner. Wakes and poll probes may take other locks.
+        self.wait.wake_all();
         kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::Fifo(self.key_id));
+    }
+
+    fn wait_since(&self, epoch: u64) -> Result<(), FsError> {
+        if fifo_should_interrupt() {
+            return Err(FsError::Interrupted);
+        }
+        match self.wait.wait_since(epoch, None) {
+            WaitOutcome::Woken => Ok(()),
+            WaitOutcome::Interrupted => Err(FsError::Interrupted),
+            // No scheduler hooks or process context to park this caller.
+            WaitOutcome::TimedOut | WaitOutcome::NoProcess | WaitOutcome::Closed => {
+                Err(FsError::Again)
+            }
+        }
     }
 
     fn poll_status_read_inner(&self) -> kernel_core::poll::PollStatus {
         let g = self.inner.lock();
         kernel_core::poll::PollStatus {
-            readable: g.len > 0,
+            readable: g.len > 0 && !g.read_pending,
             writable: false,
             hup: g.writers == 0,
             err: false,
@@ -1999,7 +2043,7 @@ impl FifoChannel {
         let g = self.inner.lock();
         let cap = g.buf.len();
         kernel_core::poll::PollStatus {
-            readable: g.len > 0,
+            readable: g.len > 0 && !g.read_pending,
             writable: g.readers > 0 && g.len < cap,
             hup: g.writers == 0,
             err: g.readers == 0,
@@ -2072,51 +2116,69 @@ fn fifo_should_interrupt() -> bool {
 
 impl FifoEnd {
     fn open(channel: Arc<FifoChannel>, flags: OpenFlags) -> Result<Self, FsError> {
-        let is_reader = flags.is_readable();
-        let is_writer = flags.is_writable();
-        let nonblock = flags.is_nonblock();
-        {
-            let mut g = channel.inner.lock();
-            // POSIX: O_WRONLY | O_NONBLOCK with no readers fails ENXIO.
-            if !is_reader && is_writer && nonblock && g.readers == 0 {
-                return Err(FsError::NoDevice);
-            }
-            if is_reader {
-                g.readers = g.readers.saturating_add(1);
-            }
-            if is_writer {
-                g.writers = g.writers.saturating_add(1);
-            }
-        }
-        let end = Self {
-            channel: Arc::clone(&channel),
-            is_reader,
-            is_writer,
-        };
-        if !nonblock {
-            if is_reader && !is_writer {
-                loop {
-                    if end.channel.inner.lock().writers > 0 {
-                        break;
-                    }
-                    if fifo_should_interrupt() {
-                        return Err(FsError::Interrupted);
-                    }
-                    kernel_core::scheduler_hook::force_reschedule();
-                }
-            } else if is_writer && !is_reader {
-                loop {
-                    if end.channel.inner.lock().readers > 0 {
-                        break;
-                    }
-                    if fifo_should_interrupt() {
-                        return Err(FsError::Interrupted);
-                    }
-                    kernel_core::scheduler_hook::force_reschedule();
-                }
-            }
+        let (end, peer_epoch) = Self::register_open(channel, flags)?;
+        if let Some(epoch) = peer_epoch {
+            end.wait_for_peer(epoch)?;
         }
         Ok(end)
+    }
+
+    fn register_open(
+        channel: Arc<FifoChannel>,
+        flags: OpenFlags,
+    ) -> Result<(Self, Option<u64>), FsError> {
+        let is_reader = flags.is_readable();
+        let is_writer = flags.is_writable();
+        let mut g = channel.inner.lock();
+        if !is_reader && is_writer && flags.is_nonblock() && g.readers == 0 {
+            return Err(FsError::NoDevice);
+        }
+        // #466 vfs-otherfs-7: snapshot the missing peer's open generation
+        // under the same lock that publishes our endpoint. O_RDWR never waits.
+        let peer_epoch = if flags.is_nonblock() || is_reader == is_writer {
+            None
+        } else if is_reader && g.writers == 0 {
+            Some(g.writer_opens)
+        } else if is_writer && g.readers == 0 {
+            Some(g.reader_opens)
+        } else {
+            None
+        };
+        if is_reader {
+            g.readers += 1;
+            g.reader_opens = g.reader_opens.wrapping_add(1);
+        }
+        if is_writer {
+            g.writers += 1;
+            g.writer_opens = g.writer_opens.wrapping_add(1);
+        }
+        drop(g);
+        channel.notify_wait_key();
+        Ok((
+            Self {
+                channel,
+                is_reader,
+                is_writer,
+            },
+            peer_epoch,
+        ))
+    }
+
+    fn wait_for_peer(&self, initial: u64) -> Result<(), FsError> {
+        loop {
+            let epoch = self.channel.wait.wake_epoch();
+            let g = self.channel.inner.lock();
+            let current = if self.is_reader {
+                g.writer_opens
+            } else {
+                g.reader_opens
+            };
+            if current != initial {
+                return Ok(());
+            }
+            drop(g);
+            self.channel.wait_since(epoch)?;
+        }
     }
 
     pub(crate) fn read_with_commit(
@@ -2132,8 +2194,9 @@ impl FifoEnd {
             return Ok(0);
         }
         loop {
+            let epoch = self.channel.wait.wake_epoch();
             let mut g = self.channel.inner.lock();
-            if g.len > 0 {
+            if g.len > 0 && !g.read_pending {
                 let cap = g.buf.len();
                 let n = buf.len().min(g.len);
                 let first = n.min(cap - g.read_pos);
@@ -2141,40 +2204,47 @@ impl FifoEnd {
                 if n > first {
                     buf[first..n].copy_from_slice(&g.buf[..n - first]);
                 }
-                // Release lock before usercopy commit; re-acquire to consume only
-                // if copyout succeeds, or consume atomically? FIFO has single-consumer
-                // peek-and-commit semantics under lock-free usercopy: check copyout first.
-                // Note: copyout cannot recurse into this FIFO lock.
+                // Serialize readers without holding a spinlock across copyout.
+                // Writers may append but cannot reuse the occupied prefix.
+                g.read_pending = true;
                 drop(g);
-                commit(&buf[..n])?;
-                let mut g2 = self.channel.inner.lock();
-                let consumed = n.min(g2.len);
-                let cap2 = g2.buf.len();
-                g2.read_pos = (g2.read_pos + consumed) % cap2;
-                g2.len -= consumed;
-                drop(g2);
+                let result = commit(&buf[..n]);
+                let mut g = self.channel.inner.lock();
+                if result.is_ok() {
+                    g.read_pos = (g.read_pos + n) % cap;
+                    g.len -= n;
+                }
+                g.read_pending = false;
+                drop(g);
                 self.channel.notify_wait_key();
-                return Ok(n);
+                return result.map(|()| n);
             }
-            if g.writers == 0 {
+            if g.len == 0 && g.writers == 0 {
                 return Ok(0); // EOF
             }
             drop(g);
             if nonblock {
                 return Err(FsError::Again);
             }
-            if fifo_should_interrupt() {
-                return Err(FsError::Interrupted);
-            }
-            kernel_core::scheduler_hook::force_reschedule();
+            self.channel.wait_since(epoch)?;
         }
     }
 
     pub(crate) fn write(&self, data: &[u8], nonblock: bool) -> Result<usize, FsError> {
+        self.write_with_atomicity(data, nonblock, true)
+    }
+
+    pub(crate) fn write_with_atomicity(
+        &self,
+        data: &[u8],
+        nonblock: bool,
+        atomic_small: bool,
+    ) -> Result<usize, FsError> {
         if !self.is_writer {
             return Err(FsError::BadFd);
         }
         loop {
+            let epoch = self.channel.wait.wake_epoch();
             let mut g = self.channel.inner.lock();
             if g.readers == 0 {
                 drop(g);
@@ -2191,7 +2261,10 @@ impl FifoEnd {
             }
             let cap = g.buf.len();
             let space = cap.saturating_sub(g.len);
-            if space > 0 {
+            // Small records must fit in full, including across the wrap point.
+            // Large vectored writes (total > PIPE_BUF) pass `atomic_small = false`
+            // so individual chunks preserve partial-progress semantics.
+            if space >= data.len() || ((!atomic_small || data.len() > PIPE_BUF) && space > 0) {
                 let n = data.len().min(space);
                 let write_pos = g.write_pos;
                 let first = n.min(cap - write_pos);
@@ -2209,10 +2282,7 @@ impl FifoEnd {
             if nonblock {
                 return Err(FsError::Again);
             }
-            if fifo_should_interrupt() {
-                return Err(FsError::Interrupted);
-            }
-            kernel_core::scheduler_hook::force_reschedule();
+            self.channel.wait_since(epoch)?;
         }
     }
 
@@ -2557,7 +2627,7 @@ const F_SEAL_ALL_KNOWN: u32 =
 /// `mmap(MAP_SHARED, PROT_WRITE)` / `mprotect(..., PROT_WRITE)` cannot race.
 struct MemfdSealState {
     seals: u32,
-    writable_shared_maps: usize,
+    writable_shared_maps: u32,
 }
 
 /// RAM filesystem inode
@@ -2568,10 +2638,16 @@ pub struct RamFsInode {
     cache_id: u64,
     /// Fast-path gate; stays `false` until a shared mapping loads a page.
     has_cached_pages: AtomicBool,
+    /// Serialize shared PTE publication with removal of charged file pages.
+    mmap_invalidate: spin::Mutex<()>,
+    /// Page index provisionally allocated by an in-flight `mmap_prepare_fault`
+    /// (`u64::MAX` when none). Serialized by `mmap_invalidate` and cleared on
+    /// commit, rollback, or any concurrent `write_at`/`fallocate` covering it.
+    provisional_fault_page: AtomicU64,
     /// Number of live writable `MAP_SHARED` mappings on this inode (all RamFS
     /// files, not just memfds) so `ExecImageCache` stays coherent across direct
     /// userspace stores.
-    writable_shared_maps: AtomicUsize,
+    writable_shared_maps: AtomicU32,
     /// Linux `i_writecount`: `> 0` for writable open FDs, `< 0` while write-denied
     /// by active demand-paged executable mappings.
     write_count: core::sync::atomic::AtomicI32,
@@ -2585,7 +2661,7 @@ pub struct RamFsInode {
     /// (`u64::MAX` = invalidated) so same-ms in-place overwrites skip `meta.write()`.
     cached_write_ms: AtomicU64,
     /// Number of data pages in this tmpfs regular file currently swapped out (`0` = fast path).
-    swapped_pages: AtomicUsize,
+    swapped_pages: AtomicU32,
     /// Monotonic mutation sequence bumped under `state.write()` so lockless tmpfs
     /// swap-out aborts cleanly if a concurrent write/truncate raced.
     swap_write_seq: AtomicU64,
@@ -2701,6 +2777,103 @@ impl RamFsInode {
         }
     }
 
+    /// Exclude new faults through the actual discard. Never walk page
+    /// tables with the inode state locked. A busy address space leaves
+    /// storage charged and the operation retryable.
+    fn invalidate_mmap_pages(
+        &self,
+        mut first: u64,
+        end: u64,
+    ) -> Result<Option<spin::MutexGuard<'_, ()>>, FsError> {
+        const MAX_INVALIDATE_RETRIES: usize = 64;
+        let Some(lock) = self.mmap_fault_lock() else {
+            return Ok(None);
+        };
+        if first >= end {
+            return Ok(None);
+        }
+        let mut guard = None;
+        for _ in 0..MAX_INVALIDATE_RETRIES {
+            if let Some(g) = lock.try_lock() {
+                guard = Some(g);
+                break;
+            }
+            kernel_core::scheduler_hook::cond_resched();
+        }
+        let guard = guard.ok_or(FsError::Again)?;
+        if self.has_cached_pages.load(Ordering::Acquire) {
+            while let Some(page) = mm::PAGE_CACHE.next_inode_page(self.cache_id, first, end - 1) {
+                let mut revoked = false;
+                for _ in 0..MAX_INVALIDATE_RETRIES {
+                    // The walk returns an Arc, not a get()/put() pin.
+                    if kernel_core::fork::invalidate_shared_file_page(&page) {
+                        revoked = true;
+                        break;
+                    }
+                    kernel_core::scheduler_hook::cond_resched();
+                }
+                if !revoked {
+                    return Err(FsError::Again);
+                }
+                first = page.index + 1;
+            }
+        }
+        Ok(Some(guard))
+    }
+
+    /// Phase 2 of discard: after `truncate`/`punch_hole` commits and zeroes
+    /// discarded pages (while `mmap_invalidate` is still held), release any
+    /// `SharedFilePages` owner pins and evict the now-clean pages from
+    /// `PAGE_CACHE` so their physical frames are immediately reclaimable.
+    fn release_discarded_mmap_pages(&self, mut first: u64, end: u64) {
+        if first >= end
+            || self.mount_quota.is_none()
+            || !self.has_cached_pages.load(Ordering::Acquire)
+            || self.cache_id == 0
+        {
+            return;
+        }
+        let range_first = first;
+        while let Some(page) = mm::PAGE_CACHE.next_inode_page(self.cache_id, first, end - 1) {
+            #[cfg(any(test, feature = "host_harness"))]
+            {
+                for _ in 0..64 {
+                    if kernel_core::fork::release_discarded_shared_file_page(&page) {
+                        break;
+                    }
+                    kernel_core::scheduler_hook::cond_resched();
+                }
+            }
+            #[cfg(not(any(test, feature = "host_harness")))]
+            {
+                // `unmap_vma_pt_range` never acquires `mmap_invalidate`, so waiting
+                // for an in-flight unmap to finish its `PAGE_REF_COUNT.release` is
+                // deadlock-free and prevents abandoning a discarded frame pin.
+                while !kernel_core::fork::release_discarded_shared_file_page(&page) {
+                    kernel_core::scheduler_hook::cond_resched();
+                }
+            }
+            first = page.index + 1;
+        }
+        let _ = mm::PAGE_CACHE.invalidate_range(self.cache_id, range_first, end - 1);
+    }
+
+    /// Mark any provisional shared-fault page covered by `[start_pg, end_pg)`
+    /// as permanently claimed by a concurrent `write_at`/`fallocate` so a
+    /// failing fault never rolls back user data or a successful preallocation.
+    #[inline]
+    fn claim_provisional_fault_range(&self, start_pg: u64, end_pg: u64) {
+        let prov = self.provisional_fault_page.load(Ordering::Acquire);
+        if prov != u64::MAX && prov >= start_pg && prov < end_pg {
+            let _ = self.provisional_fault_page.compare_exchange(
+                prov,
+                u64::MAX,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
     /// Zero bytes `[start, end)` in any resident `PAGE_CACHE` pages on truncate or punch-hole.
     fn zero_page_cache_range(&self, start: u64, end: u64, clear_discarded_tail: bool) {
         if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 || start >= end {
@@ -2794,13 +2967,15 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
-            writable_shared_maps: AtomicUsize::new(0),
+            mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -2856,13 +3031,15 @@ impl RamFsInode {
             ino,
             cache_id,
             has_cached_pages: AtomicBool::new(false),
-            writable_shared_maps: AtomicUsize::new(0),
+            mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -2907,13 +3084,15 @@ impl RamFsInode {
             ino,
             cache_id,
             has_cached_pages: AtomicBool::new(false),
-            writable_shared_maps: AtomicUsize::new(0),
+            mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(meta),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -3243,13 +3422,15 @@ impl RamFsInode {
             ino,
             cache_id,
             has_cached_pages: AtomicBool::new(false),
-            writable_shared_maps: AtomicUsize::new(0),
+            mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -3294,13 +3475,15 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
-            writable_shared_maps: AtomicUsize::new(0),
+            mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -3342,13 +3525,15 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
-            writable_shared_maps: AtomicUsize::new(0),
+            mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -3401,13 +3586,15 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
-            writable_shared_maps: AtomicUsize::new(0),
+            mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -3467,13 +3654,15 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
-            writable_shared_maps: AtomicUsize::new(0),
+            mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -3878,6 +4067,7 @@ impl RamFsInode {
                     }
 
                     // Write data at EOF
+                    self.claim_provisional_fault_range(start_pg, end_pg);
                     self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
                     state.write_slice(offset, data_in);
                     state.len = required_len;
@@ -4868,6 +5058,7 @@ impl Inode for RamFsInode {
                     }
 
                     // Write data across 4 KiB sparse pages (in-place, no allocation)
+                    self.claim_provisional_fault_range(start_pg, end_pg);
                     self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
                     state.write_slice(offset, data_in);
                     if required_len > current_len {
@@ -4946,6 +5137,19 @@ impl Inode for RamFsInode {
                     return Err(FsError::Invalid);
                 }
 
+                if let Some(ref seal_lock) = self.memfd_seals {
+                    let seals = seal_lock.lock().seals;
+                    let cur_len = state_lock.read().len();
+                    if len < cur_len && (seals & F_SEAL_SHRINK) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                    if len > cur_len && (seals & F_SEAL_GROW) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                }
+
+                let first_discarded = len.div_ceil(RAMFS_PAGE_SIZE as u64);
+                let _invalidation = self.invalidate_mmap_pages(first_discarded, u64::MAX)?;
                 let mut state = loop {
                     let guard = state_lock.write();
                     let old_len = guard.len();
@@ -4980,11 +5184,14 @@ impl Inode for RamFsInode {
                 self.allocated_pages
                     .store(state.allocated_pages() as u64, Ordering::Release);
                 if dropped_swapped > 0 {
-                    self.swapped_pages
-                        .fetch_sub(dropped_swapped, Ordering::AcqRel);
+                    let dropped = u32::try_from(dropped_swapped).unwrap_or(u32::MAX);
+                    self.swapped_pages.fetch_sub(dropped, Ordering::AcqRel);
                 }
                 if len < old_len {
-                    self.zero_page_cache_range(len, old_len, true);
+                    // The old partial tail can contain mapped stores past EOF.
+                    // Clear those too before a retained slot can be reused.
+                    let page_end = old_len.next_multiple_of(RAMFS_PAGE_SIZE as u64);
+                    self.zero_page_cache_range(len, page_end, true);
                 }
 
                 // Update metadata
@@ -4994,6 +5201,13 @@ impl Inode for RamFsInode {
                 meta.mtime = now;
                 meta.ctime = now;
                 self.cached_write_ms.store(u64::MAX, Ordering::Release);
+                drop(meta);
+                drop(state);
+
+                if len < old_len {
+                    let last_discarded = old_len.div_ceil(RAMFS_PAGE_SIZE as u64);
+                    self.release_discarded_mmap_pages(first_discarded, last_discarded);
+                }
 
                 Ok(())
             }
@@ -5035,6 +5249,19 @@ impl Inode for RamFsInode {
                 if charge_cgroup_id != 0 && !punch_hole && len > 0 {
                     self.ensure_registered_for_cgroup_reparent()?;
                 }
+                if let Some(ref seal_lock) = self.memfd_seals {
+                    let seals = seal_lock.lock().seals;
+                    if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                }
+                let punch_first = offset.div_ceil(RAMFS_PAGE_SIZE as u64);
+                let punch_end = end_u64 / RAMFS_PAGE_SIZE as u64;
+                let _invalidation = if punch_hole {
+                    self.invalidate_mmap_pages(punch_first, punch_end)?
+                } else {
+                    None
+                };
                 let mut state = loop {
                     let guard = state_lock.write();
                     if self.swapped_pages.load(Ordering::Acquire) > 0 {
@@ -5097,8 +5324,8 @@ impl Inode for RamFsInode {
                     self.allocated_pages
                         .store(state.allocated_pages() as u64, Ordering::Release);
                     if dropped_swapped > 0 {
-                        self.swapped_pages
-                            .fetch_sub(dropped_swapped, Ordering::AcqRel);
+                        let dropped = u32::try_from(dropped_swapped).unwrap_or(u32::MAX);
+                        self.swapped_pages.fetch_sub(dropped, Ordering::AcqRel);
                     }
                     self.zero_page_cache_range(offset, end_u64, false);
                     if punched {
@@ -5117,6 +5344,7 @@ impl Inode for RamFsInode {
                             self.mount_quota.as_deref(),
                             charge_cgroup_id,
                         )?;
+                        self.claim_provisional_fault_range(start_pg, end_pg);
                         let pages_after = state.allocated_pages();
                         if pages_after != pages_before {
                             self.allocated_pages
@@ -5149,6 +5377,9 @@ impl Inode for RamFsInode {
                     self.cached_write_ms.store(u64::MAX, Ordering::Release);
                 }
                 drop(state);
+                if punch_hole {
+                    self.release_discarded_mmap_pages(punch_first, punch_end);
+                }
                 if grew_pages {
                     self.ensure_registered_for_swap();
                 }
@@ -5283,6 +5514,125 @@ impl Inode for RamFsInode {
         Ok(())
     }
 
+    fn mmap_fault_lock(&self) -> Option<&spin::Mutex<()>> {
+        (self.mount_quota.is_some() && matches!(self.kind, NodeKind::File { .. }))
+            .then_some(&self.mmap_invalidate)
+    }
+
+    fn mmap_prepare_fault(&self, index: u64) -> Result<bool, FsError> {
+        let NodeKind::File { state } = &self.kind else {
+            return Err(FsError::NotSupported);
+        };
+        let offset = index
+            .checked_mul(RAMFS_PAGE_SIZE as u64)
+            .ok_or(FsError::Invalid)?;
+        let cgroup = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        if cgroup != 0 {
+            self.ensure_registered_for_cgroup_reparent()?;
+        }
+        let mut file = state.write();
+        if offset >= file.len() {
+            return Err(FsError::Invalid);
+        }
+        // The sparse file page is the single quota record. A second alias,
+        // an ordinary write or later writeback must not charge it again.
+        if file.has_page(index) {
+            return Ok(false);
+        }
+        file.ensure_pages_allocated(index, index + 1, self.mount_quota.as_deref(), cgroup)?;
+        self.allocated_pages
+            .store(file.allocated_pages() as u64, Ordering::Release);
+        self.provisional_fault_page.store(index, Ordering::Release);
+        self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
+        drop(file);
+        self.ensure_registered_for_swap();
+        Ok(true)
+    }
+
+    fn mmap_check_fault_range(&self, start_page: u64, page_count: usize) -> Result<(), FsError> {
+        if page_count == 0 {
+            return Ok(());
+        }
+        let NodeKind::File { state } = &self.kind else {
+            return Err(FsError::NotSupported);
+        };
+        let end_page = start_page
+            .checked_add(page_count as u64)
+            .ok_or(FsError::Invalid)?;
+        let last_offset = (end_page - 1)
+            .checked_mul(RAMFS_PAGE_SIZE as u64)
+            .ok_or(FsError::Invalid)?;
+        let file = state.read();
+        if last_offset >= file.len() {
+            return Err(FsError::Invalid);
+        }
+        let max_pages = runtime_max_file_size() / RAMFS_PAGE_SIZE;
+        let span = end_page - start_page;
+        let present = file.allocated_pages_in_range(start_page, end_page);
+        let missing =
+            usize::try_from(span.saturating_sub(present)).map_err(|_| FsError::NoSpace)?;
+        if file
+            .allocated_pages()
+            .checked_add(missing)
+            .is_none_or(|t| t > max_pages)
+        {
+            return Err(FsError::NoSpace);
+        }
+        if let Some(ref quota) = self.mount_quota {
+            let needed = missing
+                .checked_mul(RAMFS_PAGE_SIZE)
+                .ok_or(FsError::NoSpace)?;
+            if quota
+                .used_bytes
+                .load(Ordering::Acquire)
+                .checked_add(needed)
+                .is_none_or(|total| total > quota.max_bytes)
+            {
+                return Err(FsError::NoSpace);
+            }
+        }
+        Ok(())
+    }
+
+    fn mmap_finish_fault(&self, index: u64, commit: bool) {
+        if commit {
+            let _ = self.provisional_fault_page.compare_exchange(
+                index,
+                u64::MAX,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return;
+        }
+        let NodeKind::File { state } = &self.kind else {
+            return;
+        };
+        let Some(offset) = index.checked_mul(RAMFS_PAGE_SIZE as u64) else {
+            return;
+        };
+        let Some(end) = offset.checked_add(RAMFS_PAGE_SIZE as u64) else {
+            return;
+        };
+        let mut file = state.write();
+        // Preserve the page if a concurrent write_at/fallocate claimed it
+        // after `mmap_prepare_fault` allocated this empty slot.
+        if self
+            .provisional_fault_page
+            .compare_exchange(index, u64::MAX, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
+        let (_, dropped_swapped) = file.punch_hole(offset, end, self.mount_quota.as_deref());
+        self.allocated_pages
+            .store(file.allocated_pages() as u64, Ordering::Release);
+        if dropped_swapped > 0 {
+            let dropped = u32::try_from(dropped_swapped).unwrap_or(u32::MAX);
+            self.swapped_pages.fetch_sub(dropped, Ordering::AcqRel);
+        }
+    }
+
     fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
         let state_lock = match &self.kind {
             NodeKind::File { state } => state,
@@ -5381,9 +5731,7 @@ impl Inode for RamFsInode {
                 fill,
             );
         }
-        let page = page.ok_or(FsError::NoMem)?;
-        page.put();
-        Ok(page)
+        page.ok_or(FsError::NoMem)
     }
 
     fn mmap_sync_page(
@@ -5430,8 +5778,10 @@ impl Inode for RamFsInode {
             let valid_len = (state.len() - page_start).min(mm::PAGE_SIZE as u64) as usize;
             if valid_len > 0 {
                 // Keep sparse holes unallocated when syncing an all-zero page.
-                let needs_write =
-                    state.has_page(page_index) || tmp[..valid_len].iter().any(|&b| b != 0);
+                // A tmpfs hole here has already been discarded. A delayed
+                // flush from a retained cache pin must not recreate it.
+                let needs_write = state.has_page(page_index)
+                    || (self.mount_quota.is_none() && tmp[..valid_len].iter().any(|&b| b != 0));
                 if needs_write {
                     let pages_before = state.allocated_pages();
                     state.ensure_pages_allocated(
@@ -7565,6 +7915,110 @@ mod tests {
     }
 
     #[test]
+    fn fifo_open_remembers_a_peer_that_already_closed() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let ch = FifoChannel::try_new().unwrap();
+        let read = OpenFlags::new(OpenFlags::O_RDONLY);
+        let write = OpenFlags::new(OpenFlags::O_WRONLY);
+        let (reader, before) = FifoEnd::register_open(ch.clone(), read).unwrap();
+        let epoch = ch.wait.wake_epoch();
+        let writer = FifoEnd::open(ch.clone(), write).unwrap();
+        assert_eq!(ch.wait.wait_since(epoch, None), WaitOutcome::Woken);
+        assert_eq!(writer.write(b"ok", false), Ok(2));
+        drop(writer);
+        assert_eq!(reader.wait_for_peer(before.unwrap()), Ok(()));
+        let mut buf = [0; 2];
+        assert_eq!(
+            reader.read_with_commit(&mut buf, false, &mut |_| Ok(())),
+            Ok(2)
+        );
+        assert_eq!(&buf, b"ok");
+        assert_eq!(
+            reader.read_with_commit(&mut buf, false, &mut |_| Ok(())),
+            Ok(0)
+        );
+        drop(reader);
+
+        let (writer, before) = FifoEnd::register_open(ch.clone(), write).unwrap();
+        drop(FifoEnd::open(ch.clone(), read).unwrap());
+        assert_eq!(writer.wait_for_peer(before.unwrap()), Ok(()));
+        assert_eq!(writer.write(b"x", true), Err(FsError::Pipe));
+        drop(writer);
+        let g = ch.inner.lock();
+        assert_eq!((g.readers, g.writers), (0, 0));
+    }
+
+    #[test]
+    fn fifo_read_reserves_prefix_until_copyout_finishes() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let channel = FifoChannel::try_new().unwrap();
+        let reader = FifoEnd::open(channel.clone(), OpenFlags::new(OpenFlags::O_RDWR)).unwrap();
+        let other = FifoEnd::open(channel, OpenFlags::new(OpenFlags::O_RDONLY)).unwrap();
+        assert_eq!(reader.write(b"abcdefgh", true), Ok(8));
+        let mut buf = [0; 4];
+        // Interleave a second read and a writer exactly inside the copyout window.
+        let mut second = [0; 4];
+        let result = reader.read_with_commit(&mut buf, true, &mut |bytes| {
+            assert_eq!(bytes, b"abcd");
+            assert!(!other.channel.poll_status_read_inner().readable);
+            assert_eq!(
+                other.read_with_commit(&mut second, true, &mut |_| Ok(())),
+                Err(FsError::Again)
+            );
+            assert_eq!(reader.write(b"ijkl", true), Ok(4));
+            Err(FsError::Io)
+        });
+        assert_eq!(result, Err(FsError::Io));
+        assert!(other.channel.poll_status_read_inner().readable);
+        for expected in [b"abcd", b"efgh", b"ijkl"] {
+            assert_eq!(
+                other.read_with_commit(&mut buf, true, &mut |_| Ok(())),
+                Ok(4)
+            );
+            assert_eq!(&buf, expected);
+        }
+        assert_eq!(
+            reader.read_with_commit(&mut buf, true, &mut |_| Ok(())),
+            Err(FsError::Again)
+        );
+    }
+
+    #[test]
+    fn fifo_pipe_buf_writes_are_atomic_across_wrap() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let channel = FifoChannel::try_new().unwrap();
+        let a = FifoEnd::open(channel.clone(), OpenFlags::new(OpenFlags::O_RDWR)).unwrap();
+        let b = FifoEnd::open(channel, OpenFlags::new(OpenFlags::O_WRONLY)).unwrap();
+        let cap = runtime_fifo_capacity();
+        let filler = alloc::vec![0x11; cap - 100];
+        let record = alloc::vec![0x22; 4096];
+        assert_eq!(a.write(&filler, true), Ok(filler.len()));
+        assert_eq!(b.write(&record, true), Err(FsError::Again));
+        let mut buf = alloc::vec![0; cap];
+        assert_eq!(
+            a.read_with_commit(&mut buf, true, &mut |_| Ok(())),
+            Ok(filler.len())
+        );
+        assert_eq!(&buf[..filler.len()], filler.as_slice());
+        assert_eq!(b.write(&record, true), Ok(record.len()));
+        assert_eq!(
+            a.read_with_commit(&mut buf, true, &mut |_| Ok(())),
+            Ok(record.len())
+        );
+        assert_eq!(&buf[..record.len()], record.as_slice());
+        // Larger writes can still make partial progress, including when a
+        // large vectored write (e.g. [4096, 1]) is dispatched in chunks.
+        assert_eq!(a.write(&filler, true), Ok(filler.len()));
+        assert_eq!(b.write(&alloc::vec![1; 4097], true), Ok(100));
+        assert_eq!(a.read_with_commit(&mut buf, true, &mut |_| Ok(())), Ok(cap));
+        assert_eq!(a.write(&filler, true), Ok(filler.len()));
+        assert_eq!(b.write_with_atomicity(&record, true, false), Ok(100));
+    }
+
+    #[test]
     fn ramfs_fifo_nonblock_io_eof_epipe_and_poll() {
         let _serial = HEAP_TEST_LOCK.lock();
         publish_heap_admission();
@@ -7962,6 +8416,75 @@ mod tests {
             .iter()
             .any(|(i, _, n, dt)| *i == l_ino && n == "lnk" && *dt == 10));
         drop((root, fs));
+    }
+
+    #[test]
+    fn tmpfs_shared_fault_charges_sparse_pages_once_and_reuses_released_space() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let fs = RamFs::try_new_tmpfs_with_options(0o1777, 0, 0, Some(65536), Some(4)).unwrap();
+        let file = {
+            let topology = crate::topology::write();
+            let setup = topology.setup(0, 0);
+            fs.create(&fs.root_inode(), "sparse", FileMode::regular(0o600), &setup)
+                .unwrap()
+        };
+        let free = || fs.statfs().unwrap().f_bfree;
+        let fault = |index| {
+            let _guard = file.mmap_fault_lock().unwrap().lock();
+            file.mmap_prepare_fault(index)
+        };
+        file.truncate(1024 * 1024).unwrap();
+        assert_eq!(free(), 16);
+        file.write_at(0, b"x").unwrap();
+        for i in 0..16 {
+            fault(i * 7).unwrap();
+            fault(i * 7).unwrap();
+        }
+        assert_eq!(free(), 0);
+        assert_eq!(fault(1), Err(FsError::NoSpace));
+        assert_eq!(file.write_at(4096, b"x"), Err(FsError::NoSpace));
+        assert_eq!(free(), 0);
+        file.fallocate(3, 0, 4096).unwrap();
+        assert_eq!(free(), 1);
+        fault(1).unwrap();
+        assert_eq!(free(), 0);
+        file.truncate(0).unwrap();
+        assert_eq!(fault(0), Err(FsError::Invalid));
+        assert_eq!(free(), 16);
+        file.truncate(8192).unwrap();
+        assert!(fault(0).unwrap());
+        assert_eq!(fault(2), Err(FsError::Invalid));
+        assert_eq!(free(), 15);
+        // Unrelated writes to another page must not block rolling back page 0.
+        file.write_at(4096, b"y").unwrap();
+        assert_eq!(free(), 14);
+        {
+            let _guard = file.mmap_fault_lock().unwrap().lock();
+            file.mmap_finish_fault(0, false);
+        }
+        assert_eq!(free(), 15);
+        // If a concurrent fallocate or write claims page 0, rollback preserves it.
+        assert!(fault(0).unwrap());
+        assert_eq!(free(), 14);
+        file.fallocate(0, 0, 4096).unwrap();
+        {
+            let _guard = file.mmap_fault_lock().unwrap().lock();
+            file.mmap_finish_fault(0, false);
+        }
+        assert_eq!(free(), 14);
+        assert!(!fault(0).unwrap());
+        file.truncate(0).unwrap();
+        assert_eq!(free(), 16);
+        // Read-only range precheck rejects a 17-page request on a 16-page mount
+        // without allocating or charging any pages, and accepts a 16-page request.
+        file.truncate(17 * 4096).unwrap();
+        assert_eq!(file.mmap_check_fault_range(0, 17), Err(FsError::NoSpace));
+        assert_eq!(free(), 16);
+        assert_eq!(file.mmap_check_fault_range(0, 16), Ok(()));
+        assert_eq!(free(), 16);
+        file.truncate(0).unwrap();
+        assert_eq!(free(), 16);
     }
 
     #[test]
