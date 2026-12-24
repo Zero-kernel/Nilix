@@ -8942,10 +8942,12 @@ pub struct Ext2Fs {
     /// Lock-free fast-path indicator that at least one inode on this mount has
     /// an active entry in `exported_ino_gens`.
     has_exported_handles: AtomicBool,
-    /// Bounded `(ino -> mount_gen)` table tracking live exported Ext2 inodes.
-    /// Entries are cleared on unlink-to-zero, rename-overwrite, orphan reap,
-    /// and new inode creation so recycled inode numbers can never pass decode.
-    exported_ino_gens: Mutex<mm::AdmittedMap<u32, u64>>,
+    /// Bounded `(ino -> Weak<AtomicU64>)` table tracking live exported Ext2 inodes.
+    /// Strong references live exclusively inside `EXPORTED_FILE_HANDLES` tokens,
+    /// so dead entries auto-reclaim without ever evicting a live retained handle.
+    /// Cleared (and the live atomic zeroed) on unlink-to-zero, rename-overwrite,
+    /// orphan reap, and new inode creation so recycled inodes fail decode.
+    exported_ino_gens: Mutex<mm::AdmittedMap<u32, alloc::sync::Weak<AtomicU64>>>,
     /// Serialize metadata updates requiring read-modify-write
     meta_lock: Mutex<()>,
     /// Validated internal JBD2 journal. `None` is rigorously read-only: no
@@ -19298,13 +19300,16 @@ impl Ext2Fs {
     }
 }
 
-const MAX_EXT2_EXPORTED_INOS: usize = 8192;
+/// Upper bound on tracked `(ino -> Weak<AtomicU64>)` entries per Ext2 mount.
+/// Strictly matches `2 * MAX_EXPORTED_FILE_HANDLES` (target + parent tokens) so
+/// pruning dead `Weak` entries guarantees live retained handles are never evicted.
+const MAX_EXT2_EXPORTED_INOS: usize = 16384;
 
-#[derive(Debug, Clone, Copy)]
 struct Ext2ExportHandle {
     ino: u32,
     on_disk_gen: u32,
     mount_gen: u64,
+    live_gen: Arc<AtomicU64>,
 }
 
 impl Ext2Fs {
@@ -19316,10 +19321,18 @@ impl Ext2Fs {
         if !self.has_exported_handles.load(Ordering::Acquire) {
             return;
         }
-        let mut map = self.exported_ino_gens.lock();
-        let _ = map.remove(&ino);
-        if map.is_empty() {
-            self.has_exported_handles.store(false, Ordering::Release);
+        let removed = {
+            let mut map = self.exported_ino_gens.lock();
+            let entry = map.remove(&ino);
+            if map.is_empty() {
+                self.has_exported_handles.store(false, Ordering::Release);
+            }
+            entry
+        };
+        if let Some(weak) = removed {
+            if let Some(live) = weak.upgrade() {
+                live.store(0, Ordering::Release);
+            }
         }
     }
 }
@@ -19394,48 +19407,75 @@ impl FileSystem for Ext2Fs {
         let Some(ext2) = inode.as_any().downcast_ref::<Ext2Inode>() else {
             return Ok(None);
         };
-        let _meta = self.meta_lock.lock();
-        if ext2.unlinked.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        let (on_disk_gen, links_count) = {
+        // Pre-allocate the candidate `Arc<AtomicU64>` outside all locks so no
+        // heap allocation occurs under `ext2.raw` or `exported_ino_gens`.
+        // Monotonic 64-bit export generation (never wraps in practice).
+        // lint-fetch-add: allow
+        let candidate_gen = self.next_export_gen.fetch_add(1, Ordering::Relaxed);
+        let candidate_live =
+            Arc::try_new(AtomicU64::new(candidate_gen)).map_err(|_| FsError::NoMem)?;
+
+        // Follow the canonical `inode.raw -> exported_ino_gens` lock order
+        // (matching `unlink`, `rename`, and `reap`) without taking `meta_lock`.
+        let mut evicted_dead: Option<alloc::sync::Weak<AtomicU64>> = None;
+        let result = {
             let raw = ext2.raw.read();
-            (raw.generation, raw.links_count)
-        };
-        if links_count == 0 {
-            return Ok(None);
-        }
-        let mount_gen = {
-            let mut map = self.exported_ino_gens.lock();
-            if let Some(&existing) = map.get(&ext2.ino) {
-                existing
+            if ext2.unlinked.load(Ordering::Acquire) || raw.links_count == 0 {
+                None
             } else {
-                if map.len() >= MAX_EXT2_EXPORTED_INOS {
-                    let mut oldest_ino = None;
-                    let mut oldest_gen = u64::MAX;
-                    for (&k, &g) in map.iter() {
-                        if g < oldest_gen {
-                            oldest_gen = g;
-                            oldest_ino = Some(k);
+                let on_disk_gen = raw.generation;
+                let mut map = self.exported_ino_gens.lock();
+                let mut existing_live = None;
+                if let Some(weak) = map.get(&ext2.ino) {
+                    if let Some(live) = weak.upgrade() {
+                        let g = live.load(Ordering::Acquire);
+                        if g != 0 {
+                            existing_live = Some((g, live));
                         }
                     }
-                    if let Some(k) = oldest_ino {
-                        let _ = map.remove(&k);
+                }
+                if let Some((mount_gen, live_gen)) = existing_live {
+                    Some(Ok((on_disk_gen, mount_gen, live_gen)))
+                } else {
+                    if map.contains_key(&ext2.ino) {
+                        evicted_dead = map.remove(&ext2.ino);
+                    } else if map.len() >= MAX_EXT2_EXPORTED_INOS {
+                        let dead_key = map
+                            .iter()
+                            .find_map(|(&k, w)| (w.strong_count() == 0).then_some(k));
+                        if let Some(k) = dead_key {
+                            evicted_dead = map.remove(&k);
+                        }
+                    }
+                    let insert_res = map
+                        .try_insert(ext2.ino, Arc::downgrade(&candidate_live))
+                        .map_err(|_| FsError::NoMem);
+                    match insert_res {
+                        Ok(_) => {
+                            self.has_exported_handles.store(true, Ordering::Release);
+                            Some(Ok((
+                                on_disk_gen,
+                                candidate_gen,
+                                Arc::clone(&candidate_live),
+                            )))
+                        }
+                        Err(err) => Some(Err(err)),
                     }
                 }
-                // Monotonic 64-bit export generation (never wraps in practice).
-                // lint-fetch-add: allow
-                let fresh_gen = self.next_export_gen.fetch_add(1, Ordering::Relaxed);
-                map.try_insert(ext2.ino, fresh_gen)
-                    .map_err(|_| FsError::NoMem)?;
-                self.has_exported_handles.store(true, Ordering::Release);
-                fresh_gen
             }
         };
+        drop(candidate_live);
+        drop(evicted_dead);
+
+        let Some(res) = result else {
+            return Ok(None);
+        };
+        let (on_disk_gen, mount_gen, live_gen) = res?;
         let payload: Arc<dyn Any + Send + Sync> = Arc::try_new(Ext2ExportHandle {
             ino: ext2.ino,
             on_disk_gen,
             mount_gen,
+            live_gen,
         })
         .map_err(|_| FsError::NoMem)?;
         Ok(Some(crate::traits::ExportHandleToken {
@@ -19455,7 +19495,7 @@ impl FileSystem for Ext2Fs {
         if u64::from(tok.ino) != ino || tok.ino == 0 {
             return Ok(None);
         }
-        if self.exported_ino_gens.lock().get(&tok.ino).copied() != Some(tok.mount_gen) {
+        if tok.live_gen.load(Ordering::Acquire) != tok.mount_gen {
             return Ok(None);
         }
         let fs = {
@@ -19465,9 +19505,9 @@ impl FileSystem for Ext2Fs {
         .ok_or(FsError::Invalid)?;
         match fs.load_inode(tok.ino) {
             Ok(loaded) => {
-                // Re-validate mount_gen after load_inode so a concurrent
+                // Re-validate `live_gen` after `load_inode` so a concurrent
                 // unlink+recreate during disk reload cannot slip through.
-                if self.exported_ino_gens.lock().get(&tok.ino).copied() != Some(tok.mount_gen)
+                if tok.live_gen.load(Ordering::Acquire) != tok.mount_gen
                     || loaded.unlinked.load(Ordering::Acquire)
                     || loaded.raw.read().generation != tok.on_disk_gen
                 {

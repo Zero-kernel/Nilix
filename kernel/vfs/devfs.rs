@@ -410,9 +410,17 @@ impl FileSystem for DevFs {
     }
 
     fn supports_file_handle_export(&self, inode: &Arc<dyn Inode>) -> bool {
-        // `/dev/fd/<N>` entries are transient per-lookup symlinks with no
-        // persistent owner or reconstruction token; reject export with EOPNOTSUPP.
-        inode.as_any().downcast_ref::<DevFdEntryInode>().is_none()
+        // Reject transient per-lookup `/dev/fd/<N>` wrappers and per-open
+        // device-client inodes that have no persistent directory owner or
+        // reconstruction token.
+        let any = inode.as_any();
+        any.downcast_ref::<DevFdEntryInode>().is_none()
+            && any.downcast_ref::<DevFdPathInode>().is_none()
+            && any.downcast_ref::<DevFdSpecialTargetInode>().is_none()
+            && any.downcast_ref::<DrmClientInode>().is_none()
+            && any.downcast_ref::<DmaBufInode>().is_none()
+            && any.downcast_ref::<AudioDspClientInode>().is_none()
+            && any.downcast_ref::<AlsaPcmClientInode>().is_none()
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {
