@@ -217,7 +217,12 @@ pub enum AuditSecurityClass {
     /// TCP Initial Sequence Numbers generated before strong entropy became
     /// available.  This is an informational security-posture event.
     WeakIsn = 6,
+    /// Userspace audit record submitted via `NETLINK_AUDIT` (`AUDIT_USER*`).
+    UserMessage = 7,
 }
+
+/// Maximum userspace `NETLINK_AUDIT` payload length (matches Linux `MAX_AUDIT_MESSAGE_LENGTH`).
+pub const MAX_USER_AUDIT_PAYLOAD: usize = 8970;
 
 /// LSM denial reason code (stored in `args[2]`).
 ///
@@ -2416,7 +2421,7 @@ static HMAC_KEY_AUTHORIZER: Mutex<Option<HmacKeyAuthorizer>> = Mutex::new(None);
 /// });
 /// ```
 pub fn register_snapshot_authorizer(authorizer: SnapshotAuthorizer) {
-    interrupts::without_interrupts(|| {
+    without_interrupts_if_bare_metal(|| {
         let mut guard = SNAPSHOT_AUTHORIZER.lock();
         *guard = Some(authorizer);
     });
@@ -2482,7 +2487,7 @@ pub fn register_flush_hook(hook: FlushHook) {
 ///
 /// Called by `snapshot()` before draining the ring buffer.
 fn run_flush_hook() {
-    let hook = interrupts::without_interrupts(|| {
+    let hook = without_interrupts_if_bare_metal(|| {
         let guard = FLUSH_HOOK.lock();
         *guard
     });
@@ -2547,7 +2552,7 @@ fn run_persistence_hook(events: &[AuditEvent]) -> Result<(), AuditError> {
 /// - If authorizer denies → AccessDenied
 /// - If authorizer allows → Ok(())
 fn ensure_snapshot_authorized() -> Result<(), AuditError> {
-    let authorizer = interrupts::without_interrupts(|| {
+    let authorizer = without_interrupts_if_bare_metal(|| {
         let guard = SNAPSHOT_AUTHORIZER.lock();
         *guard
     });
@@ -3870,7 +3875,7 @@ pub fn init(capacity: usize) -> Result<(), AuditError> {
     }
 
     // Initialize with interrupts disabled
-    interrupts::without_interrupts(|| {
+    without_interrupts_if_bare_metal(|| {
         let mut ring = AUDIT_RING.lock();
         if ring.is_some() {
             return Err(AuditError::AlreadyInitialized);
@@ -3924,7 +3929,7 @@ pub fn prepare_backlog_buffer(
 pub fn install_backlog_buffer(
     prepared: PreparedAuditBacklogBuffer,
 ) -> Option<PreparedAuditBacklogBuffer> {
-    interrupts::without_interrupts(|| {
+    without_interrupts_if_bare_metal(|| {
         let mut guard = AUDIT_RING.lock();
         let Some(ring) = guard.as_mut() else {
             // Audit subsystem not yet initialized (e.g. hosted netlink unit test).
@@ -4489,7 +4494,7 @@ pub fn emit(
     let pre_used_sha_ni = pre_drain_staged_bounded(&mut sha_scratch);
 
     // Strictly preserved in the HMAC chain before this immediate event.
-    let (emitted, used_sha_ni) = interrupts::without_interrupts(|| {
+    let (emitted, used_sha_ni) = without_interrupts_if_bare_metal(|| {
         let mut ring = AUDIT_RING.lock();
         if let Some(ref mut r) = *ring {
             let used = if r.hmac_key.is_set() {
@@ -4534,6 +4539,61 @@ pub fn emit(
 // ============================================================================
 // Security Event Helpers (Phase B.4)
 // ============================================================================
+
+/// Emit a userspace audit record submitted via `NETLINK_AUDIT` (`AUDIT_USER*`).
+///
+/// Commits a bounded SHA-256 digest of the userspace payload together with the
+/// Netlink message type and byte length into the tamper-evident audit ring
+/// without heap allocation.
+///
+/// # Args Layout
+/// - `args[0]`: `AuditSecurityClass::UserMessage`
+/// - `args[1]`: Netlink audit message type (e.g., `AUDIT_USER_LOGIN = 1112`)
+/// - `args[2]`: Bounded payload length in bytes
+/// - `args[3..6]`: First 24 bytes of `SHA-256(payload)` as three little-endian `u64`s
+pub fn emit_user_message(
+    msg_type: u16,
+    subject: AuditSubject,
+    payload: &[u8],
+    timestamp: u64,
+) -> Result<(), AuditError> {
+    let bounded = &payload[..payload.len().min(MAX_USER_AUDIT_PAYLOAD)];
+    let mut hasher = Sha256::new();
+    hasher.update(b"AUDIT-USER-MSG-V1");
+    hasher.update(&msg_type.to_le_bytes());
+    hasher.update(&(bounded.len() as u64).to_le_bytes());
+    hasher.update(bounded);
+    let digest = hasher.finalize();
+
+    let d0 = u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    let d1 = u64::from_le_bytes([
+        digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14],
+        digest[15],
+    ]);
+    let d2 = u64::from_le_bytes([
+        digest[16], digest[17], digest[18], digest[19], digest[20], digest[21], digest[22],
+        digest[23],
+    ]);
+
+    emit(
+        AuditKind::Security,
+        AuditOutcome::Info,
+        subject,
+        AuditObject::None,
+        &[
+            AuditSecurityClass::UserMessage as u64,
+            u64::from(msg_type),
+            bounded.len() as u64,
+            d0,
+            d1,
+            d2,
+        ],
+        0,
+        timestamp,
+    )
+}
 
 /// Emit an audit record for an LSM denial.
 ///
@@ -4861,7 +4921,7 @@ fn pre_drain_staged_bounded(
         if PENDING_CPU_MASK.load(Ordering::Acquire) == 0 {
             break;
         }
-        let (used, committed, drained_to_tail) = interrupts::without_interrupts(|| {
+        let (used, committed, drained_to_tail) = without_interrupts_if_bare_metal(|| {
             let mut ring = AUDIT_RING.lock();
             if let Some(ref mut r) = *ring {
                 drain_all_per_cpu_locked_bounded_ex(r, sha_scratch, PRE_DRAIN_QUANTUM, false)
@@ -4934,7 +4994,7 @@ pub fn export(cursor: u64, max_events: usize) -> Result<AuditExportBatch, AuditE
     // first so every previously emitted event is visible to the export plan.
     let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
     let pre_used_sha_ni = pre_drain_staged_bounded(&mut sha_scratch);
-    let (plan_res, used_sha_ni) = interrupts::without_interrupts(|| {
+    let (plan_res, used_sha_ni) = without_interrupts_if_bare_metal(|| {
         let mut ring = AUDIT_RING.lock();
         if let Some(ref mut r) = *ring {
             let used = drain_all_per_cpu_locked(r, &mut sha_scratch);
@@ -4957,7 +5017,7 @@ pub fn export(cursor: u64, max_events: usize) -> Result<AuditExportBatch, AuditE
 
         // The closure returns only scalar plan state; vector ownership and the
         // public batch are assembled after IRQs and the ring lock are restored.
-        let (retry_res, used_sha_ni) = interrupts::without_interrupts(|| {
+        let (retry_res, used_sha_ni) = without_interrupts_if_bare_metal(|| {
             let mut ring = AUDIT_RING.lock();
             if let Some(ref mut r) = *ring {
                 let used = drain_all_per_cpu_locked(r, &mut sha_scratch);
@@ -4984,7 +5044,7 @@ pub fn export(cursor: u64, max_events: usize) -> Result<AuditExportBatch, AuditE
     // Sustained emit/drain traffic can invalidate every exact-size plan. Reserve
     // the bounded ceiling outside the lock, then plan+copy atomically once.
     reserve_capture_storage(&mut events, capped_max)?;
-    let (captured_res, used_sha_ni) = interrupts::without_interrupts(|| {
+    let (captured_res, used_sha_ni) = without_interrupts_if_bare_metal(|| {
         let mut ring = AUDIT_RING.lock();
         if let Some(ref mut r) = *ring {
             let used = drain_all_per_cpu_locked(r, &mut sha_scratch);
@@ -5125,6 +5185,31 @@ pub fn snapshot() -> Result<AuditSnapshot, AuditError> {
     Ok(snapshot)
 }
 
+/// Return live audit ring statistics for `NETLINK_AUDIT` `AUDIT_GET`.
+///
+/// Callers MUST enforce `CAP_AUDIT_CONTROL` (both opener and writer) before
+/// calling this function; `audit::stats()` remains gated on `CAP_AUDIT_READ`.
+pub fn netlink_status() -> Result<AuditStats, AuditError> {
+    if !AUDIT_INITIALIZED.load(Ordering::Relaxed) {
+        return Err(AuditError::Uninitialized);
+    }
+
+    let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
+    let (res, used_sha_ni) = without_interrupts_if_bare_metal(|| {
+        let mut ring = AUDIT_RING.lock();
+        if let Some(ref mut r) = *ring {
+            let used = drain_all_per_cpu_locked(r, &mut sha_scratch);
+            (Ok(r.stats()), used)
+        } else {
+            (Err(AuditError::Uninitialized), false)
+        }
+    });
+    if used_sha_ni {
+        kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
+    }
+    res
+}
+
 /// Get audit statistics without draining events.
 ///
 /// Statistics include live occupancy, cumulative loss, and the hash-chain tail,
@@ -5139,7 +5224,7 @@ pub fn stats() -> Result<AuditStats, AuditError> {
     ensure_snapshot_authorized()?;
 
     let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
-    let (res, used_sha_ni) = interrupts::without_interrupts(|| {
+    let (res, used_sha_ni) = without_interrupts_if_bare_metal(|| {
         let mut ring = AUDIT_RING.lock();
         if let Some(ref mut r) = *ring {
             let used = drain_all_per_cpu_locked(r, &mut sha_scratch);
