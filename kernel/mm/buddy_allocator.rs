@@ -5655,15 +5655,20 @@ pub fn try_free_physical_pages(frame: PhysFrame, count: usize) -> Result<(), Fre
         return Err(FreeError::InvalidCount);
     }
     let order = pages.trailing_zeros() as usize;
-    if order == 0 {
-        return GLOBAL_BUDDY.try_free_order0_with_phys(
+    let res = if order == 0 {
+        GLOBAL_BUDDY.try_free_order0_with_phys(
             frame,
             current_pcp_cpu_id(),
             read_production_cow_refcount_phys,
             scrub_frame_phys,
-        );
+        )
+    } else {
+        GLOBAL_BUDDY.try_free_multi_with_phys(frame, order, read_production_cow_refcount_phys)
+    };
+    if res.is_ok() {
+        crate::rmap::rmap_clear_frame_overflow_on_free(frame.start_address().as_u64(), count);
     }
-    GLOBAL_BUDDY.try_free_multi_with_phys(frame, order, read_production_cow_refcount_phys)
+    res
 }
 
 /// Strictly non-blocking checked deallocation for interrupt-masked or
@@ -5683,11 +5688,15 @@ pub fn try_free_physical_pages_nonblocking(
         return Err(FreeError::InvalidCount);
     }
     let order = pages.trailing_zeros() as usize;
-    GLOBAL_BUDDY.try_free_multi_nonblocking_with_phys(
+    let res = GLOBAL_BUDDY.try_free_multi_nonblocking_with_phys(
         frame,
         order,
         read_production_cow_refcount_phys,
-    )
+    );
+    if res.is_ok() {
+        crate::rmap::rmap_clear_frame_overflow_on_free(frame.start_address().as_u64(), count);
+    }
+    res
 }
 
 pub fn free_physical_pages(frame: PhysFrame, count: usize) {

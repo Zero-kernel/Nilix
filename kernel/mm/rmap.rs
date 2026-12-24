@@ -50,21 +50,45 @@ const RMAP_PUBLIC_FLAG_MASK: u8 = !RMAP_FLAG_LRU_ACCOUNTED;
 /// saturates and drops entries):
 /// - bits `0..15`: count of live 4 KiB anonymous mappings of this frame
 /// - bits `15..30`: on 2 MiB-aligned head frames, count of live 2 MiB huge anon mappings
+/// - bit `30`: set iff a non-anonymous mapping of this frame (or saturated anon
+///   count) overflowed the bounded rmap table; cleared when the frame is freed
 /// - bit `31`: set iff this 4 KiB frame is currently individually accounted (+1)
 ///   in `GLOBAL_LRU.total_resident_anon`.
 const META_ANON_4K_MASK: u32 = 0x7FFF;
 const META_ANON_2M_SHIFT: u32 = 15;
 const META_ANON_2M_MASK: u32 = 0x7FFF;
+const META_FLAG_NON_ANON_OVERFLOW: u32 = 1 << 30;
 const META_FLAG_ACCOUNTED_4K: u32 = 1 << 31;
+const META_FLAGS_MASK: u32 = META_FLAG_ACCOUNTED_4K | META_FLAG_NON_ANON_OVERFLOW;
+
+#[inline]
+fn meta_anon_4k_count(slot: &core::sync::atomic::AtomicU32) -> usize {
+    (slot.load(Ordering::Relaxed) & META_ANON_4K_MASK) as usize
+}
+
+#[inline]
+fn meta_anon_2m_count(slot: &core::sync::atomic::AtomicU32) -> usize {
+    ((slot.load(Ordering::Relaxed) >> META_ANON_2M_SHIFT) & META_ANON_2M_MASK) as usize
+}
 
 #[inline]
 fn meta_has_anon_4k(slot: &core::sync::atomic::AtomicU32) -> bool {
-    (slot.load(Ordering::Relaxed) & META_ANON_4K_MASK) > 0
+    meta_anon_4k_count(slot) > 0
 }
 
 #[inline]
 fn meta_has_anon_2m(slot: &core::sync::atomic::AtomicU32) -> bool {
-    ((slot.load(Ordering::Relaxed) >> META_ANON_2M_SHIFT) & META_ANON_2M_MASK) > 0
+    meta_anon_2m_count(slot) > 0
+}
+
+#[inline]
+fn meta_has_non_anon_overflow(slot: &core::sync::atomic::AtomicU32) -> bool {
+    (slot.load(Ordering::Acquire) & META_FLAG_NON_ANON_OVERFLOW) != 0
+}
+
+#[inline]
+fn meta_set_non_anon_overflow(slot: &core::sync::atomic::AtomicU32) {
+    slot.fetch_or(META_FLAG_NON_ANON_OVERFLOW, Ordering::Release);
 }
 
 #[inline]
@@ -88,9 +112,15 @@ fn meta_adjust_counts(slot: &core::sync::atomic::AtomicU32, delta_4k: i32, delta
     let cur = slot.load(Ordering::Relaxed);
     let c4 = (cur & META_ANON_4K_MASK) as i32;
     let c2 = ((cur >> META_ANON_2M_SHIFT) & META_ANON_2M_MASK) as i32;
-    let n4 = (c4 + delta_4k).clamp(0, META_ANON_4K_MASK as i32) as u32;
-    let n2 = (c2 + delta_2m).clamp(0, META_ANON_2M_MASK as i32) as u32;
-    let flags = cur & META_FLAG_ACCOUNTED_4K;
+    let raw_n4 = c4 + delta_4k;
+    let raw_n2 = c2 + delta_2m;
+    let saturated = raw_n4 > META_ANON_4K_MASK as i32 || raw_n2 > META_ANON_2M_MASK as i32;
+    let n4 = raw_n4.clamp(0, META_ANON_4K_MASK as i32) as u32;
+    let n2 = raw_n2.clamp(0, META_ANON_2M_MASK as i32) as u32;
+    let mut flags = cur & META_FLAGS_MASK;
+    if saturated {
+        flags |= META_FLAG_NON_ANON_OVERFLOW;
+    }
     slot.store(flags | (n2 << META_ANON_2M_SHIFT) | n4, Ordering::Relaxed);
 }
 
@@ -462,6 +492,26 @@ impl RmapShard {
         }
     }
 
+    fn count_tracked_anon(&self, phys_addr: u64, huge_2m: bool) -> usize {
+        if !self.initialized || self.count == 0 {
+            return 0;
+        }
+        let b = Self::bucket_idx(phys_addr);
+        let mut n = 0usize;
+        let mut cur = self.buckets[b];
+        while cur != NONE_SLOT {
+            let slot = &self.slots[cur as usize];
+            if slot.phys_addr == phys_addr
+                && (slot.flags & RMAP_FLAG_ANON) != 0
+                && (((slot.flags & RMAP_FLAG_HUGE_2M) != 0) == huge_2m)
+            {
+                n += 1;
+            }
+            cur = slot.hash_next;
+        }
+        n
+    }
+
     fn collect_matching(
         &self,
         key_phys: u64,
@@ -470,13 +520,15 @@ impl RmapShard {
         require_huge_2m: bool,
         out: &mut [RmapEntry],
         written: &mut usize,
-    ) -> (usize, bool) {
-        let incomplete = self.overflow_drops > 0;
+    ) -> (usize, usize, usize, bool) {
+        let shard_overflow = self.overflow_drops > 0;
         if !self.initialized || self.count == 0 {
-            return (0, incomplete);
+            return (0, 0, 0, shard_overflow);
         }
         let b = Self::bucket_idx(key_phys);
         let mut matched = 0usize;
+        let mut anon_4k = 0usize;
+        let mut anon_2m = 0usize;
         let mut cur = self.buckets[b];
         while cur != NONE_SLOT {
             let slot = &self.slots[cur as usize];
@@ -484,6 +536,13 @@ impl RmapShard {
                 && (!require_huge_2m || (slot.flags & RMAP_FLAG_HUGE_2M) != 0)
             {
                 matched += 1;
+                if (slot.flags & RMAP_FLAG_ANON) != 0 {
+                    if (slot.flags & RMAP_FLAG_HUGE_2M) != 0 {
+                        anon_2m += 1;
+                    } else {
+                        anon_4k += 1;
+                    }
+                }
                 if *written < out.len() {
                     out[*written] = RmapEntry {
                         phys_addr: out_phys,
@@ -496,16 +555,18 @@ impl RmapShard {
             }
             cur = slot.hash_next;
         }
-        (matched, incomplete)
+        (matched, anon_4k, anon_2m, shard_overflow)
     }
 
-    fn count_matching(&self, key_phys: u64, require_huge_2m: bool) -> (usize, bool) {
-        let incomplete = self.overflow_drops > 0;
+    fn count_matching(&self, key_phys: u64, require_huge_2m: bool) -> (usize, usize, usize, bool) {
+        let shard_overflow = self.overflow_drops > 0;
         if !self.initialized || self.count == 0 {
-            return (0, incomplete);
+            return (0, 0, 0, shard_overflow);
         }
         let b = Self::bucket_idx(key_phys);
         let mut n = 0usize;
+        let mut anon_4k = 0usize;
+        let mut anon_2m = 0usize;
         let mut cur = self.buckets[b];
         while cur != NONE_SLOT {
             let slot = &self.slots[cur as usize];
@@ -513,10 +574,17 @@ impl RmapShard {
                 && (!require_huge_2m || (slot.flags & RMAP_FLAG_HUGE_2M) != 0)
             {
                 n += 1;
+                if (slot.flags & RMAP_FLAG_ANON) != 0 {
+                    if (slot.flags & RMAP_FLAG_HUGE_2M) != 0 {
+                        anon_2m += 1;
+                    } else {
+                        anon_4k += 1;
+                    }
+                }
             }
             cur = slot.hash_next;
         }
-        (n, incomplete)
+        (n, anon_4k, anon_2m, shard_overflow)
     }
 }
 
@@ -741,7 +809,7 @@ fn remove_one_locked(
         None => phys_shard.has_accounted_4k(phys_aligned),
     };
     let rem = phys_shard.remove(phys_aligned, as_id, va_aligned);
-    let overflow_fallback = rem.is_none() && phys_shard.overflow_drops > 0;
+    let mut overflow_anon_debited = false;
     if let Some(m) = meta_phys {
         if let Some((removed_flags, _)) = rem {
             let (d4, d2) = flag_anon_class(
@@ -750,16 +818,24 @@ fn remove_one_locked(
                 removed_flags & RMAP_PUBLIC_FLAG_MASK,
             );
             meta_adjust_counts(m, -d4, -d2);
-        } else if overflow_fallback {
+        } else if phys_shard.overflow_drops > 0 {
+            // Only debit per-frame anonymous mapcount on a removal miss when
+            // this frame actually has an overflowed (untracked) anonymous
+            // mapping (`meta_count > tracked_count`), so unmapped `rmap_flags == 0`
+            // or non-anonymous misses never under-count live tracked anon entries.
             if is_huge_hint && phys_aligned == huge_head {
-                meta_adjust_counts(m, 0, -1);
-            } else {
+                if meta_anon_2m_count(m) > phys_shard.count_tracked_anon(phys_aligned, true) {
+                    meta_adjust_counts(m, 0, -1);
+                    overflow_anon_debited = true;
+                }
+            } else if meta_anon_4k_count(m) > phys_shard.count_tracked_anon(phys_aligned, false) {
                 meta_adjust_counts(m, -1, 0);
+                overflow_anon_debited = true;
             }
         }
     }
     let mut reconcile_after: Option<bool> = None;
-    if sync_global_lru && (rem.is_some() || (overflow_fallback && meta_phys.is_some())) {
+    if sync_global_lru && (rem.is_some() || overflow_anon_debited) {
         if phys_aligned == huge_head {
             let has_huge_after = match meta_head {
                 Some(m) => meta_has_anon_2m(m),
@@ -1036,6 +1112,9 @@ impl RmapTable {
             let insert_res =
                 phys_shard.insert_with_prev(phys_aligned, as_id, va_aligned, pub_flags);
             if let Some(m) = meta_phys {
+                if insert_res.is_err() && (pub_flags & RMAP_FLAG_ANON) == 0 {
+                    meta_set_non_anon_overflow(m);
+                }
                 let (new_4k, new_2m) = flag_anon_class(phys_aligned, huge_head, pub_flags);
                 let (old_4k, old_2m) = match insert_res {
                     Ok(Some(prev_flags)) => flag_anon_class(phys_aligned, huge_head, prev_flags),
@@ -1197,6 +1276,9 @@ impl RmapTable {
                                 pub_flags,
                             );
                             if let Some(m) = meta_phys {
+                                if insert_res.is_err() && (pub_flags & RMAP_FLAG_ANON) == 0 {
+                                    meta_set_non_anon_overflow(m);
+                                }
                                 let (new_4k, new_2m) =
                                     flag_anon_class(phys_aligned, huge_head, pub_flags);
                                 let (old_4k, old_2m) = match insert_res {
@@ -1546,6 +1628,9 @@ impl RmapTable {
                         let insert_res =
                             phys_shard.insert_with_prev(sub_phys, as_id, sub_va, pub_flags);
                         if let Some(m) = meta_phys {
+                            if insert_res.is_err() && (pub_flags & RMAP_FLAG_ANON) == 0 {
+                                meta_set_non_anon_overflow(m);
+                            }
                             let (new_4k, new_2m) =
                                 flag_anon_class(sub_phys, base_aligned, pub_flags);
                             let (old_4k, old_2m) = match insert_res {
@@ -1610,13 +1695,43 @@ impl RmapTable {
         self.split_huge_2m_internal(base_phys, as_id, va_2m, sub_flags, false);
     }
 
+    /// Evaluate per-frame completeness from per-frame `ANON_MAPCOUNT` metadata
+    /// when available, falling back to shard-level `shard_overflow` only when
+    /// per-frame metadata is absent (e.g. standalone unit-test tables).
+    ///
+    /// Separating lifetime `overflow_drops` statistics from per-frame state
+    /// ensures a transient shard overflow never permanently disables reclaim or
+    /// compaction for unaffected frames or after overflowed mappings are freed.
+    #[inline]
+    fn frame_incomplete_from_meta(
+        phys_meta: Option<&core::sync::atomic::AtomicU32>,
+        is_huge_head: bool,
+        found_anon_4k: usize,
+        found_anon_2m: usize,
+        shard_overflow: bool,
+    ) -> bool {
+        let Some(meta) = phys_meta else {
+            return shard_overflow;
+        };
+        if meta_has_non_anon_overflow(meta) {
+            return true;
+        }
+        if found_anon_4k < meta_anon_4k_count(meta) {
+            return true;
+        }
+        if is_huge_head && found_anon_2m < meta_anon_2m_count(meta) {
+            return true;
+        }
+        false
+    }
+
     /// Copy up to `out.len()` reverse mappings for `phys_addr` (including any
     /// covering 2 MiB huge-page mapping whose interior contains `phys_addr`) into
     /// `out`, dropping leaf shard locks before returning.
     ///
-    /// Reports `incomplete = true` if any queried shard previously suffered
-    /// overflow saturation, if a concurrent 2 MiB huge-page split overlapped all
-    /// retry attempts, OR if `total_matching > out.len()`.
+    /// Reports `incomplete = true` if this frame (or its covering 2 MiB head)
+    /// has an untracked overflowed mapping, if a concurrent 2 MiB huge-page
+    /// split overlapped all retry attempts, OR if `total_matching > out.len()`.
     pub fn collect_for_frame_checked(
         &self,
         phys_addr: u64,
@@ -1625,6 +1740,12 @@ impl RmapTable {
         let phys_aligned = phys_addr & !0xfff;
         let huge_head = phys_aligned & !0x1f_ffff;
         let sub_offset = (phys_aligned - huge_head) as usize;
+        let meta_phys = crate::memory::anon_mapcount_slot_for_phys(phys_aligned);
+        let meta_head = if sub_offset != 0 {
+            crate::memory::anon_mapcount_slot_for_phys(huge_head)
+        } else {
+            meta_phys
+        };
         self.lookups.fetch_add(1, Ordering::Relaxed);
 
         const MAX_SPLIT_RETRIES: usize = 4;
@@ -1637,20 +1758,42 @@ impl RmapTable {
             let mut written = 0usize;
             let (mut total_matching, mut incomplete) =
                 with_shard_lock(self.shard_for(phys_aligned), |shard| {
-                    shard.collect_matching(phys_aligned, phys_aligned, 0, false, out, &mut written)
+                    let (matched, anon_4k, anon_2m, shard_ovf) = shard.collect_matching(
+                        phys_aligned,
+                        phys_aligned,
+                        0,
+                        false,
+                        out,
+                        &mut written,
+                    );
+                    let inc = Self::frame_incomplete_from_meta(
+                        meta_phys,
+                        sub_offset == 0,
+                        anon_4k,
+                        anon_2m,
+                        shard_ovf,
+                    );
+                    (matched, inc)
                 });
 
             if sub_offset != 0 {
                 let (huge_matched, huge_incomplete) =
                     with_shard_lock(self.shard_for(huge_head), |shard| {
-                        shard.collect_matching(
+                        let (matched, _anon_4k, anon_2m, shard_ovf) = shard.collect_matching(
                             huge_head,
                             phys_aligned,
                             sub_offset,
                             true,
                             out,
                             &mut written,
-                        )
+                        );
+                        let inc = match meta_head {
+                            Some(mh) => {
+                                meta_has_non_anon_overflow(mh) || anon_2m < meta_anon_2m_count(mh)
+                            }
+                            None => shard_ovf,
+                        };
+                        (matched, inc)
                     });
                 total_matching += huge_matched;
                 incomplete |= huge_incomplete;
@@ -1672,11 +1815,12 @@ impl RmapTable {
         // Concurrent huge-page split remained active across retries: surface an
         // incomplete snapshot so callers can fall back to a page-table walk.
         let mut written = 0usize;
-        let (mut total_matching, _) = with_shard_lock(self.shard_for(phys_aligned), |shard| {
-            shard.collect_matching(phys_aligned, phys_aligned, 0, false, out, &mut written)
-        });
+        let (mut total_matching, _, _, _) =
+            with_shard_lock(self.shard_for(phys_aligned), |shard| {
+                shard.collect_matching(phys_aligned, phys_aligned, 0, false, out, &mut written)
+            });
         if sub_offset != 0 {
-            let (huge_matched, _) = with_shard_lock(self.shard_for(huge_head), |shard| {
+            let (huge_matched, _, _, _) = with_shard_lock(self.shard_for(huge_head), |shard| {
                 shard.collect_matching(huge_head, phys_aligned, sub_offset, true, out, &mut written)
             });
             total_matching += huge_matched;
@@ -1696,11 +1840,18 @@ impl RmapTable {
 
     /// Return the count of tracked mappings referencing `phys_addr` (including
     /// any covering 2 MiB huge-page entry) along with an `incomplete` flag when
-    /// an affected shard experienced overflow drops or a concurrent huge-page split.
+    /// this frame has an untracked overflowed mapping or a concurrent huge-page
+    /// split overlapped retries.
     pub fn mapping_count_checked(&self, phys_addr: u64) -> RmapCountResult {
         let phys_aligned = phys_addr & !0xfff;
         let huge_head = phys_aligned & !0x1f_ffff;
         let sub_offset = (phys_aligned - huge_head) as usize;
+        let meta_phys = crate::memory::anon_mapcount_slot_for_phys(phys_aligned);
+        let meta_head = if sub_offset != 0 {
+            crate::memory::anon_mapcount_slot_for_phys(huge_head)
+        } else {
+            meta_phys
+        };
         self.lookups.fetch_add(1, Ordering::Relaxed);
 
         const MAX_SPLIT_RETRIES: usize = 4;
@@ -1712,12 +1863,29 @@ impl RmapTable {
             }
             let (mut count, mut incomplete) =
                 with_shard_lock(self.shard_for(phys_aligned), |shard| {
-                    shard.count_matching(phys_aligned, false)
+                    let (matched, anon_4k, anon_2m, shard_ovf) =
+                        shard.count_matching(phys_aligned, false);
+                    let inc = Self::frame_incomplete_from_meta(
+                        meta_phys,
+                        sub_offset == 0,
+                        anon_4k,
+                        anon_2m,
+                        shard_ovf,
+                    );
+                    (matched, inc)
                 });
             if sub_offset != 0 {
                 let (huge_count, huge_incomplete) =
                     with_shard_lock(self.shard_for(huge_head), |shard| {
-                        shard.count_matching(huge_head, true)
+                        let (matched, _anon_4k, anon_2m, shard_ovf) =
+                            shard.count_matching(huge_head, true);
+                        let inc = match meta_head {
+                            Some(mh) => {
+                                meta_has_non_anon_overflow(mh) || anon_2m < meta_anon_2m_count(mh)
+                            }
+                            None => shard_ovf,
+                        };
+                        (matched, inc)
                     });
                 count += huge_count;
                 incomplete |= huge_incomplete;
@@ -1729,11 +1897,11 @@ impl RmapTable {
             core::hint::spin_loop();
         }
 
-        let (mut count, _) = with_shard_lock(self.shard_for(phys_aligned), |shard| {
+        let (mut count, _, _, _) = with_shard_lock(self.shard_for(phys_aligned), |shard| {
             shard.count_matching(phys_aligned, false)
         });
         if sub_offset != 0 {
-            let (huge_count, _) = with_shard_lock(self.shard_for(huge_head), |shard| {
+            let (huge_count, _, _, _) = with_shard_lock(self.shard_for(huge_head), |shard| {
                 shard.count_matching(huge_head, true)
             });
             count += huge_count;
@@ -1844,6 +2012,22 @@ pub fn rmap_mapping_count(phys_addr: u64) -> usize {
 #[inline]
 pub fn rmap_mapping_count_checked(phys_addr: u64) -> RmapCountResult {
     KERNEL_RMAP.mapping_count_checked(phys_addr)
+}
+
+/// Clear per-frame non-anonymous rmap overflow state when physical frames are
+/// freed back to the buddy allocator so recycled frames never stay marked
+/// `incomplete = true`.
+#[inline]
+pub fn rmap_clear_frame_overflow_on_free(base_phys: u64, pages: usize) {
+    let base_aligned = base_phys & !0xfff;
+    for i in 0..pages {
+        let phys = base_aligned.saturating_add((i as u64) * 4096);
+        if let Some(slot) = crate::memory::anon_mapcount_slot_for_phys(phys) {
+            if (slot.load(Ordering::Acquire) & META_FLAG_NON_ANON_OVERFLOW) != 0 {
+                slot.fetch_and(!META_FLAG_NON_ANON_OVERFLOW, Ordering::Release);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -2067,6 +2251,102 @@ mod tests {
                 crate::reclaim::lru_anon_pages_in_range(TEST_BASE, BACKING_PAGES);
             assert_eq!(act_end + inact_end, 0);
             assert!(backing.iter().all(|s| s.load(Ordering::Relaxed) == 0));
+        });
+    }
+
+    #[test]
+    fn rmap_per_frame_completeness_recovers_after_shard_overflow() {
+        const TEST_BASE: u64 = 0x2000_0000;
+        const BACKING_PAGES: usize = 40_000;
+        let backing: alloc::vec::Vec<core::sync::atomic::AtomicU32> = (0..BACKING_PAGES)
+            .map(|_| core::sync::atomic::AtomicU32::new(0))
+            .collect();
+        let mut shard0_frames = alloc::vec::Vec::new();
+        for p in 0..BACKING_PAGES {
+            let phys = TEST_BASE + (p as u64) * 4096;
+            if RmapTable::shard_idx(phys) == 0 {
+                shard0_frames.push(phys);
+                if shard0_frames.len() == RMAP_SLOTS_PER_SHARD + 18 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(shard0_frames.len(), RMAP_SLOTS_PER_SHARD + 18);
+
+        let table = RmapTable::new_boxed();
+        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, &backing, || {
+            // 1. Saturate shard 0 past RMAP_SLOTS_PER_SHARD with 1040 anon frames.
+            for (i, &phys) in shard0_frames[..RMAP_SLOTS_PER_SHARD + 16]
+                .iter()
+                .enumerate()
+            {
+                let ok = table
+                    .add_internal(phys, 88, 0x4000_0000 + i * 4096, RMAP_FLAG_ANON, true)
+                    .is_ok();
+                assert_eq!(ok, i < RMAP_SLOTS_PER_SHARD);
+            }
+            assert_eq!(table.stats().overflow_drops, 16);
+
+            // An overflowed anon frame has tracked=0 < meta_anon_4k=1 -> incomplete=true.
+            let mut out = [RmapEntry::default(); 4];
+            let ovf_phys = shard0_frames[RMAP_SLOTS_PER_SHARD];
+            assert!(
+                table
+                    .collect_for_frame_checked(ovf_phys, &mut out)
+                    .incomplete
+            );
+            assert!(table.mapping_count_checked(ovf_phys).incomplete);
+
+            // A tracked frame in the SAME saturated shard has tracked=1 == meta_anon_4k=1
+            // -> incomplete=false (reclaim & compaction keep working for unaffected frames).
+            let tracked_phys = shard0_frames[0];
+            let tracked_res = table.collect_for_frame_checked(tracked_phys, &mut out);
+            assert!(!tracked_res.incomplete);
+            assert_eq!(tracked_res.total_matching, 1);
+
+            // A non-anon (file) overflow flags ONLY that frame until freed.
+            let file_phys = shard0_frames[RMAP_SLOTS_PER_SHARD + 16];
+            assert!(table
+                .add_internal(file_phys, 88, 0x6000_0000, RMAP_FLAG_FILE, true)
+                .is_err());
+            assert!(
+                table
+                    .collect_for_frame_checked(file_phys, &mut out)
+                    .incomplete
+            );
+
+            // 2. Remove every mapping in shard 0 and free the file frame.
+            for (i, &phys) in shard0_frames[..RMAP_SLOTS_PER_SHARD + 16]
+                .iter()
+                .enumerate()
+            {
+                let _ = table.remove_internal(phys, 88, 0x4000_0000 + i * 4096, false, true);
+            }
+            rmap_clear_frame_overflow_on_free(file_phys, 1);
+            assert!(
+                !table
+                    .collect_for_frame_checked(file_phys, &mut out)
+                    .incomplete
+            );
+
+            // 3. Lifetime overflow_drops stat remains > 0, yet a brand-new mapping
+            // in shard 0 reports incomplete=false so reclaim & compaction recover.
+            assert!(table.stats().overflow_drops >= 17);
+            let fresh_phys = shard0_frames[RMAP_SLOTS_PER_SHARD + 17];
+            assert!(table
+                .add_internal(fresh_phys, 99, 0x7000_0000, RMAP_FLAG_ANON, true)
+                .is_ok());
+            let fresh_res = table.collect_for_frame_checked(fresh_phys, &mut out);
+            assert!(!fresh_res.incomplete);
+            assert_eq!(fresh_res.total_matching, 1);
+            let fresh_cnt = table.mapping_count_checked(fresh_phys);
+            assert!(!fresh_cnt.incomplete);
+            assert_eq!(fresh_cnt.count, 1);
+
+            // Clean up fresh mapping so global LRU stays balanced.
+            assert!(table
+                .remove_internal(fresh_phys, 99, 0x7000_0000, false, true)
+                .is_some());
         });
     }
 
