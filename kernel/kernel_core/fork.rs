@@ -4309,19 +4309,18 @@ pub fn reclaim_for_page_fault() -> bool {
     const MAX_PF_RECLAIM_ROUNDS: usize = 6;
 
     crate::kswapd::kick_kswapd_now();
+    let min_wm = mm::buddy_allocator::min_watermark_pages();
     let free_before = mm::buddy_allocator::free_and_total_pages_fast()
         .map(|(free, _)| free)
         .unwrap_or(0);
+    let user_resume_floor = free_before.max(min_wm);
 
     for _ in 0..MAX_PF_RECLAIM_ROUNDS {
         let out = mm::reclaim::direct_reclaim_with_status(64);
-        if out.reclaimed_pages > 0 {
-            return true;
-        }
         let free_now = mm::buddy_allocator::free_and_total_pages_fast()
             .map(|(free, _)| free)
             .unwrap_or(0);
-        if free_now > free_before {
+        if free_now > user_resume_floor || (out.reclaimed_pages > 0 && free_now > min_wm) {
             return true;
         }
         if out.contended || out.has_dirty_pages || crate::swap::has_active_swap() {
@@ -4334,6 +4333,8 @@ pub fn reclaim_for_page_fault() -> bool {
 
     // The allocator only posts a fatal exit. On this lock-free path we
     // can give it CPU time without burning additional fault retry slots.
+    // Request `min_wm + 1` free pages so OOM killer recognizes pressure when
+    // user faults are blocked at `free_pages <= min_pages`.
     let Some(pid) = current_pid() else {
         return false;
     };
@@ -4342,12 +4343,12 @@ pub fn reclaim_for_page_fault() -> bool {
     mm::oom_killer::wait_for_progress(
         tgid,
         || {
-            mm::oom_killer::on_allocation_failure(1);
+            mm::oom_killer::on_allocation_failure(min_wm.saturating_add(1));
             mm::oom_killer::poll_and_handle_oom()
         },
         || {
             mm::buddy_allocator::free_and_total_pages_fast()
-                .is_some_and(|(free, _)| free > free_before)
+                .is_some_and(|(free, _)| free > user_resume_floor)
         },
         || {
             crate::process::is_pending_irq_kill(pid)
@@ -4386,7 +4387,8 @@ impl<'a> SharedFaultFrameAllocator<'a> {
     }
 
     fn allocate_data_frame(&mut self) -> Option<PhysFrame> {
-        self.buddy.alloc_pages(0)
+        self.buddy
+            .alloc_pages_with_reserve(0, mm::buddy_allocator::min_watermark_pages())
     }
 
     fn deallocate_frame(&mut self, frame: PhysFrame) {
@@ -4446,7 +4448,10 @@ unsafe impl x86_64::structures::paging::FrameAllocator<Size4KiB> for SharedFault
         if self.pt_len == self.pt_limit {
             return None;
         }
-        let Some(frame) = self.buddy.alloc_pages(0) else {
+        let Some(frame) = self
+            .buddy
+            .alloc_pages_with_reserve(0, mm::buddy_allocator::min_watermark_pages())
+        else {
             self.exhausted_physical = true;
             return None;
         };

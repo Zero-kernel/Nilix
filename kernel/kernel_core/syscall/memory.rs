@@ -3798,7 +3798,8 @@ impl<'a, 'charge> FaultStackFrameAllocator<'a, 'charge> {
     }
 
     pub(super) fn allocate_data_frame(&mut self) -> Option<x86_64::structures::paging::PhysFrame> {
-        self.inner.alloc_pages(0)
+        self.inner
+            .alloc_pages_with_reserve(0, mm::buddy_allocator::min_watermark_pages())
     }
 
     pub(super) fn deallocate_frame(&mut self, frame: x86_64::structures::paging::PhysFrame) {
@@ -3829,7 +3830,10 @@ unsafe impl x86_64::structures::paging::FrameAllocator<x86_64::structures::pagin
         }
         self.charged_pt_pages += 1;
 
-        let Some(frame) = self.inner.alloc_pages(0) else {
+        let Some(frame) = self
+            .inner
+            .alloc_pages_with_reserve(0, mm::buddy_allocator::min_watermark_pages())
+        else {
             if self.charge.refund(PAGE_SIZE as u64).is_ok() {
                 self.charged_pt_pages -= 1;
             } else {

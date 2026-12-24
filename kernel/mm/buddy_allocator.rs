@@ -1685,6 +1685,21 @@ impl BuddyAllocator {
         ))
     }
 
+    /// Allocate `2^order` contiguous physical pages only if the zone still has
+    /// strictly more than `reserve_pages` free frames left after the allocation.
+    #[inline]
+    pub fn alloc_pages_with_reserve(
+        &mut self,
+        order: usize,
+        reserve_pages: usize,
+    ) -> Option<PhysFrame> {
+        let needed = 1usize.checked_shl(order as u32)?;
+        if self.free_pages < reserve_pages.saturating_add(needed) {
+            return None;
+        }
+        self.alloc_pages(order)
+    }
+
     /// 释放内存块
     ///
     /// # Arguments
@@ -2939,6 +2954,10 @@ struct PcpBuddyPool {
     buddy_free_pages: AtomicUsize,
     /// Total managed pages mirrored under `self.buddy.lock()` for lock-free `sysinfo`.
     buddy_total_pages: AtomicUsize,
+    /// Minimum free-page watermark derived from `total_pages` when zones are published
+    /// (`#455 mm-alloc-cache-3`). Enforced per [`AllocClass`] so user faults cannot
+    /// drain the last frames and starve kernel allocations or OOM-victim teardown.
+    min_watermark_pages: AtomicUsize,
     poisoned: AtomicBool,
     stat_misses: AtomicU64,
     stat_refills: AtomicU64,
@@ -2956,6 +2975,7 @@ impl PcpBuddyPool {
             zone_count: AtomicUsize::new(0),
             buddy_free_pages: AtomicUsize::new(0),
             buddy_total_pages: AtomicUsize::new(0),
+            min_watermark_pages: AtomicUsize::new(0),
             poisoned: AtomicBool::new(false),
             stat_misses: AtomicU64::new(0),
             stat_refills: AtomicU64::new(0),
@@ -2970,6 +2990,54 @@ impl PcpBuddyPool {
         let (free, total) = guard.free_and_total_pages().unwrap_or((0, 0));
         self.buddy_free_pages.store(free, Ordering::Release);
         self.buddy_total_pages.store(total, Ordering::Release);
+    }
+
+    #[inline]
+    fn min_watermark_pages(&self) -> usize {
+        self.min_watermark_pages.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn total_free_pages_locked(&self, guard: &BuddyZoneSet) -> usize {
+        let (buddy_free, total_pages) = guard.free_and_total_pages().unwrap_or((0, 0));
+        buddy_free
+            .saturating_add(self.total_cached_pages())
+            .min(total_pages)
+    }
+
+    #[inline]
+    fn watermark_allows_locked(
+        &self,
+        guard: &BuddyZoneSet,
+        requested: usize,
+        class: AllocClass,
+    ) -> bool {
+        let reserve = class.reserve_pages(self.min_watermark_pages());
+        if reserve == 0 {
+            return true;
+        }
+        self.total_free_pages_locked(guard) >= reserve.saturating_add(requested)
+    }
+
+    #[inline]
+    fn watermark_headroom_pcp_fast(&self, class: AllocClass) -> usize {
+        let reserve = class.reserve_pages(self.min_watermark_pages());
+        if reserve == 0 {
+            return usize::MAX;
+        }
+        let buddy_free = self.buddy_free_pages.load(Ordering::Acquire);
+        if let Some(headroom) = buddy_free.checked_sub(reserve) {
+            if headroom > 0 {
+                return headroom;
+            }
+        }
+        let total_free = buddy_free.saturating_add(self.total_cached_pages());
+        total_free.saturating_sub(reserve)
+    }
+
+    #[inline]
+    fn watermark_allows_pcp_fast(&self, requested: usize, class: AllocClass) -> bool {
+        self.watermark_headroom_pcp_fast(class) >= requested
     }
 
     fn publish(&self, allocator: BuddyAllocator) {
@@ -3014,6 +3082,9 @@ impl PcpBuddyPool {
         }
         guard.len = count;
         self.sync_buddy_free_pages(&guard);
+        let total_pages = guard.free_and_total_pages().map(|(_, t)| t).unwrap_or(0);
+        self.min_watermark_pages
+            .store(compute_min_watermark_pages(total_pages), Ordering::Release);
         self.poisoned.store(any_poisoned, Ordering::Release);
         self.zone_count.store(count, Ordering::Release);
     }
@@ -3186,6 +3257,7 @@ impl PcpBuddyPool {
         total_drained
     }
 
+    #[cfg(test)]
     fn try_alloc_order0_with<FScrub>(
         &self,
         cpu_id: usize,
@@ -3196,7 +3268,14 @@ impl PcpBuddyPool {
     where
         FScrub: Fn(PhysFrame),
     {
-        self.try_alloc_order0_inner(cpu_id, cpu_limit, scrub, run_oom, run_oom)
+        self.try_alloc_order0_inner(
+            cpu_id,
+            cpu_limit,
+            scrub,
+            run_oom,
+            run_oom,
+            AllocClass::Kernel,
+        )
     }
 
     fn try_alloc_order0_inner<FScrub>(
@@ -3206,6 +3285,7 @@ impl PcpBuddyPool {
         scrub: FScrub,
         proactive_reclaim: bool,
         run_oom: bool,
+        class: AllocClass,
     ) -> Result<PhysFrame, AllocError>
     where
         FScrub: Fn(PhysFrame),
@@ -3217,8 +3297,9 @@ impl PcpBuddyPool {
         let cpu = cpu_id % self.pcp.len();
 
         // Fast path: pop one pre-zeroed frame from this CPU's PCP magazine
-        // touching ONLY this CPU's 64B cache line (zero global atomics).
-        if self.zone_count.load(Ordering::Acquire) > 0 {
+        // touching ONLY this CPU's 64B cache line (zero global atomics) when
+        // the caller's allocation class watermark permits taking a frame.
+        if self.zone_count.load(Ordering::Acquire) > 0 && self.watermark_allows_pcp_fast(1, class) {
             let popped = with_irqs_disabled(|| {
                 let mut mag = self.pcp[cpu].lock.try_lock()?;
                 if mag.len == 0 {
@@ -3262,7 +3343,7 @@ impl PcpBuddyPool {
         self.stat_misses.fetch_add(1, Ordering::Relaxed);
         let mut batch = [PhysFrame::containing_address(PhysAddr::new(0)); PCP_REFILL_BATCH];
 
-        let mut refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+        let mut refill_result = self.refill_batch_from_buddy(cpu, &mut batch, class);
         let mut transient_busy = false;
         let mut saw_busy = false;
         for _ in 0..8 {
@@ -3279,7 +3360,7 @@ impl PcpBuddyPool {
                 if !transient.busy {
                     saw_busy = false;
                 }
-                refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+                refill_result = self.refill_batch_from_buddy(cpu, &mut batch, class);
             } else if transient.busy {
                 core::hint::spin_loop();
             } else {
@@ -3287,7 +3368,7 @@ impl PcpBuddyPool {
                     // A concurrent drain finished while we waited; re-check
                     // Buddy once before escalating to OOM.
                     let _ = self.drain_all_pcp(cpu_limit);
-                    refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+                    refill_result = self.refill_batch_from_buddy(cpu, &mut batch, class);
                 }
                 break;
             }
@@ -3299,7 +3380,7 @@ impl PcpBuddyPool {
                 let outcome = invoke_low_watermark_reclaim(LOW_WATERMARK_RECLAIM_BATCH);
                 if outcome.reclaimed_pages > 0 || outcome.busy {
                     let _ = self.drain_all_pcp(cpu_limit);
-                    refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+                    refill_result = self.refill_batch_from_buddy(cpu, &mut batch, class);
                     if !matches!(refill_result, Err(AllocError::Exhausted)) {
                         reclaim_busy = false;
                         break;
@@ -3315,7 +3396,7 @@ impl PcpBuddyPool {
                         // have returned frames into another CPU's PCP magazine;
                         // drain and retry once before escalating to OOM.
                         let _ = self.drain_all_pcp(cpu_limit);
-                        refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+                        refill_result = self.refill_batch_from_buddy(cpu, &mut batch, class);
                     }
                     break;
                 }
@@ -3324,7 +3405,7 @@ impl PcpBuddyPool {
                 && (reclaim_busy || transient_busy)
             {
                 let _ = self.drain_all_pcp(cpu_limit);
-                refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+                refill_result = self.refill_batch_from_buddy(cpu, &mut batch, class);
                 if matches!(refill_result, Err(AllocError::Exhausted)) {
                     return Err(AllocError::Busy);
                 }
@@ -3333,11 +3414,15 @@ impl PcpBuddyPool {
             return Err(AllocError::Busy);
         }
         if matches!(refill_result, Err(AllocError::Exhausted)) && run_oom {
-            oom_killer::on_allocation_failure(1);
+            oom_killer::on_allocation_failure(
+                class
+                    .reserve_pages(self.min_watermark_pages())
+                    .saturating_add(1),
+            );
             if oom_killer::oom_context_safe() {
                 let outcome = oom_killer::poll_and_handle_oom();
                 let _ = self.drain_all_pcp(cpu_limit);
-                refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+                refill_result = self.refill_batch_from_buddy(cpu, &mut batch, class);
                 if outcome.retry_pending() && matches!(refill_result, Err(AllocError::Exhausted)) {
                     return Err(AllocError::Busy);
                 }
@@ -3410,6 +3495,7 @@ impl PcpBuddyPool {
         cpu_id: usize,
         cpu_limit: usize,
         scrub: FScrub,
+        class: AllocClass,
     ) -> Result<PhysFrame, AllocError>
     where
         FScrub: Fn(PhysFrame),
@@ -3425,24 +3511,29 @@ impl PcpBuddyPool {
 
         // Fast path: pop one pre-zeroed frame from this CPU's PCP magazine.
         // Return `Busy` immediately if this CPU's magazine lock is already held
-        // by an interrupted outer context on the same CPU.
-        let fast_pop = with_irqs_disabled(|| {
-            let Some(mut mag) = self.pcp[cpu].lock.try_lock() else {
-                return Err(AllocError::Busy);
-            };
-            if mag.len == 0 {
-                return Ok(None);
-            }
-            mag.len -= 1;
-            let idx = mag.len;
-            let phys = mag.frames[idx];
-            self.pcp[cpu].cached_count.fetch_sub(1, Ordering::AcqRel);
-            let prev_hits = self.pcp[cpu].hits.load(Ordering::Relaxed);
-            self.pcp[cpu]
-                .hits
-                .store(prev_hits.wrapping_add(1), Ordering::Relaxed);
-            Ok(Some(phys))
-        })?;
+        // by an interrupted outer context on the same CPU. Skip fast path if
+        // taking a frame would breach this allocation class's reserve floor.
+        let fast_pop = if self.watermark_allows_pcp_fast(1, class) {
+            with_irqs_disabled(|| {
+                let Some(mut mag) = self.pcp[cpu].lock.try_lock() else {
+                    return Err(AllocError::Busy);
+                };
+                if mag.len == 0 {
+                    return Ok(None);
+                }
+                mag.len -= 1;
+                let idx = mag.len;
+                let phys = mag.frames[idx];
+                self.pcp[cpu].cached_count.fetch_sub(1, Ordering::AcqRel);
+                let prev_hits = self.pcp[cpu].hits.load(Ordering::Relaxed);
+                self.pcp[cpu]
+                    .hits
+                    .store(prev_hits.wrapping_add(1), Ordering::Relaxed);
+                Ok(Some(phys))
+            })?
+        } else {
+            None
+        };
 
         if let Some(phys) = fast_pop {
             let Ok((slot, _)) = self.state_slot_for_phys(phys) else {
@@ -3474,6 +3565,9 @@ impl PcpBuddyPool {
             let Some(mut guard) = self.buddy.try_lock() else {
                 return Err(AllocError::Busy);
             };
+            if !self.watermark_allows_locked(&guard, 1, class) {
+                return Err(AllocError::Exhausted);
+            }
             let mut res = guard.try_alloc_pcp_batch(&mut single);
             let mut pcp_contended = false;
             if matches!(res, Err(AllocError::Exhausted)) {
@@ -3481,6 +3575,10 @@ impl PcpBuddyPool {
                 if self.poisoned.load(Ordering::Acquire) {
                     self.sync_buddy_free_pages(&guard);
                     return Err(AllocError::AllocatorPoisoned);
+                }
+                if !self.watermark_allows_locked(&guard, 1, class) {
+                    self.sync_buddy_free_pages(&guard);
+                    return Err(AllocError::Exhausted);
                 }
                 res = guard.try_alloc_pcp_batch(&mut single);
             }
@@ -3583,6 +3681,7 @@ impl PcpBuddyPool {
         cpu_limit: usize,
         scrub: FScrub,
         run_oom: bool,
+        class: AllocClass,
     ) -> Result<usize, AllocError>
     where
         FScrub: Fn(PhysFrame) + Copy,
@@ -3598,11 +3697,16 @@ impl PcpBuddyPool {
         let mut filled = 0usize;
 
         // Fast path: pop as many pre-zeroed frames as possible from this CPU's
-        // PCP magazine in chunked lock holds (zero global atomics per frame).
+        // PCP magazine in chunked lock holds (zero global atomics per frame),
+        // bounded by this allocation class's watermark headroom.
         if let Some(zone0) = self.zone0_state_snapshot() {
             let mut popped_phys = [0u64; PCP_STACK_CHUNK];
             while filled < out.len() {
-                let max_pop = (out.len() - filled).min(PCP_STACK_CHUNK);
+                let headroom = self.watermark_headroom_pcp_fast(class);
+                if headroom == 0 {
+                    break;
+                }
+                let max_pop = (out.len() - filled).min(PCP_STACK_CHUNK).min(headroom);
                 let popped = with_irqs_disabled(|| {
                     let Some(mut mag) = self.pcp[cpu].lock.try_lock() else {
                         return 0;
@@ -3651,11 +3755,12 @@ impl PcpBuddyPool {
 
         // Fill any remainder directly from buddy in up to `PCP_REFILL_BATCH`
         // chunks (single buddy lock per chunk), delegating single-page tails
-        // to `try_alloc_order0_with` so the PCP magazine also gets topped up.
+        // to `try_alloc_order0_inner` so the PCP magazine also gets topped up.
         while filled < out.len() {
             let remaining = out.len() - filled;
             if remaining == 1 {
-                match self.try_alloc_order0_with(cpu_id, cpu_limit, scrub, run_oom) {
+                match self.try_alloc_order0_inner(cpu_id, cpu_limit, scrub, run_oom, run_oom, class)
+                {
                     Ok(frame) => {
                         out[filled] = frame;
                         filled += 1;
@@ -3672,7 +3777,18 @@ impl PcpBuddyPool {
             let chunk_len = remaining.min(PCP_REFILL_BATCH);
             let alloc_direct = |buf: &mut [PhysFrame]| -> Result<(usize, u32), AllocError> {
                 let mut guard = self.buddy.lock();
-                let res = guard.try_alloc_direct_batch(buf);
+                let reserve = class.reserve_pages(self.min_watermark_pages());
+                let allowed = if reserve == 0 {
+                    buf.len()
+                } else {
+                    self.total_free_pages_locked(&guard)
+                        .saturating_sub(reserve)
+                        .min(buf.len())
+                };
+                if allowed == 0 {
+                    return Err(AllocError::Exhausted);
+                }
+                let res = guard.try_alloc_direct_batch(&mut buf[..allowed]);
                 self.sync_buddy_free_pages(&guard);
                 if matches!(
                     res,
@@ -3894,8 +4010,12 @@ impl PcpBuddyPool {
         &self,
         cpu: usize,
         batch: &mut [PhysFrame],
+        class: AllocClass,
     ) -> Result<(usize, u32), AllocError> {
         let mut guard = self.buddy.lock();
+        if !self.watermark_allows_locked(&guard, 1, class) {
+            return Err(AllocError::Exhausted);
+        }
         let res = guard.try_alloc_pcp_batch(batch);
         self.sync_buddy_free_pages(&guard);
         match res {
@@ -3927,12 +4047,16 @@ impl PcpBuddyPool {
         pages_needed: usize,
         cpu_limit: usize,
         run_oom: bool,
+        class: AllocClass,
     ) -> Result<PhysFrame, AllocError> {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(AllocError::AllocatorPoisoned);
         }
         let alloc_once = || -> Result<PhysFrame, AllocError> {
             let mut guard = self.buddy.lock();
+            if !self.watermark_allows_locked(&guard, pages_needed, class) {
+                return Err(AllocError::Exhausted);
+            }
             let res = guard.try_alloc_pages(order);
             self.sync_buddy_free_pages(&guard);
             if matches!(
@@ -4064,6 +4188,7 @@ impl PcpBuddyPool {
         &self,
         cpu_limit: usize,
         run_oom: bool,
+        class: AllocClass,
         scrub_2m: F,
     ) -> Result<PhysFrame, AllocError>
     where
@@ -4074,6 +4199,9 @@ impl PcpBuddyPool {
         }
         let alloc_once = || -> Result<(PhysFrame, bool), AllocError> {
             let mut guard = self.buddy.lock();
+            if !self.watermark_allows_locked(&guard, HUGE_PAGE_2M_PAGES, class) {
+                return Err(AllocError::Exhausted);
+            }
             let res = guard.try_alloc_2m_huge_as_order0();
             self.sync_buddy_free_pages(&guard);
             if matches!(
@@ -4165,6 +4293,7 @@ impl PcpBuddyPool {
 
     fn try_alloc_2m_huge_as_order0_nonblocking_with<F>(
         &self,
+        class: AllocClass,
         scrub_2m: F,
     ) -> Result<PhysFrame, AllocError>
     where
@@ -4176,6 +4305,9 @@ impl PcpBuddyPool {
         let Some(mut guard) = self.buddy.try_lock() else {
             return Err(AllocError::Busy);
         };
+        if !self.watermark_allows_locked(&guard, HUGE_PAGE_2M_PAGES, class) {
+            return Err(AllocError::Exhausted);
+        }
         let res = guard.try_alloc_2m_huge_as_order0();
         self.sync_buddy_free_pages(&guard);
         if matches!(
@@ -4363,6 +4495,7 @@ impl PcpBuddyPool {
         cpu_limit: usize,
         node: u16,
         nonblocking: bool,
+        class: AllocClass,
         scrub: F,
     ) -> Result<PhysFrame, AllocError>
     where
@@ -4382,6 +4515,7 @@ impl PcpBuddyPool {
             node_ranges,
             allow_uma_wildcard,
             nonblocking,
+            class,
             scrub,
         )
     }
@@ -4395,6 +4529,7 @@ impl PcpBuddyPool {
         node_ranges: &[(u64, u64)],
         allow_uma_wildcard: bool,
         nonblocking: bool,
+        class: AllocClass,
         scrub: F,
     ) -> Result<PhysFrame, AllocError>
     where
@@ -4413,11 +4548,13 @@ impl PcpBuddyPool {
 
         // Fast path: scan this CPU's pre-zeroed PCP magazine for any frame residing
         // in `node`'s physical ranges without touching the global buddy lock.
-        match self.try_pop_pcp_frame_for_ranges(local_cpu, node_ranges, allow_uma_wildcard) {
-            Ok(Some(frame)) => return Ok(frame),
-            Ok(None) => {}
-            Err(AllocError::Busy) => saw_pcp_busy = true,
-            Err(err) => return Err(err),
+        if self.watermark_allows_pcp_fast(1, class) {
+            match self.try_pop_pcp_frame_for_ranges(local_cpu, node_ranges, allow_uma_wildcard) {
+                Ok(Some(frame)) => return Ok(frame),
+                Ok(None) => {}
+                Err(AllocError::Busy) => saw_pcp_busy = true,
+                Err(err) => return Err(err),
+            }
         }
 
         let attempt = || -> Result<(PhysFrame, bool), AllocError> {
@@ -4426,6 +4563,9 @@ impl PcpBuddyPool {
             } else {
                 self.buddy.lock()
             };
+            if !self.watermark_allows_locked(&guard, 1, class) {
+                return Err(AllocError::Exhausted);
+            }
             let res = guard.try_alloc_order0_on_node(node, node_ranges, allow_uma_wildcard);
             self.sync_buddy_free_pages(&guard);
             if matches!(
@@ -4446,7 +4586,7 @@ impl PcpBuddyPool {
                 if drained > 0 {
                     res = attempt();
                 }
-            } else {
+            } else if self.watermark_allows_pcp_fast(1, class) {
                 // Non-blocking #PF path: frames for the bound node may sit inside
                 // another CPU's PCP magazine (or our own magazine if it was busy).
                 // Scan all CPUs' magazines non-blockingly before reporting Exhausted;
@@ -4456,6 +4596,9 @@ impl PcpBuddyPool {
                 for other_cpu in 0..limit {
                     if other_cpu == local_cpu && !saw_pcp_busy {
                         continue;
+                    }
+                    if !self.watermark_allows_pcp_fast(1, class) {
+                        break;
                     }
                     match self.try_pop_pcp_frame_for_ranges(
                         other_cpu,
@@ -4485,12 +4628,19 @@ impl PcpBuddyPool {
         order: usize,
         max_phys_exclusive: u64,
         cpu_limit: usize,
+        class: AllocClass,
     ) -> Result<PhysFrame, AllocError> {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(AllocError::AllocatorPoisoned);
         }
+        let needed = 1usize
+            .checked_shl(order as u32)
+            .ok_or(AllocError::InvalidOrder)?;
         let alloc_once = || -> Result<PhysFrame, AllocError> {
             let mut guard = self.buddy.lock();
+            if !self.watermark_allows_locked(&guard, needed, class) {
+                return Err(AllocError::Exhausted);
+            }
             let res = guard.try_alloc_pages_below(order, max_phys_exclusive);
             self.sync_buddy_free_pages(&guard);
             if matches!(
@@ -4874,6 +5024,7 @@ impl PcpBuddyPool {
         cpu_id: usize,
         cpu_limit: usize,
         scrub: FScrub,
+        class: AllocClass,
     ) -> Result<PhysFrame, AllocError>
     where
         FScrub: Fn(PhysFrame),
@@ -4882,7 +5033,7 @@ impl PcpBuddyPool {
             return Err(AllocError::AllocatorPoisoned);
         }
         let cpu = cpu_id % self.pcp.len();
-        if self.zone_count.load(Ordering::Acquire) > 0 {
+        if self.zone_count.load(Ordering::Acquire) > 0 && self.watermark_allows_pcp_fast(1, class) {
             let popped = with_irqs_disabled(|| {
                 let mut mag = self.pcp[cpu].lock.try_lock()?;
                 if mag.len == 0 {
@@ -4918,7 +5069,13 @@ impl PcpBuddyPool {
             }
         }
 
-        let res = match self.try_with_allocator_with(cpu_limit, |alloc| alloc.try_alloc_pages(0)) {
+        let res = match self.try_with_allocator_with(cpu_limit, |alloc| {
+            let reserve = class.reserve_pages(self.min_watermark_pages());
+            if alloc.free_pages < reserve.saturating_add(1) {
+                return Err(AllocError::Exhausted);
+            }
+            alloc.try_alloc_pages(0)
+        }) {
             None => return Err(AllocError::Busy),
             Some(res) => res,
         };
@@ -4974,6 +5131,97 @@ impl PcpBuddyPool {
         self.sync_buddy_free_pages(&guard);
         Some(out)
     }
+}
+
+/// Physical frame allocation watermark class (`#455 mm-alloc-cache-3`).
+///
+/// Enforces per-class minimum free-page reserves so user page faults cannot
+/// exhaust the last physical frames and starve kernel slab refills or
+/// OOM-victim teardown:
+/// - [`AllocClass::User`]: refuses once satisfying the request would dip below
+///   `min_pages` (`free_pages <= min_pages` for single-page faults).
+/// - [`AllocClass::Kernel`]: may draw down to `min_pages / 2`.
+/// - [`AllocClass::Emergency`]: OOM victims (`pending_kill`), reclaim (`kswapd0`),
+///   and writeback (`bdi-flush`) may draw all the way down to `0` free frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocClass {
+    User,
+    Kernel,
+    Emergency,
+}
+
+impl AllocClass {
+    /// Minimum free-page floor that must remain after satisfying an allocation
+    /// of this class.
+    #[inline]
+    pub const fn reserve_pages(self, min_pages: usize) -> usize {
+        match self {
+            Self::User => min_pages,
+            Self::Kernel => min_pages / 2,
+            Self::Emergency => 0,
+        }
+    }
+}
+
+/// Lock-free hook registered by `kernel_core` returning `true` when the
+/// current task is an emergency memory-freeing context (OOM victim with
+/// `pending_kill`, `kswapd0`, or `bdi-flush` writeback).
+pub type EmergencyAllocHook = fn() -> bool;
+
+static EMERGENCY_ALLOC_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Register the lock-free emergency allocation context predicate from `kernel_core`.
+pub fn register_emergency_alloc_hook(hook: EmergencyAllocHook) {
+    EMERGENCY_ALLOC_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Return `true` iff the current task is permitted to draw from the emergency
+/// reserve below `min_pages / 2`.
+#[inline]
+pub fn current_is_emergency_alloc() -> bool {
+    let addr = EMERGENCY_ALLOC_HOOK.load(Ordering::Acquire);
+    if addr == 0 {
+        return false;
+    }
+    // SAFETY: `addr` was stored from a valid `EmergencyAllocHook` fn pointer.
+    let hook: EmergencyAllocHook = unsafe { core::mem::transmute(addr) };
+    hook()
+}
+
+/// Elevate `AllocClass::Kernel` to `AllocClass::Emergency` when the current
+/// task is an OOM victim, reclaim, or writeback context. `AllocClass::User`
+/// is never elevated so dying/faulting user tasks cannot drain the kernel reserve.
+#[inline]
+fn effective_alloc_class(class: AllocClass) -> AllocClass {
+    match class {
+        AllocClass::Kernel if current_is_emergency_alloc() => AllocClass::Emergency,
+        other => other,
+    }
+}
+
+/// Pure RAM -> minimum reserve watermark formula in 4 KiB pages.
+///
+/// Matches [`crate::reclaim::ZoneWatermarks::from_total_pages`] for all normal
+/// systems (`total_pages >= 64`) and clamps to `total_pages / 4` on tiny
+/// synthetic unit-test pools (`total_pages < 64`).
+#[inline]
+pub const fn compute_min_watermark_pages(total_pages: usize) -> usize {
+    if total_pages == 0 {
+        return 0;
+    }
+    let wm = crate::reclaim::ZoneWatermarks::from_total_pages(total_pages).min_pages;
+    let max_quarter = total_pages / 4;
+    if wm > max_quarter {
+        max_quarter
+    } else {
+        wm
+    }
+}
+
+/// Active global buddy minimum reserve watermark in 4 KiB pages.
+#[inline]
+pub fn min_watermark_pages() -> usize {
+    GLOBAL_BUDDY.min_watermark_pages()
 }
 
 /// Outcome of a low-watermark reclaim pass.
@@ -5195,7 +5443,12 @@ pub fn alloc_physical_pages_below(count: usize, max_phys_exclusive: u64) -> Opti
     if order >= ORDER_COUNT {
         return None;
     }
-    match GLOBAL_BUDDY.try_alloc_below_with(order, max_phys_exclusive, cpu_local::max_cpus()) {
+    match GLOBAL_BUDDY.try_alloc_below_with(
+        order,
+        max_phys_exclusive,
+        cpu_local::max_cpus(),
+        effective_alloc_class(AllocClass::Kernel),
+    ) {
         Ok(frame) => {
             if order == 0 {
                 scrub_frame_phys(frame);
@@ -5264,6 +5517,7 @@ pub fn alloc_physical_pages_no_oom(count: usize) -> Option<PhysFrame> {
     if order >= ORDER_COUNT {
         return None;
     }
+    let class = effective_alloc_class(AllocClass::Kernel);
     let res = if order == 0 {
         GLOBAL_BUDDY.try_alloc_order0_inner(
             current_pcp_cpu_id(),
@@ -5271,9 +5525,10 @@ pub fn alloc_physical_pages_no_oom(count: usize) -> Option<PhysFrame> {
             scrub_frame_phys,
             true,
             false,
+            class,
         )
     } else {
-        GLOBAL_BUDDY.try_alloc_multi_with(order, pages_needed, cpu_local::max_cpus(), false)
+        GLOBAL_BUDDY.try_alloc_multi_with(order, pages_needed, cpu_local::max_cpus(), false, class)
     };
     match res {
         Ok(frame) => Some(frame),
@@ -5293,6 +5548,7 @@ pub fn alloc_physical_pages_batch(out: &mut [PhysFrame]) -> usize {
         cpu_local::max_cpus(),
         scrub_frame_phys,
         true,
+        effective_alloc_class(AllocClass::Kernel),
     ) {
         Ok(count) => count,
         Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned) => {
@@ -5312,6 +5568,7 @@ pub fn alloc_physical_pages_batch_best_effort(out: &mut [PhysFrame]) -> usize {
         cpu_local::max_cpus(),
         scrub_frame_phys,
         false,
+        AllocClass::User,
     ) {
         Ok(count) => count,
         Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned) => {
@@ -5321,15 +5578,26 @@ pub fn alloc_physical_pages_batch_best_effort(out: &mut [PhysFrame]) -> usize {
     }
 }
 
-/// Allocate one pre-zeroed order-0 frame without blocking (safe in `#PF` context).
+/// Allocate one pre-zeroed order-0 frame without blocking (safe in `#PF` context)
+/// under [`AllocClass::User`] watermark enforcement.
 ///
 /// Hits this CPU's pre-zeroed PCP magazine with zero buddy-lock contention and
-/// zero memset; refills a batch via `buddy.try_lock()` on miss.
+/// zero memset; refills directly via `buddy.try_lock()` on miss. Refuses with
+/// `Err(AllocError::Exhausted)` once free pages drop to or below `min_pages`.
 pub fn try_alloc_zeroed_order0_nonblocking() -> Result<PhysFrame, AllocError> {
+    try_alloc_zeroed_order0_nonblocking_with_class(AllocClass::User)
+}
+
+/// Allocate one pre-zeroed order-0 frame without blocking using an explicit
+/// [`AllocClass`] watermark policy.
+pub fn try_alloc_zeroed_order0_nonblocking_with_class(
+    class: AllocClass,
+) -> Result<PhysFrame, AllocError> {
     GLOBAL_BUDDY.try_alloc_zeroed_order0_nonblocking_with(
         current_pcp_cpu_id(),
         cpu_local::max_cpus(),
         scrub_frame_phys,
+        effective_alloc_class(class),
     )
 }
 
@@ -5358,6 +5626,7 @@ pub fn numa_node_page_counts(node: u16) -> (usize, usize) {
 /// Allocate one pre-zeroed order-0 frame strictly on NUMA `node` (blocking; drains
 /// PCP magazines once on exhaustion before failing). Used by NUMA page migration.
 pub fn alloc_zeroed_order0_on_node_blocking(node: u16) -> Result<PhysFrame, AllocError> {
+    let class = effective_alloc_class(AllocClass::Kernel);
     if crate::numa::online_nodes_mask() == 1 {
         if node != 0 {
             return Err(AllocError::Exhausted);
@@ -5368,6 +5637,7 @@ pub fn alloc_zeroed_order0_on_node_blocking(node: u16) -> Result<PhysFrame, Allo
             scrub_frame_phys,
             true,
             false,
+            class,
         );
     }
     GLOBAL_BUDDY.try_alloc_zeroed_order0_on_node_with(
@@ -5375,6 +5645,7 @@ pub fn alloc_zeroed_order0_on_node_blocking(node: u16) -> Result<PhysFrame, Allo
         cpu_local::max_cpus(),
         node,
         false,
+        class,
         scrub_frame_phys,
     )
 }
@@ -5423,6 +5694,7 @@ pub fn try_alloc_zeroed_order0_numa_nonblocking(
             cpu_limit,
             target_node,
             true,
+            AllocClass::User,
             scrub_frame_phys,
         ) {
             Ok(frame) => {
@@ -5448,6 +5720,7 @@ pub fn alloc_2m_huge_frame_as_order0() -> Result<PhysFrame, AllocError> {
     GLOBAL_BUDDY.try_alloc_2m_huge_as_order0_with(
         cpu_local::max_cpus(),
         true,
+        AllocClass::User,
         scrub_2m_huge_frame_phys,
     )
 }
@@ -5545,7 +5818,8 @@ pub fn alloc_order0_frame_excluding_range_on_node(
 /// Returns `Err(AllocError::Busy)` if the buddy lock is contended and
 /// `Err(AllocError::Exhausted)` if no contiguous 2 MiB span is available.
 pub fn try_alloc_2m_huge_frame_as_order0_nonblocking() -> Result<PhysFrame, AllocError> {
-    GLOBAL_BUDDY.try_alloc_2m_huge_as_order0_nonblocking_with(scrub_2m_huge_frame_phys)
+    GLOBAL_BUDDY
+        .try_alloc_2m_huge_as_order0_nonblocking_with(AllocClass::User, scrub_2m_huge_frame_phys)
 }
 
 /// Return an untouched, still-zeroed order-0 frame obtained from
@@ -5590,6 +5864,14 @@ pub unsafe fn free_prezeroed_pages_batch(frames: &[PhysFrame]) {
 /// only for genuine free-space exhaustion (after draining all CPUs' PCP caches);
 /// invalid orders and poisoned metadata never masquerade as memory pressure.
 pub fn try_alloc_physical_pages(count: usize) -> Result<PhysFrame, AllocError> {
+    try_alloc_physical_pages_with_class(count, AllocClass::Kernel)
+}
+
+/// Fallible physical allocation with explicit [`AllocClass`] watermark policy.
+pub fn try_alloc_physical_pages_with_class(
+    count: usize,
+    class: AllocClass,
+) -> Result<PhysFrame, AllocError> {
     if count == 0 {
         return Err(AllocError::InvalidOrder);
     }
@@ -5601,16 +5883,19 @@ pub fn try_alloc_physical_pages(count: usize) -> Result<PhysFrame, AllocError> {
         return Err(AllocError::InvalidOrder);
     }
 
+    let eff = effective_alloc_class(class);
     if order == 0 {
-        return GLOBAL_BUDDY.try_alloc_order0_with(
+        return GLOBAL_BUDDY.try_alloc_order0_inner(
             current_pcp_cpu_id(),
             cpu_local::max_cpus(),
             scrub_frame_phys,
             true,
+            true,
+            eff,
         );
     }
 
-    GLOBAL_BUDDY.try_alloc_multi_with(order, pages_needed, cpu_local::max_cpus(), true)
+    GLOBAL_BUDDY.try_alloc_multi_with(order, pages_needed, cpu_local::max_cpus(), true, eff)
 }
 
 /// Explicit sleeping-context variant. The caller has released all spin
@@ -5636,6 +5921,7 @@ pub fn try_alloc_order0_nonblocking() -> Result<PhysFrame, AllocError> {
         current_pcp_cpu_id(),
         cpu_local::max_cpus(),
         scrub_frame_phys,
+        AllocClass::User,
     )
 }
 
@@ -6218,7 +6504,7 @@ mod tests {
         // frames dirty `PAGE_FREE`); subsequent order-0 refill MUST scrub those
         // dirty frames again.
         let dirty_block = pool
-            .try_alloc_multi_with(1, 2, 4, false)
+            .try_alloc_multi_with(1, 2, 4, false, AllocClass::Kernel)
             .expect("order-1 alloc");
         pool.try_free_multi_with(dirty_block, 1, |_| 0)
             .expect("order-1 dirty free");
@@ -6243,7 +6529,7 @@ mod tests {
     fn pcp_rejects_partial_free_of_higher_order_block() {
         let pool = make_test_pool(0x4200_0000, 2 * 1024 * 1024, &[]);
         let frame = pool
-            .try_alloc_multi_with(3, 8, 4, false)
+            .try_alloc_multi_with(3, 8, 4, false, AllocClass::Kernel)
             .expect("order-3 alloc");
         let free_after_alloc = pool.stats().unwrap().free_pages;
 
@@ -6374,7 +6660,7 @@ mod tests {
         // CPU 0 requests an order-2 (4 contiguous pages) block: must drain
         // CPU 1's PCP, coalesce in buddy, and succeed instead of Exhausted.
         let block = pool
-            .try_alloc_multi_with(2, 4, 4, false)
+            .try_alloc_multi_with(2, 4, 4, false, AllocClass::Kernel)
             .expect("cross-CPU PCP drain must satisfy higher-order alloc");
         assert_eq!(pool.pcp_stats().cross_cpu_drains, 1);
         assert_eq!(pool.stats().unwrap().free_pages, 12);
@@ -6415,7 +6701,9 @@ mod tests {
                     held[slot] = Some(f);
 
                     if iter % 64 == 0 {
-                        if let Ok(multi) = p.try_alloc_multi_with(2, 4, threads, false) {
+                        if let Ok(multi) =
+                            p.try_alloc_multi_with(2, 4, threads, false, AllocClass::Kernel)
+                        {
                             p.try_free_multi_with(multi, 2, |_| 0)
                                 .expect("concurrent order-2 free");
                         }
@@ -6524,6 +6812,7 @@ mod tests {
                     scrubbed.fetch_add(1, Ordering::Relaxed);
                 },
                 false,
+                AllocClass::Kernel,
             )
             .expect("batch alloc frames");
         assert_eq!(got, BATCH);
@@ -6561,6 +6850,7 @@ mod tests {
                     second_scrubs.fetch_add(1, Ordering::Relaxed);
                 },
                 false,
+                AllocClass::Kernel,
             )
             .expect("second batch alloc frames");
         assert_eq!(got2, BATCH - 1);
@@ -6612,7 +6902,7 @@ mod tests {
 
         // Constrained allocation below 4 GiB draws strictly from low zone.
         let low_frame = pool
-            .try_alloc_below_with(0, high_base, 4)
+            .try_alloc_below_with(0, high_base, 4, AllocClass::Kernel)
             .expect("low-zone constrained alloc");
         let low_addr = low_frame.start_address().as_u64();
         assert!(
@@ -6978,6 +7268,7 @@ mod tests {
                     &node1_ranges,
                     false,
                     true,
+                    AllocClass::User,
                     |_| {},
                 )
                 .expect("alloc node 1 frame");
@@ -6991,6 +7282,7 @@ mod tests {
                 &node1_ranges,
                 false,
                 true,
+                AllocClass::User,
                 |_| {}
             ),
             Err(AllocError::Exhausted)
@@ -7005,6 +7297,7 @@ mod tests {
                 &node0_ranges,
                 false,
                 true,
+                AllocClass::User,
                 |_| {},
             )
             .expect("alloc node 0 frame");
@@ -7018,7 +7311,16 @@ mod tests {
         // A memoryless node 0 on a multi-node topology (empty ranges, allow_uma_wildcard=false)
         // must fail closed with Exhausted even while PCP and buddy hold frames from other nodes.
         assert!(matches!(
-            pool.try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 0, &[], false, true, |_| {}),
+            pool.try_alloc_zeroed_order0_for_node_ranges_with(
+                0,
+                4,
+                0,
+                &[],
+                false,
+                true,
+                AllocClass::User,
+                |_| {}
+            ),
             Err(AllocError::Exhausted)
         ));
 
@@ -7031,6 +7333,7 @@ mod tests {
                 &node1_ranges,
                 false,
                 true,
+                AllocClass::User,
                 |_| {},
             )
             .expect("recover buried local PCP frame on node 1");
@@ -7047,6 +7350,7 @@ mod tests {
                 &node1_ranges,
                 false,
                 true,
+                AllocClass::User,
                 |_| {},
             )
             .expect("recover remote CPU 2 PCP frame on node 1");
@@ -7061,6 +7365,7 @@ mod tests {
                 &node1_ranges,
                 false,
                 true,
+                AllocClass::User,
                 |_| {}
             ),
             Err(AllocError::Exhausted)
@@ -7123,5 +7428,119 @@ mod tests {
         assert_eq!(scan.candidate_count, 1);
         // Block 0 must bail on page 0 (1 inspected page) rather than scanning all 512 pages.
         assert_eq!(scan.scanned_pages, 1 + HUGE_PAGE_2M_PAGES);
+    }
+
+    #[test]
+    fn min_watermark_reserve_enforces_user_kernel_and_emergency_classes() {
+        // 512 pages (2 MiB): ZoneWatermarks::min_pages = 32, Kernel floor = 16, Emergency = 0.
+        const POOL_PAGES: usize = 512;
+        let pool = make_test_pool(0x6000_0000, POOL_PAGES * PAGE_SIZE, &[]);
+        let min_pages = pool.min_watermark_pages();
+        assert_eq!(min_pages, 32);
+        let kernel_floor = AllocClass::Kernel.reserve_pages(min_pages);
+        assert_eq!(kernel_floor, 16);
+
+        // Drain User allocations down to exactly `min_pages` free frames.
+        let mut held = Vec::new();
+        let target_user_allocs = POOL_PAGES - min_pages;
+        for _ in 0..target_user_allocs {
+            let f = pool
+                .try_alloc_zeroed_order0_nonblocking_with(0, 4, |_| {}, AllocClass::User)
+                .expect("user alloc above min_pages must succeed");
+            held.push(f);
+        }
+        assert_eq!(pool.stats().unwrap().free_pages, min_pages);
+
+        // Even if some of those `min_pages` free frames sit in CPU 0's PCP
+        // magazine (fast-path candidate), User must NOT dip below `min_pages`.
+        let bounce = held.pop().unwrap();
+        pool.try_free_order0_with(bounce, 0, |_| 0, |_| {})
+            .expect("park one frame in CPU 0 PCP");
+        assert_eq!(pool.stats().unwrap().free_pages, min_pages + 1);
+        let re_taken = pool
+            .try_alloc_zeroed_order0_nonblocking_with(0, 4, |_| {}, AllocClass::User)
+            .expect("user alloc at min_pages + 1 must succeed");
+        held.push(re_taken);
+        assert_eq!(pool.stats().unwrap().free_pages, min_pages);
+
+        // At `free_pages == min_pages`, EVERY User allocation path must fail closed.
+        assert_eq!(
+            pool.try_alloc_zeroed_order0_nonblocking_with(0, 4, |_| {}, AllocClass::User),
+            Err(AllocError::Exhausted)
+        );
+        assert_eq!(
+            pool.try_alloc_order0_nonblocking_with(0, 4, |_| {}, AllocClass::User),
+            Err(AllocError::Exhausted)
+        );
+        assert_eq!(
+            pool.try_alloc_order0_inner(0, 4, |_| {}, false, false, AllocClass::User),
+            Err(AllocError::Exhausted)
+        );
+        assert_eq!(
+            pool.try_alloc_multi_with(1, 2, 4, false, AllocClass::User),
+            Err(AllocError::Exhausted)
+        );
+        let mut user_batch = [PhysFrame::containing_address(PhysAddr::new(0)); 4];
+        assert_eq!(
+            pool.try_alloc_order0_batch_with(
+                &mut user_batch,
+                0,
+                4,
+                |_| {},
+                false,
+                AllocClass::User,
+            ),
+            Ok(0)
+        );
+        assert_eq!(pool.stats().unwrap().free_pages, min_pages);
+
+        // At `free_pages == min_pages`, Kernel allocations MUST succeed down to `min_pages / 2`.
+        let k_one = pool
+            .try_alloc_order0_inner(0, 4, |_| {}, false, false, AllocClass::Kernel)
+            .expect("kernel order-0 at min_pages must succeed");
+        held.push(k_one);
+        assert_eq!(pool.stats().unwrap().free_pages, min_pages - 1);
+
+        let mut k_batch = [PhysFrame::containing_address(PhysAddr::new(0)); 32];
+        let k_got = pool
+            .try_alloc_order0_batch_with(&mut k_batch, 0, 4, |_| {}, false, AllocClass::Kernel)
+            .expect("kernel batch must stop cleanly at min_pages / 2");
+        assert_eq!(k_got, (min_pages - 1) - kernel_floor);
+        held.extend_from_slice(&k_batch[..k_got]);
+        assert_eq!(pool.stats().unwrap().free_pages, kernel_floor);
+
+        // At `free_pages == min_pages / 2`, Kernel allocations must fail closed
+        // to preserve the bottom half exclusively for Emergency contexts.
+        assert_eq!(
+            pool.try_alloc_order0_inner(0, 4, |_| {}, false, false, AllocClass::Kernel),
+            Err(AllocError::Exhausted)
+        );
+        assert_eq!(
+            pool.try_alloc_multi_with(1, 2, 4, false, AllocClass::Kernel),
+            Err(AllocError::Exhausted)
+        );
+        assert_eq!(pool.stats().unwrap().free_pages, kernel_floor);
+
+        // Emergency allocations (OOM victims, reclaim, writeback) draw down to 0.
+        for _ in 0..kernel_floor {
+            let e = pool
+                .try_alloc_order0_inner(0, 4, |_| {}, false, false, AllocClass::Emergency)
+                .expect("emergency alloc below min_pages / 2 must succeed");
+            held.push(e);
+        }
+        assert_eq!(pool.stats().unwrap().free_pages, 0);
+        assert_eq!(
+            pool.try_alloc_order0_inner(0, 4, |_| {}, false, false, AllocClass::Emergency),
+            Err(AllocError::Exhausted)
+        );
+
+        // Free everything and verify exact conservation and clean metadata.
+        pool.free_order0_batch_with(&held, 0, |_| 0, |_| {});
+        pool.drain_all_pcp(4);
+        assert_eq!(pool.stats().unwrap().free_pages, POOL_PAGES);
+        assert_eq!(
+            pool.buddy.lock().as_ref().unwrap().validate_metadata(),
+            Ok(())
+        );
     }
 }

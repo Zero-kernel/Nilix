@@ -34834,12 +34834,38 @@ pub fn oom_timestamp() -> u64 {
     time::current_timestamp_ms()
 }
 
+/// Lock-free / try-lock predicate returning `true` iff the current task is an
+/// emergency memory-freeing context (`kswapd0`, `bdi-flush`, or a dying OOM
+/// victim with `pending_kill` / `teardown_claimed`) permitted to dip below
+/// `min_pages / 2` (`#455 mm-alloc-cache-3`).
+pub fn current_task_is_emergency_alloc() -> bool {
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    if crate::kswapd::is_kswapd_pid(pid)
+        || crate::bdi_flush::is_bdi_flush_pid(pid)
+        || is_pending_irq_kill(pid)
+    {
+        return true;
+    }
+    try_with_process_ref(pid, |arc| {
+        arc.try_lock().is_some_and(|p| {
+            p.pending_kill.load(Ordering::Acquire)
+                || p.teardown_claimed.load(Ordering::Acquire)
+                || p.thread_group.is_oom_killed()
+        })
+    })
+    .flatten()
+    .unwrap_or(false)
+}
+
 /// 注册 OOM killer 回调
 ///
 /// 在内核初始化时调用，将进程管理函数注册到 OOM killer
 pub fn register_oom_callbacks() {
     mm::register_oom_callbacks(oom_snapshot, oom_kill, oom_timestamp);
     mm::register_oom_cache_reclaim_callback(crate::kstack_flush::reclaim_cached_kstack_pages);
+    mm::register_emergency_alloc_hook(current_task_is_emergency_alloc);
     klog!(Info, "  OOM killer callbacks registered");
 }
 

@@ -997,8 +997,14 @@ impl Inode for ProcSelfSymlink {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
-        // Use namespace-local PID for symlink target display.
-        let target = format!("{}", self.display_pid());
+        // Compute namespace-local PID symlink length on the stack without heap
+        // allocation so `stat(/proc/self)` is infallible under memory pressure.
+        let mut pid = self.display_pid();
+        let mut size = 1u64;
+        while pid >= 10 {
+            pid /= 10;
+            size += 1;
+        }
         Ok(Stat {
             dev: self.fs_id,
             ino: 2,
@@ -1007,7 +1013,7 @@ impl Inode for ProcSelfSymlink {
             uid: 0,
             gid: 0,
             rdev: 0,
-            size: target.len() as u64,
+            size,
             blksize: 4096,
             blocks: 0,
             atime: TimeSpec::now(),

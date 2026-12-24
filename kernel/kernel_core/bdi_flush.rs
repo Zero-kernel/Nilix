@@ -35,6 +35,7 @@ const BALANCE_DIRTY_MAX_ITERS: usize = 16;
 
 static BDI_FLUSH_WAITQ: Once<net::WaitQueue> = Once::new();
 static BDI_FLUSH_HANDLE: Mutex<Option<KthreadHandle>> = Mutex::new(None);
+static BDI_FLUSH_PID: AtomicUsize = AtomicUsize::new(0);
 static BDI_FLUSH_RUNNING: AtomicBool = AtomicBool::new(false);
 static BDI_FLUSH_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static BDI_FLUSH_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -82,6 +83,13 @@ pub const fn bdi_flush_sleep_interval_ns(writeback_centisecs: u64) -> u64 {
 #[inline]
 pub fn is_bdi_flush_running() -> bool {
     BDI_FLUSH_RUNNING.load(Ordering::Acquire)
+}
+
+/// Return `true` iff `pid` is the active `bdi-flush` background writeback thread.
+#[inline]
+pub fn is_bdi_flush_pid(pid: ProcessId) -> bool {
+    let flush_pid = BDI_FLUSH_PID.load(Ordering::Acquire);
+    flush_pid != 0 && flush_pid == pid
 }
 
 /// Snapshot `bdi-flush` and dirty-throttling statistics.
@@ -352,6 +360,7 @@ pub fn init_bdi_flush() -> Result<ProcessId, KthreadError> {
         .wrapping_add(1);
     let handle = kthread_run("bdi-flush", bdi_flush_thread_fn, gen)?;
     let pid = handle.pid();
+    BDI_FLUSH_PID.store(pid, Ordering::Release);
     *slot = Some(handle);
     Ok(pid)
 }
@@ -362,6 +371,7 @@ pub fn stop_bdi_flush() -> Result<i32, KthreadError> {
     let Some(handle) = handle else {
         return Err(KthreadError::NotFound);
     };
+    BDI_FLUSH_PID.store(0, Ordering::Release);
     BDI_FLUSH_STOP_REQUESTED.store(true, Ordering::Release);
     wakeup_bdi_flush();
     kthread_stop(handle)
