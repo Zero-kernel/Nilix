@@ -87,6 +87,12 @@ pub(crate) fn configure_for_scale(scale: usize) {
     ADMISSION_SCALE.store(clamped, Ordering::Release);
 }
 
+#[cfg(feature = "host_harness")]
+pub fn set_scale_for_host_test(scale: usize) {
+    configure_for_scale(scale);
+    publish();
+}
+
 /// Ownership classes for runtime heap reservations.
 ///
 /// Per-class ceilings prevent one object family from consuming the complete
