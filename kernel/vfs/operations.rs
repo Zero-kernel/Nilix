@@ -6059,6 +6059,7 @@ impl Vfs {
             .mount
             .fs
             .unlink(&parent.inode, leaf, victim_ino, must_dir, &mutation)?;
+        crate::manager::evict_exported_file_handle_on_unlink(parent.mount.fs.fs_id(), victim_ino);
         invalidate_exec_image_cache_ino(victim_ino);
         if !self.exec_handles.read().is_empty() {
             self.notify_exec_handles_unlinked(&parent, leaf);
@@ -8457,6 +8458,7 @@ impl Vfs {
                         must_dir,
                         &mutation,
                     )?;
+                    crate::manager::evict_exported_file_handle_on_unlink(fs_id, victim_ino);
                     topology::notify_unlocked_mutation();
                     invalidate_exec_image_cache_ino(victim_ino);
                     self.notify_exec_handles_unlinked(&parent, &name);
@@ -8559,6 +8561,10 @@ impl Vfs {
                 must_dir,
                 &mutation,
             )?;
+            crate::manager::evict_exported_file_handle_on_unlink(
+                current.mount.fs.fs_id(),
+                victim_ino,
+            );
             invalidate_exec_image_cache_ino(victim_ino);
             self.notify_exec_handles_unlinked(&current, &current_name);
             drop(view);
@@ -12143,6 +12149,7 @@ impl Vfs {
                         must_dir,
                         &mutation,
                     )?;
+                    crate::manager::evict_exported_file_handle_on_unlink(fs_id, victim_ino);
                     topology::notify_unlocked_mutation();
                     invalidate_exec_image_cache_ino(victim_ino);
                     self.notify_exec_handles_unlinked(&parent, &name);
@@ -12240,6 +12247,10 @@ impl Vfs {
                 must_dir,
                 &mutation,
             )?;
+            crate::manager::evict_exported_file_handle_on_unlink(
+                current.mount.fs.fs_id(),
+                victim_ino,
+            );
             invalidate_exec_image_cache_ino(victim_ino);
             self.notify_exec_handles_unlinked(&current, &current_name);
             drop(view);

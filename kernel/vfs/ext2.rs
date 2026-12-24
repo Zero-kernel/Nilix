@@ -19437,19 +19437,27 @@ impl FileSystem for Ext2Fs {
                 if let Some((mount_gen, live_gen)) = existing_live {
                     Some(Ok((on_disk_gen, mount_gen, live_gen)))
                 } else {
-                    if map.contains_key(&ext2.ino) {
+                    let insert_res = if map.contains_key(&ext2.ino) {
                         evicted_dead = map.remove(&ext2.ino);
+                        map.try_insert(ext2.ino, Arc::downgrade(&candidate_live))
+                            .map_err(|_| FsError::NoMem)
                     } else if map.len() >= MAX_EXT2_EXPORTED_INOS {
                         let dead_key = map
                             .iter()
                             .find_map(|(&k, w)| (w.strong_count() == 0).then_some(k));
                         if let Some(k) = dead_key {
                             evicted_dead = map.remove(&k);
+                            map.try_insert(ext2.ino, Arc::downgrade(&candidate_live))
+                                .map_err(|_| FsError::NoMem)
+                        } else {
+                            // Strictly enforce the 16384 bound when every tracked
+                            // generation is still referenced by a live handle.
+                            Err(FsError::NoMem)
                         }
-                    }
-                    let insert_res = map
-                        .try_insert(ext2.ino, Arc::downgrade(&candidate_live))
-                        .map_err(|_| FsError::NoMem);
+                    } else {
+                        map.try_insert(ext2.ino, Arc::downgrade(&candidate_live))
+                            .map_err(|_| FsError::NoMem)
+                    };
                     match insert_res {
                         Ok(_) => {
                             self.has_exported_handles.store(true, Ordering::Release);

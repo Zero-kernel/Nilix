@@ -146,10 +146,6 @@ impl FileSystem for HugeTlbFs {
         true
     }
 
-    fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
-        true
-    }
-
     fn root_inode(&self) -> Arc<dyn Inode> {
         self.root.clone()
     }
