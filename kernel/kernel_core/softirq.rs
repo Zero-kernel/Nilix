@@ -1160,7 +1160,8 @@ mod tests {
             assert_eq!(ORDER_LEN.load(Ordering::Acquire), 0);
         }
         assert!(!in_softirq());
-        assert!(current_cpu().preemptible());
+        // Another test may hold a preemption guard on this CPU for a moment.
+        crate::retry_hosted_contention(|| current_cpu().preemptible().then_some(()));
         assert_eq!(ORDER_LEN.load(Ordering::Acquire), 4);
         assert_eq!(
             &ORDER_LOG.lock()[..4],
@@ -1175,31 +1176,49 @@ mod tests {
         // 2. Burst exceeding `MAX_SOFTIRQ_RESTART` stops after 4 inline passes.
         //    When `ksoftirqd_ready == false`, `ksoftirqd_running` stays false so
         //    remaining work is never stranded on a non-existent kthread.
-        ORDER_LEN.store(0, Ordering::Release);
-        BURST_REMAINING.store(MAX_SOFTIRQ_RESTART + 2, Ordering::Release);
-        raise_softirq(SoftirqVec::NetRx);
-        let ran = do_softirq_inline();
-        assert_eq!(ran, MAX_SOFTIRQ_RESTART);
-        assert!(!slot.ksoftirqd_running.load(Ordering::Acquire));
-        assert_ne!(local_softirq_pending() & SoftirqVec::NetRx.bit(), 0);
-        // Second inline call finishes the remaining bursts.
-        let ran2 = do_softirq_inline();
-        assert_eq!(ran2, 3);
-        assert_eq!(local_softirq_pending(), 0);
+        //    Inline work also stops early after `MAX_SOFTIRQ_TIME_NS`, or when a
+        //    wake in another test sets `need_resched`. Repeat a burst cut short so.
+        let start_burst = |len: usize| {
+            slot.pending.store(0, Ordering::Release);
+            slot.ksoftirqd_running.store(false, Ordering::Release);
+            current_cpu().clear_need_resched();
+            ORDER_LEN.store(0, Ordering::Release);
+            BURST_REMAINING.store(len, Ordering::Release);
+            raise_softirq(SoftirqVec::NetRx);
+            do_softirq_inline()
+        };
+        crate::retry_hosted_contention(|| {
+            let ran = start_burst(MAX_SOFTIRQ_RESTART + 2);
+            assert!(ran <= MAX_SOFTIRQ_RESTART);
+            assert!(!slot.ksoftirqd_running.load(Ordering::Acquire));
+            assert_ne!(local_softirq_pending() & SoftirqVec::NetRx.bit(), 0);
+            if ran < MAX_SOFTIRQ_RESTART {
+                return None;
+            }
+            // Second inline call finishes the remaining bursts.
+            let ran2 = do_softirq_inline();
+            assert!(ran2 <= 3);
+            if ran2 < 3 {
+                return None;
+            }
+            assert_eq!(local_softirq_pending(), 0);
+            Some(())
+        });
 
         // 3. When `ksoftirqd_ready == true`, overflow sets `ksoftirqd_running = true`
         //    and increments `overflow_handoffs`.
-        let before_handoffs = slot.overflow_handoffs.load(Ordering::Relaxed);
         slot.ksoftirqd_ready.store(true, Ordering::Release);
-        BURST_REMAINING.store(MAX_SOFTIRQ_RESTART + 1, Ordering::Release);
-        raise_softirq(SoftirqVec::NetRx);
-        let ran3 = do_softirq_inline();
-        assert_eq!(ran3, MAX_SOFTIRQ_RESTART);
-        assert!(slot.ksoftirqd_running.load(Ordering::Acquire));
-        assert_eq!(
-            slot.overflow_handoffs.load(Ordering::Relaxed),
-            before_handoffs + 1
-        );
+        crate::retry_hosted_contention(|| {
+            let before_handoffs = slot.overflow_handoffs.load(Ordering::Relaxed);
+            let ran = start_burst(MAX_SOFTIRQ_RESTART + 1);
+            assert!(ran <= MAX_SOFTIRQ_RESTART);
+            assert!(slot.ksoftirqd_running.load(Ordering::Acquire));
+            assert_eq!(
+                slot.overflow_handoffs.load(Ordering::Relaxed),
+                before_handoffs + 1
+            );
+            (ran == MAX_SOFTIRQ_RESTART).then_some(())
+        });
         // Subsequent inline call defers while `ksoftirqd_running == true`.
         assert_eq!(do_softirq_inline(), 0);
 

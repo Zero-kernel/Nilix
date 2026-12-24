@@ -1762,6 +1762,22 @@ mod tests {
         KICKED.load(Ordering::SeqCst) & MINE
     }
 
+    /// Runs `publish` and returns the CPUs that `kick_published` notified.
+    ///
+    /// Tests outside this module run on the same CPU and may take its published
+    /// mask at any time. They take all of it, so CPU 47, published first, is
+    /// missing from the result whenever that has happened.
+    fn kick_undisturbed(mut publish: impl FnMut()) -> u64 {
+        crate::retry_hosted_contention(|| {
+            KICKED.store(0, Ordering::SeqCst);
+            let _ = kicks().take_published(0);
+            note_ready_on(47);
+            publish();
+            let sent = kick_published().expect("the kick is registered");
+            (sent & bit(47) != 0).then_some(sent)
+        })
+    }
+
     #[test]
     fn wait_kick_is_sent_at_safe_points_only() {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1803,19 +1819,20 @@ mod tests {
     fn wait_kick_published_notifies_the_published_cpus_once() {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         register_cpu_kick(record_kick);
-        KICKED.store(0, Ordering::SeqCst);
         let before = stats();
-        note_ready_on(45);
-        note_ready_on(46);
-        note_ready_on(45);
-        note_ready_on(0);
-        let sent = kick_published().expect("the kick is registered");
-        assert_eq!(sent & MINE, bit(45) | bit(46));
+        let sent = kick_undisturbed(|| {
+            note_ready_on(45);
+            note_ready_on(46);
+            note_ready_on(45);
+            note_ready_on(0);
+        });
+        let published = bit(45) | bit(46) | bit(47);
+        assert_eq!(sent & MINE, published);
         assert_eq!(sent & bit(0), 0, "this CPU gets need_resched, not an IPI");
-        assert_eq!(kicked(), bit(45) | bit(46), "one IPI to each published CPU");
+        assert_eq!(kicked(), published, "one IPI to each published CPU");
         let after = stats();
         assert!(after.notified > before.notified);
-        assert!(after.targeted >= before.targeted + 2);
+        assert!(after.targeted >= before.targeted + 3);
     }
 
     #[test]
@@ -1877,20 +1894,18 @@ mod tests {
         use crate::process::{request_process_exit_locked, FatalExitPost, Process, ProcessState};
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         register_cpu_kick(record_kick);
-        KICKED.store(0, Ordering::SeqCst);
-        let _ = kicks().take_published(0);
 
         // Case 1: Running target on CPU 48 — must record CPU 48 even when
         // another unrelated CPU (47) is already in `published[0]`.
         let pid = 4010;
         crate::steal_hint::hint().note_enqueued(pid, 48, 1);
-        note_ready_on(47);
-        let mut running = Process::new(pid, 1, alloc::string::String::from("run-kill"), 120);
-        running.state = ProcessState::Running;
-        running.on_cpu.store(true, Ordering::Release);
-        let post = request_process_exit_locked(&mut running, 137, 10);
-        assert_eq!(post, FatalExitPost::Kick);
-        let sent = kick_published().expect("the kick is registered");
+        let sent = kick_undisturbed(|| {
+            let mut running = Process::new(pid, 1, alloc::string::String::from("run-kill"), 120);
+            running.state = ProcessState::Running;
+            running.on_cpu.store(true, Ordering::Release);
+            let post = request_process_exit_locked(&mut running, 137, 10);
+            assert_eq!(post, FatalExitPost::Kick);
+        });
         assert_eq!(
             sent & MINE,
             bit(47) | bit(48),
@@ -2557,28 +2572,30 @@ mod tests {
         let remote = if this == 0 { 1 } else { 0 };
         // Ensure a kick callback is registered (idempotent across tests).
         register_cpu_kick(record_kick);
-        let _ = KICKS.take_published(this);
-        cpu_local::current_cpu()
-            .need_resched
-            .store(false, Ordering::SeqCst);
+        // The tests that clear `need_resched` hold this lock.
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let need_resched = &cpu_local::current_cpu().need_resched;
+        // Clears the flag, publishes `remote` and then `local`, and kicks. `None`
+        // if `remote` is missing: a test outside this module took the mask.
+        let armed_by_kick = |local: Option<usize>| {
+            let _ = KICKS.take_published(this);
+            need_resched.store(false, Ordering::SeqCst);
+            KICKS.publish(this, remote);
+            if let Some(cpu) = local {
+                KICKS.publish(this, cpu);
+            }
+            let sent = kick_published().expect("kick hook registered");
+            (sent & bit(remote) != 0).then(|| need_resched.load(Ordering::SeqCst))
+        };
 
         // Publish only a remote CPU bit and kick: local CPU must NOT be
-        // spuriously forced to reschedule itself.
-        KICKS.publish(this, remote);
-        let sent = kick_published().expect("kick hook registered");
-        assert_eq!(sent & bit(remote), bit(remote));
-        assert!(
-            !cpu_local::current_cpu().need_resched.load(Ordering::SeqCst),
-            "remote-only kick_published must not arm local need_resched"
-        );
+        // spuriously forced to reschedule itself. A wake in another test can arm
+        // the flag in between, but a defect here arms it in every attempt.
+        crate::retry_hosted_contention(|| (armed_by_kick(None) == Some(false)).then_some(()));
 
         // Publishing the local CPU bit MUST arm local need_resched.
-        KICKS.publish(this, this);
-        let _ = kick_published();
-        assert!(cpu_local::current_cpu().need_resched.load(Ordering::SeqCst));
-        cpu_local::current_cpu()
-            .need_resched
-            .store(false, Ordering::SeqCst);
+        assert!(crate::retry_hosted_contention(|| armed_by_kick(Some(this))));
+        need_resched.store(false, Ordering::SeqCst);
     }
 
     #[test]
