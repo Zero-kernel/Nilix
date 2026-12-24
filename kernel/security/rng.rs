@@ -802,11 +802,12 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
                 rng.fill_bytes(&mut out[offset..end]);
             } else {
                 // Interim VM-clone defence: mix a fresh health-checked hardware
-                // word into EVERY chunk (failing closed on hardware exhaustion)
-                // so cross-CPU migration between chunks or restored snapshots
-                // can never serve identical pre-snapshot CSPRNG output.
+                // word into EVERY chunk. Fail closed when no healthy hardware
+                // source remains; if a validated source only experienced a
+                // transient CF=0 miss, let the already-seeded CSPRNG continue
+                // without degrading boot KASLR/canary/kptr initialization.
                 let fresh_word = draw_fresh_hw_word()?;
-                rng.fill_bytes_with_fresh_word(&mut out[offset..end], Some(fresh_word));
+                rng.fill_bytes_with_fresh_word(&mut out[offset..end], fresh_word);
                 rng.note_tsc(now_tsc);
             }
             Ok(())
@@ -867,7 +868,7 @@ pub fn try_fill_random(out: &mut [u8]) -> Result<(), RngError> {
                             Ok(w) => w,
                             Err(err) => return TryStatus::Err(err),
                         };
-                        rng.fill_bytes_with_fresh_word(out, Some(fresh_word));
+                        rng.fill_bytes_with_fresh_word(out, fresh_word);
                         rng.note_tsc(now_tsc);
                     }
                     return TryStatus::Filled;
@@ -1070,12 +1071,15 @@ fn accept_per_cpu_raw_word(is_rdseed: bool, word: u64) -> RawWordCheck {
 /// Draw one health-checked 64-bit hardware entropy word, preferring fast
 /// RDRAND for per-request mixing and falling back to RDSEED if RDRAND is
 /// unavailable or disabled. Clears any source that fails the continuous check.
-fn draw_fresh_hw_word() -> Result<u64, RngError> {
+/// Returns `Ok(None)` only when a validated hardware source remains healthy
+/// after a transient CF=0 miss; returns `Err(InsufficientEntropy)` once no
+/// healthy hardware source remains.
+fn draw_fresh_hw_word() -> Result<Option<u64>, RngError> {
     with_rng_irqs_disabled(|| {
         if matches!(ensure_current_cpu_hw_source_validated(false), Ok(true)) {
             if let Ok(w) = rdrand64() {
                 match accept_per_cpu_raw_word(false, w) {
-                    RawWordCheck::Accepted => return Ok(w),
+                    RawWordCheck::Accepted => return Ok(Some(w)),
                     RawWordCheck::Stuck => {
                         disable_hw_source(HW_RNG_CAP_RDRAND);
                     }
@@ -1086,7 +1090,7 @@ fn draw_fresh_hw_word() -> Result<u64, RngError> {
         if matches!(ensure_current_cpu_hw_source_validated(true), Ok(true)) {
             if let Ok(w) = rdseed64() {
                 match accept_per_cpu_raw_word(true, w) {
-                    RawWordCheck::Accepted => return Ok(w),
+                    RawWordCheck::Accepted => return Ok(Some(w)),
                     RawWordCheck::Stuck => {
                         disable_hw_source(HW_RNG_CAP_RDSEED);
                     }
@@ -1094,7 +1098,11 @@ fn draw_fresh_hw_word() -> Result<u64, RngError> {
                 }
             }
         }
-        Err(RngError::InsufficientEntropy)
+        if has_healthy_hw_rng_source() {
+            Ok(None)
+        } else {
+            Err(RngError::InsufficientEntropy)
+        }
     })
 }
 
