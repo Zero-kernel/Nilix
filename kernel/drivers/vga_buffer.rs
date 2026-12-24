@@ -1960,11 +1960,21 @@ fn serial_emit_impl(stream: SerialStream, chunk: &[u8], abort_on_panic: bool) ->
             let incomplete_line = !chunk[..sync_sent].ends_with(b"\n");
             if acquire_ring_lock_under_uart(owner) {
                 if incomplete_line {
-                    SERIAL_OPEN_LINE.store(TRUNCATED_OPEN_LINE, Ordering::Release);
+                    let _ = SERIAL_OPEN_LINE.compare_exchange(
+                        id,
+                        TRUNCATED_OPEN_LINE,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
                 }
                 SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
             } else if incomplete_line {
-                SERIAL_OPEN_LINE.store(TRUNCATED_OPEN_LINE, Ordering::Release);
+                let _ = SERIAL_OPEN_LINE.compare_exchange(
+                    id,
+                    TRUNCATED_OPEN_LINE,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
             }
             SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
             irq_restore(irqs_enabled);
@@ -2206,19 +2216,28 @@ fn serial_emit_impl(stream: SerialStream, chunk: &[u8], abort_on_panic: bool) ->
                 SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
             } else {
                 // Another CPU started a panic claim while we held
-                // `SERIAL_UART_OWNER` and wrote to COM1. Publish the open-line
-                // state BEFORE releasing `SERIAL_UART_OWNER` so
-                // `claim_serial_for_panic` always observes an unterminated
-                // prefix and emits its separator newline.
-                if payload_written > 0 {
-                    let next_open = match chunk[..sync_sent].last() {
-                        Some(b'\n') => NO_OPEN_LINE,
-                        Some(_) => TRUNCATED_OPEN_LINE,
-                        None => NO_OPEN_LINE,
-                    };
-                    SERIAL_OPEN_LINE.store(next_open, Ordering::Release);
-                } else if need_nl && !newline_left {
-                    SERIAL_OPEN_LINE.store(NO_OPEN_LINE, Ordering::Release);
+                // `SERIAL_UART_OWNER` and wrote to COM1. If we emitted an
+                // unterminated prefix, ensure `SERIAL_OPEN_LINE` is non-closed
+                // BEFORE releasing `SERIAL_UART_OWNER` (without ever clearing
+                // an intervening async writer's queued open line to
+                // `NO_OPEN_LINE`).
+                if payload_written > 0 && !chunk[..sync_sent].ends_with(b"\n") {
+                    if SERIAL_OPEN_LINE
+                        .compare_exchange(
+                            NO_OPEN_LINE,
+                            TRUNCATED_OPEN_LINE,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        )
+                        .is_err()
+                    {
+                        let _ = SERIAL_OPEN_LINE.compare_exchange(
+                            id,
+                            TRUNCATED_OPEN_LINE,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
+                    }
                 }
                 SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
                 irq_restore(irqs_enabled);
