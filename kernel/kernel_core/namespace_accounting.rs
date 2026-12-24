@@ -1,5 +1,6 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use mm::{AdmittedMap, HeapClass};
 use spin::Mutex;
 
 /// Namespace types tracked by per-host-UID namespace quotas (`user.max_*_namespaces`).
@@ -28,12 +29,6 @@ pub const ROOT_NS_RESERVE: u32 = 512;
 /// Maximum valid value accepted by `/proc/sys/user/max_*_namespaces`.
 pub const MAX_SYSCTL_NS_PER_USER: u32 = 4096;
 
-/// Maximum distinct non-root host UIDs tracked simultaneously per namespace
-/// kind (4096 live namespaces of that kind + 4096 live user namespaces whose
-/// creators may appear as ancestor UIDs, making table exhaustion impossible
-/// while any global slot of that kind remains available).
-const MAX_TRACKED_UIDS_PER_KIND: usize = 8192;
-
 /// Maximum unique ancestor creator host UIDs charged on a single namespace
 /// creation (`MAX_USER_NS_LEVEL` = 32 ancestors + creator itself).
 const MAX_CHARGED_UIDS: usize = 33;
@@ -61,36 +56,23 @@ pub fn set_max_namespaces_per_user(kind: NamespaceKind, value: u32) -> Result<()
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct PerUidKindRow {
-    uid: u32,
-    count: u16,
-}
-
-impl PerUidKindRow {
-    const EMPTY: Self = Self { uid: 0, count: 0 };
-}
-
-/// Zero-heap, sorted per-host-UID namespace counter table for one `NamespaceKind`
-/// living in `.bss`.
+/// Dynamic, heap-admitted per-host-UID namespace counter table for one
+/// `NamespaceKind`. Entries are pruned immediately at zero and capacity is
+/// pre-reserved atomically before charging so historical ancestor UIDs can
+/// never trigger spurious fixed-table exhaustion.
 struct PerUidKindTable {
-    rows: [PerUidKindRow; MAX_TRACKED_UIDS_PER_KIND],
-    len: usize,
+    counts: AdmittedMap<u32, u16>,
 }
 
 impl PerUidKindTable {
     const fn new() -> Self {
         Self {
-            rows: [PerUidKindRow::EMPTY; MAX_TRACKED_UIDS_PER_KIND],
-            len: 0,
+            counts: AdmittedMap::new(HeapClass::CoreProcess),
         }
     }
 
     fn count_for(&self, uid: u32) -> u32 {
-        match self.rows[..self.len].binary_search_by_key(&uid, |r| r.uid) {
-            Ok(idx) => u32::from(self.rows[idx].count),
-            Err(_) => 0,
-        }
+        self.counts.get(&uid).copied().map(u32::from).unwrap_or(0)
     }
 
     fn try_charge(&mut self, uids: &[u32], limit: u32) -> Result<(), ()> {
@@ -102,31 +84,28 @@ impl PerUidKindTable {
         }
         let mut new_rows_needed = 0usize;
         for &uid in uids {
-            match self.rows[..self.len].binary_search_by_key(&uid, |r| r.uid) {
-                Ok(idx) => {
-                    let cur = u32::from(self.rows[idx].count);
+            match self.counts.get(&uid) {
+                Some(&cur) => {
+                    let cur = u32::from(cur);
                     if cur >= limit || cur >= u32::from(u16::MAX) {
                         return Err(());
                     }
                 }
-                Err(_) => {
+                None => {
                     new_rows_needed += 1;
                 }
             }
         }
-        if self.len.saturating_add(new_rows_needed) > MAX_TRACKED_UIDS_PER_KIND {
-            return Err(());
+        if new_rows_needed > 0 {
+            self.counts
+                .ensure_capacity_for(new_rows_needed)
+                .map_err(|_| ())?;
         }
         for &uid in uids {
-            match self.rows[..self.len].binary_search_by_key(&uid, |r| r.uid) {
-                Ok(idx) => {
-                    self.rows[idx].count += 1;
-                }
-                Err(ins) => {
-                    self.rows.copy_within(ins..self.len, ins + 1);
-                    self.rows[ins] = PerUidKindRow { uid, count: 1 };
-                    self.len += 1;
-                }
+            if let Some(cur) = self.counts.get_mut(&uid) {
+                *cur += 1;
+            } else {
+                let _ = self.counts.insert_unique_reserved(uid, 1);
             }
         }
         Ok(())
@@ -134,13 +113,14 @@ impl PerUidKindTable {
 
     fn release(&mut self, uids: &[u32]) {
         for &uid in uids {
-            if let Ok(idx) = self.rows[..self.len].binary_search_by_key(&uid, |r| r.uid) {
-                self.rows[idx].count = self.rows[idx].count.saturating_sub(1);
-                if self.rows[idx].count == 0 {
-                    self.rows.copy_within(idx + 1..self.len, idx);
-                    self.len -= 1;
-                    self.rows[self.len] = PerUidKindRow::EMPTY;
-                }
+            let remove = if let Some(cur) = self.counts.get_mut(&uid) {
+                *cur = cur.saturating_sub(1);
+                *cur == 0
+            } else {
+                false
+            };
+            if remove {
+                self.counts.remove(&uid);
             }
         }
     }
@@ -148,6 +128,25 @@ impl PerUidKindTable {
 
 static PER_UID_NS_COUNTS: [Mutex<PerUidKindTable>; NAMESPACE_KIND_COUNT] =
     [const { Mutex::new(PerUidKindTable::new()) }; NAMESPACE_KIND_COUNT];
+
+/// Resolve the current task's effective host UID consistently across all
+/// namespace creation paths (`CLONE_NEWUSER` and standalone namespace creation),
+/// matching Linux `current_ucounts()` (effective UID). Falls back to
+/// `mm::heap_admission::current_host_uid()` when no process context exists.
+pub(crate) fn current_effective_host_uid() -> u32 {
+    if let Some(pid) = crate::process::current_pid() {
+        if let Some(uid) = crate::process::with_process_ref(pid, |proc_arc| {
+            let proc = proc_arc.try_lock()?;
+            let creds = proc.try_credentials_read()?;
+            creds.host_effective_ids(&proc.user_ns).0
+        })
+        .flatten()
+        {
+            return uid;
+        }
+    }
+    mm::heap_admission::current_host_uid().unwrap_or(0)
+}
 
 /// Read the active live namespace count charged to host `uid` for `kind`.
 pub fn per_uid_namespace_count(uid: u32, kind: NamespaceKind) -> u32 {
@@ -212,13 +211,18 @@ impl NamespaceChargeSet {
         set
     }
 
-    /// Build the charge set from the current task's host real UID (used by
+    /// Build the charge set for a namespace owned by `owner_user_ns` created by
+    /// the current task, charging the current task's effective host UID plus
+    /// the creator of each non-root ancestor `UserNamespace`.
+    pub(crate) fn for_owner_user_ns(owner_user_ns: &crate::user_namespace::UserNamespace) -> Self {
+        Self::from_user_ns(owner_user_ns, current_effective_host_uid())
+    }
+
+    /// Build the charge set from the current task's effective host UID (used by
     /// legacy namespace constructors that do not take an explicit `UserNamespace`).
     pub(crate) fn for_current_task() -> Self {
         let mut set = Self::empty();
-        if let Some(uid) = mm::heap_admission::current_host_uid() {
-            set.push_uid(uid);
-        }
+        set.push_uid(current_effective_host_uid());
         set
     }
 

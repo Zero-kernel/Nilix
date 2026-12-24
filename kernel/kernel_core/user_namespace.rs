@@ -475,8 +475,7 @@ impl UserNamespace {
     /// * `MaxDepthExceeded` - Maximum nesting depth reached
     /// * `MaxNamespaces` - System-wide namespace limit reached
     pub fn new_child(parent: Arc<UserNamespace>) -> Result<Arc<Self>, UserNsError> {
-        let creator_host_uid = mm::heap_admission::current_host_uid().unwrap_or(0);
-        let charge_set = NamespaceChargeSet::from_user_ns(&parent, creator_host_uid);
+        let charge_set = NamespaceChargeSet::for_owner_user_ns(&parent);
         Self::new_child_with_owner_and_context(
             parent,
             None,
@@ -499,7 +498,9 @@ impl UserNamespace {
     ) -> Result<Arc<Self>, UserNsError> {
         let creator_host_uid = owner_parent_ids
             .and_then(|(uid, _)| parent.map_uid_from_ns(uid))
-            .unwrap_or_else(|| mm::heap_admission::current_host_uid().unwrap_or(0));
+            .unwrap_or_else(
+                crate::mount_namespace::namespace_accounting::current_effective_host_uid,
+            );
         let charge_set = NamespaceChargeSet::from_user_ns(&parent, creator_host_uid);
         Self::new_child_with_owner_and_context(
             parent,

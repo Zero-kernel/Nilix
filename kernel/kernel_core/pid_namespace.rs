@@ -876,9 +876,8 @@ impl PidNamespace {
         owner_user_ns: &crate::user_namespace::UserNamespace,
     ) -> Result<PidNamespaceArc, PidNamespaceError> {
         let charge_set =
-            crate::mount_namespace::namespace_accounting::NamespaceChargeSet::from_user_ns(
+            crate::mount_namespace::namespace_accounting::NamespaceChargeSet::for_owner_user_ns(
                 owner_user_ns,
-                owner_user_ns.network_owner_uid(),
             );
         Self::new_child_with_fault_and_charge(
             parent,

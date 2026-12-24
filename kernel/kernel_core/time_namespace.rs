@@ -153,8 +153,7 @@ impl TimeNamespace {
         parent: Arc<TimeNamespace>,
         owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
     ) -> Result<Arc<Self>, TimeNsError> {
-        let charge_set =
-            NamespaceChargeSet::from_user_ns(&owner_user_ns, owner_user_ns.network_owner_uid());
+        let charge_set = NamespaceChargeSet::for_owner_user_ns(&owner_user_ns);
         Self::new_child_with_context(
             parent,
             owner_user_ns,

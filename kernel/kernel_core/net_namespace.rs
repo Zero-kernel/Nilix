@@ -743,10 +743,8 @@ impl NetNamespace {
         // RAII permit auto-rolls back on any allocation or publication failure
         // and releases after `NetNamespace::drop` completes synchronous drains.
         let quota_uid = owner_user_ns.network_owner_uid();
-        let charge_set = crate::namespace_accounting::NamespaceChargeSet::from_user_ns(
-            &owner_user_ns,
-            quota_uid,
-        );
+        let charge_set =
+            crate::namespace_accounting::NamespaceChargeSet::for_owner_user_ns(&owner_user_ns);
         let count_permit =
             crate::namespace_accounting::NamespaceCountPermit::try_acquire_with_quota(
                 &NET_NS_COUNT,

@@ -128,8 +128,7 @@ impl CgroupNamespace {
         root_cgroup_id: u64,
         owner_user_ns: &crate::user_namespace::UserNamespace,
     ) -> Result<Arc<Self>, CgroupNsError> {
-        let charge_set =
-            NamespaceChargeSet::from_user_ns(owner_user_ns, owner_user_ns.network_owner_uid());
+        let charge_set = NamespaceChargeSet::for_owner_user_ns(owner_user_ns);
         Self::new_child_with_context(
             parent,
             root_cgroup_id,

@@ -182,8 +182,7 @@ impl IpcNamespace {
         parent: Arc<IpcNamespace>,
         owner_user_ns: &crate::user_namespace::UserNamespace,
     ) -> Result<Arc<Self>, IpcNsError> {
-        let charge_set =
-            NamespaceChargeSet::from_user_ns(owner_user_ns, owner_user_ns.network_owner_uid());
+        let charge_set = NamespaceChargeSet::for_owner_user_ns(owner_user_ns);
         Self::new_child_with_context(
             parent,
             &NamespaceCreateContext::with_quota(
