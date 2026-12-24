@@ -1566,28 +1566,58 @@ unsafe extern "C" fn unexpected_vector_common_stub() -> ! {
 
 /// 224-entry per-vector trampoline table (vectors `32..=255`, 8 bytes per entry)
 /// pushing the exact IDT vector number before jumping to `unexpected_vector_common_stub`.
-#[unsafe(naked)]
-#[cfg_attr(target_os = "none", link_section = ".kpti.text")]
-unsafe extern "C" fn unexpected_vector_stub_table() -> ! {
-    core::arch::naked_asm!(
-        ".balign 8",
-        ".set _uvec, 32",
-        ".rept 224",
-        ".balign 8",
-        ".byte 0x6a, _uvec",
-        "jmp {common}",
-        ".balign 8",
-        ".set _uvec, _uvec + 1",
-        ".endr",
-        common = sym unexpected_vector_common_stub,
-    );
+///
+/// Defined via `global_asm!` with `.balign 8` strictly BEFORE the exported symbol
+/// so the symbol itself is 8-byte aligned in `.kpti.text` (no leading NOP padding
+/// between the symbol address and entry 32).
+#[cfg(target_os = "none")]
+core::arch::global_asm!(
+    ".pushsection .kpti.text, \"ax\", @progbits",
+    ".balign 8",
+    ".globl nilix_unexpected_vector_stub_table",
+    ".type nilix_unexpected_vector_stub_table, @function",
+    "nilix_unexpected_vector_stub_table:",
+    ".set _uvec, 32",
+    ".rept 224",
+    ".byte 0x6a, _uvec",
+    "jmp {common}",
+    ".balign 8",
+    ".set _uvec, _uvec + 1",
+    ".endr",
+    ".size nilix_unexpected_vector_stub_table, . - nilix_unexpected_vector_stub_table",
+    ".popsection",
+    common = sym unexpected_vector_common_stub,
+);
+
+#[cfg(not(target_os = "none"))]
+core::arch::global_asm!(
+    ".pushsection .text, \"ax\", @progbits",
+    ".balign 8",
+    ".globl nilix_unexpected_vector_stub_table",
+    ".type nilix_unexpected_vector_stub_table, @function",
+    "nilix_unexpected_vector_stub_table:",
+    ".set _uvec, 32",
+    ".rept 224",
+    ".byte 0x6a, _uvec",
+    "jmp {common}",
+    ".balign 8",
+    ".set _uvec, _uvec + 1",
+    ".endr",
+    ".size nilix_unexpected_vector_stub_table, . - nilix_unexpected_vector_stub_table",
+    ".popsection",
+    common = sym unexpected_vector_common_stub,
+);
+
+unsafe extern "C" {
+    fn nilix_unexpected_vector_stub_table();
 }
 
 #[inline]
 fn unexpected_vector_stub_addr(vector: u8) -> u64 {
     debug_assert!(vector >= 32);
-    (unexpected_vector_stub_table as usize as u64)
-        + ((vector - 32) as u64) * (UNEXPECTED_VECTOR_STUB_STRIDE as u64)
+    let base = nilix_unexpected_vector_stub_table as *const () as usize as u64;
+    debug_assert_eq!(base & 7, 0);
+    base + ((vector - 32) as u64) * (UNEXPECTED_VECTOR_STUB_STRIDE as u64)
 }
 
 // PCI MSI / MSI-X vectors (0x40..0x50): 16 SWAPGS+KPTI-safe naked stubs with
