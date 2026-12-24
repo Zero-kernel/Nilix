@@ -22,6 +22,15 @@ pub struct DirectoryParent {
     pub attached: bool,
 }
 
+/// Non-owning filesystem reconstruction token paired with an inode generation
+/// tag so `EXPORTED_FILE_HANDLES` can reload evicted inodes while rejecting
+/// recycled inode numbers.
+#[derive(Clone)]
+pub struct ExportHandleToken {
+    pub inode_gen: u64,
+    pub payload: Arc<dyn Any + Send + Sync>,
+}
+
 /// Caching policy for VFS `dcache` and `icache`.
 ///
 /// Backends opting into `WeakInode` or `StrongInode` MUST guarantee that
@@ -137,6 +146,50 @@ pub trait FileSystem: Send + Sync {
     /// # Returns
     /// The child inode or FsError::NotFound
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError>;
+
+    /// Whether this filesystem supports `name_to_handle_at(303)` /
+    /// `open_by_handle_at(304)` export handles.
+    ///
+    /// Defaults to `false` (returning `EOPNOTSUPP`) so filesystems that
+    /// construct transient/weak inodes without reconstruction tokens (such as
+    /// `fat32`, `fuse`, `virtiofs`, `overlayfs`, `devpts`, and pseudo-FSes)
+    /// never hand out handles that immediately go stale.
+    fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
+        false
+    }
+
+    /// Produce a non-owning, mount-independent reconstruction token for `inode`
+    /// so `open_by_handle_at` can re-instantiate still-linked inodes even after
+    /// their transient `Arc<dyn Inode>` is dropped or evicted from caches.
+    ///
+    /// Implementations MUST NOT retain strong `Arc<dyn Inode>`, `Arc<dyn FileSystem>`,
+    /// or `Arc<Mount>` references inside the returned token.
+    fn encode_file_handle(
+        &self,
+        _inode: &Arc<dyn Inode>,
+    ) -> Result<Option<ExportHandleToken>, FsError> {
+        Ok(None)
+    }
+
+    /// Re-instantiate a still-linked inode from a token previously produced by
+    /// [`FileSystem::encode_file_handle`]. Returns `Ok(None)` (translated to
+    /// `ESTALE`) when the inode has been unlinked, recycled, or cannot be
+    /// reconstructed.
+    fn decode_file_handle(
+        &self,
+        _ino: u64,
+        _token: &(dyn Any + Send + Sync),
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        Ok(None)
+    }
+
+    /// Lock-free, allocation-free check whether an already-instantiated inode
+    /// has been removed from this filesystem's namespace even if its reported
+    /// `stat().nlink` remains non-zero (for example a removed RAMFS directory
+    /// still pinned by an open FD or an unregistered DevFS block device).
+    fn is_inode_unlinked(&self, _inode: &Arc<dyn Inode>) -> bool {
+        false
+    }
 
     /// Observe real directory ancestry under the caller's topology guard. The
     /// generic disk/pseudo implementation uses an identity-bound `..` entry;

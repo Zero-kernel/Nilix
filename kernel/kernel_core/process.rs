@@ -12870,6 +12870,35 @@ impl Process {
         Ok(CapabilityTableInheritance { table })
     }
 
+    /// Clone this process's capability table for a non-`CLONE_THREAD` `clone()` /
+    /// `vfork()` while the caller already holds `parent_files` (`FilesTable ->
+    /// CapTable` lock order). When `self.capability_table_is_shared()` is true,
+    /// reconciles every cloned fd-backed capability's refcount to the exact
+    /// descriptor histogram inherited by the child (#434 cap-2).
+    pub(crate) fn clone_capability_table_for_non_thread_clone(
+        &self,
+        fd_snapshot: &[(i32, FileDescriptor, bool)],
+        share_files: bool,
+        parent_files: &FdState,
+    ) -> Result<CapabilityTableInheritance, ()> {
+        if self.capability_table_is_shared() {
+            let counts = if share_files {
+                build_cap_refcount_histogram(
+                    parent_files.fd_table.values(),
+                    parent_files.fd_table.len(),
+                )?
+            } else {
+                build_cap_refcount_histogram(
+                    fd_snapshot.iter().map(|(_, desc, _)| desc),
+                    fd_snapshot.len(),
+                )?
+            };
+            self.try_clone_capability_table_for_fork(Some(&counts))
+        } else {
+            self.try_clone_capability_table_for_fork(None)
+        }
+    }
+
     /// Populate an unpublished child's already-allocated empty `CapTable`
     /// directly during `fork()`, avoiding allocating and immediately dropping
     /// a second `Arc<CapTable>`.
@@ -25516,8 +25545,13 @@ mod thread_group_tests {
         }
     }
 
+    // All groups share the timer slots. A tick that finds its slot locked, as by
+    // another test that looks for a free one, puts the signal off.
+    static CPU_ITIMER_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     #[test]
     fn cpu_itimer_virtual_and_prof_tick_accounting_and_reload() {
+        let _serial = CPU_ITIMER_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let group = ThreadGroup::new();
         assert_eq!(group.get_cpu_itimer(99, false), (0, 0));
@@ -25561,6 +25595,7 @@ mod thread_group_tests {
 
     #[test]
     fn cpu_itimer_oneshot_releases_slot_after_expiry_for_over_64_groups() {
+        let _serial = CPU_ITIMER_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let mut live_groups = alloc::vec::Vec::new();
         for i in 0..(MAX_CPU_ITIMERS + 8) {
@@ -25622,6 +25657,8 @@ mod thread_group_tests {
 
     #[test]
     fn is_orphaned_pgrp_posix_rules() {
+        // The OOM test must not see the dying process of this test.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         // Use high PIDs to stay clear of any other hosted fixtures, and always clean up.
         let sid = 901usize;
@@ -33878,6 +33915,33 @@ fn oom_resident_pages(state: &MmState) -> u64 {
         / 4096
 }
 
+/// Adds `N` slots to `PROCESS_TABLE` for a test and returns their PIDs.
+///
+/// Each slot gets a placeholder that every scan skips. Empty slots would not be
+/// safe: when a process of another test goes away and all slots are empty,
+/// `reclaim_empty_process_table` frees the whole table.
+#[cfg(test)]
+pub(crate) fn reserve_test_pids<const N: usize>() -> [ProcessId; N] {
+    // Never dropped, so that filling a slot does not free it under the table lock.
+    static PLACEHOLDER: spin::Once<ProcessArc> = spin::Once::new();
+    let placeholder = PLACEHOLDER.call_once(|| {
+        let name = ProcessNameSnapshot::from_parts("reserved", "");
+        let pcb = Process::try_new_pcb(0, 0, name, 120).expect("create placeholder pcb");
+        pcb.lock().state = ProcessState::Provisioning;
+        pcb
+    });
+    let mut table = PROCESS_TABLE.write();
+    while table.len() < 2 {
+        table.try_push(None).expect("grow test PROCESS_TABLE");
+    }
+    core::array::from_fn(|_| {
+        table
+            .try_push(Some(Arc::clone(placeholder)))
+            .expect("grow test PROCESS_TABLE");
+        table.len() - 1
+    })
+}
+
 #[cfg(test)]
 #[test]
 fn oom_counts_heap_image_and_page_tables() {
@@ -33925,16 +33989,18 @@ fn oom_counts_heap_image_and_page_tables() {
     let tg_b = Arc::new(ThreadGroup::new());
     let tg_c = Arc::new(ThreadGroup::new());
 
-    // Allocate four fresh PID slots at the tail of PROCESS_TABLE so this test
-    // works even before `process::init()` and never collides with live entries.
-    let [pid_a1, pid_a2, pid_b1, pid_c1] = {
-        let mut table = PROCESS_TABLE.write();
-        let base = table.len().max(2);
-        while table.len() < base + 4 {
-            table.try_push(None).expect("grow test PROCESS_TABLE");
-        }
-        [base, base + 1, base + 2, base + 3]
+    // The OOM code never waits for a lock that another test holds.
+    let snapshot = |now| {
+        crate::retry_hosted_contention(|| match oom_snapshot_at(now) {
+            mm::oom_killer::OomSelection::Contended => None,
+            other => Some(other),
+        })
     };
+    let kill = |pid, generation| {
+        crate::retry_hosted_contention(|| oom_kill(pid, generation, -9).then_some(()))
+    };
+
+    let [pid_a1, pid_a2, pid_b1, pid_c1] = reserve_test_pids();
     let proc_a1 = make_proc(pid_a1, pid_a1, Arc::clone(&tg_a), 500);
     let proc_a2 = make_proc(pid_a2, pid_a1, Arc::clone(&tg_a), 500);
     let proc_b1 = make_proc(pid_b1, pid_b1, Arc::clone(&tg_b), 300);
@@ -33956,7 +34022,7 @@ fn oom_counts_heap_image_and_page_tables() {
     }
 
     // 1. Kill A1 -> group A is marked OOM_GROUP_KILLED and owns OOM_EXIT_GRACE.
-    assert!(oom_kill(pid_a1, gen_a1, -9));
+    kill(pid_a1, gen_a1);
     assert!(tg_a.is_oom_killed());
     // Immediate duplicate kill against sibling A2 is rejected.
     assert!(!oom_kill(pid_a2, gen_a2, -9));
@@ -33967,7 +34033,7 @@ fn oom_counts_heap_image_and_page_tables() {
         .expect("oom_kill armed grace")
         .since_ns;
     assert!(matches!(
-        oom_snapshot_at(t_start + 1_000_000),
+        snapshot(t_start + 1_000_000),
         mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_a1
     ));
 
@@ -33976,21 +34042,21 @@ fn oom_counts_heap_image_and_page_tables() {
     //    both A1 and A2 and selects B1.
     let t_after_a = t_start.saturating_add(OomExitGrace::TIMEOUT_NS + 1);
     assert!(matches!(
-        oom_snapshot_at(t_after_a),
+        snapshot(t_after_a),
         mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_b1
     ));
 
     // 4. Kill B1 (overwriting the single global OOM_EXIT_GRACE with B), then
     //    clear OOM_EXIT_GRACE (simulating B finishing teardown while A is
     //    still stuck before terminate_process).
-    assert!(oom_kill(pid_b1, gen_b1, -9));
+    kill(pid_b1, gen_b1);
     assert!(tg_b.is_oom_killed());
     *OOM_EXIT_GRACE.lock() = None;
 
     // 5. Snapshot must STILL skip A2 (never re-select A2 and never re-arm a
     //    fresh grace for A) and immediately select healthy group C1.
     assert!(matches!(
-        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 1)),
+        snapshot(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 1)),
         mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_c1
     ));
     assert!(OOM_EXIT_GRACE.lock().is_none());
@@ -34033,7 +34099,7 @@ fn oom_counts_heap_image_and_page_tables() {
     );
     assert!(!tg_b.is_oom_killed());
     assert!(matches!(
-        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 2)),
+        snapshot(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 2)),
         mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_c1
     ));
 
@@ -34049,7 +34115,7 @@ fn oom_counts_heap_image_and_page_tables() {
         tg_b.live.store(0, Ordering::Release);
     }
     assert!(matches!(
-        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 3)),
+        snapshot(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 3)),
         mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_b1
     ));
     assert_eq!(
@@ -34066,7 +34132,7 @@ fn oom_counts_heap_image_and_page_tables() {
         since_ns: t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 4),
     });
     assert!(matches!(
-        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 5)),
+        snapshot(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 5)),
         mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_b1
     ));
     assert_eq!(
@@ -34089,10 +34155,10 @@ fn oom_counts_heap_image_and_page_tables() {
     }
     let t_after_b = t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS * 3);
     assert!(matches!(
-        oom_snapshot_at(t_after_b),
+        snapshot(t_after_b),
         mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_b1
     ));
-    assert!(oom_kill(pid_b1, gen_b1, -9));
+    kill(pid_b1, gen_b1);
     assert!(tg_b.is_oom_killed());
 
     // 12. If an unscheduled CLONE_THREAD child was OOM-killed before failing
@@ -34102,13 +34168,7 @@ fn oom_counts_heap_image_and_page_tables() {
     let tg_d = Arc::new(ThreadGroup::new());
     tg_d.members.store(2, Ordering::Release);
     tg_d.live.store(2, Ordering::Release);
-    let [pid_d1, pid_d2] = {
-        let mut table = PROCESS_TABLE.write();
-        let base = table.len();
-        table.try_push(None).expect("grow table d1");
-        table.try_push(None).expect("grow table d2");
-        [base, base + 1]
-    };
+    let [pid_d1, pid_d2] = reserve_test_pids();
     let proc_d1 = make_proc(pid_d1, pid_d1, Arc::clone(&tg_d), 10);
     let proc_d2 = make_proc(pid_d2, pid_d1, Arc::clone(&tg_d), 10);
     let gen_d2 = proc_d2.lock().generation;
@@ -34117,7 +34177,7 @@ fn oom_counts_heap_image_and_page_tables() {
         table[pid_d1] = Some(Arc::clone(&proc_d1));
         table[pid_d2] = Some(Arc::clone(&proc_d2));
     }
-    assert!(oom_kill(pid_d2, gen_d2, -9));
+    kill(pid_d2, gen_d2);
     assert!(tg_d.is_oom_killed());
     assert_eq!(tg_d.oom_victim_pid.load(Ordering::Acquire), pid_d2 as u32);
     // Clear memory_space before host rollback so cleanup_unscheduled_process
@@ -34965,6 +35025,8 @@ mod process_hotpath_tests {
 
     #[test]
     fn vfork_detach_and_exec_swap_single_owner_contract() {
+        // The OOM test must not see the dying process of this test.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let parent = Process::try_new_pcb(
             1,
@@ -35431,8 +35493,12 @@ mod process_hotpath_tests {
         tg.end_seccomp_install();
     }
 
+    // Tests that create demand-paged file regions change one global count.
+    static DEMAND_REGION_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     #[test]
     fn shared_cache_faults_keep_sparse_slots_across_protection_changes() {
+        let _serial = DEMAND_REGION_TEST_LOCK.lock();
         struct Sparse(spin::Mutex<()>);
         impl MmapFileBacking for Sparse {
             fn dev_ino(&self) -> (u64, u64) {
@@ -35494,6 +35560,7 @@ mod process_hotpath_tests {
 
     #[test]
     fn file_mmap_region_demand_paged_counter_lifecycle() {
+        let _serial = DEMAND_REGION_TEST_LOCK.lock();
         struct DummyBacking;
         impl MmapFileBacking for DummyBacking {
             fn file_size(&self) -> Result<u64, crate::syscall::SyscallError> {
@@ -35935,5 +36002,309 @@ mod process_hotpath_tests {
             core::mem::size_of::<SharedCredentials>() <= 160,
             "SharedCredentials size must stay within the 160-byte 1x boot CoreProcess budget"
         );
+    }
+}
+
+/// Build a sorted, deduplicated `(CapId, fd_count)` histogram from an iterator
+/// of file descriptors using fallible heap reservation.
+///
+/// Shared by both `fork()` (`fork.rs`) and non-`CLONE_THREAD` `clone()` /
+/// `vfork()` (`syscall/proc.rs`) when reconciling a child's cloned `CapTable`
+/// refcounts against the exact descriptors the child inherits (#434 cap-2).
+pub(crate) fn build_cap_refcount_histogram<'a>(
+    fds: impl Iterator<Item = &'a FileDescriptor>,
+    capacity: usize,
+) -> Result<alloc::vec::Vec<(cap::CapId, usize)>, ()> {
+    let mut counts: alloc::vec::Vec<(cap::CapId, usize)> = alloc::vec::Vec::new();
+    counts.try_reserve_exact(capacity).map_err(|_| ())?;
+    for desc in fds {
+        if let Some(cid) = desc.cap_id() {
+            counts.push((cid, 1));
+        }
+    }
+    counts.sort_unstable_by_key(|entry| entry.0);
+    let mut unique_len = 0usize;
+    for index in 0..counts.len() {
+        let (cid, count) = counts[index];
+        if unique_len != 0 && counts[unique_len - 1].0 == cid {
+            counts[unique_len - 1].1 = counts[unique_len - 1].1.checked_add(count).ok_or(())?;
+        } else {
+            counts[unique_len] = (cid, count);
+            unique_len += 1;
+        }
+    }
+    counts.truncate(unique_len);
+    Ok(counts)
+}
+
+#[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+mod cap_clone_reconcile_tests {
+    extern crate std;
+
+    use super::*;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc as StdArc, Barrier};
+    use std::thread;
+
+    #[derive(Clone, Copy)]
+    struct MockCapFile {
+        cap_id: cap::CapId,
+    }
+
+    impl FileOps for MockCapFile {
+        fn clone_box(&self) -> Result<FileDescriptor, ()> {
+            FileDescriptor::try_new(*self, HeapClass::CoreProcess)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn type_name(&self) -> &'static str {
+            "MockCapFile"
+        }
+
+        fn cap_id(&self) -> Option<cap::CapId> {
+            Some(self.cap_id)
+        }
+    }
+
+    #[test]
+    fn clone_vm_reconciles_shared_cap_table_refcounts_to_child_fds() {
+        mm::publish_heap_budgets();
+        let fixture = child_creation_test_support::Fixture::new();
+        let parent = &fixture.parent;
+
+        // Share parent's cap_table with a simulated sibling thread so
+        // `capability_table_is_shared()` is true (refcount includes sibling fds).
+        let sibling_cap_share = parent.lock().share_capability_table();
+        assert!(parent.lock().capability_table_is_shared());
+
+        // Allocate two fd-backed socket capabilities in the shared table:
+        // - `shared_cap`: refcount = 3 (1 fd in parent + 2 fds in sibling)
+        // - `sibling_only_cap`: refcount = 1 (0 fds in parent, 1 fd in sibling)
+        let shared_cap = parent
+            .lock()
+            .cap_table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::Socket(cap::Socket::new(7001, 0)),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+            ))
+            .expect("allocate shared_cap");
+        parent
+            .lock()
+            .cap_table
+            .increment_refcount(shared_cap)
+            .expect("bump shared_cap to 2");
+        parent
+            .lock()
+            .cap_table
+            .increment_refcount(shared_cap)
+            .expect("bump shared_cap to 3");
+        assert_eq!(
+            parent
+                .lock()
+                .capability_lookup(shared_cap)
+                .unwrap()
+                .refcount(),
+            3
+        );
+
+        let sibling_only_cap = parent
+            .lock()
+            .cap_table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::Socket(cap::Socket::new(7002, 0)),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+            ))
+            .expect("allocate sibling_only_cap");
+
+        // Install only ONE fd carrying `shared_cap` in parent's fd_table.
+        {
+            let p = parent.lock();
+            let mut files = p.files.lock();
+            files.fd_table.ensure_capacity_for(1).unwrap();
+            let desc =
+                FileDescriptor::try_new(MockCapFile { cap_id: shared_cap }, HeapClass::CoreProcess)
+                    .unwrap();
+            files.fd_table.insert_unique_reserved(10, desc).unwrap();
+        }
+
+        // Run the non-thread CLONE_VM snapshot + cap-table clone path under
+        // one `FilesTable -> CapTable` lock hold.
+        let child_cap_inheritance = {
+            let p = parent.lock();
+            let files = p.files.lock();
+            let mut fd_snapshot = alloc::vec::Vec::new();
+            for (&fd, desc) in files.fd_table.iter() {
+                fd_snapshot.push((fd, desc.try_clone_box().unwrap(), false));
+            }
+            p.clone_capability_table_for_non_thread_clone(&fd_snapshot, false, &files)
+                .expect("reconciled cap clone")
+        };
+
+        // Child's private table must have `shared_cap` reconciled to 1 (not 3)
+        // and orphan `sibling_only_cap` revoked.
+        assert_eq!(
+            child_cap_inheritance
+                .table
+                .lookup(shared_cap)
+                .expect("shared_cap present in child")
+                .refcount(),
+            1,
+            "child cap refcount must match the 1 inherited child fd, not shared refcount 3"
+        );
+        assert!(
+            child_cap_inheritance
+                .table
+                .lookup(sibling_only_cap)
+                .is_err(),
+            "orphan sibling-only capability must be revoked from child's cloned table"
+        );
+
+        // Closing the child's single fd must immediately free the slot.
+        assert!(
+            child_cap_inheritance
+                .table
+                .decrement_refcount_or_revoke(shared_cap)
+                .unwrap()
+                .is_some(),
+            "closing child's sole fd must revoke the slot immediately"
+        );
+        assert!(child_cap_inheritance.table.lookup(shared_cap).is_err());
+
+        // Parent/sibling shared table remains intact.
+        assert_eq!(
+            parent
+                .lock()
+                .capability_lookup(shared_cap)
+                .unwrap()
+                .refcount(),
+            3
+        );
+        assert_eq!(
+            parent
+                .lock()
+                .capability_lookup(sibling_only_cap)
+                .unwrap()
+                .refcount(),
+            1
+        );
+        drop(sibling_cap_share);
+    }
+
+    #[test]
+    fn clone_vm_concurrent_dup_close_preserves_exact_child_cap_refcount() {
+        mm::publish_heap_budgets();
+        let fixture = child_creation_test_support::Fixture::new();
+        let parent = Arc::clone(&fixture.parent);
+
+        // Simulate a sibling thread sharing both `FilesTable` and `CapTable`.
+        let shared_files = Arc::clone(&parent.lock().files);
+        let shared_cap_table = parent.lock().share_capability_table();
+        let sock_cap = shared_cap_table
+            .table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::Socket(cap::Socket::new(7100, 0)),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+            ))
+            .expect("allocate sock_cap");
+        {
+            let mut files = shared_files.lock();
+            files.fd_table.ensure_capacity_for(2).unwrap();
+            let desc =
+                FileDescriptor::try_new(MockCapFile { cap_id: sock_cap }, HeapClass::CoreProcess)
+                    .unwrap();
+            files.fd_table.insert_unique_reserved(10, desc).unwrap();
+        }
+
+        let stop = StdArc::new(AtomicBool::new(false));
+        let barrier = StdArc::new(Barrier::new(2));
+
+        let files_mutator = Arc::clone(&shared_files);
+        let cap_mutator = Arc::clone(&shared_cap_table.table);
+        let stop_mutator = StdArc::clone(&stop);
+        let barrier_mutator = StdArc::clone(&barrier);
+        let mutator = thread::spawn(move || {
+            barrier_mutator.wait();
+            while !stop_mutator.load(Ordering::Acquire) {
+                // Dup fd 10 -> fd 11 and bump refcount under FilesTable lock.
+                {
+                    let mut files = files_mutator.lock();
+                    if !files.fd_table.contains_key(&11) {
+                        cap_mutator.increment_refcount(sock_cap).unwrap();
+                        let dup_desc = FileDescriptor::try_new(
+                            MockCapFile { cap_id: sock_cap },
+                            HeapClass::CoreProcess,
+                        )
+                        .unwrap();
+                        files.fd_table.insert_unique_reserved(11, dup_desc).unwrap();
+                    }
+                }
+                thread::yield_now();
+                // Close fd 11 and decrement refcount under FilesTable lock.
+                {
+                    let mut files = files_mutator.lock();
+                    if files.fd_table.remove(&11).is_some() {
+                        let revoked = cap_mutator
+                            .decrement_refcount_or_revoke(sock_cap)
+                            .unwrap()
+                            .is_some();
+                        assert!(!revoked, "fd 10 still holds sock_cap");
+                    }
+                }
+                thread::yield_now();
+            }
+        });
+
+        barrier.wait();
+        for _ in 0..200 {
+            let (fd_snapshot, child_cap) = {
+                let p = parent.lock();
+                let files = p.files.lock();
+                let mut snap = alloc::vec::Vec::new();
+                for (&fd, desc) in files.fd_table.iter() {
+                    snap.push((fd, desc.try_clone_box().unwrap(), false));
+                }
+                let cloned = p
+                    .clone_capability_table_for_non_thread_clone(&snap, false, &files)
+                    .expect("reconciled cap clone");
+                (snap, cloned)
+            };
+
+            let expected_count = fd_snapshot
+                .iter()
+                .filter(|(_, d, _)| d.cap_id() == Some(sock_cap))
+                .count();
+            assert!(expected_count == 1 || expected_count == 2);
+            assert_eq!(
+                child_cap
+                    .table
+                    .lookup(sock_cap)
+                    .expect("sock_cap must exist in child")
+                    .refcount(),
+                expected_count,
+                "child refcount must equal exact snapshotted fd count under concurrent dup/close"
+            );
+            // Simulate child closing all inherited copies of `sock_cap`:
+            // if 2 copies, closing 1 must keep it alive and closing the 2nd must revoke it.
+            for idx in 0..expected_count {
+                let revoked = child_cap
+                    .table
+                    .decrement_refcount_or_revoke(sock_cap)
+                    .unwrap()
+                    .is_some();
+                assert_eq!(revoked, idx + 1 == expected_count);
+            }
+            assert!(child_cap.table.lookup(sock_cap).is_err());
+        }
+
+        stop.store(true, Ordering::Release);
+        mutator.join().expect("join mutator");
+        drop(shared_cap_table);
     }
 }
