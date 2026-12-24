@@ -34,6 +34,10 @@ use spin::{Mutex, RwLock};
 
 use crate::syscall::SyscallError;
 
+// Standalone event sources can use the same scheduler-backed epoch waits as
+// poll slots without consuming a global poll slot for every blocked operation.
+pub use net::{WaitOutcome, WaitQueue};
+
 // ============================================================================
 // WaitKey Identity & Lock-Free Epoch Table
 // ============================================================================

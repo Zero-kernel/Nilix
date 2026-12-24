@@ -3184,6 +3184,14 @@ impl FileHandle {
 
     /// Write to current offset (or end if append mode)
     pub fn write(&self, data: &[u8]) -> Result<usize, FsError> {
+        self.write_with_atomicity(data, true)
+    }
+
+    pub fn write_nonatomic(&self, data: &[u8]) -> Result<usize, FsError> {
+        self.write_with_atomicity(data, false)
+    }
+
+    fn write_with_atomicity(&self, data: &[u8], atomic_small: bool) -> Result<usize, FsError> {
         let flags = self.flags();
         if !flags.is_writable() {
             return Err(FsError::BadFd);
@@ -3195,7 +3203,7 @@ impl FileHandle {
             return Err(FsError::Busy);
         }
         if let Some(fifo) = self.offset.fifo_end() {
-            return fifo.write(data, flags.is_nonblock());
+            return fifo.write_with_atomicity(data, flags.is_nonblock(), atomic_small);
         }
         if let Some(pty) = self.offset.pty_end() {
             return pty
@@ -4280,6 +4288,14 @@ impl FileOps for FileHandle {
         }
     }
 
+    fn atomic_write_limit(&self) -> usize {
+        if self.is_fifo() {
+            crate::ramfs::PIPE_BUF
+        } else {
+            0
+        }
+    }
+
     #[inline]
     fn supports_write_file(&self) -> bool {
         true
@@ -4287,6 +4303,14 @@ impl FileOps for FileHandle {
 
     fn write_file(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
         match self.write(data) {
+            Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
+            Ok(count) => Some(Ok(count)),
+            Err(err) => Some(Err(SyscallError::from(err))),
+        }
+    }
+
+    fn write_file_nonatomic(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        match self.write_nonatomic(data) {
             Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
             Ok(count) => Some(Ok(count)),
             Err(err) => Some(Err(SyscallError::from(err))),
