@@ -64,6 +64,7 @@ extern crate klog;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
+#[cfg(target_os = "none")]
 use x86_64::instructions::interrupts;
 
 pub mod durable_sink;
@@ -2452,7 +2453,7 @@ pub fn register_snapshot_authorizer(authorizer: SnapshotAuthorizer) {
 /// audit::register_hmac_key_authorizer(|| Ok(()));  // Bootstrap allow
 /// ```
 pub fn register_hmac_key_authorizer(authorizer: HmacKeyAuthorizer) {
-    interrupts::without_interrupts(|| {
+    without_interrupts_if_bare_metal(|| {
         let mut guard = HMAC_KEY_AUTHORIZER.lock();
         *guard = Some(authorizer);
     });
@@ -2477,7 +2478,7 @@ pub fn register_hmac_key_authorizer(authorizer: HmacKeyAuthorizer) {
 /// });
 /// ```
 pub fn register_flush_hook(hook: FlushHook) {
-    interrupts::without_interrupts(|| {
+    without_interrupts_if_bare_metal(|| {
         let mut guard = FLUSH_HOOK.lock();
         *guard = Some(hook);
     });
@@ -2522,7 +2523,7 @@ fn run_flush_hook() {
 /// audit::register_persistence_hook(persist_to_disk);
 /// ```
 pub fn register_persistence_hook(hook: PersistenceHook) {
-    interrupts::without_interrupts(|| {
+    without_interrupts_if_bare_metal(|| {
         let mut guard = PERSISTENCE_HOOK.lock();
         *guard = Some(hook);
     });
@@ -2534,7 +2535,7 @@ pub fn register_persistence_hook(hook: PersistenceHook) {
 /// so callers can log and retry without dropping the drained events (they are
 /// still returned by `snapshot()`).
 fn run_persistence_hook(events: &[AuditEvent]) -> Result<(), AuditError> {
-    let hook = interrupts::without_interrupts(|| {
+    let hook = without_interrupts_if_bare_metal(|| {
         let guard = PERSISTENCE_HOOK.lock();
         *guard
     });
@@ -2578,7 +2579,7 @@ fn ensure_snapshot_authorized() -> Result<(), AuditError> {
 /// - If no authorizer is registered → AccessDenied
 /// - If authorizer denies → AccessDenied
 fn ensure_hmac_key_authorized() -> Result<(), AuditError> {
-    let authorizer = interrupts::without_interrupts(|| {
+    let authorizer = without_interrupts_if_bare_metal(|| {
         let guard = HMAC_KEY_AUTHORIZER.lock();
         *guard
     });
@@ -4002,7 +4003,7 @@ pub fn set_hmac_key(key: &[u8]) -> Result<(), AuditError> {
     ensure_hmac_key_authorized()?;
 
     let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
-    let (res, used_sha_ni) = interrupts::without_interrupts(|| {
+    let (res, used_sha_ni) = without_interrupts_if_bare_metal(|| {
         let mut ring = AUDIT_RING.lock();
         if let Some(ref mut r) = *ring {
             // Drain all staged per-CPU events under the pre-key mode BEFORE
@@ -4039,7 +4040,7 @@ pub fn has_hmac_key() -> bool {
         return false;
     }
 
-    interrupts::without_interrupts(|| {
+    without_interrupts_if_bare_metal(|| {
         let ring = AUDIT_RING.lock();
         ring.as_ref().map(|r| r.has_key()).unwrap_or(false)
     })
@@ -4321,7 +4322,7 @@ pub fn emit(
         let pending =
             PendingAuditEvent::from_parts(resolved_ts, kind, outcome, subject, object, args, errno);
         let try_stage_local = |pending: &PendingAuditEvent| -> bool {
-            interrupts::without_interrupts(|| {
+            without_interrupts_if_bare_metal(|| {
                 let c = current_audit_cpu();
                 if c >= MAX_AUDIT_CPUS {
                     return false;
@@ -4355,7 +4356,7 @@ pub fn emit(
         // Bounded relief drain (128 oldest events) before staging `pending`,
         // avoiding a full 4096-event synchronous stall on this CPU.
         let mut relief_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
-        let relief_sha_ni = interrupts::without_interrupts(|| {
+        let relief_sha_ni = without_interrupts_if_bare_metal(|| {
             if let Some(mut ring) = AUDIT_RING.0.try_lock() {
                 if let Some(ref mut r) = *ring {
                     return drain_all_per_cpu_locked_bounded(r, &mut relief_scratch, 128);
@@ -4379,7 +4380,7 @@ pub fn emit(
         let mut maybe_guard: Option<(Result<(), AuditError>, bool)> = None;
         const TRY_FLUSH_SPINS: usize = 64;
         for _ in 0..TRY_FLUSH_SPINS {
-            let attempt = interrupts::without_interrupts(|| {
+            let attempt = without_interrupts_if_bare_metal(|| {
                 let mut ring = AUDIT_RING.0.try_lock()?;
                 let res = if let Some(ref mut r) = *ring {
                     let event = pending.into_audit_event();
@@ -4430,7 +4431,7 @@ pub fn emit(
                 // Bounded try-lock window elapsed: commit via blocking `AUDIT_RING.lock()`.
                 let event = pending.into_audit_event();
                 let mut preser = PreSerializedKeyedEvent::build(&event);
-                interrupts::without_interrupts(|| {
+                without_interrupts_if_bare_metal(|| {
                     let mut ring = AUDIT_RING.lock();
                     if let Some(ref mut r) = *ring {
                         let used = if r.hmac_key.is_set() {
@@ -4762,7 +4763,7 @@ pub fn emit_capability_event(
                 core::ptr::addr_of_mut!((*dst).errno).write(errno);
             })
         };
-        let staged = interrupts::without_interrupts(|| stage_cap(current_audit_cpu()));
+        let staged = without_interrupts_if_bare_metal(|| stage_cap(current_audit_cpu()));
         if staged {
             return Ok(());
         }
@@ -5093,7 +5094,7 @@ pub fn snapshot() -> Result<AuditSnapshot, AuditError> {
     // caller-owned for its entire lifetime.
     let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
     let pre_used_sha_ni = pre_drain_staged_bounded(&mut sha_scratch);
-    let (plan_res, used_sha_ni) = interrupts::without_interrupts(|| {
+    let (plan_res, used_sha_ni) = without_interrupts_if_bare_metal(|| {
         let mut ring = AUDIT_RING.lock();
         if let Some(ref mut r) = *ring {
             let used = drain_all_per_cpu_locked(r, &mut sha_scratch);
@@ -5113,7 +5114,7 @@ pub fn snapshot() -> Result<AuditSnapshot, AuditError> {
         for _ in 0..CAPTURE_VERSION_RETRIES {
             reserve_capture_storage(&mut events, plan.event_count)?;
 
-            let (attempt_res, used_sha_ni) = interrupts::without_interrupts(|| {
+            let (attempt_res, used_sha_ni) = without_interrupts_if_bare_metal(|| {
                 let mut ring = AUDIT_RING.lock();
                 if let Some(ref mut r) = *ring {
                     let used = drain_all_per_cpu_locked(r, &mut sha_scratch);
@@ -5148,7 +5149,7 @@ pub fn snapshot() -> Result<AuditSnapshot, AuditError> {
                 // Reserve the ring's immutable maximum outside the lock. This
                 // bounded fallback cannot be invalidated by concurrent emitters.
                 reserve_capture_storage(&mut events, plan.ring_capacity)?;
-                let (drain_res, used_sha_ni) = interrupts::without_interrupts(|| {
+                let (drain_res, used_sha_ni) = without_interrupts_if_bare_metal(|| {
                     let mut ring = AUDIT_RING.lock();
                     if let Some(ref mut r) = *ring {
                         let used = drain_all_per_cpu_locked(r, &mut sha_scratch);
@@ -5249,7 +5250,7 @@ pub fn ring_capacity_bytes() -> Result<usize, AuditError> {
         return Err(AuditError::Uninitialized);
     }
 
-    interrupts::without_interrupts(|| {
+    without_interrupts_if_bare_metal(|| {
         let ring = AUDIT_RING.lock();
         if let Some(ref r) = *ring {
             Ok(r.buf.len() * core::mem::size_of::<Option<AuditEvent>>())
