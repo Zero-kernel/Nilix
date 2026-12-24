@@ -10039,6 +10039,7 @@ static PROC_READDIR_SLOTS_VISITED: core::sync::atomic::AtomicUsize =
 #[inline]
 fn record_proc_readdir_slot_visit() {
     #[cfg(test)]
+    // lint-fetch-add: allow
     PROC_READDIR_SLOTS_VISITED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
