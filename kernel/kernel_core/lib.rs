@@ -199,6 +199,7 @@ pub use process::{
     kernel_stack_slot,
     non_thread_group_vm_share_count,
     // Cpuset callback registration
+    register_cpuset_kick_cpus,
     register_cpuset_task_joined,
     register_cpuset_task_left,
     register_ipc_cleanup,
@@ -214,6 +215,7 @@ pub use process::{
     sync_kpti_cr3,
     // Thread group support
     thread_group_size,
+    CpusetKickCpusCallback,
     CpusetTaskJoinedCallback,
     CpusetTaskLeftCallback,
     // DAC support

@@ -2579,6 +2579,15 @@ pub struct CgroupNode {
     /// Serializes `self.frozen`, `self.deleted` check, and `ANY_CGROUP_FROZEN` updates
     /// against concurrent `set_frozen()` and `delete_cgroup()` calls (leaf lock).
     freeze_lock: Mutex<()>,
+
+    /// Configured `cpuset.cpus` override mask (`0` = inherit parent).
+    cpuset_cpus_configured: AtomicU64,
+    /// Cached effective `cpuset.cpus` mask (`0` = unrestricted / all online CPUs).
+    cpuset_cpus_effective: AtomicU64,
+    /// Configured `cpuset.mems` override mask (`0` = inherit parent).
+    cpuset_mems_configured: AtomicU64,
+    /// Cached effective `cpuset.mems` mask (default `1` = memory node 0).
+    cpuset_mems_effective: AtomicU64,
 }
 
 impl CgroupNode {
@@ -2615,6 +2624,10 @@ impl CgroupNode {
                 io_throttle: IoThrottleState::new(), // IO throttle state
                 frozen: AtomicBool::new(false),
                 freeze_lock: Mutex::new(()),
+                cpuset_cpus_configured: AtomicU64::new(0),
+                cpuset_cpus_effective: AtomicU64::new(0),
+                cpuset_mems_configured: AtomicU64::new(0),
+                cpuset_mems_effective: AtomicU64::new(1),
             },
             allocator,
         ) {
@@ -3039,6 +3052,14 @@ impl CgroupNode {
                 io_throttle: IoThrottleState::new(), // IO throttle state
                 frozen: AtomicBool::new(false),
                 freeze_lock: Mutex::new(()),
+                cpuset_cpus_configured: AtomicU64::new(0),
+                cpuset_cpus_effective: AtomicU64::new(
+                    parent.cpuset_cpus_effective.load(Ordering::Acquire),
+                ),
+                cpuset_mems_configured: AtomicU64::new(0),
+                cpuset_mems_effective: AtomicU64::new(
+                    parent.cpuset_mems_effective.load(Ordering::Acquire),
+                ),
             },
             allocator,
         ) {
@@ -3280,6 +3301,19 @@ impl CgroupNode {
                     drop(prepared_children.take());
                     drop(retired_registry);
                     drop(retired_children);
+                    {
+                        let _cpuset_guard = CGROUP_CPUSET_CONFIG_LOCK.lock();
+                        if !node.deleted.load(Ordering::Acquire) {
+                            node.cpuset_cpus_effective.store(
+                                parent.cpuset_cpus_effective.load(Ordering::Acquire),
+                                Ordering::Release,
+                            );
+                            node.cpuset_mems_effective.store(
+                                parent.cpuset_mems_effective.load(Ordering::Acquire),
+                                Ordering::Release,
+                            );
+                        }
+                    }
                     return Ok(node);
                 }
                 PublishOutcome::Failed {
@@ -4688,6 +4722,19 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
             });
         }
     }
+    {
+        // Symmetric cleanup for per-cgroup cpuset overrides so syscall and
+        // cgroupfs deletion never leak entries or keep overrides active.
+        let _cpuset_guard = CGROUP_CPUSET_CONFIG_LOCK.lock();
+        if node.cpuset_cpus_configured.swap(0, Ordering::AcqRel) != 0 {
+            let _ = ACTIVE_CGROUP_CPUSET_OVERRIDES.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+                |v| Some(v.saturating_sub(1)),
+            );
+        }
+        node.cpuset_mems_configured.store(0, Ordering::Release);
+    }
     drop(retired_children);
     drop(retired_registry);
     drop(removed);
@@ -4695,6 +4742,371 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
     drop(node);
     remove_cgroup_parent_leaf(id);
     Ok(())
+}
+
+/// Global count of live cgroups with an explicit non-zero `cpuset.cpus` override.
+/// Allows the scheduler and affinity fast paths to skip registry lookups when 0.
+static ACTIVE_CGROUP_CPUSET_OVERRIDES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Serializes cgroup `cpuset.cpus`/`cpuset.mems` hierarchy updates, child
+/// inheritance sync on creation, and deletion cleanup (ordered strictly outside
+/// `CGROUP_REGISTRY.read()` and never taken under `CGROUP_REGISTRY.write()`).
+static CGROUP_CPUSET_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
+/// Online memory-node mask for `cpuset.mems` (single NUMA node 0).
+const CGROUP_ONLINE_MEMS_MASK: u64 = 1;
+
+impl CgroupNode {
+    /// Configured `cpuset.cpus` override bitmask (`0` = inherit from parent).
+    #[inline]
+    pub fn cpuset_cpus_configured(&self) -> u64 {
+        self.cpuset_cpus_configured.load(Ordering::Acquire)
+    }
+
+    /// Effective `cpuset.cpus` bitmask intersected with `online`.
+    #[inline]
+    pub fn effective_cpuset_cpus_mask(&self, online: u64) -> u64 {
+        let online = if online == 0 { 1 } else { online };
+        let eff = self.cpuset_cpus_effective.load(Ordering::Acquire);
+        if eff == 0 {
+            online
+        } else {
+            eff & online
+        }
+    }
+
+    /// Configured `cpuset.mems` override bitmask (`0` = inherit from parent).
+    #[inline]
+    pub fn cpuset_mems_configured(&self) -> u64 {
+        self.cpuset_mems_configured.load(Ordering::Acquire)
+    }
+
+    /// Effective `cpuset.mems` bitmask.
+    #[inline]
+    pub fn effective_cpuset_mems_mask(&self) -> u64 {
+        let eff = self.cpuset_mems_effective.load(Ordering::Acquire);
+        if eff == 0 {
+            CGROUP_ONLINE_MEMS_MASK
+        } else {
+            eff & CGROUP_ONLINE_MEMS_MASK
+        }
+    }
+}
+
+/// Returns `true` if any live cgroup has an active `cpuset.cpus` override.
+#[inline]
+pub fn has_active_cpuset_overrides() -> bool {
+    ACTIVE_CGROUP_CPUSET_OVERRIDES.load(Ordering::Acquire) != 0
+}
+
+/// Returns the current number of active `cpuset.cpus` overrides (diagnostic/test helper).
+#[inline]
+pub fn active_cpuset_override_count() -> usize {
+    ACTIVE_CGROUP_CPUSET_OVERRIDES.load(Ordering::Acquire)
+}
+
+/// Blocking lookup of a cgroup's effective `cpuset.cpus` mask intersected with `online`.
+#[inline]
+pub fn effective_cpuset_cpus(cgroup_id: CgroupId, online: u64) -> u64 {
+    let online = if online == 0 { 1 } else { online };
+    if cgroup_id == 0 || !has_active_cpuset_overrides() {
+        return online;
+    }
+    let registry = CGROUP_REGISTRY.read();
+    registry
+        .get(&cgroup_id)
+        .map(|node| node.effective_cpuset_cpus_mask(online))
+        .unwrap_or(0)
+}
+
+/// Nonblocking IRQ-safe lookup of a cgroup's effective `cpuset.cpus` mask.
+/// Returns `None` on registry lock contention so callers skip/retry rather than escaping.
+#[inline]
+pub fn try_effective_cpuset_cpus(cgroup_id: CgroupId, online: u64) -> Option<u64> {
+    let online = if online == 0 { 1 } else { online };
+    if cgroup_id == 0 || !has_active_cpuset_overrides() {
+        return Some(online);
+    }
+    let registry = CGROUP_REGISTRY.try_read()?;
+    Some(
+        registry
+            .get(&cgroup_id)
+            .map(|node| node.effective_cpuset_cpus_mask(online))
+            .unwrap_or(0),
+    )
+}
+
+fn validate_descendant_cpuset_cpus(
+    registry: &AdmittedMap<CgroupId, CgroupArc>,
+    node: &CgroupNode,
+    parent_eff_online: u64,
+    online: u64,
+    depth: u32,
+) -> Result<(), CgroupError> {
+    if depth >= MAX_CGROUP_DEPTH {
+        return Ok(());
+    }
+    let children = node.children.lock();
+    for &child_id in children.iter() {
+        if let Some(child) = registry.get(&child_id) {
+            let cfg = child.cpuset_cpus_configured.load(Ordering::Acquire);
+            let child_eff_online = if cfg == 0 {
+                parent_eff_online
+            } else {
+                let intersected = parent_eff_online & cfg;
+                if intersected == 0 {
+                    return Err(CgroupError::InvalidLimit);
+                }
+                intersected
+            };
+            validate_descendant_cpuset_cpus(registry, child, child_eff_online, online, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn propagate_descendant_cpuset_cpus(
+    registry: &AdmittedMap<CgroupId, CgroupArc>,
+    node: &CgroupNode,
+    parent_eff_raw: u64,
+    online: u64,
+    depth: u32,
+    removed_online: &mut u64,
+) {
+    if depth >= MAX_CGROUP_DEPTH {
+        return;
+    }
+    let parent_eff_online = if parent_eff_raw == 0 {
+        online
+    } else {
+        parent_eff_raw & online
+    };
+    let children = node.children.lock();
+    for &child_id in children.iter() {
+        if let Some(child) = registry.get(&child_id) {
+            let cfg = child.cpuset_cpus_configured.load(Ordering::Acquire);
+            let child_new_raw = if cfg == 0 {
+                parent_eff_raw
+            } else {
+                parent_eff_online & cfg
+            };
+            let old_raw = child
+                .cpuset_cpus_effective
+                .swap(child_new_raw, Ordering::AcqRel);
+            let old_online = if old_raw == 0 {
+                online
+            } else {
+                old_raw & online
+            };
+            let new_online = if child_new_raw == 0 {
+                online
+            } else {
+                child_new_raw & online
+            };
+            *removed_online |= old_online & !new_online;
+            propagate_descendant_cpuset_cpus(
+                registry,
+                child,
+                child_new_raw,
+                online,
+                depth + 1,
+                removed_online,
+            );
+        }
+    }
+}
+
+/// Update `cpuset.cpus` for `cgroup_id` (`mask == 0` clears the override to inherit parent).
+///
+/// Rejects masks with no online CPU in common with the parent cgroup or that would
+/// strand any descendant cgroup with an empty effective CPU set. Publishes steal hints
+/// and kicks excluded online CPUs so running tasks are evicted immediately.
+pub fn set_cpuset_cpus(cgroup_id: CgroupId, mask: u64, online: u64) -> Result<(), CgroupError> {
+    if cgroup_id == 0 {
+        return Err(CgroupError::InvalidLimit);
+    }
+    let online = if online == 0 { 1 } else { online };
+    let mut removed_online = 0u64;
+    {
+        let _config_guard = CGROUP_CPUSET_CONFIG_LOCK.lock();
+        let registry = CGROUP_REGISTRY.read();
+        let node = registry.get(&cgroup_id).ok_or(CgroupError::NotFound)?;
+        if node.deleted.load(Ordering::Acquire) {
+            return Err(CgroupError::NotFound);
+        }
+        let parent_id = node.parent_id.ok_or(CgroupError::NotFound)?;
+        let parent = registry.get(&parent_id).ok_or(CgroupError::NotFound)?;
+        let parent_eff_raw = parent.cpuset_cpus_effective.load(Ordering::Acquire);
+        let parent_eff_online = if parent_eff_raw == 0 {
+            online
+        } else {
+            parent_eff_raw & online
+        };
+
+        let (new_eff_raw, new_eff_online) = if mask == 0 {
+            (parent_eff_raw, parent_eff_online)
+        } else {
+            let intersected = parent_eff_online & mask;
+            if intersected == 0 {
+                return Err(CgroupError::InvalidLimit);
+            }
+            (intersected, intersected)
+        };
+
+        // Fail closed before mutating anything if any descendant would lose all CPUs.
+        validate_descendant_cpuset_cpus(&registry, node, new_eff_online, online, node.depth)?;
+
+        let old_cfg = node.cpuset_cpus_configured.swap(mask, Ordering::AcqRel);
+        if old_cfg == 0 && mask != 0 {
+            let _ = ACTIVE_CGROUP_CPUSET_OVERRIDES.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+                |v| v.checked_add(1),
+            );
+        } else if old_cfg != 0 && mask == 0 {
+            let _ = ACTIVE_CGROUP_CPUSET_OVERRIDES.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+                |v| Some(v.saturating_sub(1)),
+            );
+        }
+
+        let old_raw = node
+            .cpuset_cpus_effective
+            .swap(new_eff_raw, Ordering::AcqRel);
+        let old_online = if old_raw == 0 {
+            online
+        } else {
+            old_raw & online
+        };
+        removed_online |= old_online & !new_eff_online;
+
+        propagate_descendant_cpuset_cpus(
+            &registry,
+            node,
+            new_eff_raw,
+            online,
+            node.depth,
+            &mut removed_online,
+        );
+    }
+
+    crate::steal_hint::hint().publish_all();
+    crate::process::bump_syscall_slow_event_seq();
+    if removed_online != 0 {
+        crate::process::notify_cpuset_kick_cpus(removed_online);
+    }
+    Ok(())
+}
+
+fn validate_descendant_cpuset_mems(
+    registry: &AdmittedMap<CgroupId, CgroupArc>,
+    node: &CgroupNode,
+    parent_eff: u64,
+    depth: u32,
+) -> Result<(), CgroupError> {
+    if depth >= MAX_CGROUP_DEPTH {
+        return Ok(());
+    }
+    let children = node.children.lock();
+    for &child_id in children.iter() {
+        if let Some(child) = registry.get(&child_id) {
+            let cfg = child.cpuset_mems_configured.load(Ordering::Acquire);
+            let child_eff = if cfg == 0 {
+                parent_eff
+            } else {
+                let intersected = parent_eff & cfg;
+                if intersected == 0 {
+                    return Err(CgroupError::InvalidLimit);
+                }
+                intersected
+            };
+            validate_descendant_cpuset_mems(registry, child, child_eff, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn propagate_descendant_cpuset_mems(
+    registry: &AdmittedMap<CgroupId, CgroupArc>,
+    node: &CgroupNode,
+    parent_eff: u64,
+    depth: u32,
+) {
+    if depth >= MAX_CGROUP_DEPTH {
+        return;
+    }
+    let children = node.children.lock();
+    for &child_id in children.iter() {
+        if let Some(child) = registry.get(&child_id) {
+            let cfg = child.cpuset_mems_configured.load(Ordering::Acquire);
+            let child_eff = if cfg == 0 {
+                parent_eff
+            } else {
+                parent_eff & cfg
+            };
+            child
+                .cpuset_mems_effective
+                .store(child_eff, Ordering::Release);
+            propagate_descendant_cpuset_mems(registry, child, child_eff, depth + 1);
+        }
+    }
+}
+
+/// Update `cpuset.mems` for `cgroup_id` (`mask == 0` clears the override to inherit parent).
+pub fn set_cpuset_mems(cgroup_id: CgroupId, mask: u64) -> Result<(), CgroupError> {
+    if cgroup_id == 0 {
+        return Err(CgroupError::InvalidLimit);
+    }
+    if mask != 0 && (mask & !CGROUP_ONLINE_MEMS_MASK) != 0 {
+        return Err(CgroupError::InvalidLimit);
+    }
+    let _config_guard = CGROUP_CPUSET_CONFIG_LOCK.lock();
+    let registry = CGROUP_REGISTRY.read();
+    let node = registry.get(&cgroup_id).ok_or(CgroupError::NotFound)?;
+    if node.deleted.load(Ordering::Acquire) {
+        return Err(CgroupError::NotFound);
+    }
+    let parent_id = node.parent_id.ok_or(CgroupError::NotFound)?;
+    let parent = registry.get(&parent_id).ok_or(CgroupError::NotFound)?;
+    let parent_eff = parent.effective_cpuset_mems_mask();
+    let new_eff = if mask == 0 {
+        parent_eff
+    } else {
+        let intersected = parent_eff & mask;
+        if intersected == 0 {
+            return Err(CgroupError::InvalidLimit);
+        }
+        intersected
+    };
+    validate_descendant_cpuset_mems(&registry, node, new_eff, node.depth)?;
+    node.cpuset_mems_configured.store(mask, Ordering::Release);
+    node.cpuset_mems_effective.store(new_eff, Ordering::Release);
+    propagate_descendant_cpuset_mems(&registry, node, new_eff, node.depth);
+    Ok(())
+}
+
+/// Evict/reschedule after a task migrates into `target_cgroup_id` if the target
+/// cgroup's effective `cpuset.cpus` excludes any online CPU.
+pub fn notify_task_migrated_cpuset(target_cgroup_id: CgroupId, migrated_self: bool) {
+    if target_cgroup_id == 0 || !has_active_cpuset_overrides() {
+        return;
+    }
+    let raw_online = crate::process::sched_online_cpu_mask();
+    let online = if raw_online == 0 { 1 } else { raw_online };
+    let allowed = effective_cpuset_cpus(target_cgroup_id, online);
+    let disallowed = online & !allowed;
+    if disallowed != 0 {
+        crate::steal_hint::hint().publish_all();
+        crate::process::notify_cpuset_kick_cpus(disallowed);
+        if migrated_self {
+            let cur_cpu = cpu_local::current_cpu_id();
+            if cur_cpu < 64 && (allowed & (1u64 << cur_cpu)) == 0 {
+                cpu_local::current_cpu().set_need_resched();
+            }
+        }
+    }
 }
 
 /// Returns the root cgroup.
@@ -11190,5 +11602,77 @@ mod cgroup_limit_tests {
 
         // 6. Unbacked synthetic charges must still be rejected fail-closed.
         run_cgroup_mem_pinned_delete_gate_self_test();
+    }
+
+    #[test]
+    fn cgroup_cpuset_hierarchy_validation_and_delete_cleanup() {
+        let _serial = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let online = 0b1111u64; // 4 simulated online CPUs (0..=3)
+        let before_overrides = active_cpuset_override_count();
+
+        let parent = create_cgroup(0, CgroupControllers::all()).expect("create parent cgroup");
+        let child =
+            create_cgroup(parent.id(), CgroupControllers::all()).expect("create child cgroup");
+
+        // Root cannot be modified.
+        assert_eq!(
+            set_cpuset_cpus(0, 0b0010, online),
+            Err(CgroupError::InvalidLimit)
+        );
+        assert_eq!(set_cpuset_mems(0, 1), Err(CgroupError::InvalidLimit));
+
+        // Parent narrows to CPUs 1..=2; child inherits 1..=2 automatically.
+        set_cpuset_cpus(parent.id(), 0b0110, online).expect("set parent cpuset.cpus");
+        assert_eq!(effective_cpuset_cpus(parent.id(), online), 0b0110);
+        assert_eq!(effective_cpuset_cpus(child.id(), online), 0b0110);
+        assert_eq!(try_effective_cpuset_cpus(child.id(), online), Some(0b0110));
+        assert_eq!(active_cpuset_override_count(), before_overrides + 1);
+
+        // Disjoint mask on child (CPU 0 only) has no CPU in common with parent -> EINVAL.
+        assert_eq!(
+            set_cpuset_cpus(child.id(), 0b0001, online),
+            Err(CgroupError::InvalidLimit)
+        );
+        assert_eq!(effective_cpuset_cpus(child.id(), online), 0b0110);
+
+        // Child narrows to CPU 1.
+        set_cpuset_cpus(child.id(), 0b0010, online).expect("set child cpuset.cpus=1");
+        assert_eq!(effective_cpuset_cpus(child.id(), online), 0b0010);
+        assert_eq!(active_cpuset_override_count(), before_overrides + 2);
+
+        // Narrowing parent to CPU 2 would strand child (CPU 1) with empty mask -> rejected!
+        assert_eq!(
+            set_cpuset_cpus(parent.id(), 0b0100, online),
+            Err(CgroupError::InvalidLimit)
+        );
+        assert_eq!(effective_cpuset_cpus(parent.id(), online), 0b0110);
+        assert_eq!(effective_cpuset_cpus(child.id(), online), 0b0010);
+
+        // Clearing child override (0) restores inheritance from parent.
+        set_cpuset_cpus(child.id(), 0, online).expect("clear child override");
+        assert_eq!(effective_cpuset_cpus(child.id(), online), 0b0110);
+        assert_eq!(active_cpuset_override_count(), before_overrides + 1);
+
+        // Re-set child override and verify delete_cgroup cleans up active override count (vfs-pseudofs-8).
+        set_cpuset_cpus(child.id(), 0b0010, online).expect("re-set child override");
+        assert_eq!(active_cpuset_override_count(), before_overrides + 2);
+
+        // cpuset.mems validates against online node 0.
+        set_cpuset_mems(child.id(), 1).expect("set cpuset.mems=0");
+        assert_eq!(child.effective_cpuset_mems_mask(), 1);
+        assert_eq!(
+            set_cpuset_mems(child.id(), 0b10),
+            Err(CgroupError::InvalidLimit)
+        );
+
+        let child_id = child.id();
+        let parent_id = parent.id();
+        drop(child);
+        drop(parent);
+        delete_cgroup(child_id).expect("delete child cgroup");
+        assert_eq!(active_cpuset_override_count(), before_overrides + 1);
+        delete_cgroup(parent_id).expect("delete parent cgroup");
+        assert_eq!(active_cpuset_override_count(), before_overrides);
     }
 }

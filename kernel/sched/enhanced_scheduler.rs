@@ -602,10 +602,20 @@ enum EffectiveMaskLookup {
 /// fail-closed, nonblocking affinity lookup for IRQ return.
 #[inline]
 fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveMaskLookup {
+    let online = cpu_local::online_cpu_mask();
+    let Some(cg_cpus) = kernel_core::cgroup::try_effective_cpuset_cpus(proc.cgroup_id, online)
+    else {
+        return EffectiveMaskLookup::Contended;
+    };
+    if cg_cpus == 0 {
+        return EffectiveMaskLookup::Empty;
+    }
+
     let cpuset_id = CpusetId(proc.cpuset_id);
     let Some(effective) = cpuset::try_effective_cpus(cpuset_id, proc.allowed_cpus) else {
         return EffectiveMaskLookup::Contended;
     };
+    let effective = effective & cg_cpus;
     if effective != 0 {
         return EffectiveMaskLookup::Allowed(effective);
     }
@@ -620,6 +630,7 @@ fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveM
     let Some(cpuset_only) = cpuset::try_effective_cpus(cpuset_id, 0) else {
         return EffectiveMaskLookup::Contended;
     };
+    let cpuset_only = cpuset_only & cg_cpus;
     if cpuset_only != 0 {
         EffectiveMaskLookup::Allowed(cpuset_only)
     } else {
@@ -2731,17 +2742,22 @@ impl Scheduler {
     /// CPU 0 rather than escaping to all CPUs.
     #[inline]
     fn effective_allowed_cpus(proc: &process::Process) -> Option<u64> {
+        let online = cpu_local::online_cpu_mask();
+        let cg_cpus = kernel_core::cgroup::effective_cpuset_cpus(proc.cgroup_id, online);
+        if cg_cpus == 0 {
+            return None;
+        }
         let cpuset_id = CpusetId(proc.cpuset_id);
-        let effective = cpuset::effective_cpus(cpuset_id, proc.allowed_cpus);
+        let effective = cpuset::effective_cpus(cpuset_id, proc.allowed_cpus) & cg_cpus;
 
-        // If affinity is disjoint from cpuset, ignore affinity and use the
-        // cpuset itself. An empty cpuset has no safe CPU fallback: manufacturing
-        // CPU 0 would cross the isolation boundary it is supposed to enforce.
+        // If affinity is disjoint from cpuset/cgroup cpuset, ignore affinity and
+        // use the cpuset intersection itself. An empty cpuset has no safe CPU
+        // fallback: manufacturing CPU 0 would cross the isolation boundary.
         if effective == 0 {
             if proc.is_kthread && proc.allowed_cpus != 0 {
                 return None;
             }
-            let cpuset_only = cpuset::effective_cpus(cpuset_id, 0);
+            let cpuset_only = cpuset::effective_cpus(cpuset_id, 0) & cg_cpus;
             if cpuset_only == 0 {
                 return None;
             }
@@ -4506,6 +4522,12 @@ impl Scheduler {
                             return Some(AttemptOutcome::Reject);
                         }
                         let pin_bit = 1u64 << want_cpu;
+                        let online = cpu_local::online_cpu_mask();
+                        let Some(cg_cpus) =
+                            kernel_core::cgroup::try_effective_cpuset_cpus(proc.cgroup_id, online)
+                        else {
+                            return None;
+                        };
                         let Some(strict_eff) =
                             cpuset::try_effective_cpus(CpusetId(proc.cpuset_id), pin_bit)
                         else {
@@ -4514,7 +4536,7 @@ impl Scheduler {
                         // Test the requested CPU bit directly: `cpu_allowed(_, 0)`
                         // treats 0 as unrestricted, whereas an empty intersection
                         // must reject and preserve the explicit pin.
-                        if token.cpu_id != want_cpu || (strict_eff & pin_bit) == 0 {
+                        if token.cpu_id != want_cpu || ((strict_eff & cg_cpus) & pin_bit) == 0 {
                             return Some(AttemptOutcome::Reject);
                         }
                     } else {
