@@ -434,11 +434,10 @@ impl DrhdEntry {
         4096u64 << self.register_size_order
     }
 
-    /// Explicit register-window upper bound when firmware populates the VT-d 3.1+
-    /// DRHD size field (`N > 0`). Older firmware leaves byte 5 as reserved `0`
-    /// even when fault/IOTLB registers span more than one page.
+    /// Register-window upper bound declared by DRHD byte 5 (`2^N` 4 KiB pages,
+    /// where `N = 0` is 4 KiB per Intel VT-d §8.3).
     pub(crate) fn register_window_limit_bytes(&self) -> Option<u64> {
-        (self.register_size_order != 0).then(|| self.register_size_bytes())
+        Some(self.register_size_bytes())
     }
 
     /// Get device scopes.
@@ -1998,6 +1997,13 @@ mod tests {
         assert_eq!(parsed_drhd.register_size_bytes(), 8192);
         assert_eq!(parsed_drhd.register_window_limit_bytes(), Some(8192));
         assert_eq!(parsed_drhd.device_scopes().len(), 1);
+
+        // N=0 still declares a 4 KiB (2^0 page) register-set upper bound.
+        let legacy_size = parse(&table_with_structures(vec![drhd_with_scope_bytes(&[])])).unwrap();
+        let legacy_drhd = legacy_size.drhd_iter().next().unwrap();
+        assert_eq!(legacy_drhd.register_size_order(), 0);
+        assert_eq!(legacy_drhd.register_size_bytes(), 4096);
+        assert_eq!(legacy_drhd.register_window_limit_bytes(), Some(4096));
 
         // DRHD register_base must be aligned to its full declared register size (4096 << N).
         let mut misaligned_body = vec![0x01, 0x01]; // size order N=1 (8 KiB)

@@ -1,6 +1,9 @@
 pub(crate) const PAGE_BYTES: usize = 4096;
 pub(crate) const MAX_WINDOW_BYTES: usize = 5 * PAGE_BYTES;
 const ECAP_QI_BIT: u64 = 1 << 1;
+// CAP.SAGAW bits 1 (39-bit) and 2 (48-bit), the legacy 3/4-level widths
+// supported by Nilix's Domain tables.
+const CAP_SAGAW_LEGACY_MASK: u64 = 0x06 << 8;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RegisterWindow {
@@ -26,8 +29,10 @@ pub(crate) fn decode_bounded(
     }
     // Intel VT-d Architecture Spec (v4.0+ / VER_REG.MAJOR >= 6): register-based
     // invalidation is no longer supported and Queued Invalidation (ECAP.QI) is
-    // mandatory. Reject major >= 6 units that do not advertise ECAP.QI.
-    if major >= 6 && (extended & ECAP_QI_BIT) == 0 {
+    // mandatory. Units with ECAP.SSTS=0 / CAP.SAGAW lacking 39/48-bit legacy
+    // widths cannot host Nilix's second-level page tables; reject them up front
+    // before any interrupt-remapping state is enabled.
+    if major >= 6 && ((extended & ECAP_QI_BIT) == 0 || (capability & CAP_SAGAW_LEGACY_MASK) == 0) {
         return None;
     }
     let iotlb_offset = ((extended >> 8) & 0x3ff) as usize * 16;
@@ -168,9 +173,17 @@ mod tests {
         assert_eq!(v4.version, (4, 0));
         assert_eq!(v4.mapped_bytes, PAGE_BYTES);
 
-        // VT-d major >= 6 requires Queued Invalidation (ECAP.QI).
-        assert!(decode(0x60, capability(0x220, 4), extended(0xf0)).is_none());
-        let v6 = decode(0x60, capability(0x220, 4), extended(0xf0) | ECAP_QI_BIT).unwrap();
+        let sagaw_48 = CAP_SAGAW_LEGACY_MASK;
+        // VT-d major >= 6 requires Queued Invalidation (ECAP.QI) and a
+        // kernel-supported CAP.SAGAW width (39-bit or 48-bit).
+        assert!(decode(0x60, capability(0x220, 4) | sagaw_48, extended(0xf0)).is_none());
+        assert!(decode(0x60, capability(0x220, 4), extended(0xf0) | ECAP_QI_BIT).is_none());
+        let v6 = decode(
+            0x60,
+            capability(0x220, 4) | sagaw_48,
+            extended(0xf0) | ECAP_QI_BIT,
+        )
+        .unwrap();
         assert_eq!(v6.version, (6, 0));
         assert_eq!(v6.mapped_bytes, PAGE_BYTES);
     }
@@ -185,11 +198,18 @@ mod tests {
         let bounded_ok =
             decode_bounded(0x40, two_page_cap, ext, Some(2 * PAGE_BYTES as u64)).unwrap();
         assert_eq!(bounded_ok.mapped_bytes, 2 * PAGE_BYTES);
+        // N=0 declares a 4 KiB register set and rejects multi-page fault windows.
+        assert!(decode_bounded(0x40, two_page_cap, ext, Some(PAGE_BYTES as u64)).is_none());
         assert!(decode_bounded(0x40, three_page_cap, ext, Some(2 * PAGE_BYTES as u64)).is_none());
         assert!(decode_bounded(0x40, two_page_cap, ext, Some(0)).is_none());
         assert!(decode_bounded(0x40, two_page_cap, ext, Some(PAGE_BYTES as u64 + 1)).is_none());
-        let larger_ok =
-            decode_bounded(0x60, three_page_cap, ext_qi, Some(16 * PAGE_BYTES as u64)).unwrap();
+        let larger_ok = decode_bounded(
+            0x60,
+            three_page_cap | CAP_SAGAW_LEGACY_MASK,
+            ext_qi,
+            Some(16 * PAGE_BYTES as u64),
+        )
+        .unwrap();
         assert_eq!(larger_ok.mapped_bytes, 3 * PAGE_BYTES);
     }
 

@@ -1425,6 +1425,10 @@ impl VtdUnit {
         let window =
             register_window::decode_bounded(ver, cap, ecap, drhd.register_window_limit_bytes())
                 .ok_or(VtdError::InvalidRegisterWindow)?;
+        let supported_agaw = ((cap >> 8) & 0x1f) as u8;
+        if register_window::common_kernel_address_width([supported_agaw]).is_none() {
+            return Err(VtdError::InvalidRegisterWindow);
+        }
         register_mapping.extend(window.mapped_bytes)?;
         let version = window.version;
 
@@ -1746,6 +1750,14 @@ impl VtdUnit {
         if !self.translation_enabled.load(Ordering::Acquire) {
             return Err(IommuError::NotInitialized);
         }
+        self.invalidate_cache_raw_inner(request, nonblocking)
+    }
+
+    fn invalidate_cache_raw_inner(
+        &self,
+        request: CacheInvalidation,
+        nonblocking: bool,
+    ) -> IommuResult<()> {
         // The mode cannot change between selection and completion. Try callers
         // acquire every lock with try_lock before any hardware mutation.
         let mut slot = if nonblocking {
@@ -3197,6 +3209,21 @@ impl VtdUnit {
                 self.cache_poisoned.store(true, Ordering::Release);
                 return Err(error);
             }
+        }
+
+        // Intel VT-d Architecture Spec §6.6: after updating the root-table
+        // pointer (SRTP) and before enabling translation (GCMD.TE), globally
+        // invalidate the context cache and then the IOTLB so stale cached
+        // translations cannot survive the root-table switch.
+        if self
+            .invalidate_cache_raw_inner(CacheInvalidation::ContextGlobal, false)
+            .is_err()
+            || self
+                .invalidate_cache_raw_inner(CacheInvalidation::IotlbGlobal, false)
+                .is_err()
+        {
+            self.cache_poisoned.store(true, Ordering::Release);
+            return Err(VtdError::HardwareInitFailed);
         }
 
         // Enable translation while preserving IRE, serialized through TES.

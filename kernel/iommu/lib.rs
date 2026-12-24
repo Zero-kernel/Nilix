@@ -556,6 +556,19 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
         klog_always!("[IOMMU]   Interrupt remapping required by platform");
     }
 
+    // Platforms that advertise DMA_CTRL_PLATFORM_OPT_IN alongside RMRR entries
+    // rely on active pre-boot firmware DMA that must remain identity-mapped
+    // before enabling translation. Fail closed until RMRR mappings are active.
+    if dmar.dma_ctrl_platform_opt_in() && dmar.rmrr_count() > 0 {
+        klog!(
+            Error,
+            "[IOMMU] DMAR sets DMA_CTRL_PLATFORM_OPT_IN with {} unmapped RMRR(s); refusing to enable empty translation tables",
+            dmar.rmrr_count()
+        );
+        IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
+        return Err(IommuError::HardwareInitFailed);
+    }
+
     // Initialize each DRHD (DMA Remapping Hardware Unit)
     if dmar.drhd_count() == 0 || dmar.drhd_count() > MAX_IOMMU_UNITS {
         IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
@@ -568,49 +581,13 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
     })?;
     let mut count = 0u32;
 
+    // Phase 1: construct and validate every VT-d unit before enabling any
+    // hardware state (such as interrupt remapping) so an incompatible unit
+    // cannot leave earlier units with active IR tables on failure.
     for drhd in dmar.drhd_iter() {
         match VtdUnit::try_new_arc(drhd) {
             Ok(unit) => {
-                // Setup interrupt remapping if supported/required
-                match unit.setup_interrupt_remapping(ir_required) {
-                    Ok(enabled) => {
-                        if enabled {
-                            klog!(
-                                Info,
-                                "[IOMMU]   Unit {}: base={:#x}, segment={}, IR=enabled",
-                                count,
-                                drhd.register_base(),
-                                drhd.segment()
-                            );
-                        } else {
-                            klog!(
-                                Info,
-                                "[IOMMU]   Unit {}: base={:#x}, segment={}, IR=disabled",
-                                count,
-                                drhd.register_base(),
-                                drhd.segment()
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        klog!(Error, "[IOMMU] Unit {} IR setup failed: {:?}", count, e);
-                        // An error is not optional-feature absence. QI/IR may
-                        // already own memory; retain the unit on every setup
-                        // error, including ambiguous IRTA/IRE acknowledgement.
-                        if let Err(unit) = units.push_reserved(unit) {
-                            core::mem::forget(unit);
-                        }
-                        IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
-                        return Err(IommuError::HardwareInitFailed);
-                    }
-                }
-
-                if let Err(unit) = units.push_reserved(unit) {
-                    // Capacity was admitted before any unit-side MMIO. Reaching
-                    // this branch indicates a collection invariant failure; a
-                    // unit may already own live IR hardware, so quarantine its
-                    // allocation rather than dropping memory hardware can use.
-                    core::mem::forget(unit);
+                if let Err(_unit) = units.push_reserved(unit) {
                     IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
                     return Err(IommuError::HardwareInitFailed);
                 }
@@ -623,8 +600,7 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
                     drhd.register_base(),
                     e
                 );
-                // A working earlier unit cannot cover a rejected DRHD's scope.
-                // Keep already retained hardware owners and abort before TE.
+                units.clear();
                 IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
                 return Err(IommuError::HardwareInitFailed);
             }
@@ -638,7 +614,8 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
         return Err(IommuError::HardwareInitFailed);
     }
 
-    // Select a common AGAW (address width) supported by all units.
+    // Select a common AGAW (address width) supported by all units before
+    // mutating any unit's interrupt-remapping registers.
     // Prefer 48-bit (4-level) when available, fall back to 39-bit (3-level).
     // CAP.SAGAW bits use the context AW encoding: bit 1 = 39, bit 2 = 48.
     // Domain implements only those two widths; do not select an unsupported one.
@@ -649,12 +626,46 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
             Some(width) => width,
             None => {
                 klog!(Error, "[IOMMU] No common AGAW supported across all units");
+                units.clear();
                 IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
                 return Err(IommuError::HardwareInitFailed);
             }
         }
     };
     COMMON_DOMAIN_AGAW.store(kernel_domain_agaw, Ordering::Release);
+
+    // Phase 2: enable interrupt remapping only after all units are constructed
+    // and share a supported kernel domain address width.
+    for (idx, (unit, drhd)) in units.iter().zip(dmar.drhd_iter()).enumerate() {
+        match unit.setup_interrupt_remapping(ir_required) {
+            Ok(enabled) => {
+                if enabled {
+                    klog!(
+                        Info,
+                        "[IOMMU]   Unit {}: base={:#x}, segment={}, IR=enabled",
+                        idx,
+                        drhd.register_base(),
+                        drhd.segment()
+                    );
+                } else {
+                    klog!(
+                        Info,
+                        "[IOMMU]   Unit {}: base={:#x}, segment={}, IR=disabled",
+                        idx,
+                        drhd.register_base(),
+                        drhd.segment()
+                    );
+                }
+            }
+            Err(e) => {
+                klog!(Error, "[IOMMU] Unit {} IR setup failed: {:?}", idx, e);
+                // All units are already retained in `units` so any live QI/IR
+                // hardware allocations remain pinned for the life of the boot.
+                IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
+                return Err(IommuError::HardwareInitFailed);
+            }
+        }
+    }
 
     drop(units);
 
