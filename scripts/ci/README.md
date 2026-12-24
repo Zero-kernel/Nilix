@@ -174,7 +174,9 @@ also requires the declared, executed and reported suite sets to agree exactly. T
 New tests are accepted automatically. Deleting a previously discovered test
 or filtering out a previously selected test fails the gate with the exact
 suite and test identity. For an intentional removal or rename, a reviewed PR
-can add a new key `suite::fully::qualified::test` and a nonempty reason to
+can add a new key `suite::fully::qualified::test` (or profile-scoped
+`debug::suite::fully::qualified::test` / `release::suite::fully::qualified::test`
+for a test compiled only under one profile) and a nonempty reason to
 `scripts/tools/hosted_test_retirements.json` (a JSON object). A key only applies
 on the transition where it is newly introduced and actually missing; existing
 keys cannot waive future regressions. A newly added unnecessary waiver fails.

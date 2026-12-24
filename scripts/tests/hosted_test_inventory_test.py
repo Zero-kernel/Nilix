@@ -47,6 +47,14 @@ class InventoryTests(unittest.TestCase):
         kind, args = inventory.suite_specs(new)['ipc']
         self.assertEqual(kind, 'run_suite')
         self.assertEqual(inventory.split_cargo(args)[1], ['robust_', 'futex_'])
+        commented = (
+            'run_suite ipc --manifest-path kernel/ipc/Cargo.toml --lib --locked -- robust_ # inline note\n'
+            'run_standalone_rust_suite census kernel tests/census.rs # source census\n'
+        )
+        self.assertEqual(inventory.suite_specs(commented)['census'],
+                         ('run_standalone_rust_suite', ['kernel', 'tests/census.rs']))
+        self.assertEqual(inventory.split_cargo(inventory.suite_specs(commented)['ipc'][1])[1],
+                         ['robust_'])
 
     def test_script_suites_have_unique_names_and_valid_filters(self):
         script = Path(__file__).resolve().parents[1] / 'tools' / 'hosted_subcrate_tests.sh'
@@ -98,6 +106,18 @@ class InventoryTests(unittest.TestCase):
                                            {'ipc::b': 'reviewed retirement'}), ['ipc::b'])
         with self.assertRaises(inventory.InventoryError):
             inventory.compare(base, base, {'ipc::b': 'unnecessary waiver'})
+        # Profile-scoped retirements apply only to the named profile.
+        debug_base = {'audit': record(['a', 'debug_only'])}
+        release_base = {'audit': record(['a'])}
+        scoped = {'debug::audit::debug_only': 'retired debug-only assertion'}
+        self.assertEqual(
+            inventory.compare(debug_base, {'audit': record(['a'])}, scoped, 'debug'),
+            ['audit::debug_only'])
+        self.assertEqual(
+            inventory.compare(release_base, {'audit': record(['a'])}, scoped, 'release'),
+            [])
+        with self.assertRaises(inventory.InventoryError):
+            inventory.compare(debug_base, debug_base, scoped, 'debug')
 
     def test_ci_baseline_is_exact_event_base_and_missing_payload_fails(self):
         sha = 'a' * 40
@@ -192,19 +212,19 @@ class InventoryTests(unittest.TestCase):
             (suite_dir / 'ipc.inventory.json').write_text(json.dumps(
                 {**record(['a'], ['a']), 'passed': ['a']}))
             (logs / 'hosted-summary.tsv').write_text('ipc\t1\t0\n')
-            with patch.dict(os.environ, {}, clear=True), \
-                 patch.object(inventory.sys, 'argv', [
-                     'hosted_test_inventory.py', 'finish',
-                     '--root', str(root), '--target', str(target),
-                     '--logs', str(logs), '--profile', 'debug',
-                 ]):
-                self.assertEqual(inventory.main(), 0)
-            written = json.loads((logs / 'hosted-inventory.json').read_text())
-            self.assertIsNone(written['revision'])
-            self.assertEqual(set(written['suites']), {'ipc'})
-            # Baseline-required mode still fails closed without Git metadata.
-            with self.assertRaises(inventory.InventoryError):
-                inventory.current_revision(root, required=True)
+            with patch.dict(os.environ, {'GIT_CEILING_DIRECTORIES': str(root.parent)}, clear=True):
+                with patch.object(inventory.sys, 'argv', [
+                    'hosted_test_inventory.py', 'finish',
+                    '--root', str(root), '--target', str(target),
+                    '--logs', str(logs), '--profile', 'debug',
+                ]):
+                    self.assertEqual(inventory.main(), 0)
+                written = json.loads((logs / 'hosted-inventory.json').read_text())
+                self.assertIsNone(written['revision'])
+                self.assertEqual(set(written['suites']), {'ipc'})
+                # Baseline-required mode still fails closed without Git metadata.
+                with self.assertRaises(inventory.InventoryError):
+                    inventory.current_revision(root, required=True)
 
     def test_base_cargo_shares_only_private_build_target(self):
         with tempfile.TemporaryDirectory() as tmp:

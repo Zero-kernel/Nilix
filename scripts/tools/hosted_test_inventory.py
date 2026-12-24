@@ -20,6 +20,7 @@ TOOLCHAIN = '+nightly-2025-12-08'
 GATE = Path('scripts/tools/hosted_subcrate_tests.sh')
 RETIREMENTS = Path('scripts/tools/hosted_test_retirements.json')
 SUITE_INVENTORY_DIR = 'hosted-suites'
+PROFILES = ('debug', 'release')
 
 
 class InventoryError(ValueError):
@@ -45,7 +46,7 @@ def suite_specs(script):
         # invocation disappear from the baseline just because it was indented.
         if not re.match(r'^\s*run_(?:suite|standalone_rust_suite)\s+', line):
             continue
-        kind, name, *args = shlex.split(line)
+        kind, name, *args = shlex.split(line, comments=True)
         if name in specs or not re.fullmatch(r'[a-z0-9-]+', name):
             raise InventoryError(f'invalid or duplicate suite {name}')
         # Compatibility for the first migration from the numeric gate.
@@ -252,20 +253,49 @@ def read_current_inventory(logs, specs):
     return current
 
 
+def parse_retirement_key(key):
+    if not isinstance(key, str):
+        return None
+    parts = key.split('::', 2)
+    if len(parts) == 3 and parts[0] in PROFILES and parts[1] and parts[2]:
+        return parts[0], f'{parts[1]}::{parts[2]}'
+    parts2 = key.split('::', 1)
+    if len(parts2) == 2 and parts2[0] and parts2[1] and parts2[0] not in PROFILES:
+        return None, key
+    return None
+
+
+def retirements_for_profile(retirements, profile):
+    scoped = {}
+    for key, reason in retirements.items():
+        parsed = parse_retirement_key(key)
+        if parsed is None:
+            raise InventoryError(f'invalid retirement key: {key!r}')
+        scope, identity = parsed
+        if scope is not None and scope != profile:
+            continue
+        if identity in scoped:
+            raise InventoryError(f'duplicate retirement for {identity}')
+        scoped[identity] = reason
+    return scoped
+
+
 def read_retirements(root):
     path = root / RETIREMENTS
     if not path.exists():
         return {}
     entries = json.loads(path.read_text())
     if not isinstance(entries, dict) or not all(
-        isinstance(key, str) and '::' in key and isinstance(reason, str) and reason.strip()
+        parse_retirement_key(key) is not None and isinstance(reason, str) and reason.strip()
         for key, reason in entries.items()
     ):
-        raise InventoryError('retirements must map exact suite::test identities to nonempty reasons')
+        raise InventoryError(
+            'retirements must map exact [debug::|release::]suite::test identities to nonempty reasons')
     return entries
 
 
-def compare(base, current, retirements):
+def compare(base, current, retirements, profile=None):
+    scoped = retirements if profile is None else retirements_for_profile(retirements, profile)
     missing = set()
     for suite, old in base.items():
         new = current.get(suite, {'all': [], 'selected': []})
@@ -273,12 +303,12 @@ def compare(base, current, retirements):
         missing.update(f'{suite}::{name}' for name in
                        (set(old['all']) - set(new['all'])) |
                        (set(old['selected']) - set(new['selected'])))
-    if missing - retirements.keys():
+    if missing - scoped.keys():
         raise InventoryError('hosted test inventory regressed:\n  ' +
-                             '\n  '.join(sorted(missing - retirements.keys())))
-    if retirements.keys() - missing:
+                             '\n  '.join(sorted(missing - scoped.keys())))
+    if scoped.keys() - missing:
         raise InventoryError('new retirement must name an actually missing baseline test: ' +
-                             ', '.join(sorted(retirements.keys() - missing)))
+                             ', '.join(sorted(scoped.keys() - missing)))
     return sorted(missing)
 
 
@@ -384,7 +414,7 @@ def main():
                 # entry cannot silently authorize a future regression again.
                 added = {key: value for key, value in new_retirements.items()
                          if key not in base['retirements']}
-                retired = compare(base['suites'], current, added)
+                retired = compare(base['suites'], current, added, opts.profile)
                 print(f'Baseline {base["revision"]} verified; explicitly retired: {retired}')
             elif ci_base_ref():
                 raise InventoryError('required baseline missing')
