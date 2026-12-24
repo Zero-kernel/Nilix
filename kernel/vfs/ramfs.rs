@@ -713,7 +713,8 @@ impl Meta {
 
 struct DirectoryEntry {
     child: Edge<RamFsInode>,
-    cookie: u64,
+    /// Monotonic Linux `simple_offset` cookie (`>= 2`), never reused after unlink.
+    cookie: u32,
 }
 
 type DirectoryMap = FallibleOrderedMap<String, DirectoryEntry>;
@@ -1913,14 +1914,9 @@ impl FileState {
 struct DirectoryState {
     entries: DirectoryMap,
     heap_charge: HeapCharge,
-    /// Next monotonic Linux `simple_offset` cookie for real entries (`0` = `.`,
-    /// `1` = `..`, `>= 2` = directory entries). Never decreases across unlinks
-    /// so active directory streams never skip or collide with deleted slots.
-    next_cookie: u64,
-    /// `true` while `entries` (name-sorted) is also strictly increasing in
-    /// `cookie` order, allowing direct streaming in `readdir*` fast paths.
-    cookies_sorted_with_names: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<DirectoryState>() <= core::mem::size_of::<FileState>());
 
 const READDIR_STACK_BATCH: usize = 64;
 
@@ -1933,7 +1929,7 @@ fn collect_smallest_by_cookie<'a>(
 ) -> usize {
     let mut len = 0usize;
     for (name, entry) in entries.iter() {
-        let cookie = entry.cookie;
+        let cookie = entry.cookie as u64;
         if cookie < min_cookie {
             continue;
         }
@@ -2408,9 +2404,13 @@ enum NodeKind {
         state: RwLock<FileState>,
     },
     Dir {
-        // Keep this beside directory state so registry indices do not
-        // enlarge every inode. Detached directories cannot be parents.
+        // Keep these beside directory state so registry indices do not enlarge
+        // every inode. `cookies_sorted_with_names` (1B) + `next_cookie` (4B)
+        // fit in the 7 bytes of alignment padding after `detached` (1B), so
+        // `size_of::<NodeKind>()` and `size_of::<RamFsInode>()` do not grow.
         detached: AtomicBool,
+        cookies_sorted_with_names: AtomicBool,
+        next_cookie: AtomicU32,
         state: RwLock<DirectoryState>,
     },
     Symlink {
@@ -2610,12 +2610,14 @@ fn prepare_directory_growth(
 
 /// Publish a fully prepared directory insertion. No allocation occurs here.
 fn commit_directory_insert(
+    dir_next_cookie: &AtomicU32,
+    dir_cookies_sorted: &AtomicBool,
     state: &mut DirectoryState,
     prepared_key: PreparedDirectoryKey,
     prepared_backing: Option<PreparedDirectoryCapacity>,
     child: Edge<RamFsInode>,
 ) -> Result<(), FsError> {
-    let cookie = state.next_cookie;
+    let cookie = dir_next_cookie.load(Ordering::Relaxed);
     let next_cookie = cookie.checked_add(1).ok_or(FsError::NoSpace)?;
 
     if let Some(prepared) = prepared_backing {
@@ -2643,9 +2645,9 @@ fn commit_directory_insert(
         release_deallocated(&mut state.heap_charge, charge_bytes);
         return Err(FsError::NoSpace);
     }
-    state.next_cookie = next_cookie;
+    dir_next_cookie.store(next_cookie, Ordering::Relaxed);
     if !at_end {
-        state.cookies_sorted_with_names = false;
+        dir_cookies_sorted.store(false, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -2659,6 +2661,7 @@ fn commit_directory_insert(
 /// full RAMFS class from refusing the unlink/rmdir operations needed to release
 /// memory while retaining exact deallocation-before-uncharge ordering.
 fn commit_directory_remove(
+    dir_cookies_sorted: &AtomicBool,
     state: &mut DirectoryState,
     name: &str,
     prepared: Option<PreparedDirectoryCapacity>,
@@ -2675,7 +2678,7 @@ fn commit_directory_remove(
         install_admitted_backing(state, admitted);
     }
     if state.entries.is_empty() {
-        state.cookies_sorted_with_names = true;
+        dir_cookies_sorted.store(true, Ordering::Relaxed);
     }
     release_deallocated(&mut state.heap_charge, key_charge);
     entry.child
@@ -3067,11 +3070,11 @@ impl RamFsInode {
             allocated_pages: AtomicU64::new(0),
             kind: NodeKind::Dir {
                 detached: AtomicBool::new(false),
+                cookies_sorted_with_names: AtomicBool::new(true),
+                next_cookie: AtomicU32::new(2),
                 state: RwLock::new(DirectoryState {
                     entries: FallibleOrderedMap::new(),
                     heap_charge: charge,
-                    next_cookie: 2,
-                    cookies_sorted_with_names: true,
                 }),
             },
             tmpfile_linkable: AtomicBool::new(false),
@@ -3812,7 +3815,12 @@ impl RamFsInode {
         )?;
 
         match &self.kind {
-            NodeKind::Dir { state, .. } => {
+            NodeKind::Dir {
+                cookies_sorted_with_names,
+                next_cookie,
+                state,
+                ..
+            } => {
                 // Key bytes and any new map backing are reserved
                 // and allocated while detached and without a directory spin
                 // lock held. Revalidate under the write lock before the
@@ -3857,7 +3865,14 @@ impl RamFsInode {
 
                     let transfer = DirectoryOwnerTransfer::prepare(self, &state, owner)?;
                     transfer.commit(self, &mut state);
-                    commit_directory_insert(&mut state, prepared_key, prepared_backing, edge)?;
+                    commit_directory_insert(
+                        next_cookie,
+                        cookies_sorted_with_names,
+                        &mut state,
+                        prepared_key,
+                        prepared_backing,
+                        edge,
+                    )?;
                     *child.parent.write() = prepared_parent;
                     break;
                 }
@@ -3928,6 +3943,21 @@ impl RamFsInode {
     fn dir_entries(&self) -> Option<&RwLock<DirectoryState>> {
         match &self.kind {
             NodeKind::Dir { state, .. } => Some(state),
+            NodeKind::File { .. }
+            | NodeKind::Symlink { .. }
+            | NodeKind::Fifo { .. }
+            | NodeKind::Socket { .. }
+            | NodeKind::CharDevice { .. } => None,
+        }
+    }
+
+    fn dir_cookie_meta(&self) -> Option<(&AtomicU32, &AtomicBool)> {
+        match &self.kind {
+            NodeKind::Dir {
+                next_cookie,
+                cookies_sorted_with_names,
+                ..
+            } => Some((next_cookie, cookies_sorted_with_names)),
             NodeKind::File { .. }
             | NodeKind::Symlink { .. }
             | NodeKind::Fifo { .. }
@@ -4490,7 +4520,11 @@ impl Inode for RamFsInode {
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         match &self.kind {
-            NodeKind::Dir { state, .. } => {
+            NodeKind::Dir {
+                cookies_sorted_with_names,
+                state,
+                ..
+            } => {
                 let state = state.read();
                 let entries = &state.entries;
 
@@ -4523,20 +4557,21 @@ impl Inode for RamFsInode {
                 // Real entries carry stable monotonic cookies >= 2 (Linux `simple_offset`),
                 // so deleting earlier entries never shifts or skips later entries.
                 let min_cookie = offset as u64;
-                let entry = if state.cookies_sorted_with_names {
-                    entries.iter().find(|(_, e)| e.cookie >= min_cookie)
+                let entry = if cookies_sorted_with_names.load(Ordering::Relaxed) {
+                    entries
+                        .iter()
+                        .find(|(_, e)| (e.cookie as u64) >= min_cookie)
                 } else {
                     entries
                         .iter()
-                        .filter(|(_, e)| e.cookie >= min_cookie)
+                        .filter(|(_, e)| (e.cookie as u64) >= min_cookie)
                         .min_by_key(|(_, e)| e.cookie)
                 };
 
                 match entry {
                     Some((name, dir_entry)) => {
                         let inode = dir_entry.child.target();
-                        let next_cookie = dir_entry
-                            .cookie
+                        let next_cookie = (dir_entry.cookie as u64)
                             .checked_add(1)
                             .and_then(|v| usize::try_from(v).ok())
                             .ok_or(FsError::Invalid)?;
@@ -4594,7 +4629,12 @@ impl Inode for RamFsInode {
         const DT_FIFO: u8 = 1;
         const DT_SOCK: u8 = 12;
 
-        let NodeKind::Dir { state, .. } = &self.kind else {
+        let NodeKind::Dir {
+            cookies_sorted_with_names,
+            state,
+            ..
+        } = &self.kind
+        else {
             return Some(Err(FsError::NotDir));
         };
 
@@ -4674,14 +4714,13 @@ impl Inode for RamFsInode {
                 NodeKind::File { .. } => DT_REG,
             }
         };
-        if state.cookies_sorted_with_names {
+        if cookies_sorted_with_names.load(Ordering::Relaxed) {
             let min_cookie = offset as u64;
             for (name, dir_entry) in state.entries.iter() {
-                if dir_entry.cookie < min_cookie {
+                if (dir_entry.cookie as u64) < min_cookie {
                     continue;
                 }
-                let next = match dir_entry
-                    .cookie
+                let next = match (dir_entry.cookie as u64)
                     .checked_add(1)
                     .and_then(|v| usize::try_from(v).ok())
                 {
@@ -4758,7 +4797,12 @@ impl Inode for RamFsInode {
         const DT_FIFO: u8 = 1;
         const DT_SOCK: u8 = 12;
 
-        let NodeKind::Dir { state, .. } = &self.kind else {
+        let NodeKind::Dir {
+            cookies_sorted_with_names,
+            state,
+            ..
+        } = &self.kind
+        else {
             return Some(Err(FsError::NotDir));
         };
 
@@ -4844,14 +4888,13 @@ impl Inode for RamFsInode {
                 NodeKind::File { .. } => DT_REG,
             }
         };
-        if state.cookies_sorted_with_names {
+        if cookies_sorted_with_names.load(Ordering::Relaxed) {
             let min_cookie = offset as u64;
             for (name, dir_entry) in state.entries.iter() {
-                if dir_entry.cookie < min_cookie {
+                if (dir_entry.cookie as u64) < min_cookie {
                     continue;
                 }
-                let next = match dir_entry
-                    .cookie
+                let next = match (dir_entry.cookie as u64)
                     .checked_add(1)
                     .and_then(|v| usize::try_from(v).ok())
                 {
@@ -6793,7 +6836,9 @@ impl FileSystem for RamFs {
             None
         };
         let mut parent_state = entries.write();
-        let removed = commit_directory_remove(&mut parent_state, name, prepared);
+        let (_, parent_cookies_sorted) = parent.dir_cookie_meta().ok_or(FsError::NotDir)?;
+        let removed =
+            commit_directory_remove(parent_cookies_sorted, &mut parent_state, name, prepared);
         drop(parent_state);
 
         // The raw-map remove bypassed remove_child (which updates the parent dir timestamps);
@@ -6915,15 +6960,25 @@ impl FileSystem for RamFs {
             }
         };
         let victim = if same_parent {
+            let (dir_next_cookie, dir_cookies_sorted) =
+                old_parent.dir_cookie_meta().ok_or(FsError::NotDir)?;
             let mut state = old_entries.write();
             if is_move {
                 let transfer = DirectoryOwnerTransfer::prepare(new_parent, &state, new_owner)?;
                 transfer.commit(new_parent, &mut state);
             }
-            let source = commit_directory_remove(&mut state, old_name, old_compact);
+            let source =
+                commit_directory_remove(dir_cookies_sorted, &mut state, old_name, old_compact);
             if is_move {
-                commit_directory_insert(&mut state, prepared_key.unwrap(), None, source)
-                    .expect("prepared RAMFS same-parent rename publication failed");
+                commit_directory_insert(
+                    dir_next_cookie,
+                    dir_cookies_sorted,
+                    &mut state,
+                    prepared_key.unwrap(),
+                    None,
+                    source,
+                )
+                .expect("prepared RAMFS same-parent rename publication failed");
                 None
             } else {
                 Some(core::mem::replace(
@@ -6936,6 +6991,9 @@ impl FileSystem for RamFs {
                 ))
             }
         } else {
+            let (_, old_cookies_sorted) = old_parent.dir_cookie_meta().ok_or(FsError::NotDir)?;
+            let (new_next_cookie, new_cookies_sorted) =
+                new_parent.dir_cookie_meta().ok_or(FsError::NotDir)?;
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
                 let old = old_entries.write();
                 let new = new_entries.write();
@@ -6946,10 +7004,18 @@ impl FileSystem for RamFs {
                 (old, new)
             };
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut new_state));
-            let source = commit_directory_remove(&mut old_state, old_name, old_compact);
+            let source =
+                commit_directory_remove(old_cookies_sorted, &mut old_state, old_name, old_compact);
             if is_move {
-                commit_directory_insert(&mut new_state, prepared_key.unwrap(), new_backing, source)
-                    .expect("prepared RAMFS cross-parent rename publication failed");
+                commit_directory_insert(
+                    new_next_cookie,
+                    new_cookies_sorted,
+                    &mut new_state,
+                    prepared_key.unwrap(),
+                    new_backing,
+                    source,
+                )
+                .expect("prepared RAMFS cross-parent rename publication failed");
                 None
             } else {
                 Some(core::mem::replace(
@@ -7197,6 +7263,8 @@ impl FileSystem for RamFs {
         };
 
         let victim = if same_parent {
+            let (dir_next_cookie, dir_cookies_sorted) =
+                old_parent.dir_cookie_meta().ok_or(FsError::NotDir)?;
             let mut state = old_entries.write();
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut state));
             let source = core::mem::replace(
@@ -7208,8 +7276,15 @@ impl FileSystem for RamFs {
                 whiteout_edge,
             );
             if is_move {
-                commit_directory_insert(&mut state, prepared_key.unwrap(), new_backing, source)
-                    .expect("prepared RAMFS same-parent rename_whiteout publication failed");
+                commit_directory_insert(
+                    dir_next_cookie,
+                    dir_cookies_sorted,
+                    &mut state,
+                    prepared_key.unwrap(),
+                    new_backing,
+                    source,
+                )
+                .expect("prepared RAMFS same-parent rename_whiteout publication failed");
                 None
             } else {
                 Some(core::mem::replace(
@@ -7222,6 +7297,8 @@ impl FileSystem for RamFs {
                 ))
             }
         } else {
+            let (new_next_cookie, new_cookies_sorted) =
+                new_parent.dir_cookie_meta().ok_or(FsError::NotDir)?;
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
                 let old = old_entries.write();
                 let new = new_entries.write();
@@ -7241,8 +7318,15 @@ impl FileSystem for RamFs {
                 whiteout_edge,
             );
             if is_move {
-                commit_directory_insert(&mut new_state, prepared_key.unwrap(), new_backing, source)
-                    .expect("prepared RAMFS cross-parent rename_whiteout publication failed");
+                commit_directory_insert(
+                    new_next_cookie,
+                    new_cookies_sorted,
+                    &mut new_state,
+                    prepared_key.unwrap(),
+                    new_backing,
+                    source,
+                )
+                .expect("prepared RAMFS cross-parent rename_whiteout publication failed");
                 None
             } else {
                 Some(core::mem::replace(
