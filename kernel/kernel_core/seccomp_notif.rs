@@ -1017,10 +1017,6 @@ pub fn handle_seccomp_user_notif(
                 target_newfd,
                 cloexec,
             );
-            // Publish result into decoupled completion cell BEFORE removing or
-            // returning so `handle_notif_addfd` always observes `install_res`.
-            let _ = completion.complete_result(install_res);
-
             let mut completed_send: Option<i32> = None;
             let mut drop_fds: [Option<FileDescriptor>; MAX_PENDING_ADDFDS_PER_NOTIF] =
                 Default::default();
@@ -1047,7 +1043,11 @@ pub fn handle_seccomp_user_notif(
                     }
                     if send_atomic {
                         match install_res {
-                            Ok(new_fd) if matches!(entry.state, NotifState::Sent) => {
+                            Ok(new_fd) => {
+                                // `ADDFD_FLAG_SEND` already installed `new_fd`
+                                // into the tracee; commit the atomic reply even
+                                // if listener close raced after we popped the
+                                // request so supervisor and tracee agree.
                                 entry.state = NotifState::Replied {
                                     val: new_fd as i64,
                                     error: 0,
@@ -1063,13 +1063,18 @@ pub fn handle_seccomp_user_notif(
                                 );
                                 completed_send = Some(new_fd);
                             }
-                            _ => {
+                            Err(_) => {
                                 entry.send_atomic_pending = false;
                             }
                         }
                     }
                 }
             }
+            // Publish into the decoupled completion cell strictly AFTER
+            // `entry.addfd_in_flight = false` is visible under `listener.inner`
+            // so an immediately following `SECCOMP_IOCTL_NOTIF_SEND` never
+            // observes a spurious `EINPROGRESS`.
+            let _ = completion.complete_result(install_res);
             drop(drop_fds);
             completion.wake_waiters();
             for other in &mut wake_others[..wake_others_len] {
@@ -1084,6 +1089,11 @@ pub fn handle_seccomp_user_notif(
         }
 
         // 2. Inspect current notification state.
+        //    `close_and_wake` transitions every un-replied entry to `Closed`
+        //    under `listener.inner.lock()` before closing/waking `reply_wq`, so
+        //    reading `cur_state` under the lock preserves any committed
+        //    `Replied` result even when the listener closes immediately after
+        //    `SEND`.
         let cur_state = {
             let inner = listener.inner.lock();
             inner
@@ -1108,9 +1118,6 @@ pub fn handle_seccomp_user_notif(
             Some(NotifState::Sent) => true,
         };
 
-        if listener.is_closed() {
-            return UserNotifOutcome::Return(SyscallError::ENOSYS.as_i64());
-        }
         // Linux `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`: once the notification
         // has been received (`is_sent`), only `TASK_KILLABLE` events (`SIGKILL` /
         // `exit_group` / `ExecHandoff` abort) may interrupt the tracee; both
@@ -1258,24 +1265,32 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
             };
             let raw = out.to_bytes();
             if let Err(e) = copy_to_user_checked(arg as *mut u8, &raw) {
-                // Roll back to `Init` if the user pointer faulted so no notification is lost.
-                {
+                // Roll back to `Init` if the user pointer faulted and no
+                // concurrent supervisor thread already acted on this `Sent`
+                // notification via `ADDFD`.
+                let rolled_back = {
                     let mut inner = listener.inner.lock();
-                    if let Some(entry) = inner
-                        .entries
-                        .as_mut_slice()
-                        .iter_mut()
-                        .find(|e| e.id == notif_id && matches!(e.state, NotifState::Sent))
-                    {
+                    if let Some(entry) = inner.entries.as_mut_slice().iter_mut().find(|e| {
+                        e.id == notif_id
+                            && matches!(e.state, NotifState::Sent)
+                            && !e.addfd_in_flight
+                            && !e.send_atomic_pending
+                            && e.addfds.is_empty()
+                    }) {
                         entry.state = NotifState::Init;
+                        true
+                    } else {
+                        false
                     }
+                };
+                if rolled_back {
+                    listener.recv_wq.wake_all();
+                    // Also wake the tracee on `reply_wq`: reverting `Sent` -> `Init`
+                    // restores interruptible waiting under `WAIT_KILLABLE_RECV` if a
+                    // catchable signal arrived while the entry was transiently `Sent`.
+                    listener.reply_wq.wake_all();
+                    notify_wait_key(WaitKey::SeccompNotif(listener.id));
                 }
-                listener.recv_wq.wake_all();
-                // Also wake the tracee on `reply_wq`: reverting `Sent` -> `Init`
-                // restores interruptible waiting under `WAIT_KILLABLE_RECV` if a
-                // catchable signal arrived while the entry was transiently `Sent`.
-                listener.reply_wq.wake_all();
-                notify_wait_key(WaitKey::SeccompNotif(listener.id));
                 return Err(e);
             }
             // Wake tracees on `reply_wq` so any queued `ADDFD` (e.g. left over
