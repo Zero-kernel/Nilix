@@ -573,6 +573,7 @@ mod res_2_mremap_tests {
                 lsm::set_ima_mode(self.0);
             }
         }
+        let _serial = crate::HOSTED_IMA_MODE_TEST_LOCK.lock();
         let _restore = Restore(lsm::ima_mode());
         let subject = || {
             Some(lsm::ProcessCtx {
