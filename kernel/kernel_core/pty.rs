@@ -152,6 +152,20 @@ pub struct PtyEndpointRef {
     pub is_master: bool,
 }
 
+/// Default `devpts` instance ID for legacy/direct `pty::allocate_pty` callers
+/// that are not bound to a specific mounted `DevPtsFs` superblock.
+pub const DEFAULT_DEVPTS_INSTANCE: u64 = 0;
+
+/// Per-instance options applied when allocating a PTY master.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtyAllocOptions {
+    pub devpts_instance: u64,
+    pub owner_uid: u32,
+    pub owner_gid: u32,
+    pub mode: u16,
+    pub max_ptys: usize,
+}
+
 /// Metadata snapshot for a live PTY slave node in `devpts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PtySlaveInfo {
@@ -849,6 +863,11 @@ struct PtyState {
 
 /// Shared state for a single pseudo-terminal pair.
 pub struct PtyPair {
+    /// Global slot index in `PTY_REGISTRY` and `PTY_SESSION_ATTACH_EPOCHS` (`0..MAX_PTYS`).
+    slot: u32,
+    /// Owning `devpts` filesystem instance ID (`DevPtsFs::fs_id`, or `DEFAULT_DEVPTS_INSTANCE`).
+    devpts_instance: u64,
+    /// Per-instance PTY number (`0..max_ptys`), reported by `TIOCGPTN` and `/dev/pts/<N>`.
     index: u32,
     generation: u64,
     inner: Mutex<PtyState>,
@@ -868,6 +887,11 @@ impl PtyPair {
     #[inline]
     pub fn index(&self) -> u32 {
         self.index
+    }
+
+    #[inline]
+    pub fn devpts_instance(&self) -> u64 {
+        self.devpts_instance
     }
 
     #[inline]
@@ -1253,7 +1277,7 @@ impl PtyPair {
             None => {
                 st.session_sid = Some(sid);
                 st.foreground = job;
-                set_pty_session_attach_epoch(self.index, next_pty_attach_epoch());
+                set_pty_session_attach_epoch(self.slot, next_pty_attach_epoch());
                 let _ =
                     ACTIVE_PTY_SESSIONS
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
@@ -1263,7 +1287,7 @@ impl PtyPair {
             Some(old_sid) if steal && is_privileged => {
                 st.session_sid = Some(sid);
                 st.foreground = job;
-                set_pty_session_attach_epoch(self.index, next_pty_attach_epoch());
+                set_pty_session_attach_epoch(self.slot, next_pty_attach_epoch());
                 Ok(Some(old_sid))
             }
             Some(_) => Err(SyscallError::EPERM),
@@ -1281,7 +1305,7 @@ impl PtyPair {
         if st.session_sid.is_none() {
             st.session_sid = Some(sid);
             st.foreground = job;
-            set_pty_session_attach_epoch(self.index, next_pty_attach_epoch());
+            set_pty_session_attach_epoch(self.slot, next_pty_attach_epoch());
             let _ = ACTIVE_PTY_SESSIONS
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
             true
@@ -1298,7 +1322,7 @@ impl PtyPair {
             let old_fg = st.foreground;
             st.session_sid = None;
             st.foreground = JobGroup::default();
-            set_pty_session_attach_epoch(self.index, 0);
+            set_pty_session_attach_epoch(self.slot, 0);
             let _ = ACTIVE_PTY_SESSIONS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 Some(v.saturating_sub(1))
             });
@@ -1638,7 +1662,7 @@ impl PtyPair {
                         n,
                         sigs,
                         st.foreground,
-                        pty_session_attach_epoch(self.index as usize),
+                        pty_session_attach_epoch(self.slot as usize),
                         did_echo,
                         did_commit,
                         did_flush,
@@ -1661,7 +1685,7 @@ impl PtyPair {
                 self.wake_slave_rx();
             }
             if consumed > 0 {
-                pending_sigs.deliver(foreground, Some((self.index as usize, attach_epoch)));
+                pending_sigs.deliver(foreground, Some((self.slot as usize, attach_epoch)));
                 return Ok(consumed);
             }
 
@@ -1755,6 +1779,11 @@ impl PtyEndpoint {
     }
 
     #[inline]
+    pub fn devpts_instance(&self) -> u64 {
+        self.pair.devpts_instance
+    }
+
+    #[inline]
     pub fn generation(&self) -> u64 {
         self.pair.generation
     }
@@ -1805,7 +1834,7 @@ impl Drop for PtyEndpoint {
                         detached_sid = Some(sid);
                         hup_job = st.foreground;
                         st.foreground = JobGroup::default();
-                        set_pty_session_attach_epoch(self.pair.index, 0);
+                        set_pty_session_attach_epoch(self.pair.slot, 0);
                         let _ = ACTIVE_PTY_SESSIONS.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
@@ -1825,7 +1854,7 @@ impl Drop for PtyEndpoint {
             // Defense-in-depth: never allow a reclaimed PTY to leave a session counter behind.
             if both_closed {
                 if let Some(sid) = st.session_sid.take() {
-                    set_pty_session_attach_epoch(self.pair.index, 0);
+                    set_pty_session_attach_epoch(self.pair.slot, 0);
                     if detached_sid.is_none() {
                         detached_sid = Some(sid);
                     }
@@ -1844,7 +1873,7 @@ impl Drop for PtyEndpoint {
         self.pair.wake_all_endpoints();
 
         if reclaim_slot {
-            let idx = self.pair.index as usize;
+            let idx = self.pair.slot as usize;
             let removed = {
                 let mut reg = PTY_REGISTRY.lock();
                 if let Some(slot) = reg.get_mut(idx) {
@@ -1931,8 +1960,13 @@ fn pty_pair_heap_charge_bytes() -> Result<usize, SyscallError> {
         .ok_or(SyscallError::ENOMEM)
 }
 
-/// Allocate a new PTY pair (invoked when opening `/dev/ptmx`).
-pub fn allocate_pty(owner_uid: u32, owner_gid: u32) -> Result<PtyEndpoint, SyscallError> {
+/// Allocate a new PTY pair scoped to a specific `devpts` instance and options.
+pub fn allocate_pty_with_options(opts: PtyAllocOptions) -> Result<PtyEndpoint, SyscallError> {
+    let effective_max = opts.max_ptys.min(MAX_PTYS);
+    if effective_max == 0 {
+        return Err(SyscallError::ENOSPC);
+    }
+
     let generation = NEXT_PTY_GENERATION
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
         .map_err(|_| SyscallError::ENOSPC)?;
@@ -1952,21 +1986,47 @@ pub fn allocate_pty(owner_uid: u32, owner_gid: u32) -> Result<PtyEndpoint, Sysca
         session_sid: None,
         foreground: JobGroup::default(),
         winsize: WinSize::DEFAULT,
-        owner_uid,
-        owner_gid,
-        mode: 0o600,
+        owner_uid: opts.owner_uid,
+        owner_gid: opts.owner_gid,
+        mode: opts.mode & 0o777,
         discipline,
     };
 
-    // Reserve a free slot first so we can stamp the exact PTY index cleanly.
+    // Reserve both a global registry slot and the lowest unused per-instance index.
     let mut reg = PTY_REGISTRY.lock();
-    let free_idx = reg
+    let free_slot = reg
         .iter()
         .position(Option::is_none)
         .ok_or(SyscallError::ENOSPC)?;
 
+    let mut used_indices = [0u64; MAX_PTYS.div_ceil(64)];
+    let mut instance_count = 0usize;
+    for slot in reg.iter().flatten() {
+        if slot.devpts_instance == opts.devpts_instance {
+            instance_count += 1;
+            let idx = slot.index as usize;
+            if idx < MAX_PTYS {
+                used_indices[idx / 64] |= 1u64 << (idx % 64);
+            }
+        }
+    }
+    if instance_count >= effective_max {
+        return Err(SyscallError::ENOSPC);
+    }
+
+    let mut pts_index = None;
+    for candidate in 0..effective_max {
+        if (used_indices[candidate / 64] & (1u64 << (candidate % 64))) == 0 {
+            pts_index = Some(candidate as u32);
+            break;
+        }
+    }
+    let pts_index = pts_index.ok_or(SyscallError::ENOSPC)?;
+
     let pair = Arc::try_new(PtyPair {
-        index: free_idx as u32,
+        slot: free_slot as u32,
+        devpts_instance: opts.devpts_instance,
+        index: pts_index,
         generation,
         inner: Mutex::new(state),
         master_rx_wait: net::WaitQueue::new(HeapClass::Vfs),
@@ -1981,7 +2041,7 @@ pub fn allocate_pty(owner_uid: u32, owner_gid: u32) -> Result<PtyEndpoint, Sysca
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 
-    reg[free_idx] = Some(Arc::clone(&pair));
+    reg[free_slot] = Some(Arc::clone(&pair));
     drop(reg);
 
     Ok(PtyEndpoint {
@@ -1990,16 +2050,35 @@ pub fn allocate_pty(owner_uid: u32, owner_gid: u32) -> Result<PtyEndpoint, Sysca
     })
 }
 
-/// Open the slave endpoint for `/dev/pts/<index>`, verifying generation match,
-/// live master, and unlocked state (`TIOCSPTLCK(0)`).
-pub fn open_slave(index: u32, expected_generation: u64) -> Result<PtyEndpoint, SyscallError> {
+/// Allocate a new PTY pair on the default instance (legacy/test entrypoint).
+pub fn allocate_pty(owner_uid: u32, owner_gid: u32) -> Result<PtyEndpoint, SyscallError> {
+    allocate_pty_with_options(PtyAllocOptions {
+        devpts_instance: DEFAULT_DEVPTS_INSTANCE,
+        owner_uid,
+        owner_gid,
+        mode: 0o600,
+        max_ptys: MAX_PTYS,
+    })
+}
+
+/// Open the slave endpoint for `<devpts_instance>/<index>`, verifying instance
+/// ownership, generation match, live master, and unlocked state (`TIOCSPTLCK(0)`).
+pub fn open_slave_in_instance(
+    devpts_instance: u64,
+    index: u32,
+    expected_generation: u64,
+) -> Result<PtyEndpoint, SyscallError> {
     let pair = {
         let reg = PTY_REGISTRY.lock();
-        let slot = reg.get(index as usize).and_then(Option::as_ref);
-        match slot {
-            Some(arc) if arc.generation == expected_generation => Arc::clone(arc),
-            _ => return Err(SyscallError::EIO),
-        }
+        reg.iter()
+            .flatten()
+            .find(|arc| {
+                arc.generation == expected_generation
+                    && arc.devpts_instance == devpts_instance
+                    && arc.index == index
+            })
+            .cloned()
+            .ok_or(SyscallError::EIO)?
     };
 
     {
@@ -2019,6 +2098,11 @@ pub fn open_slave(index: u32, expected_generation: u64) -> Result<PtyEndpoint, S
         pair,
         is_master: false,
     })
+}
+
+/// Open the slave endpoint on the default instance (legacy/test entrypoint).
+pub fn open_slave(index: u32, expected_generation: u64) -> Result<PtyEndpoint, SyscallError> {
+    open_slave_in_instance(DEFAULT_DEVPTS_INSTANCE, index, expected_generation)
 }
 
 /// Open the slave endpoint for a process's controlling PTY (`/dev/tty`),
@@ -2063,11 +2147,14 @@ pub fn get_pty_by_generation(generation: u64) -> Option<Arc<PtyPair>> {
     None
 }
 
-/// Look up live `devpts` metadata for `/dev/pts/<index>`.
-pub fn lookup_active_pty(index: u32) -> Option<PtySlaveInfo> {
+/// Look up live `devpts` metadata for `<devpts_instance>/<index>`.
+pub fn lookup_active_pty_in_instance(devpts_instance: u64, index: u32) -> Option<PtySlaveInfo> {
     let pair = {
         let reg = PTY_REGISTRY.lock();
-        reg.get(index as usize).and_then(Option::as_ref).cloned()?
+        reg.iter()
+            .flatten()
+            .find(|arc| arc.devpts_instance == devpts_instance && arc.index == index)
+            .cloned()?
     };
     let st = pair.inner.lock();
     if st.master_open_count == 0 && st.slave_open_count == 0 {
@@ -2082,8 +2169,14 @@ pub fn lookup_active_pty(index: u32) -> Option<PtySlaveInfo> {
     })
 }
 
-/// Update ownership and/or permission mode on a live PTY slave node (`/dev/pts/<index>`).
-pub fn set_slave_attrs(
+/// Look up live `devpts` metadata on the default instance (legacy/test entrypoint).
+pub fn lookup_active_pty(index: u32) -> Option<PtySlaveInfo> {
+    lookup_active_pty_in_instance(DEFAULT_DEVPTS_INSTANCE, index)
+}
+
+/// Update ownership and/or permission mode on a live PTY slave node in `devpts_instance`.
+pub fn set_slave_attrs_in_instance(
+    devpts_instance: u64,
     index: u32,
     expected_generation: u64,
     mode: Option<u16>,
@@ -2093,14 +2186,16 @@ pub fn set_slave_attrs(
 ) -> Result<(), SyscallError> {
     let pair = {
         let reg = PTY_REGISTRY.lock();
-        reg.get(index as usize)
-            .and_then(Option::as_ref)
+        reg.iter()
+            .flatten()
+            .find(|arc| {
+                arc.generation == expected_generation
+                    && arc.devpts_instance == devpts_instance
+                    && arc.index == index
+            })
             .cloned()
             .ok_or(SyscallError::ENXIO)?
     };
-    if pair.generation != expected_generation {
-        return Err(SyscallError::ENXIO);
-    }
     let mut st = pair.inner.lock();
     if st.master_open_count == 0 && st.slave_open_count == 0 {
         return Err(SyscallError::ENXIO);
@@ -2120,10 +2215,60 @@ pub fn set_slave_attrs(
     Ok(())
 }
 
-/// Allocation-free O(1)-stack lookup of the `offset`-th active PTY index for `devpts` `readdir`.
+/// Update ownership and/or permission mode on a live PTY slave node on the default instance.
+pub fn set_slave_attrs(
+    index: u32,
+    expected_generation: u64,
+    mode: Option<u16>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    clear_setid: bool,
+) -> Result<(), SyscallError> {
+    set_slave_attrs_in_instance(
+        DEFAULT_DEVPTS_INSTANCE,
+        index,
+        expected_generation,
+        mode,
+        uid,
+        gid,
+        clear_setid,
+    )
+}
+
+/// Allocation-free O(1)-stack lookup of the `offset`-th active PTY index (in
+/// ascending index order) within `devpts_instance` for `devpts` `readdir`.
+pub fn nth_active_pty_in_instance(devpts_instance: u64, offset: usize) -> Option<u32> {
+    let mut present = [0u64; MAX_PTYS.div_ceil(64)];
+    {
+        let reg = PTY_REGISTRY.lock();
+        for slot in reg.iter().flatten() {
+            if slot.devpts_instance == devpts_instance {
+                let idx = slot.index as usize;
+                if idx < MAX_PTYS {
+                    present[idx / 64] |= 1u64 << (idx % 64);
+                }
+            }
+        }
+    }
+    let mut remaining = offset;
+    for (word_idx, &word) in present.iter().enumerate() {
+        let count = word.count_ones() as usize;
+        if remaining < count {
+            let mut bits = word;
+            for _ in 0..remaining {
+                bits &= bits - 1;
+            }
+            let bit = bits.trailing_zeros() as usize;
+            return Some((word_idx * 64 + bit) as u32);
+        }
+        remaining -= count;
+    }
+    None
+}
+
+/// Allocation-free O(1)-stack lookup of the `offset`-th active PTY index on the default instance.
 pub fn nth_active_pty(offset: usize) -> Option<u32> {
-    let reg = PTY_REGISTRY.lock();
-    reg.iter().flatten().nth(offset).map(|slot| slot.index)
+    nth_active_pty_in_instance(DEFAULT_DEVPTS_INSTANCE, offset)
 }
 
 /// Allocation-free snapshot of active PTY indices into caller-provided buffer.
@@ -2229,7 +2374,7 @@ pub(crate) fn release_session_ctty(owner: JobGroup) {
                         let fg = st.foreground;
                         st.session_sid = None;
                         st.foreground = JobGroup::default();
-                        set_pty_session_attach_epoch(pair.index, 0);
+                        set_pty_session_attach_epoch(pair.slot, 0);
                         let _ = ACTIVE_PTY_SESSIONS.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
@@ -2288,7 +2433,7 @@ pub(crate) fn vhangup_session_ctty(owner: JobGroup) -> bool {
                         st.hungup = true;
                         st.session_sid = None;
                         st.foreground = JobGroup::default();
-                        set_pty_session_attach_epoch(pair.index, 0);
+                        set_pty_session_attach_epoch(pair.slot, 0);
                         st.discipline.flush_input();
                         st.discipline.flush_output();
                         let _ = ACTIVE_PTY_SESSIONS.fetch_update(
@@ -2477,7 +2622,7 @@ pub fn console_write_needs_job_control() -> bool {
     !(ignored || blocked)
 }
 
-type PtyPeerOpenCallback = fn(u32, u64, u32) -> Result<crate::FileDescriptor, SyscallError>;
+type PtyPeerOpenCallback = fn(u64, u32, u64, u32) -> Result<crate::FileDescriptor, SyscallError>;
 static PTY_PEER_OPEN_CB: spin::Once<PtyPeerOpenCallback> = spin::Once::new();
 
 /// Register the VFS `devpts` callback used by `ioctl(master_fd, TIOCGPTPEER, flags)`.
@@ -2485,8 +2630,9 @@ pub fn register_pty_peer_open_callback(cb: PtyPeerOpenCallback) {
     PTY_PEER_OPEN_CB.call_once(|| cb);
 }
 
-/// Open a new PTY slave `FileDescriptor` for `(index, generation, open_flags)` via `devpts`.
+/// Open a new PTY slave `FileDescriptor` for `(devpts_instance, index, generation, open_flags)` via `devpts`.
 pub(crate) fn open_slave_peer_descriptor(
+    devpts_instance: u64,
     index: u32,
     generation: u64,
     open_flags: u32,
@@ -2495,7 +2641,7 @@ pub(crate) fn open_slave_peer_descriptor(
         .get()
         .copied()
         .ok_or(SyscallError::ENOTTY)?;
-    cb(index, generation, open_flags)
+    cb(devpts_instance, index, generation, open_flags)
 }
 
 // ============================================================================
@@ -3061,5 +3207,83 @@ mod tests {
         drop(slave);
         drop(master);
         drop(pair);
+    }
+
+    #[test]
+    fn pty_instances_have_isolated_indices_and_max_cap() {
+        let inst_a = 0xAA01_0001;
+        let inst_b = 0xBB02_0002;
+        let m_a0 = allocate_pty_with_options(PtyAllocOptions {
+            devpts_instance: inst_a,
+            owner_uid: 100,
+            owner_gid: 200,
+            mode: 0o620,
+            max_ptys: 2,
+        })
+        .expect("a0");
+        assert_eq!(m_a0.index(), 0);
+        assert_eq!(m_a0.devpts_instance(), inst_a);
+
+        // Instance B starts at index 0 independently and cannot see A's PTY.
+        assert_eq!(lookup_active_pty_in_instance(inst_b, 0), None);
+        assert_eq!(nth_active_pty_in_instance(inst_b, 0), None);
+
+        let m_b0 = allocate_pty_with_options(PtyAllocOptions {
+            devpts_instance: inst_b,
+            owner_uid: 300,
+            owner_gid: 400,
+            mode: 0o600,
+            max_ptys: 1,
+        })
+        .expect("b0");
+        assert_eq!(m_b0.index(), 0);
+        assert_eq!(m_b0.devpts_instance(), inst_b);
+        assert_ne!(m_a0.generation(), m_b0.generation());
+
+        // Instance B max_ptys=1 rejects a second PTY.
+        assert_eq!(
+            allocate_pty_with_options(PtyAllocOptions {
+                devpts_instance: inst_b,
+                owner_uid: 300,
+                owner_gid: 400,
+                mode: 0o600,
+                max_ptys: 1,
+            })
+            .err(),
+            Some(SyscallError::ENOSPC)
+        );
+
+        // Cross-instance slave open and setattr fail even with valid generation.
+        let pair_a0 = get_pty_by_generation(m_a0.generation()).expect("pair a0");
+        pair_a0.set_locked(false);
+        assert_eq!(
+            open_slave_in_instance(inst_b, 0, m_a0.generation()).err(),
+            Some(SyscallError::EIO)
+        );
+        assert_eq!(
+            set_slave_attrs_in_instance(
+                inst_b,
+                0,
+                m_a0.generation(),
+                Some(0o666),
+                None,
+                None,
+                false
+            )
+            .err(),
+            Some(SyscallError::ENXIO)
+        );
+
+        // Same-instance slave open succeeds.
+        let slave_a0 =
+            open_slave_in_instance(inst_a, 0, m_a0.generation()).expect("open a0 in inst_a");
+        assert_eq!(slave_a0.devpts_instance(), inst_a);
+        assert_eq!(nth_active_pty_in_instance(inst_a, 0), Some(0));
+        assert_eq!(nth_active_pty_in_instance(inst_a, 1), None);
+
+        drop(slave_a0);
+        drop(pair_a0);
+        drop(m_b0);
+        drop(m_a0);
     }
 }

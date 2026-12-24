@@ -1059,7 +1059,7 @@ impl Inode for UrandomDevInode {
 // ============================================================================
 
 /// `/dev/ptmx` (5:2) PTY master multiplexer character device inode.
-struct PtmxDevInode {
+pub(crate) struct PtmxDevInode {
     fs_id: u64,
     ino: u64,
 }
@@ -1100,17 +1100,30 @@ impl Inode for PtmxDevInode {
     fn open(
         self: Arc<Self>,
         flags: OpenFlags,
-        prepared: PreparedFileHandle,
+        mut prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
         if flags.is_path() {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
+        let binding = prepared.take_devpts_binding();
         let prepared = prepared.try_reserve_extra()?;
         let (uid, gid) =
             crate::context::ptmx_owner(kernel_core::current_pid().ok_or(FsError::PermDenied)?)?;
-        let endpoint =
-            kernel_core::pty::allocate_pty(uid, gid).map_err(crate::devpts::syscall_to_fs_error)?;
+        let endpoint = match binding {
+            crate::traits::DevPtsOpenBinding::Instance(devpts) => {
+                devpts.allocate_master(uid, gid)?
+            }
+            crate::traits::DevPtsOpenBinding::Missing => return Err(FsError::NoDevice),
+            crate::traits::DevPtsOpenBinding::Unbound => {
+                if let Some(primary) = crate::devpts::primary_devpts() {
+                    primary.allocate_master(uid, gid)?
+                } else {
+                    kernel_core::pty::allocate_pty(uid, gid)
+                        .map_err(crate::devpts::syscall_to_fs_error)?
+                }
+            }
+        };
         let inode: Arc<dyn Inode> = self;
         prepared.finalize_pty(inode, flags, endpoint)
     }
