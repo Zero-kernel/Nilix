@@ -59,7 +59,7 @@ hosted tests, QEMU/KVM gates, and security audits rather than assumption.
   all major Linux namespaces (including multi-extent `user_ns` & idmapped mounts) & cgroup v2,
   KPTI dual-root CR3 isolation, compiler Retpoline (`-Z retpoline` + ELF coverage oracle),
   NX/W^X, SMEP/SMAP/UMIP, KASLR, hash/HMAC audit, and an Intel VT-d path verified under QEMU Q35 + EDU.
-- **Evidence over claims**: **1,653** count-pinned hosted unit tests per profile,
+- **Evidence over claims**: dynamically enumerated, identity-checked hosted unit tests per profile,
   85 discovered `RuntimeTest`s, a 7-dimension KVM Megatest against Debian 13 userspace,
   QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV gates, 11 libFuzzer campaigns,
   and continuous adversarial P0/P1/P2 kernel audits.
@@ -231,7 +231,7 @@ make boot-check             # local QEMU runtime self-test gate
 make test-strict            # single-CPU strict gate on x86-64-v3
 make test-strict-smp4 QEMU_CPU_PROFILE=baseline  # four CPUs on the original model
 make lint                   # source lints, VFS fallibility check, Linux ABI layout oracle
-make test-hosted-subcrates  # all 1,653 hosted kernel sub-crate unit tests
+make test-hosted-subcrates  # all hosted-safe kernel sub-crate unit tests
 make build-musl-test        # dedicated musl image
 make musl-check             # x86-64-v3 and an AVX2 register check across a syscall
 make musl-check QEMU_CPU_PROFILE=baseline  # requires baseline-built musl
@@ -247,7 +247,7 @@ for `amd64v3` can use instructions such as BMI1's `ANDN` before `main` and needs
 
 ```sh
 bash scripts/ci/entrypoint.sh quality     # lint, ABI layout oracle, Python harness tests, Ext3 fixture
-bash scripts/ci/entrypoint.sh hosted      # 1,653 hosted kernel sub-crate unit tests
+bash scripts/ci/entrypoint.sh hosted      # hosted kernel sub-crate test inventory
 bash scripts/ci/entrypoint.sh build       # kernel image, Retpoline ELF oracle, and usercopy exception-table check
 bash scripts/ci/entrypoint.sh runtime     # boot, runtime and 4-CPU SMP guests
 bash scripts/ci/entrypoint.sh smp-32      # 32-vCPU SMP guest gate
@@ -267,7 +267,7 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI gate
 | Measure | Count |
 | --- | --- |
 | Kernel library crates | **25** (`kernel/*/Cargo.toml`) plus UEFI `bootloader` and `kernel` binary |
-| Hosted unit tests | **1,653** exact-count-pinned tests per debug/release profile, plus `CpuLocal` doctests and 3 test-code compile checks |
+| Hosted unit tests | exact-identity-checked tests per debug/release profile, plus `CpuLocal` doctests and 3 test-code compile checks |
 | Runtime tests discovered | **85** `RuntimeTest` implementations (`NILIX_TEST_TOTAL=85`) |
 | KVM Megatest | **7** dimensions on Debian 13 (glibc 2.41) userspace |
 | Stress-v2 profiles | **7**, 900 seconds each |

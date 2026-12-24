@@ -56,7 +56,7 @@ QEMU/KVM 门禁和安全审计作为证据，而非口头宣称。
   主流 Linux namespace（含多段 `user_ns` 与 idmapped 挂载）与 cgroup v2、KPTI 双根 CR3 隔离、
   编译器 Retpoline（`-Z retpoline` 与最终 ELF 覆盖率门禁）、NX/W^X、SMEP/SMAP/UMIP、KASLR、
   hash/HMAC 审计，以及在 QEMU Q35 + EDU 上验证过的 Intel VT-d 路径。
-- **以证据代替宣称**：每个 profile **1,653** 个计数锁定的 hosted 单元测试、85 个已发现
+- **以证据代替宣称**：每个 profile 动态枚举并校验身份的 hosted 单元测试、85 个已发现
   `RuntimeTest`、基于 Debian 13 用户态的 7 维度 KVM Megatest、QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV
   门禁、11 个 libFuzzer 目标以及持续进行的对抗性 P0/P1/P2 内核审计。
 
@@ -221,7 +221,7 @@ make boot-check             # 本地 QEMU 运行时自测门禁
 make test-strict            # 默认使用 x86-64-v3 做单核严格测试
 make test-strict-smp4 QEMU_CPU_PROFILE=baseline  # 在原有 CPU 模型上做四核严格测试
 make lint                   # 源码 lint、VFS 可失败分配检查与 Linux ABI 布局 oracle
-make test-hosted-subcrates  # 全部 1,653 个 hosted 内核子 crate 单元测试
+make test-hosted-subcrates  # 全部 hosted-safe 内核子 crate 单元测试
 make build-musl-test        # 独立 musl 镜像
 make musl-check             # 验证 x86-64-v3 和系统调用前后的 AVX2 寄存器值
 make musl-check QEMU_CPU_PROFILE=baseline  # 需要基础指令集版本的 musl
@@ -236,7 +236,7 @@ make musl-check QEMU_CPU_PROFILE=baseline  # 需要基础指令集版本的 musl
 
 ```sh
 bash scripts/ci/entrypoint.sh quality     # lint、ABI 布局 oracle、Python 测试脚本、Ext3 测试镜像
-bash scripts/ci/entrypoint.sh hosted      # 1,653 个 hosted 内核子 crate 单元测试
+bash scripts/ci/entrypoint.sh hosted      # hosted 内核子 crate 测试清单
 bash scripts/ci/entrypoint.sh build       # 内核镜像、Retpoline ELF 覆盖率门禁与 usercopy 异常表检查
 bash scripts/ci/entrypoint.sh runtime     # boot、runtime 与 4 CPU SMP guest
 bash scripts/ci/entrypoint.sh smp-32      # 32 vCPU SMP guest 门禁
@@ -255,7 +255,7 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI 门禁
 | 指标 | 数量 |
 | --- | --- |
 | 内核库 crate | **25** 个（`kernel/*/Cargo.toml`），另含 UEFI `bootloader` 与 `kernel` 主二进制 |
-| hosted 单元测试 | debug/release 各 **1,653** 个计数锁定测试，另有 `CpuLocal` doctest 与 3 组测试代码编译检查 |
+| hosted 单元测试 | debug/release 各自动态枚举并精确校验测试身份，另有 `CpuLocal` doctest 与 3 组测试代码编译检查 |
 | 发现的运行时测试 | **85** 个 `RuntimeTest` 实现（`NILIX_TEST_TOTAL=85`） |
 | KVM Megatest | 基于 Debian 13（glibc 2.41）用户态的 **7** 维度回归测试 |
 | stress-v2 场景 | **7** 种，每种 900 秒 |
@@ -263,7 +263,7 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI 门禁
 
 | 工作流 | 触发 | 覆盖 |
 | --- | --- | --- |
-| `CI` | 推送或 PR 到 `main`；手动 | REUSE 许可证、quality（lint、VFS 可失败分配检查、ABI 布局 oracle、测试脚本）、rustfmt/clippy、hosted debug/release（各 1,653 项）、fuzz 工具、内核构建（含 Retpoline ELF 覆盖率门禁）与 usercopy、QEMU boot/SMP、32 vCPU SMP、musl、mitigation、IOMMU、KCOV fuzz smoke；按改动精准选择任务并汇总为 `CI result` |
+| `CI` | 推送或 PR 到 `main`；手动 | REUSE 许可证、quality（lint、VFS 可失败分配检查、ABI 布局 oracle、测试脚本）、rustfmt/clippy、hosted debug/release（动态测试清单）、fuzz 工具、内核构建（含 Retpoline ELF 覆盖率门禁）与 usercopy、QEMU boot/SMP、32 vCPU SMP、musl、mitigation、IOMMU、KCOV fuzz smoke；按改动精准选择任务并汇总为 `CI result` |
 | `Megatest & Regression Gate` | 推送或 PR 到 `main`；每周日 05:00 UTC；手动 | 7 维度 KVM Megatest（Dims 1–7），覆盖真实 Debian 13 glibc 2.41 用户态、文件系统、网络、容器与回归 |
 | `Performance measurements` | PR（路径过滤）；手动 | 内核微基准性能跟踪 |
 | `Extended tests` | 每周日 03:00 UTC；手动 | Ubuntu 22.04/24.04、扩展 SMP、Ext3/JBD2、七种 900 秒压力场景、IOMMU 兼容性 |
