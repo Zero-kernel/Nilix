@@ -1758,60 +1758,62 @@ mod tests {
         KICKED.fetch_or(bit(cpu), Ordering::SeqCst);
     }
 
-    fn kicked() -> u64 {
-        KICKED.load(Ordering::SeqCst) & MINE
+    fn kicked_in(mask: u64) -> u64 {
+        KICKED.load(Ordering::SeqCst) & mask
     }
 
     /// Runs `publish` and returns the CPUs that `kick_published` notified.
     ///
     /// Tests outside this module run on the same CPU and may take its published
-    /// mask at any time. They take all of it, so CPU 47, published first, is
+    /// mask at any time. They take all of it, so `marker`, published first, is
     /// missing from the result whenever that has happened.
-    fn kick_undisturbed(mut publish: impl FnMut()) -> u64 {
+    fn kick_undisturbed(marker: usize, clear_mask: u64, mut publish: impl FnMut()) -> u64 {
         crate::retry_hosted_contention(|| {
-            KICKED.store(0, Ordering::SeqCst);
+            KICKED.fetch_and(!(clear_mask | bit(marker)), Ordering::SeqCst);
             let _ = kicks().take_published(0);
-            note_ready_on(47);
+            note_ready_on(marker);
             publish();
             let sent = kick_published()?;
-            (sent & bit(47) != 0).then_some(sent)
+            (sent & bit(marker) != 0).then_some(sent)
         })
     }
 
     #[test]
     fn wait_kick_is_sent_at_safe_points_only() {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mask = bit(42) | bit(43);
         register_cpu_kick(record_kick);
-        KICKED.store(0, Ordering::SeqCst);
+        KICKED.fetch_and(!mask, Ordering::SeqCst);
         kicks().mark_halted(43);
         note_ready_on(43);
-        assert_eq!(kicked(), 0, "the hook sends nothing");
+        assert_eq!(kicked_in(mask), 0, "the hook sends nothing");
         flush_wake_kicks();
-        assert_eq!(kicked(), bit(43));
+        assert_eq!(kicked_in(mask), bit(43));
         kicks().clear_halted(43);
 
         // A CPU that stopped halting before the flush is not kicked.
-        KICKED.store(0, Ordering::SeqCst);
+        KICKED.fetch_and(!mask, Ordering::SeqCst);
         kicks().mark_halted(42);
         note_ready_on(42);
         kicks().clear_halted(42);
         flush_wake_kicks();
-        assert_eq!(kicked(), 0);
+        assert_eq!(kicked_in(mask), 0);
     }
 
     #[test]
     fn wait_kick_syscall_return_flushes() {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let mask = bit(44);
         register_cpu_kick(record_kick);
         kicks().mark_halted(44);
         let observed = crate::retry_hosted_contention(|| {
-            KICKED.store(0, Ordering::SeqCst);
+            KICKED.fetch_and(!mask, Ordering::SeqCst);
             let _ = kicks().take_pending(0);
             let _ = kicks().take_published(0);
             note_ready_on(44);
             crate::reschedule_if_needed();
-            let got = kicked();
+            let got = kicked_in(mask);
             if kicks().take_pending(0) != 0 || got == 0 {
                 // Another test cleared `SCHED_FLAG_WAKE_KICK` (leaving `pending`
                 // undrained) or drained our kick before recording it; retry.
@@ -1832,16 +1834,20 @@ mod tests {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         register_cpu_kick(record_kick);
         let before = stats();
-        let sent = kick_undisturbed(|| {
+        let published = bit(45) | bit(46) | bit(47);
+        let sent = kick_undisturbed(47, published, || {
             note_ready_on(45);
             note_ready_on(46);
             note_ready_on(45);
             note_ready_on(0);
         });
-        let published = bit(45) | bit(46) | bit(47);
         assert_eq!(sent & MINE, published);
         assert_eq!(sent & bit(0), 0, "this CPU gets need_resched, not an IPI");
-        assert_eq!(kicked(), published, "one IPI to each published CPU");
+        assert_eq!(
+            kicked_in(published),
+            published,
+            "one IPI to each published CPU"
+        );
         let after = stats();
         assert!(after.notified > before.notified);
         assert!(after.targeted >= before.targeted + 3);
@@ -1908,10 +1914,10 @@ mod tests {
         register_cpu_kick(record_kick);
 
         // Case 1: Running target on CPU 48 — must record CPU 48 even when
-        // another unrelated CPU (47) is already in `published[0]`.
+        // another unrelated CPU (49) is already in `published[0]`.
         let pid = 4010;
         crate::steal_hint::hint().note_enqueued(pid, 48, 1);
-        let sent = kick_undisturbed(|| {
+        let sent = kick_undisturbed(49, bit(48) | bit(49), || {
             let mut running = Process::new(pid, 1, alloc::string::String::from("run-kill"), 120);
             running.state = ProcessState::Running;
             running.on_cpu.store(true, Ordering::Release);
@@ -1920,7 +1926,7 @@ mod tests {
         });
         assert_eq!(
             sent & MINE,
-            bit(47) | bit(48),
+            bit(48) | bit(49),
             "running target's queue CPU must be kicked alongside prior wakes"
         );
         crate::steal_hint::hint().note_removed(pid, 48, 0, false);
@@ -2520,26 +2526,38 @@ mod tests {
     fn wait_kick_flush_promotes_to_kick_published_when_wake_preempt_is_armed() {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let this = cpu_local::current_cpu_id();
-        // Use a high CPU slot reserved for `wait_kick::tests` (`>= 40`) so no
-        // concurrent process/steal-hint test can ever republish our sentinel.
-        let remote = if this == 47 { 46 } else { 47 };
+        // Dedicated high CPU slot (`>= 40`) unique to this test.
+        let remote = 50;
         register_cpu_kick(record_kick);
-        let _ = KICKS.take_published(this);
-        let _ = KICKS.take_pending(this);
-        cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
 
         // Simulate a wake on a busy remote CPU (`!is_halted`) with
         // `SCHED_FLAG_WAKE_PREEMPT` armed: `flush_wake_kicks()` must promote
         // atomically to `kick_published()` instead of wiping `published[this]`.
         KICKS.clear_halted(remote);
-        KICKS.publish(this, remote);
-        cpu_local::current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
-        let targeted_before = KICKS.stats().targeted;
-        flush_wake_kicks();
-        assert!(
-            KICKS.stats().targeted > targeted_before,
-            "flush_wake_kicks must promote to targeted kick_published when WAKE_PREEMPT is armed"
-        );
+        crate::retry_hosted_contention(|| {
+            let _ = KICKS.take_published(this);
+            let _ = KICKS.take_pending(this);
+            KICKED.fetch_and(!bit(remote), Ordering::SeqCst);
+            cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+            let targeted_before = KICKS.stats().targeted;
+            KICKS.publish(this, remote);
+            cpu_local::current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+            flush_wake_kicks();
+            // If a concurrent `WaitKicks` test cleared `SCHED_FLAG_WAKE_PREEMPT`
+            // before `flush_wake_kicks()`, `published[this]` retains `bit(remote)`;
+            // retry cleanly.
+            if (KICKS.take_published(this) & bit(remote)) != 0 {
+                return None;
+            }
+            if kicked_in(bit(remote)) == 0 {
+                return None;
+            }
+            assert!(
+                KICKS.stats().targeted > targeted_before,
+                "flush_wake_kicks must promote to targeted kick_published when WAKE_PREEMPT is armed"
+            );
+            Some(())
+        });
         assert_eq!(
             cpu_local::current_cpu()
                 .sched_pending_flags
@@ -2553,41 +2571,42 @@ mod tests {
     fn wait_kick_take_published_clears_wake_preempt_preventing_spurious_broadcast() {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let this = cpu_local::current_cpu_id();
-        // Use a high CPU slot reserved for `wait_kick::tests` (`>= 40`) so no
-        // concurrent process/steal-hint test can ever republish our sentinel.
-        let remote = if this == 47 { 46 } else { 47 };
+        // Dedicated high CPU slot (`>= 40`) unique to this test.
+        let remote = 51;
         register_cpu_kick(record_kick);
-        let _ = KICKS.take_published(this);
-        cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
 
-        KICKS.publish(this, remote);
-        cpu_local::current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
-        let _ = kick_published();
-        assert_eq!(
-            cpu_local::current_cpu()
-                .sched_pending_flags
-                .load(Ordering::Acquire)
-                & cpu_local::SCHED_FLAG_WAKE_PREEMPT,
-            0,
-            "kick_published must clear SCHED_FLAG_WAKE_PREEMPT atomically with published mask"
-        );
+        crate::retry_hosted_contention(|| {
+            let _ = KICKS.take_published(this);
+            let _ = KICKS.take_pending(this);
+            cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
 
-        let notified_before = KICKS.stats().notified;
-        flush_wake_kicks();
-        assert_eq!(
-            KICKS.stats().notified,
-            notified_before,
-            "subsequent flush_wake_kicks must not fall back to a broadcast kick"
-        );
+            KICKS.publish(this, remote);
+            cpu_local::current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+            let sent = kick_published()?;
+            if (sent & bit(remote)) == 0 {
+                return None;
+            }
+            assert_eq!(
+                cpu_local::current_cpu()
+                    .sched_pending_flags
+                    .load(Ordering::Acquire)
+                    & cpu_local::SCHED_FLAG_WAKE_PREEMPT,
+                0,
+                "kick_published must clear SCHED_FLAG_WAKE_PREEMPT atomically with published mask"
+            );
+
+            let notified_before = KICKS.stats().notified;
+            flush_wake_kicks();
+            (KICKS.stats().notified == notified_before).then_some(())
+        });
     }
 
     #[test]
     fn wait_kick_published_remote_only_does_not_arm_local_need_resched() {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let this = cpu_local::current_cpu_id();
-        // Use a high CPU slot reserved for `wait_kick::tests` (`>= 40`) so no
-        // concurrent process/steal-hint test can ever republish our sentinel.
-        let remote = if this == 47 { 46 } else { 47 };
+        // Dedicated high CPU slot (`>= 40`) unique to this test.
+        let remote = 52;
         // Ensure a kick callback is registered (idempotent across tests).
         register_cpu_kick(record_kick);
         // The tests that clear `need_resched` hold this lock.
