@@ -745,6 +745,30 @@ pub fn set_bridge_port_allowed_ipv4(
     br.port_allowed_ips
         .try_insert(port_ifindex, list)
         .map_err(|_| BridgeError::NoMemory)?;
+    // Purge any previously learned IP->MAC bindings on this port that are no
+    // longer permitted by the updated allowlist so stale entries cannot keep
+    // steering traffic or blocking legitimate relearning on another port.
+    loop {
+        let mut stale = [0u32; 32];
+        let mut n = 0usize;
+        if let Some(allowed) = br.port_allowed_ips.get(&port_ifindex) {
+            for (&ip, &(_, port, _)) in br.ip_mac.iter() {
+                if port == port_ifindex && !allowed.as_slice().contains(&ip) {
+                    stale[n] = ip;
+                    n += 1;
+                    if n == stale.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        for &ip in &stale[..n] {
+            br.ip_mac.remove(&ip);
+        }
+    }
     Ok(())
 }
 
@@ -761,11 +785,11 @@ pub fn bridge_ip_mac_conflicts(ns_id: u64, bridge_ifindex: u32) -> u64 {
 
 /// Record a learned `(src_ip -> (src_mac, port_ifindex))` binding on `bridge_ifindex`.
 ///
-/// Returns `false` if `port_ifindex` has an explicit source-IP allowlist that
-/// rejects `src_ip` (caller must drop the spoofed frame before forwarding).
-/// When no allowlist is set on the port, a fresh binding owned by a different
-/// still-enslaved port is never overwritten (the conflict is counted instead),
-/// closing cross-port neighbor hijacking (#457 net-filter-l2l3-7).
+/// Returns `false` if the frame must be dropped before FDB learning and
+/// forwarding: either `port_ifindex` has an explicit source-IP allowlist that
+/// rejects `src_ip`, or `src_ip` already has a fresh binding owned by another
+/// still-enslaved port (closing both IP->MAC and FDB cross-port hijacking,
+/// `#457 net-filter-l2l3-7`).
 pub fn bridge_learn_ipv4_mac(
     ns_id: u64,
     bridge_ifindex: u32,
@@ -774,14 +798,6 @@ pub fn bridge_learn_ipv4_mac(
     src_mac: EthAddr,
     now_ms: u64,
 ) -> bool {
-    if src_ip.is_unspecified()
-        || src_ip.is_loopback()
-        || src_ip.is_broadcast()
-        || src_ip.is_multicast()
-        || !is_unicast_learnable_mac(src_mac)
-    {
-        return true;
-    }
     let mut reg = BRIDGE_REGISTRY.write();
     let Some(br) = reg
         .bridges
@@ -790,22 +806,34 @@ pub fn bridge_learn_ipv4_mac(
     else {
         return true;
     };
-    if src_mac == br.mac || !br.ports.as_slice().contains(&port_ifindex) {
+    if !br.ports.as_slice().contains(&port_ifindex) {
         return true;
     }
     let ip_key = u32::from_be_bytes(src_ip.0);
+    // Enforce explicit per-port source IPv4 allowlist BEFORE skipping
+    // non-learnable MACs or special IPs so spoofed frames cannot bypass the
+    // allowlist by using a non-learnable or bridge-owned source MAC.
     if let Some(allowed) = br.port_allowed_ips.get(&port_ifindex) {
         if !allowed.as_slice().contains(&ip_key) {
             br.ip_mac_conflicts = br.ip_mac_conflicts.saturating_add(1);
             return false;
         }
     }
+    if src_ip.is_unspecified()
+        || src_ip.is_loopback()
+        || src_ip.is_broadcast()
+        || src_ip.is_multicast()
+        || !is_unicast_learnable_mac(src_mac)
+        || src_mac == br.mac
+    {
+        return true;
+    }
     if let Some(&(_, old_port, old_ts)) = br.ip_mac.get(&ip_key) {
         let old_fresh = now_ms.saturating_sub(old_ts) <= DEFAULT_FDB_AGING_MS;
         let old_port_present = br.ports.as_slice().contains(&old_port);
         if old_port != port_ifindex && old_fresh && old_port_present {
             br.ip_mac_conflicts = br.ip_mac_conflicts.saturating_add(1);
-            return true;
+            return false;
         }
         if let Some(existing) = br.ip_mac.get_mut(&ip_key) {
             *existing = (src_mac, port_ifindex, now_ms);
@@ -1158,13 +1186,15 @@ mod tests {
         let _ = bridge_forward_decision(ns, br_idx, Some(v2), mac_b, EthAddr::BROADCAST, 64, 1_000);
         assert_eq!(bridge_lookup_ipv4_mac(ns, br_idx, ip_b, 1_000), Some(mac_b));
 
-        // Port 1 attempts to hijack IP_B with MAC_A: fresh binding on port 2 must
-        // NOT be overwritten, conflict counter increments, and unicast to MAC_B
-        // still egresses exclusively through port 2.
-        assert!(bridge_learn_ipv4_mac(ns, br_idx, v1, ip_b, mac_a, 2_000));
-        assert_eq!(bridge_lookup_ipv4_mac(ns, br_idx, ip_b, 2_000), Some(mac_b));
-        assert_eq!(bridge_ip_mac_conflicts(ns, br_idx), 1);
-        let fwd = bridge_forward_decision(ns, br_idx, Some(v1), mac_a, mac_b, 64, 2_000).unwrap();
+        // Port 1 attempts to hijack IP_B (with either MAC_A or victim MAC_B):
+        // fresh binding on port 2 must NOT be overwritten, frame is rejected
+        // (`false`) so caller drops it before FDB learning, conflict counter
+        // increments, and unicast to MAC_B still egresses exclusively via port 2.
+        assert!(!bridge_learn_ipv4_mac(ns, br_idx, v1, ip_b, mac_a, 2_000));
+        assert!(!bridge_learn_ipv4_mac(ns, br_idx, v1, ip_b, mac_b, 2_005));
+        assert_eq!(bridge_lookup_ipv4_mac(ns, br_idx, ip_b, 2_005), Some(mac_b));
+        assert_eq!(bridge_ip_mac_conflicts(ns, br_idx), 2);
+        let fwd = bridge_forward_decision(ns, br_idx, Some(v1), mac_a, mac_b, 64, 2_005).unwrap();
         assert_eq!(fwd.egress_slice(), &[v2]);
 
         // After the old entry expires (> DEFAULT_FDB_AGING_MS), port 1 can claim IP_B.
@@ -1226,14 +1256,30 @@ mod tests {
 
         set_bridge_port_allowed_ipv4(ns, br_idx, v1, &[ip_a]).expect("bind allowed IP_A");
 
-        // Spoofed source IP_B on port v1 is rejected before learning.
+        // Spoofed source IP_B on port v1 is rejected before learning, even with
+        // a non-learnable (zero/multicast) or bridge-owned source MAC.
+        let br_mac = bridge_mac(ns, br_idx).expect("bridge mac");
         assert!(!bridge_learn_ipv4_mac(ns, br_idx, v1, ip_b, mac_a, 1_000));
-        assert_eq!(bridge_lookup_ipv4_mac(ns, br_idx, ip_b, 1_000), None);
-        assert_eq!(bridge_ip_mac_conflicts(ns, br_idx), 1);
+        assert!(!bridge_learn_ipv4_mac(
+            ns,
+            br_idx,
+            v1,
+            ip_b,
+            EthAddr::ZERO,
+            1_002
+        ));
+        assert!(!bridge_learn_ipv4_mac(ns, br_idx, v1, ip_b, br_mac, 1_004));
+        assert_eq!(bridge_lookup_ipv4_mac(ns, br_idx, ip_b, 1_004), None);
+        assert_eq!(bridge_ip_mac_conflicts(ns, br_idx), 3);
 
         // Authorized source IP_A on port v1 is accepted and learned.
         assert!(bridge_learn_ipv4_mac(ns, br_idx, v1, ip_a, mac_a, 1_010));
         assert_eq!(bridge_lookup_ipv4_mac(ns, br_idx, ip_a, 1_010), Some(mac_a));
+
+        // Updating v1's allowlist to [ip_b] immediately purges the previously
+        // learned, now-disallowed ip_a binding on v1.
+        set_bridge_port_allowed_ipv4(ns, br_idx, v1, &[ip_b]).expect("switch allowed IP to IP_B");
+        assert_eq!(bridge_lookup_ipv4_mac(ns, br_idx, ip_a, 1_020), None);
 
         let _ = bridge_drain_ns(ns);
         let _ = crate::veth::veth_drain_ns(ns);
