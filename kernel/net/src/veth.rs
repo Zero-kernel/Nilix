@@ -15,7 +15,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
 use mm::{AdmittedMap, AdmittedString, AdmittedVec, HeapClass};
 use spin::RwLock;
 
@@ -144,13 +143,46 @@ struct VethEndpoint {
 
 struct VethRegistry {
     endpoints: AdmittedMap<u32, VethEndpoint>,
+    next_ifindex_hint: u32,
 }
 
 impl VethRegistry {
     const fn new() -> Self {
         Self {
             endpoints: AdmittedMap::new(HeapClass::NetnsConfig),
+            next_ifindex_hint: IFINDEX_VETH_BASE,
         }
+    }
+
+    /// Allocate the lowest free `veth` interface index at or after
+    /// `self.next_ifindex_hint`, wrapping cleanly across
+    /// `[IFINDEX_VETH_BASE, IFINDEX_VETH_END)` so create/delete loops recycle
+    /// deleted indices without exhausting the global space.
+    fn alloc_ifindex(&mut self, exclude: Option<u32>) -> Result<u32, VethError> {
+        let range_len = IFINDEX_VETH_END - IFINDEX_VETH_BASE;
+        let mut candidate = if self.next_ifindex_hint >= IFINDEX_VETH_BASE
+            && self.next_ifindex_hint < IFINDEX_VETH_END
+        {
+            self.next_ifindex_hint
+        } else {
+            IFINDEX_VETH_BASE
+        };
+        for _ in 0..range_len {
+            if Some(candidate) != exclude && !self.endpoints.contains_key(&candidate) {
+                self.next_ifindex_hint = if candidate + 1 < IFINDEX_VETH_END {
+                    candidate + 1
+                } else {
+                    IFINDEX_VETH_BASE
+                };
+                return Ok(candidate);
+            }
+            candidate = if candidate + 1 < IFINDEX_VETH_END {
+                candidate + 1
+            } else {
+                IFINDEX_VETH_BASE
+            };
+        }
+        Err(VethError::TableFull)
     }
 
     fn has_name_in_ns(&self, ns_id: u64, name: &str) -> bool {
@@ -206,22 +238,7 @@ impl VethRegistry {
     }
 }
 
-static NEXT_VETH_IFINDEX: AtomicU32 = AtomicU32::new(IFINDEX_VETH_BASE);
 static VETH_REGISTRY: RwLock<VethRegistry> = RwLock::new(VethRegistry::new());
-
-/// Allocate the next globally unique `veth` interface index using checked arithmetic.
-fn alloc_veth_ifindex() -> Result<u32, VethError> {
-    NEXT_VETH_IFINDEX
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            let next = cur.checked_add(1)?;
-            if next <= IFINDEX_VETH_END {
-                Some(next)
-            } else {
-                None
-            }
-        })
-        .map_err(|_| VethError::TableFull)
-}
 
 /// Returns `true` iff any `veth` endpoint in `ns_id` currently owns `name`.
 pub fn veth_name_exists_in_ns(ns_id: u64, name: &str) -> bool {
@@ -317,8 +334,8 @@ pub fn create_veth_pair(
         .try_reserve(2)
         .map_err(|_| VethError::NoMemory)?;
 
-    let idx_a = alloc_veth_ifindex()?;
-    let idx_b = alloc_veth_ifindex()?;
+    let idx_a = reg.alloc_ifindex(None)?;
+    let idx_b = reg.alloc_ifindex(Some(idx_a))?;
 
     let ep_a = VethEndpoint {
         quota_owner: owner_a,
@@ -431,11 +448,11 @@ pub fn delete_veth_link(ns_id: u64, ifindex: u32) -> Result<DeletedVethPair, Vet
             crate::vlan::delete_vlans_for_parent(deleted.peer_ns_id, deleted.peer_ifindex);
         deleted
     };
-    crate::nat::nat_purge_ifindex(deleted.local_ns_id, deleted.local_ifindex);
+    crate::purge_deleted_ifindex_refs(deleted.local_ns_id, deleted.local_ifindex);
     for &ip in &local_ips[..local_ip_len] {
         crate::nat::nat_purge_ip(deleted.local_ns_id, ip);
     }
-    crate::nat::nat_purge_ifindex(deleted.peer_ns_id, deleted.peer_ifindex);
+    crate::purge_deleted_ifindex_refs(deleted.peer_ns_id, deleted.peer_ifindex);
     for &ip in &peer_ips[..peer_ip_len] {
         crate::nat::nat_purge_ip(deleted.peer_ns_id, ip);
     }
@@ -518,7 +535,7 @@ pub fn move_veth_to_ns(
         crate::bridge::detach_bridge_port_in_ns(cur_ns_id, ifindex);
         crate::vlan::delete_vlans_for_parent(cur_ns_id, ifindex)
     };
-    crate::nat::nat_purge_ifindex(cur_ns_id, ifindex);
+    crate::purge_deleted_ifindex_refs(cur_ns_id, ifindex);
     for &ip in &old_ips[..old_ip_len] {
         crate::nat::nat_purge_ip(cur_ns_id, ip);
     }
@@ -809,10 +826,10 @@ where
         }
 
         if let Some((peer_ns_id, peer_ifindex)) = peer_info {
-            crate::nat::nat_purge_ifindex(peer_ns_id, peer_ifindex);
+            crate::purge_deleted_ifindex_refs(peer_ns_id, peer_ifindex);
             on_removed(peer_ns_id, peer_ifindex);
             for &vidx in drained_vlans.as_slice() {
-                crate::nat::nat_purge_ifindex(peer_ns_id, vidx);
+                crate::purge_deleted_ifindex_refs(peer_ns_id, vidx);
                 on_removed(peer_ns_id, vidx);
             }
             for &ip in &peer_ips[..peer_ip_len] {
@@ -915,5 +932,69 @@ mod tests {
         assert_eq!(removed_peers.as_slice(), &[(ns_a, a_idx)]);
         assert!(lookup_veth_by_index(ns_a, a_idx).is_err());
         assert!(lookup_veth_by_index(ns_b, b_idx).is_err());
+    }
+
+    #[test]
+    fn veth_ifindex_wraps_recycles_and_purges_cached_refs() {
+        mm::publish_heap_budgets();
+
+        // 1. Registry-level wrap-around and live-slot skipping.
+        let mut reg = VethRegistry::new();
+        reg.next_ifindex_hint = IFINDEX_VETH_END - 1;
+        let first = reg.alloc_ifindex(None).expect("alloc last id");
+        assert_eq!(first, IFINDEX_VETH_END - 1);
+        let second = reg.alloc_ifindex(Some(first)).expect("wrap to base");
+        assert_eq!(second, IFINDEX_VETH_BASE);
+
+        // Insert a live endpoint at IFINDEX_VETH_BASE + 1 and verify it is skipped.
+        let occupied = IFINDEX_VETH_BASE + 1;
+        let ep = VethEndpoint {
+            quota_owner: None,
+            ifindex: occupied,
+            peer_ifindex: first,
+            net_ns_id: 901_001,
+            name: AdmittedString::try_from_str(HeapClass::NetnsConfig, "keep0").unwrap(),
+            mac: mac_for_ifindex(occupied),
+            admin_flags: IFF_BROADCAST,
+            mtu: DEFAULT_ETH_MTU,
+            addrs: AdmittedVec::new(HeapClass::NetnsConfig),
+            tx_packets: 0,
+            tx_bytes: 0,
+            rx_packets: 0,
+            rx_bytes: 0,
+        };
+        reg.endpoints.try_insert(occupied, ep).unwrap();
+        let third = reg.alloc_ifindex(None).expect("skip occupied slot");
+        assert_eq!(third, IFINDEX_VETH_BASE + 2);
+
+        // Removing the live endpoint allows a later wrap to recycle its id.
+        reg.endpoints.remove(&occupied);
+        reg.next_ifindex_hint = occupied;
+        assert_eq!(reg.alloc_ifindex(None), Ok(occupied));
+
+        // 2. End-to-end delete purges packet_sock, IGMP, and MLD bindings.
+        let ns = 901_002;
+        let (a_idx, _b_idx) = create_veth_pair(ns, "vrec0", ns, "vrec1").expect("create veth pair");
+        let psock = crate::packet_sock::create_packet_socket(
+            ns,
+            crate::packet_sock::PacketSockKind::PacketRaw,
+            crate::packet_sock::ETH_P_ALL,
+        )
+        .expect("create packet socket");
+        crate::packet_sock::bind_packet_ll(psock, a_idx, 0).expect("bind packet socket");
+        let mcast_v4 = Ipv4Addr::new(239, 10, 10, 1);
+        let mcast_v6 =
+            crate::ipv6::Ipv6Addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99, 0x01]);
+        assert_eq!(crate::igmp::join_group(ns, mcast_v4, a_idx), Ok(true));
+        assert_eq!(crate::mld::join_group_v6(ns, mcast_v6, a_idx), Ok(true));
+
+        delete_veth_link(ns, a_idx).expect("delete veth");
+
+        let (_, _, _, bound_after, _) =
+            crate::packet_sock::get_packet_socket_info(psock).expect("sock still exists");
+        assert_eq!(bound_after, crate::packet_sock::DEAD_IFINDEX);
+        assert!(!crate::igmp::is_member(ns, mcast_v4));
+        assert!(!crate::mld::is_explicit_member_v6(ns, a_idx, mcast_v6));
+        crate::packet_sock::close_packet_socket(psock);
     }
 }

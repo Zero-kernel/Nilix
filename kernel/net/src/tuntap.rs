@@ -14,7 +14,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use mm::{AdmittedDeque, AdmittedMap, AdmittedString, AdmittedVec, HeapClass};
 use spin::{Once, RwLock};
 
@@ -181,13 +181,45 @@ struct TunTapDevice {
 
 struct TunTapRegistry {
     devices: AdmittedMap<u32, TunTapDevice>,
+    next_ifindex_hint: u32,
 }
 
 impl TunTapRegistry {
     const fn new() -> Self {
         Self {
             devices: AdmittedMap::new(HeapClass::NetnsConfig),
+            next_ifindex_hint: IFINDEX_TUNTAP_BASE,
         }
+    }
+
+    /// Allocate the lowest free TUN/TAP interface index at or after
+    /// `self.next_ifindex_hint`, wrapping cleanly across
+    /// `[IFINDEX_TUNTAP_BASE, IFINDEX_TUNTAP_END)`.
+    fn alloc_ifindex(&mut self) -> Result<u32, TunTapError> {
+        let range_len = IFINDEX_TUNTAP_END - IFINDEX_TUNTAP_BASE;
+        let mut candidate = if self.next_ifindex_hint >= IFINDEX_TUNTAP_BASE
+            && self.next_ifindex_hint < IFINDEX_TUNTAP_END
+        {
+            self.next_ifindex_hint
+        } else {
+            IFINDEX_TUNTAP_BASE
+        };
+        for _ in 0..range_len {
+            if !self.devices.contains_key(&candidate) {
+                self.next_ifindex_hint = if candidate + 1 < IFINDEX_TUNTAP_END {
+                    candidate + 1
+                } else {
+                    IFINDEX_TUNTAP_BASE
+                };
+                return Ok(candidate);
+            }
+            candidate = if candidate + 1 < IFINDEX_TUNTAP_END {
+                candidate + 1
+            } else {
+                IFINDEX_TUNTAP_BASE
+            };
+        }
+        Err(TunTapError::TableFull)
     }
 
     fn has_name_in_ns(&self, ns_id: u64, name: &str) -> bool {
@@ -239,24 +271,10 @@ impl TunTapRegistry {
     }
 }
 
-static NEXT_TUNTAP_IFINDEX: AtomicU32 = AtomicU32::new(IFINDEX_TUNTAP_BASE);
 static NEXT_TUNTAP_DEV_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_AUTO_TUN_SEQ: AtomicU64 = AtomicU64::new(0);
 static NEXT_AUTO_TAP_SEQ: AtomicU64 = AtomicU64::new(0);
 static TUNTAP_REGISTRY: RwLock<TunTapRegistry> = RwLock::new(TunTapRegistry::new());
-
-fn alloc_tuntap_ifindex() -> Result<u32, TunTapError> {
-    NEXT_TUNTAP_IFINDEX
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            let next = cur.checked_add(1)?;
-            if next <= IFINDEX_TUNTAP_END {
-                Some(next)
-            } else {
-                None
-            }
-        })
-        .map_err(|_| TunTapError::TableFull)
-}
 
 fn alloc_tuntap_dev_id() -> Result<u64, TunTapError> {
     NEXT_TUNTAP_DEV_ID
@@ -481,7 +499,7 @@ pub fn attach_or_create_tuntap(
         .try_reserve(1)
         .map_err(|_| TunTapError::NoMemory)?;
 
-    let ifindex = alloc_tuntap_ifindex()?;
+    let ifindex = reg.alloc_ifindex()?;
     let dev_id = alloc_tuntap_dev_id()?;
     let admin_flags = match mode {
         TunTapMode::Tun => IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST,
@@ -581,7 +599,7 @@ pub fn detach_tuntap(ns_id: u64, ifindex: u32) -> (bool, Option<u64>, crate::vla
     }
 
     if deleted {
-        crate::nat::nat_purge_ifindex(ns_id, ifindex);
+        crate::purge_deleted_ifindex_refs(ns_id, ifindex);
         for &ip in &local_ips[..local_ip_len] {
             crate::nat::nat_purge_ip(ns_id, ip);
         }
@@ -1088,5 +1106,44 @@ mod tests {
         let (deleted, _, _) = detach_tuntap(ns, info.ifindex);
         assert!(deleted);
         assert!(lookup_tuntap_by_index(ns, info.ifindex).is_err());
+    }
+
+    #[test]
+    fn tuntap_ifindex_wraps_and_skips_live_entries() {
+        mm::publish_heap_budgets();
+        let mut reg = TunTapRegistry::new();
+        reg.next_ifindex_hint = IFINDEX_TUNTAP_END - 1;
+        assert_eq!(reg.alloc_ifindex(), Ok(IFINDEX_TUNTAP_END - 1));
+        assert_eq!(reg.alloc_ifindex(), Ok(IFINDEX_TUNTAP_BASE));
+
+        let occupied = IFINDEX_TUNTAP_BASE + 1;
+        let dev = TunTapDevice {
+            dev_id: 999,
+            ifindex: occupied,
+            net_ns_id: 904_001,
+            name: AdmittedString::try_from_str(HeapClass::NetnsConfig, "tunkeep").unwrap(),
+            mode: TunTapMode::Tun,
+            no_pi: false,
+            mac: mac_for_tuntap_ifindex(occupied),
+            admin_flags: IFF_POINTOPOINT | IFF_NOARP,
+            mtu: DEFAULT_ETH_MTU,
+            persistent: false,
+            attached: true,
+            addrs: AdmittedVec::new(HeapClass::NetnsConfig),
+            rx_queue: AdmittedDeque::new(HeapClass::SocketPayload),
+            rx_queued_bytes: 0,
+            in_flight_reads: 0,
+            in_flight_bytes: 0,
+            tx_packets: 0,
+            tx_bytes: 0,
+            rx_packets: 0,
+            rx_bytes: 0,
+        };
+        reg.devices.try_insert(occupied, dev).unwrap();
+        assert_eq!(reg.alloc_ifindex(), Ok(IFINDEX_TUNTAP_BASE + 2));
+
+        reg.devices.remove(&occupied);
+        reg.next_ifindex_hint = occupied;
+        assert_eq!(reg.alloc_ifindex(), Ok(occupied));
     }
 }

@@ -292,12 +292,21 @@ pub fn packet_sock_drain_ns(ns_id: u64) {
     }
 }
 
+/// Sentinel `bound_ifindex` value assigned when a bound interface is deleted or
+/// moved out of the socket's network namespace. Never matches any live
+/// interface (unlike `0`, which matches any interface), ensuring a recycled
+/// `ifindex` cannot silently inherit an old `AF_PACKET` socket binding.
+pub const DEAD_IFINDEX: u32 = u32::MAX;
+
 /// Bind an `AF_PACKET` socket to `(ifindex, protocol_host)` (0 keeps/matches any).
 pub fn bind_packet_ll(
     sock_id: u64,
     ifindex: u32,
     protocol_host: u16,
 ) -> Result<(), PacketSockError> {
+    if ifindex == DEAD_IFINDEX {
+        return Err(PacketSockError::InvalidArg);
+    }
     let mut reg = PACKET_SOCK_REGISTRY.write();
     let entry = reg
         .sockets
@@ -314,6 +323,20 @@ pub fn bind_packet_ll(
         entry.eth_protocol = protocol_host;
     }
     Ok(())
+}
+
+/// Invalidate any `AF_PACKET` socket bound to `(net_ns_id, ifindex)` when that
+/// interface is deleted or leaves `net_ns_id`.
+pub fn purge_ifindex(net_ns_id: u64, ifindex: u32) {
+    if ifindex == 0 || ifindex == DEAD_IFINDEX {
+        return;
+    }
+    let mut reg = PACKET_SOCK_REGISTRY.write();
+    for entry in reg.sockets.values_mut() {
+        if entry.net_ns_id == net_ns_id && entry.bound_ifindex == ifindex {
+            entry.bound_ifindex = DEAD_IFINDEX;
+        }
+    }
 }
 
 /// Bind an `AF_INET` `SOCK_RAW` socket to a local IPv4 address.

@@ -17,7 +17,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
 use mm::{AdmittedMap, AdmittedString, AdmittedVec, HeapClass};
 use spin::RwLock;
 
@@ -167,6 +166,7 @@ struct BridgeRegistry {
     bridges: AdmittedMap<u32, BridgeDevice>,
     /// Reverse index: `port_ifindex -> (net_ns_id, bridge_ifindex)` for O(log N) master lookup.
     port_master: AdmittedMap<u32, (u64, u32)>,
+    next_ifindex_hint: u32,
 }
 
 impl BridgeRegistry {
@@ -174,7 +174,38 @@ impl BridgeRegistry {
         Self {
             bridges: AdmittedMap::new(HeapClass::NetnsConfig),
             port_master: AdmittedMap::new(HeapClass::NetnsConfig),
+            next_ifindex_hint: IFINDEX_BRIDGE_BASE,
         }
+    }
+
+    /// Allocate the lowest free bridge interface index at or after
+    /// `self.next_ifindex_hint`, wrapping cleanly across
+    /// `[IFINDEX_BRIDGE_BASE, IFINDEX_BRIDGE_END)`.
+    fn alloc_ifindex(&mut self) -> Result<u32, BridgeError> {
+        let range_len = IFINDEX_BRIDGE_END - IFINDEX_BRIDGE_BASE;
+        let mut candidate = if self.next_ifindex_hint >= IFINDEX_BRIDGE_BASE
+            && self.next_ifindex_hint < IFINDEX_BRIDGE_END
+        {
+            self.next_ifindex_hint
+        } else {
+            IFINDEX_BRIDGE_BASE
+        };
+        for _ in 0..range_len {
+            if !self.bridges.contains_key(&candidate) {
+                self.next_ifindex_hint = if candidate + 1 < IFINDEX_BRIDGE_END {
+                    candidate + 1
+                } else {
+                    IFINDEX_BRIDGE_BASE
+                };
+                return Ok(candidate);
+            }
+            candidate = if candidate + 1 < IFINDEX_BRIDGE_END {
+                candidate + 1
+            } else {
+                IFINDEX_BRIDGE_BASE
+            };
+        }
+        Err(BridgeError::TableFull)
     }
 
     fn has_name_in_ns(&self, ns_id: u64, name: &str) -> bool {
@@ -228,21 +259,7 @@ impl BridgeRegistry {
     }
 }
 
-static NEXT_BRIDGE_IFINDEX: AtomicU32 = AtomicU32::new(IFINDEX_BRIDGE_BASE);
 static BRIDGE_REGISTRY: RwLock<BridgeRegistry> = RwLock::new(BridgeRegistry::new());
-
-fn alloc_bridge_ifindex() -> Result<u32, BridgeError> {
-    NEXT_BRIDGE_IFINDEX
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            let next = cur.checked_add(1)?;
-            if next <= IFINDEX_BRIDGE_END {
-                Some(next)
-            } else {
-                None
-            }
-        })
-        .map_err(|_| BridgeError::TableFull)
-}
 
 #[inline]
 fn mac_for_bridge_ifindex(ifindex: u32) -> EthAddr {
@@ -298,7 +315,7 @@ pub fn create_bridge(ns_id: u64, name: &str) -> Result<u32, BridgeError> {
         .try_reserve(1)
         .map_err(|_| BridgeError::NoMemory)?;
 
-    let ifindex = alloc_bridge_ifindex()?;
+    let ifindex = reg.alloc_ifindex()?;
     let br = BridgeDevice {
         quota_owner,
         ifindex,
@@ -350,7 +367,7 @@ pub fn delete_bridge(ns_id: u64, ifindex: u32) -> Result<crate::vlan::DrainedVla
         crate::vlan::delete_vlans_for_parent(ns_id, ifindex)
     };
 
-    crate::nat::nat_purge_ifindex(ns_id, ifindex);
+    crate::purge_deleted_ifindex_refs(ns_id, ifindex);
     for &ip in &local_ips[..local_ip_len] {
         crate::nat::nat_purge_ip(ns_id, ip);
     }
@@ -1035,5 +1052,39 @@ mod tests {
         assert_eq!(drained.as_slice(), &[br_idx]);
         assert_eq!(bridge_master_of(ns, v1), None);
         let _ = crate::veth::veth_drain_ns(ns);
+    }
+
+    #[test]
+    fn bridge_ifindex_wraps_and_skips_live_entries() {
+        mm::publish_heap_budgets();
+        let mut reg = BridgeRegistry::new();
+        reg.next_ifindex_hint = IFINDEX_BRIDGE_END - 1;
+        assert_eq!(reg.alloc_ifindex(), Ok(IFINDEX_BRIDGE_END - 1));
+        assert_eq!(reg.alloc_ifindex(), Ok(IFINDEX_BRIDGE_BASE));
+
+        let occupied = IFINDEX_BRIDGE_BASE + 1;
+        let br = BridgeDevice {
+            quota_owner: None,
+            ifindex: occupied,
+            net_ns_id: 902_001,
+            name: AdmittedString::try_from_str(HeapClass::NetnsConfig, "brkeep").unwrap(),
+            mac: mac_for_bridge_ifindex(occupied),
+            admin_flags: IFF_BROADCAST,
+            mtu: DEFAULT_ETH_MTU,
+            addrs: AdmittedVec::new(HeapClass::NetnsConfig),
+            ports: AdmittedVec::new(HeapClass::NetnsConfig),
+            fdb: AdmittedMap::new(HeapClass::NetnsConfig),
+            ip_mac: AdmittedMap::new(HeapClass::NetnsConfig),
+            tx_packets: 0,
+            tx_bytes: 0,
+            rx_packets: 0,
+            rx_bytes: 0,
+        };
+        reg.bridges.try_insert(occupied, br).unwrap();
+        assert_eq!(reg.alloc_ifindex(), Ok(IFINDEX_BRIDGE_BASE + 2));
+
+        reg.bridges.remove(&occupied);
+        reg.next_ifindex_hint = occupied;
+        assert_eq!(reg.alloc_ifindex(), Ok(occupied));
     }
 }

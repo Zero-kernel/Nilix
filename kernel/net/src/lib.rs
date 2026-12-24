@@ -130,6 +130,22 @@ pub const fn is_virtual_ifindex(ifindex: u32) -> bool {
         || vlan::is_vlan_ifindex(ifindex)
 }
 
+/// Invalidate cached interface-index references across NAT, AF_PACKET sockets,
+/// and IGMP/MLD multicast tables when a virtual link is deleted or leaves
+/// `net_ns_id`.
+///
+/// Must be called after the link has been removed from its registry so that
+/// any subsequent wrap-around recycle of `ifindex` starts with clean state.
+pub(crate) fn purge_deleted_ifindex_refs(net_ns_id: u64, ifindex: u32) {
+    if ifindex == 0 {
+        return;
+    }
+    nat::nat_purge_ifindex(net_ns_id, ifindex);
+    packet_sock::purge_ifindex(net_ns_id, ifindex);
+    igmp::purge_ifindex(net_ns_id, ifindex);
+    mld::purge_ifindex(net_ns_id, ifindex);
+}
+
 pub use admitted::WirePacket;
 
 pub use arp::{

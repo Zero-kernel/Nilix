@@ -14,7 +14,7 @@
 //! - Rejects reserved VLAN IDs `0` and `4095`, rejects `lo` and nested VLAN-on-VLAN
 //!   parents, and cascades deletion when a parent interface is removed or moved.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::RwLock;
 
 use crate::admitted::{AdmittedMap, AdmittedVec};
@@ -164,30 +164,49 @@ impl VlanEntry {
 
 struct VlanRegistry {
     by_index: AdmittedMap<u32, VlanEntry>,
+    next_ifindex_hint: u32,
 }
 
 impl VlanRegistry {
     const fn new() -> Self {
         Self {
             by_index: AdmittedMap::new(HeapClass::SocketObject),
+            next_ifindex_hint: VLAN_IFINDEX_MIN,
         }
+    }
+
+    /// Allocate the lowest free VLAN interface index at or after
+    /// `self.next_ifindex_hint`, wrapping cleanly across
+    /// `[VLAN_IFINDEX_MIN, VLAN_IFINDEX_MAX)`.
+    fn alloc_ifindex(&mut self) -> Result<u32, VlanError> {
+        let range_len = VLAN_IFINDEX_MAX - VLAN_IFINDEX_MIN;
+        let mut candidate = if self.next_ifindex_hint >= VLAN_IFINDEX_MIN
+            && self.next_ifindex_hint < VLAN_IFINDEX_MAX
+        {
+            self.next_ifindex_hint
+        } else {
+            VLAN_IFINDEX_MIN
+        };
+        for _ in 0..range_len {
+            if !self.by_index.contains_key(&candidate) {
+                self.next_ifindex_hint = if candidate + 1 < VLAN_IFINDEX_MAX {
+                    candidate + 1
+                } else {
+                    VLAN_IFINDEX_MIN
+                };
+                return Ok(candidate);
+            }
+            candidate = if candidate + 1 < VLAN_IFINDEX_MAX {
+                candidate + 1
+            } else {
+                VLAN_IFINDEX_MIN
+            };
+        }
+        Err(VlanError::NoMemory)
     }
 }
 
 static VLAN_REGISTRY: RwLock<VlanRegistry> = RwLock::new(VlanRegistry::new());
-static NEXT_VLAN_IFINDEX: AtomicU32 = AtomicU32::new(VLAN_IFINDEX_MIN);
-
-fn alloc_vlan_ifindex() -> Result<u32, VlanError> {
-    NEXT_VLAN_IFINDEX
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            if cur >= VLAN_IFINDEX_MAX {
-                None
-            } else {
-                cur.checked_add(1)
-            }
-        })
-        .map_err(|_| VlanError::NoMemory)
-}
 
 fn validate_vlan_name(name: &str) -> Result<([u8; 16], usize), VlanError> {
     crate::veth::validate_ifname(name).map_err(|e| match e {
@@ -325,7 +344,7 @@ pub fn create_vlan(
     reg.by_index
         .ensure_capacity_for(1)
         .map_err(|_| VlanError::NoMemory)?;
-    let ifindex = alloc_vlan_ifindex()?;
+    let ifindex = reg.alloc_ifindex()?;
     let mac = if parent_mac.is_zero() {
         let idx_bytes = ifindex.to_be_bytes();
         EthAddr([
@@ -418,7 +437,7 @@ pub fn delete_vlan(net_ns_id: u64, ifindex: u32) -> Result<(), VlanError> {
             }
         }
     }
-    crate::nat::nat_purge_ifindex(net_ns_id, ifindex);
+    crate::purge_deleted_ifindex_refs(net_ns_id, ifindex);
     for &ip in &removed_ips[..removed_ip_len] {
         crate::nat::nat_purge_ip(net_ns_id, ip);
     }
@@ -468,7 +487,7 @@ pub fn delete_vlans_for_parent(net_ns_id: u64, parent_ifindex: u32) -> DrainedVl
             break;
         }
         for &idx in &batch[..batch_len] {
-            crate::nat::nat_purge_ifindex(net_ns_id, idx);
+            crate::purge_deleted_ifindex_refs(net_ns_id, idx);
         }
         for &ip in &batch_ips[..batch_ip_len] {
             crate::nat::nat_purge_ip(net_ns_id, ip);
@@ -791,5 +810,43 @@ mod tests {
             Some(VlanError::NotFound)
         );
         assert!(!is_local_vlan_ip(ns, Ipv4Addr::new(10, 100, 0, 1)));
+    }
+
+    #[test]
+    fn vlan_ifindex_wraps_and_skips_live_entries() {
+        mm::publish_heap_budgets();
+        let mut reg = VlanRegistry::new();
+        reg.next_ifindex_hint = VLAN_IFINDEX_MAX - 1;
+        assert_eq!(reg.alloc_ifindex(), Ok(VLAN_IFINDEX_MAX - 1));
+        assert_eq!(reg.alloc_ifindex(), Ok(VLAN_IFINDEX_MIN));
+
+        let occupied = VLAN_IFINDEX_MIN + 1;
+        let mut name = [0u8; 16];
+        name[..4].copy_from_slice(b"vlk0");
+        let entry = VlanEntry {
+            ifindex: occupied,
+            quota_owner: None,
+            net_ns_id: 903_001,
+            parent_ifindex: crate::route::IFINDEX_ETH0,
+            vlan_id: 10,
+            name,
+            name_len: 4,
+            mac: EthAddr([0x02, 0x81, 0, 0, 0, 1]),
+            mtu: 1500,
+            flags: IFF_BROADCAST,
+            addrs: [None; MAX_VLAN_ADDRS],
+            addr_count: 0,
+            tx_packets: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            rx_packets: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+        };
+        reg.by_index.ensure_capacity_for(1).unwrap();
+        let _ = reg.by_index.insert_unique_reserved(occupied, entry);
+        assert_eq!(reg.alloc_ifindex(), Ok(VLAN_IFINDEX_MIN + 2));
+
+        reg.by_index.remove(&occupied);
+        reg.next_ifindex_hint = occupied;
+        assert_eq!(reg.alloc_ifindex(), Ok(occupied));
     }
 }
