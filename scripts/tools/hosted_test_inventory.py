@@ -19,6 +19,7 @@ import tempfile
 TOOLCHAIN = '+nightly-2025-12-08'
 GATE = Path('scripts/tools/hosted_subcrate_tests.sh')
 RETIREMENTS = Path('scripts/tools/hosted_test_retirements.json')
+SUITE_INVENTORY_DIR = 'hosted-suites'
 
 
 class InventoryError(ValueError):
@@ -199,7 +200,9 @@ def collect_suite(root, target, logs, profile, name, kind, args, execute):
     if selected != expected:
         raise InventoryError(f'{name}: harness selection differs from declared filters')
     record = {'all': sorted(total), 'selected': sorted(selected)}
-    (logs / f'{name}.inventory.json').write_text(json.dumps(record, indent=2) + '\n')
+    suite_dir = logs / SUITE_INVENTORY_DIR
+    suite_dir.mkdir(parents=True, exist_ok=True)
+    (suite_dir / f'{name}.inventory.json').write_text(json.dumps(record, indent=2) + '\n')
     if execute:
         # --nocapture permits arbitrary stdout mixed into JSON; it was only
         # used for diagnostic printing by crypto. Capture that output in the
@@ -209,7 +212,7 @@ def collect_suite(root, target, logs, profile, name, kind, args, execute):
                          cwd, env, logs / f'{name}.log')
         passed = parse_execution(output, selected, len(total))
         record['passed'] = sorted(passed)
-        (logs / f'{name}.inventory.json').write_text(json.dumps(record, indent=2) + '\n')
+        (suite_dir / f'{name}.inventory.json').write_text(json.dumps(record, indent=2) + '\n')
         with (logs / 'hosted-summary.tsv').open('a') as stream:
             stream.write(f'{name}\t{len(passed)}\t{len(total)-len(selected)}\n')
         print(f'OK: {name} matched {len(passed)} passed; {len(total)-len(selected)} filtered out.',
@@ -220,12 +223,14 @@ def collect_suite(root, target, logs, profile, name, kind, args, execute):
 def read_current_inventory(logs, specs):
     """Require a bijection between the declared, executed, and reported suites."""
     expected = set(specs)
-    observed = {path.name.removesuffix('.inventory.json')
-                for path in logs.glob('*.inventory.json')}
+    suite_dir = logs / SUITE_INVENTORY_DIR
+    observed = ({path.name.removesuffix('.inventory.json')
+                 for path in suite_dir.glob('*.inventory.json')}
+                if suite_dir.exists() else set())
     if observed != expected:
         raise InventoryError(f'suite inventory set differs: missing {sorted(expected-observed)}, '
                              f'unexpected {sorted(observed-expected)}')
-    current = {name: json.loads((logs / f'{name}.inventory.json').read_text())
+    current = {name: json.loads((suite_dir / f'{name}.inventory.json').read_text())
                for name in specs}
     rows = {}
     for line in (logs / 'hosted-summary.tsv').read_text().splitlines():
@@ -319,6 +324,22 @@ def baseline(root, target, logs, profile, ref):
     return data
 
 
+def current_revision(root, required):
+    try:
+        result = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as exc:
+        if required:
+            raise InventoryError(f'git rev-parse HEAD failed: {exc}') from exc
+        return None
+    if result.returncode == 0:
+        return result.stdout.strip()
+    if required:
+        raise InventoryError(f'git rev-parse HEAD exited {result.returncode}\n'
+                             f'{result.stdout[-4000:]}{result.stderr[-4000:]}')
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['baseline', 'suite', 'finish'])
@@ -346,13 +367,14 @@ def main():
             specs = suite_specs((root / GATE).read_text())
             current = read_current_inventory(logs, specs)
             base_path = logs / 'hosted-baseline.json'
+            ref = ci_base_ref()
+            require_git = base_path.exists() or ref is not None
             new_retirements = read_retirements(root)
-            data = {'revision': command(['git', 'rev-parse', 'HEAD'], root).strip(),
+            data = {'revision': current_revision(root, require_git),
                     'profile': opts.profile, 'suites': current, 'retirements': new_retirements}
             (logs / 'hosted-inventory.json').write_text(json.dumps(data, indent=2) + '\n')
             if base_path.exists():
                 base = json.loads(base_path.read_text())
-                ref = ci_base_ref()
                 if not ref or base['revision'] != command(
                         ['git', 'rev-parse', '--verify', f'{ref}^{{commit}}'], root).strip():
                     raise InventoryError('baseline revision mismatch')

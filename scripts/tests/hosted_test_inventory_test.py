@@ -161,8 +161,12 @@ class InventoryTests(unittest.TestCase):
     def test_declared_executed_and_reported_suite_sets_must_match(self):
         with tempfile.TemporaryDirectory() as tmp:
             logs = Path(tmp)
-            (logs / 'a.inventory.json').write_text(json.dumps(
+            suite_dir = logs / inventory.SUITE_INVENTORY_DIR
+            suite_dir.mkdir()
+            (suite_dir / 'a.inventory.json').write_text(json.dumps(
                 {**record(['safe', 'unsafe'], ['safe']), 'passed': ['safe']}))
+            # Unrelated inventory files at the caller-provided log root are ignored.
+            (logs / 'unrelated.inventory.json').write_text('{"keep": true}')
             summary = logs / 'hosted-summary.tsv'
             summary.write_text('a\t1\t1\n')
             self.assertEqual(set(inventory.read_current_inventory(logs, {'a': ()})), {'a'})
@@ -171,9 +175,36 @@ class InventoryTests(unittest.TestCase):
                 with self.subTest(wrong=wrong), self.assertRaises(inventory.InventoryError):
                     inventory.read_current_inventory(logs, {'a': ()})
             summary.write_text('a\t1\t1\n')
-            (logs / 'extra.inventory.json').write_text('{}')
+            (suite_dir / 'extra.inventory.json').write_text('{}')
             with self.assertRaises(inventory.InventoryError):
                 inventory.read_current_inventory(logs, {'a': ()})
+
+    def test_finish_succeeds_without_git_when_no_baseline_requested(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'src'
+            logs = Path(tmp) / 'logs'
+            target = Path(tmp) / 'target'
+            gate = root / inventory.GATE
+            gate.parent.mkdir(parents=True)
+            gate.write_text('run_suite ipc --manifest-path ipc/Cargo.toml --lib --locked\n')
+            suite_dir = logs / inventory.SUITE_INVENTORY_DIR
+            suite_dir.mkdir(parents=True)
+            (suite_dir / 'ipc.inventory.json').write_text(json.dumps(
+                {**record(['a'], ['a']), 'passed': ['a']}))
+            (logs / 'hosted-summary.tsv').write_text('ipc\t1\t0\n')
+            with patch.dict(os.environ, {}, clear=True), \
+                 patch.object(inventory.sys, 'argv', [
+                     'hosted_test_inventory.py', 'finish',
+                     '--root', str(root), '--target', str(target),
+                     '--logs', str(logs), '--profile', 'debug',
+                 ]):
+                self.assertEqual(inventory.main(), 0)
+            written = json.loads((logs / 'hosted-inventory.json').read_text())
+            self.assertIsNone(written['revision'])
+            self.assertEqual(set(written['suites']), {'ipc'})
+            # Baseline-required mode still fails closed without Git metadata.
+            with self.assertRaises(inventory.InventoryError):
+                inventory.current_revision(root, required=True)
 
     def test_base_cargo_shares_only_private_build_target(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -42,7 +42,8 @@ case "${HOSTED_TEST_PROFILE:-debug}" in
     release) profile_flags=(--release) ;;
     *) echo "Unknown HOSTED_TEST_PROFILE" >&2; exit 2 ;;
 esac
-rm -f -- "$log_root/hosted-baseline.json" "$log_root/hosted-inventory.json" "$log_root/"*.inventory.json
+rm -f -- "$log_root/hosted-baseline.json" "$log_root/hosted-inventory.json"
+rm -rf -- "$log_root/hosted-suites"
 : > "$log_root/hosted-summary.tsv"
 
 mkdir -p "${target_root}"
