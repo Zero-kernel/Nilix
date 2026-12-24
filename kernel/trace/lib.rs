@@ -26,8 +26,8 @@
 //! |                    Tracepoint Registry                            |
 //! |  +------------------+  +------------------+  +------------------+ |
 //! |  | sched.switch     |  | syscall.entry    |  | watchdog.hung    | |
-//! |  | enabled: false   |  | enabled: false   |  | enabled: true    | |
-//! |  | sink: None       |  | sink: None       |  | sink: log_fn     | |
+//! |  | enabled: false   |  | enabled: false   |  | enabled: false   | |
+//! |  | sink: None       |  | sink: None       |  | (always klogs)   | |
 //! |  +------------------+  +------------------+  +------------------+ |
 //! +------------------------------------------------------------------+
 //!
@@ -101,8 +101,9 @@ pub use profiler::{
     ProfilerSample, ProfilerSnapshot, PROFILER_RING_CAPACITY,
 };
 pub use watchdog::{
-    heartbeat, poll_watchdogs, register_watchdog, snapshot_watchdogs, unregister_watchdog,
-    WatchdogConfig, WatchdogError, WatchdogEvent, WatchdogHandle, TRACE_WATCHDOG_HANG,
+    check_neighbor_cpu_lockup, cpu_heartbeat, heartbeat, mark_runnable, mark_uninterruptible,
+    poll_watchdogs, register_watchdog, snapshot_watchdogs, unregister_watchdog, WatchdogConfig,
+    WatchdogError, WatchdogEvent, WatchdogHandle, TRACE_WATCHDOG_HANG,
 };
 
 // ============================================================================
