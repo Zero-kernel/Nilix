@@ -331,38 +331,61 @@ impl DevFs {
         &self,
         remove_names: &[&str],
         prepared: Vec<PreparedBlockDevEntry>,
+        mut removed_inodes: Vec<(Arc<dyn Inode>, Option<u64>)>,
     ) -> Result<(), FsError> {
-        let mut entries = self.root.entries.write();
-        // Verify capacity and absence of collisions against surviving entries
-        // BEFORE mutating `entries`, so any failure leaves devfs completely intact.
-        let mut removed_existing = 0usize;
-        for &rname in remove_names {
-            if entries.contains_key(rname) {
-                removed_existing += 1;
-            }
-        }
-        let final_len = entries
-            .len()
-            .saturating_sub(removed_existing)
-            .checked_add(prepared.len())
-            .ok_or(FsError::NoMem)?;
-        if final_len > entries.capacity() {
+        removed_inodes.clear();
+        if removed_inodes.capacity() < remove_names.len() {
             return Err(FsError::NoMem);
         }
-        for (i, entry) in prepared.iter().enumerate() {
-            let key = entry.key.as_str();
-            if entries.contains_key(key) && !remove_names.contains(&key) {
-                return Err(FsError::Exists);
+        {
+            let mut entries = self.root.entries.write();
+            // Verify capacity and absence of collisions against surviving entries
+            // BEFORE mutating `entries`, so any failure leaves devfs completely intact.
+            let mut removed_existing = 0usize;
+            for &rname in remove_names {
+                if entries.contains_key(rname) {
+                    removed_existing += 1;
+                }
             }
-            if prepared[..i].iter().any(|prev| prev.key.as_str() == key) {
-                return Err(FsError::Exists);
+            let final_len = entries
+                .len()
+                .saturating_sub(removed_existing)
+                .checked_add(prepared.len())
+                .ok_or(FsError::NoMem)?;
+            if final_len > entries.capacity() {
+                return Err(FsError::NoMem);
+            }
+            for (i, entry) in prepared.iter().enumerate() {
+                let key = entry.key.as_str();
+                if entries.contains_key(key) && !remove_names.contains(&key) {
+                    return Err(FsError::Exists);
+                }
+                if prepared[..i].iter().any(|prev| prev.key.as_str() == key) {
+                    return Err(FsError::Exists);
+                }
+            }
+            for &rname in remove_names {
+                if let Some(removed) = entries.remove(rname) {
+                    let evict_ino = removed
+                        .as_any()
+                        .downcast_ref::<BlockDevInode>()
+                        .map(|bdev| {
+                            bdev.unlinked.store(true, Ordering::Release);
+                            bdev.ino
+                        });
+                    // lint-fallible: PREALLOCATED(capacity >= remove_names.len() checked above)
+                    removed_inodes.push((removed, evict_ino));
+                }
+            }
+            for entry in prepared {
+                let _ = entries.insert_unique_reserved(entry.key, entry.inode);
             }
         }
-        for &rname in remove_names {
-            let _ = entries.remove(rname);
-        }
-        for entry in prepared {
-            let _ = entries.insert_unique_reserved(entry.key, entry.inode);
+        for (removed, evict_ino) in removed_inodes {
+            drop(removed);
+            if let Some(ino) = evict_ino {
+                crate::manager::evict_exported_file_handle_unlinked(self.fs_id, ino);
+            }
         }
         Ok(())
     }
@@ -389,8 +412,22 @@ impl DevFs {
 
     /// Unregister a block device from devfs.
     pub fn unregister_block_device(&self, name: &str) -> Result<(), FsError> {
-        let mut entries = self.root.entries.write();
-        entries.remove(name).ok_or(FsError::NotFound)?;
+        let (removed, evict_ino) = {
+            let mut entries = self.root.entries.write();
+            let removed = entries.remove(name).ok_or(FsError::NotFound)?;
+            let evict_ino = removed
+                .as_any()
+                .downcast_ref::<BlockDevInode>()
+                .map(|bdev| {
+                    bdev.unlinked.store(true, Ordering::Release);
+                    bdev.ino
+                });
+            (removed, evict_ino)
+        };
+        drop(removed);
+        if let Some(ino) = evict_ino {
+            crate::manager::evict_exported_file_handle_unlinked(self.fs_id, ino);
+        }
         Ok(())
     }
 }
@@ -407,6 +444,29 @@ impl FileSystem for DevFs {
 
     fn fs_type(&self) -> &'static str {
         "devfs"
+    }
+
+    fn supports_file_handle_export(&self, inode: &Arc<dyn Inode>) -> bool {
+        // Reject transient per-lookup `/dev/fd/<N>` wrappers and per-open
+        // device-client inodes that have no persistent directory owner or
+        // reconstruction token.
+        let any = inode.as_any();
+        any.downcast_ref::<DevFdEntryInode>().is_none()
+            && any.downcast_ref::<DevFdPathInode>().is_none()
+            && any.downcast_ref::<DevFdSpecialTargetInode>().is_none()
+            && any.downcast_ref::<DrmClientInode>().is_none()
+            && any.downcast_ref::<DmaBufInode>().is_none()
+            && any.downcast_ref::<AudioDspClientInode>().is_none()
+            && any.downcast_ref::<AlsaPcmClientInode>().is_none()
+    }
+
+    fn is_inode_unlinked(&self, inode: &Arc<dyn Inode>) -> bool {
+        let unwrapped = unwrap_block_dev_inode(inode);
+        let check = unwrapped.as_ref().unwrap_or(inode);
+        check
+            .as_any()
+            .downcast_ref::<BlockDevInode>()
+            .is_some_and(|b| b.unlinked.load(Ordering::Acquire))
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {
@@ -3712,7 +3772,7 @@ struct DevFdDirInode {
 
 impl DevFdDirInode {
     fn new(fs_id: u64) -> Self {
-        Self { fs_id, ino: 31 }
+        Self { fs_id, ino: 37 }
     }
 
     fn lookup_fd(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
@@ -4841,6 +4901,7 @@ struct BlockDevInode {
     fs_id: u64,
     ino: u64,
     minor: u32,
+    unlinked: AtomicBool,
     device: Arc<dyn BlockDevice>,
     /// Lock for serializing read-modify-write operations
     rw_lock: Mutex<()>,
@@ -4861,6 +4922,7 @@ impl BlockDevInode {
             fs_id,
             ino,
             minor,
+            unlinked: AtomicBool::new(false),
             device,
             rw_lock: Mutex::new(()),
             _heap_charge: heap_charge,
@@ -4991,7 +5053,11 @@ impl Inode for BlockDevInode {
             dev: self.fs_id,
             ino: self.ino,
             mode: FileMode::block_device(0o660),
-            nlink: 1,
+            nlink: if self.unlinked.load(Ordering::Acquire) {
+                0
+            } else {
+                1
+            },
             uid: 0,
             gid: 6, // disk group
             rdev: make_dev(self.device.dev_major(), minor),

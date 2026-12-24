@@ -757,6 +757,27 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             policy.audit_ring_capacity
         );
 
+        // Mix independent boot-time data (BootInfo layout, KASLR provenance,
+        // RSDP, cmdline) into the CSPRNG seed pool before security::init()
+        // so RNG seeding never relies solely on raw RDRAND/RDSEED output.
+        if let Some(info) = boot_info {
+            let mut boot_mix = [0u8; 72];
+            boot_mix[0..8].copy_from_slice(&info.kaslr_slide.to_le_bytes());
+            boot_mix[8..16].copy_from_slice(&info.kaslr_flags.to_le_bytes());
+            boot_mix[16..24].copy_from_slice(&info.rsdp_address.to_le_bytes());
+            boot_mix[24..32].copy_from_slice(&info.kernel_phys_base.to_le_bytes());
+            boot_mix[32..40].copy_from_slice(&info.kernel_phys_size.to_le_bytes());
+            boot_mix[40..48].copy_from_slice(&info.direct_map_base.to_le_bytes());
+            boot_mix[48..56].copy_from_slice(&info.direct_map_limit.to_le_bytes());
+            boot_mix[56..64].copy_from_slice(&info.initramfs_phys_base.to_le_bytes());
+            boot_mix[64..72].copy_from_slice(&info.initramfs_phys_size.to_le_bytes());
+            security::rng::mix_boot_entropy(&boot_mix);
+            let cmd_len = info.cmdline_len.min(info.cmdline.len());
+            if cmd_len > 0 {
+                security::rng::mix_boot_entropy(&info.cmdline[..cmd_len]);
+            }
+        }
+
         match security::init(sec_config, &mut frame_allocator) {
             Ok(report) => {
                 klog_always!("      ✓ Security hardening applied");
@@ -772,6 +793,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                         nx.data_nx_pages
                     );
                 }
+                let mut rng_self_test_ok = false;
                 if report.rng_ready {
                     klog_always!("        - CSPRNG ready (ChaCha20 + RDRAND/RDSEED)");
                     // Validate RNG without printing raw output.
@@ -780,13 +802,16 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     // Use fill_random (FIPS boundary pub API).
                     let mut rng_test_buf = [0u8; 8];
                     match security::fill_random(&mut rng_test_buf) {
-                        Ok(()) => klog!(Info, "        - RNG self-test: passed"),
+                        Ok(()) => {
+                            rng_self_test_ok = true;
+                            klog!(Info, "        - RNG self-test: passed");
+                        }
                         Err(e) => klog!(Error, "        ! RNG self-test failed: {:?}", e),
                     }
                 } else {
                     klog!(Warn, "        ! CSPRNG not ready");
                 }
-                initialize_stack_canary();
+                let stack_canary_from_csprng = initialize_stack_canary();
                 if report.kptr_guard_active {
                     klog!(Info, "        - kptr guard: active");
                 }
@@ -833,9 +858,19 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     // Secure profile, boot must fail-closed if any protection is missing or
                     // degraded. This prevents semantic bypass where the profile is set to
                     // Secure but hardening features are silently skipped or failed.
-                    if !report.is_secure() {
+                    if !report.is_secure()
+                        || !rng_self_test_ok
+                        || !stack_canary_from_csprng
+                        || !security::kptr_strongly_seeded()
+                        || !security::rng_is_ready()
+                    {
                         panic!(
-                            "Secure profile requires all security protections active (is_secure() failed)"
+                            "Secure profile requires all security protections active (is_secure={}, rng_self_test_ok={}, stack_canary_from_csprng={}, kptr_strongly_seeded={}, rng_ready={})",
+                            report.is_secure(),
+                            rng_self_test_ok,
+                            stack_canary_from_csprng,
+                            security::kptr_strongly_seeded(),
+                            security::rng_is_ready(),
                         );
                     }
                 }
@@ -1612,6 +1647,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     });
     kernel_core::kexec::register_machine_kexec_hooks(arch::kexec::machine_kexec_hooks());
     block::register_monotonic_ns_clock(kernel_core::time::monotonic_ns);
+    security::rng::register_monotonic_ns_clock(kernel_core::time::monotonic_ns);
     block::init();
     #[cfg(feature = "block_probe")]
     unsafe {
@@ -2641,10 +2677,12 @@ pub static mut __stack_chk_guard: u64 = 0x595e_9fbd_94fd_a766;
 
 /// Seed the compiler canary once the security RNG is ready.  Volatile access
 /// keeps the symbol ABI-compatible with GCC/LLVM stack-protector loads while
-/// preventing the initialization from being optimized away.
-fn initialize_stack_canary() {
+/// preventing the initialization from being optimized away. Returns `true` iff
+/// the canary was seeded directly from the CSPRNG.
+fn initialize_stack_canary() -> bool {
     let mut bytes = [0u8; core::mem::size_of::<u64>()];
-    let value = if security::fill_random(&mut bytes).is_ok() {
+    let from_csprng = security::fill_random(&mut bytes).is_ok();
+    let value = if from_csprng {
         u64::from_ne_bytes(bytes)
     } else {
         // Balanced/performance profiles may continue after a degraded RNG;
@@ -2654,6 +2692,7 @@ fn initialize_stack_canary() {
     unsafe {
         core::ptr::write_volatile(core::ptr::addr_of_mut!(__stack_chk_guard), value);
     }
+    from_csprng
 }
 
 /// Called by compiler-inserted stack canary checks when corruption is detected.
