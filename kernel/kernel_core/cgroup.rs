@@ -2006,6 +2006,10 @@ struct CpuQuotaInner {
     configured_max_ns: Option<u64>,
     /// Authoritative configured period in nanoseconds.
     configured_period_ns: u64,
+    /// Set by `clear_on_delete()` under `self.inner.lock()` so a concurrent
+    /// `apply_limit()` holding an existing `CgroupArc` can never re-register
+    /// this deleted cgroup in `ACTIVE_CPU_QUOTA_COUNT`.
+    deleted: bool,
 }
 
 impl CpuQuotaInner {
@@ -2023,6 +2027,7 @@ impl CpuQuotaInner {
             throttled_ns: 0,
             configured_max_ns: None,
             configured_period_ns: 100_000_000,
+            deleted: false,
         }
     }
 
@@ -2137,7 +2142,11 @@ impl CpuQuotaState {
         with_quota_irq_lock(|| {
             let mut inner = self.inner.lock();
             let now_ns = crate::get_ticks().saturating_mul(1_000_000);
+            inner.deleted = true;
             inner.configured_max_ns = None;
+            inner.period_started = false;
+            inner.period_start_ns = 0;
+            inner.period_usage_ns = 0;
             inner.finalize_throttle_segment(now_ns);
             inner.throttled_in_period = false;
             self.cached_throttled_until_ns.store(0, Ordering::Release);
@@ -2159,6 +2168,9 @@ impl CpuQuotaState {
     fn apply_limit(&self, max_us: u64, period_us: u64) -> bool {
         with_quota_irq_lock(|| {
             let mut inner = self.inner.lock();
+            if inner.deleted {
+                return false;
+            }
             let now_ns = crate::get_ticks().saturating_mul(1_000_000);
             let old_period_ns = inner.configured_period_ns;
             let new_period_ns = period_us.saturating_mul(1_000).max(1);
@@ -2172,6 +2184,9 @@ impl CpuQuotaState {
             inner.configured_period_ns = new_period_ns;
             if max_us == u64::MAX {
                 inner.configured_max_ns = None;
+                inner.period_started = false;
+                inner.period_start_ns = 0;
+                inner.period_usage_ns = 0;
                 let was_throttled = inner.throttled_until_ns != 0;
                 inner.finalize_throttle_segment(now_ns);
                 inner.throttled_in_period = false;
@@ -2203,8 +2218,10 @@ impl CpuQuotaState {
                         self.cached_throttled_until_ns.store(0, Ordering::Release);
                         true
                     } else if inner.period_usage_ns <= new_max_ns {
+                        // Preserve `throttled_in_period` for the remainder of
+                        // this period so re-exceeding the raised quota in the
+                        // same period does not double-count `nr_throttled`.
                         inner.finalize_throttle_segment(now_ns);
-                        inner.throttled_in_period = false;
                         self.cached_throttled_until_ns.store(0, Ordering::Release);
                         true
                     } else {
