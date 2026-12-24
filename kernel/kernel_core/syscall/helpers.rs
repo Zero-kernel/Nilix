@@ -1974,9 +1974,13 @@ where
 
 /// 管道创建回调类型
 ///
-/// 由 ipc 模块注册，返回 (read_fd, write_fd) 或错误
-pub type PipeCreateCallback =
-    fn(flags: u32, entry_proc: Option<&ProcessArc>) -> Result<(i32, i32), SyscallError>;
+/// 由 ipc 模块注册：在预留 FD 与能力后、发布描述符前调用 `copyout(read_fd, write_fd)`，
+/// 写回失败时直接取消预留，避免发布后再按 FD 号回滚误关并发兄弟线程复用的描述符。
+pub type PipeCreateCallback = fn(
+    flags: u32,
+    copyout: &mut dyn FnMut(i32, i32) -> Result<(), SyscallError>,
+    entry_proc: Option<&ProcessArc>,
+) -> Result<(i32, i32), SyscallError>;
 
 /// 文件描述符读取回调类型
 ///
