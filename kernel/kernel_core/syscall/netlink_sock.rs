@@ -316,8 +316,9 @@ pub(super) fn sys_netlink_bind_for_process(
         }
         let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
         let task_ctx = lsm_process_ctx_from_credentials(&proc, &creds);
-        let has_audit_read =
-            proc.user_ns.is_root() && creds.has_cap(crate::process::CAP_AUDIT_READ);
+        let has_audit_read = proc.user_ns.is_root()
+            && (proc.has_cap_rights(cap::CapRights::ADMIN)
+                || creds.has_cap(crate::process::CAP_AUDIT_READ));
         drop(creds);
         let caller_tgid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
             .unwrap_or(proc.tgid) as u32;
