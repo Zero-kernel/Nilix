@@ -3062,6 +3062,8 @@ mod tests {
 
     #[test]
     fn pty_job_control_sigttin_sigttou_and_orphaned_pgrp() {
+        // The OOM test must not see the dying process of this test.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let master = allocate_pty(0, 0).expect("allocate pty");
         let gen = master.generation();
