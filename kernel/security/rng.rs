@@ -652,56 +652,72 @@ fn health_probe_hw_sources() -> Result<[u8; 64], RngError> {
 /// independent boot entropy, TSC, monotonic time, CPU ID, and global reseed
 /// generation without holding any lock.
 fn seed_new_chacha20() -> Result<ChaCha20Rng, RngError> {
-    let tsc_before = read_tsc();
-    let gen = reseed_generation();
-    let now_ns = monotonic_ns_now();
-    let cpu_id = cpu_local::current_cpu_id();
+    // Retry at most twice if a hardware source is permanently disabled into
+    // `HW_RNG_DISABLED` between `health_probe_hw_sources()` and the second
+    // `fill_entropy()` call so no bytes from a disabled source survive into
+    // key derivation.
+    for _ in 0..3 {
+        let disabled_before = HW_RNG_DISABLED.load(Ordering::Acquire);
+        let tsc_before = read_tsc();
+        let gen = reseed_generation();
+        let now_ns = monotonic_ns_now();
+        let cpu_id = cpu_local::current_cpu_id();
 
-    let mut probe_bytes = health_probe_hw_sources()?;
-    let mut seed = [0u8; 44];
-    if let Err(err) = fill_entropy(&mut seed) {
-        explicit_bzero(&mut probe_bytes);
-        explicit_bzero(&mut seed);
-        return Err(err);
-    }
-    for i in 0..44 {
-        seed[i] ^= probe_bytes[i];
-    }
+        let mut probe_bytes = health_probe_hw_sources()?;
+        let mut seed = [0u8; 44];
+        if let Err(err) = fill_entropy(&mut seed) {
+            explicit_bzero(&mut probe_bytes);
+            explicit_bzero(&mut seed);
+            return Err(err);
+        }
+        let mut extra = [0u8; 16];
+        if let Err(err) = fill_entropy(&mut extra) {
+            explicit_bzero(&mut probe_bytes);
+            explicit_bzero(&mut seed);
+            explicit_bzero(&mut extra);
+            return Err(err);
+        }
 
-    let mut extra = [0u8; 16];
-    if let Err(err) = fill_entropy(&mut extra) {
+        if HW_RNG_DISABLED.load(Ordering::Acquire) != disabled_before {
+            explicit_bzero(&mut probe_bytes);
+            explicit_bzero(&mut seed);
+            explicit_bzero(&mut extra);
+            continue;
+        }
+
+        for i in 0..44 {
+            seed[i] ^= probe_bytes[i];
+        }
+        for i in 0..16 {
+            extra[i] ^= probe_bytes[44 + i];
+        }
+
+        let mut boot = snapshot_boot_entropy();
+        for i in 0..4 {
+            boot[i] ^= probe_bytes[60 + i];
+        }
+        let tsc_after = read_tsc();
+        let (mut key, mut nonce) = derive_mixed_seed(
+            &seed, &extra, &boot, tsc_before, tsc_after, now_ns, cpu_id, gen,
+        );
+
+        let mut rng = ChaCha20Rng::new(&key, &nonce);
+        rng.last_generation = gen;
+        rng.last_reseed_ns = now_ns;
+        rng.last_reseed_tsc = tsc_after;
+        rng.last_observed_tsc = tsc_after;
+
         explicit_bzero(&mut probe_bytes);
         explicit_bzero(&mut seed);
         explicit_bzero(&mut extra);
-        return Err(err);
+        explicit_bzero(&mut boot);
+        explicit_bzero(&mut key);
+        explicit_bzero(&mut nonce);
+
+        return Ok(rng);
     }
-    for i in 0..16 {
-        extra[i] ^= probe_bytes[44 + i];
-    }
 
-    let mut boot = snapshot_boot_entropy();
-    for i in 0..4 {
-        boot[i] ^= probe_bytes[60 + i];
-    }
-    let tsc_after = read_tsc();
-    let (mut key, mut nonce) = derive_mixed_seed(
-        &seed, &extra, &boot, tsc_before, tsc_after, now_ns, cpu_id, gen,
-    );
-
-    let mut rng = ChaCha20Rng::new(&key, &nonce);
-    rng.last_generation = gen;
-    rng.last_reseed_ns = now_ns;
-    rng.last_reseed_tsc = tsc_after;
-    rng.last_observed_tsc = tsc_after;
-
-    explicit_bzero(&mut probe_bytes);
-    explicit_bzero(&mut seed);
-    explicit_bzero(&mut extra);
-    explicit_bzero(&mut boot);
-    explicit_bzero(&mut key);
-    explicit_bzero(&mut nonce);
-
-    Ok(rng)
+    Err(RngError::InsufficientEntropy)
 }
 
 /// Initialize the global RNG
