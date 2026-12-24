@@ -727,7 +727,7 @@ impl VirtioBlkDevice {
         // function.  Do not negotiate against a device that merely accepted a
         // one-shot status=0 write: require the reset acknowledgement before any
         // queue ownership is constructed or published.
-        Self::reset_probe_transport(transport, pci_id, iommu_attached, "initialization")?;
+        Self::reset_initial_probe_transport(transport, pci_id, iommu_attached, "initialization")?;
 
         // Acknowledge device
         transport.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
@@ -1102,11 +1102,40 @@ impl VirtioBlkDevice {
     /// IOMMU context entry when attached, and returning `Offline` without
     /// panicking the kernel. All call sites execute before `setup_queue`, so
     /// no DMA rings have been exposed to the device yet.
+    /// Initial probe reset before any reset has succeeded on this transport.
+    /// For MMIO transports (which have neither PCI BME control nor IOMMU
+    /// attachment here), an unacknowledged initial reset fails closed via panic
+    /// because firmware or a prior driver may still have an active DMA queue.
+    unsafe fn reset_initial_probe_transport(
+        transport: VirtioTransport,
+        pci_id: Option<PciDeviceId>,
+        iommu_attached: bool,
+        phase: &'static str,
+    ) -> Result<(), BlockError> {
+        unsafe { Self::reset_probe_transport_inner(transport, pci_id, iommu_attached, phase, true) }
+    }
+
+    /// Bounded probe/cleanup reset after the initial reset has already been
+    /// acknowledged and before `setup_queue` exposes any DMA rings to hardware.
+    /// An unacknowledged MMIO cleanup reset has no outstanding queue ownership
+    /// and therefore marks the device offline without halting the kernel.
     unsafe fn reset_probe_transport(
         transport: VirtioTransport,
         pci_id: Option<PciDeviceId>,
         iommu_attached: bool,
         phase: &'static str,
+    ) -> Result<(), BlockError> {
+        unsafe {
+            Self::reset_probe_transport_inner(transport, pci_id, iommu_attached, phase, false)
+        }
+    }
+
+    unsafe fn reset_probe_transport_inner(
+        transport: VirtioTransport,
+        pci_id: Option<PciDeviceId>,
+        iommu_attached: bool,
+        phase: &'static str,
+        panic_on_mmio_unacked: bool,
     ) -> Result<(), BlockError> {
         const PROBE_RESET_ACK_SPINS: u32 = 1_000_000;
 
@@ -1127,7 +1156,7 @@ impl VirtioBlkDevice {
             (Some(id), Some((outcome, iommu_detached))) => {
                 crate::pci::panic_if_uncontained_bme(id, outcome, iommu_detached, phase);
             }
-            (None, _) => {
+            (None, _) if panic_on_mmio_unacked => {
                 // MMIO transports have neither PCI BME control nor IOMMU
                 // attachment here; an already-active device that refuses initial
                 // reset can retain a prior queue configuration and continue DMA.
