@@ -1412,7 +1412,7 @@ fn rollback_swap_wp_pte(
         if is_current_as {
             mm::tlb_shootdown::flush_current_as_page(virt);
         } else {
-            mm::tlb_shootdown::flush_all_address_spaces();
+            mm::tlb_shootdown::flush_address_space_page(PhysAddr::new(orig_root_phys), virt);
         }
     }
 }
@@ -1660,7 +1660,10 @@ fn swap_out_user_range_inner(
                 if is_current_as {
                     mm::tlb_shootdown::flush_current_as_page(virt);
                 } else {
-                    mm::tlb_shootdown::flush_all_address_spaces();
+                    mm::tlb_shootdown::flush_address_space_page(
+                        PhysAddr::new(orig_root_phys),
+                        virt,
+                    );
                 }
                 let _ = mm::reclaim::lru_mark_accessed(phys as u64);
                 cur += 4096;
@@ -1723,7 +1726,7 @@ fn swap_out_user_range_inner(
         if cand_is_current_as {
             mm::tlb_shootdown::flush_current_as_page(virt);
         } else {
-            mm::tlb_shootdown::flush_all_address_spaces();
+            mm::tlb_shootdown::flush_address_space_page(PhysAddr::new(orig_root_phys), virt);
         }
 
         // Step 1b: Re-check PTE still maps `cand.phys` with refcount 1 and copy
@@ -1922,7 +1925,7 @@ fn swap_out_user_range_inner(
             if is_current_as {
                 mm::tlb_shootdown::flush_current_as_page(virt);
             } else {
-                mm::tlb_shootdown::flush_all_address_spaces();
+                mm::tlb_shootdown::flush_address_space_page(PhysAddr::new(orig_root_phys), virt);
             }
             if PAGE_REF_COUNT.release(cand_phys).should_free_unmapped() {
                 FrameAllocator::new().deallocate_frame(frame);
