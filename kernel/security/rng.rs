@@ -360,22 +360,11 @@ pub(crate) fn random_range(max: u64) -> Result<u64, RngError> {
 /// untouched (it still holds the caller's plaintext, which the caller is
 /// responsible for handling). Returns `Err(RngError::FipsBlocked)` so callers
 /// cannot silently emit ChaCha-"encrypted" output under FIPS.
-pub fn chacha20_xor_keystream(
-    mut key: [u8; 32],
+fn chacha20_xor_keystream_inner(
+    key: &[u8; 32],
     nonce: [u8; 12],
     buf: &mut [u8],
 ) -> Result<(), RngError> {
-    // Fail-closed FIPS gate. Unlike fill_random() (which can fall
-    // back to the FIPS-validated hardware entropy path when Enabled), ChaCha20
-    // has no approved path at all — block it under both Enabled and Failed.
-    let _non_fips = match crate::fips::begin_non_fips_operation() {
-        Ok(guard) => guard,
-        Err(FipsState::Enabled | FipsState::Failed | FipsState::Disabled) => {
-            explicit_bzero(&mut key);
-            return Err(RngError::FipsBlocked);
-        }
-    };
-
     // RFC 8439 §2.4 ChaCha20 encryption (initial block counter = 1, 64B blocks).
     // Implemented directly over `ChaCha20Rng::chacha20_block` rather than
     // routing through the FKE CSPRNG so standard RFC 8439 decryptors can
@@ -389,8 +378,6 @@ pub fn chacha20_xor_keystream(
         state[4 + i] =
             u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
     }
-    // Wipe the caller-copied key bytes immediately after expanding into state.
-    explicit_bzero(&mut key);
 
     // RFC 8439 starts the stream cipher block counter at 1 (counter 0 is
     // reserved for Poly1305 one-time key derivation in AEAD constructions).
@@ -437,6 +424,27 @@ pub fn chacha20_xor_keystream(
     }
     explicit_bzero(&mut keystream);
 
+    result
+}
+
+pub fn chacha20_xor_keystream(
+    mut key: [u8; 32],
+    nonce: [u8; 12],
+    buf: &mut [u8],
+) -> Result<(), RngError> {
+    // Fail-closed FIPS gate. Unlike fill_random() (which can fall
+    // back to the FIPS-validated hardware entropy path when Enabled), ChaCha20
+    // has no approved path at all — block it under both Enabled and Failed.
+    let _non_fips = match crate::fips::begin_non_fips_operation() {
+        Ok(guard) => guard,
+        Err(FipsState::Enabled | FipsState::Failed | FipsState::Disabled) => {
+            explicit_bzero(&mut key);
+            return Err(RngError::FipsBlocked);
+        }
+    };
+
+    let result = chacha20_xor_keystream_inner(&key, nonce, buf);
+    explicit_bzero(&mut key);
     result
 }
 
@@ -710,7 +718,7 @@ pub fn chacha20_poly1305_seal(
     };
 
     let mut otk = derive_poly1305_otk(&key, &nonce);
-    let res = chacha20_xor_keystream(key, nonce, buf);
+    let res = chacha20_xor_keystream_inner(&key, nonce, buf);
     explicit_bzero(&mut key);
     if let Err(err) = res {
         explicit_bzero(&mut otk);
@@ -754,7 +762,7 @@ pub fn chacha20_poly1305_open(
         return Ok(false);
     }
 
-    let res = chacha20_xor_keystream(key, nonce, buf);
+    let res = chacha20_xor_keystream_inner(&key, nonce, buf);
     explicit_bzero(&mut key);
     res?;
     Ok(true)

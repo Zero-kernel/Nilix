@@ -717,22 +717,29 @@ pub fn parse_hex_pubkey_32(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn init_recipient_pubkey_with_ephemeral(recipient_pub: [u8; 32], mut eph_priv: [u8; 32]) -> bool {
-    if crypto::ct_eq(&recipient_pub, &[0u8; 32]) {
-        secure_bzero(&mut eph_priv);
+fn init_recipient_pubkey_with_ephemeral(
+    mut recipient_pub: [u8; 32],
+    eph_priv: &mut [u8; 32],
+) -> bool {
+    // RFC 7748 §5: mask the unused MSB of the u-coordinate before both X25519
+    // and HKDF context binding so non-canonical inputs derive the exact same
+    // AEAD key as external decryptors that serialize the canonical public key.
+    recipient_pub[31] &= 0x7f;
+    if crypto::ct_eq(&recipient_pub, &[0u8; 32]) || KDUMP_EMITTED.load(Ordering::SeqCst) {
+        secure_bzero(eph_priv);
         return false;
     }
     if KDUMP_KEY_STATE
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        secure_bzero(&mut eph_priv);
+        secure_bzero(eph_priv);
         return false;
     }
 
-    let eph_pub = x25519_basepoint(eph_priv);
-    let mut shared = x25519(eph_priv, recipient_pub);
-    secure_bzero(&mut eph_priv);
+    let eph_pub = x25519_basepoint(*eph_priv);
+    let mut shared = x25519(*eph_priv, recipient_pub);
+    secure_bzero(eph_priv);
 
     if crypto::ct_eq(&shared, &[0u8; 32]) {
         secure_bzero(&mut shared);
@@ -749,7 +756,14 @@ fn init_recipient_pubkey_with_ephemeral(recipient_pub: [u8; 32], mut eph_priv: [
         bundle.aead_key = aead_key;
     }
     secure_bzero(&mut aead_key);
-    KDUMP_KEY_STATE.store(2, Ordering::Release);
+    KDUMP_KEY_STATE.store(2, Ordering::SeqCst);
+    // Dekker-paired with `KDUMP_EMITTED.swap(true, SeqCst)` + `take_and_scrub_key_bundle`:
+    // if a concurrent emission already consumed `KDUMP_EMITTED` while we were
+    // initializing, immediately scrub the bundle so no armed key lingers.
+    if KDUMP_EMITTED.load(Ordering::SeqCst) {
+        scrub_key_bundle_if_ready();
+        return false;
+    }
     true
 }
 
@@ -763,7 +777,7 @@ pub fn init_recipient_pubkey(recipient_pub: [u8; 32]) -> bool {
         secure_bzero(&mut eph_priv);
         return false;
     }
-    init_recipient_pubkey_with_ephemeral(recipient_pub, eph_priv)
+    init_recipient_pubkey_with_ephemeral(recipient_pub, &mut eph_priv)
 }
 
 /// Provision the kdump recipient X25519 public key from either the kernel
@@ -801,7 +815,7 @@ pub fn is_kdump_key_ready() -> bool {
 /// the symmetric key cannot linger in memory after emission or suppression.
 fn take_and_scrub_key_bundle() -> Option<([u8; 32], [u8; 32])> {
     if KDUMP_KEY_STATE
-        .compare_exchange(2, 3, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return None;
@@ -914,7 +928,7 @@ fn emit_encrypted_dump_to_sink<F: FnMut(&[u8])>(
 
     // Only emit once - this must be BEFORE any buffer operations to maintain
     // concurrency safety on KDUMP_BUF (single writer guarantee).
-    if KDUMP_EMITTED.swap(true, Ordering::AcqRel) {
+    if KDUMP_EMITTED.swap(true, Ordering::SeqCst) {
         return;
     }
 
@@ -2055,14 +2069,20 @@ mod tests {
                 .try_into()
                 .unwrap();
         let recipient_pub = x25519_basepoint(recipient_priv);
-        let eph_priv: [u8; 32] =
+        let mut eph_priv: [u8; 32] =
             decode_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
                 .try_into()
                 .unwrap();
+        let mut non_canonical_pub = recipient_pub;
+        non_canonical_pub[31] |= 0x80;
         assert!(init_recipient_pubkey_with_ephemeral(
-            recipient_pub,
-            eph_priv
+            non_canonical_pub,
+            &mut eph_priv
         ));
+        assert_eq!(
+            eph_priv, [0u8; 32],
+            "caller ephemeral secret must be scrubbed"
+        );
         assert!(is_kdump_key_ready());
 
         let mut emitted_bytes = Vec::new();
