@@ -1422,13 +1422,12 @@ impl VtdUnit {
             return Err(VtdError::InvalidRegisterWindow);
         }
 
-        let declared_limit = if ((ver >> 4) & 0xf) >= 6 {
-            Some(drhd.register_size_bytes())
-        } else {
-            drhd.register_window_limit_bytes()
-        };
-        let window = register_window::decode_bounded(ver, cap, ecap, declared_limit)
-            .ok_or(VtdError::InvalidRegisterWindow)?;
+        // Always enforce the firmware-declared DRHD register-set size
+        // (`4096 << N`, Intel VT-d §8.3) so hardware never maps beyond the
+        // declared MMIO window regardless of `VER_REG.MAJOR`.
+        let window =
+            register_window::decode_bounded(ver, cap, ecap, Some(drhd.register_size_bytes()))
+                .ok_or(VtdError::InvalidRegisterWindow)?;
         let supported_agaw = ((cap >> 8) & 0x1f) as u8;
         if register_window::common_kernel_address_width([supported_agaw]).is_none() {
             return Err(VtdError::InvalidRegisterWindow);
@@ -1948,11 +1947,22 @@ impl VtdUnit {
         if self.ir_poisoned.load(Ordering::Acquire) || self.qi_poisoned.load(Ordering::Acquire) {
             return Err(VtdError::HardwareInitFailed);
         }
-        let gsts = {
+        let (gsts, fsts) = {
             let _cmd_guard = self.cmd_lock.lock();
-            unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) }
+            unsafe {
+                (
+                    Self::read_reg32(self.reg_base, VTD_REG_GSTS),
+                    Self::read_reg32(self.reg_base, VTD_REG_FSTS),
+                )
+            }
         };
-        if gsts & GSTS_TES != 0 {
+        // Reject firmware-active translation or queued invalidation on EVERY
+        // unit before Phase 2 mutates any unit's IRTA/GCMD.IRE, and reject any
+        // pending QI fault bits that would poison the first global invalidation.
+        if gsts & (GSTS_TES | GSTS_QIES) != 0 {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        if (self.ecap & ECAP_QI) != 0 && (fsts & QI_ERROR_MASK) != 0 {
             return Err(VtdError::HardwareInitFailed);
         }
         if !self.supports_interrupt_remapping() {
@@ -1965,7 +1975,7 @@ impl VtdUnit {
         if self.ecap & ECAP_QI == 0 {
             return Err(VtdError::MissingCapability);
         }
-        if gsts & (GSTS_IRES | GSTS_QIES) != 0 {
+        if gsts & GSTS_IRES != 0 {
             return Err(VtdError::HardwareInitFailed);
         }
         Ok(())

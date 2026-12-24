@@ -434,14 +434,6 @@ impl DrhdEntry {
         4096u64 << self.register_size_order
     }
 
-    /// Explicit register-window upper bound when firmware populates the VT-d 3.1+
-    /// DRHD size field (`N > 0`). Legacy VT-d 3.0 firmware leaves byte 5 as
-    /// reserved `0` even when `CAP.FRO`/`ECAP.IRO` span more than one page;
-    /// `VtdUnit::new()` enforces `N = 0` as 4 KiB for `VER_REG.MAJOR >= 6`.
-    pub(crate) fn register_window_limit_bytes(&self) -> Option<u64> {
-        (self.register_size_order != 0).then(|| self.register_size_bytes())
-    }
-
     /// Get device scopes.
     pub fn device_scopes(&self) -> &[DeviceScope] {
         &self.device_scopes
@@ -1997,16 +1989,13 @@ mod tests {
         let parsed_drhd = parsed.drhd_iter().next().unwrap();
         assert_eq!(parsed_drhd.register_size_order(), 1);
         assert_eq!(parsed_drhd.register_size_bytes(), 8192);
-        assert_eq!(parsed_drhd.register_window_limit_bytes(), Some(8192));
         assert_eq!(parsed_drhd.device_scopes().len(), 1);
 
-        // Legacy N=0 leaves `register_window_limit_bytes()` unbounded for VT-d < 6
-        // while `register_size_bytes()` still reports 4 KiB (used as upper bound on major >= 6).
+        // N=0 declares a single 4 KiB register page (Intel VT-d §8.3).
         let legacy_size = parse(&table_with_structures(vec![drhd_with_scope_bytes(&[])])).unwrap();
         let legacy_drhd = legacy_size.drhd_iter().next().unwrap();
         assert_eq!(legacy_drhd.register_size_order(), 0);
         assert_eq!(legacy_drhd.register_size_bytes(), 4096);
-        assert_eq!(legacy_drhd.register_window_limit_bytes(), None);
 
         // DRHD register_base must be aligned to its full declared register size (4096 << N).
         let mut misaligned_body = vec![0x01, 0x01]; // size order N=1 (8 KiB)
