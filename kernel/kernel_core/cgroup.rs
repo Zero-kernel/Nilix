@@ -2227,6 +2227,8 @@ pub enum IoThrottleStatus {
     Allowed,
     /// Tokens exhausted; caller should wait until `until_ns` before retrying.
     Throttled(u64),
+    /// Wait aborted because a fatal signal (e.g. `SIGKILL`) is pending.
+    Interrupted,
 }
 
 /// Maximum burst window for IO token bucket (seconds).
@@ -2238,16 +2240,30 @@ const IO_BURST_SECS: u64 = 4;
 /// Nanoseconds per second constant.
 const NS_PER_SEC: u64 = 1_000_000_000;
 
+/// Maximum single sleep slice inside `wait_for_io_window()` so dynamic limit
+/// updates and fatal signals are observed promptly.
+const MAX_IO_THROTTLE_SLEEP_NS: u64 = 100_000_000;
+
 /// Internal token bucket state for IO bandwidth and IOPS throttling.
 ///
 /// Each cgroup has one of these, tracking both bytes/sec and IOPS tokens.
 /// Protected by a mutex in `IoThrottleState`.
 #[derive(Debug)]
 struct IoBucketState {
-    /// Last time tokens were refilled (nanoseconds since boot).
-    last_refill_ns: u64,
+    /// Whether the byte token bucket has been seeded at least once.
+    byte_initialized: bool,
+    /// Last timestamp (ns) accounted by the byte token bucket.
+    last_byte_refill_ns: u64,
+    /// Exact sub-token numerator remainder in `[0, NS_PER_SEC)` (`elapsed_ns * bps % NS_PER_SEC`).
+    byte_rem_num: u64,
     /// Current available byte tokens (decremented on IO, refilled over time).
     byte_tokens: u64,
+    /// Whether the IOPS token bucket has been seeded at least once.
+    iops_initialized: bool,
+    /// Last timestamp (ns) accounted by the IOPS token bucket.
+    last_iops_refill_ns: u64,
+    /// Exact sub-token numerator remainder in `[0, NS_PER_SEC)` (`elapsed_ns * iops % NS_PER_SEC`).
+    iops_rem_num: u64,
     /// Current available IOPS tokens (decremented on IO, refilled over time).
     iops_tokens: u64,
     /// If non-zero, throttled until this time (nanoseconds since boot).
@@ -2255,69 +2271,93 @@ struct IoBucketState {
 }
 
 impl IoBucketState {
-    /// Refill tokens based on elapsed time since last refill.
+    /// Refill tokens based on elapsed time without discarding sub-token fractions.
     ///
-    /// Token bucket algorithm: tokens accumulate at the configured rate,
-    /// normally capped at `rate * IO_BURST_SECS` to allow bounded bursts.
-    ///
-    /// # CODEX FIX: Stale Token Clamping
-    ///
-    /// When limits change from unlimited to limited, tokens may be at u64::MAX.
-    /// This function now clamps tokens to the cap to prevent limit bypass.
-    ///
-    /// # CODEX FIX: Oversized I/O Support
-    ///
-    /// A single I/O larger than the burst capacity would deadlock because refill
-    /// caps at `rate * burst`. To prevent this, `requested_bytes` extends the
-    /// effective cap so large I/Os can eventually accumulate enough tokens.
+    /// Preserves the exact fractional remainder (`elapsed_ns * rate % NS_PER_SEC`)
+    /// so neither low limits (`iops = 1`) starve across frequent wakeups nor
+    /// integer rounding drifts below the configured rate.
     fn refill(&mut self, limits: &CgroupLimits, now_ns: u64, requested_bytes: u64) {
-        let elapsed = if self.last_refill_ns == 0 {
-            0
-        } else {
-            now_ns.saturating_sub(self.last_refill_ns)
-        };
-
         // Refill byte tokens
-        if let Some(bps) = limits.io_max_bytes_per_sec {
+        if let Some(bps) = limits.io_max_bytes_per_sec.filter(|&v| v > 0) {
             let burst_cap = bps.saturating_mul(IO_BURST_SECS);
             // Allow cap to grow to requested_bytes to prevent deadlock on large I/O
             let effective_cap = burst_cap.max(requested_bytes);
 
-            if self.last_refill_ns == 0 {
+            if !self.byte_initialized {
                 // First refill: grant full burst capacity (not request-extended)
+                self.byte_initialized = true;
+                self.last_byte_refill_ns = now_ns;
+                self.byte_rem_num = 0;
                 self.byte_tokens = burst_cap;
             } else {
-                // CODEX FIX: Clamp stale tokens when limit tightened or toggled on
+                // Clamp stale tokens when limit tightened or toggled on
                 if self.byte_tokens > effective_cap {
                     self.byte_tokens = effective_cap;
                 }
-                if elapsed > 0 && self.byte_tokens < effective_cap {
-                    // Proportional refill: tokens = elapsed_secs * rate
-                    let add = ((elapsed as u128 * bps as u128) / NS_PER_SEC as u128) as u64;
-                    self.byte_tokens =
-                        core::cmp::min(effective_cap, self.byte_tokens.saturating_add(add));
+                if self.byte_tokens >= effective_cap {
+                    self.last_byte_refill_ns = self.last_byte_refill_ns.max(now_ns);
+                    self.byte_rem_num = 0;
+                } else {
+                    let elapsed = now_ns.saturating_sub(self.last_byte_refill_ns);
+                    if elapsed > 0 {
+                        let total_num = (elapsed as u128)
+                            .saturating_mul(bps as u128)
+                            .saturating_add(self.byte_rem_num as u128);
+                        let add = (total_num / NS_PER_SEC as u128) as u64;
+                        let rem = (total_num % NS_PER_SEC as u128) as u64;
+                        self.byte_tokens =
+                            core::cmp::min(effective_cap, self.byte_tokens.saturating_add(add));
+                        self.last_byte_refill_ns = now_ns;
+                        self.byte_rem_num = if self.byte_tokens >= effective_cap {
+                            0
+                        } else {
+                            rem
+                        };
+                    }
                 }
             }
         } else {
+            self.byte_initialized = false;
+            self.last_byte_refill_ns = 0;
+            self.byte_rem_num = 0;
             self.byte_tokens = u64::MAX;
         }
 
         // Refill IOPS tokens
-        if let Some(iops) = limits.io_max_iops_per_sec {
+        if let Some(iops) = limits.io_max_iops_per_sec.filter(|&v| v > 0) {
             let cap = iops.saturating_mul(IO_BURST_SECS);
-            if self.last_refill_ns == 0 {
+            if !self.iops_initialized {
+                self.iops_initialized = true;
+                self.last_iops_refill_ns = now_ns;
+                self.iops_rem_num = 0;
                 self.iops_tokens = cap;
             } else {
-                // CODEX FIX: Clamp stale tokens when limit tightened or toggled on
+                // Clamp stale tokens when limit tightened or toggled on
                 if self.iops_tokens > cap {
                     self.iops_tokens = cap;
                 }
-                if elapsed > 0 && self.iops_tokens < cap {
-                    let add = ((elapsed as u128 * iops as u128) / NS_PER_SEC as u128) as u64;
-                    self.iops_tokens = core::cmp::min(cap, self.iops_tokens.saturating_add(add));
+                if self.iops_tokens >= cap {
+                    self.last_iops_refill_ns = self.last_iops_refill_ns.max(now_ns);
+                    self.iops_rem_num = 0;
+                } else {
+                    let elapsed = now_ns.saturating_sub(self.last_iops_refill_ns);
+                    if elapsed > 0 {
+                        let total_num = (elapsed as u128)
+                            .saturating_mul(iops as u128)
+                            .saturating_add(self.iops_rem_num as u128);
+                        let add = (total_num / NS_PER_SEC as u128) as u64;
+                        let rem = (total_num % NS_PER_SEC as u128) as u64;
+                        self.iops_tokens =
+                            core::cmp::min(cap, self.iops_tokens.saturating_add(add));
+                        self.last_iops_refill_ns = now_ns;
+                        self.iops_rem_num = if self.iops_tokens >= cap { 0 } else { rem };
+                    }
                 }
             }
         } else {
+            self.iops_initialized = false;
+            self.last_iops_refill_ns = 0;
+            self.iops_rem_num = 0;
             self.iops_tokens = u64::MAX;
         }
 
@@ -2325,8 +2365,27 @@ impl IoBucketState {
         if self.throttle_until_ns != 0 && now_ns >= self.throttle_until_ns {
             self.throttle_until_ns = 0;
         }
+    }
 
-        self.last_refill_ns = now_ns;
+    fn byte_wait_until(&self, bps: u64, bytes: u64, now_ns: u64) -> u64 {
+        let deficit = bytes.saturating_sub(self.byte_tokens);
+        if deficit == 0 {
+            return 0;
+        }
+        let deficit_num = (deficit as u128)
+            .saturating_mul(NS_PER_SEC as u128)
+            .saturating_sub(self.byte_rem_num as u128);
+        let rem = deficit_num.div_ceil(bps as u128).max(1) as u64;
+        now_ns.saturating_add(rem)
+    }
+
+    fn iops_wait_until(&self, iops: u64, now_ns: u64) -> u64 {
+        if self.iops_tokens > 0 {
+            return 0;
+        }
+        let deficit_num = (NS_PER_SEC as u128).saturating_sub(self.iops_rem_num as u128);
+        let rem = deficit_num.div_ceil(iops.max(1) as u128).max(1) as u64;
+        now_ns.saturating_add(rem)
     }
 }
 
@@ -2345,8 +2404,13 @@ impl IoThrottleState {
     const fn new() -> Self {
         Self {
             state: Mutex::new(IoBucketState {
-                last_refill_ns: 0,
+                byte_initialized: false,
+                last_byte_refill_ns: 0,
+                byte_rem_num: 0,
                 byte_tokens: 0,
+                iops_initialized: false,
+                last_iops_refill_ns: 0,
+                iops_rem_num: 0,
                 iops_tokens: 0,
                 throttle_until_ns: 0,
             }),
@@ -2359,13 +2423,6 @@ impl IoThrottleState {
     /// for the given operation. If insufficient tokens are available, computes
     /// the time until enough tokens will have accumulated and returns
     /// `Throttled(until_ns)`.
-    ///
-    /// # Arguments
-    ///
-    /// * `limits` - Current cgroup limits (must be locked by caller)
-    /// * `bytes` - Number of bytes in this I/O operation
-    /// * `now_ns` - Current time in nanoseconds since boot
-    /// * `stats` - Cgroup stats for recording throttle events
     fn charge(
         &self,
         limits: &CgroupLimits,
@@ -2383,27 +2440,17 @@ impl IoThrottleState {
 
         let mut throttle_until = 0u64;
 
-        // Check byte budget
-        if let Some(bps) = limits.io_max_bytes_per_sec {
+        // Check byte budget before mutating so a failing IOPS check does not leak bytes.
+        if let Some(bps) = limits.io_max_bytes_per_sec.filter(|&v| v > 0) {
             if bucket.byte_tokens < bytes {
-                // Not enough tokens: compute wait time for deficit to refill
-                let deficit = bytes - bucket.byte_tokens;
-                let wait_ns =
-                    ((deficit as u128 * NS_PER_SEC as u128) + (bps as u128 - 1)) / bps as u128;
-                throttle_until = now_ns.saturating_add(wait_ns as u64);
-            } else {
-                bucket.byte_tokens = bucket.byte_tokens.saturating_sub(bytes);
+                throttle_until = throttle_until.max(bucket.byte_wait_until(bps, bytes, now_ns));
             }
         }
 
         // Check IOPS budget
-        if let Some(iops) = limits.io_max_iops_per_sec {
+        if let Some(iops) = limits.io_max_iops_per_sec.filter(|&v| v > 0) {
             if bucket.iops_tokens == 0 {
-                // No IOPS tokens: wait for one token to refill
-                let nanos_per_io = NS_PER_SEC.checked_div(iops.max(1)).unwrap_or(NS_PER_SEC);
-                throttle_until = throttle_until.max(now_ns.saturating_add(nanos_per_io));
-            } else {
-                bucket.iops_tokens = bucket.iops_tokens.saturating_sub(1);
+                throttle_until = throttle_until.max(bucket.iops_wait_until(iops, now_ns));
             }
         }
 
@@ -2411,6 +2458,26 @@ impl IoThrottleState {
             bucket.throttle_until_ns = throttle_until;
             stats.io_throttle_events.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
             return IoThrottleStatus::Throttled(throttle_until);
+        }
+
+        if limits.io_max_bytes_per_sec.is_some_and(|v| v > 0) {
+            let was_full = bucket.byte_tokens
+                >= limits
+                    .io_max_bytes_per_sec
+                    .unwrap_or(0)
+                    .saturating_mul(IO_BURST_SECS)
+                    .max(bytes);
+            bucket.byte_tokens = bucket.byte_tokens.saturating_sub(bytes);
+            if was_full {
+                bucket.last_byte_refill_ns = now_ns;
+            }
+        }
+        if let Some(iops) = limits.io_max_iops_per_sec.filter(|&v| v > 0) {
+            let was_full = bucket.iops_tokens >= iops.saturating_mul(IO_BURST_SECS);
+            bucket.iops_tokens = bucket.iops_tokens.saturating_sub(1);
+            if was_full {
+                bucket.last_iops_refill_ns = now_ns;
+            }
         }
 
         IoThrottleStatus::Allowed
@@ -6758,9 +6825,8 @@ pub fn charge_io(
         return IoThrottleStatus::Unlimited;
     }
 
-    // Phase 1: Check all levels for throttle status WITHOUT consuming tokens.
-    // We use the IoThrottleState's existing throttle_until_ns window to detect
-    // active throttling, and check token availability without decrementing.
+    // Phase 1: Refill each level's bucket under its lock and test token
+    // availability WITHOUT consuming tokens.
     let mut overall_throttle_until: u64 = 0;
 
     for index in 0..chain.len {
@@ -6770,7 +6836,8 @@ pub fn charge_io(
         let Some(cgroup) = chain.get(index) else {
             return IoThrottleStatus::Throttled(u64::MAX);
         };
-        let bucket = cgroup.io_throttle.state.lock();
+        let mut bucket = cgroup.io_throttle.state.lock();
+        bucket.refill(limits, now_ns, bytes);
 
         // Check if currently in a throttle window.
         if bucket.throttle_until_ns != 0 && now_ns < bucket.throttle_until_ns {
@@ -6778,26 +6845,27 @@ pub fn charge_io(
             continue;
         }
 
+        let mut level_until = 0u64;
         // Check byte budget (without consuming).
-        if let Some(bps) = limits.io_max_bytes_per_sec {
+        if let Some(bps) = limits.io_max_bytes_per_sec.filter(|&v| v > 0) {
             if bucket.byte_tokens < bytes {
-                let deficit = bytes - bucket.byte_tokens;
-                let wait_ns =
-                    ((deficit as u128 * 1_000_000_000u128) + (bps as u128 - 1)) / bps as u128;
-                let until = now_ns.saturating_add(wait_ns as u64);
-                overall_throttle_until = overall_throttle_until.max(until);
+                level_until = level_until.max(bucket.byte_wait_until(bps, bytes, now_ns));
             }
         }
 
         // Check IOPS budget (without consuming).
-        if let Some(iops) = limits.io_max_iops_per_sec {
+        if let Some(iops) = limits.io_max_iops_per_sec.filter(|&v| v > 0) {
             if bucket.iops_tokens == 0 {
-                let nanos_per_io = 1_000_000_000u64
-                    .checked_div(iops.max(1))
-                    .unwrap_or(1_000_000_000);
-                let until = now_ns.saturating_add(nanos_per_io);
-                overall_throttle_until = overall_throttle_until.max(until);
+                level_until = level_until.max(bucket.iops_wait_until(iops, now_ns));
             }
+        }
+
+        if level_until != 0 {
+            cgroup
+                .stats
+                .io_throttle_events
+                .fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+            overall_throttle_until = overall_throttle_until.max(level_until);
         }
     }
 
@@ -6848,73 +6916,157 @@ pub fn charge_io(
     IoThrottleStatus::Allowed
 }
 
-/// Block until IO tokens are available (process context only).
-///
-/// Called by the block layer before issuing I/O. This function will yield
-/// the CPU and retry until tokens become available. **Must not be called
-/// from IRQ context** as it may reschedule.
-///
-/// # Arguments
-///
-/// * `cgroup_id` - The cgroup to throttle against
-/// * `bytes` - Number of bytes in this I/O operation
-/// * `op` - Read or Write direction
-///
-/// # Returns
-///
-/// Always returns `Allowed` once tokens are available.
-pub fn wait_for_io_window(cgroup_id: CgroupId, bytes: u64, op: IoDirection) -> IoThrottleStatus {
-    let mut now_ns = crate::current_timestamp_ms().saturating_mul(1_000_000);
+#[inline]
+fn io_throttle_now_ns() -> u64 {
+    let mono = crate::time::monotonic_ns();
+    if mono != 0 {
+        mono
+    } else {
+        crate::current_timestamp_ms().saturating_mul(1_000_000)
+    }
+}
 
+#[inline]
+fn io_throttle_fatal_signal_pending() -> bool {
+    crate::process::current_pid().is_some_and(|pid| {
+        crate::process::wait_should_abort(pid) || crate::signal::has_pending_sigkill(pid)
+    })
+}
+
+fn sleep_io_throttle_until(until_ns: u64, now_ns: u64) {
+    let wait_ns = until_ns
+        .saturating_sub(now_ns)
+        .clamp(1_000, MAX_IO_THROTTLE_SLEEP_NS);
+    #[cfg(not(test))]
+    {
+        let pid = crate::process::current_pid();
+        let deadline_mono = crate::time::monotonic_ns().saturating_add(wait_ns);
+        let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new(pid);
+        let slack_ns = (wait_ns / 10).min(crate::hrtimer::DEFAULT_TIMER_SLACK_NS);
+        let hr_armed = if crate::hrtimer::is_highres_active() {
+            hr_guard.ensure_armed_before_yield(deadline_mono, slack_ns)
+        } else {
+            false
+        };
+        let mut armed_tick = false;
+        if let Some(pid) = pid {
+            if !hr_armed || wait_ns >= 1_000_000 {
+                let rem_ticks = if hr_armed {
+                    wait_ns / 1_000_000
+                } else {
+                    (wait_ns / 1_000_000)
+                        .saturating_add(u64::from(wait_ns % 1_000_000 != 0))
+                        .max(1)
+                };
+                let wake_tick = crate::time::get_ticks().saturating_add(rem_ticks);
+                let _ = crate::process::with_process_ref(pid, |proc_arc| {
+                    proc_arc
+                        .lock()
+                        .sleep_until_tick
+                        .store(wake_tick, Ordering::Release);
+                });
+                crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), wake_tick);
+                armed_tick = true;
+            }
+        }
+        crate::scheduler_hook::force_reschedule();
+        if crate::time::monotonic_ns() < deadline_mono && !io_throttle_fatal_signal_pending() {
+            if crate::hrtimer::is_highres_active() {
+                x86_64::instructions::interrupts::disable();
+                if crate::time::monotonic_ns() < deadline_mono
+                    && !io_throttle_fatal_signal_pending()
+                {
+                    hr_guard.ensure_armed_on_current_cpu_irq_disabled(deadline_mono, slack_ns);
+                    unsafe {
+                        core::arch::asm!("sti", "hlt", options(nomem, nostack, preserves_flags));
+                    }
+                } else {
+                    x86_64::instructions::interrupts::enable();
+                }
+            } else {
+                unsafe {
+                    core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+                }
+            }
+        }
+        hr_guard.disarm();
+        if armed_tick {
+            if let Some(pid) = pid {
+                let _ = crate::process::with_process_ref(pid, |proc_arc| {
+                    let mut proc = proc_arc.lock();
+                    proc.sleep_until_tick.store(0, Ordering::Release);
+                    if !proc.is_sleep_armed() && proc.eevdf.exec_start_ns == 0 {
+                        proc.eevdf.exec_start_ns = crate::time::monotonic_ns();
+                    }
+                });
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = wait_ns;
+        crate::scheduler_hook::force_reschedule();
+    }
+}
+
+fn wait_for_io_window_inner<FNow, FFatal, FSleep>(
+    cgroup_id: CgroupId,
+    bytes: u64,
+    op: IoDirection,
+    mut now_fn: FNow,
+    mut fatal_fn: FFatal,
+    mut sleep_fn: FSleep,
+) -> IoThrottleStatus
+where
+    FNow: FnMut() -> u64,
+    FFatal: FnMut() -> bool,
+    FSleep: FnMut(u64, u64),
+{
     loop {
+        if fatal_fn() {
+            return IoThrottleStatus::Interrupted;
+        }
+        let now_ns = now_fn();
         match charge_io(cgroup_id, bytes, op, now_ns) {
             IoThrottleStatus::Allowed | IoThrottleStatus::Unlimited => {
-                return IoThrottleStatus::Allowed
+                return IoThrottleStatus::Allowed;
             }
+            IoThrottleStatus::Interrupted => return IoThrottleStatus::Interrupted,
             IoThrottleStatus::Throttled(until) => {
-                // Yield CPU to allow other tasks to run while we wait for tokens.
-                // SAFETY: This is only called from process context (block layer)
-                // where rescheduling is safe.
-                crate::scheduler_hook::force_reschedule();
-
-                // Update timestamp for next check
-                let next = crate::current_timestamp_ms().saturating_mul(1_000_000);
-                now_ns = core::cmp::max(next, now_ns.saturating_add(1_000_000));
-
-                if now_ns < until {
-                    continue;
+                if fatal_fn() {
+                    return IoThrottleStatus::Interrupted;
                 }
+                sleep_fn(until, now_ns);
             }
         }
     }
 }
 
-/// Record IO completion statistics after a successful transfer.
+/// Block until IO tokens are available (process context only, outside device
+/// and filesystem locks).
 ///
-/// Called by the block layer after an I/O operation completes successfully.
-/// Updates the read/write byte counters for the cgroup.
-///
-/// # Arguments
-///
-/// * `cgroup_id` - The cgroup that performed the I/O
-/// * `bytes` - Number of bytes transferred
-/// * `op` - Read or Write direction
-///
-/// # WARNING (R170-1 sweep): process-context ONLY — blocking L5 read below.
-///
-/// This uses the BLOCKING `lookup_cgroup` (`CGROUP_REGISTRY.read()`). Every
-/// current caller is the block layer's process-context completion path, so it
-/// is safe today — but if I/O completion ever moves into an IRQ handler or an
-/// IRQs-disabled bottom half, this becomes a 5th instance of the R169-2/R170-1
-/// same-CPU writer-vs-IRQ self-deadlock and MUST be converted to
-/// `try_lookup_cgroup` (fail-open: a dropped statistics sample is benign).
+/// Sleeps until tokens refill and exits promptly with `IoThrottleStatus::Interrupted`
+/// if a fatal signal (e.g. `SIGKILL`) becomes pending.
+pub fn wait_for_io_window(cgroup_id: CgroupId, bytes: u64, op: IoDirection) -> IoThrottleStatus {
+    wait_for_io_window_inner(
+        cgroup_id,
+        bytes,
+        op,
+        io_throttle_now_ns,
+        io_throttle_fatal_signal_pending,
+        sleep_io_throttle_until,
+    )
+}
+
+/// Record IO completion statistics after a successful transfer along the
+/// hierarchical ancestor chain.
 pub fn record_io_completion(cgroup_id: CgroupId, bytes: u64, op: IoDirection) {
     if bytes == 0 {
         return;
     }
 
-    if let Some(cgroup) = lookup_cgroup(cgroup_id) {
-        if cgroup.controllers.contains(CgroupControllers::IO) {
+    let bump = |cgroup: &CgroupNode| {
+        if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::IO) {
             match op {
                 IoDirection::Read => {
                     cgroup
@@ -6932,6 +7084,33 @@ pub fn record_io_completion(cgroup_id: CgroupId, bytes: u64, op: IoDirection) {
                 }
             }
         }
+    };
+
+    if cgroup_id == 0 {
+        bump(&ROOT_CGROUP);
+        return;
+    }
+
+    // Process-context only (outside device and filesystem locks): use a
+    // blocking read lock so completed I/O stats are never silently dropped
+    // during concurrent cgroup creation/deletion.
+    let registry = CGROUP_REGISTRY.read();
+    let mut depth: u32 = 0;
+    let mut cur_id = Some(cgroup_id);
+    while let Some(id) = cur_id {
+        let cgroup: &CgroupNode = if id == 0 {
+            &ROOT_CGROUP
+        } else if let Some(arc) = registry.get(&id) {
+            arc
+        } else {
+            break;
+        };
+        bump(cgroup);
+        if depth >= MAX_CGROUP_DEPTH {
+            break;
+        }
+        depth = depth.saturating_add(1);
+        cur_id = cgroup.parent_id;
     }
 }
 
@@ -11174,5 +11353,116 @@ mod cgroup_limit_tests {
 
         // 6. Unbacked synthetic charges must still be rejected fail-closed.
         run_cgroup_mem_pinned_delete_gate_self_test();
+    }
+
+    #[test]
+    fn io_max_enforces_bps_iops_one_progress_and_sigkill_interrupt() {
+        let parent = create_cgroup(0, CgroupControllers::IO).expect("create parent io cgroup");
+        let child =
+            create_cgroup(parent.id(), CgroupControllers::IO).expect("create child io cgroup");
+
+        // 1. Low bps limit (4096 B/s; burst = 4 * 4096 = 16 KiB):
+        //    First call must NOT hang on a freshly created bucket, and transferring
+        //    32 KiB in 4 KiB chunks must take >= 4.0 seconds and update hierarchical io.stat.
+        child
+            .set_limit(CgroupLimits {
+                io_max_bytes_per_sec: Some(4096),
+                ..Default::default()
+            })
+            .expect("set io.max bps");
+
+        let clock_ns = core::cell::Cell::new(1_000_000_000u64);
+        let start_ns = clock_ns.get();
+        let mut sleeps = 0u64;
+        for _ in 0..8 {
+            let status = wait_for_io_window_inner(
+                child.id(),
+                4096,
+                IoDirection::Read,
+                || clock_ns.get(),
+                || false,
+                |until, now| {
+                    sleeps += 1;
+                    let step = until
+                        .saturating_sub(now)
+                        .clamp(1_000, MAX_IO_THROTTLE_SLEEP_NS);
+                    clock_ns.set(clock_ns.get().saturating_add(step));
+                },
+            );
+            assert_eq!(status, IoThrottleStatus::Allowed);
+            record_io_completion(child.id(), 4096, IoDirection::Read);
+        }
+        let elapsed_ns = clock_ns.get() - start_ns;
+        assert!(
+            elapsed_ns >= 4 * NS_PER_SEC,
+            "32 KiB at 4 KiB/s (16 KiB burst) must throttle >= 4s, got {} ns",
+            elapsed_ns
+        );
+        assert!(sleeps > 0);
+        let child_stats = child.get_stats();
+        let parent_stats = parent.get_stats();
+        assert_eq!(child_stats.io_read_bytes, 32_768);
+        assert_eq!(child_stats.io_read_ios, 8);
+        assert!(child_stats.io_throttle_events > 0);
+        assert!(parent_stats.io_read_bytes >= 32_768);
+        assert!(parent_stats.io_read_ios >= 8);
+
+        // 2. IOPS limit of 1 with frequent 10 ms wakeups must make steady progress
+        //    (last_iops_refill_ns advances only by whole-token time, never discarding sub-second time).
+        let iops_cg = create_cgroup(0, CgroupControllers::IO).expect("create iops=1 cgroup");
+        iops_cg
+            .set_limit(CgroupLimits {
+                io_max_iops_per_sec: Some(1),
+                ..Default::default()
+            })
+            .expect("set io.max iops=1");
+
+        let iops_clock = core::cell::Cell::new(5_000_000_000u64);
+        let iops_start = iops_clock.get();
+        for _ in 0..6 {
+            let status = wait_for_io_window_inner(
+                iops_cg.id(),
+                512,
+                IoDirection::Write,
+                || iops_clock.get(),
+                || false,
+                |_until, _now| {
+                    // Simulate frequent 10 ms spurious wakeups: old refill() discarded
+                    // every 10 ms and starved forever when iops == 1.
+                    iops_clock.set(iops_clock.get().saturating_add(10_000_000));
+                },
+            );
+            assert_eq!(status, IoThrottleStatus::Allowed);
+            record_io_completion(iops_cg.id(), 512, IoDirection::Write);
+        }
+        let iops_elapsed = iops_clock.get() - iops_start;
+        assert!(
+            iops_elapsed >= 2 * NS_PER_SEC && iops_elapsed <= 2 * NS_PER_SEC + 50_000_000,
+            "6 IOs at 1 IOPS (burst 4) should complete in ~2s without starving, got {} ns",
+            iops_elapsed
+        );
+        assert_eq!(iops_cg.get_stats().io_write_ios, 6);
+        assert_eq!(iops_cg.get_stats().io_write_bytes, 6 * 512);
+
+        // 3. SIGKILL / fatal signal while throttled aborts immediately with Interrupted.
+        let killed = core::cell::Cell::new(false);
+        let mut kill_sleeps = 0u32;
+        let kill_status = wait_for_io_window_inner(
+            iops_cg.id(),
+            512,
+            IoDirection::Write,
+            || iops_clock.get(),
+            || killed.get(),
+            |_until, _now| {
+                kill_sleeps += 1;
+                killed.set(true);
+            },
+        );
+        assert_eq!(kill_status, IoThrottleStatus::Interrupted);
+        assert_eq!(kill_sleeps, 1);
+
+        let _ = delete_cgroup(iops_cg.id());
+        let _ = delete_cgroup(child.id());
+        let _ = delete_cgroup(parent.id());
     }
 }
