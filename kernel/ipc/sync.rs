@@ -504,6 +504,15 @@ struct TimedWaiterShard {
     /// Rotation offset used only when a tick's full batch of due entries was
     /// contended, preventing front starvation under lock contention.
     scan_cursor: AtomicUsize,
+    /// Sequence number of the heap root (`entries[0]`) when contention rotation
+    /// began (`0` when not rotating). If the root changes due to cancellation or
+    /// a newly inserted earlier deadline, rotation resets to 0 immediately so
+    /// newly due uncontended roots are never delayed behind stale cursors.
+    contended_root_seq: AtomicU64,
+    /// Last global tick on which this shard was drained (`u64::MAX` initially),
+    /// ensuring CPU 0's backstop never drains a shard a second time in the same
+    /// tick after its primary owner CPU already serviced it.
+    last_drained_tick: AtomicU64,
     /// Serializes concurrent drain attempts (primary owner CPU vs. CPU 0
     /// backstop) so `scan_cursor` cannot double-advance or duplicate wakes.
     draining: AtomicBool,
@@ -518,6 +527,8 @@ impl TimedWaiterShard {
             heap: Mutex::new(TimedWaiterHeap::new_indexed()),
             earliest_deadline: AtomicU64::new(u64::MAX),
             scan_cursor: AtomicUsize::new(0),
+            contended_root_seq: AtomicU64::new(0),
+            last_drained_tick: AtomicU64::new(u64::MAX),
             draining: AtomicBool::new(false),
             needs_reclaim: AtomicBool::new(false),
         }
@@ -2237,7 +2248,7 @@ fn drain_expired_timeouts(
     now_ticks: u64,
     wake: impl FnMut(&TimedWaiter) -> bool,
 ) -> bool {
-    drain_expired_timeouts_with_hint(waits, cursor, None, now_ticks, false, wake)
+    drain_expired_timeouts_full(waits, cursor, None, None, None, now_ticks, false, wake)
 }
 
 fn drain_expired_timeouts_with_hint(
@@ -2246,12 +2257,35 @@ fn drain_expired_timeouts_with_hint(
     earliest: Option<&AtomicU64>,
     now_ticks: u64,
     try_lock_only: bool,
+    wake: impl FnMut(&TimedWaiter) -> bool,
+) -> bool {
+    drain_expired_timeouts_full(
+        waits,
+        cursor,
+        earliest,
+        None,
+        None,
+        now_ticks,
+        try_lock_only,
+        wake,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_expired_timeouts_full(
+    waits: &Mutex<TimedWaiterHeap>,
+    cursor: &AtomicUsize,
+    earliest: Option<&AtomicU64>,
+    contended_root_seq: Option<&AtomicU64>,
+    last_drained_tick: Option<&AtomicU64>,
+    now_ticks: u64,
+    try_lock_only: bool,
     mut wake: impl FnMut(&TimedWaiter) -> bool,
 ) -> bool {
     // Phase 1: COPY up to MAX_TIMEOUTS_PER_TICK due entries without
     // allocating or mutating the heap.
     let mut expired: [Option<TimedWaiter>; MAX_TIMEOUTS_PER_TICK] = [None; MAX_TIMEOUTS_PER_TICK];
-    let (count, next_contended_cursor) = {
+    let (count, skip_cursor, next_cursor, root_seq) = {
         let waits_guard = if try_lock_only {
             match waits.try_lock() {
                 Some(guard) => guard,
@@ -2260,16 +2294,39 @@ fn drain_expired_timeouts_with_hint(
         } else {
             waits.lock()
         };
+        if let Some(last_tick) = last_drained_tick {
+            if last_tick.load(Ordering::Acquire) == now_ticks {
+                return false;
+            }
+            last_tick.store(now_ticks, Ordering::Release);
+        }
         let min_deadline = waits_guard.earliest_deadline();
         if let Some(earliest) = earliest {
             earliest.store(min_deadline, Ordering::Release);
         }
         if min_deadline > now_ticks {
             cursor.store(0, Ordering::Relaxed);
+            if let Some(root_cell) = contended_root_seq {
+                root_cell.store(0, Ordering::Relaxed);
+            }
             return false;
         }
-        let skip_cursor = cursor.load(Ordering::Relaxed);
-        waits_guard.collect_due(now_ticks, skip_cursor, &mut expired)
+        let root_seq = waits_guard.entries.front().map_or(0, |e| e.seq);
+        let mut skip_cursor = cursor.load(Ordering::Relaxed);
+        if skip_cursor > 0 {
+            if let Some(root_cell) = contended_root_seq {
+                if root_cell.load(Ordering::Relaxed) != root_seq {
+                    // The contended front changed (cancelled or superseded by an
+                    // earlier deadline): return to earliest-deadline root mode
+                    // immediately so newly due timers are never delayed.
+                    skip_cursor = 0;
+                    cursor.store(0, Ordering::Relaxed);
+                    root_cell.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+        let (count, next_cursor) = waits_guard.collect_due(now_ticks, skip_cursor, &mut expired);
+        (count, skip_cursor, next_cursor, root_seq)
     };
 
     // Phase 2: wake each expired waiter WITHOUT holding the timer shard lock.
@@ -2282,13 +2339,28 @@ fn drain_expired_timeouts_with_hint(
         }
     }
 
-    // Advance rotation cursor ONLY when no due entry made progress and more
-    // entries remain to inspect; otherwise reset to 0 so earliest deadlines
-    // always fire immediately.
-    if woke_count == 0 && next_contended_cursor != 0 {
-        cursor.store(next_contended_cursor, Ordering::Relaxed);
+    // Cursor progression:
+    // - Starting from root (`skip_cursor == 0`): enter contention rotation ONLY
+    //   when the entire batch was contended and more due entries remain, pinning
+    //   `contended_root_seq` to the stalled root.
+    // - Already in rotation (`skip_cursor > 0`): keep advancing through the lap
+    //   even when some later waiters succeed (`woke_count > 0`) so mixed
+    //   contention can never starve entries further in the heap, resetting to 0
+    //   once the lap completes (`next_cursor == 0`).
+    let next_stored = if skip_cursor > 0 {
+        next_cursor
+    } else if woke_count == 0 && next_cursor != 0 {
+        next_cursor
     } else {
-        cursor.store(0, Ordering::Relaxed);
+        0
+    };
+    cursor.store(next_stored, Ordering::Relaxed);
+    if let Some(root_cell) = contended_root_seq {
+        if next_stored > 0 {
+            root_cell.store(root_seq, Ordering::Relaxed);
+        } else {
+            root_cell.store(0, Ordering::Relaxed);
+        }
     }
 
     // Phase 3: remove completed waiters by exact `(pid, seq)` in O(log n) and
@@ -2318,13 +2390,18 @@ fn drain_expired_timeouts_with_hint(
 }
 
 fn process_waitqueue_shard_timeouts(shard: &TimedWaiterShard, now_ticks: u64, try_lock_only: bool) {
+    if shard.last_drained_tick.load(Ordering::Acquire) == now_ticks {
+        return;
+    }
     let Some(_drain_guard) = ShardDrainGuard::try_claim(&shard.draining) else {
         return;
     };
-    let needs_reclaim = drain_expired_timeouts_with_hint(
+    let needs_reclaim = drain_expired_timeouts_full(
         &shard.heap,
         &shard.scan_cursor,
         Some(&shard.earliest_deadline),
+        Some(&shard.contended_root_seq),
+        Some(&shard.last_drained_tick),
         now_ticks,
         try_lock_only,
         |waiter| process::wq_timeout_wake_by_seq(waiter.pid, waiter.seq, waiter.generation),
@@ -3133,13 +3210,126 @@ mod rwsem_tests {
         drop(held_guard);
         assert_eq!(try_waits.lock().len(), 1);
 
-        // Shard drain claim prevents concurrent owner + CPU-0 backstop races.
+        // Shard drain claim prevents concurrent owner + CPU-0 backstop races,
+        // and `last_drained_tick` enforces at-most-once draining per global tick.
         let draining = AtomicBool::new(false);
         let first = ShardDrainGuard::try_claim(&draining);
         assert!(first.is_some());
         assert!(ShardDrainGuard::try_claim(&draining).is_none());
         drop(first);
         assert!(ShardDrainGuard::try_claim(&draining).is_some());
+
+        // Mixed contention (`[1..63, 66, 64, 65, 67]` with re-arming of 66) must
+        // NOT starve rank 65, and cancelling the contended root must immediately
+        // reset a stale linear cursor to wake a newly due root on the next tick.
+        let mut mix_heap = TimedWaiterHeap::new_local();
+        mix_heap.entries.try_reserve_exact(80).expect("reserve 80");
+        for r in 1..=63usize {
+            mix_heap
+                .upsert_reserved(TimedWaiter {
+                    pid: r,
+                    deadline_tick: r as u64,
+                    seq: r as u64,
+                    generation: 1,
+                })
+                .unwrap();
+        }
+        for &(pid, d) in &[(66usize, 66u64), (64, 64), (65, 65), (67, 67)] {
+            mix_heap
+                .upsert_reserved(TimedWaiter {
+                    pid,
+                    deadline_tick: d,
+                    seq: pid as u64,
+                    generation: 1,
+                })
+                .unwrap();
+        }
+        let mix_waits = Mutex::new(mix_heap);
+        let mix_cursor = AtomicUsize::new(0);
+        let mix_root = AtomicU64::new(0);
+        let mix_tick = AtomicU64::new(u64::MAX);
+        let mut woke_65 = false;
+        let mut next_seq = 1000u64;
+        for tick in 100..120u64 {
+            let mut rearm_66 = false;
+            drain_expired_timeouts_full(
+                &mix_waits,
+                &mix_cursor,
+                None,
+                Some(&mix_root),
+                Some(&mix_tick),
+                tick,
+                false,
+                |w| {
+                    if w.pid == 65 {
+                        woke_65 = true;
+                        true
+                    } else if w.pid == 66 {
+                        rearm_66 = true;
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
+            // Same-tick duplicate drain (CPU 0 backstop) must be a no-op.
+            let mut dup_called = false;
+            drain_expired_timeouts_full(
+                &mix_waits,
+                &mix_cursor,
+                None,
+                Some(&mix_root),
+                Some(&mix_tick),
+                tick,
+                true,
+                |_| {
+                    dup_called = true;
+                    true
+                },
+            );
+            assert!(!dup_called, "same-tick second drain must be skipped");
+            if rearm_66 {
+                next_seq += 1;
+                mix_waits
+                    .lock()
+                    .upsert_reserved(TimedWaiter {
+                        pid: 66,
+                        deadline_tick: 68,
+                        seq: next_seq,
+                        generation: 1,
+                    })
+                    .unwrap();
+            }
+            if woke_65 {
+                break;
+            }
+        }
+        assert!(woke_65, "rank 65 must wake under mixed contention");
+
+        // Stale linear cursor resets immediately when the contended root changes.
+        mix_cursor.store(MAX_EXAMINED_PER_TICK + 16, Ordering::Relaxed);
+        mix_root.store(1, Ordering::Relaxed);
+        mix_waits.lock().remove_exact(1, 1);
+        let mut woke_root = false;
+        drain_expired_timeouts_full(
+            &mix_waits,
+            &mix_cursor,
+            None,
+            Some(&mix_root),
+            Some(&mix_tick),
+            200,
+            false,
+            |w| {
+                if w.pid == 2 {
+                    woke_root = true;
+                }
+                true
+            },
+        );
+        assert!(
+            woke_root,
+            "new uncontended root must wake immediately after contended root cancellation"
+        );
     }
 
     #[test]
