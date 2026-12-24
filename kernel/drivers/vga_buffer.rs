@@ -1653,16 +1653,53 @@ pub fn serial_klog_dropped_bytes() -> u64 {
     SERIAL_KLOG_DROPPED_BYTES.load(Ordering::Relaxed)
 }
 
+/// Acquire `SERIAL_OWNER_CPU` like [`with_serial`], but abort immediately with
+/// `None` if a panic claim (`PANIC_CLAIM_STARTED`) begins while waiting so
+/// non-blocking callers never spin forever on a permanently panic-owned lock.
+fn with_serial_unless_panic(write: impl FnOnce(usize, bool)) -> Option<SerialHold> {
+    let mut irqs_enabled = irq_save_disable();
+    let owner = console_owner_token();
+    loop {
+        if PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+            irq_restore(irqs_enabled);
+            return None;
+        }
+        let current = SERIAL_OWNER_CPU.load(Ordering::Relaxed);
+        if current == owner {
+            write(owner, false);
+            irq_restore(irqs_enabled);
+            return Some(SerialHold::Reentered);
+        }
+        if current == NO_SERIAL_OWNER
+            && SERIAL_OWNER_CPU
+                .compare_exchange_weak(NO_SERIAL_OWNER, owner, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            write(owner, true);
+            SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
+            irq_restore(irqs_enabled);
+            return Some(SerialHold::Locked);
+        }
+        irq_restore(irqs_enabled);
+        core::hint::spin_loop();
+        irqs_enabled = irq_save_disable();
+    }
+}
+
 /// Non-blocking serial emit for non-panic `klog!` output: pushes into the async
 /// TX ring when space is available, drops with `SERIAL_KLOG_DROPPED_BYTES` when
-/// saturated instead of spinning on a FIFO backpressure ticket, and falls back
-/// to synchronous `serial_emit` during early boot / shutdown / panic.
+/// saturated or when a panic claim has started (never spinning on a FIFO
+/// backpressure ticket or permanently panic-owned lock), and falls back to
+/// synchronous `serial_emit` during early boot / shutdown.
 fn serial_emit_nonblocking(stream: SerialStream, chunk: &[u8]) {
     if chunk.is_empty() {
         return;
     }
-    if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire) && !PANIC_CLAIM_STARTED.load(Ordering::Acquire)
-    {
+    if PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+        SERIAL_KLOG_DROPPED_BYTES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        return;
+    }
+    if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire) {
         serial_emit(stream, chunk);
         return;
     }
@@ -1670,7 +1707,7 @@ fn serial_emit_nonblocking(stream: SerialStream, chunk: &[u8]) {
     let mut need_arm_tx_irq = false;
     let mut dropped = false;
     let mut fallback_sync = false;
-    let _ = with_serial(|owner, locked| {
+    if with_serial_unless_panic(|owner, locked| {
         if !locked {
             for &byte in chunk {
                 unsafe { serial_outb(SERIAL_PORT, byte) };
@@ -1725,7 +1762,11 @@ fn serial_emit_nonblocking(stream: SerialStream, chunk: &[u8]) {
             }
             dropped = true;
         }
-    });
+    })
+    .is_none()
+    {
+        dropped = true;
+    }
 
     if fallback_sync {
         serial_emit(stream, chunk);
