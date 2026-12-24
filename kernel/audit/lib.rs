@@ -3548,6 +3548,24 @@ fn drain_all_per_cpu_with_token_bounded(
     // Every event whose `accept_seq < cutoff_seq` is guaranteed to have its CPU
     // bit set in `active_mask`.
     let cutoff_seq = AUDIT_ACCEPT_SEQ.load(Ordering::SeqCst);
+    drain_all_per_cpu_with_token_until_cutoff(
+        ring,
+        token,
+        sha_scratch,
+        max_events,
+        clear_if_empty,
+        cutoff_seq,
+    )
+}
+
+fn drain_all_per_cpu_with_token_until_cutoff(
+    ring: &mut AuditRing,
+    token: Option<&kernel_crypto::sha256::ShaNiBatchToken<'_>>,
+    sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
+    max_events: usize,
+    clear_if_empty: bool,
+    cutoff_seq: u64,
+) -> (bool, usize, bool) {
     let mut active_mask = PENDING_CPU_MASK.load(Ordering::SeqCst);
     if active_mask == 0 || max_events == 0 {
         return (false, 0, true);
@@ -3877,6 +3895,10 @@ fn commit_event_bounded(
     let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
     let mut used_sha_ni_any = pre_drain_staged_bounded(&mut sha_scratch);
     let mut pending_event = Some(event);
+    // Capture a single fixed SeqCst acceptance cutoff before looping so
+    // continuous concurrent producers cannot push the cutoff forward on every
+    // bounded quantum and livelock the immediate security/audit commit.
+    let commit_cutoff = AUDIT_ACCEPT_SEQ.load(Ordering::SeqCst);
 
     let result = loop {
         let (done, used, committed) = without_interrupts_if_bare_metal(|| {
@@ -3891,12 +3913,13 @@ fn commit_event_bounded(
                     unsafe {
                         kernel_crypto::sha256::with_sha_ni_batch_irqs_disabled(|token| {
                             let (mut u, committed, drained_to_cutoff) =
-                                drain_all_per_cpu_with_token_bounded(
+                                drain_all_per_cpu_with_token_until_cutoff(
                                     r,
                                     token,
                                     &mut sha_scratch,
                                     EMIT_DRAIN_QUANTUM,
                                     true,
+                                    commit_cutoff,
                                 );
                             if drained_to_cutoff {
                                 let ev = pending_event.take().expect("audit event pending");
@@ -3915,13 +3938,15 @@ fn commit_event_bounded(
                         })
                     }
                 } else {
-                    let (_, committed, drained_to_cutoff) = drain_all_per_cpu_with_token_bounded(
-                        r,
-                        None,
-                        &mut sha_scratch,
-                        EMIT_DRAIN_QUANTUM,
-                        true,
-                    );
+                    let (_, committed, drained_to_cutoff) =
+                        drain_all_per_cpu_with_token_until_cutoff(
+                            r,
+                            None,
+                            &mut sha_scratch,
+                            EMIT_DRAIN_QUANTUM,
+                            true,
+                            commit_cutoff,
+                        );
                     if drained_to_cutoff {
                         let ev = pending_event.take().expect("audit event pending");
                         let _ = r.push_preserialized_in_session(ev, preser, None, &mut sha_scratch);
