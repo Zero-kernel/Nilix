@@ -2955,38 +2955,78 @@ pub(crate) fn register_exported_file_handle(
     res
 }
 
-/// Immediately drop any exported handle entry for `(fs_id, ino)` once the
-/// inode is dead (`strong_count == 0`) or its link count reaches zero so
-/// retained `Weak<dyn Inode>` references release their `ArcInner` allocation
-/// shells immediately on unlink without affecting remaining hardlinks.
+/// Immediately drop any exported handle entry for `(fs_id, ino)` once a
+/// directory is removed (`is_dir == true`), the inode is dead with no
+/// reconstruction token, or its remaining link count reaches zero so retained
+/// `Weak<dyn Inode>` references release their `ArcInner` allocation shells
+/// immediately on unlink/rename without evicting remaining hardlinks.
 #[inline]
-pub(crate) fn evict_exported_file_handle_on_unlink(fs_id: u64, ino: u64) {
+pub(crate) fn evict_exported_file_handle_on_unlink(
+    fs: &Arc<dyn crate::traits::FileSystem>,
+    ino: u64,
+    is_dir: bool,
+) {
     if !HAS_EXPORTED_FILE_HANDLES.load(core::sync::atomic::Ordering::Acquire) {
         return;
     }
+    let fs_id = fs.fs_id();
     let key = (fs_id, ino);
-    let (removed_now, maybe_live) = {
+    let (removed_now, maybe_live, maybe_token) = {
         let mut tbl = EXPORTED_FILE_HANDLES.lock();
         match tbl.get(&key) {
+            Some(_) if is_dir => {
+                let removed = tbl.remove(&key);
+                if tbl.is_empty() {
+                    HAS_EXPORTED_FILE_HANDLES.store(false, core::sync::atomic::Ordering::Release);
+                }
+                (removed, None, None)
+            }
             Some(entry) => {
                 if let Some(arc) = entry.inode.upgrade() {
-                    (None, Some((entry.seq, arc)))
+                    (None, Some((entry.seq, arc)), None)
+                } else if let Some(tok) = entry.inode_token.clone() {
+                    (None, None, Some((entry.seq, tok)))
                 } else {
                     let removed = tbl.remove(&key);
                     if tbl.is_empty() {
                         HAS_EXPORTED_FILE_HANDLES
                             .store(false, core::sync::atomic::Ordering::Release);
                     }
-                    (removed, None)
+                    (removed, None, None)
                 }
             }
-            None => (None, None),
+            None => (None, None, None),
         }
     };
     drop(removed_now);
     if let Some((seq, live_inode)) = maybe_live {
-        let unlinked = live_inode.stat().map_or(true, |st| st.nlink == 0);
+        let unlinked = match live_inode.stat() {
+            Ok(st) => st.nlink == 0,
+            Err(FsError::NotFound) => true,
+            Err(_) => false,
+        };
         drop(live_inode);
+        if unlinked {
+            evict_exported_file_handle_if_seq(fs_id, ino, seq);
+        }
+    } else if let Some((seq, tok)) = maybe_token {
+        let unlinked = match fs.decode_file_handle(ino, tok.as_ref()) {
+            Ok(Some(reloaded)) => {
+                let dead = match reloaded.stat() {
+                    Ok(st) => st.nlink == 0,
+                    Err(FsError::NotFound) => true,
+                    Err(_) => false,
+                };
+                if !dead {
+                    refresh_exported_file_handle_inode(fs_id, ino, seq, &reloaded);
+                }
+                drop(reloaded);
+                dead
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        drop(tok);
         if unlinked {
             evict_exported_file_handle_if_seq(fs_id, ino, seq);
         }
@@ -3110,7 +3150,11 @@ pub(crate) fn evict_exported_file_handle_if_seq(fs_id: u64, ino: u64, expected_s
             dead || cur.seq == expected_seq
         });
         if matches {
-            tbl.remove(&key)
+            let entry = tbl.remove(&key);
+            if tbl.is_empty() {
+                HAS_EXPORTED_FILE_HANDLES.store(false, core::sync::atomic::Ordering::Release);
+            }
+            entry
         } else {
             None
         }

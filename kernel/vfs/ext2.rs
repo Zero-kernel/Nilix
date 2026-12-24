@@ -19455,6 +19455,17 @@ impl FileSystem for Ext2Fs {
                             Err(FsError::NoMem)
                         }
                     } else {
+                        // Reclaim a dead Weak entry before growing the admitted map so
+                        // repeated exports never fail with ENOMEM under tight VFS heap
+                        // budgets while reclaimable dead slots remain.
+                        if map.len() == map.capacity() && map.capacity() > 0 {
+                            let dead_key = map
+                                .iter()
+                                .find_map(|(&k, w)| (w.strong_count() == 0).then_some(k));
+                            if let Some(k) = dead_key {
+                                evicted_dead = map.remove(&k);
+                            }
+                        }
                         map.try_insert(ext2.ino, Arc::downgrade(&candidate_live))
                             .map_err(|_| FsError::NoMem)
                     };

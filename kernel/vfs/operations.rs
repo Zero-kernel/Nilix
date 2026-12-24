@@ -6059,7 +6059,11 @@ impl Vfs {
             .mount
             .fs
             .unlink(&parent.inode, leaf, victim_ino, must_dir, &mutation)?;
-        crate::manager::evict_exported_file_handle_on_unlink(parent.mount.fs.fs_id(), victim_ino);
+        crate::manager::evict_exported_file_handle_on_unlink(
+            &parent.mount.fs,
+            victim_ino,
+            victim_is_dir,
+        );
         invalidate_exec_image_cache_ino(victim_ino);
         if !self.exec_handles.read().is_empty() {
             self.notify_exec_handles_unlinked(&parent, leaf);
@@ -6383,6 +6387,13 @@ impl Vfs {
             .as_ref()
             .is_some_and(|d| d.fs_id() == source.fs_id() && d.ino() == source.ino());
         if !same_inode_noop {
+            if let Some(dest_inode) = &dest {
+                crate::manager::evict_exported_file_handle_on_unlink(
+                    &old_parent.mount.fs,
+                    dest_inode.ino(),
+                    dest_inode.is_dir(),
+                );
+            }
             if let Some(prepared) = prepared_exec_name {
                 self.notify_exec_handles_renamed(
                     &old_parent,
@@ -8458,7 +8469,11 @@ impl Vfs {
                         must_dir,
                         &mutation,
                     )?;
-                    crate::manager::evict_exported_file_handle_on_unlink(fs_id, victim_ino);
+                    crate::manager::evict_exported_file_handle_on_unlink(
+                        &parent.mount.fs,
+                        victim_ino,
+                        victim_is_dir,
+                    );
                     topology::notify_unlocked_mutation();
                     invalidate_exec_image_cache_ino(victim_ino);
                     self.notify_exec_handles_unlinked(&parent, &name);
@@ -8562,8 +8577,9 @@ impl Vfs {
                 &mutation,
             )?;
             crate::manager::evict_exported_file_handle_on_unlink(
-                current.mount.fs.fs_id(),
+                &current.mount.fs,
                 victim_ino,
+                victim_is_dir,
             );
             invalidate_exec_image_cache_ino(victim_ino);
             self.notify_exec_handles_unlinked(&current, &current_name);
@@ -8731,6 +8747,13 @@ impl Vfs {
                     let new_parent_ino = new_parent.inode.ino();
                     let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
                     if !same_inode_noop {
+                        if let Some(dest_inode) = &dest {
+                            crate::manager::evict_exported_file_handle_on_unlink(
+                                &old_parent.mount.fs,
+                                dest_inode.ino(),
+                                dest_inode.is_dir(),
+                            );
+                        }
                         self.notify_exec_handles_renamed(
                             &old_parent,
                             &old_name,
@@ -8922,6 +8945,13 @@ impl Vfs {
             let new_parent_ino = current_new.inode.ino();
             let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
             if !same_inode_noop {
+                if let Some(dest_inode) = &current_dest {
+                    crate::manager::evict_exported_file_handle_on_unlink(
+                        &current_old.mount.fs,
+                        dest_inode.ino(),
+                        dest_inode.is_dir(),
+                    );
+                }
                 self.notify_exec_handles_renamed(
                     &current_old,
                     &current_old_name,
@@ -10940,7 +10970,13 @@ impl Vfs {
         };
 
         let stat = inode.stat().map_err(crate::manager::fs_error_to_syscall)?;
-        if stat.nlink == 0 {
+        let dir_detached = stat.mode.is_dir()
+            && match mount.fs.directory_parent(&inode) {
+                Ok(Some(dp)) => !dp.attached,
+                Err(FsError::NotFound) => true,
+                _ => false,
+            };
+        if stat.nlink == 0 || dir_detached {
             crate::manager::evict_exported_file_handle_if_seq(fs_id, ino, snap.seq);
             return Err(kernel_core::syscall::SyscallError::ESTALE);
         }
@@ -12149,7 +12185,11 @@ impl Vfs {
                         must_dir,
                         &mutation,
                     )?;
-                    crate::manager::evict_exported_file_handle_on_unlink(fs_id, victim_ino);
+                    crate::manager::evict_exported_file_handle_on_unlink(
+                        &parent.mount.fs,
+                        victim_ino,
+                        victim_is_dir,
+                    );
                     topology::notify_unlocked_mutation();
                     invalidate_exec_image_cache_ino(victim_ino);
                     self.notify_exec_handles_unlinked(&parent, &name);
@@ -12248,8 +12288,9 @@ impl Vfs {
                 &mutation,
             )?;
             crate::manager::evict_exported_file_handle_on_unlink(
-                current.mount.fs.fs_id(),
+                &current.mount.fs,
                 victim_ino,
+                victim_is_dir,
             );
             invalidate_exec_image_cache_ino(victim_ino);
             self.notify_exec_handles_unlinked(&current, &current_name);
@@ -12821,6 +12862,13 @@ impl Vfs {
                     let new_parent_ino = new_parent.inode.ino();
                     let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
                     if !same_inode_noop {
+                        if let Some(dest_inode) = &dest {
+                            crate::manager::evict_exported_file_handle_on_unlink(
+                                &old_parent.mount.fs,
+                                dest_inode.ino(),
+                                dest_inode.is_dir(),
+                            );
+                        }
                         self.notify_exec_handles_renamed(
                             &old_parent,
                             &old_name,
@@ -13030,6 +13078,13 @@ impl Vfs {
             let new_parent_ino = current_new.inode.ino();
             let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
             if !same_inode_noop {
+                if let Some(dest_inode) = &current_dest {
+                    crate::manager::evict_exported_file_handle_on_unlink(
+                        &current_old.mount.fs,
+                        dest_inode.ino(),
+                        dest_inode.is_dir(),
+                    );
+                }
                 self.notify_exec_handles_renamed(
                     &current_old,
                     &current_old_name,
