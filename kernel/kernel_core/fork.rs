@@ -2459,37 +2459,8 @@ fn fork_prepare_child_state(
             }
         };
 
-        // shared-anonymous region metadata is a second admitted
-        // map.  Its values are Arc handles to the parent's page slots, so
-        // regular fork inherits the same demand-paged frames and region
-        // pin; CLONE_VM already shares this MmState directly.
-        let mut child_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
-        if parent_mm.shared_regions.len() > max_maps {
-            return Err(ForkError::MemoryAllocationFailed);
-        }
-        if child_shared_regions
-            .try_reserve(parent_mm.shared_regions.len())
-            .is_err()
-        {
-            return Err(ForkError::MemoryAllocationFailed);
-        }
-        for (&base, region) in parent_mm.shared_regions.iter() {
-            if has_madv_flags
-                && (parent_mm.query_madv_flags(base) & crate::process::VMA_MADV_DONTFORK) != 0
-            {
-                continue;
-            }
-            let child_region = if region.shm_id.is_some() {
-                region
-                    .try_clone_for_fork()
-                    .map_err(|_| ForkError::MemoryAllocationFailed)?
-            } else {
-                Arc::clone(region)
-            };
-            if child_shared_regions.try_insert(base, child_region).is_err() {
-                return Err(ForkError::MemoryAllocationFailed);
-            }
-        }
+        let child_shared_regions =
+            clone_shared_regions_for_fork(&parent_mm, max_maps, has_madv_flags)?;
 
         // clone file-backed VMA metadata fallibly into the fork child.
         let child_peer_mm_id = child_mm_guard.peer_mm_id();
@@ -7757,6 +7728,42 @@ impl Drop for SharedAnonPages {
     }
 }
 
+/// Clone shared-anonymous region metadata for a forked child address space.
+///
+/// Every region gets its own `SharedAnonRegion` handle (via `try_clone_for_fork`)
+/// so per-mapping `prot` updates (`mprotect`) stay isolated between parent and
+/// child while sharing the same underlying `SharedAnonPages` backing.
+fn clone_shared_regions_for_fork(
+    parent_mm: &crate::process::MmState,
+    max_maps: usize,
+    has_madv_flags: bool,
+) -> Result<mm::AdmittedMap<usize, Arc<SharedAnonRegion>>, ForkError> {
+    let mut child_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+    if parent_mm.shared_regions.len() > max_maps {
+        return Err(ForkError::MemoryAllocationFailed);
+    }
+    if child_shared_regions
+        .try_reserve(parent_mm.shared_regions.len())
+        .is_err()
+    {
+        return Err(ForkError::MemoryAllocationFailed);
+    }
+    for (&base, region) in parent_mm.shared_regions.iter() {
+        if has_madv_flags
+            && (parent_mm.query_madv_flags(base) & crate::process::VMA_MADV_DONTFORK) != 0
+        {
+            continue;
+        }
+        let child_region = region
+            .try_clone_for_fork()
+            .map_err(|_| ForkError::MemoryAllocationFailed)?;
+        if child_shared_regions.try_insert(base, child_region).is_err() {
+            return Err(ForkError::MemoryAllocationFailed);
+        }
+    }
+    Ok(child_shared_regions)
+}
+
 /// Shared-anonymous region metadata.  The inner lock is acquired with
 /// `try_lock` by the page-fault path and is never taken under PT_LOCK by
 /// teardown.  The retained heap charges keep metadata admission symmetric with
@@ -11447,5 +11454,93 @@ mod tests {
         drop(resv);
         assert!(!mm.lock().fork_in_progress);
         releaser.join().unwrap();
+    }
+
+    #[test]
+    fn fork_clones_shared_anon_region_so_child_mprotect_isolates_parent_prot() {
+        mm::publish_heap_budgets();
+        const PROT_NONE: i32 = 0;
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const PROT_RW: i32 = PROT_READ | PROT_WRITE;
+
+        let mut parent_mm = crate::process::MmState::new(0x1000_0000);
+        let shared_base = 0x2000_0000usize;
+        let dontfork_base = 0x2001_0000usize;
+
+        let parent_region =
+            SharedAnonRegion::try_new(shared_base, 0x2000, PROT_RW).expect("shared anon region");
+        let dontfork_region =
+            SharedAnonRegion::try_new(dontfork_base, 0x1000, PROT_RW).expect("dontfork region");
+
+        parent_mm
+            .shared_regions
+            .try_insert(shared_base, Arc::clone(&parent_region))
+            .expect("insert shared region");
+        parent_mm
+            .shared_regions
+            .try_insert(dontfork_base, dontfork_region)
+            .expect("insert dontfork region");
+        parent_mm
+            .madv_flags
+            .try_insert(
+                dontfork_base,
+                (dontfork_base + 0x1000, crate::process::VMA_MADV_DONTFORK),
+            )
+            .expect("insert madv dontfork");
+
+        let child_regions =
+            clone_shared_regions_for_fork(&parent_mm, 64, true).expect("clone shared regions");
+
+        // MADV_DONTFORK region must not be inherited.
+        assert!(!child_regions.contains_key(&dontfork_base));
+
+        let child_region = child_regions
+            .get(&shared_base)
+            .expect("child inherited shared region");
+
+        // Parent and child must have distinct SharedAnonRegion handles sharing
+        // the exact same SharedAnonPages backing.
+        assert!(!Arc::ptr_eq(&parent_region, child_region));
+        assert_eq!(
+            parent_region.backing_identity(),
+            child_region.backing_identity()
+        );
+        assert_eq!(parent_region.prot(), PROT_RW);
+        assert_eq!(child_region.prot(), PROT_RW);
+
+        // Child mprotect(PROT_READ) and mprotect(PROT_NONE) must never alter
+        // the parent's region protection.
+        child_region.set_prot(PROT_READ);
+        assert_eq!(child_region.prot(), PROT_READ);
+        assert_eq!(parent_region.prot(), PROT_RW);
+
+        child_region.set_prot(PROT_NONE);
+        assert_eq!(child_region.prot(), PROT_NONE);
+        assert_eq!(parent_region.prot(), PROT_RW);
+
+        // Pages installed into the shared backing remain visible to both sides.
+        let installed = SharedPage {
+            phys_addr: 0x4000_2000,
+            owner: 0,
+            secret_aliases: 0,
+            is_alias: false,
+        };
+        assert_eq!(
+            parent_region.with_slots(|slots| {
+                slots[1] = Some(installed);
+                slots.len()
+            }),
+            2
+        );
+        assert_eq!(
+            child_region.with_slots(|slots| slots[1].map(|p| p.phys_addr)),
+            Some(0x4000_2000)
+        );
+        // Clear the synthetic physical address before drop so Drop does not
+        // try to release a fake frame to PAGE_REF_COUNT.
+        parent_region.with_slots(|slots| {
+            slots[1] = None;
+        });
     }
 }
