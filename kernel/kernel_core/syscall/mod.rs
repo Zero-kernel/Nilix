@@ -563,7 +563,6 @@ pub fn init() {
 /// Mask uninitialized caller argument registers beyond a syscall's actual arity
 /// before audit staging so logs never carry garbage registers and trailing-zero
 /// compaction can keep 0/1-arg syscalls inside 2 inner SHA-256 blocks.
-#[cfg(not(feature = "kcov"))]
 #[inline(always)]
 fn mask_audited_syscall_args(syscall_num: u64, args: [u64; 6]) -> [u64; 6] {
     match syscall_num {
@@ -7736,9 +7735,10 @@ fn audit_syscall_exit(
             syscall_num,
             24 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186
         );
+        let clean_args = mask_audited_syscall_args(syscall_num, *args);
         let _ = audit::emit_syscall_fast(
             syscall_num,
-            args,
+            &clean_args,
             zero_arg,
             outcome,
             errno,
