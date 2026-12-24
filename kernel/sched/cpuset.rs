@@ -188,11 +188,41 @@ const CPUSET_FAST_CACHE_SLOTS: usize = 64;
 static CPUSET_FAST_MASK_CACHE: [AtomicU64; CPUSET_FAST_CACHE_SLOTS] =
     [const { AtomicU64::new(0) }; CPUSET_FAST_CACHE_SLOTS];
 
+/// Seqlock guarding multi-slot updates across `ROOT_CPUSET_MASK` and
+/// `CPUSET_FAST_MASK_CACHE` (odd = write in progress, even = consistent
+/// hierarchy snapshot). Prevents any concurrent lock-free reader from observing
+/// a torn parent/child mask during simultaneous CPU add+remove mutations.
+static CPUSET_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Monotonic generation bumped on every cpuset topology/mask mutation.
 static CPUSET_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
 static CPUSET_REGISTRY_READS_TEST: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn try_read_fast_cpuset_mask(cpuset_id: CpusetId) -> Option<u64> {
+    let seq1 = CPUSET_CACHE_SEQ.load(Ordering::Acquire);
+    if (seq1 & 1) != 0 {
+        return None;
+    }
+    let mask = if cpuset_id == CpusetId::ROOT {
+        ROOT_CPUSET_MASK.load(Ordering::Acquire)
+    } else if (cpuset_id.0 as usize) < CPUSET_FAST_CACHE_SLOTS
+        && CPUSET_INITIALIZED.load(Ordering::Acquire)
+    {
+        CPUSET_FAST_MASK_CACHE[cpuset_id.0 as usize].load(Ordering::Acquire)
+    } else {
+        return None;
+    };
+    core::sync::atomic::fence(Ordering::Acquire);
+    let seq2 = CPUSET_CACHE_SEQ.load(Ordering::Acquire);
+    if seq1 == seq2 {
+        Some(mask)
+    } else {
+        None
+    }
+}
 
 #[inline]
 pub fn root_cpuset_mask() -> u64 {
@@ -210,54 +240,25 @@ fn bump_cpuset_generation() {
     CPUSET_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Synchronize `CPUSET_FAST_MASK_CACHE` for all live cpusets under `CPUSET_REGISTRY.write()`.
-///
-/// Updates every slot in place with a single atomic store so live cpusets never
-/// transiently publish `0` to concurrent lock-free scheduler admission checks.
-/// When `narrowing` is `true`, updates descendants strictly before ancestors
-/// (highest depth down to 0) so lock-free readers never observe a narrowed
-/// parent alongside a still-wider child; when widening, updates ancestors
-/// before descendants.
-fn sync_fast_mask_cache_locked(registry: &CpusetRegistry, narrowing: bool) {
-    let mut depths = [0u8; CPUSET_FAST_CACHE_SLOTS];
-    let mut masks = [0u64; CPUSET_FAST_CACHE_SLOTS];
-    let mut max_depth = 0u8;
-    for idx in 0..CPUSET_FAST_CACHE_SLOTS {
-        if let Some(node) = registry.sets.get(&CpusetId(idx as u32)) {
-            depths[idx] = node.depth;
-            masks[idx] = node.effective_cpus();
-            if node.depth > max_depth {
-                max_depth = node.depth;
-            }
-        }
+/// Synchronize `ROOT_CPUSET_MASK` and `CPUSET_FAST_MASK_CACHE` atomically under
+/// `CPUSET_REGISTRY.write()` using `CPUSET_CACHE_SEQ` seqlock bracketing so
+/// lock-free readers never observe a torn parent/child effective mask.
+fn sync_fast_mask_cache_locked(registry: &CpusetRegistry, new_root_mask: Option<u64>) {
+    // lint-fetch-add: allow (seqlock writer enter: odd)
+    CPUSET_CACHE_SEQ.fetch_add(1, Ordering::AcqRel);
+    if let Some(root_mask) = new_root_mask {
+        ROOT_CPUSET_MASK.store(root_mask, Ordering::Release);
     }
-    if narrowing {
-        for depth in (0..=max_depth).rev() {
-            for idx in 0..CPUSET_FAST_CACHE_SLOTS {
-                if masks[idx] != 0 && depths[idx] == depth {
-                    CPUSET_FAST_MASK_CACHE[idx].store(masks[idx], Ordering::Release);
-                }
-            }
-        }
-        for idx in 0..CPUSET_FAST_CACHE_SLOTS {
-            if masks[idx] == 0 {
-                CPUSET_FAST_MASK_CACHE[idx].store(0, Ordering::Release);
-            }
-        }
-    } else {
-        for depth in 0..=max_depth {
-            for idx in 0..CPUSET_FAST_CACHE_SLOTS {
-                if masks[idx] != 0 && depths[idx] == depth {
-                    CPUSET_FAST_MASK_CACHE[idx].store(masks[idx], Ordering::Release);
-                }
-            }
-        }
-        for idx in 0..CPUSET_FAST_CACHE_SLOTS {
-            if masks[idx] == 0 {
-                CPUSET_FAST_MASK_CACHE[idx].store(0, Ordering::Release);
-            }
-        }
+    for (idx, slot) in CPUSET_FAST_MASK_CACHE.iter().enumerate() {
+        let mask = registry
+            .sets
+            .get(&CpusetId(idx as u32))
+            .map(|node| node.effective_cpus())
+            .unwrap_or(0);
+        slot.store(mask, Ordering::Release);
     }
+    // lint-fetch-add: allow (seqlock writer exit: even)
+    CPUSET_CACHE_SEQ.fetch_add(1, Ordering::Release);
 }
 
 /// Initialize the cpuset subsystem.
@@ -276,9 +277,8 @@ pub fn init() {
     // Initialize registry with root
     let mut registry = CpusetRegistry::new();
     registry.sets.insert(CpusetId::ROOT, root);
-    sync_fast_mask_cache_locked(&registry, false);
+    sync_fast_mask_cache_locked(&registry, Some(online_mask));
     *CPUSET_REGISTRY.write() = Some(registry);
-    ROOT_CPUSET_MASK.store(online_mask, Ordering::Release);
     CPUSET_INITIALIZED.store(true, Ordering::Release);
     bump_cpuset_generation();
 
@@ -557,18 +557,7 @@ pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(
         }
 
         cpuset.set_cpus(cpus);
-        let narrowing = removed != 0;
-        if narrowing {
-            sync_fast_mask_cache_locked(registry, true);
-            if id == CpusetId::ROOT {
-                ROOT_CPUSET_MASK.store(cpus, Ordering::Release);
-            }
-        } else {
-            if id == CpusetId::ROOT {
-                ROOT_CPUSET_MASK.store(cpus, Ordering::Release);
-            }
-            sync_fast_mask_cache_locked(registry, false);
-        }
+        sync_fast_mask_cache_locked(registry, (id == CpusetId::ROOT).then_some(cpus));
         bump_cpuset_generation();
         removed
     };
@@ -593,13 +582,8 @@ pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(
 /// atomic mirrors directly with ZERO `CPUSET_REGISTRY` locks.
 #[inline]
 pub fn try_cpuset_effective_mask(cpuset_id: CpusetId) -> Option<u64> {
-    if cpuset_id == CpusetId::ROOT {
-        return Some(ROOT_CPUSET_MASK.load(Ordering::Acquire));
-    }
-    if (cpuset_id.0 as usize) < CPUSET_FAST_CACHE_SLOTS
-        && CPUSET_INITIALIZED.load(Ordering::Acquire)
-    {
-        return Some(CPUSET_FAST_MASK_CACHE[cpuset_id.0 as usize].load(Ordering::Acquire));
+    if let Some(mask) = try_read_fast_cpuset_mask(cpuset_id) {
+        return Some(mask);
     }
     #[cfg(test)]
     // lint-fetch-add: allow (hosted test lock acquisition counter)
@@ -626,12 +610,8 @@ pub fn try_cpuset_effective_mask(cpuset_id: CpusetId) -> Option<u64> {
 pub fn effective_cpus(cpuset_id: CpusetId, task_affinity: u64) -> u64 {
     let online = online_cpu_mask();
 
-    let cpuset_mask = if cpuset_id == CpusetId::ROOT {
-        ROOT_CPUSET_MASK.load(Ordering::Acquire)
-    } else if (cpuset_id.0 as usize) < CPUSET_FAST_CACHE_SLOTS
-        && CPUSET_INITIALIZED.load(Ordering::Acquire)
-    {
-        CPUSET_FAST_MASK_CACHE[cpuset_id.0 as usize].load(Ordering::Acquire)
+    let cpuset_mask = if let Some(mask) = try_read_fast_cpuset_mask(cpuset_id) {
+        mask
     } else {
         #[cfg(test)]
         // lint-fetch-add: allow (hosted test lock acquisition counter)

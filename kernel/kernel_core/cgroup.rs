@@ -2130,12 +2130,13 @@ impl CpuQuotaState {
     }
 
     /// Clear any active quota registration on cgroup deletion, finalizing any
-    /// in-progress throttle interval first so concurrent `cpu.stat` readers
-    /// never observe `throttled_usec` decrease.
+    /// in-progress throttle interval inside `self.inner.lock()` with a fresh
+    /// timestamp so concurrent `cpu.stat` readers never observe `throttled_usec`
+    /// decrease.
     fn clear_on_delete(&self) {
-        let now_ns = crate::get_ticks().saturating_mul(1_000_000);
         with_quota_irq_lock(|| {
             let mut inner = self.inner.lock();
+            let now_ns = crate::get_ticks().saturating_mul(1_000_000);
             inner.configured_max_ns = None;
             inner.finalize_throttle_segment(now_ns);
             inner.throttled_in_period = false;
@@ -2150,11 +2151,15 @@ impl CpuQuotaState {
     }
 
     /// Synchronize configured `(max_us, period_us)` from `set_limit` under IRQ-off
-    /// leaf lock. Returns `true` if an active throttle was cleared so the caller
-    /// can kick parked CPUs after dropping `limits`.
-    fn apply_limit(&self, max_us: u64, period_us: u64, now_ns: u64) -> bool {
+    /// leaf lock. Samples `now_ns` strictly inside `self.inner.lock()` so
+    /// concurrent `cpu.stat` readers never observe a later timestamp than a
+    /// subsequent window refresh/finalization. Returns `true` if an active
+    /// throttle was cleared or moved earlier so the caller can kick parked CPUs
+    /// after dropping `limits`.
+    fn apply_limit(&self, max_us: u64, period_us: u64) -> bool {
         with_quota_irq_lock(|| {
             let mut inner = self.inner.lock();
+            let now_ns = crate::get_ticks().saturating_mul(1_000_000);
             let old_period_ns = inner.configured_period_ns;
             let new_period_ns = period_us.saturating_mul(1_000).max(1);
             // Refresh any already-expired window under the previous period
@@ -2339,10 +2344,13 @@ impl CpuQuotaState {
     }
 
     /// Monotonic, race-free `cpu.stat` snapshot under the leaf quota lock.
+    /// Samples `now_ns` strictly inside `self.inner.lock()` so it is totally
+    /// ordered with `apply_limit` and `clear_on_delete`.
     #[inline]
-    fn snapshot_stats(&self, now_ns: u64) -> (u64, u64, u64) {
+    fn snapshot_stats(&self) -> (u64, u64, u64) {
         with_quota_irq_lock(|| {
             let inner = self.inner.lock();
+            let now_ns = crate::get_ticks().saturating_mul(1_000_000);
             let mut periods = inner.nr_periods;
             if inner.period_started {
                 periods = periods.saturating_add(1);
@@ -3856,8 +3864,7 @@ impl CgroupNode {
             }
             if let Some(v) = updated.cpu_max {
                 limits.cpu_max = Some(v);
-                let now_ns = crate::get_ticks().saturating_mul(1_000_000);
-                wake_unthrottled = self.cpu_quota.apply_limit(v.0, v.1, now_ns);
+                wake_unthrottled = self.cpu_quota.apply_limit(v.0, v.1);
             }
             if let Some(v) = updated.memory_max {
                 limits.memory_max = Some(v);
@@ -3919,8 +3926,7 @@ impl CgroupNode {
     /// Returns a snapshot of current statistics (including live CPU quota stats).
     pub fn get_stats(&self) -> CgroupStatsSnapshot {
         let mut snap = self.stats.snapshot();
-        let now_ns = crate::get_ticks().saturating_mul(1_000_000);
-        let (nr_periods, nr_throttled, throttled_ns) = self.cpu_quota.snapshot_stats(now_ns);
+        let (nr_periods, nr_throttled, throttled_ns) = self.cpu_quota.snapshot_stats();
         snap.cpu_nr_periods = nr_periods;
         snap.cpu_nr_throttled = nr_throttled;
         snap.cpu_throttled_ns = throttled_ns;
