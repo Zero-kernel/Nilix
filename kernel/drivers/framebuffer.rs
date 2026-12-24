@@ -371,17 +371,18 @@ impl FramebufferWriter {
         if virt == 0 || mapped_len == 0 {
             return false;
         }
+        // Note: `self.stride` is already stored in BYTES (`info.stride * 4`).
+        let Some(required) = (self.stride as usize).checked_mul(self.height as usize) else {
+            return false;
+        };
+        if required == 0 || required > mapped_len {
+            return false;
+        }
         if self.initialized {
             self.fb_base = virt;
             self.fb_size = self.fb_size.min(mapped_len);
             true
         } else if self.deferred {
-            let Some(required) = (self.stride as usize).checked_mul(self.height as usize) else {
-                return false;
-            };
-            if required == 0 || required > mapped_len {
-                return false;
-            }
             self.fb_base = virt;
             self.fb_size = self.fb_size.min(mapped_len);
             self.deferred = false;
@@ -2113,9 +2114,18 @@ mod tests {
         assert!(writer.is_deferred());
         assert_eq!(writer.fb_base, 0);
 
-        // Once relocated to a mapped high-half buffer, the writer activates,
-        // clears VRAM, and draws normally.
+        // A mapping smaller than the required drawn byte size (`stride * height * 4`)
+        // must be rejected without activating or touching VRAM.
         let mut vram = vec![0xDEAD_BEEFu32; (stride * height) as usize];
+        assert!(
+            !writer.activate_relocated(vram.as_mut_ptr() as u64, fb_bytes - 1),
+            "activate_relocated must reject mappings smaller than required byte size"
+        );
+        assert!(!writer.is_initialized());
+        assert!(writer.is_deferred());
+
+        // Once relocated to a mapped high-half buffer of full byte size, the
+        // writer activates, clears VRAM, and draws normally.
         assert!(writer.activate_relocated(vram.as_mut_ptr() as u64, fb_bytes));
         assert!(writer.is_initialized());
         assert!(!writer.is_deferred());

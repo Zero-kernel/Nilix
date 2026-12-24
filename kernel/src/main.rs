@@ -458,15 +458,26 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
 
     // 初始化 framebuffer 控制台（现代 GOP 方式，必须在第一个 println! 之前）
     if let Some(info) = boot_info {
-        // C3 (#90): a firmware that hands over a GOP framebuffer has left the
-        // display adapter in a graphics mode. The legacy VGA text buffer is
-        // then not the display, whether or not the framebuffer is accepted
-        // below, so console output must not be mirrored into it.
+        // C3 (#90): a firmware that hands over a GOP framebuffer — or leaves
+        // the display adapter in a Blt-only GOP graphics mode (width/height > 0
+        // with base == 0) — has left the display in graphics mode. The legacy
+        // VGA text buffer is then not the display, so console output must not
+        // be mirrored into 0xB8000.
         let framebuffer_offered = info.framebuffer.base != 0 && info.framebuffer.size != 0;
-        if framebuffer_offered {
+        let gop_graphics_mode =
+            framebuffer_offered || info.framebuffer.width != 0 || info.framebuffer.height != 0;
+        if gop_graphics_mode {
             drivers::vga_buffer::disable_text_display();
         }
-        if !mm::validate_framebuffer_region(&info.framebuffer, &info.memory_map) {
+        if !framebuffer_offered {
+            if gop_graphics_mode {
+                unsafe {
+                    serial_write_str(
+                        "Framebuffer unavailable: Blt-only GOP graphics mode; keeping serial console\n",
+                    );
+                }
+            }
+        } else if !mm::validate_framebuffer_region(&info.framebuffer, &info.memory_map) {
             // Do not trust a GOP pointer solely because its
             // dimensions fit.  The physical range must also be covered by an
             // allowed firmware memory descriptor before any pixel write.

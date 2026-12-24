@@ -12,8 +12,8 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use boot_config::{
-    apply_boot_tries_policy, apply_components_to_cmdline_checked, clamp_cmdline_tokens_checked,
-    effective_tries_for, parse_boot_config, strip_selftest_opt_in_tokens, try_append_cmdline_token,
+    apply_boot_tries_policy_with_limit, apply_components_to_cmdline_checked,
+    clamp_cmdline_tokens_checked, effective_tries_for, parse_boot_config, try_append_cmdline_token,
     BootComponent, BootRole, BootTriesState, ParsedBootConfig, MAX_BOOT_CFG_SIZE, MAX_BOOT_ENTRIES,
     MAX_BOOT_TRIES_SIZE, MAX_CMDLINE_BYTES,
 };
@@ -1039,9 +1039,11 @@ fn parse_and_apply_boot_config(
     raw: &[u8],
     tries_state: &BootTriesState,
     prefix_warning: Option<&str>,
+    max_cmdline_bytes: usize,
 ) -> Option<BootConfig> {
     let mut parsed = parse_boot_config(raw)?;
-    let rolled_back_from = apply_boot_tries_policy(&mut parsed, tries_state);
+    let rolled_back_from =
+        apply_boot_tries_policy_with_limit(&mut parsed, tries_state, max_cmdline_bytes);
     if let Some(ref failed) = rolled_back_from {
         warn!(
             "P0 auto-rollback triggered: {} exhausted tries, switching default to entry [{}]",
@@ -1108,13 +1110,18 @@ fn synthesize_emergency_fallback_config(
 ///   Level 3: Emergency recovery entry (`\nilix\fallback\kernel.elf` -> `\kernel.elf`)
 ///   Legacy : When neither `nilix.cfg` nor `nilix.cfg.bak` exists, returns `None`
 ///            so legacy single-kernel ESP images boot `\kernel.elf` directly.
-fn try_read_boot_config_failsafe(root_dir: &mut Directory) -> (Option<BootConfig>, BootTriesState) {
+fn try_read_boot_config_failsafe(
+    root_dir: &mut Directory,
+    max_cmdline_bytes: usize,
+) -> (Option<BootConfig>, BootTriesState) {
     let tries_state = read_boot_tries_from_volume(root_dir);
 
     let primary_missing = match read_bounded_file(root_dir, "loader\\nilix.cfg", MAX_BOOT_CFG_SIZE)
     {
         FileReadOutcome::Ok(bytes) => {
-            if let Some(cfg) = parse_and_apply_boot_config(&bytes, &tries_state, None) {
+            if let Some(cfg) =
+                parse_and_apply_boot_config(&bytes, &tries_state, None, max_cmdline_bytes)
+            {
                 return (Some(cfg), tries_state);
             }
             warn!("Primary \\loader\\nilix.cfg is malformed; attempting \\loader\\nilix.cfg.bak");
@@ -1137,8 +1144,12 @@ fn try_read_boot_config_failsafe(root_dir: &mut Directory) -> (Option<BootConfig
             } else {
                 "WARN: primary nilix.cfg corrupt, using .bak"
             };
-            if let Some(cfg) = parse_and_apply_boot_config(&bak_bytes, &tries_state, Some(warn_msg))
-            {
+            if let Some(cfg) = parse_and_apply_boot_config(
+                &bak_bytes,
+                &tries_state,
+                Some(warn_msg),
+                max_cmdline_bytes,
+            ) {
                 warn!("{}", warn_msg);
                 return (Some(cfg), tries_state);
             }
@@ -1163,12 +1174,17 @@ fn try_read_boot_config_failsafe(root_dir: &mut Directory) -> (Option<BootConfig
 
 /// Best-effort, non-panicking `\loader\nilix.cfg` reader used when probing
 /// secondary UEFI `SimpleFileSystem` volumes for an installed Nilix OS.
-fn try_read_boot_config_best_effort(root_dir: &mut Directory) -> Option<BootConfig> {
+fn try_read_boot_config_best_effort(
+    root_dir: &mut Directory,
+    max_cmdline_bytes: usize,
+) -> Option<BootConfig> {
     let tries_state = read_boot_tries_from_volume(root_dir);
     if let FileReadOutcome::Ok(bytes) =
         read_bounded_file(root_dir, "loader\\nilix.cfg", MAX_BOOT_CFG_SIZE)
     {
-        if let Some(cfg) = parse_and_apply_boot_config(&bytes, &tries_state, None) {
+        if let Some(cfg) =
+            parse_and_apply_boot_config(&bytes, &tries_state, None, max_cmdline_bytes)
+        {
             return Some(cfg);
         }
     }
@@ -1179,6 +1195,7 @@ fn try_read_boot_config_best_effort(root_dir: &mut Directory) -> Option<BootConf
             &bak_bytes,
             &tries_state,
             Some("WARN: local disk nilix.cfg corrupt, using .bak"),
+            max_cmdline_bytes,
         ) {
             return Some(cfg);
         }
@@ -1255,6 +1272,7 @@ fn is_live_boot_config(cfg: &BootConfig) -> bool {
 fn discover_installed_os_entry(
     boot_image_handle: Handle,
     boot_services: &BootServices,
+    max_cmdline_bytes: usize,
 ) -> Option<BootEntry> {
     let boot_dev_handle = boot_services
         .open_protocol_exclusive::<LoadedImage>(boot_image_handle)
@@ -1278,7 +1296,8 @@ fn discover_installed_os_entry(
         let Ok(mut root_dir) = fs.open_volume() else {
             continue;
         };
-        let Some(other_cfg) = try_read_boot_config_best_effort(&mut root_dir) else {
+        let Some(other_cfg) = try_read_boot_config_best_effort(&mut root_dir, max_cmdline_bytes)
+        else {
             continue;
         };
         let is_eligible = |idx: usize, e: &BootEntry| {
@@ -1390,25 +1409,56 @@ pub(crate) fn format_selected_components(cfg: &BootConfig, enabled: &[bool]) -> 
     out
 }
 
-fn clamp_cmdline_tokens(base: &str, limit: usize) -> (String, bool) {
-    let mut out = String::new();
-    let mut truncated = false;
+fn build_untruncated_components_cmdline(
+    base: &str,
+    components: &[BootComponent],
+    enabled: &[bool],
+    force_append: bool,
+) -> String {
+    let mut normalized = String::new();
+    let mut has_explicit_pkgs = false;
     for tok in base.split_ascii_whitespace() {
-        let sep = usize::from(!out.is_empty());
-        if out.len() + sep + tok.len() > limit {
-            truncated = true;
-            break;
+        if tok.starts_with("nilix.pkgs=") {
+            has_explicit_pkgs = true;
         }
-        if sep > 0 {
-            out.push(' ');
+        if !normalized.is_empty() {
+            normalized.push(' ');
         }
-        out.push_str(tok);
+        normalized.push_str(tok);
     }
-    if truncated {
-        (strip_selftest_opt_in_tokens(&out), true)
-    } else {
-        (out, false)
+    if components.is_empty() || (!force_append && !has_explicit_pkgs) {
+        return normalized;
     }
+
+    let mut stripped = String::new();
+    for tok in normalized.split_ascii_whitespace() {
+        if tok.starts_with("nilix.pkgs=") {
+            continue;
+        }
+        if !stripped.is_empty() {
+            stripped.push(' ');
+        }
+        stripped.push_str(tok);
+    }
+    if !stripped.is_empty() {
+        stripped.push(' ');
+    }
+    stripped.push_str("nilix.pkgs=");
+    let mut any = false;
+    for (comp, &on) in components.iter().zip(enabled.iter()) {
+        if !on {
+            continue;
+        }
+        if any {
+            stripped.push(',');
+        }
+        stripped.push_str(&comp.id);
+        any = true;
+    }
+    if !any {
+        stripped.push_str("none");
+    }
+    stripped
 }
 
 fn apply_components_to_cmdline(
@@ -1421,8 +1471,12 @@ fn apply_components_to_cmdline(
     match apply_components_to_cmdline_checked(base, &cfg.components, enabled, force_append, limit) {
         Ok(cmdline) => (cmdline, false),
         Err(_) => {
-            let (preview, _) = clamp_cmdline_tokens(base, limit);
-            (preview, true)
+            // Retain the full untruncated command line so EditCmdline never
+            // loses trailing tokens (e.g. `profile=secure`) and cannot clear
+            // `cmdline_truncated` by saving an unchanged preview.
+            let full =
+                build_untruncated_components_cmdline(base, &cfg.components, enabled, force_append);
+            (full, true)
         }
     }
 }
@@ -1628,6 +1682,7 @@ fn render_boot_menu(
             cfg,
             selected,
             cmdline,
+            cmdline_truncated,
             max_cmdline_bytes,
             remaining_secs,
             mode,
@@ -1765,7 +1820,8 @@ fn run_boot_menu(
                             if raw == b'\r' as u16 {
                                 ignore_next_lf = true;
                             }
-                            cmdline_truncated = cmdline.len() > max_cmdline_bytes;
+                            cmdline_truncated =
+                                clamp_cmdline_tokens_checked(&cmdline, max_cmdline_bytes).is_err();
                             mode = MenuMode::Main;
                             dirty = true;
                         } else if raw == 0x08 {
@@ -1831,7 +1887,7 @@ fn run_boot_menu(
                                 max_cmdline_bytes,
                             );
                             cmdline = next_cmd;
-                            cmdline_truncated |= next_trunc;
+                            cmdline_truncated = next_trunc;
                             mode = MenuMode::Main;
                             dirty = true;
                         }
@@ -2570,6 +2626,17 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     info!("Nilix OS UEFI Bootloader v1.6.0 (UEFI Boot Menu + Initramfs)");
     info!("Initializing...");
 
+    let (uefi_extra_len, uefi_extra_buf) = read_uefi_load_options(handle, &system_table);
+    let extra_trimmed_len = core::str::from_utf8(&uefi_extra_buf[..uefi_extra_len])
+        .unwrap_or("")
+        .trim()
+        .len();
+    let max_menu_bytes = if extra_trimmed_len == 0 {
+        MAX_CMDLINE_BYTES
+    } else {
+        MAX_CMDLINE_BYTES.saturating_sub(extra_trimmed_len.saturating_add(1))
+    };
+
     // Discover optional `\loader\nilix.cfg` (with fail-safe `.bak` and fallback
     // kernel degradation) on the image's boot volume and, when booted from Live
     // ISO/USB media (`root=live`), also probe other UEFI filesystems for an
@@ -2578,12 +2645,14 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         let boot_services = system_table.boot_services();
         let mut fs = open_boot_fs(handle, boot_services);
         let mut root_dir = fs.open_volume().expect("Failed to open root directory");
-        try_read_boot_config_failsafe(&mut root_dir)
+        try_read_boot_config_failsafe(&mut root_dir, max_menu_bytes)
     };
     if let Some(ref mut cfg) = boot_cfg {
         if is_live_boot_config(cfg) {
             let boot_services = system_table.boot_services();
-            if let Some(installed) = discover_installed_os_entry(handle, boot_services) {
+            if let Some(installed) =
+                discover_installed_os_entry(handle, boot_services, max_menu_bytes)
+            {
                 info!(
                     "Detected installed Nilix OS on local disk; defaulting boot entry [1] to {}",
                     installed.title
@@ -2603,17 +2672,6 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             }
         }
     }
-
-    let (uefi_extra_len, uefi_extra_buf) = read_uefi_load_options(handle, &system_table);
-    let extra_trimmed_len = core::str::from_utf8(&uefi_extra_buf[..uefi_extra_len])
-        .unwrap_or("")
-        .trim()
-        .len();
-    let max_menu_bytes = if extra_trimmed_len == 0 {
-        MAX_CMDLINE_BYTES
-    } else {
-        MAX_CMDLINE_BYTES.saturating_sub(extra_trimmed_len.saturating_add(1))
-    };
 
     let (candidates, has_boot_cfg): (Vec<BootCandidate>, bool) = if let Some(ref cfg) = boot_cfg {
         let (idx, cmd, cmd_truncated) = run_boot_menu(&mut system_table, cfg, max_menu_bytes);
@@ -3719,6 +3777,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         let boot_services = system_table.boot_services();
         let mut selected: Option<FramebufferInfo> = None;
         let mut bitmask_fallback: Option<FramebufferInfo> = None;
+        let mut blt_only_dims: Option<(u32, u32)> = None;
 
         if let Ok(handles) = boot_services.find_handles::<GraphicsOutput>() {
             for gop_handle in handles {
@@ -3741,6 +3800,9 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                             "Skipping Blt-only GOP handle ({}x{}, no linear framebuffer)",
                             width, height
                         );
+                        if blt_only_dims.is_none() && width > 0 && height > 0 {
+                            blt_only_dims = Some((width as u32, height as u32));
+                        }
                         continue;
                     }
                 };
@@ -3776,6 +3838,19 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             );
             info!("Framebuffer at 0x{:x}, size {} bytes", fb.base, fb.size);
             fb
+        } else if let Some((w, h)) = blt_only_dims {
+            info!(
+                "Only Blt-only GOP graphics mode ({}x{}) available: booting in serial-only mode without legacy VGA writes",
+                w, h
+            );
+            FramebufferInfo {
+                base: 0,
+                size: 0,
+                width: w,
+                height: h,
+                stride: 0,
+                pixel_format: PixelFormat::Unknown,
+            }
         } else {
             info!("No linear GOP framebuffer available: booting in headless serial-only mode");
             FramebufferInfo {

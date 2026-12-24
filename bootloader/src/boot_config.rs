@@ -457,12 +457,14 @@ pub fn effective_tries_for(entry: &ParsedBootEntry, state: &BootTriesState) -> O
 
 /// Append (or replace by `key=`) a single ASCII token in a cmdline string while
 /// strictly respecting the `limit` byte cap.
+#[cfg(test)]
 pub fn is_selftest_opt_in_token(tok: &str) -> bool {
     tok.eq_ignore_ascii_case("selftest=1")
         || tok.eq_ignore_ascii_case("selftest=on")
         || tok.starts_with("selftest_disk=")
 }
 
+#[cfg(test)]
 pub fn strip_selftest_opt_in_tokens(cmdline: &str) -> String {
     let mut out = String::new();
     for tok in cmdline.split_ascii_whitespace() {
@@ -666,9 +668,18 @@ pub fn append_cmdline_token_checked(base: &str, token: &str, limit: usize) -> (S
 /// appends `nilix.rollback_from=<failed_id>` to the fallback entry's cmdline,
 /// and records a user-visible warning banner. Returns `Some(failed_id)` when an
 /// automatic rollback occurred.
+#[cfg(test)]
 pub fn apply_boot_tries_policy(
     cfg: &mut ParsedBootConfig,
     state: &BootTriesState,
+) -> Option<String> {
+    apply_boot_tries_policy_with_limit(cfg, state, MAX_CMDLINE_BYTES)
+}
+
+pub fn apply_boot_tries_policy_with_limit(
+    cfg: &mut ParsedBootConfig,
+    state: &BootTriesState,
+    max_cmdline_bytes: usize,
 ) -> Option<String> {
     let def_idx = cfg.default_index;
     let def_entry = cfg.entries.get(def_idx)?;
@@ -696,7 +707,7 @@ pub fn apply_boot_tries_policy(
     if let Ok(updated) = try_append_cmdline_token(
         &cfg.entries[kg_idx].cmdline,
         &rollback_tok,
-        MAX_CMDLINE_BYTES,
+        max_cmdline_bytes,
     ) {
         cfg.entries[kg_idx].cmdline = updated;
     }
@@ -1001,5 +1012,17 @@ entry Staged Self KG
             try_append_cmdline_token(&cmdline, "nilix.rollback_from=g0042", MAX_CMDLINE_BYTES)
                 .is_err()
         );
+
+        // Auto-rollback respects the effective UEFI LoadOptions budget (`max_menu_bytes`)
+        // so appending `nilix.rollback_from=...` never pushes a valid entry over limit.
+        let mut cfg = parse_boot_config(
+            b"schema 2\ndefault g0042\nknown_good g0001\nentry New\n    id g0042\n    kernel \\k1.elf\n    tries 1\nentry Stable\n    id g0001\n    kernel \\k0.elf\n    cmdline console=ttyS0 profile=secure\n",
+        )
+        .unwrap();
+        let tries = BootTriesState::parse_strict(b"g0042 0\n").unwrap();
+        let rolled = apply_boot_tries_policy_with_limit(&mut cfg, &tries, 40);
+        assert_eq!(rolled.as_deref(), Some("g0042"));
+        assert_eq!(cfg.default_index, 1);
+        assert_eq!(cfg.entries[1].cmdline, "console=ttyS0 profile=secure");
     }
 }
