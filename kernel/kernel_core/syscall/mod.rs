@@ -569,21 +569,29 @@ fn mask_audited_syscall_args(syscall_num: u64, args: [u64; 6]) -> [u64; 6] {
     match syscall_num {
         // 0-arg: setsid, vhangup
         112 | 153 => [0, 0, 0, 0, 0, 0],
-        // 1-arg: setuid, setgid, setfsuid, setfsgid, chroot, acct, unshare
-        105 | 106 | 122 | 123 | 161 | 163 | 272 => [args[0], 0, 0, 0, 0, 0],
-        // 2-arg: fchmod, setpgid, setreuid, setregid, setgroups, capset, pivot_root, setrlimit,
-        // umount2, swapon, swapoff, sethostname, setdomainname, delete_module, tkill, setns
-        91 | 109 | 113 | 114 | 116 | 126 | 155 | 160 | 166 | 167 | 168 | 170 | 171 | 176 | 200
-        | 308 => [args[0], args[1], 0, 0, 0, 0],
-        // 3-arg: chown, fchown, lchown, setresuid, setresgid, rt_sigqueueinfo, setpriority,
-        // init_module, tgkill, finit_module, seccomp, bpf
-        92 | 93 | 94 | 117 | 119 | 129 | 141 | 175 | 234 | 313 | 317 | 321 => {
-            [args[0], args[1], args[2], 0, 0, 0]
+        // 1-arg: setuid, setgid, setfsuid, setfsgid, chroot, acct, swapoff, iopl,
+        // unshare, userfaultfd, fchroot
+        105 | 106 | 122 | 123 | 161 | 163 | 168 | 172 | 272 | 323 | 472 => [args[0], 0, 0, 0, 0, 0],
+        // 2-arg: kill, chmod, fchmod, setpgid, setreuid, setregid, setgroups, capset,
+        // sched_setparam, pivot_root, setrlimit, settimeofday, umount2, swapon,
+        // sethostname, setdomainname, delete_module, tkill, clock_settime, setns,
+        // fsopen, landlock_restrict_self
+        62 | 90 | 91 | 109 | 113 | 114 | 116 | 126 | 142 | 155 | 160 | 164 | 166 | 167 | 170
+        | 171 | 176 | 200 | 227 | 308 | 430 | 446 => [args[0], args[1], 0, 0, 0, 0],
+        // 3-arg: chown, fchown, lchown, setresuid, setresgid, rt_sigqueueinfo, mknod,
+        // setpriority, sched_setscheduler, ioperm, init_module, tgkill, fchmodat,
+        // open_by_handle_at, finit_module, sched_setattr, seccomp, bpf, open_tree,
+        // fsmount, fspick, pidfd_getfd, landlock_create_ruleset
+        92 | 93 | 94 | 117 | 119 | 129 | 133 | 141 | 144 | 173 | 175 | 234 | 268 | 304 | 313
+        | 314 | 317 | 321 | 428 | 432 | 433 | 438 | 444 => [args[0], args[1], args[2], 0, 0, 0],
+        // 4-arg: ptrace, reboot, kexec_load, mknodat, rt_tgsigqueueinfo, prlimit64,
+        // pidfd_send_signal, fchmodat2
+        101 | 169 | 246 | 259 | 297 | 302 | 424 | 452 => [args[0], args[1], args[2], args[3], 0, 0],
+        // 5-arg: prctl, mount, add_key, keyctl, fchownat, perf_event_open,
+        // kexec_file_load, move_mount, fsconfig, mount_setattr, open_tree_attr
+        157 | 165 | 248 | 250 | 260 | 298 | 320 | 429 | 431 | 442 | 467 => {
+            [args[0], args[1], args[2], args[3], args[4], 0]
         }
-        // 4-arg: ptrace, reboot, rt_tgsigqueueinfo, prlimit64, pidfd_send_signal
-        101 | 169 | 297 | 302 | 424 => [args[0], args[1], args[2], args[3], 0, 0],
-        // 5-arg: mount, fchownat
-        165 | 260 => [args[0], args[1], args[2], args[3], args[4], 0],
         _ => args,
     }
 }
@@ -954,7 +962,7 @@ fn validate_short_user_cstr_on_cpu(
     buf[..probe_len].iter().position(|&b| b == 0).map(Ok)
 }
 
-#[cfg(any(test, not(feature = "kcov")))]
+#[cfg(not(feature = "kcov"))]
 #[inline(never)]
 fn emit_tier1_audit(syscall_num: u64, args: &[u64; 6], tgid: u64, euid_egid: u64) {
     if !audit::is_active() {
@@ -975,7 +983,7 @@ fn emit_tier1_audit(syscall_num: u64, args: &[u64; 6], tgid: u64, euid_egid: u64
     );
 }
 
-#[cfg(any(test, not(feature = "kcov")))]
+#[cfg(not(feature = "kcov"))]
 #[inline]
 fn audit_tier1_epilogue(
     syscall_num: u64,
@@ -2467,21 +2475,7 @@ fn try_dispatch_tier1_leaf(
                 (euid_egid >> 32) as u32,
                 event_seq,
             ) {
-                Some(Ok(v)) => {
-                    let _ = audit::emit_syscall_fast(
-                        90,
-                        &args,
-                        false,
-                        AuditOutcome::Success,
-                        0,
-                        tgid as u32,
-                        euid_egid as u32,
-                        (euid_egid >> 32) as u32,
-                        crate::time::get_ticks(),
-                    );
-                    Ok(v)
-                }
-                Some(Err(e)) => Err(e),
+                Some(r) => r,
                 None => return None,
             }
         }
@@ -2500,21 +2494,7 @@ fn try_dispatch_tier1_leaf(
                 (euid_egid >> 32) as u32,
                 event_seq,
             ) {
-                Some(Ok(v)) => {
-                    let _ = audit::emit_syscall_fast(
-                        268,
-                        &args,
-                        false,
-                        AuditOutcome::Success,
-                        0,
-                        tgid as u32,
-                        euid_egid as u32,
-                        (euid_egid >> 32) as u32,
-                        crate::time::get_ticks(),
-                    );
-                    Ok(v)
-                }
-                Some(Err(e)) => Err(e),
+                Some(r) => r,
                 None => return None,
             }
         }
@@ -2533,21 +2513,7 @@ fn try_dispatch_tier1_leaf(
                 (euid_egid >> 32) as u32,
                 event_seq,
             ) {
-                Some(Ok(v)) => {
-                    let _ = audit::emit_syscall_fast(
-                        452,
-                        &args,
-                        false,
-                        AuditOutcome::Success,
-                        0,
-                        tgid as u32,
-                        euid_egid as u32,
-                        (euid_egid >> 32) as u32,
-                        crate::time::get_ticks(),
-                    );
-                    Ok(v)
-                }
-                Some(Err(e)) => Err(e),
+                Some(r) => r,
                 None => return None,
             }
         }
@@ -2849,23 +2815,7 @@ fn try_dispatch_tier1_leaf(
                     sys_kill_self_blocked_fast_on_cpu(cpu, pid, arg0 as i32, sig_i32, sig_is_dfl)
                 });
                 match fast_res {
-                    Some((Ok(v), true)) => {
-                        if audit::is_active() {
-                            let _ = audit::emit_syscall_fast(
-                                62,
-                                &args,
-                                false,
-                                AuditOutcome::Success,
-                                0,
-                                tgid as u32,
-                                euid_egid as u32,
-                                (euid_egid >> 32) as u32,
-                                crate::time::get_ticks(),
-                            );
-                        }
-                        Ok(v)
-                    }
-                    Some((Err(e), true)) => Err(e),
+                    Some((r, true)) => r,
                     _ => return None,
                 }
             }
@@ -9706,6 +9656,7 @@ mod extended_syscall_tests {
         );
     }
 
+    #[cfg(not(feature = "kcov"))]
     #[test]
     fn tier1_shared_epilogue_audits_all_security_relevant_syscalls_on_success_and_error() {
         // Table-driven parity check (#431 audit-2): every syscall in TIER1_BITMAP
@@ -9768,5 +9719,16 @@ mod extended_syscall_tests {
             &Ok(0)
         ));
         assert!(!audit_tier1_epilogue(302, [0; 6], 1234, 0, &Ok(0)));
+        // Newly audited Tier-1 syscalls mask unused caller registers according to arity.
+        let dirty = [1, 2, 3, 4, 5, 6];
+        assert_eq!(mask_audited_syscall_args(172, dirty), [1, 0, 0, 0, 0, 0]); // iopl
+        assert_eq!(mask_audited_syscall_args(173, dirty), [1, 2, 3, 0, 0, 0]); // ioperm
+        assert_eq!(mask_audited_syscall_args(168, dirty), [1, 0, 0, 0, 0, 0]); // swapoff
+        assert_eq!(mask_audited_syscall_args(62, dirty), [1, 2, 0, 0, 0, 0]); // kill
+        assert_eq!(mask_audited_syscall_args(90, dirty), [1, 2, 0, 0, 0, 0]); // chmod
+        assert_eq!(mask_audited_syscall_args(268, dirty), [1, 2, 3, 0, 0, 0]); // fchmodat
+        assert_eq!(mask_audited_syscall_args(452, dirty), [1, 2, 3, 4, 0, 0]); // fchmodat2
+        assert_eq!(mask_audited_syscall_args(472, dirty), [1, 0, 0, 0, 0, 0]); // fchroot
+        assert_eq!(mask_audited_syscall_args(429, dirty), [1, 2, 3, 4, 5, 0]); // move_mount
     }
 }
