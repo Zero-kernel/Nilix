@@ -16085,6 +16085,42 @@ impl BpfMapState {
         }
     }
 
+    /// Stores the 8-byte words of `val` that differ from `orig` in an existing
+    /// entry. Single bytes would mix two integers: 254 + 2 and 254 + 1 at the same
+    /// time would give 511.
+    fn merge_value(
+        &self,
+        entries: &mut BpfMapEntries,
+        key: &[u8],
+        cpu_id: u32,
+        orig: &[u8],
+        val: &[u8],
+    ) -> Result<(), SyscallError> {
+        let vsz = self.value_size as usize;
+        if key.len() != self.key_size as usize
+            || val.len() != vsz
+            || orig.len() != vsz
+            || !(self.is_array_like() || self.is_hash_family())
+        {
+            return Err(SyscallError::EINVAL);
+        }
+        let pos = entries
+            .find_pos(self.is_array_like(), self.is_hash_family(), key)
+            .ok_or(SyscallError::ENOENT)?;
+        let off = if self.is_percpu() {
+            cpu_id as usize % self.num_cpus.max(1) as usize * bpf_percpu_stride(self.value_size)
+        } else {
+            0
+        };
+        let stored = &mut entries.items.as_mut_slice()[pos].val.as_mut_slice()[off..off + vsz];
+        for ((to, new), old) in stored.chunks_mut(8).zip(val.chunks(8)).zip(orig.chunks(8)) {
+            if new != old {
+                to.copy_from_slice(new);
+            }
+        }
+        Ok(())
+    }
+
     /// Update ONLY `cpu_id`'s slice inside a `PERCPU_HASH` or `PERCPU_ARRAY` map entry
     /// (called from inside eBPF programs via `bpf_map_update_elem` / lookup writeback).
     fn update_percpu_slot(
@@ -16473,6 +16509,20 @@ impl crate::ebpf::BpfMapRuntime for RestrictedBpfMapRuntime {
             return SyscallError::EPERM as i64;
         }
         self.inner.delete_key_irq(key)
+    }
+
+    fn write_back(&self, key: &[u8], cpu_id: u32, orig: &[u8], val: &[u8]) -> i64 {
+        if !self.can_write {
+            return SyscallError::EPERM as i64;
+        }
+        self.inner.write_back(key, cpu_id, orig, val)
+    }
+
+    fn write_back_irq(&self, key: &[u8], cpu_id: u32, orig: &[u8], val: &[u8]) -> i64 {
+        if !self.can_write {
+            return SyscallError::EPERM as i64;
+        }
+        self.inner.write_back_irq(key, cpu_id, orig, val)
     }
 
     fn ringbuf_output_irq(&self, data: &[u8], flags: u64) -> i64 {
@@ -17000,6 +17050,23 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
     fn delete_key_irq(&self, _key: &[u8]) -> i64 {
         // Deleting a hash entry frees `AdmittedVec` via GlobalAlloc; refuse inside `#BP`/IRQ.
         SyscallError::EAGAIN as i64
+    }
+
+    fn write_back(&self, key: &[u8], cpu_id: u32, orig: &[u8], val: &[u8]) -> i64 {
+        match self.merge_value(&mut self.entries.lock(), key, cpu_id, orig, val) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        }
+    }
+
+    fn write_back_irq(&self, key: &[u8], cpu_id: u32, orig: &[u8], val: &[u8]) -> i64 {
+        let Some(mut entries) = self.entries.try_lock() else {
+            return SyscallError::EAGAIN as i64;
+        };
+        match self.merge_value(&mut entries, key, cpu_id, orig, val) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        }
     }
 
     fn ringbuf_output_irq(&self, data: &[u8], flags: u64) -> i64 {
@@ -21228,6 +21295,168 @@ mod uring_wave4_tests {
             child.resolve_group_leader().expect("leader resolved").id,
             501
         );
+    }
+
+    /// An empty map for `write_back_value`s.
+    fn write_back_map(map_type: u32) -> Arc<BpfMapState> {
+        Arc::try_new(BpfMapState {
+            id: 9120,
+            map_type,
+            key_size: 4,
+            value_size: 20,
+            max_entries: 4,
+            map_flags: 0,
+            name: [0u8; 16],
+            num_cpus: 2,
+            uref: AtomicUsize::new(0),
+            owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: spin::Once::new(),
+            ringbuf_bytes: AtomicU64::new(0),
+        })
+        .expect("map")
+    }
+
+    /// Two 8-byte words and a shorter rest.
+    fn write_back_value(a: u64, b: u64, c: u32) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        out[..8].copy_from_slice(&a.to_ne_bytes());
+        out[8..16].copy_from_slice(&b.to_ne_bytes());
+        out[16..].copy_from_slice(&c.to_ne_bytes());
+        out
+    }
+
+    const WRITE_BACK_MAP_TYPES: [u32; 5] = [
+        BPF_MAP_TYPE_HASH,
+        BPF_MAP_TYPE_LRU_HASH,
+        BPF_MAP_TYPE_PERCPU_HASH,
+        BPF_MAP_TYPE_ARRAY,
+        BPF_MAP_TYPE_PERCPU_ARRAY,
+    ];
+
+    #[test]
+    fn bpf_write_back_stores_only_changed_words() {
+        use crate::ebpf::BpfMapRuntime;
+        mm::publish_heap_budgets();
+        let value = write_back_value;
+        let key = 1u32.to_ne_bytes();
+        for map_type in WRITE_BACK_MAP_TYPES {
+            for irq in [false, true] {
+                let case = (map_type, irq);
+                let map = write_back_map(map_type);
+                let get = |cpu| {
+                    let mut out = [0u8; 20];
+                    map.lookup_copy_cpu(&key, cpu, &mut out).then_some(out)
+                };
+                let write_back = |orig: &[u8], val: &[u8]| {
+                    if irq {
+                        map.write_back_irq(&key, 1, orig, val)
+                    } else {
+                        map.write_back(&key, 1, orig, val)
+                    }
+                };
+                let before = get(1);
+                assert_eq!(
+                    write_back(&value(0, 0, 0), &value(1, 0, 0)),
+                    SyscallError::ENOENT as i64
+                );
+                assert_eq!(get(1), before, "{case:?}");
+
+                // A counter at 254: this program adds 1 and another one adds 2.
+                // The result must be one of the two sums, not a mix of their bytes.
+                assert_eq!(map.update_copy_cpu(&key, 0, &value(3, 4, 5), BPF_ANY), 0);
+                assert_eq!(map.update_copy_cpu(&key, 1, &value(256, 7, 9), BPF_ANY), 0);
+                assert_eq!(write_back(&value(254, 1, 2), &value(255, 1, 2)), 0);
+                assert_eq!(get(1), Some(value(255, 7, 9)), "{case:?}");
+                assert_eq!(write_back(&value(254, 1, 2), &value(254, 1, 3)), 0);
+                assert_eq!(get(1), Some(value(255, 7, 3)), "{case:?}");
+                if map.is_percpu() {
+                    assert_eq!(get(0), Some(value(3, 4, 5)), "{case:?}");
+                }
+                assert_eq!(write_back(b"abc", b"xbc"), SyscallError::EINVAL as i64);
+
+                // Someone else holds the lock: an interrupt must not wait.
+                if irq {
+                    let held = map.entries.lock();
+                    assert_eq!(
+                        write_back(&value(255, 7, 3), &value(0, 7, 3)),
+                        SyscallError::EAGAIN as i64
+                    );
+                    drop(held);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bpf_program_writes_reach_real_maps() {
+        use crate::ebpf::{BpfExecEnv, BpfIrqScratch, BpfMapMeta, BpfMapRuntime};
+        mm::publish_heap_budgets();
+        fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+            let mut b = [0u8; 8];
+            b[0] = code;
+            b[1] = (dst & 0x0f) | ((src & 0x0f) << 4);
+            b[2..4].copy_from_slice(&off.to_le_bytes());
+            b[4..8].copy_from_slice(&imm.to_le_bytes());
+            b
+        }
+        let prog = [
+            insn(0x62, 10, 0, -4, 1), // *(u32*)(r10 - 4) = 1 (key)
+            insn(0x18, 1, 1, 0, 3),   // r1 = map_fd (pseudo map)
+            insn(0x00, 0, 0, 0, 0),
+            insn(0xbf, 2, 10, 0, 0), // r2 = r10
+            insn(0x07, 2, 0, 0, -4), // r2 -= 4
+            insn(0x85, 0, 0, 0, 1),  // call bpf_map_lookup_elem
+            insn(0x55, 0, 0, 2, 0),  // if r0 != 0 goto +2
+            insn(0xb7, 0, 0, 0, 0),  // return 0
+            insn(0x95, 0, 0, 0, 0),
+            insn(0x79, 1, 0, 0, 0), // r1 = *(u64*)(r0 + 0)
+            insn(0x07, 1, 0, 0, 1), // r1 += 1
+            insn(0x7b, 0, 1, 0, 0), // *(u64*)(r0 + 0) = r1
+            insn(0xb7, 0, 0, 0, 1), // return 1
+            insn(0x95, 0, 0, 0, 0),
+        ];
+        let key = 1u32.to_ne_bytes();
+        for map_type in WRITE_BACK_MAP_TYPES {
+            let meta = |_| {
+                Ok(BpfMapMeta {
+                    map_idx: 0,
+                    map_type,
+                    key_size: 4,
+                    value_size: 20,
+                    can_read: true,
+                    can_write: true,
+                })
+            };
+            let verified = crate::ebpf::verify_ebpf_program(&prog, meta, None).expect("verify");
+            for irq in [false, true] {
+                let map = write_back_map(map_type);
+                let start = write_back_value(254, 1, 2);
+                assert_eq!(map.update_copy_cpu(&key, 0, &start, BPF_ANY), 0);
+                let bound = [Arc::clone(&map) as Arc<dyn BpfMapRuntime>];
+                let mut scratch = BpfIrqScratch::empty();
+                let mut env = BpfExecEnv::new(&bound, 0, 0, 0);
+                if irq {
+                    // SAFETY: `scratch` outlives `env`, and nothing else uses it.
+                    env = unsafe { env.with_irq_scratch(&mut scratch) };
+                }
+                assert_eq!(
+                    crate::ebpf::interpret_ebpf(&verified, &[0; 64], &mut env),
+                    1
+                );
+                drop(env);
+                let mut out = [0u8; 20];
+                assert!(map.lookup_copy_cpu(&key, 0, &mut out));
+                assert_eq!(
+                    out,
+                    write_back_value(255, 1, 2),
+                    "type={map_type} irq={irq}"
+                );
+            }
+        }
     }
 
     #[test]
