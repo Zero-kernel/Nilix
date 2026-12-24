@@ -154,7 +154,7 @@ pub trait FileSystem: Send + Sync {
     /// construct transient/weak inodes without reconstruction tokens (such as
     /// `fat32`, `fuse`, `virtiofs`, `overlayfs`, `devpts`, and pseudo-FSes)
     /// never hand out handles that immediately go stale.
-    fn supports_file_handle_export(&self) -> bool {
+    fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
         false
     }
 

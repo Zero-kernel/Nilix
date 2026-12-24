@@ -1217,7 +1217,7 @@ impl FileSystem for Iso9660Fs {
             .clone()
     }
 
-    fn supports_file_handle_export(&self) -> bool {
+    fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
         true
     }
 

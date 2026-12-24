@@ -296,7 +296,7 @@ impl FileSystem for Initramfs {
         Ok(())
     }
 
-    fn supports_file_handle_export(&self) -> bool {
+    fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
         true
     }
 

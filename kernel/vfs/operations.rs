@@ -10725,7 +10725,11 @@ impl Vfs {
             lsm::hook_file_permission(&context.subject, stat.ino, 4)
                 .map_err(|_| kernel_core::syscall::SyscallError::EACCES)?;
         }
-        if !resolved.mount.fs.supports_file_handle_export() {
+        if !resolved
+            .mount
+            .fs
+            .supports_file_handle_export(&resolved.inode)
+        {
             return Err(kernel_core::syscall::SyscallError::EOPNOTSUPP);
         }
         let fs_id = resolved.inode.fs_id();

@@ -409,8 +409,10 @@ impl FileSystem for DevFs {
         "devfs"
     }
 
-    fn supports_file_handle_export(&self) -> bool {
-        true
+    fn supports_file_handle_export(&self, inode: &Arc<dyn Inode>) -> bool {
+        // `/dev/fd/<N>` entries are transient per-lookup symlinks with no
+        // persistent owner or reconstruction token; reject export with EOPNOTSUPP.
+        inode.as_any().downcast_ref::<DevFdEntryInode>().is_none()
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {

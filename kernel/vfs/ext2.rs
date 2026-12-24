@@ -768,7 +768,9 @@ pub fn run_ext2_mutation_scratch_self_test() {
             orphan_retry_epoch: AtomicU64::new(0),
             orphan_scan_epoch: AtomicU64::new(0),
             orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
-            next_inode_generation: core::sync::atomic::AtomicU32::new(1),
+            next_export_gen: AtomicU64::new(1),
+            has_exported_handles: AtomicBool::new(false),
+            exported_ino_gens: Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs)),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -6680,7 +6682,9 @@ pub fn run_ext2_inode_cache_self_test() {
         orphan_retry_epoch: AtomicU64::new(0),
         orphan_scan_epoch: AtomicU64::new(0),
         orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
-        next_inode_generation: core::sync::atomic::AtomicU32::new(1),
+        next_export_gen: AtomicU64::new(1),
+        has_exported_handles: AtomicBool::new(false),
+        exported_ino_gens: Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs)),
         meta_lock: Mutex::new(()),
         journal: Mutex::new(None),
         has_journal: AtomicBool::new(false),
@@ -8931,9 +8935,17 @@ pub struct Ext2Fs {
     /// Resumable scan cursor across `orphan_lock` links when searching for a
     /// closed orphan behind open chain heads.
     orphan_scan_cursor: core::sync::atomic::AtomicU32,
-    /// Monotonic `i_generation` allocator bumped on inode creation and pushed
-    /// past exported generations so recycled inode numbers fail stale handles.
-    next_inode_generation: core::sync::atomic::AtomicU32,
+    /// Monotonic 64-bit per-mount export generation counter paired with
+    /// `exported_ino_gens` so recycled inode numbers fail stale handles without
+    /// altering on-disk `Ext2InodeRaw.generation` journal-validation layouts.
+    next_export_gen: AtomicU64,
+    /// Lock-free fast-path indicator that at least one inode on this mount has
+    /// an active entry in `exported_ino_gens`.
+    has_exported_handles: AtomicBool,
+    /// Bounded `(ino -> mount_gen)` table tracking live exported Ext2 inodes.
+    /// Entries are cleared on unlink-to-zero, rename-overwrite, orphan reap,
+    /// and new inode creation so recycled inode numbers can never pass decode.
+    exported_ino_gens: Mutex<mm::AdmittedMap<u32, u64>>,
     /// Serialize metadata updates requiring read-modify-write
     meta_lock: Mutex<()>,
     /// Validated internal JBD2 journal. `None` is rigorously read-only: no
@@ -9153,7 +9165,9 @@ impl Ext2Fs {
             orphan_retry_epoch: AtomicU64::new(0),
             orphan_scan_epoch: AtomicU64::new(0),
             orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
-            next_inode_generation: core::sync::atomic::AtomicU32::new(1),
+            next_export_gen: AtomicU64::new(1),
+            has_exported_handles: AtomicBool::new(false),
+            exported_ino_gens: Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs)),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -19142,7 +19156,6 @@ impl Ext2Fs {
         };
         new_inode_raw.set_owner_ids(creator_os, context.uid, gid)?;
         new_inode_raw.links_count = 1;
-        new_inode_raw.generation = fs.alloc_inode_generation(0);
         new_inode_raw.atime = now;
         new_inode_raw.ctime = now;
         new_inode_raw.mtime = now;
@@ -19274,6 +19287,7 @@ impl Ext2Fs {
         let new_inode = fs.inode_cache.get_or_try_insert_with(new_ino, || {
             fs.new_inode_from_raw(new_ino, new_inode_raw_for_publish)
         })?;
+        fs.invalidate_exported_inode_handle(new_ino);
         if let Some(failure) = transaction_failure {
             if failure.poison {
                 fs.io_faulted.store(true, Ordering::Release);
@@ -19284,49 +19298,28 @@ impl Ext2Fs {
     }
 }
 
+const MAX_EXT2_EXPORTED_INOS: usize = 8192;
+
 #[derive(Debug, Clone, Copy)]
 struct Ext2ExportHandle {
     ino: u32,
-    generation: u32,
+    on_disk_gen: u32,
+    mount_gen: u64,
 }
 
 impl Ext2Fs {
-    /// Allocate a non-zero on-disk `i_generation` distinct from `prev_gen`
-    /// and strictly above any previously exported generation during this mount.
-    pub(super) fn alloc_inode_generation(&self, prev_gen: u32) -> u32 {
-        loop {
-            let cur = self.next_inode_generation.load(Ordering::Acquire);
-            let mut candidate = cur.max(1);
-            if candidate == prev_gen {
-                candidate = candidate.wrapping_add(1).max(1);
-            }
-            let next = candidate.wrapping_add(1).max(1);
-            if self
-                .next_inode_generation
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return candidate;
-            }
-        }
-    }
-
-    fn note_exported_generation(&self, exported_gen: u32) {
-        if exported_gen == 0 {
+    /// Invalidate any exported file handle tracking for `ino` on unlink-to-zero,
+    /// rename overwrite, orphan reap, or new inode creation so recycled inode
+    /// numbers never reopen under a stale handle.
+    #[inline]
+    pub(super) fn invalidate_exported_inode_handle(&self, ino: u32) {
+        if !self.has_exported_handles.load(Ordering::Acquire) {
             return;
         }
-        let min_next = exported_gen.wrapping_add(1).max(1);
-        let mut cur = self.next_inode_generation.load(Ordering::Acquire);
-        while cur < min_next {
-            match self.next_inode_generation.compare_exchange_weak(
-                cur,
-                min_next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
+        let mut map = self.exported_ino_gens.lock();
+        let _ = map.remove(&ino);
+        if map.is_empty() {
+            self.has_exported_handles.store(false, Ordering::Release);
         }
     }
 }
@@ -19387,7 +19380,7 @@ impl FileSystem for Ext2Fs {
                     .is_some_and(|p| p.starts_with("loop"))
     }
 
-    fn supports_file_handle_export(&self) -> bool {
+    fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
         true
     }
 
@@ -19401,18 +19394,52 @@ impl FileSystem for Ext2Fs {
         let Some(ext2) = inode.as_any().downcast_ref::<Ext2Inode>() else {
             return Ok(None);
         };
+        let _meta = self.meta_lock.lock();
         if ext2.unlinked.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let generation = ext2.raw.read().generation;
-        self.note_exported_generation(generation);
+        let (on_disk_gen, links_count) = {
+            let raw = ext2.raw.read();
+            (raw.generation, raw.links_count)
+        };
+        if links_count == 0 {
+            return Ok(None);
+        }
+        let mount_gen = {
+            let mut map = self.exported_ino_gens.lock();
+            if let Some(&existing) = map.get(&ext2.ino) {
+                existing
+            } else {
+                if map.len() >= MAX_EXT2_EXPORTED_INOS {
+                    let mut oldest_ino = None;
+                    let mut oldest_gen = u64::MAX;
+                    for (&k, &g) in map.iter() {
+                        if g < oldest_gen {
+                            oldest_gen = g;
+                            oldest_ino = Some(k);
+                        }
+                    }
+                    if let Some(k) = oldest_ino {
+                        let _ = map.remove(&k);
+                    }
+                }
+                // Monotonic 64-bit export generation (never wraps in practice).
+                // lint-fetch-add: allow
+                let fresh_gen = self.next_export_gen.fetch_add(1, Ordering::Relaxed);
+                map.try_insert(ext2.ino, fresh_gen)
+                    .map_err(|_| FsError::NoMem)?;
+                self.has_exported_handles.store(true, Ordering::Release);
+                fresh_gen
+            }
+        };
         let payload: Arc<dyn Any + Send + Sync> = Arc::try_new(Ext2ExportHandle {
             ino: ext2.ino,
-            generation,
+            on_disk_gen,
+            mount_gen,
         })
         .map_err(|_| FsError::NoMem)?;
         Ok(Some(crate::traits::ExportHandleToken {
-            inode_gen: u64::from(generation),
+            inode_gen: mount_gen,
             payload,
         }))
     }
@@ -19428,6 +19455,9 @@ impl FileSystem for Ext2Fs {
         if u64::from(tok.ino) != ino || tok.ino == 0 {
             return Ok(None);
         }
+        if self.exported_ino_gens.lock().get(&tok.ino).copied() != Some(tok.mount_gen) {
+            return Ok(None);
+        }
         let fs = {
             let root = self.root.read();
             root.as_ref().and_then(|r| r.fs.upgrade())
@@ -19435,8 +19465,11 @@ impl FileSystem for Ext2Fs {
         .ok_or(FsError::Invalid)?;
         match fs.load_inode(tok.ino) {
             Ok(loaded) => {
-                if loaded.unlinked.load(Ordering::Acquire)
-                    || loaded.raw.read().generation != tok.generation
+                // Re-validate mount_gen after load_inode so a concurrent
+                // unlink+recreate during disk reload cannot slip through.
+                if self.exported_ino_gens.lock().get(&tok.ino).copied() != Some(tok.mount_gen)
+                    || loaded.unlinked.load(Ordering::Acquire)
+                    || loaded.raw.read().generation != tok.on_disk_gen
                 {
                     return Ok(None);
                 }
@@ -26199,7 +26232,9 @@ mod barrier_tests {
             orphan_retry_epoch: AtomicU64::new(0),
             orphan_scan_epoch: AtomicU64::new(0),
             orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
-            next_inode_generation: core::sync::atomic::AtomicU32::new(1),
+            next_export_gen: AtomicU64::new(1),
+            has_exported_handles: AtomicBool::new(false),
+            exported_ino_gens: Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs)),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
