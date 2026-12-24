@@ -197,10 +197,10 @@ impl CpuSpecFeatures {
         }
     }
 
-    /// True on Intel Skylake-class models (Skylake, Kaby Lake, Coffee Lake,
-    /// Cannon Lake, Whiskey/Amber/Comet Lake, Cascade/Cooper Lake) that suffer
-    /// from RSB Alternate (RSBA) fallback even when firmware or a hypervisor
-    /// omits `IA32_ARCH_CAPABILITIES.RSBA`.
+    /// True on Intel Skylake-class / Rocket Lake models (Skylake, Kaby Lake,
+    /// Coffee Lake, Cannon Lake, Whiskey/Amber/Comet Lake, Cascade/Cooper Lake,
+    /// Rocket Lake) that suffer from RSB Alternate (RSBA) / Retbleed fallback
+    /// even when firmware or a hypervisor omits `IA32_ARCH_CAPABILITIES.RSBA`.
     #[inline]
     pub const fn is_intel_skylake_rsba(&self) -> bool {
         if !matches!(self.vendor, CpuVendor::Intel) || self.display_family() != 6 {
@@ -208,7 +208,7 @@ impl CpuSpecFeatures {
         }
         matches!(
             self.display_model(),
-            0x4E | 0x5E | 0x55 | 0x66 | 0x8E | 0x9E | 0xA5 | 0xA6
+            0x4E | 0x5E | 0x55 | 0x66 | 0x8E | 0x9E | 0xA5 | 0xA6 | 0xA7
         )
     }
 
@@ -229,14 +229,14 @@ impl CpuSpecFeatures {
         arch_mds_no || (self.vendor.is_amd_or_hygon() && !self.generic_virtual_cpu)
     }
 
-    /// True on AMD Zen 1/Zen 2 (family 0x17) and Hygon Dhyana (family 0x18),
-    /// where `RET` instructions are predicted by the BTB (Retbleed,
-    /// CVE-2022-29900/29901) and compiler retpoline is insufficient.
+    /// True on AMD families 0x15 (Bulldozer), 0x16 (Jaguar), 0x17 (Zen 1/Zen 2)
+    /// and Hygon Dhyana (family 0x18), where `RET` instructions are predicted by
+    /// the BTB (Retbleed) and compiler retpoline alone is insufficient.
     #[inline]
     pub const fn is_retbleed_zen12(&self) -> bool {
         let family = self.display_family();
         match self.vendor {
-            CpuVendor::Amd => family == 0x17,
+            CpuVendor::Amd => matches!(family, 0x15 | 0x16 | 0x17),
             CpuVendor::Hygon => family == 0x18,
             _ => false,
         }
@@ -306,6 +306,7 @@ const SPEC_CTRL_BASE_UNINIT: u64 = u64::MAX;
 struct CacheAlignedSpecCtrl {
     current: AtomicU64,
     base: AtomicU64,
+    caps: AtomicU8,
 }
 
 impl CacheAlignedSpecCtrl {
@@ -313,8 +314,64 @@ impl CacheAlignedSpecCtrl {
         Self {
             current: AtomicU64::new(val),
             base: AtomicU64::new(SPEC_CTRL_BASE_UNINIT),
+            caps: AtomicU8::new(0),
         }
     }
+}
+
+#[inline]
+const fn pack_cpu_spec_caps(status: &MitigationStatus, ssb_no: bool, hw_ibrs_active: bool) -> u8 {
+    let mut caps = CAP_INITIALIZED;
+    if status.ibpb_supported {
+        caps |= CAP_IBPB_SUPPORTED;
+    }
+    if status.stibp_supported {
+        caps |= CAP_STIBP_SUPPORTED;
+    }
+    if status.ssbd_supported {
+        caps |= CAP_SSBD_SUPPORTED;
+    }
+    if ssb_no {
+        caps |= CAP_SSB_NO;
+    }
+    if hw_ibrs_active {
+        caps |= CAP_EIBRS_ACTIVE;
+    }
+    if status.spec_ctrl_supported {
+        caps |= CAP_SPEC_CTRL_SUPPORTED;
+    }
+    caps
+}
+
+/// Capture the current CPU's live `IA32_SPEC_CTRL` baseline after boot-time
+/// enablement. On bare metal this reads the hardware MSR directly so any
+/// pre-existing bits (e.g. `BHI_DIS_S` bit 10) are preserved across task
+/// switches instead of being cleared on the first STIBP/SSBD update.
+fn read_spec_ctrl_baseline(status: &MitigationStatus) -> u64 {
+    let fallback = (if status.ibrs_enabled {
+        SPEC_CTRL_IBRS
+    } else {
+        0
+    }) | (if status.stibp_enabled {
+        SPEC_CTRL_STIBP
+    } else {
+        0
+    }) | (if status.ssbd_enabled {
+        SPEC_CTRL_SSBD
+    } else {
+        0
+    }) | (if status.rrsba_dis_s_enabled {
+        SPEC_CTRL_RRSBA_DIS_S
+    } else {
+        0
+    });
+    #[cfg(target_os = "none")]
+    {
+        if status.spec_ctrl_supported {
+            return with_spec_ctrl_irqs_disabled(|| unsafe { Msr::new(IA32_SPEC_CTRL).read() });
+        }
+    }
+    fallback
 }
 
 /// Per-CPU shadow of the live `IA32_SPEC_CTRL` MSR value.
@@ -421,7 +478,7 @@ fn meets_bsp_spectre_floor(ap: &MitigationStatus, ap_ssb_no: bool) -> bool {
     if floor.auto_ibrs_enabled && !ap.auto_ibrs_enabled {
         return false;
     }
-    if floor.rrsba_dis_s_enabled && !ap.rrsba_dis_s_enabled {
+    if floor.rrsba_dis_s_enabled && ap.rrsba && !ap.rrsba_dis_s_enabled {
         return false;
     }
     if floor.stibp_enabled && !ap.stibp_enabled {
@@ -1018,23 +1075,8 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
 
     status.spectre_v2_mode = status.active_spectre_v2_mode();
 
-    let base_msr = (if status.ibrs_enabled {
-        SPEC_CTRL_IBRS
-    } else {
-        0
-    }) | (if status.stibp_enabled {
-        SPEC_CTRL_STIBP
-    } else {
-        0
-    }) | (if status.ssbd_enabled {
-        SPEC_CTRL_SSBD
-    } else {
-        0
-    }) | (if status.rrsba_dis_s_enabled {
-        SPEC_CTRL_RRSBA_DIS_S
-    } else {
-        0
-    });
+    let base_msr = read_spec_ctrl_baseline(&status);
+    let caps = pack_cpu_spec_caps(&status, ssb_no, hw_ibrs_active);
     let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
     PER_CPU_SPEC_CTRL[cpu]
         .current
@@ -1042,27 +1084,8 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
     PER_CPU_SPEC_CTRL[cpu]
         .base
         .store(base_msr, Ordering::Release);
+    PER_CPU_SPEC_CTRL[cpu].caps.store(caps, Ordering::Release);
     CACHED_BASE_SPEC_CTRL.store(base_msr, Ordering::Release);
-
-    let mut caps = CAP_INITIALIZED;
-    if status.ibpb_supported {
-        caps |= CAP_IBPB_SUPPORTED;
-    }
-    if status.stibp_supported {
-        caps |= CAP_STIBP_SUPPORTED;
-    }
-    if status.ssbd_supported {
-        caps |= CAP_SSBD_SUPPORTED;
-    }
-    if ssb_no {
-        caps |= CAP_SSB_NO;
-    }
-    if hw_ibrs_active {
-        caps |= CAP_EIBRS_ACTIVE;
-    }
-    if status.spec_ctrl_supported {
-        caps |= CAP_SPEC_CTRL_SUPPORTED;
-    }
     CACHED_SPEC_CAPS.store(caps, Ordering::Release);
 
     // Publish the *actual* BSP floor before any Ok/Err return so
@@ -1164,28 +1187,16 @@ pub fn init_cpu() -> bool {
 
     status.spectre_v2_mode = status.active_spectre_v2_mode();
 
-    let ap_msr = (if status.ibrs_enabled {
-        SPEC_CTRL_IBRS
-    } else {
-        0
-    }) | (if status.stibp_enabled {
-        SPEC_CTRL_STIBP
-    } else {
-        0
-    }) | (if status.ssbd_enabled {
-        SPEC_CTRL_SSBD
-    } else {
-        0
-    }) | (if status.rrsba_dis_s_enabled {
-        SPEC_CTRL_RRSBA_DIS_S
-    } else {
-        0
-    });
+    let ap_msr = read_spec_ctrl_baseline(&status);
+    let ap_caps = pack_cpu_spec_caps(&status, ssb_no, hw_ibrs_active);
     let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
     PER_CPU_SPEC_CTRL[cpu]
         .current
         .store(ap_msr, Ordering::Release);
     PER_CPU_SPEC_CTRL[cpu].base.store(ap_msr, Ordering::Release);
+    PER_CPU_SPEC_CTRL[cpu]
+        .caps
+        .store(ap_caps, Ordering::Release);
 
     // AP admission is relative to the BSP-published floor,
     // not a second absolute RetpolineRequired gate that the BSP itself soft-
@@ -1577,15 +1588,20 @@ pub fn sync_current_task_spec_ctrl(task_ssbd: bool, task_stibp: bool) {
     if !policy_enabled() {
         return;
     }
-    let caps = CACHED_SPEC_CAPS.load(Ordering::Acquire);
-    if (caps & CAP_INITIALIZED) == 0 || (caps & CAP_SPEC_CTRL_SUPPORTED) == 0 {
-        return;
-    }
-    let stibp_supported = (caps & CAP_STIBP_SUPPORTED) != 0;
-    let ssbd_supported = (caps & CAP_SSBD_SUPPORTED) != 0;
-    let ssb_no = (caps & CAP_SSB_NO) != 0;
     let update = || {
         let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+        let local_caps = PER_CPU_SPEC_CTRL[cpu].caps.load(Ordering::Acquire);
+        let caps = if (local_caps & CAP_INITIALIZED) != 0 {
+            local_caps
+        } else {
+            CACHED_SPEC_CAPS.load(Ordering::Acquire)
+        };
+        if (caps & CAP_INITIALIZED) == 0 || (caps & CAP_SPEC_CTRL_SUPPORTED) == 0 {
+            return;
+        }
+        let stibp_supported = (caps & CAP_STIBP_SUPPORTED) != 0;
+        let ssbd_supported = (caps & CAP_SSBD_SUPPORTED) != 0;
+        let ssb_no = (caps & CAP_SSB_NO) != 0;
         let per_cpu_base = PER_CPU_SPEC_CTRL[cpu].base.load(Ordering::Acquire);
         let base_msr = if per_cpu_base != SPEC_CTRL_BASE_UNINIT {
             per_cpu_base
@@ -1771,8 +1787,8 @@ fn cpuid_max_ext_leaf() -> u32 {
     }
 }
 
-/// Return `true` when the 48-byte CPUID brand string starts with a generic
-/// synthetic virtual CPU identifier (`QEMU Virtual CPU`, `Common KVM processor`,
+/// Return `true` when the 48-byte CPUID brand string is empty or identifies a
+/// generic synthetic virtual CPU (`QEMU Virtual CPU`, `Common KVM processor`,
 /// `Common 32-bit KVM processor`).
 #[inline]
 pub fn is_generic_virtual_cpu_brand(brand: &[u8]) -> bool {
@@ -1781,16 +1797,18 @@ pub fn is_generic_virtual_cpu_brand(brand: &[u8]) -> bool {
         start += 1;
     }
     let trimmed = &brand[start..];
-    trimmed.starts_with(b"QEMU Virtual CPU")
+    trimmed.is_empty()
+        || trimmed.starts_with(b"QEMU Virtual CPU")
         || trimmed.starts_with(b"Common KVM processor")
         || trimmed.starts_with(b"Common 32-bit KVM processor")
 }
 
 /// Probe CPUID brand string leaves `0x8000_0002..=0x8000_0004` to detect
-/// generic synthetic QEMU/KVM virtual CPU models.
+/// empty or generic synthetic QEMU/KVM virtual CPU models. Missing brand
+/// leaves fail closed (`true`).
 fn detect_generic_virtual_cpu(max_ext_leaf: u32) -> bool {
     if max_ext_leaf < 0x8000_0004 {
-        return false;
+        return true;
     }
     let mut brand = [0u8; 48];
     for (idx, leaf) in [0x8000_0002u32, 0x8000_0003u32, 0x8000_0004u32]
@@ -1811,10 +1829,11 @@ fn detect_generic_virtual_cpu(max_ext_leaf: u32) -> bool {
 /// for Spectre/Meltdown detection.
 fn probe_cpu_spec_features() -> CpuSpecFeatures {
     let (max_basic_leaf, vendor) = cpuid_0();
-    let leaf1_eax = if max_basic_leaf >= 1 {
-        unsafe { core::arch::x86_64::__cpuid(1).eax }
+    let (leaf1_eax, leaf1_ecx) = if max_basic_leaf >= 1 {
+        let res = unsafe { core::arch::x86_64::__cpuid(1) };
+        (res.eax, res.ecx)
     } else {
-        0
+        (0, 0)
     };
     let (leaf7_max_subleaf, _, _, leaf7_0_edx) = if max_basic_leaf >= 7 {
         cpuid_7_0()
@@ -1842,7 +1861,11 @@ fn probe_cpu_spec_features() -> CpuSpecFeatures {
     } else {
         None
     };
-    let generic_virtual_cpu = detect_generic_virtual_cpu(max_ext_leaf);
+    // Under any hypervisor (CPUID.1:ECX[31] == 1), vendor signatures and brand
+    // strings can be overridden for cross-vendor migration; require explicit
+    // architectural RDCL_NO/MDS_NO rather than trusting vendor-only exemptions.
+    let hypervisor_present = (leaf1_ecx & (1 << 31)) != 0;
+    let generic_virtual_cpu = hypervisor_present || detect_generic_virtual_cpu(max_ext_leaf);
 
     CpuSpecFeatures {
         vendor,
@@ -2190,8 +2213,10 @@ mod status_tests {
         assert!(st_adl.hardened());
         assert_eq!(st_adl.spectre_v2_mode, SpectreV2Mode::EnhancedIbrs);
 
-        // Generic QEMU Virtual CPU (`-cpu qemu64`, AuthenticAMD family 15):
-        // fails closed for Meltdown AND MDS immunity (keeps KPTI enabled) and accepts retpoline.
+        // Generic QEMU Virtual CPU (`-cpu qemu64`, AuthenticAMD family 15) and
+        // empty/whitespace brands fail closed for Meltdown AND MDS immunity.
+        assert!(is_generic_virtual_cpu_brand(b"\0\0\0\0"));
+        assert!(is_generic_virtual_cpu_brand(b"    \0"));
         assert!(is_generic_virtual_cpu_brand(
             b"QEMU Virtual CPU version 2.5+\0"
         ));
@@ -2218,39 +2243,63 @@ mod status_tests {
         assert!(st_qemu.hardened());
         assert_eq!(st_qemu.spectre_v2_mode, SpectreV2Mode::Retpoline);
 
-        // Intel Skylake model 0x5E without IA32_ARCH_CAPABILITIES.RSBA must still
-        // classify RSBA=true and retpoline_safe=false.
-        let skylake_no_arch_cap = CpuSpecFeatures {
-            vendor: CpuVendor::Intel,
-            max_basic_leaf: 22,
-            leaf1_eax: leaf1_eax_for_family(6) | (0x5 << 16) | (0xE << 4),
-            leaf7_max_subleaf: 0,
-            leaf7_0_edx: (1 << 26) | (1 << 27),
-            leaf7_2_edx: 0,
-            max_ext_leaf: 0x8000_0008,
-            ext_8000_0008_ebx: 0,
-            ext_8000_0021_eax: 0,
-            arch_capabilities: None,
-            generic_virtual_cpu: false,
-        };
-        assert_eq!(skylake_no_arch_cap.display_model(), 0x5E);
-        assert!(skylake_no_arch_cap.is_intel_skylake_rsba());
-        let st_skl_no_cap = decode_mitigation_status(&skylake_no_arch_cap, true, true);
-        assert!(st_skl_no_cap.rsba);
-        assert!(!st_skl_no_cap.retpoline_safe);
-        assert!(!st_skl_no_cap.hardened());
+        // AMD families 0x15 (Bulldozer) and 0x16 (Jaguar) are Retbleed-affected.
+        for fam in [0x15u32, 0x16, 0x17] {
+            let amd_retbleed = CpuSpecFeatures {
+                vendor: CpuVendor::Amd,
+                leaf1_eax: leaf1_eax_for_family(fam),
+                generic_virtual_cpu: false,
+                ..qemu64
+            };
+            assert!(amd_retbleed.is_retbleed_zen12());
+            let st = decode_mitigation_status(&amd_retbleed, true, true);
+            assert!(!st.retpoline_safe);
+            assert!(!st.hardened());
+        }
 
-        // Per-CPU SPEC_CTRL baseline preserves AP-only RRSBA_DIS_S across task switches.
+        // Intel Skylake (0x5E) and Rocket Lake (0xA7) without IA32_ARCH_CAPABILITIES.RSBA
+        // must still classify RSBA=true and retpoline_safe=false.
+        for model in [0x5Eu32, 0xA7] {
+            let intel_rsba = CpuSpecFeatures {
+                vendor: CpuVendor::Intel,
+                max_basic_leaf: 22,
+                leaf1_eax: leaf1_eax_for_family(6)
+                    | (((model >> 4) & 0xF) << 16)
+                    | ((model & 0xF) << 4),
+                leaf7_max_subleaf: 0,
+                leaf7_0_edx: (1 << 26) | (1 << 27),
+                leaf7_2_edx: 0,
+                max_ext_leaf: 0x8000_0008,
+                ext_8000_0008_ebx: 0,
+                ext_8000_0021_eax: 0,
+                arch_capabilities: None,
+                generic_virtual_cpu: false,
+            };
+            assert_eq!(intel_rsba.display_model(), model);
+            assert!(intel_rsba.is_intel_skylake_rsba());
+            let st_no_cap = decode_mitigation_status(&intel_rsba, true, true);
+            assert!(st_no_cap.rsba);
+            assert!(!st_no_cap.retpoline_safe);
+            assert!(!st_no_cap.hardened());
+        }
+
+        // Per-CPU SPEC_CTRL baseline preserves pre-existing bits such as BHI_DIS_S (bit 10)
+        // and AP-only RRSBA_DIS_S across task switches.
+        const SPEC_CTRL_BHI_DIS_S: u64 = 1 << 10;
         assert_eq!(
             desired_task_spec_ctrl(
-                SPEC_CTRL_IBRS | SPEC_CTRL_RRSBA_DIS_S,
+                SPEC_CTRL_IBRS | SPEC_CTRL_RRSBA_DIS_S | SPEC_CTRL_BHI_DIS_S,
                 true,
                 true,
                 false,
-                false,
-                false
+                true,
+                true
             ),
-            SPEC_CTRL_IBRS | SPEC_CTRL_RRSBA_DIS_S
+            SPEC_CTRL_IBRS
+                | SPEC_CTRL_RRSBA_DIS_S
+                | SPEC_CTRL_BHI_DIS_S
+                | SPEC_CTRL_SSBD
+                | SPEC_CTRL_STIBP
         );
     }
 }
