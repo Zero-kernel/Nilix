@@ -404,7 +404,10 @@ fn rollback_migrate_wp(
         if is_current_as {
             mm::tlb_shootdown::flush_current_as_range(VirtAddr::new(va as u64), 4096);
         } else {
-            mm::tlb_shootdown::flush_all_address_spaces();
+            mm::tlb_shootdown::flush_address_space_page(
+                PhysAddr::new(orig_root_phys),
+                VirtAddr::new(va as u64),
+            );
         }
     }
 }
@@ -744,7 +747,7 @@ fn migrate_anon_page_inner(
     if is_current_as_1b {
         mm::tlb_shootdown::flush_current_as_range(virt, 4096);
     } else {
-        mm::tlb_shootdown::flush_all_address_spaces();
+        mm::tlb_shootdown::flush_address_space_page(PhysAddr::new(orig_root_phys), virt);
     }
 
     // Re-check `clear_child_tid` outside locks right before copy + commit.
@@ -850,7 +853,7 @@ fn migrate_anon_page_inner(
     if is_current_as_commit {
         mm::tlb_shootdown::flush_current_as_range(virt, 4096);
     } else {
-        mm::tlb_shootdown::flush_all_address_spaces();
+        mm::tlb_shootdown::flush_address_space_page(PhysAddr::new(orig_root_phys), virt);
     }
 
     if PAGE_REF_COUNT

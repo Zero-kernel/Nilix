@@ -1083,6 +1083,9 @@ fn poke_tracee_word(
     // `PAGE_REF_COUNT.release(old_phys)` MUST wait until after TLB shootdown.
     let mut deferred_release: [Option<(usize, PhysFrame)>; 2] = [None, None];
     let mut deferred_release_len = 0usize;
+    let mut flush_root_phys: u64 = 0;
+    let mut flush_start: usize = usize::MAX;
+    let mut flush_end: usize = 0;
     let mut need_tlb_flush = false;
     let mut written = 0usize;
 
@@ -1217,6 +1220,9 @@ fn poke_tracee_word(
                                             let _ = PAGE_REF_COUNT.restore_unique_claim(old_phys);
                                             return (PresentCheck::Err(SyscallError::EIO), false);
                                         }
+                                        flush_root_phys = root_phys;
+                                        flush_start = flush_start.min(page_base);
+                                        flush_end = flush_end.max(page_base.saturating_add(4096));
                                         need_tlb_flush = true;
                                     }
                                     CowUniqueClaim::Shared => {
@@ -1258,6 +1264,9 @@ fn poke_tracee_word(
                                             deferred_release_len += 1;
                                         }
                                         frame_out = new_frame;
+                                        flush_root_phys = root_phys;
+                                        flush_start = flush_start.min(page_base);
+                                        flush_end = flush_end.max(page_base.saturating_add(4096));
                                         need_tlb_flush = true;
                                     }
                                     CowUniqueClaim::Invalid => {
@@ -1590,7 +1599,7 @@ fn poke_tracee_word(
                                             ),
                                         );
                                     }
-                                    need_tlb_flush = true;
+                                    // Non-present -> present mapping on x86-64 needs no TLB flush.
                                     ChunkOutcome::Advanced(chunk)
                                 }
                                 _ => {
@@ -1644,10 +1653,19 @@ fn poke_tracee_word(
         }
     };
 
-    // Unconditionally flush TLB BEFORE releasing any replaced old CoW frame
-    // references, even when a cross-page write failed on its second page.
+    // Unconditionally flush target address space TLB BEFORE releasing any
+    // replaced old CoW frame references, even when a cross-page write failed.
     if need_tlb_flush {
-        mm::flush_all_address_spaces();
+        let flush_len = flush_end.saturating_sub(flush_start);
+        if flush_root_phys != 0 && flush_len > 0 {
+            mm::flush_address_space_range(
+                PhysAddr::new(flush_root_phys),
+                VirtAddr::new(flush_start as u64),
+                flush_len,
+            );
+        } else {
+            mm::flush_all_address_spaces();
+        }
     }
     if deferred_release_len > 0 {
         let mut frame_alloc = FrameAllocator::new();
@@ -1760,6 +1778,7 @@ where
     let page_off = (user_va & 0xfff) as usize;
 
     let mut deferred_release: Option<(usize, PhysFrame)> = None;
+    let mut flush_root_phys: u64 = 0;
     let mut need_tlb_flush = false;
     let mut tried_fault_in = false;
     let mut retries = 0usize;
@@ -2037,6 +2056,7 @@ where
                                                         );
                                                         return Err(SyscallError::EIO);
                                                     }
+                                                    flush_root_phys = root_phys;
                                                     need_tlb_flush = true;
                                                 }
                                                 CowCommitPlan::ReplaceFrame {
@@ -2054,6 +2074,7 @@ where
                                                         return Err(SyscallError::EIO);
                                                     }
                                                     deferred_release = Some((old_phys, old_frame));
+                                                    flush_root_phys = root_phys;
                                                     need_tlb_flush = true;
                                                 }
                                             }
@@ -2133,7 +2154,14 @@ where
     };
 
     if need_tlb_flush {
-        mm::flush_all_address_spaces();
+        if flush_root_phys != 0 {
+            mm::flush_address_space_page(
+                PhysAddr::new(flush_root_phys),
+                VirtAddr::new(page_base as u64),
+            );
+        } else {
+            mm::flush_all_address_spaces();
+        }
     }
     if let Some((old_phys, old_frame)) = deferred_release {
         if matches!(PAGE_REF_COUNT.release(old_phys), CowPageRelease::Last) {
@@ -6402,10 +6430,111 @@ fn read_remote_vm_chunk(
     Ok(copied)
 }
 
+/// Batches CoW TLB flushes and deferred old-frame releases across pages and
+/// bounce chunks so multi-page `process_vm_writev` / remote writes emit one
+/// targeted range shootdown per batch rather than one IPI per chunk/page.
+///
+/// `Drop` guarantees pending TLB invalidations always execute before old CoW
+/// frames are released, even on early error returns.
+const REMOTE_COW_FLUSH_BATCH_CAP: usize = 16;
+
+struct RemoteCowFlushBatch {
+    deferred: [Option<(usize, PhysFrame)>; REMOTE_COW_FLUSH_BATCH_CAP],
+    deferred_len: usize,
+    root_phys: u64,
+    flush_start: usize,
+    flush_end: usize,
+    need_tlb_flush: bool,
+}
+
+impl RemoteCowFlushBatch {
+    fn new() -> Self {
+        Self {
+            deferred: [None; REMOTE_COW_FLUSH_BATCH_CAP],
+            deferred_len: 0,
+            root_phys: 0,
+            flush_start: usize::MAX,
+            flush_end: 0,
+            need_tlb_flush: false,
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.need_tlb_flush || self.deferred_len > 0
+    }
+
+    fn record(
+        &mut self,
+        step_root_phys: u64,
+        step_page_base: usize,
+        deferred_release: Option<(usize, PhysFrame)>,
+    ) {
+        if self.need_tlb_flush
+            && ((self.root_phys != 0 && step_root_phys != self.root_phys)
+                || (self.root_phys == 0 && step_root_phys != 0)
+                || self.deferred_len >= REMOTE_COW_FLUSH_BATCH_CAP)
+        {
+            self.flush();
+        }
+        if !self.need_tlb_flush {
+            self.root_phys = step_root_phys;
+        } else if step_root_phys == 0 {
+            self.root_phys = 0;
+        }
+        self.flush_start = self.flush_start.min(step_page_base);
+        self.flush_end = self.flush_end.max(step_page_base.saturating_add(4096));
+        self.need_tlb_flush = true;
+        if let Some(old_entry) = deferred_release {
+            self.deferred[self.deferred_len] = Some(old_entry);
+            self.deferred_len += 1;
+        }
+        if self.deferred_len >= REMOTE_COW_FLUSH_BATCH_CAP {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.need_tlb_flush {
+            let flush_len = self.flush_end.saturating_sub(self.flush_start);
+            if self.root_phys != 0 && flush_len > 0 {
+                mm::flush_address_space_range(
+                    PhysAddr::new(self.root_phys),
+                    VirtAddr::new(self.flush_start as u64),
+                    flush_len,
+                );
+            } else {
+                mm::flush_all_address_spaces();
+            }
+            self.need_tlb_flush = false;
+            self.root_phys = 0;
+            self.flush_start = usize::MAX;
+            self.flush_end = 0;
+        }
+        if self.deferred_len > 0 {
+            let mut frame_alloc = FrameAllocator::new();
+            for slot in self.deferred.iter_mut().take(self.deferred_len) {
+                if let Some((old_phys, old_frame)) = slot.take() {
+                    if matches!(PAGE_REF_COUNT.release(old_phys), CowPageRelease::Last) {
+                        frame_alloc.deallocate_frame(old_frame);
+                    }
+                }
+            }
+            self.deferred_len = 0;
+        }
+    }
+}
+
+impl Drop for RemoteCowFlushBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 /// Write up to `src.len()` bytes into `target_arc` at `remote_addr`, respecting
 /// user write permissions (or `FOLL_FORCE` on private RO mappings when `force_write`
-/// is true for `/proc/[pid]/mem`), breaking CoW safely, and flushing TLB before
-/// dropping any replaced CoW frame.
+/// is true for `/proc/[pid]/mem`), breaking CoW safely, and recording any TLB
+/// shootdowns / replaced CoW frames in `cow_batch` so callers can amortize
+/// shootdowns across bounce chunks.
 #[allow(clippy::too_many_arguments)]
 fn write_remote_vm_chunk(
     target_arc: &ProcessArc,
@@ -6420,6 +6549,7 @@ fn write_remote_vm_chunk(
     caller_user_ns: &Arc<crate::user_namespace::UserNamespace>,
     is_self: bool,
     force_write: bool,
+    cow_batch: &mut RemoteCowFlushBatch,
 ) -> Result<usize, SyscallError> {
     if src.is_empty() {
         return Ok(0);
@@ -6427,9 +6557,12 @@ fn write_remote_vm_chunk(
     validate_remote_user_span(remote_addr, src.len())?;
 
     let mut written = 0usize;
+    let mut loop_outcome: Result<usize, SyscallError> = Ok(0);
     while written < src.len() {
         let mut deferred_release: Option<(usize, PhysFrame)> = None;
         let mut need_tlb_flush = false;
+        let mut step_root_phys: u64 = 0;
+        let mut step_page_base: usize = 0;
 
         enum StepRes {
             Advanced(usize),
@@ -6562,6 +6695,8 @@ fn write_remote_vm_chunk(
                                         let _ = PAGE_REF_COUNT.restore_unique_claim(old_phys);
                                         return (PresentCheck::Err(SyscallError::EFAULT), false);
                                     }
+                                    step_root_phys = root_phys;
+                                    step_page_base = page_base;
                                     need_tlb_flush = true;
                                 }
                                 CowUniqueClaim::Shared => {
@@ -6594,6 +6729,8 @@ fn write_remote_vm_chunk(
                                     }
                                     deferred_release = Some((old_phys, old_frame));
                                     frame_out = new_frame;
+                                    step_root_phys = root_phys;
+                                    step_page_base = page_base;
                                     need_tlb_flush = true;
                                 }
                                 CowUniqueClaim::Invalid => {
@@ -6890,7 +7027,7 @@ fn write_remote_vm_chunk(
                                         super::memory::MmapEntry::from_len_flags(vma_len, cleared),
                                     );
                                 }
-                                need_tlb_flush = true;
+                                // Non-present -> present mapping on x86-64 needs no TLB flush.
                                 StepRes::Advanced(chunk)
                             }
                             _ => {
@@ -6904,13 +7041,7 @@ fn write_remote_vm_chunk(
         };
 
         if need_tlb_flush {
-            mm::flush_all_address_spaces();
-        }
-        if let Some((old_phys, old_frame)) = deferred_release {
-            let mut frame_alloc = FrameAllocator::new();
-            if matches!(PAGE_REF_COUNT.release(old_phys), CowPageRelease::Last) {
-                frame_alloc.deallocate_frame(old_frame);
-            }
+            cow_batch.record(step_root_phys, step_page_base, deferred_release);
         }
 
         match step {
@@ -6918,28 +7049,32 @@ fn write_remote_vm_chunk(
                 written += n;
             }
             StepRes::NeedsSwapIn(page_base, raw) => {
+                cow_batch.flush();
                 match crate::swap::swap_in_remote_page(target_arc, page_base, raw) {
                     Ok(_) => {}
                     Err(crate::swap::SwapInError::Retry) => {
                         if wait_should_abort(caller_pid) {
-                            return if written > 0 {
+                            loop_outcome = if written > 0 {
                                 Ok(written)
                             } else {
                                 Err(SyscallError::EINTR)
                             };
+                            break;
                         }
                         crate::force_reschedule();
                     }
                     Err(crate::swap::SwapInError::Fatal) => {
-                        return if written > 0 {
+                        loop_outcome = if written > 0 {
                             Ok(written)
                         } else {
                             Err(SyscallError::EFAULT)
                         };
+                        break;
                     }
                 }
             }
             StepRes::NeedsHugeSplit(page_base, mm_arc) => {
+                cow_batch.flush();
                 match super::memory::split_huge_pages_in_range_gen(
                     target_arc,
                     &mm_arc,
@@ -6950,35 +7085,41 @@ fn write_remote_vm_chunk(
                     Ok(()) => {}
                     Err(SyscallError::EAGAIN) => {
                         if wait_should_abort(caller_pid) {
-                            return if written > 0 {
+                            loop_outcome = if written > 0 {
                                 Ok(written)
                             } else {
                                 Err(SyscallError::EINTR)
                             };
+                            break;
                         }
                         crate::force_reschedule();
                     }
                     Err(err) => {
-                        return if written > 0 { Ok(written) } else { Err(err) };
+                        loop_outcome = if written > 0 { Ok(written) } else { Err(err) };
+                        break;
                     }
                 }
             }
             StepRes::Retry => {
+                cow_batch.flush();
                 if wait_should_abort(caller_pid) {
-                    return if written > 0 {
+                    loop_outcome = if written > 0 {
                         Ok(written)
                     } else {
                         Err(SyscallError::EINTR)
                     };
+                    break;
                 }
                 crate::force_reschedule();
             }
             StepRes::Err(e) => {
-                return if written > 0 { Ok(written) } else { Err(e) };
+                loop_outcome = if written > 0 { Ok(written) } else { Err(e) };
+                break;
             }
         }
+        loop_outcome = Ok(written);
     }
-    Ok(written)
+    loop_outcome
 }
 
 /// Copy `out.len()` bytes from `remote_addr` in `target_arc`'s verified address
@@ -7039,6 +7180,7 @@ pub(super) fn copy_to_process_vm(
         return Ok(());
     }
     let mut off = 0usize;
+    let mut cow_batch = RemoteCowFlushBatch::new();
     while off < src.len() {
         let addr = remote_addr.checked_add(off).ok_or(SyscallError::EFAULT)?;
         let n = write_remote_vm_chunk(
@@ -7054,12 +7196,14 @@ pub(super) fn copy_to_process_vm(
             user_ns,
             true,
             false,
+            &mut cow_batch,
         )?;
         if n == 0 {
             return Err(SyscallError::EFAULT);
         }
         off += n;
     }
+    cow_batch.flush();
     Ok(())
 }
 
@@ -7085,12 +7229,13 @@ where
 
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let caller_arc = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
-    let (caller_pid_ns, caller) = {
+    let (caller_pid_ns, caller_mm_ptr, caller) = {
         let p = caller_arc.lock();
         let pid_ns = crate::pid_namespace::owning_namespace(&p.pid_ns_chain)
             .unwrap_or_else(|| Arc::clone(&crate::pid_namespace::ROOT_PID_NAMESPACE));
         (
             pid_ns,
+            Arc::as_ptr(&p.mm) as usize,
             RemoteVmCaller::capture(&p, RemoteVmMode::RealCreds)?,
         )
     };
@@ -7108,6 +7253,7 @@ where
         lsm_check(&caller_ctx, &target_ctx)?;
     }
     let is_self = target_global_pid == caller_pid;
+    let same_address_space = is_self || caller_mm_ptr == snap.expected_mm_ptr;
 
     if local_iovs.is_empty() || remote_iovs.is_empty() {
         return Ok(0);
@@ -7119,6 +7265,7 @@ where
     let mut r_off = 0usize;
     let mut total = 0usize;
     let mut bounce = [0u8; 1024];
+    let mut cow_batch = RemoteCowFlushBatch::new();
 
     while l_idx < local_iovs.len() && r_idx < remote_iovs.len() {
         let (l_base, l_len) = local_iovs.as_slice()[l_idx];
@@ -7185,6 +7332,11 @@ where
                 break;
             }
         } else {
+            if same_address_space && cow_batch.has_pending() {
+                // Flush before reading our own address space in case a later
+                // local iovec overlaps a CoW-replaced page we just wrote.
+                cow_batch.flush();
+            }
             if crate::usercopy::copy_from_user_safe(&mut bounce[..chunk], l_addr as *const u8)
                 .is_err()
             {
@@ -7207,6 +7359,7 @@ where
                 &caller.user_ns,
                 is_self,
                 false,
+                &mut cow_batch,
             ) {
                 Ok(n) => n,
                 Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
@@ -7220,6 +7373,7 @@ where
         }
     }
 
+    cow_batch.flush();
     Ok(total)
 }
 
@@ -7499,6 +7653,7 @@ pub fn proc_mem_write(
         src.len(),
         false,
     );
+    let mut cow_batch = RemoteCowFlushBatch::new();
     match write_remote_vm_chunk(
         &target_arc,
         snap.expected_mm_ptr,
@@ -7512,8 +7667,12 @@ pub fn proc_mem_write(
         &caller_user_ns,
         is_self,
         true,
+        &mut cow_batch,
     ) {
-        Ok(n) => Ok(n),
+        Ok(n) => {
+            cow_batch.flush();
+            Ok(n)
+        }
         Err(SyscallError::ESRCH | SyscallError::EFAULT) => Err(SyscallError::EIO),
         Err(e) => Err(e),
     }
