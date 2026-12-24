@@ -1950,9 +1950,27 @@ fn serial_emit_impl(stream: SerialStream, chunk: &[u8], abort_on_panic: bool) ->
 
         let start = read_tsc();
         let id = stream.id(owner);
-        let async_mode = SERIAL_TX_IRQ_READY.load(Ordering::Acquire)
-            && !PANIC_CLAIM_STARTED.load(Ordering::Acquire)
-            && sync_sent == 0;
+        let tx_irq_ready = SERIAL_TX_IRQ_READY.load(Ordering::Acquire);
+        let panic_started = PANIC_CLAIM_STARTED.load(Ordering::Acquire);
+        if abort_on_panic && sync_sent > 0 && (tx_irq_ready || panic_started) {
+            // Non-blocking fallback had already written a synchronous prefix
+            // when async IRQ TX became active (or a panic claim started). Do
+            // not keep draining live async producers indefinitely: poison the
+            // open line if we left an unterminated prefix and drop the rest.
+            let incomplete_line = !chunk[..sync_sent].ends_with(b"\n");
+            if acquire_ring_lock_under_uart(owner) {
+                if incomplete_line {
+                    SERIAL_OPEN_LINE.store(TRUNCATED_OPEN_LINE, Ordering::Release);
+                }
+                SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
+            } else if incomplete_line {
+                SERIAL_OPEN_LINE.store(TRUNCATED_OPEN_LINE, Ordering::Release);
+            }
+            SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
+            irq_restore(irqs_enabled);
+            return chunk.len().saturating_sub(sync_sent);
+        }
+        let async_mode = tx_irq_ready && !panic_started && sync_sent == 0;
 
         if async_mode {
             // While this caller holds the active FIFO backpressure turn, no
@@ -2187,6 +2205,21 @@ fn serial_emit_impl(stream: SerialStream, chunk: &[u8], abort_on_panic: bool) ->
                 SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
                 SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
             } else {
+                // Another CPU started a panic claim while we held
+                // `SERIAL_UART_OWNER` and wrote to COM1. Publish the open-line
+                // state BEFORE releasing `SERIAL_UART_OWNER` so
+                // `claim_serial_for_panic` always observes an unterminated
+                // prefix and emits its separator newline.
+                if payload_written > 0 {
+                    let next_open = match chunk[..sync_sent].last() {
+                        Some(b'\n') => NO_OPEN_LINE,
+                        Some(_) => TRUNCATED_OPEN_LINE,
+                        None => NO_OPEN_LINE,
+                    };
+                    SERIAL_OPEN_LINE.store(next_open, Ordering::Release);
+                } else if need_nl && !newline_left {
+                    SERIAL_OPEN_LINE.store(NO_OPEN_LINE, Ordering::Release);
+                }
                 SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
                 irq_restore(irqs_enabled);
                 return if abort_on_panic {
