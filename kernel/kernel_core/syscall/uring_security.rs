@@ -21681,6 +21681,8 @@ mod uring_wave4_tests {
     #[test]
     fn kprobe_uprobe_tracepoint_ebpf_attachment_and_dispatch() {
         let _test_guard = crate::probes::HOSTED_PROBE_TEST_LOCK.lock();
+        // The uprobe handler looks up the current task of the shared CPU 0.
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
 
         // Build an ARRAY map (1 entry, u64 value) updated by attached eBPF programs.
         let mut init_entries = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);

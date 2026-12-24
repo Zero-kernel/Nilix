@@ -2064,6 +2064,26 @@ fn fork_prepare_child_state(
                 .map_err(|_| ForkError::MemoryAllocationFailed)?;
             child_files.copy_high_appraised_script_fds_from(&parent_files);
         }
+
+        // 克隆能力表（尊重 CLOFORK 标志），在仍持有 `parent_files` 的情况下完成
+        // (`FilesTable -> CapTable` 既定锁序)，避免兄弟线程在拷贝 FD 与克隆能力表之间
+        // 并发关闭 FD 并撤销对应槽位；并在共享能力表时将子进程引用计数对账为子进程
+        // 实际继承的 FD 数量 (#434 cap-2)。
+        let child_cap_counts = if parent.capability_table_is_shared() {
+            Some(
+                crate::process::build_cap_refcount_histogram(
+                    child_files.fd_table.values(),
+                    child_files.fd_table.len(),
+                )
+                .map_err(|_| ForkError::MemoryAllocationFailed)?,
+            )
+        } else {
+            None
+        };
+        drop(child_files);
+        parent
+            .try_populate_capability_table_for_fork(&child, child_cap_counts.as_deref())
+            .map_err(|_| ForkError::MemoryAllocationFailed)?;
     }
 
     // Inherit POSIX resource limits across fork (POSIX: child inherits
@@ -2086,64 +2106,6 @@ fn fork_prepare_child_state(
     // POSIX/Linux fork(2) inherits process group, session, and
     // controlling terminal; child starts with has_execed = false.
     child.thread_group.inherit_job_control(&parent.thread_group);
-
-    // 克隆能力表（尊重 CLOFORK 标志）
-    //
-    // clone_for_fork() 会过滤掉带有 CLOFORK 标志的能力条目，
-    // 并保持生成计数器的单调性以防止 wrap 攻击。
-    // Use fallible try_clone_for_fork to avoid OOM panic
-    //
-    // U.S3-SLICE-2 FIX: reconcile the child cap_table refcounts to match the
-    // child's ACTUAL fd count when the parent is a CLONE_THREAD thread sharing
-    // its cap_table Arc with siblings. CapSlot::clone copies refcounts VERBATIM
-    // (U.S3-A1), but fork's fd_table copy (loop above) copies ONLY the forking
-    // thread's fds, not sibling fds. So the child's cap refcounts include
-    // sibling-held references → over-count → child-local slot leak (TableFull
-    // DoS class, fail-safe: revoke-too-late, never premature). Reconciliation:
-    // COUNT the child's actual per-cap fd references and OVERWRITE each
-    // CapEntry.refcount to match. Safe under parent lock; child not visible yet.
-    // Reconcile only if parent's cap_table Arc::strong_count > 1 (shared).
-    // A non-shared parent (standalone process or the last survivor of a thread
-    // group) has cap refcounts that already equal its own fd count, so the
-    // verbatim copy is correct. Checking `> 1` avoids the O(fds × caps) scan
-    // on the common non-threaded fork path.
-    if parent.capability_table_is_shared() {
-        // Build a histogram: CapId → count of child fds carrying it.
-        // Allocate fallibly on the heap sized to the child's actual fd count
-        // rather than a `MAX_FD`-sized kernel-stack array (16 KiB at MAX_FD=1024).
-        let child_files = child.files.lock();
-        let mut child_cap_counts: alloc::vec::Vec<(cap::CapId, usize)> = alloc::vec::Vec::new();
-        child_cap_counts
-            .try_reserve_exact(child_files.fd_table.len())
-            .map_err(|_| ForkError::MemoryAllocationFailed)?;
-        for desc in child_files.fd_table.values() {
-            if let Some(cid) = desc.cap_id() {
-                child_cap_counts.push((cid, 1));
-            }
-        }
-        drop(child_files);
-        child_cap_counts.sort_unstable_by_key(|entry| entry.0);
-        let mut unique_len = 0usize;
-        for index in 0..child_cap_counts.len() {
-            let (cid, count) = child_cap_counts[index];
-            if unique_len != 0 && child_cap_counts[unique_len - 1].0 == cid {
-                child_cap_counts[unique_len - 1].1 = child_cap_counts[unique_len - 1]
-                    .1
-                    .checked_add(count)
-                    .ok_or(ForkError::MemoryAllocationFailed)?;
-            } else {
-                child_cap_counts[unique_len] = (cid, count);
-                unique_len += 1;
-            }
-        }
-        parent
-            .try_populate_capability_table_for_fork(&child, Some(&child_cap_counts[..unique_len]))
-            .map_err(|_| ForkError::MemoryAllocationFailed)?;
-    } else {
-        parent
-            .try_populate_capability_table_for_fork(&child, None)
-            .map_err(|_| ForkError::MemoryAllocationFailed)?;
-    }
 
     child.time_slice = parent.time_slice;
     child.cpu_time = 0;

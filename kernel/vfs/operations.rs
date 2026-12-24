@@ -7001,7 +7001,7 @@ impl Vfs {
         } else {
             FinalLink::Follow
         };
-        let check_file = |path: &ResolvedPath| {
+        let check_open = |path: &ResolvedPath, created: bool| {
             path.mount.clear_expire_mark();
             let stat = path.inode.open_stat()?;
             if flags.is_directory() && !stat.is_dir() {
@@ -7025,7 +7025,8 @@ impl Vfs {
             {
                 return Err(FsError::PermDenied);
             }
-            if !flags.is_path()
+            if !created
+                && !flags.is_path()
                 && !context.permits_dac_on_mount(
                     &path.mount,
                     &stat.dac,
@@ -7046,6 +7047,7 @@ impl Vfs {
             };
             Ok((stat, writer_guard))
         };
+        let check_file = |path: &ResolvedPath| check_open(path, false);
         let table = self.resolve_namespace_table(&context)?;
 
         // IMA resolves executable mapping identities from the pinned parent.
@@ -7311,240 +7313,35 @@ impl Vfs {
                 return Ok((fd, Some(stat_summary)));
             }
         }
+        const MAX_CREATE_RACE_RETRIES: usize = 4;
+        let mut prepared = prepared;
+        let mut reserved_extra = false;
+        let mut create_race_retries = 0usize;
         let (
-            plan,
-            static_no_symlink,
-            seq_before,
-            mut open_parent_dir,
-            mut landlock_allow_truncate,
-            pass1_touched_blocking,
-        ) = {
-            let mut locks = path::ViewLock::new_releasable(&table);
-            let seq = topology::sequence();
-            context.revalidate()?;
-            let base = match base_handle {
-                Some(h) => Some(h.resolved_path(locks.view())?),
-                None => None,
-            };
-            let (plan, stable, parent_dir) = path::resolve_at_tracked_with_parent_locks(
-                &context,
-                &mut locks,
-                base.as_ref(),
-                name,
-                resolve,
-                final_link,
-                flags.is_create(),
-                need_open_parent,
-            )?;
-            let allow_trunc = match &plan {
-                Resolution::Found(path) => {
-                    Self::landlock_check_path(
-                        &context,
-                        locks.view(),
-                        path,
-                        parent_dir.as_ref(),
-                        Self::landlock_open_access(flags, path.inode.is_dir()),
-                    )?;
-                    if flags.is_path() || path.inode.is_dir() {
-                        true
-                    } else {
-                        Self::landlock_check_path(
-                            &context,
-                            locks.view(),
-                            path,
-                            parent_dir.as_ref(),
-                            kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                        )
-                        .is_ok()
-                    }
-                }
-                Resolution::Missing { parent, .. } => {
-                    let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
-                        | Self::landlock_open_access(flags, false);
-                    Self::landlock_check_path(&context, locks.view(), parent, None, required)?;
-                    if flags.is_path() {
-                        true
-                    } else {
-                        Self::landlock_check_path(
-                            &context,
-                            locks.view(),
-                            parent,
-                            None,
-                            kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                        )
-                        .is_ok()
-                    }
-                }
-            };
-            let captured_parent = match &plan {
-                Resolution::Found(_) => parent_dir.map(|p| p.inode),
-                Resolution::Missing { parent, .. } => Some(Arc::clone(&parent.inode)),
-            };
-            let touched_blocking = locks.touched_blocking();
-            (
+            resolved,
+            created,
+            created_parent_info,
+            writer_guard,
+            open_parent_dir,
+            landlock_allow_truncate,
+            mut authorized_stat_summary,
+        ) = loop {
+            let (
                 plan,
-                stable,
-                seq,
-                captured_parent,
-                allow_trunc,
-                touched_blocking,
-            )
-        };
-        let mut authorized_mode = None;
-        let mut authorized_stat_summary: Option<(u64, u64, u32)> = None;
-        match &plan {
-            Resolution::Found(path) => {
-                path.mount.clear_expire_mark();
-                if flags.is_create() && flags.is_exclusive() {
-                    return Err(FsError::Exists);
-                }
-                let stat = path.inode.stat()?;
-                if flags.is_directory() && !stat.mode.is_dir() {
-                    return Err(FsError::NotDir);
-                }
-                if stat.mode.is_dir() && flags.is_writable() {
-                    return Err(FsError::IsDir);
-                }
-                if !flags.is_path()
-                    && (flags.is_writable() || flags.is_truncate())
-                    && path.mount.is_readonly()
-                    && !matches!(
-                        stat.mode.file_type,
-                        FileType::CharDevice
-                            | FileType::BlockDevice
-                            | FileType::Fifo
-                            | FileType::Socket
-                    )
-                {
-                    return Err(FsError::ReadOnly);
-                }
-                if !flags.is_path()
-                    && matches!(
-                        stat.mode.file_type,
-                        FileType::CharDevice | FileType::BlockDevice
-                    )
-                    && path.mount.is_nodev()
-                {
-                    return Err(FsError::PermDenied);
-                }
-                if !flags.is_path()
-                    && !context.permits_on_mount(
-                        &path.mount,
-                        &stat,
-                        flags.is_readable(),
-                        flags.is_writable(),
-                        false,
-                    )
-                {
-                    return Err(FsError::PermDenied);
-                }
-                authorize(&context, path, &stat)?;
-                authorized_mode = Some(stat.mode.to_raw());
-                authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
-            }
-            Resolution::Missing { parent, name } => {
-                parent.mount.clear_expire_mark();
-                if parent.mount.is_readonly() {
-                    return Err(FsError::ReadOnly);
-                }
-                let stat = parent.inode.stat()?;
-                if !context.permits_on_mount(&parent.mount, &stat, false, true, true) {
-                    return Err(FsError::PermDenied);
-                }
-                let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
-                lsm::hook_file_create(&context.subject, stat.ino, hash_path(name), mode.to_raw())
-                    .map_err(|_| FsError::PermDenied)?;
-            }
-        }
-        // Pre-allocate `SharedFileExtra` before either `O_CREAT` branch creates
-        // the directory entry, so `try_with_parent_dir` cannot fail with `NoMem`
-        // after externally visible inode creation (which would turn a retried
-        // `O_CREAT | O_EXCL` into `EEXIST`).
-        let prepared = if matches!(&plan, Resolution::Missing { .. }) {
-            prepared.try_reserve_extra()?
-        } else {
-            prepared
-        };
-        let (resolved, created, created_parent_info, writer_guard) = if let Resolution::Found(
-            expected,
-        ) = &plan
-        {
-            // Existing-file open performs zero topology mutation: revalidate
-            // under a shared `topology::read()` lock (releasing around any
-            // userspace-blocking FUSE RPC) instead of serializing all CPUs
-            // behind `topology::write()`.
-            let mut locks = path::ViewLock::new_releasable(&table);
-            context.revalidate()?;
-            if static_no_symlink
-                && base_handle.is_none()
-                && topology::sequence() == seq_before
-                && locks.view().epoch == expected.epoch
-            {
-                let (_, guard) = locks
-                    .with_released_if(expected.mount.fs.is_userspace_blocking(), || {
-                        check_file(expected)
-                    })?;
-                (expected.clone(), false, None, guard)
-            } else {
-                let base = match base_handle {
-                    Some(h) => Some(h.resolved_path(locks.view())?),
-                    None => None,
-                };
-                let (current, cur_parent) = path::resolve_at_with_parent_opt_locks(
-                    &context,
-                    &mut locks,
-                    base.as_ref(),
-                    name,
-                    resolve,
-                    final_link,
-                    false,
-                    need_open_parent,
-                )?;
-                match current {
-                    Resolution::Found(current) if expected.same(&current) => {
-                        Self::landlock_check_path(
-                            &context,
-                            locks.view(),
-                            &current,
-                            cur_parent.as_ref(),
-                            Self::landlock_open_access(flags, current.inode.is_dir()),
-                        )?;
-                        if !flags.is_path() && !current.inode.is_dir() {
-                            landlock_allow_truncate = Self::landlock_check_path(
-                                &context,
-                                locks.view(),
-                                &current,
-                                cur_parent.as_ref(),
-                                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                            )
-                            .is_ok();
-                        }
-                        if let Some(p) = cur_parent {
-                            open_parent_dir = Some(p.inode);
-                        }
-                        let (stat, guard) = locks
-                            .with_released_if(current.mount.fs.is_userspace_blocking(), || {
-                                check_file(&current)
-                            })?;
-                        if Some(stat.mode_raw()) != authorized_mode {
-                            return Err(FsError::Again);
-                        }
-                        authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode_raw()));
-                        (current, false, None, guard)
-                    }
-                    _ => return Err(FsError::Again),
-                }
-            }
-        } else if matches!(&plan, Resolution::Missing { parent, .. } if parent.mount.fs.is_userspace_blocking())
-        {
-            let (parent, create_name, view_epoch) = {
+                static_no_symlink,
+                seq_before,
+                mut open_parent_dir,
+                mut landlock_allow_truncate,
+                pass1_touched_blocking,
+            ) = {
                 let mut locks = path::ViewLock::new_releasable(&table);
+                let seq = topology::sequence();
                 context.revalidate()?;
                 let base = match base_handle {
                     Some(h) => Some(h.resolved_path(locks.view())?),
                     None => None,
                 };
-                let current = path::resolve_at_locks(
+                let (plan, stable, parent_dir) = path::resolve_at_tracked_with_parent_locks(
                     &context,
                     &mut locks,
                     base.as_ref(),
@@ -7552,7 +7349,356 @@ impl Vfs {
                     resolve,
                     final_link,
                     flags.is_create(),
+                    need_open_parent,
                 )?;
+                let allow_trunc = match &plan {
+                    Resolution::Found(path) => {
+                        Self::landlock_check_path(
+                            &context,
+                            locks.view(),
+                            path,
+                            parent_dir.as_ref(),
+                            Self::landlock_open_access(flags, path.inode.is_dir()),
+                        )?;
+                        if flags.is_path() || path.inode.is_dir() {
+                            true
+                        } else {
+                            Self::landlock_check_path(
+                                &context,
+                                locks.view(),
+                                path,
+                                parent_dir.as_ref(),
+                                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                            )
+                            .is_ok()
+                        }
+                    }
+                    Resolution::Missing { parent, .. } => {
+                        let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
+                            | Self::landlock_open_access(flags, false);
+                        Self::landlock_check_path(&context, locks.view(), parent, None, required)?;
+                        if flags.is_path() {
+                            true
+                        } else {
+                            Self::landlock_check_path(
+                                &context,
+                                locks.view(),
+                                parent,
+                                None,
+                                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                            )
+                            .is_ok()
+                        }
+                    }
+                };
+                let captured_parent = match &plan {
+                    Resolution::Found(_) => parent_dir.map(|p| p.inode),
+                    Resolution::Missing { parent, .. } => Some(Arc::clone(&parent.inode)),
+                };
+                let touched_blocking = locks.touched_blocking();
+                (
+                    plan,
+                    stable,
+                    seq,
+                    captured_parent,
+                    allow_trunc,
+                    touched_blocking,
+                )
+            };
+            let mut authorized_mode = None;
+            let mut authorized_stat_summary: Option<(u64, u64, u32)> = None;
+            match &plan {
+                Resolution::Found(path) => {
+                    path.mount.clear_expire_mark();
+                    if flags.is_create() && flags.is_exclusive() {
+                        return Err(FsError::Exists);
+                    }
+                    let stat = path.inode.stat()?;
+                    if flags.is_directory() && !stat.mode.is_dir() {
+                        return Err(FsError::NotDir);
+                    }
+                    if stat.mode.is_dir() && flags.is_writable() {
+                        return Err(FsError::IsDir);
+                    }
+                    if !flags.is_path()
+                        && (flags.is_writable() || flags.is_truncate())
+                        && path.mount.is_readonly()
+                        && !matches!(
+                            stat.mode.file_type,
+                            FileType::CharDevice
+                                | FileType::BlockDevice
+                                | FileType::Fifo
+                                | FileType::Socket
+                        )
+                    {
+                        return Err(FsError::ReadOnly);
+                    }
+                    if !flags.is_path()
+                        && matches!(
+                            stat.mode.file_type,
+                            FileType::CharDevice | FileType::BlockDevice
+                        )
+                        && path.mount.is_nodev()
+                    {
+                        return Err(FsError::PermDenied);
+                    }
+                    if !flags.is_path()
+                        && !context.permits_on_mount(
+                            &path.mount,
+                            &stat,
+                            flags.is_readable(),
+                            flags.is_writable(),
+                            false,
+                        )
+                    {
+                        return Err(FsError::PermDenied);
+                    }
+                    authorize(&context, path, &stat)?;
+                    authorized_mode = Some(stat.mode.to_raw());
+                    authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
+                }
+                Resolution::Missing { parent, name } => {
+                    parent.mount.clear_expire_mark();
+                    if parent.mount.is_readonly() {
+                        return Err(FsError::ReadOnly);
+                    }
+                    let stat = parent.inode.stat()?;
+                    if !context.permits_on_mount(&parent.mount, &stat, false, true, true) {
+                        return Err(FsError::PermDenied);
+                    }
+                    let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
+                    lsm::hook_file_create(
+                        &context.subject,
+                        stat.ino,
+                        hash_path(name),
+                        mode.to_raw(),
+                    )
+                    .map_err(|_| FsError::PermDenied)?;
+                }
+            }
+            // Pre-allocate `SharedFileExtra` before either `O_CREAT` branch creates
+            // the directory entry, so `try_with_parent_dir` cannot fail with `NoMem`
+            // after externally visible inode creation (which would turn a retried
+            // `O_CREAT | O_EXCL` into `EEXIST`).
+            if !reserved_extra && matches!(&plan, Resolution::Missing { .. }) {
+                prepared = prepared.try_reserve_extra()?;
+                reserved_extra = true;
+            }
+            let (resolved, created, created_parent_info, writer_guard) = if let Resolution::Found(
+                expected,
+            ) = &plan
+            {
+                // Existing-file open performs zero topology mutation: revalidate
+                // under a shared `topology::read()` lock (releasing around any
+                // userspace-blocking FUSE RPC) instead of serializing all CPUs
+                // behind `topology::write()`.
+                let mut locks = path::ViewLock::new_releasable(&table);
+                context.revalidate()?;
+                if static_no_symlink
+                    && base_handle.is_none()
+                    && topology::sequence() == seq_before
+                    && locks.view().epoch == expected.epoch
+                {
+                    let (_, guard) = locks
+                        .with_released_if(expected.mount.fs.is_userspace_blocking(), || {
+                            check_file(expected)
+                        })?;
+                    (expected.clone(), false, None, guard)
+                } else {
+                    let base = match base_handle {
+                        Some(h) => Some(h.resolved_path(locks.view())?),
+                        None => None,
+                    };
+                    let (current, cur_parent) = path::resolve_at_with_parent_opt_locks(
+                        &context,
+                        &mut locks,
+                        base.as_ref(),
+                        name,
+                        resolve,
+                        final_link,
+                        false,
+                        need_open_parent,
+                    )?;
+                    match current {
+                        Resolution::Found(current) if expected.same(&current) => {
+                            Self::landlock_check_path(
+                                &context,
+                                locks.view(),
+                                &current,
+                                cur_parent.as_ref(),
+                                Self::landlock_open_access(flags, current.inode.is_dir()),
+                            )?;
+                            if !flags.is_path() && !current.inode.is_dir() {
+                                landlock_allow_truncate = Self::landlock_check_path(
+                                    &context,
+                                    locks.view(),
+                                    &current,
+                                    cur_parent.as_ref(),
+                                    kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                                )
+                                .is_ok();
+                            }
+                            if let Some(p) = cur_parent {
+                                open_parent_dir = Some(p.inode);
+                            }
+                            let (stat, guard) = locks.with_released_if(
+                                current.mount.fs.is_userspace_blocking(),
+                                || check_file(&current),
+                            )?;
+                            if Some(stat.mode_raw()) != authorized_mode {
+                                return Err(FsError::Again);
+                            }
+                            authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode_raw()));
+                            (current, false, None, guard)
+                        }
+                        _ => return Err(FsError::Again),
+                    }
+                }
+            } else if matches!(&plan, Resolution::Missing { parent, .. } if parent.mount.fs.is_userspace_blocking())
+            {
+                let (parent, create_name, view_epoch) = {
+                    let mut locks = path::ViewLock::new_releasable(&table);
+                    context.revalidate()?;
+                    let base = match base_handle {
+                        Some(h) => Some(h.resolved_path(locks.view())?),
+                        None => None,
+                    };
+                    let current = path::resolve_at_locks(
+                        &context,
+                        &mut locks,
+                        base.as_ref(),
+                        name,
+                        resolve,
+                        final_link,
+                        flags.is_create(),
+                    )?;
+                    match (&plan, current) {
+                        (
+                            Resolution::Missing {
+                                parent: expected,
+                                name: expected_name,
+                            },
+                            Resolution::Missing { parent, name },
+                        ) if parent.same(expected) && name == *expected_name => {
+                            if parent.mount.is_readonly() {
+                                return Err(FsError::ReadOnly);
+                            }
+                            let parent_stat = locks.with_released_if(
+                                parent.mount.fs.is_userspace_blocking(),
+                                || parent.inode.stat(),
+                            )?;
+                            if !context.permits_on_mount(
+                                &parent.mount,
+                                &parent_stat,
+                                false,
+                                true,
+                                true,
+                            ) {
+                                return Err(FsError::PermDenied);
+                            }
+                            let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
+                                | Self::landlock_open_access(flags, false);
+                            Self::landlock_check_path(
+                                &context,
+                                locks.view(),
+                                &parent,
+                                None,
+                                required,
+                            )?;
+                            if !flags.is_path() {
+                                landlock_allow_truncate = Self::landlock_check_path(
+                                    &context,
+                                    locks.view(),
+                                    &parent,
+                                    None,
+                                    kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                                )
+                                .is_ok();
+                            }
+                            let epoch = locks.view().epoch;
+                            (parent, name, epoch)
+                        }
+                        (_, Resolution::Found(_)) if flags.is_exclusive() => {
+                            return Err(FsError::Exists);
+                        }
+                        (_, Resolution::Found(_))
+                            if create_race_retries < MAX_CREATE_RACE_RETRIES =>
+                        {
+                            create_race_retries += 1;
+                            continue;
+                        }
+                        _ => return Err(FsError::Again),
+                    }
+                };
+                open_parent_dir = Some(Arc::clone(&parent.inode));
+                let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
+                let parent_ino = parent.inode.ino();
+                let unlocked = topology::unlocked_for_userspace_fs();
+                let mutation = unlocked.try_create_context_on_mount(&context, &parent.mount)?;
+                let inode =
+                    match parent
+                        .mount
+                        .fs
+                        .create(&parent.inode, &create_name, mode, &mutation)
+                    {
+                        Ok(inode) => inode,
+                        Err(FsError::Exists) if !flags.is_exclusive() => {
+                            // FUSE_CREATE requests exclusivity internally. When a
+                            // competing creator wins the race, retry path resolution
+                            // and open the winning file through normal DAC/open checks
+                            // instead of exposing a spurious EAGAIN.
+                            if create_race_retries < MAX_CREATE_RACE_RETRIES {
+                                create_race_retries += 1;
+                                continue;
+                            }
+                            return Err(FsError::Again);
+                        }
+                        Err(other) => return Err(other),
+                    };
+                topology::notify_unlocked_mutation();
+                (
+                    ResolvedPath {
+                        mount: parent.mount,
+                        inode,
+                        epoch: view_epoch,
+                    },
+                    true,
+                    Some((parent_ino, create_name)),
+                    None,
+                )
+            } else {
+                let topology = topology::write_targeted();
+                let view = table.view.read();
+                context.revalidate()?;
+                let current = if pass1_touched_blocking {
+                    match &plan {
+                        Resolution::Missing { parent, name } => {
+                            let cur_parent = view.canonical_same_mount(parent)?;
+                            if cur_parent.mount.fs.lookup(&cur_parent.inode, name).is_ok() {
+                                return Err(FsError::Again);
+                            }
+                            Resolution::Missing {
+                                parent: cur_parent,
+                                name: name.clone(),
+                            }
+                        }
+                        _ => return Err(FsError::Again),
+                    }
+                } else {
+                    let base = match base_handle {
+                        Some(h) => Some(h.resolved_path(&view)?),
+                        None => None,
+                    };
+                    path::resolve_at(
+                        &context,
+                        &view,
+                        base.as_ref(),
+                        name,
+                        resolve,
+                        final_link,
+                        flags.is_create(),
+                    )?
+                };
                 match (&plan, current) {
                     (
                         Resolution::Missing {
@@ -7564,170 +7710,101 @@ impl Vfs {
                         if parent.mount.is_readonly() {
                             return Err(FsError::ReadOnly);
                         }
-                        let parent_stat = locks
-                            .with_released_if(parent.mount.fs.is_userspace_blocking(), || {
-                                parent.inode.stat()
-                            })?;
-                        if !context.permits_on_mount(&parent.mount, &parent_stat, false, true, true)
-                        {
+                        if !context.permits_on_mount(
+                            &parent.mount,
+                            &parent.inode.stat()?,
+                            false,
+                            true,
+                            true,
+                        ) {
                             return Err(FsError::PermDenied);
                         }
                         let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
                             | Self::landlock_open_access(flags, false);
-                        Self::landlock_check_path(&context, locks.view(), &parent, None, required)?;
+                        Self::landlock_check_path(&context, &view, &parent, None, required)?;
                         if !flags.is_path() {
                             landlock_allow_truncate = Self::landlock_check_path(
                                 &context,
-                                locks.view(),
+                                &view,
                                 &parent,
                                 None,
                                 kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
                             )
                             .is_ok();
                         }
-                        let epoch = locks.view().epoch;
-                        (parent, name, epoch)
+                        let mutation =
+                            topology.try_create_context_on_mount(&context, &parent.mount)?;
+                        open_parent_dir = Some(Arc::clone(&parent.inode));
+                        let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
+                        let parent_ino = parent.inode.ino();
+                        crate::cache::invalidate_for_create(&parent.mount.fs, parent_ino, &name);
+                        let inode =
+                            parent
+                                .mount
+                                .fs
+                                .create(&parent.inode, &name, mode, &mutation)?;
+                        crate::cache::on_inode_created(
+                            &parent.mount.fs,
+                            inode.ino(),
+                            inode.is_dir(),
+                        );
+                        (
+                            ResolvedPath {
+                                mount: parent.mount,
+                                inode,
+                                epoch: view.epoch,
+                            },
+                            true,
+                            Some((parent_ino, name)),
+                            None,
+                        )
+                    }
+                    (Resolution::Missing { .. }, Resolution::Found(found_path))
+                        if authorize_is_noop =>
+                    {
+                        // Another thread/process raced and created the file between
+                        // pass 1 and pass 2 (e.g. concurrent `creat()` in `stress-ng --fcntl`).
+                        // Enforce `O_EXCL`, validate permissions/landlock, and open the
+                        // existing inode directly instead of leaking spurious `EAGAIN`.
+                        if flags.is_exclusive() {
+                            return Err(FsError::Exists);
+                        }
+                        found_path.mount.clear_expire_mark();
+                        let (found_stat, guard) = check_file(&found_path)?;
+                        if !flags.is_path() {
+                            let required = Self::landlock_open_access(flags, found_stat.is_dir());
+                            Self::landlock_check_path(
+                                &context,
+                                &view,
+                                &found_path,
+                                None,
+                                required,
+                            )?;
+                            landlock_allow_truncate = Self::landlock_check_path(
+                                &context,
+                                &view,
+                                &found_path,
+                                None,
+                                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                            )
+                            .is_ok();
+                        }
+                        authorized_stat_summary =
+                            Some((found_stat.dev, found_stat.ino, found_stat.mode_raw()));
+                        (found_path, false, None, guard)
                     }
                     _ => return Err(FsError::Again),
                 }
             };
-            open_parent_dir = Some(Arc::clone(&parent.inode));
-            let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
-            let parent_ino = parent.inode.ino();
-            let unlocked = topology::unlocked_for_userspace_fs();
-            let mutation = unlocked.try_create_context_on_mount(&context, &parent.mount)?;
-            let inode = parent
-                .mount
-                .fs
-                .create(&parent.inode, &create_name, mode, &mutation)?;
-            topology::notify_unlocked_mutation();
-            (
-                ResolvedPath {
-                    mount: parent.mount,
-                    inode,
-                    epoch: view_epoch,
-                },
-                true,
-                Some((parent_ino, create_name)),
-                None,
-            )
-        } else {
-            let topology = topology::write_targeted();
-            let view = table.view.read();
-            context.revalidate()?;
-            let current = if pass1_touched_blocking {
-                match &plan {
-                    Resolution::Missing { parent, name } => {
-                        let cur_parent = view.canonical_same_mount(parent)?;
-                        if cur_parent.mount.fs.lookup(&cur_parent.inode, name).is_ok() {
-                            return Err(FsError::Again);
-                        }
-                        Resolution::Missing {
-                            parent: cur_parent,
-                            name: name.clone(),
-                        }
-                    }
-                    _ => return Err(FsError::Again),
-                }
-            } else {
-                let base = match base_handle {
-                    Some(h) => Some(h.resolved_path(&view)?),
-                    None => None,
-                };
-                path::resolve_at(
-                    &context,
-                    &view,
-                    base.as_ref(),
-                    name,
-                    resolve,
-                    final_link,
-                    flags.is_create(),
-                )?
-            };
-            match (&plan, current) {
-                (
-                    Resolution::Missing {
-                        parent: expected,
-                        name: expected_name,
-                    },
-                    Resolution::Missing { parent, name },
-                ) if parent.same(expected) && name == *expected_name => {
-                    if parent.mount.is_readonly() {
-                        return Err(FsError::ReadOnly);
-                    }
-                    if !context.permits_on_mount(
-                        &parent.mount,
-                        &parent.inode.stat()?,
-                        false,
-                        true,
-                        true,
-                    ) {
-                        return Err(FsError::PermDenied);
-                    }
-                    let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
-                        | Self::landlock_open_access(flags, false);
-                    Self::landlock_check_path(&context, &view, &parent, None, required)?;
-                    if !flags.is_path() {
-                        landlock_allow_truncate = Self::landlock_check_path(
-                            &context,
-                            &view,
-                            &parent,
-                            None,
-                            kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                        )
-                        .is_ok();
-                    }
-                    let mutation = topology.try_create_context_on_mount(&context, &parent.mount)?;
-                    open_parent_dir = Some(Arc::clone(&parent.inode));
-                    let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
-                    let parent_ino = parent.inode.ino();
-                    crate::cache::invalidate_for_create(&parent.mount.fs, parent_ino, &name);
-                    let inode = parent
-                        .mount
-                        .fs
-                        .create(&parent.inode, &name, mode, &mutation)?;
-                    crate::cache::on_inode_created(&parent.mount.fs, inode.ino(), inode.is_dir());
-                    (
-                        ResolvedPath {
-                            mount: parent.mount,
-                            inode,
-                            epoch: view.epoch,
-                        },
-                        true,
-                        Some((parent_ino, name)),
-                        None,
-                    )
-                }
-                (Resolution::Missing { .. }, Resolution::Found(found_path))
-                    if authorize_is_noop =>
-                {
-                    // Another thread/process raced and created the file between
-                    // pass 1 and pass 2 (e.g. concurrent `creat()` in `stress-ng --fcntl`).
-                    // Enforce `O_EXCL`, validate permissions/landlock, and open the
-                    // existing inode directly instead of leaking spurious `EAGAIN`.
-                    if flags.is_exclusive() {
-                        return Err(FsError::Exists);
-                    }
-                    found_path.mount.clear_expire_mark();
-                    let (found_stat, guard) = check_file(&found_path)?;
-                    if !flags.is_path() {
-                        let required = Self::landlock_open_access(flags, found_stat.is_dir());
-                        Self::landlock_check_path(&context, &view, &found_path, None, required)?;
-                        landlock_allow_truncate = Self::landlock_check_path(
-                            &context,
-                            &view,
-                            &found_path,
-                            None,
-                            kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                        )
-                        .is_ok();
-                    }
-                    authorized_stat_summary =
-                        Some((found_stat.dev, found_stat.ino, found_stat.mode_raw()));
-                    (found_path, false, None, guard)
-                }
-                _ => return Err(FsError::Again),
-            }
+            break (
+                resolved,
+                created,
+                created_parent_info,
+                writer_guard,
+                open_parent_dir,
+                landlock_allow_truncate,
+                authorized_stat_summary,
+            );
         };
         let mut writer_guard = writer_guard;
         if created {
@@ -7736,22 +7813,13 @@ impl Vfs {
             if flags.is_directory() && !stat.mode.is_dir() {
                 return Err(FsError::NotDir);
             }
-            if stat.mode.is_dir() && flags.is_writable() {
-                return Err(FsError::IsDir);
+            // #464 vfs-core-12: the parent authorized creation. The new mode
+            // governs subsequent opens, even when it is 0000. Only a freshly
+            // created regular file qualifies, never an O_CREAT lookup hit.
+            if !stat.mode.is_file() {
+                return Err(FsError::Io);
             }
-            if !flags.is_path()
-                && !context.permits_on_mount(
-                    &resolved.mount,
-                    &stat,
-                    flags.is_readable(),
-                    flags.is_writable(),
-                    false,
-                )
-            {
-                return Err(FsError::PermDenied);
-            }
-            // Creation selected this real inode. Its open hook executes with no
-            // topology/filesystem lock, then identity is checked before opening.
+            // Run the open hook unlocked and revalidate its target before use.
             authorize(&context, &resolved, &stat)?;
             let mut locks = path::ViewLock::new_releasable(&table);
             context.revalidate()?;
@@ -7769,11 +7837,14 @@ impl Vfs {
                 false,
             )?
             .found()?;
+            if !current.same(&resolved) {
+                return Err(FsError::Again);
+            }
             let (cur_stat, guard) = locks
                 .with_released_if(current.mount.fs.is_userspace_blocking(), || {
-                    check_file(&current)
+                    check_open(&current, created)
                 })?;
-            if !current.same(&resolved) || cur_stat.mode_raw() != stat.mode.to_raw() {
+            if cur_stat.mode_raw() != stat.mode.to_raw() {
                 return Err(FsError::Again);
             }
             writer_guard = guard;
@@ -7799,6 +7870,13 @@ impl Vfs {
             .with_landlock_allow_truncate(landlock_allow_truncate)
             .try_with_parent_dir(open_parent_dir)?
             .try_with_parent_leaf(open_leaf)?;
+        // The new file started empty. Do not recheck its mode in finish_open
+        // or truncate data written since creation. Policy saw the original flags.
+        let flags = if created {
+            OpenFlags::new(flags.0 & !OpenFlags::O_TRUNC)
+        } else {
+            flags
+        };
         let need_open_context = (flags.is_truncate() && flags.is_writable())
             || resolved
                 .inode
@@ -17539,6 +17617,213 @@ mod tests {
         assert_eq!(
             (absolute.inode.fs_id(), absolute.inode.ino()),
             (replacement.fs_id(), replacement.ino())
+        );
+    }
+
+    #[test]
+    fn create_mode_applies_to_later_opens_and_preserves_open_authorization() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        vfs.create_trusted("/work", FileMode::directory(0o777))
+            .unwrap();
+        let user = || {
+            let mut ctx = context_at(&vfs, "/", "/work", 1000);
+            ctx.umask = 0;
+            ctx
+        };
+        let create = OpenFlags::O_CREAT | OpenFlags::O_RDWR;
+        let open = |name: &str, flags| {
+            vfs.open_with_resolve_using(
+                name,
+                OpenFlags::new(flags),
+                0o666,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                user(),
+            )
+        };
+        for (name, mode, extra) in [
+            ("readonly", 0o444, 0),
+            ("exclusive", 0o444, OpenFlags::O_EXCL),
+            ("private", 0, OpenFlags::O_TRUNC),
+        ] {
+            let mut checked = false;
+            let file = vfs
+                .open_authorized(
+                    name,
+                    OpenFlags::new(create | extra),
+                    mode,
+                    ResolveFlags::empty(),
+                    PreparedFileHandle::try_new,
+                    user(),
+                    |_, _, st| {
+                        checked = true;
+                        assert_eq!(st.uid, 1000);
+                        assert_eq!(st.mode.perm & 0o777, mode);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(checked);
+            let inode = lookup(&vfs, name, &user()).unwrap().inode;
+            // A write after creation must survive the delayed open finalizer.
+            inode.write_at(0, b"seed").unwrap();
+            finish_open(file.as_ref()).unwrap();
+            assert_eq!(inode.stat().unwrap().size, 4);
+            let handle = file.as_any().downcast_ref::<FileHandle>().unwrap();
+            assert_eq!(handle.write(b"ok").unwrap(), 2);
+            drop(file);
+            for flags in [
+                create,
+                OpenFlags::O_WRONLY,
+                OpenFlags::O_WRONLY | OpenFlags::O_TRUNC,
+            ] {
+                assert_eq!(open(name, flags).err(), Some(FsError::PermDenied));
+            }
+            assert_eq!(inode.stat().unwrap().size, 4);
+            assert_eq!(
+                open(name, create | OpenFlags::O_EXCL).err(),
+                Some(FsError::Exists)
+            );
+        }
+
+        // O_CREAT on an existing writable file still honors O_TRUNC.
+        let existing = open("existing", create).unwrap();
+        finish_open(existing.as_ref()).unwrap();
+        let inode = lookup(&vfs, "existing", &user()).unwrap().inode;
+        inode.write_at(0, b"old").unwrap();
+        let reopen = open("existing", create | OpenFlags::O_TRUNC).unwrap();
+        assert_eq!(inode.stat().unwrap().size, 3);
+        finish_open(reopen.as_ref()).unwrap();
+        assert_eq!(inode.stat().unwrap().size, 0);
+
+        let mut checked = false;
+        let denied = vfs.open_authorized(
+            "restricted",
+            OpenFlags::new(create),
+            0,
+            ResolveFlags::empty(),
+            PreparedFileHandle::try_new,
+            user(),
+            |_, _, _| {
+                checked = true;
+                Err(FsError::PermDenied)
+            },
+        );
+        assert!(checked && matches!(denied, Err(FsError::PermDenied)));
+
+        // A replacement cannot inherit the original creator's authorization.
+        let stale = vfs.open_authorized(
+            "racing",
+            OpenFlags::new(create),
+            0o444,
+            ResolveFlags::empty(),
+            PreparedFileHandle::try_new,
+            user(),
+            |_, _, _| {
+                vfs.rename_trusted("/work/racing", "/work/old", false)?;
+                vfs.create_trusted("/work/racing", FileMode::regular(0o444))?;
+                Ok(())
+            },
+        );
+        assert!(matches!(stale, Err(FsError::Again)));
+
+        // A userspace-blocking (FUSE) create race returning Exists on a
+        // non-exclusive O_CREAT must retry and apply normal DAC checks to the
+        // winning inode instead of leaking spurious EAGAIN.
+        struct BlockingRaceFs {
+            inner: Arc<crate::ramfs::RamFs>,
+            winner_mode: core::sync::atomic::AtomicU16,
+        }
+        impl FileSystem for BlockingRaceFs {
+            fn fs_id(&self) -> u64 {
+                self.inner.fs_id()
+            }
+            fn fs_type(&self) -> &'static str {
+                "fuse_race_test"
+            }
+            fn is_userspace_blocking(&self) -> bool {
+                true
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                self.inner.root_inode()
+            }
+            fn lookup(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                self.inner.lookup(parent, name)
+            }
+            fn create(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+                _mode: FileMode,
+                _ctx: &crate::topology::MutationContext<'_>,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                let winner_perm = self.winner_mode.load(core::sync::atomic::Ordering::Acquire);
+                let write_guard = crate::topology::write();
+                let winner_ctx = write_guard.setup(0, 0);
+                let _ =
+                    self.inner
+                        .create(parent, name, FileMode::regular(winner_perm), &winner_ctx)?;
+                Err(FsError::Exists)
+            }
+        }
+        let race_inner = crate::ramfs::RamFs::try_new_tmpfs_with_root_attrs(0o777, 0, 0).unwrap();
+        let race_fs = Arc::try_new(BlockingRaceFs {
+            inner: race_inner,
+            winner_mode: core::sync::atomic::AtomicU16::new(0o644),
+        })
+        .unwrap();
+        vfs.create_trusted("/fuse_race", FileMode::directory(0o777))
+            .unwrap();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/fuse_race", race_fs.clone())
+            .unwrap();
+
+        let race_ok = vfs
+            .open_with_resolve_using(
+                "/fuse_race/ok",
+                OpenFlags::new(OpenFlags::O_CREAT | OpenFlags::O_RDONLY),
+                0o600,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                user(),
+            )
+            .unwrap();
+        drop(race_ok);
+
+        race_fs
+            .winner_mode
+            .store(0o000, core::sync::atomic::Ordering::Release);
+        assert_eq!(
+            vfs.open_with_resolve_using(
+                "/fuse_race/denied",
+                OpenFlags::new(OpenFlags::O_CREAT | OpenFlags::O_RDWR),
+                0o600,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                user(),
+            )
+            .err(),
+            Some(FsError::PermDenied)
+        );
+
+        race_fs
+            .winner_mode
+            .store(0o644, core::sync::atomic::Ordering::Release);
+        assert_eq!(
+            vfs.open_with_resolve_using(
+                "/fuse_race/excl",
+                OpenFlags::new(OpenFlags::O_CREAT | OpenFlags::O_EXCL | OpenFlags::O_RDWR),
+                0o600,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                user(),
+            )
+            .err(),
+            Some(FsError::Exists)
         );
     }
 
