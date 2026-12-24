@@ -1245,6 +1245,19 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Nonzero for fallback descriptors that need a single `write_file` call
+    /// for short vectored writes. Called under the process lock, without I/O.
+    fn atomic_write_limit(&self) -> usize {
+        0
+    }
+
+    /// Non-atomic write variant for vectored writes whose total length exceeds
+    /// [`Self::atomic_write_limit`], so individual chunks preserve partial-progress
+    /// semantics instead of re-applying `PIPE_BUF` atomicity per iovec.
+    fn write_file_nonatomic(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        self.write_file(data)
+    }
+
     /// Return `true` when this descriptor implements [`Self::write_file`].
     /// Callers skip allocating/copying a staging buffer when `false` (routing
     /// descriptors such as `eventfd` directly to `sys_write` without touching
@@ -12990,6 +13003,35 @@ impl Process {
         }
         let table = Arc::try_new(table).map_err(|_| ())?;
         Ok(CapabilityTableInheritance { table })
+    }
+
+    /// Clone this process's capability table for a non-`CLONE_THREAD` `clone()` /
+    /// `vfork()` while the caller already holds `parent_files` (`FilesTable ->
+    /// CapTable` lock order). When `self.capability_table_is_shared()` is true,
+    /// reconciles every cloned fd-backed capability's refcount to the exact
+    /// descriptor histogram inherited by the child (#434 cap-2).
+    pub(crate) fn clone_capability_table_for_non_thread_clone(
+        &self,
+        fd_snapshot: &[(i32, FileDescriptor, bool)],
+        share_files: bool,
+        parent_files: &FdState,
+    ) -> Result<CapabilityTableInheritance, ()> {
+        if self.capability_table_is_shared() {
+            let counts = if share_files {
+                build_cap_refcount_histogram(
+                    parent_files.fd_table.values(),
+                    parent_files.fd_table.len(),
+                )?
+            } else {
+                build_cap_refcount_histogram(
+                    fd_snapshot.iter().map(|(_, desc, _)| desc),
+                    fd_snapshot.len(),
+                )?
+            };
+            self.try_clone_capability_table_for_fork(Some(&counts))
+        } else {
+            self.try_clone_capability_table_for_fork(None)
+        }
     }
 
     /// Populate an unpublished child's already-allocated empty `CapTable`
@@ -36218,5 +36260,309 @@ mod process_hotpath_tests {
         assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 1);
         let _ = files.remove_fd_fast(fd0, &cap_table).expect("close fd 0");
         assert_eq!(cap_table.len(), initial_len);
+    }
+}
+
+/// Build a sorted, deduplicated `(CapId, fd_count)` histogram from an iterator
+/// of file descriptors using fallible heap reservation.
+///
+/// Shared by both `fork()` (`fork.rs`) and non-`CLONE_THREAD` `clone()` /
+/// `vfork()` (`syscall/proc.rs`) when reconciling a child's cloned `CapTable`
+/// refcounts against the exact descriptors the child inherits (#434 cap-2).
+pub(crate) fn build_cap_refcount_histogram<'a>(
+    fds: impl Iterator<Item = &'a FileDescriptor>,
+    capacity: usize,
+) -> Result<alloc::vec::Vec<(cap::CapId, usize)>, ()> {
+    let mut counts: alloc::vec::Vec<(cap::CapId, usize)> = alloc::vec::Vec::new();
+    counts.try_reserve_exact(capacity).map_err(|_| ())?;
+    for desc in fds {
+        if let Some(cid) = desc.cap_id() {
+            counts.push((cid, 1));
+        }
+    }
+    counts.sort_unstable_by_key(|entry| entry.0);
+    let mut unique_len = 0usize;
+    for index in 0..counts.len() {
+        let (cid, count) = counts[index];
+        if unique_len != 0 && counts[unique_len - 1].0 == cid {
+            counts[unique_len - 1].1 = counts[unique_len - 1].1.checked_add(count).ok_or(())?;
+        } else {
+            counts[unique_len] = (cid, count);
+            unique_len += 1;
+        }
+    }
+    counts.truncate(unique_len);
+    Ok(counts)
+}
+
+#[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+mod cap_clone_reconcile_tests {
+    extern crate std;
+
+    use super::*;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc as StdArc, Barrier};
+    use std::thread;
+
+    #[derive(Clone, Copy)]
+    struct MockCapFile {
+        cap_id: cap::CapId,
+    }
+
+    impl FileOps for MockCapFile {
+        fn clone_box(&self) -> Result<FileDescriptor, ()> {
+            FileDescriptor::try_new(*self, HeapClass::CoreProcess)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn type_name(&self) -> &'static str {
+            "MockCapFile"
+        }
+
+        fn cap_id(&self) -> Option<cap::CapId> {
+            Some(self.cap_id)
+        }
+    }
+
+    #[test]
+    fn clone_vm_reconciles_shared_cap_table_refcounts_to_child_fds() {
+        mm::publish_heap_budgets();
+        let fixture = child_creation_test_support::Fixture::new();
+        let parent = &fixture.parent;
+
+        // Share parent's cap_table with a simulated sibling thread so
+        // `capability_table_is_shared()` is true (refcount includes sibling fds).
+        let sibling_cap_share = parent.lock().share_capability_table();
+        assert!(parent.lock().capability_table_is_shared());
+
+        // Allocate two fd-backed socket capabilities in the shared table:
+        // - `shared_cap`: refcount = 3 (1 fd in parent + 2 fds in sibling)
+        // - `sibling_only_cap`: refcount = 1 (0 fds in parent, 1 fd in sibling)
+        let shared_cap = parent
+            .lock()
+            .cap_table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::Socket(cap::Socket::new(7001, 0)),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+            ))
+            .expect("allocate shared_cap");
+        parent
+            .lock()
+            .cap_table
+            .increment_refcount(shared_cap)
+            .expect("bump shared_cap to 2");
+        parent
+            .lock()
+            .cap_table
+            .increment_refcount(shared_cap)
+            .expect("bump shared_cap to 3");
+        assert_eq!(
+            parent
+                .lock()
+                .capability_lookup(shared_cap)
+                .unwrap()
+                .refcount(),
+            3
+        );
+
+        let sibling_only_cap = parent
+            .lock()
+            .cap_table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::Socket(cap::Socket::new(7002, 0)),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+            ))
+            .expect("allocate sibling_only_cap");
+
+        // Install only ONE fd carrying `shared_cap` in parent's fd_table.
+        {
+            let p = parent.lock();
+            let mut files = p.files.lock();
+            files.fd_table.ensure_capacity_for(1).unwrap();
+            let desc =
+                FileDescriptor::try_new(MockCapFile { cap_id: shared_cap }, HeapClass::CoreProcess)
+                    .unwrap();
+            files.fd_table.insert_unique_reserved(10, desc).unwrap();
+        }
+
+        // Run the non-thread CLONE_VM snapshot + cap-table clone path under
+        // one `FilesTable -> CapTable` lock hold.
+        let child_cap_inheritance = {
+            let p = parent.lock();
+            let files = p.files.lock();
+            let mut fd_snapshot = alloc::vec::Vec::new();
+            for (&fd, desc) in files.fd_table.iter() {
+                fd_snapshot.push((fd, desc.try_clone_box().unwrap(), false));
+            }
+            p.clone_capability_table_for_non_thread_clone(&fd_snapshot, false, &files)
+                .expect("reconciled cap clone")
+        };
+
+        // Child's private table must have `shared_cap` reconciled to 1 (not 3)
+        // and orphan `sibling_only_cap` revoked.
+        assert_eq!(
+            child_cap_inheritance
+                .table
+                .lookup(shared_cap)
+                .expect("shared_cap present in child")
+                .refcount(),
+            1,
+            "child cap refcount must match the 1 inherited child fd, not shared refcount 3"
+        );
+        assert!(
+            child_cap_inheritance
+                .table
+                .lookup(sibling_only_cap)
+                .is_err(),
+            "orphan sibling-only capability must be revoked from child's cloned table"
+        );
+
+        // Closing the child's single fd must immediately free the slot.
+        assert!(
+            child_cap_inheritance
+                .table
+                .decrement_refcount_or_revoke(shared_cap)
+                .unwrap()
+                .is_some(),
+            "closing child's sole fd must revoke the slot immediately"
+        );
+        assert!(child_cap_inheritance.table.lookup(shared_cap).is_err());
+
+        // Parent/sibling shared table remains intact.
+        assert_eq!(
+            parent
+                .lock()
+                .capability_lookup(shared_cap)
+                .unwrap()
+                .refcount(),
+            3
+        );
+        assert_eq!(
+            parent
+                .lock()
+                .capability_lookup(sibling_only_cap)
+                .unwrap()
+                .refcount(),
+            1
+        );
+        drop(sibling_cap_share);
+    }
+
+    #[test]
+    fn clone_vm_concurrent_dup_close_preserves_exact_child_cap_refcount() {
+        mm::publish_heap_budgets();
+        let fixture = child_creation_test_support::Fixture::new();
+        let parent = Arc::clone(&fixture.parent);
+
+        // Simulate a sibling thread sharing both `FilesTable` and `CapTable`.
+        let shared_files = Arc::clone(&parent.lock().files);
+        let shared_cap_table = parent.lock().share_capability_table();
+        let sock_cap = shared_cap_table
+            .table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::Socket(cap::Socket::new(7100, 0)),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+            ))
+            .expect("allocate sock_cap");
+        {
+            let mut files = shared_files.lock();
+            files.fd_table.ensure_capacity_for(2).unwrap();
+            let desc =
+                FileDescriptor::try_new(MockCapFile { cap_id: sock_cap }, HeapClass::CoreProcess)
+                    .unwrap();
+            files.fd_table.insert_unique_reserved(10, desc).unwrap();
+        }
+
+        let stop = StdArc::new(AtomicBool::new(false));
+        let barrier = StdArc::new(Barrier::new(2));
+
+        let files_mutator = Arc::clone(&shared_files);
+        let cap_mutator = Arc::clone(&shared_cap_table.table);
+        let stop_mutator = StdArc::clone(&stop);
+        let barrier_mutator = StdArc::clone(&barrier);
+        let mutator = thread::spawn(move || {
+            barrier_mutator.wait();
+            while !stop_mutator.load(Ordering::Acquire) {
+                // Dup fd 10 -> fd 11 and bump refcount under FilesTable lock.
+                {
+                    let mut files = files_mutator.lock();
+                    if !files.fd_table.contains_key(&11) {
+                        cap_mutator.increment_refcount(sock_cap).unwrap();
+                        let dup_desc = FileDescriptor::try_new(
+                            MockCapFile { cap_id: sock_cap },
+                            HeapClass::CoreProcess,
+                        )
+                        .unwrap();
+                        files.fd_table.insert_unique_reserved(11, dup_desc).unwrap();
+                    }
+                }
+                thread::yield_now();
+                // Close fd 11 and decrement refcount under FilesTable lock.
+                {
+                    let mut files = files_mutator.lock();
+                    if files.fd_table.remove(&11).is_some() {
+                        let revoked = cap_mutator
+                            .decrement_refcount_or_revoke(sock_cap)
+                            .unwrap()
+                            .is_some();
+                        assert!(!revoked, "fd 10 still holds sock_cap");
+                    }
+                }
+                thread::yield_now();
+            }
+        });
+
+        barrier.wait();
+        for _ in 0..200 {
+            let (fd_snapshot, child_cap) = {
+                let p = parent.lock();
+                let files = p.files.lock();
+                let mut snap = alloc::vec::Vec::new();
+                for (&fd, desc) in files.fd_table.iter() {
+                    snap.push((fd, desc.try_clone_box().unwrap(), false));
+                }
+                let cloned = p
+                    .clone_capability_table_for_non_thread_clone(&snap, false, &files)
+                    .expect("reconciled cap clone");
+                (snap, cloned)
+            };
+
+            let expected_count = fd_snapshot
+                .iter()
+                .filter(|(_, d, _)| d.cap_id() == Some(sock_cap))
+                .count();
+            assert!(expected_count == 1 || expected_count == 2);
+            assert_eq!(
+                child_cap
+                    .table
+                    .lookup(sock_cap)
+                    .expect("sock_cap must exist in child")
+                    .refcount(),
+                expected_count,
+                "child refcount must equal exact snapshotted fd count under concurrent dup/close"
+            );
+            // Simulate child closing all inherited copies of `sock_cap`:
+            // if 2 copies, closing 1 must keep it alive and closing the 2nd must revoke it.
+            for idx in 0..expected_count {
+                let revoked = child_cap
+                    .table
+                    .decrement_refcount_or_revoke(sock_cap)
+                    .unwrap()
+                    .is_some();
+                assert_eq!(revoked, idx + 1 == expected_count);
+            }
+            assert!(child_cap.table.lookup(sock_cap).is_err());
+        }
+
+        stop.store(true, Ordering::Release);
+        mutator.join().expect("join mutator");
+        drop(shared_cap_table);
     }
 }

@@ -278,12 +278,29 @@ static KERNEL_OPS: Once<&'static dyn KernelOps> = Once::new();
 // Build-time provisioned ECDSA P-256 trust root keys and kernel build ID.
 include!(concat!(env!("OUT_DIR"), "/trusted_p256_keys.rs"));
 
-/// Live patching is enabled automatically once production P-256 trust keys are
-/// provisioned at build time (`NILIX_LIVEPATCH_PUBKEYS_FILE`) and kernel hooks
-/// are registered via [`init`]. Unprovisioned builds stay strictly fail-closed.
-pub const SUPPORTED: bool = PROVISIONED_TRUST_KEYS;
+const fn build_id_is_non_zero(id: &[u8; 32]) -> bool {
+    let mut i = 0;
+    while i < id.len() {
+        if id[i] != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const _: () = assert!(
+    !PROVISIONED_TRUST_KEYS || build_id_is_non_zero(&KERNEL_BUILD_ID),
+    "livepatch: PROVISIONED_TRUST_KEYS requires a non-zero KERNEL_BUILD_ID"
+);
+
+/// Live patching is enabled automatically once production P-256 trust keys AND
+/// a non-zero kernel build ID are provisioned at build time
+/// (`NILIX_LIVEPATCH_PUBKEYS_FILE` + `NILIX_LIVEPATCH_BUILD_ID`) and kernel
+/// hooks are registered via [`init`]. Unprovisioned builds stay strictly fail-closed.
+pub const SUPPORTED: bool = PROVISIONED_TRUST_KEYS && build_id_is_non_zero(&KERNEL_BUILD_ID);
 pub const UNSUPPORTED_REASON: &str =
-    "production P-256 trust keys are not provisioned (set NILIX_LIVEPATCH_PUBKEYS_FILE at build time)";
+    "production P-256 trust keys and build ID are not provisioned (set NILIX_LIVEPATCH_PUBKEYS_FILE and NILIX_LIVEPATCH_BUILD_ID at build time)";
 
 /// Number of non-zero trusted P-256 public keys embedded in `.rodata`.
 pub fn trusted_key_count() -> usize {
@@ -295,7 +312,7 @@ pub fn trusted_key_count() -> usize {
 
 /// Initialize the livepatch module and install kernel hooks.
 pub fn init(ops: &'static dyn KernelOps) -> Result<(), Errno> {
-    if !SUPPORTED || has_placeholder_keys() {
+    if !SUPPORTED || has_placeholder_keys() || !build_id_is_non_zero(&KERNEL_BUILD_ID) {
         return Err(Errno::ENOSYS);
     }
     if !ecdsa_p256::run_kat_if_needed() {
@@ -1620,17 +1637,17 @@ fn validate_build_and_epoch(
     expected_build_id: &[u8; 32],
     min_epoch: u64,
 ) -> Result<(), Errno> {
-    let kernel_has_build_id = !expected_build_id.iter().all(|&b| b == 0);
-    if !hdr.is_v3 {
-        // Prevent downgrading from build-bound or epoch-enforced kernels via legacy ZLP2.
-        if kernel_has_build_id || min_epoch > 0 {
-            return Err(Errno::EINVAL);
-        }
-        return Ok(());
+    // Fail closed: livepatch targets raw kernel text offsets/addresses, so
+    // every loaded patch must be a ZLP3 image bound to a non-zero build ID
+    // matching this exact kernel image. All-zero never means "skip check".
+    if !build_id_is_non_zero(expected_build_id) {
+        return Err(Errno::EINVAL);
     }
-    let patch_has_build_id = !hdr.kernel_build_id.iter().all(|&b| b == 0);
-    if (kernel_has_build_id || patch_has_build_id)
-        && !ct_eq(&hdr.kernel_build_id, expected_build_id)
+    if !hdr.is_v3 {
+        return Err(Errno::EINVAL);
+    }
+    if !build_id_is_non_zero(&hdr.kernel_build_id)
+        || !ct_eq(&hdr.kernel_build_id, expected_build_id)
     {
         return Err(Errno::EINVAL);
     }
@@ -2804,7 +2821,8 @@ mod tests {
         bad_flag[8..12].copy_from_slice(&(1u32 << 15).to_le_bytes());
         assert_eq!(PatchImage::parse(&bad_flag).unwrap_err(), Errno::EINVAL);
 
-        // Legacy ZLP2 must be rejected when kernel pins a build ID or epoch floor > 0.
+        // Legacy ZLP2 has no build ID and must always be rejected (even with
+        // an all-zero expected build ID and epoch 0).
         let mut zlp2 = vec![0u8; PATCH_HEADER_LEN_V2 + PATCH_SIGNATURE_LEN + payload.len()];
         zlp2[0..4].copy_from_slice(&PATCH_MAGIC_V2);
         zlp2[4..6].copy_from_slice(&PATCH_VERSION.to_le_bytes());
@@ -2813,7 +2831,10 @@ mod tests {
         zlp2[40..72].copy_from_slice(&payload_sha);
         zlp2[PATCH_HEADER_LEN_V2 + PATCH_SIGNATURE_LEN..].copy_from_slice(&payload);
         let parsed_v2 = PatchImage::parse(&zlp2).expect("valid ZLP2 image");
-        assert!(validate_build_and_epoch(&parsed_v2.header, &[0u8; 32], 0).is_ok());
+        assert_eq!(
+            validate_build_and_epoch(&parsed_v2.header, &[0u8; 32], 0),
+            Err(Errno::EINVAL)
+        );
         assert_eq!(
             validate_build_and_epoch(&parsed_v2.header, &build_id, 0),
             Err(Errno::EINVAL)
@@ -3104,6 +3125,57 @@ mod tests {
             mk_node(12, 0x20, None, 2, true),
         ];
         assert_eq!(topo_sort_nodes(&multi_adv_nodes), Ok(vec![12, 11, 10]));
+    }
+
+    #[test]
+    fn validate_build_and_epoch_rejects_zero_build_id_and_legacy_zlp2() {
+        let payload = [0x90u8, 0xc3u8];
+        let payload_sha = sha256::sha256(&payload);
+        let kernel_bid = [0xA5u8; 32];
+        let other_bid = [0x5Au8; 32];
+
+        let make_zlp3 = |bid: [u8; 32], epoch: u64| -> PatchHeader {
+            let mut img = vec![0u8; PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN + payload.len()];
+            img[0..4].copy_from_slice(&PATCH_MAGIC_V3);
+            img[4..6].copy_from_slice(&PATCH_VERSION.to_le_bytes());
+            img[6..8].copy_from_slice(&(PATCH_HEADER_LEN_V3 as u16).to_le_bytes());
+            img[8..12].copy_from_slice(&PATCH_FLAG_REL_TARGET.to_le_bytes());
+            img[16..24].copy_from_slice(&0x120u64.to_le_bytes());
+            img[32..36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            img[40..72].copy_from_slice(&payload_sha);
+            img[72..104].copy_from_slice(&bid);
+            img[104..112].copy_from_slice(&epoch.to_le_bytes());
+            img[PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN..].copy_from_slice(&payload);
+            PatchImage::parse(&img).expect("parse zlp3").header
+        };
+
+        let zero_bid_hdr = make_zlp3([0u8; 32], 1);
+        let bound_hdr = make_zlp3(kernel_bid, 3);
+
+        // Zero never means "skip": all-zero kernel build ID or all-zero patch
+        // build ID must always be rejected.
+        assert_eq!(
+            validate_build_and_epoch(&zero_bid_hdr, &[0u8; 32], 0),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            validate_build_and_epoch(&zero_bid_hdr, &kernel_bid, 0),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            validate_build_and_epoch(&bound_hdr, &[0u8; 32], 0),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            validate_build_and_epoch(&bound_hdr, &other_bid, 0),
+            Err(Errno::EINVAL)
+        );
+        // Matching non-zero build ID enforces epoch floor.
+        assert_eq!(validate_build_and_epoch(&bound_hdr, &kernel_bid, 3), Ok(()));
+        assert_eq!(
+            validate_build_and_epoch(&bound_hdr, &kernel_bid, 4),
+            Err(Errno::EACCES)
+        );
     }
 }
 
