@@ -1822,7 +1822,7 @@ fn serial_emit_impl(stream: SerialStream, chunk: &[u8], abort_on_panic: bool) ->
             let mut async_pushed = false;
             let mut dropped_async = false;
             let mut caller_owner = NO_SERIAL_OWNER;
-            let mut body = |owner: usize, locked: bool| {
+            let body = |owner: usize, locked: bool| {
                 caller_owner = owner;
                 if !locked {
                     for &byte in &chunk[sync_sent..] {
