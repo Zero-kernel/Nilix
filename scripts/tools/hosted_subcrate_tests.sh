@@ -279,7 +279,7 @@ run_standalone_rust_suite virtio-inflight 7 0 kernel/src virtio_inflight.rs
 
 # Legacy VT-d encodings, QI completion/error handling and fault ownership are
 # pure hosted tests. The MM host harness supplies the hosted allocator contract.
-run_suite iommu 68 0 \
+run_suite iommu 69 0 \
     --manifest-path kernel/iommu/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \

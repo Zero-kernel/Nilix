@@ -2158,11 +2158,35 @@ impl VtdUnit {
     /// - Validates domain page table root is within direct map
     /// - Uses proper memory ordering for context entry publication
     pub fn attach_device(&self, device: &PciDeviceId, domain: &Arc<Domain>) -> IommuResult<()> {
+        self.attach_device_internal(device, domain, false)
+    }
+
+    /// Install a device context entry strictly BEFORE `enable_translation()`
+    /// turns on `GCMD.TE` (used to map firmware RMRR devices before DMA
+    /// remapping goes live). `enable_translation()` performs the global
+    /// context-cache and IOTLB invalidations immediately before setting TE.
+    pub(crate) fn attach_device_pre_translation(
+        &self,
+        device: &PciDeviceId,
+        domain: &Arc<Domain>,
+    ) -> IommuResult<()> {
+        self.attach_device_internal(device, domain, true)
+    }
+
+    fn attach_device_internal(
+        &self,
+        device: &PciDeviceId,
+        domain: &Arc<Domain>,
+        pre_translation: bool,
+    ) -> IommuResult<()> {
         let source_id = device.source_id();
 
-        // Fail-closed: require root table, translation, and cache state to be
-        // healthy before admitting new hardware ownership.
-        if self.root_table_phys.load(Ordering::Acquire) == 0 || !self.translation_enabled() {
+        // Fail-closed: require cache health and the expected translation phase.
+        if pre_translation {
+            if self.translation_enabled() {
+                return Err(IommuError::HardwareInitFailed);
+            }
+        } else if self.root_table_phys.load(Ordering::Acquire) == 0 || !self.translation_enabled() {
             return Err(IommuError::NotInitialized);
         }
         if !self.cache_healthy() {
@@ -2171,7 +2195,16 @@ impl VtdUnit {
 
         // Serialize context publication with detach and translation lifecycle.
         let _table_guard = self.table_lock.lock();
-        if !self.translation_enabled() || !self.cache_healthy() {
+        if !self.cache_healthy() {
+            return Err(IommuError::HardwareInitFailed);
+        }
+        if pre_translation {
+            if self.translation_enabled() {
+                return Err(IommuError::HardwareInitFailed);
+            }
+            self.init_root_table()
+                .map_err(|_| IommuError::HardwareInitFailed)?;
+        } else if !self.translation_enabled() {
             return Err(IommuError::HardwareInitFailed);
         }
 
@@ -2374,6 +2407,13 @@ impl VtdUnit {
             entry as *const ContextEntry as *const u8,
             size_of::<ContextEntry>(),
         );
+
+        if pre_translation {
+            // Translation is still disabled (`GCMD.TE == 0`); `enable_translation()`
+            // issues global context-cache and IOTLB invalidations before enabling TE.
+            self.set_attachment_state(source_id, domain.id(), AttachmentState::Live)?;
+            return Ok(());
+        }
 
         // Run both invalidations even if the first one fails. They use distinct
         // hardware command registers; attempting the second can still reduce

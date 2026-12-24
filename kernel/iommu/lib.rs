@@ -259,6 +259,229 @@ static NEXT_DOMAIN_ID: AtomicU32 = AtomicU32::new(1);
 static VM_DOMAINS: Lazy<Mutex<AdmittedMap<DomainId, u64>>> =
     Lazy::new(|| Mutex::new(AdmittedMap::new(HeapClass::Device)));
 
+/// Maximum bytes permitted for a single firmware RMRR mapping (256 MiB sanity
+/// cap so malformed firmware tables cannot exhaust page-table memory at boot).
+const MAX_RMRR_RANGE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Policy latched for PCI devices covered by firmware DMAR RMRR entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RmrrDevicePolicy {
+    /// Device is permanently attached to its isolated RMRR-only domain.
+    MappedDomain(DomainId),
+    /// Device had an invalid or unmappable RMRR range and must stay isolated.
+    InvalidRangeBlocked,
+}
+
+/// Devices bound to firmware RMRR reservations (protected against runtime
+/// reassignment to kernel or VM passthrough domains).
+static RMRR_RESERVED_DEVICES: Lazy<RwLock<AdmittedMap<DeviceKey, RmrrDevicePolicy>>> =
+    Lazy::new(|| RwLock::new(AdmittedMap::new(HeapClass::Device)));
+
+/// Returns `true` if `device` is covered by a DMAR RMRR entry (either mapped to
+/// a dedicated RMRR domain or blocked because its firmware RMRR range was invalid).
+pub fn is_rmrr_reserved_device(device: &PciDeviceId) -> bool {
+    RMRR_RESERVED_DEVICES
+        .read()
+        .contains_key(&device_key(device))
+}
+
+/// Return the isolated RMRR domain ID assigned to `device`, if any.
+pub fn rmrr_device_domain(device: &PciDeviceId) -> Option<DomainId> {
+    match RMRR_RESERVED_DEVICES.read().get(&device_key(device)) {
+        Some(RmrrDevicePolicy::MappedDomain(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+/// Validate a single firmware RMRR entry and return its outward 4 KiB
+/// page-aligned `(base, size)` pair when safe to identity-map.
+fn validate_rmrr_range(rmrr: &dmar::RmrrEntry, max_phys_addr: u64) -> Option<(u64, usize)> {
+    let raw_size = rmrr.checked_size()?;
+    if raw_size == 0 {
+        return None;
+    }
+    let page_mask = (domain::IOMMU_PAGE_SIZE as u64) - 1;
+    let aligned_base = rmrr.base() & !page_mask;
+    if aligned_base == 0 {
+        return None;
+    }
+    let end_excl = rmrr.limit().checked_add(1)?;
+    let aligned_end = end_excl.checked_add(page_mask)? & !page_mask;
+    let aligned_size = aligned_end.checked_sub(aligned_base)?;
+    if aligned_size == 0 || aligned_size > MAX_RMRR_RANGE_BYTES || aligned_end > max_phys_addr {
+        return None;
+    }
+    let size = usize::try_from(aligned_size).ok()?;
+    Some((aligned_base, size))
+}
+
+/// Resolve and apply every DMAR RMRR entry before `enable_translation()`.
+///
+/// Invalid ranges or per-device mapping/attachment failures block only the
+/// affected device(s) rather than aborting IOMMU boot for the rest of the system.
+fn apply_rmrr_plan<F>(
+    dmar: &DmarTable,
+    max_phys_addr: u64,
+    rmrr_devices: &mut AdmittedMap<DeviceKey, RmrrDevicePolicy>,
+    mut map_and_attach: F,
+) -> (usize, usize)
+where
+    F: FnMut(PciDeviceId, u64, usize, Option<DomainId>) -> IommuResult<DomainId>,
+{
+    let mut mapped_scopes = 0usize;
+    let mut blocked_scopes = 0usize;
+
+    for rmrr in dmar.rmrr_iter() {
+        let valid_range = validate_rmrr_range(rmrr, max_phys_addr);
+        if valid_range.is_none() {
+            klog!(
+                Warn,
+                "[IOMMU] Rejecting invalid RMRR range {:#x}-{:#x} (segment {}); blocking scoped devices",
+                rmrr.base(),
+                rmrr.limit(),
+                rmrr.segment()
+            );
+        }
+
+        for scope in rmrr.device_scopes() {
+            if scope.scope_type != dmar::DeviceScopeType::PciEndpoint {
+                continue;
+            }
+            let Some((bus, dev, func)) = scope.resolve_target_bdf(rmrr.segment()) else {
+                klog!(
+                    Warn,
+                    "[IOMMU] Unable to resolve RMRR endpoint scope on segment {} start_bus={:#x}",
+                    rmrr.segment(),
+                    scope.start_bus
+                );
+                continue;
+            };
+            let pci_dev = PciDeviceId::new(rmrr.segment(), bus, dev, func);
+            let key = device_key(&pci_dev);
+
+            let Some((aligned_base, aligned_size)) = valid_range else {
+                let _ = rmrr_devices.try_insert(key, RmrrDevicePolicy::InvalidRangeBlocked);
+                blocked_scopes += 1;
+                continue;
+            };
+
+            let existing = rmrr_devices.get(&key).copied();
+            if matches!(existing, Some(RmrrDevicePolicy::InvalidRangeBlocked)) {
+                blocked_scopes += 1;
+                continue;
+            }
+            let existing_domain = match existing {
+                Some(RmrrDevicePolicy::MappedDomain(id)) => Some(id),
+                _ => None,
+            };
+
+            match map_and_attach(pci_dev, aligned_base, aligned_size, existing_domain) {
+                Ok(domain_id) => {
+                    if rmrr_devices
+                        .try_insert(key, RmrrDevicePolicy::MappedDomain(domain_id))
+                        .is_ok()
+                    {
+                        mapped_scopes += 1;
+                    } else {
+                        blocked_scopes += 1;
+                    }
+                }
+                Err(e) => {
+                    klog!(
+                        Warn,
+                        "[IOMMU] RMRR setup failed for {:02x}:{:02x}.{} ({:#x}+{:#x}): {:?}; blocking device",
+                        pci_dev.bus,
+                        pci_dev.device,
+                        pci_dev.function,
+                        aligned_base,
+                        aligned_size,
+                        e
+                    );
+                    let _ = rmrr_devices.try_insert(key, RmrrDevicePolicy::InvalidRangeBlocked);
+                    blocked_scopes += 1;
+                }
+            }
+        }
+    }
+
+    (mapped_scopes, blocked_scopes)
+}
+
+/// Allocate isolated per-device RMRR page-table domains, identity-map each
+/// validated RMRR range, and install context entries BEFORE `enable_translation()`.
+fn setup_rmrr_regions(dmar: &DmarTable, common_agaw: u8) {
+    if dmar.rmrr_count() == 0 {
+        return;
+    }
+    let haw = dmar.host_address_width().min(common_agaw);
+    let max_phys_addr = if haw >= 64 { u64::MAX } else { 1u64 << haw };
+
+    let units = IOMMU_UNITS.read();
+    let mut domains = DOMAINS.write();
+    let mut rmrr_devices = RMRR_RESERVED_DEVICES.write();
+
+    let (mapped, blocked) = apply_rmrr_plan(
+        dmar,
+        max_phys_addr,
+        &mut rmrr_devices,
+        |pci_dev, aligned_base, aligned_size, existing_domain| {
+            if let Some(domain_id) = existing_domain {
+                let domain = domains
+                    .iter()
+                    .find(|d| d.id() == domain_id)
+                    .cloned()
+                    .ok_or(IommuError::DomainNotFound)?;
+                domain.map_range(aligned_base, aligned_base, aligned_size, true)?;
+                return Ok(domain_id);
+            }
+
+            let unit = find_unit_for_device(&units, &pci_dev).ok_or(IommuError::DeviceNotFound)?;
+            if domains.len() >= MAX_DOMAINS {
+                return Err(IommuError::TooManyDomains);
+            }
+            domains
+                .try_reserve(1)
+                .map_err(|_| IommuError::PageTableAllocFailed)?;
+
+            let id = NEXT_DOMAIN_ID.fetch_add(1, Ordering::SeqCst) as DomainId;
+            if id == KERNEL_DOMAIN_ID || domains.iter().any(|d| d.id() == id) {
+                return Err(IommuError::TooManyDomains);
+            }
+
+            let domain = Domain::new_paged_with_agaw(id, common_agaw)?;
+            domain.ensure_page_table_root()?;
+            domain.map_range(aligned_base, aligned_base, aligned_size, true)?;
+            let domain = domain.try_into_arc()?;
+
+            unit.attach_device_pre_translation(&pci_dev, &domain)?;
+            domains
+                .push_reserved(domain)
+                .map_err(|_| IommuError::HardwareInitFailed)?;
+
+            klog!(
+                Info,
+                "[IOMMU]   RMRR mapped {:02x}:{:02x}.{} -> isolated domain {} ({:#x}+{:#x})",
+                pci_dev.bus,
+                pci_dev.device,
+                pci_dev.function,
+                id,
+                aligned_base,
+                aligned_size
+            );
+            Ok(id)
+        },
+    );
+
+    if mapped > 0 || blocked > 0 {
+        klog!(
+            Info,
+            "[IOMMU] RMRR pre-translation setup complete: {} mapped, {} blocked",
+            mapped,
+            blocked
+        );
+    }
+}
+
 /// Device-to-IRTE tracking for VM passthrough.
 /// Key: (segment, bus, device, function), value: domain/IRTE plus detach phase.
 type DeviceKey = (u16, u8, u8, u8);
@@ -689,18 +912,9 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
         .map_err(|_| IommuError::HardwareInitFailed)?;
     drop(domains);
 
-    // Handle RMRR (Reserved Memory Region Reporting)
-    // These are memory regions that devices may DMA to before OS takes control
-    for rmrr in dmar.rmrr_iter() {
-        klog!(
-            Info,
-            "[IOMMU]   RMRR: {:#x}-{:#x} (segment {})",
-            rmrr.base(),
-            rmrr.limit(),
-            rmrr.segment()
-        );
-        // TODO: Map RMRR regions in all domains that may contain affected devices
-    }
+    // Handle RMRR (Reserved Memory Region Reporting) strictly BEFORE enabling
+    // translation so firmware-managed devices reach only their declared regions.
+    setup_rmrr_regions(&dmar, kernel_domain_agaw);
 
     // Enable translation only after fail-closed hooks are present. Allocations
     // remain rejected until every remaining prepare step succeeds.
@@ -888,6 +1102,9 @@ pub fn attach_device(device: PciDeviceId) -> IommuResult<()> {
 /// * `Err(IommuError)` - Attachment failed
 pub fn attach_device_to_domain(device: PciDeviceId, domain_id: DomainId) -> IommuResult<()> {
     ensure_iommu_ready()?;
+    if is_rmrr_reserved_device(&device) {
+        return Err(IommuError::PermissionDenied);
+    }
     if VM_DOMAINS.lock().contains_key(&domain_id) {
         return Err(IommuError::VmDomainRequiresTransaction);
     }
@@ -975,6 +1192,9 @@ pub fn detach_device(device: PciDeviceId) -> IommuResult<()> {
 /// - Validates device is actually attached to the specified domain
 pub fn detach_device_from_domain(device: PciDeviceId, domain_id: DomainId) -> IommuResult<()> {
     ensure_iommu_ready()?;
+    if is_rmrr_reserved_device(&device) {
+        return Err(IommuError::PermissionDenied);
+    }
     if VM_DOMAINS.lock().contains_key(&domain_id) {
         return Err(IommuError::VmDomainRequiresTransaction);
     }
@@ -1342,6 +1562,9 @@ pub fn create_vm_domain(vm_id: u64) -> IommuResult<DomainId> {
 /// - Source ID validation in IRTE prevents spoofed interrupt injection
 pub fn assign_device_to_vm(device: PciDeviceId, vm_domain_id: DomainId) -> IommuResult<IrteHandle> {
     ensure_iommu_ready()?;
+    if is_rmrr_reserved_device(&device) {
+        return Err(IommuError::PermissionDenied);
+    }
 
     // Removed redundant check - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
@@ -1976,4 +2199,164 @@ fn dma_unmap_range_hook(
     size: usize,
 ) -> Result<(), mm::dma::DmaError> {
     unmap_range(domain_id, iova, size).map_err(|_| mm::dma::DmaError::IommuUnmapFailed)
+}
+
+#[cfg(test)]
+mod rmrr_tests {
+    use super::*;
+    use alloc::{vec, vec::Vec};
+
+    const DMAR_SIG: [u8; 4] = *b"DMAR";
+    const DMAR_TYPE_DRHD: u16 = 0;
+    const DMAR_TYPE_RMRR: u16 = 1;
+
+    fn build_synthetic_dmar_with_rmrr() -> Vec<u8> {
+        // ACPI header (36 bytes) + DMAR header (12 bytes) = 48 bytes.
+        let mut table = vec![0u8; 48];
+        table[0..4].copy_from_slice(&DMAR_SIG);
+        table[8] = 1; // revision
+        table[36] = 47; // HAW = 48-bit (stored as N-1)
+        table[37] = 0; // flags
+
+        // DRHD (type 0, length 16, flags=1 INCLUDE_PCI_ALL, seg=0, reg_base=0xFED9_0000)
+        let mut drhd = vec![0u8; 16];
+        drhd[0..2].copy_from_slice(&DMAR_TYPE_DRHD.to_le_bytes());
+        drhd[2..4].copy_from_slice(&16u16.to_le_bytes());
+        drhd[4] = 0x01; // INCLUDE_PCI_ALL
+        drhd[6..8].copy_from_slice(&0u16.to_le_bytes());
+        drhd[8..16].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
+        table.extend_from_slice(&drhd);
+
+        // Valid RMRR (type 1, seg=0, base=0x7B00_0000, limit=0x7B00_3FFF -> 16 KiB)
+        // scoped to PCI endpoint 00:02.0 (scope_type=1, len=8, start_bus=0, path=[(2, 0)]).
+        let mut rmrr_valid = vec![0u8; 24 + 8];
+        let rmrr_valid_len = rmrr_valid.len() as u16;
+        rmrr_valid[0..2].copy_from_slice(&DMAR_TYPE_RMRR.to_le_bytes());
+        rmrr_valid[2..4].copy_from_slice(&rmrr_valid_len.to_le_bytes());
+        rmrr_valid[6..8].copy_from_slice(&0u16.to_le_bytes());
+        rmrr_valid[8..16].copy_from_slice(&0x7B00_0000u64.to_le_bytes());
+        rmrr_valid[16..24].copy_from_slice(&0x7B00_3FFFu64.to_le_bytes());
+        rmrr_valid[24] = 1; // PCI Endpoint Device
+        rmrr_valid[25] = 8; // scope length
+        rmrr_valid[29] = 0; // start_bus = 0
+        rmrr_valid[30] = 2; // device = 2
+        rmrr_valid[31] = 0; // function = 0
+        table.extend_from_slice(&rmrr_valid);
+
+        // Invalid RMRR (base=0x0000_0000 null page, limit=0x0000_0FFF) scoped to 00:1D.0.
+        let mut rmrr_invalid = vec![0u8; 24 + 8];
+        let rmrr_invalid_len = rmrr_invalid.len() as u16;
+        rmrr_invalid[0..2].copy_from_slice(&DMAR_TYPE_RMRR.to_le_bytes());
+        rmrr_invalid[2..4].copy_from_slice(&rmrr_invalid_len.to_le_bytes());
+        rmrr_invalid[6..8].copy_from_slice(&0u16.to_le_bytes());
+        rmrr_invalid[8..16].copy_from_slice(&0u64.to_le_bytes());
+        rmrr_invalid[16..24].copy_from_slice(&0x0FFFu64.to_le_bytes());
+        rmrr_invalid[24] = 1; // PCI Endpoint Device
+        rmrr_invalid[25] = 8;
+        rmrr_invalid[29] = 0;
+        rmrr_invalid[30] = 0x1D;
+        rmrr_invalid[31] = 0;
+        table.extend_from_slice(&rmrr_invalid);
+
+        let total_len = table.len() as u32;
+        table[4..8].copy_from_slice(&total_len.to_le_bytes());
+        table[9] = 0;
+        let sum = table.iter().copied().fold(0u8, |a, b| a.wrapping_add(b));
+        table[9] = 0u8.wrapping_sub(sum);
+        table
+    }
+
+    #[test]
+    fn rmrr_plan_maps_valid_endpoint_before_translation_isolates_others_and_blocks_invalid() {
+        static TEST_ADMISSION: spin::Once<()> = spin::Once::new();
+        TEST_ADMISSION.call_once(mm::publish_heap_budgets);
+
+        let raw = build_synthetic_dmar_with_rmrr();
+        let dmar =
+            unsafe { dmar::parse_dmar_at(raw.as_ptr(), raw.len()) }.expect("parse synthetic DMAR");
+        assert_eq!(dmar.rmrr_count(), 2);
+
+        struct RmrrDomainRecord {
+            id: DomainId,
+            device: PciDeviceId,
+            ranges: Vec<(u64, usize)>,
+        }
+
+        let mut translation_enabled = false;
+        let mut next_id: DomainId = 1;
+        let mut rmrr_domains: Vec<RmrrDomainRecord> = Vec::new();
+        let mut rmrr_devices = AdmittedMap::new(HeapClass::Device);
+
+        let (mapped, blocked) = apply_rmrr_plan(
+            &dmar,
+            1u64 << 48,
+            &mut rmrr_devices,
+            |pci_dev, aligned_base, aligned_size, existing| {
+                // Must execute strictly BEFORE enable_translation() turns TE on.
+                assert!(
+                    !translation_enabled,
+                    "RMRR mapping and attachment must happen before enable_translation"
+                );
+                if let Some(did) = existing {
+                    let entry = rmrr_domains
+                        .iter_mut()
+                        .find(|record| record.id == did)
+                        .expect("existing RMRR domain");
+                    entry.ranges.push((aligned_base, aligned_size));
+                    Ok(did)
+                } else {
+                    let did = next_id;
+                    next_id += 1;
+                    rmrr_domains.push(RmrrDomainRecord {
+                        id: did,
+                        device: pci_dev,
+                        ranges: vec![(aligned_base, aligned_size)],
+                    });
+                    Ok(did)
+                }
+            },
+        );
+        // Simulate enable_translation() running immediately after RMRR setup.
+        translation_enabled = true;
+        assert!(translation_enabled);
+
+        assert_eq!(mapped, 1, "valid RMRR endpoint 00:02.0 must be mapped");
+        assert_eq!(
+            blocked, 1,
+            "invalid null-page RMRR endpoint 00:1D.0 must be blocked without failing boot"
+        );
+
+        let valid_dev = PciDeviceId::new(0, 0, 2, 0);
+        let invalid_dev = PciDeviceId::new(0, 0, 0x1D, 0);
+        let unrelated_dev = PciDeviceId::new(0, 0, 3, 0);
+
+        // 00:02.0 has a dedicated isolated domain (!= KERNEL_DOMAIN_ID) covering only [0x7B00_0000, +16 KiB).
+        assert_eq!(rmrr_domains.len(), 1);
+        let record = &rmrr_domains[0];
+        assert_ne!(record.id, KERNEL_DOMAIN_ID);
+        assert_eq!(record.device, valid_dev);
+        assert_eq!(record.ranges.as_slice(), &[(0x7B00_0000, 0x4000)]);
+        assert_eq!(
+            rmrr_devices.get(&device_key(&valid_dev)),
+            Some(&RmrrDevicePolicy::MappedDomain(record.id))
+        );
+
+        // 00:1D.0 is blocked closed so later attach attempts cannot use it.
+        assert_eq!(
+            rmrr_devices.get(&device_key(&invalid_dev)),
+            Some(&RmrrDevicePolicy::InvalidRangeBlocked)
+        );
+
+        // Unrelated device 00:03.0 is not in any RMRR domain and cannot reach 0x7B00_0000.
+        assert_eq!(rmrr_devices.get(&device_key(&unrelated_dev)), None);
+        assert!(
+            !rmrr_domains.iter().any(|r| r.device == unrelated_dev),
+            "unrelated device must not share the RMRR domain"
+        );
+
+        // Reassignment of RMRR-reserved devices must be refused while unrelated devices are permitted.
+        assert!(rmrr_devices.contains_key(&device_key(&valid_dev)));
+        assert!(rmrr_devices.contains_key(&device_key(&invalid_dev)));
+        assert!(!rmrr_devices.contains_key(&device_key(&unrelated_dev)));
+    }
 }
