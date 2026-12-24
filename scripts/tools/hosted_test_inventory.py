@@ -19,6 +19,7 @@ import tempfile
 TOOLCHAIN = '+nightly-2025-12-08'
 GATE = Path('scripts/tools/hosted_subcrate_tests.sh')
 RETIREMENTS = Path('scripts/tools/hosted_test_retirements.json')
+BASELINE_STATUS = 'hosted-baseline-status.json'
 SUITE_INVENTORY_DIR = 'hosted-suites'
 PROFILES = ('debug', 'release')
 
@@ -378,6 +379,44 @@ def baseline(root, target, logs, profile, ref):
     return data
 
 
+
+def discover_baseline(root, target, logs, profile):
+    """Record discovery separately from candidate evidence; never waive failure."""
+    status = {'profile': profile, 'requested_ref': None}
+    try:
+        ref = ci_base_ref()
+        status['requested_ref'] = ref
+        if ref:
+            data = baseline(root, target, logs, profile, ref)
+            status.update(status='complete', revision=data['revision'])
+        else:
+            status['status'] = 'not_requested'
+            print('No baseline requested; local/dispatch discovery and execution checks remain strict.')
+    except (InventoryError, OSError, ValueError, KeyError, TypeError) as exc:
+        status.update(status='failed', error=str(exc))
+        raise
+    finally:
+        (logs / BASELINE_STATUS).write_text(json.dumps(status, indent=2) + '\n')
+
+
+def verify_baseline_status(logs, profile, ref):
+    path = logs / BASELINE_STATUS
+    if not path.exists():
+        if ref:
+            raise InventoryError('required baseline discovery status missing')
+        return
+    status = json.loads(path.read_text())
+    if status.get('status') == 'failed':
+        raise InventoryError(
+            'candidate validation completed, but required baseline discovery failed; '
+            'no baseline comparison was performed (review required); see ' + BASELINE_STATUS)
+    expected = 'complete' if ref else 'not_requested'
+    if (status.get('profile') != profile or status.get('requested_ref') != ref or
+            status.get('status') != expected):
+        raise InventoryError('baseline discovery status mismatch')
+    return status
+
+
 def current_revision(root, required):
     try:
         result = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, text=True,
@@ -413,10 +452,7 @@ def main():
     logs.mkdir(parents=True, exist_ok=True)
     try:
         if opts.action == 'baseline':
-            if ref := ci_base_ref():
-                baseline(root, target, logs, opts.profile, ref)
-            else:
-                print('No baseline requested; local/dispatch discovery and execution checks remain strict.')
+            discover_baseline(root, target, logs, opts.profile)
         elif opts.action == 'suite':
             collect_suite(root, target, logs, opts.profile, opts.name, opts.kind, args, True,
                           state_dir=state_dir)
@@ -424,14 +460,21 @@ def main():
             specs = suite_specs((root / GATE).read_text())
             current = read_current_inventory(logs, specs, state_dir=state_dir)
             base_path = logs / 'hosted-baseline.json'
-            ref = ci_base_ref()
-            require_git = base_path.exists() or ref is not None
+            # Write the candidate receipt before parsing/requiring baseline evidence;
+            # a malformed event or failed base discovery cannot erase successful tests.
+            require_git = (base_path.exists() or
+                           os.environ.get('GITHUB_EVENT_NAME') in ('pull_request', 'push') or
+                           bool(os.environ.get('HOSTED_TEST_BASE_REF')))
             new_retirements = read_retirements(root)
             data = {'revision': current_revision(root, require_git),
                     'profile': opts.profile, 'suites': current, 'retirements': new_retirements}
             (logs / 'hosted-inventory.json').write_text(json.dumps(data, indent=2) + '\n')
+            ref = ci_base_ref()
+            status = verify_baseline_status(logs, opts.profile, ref)
             if base_path.exists():
                 base = json.loads(base_path.read_text())
+                if not status or status.get('revision') != base['revision']:
+                    raise InventoryError('baseline discovery revision mismatch')
                 if not ref or base['revision'] != command(
                         ['git', 'rev-parse', '--verify', f'{ref}^{{commit}}'], root).strip():
                     raise InventoryError('baseline revision mismatch')
@@ -443,9 +486,9 @@ def main():
                          if key not in base['retirements']}
                 retired = compare(base['suites'], current, added, opts.profile)
                 print(f'Baseline {base["revision"]} verified; explicitly retired: {retired}')
-            elif ci_base_ref():
+            elif ref:
                 raise InventoryError('required baseline missing')
-    except (InventoryError, OSError, ValueError, KeyError) as exc:
+    except (InventoryError, OSError, ValueError, KeyError, TypeError) as exc:
         print(f'ERROR: {exc}', file=sys.stderr)
         return 1
     return 0
