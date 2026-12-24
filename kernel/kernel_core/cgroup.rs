@@ -2194,14 +2194,18 @@ impl CpuQuotaState {
                     } else {
                         // Clamp remaining throttle deadline to the shortened
                         // period end so lock-free `try_check_throttled()` does
-                        // not keep returning an obsolete longer deadline.
+                        // not keep returning an obsolete longer deadline, and
+                        // kick rescheduling so per-CPU replenishment trackers
+                        // re-arm for the earlier deadline.
                         let new_deadline = inner.period_start_ns.saturating_add(new_period_ns);
                         if new_deadline < inner.throttled_until_ns {
                             inner.throttled_until_ns = new_deadline;
                             self.cached_throttled_until_ns
                                 .store(new_deadline, Ordering::Release);
+                            true
+                        } else {
+                            false
                         }
-                        false
                     }
                 } else {
                     false
@@ -11351,6 +11355,9 @@ mod cgroup_limit_tests {
         let expected_initial = crate::sched_policy::effective_fair_weight(0, 0, 300);
         let mut verified_cached = false;
         for _ in 0..32 {
+            // Wait for any concurrent CGROUP_REGISTRY writer (such as
+            // `uncharge_ports_waits_for_registry_writer`) before sampling.
+            drop(CGROUP_REGISTRY.read());
             let gen_before = cpu_weight_generation();
             proc.refresh_eevdf_weight();
             if proc.eevdf.weight != expected_initial {
@@ -11387,6 +11394,7 @@ mod cgroup_limit_tests {
         let expected_updated = crate::sched_policy::effective_fair_weight(0, 0, 600);
         let mut observed_updated = false;
         for _ in 0..32 {
+            drop(CGROUP_REGISTRY.read());
             proc.refresh_eevdf_weight();
             if proc.eevdf.weight == expected_updated {
                 observed_updated = true;
