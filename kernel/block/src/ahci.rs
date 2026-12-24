@@ -686,18 +686,53 @@ fn execute_slot0_raw(
     }
 }
 
-/// SCSI Sense Key: UNIT ATTENTION (e.g. medium changed / power-on reset).
+/// SCSI Sense Key: UNIT ATTENTION (e.g. power-on reset or medium changed).
 const SCSI_SENSE_UNIT_ATTENTION: u8 = 0x06;
+/// SCSI ASC: POWER ON, RESET, OR BUS DEVICE RESET OCCURRED (safe to retry once).
+const SCSI_ASC_POWER_ON_OR_RESET: u8 = 0x29;
+/// SCSI ASC: NOT READY TO READY CHANGE, MEDIUM MAY HAVE CHANGED (never silently retry).
+#[cfg(test)]
+const SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED: u8 = 0x28;
 
-/// Extract the 4-bit SCSI Sense Key from a `REQUEST SENSE` response buffer
-/// (supports both fixed format `0x70`/`0x71` and descriptor format `0x72`/`0x73`).
-fn parse_scsi_sense_key(sense: &[u8]) -> Option<u8> {
+/// Decoded SCSI sense key and optional Additional Sense Code (ASC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScsiSenseInfo {
+    key: u8,
+    asc: Option<u8>,
+}
+
+/// Extract the 4-bit SCSI Sense Key and optional ASC from a `REQUEST SENSE`
+/// response buffer (supports both fixed format `0x70`/`0x71` and descriptor
+/// format `0x72`/`0x73`, including short responses < 18 bytes).
+fn parse_scsi_sense(sense: &[u8]) -> Option<ScsiSenseInfo> {
     let response_code = *sense.first()? & 0x7F;
     match response_code {
-        0x70 | 0x71 => sense.get(2).map(|b| b & 0x0F),
-        0x72 | 0x73 => sense.get(1).map(|b| b & 0x0F),
+        0x70 | 0x71 => {
+            let key = *sense.get(2)? & 0x0F;
+            let asc = sense.get(12).copied();
+            Some(ScsiSenseInfo { key, asc })
+        }
+        0x72 | 0x73 => {
+            let key = *sense.get(1)? & 0x0F;
+            let asc = sense.get(2).copied();
+            Some(ScsiSenseInfo { key, asc })
+        }
         _ => None,
     }
+}
+
+/// Only retry a `UNIT ATTENTION` caused by power-on/reset (`ASC=0x29`), never
+/// media-change (`ASC=0x28`) or unknown ASC so a read never silently mixes
+/// sectors from a newly inserted disc with the previous disc.
+#[inline]
+fn is_retryable_atapi_unit_attention(sense: &[u8]) -> bool {
+    matches!(
+        parse_scsi_sense(sense),
+        Some(ScsiSenseInfo {
+            key: SCSI_SENSE_UNIT_ATTENTION,
+            asc: Some(SCSI_ASC_POWER_ON_OR_RESET),
+        })
+    )
 }
 
 /// Handle a runtime ATA slot-0 error: recover the port command engine on
@@ -724,7 +759,9 @@ where
 }
 
 /// Execute one ATAPI `READ(10)` chunk with AHCI TFES recovery, `REQUEST SENSE`
-/// inspection, and a single retry on `UNIT ATTENTION` (e.g. media change).
+/// inspection, and a single retry on reset `UNIT ATTENTION` (`ASC=0x29`).
+/// Media-change `UNIT ATTENTION` (`ASC=0x28`) keeps the port online but returns
+/// `BlockError::Io` so callers never silently mix media.
 /// Quiesces the port only on command timeout or failed TFES recovery.
 fn execute_atapi_chunk_with_retry<Ctx, FRead, FRecover, FScrub, FSense, FQuiesce>(
     ctx: &mut Ctx,
@@ -738,7 +775,7 @@ where
     FRead: FnMut(&mut Ctx) -> Result<usize, Slot0Error>,
     FRecover: FnMut(&mut Ctx) -> Result<(), BlockError>,
     FScrub: FnMut(&mut Ctx),
-    FSense: FnMut(&mut Ctx) -> Result<[u8; 18], Slot0Error>,
+    FSense: FnMut(&mut Ctx) -> Result<([u8; 18], usize), Slot0Error>,
     FQuiesce: FnMut(&mut Ctx),
 {
     for attempt in 0..2 {
@@ -751,10 +788,9 @@ where
                 }
                 scrub(ctx);
                 match request_sense(ctx) {
-                    Ok(sense) => {
-                        if attempt == 0
-                            && parse_scsi_sense_key(&sense) == Some(SCSI_SENSE_UNIT_ATTENTION)
-                        {
+                    Ok((sense, sense_len)) => {
+                        let valid_len = sense_len.min(sense.len());
+                        if attempt == 0 && is_retryable_atapi_unit_attention(&sense[..valid_len]) {
                             continue;
                         }
                         return Err(BlockError::Io);
@@ -1495,7 +1531,9 @@ impl AhciAtapiDevice {
                     unsafe {
                         core::ptr::write_bytes(bounce.virt_ptr(), 0, 18);
                     }
-                    execute_slot0_atapi_packet(
+                    // Allow short valid fixed/descriptor sense responses (minimum 3 bytes
+                    // for response code + sense key / descriptor ASC) rather than forcing 18.
+                    let transferred = execute_slot0_atapi_packet(
                         abar_virt,
                         port,
                         clb,
@@ -1503,15 +1541,20 @@ impl AhciAtapiDevice {
                         &sense_cdb,
                         Some(bounce.iova()),
                         18,
-                        18,
+                        3,
                     )?;
                     let mut sense = [0u8; 18];
-                    // SAFETY: `bounce.size() >= 18`.
+                    let valid_len = transferred.min(sense.len());
+                    // SAFETY: `valid_len <= 18 <= bounce.size()`.
                     unsafe {
-                        core::ptr::copy_nonoverlapping(bounce.virt_ptr(), sense.as_mut_ptr(), 18);
+                        core::ptr::copy_nonoverlapping(
+                            bounce.virt_ptr(),
+                            sense.as_mut_ptr(),
+                            valid_len,
+                        );
                         core::ptr::write_bytes(bounce.virt_ptr(), 0, 18);
                     }
-                    Ok(sense)
+                    Ok((sense, valid_len))
                 },
                 |st| {
                     let _ = self.quiesce_or_quarantine_locked(st);
@@ -2658,19 +2701,43 @@ mod tests {
 
     #[test]
     fn block3_atapi_unit_attention_retries_once_and_medium_error_keeps_port_online() {
-        // Sense key parser covers fixed (0x70/0x71) and descriptor (0x72/0x73).
-        let mut ua_sense = [0u8; 18];
-        ua_sense[0] = 0x70;
-        ua_sense[2] = SCSI_SENSE_UNIT_ATTENTION;
+        // Sense parser covers fixed (0x70/0x71) and short descriptor (0x72/0x73) formats.
+        let mut ua_reset_sense = [0u8; 18];
+        ua_reset_sense[0] = 0x70;
+        ua_reset_sense[2] = SCSI_SENSE_UNIT_ATTENTION;
+        ua_reset_sense[12] = SCSI_ASC_POWER_ON_OR_RESET;
         assert_eq!(
-            parse_scsi_sense_key(&ua_sense),
-            Some(SCSI_SENSE_UNIT_ATTENTION)
+            parse_scsi_sense(&ua_reset_sense),
+            Some(ScsiSenseInfo {
+                key: SCSI_SENSE_UNIT_ATTENTION,
+                asc: Some(SCSI_ASC_POWER_ON_OR_RESET),
+            })
         );
-        assert_eq!(parse_scsi_sense_key(&[0x72, 0x03]), Some(0x03));
-        assert_eq!(parse_scsi_sense_key(&[0x00, 0x06, 0x06]), None);
+        assert!(is_retryable_atapi_unit_attention(&ua_reset_sense));
+        // Short 4-byte descriptor-format reset UA is accepted and retryable.
+        assert!(is_retryable_atapi_unit_attention(&[
+            0x72,
+            SCSI_SENSE_UNIT_ATTENTION,
+            SCSI_ASC_POWER_ON_OR_RESET,
+            0x00,
+        ]));
+        // Media-change UA (ASC=0x28) must NOT be retried (would mix media).
+        let mut ua_media_change = [0u8; 18];
+        ua_media_change[0] = 0x70;
+        ua_media_change[2] = SCSI_SENSE_UNIT_ATTENTION;
+        ua_media_change[12] = SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED;
+        assert!(!is_retryable_atapi_unit_attention(&ua_media_change));
+        assert_eq!(
+            parse_scsi_sense(&[0x72, 0x03]),
+            Some(ScsiSenseInfo {
+                key: 0x03,
+                asc: None,
+            })
+        );
+        assert_eq!(parse_scsi_sense(&[0x00, 0x06, 0x06]), None);
 
-        // 1) CHECK CONDITION with UNIT ATTENTION recovers, issues REQUEST SENSE,
-        //    retries READ(10) once, and succeeds without quiescing the port.
+        // 1) CHECK CONDITION with reset UNIT ATTENTION (ASC=0x29) recovers,
+        //    issues REQUEST SENSE, retries READ(10) once, and succeeds without quiescing.
         let mut read_calls = 0usize;
         let mut recover_calls = 0usize;
         let mut scrub_calls = 0usize;
@@ -2697,7 +2764,7 @@ mod tests {
             |_| scrub_calls += 1,
             |_| {
                 sense_calls += 1;
-                Ok(ua_sense)
+                Ok((ua_reset_sense, 18))
             },
             |_| quiesce_calls += 1,
         );
@@ -2707,6 +2774,28 @@ mod tests {
         assert_eq!(scrub_calls, 1);
         assert_eq!(sense_calls, 1);
         assert_eq!(quiesce_calls, 0);
+
+        // 1b) Media-change UNIT ATTENTION (ASC=0x28) recovers the port (stays
+        //     online) but returns Io without silently retrying on the new media.
+        let mut mc_reads = 0usize;
+        let mut mc_quiesces = 0usize;
+        let res_mc = execute_atapi_chunk_with_retry(
+            &mut ctx,
+            |_| {
+                mc_reads += 1;
+                Err(Slot0Error {
+                    err: BlockError::Io,
+                    task_file_error: true,
+                })
+            },
+            |_| Ok(()),
+            |_| {},
+            |_| Ok((ua_media_change, 18)),
+            |_| mc_quiesces += 1,
+        );
+        assert_eq!(res_mc, Err(BlockError::Io));
+        assert_eq!(mc_reads, 1);
+        assert_eq!(mc_quiesces, 0);
 
         // 2) CHECK CONDITION with MEDIUM ERROR (0x03) recovers and returns Io
         //    without retrying and without quiescing the port.
@@ -2726,7 +2815,7 @@ mod tests {
             },
             |_| Ok(()),
             |_| {},
-            |_| Ok(med_sense),
+            |_| Ok((med_sense, 18)),
             |_| med_quiesces += 1,
         );
         assert_eq!(res2, Err(BlockError::Io));
@@ -2748,7 +2837,7 @@ mod tests {
             |_| {},
             |_| {
                 timeout_sense += 1;
-                Ok(ua_sense)
+                Ok((ua_reset_sense, 18))
             },
             |_| timeout_quiesce += 1,
         );

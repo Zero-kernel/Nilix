@@ -504,10 +504,10 @@ pub struct VirtioBlkDevice {
     /// unacknowledged reset / stuck-BME containment can retire its context entry.
     iommu_attached: bool,
     /// Owned DMA buffer for virtqueue memory.
-    /// Keeps the IOMMU mapping alive for the device's lifetime without mem::forget.
-    /// Field is intentionally never read — held purely for RAII lifetime management.
-    #[allow(dead_code)]
-    virtqueue_dma: DmaBuffer,
+    /// Keeps the IOMMU mapping alive for the device's lifetime without mem::forget,
+    /// and can be permanently quarantined on unacknowledged runtime reset so a
+    /// final `Arc<VirtioBlkDevice>` drop never returns live ring pages to the buddy.
+    virtqueue_dma: Mutex<Option<DmaBuffer>>,
     /// Virtqueue for requests.
     queue: VirtQueue,
     /// Checked byte capacity and logical-sector units.
@@ -1022,7 +1022,7 @@ impl VirtioBlkDevice {
             transport,
             pci_id,
             iommu_attached,
-            virtqueue_dma,
+            virtqueue_dma: Mutex::new(Some(virtqueue_dma)),
             queue,
             geometry,
             read_only,
@@ -1076,9 +1076,7 @@ impl VirtioBlkDevice {
                     device.iommu_attached,
                     "initialization DRIVER_OK failure",
                     crate::pci::disable_bus_master,
-                    |id| {
-                        let _ = iommu::detach_device(id);
-                    },
+                    |id| iommu::detach_device(id).is_ok(),
                 );
                 core::mem::forget(device);
                 return Err(BlockError::Offline);
@@ -1113,9 +1111,7 @@ impl VirtioBlkDevice {
             iommu_attached,
             phase,
             crate::pci::disable_bus_master,
-            |id| {
-                let _ = iommu::detach_device(id);
-            },
+            |id| iommu::detach_device(id).is_ok(),
         );
         mb();
         Err(BlockError::Offline)
@@ -1293,16 +1289,34 @@ impl VirtioBlkDevice {
                 self.iommu_attached,
                 "runtime reset timeout",
                 crate::pci::disable_bus_master,
-                |id| {
-                    let _ = iommu::detach_device(id);
-                },
+                |id| iommu::detach_device(id).is_ok(),
             );
             klog!(
                 Error,
-                "[virtio-blk] reset not acknowledged for {} (pci_teardown={:?}) — quarantining in-flight DMA and marking offline",
+                "[virtio-blk] reset not acknowledged for {} (pci_teardown={:?}) — quarantining virtqueue + in-flight DMA and marking offline",
                 self.name,
                 outcome
             );
+            // Permanently quarantine the virtqueue ring DMA buffer and any
+            // cached legacy bounce buffers so dropping the final Arc never
+            // returns DMA-reachable pages to the buddy allocator.
+            if let Some(ring_dma) = self.virtqueue_dma.lock().take() {
+                core::mem::forget(ring_dma);
+            }
+            {
+                let mut pool = self.legacy_dma_pool.lock();
+                for hdr in &mut pool.headers {
+                    if let Some(dma) = hdr.take() {
+                        core::mem::forget(dma);
+                    }
+                }
+                if let Some(dma) = pool.data_4k.take() {
+                    core::mem::forget(dma);
+                }
+                if let Some(dma) = pool.data_64k.take() {
+                    core::mem::forget(dma);
+                }
+            }
             // Quarantine: forget RequestMeta so DmaBuffers are never Drop'd into
             // the buddy. Leave in_use=true so slots are not refilled while the
             // device is sticky-failed (descriptor indices stay allocated too —
@@ -1940,7 +1954,9 @@ impl VirtioBlkDevice {
                 }
                 // Leave req_buffers[buf_idx].in_use = true to prevent reuse until device completes
                 // Attempt device reset to recover resources.
-                let _ = self.reset_device(&_lock);
+                if let Err(BlockError::Offline) = self.reset_device(&_lock) {
+                    return Err(BlockError::Offline);
+                }
                 return Err(BlockError::Io);
             }
         };
@@ -2185,7 +2201,9 @@ impl VirtioBlkDevice {
                     |v| v.checked_add(abandoned_now),
                 );
             }
-            let _ = self.reset_device(&_lock);
+            if let Err(BlockError::Offline) = self.reset_device(&_lock) {
+                return Err(BlockError::Offline);
+            }
             return Err(BlockError::Io);
         }
 
@@ -2610,7 +2628,9 @@ impl BlockDevice for VirtioBlkDevice {
                     );
                 }
                 // Attempt device reset to recover resources.
-                let _ = self.reset_device(&_lock);
+                if let Err(BlockError::Offline) = self.reset_device(&_lock) {
+                    return Err(BlockError::Offline);
+                }
                 return Err(BlockError::Io);
             }
         };
@@ -2643,15 +2663,17 @@ impl BlockDevice for VirtioBlkDevice {
         // posted DMA writes have drained. Reset acknowledgement is the only
         // ownership-release proof, so every unacknowledged reset returns an
         // error and makes the probe guard quarantine the final Arc. We still
-        // disable BME and detach any IOMMU entry as defense in depth.
+        // disable BME, detach any IOMMU entry, and quarantine the ring DMA as
+        // defense in depth.
+        if let Some(ring_dma) = self.virtqueue_dma.lock().take() {
+            core::mem::forget(ring_dma);
+        }
         let _ = contain_unacked_pci_reset(
             self.pci_id,
             self.iommu_attached,
             "unpublished rollback",
             crate::pci::disable_bus_master,
-            |id| {
-                let _ = iommu::detach_device(id);
-            },
+            |id| iommu::detach_device(id).is_ok(),
         );
 
         Err(BlockError::Offline)
@@ -2663,18 +2685,18 @@ impl BlockDevice for VirtioBlkDevice {
 /// Never panics: attempts to clear PCI MSE/BME, classifies `Cleared` /
 /// `DeviceGone` / `StillEnabled`, retires the IOMMU context entry when
 /// attached so DMA is cut off even if BME sticks on readback, and logs the
-/// failure for operators. Callers must keep `device_failed` sticky and
-/// quarantine any in-flight DMA buffers.
+/// actual outcome (including any IOMMU detach failure) for operators. Callers
+/// must keep `device_failed` sticky and quarantine any in-flight/ring DMA buffers.
 fn contain_unacked_pci_reset<FDisable, FDetach>(
     pci_id: Option<PciDeviceId>,
     iommu_attached: bool,
     phase: &'static str,
     disable_bme: FDisable,
     detach_iommu: FDetach,
-) -> Option<crate::pci::BusMasterDisableOutcome>
+) -> Option<(crate::pci::BusMasterDisableOutcome, bool)>
 where
     FDisable: FnOnce(PciDeviceId) -> crate::pci::BusMasterDisableOutcome,
-    FDetach: FnOnce(PciDeviceId),
+    FDetach: FnOnce(PciDeviceId) -> bool,
 {
     let Some(pci_id) = pci_id else {
         klog!(
@@ -2686,19 +2708,33 @@ where
     };
 
     let outcome = disable_bme(pci_id);
-    if iommu_attached {
-        detach_iommu(pci_id);
-    }
+    let iommu_detached = if iommu_attached {
+        let ok = detach_iommu(pci_id);
+        if !ok {
+            klog!(
+                Error,
+                "[virtio-blk] IOMMU detach failed for PCI {:02x}:{:02x}.{} during {}; retaining DMA quarantine",
+                pci_id.bus,
+                pci_id.device,
+                pci_id.function,
+                phase
+            );
+        }
+        ok
+    } else {
+        false
+    };
     match outcome {
         crate::pci::BusMasterDisableOutcome::Cleared => {}
         crate::pci::BusMasterDisableOutcome::DeviceGone => {
             klog!(
                 Warn,
-                "[virtio-blk] PCI {:02x}:{:02x}.{} vanished (0xFFFF) during {}; quarantining DMA and taking offline",
+                "[virtio-blk] PCI {:02x}:{:02x}.{} vanished (0xFFFF) during {} (iommu_detached={}); quarantining DMA and taking offline",
                 pci_id.bus,
                 pci_id.device,
                 pci_id.function,
-                phase
+                phase,
+                iommu_detached
             );
         }
         crate::pci::BusMasterDisableOutcome::StillEnabled => {
@@ -2709,11 +2745,11 @@ where
                 pci_id.device,
                 pci_id.function,
                 phase,
-                iommu_attached
+                iommu_detached
             );
         }
     }
-    Some(outcome)
+    Some((outcome, iommu_detached))
 }
 
 /// Quarantine every in-flight request slot so its `DmaBuffer`s are never
@@ -2968,12 +3004,13 @@ mod tests {
             |_id| crate::pci::classify_bus_master_readback(0xFFFF, 0xFFFF),
             |_id| {
                 detached_gone.fetch_add(1, Ordering::SeqCst);
+                true
             },
         );
         quarantine_in_flight_buffers(&mut slots_gone);
         assert_eq!(
             outcome_gone,
-            Some(crate::pci::BusMasterDisableOutcome::DeviceGone)
+            Some((crate::pci::BusMasterDisableOutcome::DeviceGone, true))
         );
         assert_eq!(detached_gone.load(Ordering::SeqCst), 1);
         assert!(slots_gone[0].in_use);
@@ -2984,7 +3021,7 @@ mod tests {
             "quarantined DMA handle must never drop back to allocator"
         );
 
-        // Case (b): hostile/faulty device whose BME stays set on readback.
+        // Case (b): hostile/faulty device whose BME stays set on readback and IOMMU detach fails.
         let drops_stuck = AtomicUsize::new(0);
         let detached_stuck = AtomicUsize::new(0);
         let mut slots_stuck = [RequestSlot {
@@ -3000,12 +3037,13 @@ mod tests {
             |_id| crate::pci::classify_bus_master_readback(0x1AF4, 0x0004),
             |_id| {
                 detached_stuck.fetch_add(1, Ordering::SeqCst);
+                false
             },
         );
         quarantine_in_flight_buffers(&mut slots_stuck);
         assert_eq!(
             outcome_stuck,
-            Some(crate::pci::BusMasterDisableOutcome::StillEnabled)
+            Some((crate::pci::BusMasterDisableOutcome::StillEnabled, false))
         );
         assert_eq!(detached_stuck.load(Ordering::SeqCst), 1);
         assert!(slots_stuck[0].in_use);
