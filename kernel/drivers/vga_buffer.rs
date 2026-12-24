@@ -1661,7 +1661,8 @@ fn serial_emit_nonblocking(stream: SerialStream, chunk: &[u8]) {
     if chunk.is_empty() {
         return;
     }
-    if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire) || PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+    if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire) && !PANIC_CLAIM_STARTED.load(Ordering::Acquire)
+    {
         serial_emit(stream, chunk);
         return;
     }
@@ -1676,17 +1677,24 @@ fn serial_emit_nonblocking(stream: SerialStream, chunk: &[u8]) {
             }
             return;
         }
-        if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire)
-            || PANIC_CLAIM_STARTED.load(Ordering::Acquire)
-        {
-            // Mode transitioned concurrently (e.g. panic or shutdown): release
-            // the ring lock and fall back to synchronous `serial_emit`.
+        let id = stream.id(owner);
+        let open = SERIAL_OPEN_LINE.load(Ordering::Relaxed);
+        if PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+            // Another CPU is claiming the UART for panic output; account the
+            // drop explicitly instead of entering `serial_emit()` where
+            // `acquire_ring_lock_under_uart()` would reject and silently drop.
+            if open == id {
+                SERIAL_OPEN_LINE.store(TRUNCATED_OPEN_LINE, Ordering::Relaxed);
+            }
+            dropped = true;
+            return;
+        }
+        if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire) {
+            // Shutdown/early-boot transition without panic: fall back to sync emit.
             fallback_sync = true;
             return;
         }
         let start = read_tsc();
-        let id = stream.id(owner);
-        let open = SERIAL_OPEN_LINE.load(Ordering::Relaxed);
         // SAFETY: `SERIAL_OWNER_CPU` is exclusively held with IRQs masked.
         let ring = unsafe { &mut *SERIAL_TX_RING.0.get() };
         ring.apply_pending_yield_deferral();
