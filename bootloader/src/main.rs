@@ -1471,13 +1471,13 @@ fn apply_components_to_cmdline(
     match apply_components_to_cmdline_checked(base, &cfg.components, enabled, force_append, limit) {
         Ok(cmdline) => (cmdline, false),
         Err(_) => {
-            // If an optional auto-rollback marker pushed an imported entry over
-            // the Live medium's expanded component budget, omit the optional
-            // marker so the known-good entry remains bootable.
-            if !force_append
-                && base
-                    .split_ascii_whitespace()
-                    .any(|t| t.starts_with("nilix.rollback_from="))
+            // If an optional auto-rollback marker pushed the entry over the
+            // component-expanded cmdline budget (either imported expansion or
+            // manual component selection), omit the optional marker so the
+            // known-good entry remains bootable.
+            if base
+                .split_ascii_whitespace()
+                .any(|t| t.starts_with("nilix.rollback_from="))
             {
                 let without_rb = boot_config::strip_rollback_marker(base);
                 if let Ok(cmdline) = apply_components_to_cmdline_checked(
