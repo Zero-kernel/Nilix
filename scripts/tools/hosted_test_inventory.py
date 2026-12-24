@@ -81,19 +81,19 @@ def parse_list(output):
     for line in output.splitlines():
         if not line.strip():
             continue
+        if summary is not None:
+            raise InventoryError(f'unexpected output after list summary: {line!r}')
         if line.endswith(': test'):
             name = line[:-6]
             if not name or name in names:
                 raise InventoryError(f'invalid or duplicate test name: {name!r}')
             names.add(name)
         elif re.fullmatch(r'\d+ tests?, \d+ benchmarks?', line):
-            if summary is not None:
-                raise InventoryError('duplicate list summary')
             summary = tuple(map(int, re.findall(r'\d+', line)))
         else:
             raise InventoryError(f'unexpected libtest list output: {line!r}')
-    if summary is not None and summary != (len(names), 0):
-        raise InventoryError(f'list summary disagrees with names: {summary}')
+    if summary is None or summary != (len(names), 0):
+        raise InventoryError(f'missing or mismatched list summary: {summary}')
     if not names:
         raise InventoryError('zero tests discovered')
     return names

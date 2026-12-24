@@ -68,9 +68,9 @@ class InventoryTests(unittest.TestCase):
     def test_discovery_must_be_nonempty_and_unique(self):
         self.assertEqual(inventory.parse_list('mod::a: test\nmod::b: test\n\n2 tests, 0 benchmarks\n'),
                          {'mod::a', 'mod::b'})
-        for malformed in ('', '0 tests, 0 benchmarks', 'a: test\na: test',
-                          'a: test\n2 tests, 0 benchmarks', 'a: benchmark',
-                          'a: test\nnot a list entry'):
+        for malformed in ('', '0 tests, 0 benchmarks', 'a: test\n', 'a: test\na: test\n2 tests, 0 benchmarks',
+                          'a: test\n2 tests, 0 benchmarks', 'a: benchmark\n0 tests, 1 benchmark',
+                          'a: test\nnot a list entry', 'a: test\n1 test, 0 benchmarks\nb: test'):
             with self.subTest(malformed=malformed), self.assertRaises(inventory.InventoryError):
                 inventory.parse_list(malformed)
 
@@ -139,8 +139,8 @@ class InventoryTests(unittest.TestCase):
             with patch.object(inventory, 'compile_suite',
                               return_value=(binary, root, {}, ['safe_'], ['safe_'])) as compile_, \
                  patch.object(inventory, 'command', side_effect=[
-                     'safe_a: test\nunsafe: test\n',
-                     'safe_a: test\n', jsonl(events(['safe_a'], 1)),
+                     'safe_a: test\nunsafe: test\n\n2 tests, 0 benchmarks\n',
+                     'safe_a: test\n\n1 test, 0 benchmarks\n', jsonl(events(['safe_a'], 1)),
                  ]) as run:
                 data = inventory.collect_suite(root, root, root, 'debug', 'ipc',
                                                'run_suite', [], True)
