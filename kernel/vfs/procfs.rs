@@ -468,6 +468,17 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
+        if inode.as_any().is::<ProcSysUserDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("user")?,
+                attached: true,
+            }));
+        }
         if inode.as_any().is::<ProcSysKernelRandomDirInode>() {
             let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysKernelDirInode {
                 fs_id: self.fs_id,

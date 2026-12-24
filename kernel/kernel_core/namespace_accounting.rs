@@ -28,10 +28,11 @@ pub const ROOT_NS_RESERVE: u32 = 512;
 /// Maximum valid value accepted by `/proc/sys/user/max_*_namespaces`.
 pub const MAX_SYSCTL_NS_PER_USER: u32 = 4096;
 
-/// Maximum distinct non-root host UIDs tracked simultaneously (matches the
-/// global namespace ceiling so table exhaustion is impossible while any slot
-/// remains available).
-const MAX_TRACKED_UIDS: usize = 4096;
+/// Maximum distinct non-root host UIDs tracked simultaneously per namespace
+/// kind (4096 live namespaces of that kind + 4096 live user namespaces whose
+/// creators may appear as ancestor UIDs, making table exhaustion impossible
+/// while any global slot of that kind remains available).
+const MAX_TRACKED_UIDS_PER_KIND: usize = 8192;
 
 /// Maximum unique ancestor creator host UIDs charged on a single namespace
 /// creation (`MAX_USER_NS_LEVEL` = 32 ancestors + creator itself).
@@ -48,66 +49,62 @@ pub fn max_namespaces_per_user(kind: NamespaceKind) -> u32 {
 }
 
 /// Update the active per-host-UID limit for `kind` (`0..=MAX_SYSCTL_NS_PER_USER`).
+///
+/// Serializes against `PER_UID_NS_COUNTS[kind]` so a concurrent limit reduction
+/// is strictly linearized with in-flight quota checks.
 pub fn set_max_namespaces_per_user(kind: NamespaceKind, value: u32) -> Result<(), ()> {
     if value > MAX_SYSCTL_NS_PER_USER {
         return Err(());
     }
+    let _guard = PER_UID_NS_COUNTS[kind as usize].lock();
     SYSCTL_MAX_NAMESPACES[kind as usize].store(value, Ordering::Release);
     Ok(())
 }
 
 #[derive(Clone, Copy)]
-struct PerUidNsRow {
+struct PerUidKindRow {
     uid: u32,
-    counts: [u16; NAMESPACE_KIND_COUNT],
+    count: u16,
 }
 
-impl PerUidNsRow {
-    const EMPTY: Self = Self {
-        uid: 0,
-        counts: [0; NAMESPACE_KIND_COUNT],
-    };
-
-    #[inline]
-    fn is_zero(&self) -> bool {
-        self.counts.iter().all(|&c| c == 0)
-    }
+impl PerUidKindRow {
+    const EMPTY: Self = Self { uid: 0, count: 0 };
 }
 
-/// Zero-heap, sorted per-host-UID namespace counter table living in `.bss`.
-struct PerUidNsTable {
-    rows: [PerUidNsRow; MAX_TRACKED_UIDS],
+/// Zero-heap, sorted per-host-UID namespace counter table for one `NamespaceKind`
+/// living in `.bss`.
+struct PerUidKindTable {
+    rows: [PerUidKindRow; MAX_TRACKED_UIDS_PER_KIND],
     len: usize,
 }
 
-impl PerUidNsTable {
+impl PerUidKindTable {
     const fn new() -> Self {
         Self {
-            rows: [PerUidNsRow::EMPTY; MAX_TRACKED_UIDS],
+            rows: [PerUidKindRow::EMPTY; MAX_TRACKED_UIDS_PER_KIND],
             len: 0,
         }
     }
 
-    fn count_for(&self, uid: u32, kind: NamespaceKind) -> u32 {
+    fn count_for(&self, uid: u32) -> u32 {
         match self.rows[..self.len].binary_search_by_key(&uid, |r| r.uid) {
-            Ok(idx) => u32::from(self.rows[idx].counts[kind as usize]),
+            Ok(idx) => u32::from(self.rows[idx].count),
             Err(_) => 0,
         }
     }
 
-    fn try_charge(&mut self, kind: NamespaceKind, uids: &[u32], limit: u32) -> Result<(), ()> {
+    fn try_charge(&mut self, uids: &[u32], limit: u32) -> Result<(), ()> {
         if uids.is_empty() {
             return Ok(());
         }
         if limit == 0 {
             return Err(());
         }
-        let kind_idx = kind as usize;
         let mut new_rows_needed = 0usize;
         for &uid in uids {
             match self.rows[..self.len].binary_search_by_key(&uid, |r| r.uid) {
                 Ok(idx) => {
-                    let cur = u32::from(self.rows[idx].counts[kind_idx]);
+                    let cur = u32::from(self.rows[idx].count);
                     if cur >= limit || cur >= u32::from(u16::MAX) {
                         return Err(());
                     }
@@ -117,20 +114,17 @@ impl PerUidNsTable {
                 }
             }
         }
-        if self.len.saturating_add(new_rows_needed) > MAX_TRACKED_UIDS {
+        if self.len.saturating_add(new_rows_needed) > MAX_TRACKED_UIDS_PER_KIND {
             return Err(());
         }
         for &uid in uids {
             match self.rows[..self.len].binary_search_by_key(&uid, |r| r.uid) {
                 Ok(idx) => {
-                    self.rows[idx].counts[kind_idx] += 1;
+                    self.rows[idx].count += 1;
                 }
                 Err(ins) => {
                     self.rows.copy_within(ins..self.len, ins + 1);
-                    let mut row = PerUidNsRow::EMPTY;
-                    row.uid = uid;
-                    row.counts[kind_idx] = 1;
-                    self.rows[ins] = row;
+                    self.rows[ins] = PerUidKindRow { uid, count: 1 };
                     self.len += 1;
                 }
             }
@@ -138,36 +132,37 @@ impl PerUidNsTable {
         Ok(())
     }
 
-    fn release(&mut self, kind: NamespaceKind, uids: &[u32]) {
-        let kind_idx = kind as usize;
+    fn release(&mut self, uids: &[u32]) {
         for &uid in uids {
             if let Ok(idx) = self.rows[..self.len].binary_search_by_key(&uid, |r| r.uid) {
-                self.rows[idx].counts[kind_idx] = self.rows[idx].counts[kind_idx].saturating_sub(1);
-                if self.rows[idx].is_zero() {
+                self.rows[idx].count = self.rows[idx].count.saturating_sub(1);
+                if self.rows[idx].count == 0 {
                     self.rows.copy_within(idx + 1..self.len, idx);
                     self.len -= 1;
-                    self.rows[self.len] = PerUidNsRow::EMPTY;
+                    self.rows[self.len] = PerUidKindRow::EMPTY;
                 }
             }
         }
     }
 }
 
-static PER_UID_NS_COUNTS: Mutex<PerUidNsTable> = Mutex::new(PerUidNsTable::new());
+static PER_UID_NS_COUNTS: [Mutex<PerUidKindTable>; NAMESPACE_KIND_COUNT] =
+    [const { Mutex::new(PerUidKindTable::new()) }; NAMESPACE_KIND_COUNT];
 
 /// Read the active live namespace count charged to host `uid` for `kind`.
 pub fn per_uid_namespace_count(uid: u32, kind: NamespaceKind) -> u32 {
-    PER_UID_NS_COUNTS.lock().count_for(uid, kind)
+    PER_UID_NS_COUNTS[kind as usize].lock().count_for(uid)
 }
 
 /// Deduplicated stack set of non-root host UIDs charged for one namespace
 /// creation (creator host UID plus the creator host UID of every ancestor
-/// non-root `UserNamespace`). An empty set represents host root (`uid == 0`)
-/// in the initial user namespace.
+/// non-root `UserNamespace`). Only host root (`len == 0`) inside the initial
+/// user namespace (`in_initial_user_ns == true`) may draw from `ROOT_NS_RESERVE`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NamespaceChargeSet {
     uids: [u32; MAX_CHARGED_UIDS],
     len: u8,
+    in_initial_user_ns: bool,
 }
 
 impl NamespaceChargeSet {
@@ -175,6 +170,7 @@ impl NamespaceChargeSet {
         Self {
             uids: [0; MAX_CHARGED_UIDS],
             len: 0,
+            in_initial_user_ns: true,
         }
     }
 
@@ -197,7 +193,11 @@ impl NamespaceChargeSet {
         owner_user_ns: &crate::user_namespace::UserNamespace,
         creator_host_uid: u32,
     ) -> Self {
-        let mut set = Self::empty();
+        let mut set = Self {
+            uids: [0; MAX_CHARGED_UIDS],
+            len: 0,
+            in_initial_user_ns: owner_user_ns.is_root(),
+        };
         set.push_uid(creator_host_uid);
         if !owner_user_ns.is_root() {
             set.push_uid(owner_user_ns.network_owner_uid());
@@ -230,6 +230,14 @@ impl NamespaceChargeSet {
     #[inline]
     pub(crate) fn is_non_root(&self) -> bool {
         self.len > 0
+    }
+
+    /// Returns `true` only for host root (`uid == 0`) operating directly inside
+    /// the initial user namespace. Nested user namespaces never consume
+    /// `ROOT_NS_RESERVE` even when created by host UID 0.
+    #[inline]
+    pub(crate) fn eligible_for_root_reserve(&self) -> bool {
+        self.in_initial_user_ns && self.len == 0
     }
 }
 
@@ -267,11 +275,12 @@ impl NamespaceCountPermit {
         kind: NamespaceKind,
         charge_set: NamespaceChargeSet,
     ) -> Result<Self, ()> {
-        let effective_global_limit = if charge_set.is_non_root() && limit > ROOT_NS_RESERVE {
-            limit - ROOT_NS_RESERVE
-        } else {
-            limit
-        };
+        let effective_global_limit =
+            if !charge_set.eligible_for_root_reserve() && limit > ROOT_NS_RESERVE {
+                limit - ROOT_NS_RESERVE
+            } else {
+                limit
+            };
         counter
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
                 if count < effective_global_limit {
@@ -283,12 +292,13 @@ impl NamespaceCountPermit {
             .map_err(|_| ())?;
 
         if charge_set.is_non_root() {
+            let mut table = PER_UID_NS_COUNTS[kind as usize].lock();
             let per_user_limit = max_namespaces_per_user(kind);
-            if PER_UID_NS_COUNTS
-                .lock()
-                .try_charge(kind, charge_set.as_slice(), per_user_limit)
+            if table
+                .try_charge(charge_set.as_slice(), per_user_limit)
                 .is_err()
             {
+                drop(table);
                 counter.fetch_sub(1, Ordering::SeqCst);
                 return Err(());
             }
@@ -306,9 +316,9 @@ impl Drop for NamespaceCountPermit {
     fn drop(&mut self) {
         if let Some(kind) = self.kind {
             if self.charge_set.is_non_root() {
-                PER_UID_NS_COUNTS
+                PER_UID_NS_COUNTS[kind as usize]
                     .lock()
-                    .release(kind, self.charge_set.as_slice());
+                    .release(self.charge_set.as_slice());
             }
         }
         self.counter.fetch_sub(1, Ordering::SeqCst);
@@ -692,8 +702,31 @@ pub(crate) mod tests {
             NamespaceKind::Mount,
             NamespaceChargeSet::empty(),
         )
-        .expect("host root must be able to draw from ROOT_NS_RESERVE");
+        .expect("host root in initial user ns must be able to draw from ROOT_NS_RESERVE");
         drop(root_permit);
+
+        // Nested user namespace created by host UID 0 must NOT draw from ROOT_NS_RESERVE.
+        let nested_root_user_ns = crate::user_namespace::UserNamespace::new_child_with_owner(
+            Arc::clone(&root_user_ns),
+            Some((0, 0)),
+        )
+        .expect("create nested uid-0 user ns");
+        let nested_uid0_charge = NamespaceChargeSet::from_user_ns(&nested_root_user_ns, 0);
+        assert!(
+            !nested_uid0_charge.eligible_for_root_reserve(),
+            "nested user ns must not be eligible for ROOT_NS_RESERVE even for host UID 0"
+        );
+        assert!(
+            NamespaceCountPermit::try_acquire_with_quota(
+                counter,
+                MAX_SYSCTL_NS_PER_USER,
+                NamespaceKind::Mount,
+                nested_uid0_charge,
+            )
+            .is_err(),
+            "nested user ns created by host UID 0 must not consume ROOT_NS_RESERVE"
+        );
+        drop(nested_root_user_ns);
         drop(outer_ns);
 
         set_max_namespaces_per_user(NamespaceKind::Mount, prev_limit).expect("restore mount cap");
