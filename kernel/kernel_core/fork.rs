@@ -1216,7 +1216,7 @@ mod shared_anon_region_tests {
         // The slot view used by the first-touch path exposes exactly the
         // admitted window and nothing beyond it.
         let observed = region
-            .with_slots_try(|slots| (slots.len(), slots.iter().all(|slot| slot.is_none())))
+            .with_slots_ref_try(|slots| (slots.len(), slots.iter().all(|slot| slot.is_none())))
             .expect("an uncontended region must lend its slots");
         assert_eq!(observed, (page_count, true));
     }
@@ -6056,11 +6056,10 @@ unsafe fn handle_shared_page_fault_locked(
         return SharedFaultResult::NotShared;
     }
 
-    let Some(result) = region.with_slots_try(|slots| {
-        if index >= slots.len() {
-            return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
-        }
-        let slot = &mut slots[index];
+    if index >= region.page_count {
+        return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+    }
+    let Some(result) = region.with_slot_mut_try(index, |slot| {
         let existing = *slot;
         if existing.is_none() && region.is_secret() {
             // `memfd_secret` pages are eagerly materialized and direct-map
@@ -7249,6 +7248,9 @@ pub struct SharedAnonPages {
     /// `true` for `memfd_secret(447)` backing whose physical frames are unmapped
     /// from the kernel direct map until final teardown + zero-scrub.
     is_secret: bool,
+    /// Atomic O(1) count of materialized (`Some`) slots in `pages` so `SHM_INFO`
+    /// and stats never walk all page slots under `SHM_TABLE.read()`.
+    resident_count: core::sync::atomic::AtomicUsize,
     pages: Mutex<Vec<Option<SharedPage>>>,
     #[cfg(feature = "host_harness")]
     hosted_buf: Option<Mutex<Vec<u8>>>,
@@ -7274,6 +7276,7 @@ impl SharedAnonPages {
             futex_space_id: alloc_shared_anon_futex_id(),
             page_count,
             is_secret: false,
+            resident_count: core::sync::atomic::AtomicUsize::new(0),
             pages: Mutex::new(Vec::new()),
             hosted_buf: Some(Mutex::new(alloc::vec![0u8; page_count * 0x1000])),
             _metadata_charge: charge,
@@ -7326,6 +7329,7 @@ impl SharedAnonPages {
             futex_space_id: alloc_shared_anon_futex_id(),
             page_count,
             is_secret,
+            resident_count: core::sync::atomic::AtomicUsize::new(0),
             pages: Mutex::new(pages),
             #[cfg(feature = "host_harness")]
             hosted_buf: None,
@@ -7353,12 +7357,9 @@ impl SharedAnonPages {
         self.page_count
     }
 
+    #[inline]
     pub fn resident_pages(&self) -> usize {
-        self.pages
-            .lock()
-            .iter()
-            .filter(|slot| slot.is_some())
-            .count()
+        self.resident_count.load(Ordering::Acquire)
     }
 
     /// Eagerly materialize, zero-fill, pin, and direct-map-unmap every backing
@@ -7409,6 +7410,9 @@ impl SharedAnonPages {
                 secret_aliases,
                 is_alias: false,
             });
+            // Bounded by `page_count <= 1 << 20`; paired symmetrically with teardown.
+            // lint-fetch-add: allow
+            self.resident_count.fetch_add(1, Ordering::Release);
             charge.commit();
         }
         Ok(())
@@ -7445,6 +7449,9 @@ impl SharedAnonPages {
                 secret_aliases: 0,
                 is_alias: false,
             });
+            // Bounded by `page_count <= 1 << 20`; paired symmetrically with teardown.
+            // lint-fetch-add: allow
+            self.resident_count.fetch_add(1, Ordering::Release);
             charge.commit();
         }
         Ok(())
@@ -7490,6 +7497,8 @@ impl SharedAnonPages {
                     secret_aliases: 0,
                     is_alias: false,
                 });
+                // lint-fetch-add: allow (bounded by ringbuf page_count)
+                backing.resident_count.fetch_add(1, Ordering::Release);
                 charge.commit();
             }
             // 2. Populate mirror slots `[prefix_pages + data_pages .. prefix_pages + 2*data_pages)`
@@ -7505,6 +7514,8 @@ impl SharedAnonPages {
                     secret_aliases: 0,
                     is_alias: true,
                 });
+                // lint-fetch-add: allow (bounded by ringbuf page_count)
+                backing.resident_count.fetch_add(1, Ordering::Release);
             }
         }
         Ok(backing)
@@ -7913,22 +7924,73 @@ impl SharedAnonRegion {
     }
 
     #[inline]
-    pub fn with_slots_try<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> Option<T> {
-        let mut pages = self.backing.pages.try_lock()?;
+    pub fn with_slots_ref_try<T>(&self, f: impl FnOnce(&[Option<SharedPage>]) -> T) -> Option<T> {
+        let pages = self.backing.pages.try_lock()?;
         let end = self.page_offset.checked_add(self.page_count)?;
-        let slice = pages.get_mut(self.page_offset..end)?;
+        let slice = pages.get(self.page_offset..end)?;
         Some(f(slice))
     }
 
     #[inline]
-    pub fn with_slots<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> T {
-        let mut pages = self.backing.pages.lock();
-        let end = self
+    pub fn with_slot_ref<T>(&self, index: usize, f: impl FnOnce(Option<SharedPage>) -> T) -> T {
+        let pages = self.backing.pages.lock();
+        let slot = self
             .page_offset
-            .saturating_add(self.page_count)
-            .min(pages.len());
-        let start = self.page_offset.min(end);
-        f(&mut pages[start..end])
+            .checked_add(index)
+            .filter(|&abs| index < self.page_count && abs < pages.len())
+            .and_then(|abs| pages[abs]);
+        f(slot)
+    }
+
+    #[inline]
+    pub fn with_slot_mut_try<T>(
+        &self,
+        index: usize,
+        f: impl FnOnce(&mut Option<SharedPage>) -> T,
+    ) -> Option<T> {
+        if index >= self.page_count {
+            return None;
+        }
+        let abs = self.page_offset.checked_add(index)?;
+        let mut pages = self.backing.pages.try_lock()?;
+        let slot = pages.get_mut(abs)?;
+        let was_some = slot.is_some();
+        let out = f(slot);
+        let now_some = slot.is_some();
+        if !was_some && now_some {
+            // Bounded by `page_count <= 1 << 20`.
+            // lint-fetch-add: allow
+            self.backing.resident_count.fetch_add(1, Ordering::Release);
+        } else if was_some && !now_some {
+            self.backing.resident_count.fetch_sub(1, Ordering::Release);
+        }
+        Some(out)
+    }
+
+    #[inline]
+    pub fn with_slot_mut<T>(
+        &self,
+        index: usize,
+        f: impl FnOnce(&mut Option<SharedPage>) -> T,
+    ) -> T {
+        assert!(index < self.page_count, "SharedAnonRegion slot index OOB");
+        let abs = self
+            .page_offset
+            .checked_add(index)
+            .expect("SharedAnonRegion slot offset overflow");
+        let mut pages = self.backing.pages.lock();
+        let slot = &mut pages[abs];
+        let was_some = slot.is_some();
+        let out = f(slot);
+        let now_some = slot.is_some();
+        if !was_some && now_some {
+            // Bounded by `page_count <= 1 << 20`.
+            // lint-fetch-add: allow
+            self.backing.resident_count.fetch_add(1, Ordering::Release);
+        } else if was_some && !now_some {
+            self.backing.resident_count.fetch_sub(1, Ordering::Release);
+        }
+        out
     }
 
     pub fn resident_pages(&self) -> usize {
@@ -9768,8 +9830,8 @@ pub fn run_cow_refcount_self_test() {
         .expect("acquire shared probe PTE");
     crate::cgroup::charge_memory_forced(owner, 0x1000);
     region
-        .with_slots_try(|slots| {
-            slots[0] = Some(SharedPage {
+        .with_slot_mut_try(0, |slot| {
+            *slot = Some(SharedPage {
                 phys_addr: shared_phys,
                 owner,
                 secret_aliases: 0,

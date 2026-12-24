@@ -1277,14 +1277,15 @@ pub fn register_syscall_callbacks() {
     kernel_core::syscall::register_vfs_lease_handle_callbacks(
         kernel_core::syscall::VfsLeaseHandleCallbacks {
             fcntl_lease: vfs_fcntl_lease_callback,
-            name_to_handle: |dfd, path, follow, empty_path| {
-                VFS.export_file_handle(dfd, path, follow, empty_path)
+            name_to_handle: |dfd, path, follow, empty_path, register| {
+                VFS.export_file_handle(dfd, path, follow, empty_path, register)
             },
-            open_by_handle: |mount_fd, fs_id, ino, flags, authorization| {
+            open_by_handle: |mount_fd, fs_id, ino, handle_gen, flags, authorization| {
                 let descriptor = VFS.open_exported_file_handle(
                     mount_fd,
                     fs_id,
                     ino,
+                    handle_gen,
                     flags,
                     Some(authorization),
                 )?;
@@ -2766,73 +2767,450 @@ fn vfs_flock_callback(fd: i32, operation: i32) -> Result<(), SyscallError> {
 /// (`F_GETLK` / `F_OFD_GETLK`), or `Ok(false)` for lock-mutation commands.
 const MAX_EXPORTED_FILE_HANDLES: usize = 8192;
 
-static EXPORTED_FILE_HANDLES: spin::Mutex<
-    mm::AdmittedMap<
-        (u64, u64),
-        (
-            Arc<dyn Inode>,
-            Arc<crate::path::Mount>,
-            Option<Arc<dyn Inode>>,
-        ),
-    >,
-> = spin::Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs));
+struct ExportedFileHandleEntry {
+    seq: u64,
+    handle_gen: u64,
+    inode: alloc::sync::Weak<dyn Inode>,
+    inode_gen: Option<u64>,
+    inode_token: Option<Arc<dyn core::any::Any + Send + Sync>>,
+    mount: alloc::sync::Weak<crate::path::Mount>,
+    parent: Option<alloc::sync::Weak<dyn Inode>>,
+    parent_ino: Option<u64>,
+    parent_token: Option<Arc<dyn core::any::Any + Send + Sync>>,
+}
+
+pub(crate) struct ExportedFileHandleSnapshot {
+    pub(crate) seq: u64,
+    pub(crate) inode: Option<Arc<dyn Inode>>,
+    pub(crate) inode_token: Option<Arc<dyn core::any::Any + Send + Sync>>,
+    pub(crate) mount: Option<Arc<crate::path::Mount>>,
+    pub(crate) parent: Option<Arc<dyn Inode>>,
+    pub(crate) parent_ino: Option<u64>,
+    pub(crate) parent_token: Option<Arc<dyn core::any::Any + Send + Sync>>,
+}
+
+static NEXT_EXPORTED_HANDLE_SEQ: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+static HAS_EXPORTED_FILE_HANDLES: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Bounded table of non-owning (`Weak`) handles exported by `name_to_handle_at`
+/// (#464 vfs-core-7). Storing `Weak` references plus optional non-owning
+/// filesystem decode tokens ensures exported handles can never pin unlinked
+/// files (blocking disk space reclamation) or unmounted filesystems (causing
+/// spurious `EBUSY` on `umount`), while still reconstructing still-linked
+/// inodes and parents after cache eviction or transient lookup drop. Each
+/// distinct exported file instance carries a monotonic `handle_gen` encoded in
+/// the wire handle so re-exporting a recycled `(fs_id, ino)` never lets stale
+/// handles open the replacement file. Dropping removed entries outside the
+/// spin lock prevents lock-inversion/reaper execution under the table lock.
+static EXPORTED_FILE_HANDLES: spin::Mutex<mm::AdmittedMap<(u64, u64), ExportedFileHandleEntry>> =
+    spin::Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs));
 
 pub(crate) fn register_exported_file_handle(
     fs_id: u64,
     ino: u64,
     inode: Arc<dyn Inode>,
+    inode_token: Option<crate::traits::ExportHandleToken>,
     mount: Arc<crate::path::Mount>,
     parent: Option<Arc<dyn Inode>>,
-) -> Result<(), SyscallError> {
-    let mut tbl = EXPORTED_FILE_HANDLES.lock();
-    let key = (fs_id, ino);
-    if tbl.contains_key(&key) {
-        let _ = tbl.remove(&key);
-    } else if tbl.len() >= MAX_EXPORTED_FILE_HANDLES {
-        // Evict the oldest key to keep handle table memory strictly bounded.
-        let evict_key = tbl.iter().next().map(|(&k, _)| k);
-        if let Some(k) = evict_key {
-            let _ = tbl.remove(&k);
+    parent_token: Option<crate::traits::ExportHandleToken>,
+) -> Result<u64, SyscallError> {
+    let parent_ino = parent.as_ref().map(|p| p.ino());
+    let (inode_gen, inode_payload) = match inode_token {
+        Some(tok) => (Some(tok.inode_gen), Some(tok.payload)),
+        None => (None, None),
+    };
+    let parent_payload = parent_token.map(|tok| tok.payload);
+    let inode_ptr = Arc::as_ptr(&inode) as *const ();
+    let inode_weak = Arc::downgrade(&inode);
+    let mount_weak = Arc::downgrade(&mount);
+    let parent_weak = parent.as_ref().map(Arc::downgrade);
+    // Monotonic FIFO eviction timestamp and ABA-free row tag.
+    // lint-fetch-add: allow
+    let seq = NEXT_EXPORTED_HANDLE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+
+    let mut displaced: Option<ExportedFileHandleEntry> = None;
+    let mut evicted: Option<ExportedFileHandleEntry> = None;
+    let mut purged_dead: [Option<ExportedFileHandleEntry>; 16] = [const { None }; 16];
+    let mut purged_count = 0usize;
+    let res = {
+        let mut tbl = EXPORTED_FILE_HANDLES.lock();
+        let key = (fs_id, ino);
+        // Proactively reclaim a small batch of dead entries on every insert so
+        // accumulated dead Weak shells never exhaust a tight VFS heap budget.
+        let mut dead_keys = [(0u64, 0u64); 16];
+        let mut dead_len = 0usize;
+        for (&k, entry) in tbl.iter() {
+            if k != key && entry.inode.strong_count() == 0 && entry.inode_token.is_none() {
+                dead_keys[dead_len] = k;
+                dead_len += 1;
+                if dead_len == dead_keys.len() {
+                    break;
+                }
+            }
         }
-    }
-    tbl.try_insert(key, (inode, mount, parent))
-        .map_err(|_| SyscallError::ENOMEM)?;
-    Ok(())
+        for &dk in &dead_keys[..dead_len] {
+            if let Some(removed) = tbl.remove(&dk) {
+                purged_dead[purged_count] = Some(removed);
+                purged_count += 1;
+            }
+        }
+        let handle_gen = if let Some(existing) = tbl.get(&key) {
+            let same_token_file = existing.inode_token.is_some()
+                && inode_payload.is_some()
+                && existing.inode_gen == inode_gen;
+            let same_strong_file = existing.inode_token.is_none()
+                && inode_payload.is_none()
+                && existing.inode.strong_count() > 0
+                && (existing.inode.as_ptr() as *const () == inode_ptr);
+            let reused_gen = if same_token_file || same_strong_file {
+                existing.handle_gen
+            } else {
+                seq
+            };
+            displaced = tbl.remove(&key);
+            reused_gen
+        } else {
+            if tbl.len() >= MAX_EXPORTED_FILE_HANDLES {
+                // Prefer reclaiming dead-mount entries by oldest `seq`, then
+                // the oldest live entry by insertion `seq` (FIFO).
+                let mut dead_mount_key = None;
+                let mut dead_mount_seq = u64::MAX;
+                let mut oldest_key = None;
+                let mut oldest_seq = u64::MAX;
+                for (&k, entry) in tbl.iter() {
+                    if entry.mount.strong_count() == 0 && entry.seq < dead_mount_seq {
+                        dead_mount_seq = entry.seq;
+                        dead_mount_key = Some(k);
+                    }
+                    if entry.seq < oldest_seq {
+                        oldest_seq = entry.seq;
+                        oldest_key = Some(k);
+                    }
+                }
+                if let Some(k) = dead_mount_key.or(oldest_key) {
+                    evicted = tbl.remove(&k);
+                }
+            }
+            seq
+        };
+        let make_entry = || ExportedFileHandleEntry {
+            seq,
+            handle_gen,
+            inode: inode_weak.clone(),
+            inode_gen,
+            inode_token: inode_payload.clone(),
+            mount: mount_weak.clone(),
+            parent: parent_weak.clone(),
+            parent_ino,
+            parent_token: parent_payload.clone(),
+        };
+        let insert_res = match tbl.try_insert(key, make_entry()) {
+            Ok(_) => Ok(handle_gen),
+            Err(_) => {
+                // Under a tight VFS heap budget (e.g. 512 KiB), reclaim any
+                // remaining dead or dead-mount/oldest entry and retry once.
+                if evicted.is_none() {
+                    let mut fallback_key = None;
+                    let mut dead_mount_key = None;
+                    let mut dead_mount_seq = u64::MAX;
+                    let mut oldest_key = None;
+                    let mut oldest_seq = u64::MAX;
+                    for (&k, e) in tbl.iter() {
+                        if e.inode.strong_count() == 0 && e.inode_token.is_none() {
+                            fallback_key = Some(k);
+                            break;
+                        }
+                        if e.mount.strong_count() == 0 && e.seq < dead_mount_seq {
+                            dead_mount_seq = e.seq;
+                            dead_mount_key = Some(k);
+                        }
+                        if e.seq < oldest_seq {
+                            oldest_seq = e.seq;
+                            oldest_key = Some(k);
+                        }
+                    }
+                    if let Some(k) = fallback_key.or(dead_mount_key).or(oldest_key) {
+                        evicted = tbl.remove(&k);
+                    }
+                }
+                tbl.try_insert(key, make_entry())
+                    .map(|_| handle_gen)
+                    .map_err(|_| SyscallError::ENOMEM)
+            }
+        };
+        if insert_res.is_ok() {
+            HAS_EXPORTED_FILE_HANDLES.store(true, core::sync::atomic::Ordering::Release);
+        }
+        insert_res
+    };
+    // Drop caller's strong Arcs and removed entries strictly outside the table spin lock.
+    drop(inode);
+    drop(mount);
+    drop(parent);
+    drop(displaced);
+    drop(evicted);
+    drop(purged_dead);
+    res
 }
 
+/// Immediately drop any exported handle entry for `(fs_id, ino)` once a
+/// directory is removed (`is_dir == true`), the inode is dead with no
+/// reconstruction token, or its remaining link count reaches zero so retained
+/// `Weak<dyn Inode>` references release their `ArcInner` allocation shells
+/// immediately on unlink/rename without evicting remaining hardlinks.
+#[inline]
+pub(crate) fn evict_exported_file_handle_on_unlink(
+    fs: &Arc<dyn crate::traits::FileSystem>,
+    ino: u64,
+    is_dir: bool,
+) {
+    if !HAS_EXPORTED_FILE_HANDLES.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let fs_id = fs.fs_id();
+    let key = (fs_id, ino);
+    let (removed_now, maybe_live, maybe_token) = {
+        let mut tbl = EXPORTED_FILE_HANDLES.lock();
+        match tbl.get(&key) {
+            Some(_) if is_dir => {
+                let removed = tbl.remove(&key);
+                if tbl.is_empty() {
+                    HAS_EXPORTED_FILE_HANDLES.store(false, core::sync::atomic::Ordering::Release);
+                }
+                (removed, None, None)
+            }
+            Some(entry) => {
+                if let Some(arc) = entry.inode.upgrade() {
+                    (None, Some((entry.seq, arc)), None)
+                } else if let Some(tok) = entry.inode_token.clone() {
+                    (None, None, Some((entry.seq, tok)))
+                } else {
+                    let removed = tbl.remove(&key);
+                    if tbl.is_empty() {
+                        HAS_EXPORTED_FILE_HANDLES
+                            .store(false, core::sync::atomic::Ordering::Release);
+                    }
+                    (removed, None, None)
+                }
+            }
+            None => (None, None, None),
+        }
+    };
+    drop(removed_now);
+    if let Some((seq, live_inode)) = maybe_live {
+        let unlinked = match live_inode.stat() {
+            Ok(st) => st.nlink == 0,
+            Err(FsError::NotFound) => true,
+            Err(_) => false,
+        };
+        drop(live_inode);
+        if unlinked {
+            evict_exported_file_handle_if_seq(fs_id, ino, seq);
+        }
+    } else if let Some((seq, tok)) = maybe_token {
+        let unlinked = match fs.decode_file_handle(ino, tok.as_ref()) {
+            Ok(Some(reloaded)) => {
+                let dead = match reloaded.stat() {
+                    Ok(st) => st.nlink == 0,
+                    Err(FsError::NotFound) => true,
+                    Err(_) => false,
+                };
+                if !dead {
+                    refresh_exported_file_handle_inode(fs_id, ino, seq, &reloaded);
+                }
+                drop(reloaded);
+                dead
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        drop(tok);
+        if unlinked {
+            evict_exported_file_handle_if_seq(fs_id, ino, seq);
+        }
+    }
+}
+
+/// Immediately drop any exported handle entry for a synthetic/device inode
+/// that has just been unregistered (cannot be hard-linked or reconstructed).
+#[inline]
+pub(crate) fn evict_exported_file_handle_unlinked(fs_id: u64, ino: u64) {
+    if !HAS_EXPORTED_FILE_HANDLES.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let removed = {
+        let mut tbl = EXPORTED_FILE_HANDLES.lock();
+        let entry = tbl.remove(&(fs_id, ino));
+        if tbl.is_empty() {
+            HAS_EXPORTED_FILE_HANDLES.store(false, core::sync::atomic::Ordering::Release);
+        }
+        entry
+    };
+    drop(removed);
+}
+
+pub(crate) fn snapshot_exported_file_handle(
+    fs_id: u64,
+    ino: u64,
+    handle_gen: u64,
+    allow_dead_mount: bool,
+) -> Option<ExportedFileHandleSnapshot> {
+    let mut stale: Option<ExportedFileHandleEntry> = None;
+    let snap = {
+        let mut tbl = EXPORTED_FILE_HANDLES.lock();
+        let key = (fs_id, ino);
+        match tbl.get(&key) {
+            Some(entry) => {
+                if entry.handle_gen != handle_gen {
+                    // Handle belongs to an older recycled instance of `(fs_id, ino)`;
+                    // fail with ESTALE without disturbing the newer live row.
+                    return None;
+                }
+                let inode = entry.inode.upgrade();
+                let mount = entry.mount.upgrade();
+                let parent = entry.parent.as_ref().and_then(alloc::sync::Weak::upgrade);
+                if inode.is_none() && entry.inode_token.is_none() {
+                    stale = tbl.remove(&key);
+                    drop(tbl);
+                    drop(mount);
+                    drop(parent);
+                    drop(stale);
+                    return None;
+                }
+                if mount.is_none() && !allow_dead_mount {
+                    // Preserve entries that still have a live inode or decode
+                    // token so a subsequent call supplying a moved `mount_fd`
+                    // after `MS_MOVE` can still resolve them.
+                    drop(tbl);
+                    drop(inode);
+                    drop(parent);
+                    return None;
+                }
+                let inode_token = if inode.is_none() {
+                    entry.inode_token.clone()
+                } else {
+                    None
+                };
+                let (parent_ino, parent_token) = if parent.is_none() {
+                    (entry.parent_ino, entry.parent_token.clone())
+                } else {
+                    (None, None)
+                };
+                Some(ExportedFileHandleSnapshot {
+                    seq: entry.seq,
+                    inode,
+                    inode_token,
+                    mount,
+                    parent,
+                    parent_ino,
+                    parent_token,
+                })
+            }
+            None => None,
+        }
+    };
+    drop(stale);
+    snap
+}
+
+pub(crate) fn refresh_exported_file_handle_inode(
+    fs_id: u64,
+    ino: u64,
+    expected_seq: u64,
+    inode: &Arc<dyn Inode>,
+) {
+    let new_weak = Arc::downgrade(inode);
+    let old_weak = {
+        let mut tbl = EXPORTED_FILE_HANDLES.lock();
+        if let Some(entry) = tbl.get_mut(&(fs_id, ino)) {
+            if entry.seq == expected_seq {
+                Some(core::mem::replace(&mut entry.inode, new_weak))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    drop(old_weak);
+}
+
+pub(crate) fn refresh_exported_file_handle_parent(
+    fs_id: u64,
+    ino: u64,
+    expected_seq: u64,
+    parent: &Arc<dyn Inode>,
+) {
+    let new_weak = Some(Arc::downgrade(parent));
+    let old_weak = {
+        let mut tbl = EXPORTED_FILE_HANDLES.lock();
+        if let Some(entry) = tbl.get_mut(&(fs_id, ino)) {
+            if entry.seq == expected_seq {
+                core::mem::replace(&mut entry.parent, new_weak)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    drop(old_weak);
+}
+
+pub(crate) fn evict_exported_file_handle_if_seq(fs_id: u64, ino: u64, expected_seq: u64) {
+    let removed = {
+        let mut tbl = EXPORTED_FILE_HANDLES.lock();
+        let key = (fs_id, ino);
+        let matches = tbl.get(&key).is_some_and(|cur| {
+            let dead = cur.inode.strong_count() == 0 && cur.inode_token.is_none();
+            dead || cur.seq == expected_seq
+        });
+        if matches {
+            let entry = tbl.remove(&key);
+            if tbl.is_empty() {
+                HAS_EXPORTED_FILE_HANDLES.store(false, core::sync::atomic::Ordering::Release);
+            }
+            entry
+        } else {
+            None
+        }
+    };
+    drop(removed);
+}
+
+#[cfg(test)]
 pub(crate) fn lookup_exported_file_handle(
     fs_id: u64,
     ino: u64,
+    handle_gen: u64,
 ) -> Option<(
     Arc<dyn Inode>,
     Arc<crate::path::Mount>,
     Option<Arc<dyn Inode>>,
 )> {
-    let tbl = EXPORTED_FILE_HANDLES.lock();
-    tbl.get(&(fs_id, ino)).map(|(inode, mount, parent)| {
-        (
-            Arc::clone(inode),
-            Arc::clone(mount),
-            parent.as_ref().map(Arc::clone),
-        )
-    })
-}
-
-pub(crate) fn evict_exported_file_handle_if_matches(
-    fs_id: u64,
-    ino: u64,
-    expected_inode: &Arc<dyn Inode>,
-    expected_mount: &Arc<crate::path::Mount>,
-) {
-    let mut tbl = EXPORTED_FILE_HANDLES.lock();
-    let matches = tbl
-        .get(&(fs_id, ino))
-        .is_some_and(|(cur_inode, cur_mount, _)| {
-            Arc::ptr_eq(cur_inode, expected_inode) && Arc::ptr_eq(cur_mount, expected_mount)
-        });
-    if matches {
-        let _ = tbl.remove(&(fs_id, ino));
-    }
+    let snap = snapshot_exported_file_handle(fs_id, ino, handle_gen, false)?;
+    let mount = snap.mount?;
+    let inode = match snap.inode {
+        Some(inode) => inode,
+        None => {
+            let tok = snap.inode_token?;
+            mount.fs.decode_file_handle(ino, tok.as_ref()).ok()??
+        }
+    };
+    let parent = match snap.parent {
+        Some(parent) => Some(parent),
+        None => match (snap.parent_ino, snap.parent_token) {
+            (Some(pino), Some(ptok)) => mount
+                .fs
+                .decode_file_handle(pino, ptok.as_ref())
+                .ok()
+                .flatten(),
+            _ => None,
+        },
+    };
+    Some((inode, mount, parent))
 }
 
 fn vfs_fcntl_lease_callback(fd: i32, cmd: i32, arg: i32) -> Result<usize, SyscallError> {
