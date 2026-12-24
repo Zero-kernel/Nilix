@@ -89,6 +89,9 @@ impl PerCpuRngSlot {
 struct PerCpuRawWordState {
     rdseed: Mutex<RawWordTracker>,
     rdrand: Mutex<RawWordTracker>,
+    /// Subset of `HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED` that has passed the
+    /// 8-word startup health probe on this CPU.
+    validated_caps: AtomicU8,
 }
 
 impl PerCpuRawWordState {
@@ -96,6 +99,7 @@ impl PerCpuRawWordState {
         Self {
             rdseed: Mutex::new(RawWordTracker::new()),
             rdrand: Mutex::new(RawWordTracker::new()),
+            validated_caps: AtomicU8::new(0),
         }
     }
 }
@@ -483,6 +487,72 @@ fn current_rng_slot() -> &'static PerCpuRngSlot {
     &PER_CPU_RNG[cpu]
 }
 
+/// Run the 8-word startup health probe for a single hardware RNG source on the
+/// calling CPU (caller must have IRQs masked so CPU migration cannot occur
+/// between probing and recording per-CPU validation).
+fn probe_single_hw_source_on_current_cpu(is_rdseed: bool) -> Result<[u64; 8], RawProbeError> {
+    let (bit, draw): (u8, fn() -> Result<u64, RngError>) = if is_rdseed {
+        (HW_RNG_CAP_RDSEED, rdseed64)
+    } else {
+        (HW_RNG_CAP_RDRAND, rdrand64)
+    };
+    let res = probe_raw_source(|| {
+        let w = draw()?;
+        match accept_per_cpu_raw_word(is_rdseed, w) {
+            RawWordCheck::Accepted => Ok(w),
+            RawWordCheck::Stuck => Ok(0),
+            RawWordCheck::Contended => Err(RngError::InsufficientEntropy),
+        }
+    });
+    match res {
+        Ok(samples) => {
+            let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+            PER_CPU_RAW_WORDS[cpu]
+                .validated_caps
+                .fetch_or(bit, Ordering::AcqRel);
+            HW_RNG_VALIDATED.fetch_or(bit, Ordering::AcqRel);
+            Ok(samples)
+        }
+        Err(RawProbeError::StuckSource) => {
+            disable_hw_source(bit);
+            Err(RawProbeError::StuckSource)
+        }
+        Err(RawProbeError::Transient(err)) => Err(RawProbeError::Transient(err)),
+    }
+}
+
+/// Ensure `is_rdseed` has passed the 8-word health probe on the calling CPU
+/// before returning any raw hardware entropy from it (caller must have IRQs
+/// masked). Returns `Ok(true)` if ready, `Ok(false)` if permanently disabled
+/// or stuck, and `Err(RngError::InsufficientEntropy)` on transient exhaustion.
+fn ensure_current_cpu_hw_source_validated(is_rdseed: bool) -> Result<bool, RngError> {
+    let bit = if is_rdseed {
+        HW_RNG_CAP_RDSEED
+    } else {
+        HW_RNG_CAP_RDRAND
+    };
+    if (probe_hw_rng_caps() & bit) == 0 {
+        return Ok(false);
+    }
+    let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+    let validated = PER_CPU_RAW_WORDS[cpu]
+        .validated_caps
+        .load(Ordering::Acquire);
+    if (validated & bit) != 0 {
+        return Ok(true);
+    }
+    match probe_single_hw_source_on_current_cpu(is_rdseed) {
+        Ok(mut samples) => {
+            for w in samples.iter_mut() {
+                unsafe { core::ptr::write_volatile(w, 0) };
+            }
+            Ok(true)
+        }
+        Err(RawProbeError::StuckSource) => Ok(false),
+        Err(RawProbeError::Transient(err)) => Err(err),
+    }
+}
+
 /// Probe the currently advertised hardware RNG sources on the calling CPU,
 /// clearing any stuck/failing capability bit in `HW_RNG_CAPS`, and return
 /// verified hardware seed material if at least one source passes the 8-word
@@ -497,22 +567,10 @@ fn health_probe_hw_sources() -> Result<[u8; 64], RngError> {
     let mut combined = [0u8; 64];
     let mut any_healthy = false;
 
-    let probe_source = |is_rdseed: bool, draw: fn() -> Result<u64, RngError>| {
-        probe_raw_source(|| {
-            let w = draw()?;
-            match accept_per_cpu_raw_word(is_rdseed, w) {
-                RawWordCheck::Accepted => Ok(w),
-                RawWordCheck::Stuck => Ok(0),
-                RawWordCheck::Contended => Err(RngError::InsufficientEntropy),
-            }
-        })
-    };
-
     if (caps & HW_RNG_CAP_RDSEED) != 0 {
-        match probe_source(true, rdseed64) {
+        match probe_single_hw_source_on_current_cpu(true) {
             Ok(mut samples) => {
                 any_healthy = true;
-                HW_RNG_VALIDATED.fetch_or(HW_RNG_CAP_RDSEED, Ordering::AcqRel);
                 for (i, w) in samples.iter().enumerate() {
                     let bytes = w.to_le_bytes();
                     for j in 0..8 {
@@ -524,23 +582,20 @@ fn health_probe_hw_sources() -> Result<[u8; 64], RngError> {
                 }
             }
             Err(RawProbeError::StuckSource) => {
-                disable_hw_source(HW_RNG_CAP_RDSEED);
                 caps &= !HW_RNG_CAP_RDSEED;
             }
             Err(RawProbeError::Transient(_)) => {
                 // Transient CF=0 retry exhaustion: try RDRAND without
                 // permanently disabling RDSEED in `HW_RNG_CAPS`, and leave
-                // RDSEED unvalidated in `HW_RNG_VALIDATED` until a future
-                // probe succeeds.
+                // RDSEED unvalidated until a subsequent probe succeeds.
             }
         }
     }
 
     if (caps & HW_RNG_CAP_RDRAND) != 0 {
-        match probe_source(false, rdrand64) {
+        match probe_single_hw_source_on_current_cpu(false) {
             Ok(mut samples) => {
                 any_healthy = true;
-                HW_RNG_VALIDATED.fetch_or(HW_RNG_CAP_RDRAND, Ordering::AcqRel);
                 for (i, w) in samples.iter().enumerate() {
                     let bytes = w.to_le_bytes();
                     for j in 0..8 {
@@ -551,10 +606,7 @@ fn health_probe_hw_sources() -> Result<[u8; 64], RngError> {
                     unsafe { core::ptr::write_volatile(w, 0) };
                 }
             }
-            Err(RawProbeError::StuckSource) => {
-                disable_hw_source(HW_RNG_CAP_RDRAND);
-            }
-            Err(RawProbeError::Transient(_)) => {}
+            Err(RawProbeError::StuckSource) | Err(RawProbeError::Transient(_)) => {}
         }
     }
 
@@ -1020,8 +1072,7 @@ fn accept_per_cpu_raw_word(is_rdseed: bool, word: u64) -> RawWordCheck {
 /// unavailable or disabled. Clears any source that fails the continuous check.
 fn draw_fresh_hw_word() -> Result<u64, RngError> {
     with_rng_irqs_disabled(|| {
-        let validated = validated_hw_rng_caps();
-        if (validated & HW_RNG_CAP_RDRAND) != 0 {
+        if matches!(ensure_current_cpu_hw_source_validated(false), Ok(true)) {
             if let Ok(w) = rdrand64() {
                 match accept_per_cpu_raw_word(false, w) {
                     RawWordCheck::Accepted => return Ok(w),
@@ -1032,7 +1083,7 @@ fn draw_fresh_hw_word() -> Result<u64, RngError> {
                 }
             }
         }
-        if (validated & HW_RNG_CAP_RDSEED) != 0 {
+        if matches!(ensure_current_cpu_hw_source_validated(true), Ok(true)) {
             if let Ok(w) = rdseed64() {
                 match accept_per_cpu_raw_word(true, w) {
                     RawWordCheck::Accepted => return Ok(w),
@@ -1130,19 +1181,16 @@ where
 /// `fill_entropy_with_sources` wipes any partial prefix from that source and
 /// cleanly fails over or fails closed.
 fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
-    let initial_caps = if RNG_INITIALIZED.load(Ordering::Acquire)
-        || HW_RNG_VALIDATED.load(Ordering::Acquire) != 0
-    {
-        validated_hw_rng_caps()
-    } else {
-        probe_hw_rng_caps()
-    };
+    let initial_caps = probe_hw_rng_caps();
     let mut caps = initial_caps;
     let res = fill_entropy_with_sources(
         buf,
         &mut caps,
         || {
             with_rng_irqs_disabled(|| {
+                if !ensure_current_cpu_hw_source_validated(true)? {
+                    return Ok(0);
+                }
                 let w = match rdseed64() {
                     Ok(w) => w,
                     // Another CPU permanently disabled RDSEED mid-fill: signal
@@ -1163,6 +1211,9 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
         },
         || {
             with_rng_irqs_disabled(|| {
+                if !ensure_current_cpu_hw_source_validated(false)? {
+                    return Ok(0);
+                }
                 let w = match rdrand64() {
                     Ok(w) => w,
                     Err(RngError::RdRandUnsupported) => return Ok(0),
