@@ -610,9 +610,9 @@ pub mod crypto {
         is_ecdsa_p256_permitted, is_fips_failed, is_hmac_sha256_permitted, is_sha256_permitted,
         sync_fips_state,
     };
-    #[cfg(any(test, feature = "test_fault_hooks"))]
+    #[cfg(feature = "test_fault_hooks")]
     pub use kernel_crypto::fips::{reset_fips_state_for_test, set_fips_state_for_test};
-    #[cfg(any(test, feature = "test_fault_hooks"))]
+    #[cfg(feature = "test_fault_hooks")]
     pub use kernel_crypto::sha256::{
         set_sha_ni_compress_fault_for_test, set_sha_ni_hmac_fault_for_test,
     };
