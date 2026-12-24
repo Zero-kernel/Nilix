@@ -590,6 +590,21 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             let prepared_filter = seccomp::PreparedSeccompFilter::try_new(filter)
                 .map_err(|_| SyscallError::ENOMEM)?;
 
+            // Pre-reserve TSYNC sibling rollback storage BEFORE locking the
+            // caller or publishing any filter / sticky speculation flags, so an
+            // OOM here fails cleanly with zero caller side effects.
+            let mut synced_prev: mm::AdmittedVec<(
+                usize,
+                Option<seccomp::SeccompChainSnapshot>,
+                bool,
+                bool,
+            )> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if let Some(ref siblings) = tsync_siblings {
+                synced_prev
+                    .try_reserve_exact(siblings.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+
             let mut proc = {
                 let mut attempts = 0usize;
                 loop {
@@ -723,55 +738,40 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
 
             // Synchronize sibling threads outside caller PCB lock (zero nested PCB locks).
             if let (Some(siblings), Some(ref post_state)) = (tsync_siblings, tsync_post) {
-                let mut synced_prev: mm::AdmittedVec<(
-                    usize,
-                    Option<seccomp::SeccompChainSnapshot>,
-                    bool,
-                    bool,
-                )> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
                 let mut tsync_err: Option<Result<usize, SyscallError>> = None;
-                if synced_prev.try_reserve_exact(siblings.len()).is_err() {
-                    tsync_err = Some(Err(SyscallError::ENOMEM));
-                } else {
-                    for (sib_idx, sib_arc) in siblings.as_slice().iter().enumerate() {
-                        let mut sib = sib_arc.lock();
-                        if sib.state != crate::process::ProcessState::Zombie
-                            && sib.state != crate::process::ProcessState::Terminated
-                        {
-                            if !sib.seccomp_state.is_ancestor_of(post_state) {
-                                let sib_pid = sib.pid;
+                for (sib_idx, sib_arc) in siblings.as_slice().iter().enumerate() {
+                    let mut sib = sib_arc.lock();
+                    if sib.state != crate::process::ProcessState::Zombie
+                        && sib.state != crate::process::ProcessState::Terminated
+                    {
+                        if !sib.seccomp_state.is_ancestor_of(post_state) {
+                            let sib_pid = sib.pid;
+                            drop(sib);
+                            tsync_err = Some(if tsync_esrch {
+                                Err(SyscallError::ESRCH)
+                            } else {
+                                Ok(sib_pid)
+                            });
+                            break;
+                        }
+                        let prev_sib_nnp = sib.seccomp_state.no_new_privs;
+                        let prev_sib_log = sib.seccomp_state.log_violations;
+                        let prev_sib_chain = match sib.seccomp_state.sync_from(post_state) {
+                            Ok(prev) => prev,
+                            Err(()) => {
                                 drop(sib);
-                                tsync_err = Some(if tsync_esrch {
-                                    Err(SyscallError::ESRCH)
-                                } else {
-                                    Ok(sib_pid)
-                                });
+                                tsync_err = Some(Err(SyscallError::ENOMEM));
                                 break;
                             }
-                            let prev_sib_nnp = sib.seccomp_state.no_new_privs;
-                            let prev_sib_log = sib.seccomp_state.log_violations;
-                            let prev_sib_chain = match sib.seccomp_state.sync_from(post_state) {
-                                Ok(prev) => prev,
-                                Err(()) => {
-                                    drop(sib);
-                                    tsync_err = Some(Err(SyscallError::ENOMEM));
-                                    break;
-                                }
-                            };
-                            sib.sync_seccomp_or_pledge_flag();
-                            sib.seccomp_generation = sib.seccomp_generation.saturating_add(1);
-                            drop(sib);
-                            if synced_prev
-                                .push_reserved((
-                                    sib_idx,
-                                    prev_sib_chain,
-                                    prev_sib_nnp,
-                                    prev_sib_log,
-                                ))
-                                .is_err()
-                            {
-                                unreachable!("synced_prev reserved for siblings.len()");
-                            }
+                        };
+                        sib.sync_seccomp_or_pledge_flag();
+                        sib.seccomp_generation = sib.seccomp_generation.saturating_add(1);
+                        drop(sib);
+                        if synced_prev
+                            .push_reserved((sib_idx, prev_sib_chain, prev_sib_nnp, prev_sib_log))
+                            .is_err()
+                        {
+                            unreachable!("synced_prev reserved for siblings.len()");
                         }
                     }
                 }
