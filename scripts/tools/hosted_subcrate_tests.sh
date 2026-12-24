@@ -250,7 +250,7 @@ run_suite cgroup-access 1 0 \
 
 # Includes the C3 aligned TID store and concurrent word tests, the C3
 # work-stealing hint with its model, and P2 wake-affine / placement / voluntary-yield policy tests.
-run_suite kernel-core 613 0 \
+run_suite kernel-core 615 0 \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -273,7 +273,7 @@ run_suite arch 28 0 \
 run_standalone_rust_suite kernel-coverage 3 0 kernel tests/test_coverage.rs
 # Every LSM hook has a production caller or a feature-absent entry.
 run_standalone_rust_suite lsm-hook-census 5 0 kernel tests/lsm_hook_census.rs
-run_standalone_rust_suite iommu-register-window 13 0 kernel/iommu register_window.rs
+run_standalone_rust_suite iommu-register-window 11 0 kernel/iommu register_window.rs
 run_standalone_rust_suite iommu-init-state 5 0 kernel/iommu init_state.rs
 run_standalone_rust_suite virtio-inflight 7 0 kernel/src virtio_inflight.rs
 
@@ -303,7 +303,7 @@ run_suite security-hardening 3 24 \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- kptr::tests rng::tests
 
-run_suite mitigation-mappings 5 613 \
+run_suite mitigation-mappings 5 615 \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness,mitigation_probe \
