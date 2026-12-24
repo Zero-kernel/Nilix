@@ -31,27 +31,23 @@ pub(super) fn sys_pipe(fds: *mut i32, entry_proc: Option<&ProcessArc>) -> Syscal
     // 获取回调函数指针（无锁原子读取）
     let create_fn = get_pipe_create_callback().ok_or(SyscallError::ENOSYS)?;
 
-    // 调用管道创建回调
-    let (read_fd, write_fd) = create_fn(0, entry_proc)?;
-
-    // 将文件描述符写回用户空间
-    let fd_array = [read_fd, write_fd];
-    // lint-repr-c-copy: allow (no-padding: [i32; 2] = 8 bytes, primitive array)
-    let bytes = unsafe {
-        core::slice::from_raw_parts(
-            fd_array.as_ptr() as *const u8,
-            core::mem::size_of::<[i32; 2]>(),
-        )
-    };
-
-    // copy_to_user 失败时回滚：关闭已创建的文件描述符
-    if let Err(e) = copy_to_user(fds as *mut u8, bytes) {
-        if let Some(close) = get_fd_close_callback() {
-            let _ = close(read_fd, entry_proc);
-            let _ = close(write_fd, entry_proc);
-        }
-        return Err(e);
-    }
+    // 在发布描述符前将预留的 [read_fd, write_fd] 写回用户空间，
+    // copy_to_user 失败时直接取消预留，不与并发 CLONE_FILES 兄弟线程竞态。
+    create_fn(
+        0,
+        &mut |read_fd, write_fd| {
+            let fd_array = [read_fd, write_fd];
+            // lint-repr-c-copy: allow (no-padding: [i32; 2] = 8 bytes, primitive array)
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    fd_array.as_ptr() as *const u8,
+                    core::mem::size_of::<[i32; 2]>(),
+                )
+            };
+            copy_to_user(fds as *mut u8, bytes)
+        },
+        entry_proc,
+    )?;
 
     Ok(0)
 }
@@ -89,18 +85,20 @@ pub(super) fn sys_pipe2_on_cpu(
     validate_user_ptr_mut(fds as *mut u8, core::mem::size_of::<[i32; 2]>())?;
 
     let create_fn = get_pipe_create_callback().ok_or(SyscallError::ENOSYS)?;
-    let (read_fd, write_fd) = create_fn(flags as u32, None)?;
-
-    let packed = (read_fd as u32 as u64) | ((write_fd as u32 as u64) << 32);
-    if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, fds as *mut u8, &packed.to_ne_bytes())
-        .is_err()
-    {
-        if let Some(close) = get_fd_close_callback() {
-            let _ = close(read_fd, None);
-            let _ = close(write_fd, None);
-        }
-        return Err(SyscallError::EFAULT);
-    }
+    create_fn(
+        flags as u32,
+        &mut |read_fd, write_fd| {
+            let packed = (read_fd as u32 as u64) | ((write_fd as u32 as u64) << 32);
+            crate::usercopy::copy_to_user_safe_on_cpu(
+                cpu,
+                pid,
+                fds as *mut u8,
+                &packed.to_ne_bytes(),
+            )
+            .map_err(|_| SyscallError::EFAULT)
+        },
+        None,
+    )?;
     Ok(0)
 }
 
@@ -130,28 +128,24 @@ pub(super) fn sys_pipe2(
     let create_fn = get_pipe_create_callback().ok_or(SyscallError::ENOSYS)?;
 
     // Prepare NONBLOCK and both CLOEXEC slots before publication.
-    // The callback reserves both numeric descriptors within soft NOFILE and
-    // rolls back both ends if any preflight resource cannot be acquired.
-    let (read_fd, write_fd) = create_fn(flags as u32, entry_proc)?;
-
-    // Write fds to user space
-    let fd_array = [read_fd, write_fd];
-    // lint-repr-c-copy: allow (no-padding: [i32; 2] = 8 bytes, primitive array)
-    let bytes = unsafe {
-        core::slice::from_raw_parts(
-            fd_array.as_ptr() as *const u8,
-            core::mem::size_of::<[i32; 2]>(),
-        )
-    };
-
-    // copy_to_user failure → rollback: close allocated fds
-    if let Err(e) = copy_to_user(fds as *mut u8, bytes) {
-        if let Some(close) = get_fd_close_callback() {
-            let _ = close(read_fd, entry_proc);
-            let _ = close(write_fd, entry_proc);
-        }
-        return Err(e);
-    }
+    // The callback reserves both numeric descriptors within soft NOFILE,
+    // copies them to user space before publication, and cancels both
+    // reservations cleanly if copyout faults.
+    create_fn(
+        flags as u32,
+        &mut |read_fd, write_fd| {
+            let fd_array = [read_fd, write_fd];
+            // lint-repr-c-copy: allow (no-padding: [i32; 2] = 8 bytes, primitive array)
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    fd_array.as_ptr() as *const u8,
+                    core::mem::size_of::<[i32; 2]>(),
+                )
+            };
+            copy_to_user(fds as *mut u8, bytes)
+        },
+        entry_proc,
+    )?;
 
     Ok(0)
 }
