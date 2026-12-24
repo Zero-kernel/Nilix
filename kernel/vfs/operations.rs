@@ -6059,6 +6059,11 @@ impl Vfs {
             .mount
             .fs
             .unlink(&parent.inode, leaf, victim_ino, must_dir, &mutation)?;
+        crate::manager::evict_exported_file_handle_on_unlink(
+            &parent.mount.fs,
+            victim_ino,
+            victim_is_dir,
+        );
         invalidate_exec_image_cache_ino(victim_ino);
         if !self.exec_handles.read().is_empty() {
             self.notify_exec_handles_unlinked(&parent, leaf);
@@ -6382,6 +6387,13 @@ impl Vfs {
             .as_ref()
             .is_some_and(|d| d.fs_id() == source.fs_id() && d.ino() == source.ino());
         if !same_inode_noop {
+            if let Some(dest_inode) = &dest {
+                crate::manager::evict_exported_file_handle_on_unlink(
+                    &old_parent.mount.fs,
+                    dest_inode.ino(),
+                    dest_inode.is_dir(),
+                );
+            }
             if let Some(prepared) = prepared_exec_name {
                 self.notify_exec_handles_renamed(
                     &old_parent,
@@ -8457,6 +8469,11 @@ impl Vfs {
                         must_dir,
                         &mutation,
                     )?;
+                    crate::manager::evict_exported_file_handle_on_unlink(
+                        &parent.mount.fs,
+                        victim_ino,
+                        victim_is_dir,
+                    );
                     topology::notify_unlocked_mutation();
                     invalidate_exec_image_cache_ino(victim_ino);
                     self.notify_exec_handles_unlinked(&parent, &name);
@@ -8559,6 +8576,11 @@ impl Vfs {
                 must_dir,
                 &mutation,
             )?;
+            crate::manager::evict_exported_file_handle_on_unlink(
+                &current.mount.fs,
+                victim_ino,
+                victim_is_dir,
+            );
             invalidate_exec_image_cache_ino(victim_ino);
             self.notify_exec_handles_unlinked(&current, &current_name);
             drop(view);
@@ -8725,6 +8747,13 @@ impl Vfs {
                     let new_parent_ino = new_parent.inode.ino();
                     let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
                     if !same_inode_noop {
+                        if let Some(dest_inode) = &dest {
+                            crate::manager::evict_exported_file_handle_on_unlink(
+                                &old_parent.mount.fs,
+                                dest_inode.ino(),
+                                dest_inode.is_dir(),
+                            );
+                        }
                         self.notify_exec_handles_renamed(
                             &old_parent,
                             &old_name,
@@ -8916,6 +8945,13 @@ impl Vfs {
             let new_parent_ino = current_new.inode.ino();
             let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
             if !same_inode_noop {
+                if let Some(dest_inode) = &current_dest {
+                    crate::manager::evict_exported_file_handle_on_unlink(
+                        &current_old.mount.fs,
+                        dest_inode.ino(),
+                        dest_inode.is_dir(),
+                    );
+                }
                 self.notify_exec_handles_renamed(
                     &current_old,
                     &current_old_name,
@@ -10635,19 +10671,34 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)
     }
 
-    /// Export an opaque `(fs_id, ino, mnt_id)` file handle for `name_to_handle_at(303)`
-    /// and cache its `(inode, mount, parent)` in the bounded VFS handle table.
+    /// Export an opaque `(fs_id, ino, handle_gen, mnt_id)` file handle for
+    /// `name_to_handle_at(303)` and (when `register == true`) cache weak
+    /// references in the bounded VFS handle table.
     pub fn export_file_handle(
         &self,
         dirfd: i32,
         path: Option<&str>,
         follow: bool,
         empty_path: bool,
-    ) -> Result<(u64, u64, i32), kernel_core::syscall::SyscallError> {
+        register: bool,
+    ) -> Result<(u64, u64, u64, i32), kernel_core::syscall::SyscallError> {
         let name = path.unwrap_or("");
         let context = OperationContext::current_for_path(name)
             .map_err(crate::manager::fs_error_to_syscall)?;
-        let base_handle = Self::target_base_handle(&context, dirfd, name, empty_path)
+        self.export_file_handle_using(dirfd, path, follow, empty_path, register, &context)
+    }
+
+    pub(crate) fn export_file_handle_using(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        follow: bool,
+        empty_path: bool,
+        register: bool,
+        context: &OperationContext,
+    ) -> Result<(u64, u64, u64, i32), kernel_core::syscall::SyscallError> {
+        let name = path.unwrap_or("");
+        let base_handle = Self::target_base_handle(context, dirfd, name, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
         let final_link = if follow {
             FinalLink::Follow
@@ -10656,9 +10707,9 @@ impl Vfs {
         };
         let (resolved, parent_dir) = if empty_path && name.is_empty() {
             let resolved = self
-                .observe_locks(&context, |locks| {
+                .observe_locks(context, |locks| {
                     Self::resolve_target_in_locks(
-                        &context,
+                        context,
                         locks,
                         dirfd,
                         base_handle.as_ref(),
@@ -10673,18 +10724,19 @@ impl Vfs {
                 .and_then(|h| h.offset.parent_dir().cloned());
             (resolved, parent)
         } else {
-            self.observe_locks(&context, |locks| {
+            self.observe_locks(context, |locks| {
                 let base = match base_handle.as_ref() {
                     Some(h) => Some(h.resolved_path(locks.view())?),
                     None => None,
                 };
-                let capture_parent = lsm::ima_mode() != lsm::ImaMode::Disabled
+                let capture_parent = register
+                    || lsm::ima_mode() != lsm::ImaMode::Disabled
                     || context
                         .landlock_domain
                         .as_deref()
                         .is_some_and(|d| d.has_fs_restrictions());
                 let (resolution, parent) = path::resolve_at_with_parent_opt_locks(
-                    &context,
+                    context,
                     locks,
                     base.as_ref(),
                     name,
@@ -10709,38 +10761,64 @@ impl Vfs {
             lsm::hook_file_permission(&context.subject, stat.ino, 4)
                 .map_err(|_| kernel_core::syscall::SyscallError::EACCES)?;
         }
+        if !resolved
+            .mount
+            .fs
+            .supports_file_handle_export(&resolved.inode)
+        {
+            return Err(kernel_core::syscall::SyscallError::EOPNOTSUPP);
+        }
         let fs_id = resolved.inode.fs_id();
         let ino = stat.ino;
         let mnt_id = resolved.mount.id as i32;
-        let export_inode = crate::devfs::unwrap_block_dev_inode(&resolved.inode)
-            .unwrap_or_else(|| Arc::clone(&resolved.inode));
-        crate::manager::register_exported_file_handle(
-            fs_id,
-            ino,
-            export_inode,
-            Arc::clone(&resolved.mount),
-            parent_dir,
-        )?;
-        Ok((fs_id, ino, mnt_id))
+        let handle_gen = if register {
+            let export_inode = crate::devfs::unwrap_block_dev_inode(&resolved.inode)
+                .unwrap_or_else(|| Arc::clone(&resolved.inode));
+            let mount_fs_id = resolved.mount.fs.fs_id();
+            let inode_token = if export_inode.fs_id() == mount_fs_id {
+                resolved
+                    .mount
+                    .fs
+                    .encode_file_handle(&export_inode)
+                    .map_err(crate::manager::fs_error_to_syscall)?
+            } else {
+                None
+            };
+            let parent_token = match parent_dir.as_ref() {
+                Some(parent) if parent.fs_id() == mount_fs_id => resolved
+                    .mount
+                    .fs
+                    .encode_file_handle(parent)
+                    .map_err(crate::manager::fs_error_to_syscall)?,
+                _ => None,
+            };
+            crate::manager::register_exported_file_handle(
+                fs_id,
+                ino,
+                export_inode,
+                inode_token,
+                Arc::clone(&resolved.mount),
+                parent_dir,
+                parent_token,
+            )?
+        } else {
+            0
+        };
+        Ok((fs_id, ino, handle_gen, mnt_id))
     }
 
-    /// Reopen a previously exported `(fs_id, ino)` handle for `open_by_handle_at(304)`.
+    /// Reopen a previously exported `(fs_id, ino, handle_gen)` handle for `open_by_handle_at(304)`.
     pub fn open_exported_file_handle(
         &self,
         mount_fd: i32,
         fs_id: u64,
         ino: u64,
+        handle_gen: u64,
         raw_flags: u32,
         authorization: Option<&kernel_core::process::CredentialAuthorization>,
     ) -> Result<FileDescriptor, kernel_core::syscall::SyscallError> {
-        const CAP_DAC_OVERRIDE: u32 = 1;
-        const CAP_DAC_READ_SEARCH: u32 = 2;
-
         let context = OperationContext::current_using(authorization)
             .map_err(crate::manager::fs_error_to_syscall)?;
-        if !context.has_root_cap(CAP_DAC_READ_SEARCH) {
-            return Err(kernel_core::syscall::SyscallError::EPERM);
-        }
 
         // If caller supplied a real mount_fd (not AT_FDCWD), verify it belongs to `fs_id`
         // and retain its pinned mount so mount policy (MS_RDONLY, MS_NODEV, detachment,
@@ -10762,7 +10840,7 @@ impl Vfs {
                 return Err(kernel_core::syscall::SyscallError::ESTALE);
             }
             let pinned = pinned_mount.ok_or(kernel_core::syscall::SyscallError::ESTALE)?;
-            if pinned.is_detached() {
+            if pinned.fs.fs_id() != fs_id || pinned.is_detached() {
                 return Err(kernel_core::syscall::SyscallError::ESTALE);
             }
             Some(pinned)
@@ -10770,19 +10848,54 @@ impl Vfs {
             None
         };
 
-        let Some((inode, cached_mount, parent_dir)) =
-            crate::manager::lookup_exported_file_handle(fs_id, ino)
-        else {
+        self.open_exported_file_handle_using(
+            mount_override,
+            fs_id,
+            ino,
+            handle_gen,
+            raw_flags,
+            context,
+        )
+    }
+
+    pub(crate) fn open_exported_file_handle_using(
+        &self,
+        mount_override: Option<Arc<crate::path::Mount>>,
+        fs_id: u64,
+        ino: u64,
+        handle_gen: u64,
+        raw_flags: u32,
+        context: OperationContext,
+    ) -> Result<FileDescriptor, kernel_core::syscall::SyscallError> {
+        const CAP_DAC_OVERRIDE: u32 = 1;
+        const CAP_DAC_READ_SEARCH: u32 = 2;
+
+        if !context.has_root_cap(CAP_DAC_READ_SEARCH) {
+            return Err(kernel_core::syscall::SyscallError::EPERM);
+        }
+
+        if let Some(ref pinned) = mount_override {
+            if pinned.fs.fs_id() != fs_id || pinned.is_detached() {
+                return Err(kernel_core::syscall::SyscallError::ESTALE);
+            }
+        }
+
+        let Some(snap) = crate::manager::snapshot_exported_file_handle(
+            fs_id,
+            ino,
+            handle_gen,
+            mount_override.is_some(),
+        ) else {
             return Err(kernel_core::syscall::SyscallError::ESTALE);
         };
-        if mount_override.is_none() {
+
+        let mount = if let Some(pinned) = mount_override {
+            pinned
+        } else {
+            let Some(cached_mount) = snap.mount else {
+                return Err(kernel_core::syscall::SyscallError::ESTALE);
+            };
             if cached_mount.is_detached() {
-                crate::manager::evict_exported_file_handle_if_matches(
-                    fs_id,
-                    ino,
-                    &inode,
-                    &cached_mount,
-                );
                 return Err(kernel_core::syscall::SyscallError::ESTALE);
             }
             // N-14: When `mount_fd == AT_FDCWD`, verify the cached mount actually
@@ -10799,16 +10912,66 @@ impl Vfs {
             if !in_caller_ns {
                 return Err(kernel_core::syscall::SyscallError::ESTALE);
             }
-        }
-        let mount = mount_override.unwrap_or_else(|| Arc::clone(&cached_mount));
+            cached_mount
+        };
+
+        let inode = match snap.inode {
+            Some(inode) => inode,
+            None => {
+                let Some(tok) = snap.inode_token else {
+                    crate::manager::evict_exported_file_handle_if_seq(fs_id, ino, snap.seq);
+                    return Err(kernel_core::syscall::SyscallError::ESTALE);
+                };
+                match mount
+                    .fs
+                    .decode_file_handle(ino, tok.as_ref())
+                    .map_err(crate::manager::fs_error_to_syscall)?
+                {
+                    Some(reloaded) if reloaded.fs_id() == fs_id && reloaded.ino() == ino => {
+                        crate::manager::refresh_exported_file_handle_inode(
+                            fs_id, ino, snap.seq, &reloaded,
+                        );
+                        reloaded
+                    }
+                    _ => {
+                        crate::manager::evict_exported_file_handle_if_seq(fs_id, ino, snap.seq);
+                        return Err(kernel_core::syscall::SyscallError::ESTALE);
+                    }
+                }
+            }
+        };
+
+        let parent_dir = match snap.parent {
+            Some(parent) => Some(parent),
+            None => match (snap.parent_ino, snap.parent_token) {
+                (Some(parent_ino), Some(parent_tok)) => {
+                    match mount
+                        .fs
+                        .decode_file_handle(parent_ino, parent_tok.as_ref())
+                        .map_err(crate::manager::fs_error_to_syscall)?
+                    {
+                        Some(reloaded_parent)
+                            if reloaded_parent.fs_id() == fs_id
+                                && reloaded_parent.ino() == parent_ino =>
+                        {
+                            crate::manager::refresh_exported_file_handle_parent(
+                                fs_id,
+                                ino,
+                                snap.seq,
+                                &reloaded_parent,
+                            );
+                            Some(reloaded_parent)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+        };
+
         let stat = inode.stat().map_err(crate::manager::fs_error_to_syscall)?;
-        if stat.nlink == 0 {
-            crate::manager::evict_exported_file_handle_if_matches(
-                fs_id,
-                ino,
-                &inode,
-                &cached_mount,
-            );
+        if stat.nlink == 0 || mount.fs.is_inode_unlinked(&inode) {
+            crate::manager::evict_exported_file_handle_if_seq(fs_id, ino, snap.seq);
             return Err(kernel_core::syscall::SyscallError::ESTALE);
         }
 
@@ -12016,6 +12179,11 @@ impl Vfs {
                         must_dir,
                         &mutation,
                     )?;
+                    crate::manager::evict_exported_file_handle_on_unlink(
+                        &parent.mount.fs,
+                        victim_ino,
+                        victim_is_dir,
+                    );
                     topology::notify_unlocked_mutation();
                     invalidate_exec_image_cache_ino(victim_ino);
                     self.notify_exec_handles_unlinked(&parent, &name);
@@ -12113,6 +12281,11 @@ impl Vfs {
                 must_dir,
                 &mutation,
             )?;
+            crate::manager::evict_exported_file_handle_on_unlink(
+                &current.mount.fs,
+                victim_ino,
+                victim_is_dir,
+            );
             invalidate_exec_image_cache_ino(victim_ino);
             self.notify_exec_handles_unlinked(&current, &current_name);
             drop(view);
@@ -12683,6 +12856,13 @@ impl Vfs {
                     let new_parent_ino = new_parent.inode.ino();
                     let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
                     if !same_inode_noop {
+                        if let Some(dest_inode) = &dest {
+                            crate::manager::evict_exported_file_handle_on_unlink(
+                                &old_parent.mount.fs,
+                                dest_inode.ino(),
+                                dest_inode.is_dir(),
+                            );
+                        }
                         self.notify_exec_handles_renamed(
                             &old_parent,
                             &old_name,
@@ -12892,6 +13072,13 @@ impl Vfs {
             let new_parent_ino = current_new.inode.ino();
             let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
             if !same_inode_noop {
+                if let Some(dest_inode) = &current_dest {
+                    crate::manager::evict_exported_file_handle_on_unlink(
+                        &current_old.mount.fs,
+                        dest_inode.ino(),
+                        dest_inode.is_dir(),
+                    );
+                }
                 self.notify_exec_handles_renamed(
                     &current_old,
                     &current_old_name,
@@ -16351,6 +16538,7 @@ impl Vfs {
         &self,
         remove_names: &[&str],
         prepared: Vec<crate::devfs::PreparedBlockDevEntry>,
+        removed_scratch: Vec<(Arc<dyn Inode>, Option<u64>)>,
     ) -> Result<(), FsError> {
         let devfs = self
             .devfs
@@ -16358,7 +16546,7 @@ impl Vfs {
             .as_ref()
             .cloned()
             .ok_or(FsError::NotFound)?;
-        devfs.commit_block_device_replacement(remove_names, prepared)
+        devfs.commit_block_device_replacement(remove_names, prepared, removed_scratch)
     }
 
     pub fn register_block_device(
@@ -24710,6 +24898,381 @@ mod tests {
                 false,
             ),
             Err(FsError::NotPermitted)
+        );
+    }
+
+    #[test]
+    fn exported_file_handle_weak_refs_allow_unlink_reclaim_and_umount() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+
+        vfs.create_trusted("/hdl_mnt", FileMode::directory(0o755))
+            .expect("mkdir /hdl_mnt");
+        vfs.mount_syscall_with_context(
+            None,
+            "/hdl_mnt",
+            Some("tmpfs"),
+            0,
+            Some("size=65536"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount tmpfs at /hdl_mnt");
+
+        // 1) Size-probe export (`register == false`, matching handle_bytes < 16)
+        //    resolves identity without populating EXPORTED_FILE_HANDLES.
+        {
+            let probe_inode = vfs
+                .create_trusted("/hdl_mnt/probe", FileMode::regular(0o644))
+                .expect("create /hdl_mnt/probe");
+            let probe_ino = probe_inode.stat().unwrap().ino;
+            let probe_fs = probe_inode.fs_id();
+            drop(probe_inode);
+
+            let (fs_id, ino, handle_gen, _) = vfs
+                .export_file_handle_using(
+                    -100,
+                    Some("/hdl_mnt/probe"),
+                    true,
+                    false,
+                    false,
+                    &root_ctx(),
+                )
+                .expect("probe export_file_handle");
+            assert_eq!((fs_id, ino, handle_gen), (probe_fs, probe_ino, 0));
+            assert!(
+                crate::manager::lookup_exported_file_handle(fs_id, ino, handle_gen).is_none(),
+                "probe export (register=false) must not insert into EXPORTED_FILE_HANDLES"
+            );
+            vfs.unlink_trusted("/hdl_mnt/probe", Some(false))
+                .expect("unlink probe");
+        }
+
+        // 2) Exporting a file handle (`register == true`) must NOT pin an unlinked
+        //    file's inode or blocks, and lookup returns None (ESTALE) after unlink.
+        let (file_fs, file_ino) = {
+            let file = vfs
+                .create_trusted("/hdl_mnt/data", FileMode::regular(0o644))
+                .expect("create /hdl_mnt/data");
+            let payload = [0xABu8; 4096];
+            assert_eq!(file.write_at(0, &payload).expect("write 4 KiB"), 4096);
+            let weak_file = Arc::downgrade(&file);
+            drop(file);
+
+            let (fs_id, ino, handle_gen, _) = vfs
+                .export_file_handle_using(
+                    -100,
+                    Some("/hdl_mnt/data"),
+                    true,
+                    false,
+                    true,
+                    &root_ctx(),
+                )
+                .expect("register export_file_handle");
+            assert!(handle_gen != 0);
+            assert!(
+                crate::manager::lookup_exported_file_handle(fs_id, ino, handle_gen).is_some(),
+                "live linked file handle must resolve via Weak::upgrade"
+            );
+            assert!(
+                crate::manager::lookup_exported_file_handle(fs_id, ino, handle_gen.wrapping_add(1))
+                    .is_none(),
+                "mismatched handle_gen must return None (ESTALE) without disturbing live entry"
+            );
+            assert!(
+                crate::manager::lookup_exported_file_handle(fs_id, ino, handle_gen).is_some(),
+                "live entry must remain intact after mismatched handle_gen lookup"
+            );
+
+            // Unlinking drops the directory's strong Arc; Weak table entry must NOT keep inode alive.
+            vfs.unlink_trusted("/hdl_mnt/data", Some(false))
+                .expect("unlink /hdl_mnt/data");
+            assert_eq!(
+                weak_file.strong_count(),
+                0,
+                "EXPORTED_FILE_HANDLES must not pin an unlinked inode"
+            );
+            assert!(
+                crate::manager::lookup_exported_file_handle(fs_id, ino, handle_gen).is_none(),
+                "lookup of unlinked inode must return None (ESTALE) and prune dead entry"
+            );
+            (fs_id, ino)
+        };
+        let _ = (file_fs, file_ino);
+
+        // 3) Exporting a file handle on a live file must NOT pin the mount:
+        //    ordinary umount (flags == 0) must succeed without EBUSY, and the
+        //    handle becomes stale afterwards.
+        let keep = vfs
+            .create_trusted("/hdl_mnt/keep", FileMode::regular(0o644))
+            .expect("create /hdl_mnt/keep");
+        drop(keep);
+        let (keep_fs, keep_ino, keep_gen, _) = vfs
+            .export_file_handle_using(-100, Some("/hdl_mnt/keep"), true, false, true, &root_ctx())
+            .expect("register handle on /hdl_mnt/keep");
+        assert!(crate::manager::lookup_exported_file_handle(keep_fs, keep_ino, keep_gen).is_some());
+
+        vfs.umount2_syscall_with_context("/hdl_mnt", 0, true, Some(root_ctx()))
+            .expect("ordinary umount must succeed without EBUSY despite exported file handle");
+        assert!(
+            crate::manager::lookup_exported_file_handle(keep_fs, keep_ino, keep_gen).is_none(),
+            "exported handle must return None (ESTALE) after its mount is unmounted"
+        );
+    }
+
+    struct TestIsoDisk(alloc::vec::Vec<u8>);
+    impl block::BlockDevice for TestIsoDisk {
+        fn name(&self) -> &str {
+            "test-iso-hdl"
+        }
+        fn sector_size(&self) -> u32 {
+            2048
+        }
+        fn capacity_sectors(&self) -> u64 {
+            (self.0.len() / 2048) as u64
+        }
+        fn geometry(&self) -> Result<block::BlockGeometry, block::BlockError> {
+            block::BlockGeometry::from_logical(2048, self.capacity_sectors())
+        }
+        fn is_read_only(&self) -> bool {
+            true
+        }
+        fn durability(&self) -> block::DurabilityGuarantee {
+            block::DurabilityGuarantee::WriteThrough
+        }
+        fn submit_bio(&self, bio: block::Bio) -> Result<(), block::BlockError> {
+            bio.complete(Err(block::BlockError::NotSupported));
+            Err(block::BlockError::NotSupported)
+        }
+        fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, block::BlockError> {
+            let off = (sector as usize) * 2048;
+            buf.copy_from_slice(&self.0[off..off + buf.len()]);
+            Ok(buf.len())
+        }
+        fn write_sync(&self, _sector: u64, _buf: &[u8]) -> Result<usize, block::BlockError> {
+            Err(block::BlockError::ReadOnly)
+        }
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn exported_file_handle_ms_move_iso9660_and_evicted_parent_reconstruct() {
+        use block::BlockDevice;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+        let cap_root_ctx = || {
+            let mut ctx = context_at(&vfs, "/", "/", 0);
+            ctx.cap_effective = (1u64 << 1) | (1u64 << 2) | (1u64 << 21);
+            ctx.has_cap_sys_admin = true;
+            ctx
+        };
+
+        // 1) MS_MOVE replaces the Mount object; AT_FDCWD returns ESTALE without
+        //    destroying the handle, while supplying the moved mount succeeds.
+        vfs.create_trusted("/hdl_mv_src", FileMode::directory(0o755))
+            .expect("mkdir /hdl_mv_src");
+        vfs.create_trusted("/hdl_mv_dst", FileMode::directory(0o755))
+            .expect("mkdir /hdl_mv_dst");
+        vfs.mount_syscall_with_context(
+            None,
+            "/hdl_mv_src",
+            Some("tmpfs"),
+            0,
+            Some("size=65536"),
+            true,
+            Some(cap_root_ctx()),
+        )
+        .expect("mount tmpfs at /hdl_mv_src");
+        let mv_file = vfs
+            .create_trusted("/hdl_mv_src/file", FileMode::regular(0o644))
+            .expect("create /hdl_mv_src/file");
+        assert_eq!(mv_file.write_at(0, b"moved").unwrap(), 5);
+        drop(mv_file);
+        let (mv_fs, mv_ino, mv_gen, _) = vfs
+            .export_file_handle_using(
+                -100,
+                Some("/hdl_mv_src/file"),
+                true,
+                false,
+                true,
+                &cap_root_ctx(),
+            )
+            .expect("export /hdl_mv_src/file");
+        vfs.mount_syscall_with_context(
+            Some("/hdl_mv_src"),
+            "/hdl_mv_dst",
+            None,
+            8192, // MS_MOVE
+            None,
+            true,
+            Some(cap_root_ctx()),
+        )
+        .expect("MS_MOVE /hdl_mv_src -> /hdl_mv_dst");
+        assert_eq!(
+            vfs.open_exported_file_handle_using(
+                None,
+                mv_fs,
+                mv_ino,
+                mv_gen,
+                OpenFlags::O_RDONLY,
+                cap_root_ctx()
+            )
+            .err(),
+            Some(SyscallError::ESTALE),
+            "AT_FDCWD must return ESTALE after MS_MOVE replaces the cached Mount"
+        );
+        let moved_dir = vfs
+            .lookup_using(
+                "/hdl_mv_dst",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &cap_root_ctx(),
+            )
+            .expect("lookup /hdl_mv_dst");
+        let reopened = vfs
+            .open_exported_file_handle_using(
+                Some(Arc::clone(&moved_dir.mount)),
+                mv_fs,
+                mv_ino,
+                mv_gen,
+                OpenFlags::O_RDONLY,
+                cap_root_ctx(),
+            )
+            .expect("open_by_handle_at with moved mount_fd must succeed after MS_MOVE");
+        let fh = reopened.as_any().downcast_ref::<FileHandle>().unwrap();
+        let mut buf = [0u8; 5];
+        assert_eq!(fh.inode().read_at(0, &mut buf).unwrap(), 5);
+        assert_eq!(&buf, b"moved");
+        drop(reopened);
+        drop(moved_dir);
+
+        // 2) ISO9660 does not retain strong inodes across lookup; exporting a
+        //    handle must still reopen immediately via decode_file_handle and
+        //    allow ordinary umount without EBUSY.
+        let make_rec = |lba: u32, len: u32, flags: u8, id: &[u8]| -> alloc::vec::Vec<u8> {
+            let pad = usize::from(id.len() % 2 == 0);
+            let mut rlen = 33 + id.len() + pad;
+            if rlen % 2 != 0 {
+                rlen += 1;
+            }
+            let mut v = alloc::vec![0u8; rlen];
+            v[0] = rlen as u8;
+            v[2..6].copy_from_slice(&lba.to_le_bytes());
+            v[6..10].copy_from_slice(&lba.to_be_bytes());
+            v[10..14].copy_from_slice(&len.to_le_bytes());
+            v[14..18].copy_from_slice(&len.to_be_bytes());
+            v[25] = flags;
+            v[28..30].copy_from_slice(&1u16.to_le_bytes());
+            v[30..32].copy_from_slice(&1u16.to_be_bytes());
+            v[32] = id.len() as u8;
+            v[33..33 + id.len()].copy_from_slice(id);
+            v
+        };
+        let mut iso_img = alloc::vec![0u8; 21 * 2048];
+        // PVD at sector 16, terminator at 17, root dir at 18, subdir SUB at 19, file at 20.
+        let pvd = &mut iso_img[16 * 2048..17 * 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[6] = 1;
+        pvd[80..84].copy_from_slice(&21u32.to_le_bytes());
+        pvd[84..88].copy_from_slice(&21u32.to_be_bytes());
+        pvd[128..130].copy_from_slice(&2048u16.to_le_bytes());
+        pvd[130..132].copy_from_slice(&2048u16.to_be_bytes());
+        let root_rec = make_rec(18, 2048, 0x02, &[0x00]);
+        pvd[156..156 + root_rec.len()].copy_from_slice(&root_rec);
+        let term = &mut iso_img[17 * 2048..18 * 2048];
+        term[0] = 255;
+        term[1..6].copy_from_slice(b"CD001");
+        term[6] = 1;
+        let payload = b"hello iso";
+        iso_img[20 * 2048..20 * 2048 + payload.len()].copy_from_slice(payload);
+        let mut root_dir = alloc::vec::Vec::new();
+        root_dir.extend_from_slice(&make_rec(18, 2048, 0x02, &[0x00]));
+        root_dir.extend_from_slice(&make_rec(18, 2048, 0x02, &[0x01]));
+        root_dir.extend_from_slice(&make_rec(19, 2048, 0x02, b"SUB"));
+        iso_img[18 * 2048..18 * 2048 + root_dir.len()].copy_from_slice(&root_dir);
+        let mut sub_dir = alloc::vec::Vec::new();
+        sub_dir.extend_from_slice(&make_rec(19, 2048, 0x02, &[0x00]));
+        sub_dir.extend_from_slice(&make_rec(18, 2048, 0x02, &[0x01]));
+        sub_dir.extend_from_slice(&make_rec(20, payload.len() as u32, 0x00, b"HELLO.TXT;1"));
+        iso_img[19 * 2048..19 * 2048 + sub_dir.len()].copy_from_slice(&sub_dir);
+
+        let iso_dev: Arc<dyn BlockDevice> = Arc::new(TestIsoDisk(iso_img));
+        let iso_fs = crate::iso9660::Iso9660Fs::mount(iso_dev).expect("mount test iso9660");
+        vfs.create_trusted("/hdl_iso", FileMode::directory(0o755))
+            .expect("mkdir /hdl_iso");
+        vfs.mount_in_namespace(cap_root_ctx().mount_namespace(), "/hdl_iso", iso_fs)
+            .expect("mount iso9660 at /hdl_iso");
+
+        let sub_ino = vfs
+            .stat_using("/hdl_iso/sub", true, cap_root_ctx())
+            .expect("stat /hdl_iso/sub")
+            .ino;
+        let (iso_fs_id, iso_ino, iso_gen, _) = vfs
+            .export_file_handle_using(
+                -100,
+                Some("/hdl_iso/sub/hello.txt"),
+                true,
+                false,
+                true,
+                &cap_root_ctx(),
+            )
+            .expect("export iso9660 handle");
+        // Re-exporting the same live ISO9660 file preserves handle_gen so
+        // earlier handles stay valid.
+        let (_, _, iso_gen_repeat, _) = vfs
+            .export_file_handle_using(
+                -100,
+                Some("/hdl_iso/sub/hello.txt"),
+                true,
+                false,
+                true,
+                &cap_root_ctx(),
+            )
+            .expect("repeat export iso9660 handle");
+        assert_eq!(iso_gen, iso_gen_repeat);
+        // Both child and parent Arc<Iso9660Inode> were dropped on return; reopen
+        // must reconstruct BOTH the target inode and its parent directory!
+        let iso_fd = vfs
+            .open_exported_file_handle_using(
+                None,
+                iso_fs_id,
+                iso_ino,
+                iso_gen,
+                OpenFlags::O_RDONLY,
+                cap_root_ctx(),
+            )
+            .expect("open_by_handle_at on iso9660 must reconstruct dropped inode and parent");
+        let iso_fh = iso_fd.as_any().downcast_ref::<FileHandle>().unwrap();
+        let mut iso_buf = [0u8; 9];
+        assert_eq!(iso_fh.inode().read_at(0, &mut iso_buf).unwrap(), 9);
+        assert_eq!(&iso_buf, b"hello iso");
+        assert_eq!(
+            iso_fh.offset.parent_dir().map(|p| p.ino()),
+            Some(sub_ino),
+            "reconstructed parent directory must be preserved for Landlock/IMA ancestry"
+        );
+        drop(iso_fd);
+
+        // Ordinary umount of iso9660 must still succeed without EBUSY, and handle
+        // becomes ESTALE afterwards.
+        vfs.umount2_syscall_with_context("/hdl_iso", 0, true, Some(cap_root_ctx()))
+            .expect("ordinary umount of iso9660 must succeed without EBUSY");
+        assert_eq!(
+            vfs.open_exported_file_handle_using(
+                None,
+                iso_fs_id,
+                iso_ino,
+                iso_gen,
+                OpenFlags::O_RDONLY,
+                cap_root_ctx()
+            )
+            .err(),
+            Some(SyscallError::ESTALE)
         );
     }
 }

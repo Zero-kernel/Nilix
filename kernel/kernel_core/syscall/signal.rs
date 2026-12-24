@@ -375,9 +375,10 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         return None;
     }
 
+    let clean_args = super::mask_audited_syscall_args(62, *args);
     let _ = audit::emit_syscall_fast(
         62,
-        args,
+        &clean_args,
         false,
         AuditOutcome::Success,
         0,

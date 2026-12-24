@@ -25608,8 +25608,13 @@ mod thread_group_tests {
         }
     }
 
+    // All groups share the timer slots. A tick that finds its slot locked, as by
+    // another test that looks for a free one, puts the signal off.
+    static CPU_ITIMER_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     #[test]
     fn cpu_itimer_virtual_and_prof_tick_accounting_and_reload() {
+        let _serial = CPU_ITIMER_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let group = ThreadGroup::new();
         assert_eq!(group.get_cpu_itimer(99, false), (0, 0));
@@ -25653,6 +25658,7 @@ mod thread_group_tests {
 
     #[test]
     fn cpu_itimer_oneshot_releases_slot_after_expiry_for_over_64_groups() {
+        let _serial = CPU_ITIMER_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let mut live_groups = alloc::vec::Vec::new();
         for i in 0..(MAX_CPU_ITIMERS + 8) {
@@ -35653,8 +35659,12 @@ mod process_hotpath_tests {
         tg.end_seccomp_install();
     }
 
+    // Tests that create demand-paged file regions change one global count.
+    static DEMAND_REGION_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     #[test]
     fn shared_cache_faults_keep_sparse_slots_across_protection_changes() {
+        let _serial = DEMAND_REGION_TEST_LOCK.lock();
         struct Sparse(spin::Mutex<()>);
         impl MmapFileBacking for Sparse {
             fn dev_ino(&self) -> (u64, u64) {
@@ -35716,6 +35726,7 @@ mod process_hotpath_tests {
 
     #[test]
     fn file_mmap_region_demand_paged_counter_lifecycle() {
+        let _serial = DEMAND_REGION_TEST_LOCK.lock();
         struct DummyBacking;
         impl MmapFileBacking for DummyBacking {
             fn file_size(&self) -> Result<u64, crate::syscall::SyscallError> {
