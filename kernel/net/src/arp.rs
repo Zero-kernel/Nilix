@@ -856,6 +856,7 @@ impl ArpCache {
         }
 
         // Check if a verification probe for this `(ip, old_mac)` already ran.
+        let mut replace_slot: Option<usize> = None;
         if let Some(slot_idx) = self
             .conflict_verify
             .iter()
@@ -863,11 +864,11 @@ impl ArpCache {
         {
             let slot = self.conflict_verify[slot_idx].unwrap();
             if now_ms >= slot.deadline_ms {
-                self.conflict_verify[slot_idx] = None;
                 if slot.candidate_mac == new_mac {
                     // Old owner did not answer our unicast verification probe
                     // within `ARP_CONFLICT_VERIFY_TIMEOUT_MS` for this exact
                     // candidate: accept the MAC transition.
+                    self.conflict_verify[slot_idx] = None;
                     let _ = self.entries.remove(pos);
                     self.entries
                         .push_reserved(ArpEntry {
@@ -881,8 +882,9 @@ impl ArpCache {
                     return Ok(None);
                 }
                 // Different candidate arrived after an earlier probe expired:
-                // fall through to arm a fresh verification probe for `new_mac`
-                // rather than converging blindly to an unverified MAC.
+                // keep the completed slot intact until a replacement probe for
+                // `new_mac` passes policy + TX admission below.
+                replace_slot = Some(slot_idx);
             } else {
                 // Verification still in flight: preserve original `candidate_mac`
                 // and keep `old_mac`.
@@ -892,7 +894,8 @@ impl ArpCache {
 
         // Gate verification arming strictly on LSM policy, non-empty probe
         // construction, and per-cache/global TX rate limits so a suppressed
-        // probe never marks the live entry unverified or starts a timeout.
+        // probe never marks the live entry unverified, drops an already
+        // completed verification slot, or starts a timeout.
         if !arp_control_allowed(
             lsm::NetControlOp::ArpReply,
             our_ip,
@@ -912,28 +915,29 @@ impl ArpCache {
         // Mark the entry unverified (evicted ahead of verified entries) and
         // arm the verification window now that the probe will be emitted.
         self.entries[pos].verified = false;
-        let target_slot = self
-            .conflict_verify
-            .iter()
-            .position(Option::is_none)
-            .or_else(|| {
-                self.conflict_verify
-                    .iter()
-                    .position(|s| s.is_some_and(|c| now_ms >= c.deadline_ms))
-            })
-            .unwrap_or_else(|| {
-                let mut oldest = 0usize;
-                let mut oldest_deadline = u64::MAX;
-                for (idx, s) in self.conflict_verify.iter().enumerate() {
-                    if let Some(c) = s {
-                        if c.deadline_ms < oldest_deadline {
-                            oldest_deadline = c.deadline_ms;
-                            oldest = idx;
+        let target_slot = replace_slot.unwrap_or_else(|| {
+            self.conflict_verify
+                .iter()
+                .position(Option::is_none)
+                .or_else(|| {
+                    self.conflict_verify
+                        .iter()
+                        .position(|s| s.is_some_and(|c| now_ms >= c.deadline_ms))
+                })
+                .unwrap_or_else(|| {
+                    let mut oldest = 0usize;
+                    let mut oldest_deadline = u64::MAX;
+                    for (idx, s) in self.conflict_verify.iter().enumerate() {
+                        if let Some(c) = s {
+                            if c.deadline_ms < oldest_deadline {
+                                oldest_deadline = c.deadline_ms;
+                                oldest = idx;
+                            }
                         }
                     }
-                }
-                oldest
-            });
+                    oldest
+                })
+        });
         self.conflict_verify[target_slot] = Some(ConflictVerifySlot {
             ip,
             old_mac,
