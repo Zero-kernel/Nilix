@@ -702,14 +702,16 @@ struct ScsiSenseInfo {
 }
 
 /// Extract the 4-bit SCSI Sense Key and optional ASC from a `REQUEST SENSE`
-/// response buffer (supports both fixed format `0x70`/`0x71` and descriptor
-/// format `0x72`/`0x73`, including short responses < 18 bytes).
+/// response buffer (supports both fixed format `0x70`/`0x71` honoring byte 7
+/// `Additional Sense Length`, and descriptor format `0x72`/`0x73`).
 fn parse_scsi_sense(sense: &[u8]) -> Option<ScsiSenseInfo> {
     let response_code = *sense.first()? & 0x7F;
     match response_code {
         0x70 | 0x71 => {
             let key = *sense.get(2)? & 0x0F;
-            let asc = sense.get(12).copied();
+            let additional_len = sense.get(7).copied().unwrap_or(0) as usize;
+            let valid_end = 8usize.saturating_add(additional_len).min(sense.len());
+            let asc = (valid_end > 12).then(|| sense[12]);
             Some(ScsiSenseInfo { key, asc })
         }
         0x72 | 0x73 => {
@@ -732,6 +734,23 @@ fn is_retryable_atapi_unit_attention(sense: &[u8]) -> bool {
             key: SCSI_SENSE_UNIT_ATTENTION,
             asc: Some(SCSI_ASC_POWER_ON_OR_RESET),
         })
+    )
+}
+
+/// True when `REQUEST SENSE` reports a non-reset `UNIT ATTENTION` (such as
+/// media change `ASC=0x28` or an ambiguous/truncated UA whose ASC is absent).
+/// Because `AhciAtapiDevice` publishes a fixed boot-time `BlockGeometry` and
+/// mounted filesystems (e.g. ISO9660) cache inode extents without media-change
+/// invalidation, leaving the handle online after a medium swap would silently
+/// serve sectors from replacement media.
+#[inline]
+fn is_media_invalidating_unit_attention(sense: &[u8]) -> bool {
+    matches!(
+        parse_scsi_sense(sense),
+        Some(ScsiSenseInfo {
+            key: SCSI_SENSE_UNIT_ATTENTION,
+            asc,
+        }) if asc != Some(SCSI_ASC_POWER_ON_OR_RESET)
     )
 }
 
@@ -790,8 +809,12 @@ where
                 match request_sense(ctx) {
                     Ok((sense, sense_len)) => {
                         let valid_len = sense_len.min(sense.len());
-                        if attempt == 0 && is_retryable_atapi_unit_attention(&sense[..valid_len]) {
+                        let valid_sense = &sense[..valid_len];
+                        if attempt == 0 && is_retryable_atapi_unit_attention(valid_sense) {
                             continue;
+                        }
+                        if is_media_invalidating_unit_attention(valid_sense) {
+                            quiesce(ctx);
                         }
                         return Err(BlockError::Io);
                     }
@@ -2701,10 +2724,12 @@ mod tests {
 
     #[test]
     fn block3_atapi_unit_attention_retries_once_and_medium_error_keeps_port_online() {
-        // Sense parser covers fixed (0x70/0x71) and short descriptor (0x72/0x73) formats.
+        // Sense parser covers fixed (0x70/0x71) with byte-7 length check and
+        // short descriptor (0x72/0x73) formats.
         let mut ua_reset_sense = [0u8; 18];
         ua_reset_sense[0] = 0x70;
         ua_reset_sense[2] = SCSI_SENSE_UNIT_ATTENTION;
+        ua_reset_sense[7] = 10; // Additional Sense Length -> bytes 8..18 valid
         ua_reset_sense[12] = SCSI_ASC_POWER_ON_OR_RESET;
         assert_eq!(
             parse_scsi_sense(&ua_reset_sense),
@@ -2714,6 +2739,21 @@ mod tests {
             })
         );
         assert!(is_retryable_atapi_unit_attention(&ua_reset_sense));
+
+        // Padded fixed-format response declaring Additional Sense Length < 5
+        // must NOT read stale byte 12 as ASC=0x29.
+        let mut short_fixed_sense = ua_reset_sense;
+        short_fixed_sense[7] = 4;
+        assert_eq!(
+            parse_scsi_sense(&short_fixed_sense),
+            Some(ScsiSenseInfo {
+                key: SCSI_SENSE_UNIT_ATTENTION,
+                asc: None,
+            })
+        );
+        assert!(!is_retryable_atapi_unit_attention(&short_fixed_sense));
+        assert!(is_media_invalidating_unit_attention(&short_fixed_sense));
+
         // Short 4-byte descriptor-format reset UA is accepted and retryable.
         assert!(is_retryable_atapi_unit_attention(&[
             0x72,
@@ -2721,12 +2761,15 @@ mod tests {
             SCSI_ASC_POWER_ON_OR_RESET,
             0x00,
         ]));
-        // Media-change UA (ASC=0x28) must NOT be retried (would mix media).
+        // Media-change UA (ASC=0x28) must NOT be retried and must invalidate
+        // the stale media handle so mounted filesystems cannot read replacement media.
         let mut ua_media_change = [0u8; 18];
         ua_media_change[0] = 0x70;
         ua_media_change[2] = SCSI_SENSE_UNIT_ATTENTION;
+        ua_media_change[7] = 10;
         ua_media_change[12] = SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED;
         assert!(!is_retryable_atapi_unit_attention(&ua_media_change));
+        assert!(is_media_invalidating_unit_attention(&ua_media_change));
         assert_eq!(
             parse_scsi_sense(&[0x72, 0x03]),
             Some(ScsiSenseInfo {
@@ -2775,8 +2818,9 @@ mod tests {
         assert_eq!(sense_calls, 1);
         assert_eq!(quiesce_calls, 0);
 
-        // 1b) Media-change UNIT ATTENTION (ASC=0x28) recovers the port (stays
-        //     online) but returns Io without silently retrying on the new media.
+        // 1b) Media-change UNIT ATTENTION (ASC=0x28) retires the stale media
+        //     handle (quiesce) and returns Io so mounted filesystems never
+        //     silently read sectors from replacement media using old extents.
         let mut mc_reads = 0usize;
         let mut mc_quiesces = 0usize;
         let res_mc = execute_atapi_chunk_with_retry(
@@ -2795,7 +2839,7 @@ mod tests {
         );
         assert_eq!(res_mc, Err(BlockError::Io));
         assert_eq!(mc_reads, 1);
-        assert_eq!(mc_quiesces, 0);
+        assert_eq!(mc_quiesces, 1);
 
         // 2) CHECK CONDITION with MEDIUM ERROR (0x03) recovers and returns Io
         //    without retrying and without quiescing the port.

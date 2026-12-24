@@ -2323,14 +2323,19 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
             Ok(mapping) => mapping,
             Err(e) => {
                 let outcome = pci::disable_memory_and_bus_master(pci_id);
-                if iommu_attached {
-                    let _ = iommu::detach_device(pci_id);
-                }
+                let iommu_detached = iommu_attached && iommu::detach_device(pci_id).is_ok();
                 klog!(
                     Error,
-                    "    Failed to map validated virtio-blk MMIO windows: {:?} (MSE/BME teardown={:?})",
+                    "    Failed to map validated virtio-blk MMIO windows: {:?} (MSE/BME teardown={:?}, iommu_detached={})",
                     e,
-                    outcome
+                    outcome,
+                    iommu_detached
+                );
+                pci::panic_if_uncontained_bme(
+                    pci_id,
+                    outcome,
+                    iommu_detached,
+                    "virtio-blk MMIO map failure",
                 );
                 return None;
             }
@@ -2363,18 +2368,23 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
             }
             Err(e) => {
                 let outcome = pci::disable_memory_and_bus_master(pci_id);
-                if iommu_attached {
-                    let _ = iommu::detach_device(pci_id);
-                }
+                let iommu_detached = iommu_attached && iommu::detach_device(pci_id).is_ok();
                 klog!(Warn,
-                    "    Failed to probe virtio-blk /dev/{} @ {:02x}:{:02x}.{} (pci caps @ {:#x}): {:?} (MSE/BME teardown={:?})",
+                    "    Failed to probe virtio-blk /dev/{} @ {:02x}:{:02x}.{} (pci caps @ {:#x}): {:?} (MSE/BME teardown={:?}, iommu_detached={})",
                     name,
                     pci_id.bus,
                     pci_id.device,
                     pci_id.function,
                     pci_addrs.common_cfg.phys(),
                     e,
-                    outcome
+                    outcome,
+                    iommu_detached
+                );
+                pci::panic_if_uncontained_bme(
+                    pci_id,
+                    outcome,
+                    iommu_detached,
+                    "virtio-blk probe failure",
                 );
             }
         }

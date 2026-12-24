@@ -1106,7 +1106,7 @@ impl VirtioBlkDevice {
             return Ok(());
         }
 
-        contain_unacked_pci_reset(
+        let teardown = contain_unacked_pci_reset(
             pci_id,
             iommu_attached,
             phase,
@@ -1114,6 +1114,9 @@ impl VirtioBlkDevice {
             |id| iommu::detach_device(id).is_ok(),
         );
         mb();
+        if let (Some(id), Some((outcome, iommu_detached))) = (pci_id, teardown) {
+            crate::pci::panic_if_uncontained_bme(id, outcome, iommu_detached, phase);
+        }
         Err(BlockError::Offline)
     }
 
@@ -1323,6 +1326,15 @@ impl VirtioBlkDevice {
             // correct because device_failed blocks new I/O permanently here).
             let mut buffers = self.req_buffers.lock();
             quarantine_in_flight_buffers(&mut buffers);
+            drop(buffers);
+            if let (Some(id), Some((bme_outcome, iommu_detached))) = (self.pci_id, outcome) {
+                crate::pci::panic_if_uncontained_bme(
+                    id,
+                    bme_outcome,
+                    iommu_detached,
+                    "runtime reset timeout",
+                );
+            }
             return Err(BlockError::Offline);
         }
 
@@ -3012,6 +3024,22 @@ mod tests {
             outcome_gone,
             Some((crate::pci::BusMasterDisableOutcome::DeviceGone, true))
         );
+        assert!(!crate::pci::is_uncontained_bme(
+            crate::pci::BusMasterDisableOutcome::DeviceGone,
+            false
+        ));
+        assert!(crate::pci::is_uncontained_bme(
+            crate::pci::BusMasterDisableOutcome::StillEnabled,
+            false
+        ));
+        assert!(!crate::pci::is_uncontained_bme(
+            crate::pci::BusMasterDisableOutcome::StillEnabled,
+            true
+        ));
+        assert!(!crate::pci::is_uncontained_bme(
+            crate::pci::BusMasterDisableOutcome::Cleared,
+            false
+        ));
         assert_eq!(detached_gone.load(Ordering::SeqCst), 1);
         assert!(slots_gone[0].in_use);
         assert!(slots_gone[0].pending.is_none());
