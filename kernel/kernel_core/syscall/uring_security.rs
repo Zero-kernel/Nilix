@@ -11292,15 +11292,31 @@ pub(super) fn try_secretmem_ftruncate_for_process(
     Some(state.ftruncate(length))
 }
 
-/// Extract a cloned `Arc<SecretMemState>` and `owner_cgroup` under PCB lock if
+/// Extract a cloned `Arc<SecretMemState>`, `owner_cgroup`, and `RLIMIT_MEMLOCK`
+/// headroom (`None` if privileged via `CAP_IPC_LOCK` in root user_ns or
+/// `RLIM_INFINITY`, else `Some((rlim_cur, remaining_bytes))`) under PCB lock if
 /// `fd` refers to a `memfd_secret(447)` descriptor.
 pub(super) fn extract_secretmem_for_mmap(
     proc: &crate::process::Process,
     fd: i32,
-) -> Option<(Arc<SecretMemState>, crate::cgroup::CgroupId)> {
+) -> Option<(
+    Arc<SecretMemState>,
+    crate::cgroup::CgroupId,
+    Option<(u64, u64)>,
+)> {
     let desc = proc.get_fd(fd)?;
     let sm = desc.as_any().downcast_ref::<SecretMemFile>()?;
-    Some((Arc::clone(&sm.state), proc.cgroup_id))
+    let privileged = proc
+        .try_credentials_read()
+        .is_some_and(|creds| proc.user_ns.is_root() && creds.has_cap(crate::process::CAP_IPC_LOCK));
+    let rlim = proc.rlimits[crate::process::RLIMIT_MEMLOCK].rlim_cur;
+    let memlock_budget = if privileged || rlim == crate::process::RLIM_INFINITY {
+        None
+    } else {
+        let locked = proc.mm.lock().locked_vm_bytes;
+        Some((rlim, rlim.saturating_sub(locked)))
+    };
+    Some((Arc::clone(&sm.state), proc.cgroup_id, memlock_budget))
 }
 
 /// Validate `mmap()` parameters for a `memfd_secret(447)` descriptor and eagerly
@@ -11311,6 +11327,7 @@ pub(super) fn extract_secretmem_for_mmap(
 pub(super) fn init_secretmem_mmap_backing(
     state: &Arc<SecretMemState>,
     owner_cgroup: crate::cgroup::CgroupId,
+    memlock_budget: Option<(u64, u64)>,
     offset: u64,
     length_aligned: usize,
     is_shared: bool,
@@ -11348,10 +11365,28 @@ pub(super) fn init_secretmem_mmap_backing(
             return Err(SyscallError::EINVAL);
         }
         if let Some(existing) = guard.backing.as_ref() {
+            if let Some((rlim, remaining)) = memlock_budget {
+                if rlim == 0 {
+                    return Err(SyscallError::EPERM);
+                }
+                if (length_aligned as u64) > remaining {
+                    return Err(SyscallError::ENOMEM);
+                }
+            }
             (Ok(Arc::clone(existing)), (offset / 0x1000) as usize)
         } else if guard.creating {
             return Err(SyscallError::EAGAIN);
         } else {
+            // Enforce RLIMIT_MEMLOCK against the full backing size before
+            // materializing or direct-map-unmapping any secretmem pages.
+            if let Some((rlim, remaining)) = memlock_budget {
+                if rlim == 0 {
+                    return Err(SyscallError::EPERM);
+                }
+                if size_aligned > remaining || (length_aligned as u64) > remaining {
+                    return Err(SyscallError::ENOMEM);
+                }
+            }
             guard.creating = true;
             (Err(size_aligned as usize), (offset / 0x1000) as usize)
         }
