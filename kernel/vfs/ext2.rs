@@ -19397,6 +19397,13 @@ impl FileSystem for Ext2Fs {
         true
     }
 
+    fn is_inode_unlinked(&self, inode: &Arc<dyn Inode>) -> bool {
+        inode
+            .as_any()
+            .downcast_ref::<Ext2Inode>()
+            .is_some_and(|e| e.unlinked.load(Ordering::Acquire))
+    }
+
     fn encode_file_handle(
         &self,
         inode: &Arc<dyn Inode>,

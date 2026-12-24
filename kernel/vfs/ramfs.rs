@@ -6177,6 +6177,16 @@ impl FileSystem for RamFs {
         true
     }
 
+    fn is_inode_unlinked(&self, inode: &Arc<dyn Inode>) -> bool {
+        let Ok(node) = self.downcast_inode(inode) else {
+            return false;
+        };
+        matches!(
+            &node.kind,
+            NodeKind::Dir { detached, .. } if detached.load(Ordering::Acquire)
+        )
+    }
+
     fn supports_idmap(&self) -> bool {
         true
     }

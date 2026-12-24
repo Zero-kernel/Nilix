@@ -3033,6 +3033,24 @@ pub(crate) fn evict_exported_file_handle_on_unlink(
     }
 }
 
+/// Immediately drop any exported handle entry for a synthetic/device inode
+/// that has just been unregistered (cannot be hard-linked or reconstructed).
+#[inline]
+pub(crate) fn evict_exported_file_handle_unlinked(fs_id: u64, ino: u64) {
+    if !HAS_EXPORTED_FILE_HANDLES.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let removed = {
+        let mut tbl = EXPORTED_FILE_HANDLES.lock();
+        let entry = tbl.remove(&(fs_id, ino));
+        if tbl.is_empty() {
+            HAS_EXPORTED_FILE_HANDLES.store(false, core::sync::atomic::Ordering::Release);
+        }
+        entry
+    };
+    drop(removed);
+}
+
 pub(crate) fn snapshot_exported_file_handle(
     fs_id: u64,
     ino: u64,

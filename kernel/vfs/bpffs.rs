@@ -435,6 +435,16 @@ impl FileSystem for BpfFs {
         true
     }
 
+    fn is_inode_unlinked(&self, inode: &Arc<dyn Inode>) -> bool {
+        if let Some(dir) = inode.as_any().downcast_ref::<BpfDirInode>() {
+            return dir.unlinked.load(Ordering::Acquire);
+        }
+        if let Some(pinned) = inode.as_any().downcast_ref::<BpfPinnedInode>() {
+            return pinned.unlinked.load(Ordering::Acquire);
+        }
+        false
+    }
+
     fn root_inode(&self) -> Arc<dyn Inode> {
         Arc::clone(&self.root) as Arc<dyn Inode>
     }

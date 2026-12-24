@@ -10970,13 +10970,7 @@ impl Vfs {
         };
 
         let stat = inode.stat().map_err(crate::manager::fs_error_to_syscall)?;
-        let dir_detached = stat.mode.is_dir()
-            && match mount.fs.directory_parent(&inode) {
-                Ok(Some(dp)) => !dp.attached,
-                Err(FsError::NotFound) => true,
-                _ => false,
-            };
-        if stat.nlink == 0 || dir_detached {
+        if stat.nlink == 0 || mount.fs.is_inode_unlinked(&inode) {
             crate::manager::evict_exported_file_handle_if_seq(fs_id, ino, snap.seq);
             return Err(kernel_core::syscall::SyscallError::ESTALE);
         }

@@ -389,8 +389,14 @@ impl DevFs {
 
     /// Unregister a block device from devfs.
     pub fn unregister_block_device(&self, name: &str) -> Result<(), FsError> {
-        let mut entries = self.root.entries.write();
-        entries.remove(name).ok_or(FsError::NotFound)?;
+        let removed = {
+            let mut entries = self.root.entries.write();
+            entries.remove(name).ok_or(FsError::NotFound)?
+        };
+        if let Some(bdev) = removed.as_any().downcast_ref::<BlockDevInode>() {
+            bdev.unlinked.store(true, Ordering::Release);
+            crate::manager::evict_exported_file_handle_unlinked(self.fs_id, bdev.ino);
+        }
         Ok(())
     }
 }
@@ -421,6 +427,15 @@ impl FileSystem for DevFs {
             && any.downcast_ref::<DmaBufInode>().is_none()
             && any.downcast_ref::<AudioDspClientInode>().is_none()
             && any.downcast_ref::<AlsaPcmClientInode>().is_none()
+    }
+
+    fn is_inode_unlinked(&self, inode: &Arc<dyn Inode>) -> bool {
+        let unwrapped = unwrap_block_dev_inode(inode);
+        let check = unwrapped.as_ref().unwrap_or(inode);
+        check
+            .as_any()
+            .downcast_ref::<BlockDevInode>()
+            .is_some_and(|b| b.unlinked.load(Ordering::Acquire))
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {
@@ -3728,7 +3743,7 @@ struct DevFdDirInode {
 
 impl DevFdDirInode {
     fn new(fs_id: u64) -> Self {
-        Self { fs_id, ino: 31 }
+        Self { fs_id, ino: 37 }
     }
 
     fn lookup_fd(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
@@ -4857,6 +4872,7 @@ struct BlockDevInode {
     fs_id: u64,
     ino: u64,
     minor: u32,
+    unlinked: AtomicBool,
     device: Arc<dyn BlockDevice>,
     /// Lock for serializing read-modify-write operations
     rw_lock: Mutex<()>,
@@ -4877,6 +4893,7 @@ impl BlockDevInode {
             fs_id,
             ino,
             minor,
+            unlinked: AtomicBool::new(false),
             device,
             rw_lock: Mutex::new(()),
             _heap_charge: heap_charge,
@@ -5007,7 +5024,11 @@ impl Inode for BlockDevInode {
             dev: self.fs_id,
             ino: self.ino,
             mode: FileMode::block_device(0o660),
-            nlink: 1,
+            nlink: if self.unlinked.load(Ordering::Acquire) {
+                0
+            } else {
+                1
+            },
             uid: 0,
             gid: 6, // disk group
             rdev: make_dev(self.device.dev_major(), minor),

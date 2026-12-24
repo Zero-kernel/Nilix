@@ -183,6 +183,14 @@ pub trait FileSystem: Send + Sync {
         Ok(None)
     }
 
+    /// Lock-free, allocation-free check whether an already-instantiated inode
+    /// has been removed from this filesystem's namespace even if its reported
+    /// `stat().nlink` remains non-zero (for example a removed RAMFS directory
+    /// still pinned by an open FD or an unregistered DevFS block device).
+    fn is_inode_unlinked(&self, _inode: &Arc<dyn Inode>) -> bool {
+        false
+    }
+
     /// Observe real directory ancestry under the caller's topology guard. The
     /// generic disk/pseudo implementation uses an identity-bound `..` entry;
     /// mutable RAMFS overrides this with retained object metadata.
