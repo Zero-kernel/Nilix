@@ -4443,7 +4443,7 @@ fn release_pi_states_of(dead: ProcessId) {
         if !pi_owner_pid_has_state(dead) {
             return;
         }
-        if shard.len.load(Ordering::Acquire) == 0 || shard.pi_owners.load(Ordering::Acquire) == 0 {
+        if shard.len.load(Ordering::Acquire) == 0 || shard.pi_owners.load(Ordering::SeqCst) == 0 {
             continue;
         }
         let mut after: Option<FutexKey> = None;
@@ -4702,9 +4702,13 @@ fn pi_take_or_attach_locked(
                     // The word names the taker under another namespace's TID.
                     return Err(FutexError::Deadlock);
                 }
-                // The owner's identity is checked with its
-                // liveness, under this bucket's lock and the owner's PCB lock,
-                // before any PI state or boost names it.
+                // The owner's identity is checked with its liveness under this
+                // bucket's lock before publishing PI ownership, then re-checked
+                // AFTER `set_pi_owner` publishes the SeqCst PI-owner counters
+                // (Dekker ordering). Any concurrent exit/reap either observes
+                // the counter and waits on `bucket.lock()`, or the re-check
+                // observes the owner no longer `Live` and rolls back `pi_owner`
+                // before any waiter queues behind it.
                 return match pi_owner_liveness(owner, generation, key, shared_backing) {
                     PiOwnerLiveness::Live => {
                         bucket.set_pi_owner(Some(PiOwner {
@@ -4712,7 +4716,21 @@ fn pi_take_or_attach_locked(
                             tid,
                             fixup: false,
                         }));
-                        Ok(PiTake::Attached)
+                        match pi_owner_liveness(owner, generation, key, shared_backing) {
+                            PiOwnerLiveness::Live => Ok(PiTake::Attached),
+                            PiOwnerLiveness::Foreign => {
+                                bucket.set_pi_owner(None);
+                                Err(FutexError::NotOwner)
+                            }
+                            PiOwnerLiveness::Exiting => {
+                                bucket.set_pi_owner(None);
+                                Ok(PiTake::OwnerExiting(owner, generation))
+                            }
+                            PiOwnerLiveness::Dead => {
+                                bucket.set_pi_owner(None);
+                                pi_owner_gone(word, current)
+                            }
+                        }
                     }
                     PiOwnerLiveness::Foreign => Err(FutexError::NotOwner),
                     PiOwnerLiveness::Exiting => Ok(PiTake::OwnerExiting(owner, generation)),
