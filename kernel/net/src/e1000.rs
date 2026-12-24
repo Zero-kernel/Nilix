@@ -58,7 +58,9 @@ const REG_TDBAH: usize = 0x3804; // TX Descriptor Base High
 const REG_TDLEN: usize = 0x3808; // TX Descriptor Length (bytes, multiple of 128)
 const REG_TDH: usize = 0x3810; // TX Descriptor Head
 const REG_TDT: usize = 0x3818; // TX Descriptor Tail
-const REG_MTA_BASE: usize = 0x5200; // Multicast Table Array (128 u32 entries)
+const REG_MTA_BASE: usize = 0x5200; // Multicast Table Array (128 u32 entries; 32 on PCH 82577LM)
+const E1000_MTA_DWORDS: usize = 128;
+const E1000_PCH_MTA_DWORDS: usize = 32;
 const REG_RAL0: usize = 0x5400; // Receive Address Low 0
 const REG_RAH0: usize = 0x5404; // Receive Address High 0
 
@@ -90,6 +92,7 @@ const E1000_RX_BUF_BYTES: usize = 2048;
 
 // RCTL bits
 const RCTL_EN: u32 = 1 << 1; // Receiver Enable
+const RCTL_MPE: u32 = 1 << 4; // Multicast Promiscuous Enabled
 const RCTL_BAM: u32 = 1 << 15; // Broadcast Accept Mode
 const RCTL_BSIZE_2048: u32 = 0x0 << 16; // 2048-byte RX buffers (BSEX=0)
 const RCTL_SECRC: u32 = 1 << 26; // Strip Ethernet CRC
@@ -151,6 +154,107 @@ pub struct E1000RxDesc {
 const _: () = assert!(core::mem::size_of::<E1000TxDesc>() == 16);
 const _: () = assert!(core::mem::size_of::<E1000RxDesc>() == 16);
 
+/// Number of 32-bit Multicast Table Array registers for `device_id`.
+/// Intel 82577LM (PCH LAN, `0x10EA`) implements a 32-dword (1024-bit) MTA;
+/// 8254x and 82574L controllers implement a 128-dword (4096-bit) MTA.
+#[inline]
+pub const fn e1000_mta_dword_count(device_id: u16) -> usize {
+    match device_id {
+        0x10EA => E1000_PCH_MTA_DWORDS,
+        _ => E1000_MTA_DWORDS,
+    }
+}
+
+/// Compute the Intel 8254x 4096-bit Multicast Table Array `(dword_index, bit_mask)`
+/// for `mac` using `RCTL.MO = 00b` (bits `[47:36]` of the destination MAC address).
+#[inline]
+pub const fn e1000_mta_hash(mac: MacAddress) -> (usize, u32) {
+    let hash = (((mac[5] as u16) << 4) | ((mac[4] as u16) >> 4)) as usize;
+    let dword_idx = (hash >> 5) & (E1000_MTA_DWORDS - 1);
+    let bit_mask = 1u32 << (hash & 0x1f);
+    (dword_idx, bit_mask)
+}
+
+/// Compute the device-specific Multicast Table Array `(dword_index, bit_mask)`
+/// for `mac` using `RCTL.MO = 00b`:
+/// - 82577LM (`0x10EA`, 32 dwords): 10-bit hash from bits `[47:38]`.
+/// - 8254x / 82574L (128 dwords): 12-bit hash from bits `[47:36]`.
+#[inline]
+pub const fn e1000_mta_hash_for_device(device_id: u16, mac: MacAddress) -> (usize, u32) {
+    if e1000_mta_dword_count(device_id) == E1000_PCH_MTA_DWORDS {
+        let hash = (((mac[5] as u16) << 2) | ((mac[4] as u16) >> 6)) as usize;
+        let dword_idx = (hash >> 5) & (E1000_PCH_MTA_DWORDS - 1);
+        let bit_mask = 1u32 << (hash & 0x1f);
+        (dword_idx, bit_mask)
+    } else {
+        e1000_mta_hash(mac)
+    }
+}
+
+/// Build the `REG_RCTL` value for active RX (`RCTL_EN | BAM | BSIZE_2048 | SECRC`),
+/// optionally enabling `RCTL_MPE` (bit 4) for accept-all multicast reception.
+#[inline]
+pub const fn e1000_active_rctl(multicast_promisc: bool) -> u32 {
+    let base = RCTL_EN | RCTL_BAM | RCTL_BSIZE_2048 | RCTL_SECRC;
+    if multicast_promisc {
+        base | RCTL_MPE
+    } else {
+        base
+    }
+}
+
+/// Compute the hardware MTA register words for `device_id` and `addrs`
+/// (ignoring non-multicast MAC addresses).
+fn build_mta_table_for_device(device_id: u16, addrs: &[MacAddress]) -> [u32; E1000_MTA_DWORDS] {
+    let mut table = [0u32; E1000_MTA_DWORDS];
+    for &mac in addrs {
+        // Ignore unicast addresses; IEEE 802.3 multicast bit is bit 0 of byte 0.
+        if (mac[0] & 1) == 0 {
+            continue;
+        }
+        let (dword_idx, bit_mask) = e1000_mta_hash_for_device(device_id, mac);
+        table[dword_idx] |= bit_mask;
+    }
+    table
+}
+
+/// Program the device-sized Multicast Table Array (`REG_MTA_BASE`) in an e1000
+/// MMIO register window from `table` without writing past `e1000_mta_dword_count(device_id)`.
+///
+/// # Safety
+/// `mmio_virt` must point to a valid writable register window of at least
+/// `E1000_MIN_MMIO_LEN` bytes.
+unsafe fn write_mta_words_for_device(
+    mmio_virt: u64,
+    device_id: u16,
+    table: &[u32; E1000_MTA_DWORDS],
+) {
+    let dwords = e1000_mta_dword_count(device_id);
+    for (idx, &word) in table.iter().take(dwords).enumerate() {
+        write_volatile(
+            (mmio_virt + (REG_MTA_BASE + idx * 4) as u64) as *mut u32,
+            word,
+        );
+    }
+    fence(Ordering::SeqCst);
+}
+
+/// Program the device-sized Multicast Table Array (`REG_MTA_BASE`) in an e1000
+/// MMIO register window from `addrs` (ignoring non-multicast MAC addresses).
+///
+/// # Safety
+/// `mmio_virt` must point to a valid writable register window of at least
+/// `E1000_MIN_MMIO_LEN` bytes.
+unsafe fn write_mta_table_for_device(
+    mmio_virt: u64,
+    device_id: u16,
+    addrs: &[MacAddress],
+) -> [u32; E1000_MTA_DWORDS] {
+    let table = build_mta_table_for_device(device_id, addrs);
+    write_mta_words_for_device(mmio_virt, device_id, &table);
+    table
+}
+
 /// Check whether `(vendor, device_id)` matches a supported Intel `e1000` controller.
 #[inline]
 pub fn is_supported_e1000_pci_id(vendor: u16, device_id: u16) -> bool {
@@ -184,6 +288,12 @@ pub struct E1000Device {
     mac: MacAddress,
     operating_mode: OperatingMode,
     activated: bool,
+    /// When `true` (default), `RCTL_MPE` is set so IPv6 ND, MLD, and IGMP
+    /// multicast frames reach the stack without being filtered by an empty MTA.
+    multicast_promisc: bool,
+    /// Software shadow of the programmed Multicast Table Array so activation
+    /// after pre-activate filtering or hardware reset restores the exact filter.
+    mta_table: [u32; E1000_MTA_DWORDS],
 
     // IOMMU-backed DMA descriptor rings (4 KiB page each, 4096-byte aligned).
     tx_ring_dma: DmaBuffer,
@@ -403,6 +513,8 @@ impl E1000Device {
             mac: [0u8; 6],
             operating_mode: OperatingMode::Polling,
             activated: false,
+            multicast_promisc: true,
+            mta_table: [0u32; E1000_MTA_DWORDS],
             tx_ring_dma,
             rx_ring_dma,
             tx_buffers: [const { None }; TX_RING_SIZE],
@@ -435,8 +547,8 @@ impl E1000Device {
         ctrl &= !(CTRL_ILOS | CTRL_VME | CTRL_PHY_RST);
         dev.write_reg(REG_CTRL, ctrl);
 
-        // Clear multicast table array (128 dwords).
-        for idx in 0..128usize {
+        // Clear multicast table array (32 dwords on 82577LM, 128 on 8254x/82574L).
+        for idx in 0..e1000_mta_dword_count(dev.device_id) {
             dev.write_reg(REG_MTA_BASE + idx * 4, 0);
         }
 
@@ -585,7 +697,8 @@ impl NetDevice for E1000Device {
         );
         self.write_reg(REG_RDH, 0);
         self.write_reg(REG_RDT, 0);
-        self.write_reg(REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_BSIZE_2048 | RCTL_SECRC);
+        write_mta_words_for_device(self.mmio_virt, self.device_id, &self.mta_table);
+        self.write_reg(REG_RCTL, e1000_active_rctl(self.multicast_promisc));
 
         fence(Ordering::SeqCst);
         self.activated = true;
@@ -614,8 +727,29 @@ impl NetDevice for E1000Device {
         Ok(())
     }
 
+    fn set_multicast_filter(&mut self, addrs: &[MacAddress]) -> Result<(), NetError> {
+        // SAFETY: `self.mmio_virt` was validated to span at least `E1000_MIN_MMIO_LEN`.
+        self.mta_table =
+            unsafe { write_mta_table_for_device(self.mmio_virt, self.device_id, addrs) };
+        self.multicast_promisc = false;
+        if self.activated {
+            self.write_reg(REG_RCTL, e1000_active_rctl(false));
+        }
+        Ok(())
+    }
+
+    fn set_multicast_promisc(&mut self, enabled: bool) -> Result<(), NetError> {
+        self.multicast_promisc = enabled;
+        if self.activated {
+            self.write_reg(REG_RCTL, e1000_active_rctl(enabled));
+        }
+        Ok(())
+    }
+
     fn capabilities(&self) -> DeviceCaps {
-        DeviceCaps::minimal()
+        let mut caps = DeviceCaps::minimal();
+        caps.multicast_filter = true;
+        caps
     }
 
     fn link_status(&self) -> LinkStatus {
@@ -779,7 +913,7 @@ impl NetDevice for E1000Device {
         self.write_reg(REG_RDH, 0);
         self.write_reg(REG_RDT, 0);
         fence(Ordering::SeqCst);
-        self.write_reg(REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_BSIZE_2048 | RCTL_SECRC);
+        self.write_reg(REG_RCTL, e1000_active_rctl(self.multicast_promisc));
         let _ = self.read_reg(REG_STATUS);
         true
     }
@@ -893,5 +1027,119 @@ mod tests {
         assert!(!st_down.up);
         assert_eq!(st_down.full_duplex, Some(false));
         assert_eq!(st_down.speed_mbps, Some(100));
+    }
+
+    #[test]
+    fn e1000_rctl_enables_mpe_by_default_and_toggles_cleanly() {
+        let rctl_default = e1000_active_rctl(true);
+        assert_ne!(
+            rctl_default & RCTL_MPE,
+            0,
+            "default e1000 RCTL must set RCTL_MPE (bit 4) so IPv6 ND/MLD/IGMP are not dropped"
+        );
+        assert_ne!(rctl_default & RCTL_EN, 0);
+        assert_ne!(rctl_default & RCTL_BAM, 0);
+        assert_ne!(rctl_default & RCTL_SECRC, 0);
+
+        let rctl_filtered = e1000_active_rctl(false);
+        assert_eq!(rctl_filtered & RCTL_MPE, 0);
+        assert_eq!(
+            rctl_filtered,
+            RCTL_EN | RCTL_BAM | RCTL_BSIZE_2048 | RCTL_SECRC
+        );
+    }
+
+    #[test]
+    fn e1000_multicast_filter_programs_mta_in_mock_register_window() {
+        let mut mmio = alloc::vec![0u32; E1000_MIN_MMIO_LEN / 4];
+        let mmio_base = mmio.as_mut_ptr() as u64;
+
+        // IPv6 solicited-node multicast (ff02::1:ff12:3456), IPv6 all-nodes (ff02::1),
+        // IPv4 IGMP mDNS (224.0.0.251), plus a unicast MAC that must be ignored.
+        let sol_node: MacAddress = [0x33, 0x33, 0xff, 0x12, 0x34, 0x56];
+        let all_nodes: MacAddress = [0x33, 0x33, 0x00, 0x00, 0x00, 0x01];
+        let igmp_mdns: MacAddress = [0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb];
+        let unicast: MacAddress = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+
+        // SAFETY: `mmio` spans `E1000_MIN_MMIO_LEN` bytes of writable u32 words.
+        unsafe {
+            let _ = write_mta_table_for_device(
+                mmio_base,
+                0x100E,
+                &[sol_node, all_nodes, igmp_mdns, unicast],
+            );
+            write_volatile(
+                (mmio_base + REG_RCTL as u64) as *mut u32,
+                e1000_active_rctl(true),
+            );
+        }
+
+        // Verify RCTL_MPE is set in the mock window when promiscuous multicast is enabled.
+        assert_ne!(mmio[REG_RCTL / 4] & RCTL_MPE, 0);
+
+        // Verify exact MTA bits for each multicast MAC and that unicast did not set any extra bit.
+        let mut expected = [0u32; E1000_MTA_DWORDS];
+        for mac in [sol_node, all_nodes, igmp_mdns] {
+            let (dword, mask) = e1000_mta_hash(mac);
+            expected[dword] |= mask;
+        }
+        for idx in 0..E1000_MTA_DWORDS {
+            assert_eq!(
+                mmio[(REG_MTA_BASE / 4) + idx],
+                expected[idx],
+                "MTA dword {idx} mismatch"
+            );
+        }
+
+        // Verify hash formula matches Intel 8254x MO=0 bits [47:36]:
+        // sol_node [.., 0x34, 0x56] => hash = (0x56 << 4) | (0x34 >> 4) = 0x563 = 1379 => dword 43, bit 3.
+        assert_eq!(e1000_mta_hash(sol_node), (43, 1u32 << 3));
+
+        // Clearing filter writes zeroes to all 128 MTA dwords.
+        unsafe {
+            let _ = write_mta_table_for_device(mmio_base, 0x100E, &[]);
+        }
+        for idx in 0..E1000_MTA_DWORDS {
+            assert_eq!(mmio[(REG_MTA_BASE / 4) + idx], 0);
+        }
+
+        // Verify 82577LM (0x10EA, PCH LAN) uses the 32-dword MTA with 10-bit MO=0 hash
+        // (bits [47:38]) and NEVER writes past dword 31.
+        let sentinel = 0xA5A5_5A5Au32;
+        for idx in E1000_PCH_MTA_DWORDS..E1000_MTA_DWORDS {
+            mmio[(REG_MTA_BASE / 4) + idx] = sentinel;
+        }
+        // sol_node [.., 0x34, 0x56] => hash = (0x56 << 2) | (0x34 >> 6) = 0x158 = 344 => dword 10, bit 24.
+        assert_eq!(
+            e1000_mta_hash_for_device(0x10EA, sol_node),
+            (10, 1u32 << 24)
+        );
+        unsafe {
+            let _ = write_mta_table_for_device(
+                mmio_base,
+                0x10EA,
+                &[sol_node, all_nodes, igmp_mdns, unicast],
+            );
+        }
+        let mut expected_pch = [0u32; E1000_PCH_MTA_DWORDS];
+        for mac in [sol_node, all_nodes, igmp_mdns] {
+            let (dword, mask) = e1000_mta_hash_for_device(0x10EA, mac);
+            assert!(dword < E1000_PCH_MTA_DWORDS);
+            expected_pch[dword] |= mask;
+        }
+        for idx in 0..E1000_PCH_MTA_DWORDS {
+            assert_eq!(
+                mmio[(REG_MTA_BASE / 4) + idx],
+                expected_pch[idx],
+                "82577LM MTA dword {idx} mismatch"
+            );
+        }
+        for idx in E1000_PCH_MTA_DWORDS..E1000_MTA_DWORDS {
+            assert_eq!(
+                mmio[(REG_MTA_BASE / 4) + idx],
+                sentinel,
+                "82577LM must not touch registers past 32-dword MTA"
+            );
+        }
     }
 }
