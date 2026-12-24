@@ -124,7 +124,7 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let (tgid, net_ns, user_ns, cap_authority, credentials) = {
+    let (tgid, net_ns, user_ns, cap_authority, credentials, has_cap_admin) = {
         let proc = process.lock();
         (
             proc.tgid,
@@ -132,13 +132,15 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
             Arc::clone(&proc.user_ns),
             proc.capability_table_authority(),
             proc.shared_credentials(),
+            proc.has_cap_rights(cap::CapRights::ADMIN),
         )
     };
 
     // Acquire credential authorization BEFORE locking `process` (prevents spurious EAGAIN
-    // during concurrent credential updates) and run LSM `hook_net_socket`.
+    // during concurrent credential updates), snapshot opener capabilities for
+    // CVE-2014-0181 enforcement, and run LSM `hook_net_socket`.
     let auth = credentials.begin_authorization();
-    {
+    let (opener_caps, opener_audit_read) = {
         let creds = auth.read();
         let task_ctx =
             lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, creds.euid, creds.egid);
@@ -152,7 +154,8 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
             cap: None,
         };
         lsm::hook_net_socket(&task_ctx, &net_ctx).map_err(lsm_error_to_syscall)?;
-    }
+        NetlinkCallerCaps::from_opener(proto, &net_ns, &user_ns, &creds, has_cap_admin)
+    };
 
     let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
         .map_err(|_| SyscallError::ENOMEM)?;
@@ -161,8 +164,15 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
     } else {
         0
     };
-    let sock =
-        netlink::create_netlink_socket_in_user_ns(net_ns, user_ns, clean_ty, proto, status_flags)?;
+    let sock = netlink::create_netlink_socket_in_user_ns(
+        net_ns,
+        user_ns,
+        clean_ty,
+        proto,
+        status_flags,
+        opener_caps,
+        opener_audit_read,
+    )?;
 
     let rights = cap::CapRights::READ | cap::CapRights::WRITE | cap::CapRights::BIND;
     let cap_entry = cap::CapEntry::with_flags(
@@ -274,7 +284,7 @@ pub(super) fn sys_netlink_bind(
     }
     if sock.protocol == NETLINK_AUDIT
         && sa.nl_groups != 0
-        && !crate::net_namespace::current_has_audit_read()
+        && !(sock.opener_audit_read && crate::net_namespace::current_has_audit_read())
     {
         return Err(SyscallError::EPERM);
     }
@@ -306,8 +316,9 @@ pub(super) fn sys_netlink_bind_for_process(
         }
         let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
         let task_ctx = lsm_process_ctx_from_credentials(&proc, &creds);
-        let has_audit_read =
-            proc.user_ns.is_root() && creds.has_cap(crate::process::CAP_AUDIT_READ);
+        let has_audit_read = proc.user_ns.is_root()
+            && (proc.has_cap_rights(cap::CapRights::ADMIN)
+                || creds.has_cap(crate::process::CAP_AUDIT_READ));
         drop(creds);
         let caller_tgid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
             .unwrap_or(proc.tgid) as u32;
@@ -334,7 +345,10 @@ pub(super) fn sys_netlink_bind_for_process(
     if sa.nl_family != AF_NETLINK as u16 {
         return Err(SyscallError::EINVAL);
     }
-    if sock.protocol == NETLINK_AUDIT && sa.nl_groups != 0 && !has_audit_read {
+    if sock.protocol == NETLINK_AUDIT
+        && sa.nl_groups != 0
+        && !(sock.opener_audit_read && has_audit_read)
+    {
         return Err(SyscallError::EPERM);
     }
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
@@ -810,7 +824,8 @@ pub(super) fn sys_netlink_setsockopt(
             match optname {
                 NETLINK_ADD_MEMBERSHIP => {
                     if sock.protocol == NETLINK_AUDIT
-                        && !crate::net_namespace::current_has_audit_read()
+                        && !(sock.opener_audit_read
+                            && crate::net_namespace::current_has_audit_read())
                     {
                         return Err(SyscallError::EPERM);
                     }
