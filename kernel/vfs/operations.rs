@@ -24740,6 +24740,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "host_harness")]
     #[test]
     fn landlock_ancestor_walk_stops_early_at_first_satisfying_ancestor() {
         use kernel_core::syscall::{
