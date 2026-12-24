@@ -932,7 +932,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     } else if livepatch::has_placeholder_keys() {
         klog_force!("      ! WARNING: Livepatch ECDSA public keys are all-zero placeholders!");
         klog_force!("      ! Livepatch signature verification is non-functional.");
-        klog_force!("      ! Provision production P-256 keys via NILIX_LIVEPATCH_PUBKEYS_FILE at build time.");
+        klog_force!("      ! Provision production P-256 keys via NILIX_LIVEPATCH_PUBKEYS_FILE and NILIX_LIVEPATCH_BUILD_ID at build time.");
     } else {
         klog_always!(
             "      ✓ Livepatch trust root provisioned ({} P-256 key(s))",

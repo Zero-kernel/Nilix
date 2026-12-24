@@ -399,6 +399,15 @@ pub struct NetlinkSocketState {
     /// Owning user namespace captured at `socket(AF_NETLINK, ...)` creation
     /// (matches Linux `sk_user_ns(nlsk)` for UID translation in `SOCK_DIAG`).
     pub user_ns: Arc<crate::user_namespace::UserNamespace>,
+    /// Capability snapshot captured from the opening process at
+    /// `socket(AF_NETLINK, ...)` creation (CVE-2014-0181 / Linux
+    /// `netlink_ns_capable`): privileged requests require both the opener and
+    /// the current writer to hold the required capability.
+    pub opener_caps: NetlinkCallerCaps,
+    /// Whether the socket opener held root-userns `CAP_AUDIT_READ` at creation
+    /// time (required alongside the current caller for `NETLINK_AUDIT`
+    /// multicast group subscriptions).
+    pub opener_audit_read: bool,
     pub sock_type: u32,
     pub protocol: u32,
     pub port_id: AtomicU32,
@@ -860,16 +869,21 @@ pub fn create_netlink_socket(
         sock_type,
         protocol,
         status_flags,
+        NetlinkCallerCaps::all(true),
+        true,
     )
 }
 
-/// Create and register a new `AF_NETLINK` socket bound to `net_ns` and `user_ns`.
+/// Create and register a new `AF_NETLINK` socket bound to `net_ns` and `user_ns`
+/// with the opener's captured capability snapshot.
 pub fn create_netlink_socket_in_user_ns(
     net_ns: Arc<NetNamespace>,
     user_ns: Arc<crate::user_namespace::UserNamespace>,
     sock_type: u32,
     protocol: u32,
     status_flags: u32,
+    opener_caps: NetlinkCallerCaps,
+    opener_audit_read: bool,
 ) -> Result<Arc<NetlinkSocketState>, SyscallError> {
     if !is_supported_netlink_protocol(protocol) {
         return Err(SyscallError::EPROTONOSUPPORT);
@@ -888,6 +902,8 @@ pub fn create_netlink_socket_in_user_ns(
         id,
         net_ns,
         user_ns,
+        opener_caps,
+        opener_audit_read,
         sock_type,
         protocol,
         port_id: AtomicU32::new(0),
@@ -1654,7 +1670,7 @@ fn require_net_admin(is_admin: bool) -> Result<(), SyscallError> {
 // ============================================================================
 
 /// Per-capability authorization snapshot for Netlink control-plane requests.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetlinkCallerCaps {
     pub net_admin: bool,
     pub audit_control: bool,
@@ -1671,11 +1687,61 @@ impl NetlinkCallerCaps {
         }
     }
 
+    /// Snapshot the socket opener's capabilities at `socket(AF_NETLINK, ...)`
+    /// creation time, returning `(opener_caps, opener_audit_read)`.
+    ///
+    /// Matches the same user-namespace scoping as
+    /// [`Self::from_current_process_for_socket`]: `NETLINK_ROUTE` checks
+    /// `ns_capable(net_ns->user_ns, CAP_NET_ADMIN)` while `NETLINK_NETFILTER`
+    /// and `NETLINK_AUDIT` require root-userns authority.
+    pub fn from_opener(
+        protocol: u32,
+        net_ns: &NetNamespace,
+        user_ns: &crate::user_namespace::UserNamespace,
+        creds: &crate::process::Credentials,
+        has_cap_admin: bool,
+    ) -> (Self, bool) {
+        let is_root = user_ns.is_root();
+        let root_cap_admin = is_root && has_cap_admin;
+        let has_effective_net_admin = root_cap_admin
+            || creds.has_cap(crate::process::CAP_NET_ADMIN)
+            || creds.has_cap(crate::process::CAP_SYS_ADMIN);
+        let net_admin = if protocol == NETLINK_ROUTE {
+            crate::net_namespace::caller_has_net_admin_in(user_ns, has_effective_net_admin, net_ns)
+        } else {
+            is_root && has_effective_net_admin
+        };
+        let caps = Self {
+            net_admin,
+            audit_control: is_root
+                && (has_cap_admin || creds.has_cap(crate::process::CAP_AUDIT_CONTROL)),
+            audit_write: is_root
+                && (has_cap_admin || creds.has_cap(crate::process::CAP_AUDIT_WRITE)),
+        };
+        let audit_read =
+            is_root && (has_cap_admin || creds.has_cap(crate::process::CAP_AUDIT_READ));
+        (caps, audit_read)
+    }
+
+    /// Intersect two capability snapshots so a Netlink operation is authorized
+    /// only when both the socket opener and the current sender hold the
+    /// required capability.
+    #[inline]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            net_admin: self.net_admin && other.net_admin,
+            audit_control: self.audit_control && other.audit_control,
+            audit_write: self.audit_write && other.audit_write,
+        }
+    }
+
     /// Snapshot caller capabilities scoped to `sock`: `NETLINK_ROUTE` evaluates
     /// per-namespace `CAP_NET_ADMIN` (`ns_capable(sock.net_ns->user_ns, CAP_NET_ADMIN)`)
     /// so an authorized process in a `CLONE_NEWUSER|CLONE_NEWNET` child can
     /// configure links/addresses on its own moved NIC, while audit/netfilter
-    /// retain root-userns authority.
+    /// retain root-userns authority. Intersected with `sock.opener_caps` so an
+    /// unprivileged opener cannot escalate by passing the FD to a privileged
+    /// writer (CVE-2014-0181).
     pub fn from_current_process_for_socket(sock: &NetlinkSocketState) -> Self {
         let net_admin = if sock.protocol == NETLINK_ROUTE {
             crate::net_namespace::current_has_net_admin_in(&sock.net_ns)
@@ -1687,10 +1753,10 @@ impl NetlinkCallerCaps {
             audit_control: crate::net_namespace::current_has_audit_control(),
             audit_write: crate::net_namespace::current_has_audit_write(),
         }
+        .intersect(sock.opener_caps)
     }
 
-    /// Convenience constructor for unit tests granting or revoking all capabilities.
-    #[cfg(test)]
+    /// Convenience constructor granting or revoking all Netlink capabilities.
     pub const fn all(allowed: bool) -> Self {
         Self {
             net_admin: allowed,
@@ -1727,6 +1793,10 @@ pub fn handle_netlink_send_with_caps(
     caller_pid: u32,
     caps: NetlinkCallerCaps,
 ) -> Result<usize, SyscallError> {
+    // Defense-in-depth (CVE-2014-0181): every privileged Netlink request
+    // requires both the socket opener and the current writer to hold the
+    // required capability, even if a caller passes explicit writer caps.
+    let caps = caps.intersect(sock.opener_caps);
     if data.is_empty() {
         return Err(SyscallError::EINVAL);
     }
@@ -6488,5 +6558,290 @@ mod tests {
         assert!(sock.detach_bpf_filter());
         assert!(!sock.detach_bpf_filter());
         close_netlink_socket(sock.id);
+    }
+
+    #[test]
+    fn netlink_opener_caps_enforced_across_route_netfilter_and_audit() {
+        mm::publish_heap_budgets();
+
+        let ns = NetNamespace::new_child(Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE))
+            .expect("netns");
+        let root_uns = Arc::clone(&crate::user_namespace::ROOT_USER_NAMESPACE);
+
+        let pop_nlmsg_error = |sock: &NetlinkSocketState| -> i32 {
+            let rep = sock
+                .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+                .expect("expected netlink error/ack response");
+            assert_eq!(parse_nl_hdr(&rep).unwrap().nlmsg_type, NLMSG_ERROR);
+            i32::from_ne_bytes([rep[16], rep[17], rep[18], rep[19]])
+        };
+
+        // 1. NETLINK_ROUTE: unprivileged opener + privileged writer -> -EPERM.
+        let mut newlink_req = NlMsgBuilder::new();
+        let s = newlink_req
+            .begin_msg(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_CREATE | NLM_F_ACK, 1, 0)
+            .unwrap();
+        newlink_req.push_bytes(&[0u8; IFINFOMSG_LEN]).unwrap();
+        newlink_req.put_attr_strz(IFLA_IFNAME, "nlcap0").unwrap();
+        let li = newlink_req.begin_nested(IFLA_LINKINFO).unwrap();
+        newlink_req.put_attr_strz(IFLA_INFO_KIND, "veth").unwrap();
+        let data = newlink_req.begin_nested(IFLA_INFO_DATA).unwrap();
+        let peer = newlink_req.begin_nested(VETH_INFO_PEER).unwrap();
+        newlink_req.push_bytes(&[0u8; IFINFOMSG_LEN]).unwrap();
+        newlink_req.put_attr_strz(IFLA_IFNAME, "nlcap1").unwrap();
+        newlink_req.finish_nested(peer).unwrap();
+        newlink_req.finish_nested(data).unwrap();
+        newlink_req.finish_nested(li).unwrap();
+        newlink_req.finish_msg(s).unwrap();
+        let newlink_bytes = newlink_req.into_vec();
+
+        let unpriv_rtnl = create_netlink_socket_in_user_ns(
+            Arc::clone(&ns),
+            Arc::clone(&root_uns),
+            3,
+            NETLINK_ROUTE,
+            0,
+            NetlinkCallerCaps::all(false),
+            false,
+        )
+        .expect("unpriv rtnl");
+        handle_netlink_send(&unpriv_rtnl, newlink_bytes.as_slice(), 100, true)
+            .expect("send as root on unpriv-opened rtnl");
+        assert_eq!(pop_nlmsg_error(&unpriv_rtnl), SyscallError::EPERM as i32);
+        assert!(net::veth::lookup_veth_by_name(ns.id().0, "nlcap0").is_err());
+
+        // Privileged opener + unprivileged writer -> -EPERM; privileged both -> ACK 0.
+        let priv_rtnl = create_netlink_socket_in_user_ns(
+            Arc::clone(&ns),
+            Arc::clone(&root_uns),
+            3,
+            NETLINK_ROUTE,
+            0,
+            NetlinkCallerCaps::all(true),
+            true,
+        )
+        .expect("priv rtnl");
+        handle_netlink_send(&priv_rtnl, newlink_bytes.as_slice(), 100, false)
+            .expect("send as unpriv on priv-opened rtnl");
+        assert_eq!(pop_nlmsg_error(&priv_rtnl), SyscallError::EPERM as i32);
+        assert!(net::veth::lookup_veth_by_name(ns.id().0, "nlcap0").is_err());
+
+        handle_netlink_send(&priv_rtnl, newlink_bytes.as_slice(), 100, true)
+            .expect("send as root on priv-opened rtnl");
+        assert_eq!(pop_nlmsg_error(&priv_rtnl), 0);
+        assert!(net::veth::lookup_veth_by_name(ns.id().0, "nlcap0").is_ok());
+
+        // 2. NETLINK_NETFILTER: unprivileged opener + privileged writer -> -EPERM.
+        let mut nft_req = NlMsgBuilder::new();
+        let nft_type = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_NEWTABLE as u16);
+        let ns_start = nft_req
+            .begin_msg(nft_type, NLM_F_REQUEST | NLM_F_CREATE | NLM_F_ACK, 2, 0)
+            .unwrap();
+        nft_req.push_bytes(&[2u8, 0, 0, 0]).unwrap(); // AF_INET
+        nft_req.put_attr_strz(NFTA_TABLE_NAME, "blocked").unwrap();
+        nft_req.finish_msg(ns_start).unwrap();
+        let nft_bytes = nft_req.into_vec();
+
+        let unpriv_nf = create_netlink_socket_in_user_ns(
+            Arc::clone(&ns),
+            Arc::clone(&root_uns),
+            3,
+            NETLINK_NETFILTER,
+            0,
+            NetlinkCallerCaps::all(false),
+            false,
+        )
+        .expect("unpriv nf");
+        handle_netlink_send(&unpriv_nf, nft_bytes.as_slice(), 100, true)
+            .expect("send as root on unpriv-opened nf");
+        assert_eq!(pop_nlmsg_error(&unpriv_nf), SyscallError::EPERM as i32);
+
+        let priv_nf = create_netlink_socket_in_user_ns(
+            Arc::clone(&ns),
+            Arc::clone(&root_uns),
+            3,
+            NETLINK_NETFILTER,
+            0,
+            NetlinkCallerCaps::all(true),
+            true,
+        )
+        .expect("priv nf");
+        handle_netlink_send(&priv_nf, nft_bytes.as_slice(), 100, true)
+            .expect("send as root on priv-opened nf");
+        assert_eq!(pop_nlmsg_error(&priv_nf), 0);
+
+        // 3. NETLINK_AUDIT: granular opener caps (audit_write without audit_control).
+        let mut audit_get = NlMsgBuilder::new();
+        let ag = audit_get
+            .begin_msg(AUDIT_GET, NLM_F_REQUEST | NLM_F_ACK, 3, 0)
+            .unwrap();
+        audit_get.finish_msg(ag).unwrap();
+        let audit_get_bytes = audit_get.into_vec();
+
+        let mut audit_user = NlMsgBuilder::new();
+        let au = audit_user
+            .begin_msg(1100, NLM_F_REQUEST | NLM_F_ACK, 4, 0)
+            .unwrap();
+        audit_user.push_bytes(b"op=test\0").unwrap();
+        audit_user.finish_msg(au).unwrap();
+        let audit_user_bytes = audit_user.into_vec();
+
+        let write_only_audit = create_netlink_socket_in_user_ns(
+            Arc::clone(&ns),
+            Arc::clone(&root_uns),
+            3,
+            NETLINK_AUDIT,
+            0,
+            NetlinkCallerCaps {
+                net_admin: false,
+                audit_control: false,
+                audit_write: true,
+            },
+            false,
+        )
+        .expect("write-only audit sock");
+
+        // Writer has all caps, but opener lacked CAP_AUDIT_CONTROL -> AUDIT_GET denied.
+        handle_netlink_send_with_caps(
+            &write_only_audit,
+            audit_get_bytes.as_slice(),
+            100,
+            NetlinkCallerCaps::all(true),
+        )
+        .expect("audit get send");
+        assert_eq!(
+            pop_nlmsg_error(&write_only_audit),
+            SyscallError::EPERM as i32
+        );
+
+        // Both opener and writer hold CAP_AUDIT_WRITE -> AUDIT_USER succeeds.
+        handle_netlink_send_with_caps(
+            &write_only_audit,
+            audit_user_bytes.as_slice(),
+            100,
+            NetlinkCallerCaps::all(true),
+        )
+        .expect("audit user send");
+        assert_eq!(pop_nlmsg_error(&write_only_audit), 0);
+
+        // Unprivileged opener -> even AUDIT_USER is denied when written by root.
+        let unpriv_audit = create_netlink_socket_in_user_ns(
+            Arc::clone(&ns),
+            Arc::clone(&root_uns),
+            3,
+            NETLINK_AUDIT,
+            0,
+            NetlinkCallerCaps::all(false),
+            false,
+        )
+        .expect("unpriv audit sock");
+        handle_netlink_send_with_caps(
+            &unpriv_audit,
+            audit_user_bytes.as_slice(),
+            100,
+            NetlinkCallerCaps::all(true),
+        )
+        .expect("unpriv audit user send");
+        assert_eq!(pop_nlmsg_error(&unpriv_audit), SyscallError::EPERM as i32);
+
+        close_netlink_socket(unpriv_rtnl.id);
+        close_netlink_socket(priv_rtnl.id);
+        close_netlink_socket(unpriv_nf.id);
+        close_netlink_socket(priv_nf.id);
+        close_netlink_socket(write_only_audit.id);
+        close_netlink_socket(unpriv_audit.id);
+        netfilter_drain_ns(ns.id().0);
+    }
+
+    #[test]
+    fn netlink_from_opener_respects_user_namespace_boundaries() {
+        let root_uns = Arc::clone(&crate::user_namespace::ROOT_USER_NAMESPACE);
+        let root_net = Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE);
+        let child_uns = crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_uns))
+            .expect("child userns");
+        let child_net =
+            NetNamespace::new_child_in_user_ns(Arc::clone(&root_net), Arc::clone(&child_uns))
+                .expect("child netns");
+
+        // Unprivileged process in root userns gets no capabilities.
+        let unpriv_creds = crate::process::Credentials::with_ids(1000, 1000, 1000, 1000);
+        let (caps, audit_read) = NetlinkCallerCaps::from_opener(
+            NETLINK_ROUTE,
+            &root_net,
+            &root_uns,
+            &unpriv_creds,
+            false,
+        );
+        assert_eq!(caps, NetlinkCallerCaps::all(false));
+        assert!(!audit_read);
+
+        // Root userns process with CAP_NET_ADMIN only gets net_admin.
+        let mut net_admin_creds = crate::process::Credentials::with_ids(1000, 1000, 1000, 1000);
+        net_admin_creds.cap_effective = 1u64 << crate::process::CAP_NET_ADMIN;
+        let (caps, audit_read) = NetlinkCallerCaps::from_opener(
+            NETLINK_NETFILTER,
+            &root_net,
+            &root_uns,
+            &net_admin_creds,
+            false,
+        );
+        assert_eq!(
+            caps,
+            NetlinkCallerCaps {
+                net_admin: true,
+                audit_control: false,
+                audit_write: false,
+            }
+        );
+        assert!(!audit_read);
+
+        // Child userns root gets NETLINK_ROUTE net_admin only for its own child netns,
+        // never for root netns, netfilter, or audit.
+        let child_root_creds = crate::process::Credentials::with_ids(0, 0, 0, 0);
+        let (own_route_caps, own_audit_read) = NetlinkCallerCaps::from_opener(
+            NETLINK_ROUTE,
+            &child_net,
+            &child_uns,
+            &child_root_creds,
+            true,
+        );
+        assert_eq!(
+            own_route_caps,
+            NetlinkCallerCaps {
+                net_admin: true,
+                audit_control: false,
+                audit_write: false,
+            }
+        );
+        assert!(!own_audit_read);
+
+        let (root_route_caps, _) = NetlinkCallerCaps::from_opener(
+            NETLINK_ROUTE,
+            &root_net,
+            &child_uns,
+            &child_root_creds,
+            true,
+        );
+        assert_eq!(root_route_caps, NetlinkCallerCaps::all(false));
+
+        let (child_nf_caps, child_audit_read) = NetlinkCallerCaps::from_opener(
+            NETLINK_NETFILTER,
+            &child_net,
+            &child_uns,
+            &child_root_creds,
+            true,
+        );
+        assert_eq!(child_nf_caps, NetlinkCallerCaps::all(false));
+        assert!(!child_audit_read);
+
+        let (child_audit_caps, child_audit_read2) = NetlinkCallerCaps::from_opener(
+            NETLINK_AUDIT,
+            &child_net,
+            &child_uns,
+            &child_root_creds,
+            true,
+        );
+        assert_eq!(child_audit_caps, NetlinkCallerCaps::all(false));
+        assert!(!child_audit_read2);
     }
 }
