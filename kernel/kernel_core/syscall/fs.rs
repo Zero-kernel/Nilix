@@ -3734,11 +3734,17 @@ where
                 return Err(SyscallError::EAGAIN);
             }
             // Acquire the existing pipe's capability refcount strictly BEFORE
-            // publishing the FD (verifying `pipe_id` matches the caller's own
-            // `CapTable` entry so a foreign `/proc/<pid>/fd/<n>` pipe cannot
-            // increment an unrelated capability sharing the same numeric CapId).
+            // publishing the FD (verifying both `pipe_id` and `end_type` match
+            // the caller's own `CapTable` entry so a foreign `/proc/<pid>/fd/<n>`
+            // or opposite-end pipe cannot increment an unrelated capability
+            // sharing the same numeric CapId).
             if let (Some(pipe_id), Some(cid)) = (descriptor.pipe_id(), descriptor.cap_id()) {
-                proc.capability_increment_pipe_refcount(cid, pipe_id)
+                let end_type = match descriptor.type_name() {
+                    "PipeRead" => cap::PipeEndType::Read,
+                    "PipeWrite" => cap::PipeEndType::Write,
+                    _ => return Err(SyscallError::EBADF),
+                };
+                proc.capability_increment_pipe_refcount(cid, pipe_id, end_type)
                     .map_err(|_| SyscallError::EBADF)?;
             }
             let grant = if mode & S_IFMT == 0o100000
@@ -3842,14 +3848,22 @@ where
     })?;
     let (fd, grant, pty_ep) = {
         let mut proc = process.lock();
-        // Acquire existing pipe refcount (verifying `pipe_id` matches the
-        // caller's own `CapTable` entry) and install any reserved capability
-        // strictly BEFORE `commit_fd` (which is infallible) so a sibling
-        // thread closing the new FD immediately after publication sees the
-        // live capability slot and never leaks it.
+        // Acquire existing pipe refcount (verifying both `pipe_id` and
+        // `end_type` match the caller's own `CapTable` entry) and install any
+        // reserved capability strictly BEFORE `commit_fd` (which is infallible)
+        // so a sibling thread closing the new FD immediately after publication
+        // sees the live capability slot and never leaks it.
         if let (Some(pipe_id), Some(cid)) = (descriptor.pipe_id(), descriptor.cap_id()) {
+            let end_type = match descriptor.type_name() {
+                "PipeRead" => cap::PipeEndType::Read,
+                "PipeWrite" => cap::PipeEndType::Write,
+                _ => {
+                    drop(prepared_cap);
+                    return Err(SyscallError::EBADF);
+                }
+            };
             if proc
-                .capability_increment_pipe_refcount(cid, pipe_id)
+                .capability_increment_pipe_refcount(cid, pipe_id, end_type)
                 .is_err()
             {
                 drop(prepared_cap);

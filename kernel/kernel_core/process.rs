@@ -13069,13 +13069,15 @@ impl Process {
     }
 
     #[inline]
-    #[must_use = "pipe capability increment fails if the CapId is foreign or revoked"]
+    #[must_use = "pipe capability increment fails if the CapId is foreign, mismatched, or revoked"]
     pub(crate) fn capability_increment_pipe_refcount(
         &self,
         cap_id: cap::CapId,
         pipe_id: u64,
+        end_type: cap::PipeEndType,
     ) -> Result<(), cap::CapError> {
-        self.cap_table.increment_pipe_refcount(cap_id, pipe_id)
+        self.cap_table
+            .increment_pipe_refcount(cap_id, pipe_id, end_type)
     }
 
     #[inline]
