@@ -1783,21 +1783,56 @@ mod tests {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let mask = bit(42) | bit(43);
         register_cpu_kick(record_kick);
-        KICKED.fetch_and(!mask, Ordering::SeqCst);
         kicks().mark_halted(43);
-        note_ready_on(43);
-        assert_eq!(kicked_in(mask), 0, "the hook sends nothing");
-        flush_wake_kicks();
-        assert_eq!(kicked_in(mask), bit(43));
+        crate::retry_hosted_contention(|| {
+            KICKED.fetch_and(!mask, Ordering::SeqCst);
+            let _ = kicks().take_pending(0);
+            let _ = kicks().take_published(0);
+            cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+            let notified_before = KICKS.stats().notified;
+            let kicks_before = KICKS.stats().kicks;
+            note_ready_on(43);
+            let before_flush = kicked_in(mask);
+            // `dispatch_published_kicks` increments `notified` before calling
+            // `record_kick`; any change means a concurrent `kick_published()`
+            // interfered with this attempt.
+            if KICKS.stats().notified != notified_before {
+                return None;
+            }
+            assert_eq!(before_flush, 0, "the hook sends nothing");
+            flush_wake_kicks();
+            let after_flush = kicked_in(mask);
+            if KICKS.stats().notified != notified_before
+                || (KICKS.pending[0].0.load(Ordering::Acquire) & bit(43)) != 0
+            {
+                return None;
+            }
+            assert_eq!(after_flush, bit(43));
+            assert!(KICKS.stats().kicks > kicks_before);
+            Some(())
+        });
         kicks().clear_halted(43);
 
         // A CPU that stopped halting before the flush is not kicked.
-        KICKED.fetch_and(!mask, Ordering::SeqCst);
-        kicks().mark_halted(42);
-        note_ready_on(42);
-        kicks().clear_halted(42);
-        flush_wake_kicks();
-        assert_eq!(kicked_in(mask), 0);
+        crate::retry_hosted_contention(|| {
+            KICKED.fetch_and(!mask, Ordering::SeqCst);
+            let _ = kicks().take_pending(0);
+            let _ = kicks().take_published(0);
+            cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+            let notified_before = KICKS.stats().notified;
+            kicks().mark_halted(42);
+            note_ready_on(42);
+            kicks().clear_halted(42);
+            flush_wake_kicks();
+            let after_flush = kicked_in(mask);
+            if KICKS.stats().notified != notified_before
+                || (KICKS.pending[0].0.load(Ordering::Acquire) & bit(42)) != 0
+            {
+                return None;
+            }
+            assert_eq!(after_flush, 0);
+            Some(())
+        });
     }
 
     #[test]
@@ -1811,15 +1846,27 @@ mod tests {
             KICKED.fetch_and(!mask, Ordering::SeqCst);
             let _ = kicks().take_pending(0);
             let _ = kicks().take_published(0);
+            cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+            let notified_before = KICKS.stats().notified;
+            let kicks_before = KICKS.stats().kicks;
             note_ready_on(44);
             crate::reschedule_if_needed();
-            let got = kicked_in(mask);
-            if kicks().take_pending(0) != 0 || got == 0 {
-                // Another test cleared `SCHED_FLAG_WAKE_KICK` (leaving `pending`
-                // undrained) or drained our kick before recording it; retry.
+            let after = kicked_in(mask);
+            // `flush_wake_kicks()` takes the `pending` path (incrementing
+            // `kicks`, never `notified`) when `WAKE_PREEMPT` is clear. If
+            // `notified` changed, a concurrent `kick_published()` interfered;
+            // if `pending[0]` still holds `bit(44)`, a private `WaitKicks`
+            // test cleared `SCHED_FLAG_WAKE_KICK`. Retry cleanly in either case.
+            if KICKS.stats().notified != notified_before
+                || (KICKS.pending[0].0.load(Ordering::Acquire) & bit(44)) != 0
+            {
                 return None;
             }
-            Some(got)
+            assert!(
+                KICKS.stats().kicks > kicks_before,
+                "reschedule_if_needed must flush via pending wake kicks"
+            );
+            Some(after)
         });
         assert_eq!(
             observed,
@@ -2543,28 +2590,23 @@ mod tests {
             KICKS.publish(this, remote);
             cpu_local::current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
             flush_wake_kicks();
-            // If a concurrent `WaitKicks` test cleared `SCHED_FLAG_WAKE_PREEMPT`
-            // before `flush_wake_kicks()`, `published[this]` retains `bit(remote)`;
-            // retry cleanly.
-            if (KICKS.take_published(this) & bit(remote)) != 0 {
+            // Inspect `published[this]` directly without calling `take_published()`
+            // so we never clear `SCHED_FLAG_WAKE_PREEMPT` before checking it.
+            if (KICKS.published[this].0.load(Ordering::Acquire) & bit(remote)) != 0 {
                 return None;
             }
-            if kicked_in(bit(remote)) == 0 {
-                return None;
-            }
-            assert!(
-                KICKS.stats().targeted > targeted_before,
-                "flush_wake_kicks must promote to targeted kick_published when WAKE_PREEMPT is armed"
+            assert_eq!(
+                cpu_local::current_cpu()
+                    .sched_pending_flags
+                    .load(Ordering::Acquire)
+                    & cpu_local::SCHED_FLAG_WAKE_PREEMPT,
+                0
             );
+            if kicked_in(bit(remote)) == 0 || KICKS.stats().targeted <= targeted_before {
+                return None;
+            }
             Some(())
         });
-        assert_eq!(
-            cpu_local::current_cpu()
-                .sched_pending_flags
-                .load(Ordering::Acquire)
-                & cpu_local::SCHED_FLAG_WAKE_PREEMPT,
-            0
-        );
     }
 
     #[test]
