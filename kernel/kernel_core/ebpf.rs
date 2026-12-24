@@ -20,6 +20,8 @@ pub const BPF_STACK_SIZE: usize = 512;
 pub const BPF_STATIC_CTX_SIZE: usize = 64;
 pub const BPF_MAX_VERIFIER_STATES: usize = 16384;
 pub const BPF_MAX_LOOKUP_SLOTS: usize = 32;
+/// Update flag: the entry must exist.
+const BPF_EXIST: u64 = 2;
 pub const BPF_MAX_RINGBUF_SLOTS: usize = 16;
 pub const BPF_MAX_RINGBUF_RESERVE: u32 = 4096;
 pub const BPF_MAX_CALL_FRAMES: usize = 8;
@@ -2608,6 +2610,22 @@ pub trait BpfMapRuntime: Send + Sync {
     fn delete_key_irq(&self, key: &[u8]) -> i64 {
         self.delete_key(key)
     }
+    /// Writes a program's copy `val` of a value back to its entry. `orig` is what
+    /// the lookup returned: only 8-byte words that differ from it are written, so
+    /// the others keep what was stored since. A deleted entry stays deleted.
+    ///
+    /// The entry is found by its key, so one that was deleted and created again
+    /// gets the changed words. A program that stores the value it looked up
+    /// changes nothing.
+    ///
+    /// The default writes the whole value.
+    fn write_back(&self, key: &[u8], cpu_id: u32, _orig: &[u8], val: &[u8]) -> i64 {
+        self.update_copy_cpu(key, cpu_id, val, BPF_EXIST)
+    }
+    /// Non-blocking, zero-allocation IRQ/trap-safe `write_back` (`try_lock`-only).
+    fn write_back_irq(&self, key: &[u8], cpu_id: u32, _orig: &[u8], val: &[u8]) -> i64 {
+        self.update_copy_cpu_irq(key, cpu_id, val, BPF_EXIST)
+    }
     /// Non-blocking, zero-allocation IRQ/trap-safe ringbuf output (`try_lock`-only).
     fn ringbuf_output_irq(&self, data: &[u8], flags: u64) -> i64 {
         self.ringbuf_output(data, flags)
@@ -2645,6 +2663,8 @@ pub struct BpfIrqLookupSlot {
     val_len: u16,
     key: [u8; BPF_IRQ_MAX_KEY_SIZE],
     val: [u8; BPF_IRQ_MAX_VAL_SIZE],
+    /// `val` as the lookup returned it.
+    orig: [u8; BPF_IRQ_MAX_VAL_SIZE],
     active: bool,
     /// No longer written back, but the program may still hold a pointer to
     /// `val`. Until the run ends, only the same entry may use the slot again.
@@ -2661,6 +2681,7 @@ impl BpfIrqLookupSlot {
             val_len: 0,
             key: [0u8; BPF_IRQ_MAX_KEY_SIZE],
             val: [0u8; BPF_IRQ_MAX_VAL_SIZE],
+            orig: [0u8; BPF_IRQ_MAX_VAL_SIZE],
             active: false,
             retired: false,
         }
@@ -2735,6 +2756,8 @@ struct LookupSlot {
     cpu_id: u32,
     key: mm::AdmittedVec<u8>,
     val: mm::AdmittedVec<u8>,
+    /// `val` as the lookup returned it.
+    orig: mm::AdmittedVec<u8>,
     active: bool,
 }
 
@@ -3002,15 +3025,11 @@ impl<'a> BpfExecEnv<'a> {
             for slot in lookup_slots.iter_mut() {
                 if slot.active {
                     if let Some(map) = self.maps.get(slot.map_idx) {
-                        if map.can_write() {
-                            let klen = slot.key_len as usize;
-                            let vlen = slot.val_len as usize;
-                            let _ = map.update_copy_cpu_irq(
-                                &slot.key[..klen],
-                                slot.cpu_id,
-                                &slot.val[..vlen],
-                                0,
-                            );
+                        let klen = slot.key_len as usize;
+                        let vlen = slot.val_len as usize;
+                        let (orig, val) = (&slot.orig[..vlen], &slot.val[..vlen]);
+                        if map.can_write() && val != orig {
+                            let _ = map.write_back_irq(&slot.key[..klen], slot.cpu_id, orig, val);
                         }
                     }
                     slot.active = false;
@@ -3031,13 +3050,9 @@ impl<'a> BpfExecEnv<'a> {
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active {
                 if let Some(map) = self.maps.get(slot.map_idx) {
-                    if map.can_write() {
-                        let _ = map.update_copy_cpu(
-                            slot.key.as_slice(),
-                            slot.cpu_id,
-                            slot.val.as_slice(),
-                            0,
-                        );
+                    let (orig, val) = (slot.orig.as_slice(), slot.val.as_slice());
+                    if map.can_write() && val != orig {
+                        let _ = map.write_back(slot.key.as_slice(), slot.cpu_id, orig, val);
                     }
                 }
                 slot.active = false;
@@ -3117,6 +3132,7 @@ impl<'a> BpfExecEnv<'a> {
             let slot = &mut lookup_slots[free];
             slot.key[..ksz].copy_from_slice(key_slice);
             slot.val[..vsz].clone_from_slice(&val_copy[..vsz]);
+            slot.orig[..vsz].clone_from_slice(&val_copy[..vsz]);
             slot.map_idx = map_idx;
             slot.map_id = map_id;
             slot.cpu_id = self.cpu_id;
@@ -3160,6 +3176,11 @@ impl<'a> BpfExecEnv<'a> {
         if !map.lookup_copy_cpu(key_buf.as_slice(), self.cpu_id, val_buf.as_mut_slice()) {
             return 0;
         }
+        let Ok(orig) =
+            mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, val_buf.as_slice())
+        else {
+            return 0;
+        };
         let val_ptr = val_buf.as_mut_slice().as_mut_ptr() as u64;
         if self
             .lookup_slots
@@ -3169,6 +3190,7 @@ impl<'a> BpfExecEnv<'a> {
                 cpu_id: self.cpu_id,
                 key: key_buf,
                 val: val_buf,
+                orig,
                 active: true,
             })
             .is_err()
@@ -6027,7 +6049,7 @@ mod tests {
     use spin::Mutex;
 
     const NOEXIST: u64 = 1;
-    const EXIST: u64 = 2;
+    const EXIST: u64 = BPF_EXIST;
 
     struct MockHashMap {
         key_size: u32,
@@ -6205,6 +6227,40 @@ mod tests {
             });
             assert_eq!(map.get(1), None, "update={update}");
         }
+    }
+
+    #[test]
+    fn ebpf_lookup_alone_changes_nothing() {
+        mm::publish_heap_budgets();
+        let map = MockHashMap::new(4, 4);
+        for irq in [false, true] {
+            map.set(1, 10);
+            with_map_helpers(irq, &[map.clone()], |env| {
+                assert!(!env.lookup(0, 1).is_null());
+                // User space or another CPU updates the entry meanwhile.
+                map.set(1, 20);
+            });
+            assert_eq!(map.get(1), Some(20), "irq={irq}");
+        }
+        with_map_helpers(false, &[map.clone()], |env| {
+            assert!(!env.lookup(0, 1).is_null());
+            assert_eq!(map.delete_key(&1u32.to_ne_bytes()), 0);
+        });
+        assert_eq!(map.get(1), None);
+    }
+
+    #[test]
+    fn ebpf_write_to_a_deleted_entry_is_dropped() {
+        mm::publish_heap_budgets();
+        let map = MockHashMap::new(4, 4);
+        map.set(1, 10);
+        with_map_helpers(false, &[map.clone()], |env| {
+            let value = env.lookup(0, 1);
+            // SAFETY: a successful lookup returns the 4-byte value.
+            unsafe { value.write_unaligned(11) };
+            assert_eq!(map.delete_key(&1u32.to_ne_bytes()), 0);
+        });
+        assert_eq!(map.get(1), None);
     }
 
     #[test]
