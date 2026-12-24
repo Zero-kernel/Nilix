@@ -11416,11 +11416,16 @@ mod cgroup_limit_tests {
             children_before,
             "failed creation must roll back parent.children"
         );
-        assert!(
-            lookup_cgroup(next_id_before).is_none()
-                || CGROUP_PARENT_LEAF.read().lookup(next_id_before).is_some(),
-            "rolled-back cgroup ID must not leak into CGROUP_REGISTRY"
-        );
+        {
+            let reg = CGROUP_REGISTRY.read();
+            let leaf = CGROUP_PARENT_LEAF.read();
+            assert!(
+                reg.get(&next_id_before).is_none_or(|other| {
+                    other.parent_id != Some(p.id) && leaf.lookup(next_id_before).is_some()
+                }),
+                "rolled-back cgroup ID must not leak into CGROUP_REGISTRY"
+            );
+        }
 
         delete_cgroup(p.id).expect("delete parent");
         assert_eq!(CGROUP_PARENT_LEAF.read().lookup(p.id), None);
