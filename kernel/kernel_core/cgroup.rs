@@ -10237,6 +10237,7 @@ mod cgroup_limit_tests {
     extern crate std;
 
     use super::*;
+    use crate::retry_hosted_contention;
     use core::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc as StdArc;
     use std::thread;
@@ -10396,23 +10397,6 @@ mod cgroup_limit_tests {
     }
 
     static THROTTLE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
-
-    // A preflight try_lookup cannot guarantee the subsequent IRQ-style lookup
-    // succeeds: hosted OwnerCpuRwLock readers may race a pending writer. Retry
-    // only explicit, side-effect-free deferrals, never an unexpected result.
-    fn retry_hosted_contention<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Some(result) = attempt() {
-                return result;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "persistent cgroup lock contention in hosted test"
-            );
-            thread::yield_now();
-        }
-    }
 
     fn charge_with_retry(id: CgroupId, delta: u64, now: u64) -> CpuQuotaStatus {
         retry_hosted_contention(|| match charge_cpu_quota(id, delta, now) {
