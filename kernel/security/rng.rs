@@ -497,10 +497,22 @@ fn health_probe_hw_sources() -> Result<[u8; 64], RngError> {
     let mut combined = [0u8; 64];
     let mut any_healthy = false;
 
+    let probe_source = |is_rdseed: bool, draw: fn() -> Result<u64, RngError>| {
+        probe_raw_source(|| {
+            let w = draw()?;
+            match accept_per_cpu_raw_word(is_rdseed, w) {
+                RawWordCheck::Accepted => Ok(w),
+                RawWordCheck::Stuck => Ok(0),
+                RawWordCheck::Contended => Err(RngError::InsufficientEntropy),
+            }
+        })
+    };
+
     if (caps & HW_RNG_CAP_RDSEED) != 0 {
-        match probe_raw_source(rdseed64) {
+        match probe_source(true, rdseed64) {
             Ok(mut samples) => {
                 any_healthy = true;
+                HW_RNG_VALIDATED.fetch_or(HW_RNG_CAP_RDSEED, Ordering::AcqRel);
                 for (i, w) in samples.iter().enumerate() {
                     let bytes = w.to_le_bytes();
                     for j in 0..8 {
@@ -512,20 +524,23 @@ fn health_probe_hw_sources() -> Result<[u8; 64], RngError> {
                 }
             }
             Err(RawProbeError::StuckSource) => {
-                HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
+                disable_hw_source(HW_RNG_CAP_RDSEED);
                 caps &= !HW_RNG_CAP_RDSEED;
             }
             Err(RawProbeError::Transient(_)) => {
                 // Transient CF=0 retry exhaustion: try RDRAND without
-                // permanently disabling RDSEED in `HW_RNG_CAPS`.
+                // permanently disabling RDSEED in `HW_RNG_CAPS`, and leave
+                // RDSEED unvalidated in `HW_RNG_VALIDATED` until a future
+                // probe succeeds.
             }
         }
     }
 
     if (caps & HW_RNG_CAP_RDRAND) != 0 {
-        match probe_raw_source(rdrand64) {
+        match probe_source(false, rdrand64) {
             Ok(mut samples) => {
                 any_healthy = true;
+                HW_RNG_VALIDATED.fetch_or(HW_RNG_CAP_RDRAND, Ordering::AcqRel);
                 for (i, w) in samples.iter().enumerate() {
                     let bytes = w.to_le_bytes();
                     for j in 0..8 {
@@ -537,7 +552,7 @@ fn health_probe_hw_sources() -> Result<[u8; 64], RngError> {
                 }
             }
             Err(RawProbeError::StuckSource) => {
-                HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
+                disable_hw_source(HW_RNG_CAP_RDRAND);
             }
             Err(RawProbeError::Transient(_)) => {}
         }
@@ -647,7 +662,7 @@ pub fn init_global() -> Result<(), RngError> {
 /// `true` if CSPRNG is initialized and ready, `false` otherwise
 #[inline]
 fn has_healthy_hw_rng_source() -> bool {
-    (probe_hw_rng_caps() & (HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED)) != 0
+    (validated_hw_rng_caps() & (HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED)) != 0
 }
 
 #[inline]
@@ -1005,23 +1020,24 @@ fn accept_per_cpu_raw_word(is_rdseed: bool, word: u64) -> RawWordCheck {
 /// unavailable or disabled. Clears any source that fails the continuous check.
 fn draw_fresh_hw_word() -> Result<u64, RngError> {
     with_rng_irqs_disabled(|| {
-        if rdrand_supported() {
+        let validated = validated_hw_rng_caps();
+        if (validated & HW_RNG_CAP_RDRAND) != 0 {
             if let Ok(w) = rdrand64() {
                 match accept_per_cpu_raw_word(false, w) {
                     RawWordCheck::Accepted => return Ok(w),
                     RawWordCheck::Stuck => {
-                        HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
+                        disable_hw_source(HW_RNG_CAP_RDRAND);
                     }
                     RawWordCheck::Contended => {}
                 }
             }
         }
-        if rdseed_supported() {
+        if (validated & HW_RNG_CAP_RDSEED) != 0 {
             if let Ok(w) = rdseed64() {
                 match accept_per_cpu_raw_word(true, w) {
                     RawWordCheck::Accepted => return Ok(w),
                     RawWordCheck::Stuck => {
-                        HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
+                        disable_hw_source(HW_RNG_CAP_RDSEED);
                     }
                     RawWordCheck::Contended => {}
                 }
@@ -1114,7 +1130,14 @@ where
 /// `fill_entropy_with_sources` wipes any partial prefix from that source and
 /// cleanly fails over or fails closed.
 fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
-    let mut caps = probe_hw_rng_caps();
+    let initial_caps = if RNG_INITIALIZED.load(Ordering::Acquire)
+        || HW_RNG_VALIDATED.load(Ordering::Acquire) != 0
+    {
+        validated_hw_rng_caps()
+    } else {
+        probe_hw_rng_caps()
+    };
+    let mut caps = initial_caps;
     let res = fill_entropy_with_sources(
         buf,
         &mut caps,
@@ -1131,7 +1154,7 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
                 match accept_per_cpu_raw_word(true, w) {
                     RawWordCheck::Accepted => Ok(w),
                     RawWordCheck::Stuck => {
-                        HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
+                        disable_hw_source(HW_RNG_CAP_RDSEED);
                         Ok(0)
                     }
                     RawWordCheck::Contended => Err(RngError::InsufficientEntropy),
@@ -1148,7 +1171,7 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
                 match accept_per_cpu_raw_word(false, w) {
                     RawWordCheck::Accepted => Ok(w),
                     RawWordCheck::Stuck => {
-                        HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
+                        disable_hw_source(HW_RNG_CAP_RDRAND);
                         Ok(0)
                     }
                     RawWordCheck::Contended => Err(RngError::InsufficientEntropy),
@@ -1156,11 +1179,11 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
             })
         },
     );
-    if (caps & HW_RNG_CAP_RDSEED) == 0 {
-        HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
+    if (initial_caps & HW_RNG_CAP_RDSEED) != 0 && (caps & HW_RNG_CAP_RDSEED) == 0 {
+        disable_hw_source(HW_RNG_CAP_RDSEED);
     }
-    if (caps & HW_RNG_CAP_RDRAND) == 0 {
-        HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
+    if (initial_caps & HW_RNG_CAP_RDRAND) != 0 && (caps & HW_RNG_CAP_RDRAND) == 0 {
+        disable_hw_source(HW_RNG_CAP_RDRAND);
     }
     res
 }
@@ -1275,6 +1298,20 @@ const HW_RNG_CAP_RDRAND: u8 = 1 << 1;
 const HW_RNG_CAP_RDSEED: u8 = 1 << 2;
 
 static HW_RNG_CAPS: AtomicU8 = AtomicU8::new(0);
+/// Subset of `HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED` that has passed the 8-word
+/// startup health probe and has not subsequently been disabled for stuck output.
+static HW_RNG_VALIDATED: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+fn disable_hw_source(bit: u8) {
+    HW_RNG_CAPS.fetch_and(!bit, Ordering::AcqRel);
+    HW_RNG_VALIDATED.fetch_and(!bit, Ordering::AcqRel);
+}
+
+#[inline]
+fn validated_hw_rng_caps() -> u8 {
+    probe_hw_rng_caps() & HW_RNG_VALIDATED.load(Ordering::Acquire)
+}
 
 #[inline]
 fn probe_hw_rng_caps() -> u8 {
