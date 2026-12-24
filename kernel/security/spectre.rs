@@ -197,10 +197,9 @@ impl CpuSpecFeatures {
         }
     }
 
-    /// True on Intel Skylake-class / Rocket Lake models (Skylake, Kaby Lake,
-    /// Coffee Lake, Cannon Lake, Whiskey/Amber/Comet Lake, Cascade/Cooper Lake,
-    /// Rocket Lake) that suffer from RSB Alternate (RSBA) / Retbleed fallback
-    /// even when firmware or a hypervisor omits `IA32_ARCH_CAPABILITIES.RSBA`.
+    /// True on Intel Skylake-class / Ice Lake-L / Lakefield / Rocket Lake models
+    /// that suffer from RSB Alternate (RSBA) / Retbleed fallback even when
+    /// firmware or a hypervisor omits `IA32_ARCH_CAPABILITIES.RSBA`.
     #[inline]
     pub const fn is_intel_skylake_rsba(&self) -> bool {
         if !matches!(self.vendor, CpuVendor::Intel) || self.display_family() != 6 {
@@ -208,7 +207,7 @@ impl CpuSpecFeatures {
         }
         matches!(
             self.display_model(),
-            0x4E | 0x5E | 0x55 | 0x66 | 0x8E | 0x9E | 0xA5 | 0xA6 | 0xA7
+            0x4E | 0x5E | 0x55 | 0x66 | 0x7E | 0x8A | 0x8E | 0x9E | 0xA5 | 0xA6 | 0xA7
         )
     }
 
@@ -754,8 +753,13 @@ pub fn decode_mitigation_status(
     let stibp_supported = intel_stibp || amd_stibp;
     let ssbd_supported = intel_ssbd || amd_ssbd;
     // Track IA32_SPEC_CTRL MSR presence separately from IBPB-only AMD parts.
-    let spec_ctrl_supported =
-        intel_ibrs_ibpb || intel_stibp || intel_ssbd || amd_ibrs || amd_stibp || amd_ssbd;
+    let spec_ctrl_supported = intel_ibrs_ibpb
+        || intel_stibp
+        || intel_ssbd
+        || rrsba_dis_s_supported
+        || amd_ibrs
+        || amd_stibp
+        || amd_ssbd;
 
     let mut enhanced_ibrs = false;
     let mut rsba = false;
@@ -1059,9 +1063,10 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
         }
     }
 
-    // Issue IBPB to clear any existing predictor state
+    // Issue IBPB to clear any existing predictor state (directly from this CPU's
+    // probed capability, without consulting BSP-only `CACHED_SPEC_CAPS`).
     if status.ibpb_supported {
-        let _ = issue_ibpb();
+        write_ibpb_msr();
     }
 
     // Enable SSBD (Speculative Store Bypass Disable)
@@ -1073,9 +1078,21 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
         }
     }
 
-    status.spectre_v2_mode = status.active_spectre_v2_mode();
-
     let base_msr = read_spec_ctrl_baseline(&status);
+    // Reflect any firmware-inherited IA32_SPEC_CTRL bits into `status` BEFORE
+    // publishing `BSP_SPECTRE_FLOOR` so AP admission enforces the same baseline
+    // that `speculation_ctrl_caps()` advertises to userspace `prctl`.
+    if status.spec_ctrl_supported {
+        status.ibrs_enabled |= status.ibrs_supported && (base_msr & SPEC_CTRL_IBRS) != 0;
+        status.stibp_enabled |= status.stibp_supported && (base_msr & SPEC_CTRL_STIBP) != 0;
+        status.ssbd_enabled |= status.ssbd_supported && (base_msr & SPEC_CTRL_SSBD) != 0;
+        status.rrsba_dis_s_enabled |=
+            status.rrsba_dis_s_supported && (base_msr & SPEC_CTRL_RRSBA_DIS_S) != 0;
+    }
+    status.spectre_v2_mode = status.active_spectre_v2_mode();
+    let hw_ibrs_active = (status.enhanced_ibrs && status.ibrs_enabled)
+        || (status.auto_ibrs_supported && status.auto_ibrs_enabled);
+
     let caps = pack_cpu_spec_caps(&status, ssb_no, hw_ibrs_active);
     let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
     PER_CPU_SPEC_CTRL[cpu]
@@ -1171,9 +1188,10 @@ pub fn init_cpu() -> bool {
         status.stibp_enabled = enable_stibp().is_ok();
     }
 
-    // Issue IBPB to clear predictor state for this CPU
+    // Issue IBPB to clear predictor state for this AP directly using its own
+    // probed capability (even if the BSP lacked IBPB).
     if status.ibpb_supported {
-        let _ = issue_ibpb();
+        write_ibpb_msr();
     }
 
     // Enable SSBD per the Linux-aligned policy (also honoring any BSP-enabled
@@ -1185,9 +1203,18 @@ pub fn init_cpu() -> bool {
         status.ssbd_enabled = enable_ssbd().is_ok();
     }
 
-    status.spectre_v2_mode = status.active_spectre_v2_mode();
-
     let ap_msr = read_spec_ctrl_baseline(&status);
+    if status.spec_ctrl_supported {
+        status.ibrs_enabled |= status.ibrs_supported && (ap_msr & SPEC_CTRL_IBRS) != 0;
+        status.stibp_enabled |= status.stibp_supported && (ap_msr & SPEC_CTRL_STIBP) != 0;
+        status.ssbd_enabled |= status.ssbd_supported && (ap_msr & SPEC_CTRL_SSBD) != 0;
+        status.rrsba_dis_s_enabled |=
+            status.rrsba_dis_s_supported && (ap_msr & SPEC_CTRL_RRSBA_DIS_S) != 0;
+    }
+    status.spectre_v2_mode = status.active_spectre_v2_mode();
+    let hw_ibrs_active = (status.enhanced_ibrs && status.ibrs_enabled)
+        || (status.auto_ibrs_supported && status.auto_ibrs_enabled);
+
     let ap_caps = pack_cpu_spec_caps(&status, ssb_no, hw_ibrs_active);
     let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
     PER_CPU_SPEC_CTRL[cpu]
@@ -1374,10 +1401,23 @@ fn write_ibpb_msr() {
     }
 }
 
-/// Fast cached IBPB support check (zero CPUID after `spectre::init()`).
+/// Read the calling CPU's cached Spectre capability flags, falling back to
+/// BSP-published `CACHED_SPEC_CAPS` only if this CPU has not initialized yet.
+#[inline]
+fn current_cpu_spec_caps() -> u8 {
+    let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+    let local_caps = PER_CPU_SPEC_CTRL[cpu].caps.load(Ordering::Acquire);
+    if (local_caps & CAP_INITIALIZED) != 0 {
+        local_caps
+    } else {
+        CACHED_SPEC_CAPS.load(Ordering::Acquire)
+    }
+}
+
+/// Fast cached IBPB support check (zero CPUID after `spectre::init()`/`init_cpu()`).
 #[inline]
 fn ibpb_supported_fast() -> bool {
-    let caps = CACHED_SPEC_CAPS.load(Ordering::Acquire);
+    let caps = current_cpu_spec_caps();
     if (caps & CAP_INITIALIZED) != 0 {
         (caps & CAP_IBPB_SUPPORTED) != 0
     } else {
@@ -1391,13 +1431,15 @@ fn ibpb_supported_fast() -> bool {
 /// speculation attacks. Should be called on context switches to
 /// untrusted code.
 pub fn issue_ibpb() -> Result<(), SpectreError> {
-    if !ibpb_supported_fast() {
-        return Err(SpectreError::Unsupported("IBPB not supported"));
-    }
+    with_spec_ctrl_irqs_disabled(|| {
+        if !ibpb_supported_fast() {
+            return Err(SpectreError::Unsupported("IBPB not supported"));
+        }
 
-    write_ibpb_msr();
+        write_ibpb_msr();
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Issue IBPB if supported (no error on unsupported).
@@ -1649,24 +1691,26 @@ fn issue_ibpb_on_switch_flags(flags: u8) {
     if !address_space_changed {
         return;
     }
-    let caps = CACHED_SPEC_CAPS.load(Ordering::Acquire);
-    if (caps & CAP_INITIALIZED) == 0 {
-        // Degraded/pre-init fallback: fail closed by probing hardware IBPB.
-        if detect().ibpb_supported {
+    with_spec_ctrl_irqs_disabled(|| {
+        let caps = current_cpu_spec_caps();
+        if (caps & CAP_INITIALIZED) == 0 {
+            // Degraded/pre-init fallback: fail closed by probing hardware IBPB.
+            if detect().ibpb_supported {
+                write_ibpb_msr();
+            }
+            return;
+        }
+        let cross_domain_or_spec_ib =
+            (flags & (SWITCH_FLAG_CROSS_DOMAIN | SWITCH_FLAG_PREV_OR_NEXT_SPEC_IB)) != 0;
+        if should_issue_conditional_switch_ibpb(
+            (caps & CAP_IBPB_SUPPORTED) != 0,
+            (caps & CAP_EIBRS_ACTIVE) != 0,
+            true,
+            cross_domain_or_spec_ib,
+        ) {
             write_ibpb_msr();
         }
-        return;
-    }
-    let cross_domain_or_spec_ib =
-        (flags & (SWITCH_FLAG_CROSS_DOMAIN | SWITCH_FLAG_PREV_OR_NEXT_SPEC_IB)) != 0;
-    if should_issue_conditional_switch_ibpb(
-        (caps & CAP_IBPB_SUPPORTED) != 0,
-        (caps & CAP_EIBRS_ACTIVE) != 0,
-        true,
-        cross_domain_or_spec_ib,
-    ) {
-        write_ibpb_msr();
-    }
+    });
 }
 
 /// Full Linux-aligned context-switch mitigation hook invoked by the scheduler.
@@ -2257,9 +2301,9 @@ mod status_tests {
             assert!(!st.hardened());
         }
 
-        // Intel Skylake (0x5E) and Rocket Lake (0xA7) without IA32_ARCH_CAPABILITIES.RSBA
-        // must still classify RSBA=true and retpoline_safe=false.
-        for model in [0x5Eu32, 0xA7] {
+        // Intel Skylake (0x5E), Ice Lake-L (0x7E), Lakefield (0x8A), and Rocket Lake (0xA7)
+        // without IA32_ARCH_CAPABILITIES.RSBA must classify RSBA=true and retpoline_safe=false.
+        for model in [0x5Eu32, 0x7E, 0x8A, 0xA7] {
             let intel_rsba = CpuSpecFeatures {
                 vendor: CpuVendor::Intel,
                 max_basic_leaf: 22,
@@ -2282,6 +2326,24 @@ mod status_tests {
             assert!(!st_no_cap.retpoline_safe);
             assert!(!st_no_cap.hardened());
         }
+
+        // CPUID.7.2:EDX[2] (RRSBA_CTRL) independently enumerates IA32_SPEC_CTRL.
+        let rrsba_ctrl_only = CpuSpecFeatures {
+            vendor: CpuVendor::Intel,
+            max_basic_leaf: 22,
+            leaf1_eax: leaf1_eax_for_family(6),
+            leaf7_max_subleaf: 2,
+            leaf7_0_edx: 0,
+            leaf7_2_edx: LEAF7_2_EDX_RRSBA_CTRL,
+            max_ext_leaf: 0x8000_0008,
+            ext_8000_0008_ebx: 0,
+            ext_8000_0021_eax: 0,
+            arch_capabilities: None,
+            generic_virtual_cpu: false,
+        };
+        let st_rrsba_ctrl = decode_mitigation_status(&rrsba_ctrl_only, true, true);
+        assert!(st_rrsba_ctrl.rrsba_dis_s_supported);
+        assert!(st_rrsba_ctrl.spec_ctrl_supported);
 
         // Per-CPU SPEC_CTRL baseline preserves pre-existing bits such as BHI_DIS_S (bit 10)
         // and AP-only RRSBA_DIS_S across task switches.
