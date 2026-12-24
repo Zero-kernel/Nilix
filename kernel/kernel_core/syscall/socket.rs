@@ -772,10 +772,13 @@ impl KernelSocketWaitHooks {
                     // Publish `active_socket_wait_gen` + `Blocked` BEFORE re-arming `SOCKET_WAITERS`.
                     let abort_reblock = {
                         let mut proc2 = proc_arc.lock();
-                        if proc2
-                            .socket_timeout_marker
-                            .load(core::sync::atomic::Ordering::Acquire)
-                            != 0
+                        let kill_abort =
+                            mode == SocketWaitMode::Killable && killable_abort_locked(&proc2);
+                        if kill_abort
+                            || proc2
+                                .socket_timeout_marker
+                                .load(core::sync::atomic::Ordering::Acquire)
+                                != 0
                             || matches!(
                                 proc2.state,
                                 ProcessState::Zombie | ProcessState::Terminated
@@ -789,6 +792,15 @@ impl KernelSocketWaitHooks {
                                 proc2
                                     .active_socket_wait_gen
                                     .store(0, core::sync::atomic::Ordering::Release);
+                            }
+                            if kill_abort {
+                                if matches!(
+                                    proc2.state,
+                                    ProcessState::Blocked | ProcessState::Ready
+                                ) {
+                                    proc2.enter_running_at(crate::get_ticks());
+                                }
+                                aborted_by_kill = true;
                             }
                             true
                         } else {
@@ -1376,7 +1388,10 @@ fn sleep_current_bounded_step(
             break;
         }
         let snapshot = crate::wait_kick::snapshot();
+        let kill_pending = mode == SocketWaitMode::Killable
+            && (crate::process::wait_should_abort(pid) || crate::signal::has_pending_sigkill(pid));
         if crate::get_ticks() < wake_tick
+            && !kill_pending
             && !queue.is_closed()
             && expected_epoch.is_none_or(|e| queue.wake_epoch() == e)
         {

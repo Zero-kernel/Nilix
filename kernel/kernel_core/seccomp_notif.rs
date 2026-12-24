@@ -591,9 +591,13 @@ impl crate::process::FileOps for SeccompNotifFile {
     }
 
     fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
-        self.listener
-            .nonblock
-            .store((flags & O_NONBLOCK_U32) != 0, Ordering::Release);
+        let nonblock = (flags & O_NONBLOCK_U32) != 0;
+        self.listener.nonblock.store(nonblock, Ordering::Release);
+        if nonblock {
+            // Wake supervisors blocked indefinitely in `SECCOMP_IOCTL_NOTIF_RECV`
+            // so they observe `O_NONBLOCK` and return `EAGAIN`.
+            self.listener.recv_wq.wake_all();
+        }
         Ok(())
     }
 
@@ -905,7 +909,9 @@ pub fn handle_seccomp_user_notif(
         }
     }
 
-    listener.recv_wq.wake_one();
+    // Wake all waiting supervisors rather than `wake_one()` so a job-control
+    // stopped waiter cannot absorb the sole wakeup and starve runnable peers.
+    listener.recv_wq.wake_all();
     notify_wait_key(WaitKey::SeccompNotif(listener.id));
 
     struct TraceeNotifCleanup<'a> {
@@ -1237,7 +1243,11 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
                         entry.state = NotifState::Init;
                     }
                 }
-                listener.recv_wq.wake_one();
+                listener.recv_wq.wake_all();
+                // Also wake the tracee on `reply_wq`: reverting `Sent` -> `Init`
+                // restores interruptible waiting under `WAIT_KILLABLE_RECV` if a
+                // catchable signal arrived while the entry was transiently `Sent`.
+                listener.reply_wq.wake_all();
                 notify_wait_key(WaitKey::SeccompNotif(listener.id));
                 return Err(e);
             }
