@@ -1830,19 +1830,34 @@ fn sys_clone_with_extra(
             parent.fs_base = current_fs_base;
         }
 
-        // Snapshot fd_table and cap_table under the parent lock
-        // to avoid child→parent lock order inversion later. Previously,
-        // the child lock block re-acquired parent.lock() for CLONE_FILES
-        // and cap_table cloning, violating the parent→child lock order
-        // used in enforce_lsm_task_fork().
-        // Fallible fd_table snapshot (bounded by MAX_FD).
-        // Both snapshots come from one fd-table critical section.
-        let (fd_snapshot, cloexec_snapshot): (
+        // Snapshot fd_table and clone/share cap_table under the parent lock.
+        // For non-`CLONE_THREAD` clones (such as `vfork` / `posix_spawn`), hold
+        // `parent.files.lock()` across `clone_capability_table_for_non_thread_clone`
+        // (`FilesTable -> CapTable` lock order) and reconcile shared capability
+        // refcounts to the exact child FD histogram so concurrent sibling
+        // `dup`/`close` cannot leave undercounted or leaked slots (#434 cap-2).
+        let is_thread = (flags & CLONE_THREAD) != 0;
+        let (fd_snapshot, cloexec_snapshot, cap_clone): (
             Vec<(i32, crate::process::FileDescriptor, bool)>,
             Vec<i32>,
+            crate::process::CapabilityTableInheritance,
         ) = if share_files {
-            // A shared table needs neither lock nor copy.
-            (Vec::new(), Vec::new())
+            let cap_clone = if is_thread {
+                parent.share_capability_table()
+            } else {
+                let parent_files = parent.files.lock();
+                let res =
+                    parent.clone_capability_table_for_non_thread_clone(&[], true, &parent_files);
+                drop(parent_files);
+                match res {
+                    Ok(cloned) => cloned,
+                    Err(_) => {
+                        drop(parent);
+                        return Err(SyscallError::ENOMEM);
+                    }
+                }
+            };
+            (Vec::new(), Vec::new(), cap_clone)
         } else {
             let parent_files = parent.files.lock();
             let fd_snapshot = {
@@ -1887,17 +1902,17 @@ fn sys_clone_with_extra(
                 snap.extend(parent_files.cloexec_fds.iter().take(source_len));
                 snap
             };
+            let cap_res = if is_thread {
+                Ok(parent.share_capability_table())
+            } else {
+                parent.clone_capability_table_for_non_thread_clone(
+                    &fd_snapshot,
+                    false,
+                    &parent_files,
+                )
+            };
             drop(parent_files);
-            (fd_snapshot, cloexec_snapshot)
-        };
-
-        let cap_clone = if flags & CLONE_THREAD != 0 {
-            // Thread: share parent's cap_table (via Arc)
-            parent.share_capability_table()
-        } else {
-            // Non-thread cases must inherit and filter CLOFORK entries
-            // Fallible clone + Arc wrapping, sealed in Process.
-            match parent.try_clone_capability_table_for_fork(None) {
+            let cap_clone = match cap_res {
                 Ok(cloned) => cloned,
                 Err(_) => {
                     drop(parent);
@@ -1905,7 +1920,8 @@ fn sys_clone_with_extra(
                     drop(cloexec_snapshot);
                     return Err(SyscallError::ENOMEM);
                 }
-            }
+            };
+            (fd_snapshot, cloexec_snapshot, cap_clone)
         };
 
         // Do NOT Arc::clone(parent.mm) here for later
@@ -3034,10 +3050,10 @@ fn sys_clone_with_extra(
         // A thread SHARES the parent's cap_table (Arc), while its fd_table is a
         // DEEP COPY (snapshot loop above) — so every cap-bearing fd installed
         // in the child adds one real reference to a SHARED CapEntry and must
-        // bump it (+1 each), exactly like dup. The non-thread CLONE_FILES case
-        // must NOT bump: try_clone_for_fork gave the child its OWN table with
-        // refcounts VERBATIM-copied (U.S3-A1), already equal to the child's
-        // 1:1 fd copy count. Failure (InvalidCapId) = a sibling revoked the
+        // bump it (+1 each), exactly like dup. The non-thread case must NOT
+        // bump: `clone_capability_table_for_non_thread_clone` gave the child
+        // its OWN table with refcounts reconciled to the child's exact FD
+        // histogram (#434 cap-2). Failure (InvalidCapId) = a sibling revoked the
         // cap between snapshot and install; the child fd is then a documented
         // dead handle (its close decrement is a no-op) — accepted race class.
         // Balanced at thread exit by free_process_resources' per-fd decrement
