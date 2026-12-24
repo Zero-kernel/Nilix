@@ -6038,13 +6038,14 @@ impl Vfs {
                 return Err(FsError::PermDenied);
             }
         }
-        if self.covered_in_any_namespace(&victim) {
+        if view.covers_inode(victim.fs_id(), victim.ino()) {
             return Err(FsError::Busy);
         }
         parent.mount.clear_expire_mark();
         if parent.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
+        let victim_fs_id = victim.fs_id();
         let victim_ino = victim.ino();
         crate::cache::invalidate_for_unlink(
             &parent.mount.fs,
@@ -6063,6 +6064,15 @@ impl Vfs {
         if !self.exec_handles.read().is_empty() {
             self.notify_exec_handles_unlinked(&parent, leaf);
         }
+        drop(view);
+        let detached_foreign = self.detach_foreign_mounts_covering_locked(
+            ROOT_MNT_NAMESPACE.id(),
+            victim_fs_id,
+            victim_ino,
+        );
+        drop(mutation);
+        drop(topology);
+        Self::finish_detached_mounts(detached_foreign);
         Ok(Some(()))
     }
 
@@ -6297,12 +6307,12 @@ impl Vfs {
         if (old_trailing || new_trailing) && !source.is_dir() {
             return Err(FsError::NotDir);
         }
-        if self.covered_in_any_namespace(&source) {
+        if view.covers_inode(source.fs_id(), source.ino()) {
             return Err(FsError::Busy);
         }
         if euid == 0 {
             if let Some(dest_inode) = &dest {
-                if self.covered_in_any_namespace(dest_inode) {
+                if view.covers_inode(dest_inode.fs_id(), dest_inode.ino()) {
                     return Err(FsError::Busy);
                 }
             }
@@ -6342,7 +6352,7 @@ impl Vfs {
                 {
                     return Err(FsError::PermDenied);
                 }
-                if self.covered_in_any_namespace(dest_inode) {
+                if view.covers_inode(dest_inode.fs_id(), dest_inode.ino()) {
                     return Err(FsError::Busy);
                 }
             }
@@ -6381,6 +6391,9 @@ impl Vfs {
         let same_inode_noop = dest
             .as_ref()
             .is_some_and(|d| d.fs_id() == source.fs_id() && d.ino() == source.ino());
+        let overwritten_dest = (!same_inode_noop)
+            .then(|| dest.as_ref().map(|d| (d.fs_id(), d.ino())))
+            .flatten();
         if !same_inode_noop {
             if let Some(prepared) = prepared_exec_name {
                 self.notify_exec_handles_renamed(
@@ -6392,6 +6405,18 @@ impl Vfs {
                 );
             }
         }
+        drop(view);
+        let detached_foreign = match overwritten_dest {
+            Some((dest_fs_id, dest_ino)) => self.detach_foreign_mounts_covering_locked(
+                ROOT_MNT_NAMESPACE.id(),
+                dest_fs_id,
+                dest_ino,
+            ),
+            None => mm::AdmittedVec::new(mm::HeapClass::Vfs),
+        };
+        drop(mutation);
+        drop(topology);
+        Self::finish_detached_mounts(detached_foreign);
         Ok(Some(()))
     }
 
@@ -8344,16 +8369,125 @@ impl Vfs {
         try_string_from_utf8_slice(&bytes[..size])
     }
 
-    fn covered_in_any_namespace(&self, inode: &Arc<dyn Inode>) -> bool {
-        self.mount_tables.read().values().any(|table| {
-            table.view.read().mounts.values().any(|mount| {
-                mount
-                    .covered
-                    .as_ref()
-                    .map(|covered| (covered.fs_id(), covered.ino()))
-                    == Some((inode.fs_id(), inode.ino()))
-            })
-        })
+    /// Check whether `inode` is covered by a mountpoint in the caller's own
+    /// mount namespace (O(1) bloom fast path).
+    fn covered_in_namespace(&self, ns: &Arc<MountNamespace>, inode: &Arc<dyn Inode>) -> bool {
+        let Ok(table) = self.ensure_namespace_table(ns) else {
+            return false;
+        };
+        let covered = table.view.read().covers_inode(inode.fs_id(), inode.ino());
+        covered
+    }
+
+    /// Lazily detach any mounts (and their subtrees) in mount namespaces other
+    /// than `caller_ns_id` that cover `(fs_id, ino)`.
+    ///
+    /// Caller MUST hold `topology::write()` or `topology::write_targeted()` and
+    /// MUST NOT hold any `table.view` lock. Returned mounts MUST be finalized via
+    /// [`Self::finish_detached_mounts`] strictly AFTER releasing `topology`.
+    fn detach_foreign_mounts_covering_locked(
+        &self,
+        caller_ns_id: kernel_core::NamespaceId,
+        fs_id: u64,
+        ino: u64,
+    ) -> mm::AdmittedVec<Arc<Mount>> {
+        let mut detached: mm::AdmittedVec<Arc<Mount>> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut candidates: mm::AdmittedVec<Arc<NamespaceMountTable>> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        {
+            let registry = self.mount_tables.read();
+            if registry.len() <= 1 {
+                return detached;
+            }
+            for (&ns_id, tbl) in registry.iter() {
+                if ns_id != caller_ns_id && tbl.may_cover_ino(ino) {
+                    let _ = candidates.try_push(Arc::clone(tbl));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return detached;
+        }
+        for other_table in candidates.iter() {
+            let mut other_view = other_table.write_view();
+            let mut victim_ids: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            for m in other_view.mounts.values() {
+                if Some(m.id) == other_view.root {
+                    continue;
+                }
+                if m.covered.is_some() && m.covered_fs_id == fs_id && m.covered_ino == ino {
+                    let _ = victim_ids.try_push(m.id);
+                }
+            }
+            if victim_ids.is_empty() {
+                continue;
+            }
+            let mut removed_any = false;
+            for &vid in victim_ids.iter() {
+                if !other_view.mounts.contains_key(&vid) {
+                    continue;
+                }
+                let Ok(subtree) = Self::collect_mount_subtree_ids(&other_view.mounts, vid) else {
+                    continue;
+                };
+                for &mid in subtree.iter() {
+                    if let Some(m) = other_view.mounts.remove(&mid) {
+                        m.mark_detached();
+                        let _ = detached.try_push(m);
+                        removed_any = true;
+                    }
+                }
+            }
+            if removed_any {
+                other_view.epoch = other_view.epoch.wrapping_add(1);
+                other_view.recompute_covered_bloom();
+            }
+        }
+        if !detached.is_empty() {
+            clear_open_path_cache();
+            crate::cache::invalidate_all();
+        }
+        detached
+    }
+
+    /// Unlocked wrapper for userspace-blocking filesystem mutations: takes
+    /// `topology::write()` only when another mount namespace's bloom filter
+    /// indicates it may cover `ino`.
+    fn detach_foreign_mounts_covering_unlocked(
+        &self,
+        caller_ns_id: kernel_core::NamespaceId,
+        fs_id: u64,
+        ino: u64,
+    ) {
+        let may_cover = {
+            let registry = self.mount_tables.read();
+            registry.len() > 1
+                && registry
+                    .iter()
+                    .any(|(&ns_id, tbl)| ns_id != caller_ns_id && tbl.may_cover_ino(ino))
+        };
+        if !may_cover {
+            return;
+        }
+        let detached = {
+            let _topology = topology::write();
+            self.detach_foreign_mounts_covering_locked(caller_ns_id, fs_id, ino)
+        };
+        Self::finish_detached_mounts(detached);
+    }
+
+    /// Drop detached mounts outside `topology`, syncing any filesystem whose
+    /// final exclusive reference is released here (matching `MNT_DETACH`).
+    fn finish_detached_mounts(detached: mm::AdmittedVec<Arc<Mount>>) {
+        for m in detached.iter() {
+            if Arc::strong_count(m) == 1
+                && Arc::strong_count(&m.state) == 1
+                && Arc::strong_count(&m.fs) == 1
+            {
+                let _ = m.fs.shutdown_sync();
+            }
+        }
+        drop(detached);
     }
 
     fn sticky(
@@ -8433,7 +8567,7 @@ impl Vfs {
                     }
                 }
                 if parent.mount.fs.is_userspace_blocking() {
-                    if self.covered_in_any_namespace(&victim) {
+                    if self.covered_in_namespace(context.mount_namespace(), &victim) {
                         return Err(FsError::Busy);
                     }
                     parent.mount.clear_expire_mark();
@@ -8443,6 +8577,7 @@ impl Vfs {
                     let fs_id = parent.inode.fs_id();
                     let mount_id = parent.mount.id;
                     let parent_ino = parent.inode.ino();
+                    let victim_fs_id = victim.fs_id();
                     let victim_ino = victim.ino();
                     let victim_is_dir = child_stat.mode.is_dir();
                     let last_link = child_stat.nlink <= 1;
@@ -8458,6 +8593,11 @@ impl Vfs {
                         &mutation,
                     )?;
                     topology::notify_unlocked_mutation();
+                    self.detach_foreign_mounts_covering_unlocked(
+                        context.mount_namespace().id(),
+                        victim_fs_id,
+                        victim_ino,
+                    );
                     invalidate_exec_image_cache_ino(victim_ino);
                     self.notify_exec_handles_unlinked(&parent, &name);
                     let mut mask = kernel_core::fs_notify::IN_DELETE;
@@ -8523,7 +8663,7 @@ impl Vfs {
                     (current, current_name, current_victim)
                 }
             };
-            if self.covered_in_any_namespace(&current_victim) {
+            if view.covers_inode(current_victim.fs_id(), current_victim.ino()) {
                 return Err(FsError::Busy);
             }
             // Release the temporary VFS validation pins before invoking the
@@ -8538,6 +8678,7 @@ impl Vfs {
             let fs_id = current.inode.fs_id();
             let mount_id = current.mount.id;
             let parent_ino = current.inode.ino();
+            let victim_fs_id = current_victim.fs_id();
             let victim_ino = current_victim.ino();
             let victim_stat = current_victim.stat().ok();
             let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
@@ -8562,8 +8703,14 @@ impl Vfs {
             invalidate_exec_image_cache_ino(victim_ino);
             self.notify_exec_handles_unlinked(&current, &current_name);
             drop(view);
+            let detached_foreign = self.detach_foreign_mounts_covering_locked(
+                context.mount_namespace().id(),
+                victim_fs_id,
+                victim_ino,
+            );
             drop(mutation);
             drop(topology);
+            Self::finish_detached_mounts(detached_foreign);
             let mut mask = kernel_core::fs_notify::IN_DELETE;
             if victim_is_dir {
                 mask |= kernel_core::fs_notify::IN_ISDIR;
@@ -8687,11 +8834,11 @@ impl Vfs {
                     .map_err(|_| FsError::PermDenied)?;
                 }
                 if old_parent.mount.fs.is_userspace_blocking() {
-                    if self.covered_in_any_namespace(&source) {
+                    if self.covered_in_namespace(context.mount_namespace(), &source) {
                         return Err(FsError::Busy);
                     }
                     if let Some(dest) = &dest {
-                        if self.covered_in_any_namespace(dest) {
+                        if self.covered_in_namespace(context.mount_namespace(), dest) {
                             return Err(FsError::Busy);
                         }
                     }
@@ -8716,6 +8863,15 @@ impl Vfs {
                     let same_inode_noop = dest.as_ref().is_some_and(|dest_inode| {
                         dest_inode.fs_id() == source.fs_id() && dest_inode.ino() == source.ino()
                     });
+                    if !same_inode_noop {
+                        if let Some(dest_inode) = &dest {
+                            self.detach_foreign_mounts_covering_unlocked(
+                                context.mount_namespace().id(),
+                                dest_inode.fs_id(),
+                                dest_inode.ino(),
+                            );
+                        }
+                    }
                     let fs_id = source.fs_id();
                     let old_mount_id = old_parent.mount.id;
                     let new_mount_id = new_parent.mount.id;
@@ -8865,11 +9021,11 @@ impl Vfs {
                     )
                 }
             };
-            if self.covered_in_any_namespace(&current_source) {
+            if view.covers_inode(current_source.fs_id(), current_source.ino()) {
                 return Err(FsError::Busy);
             }
             if let Some(dest) = &current_dest {
-                if self.covered_in_any_namespace(dest) {
+                if view.covers_inode(dest.fs_id(), dest.ino()) {
                     return Err(FsError::Busy);
                 }
             }
@@ -8907,6 +9063,9 @@ impl Vfs {
                 dest_inode.fs_id() == current_source.fs_id()
                     && dest_inode.ino() == current_source.ino()
             });
+            let overwritten_dest = (!same_inode_noop)
+                .then(|| current_dest.as_ref().map(|d| (d.fs_id(), d.ino())))
+                .flatten();
             let fs_id = current_source.fs_id();
             let old_mount_id = current_old.mount.id;
             let new_mount_id = current_new.mount.id;
@@ -8925,8 +9084,17 @@ impl Vfs {
                 );
             }
             drop(view);
+            let detached_foreign = match overwritten_dest {
+                Some((dest_fs_id, dest_ino)) => self.detach_foreign_mounts_covering_locked(
+                    context.mount_namespace().id(),
+                    dest_fs_id,
+                    dest_ino,
+                ),
+                None => mm::AdmittedVec::new(mm::HeapClass::Vfs),
+            };
             drop(mutation);
             drop(topology);
+            Self::finish_detached_mounts(detached_foreign);
             if !same_inode_noop {
                 let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
                 let dir_bit = if src_is_dir {
@@ -11614,7 +11782,7 @@ impl Vfs {
         lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
             .map_err(|_| FsError::PermDenied)?;
         if parent.mount.fs.is_userspace_blocking() {
-            if self.covered_in_any_namespace(&victim) {
+            if self.covered_in_namespace(context.mount_namespace(), &victim) {
                 return Err(FsError::Busy);
             }
             parent.mount.clear_expire_mark();
@@ -11629,6 +11797,11 @@ impl Vfs {
                 .fs
                 .unlink(&parent.inode, &name, expected.ino, Some(false), &mutation)?;
             topology::notify_unlocked_mutation();
+            self.detach_foreign_mounts_covering_unlocked(
+                context.mount_namespace().id(),
+                expected.dev,
+                expected.ino,
+            );
             return Ok(());
         }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
@@ -11659,7 +11832,7 @@ impl Vfs {
         {
             return Ok(());
         }
-        if self.covered_in_any_namespace(&current_victim) {
+        if view.covers_inode(current_victim.fs_id(), current_victim.ino()) {
             return Err(FsError::Busy);
         }
         current.mount.clear_expire_mark();
@@ -11678,7 +11851,17 @@ impl Vfs {
         current
             .mount
             .fs
-            .unlink(&current.inode, &name, expected.ino, Some(false), &mutation)
+            .unlink(&current.inode, &name, expected.ino, Some(false), &mutation)?;
+        drop(view);
+        let detached_foreign = self.detach_foreign_mounts_covering_locked(
+            context.mount_namespace().id(),
+            expected.dev,
+            expected.ino,
+        );
+        drop(mutation);
+        drop(topology);
+        Self::finish_detached_mounts(detached_foreign);
+        Ok(())
     }
 
     pub fn create_at(
@@ -11992,7 +12175,7 @@ impl Vfs {
                     }
                 }
                 if parent.mount.fs.is_userspace_blocking() {
-                    if self.covered_in_any_namespace(&victim) {
+                    if self.covered_in_namespace(context.mount_namespace(), &victim) {
                         return Err(FsError::Busy);
                     }
                     parent.mount.clear_expire_mark();
@@ -12002,6 +12185,7 @@ impl Vfs {
                     let fs_id = parent.inode.fs_id();
                     let mount_id = parent.mount.id;
                     let parent_ino = parent.inode.ino();
+                    let victim_fs_id = victim.fs_id();
                     let victim_ino = victim.ino();
                     let victim_is_dir = child_stat.mode.is_dir();
                     let last_link = child_stat.nlink <= 1;
@@ -12017,6 +12201,11 @@ impl Vfs {
                         &mutation,
                     )?;
                     topology::notify_unlocked_mutation();
+                    self.detach_foreign_mounts_covering_unlocked(
+                        context.mount_namespace().id(),
+                        victim_fs_id,
+                        victim_ino,
+                    );
                     invalidate_exec_image_cache_ino(victim_ino);
                     self.notify_exec_handles_unlinked(&parent, &name);
                     let mut mask = kernel_core::fs_notify::IN_DELETE;
@@ -12082,7 +12271,7 @@ impl Vfs {
                     (current, current_name, current_victim)
                 }
             };
-            if self.covered_in_any_namespace(&current_victim) {
+            if view.covers_inode(current_victim.fs_id(), current_victim.ino()) {
                 return Err(FsError::Busy);
             }
             current.mount.clear_expire_mark();
@@ -12092,6 +12281,7 @@ impl Vfs {
             let fs_id = current.inode.fs_id();
             let mount_id = current.mount.id;
             let parent_ino = current.inode.ino();
+            let victim_fs_id = current_victim.fs_id();
             let victim_ino = current_victim.ino();
             let victim_stat = current_victim.stat().ok();
             let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
@@ -12116,8 +12306,14 @@ impl Vfs {
             invalidate_exec_image_cache_ino(victim_ino);
             self.notify_exec_handles_unlinked(&current, &current_name);
             drop(view);
+            let detached_foreign = self.detach_foreign_mounts_covering_locked(
+                context.mount_namespace().id(),
+                victim_fs_id,
+                victim_ino,
+            );
             drop(mutation);
             drop(topology);
+            Self::finish_detached_mounts(detached_foreign);
             let mut mask = kernel_core::fs_notify::IN_DELETE;
             if victim_is_dir {
                 mask |= kernel_core::fs_notify::IN_ISDIR;
@@ -12292,8 +12488,8 @@ impl Vfs {
                     .map_err(|_| FsError::PermDenied)?;
                 }
                 if old_parent.mount.fs.is_userspace_blocking() {
-                    if self.covered_in_any_namespace(&source)
-                        || self.covered_in_any_namespace(&dest)
+                    if self.covered_in_namespace(context.mount_namespace(), &source)
+                        || self.covered_in_namespace(context.mount_namespace(), &dest)
                     {
                         return Err(FsError::Busy);
                     }
@@ -12433,8 +12629,8 @@ impl Vfs {
                     )
                 }
             };
-            if self.covered_in_any_namespace(&current_source)
-                || self.covered_in_any_namespace(&current_dest)
+            if view.covers_inode(current_source.fs_id(), current_source.ino())
+                || view.covers_inode(current_dest.fs_id(), current_dest.ino())
             {
                 return Err(FsError::Busy);
             }
@@ -12628,11 +12824,11 @@ impl Vfs {
                     }
                 }
                 if old_parent.mount.fs.is_userspace_blocking() {
-                    if self.covered_in_any_namespace(&source) {
+                    if self.covered_in_namespace(context.mount_namespace(), &source) {
                         return Err(FsError::Busy);
                     }
                     if let Some(dest) = &dest {
-                        if self.covered_in_any_namespace(dest) {
+                        if self.covered_in_namespace(context.mount_namespace(), dest) {
                             return Err(FsError::Busy);
                         }
                     }
@@ -12674,6 +12870,15 @@ impl Vfs {
                     let same_inode_noop = dest.as_ref().is_some_and(|dest_inode| {
                         dest_inode.fs_id() == source.fs_id() && dest_inode.ino() == source.ino()
                     });
+                    if !same_inode_noop {
+                        if let Some(dest_inode) = &dest {
+                            self.detach_foreign_mounts_covering_unlocked(
+                                context.mount_namespace().id(),
+                                dest_inode.fs_id(),
+                                dest_inode.ino(),
+                            );
+                        }
+                    }
                     let fs_id = source.fs_id();
                     let old_mount_id = old_parent.mount.id;
                     let new_mount_id = new_parent.mount.id;
@@ -12826,11 +13031,11 @@ impl Vfs {
             } else {
                 topology.context(&context)
             };
-            if self.covered_in_any_namespace(&current_source) {
+            if view.covers_inode(current_source.fs_id(), current_source.ino()) {
                 return Err(FsError::Busy);
             }
             if let Some(dest) = &current_dest {
-                if self.covered_in_any_namespace(dest) {
+                if view.covers_inode(dest.fs_id(), dest.ino()) {
                     return Err(FsError::Busy);
                 }
             }
@@ -12883,6 +13088,9 @@ impl Vfs {
                 dest_inode.fs_id() == current_source.fs_id()
                     && dest_inode.ino() == current_source.ino()
             });
+            let overwritten_dest = (!same_inode_noop)
+                .then(|| current_dest.as_ref().map(|d| (d.fs_id(), d.ino())))
+                .flatten();
             let fs_id = current_source.fs_id();
             let old_mount_id = current_old.mount.id;
             let new_mount_id = current_new.mount.id;
@@ -12901,8 +13109,17 @@ impl Vfs {
                 );
             }
             drop(view);
+            let detached_foreign = match overwritten_dest {
+                Some((dest_fs_id, dest_ino)) => self.detach_foreign_mounts_covering_locked(
+                    context.mount_namespace().id(),
+                    dest_fs_id,
+                    dest_ino,
+                ),
+                None => mm::AdmittedVec::new(mm::HeapClass::Vfs),
+            };
             drop(mutation);
             drop(topology);
+            Self::finish_detached_mounts(detached_foreign);
             if !same_inode_noop {
                 let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
                 let dir_bit = if src_is_dir {
@@ -18010,10 +18227,14 @@ mod tests {
             finish_open(descriptor.as_ref()).unwrap();
             assert!(
                 matches!(
-                    VFS.unlink_trusted("/namespace-covered", Some(true)),
+                    VFS.unlink_using(
+                        "/namespace-covered",
+                        Some(true),
+                        VFS.trusted_context(&namespace).unwrap(),
+                    ),
                     Err(FsError::Busy)
                 ),
-                "an edge in another live namespace must protect the exact covered object"
+                "an active mount in the caller's namespace must protect the covered object"
             );
             drop(fs);
             drop(namespace);
@@ -24710,6 +24931,129 @@ mod tests {
                 false,
             ),
             Err(FsError::NotPermitted)
+        );
+    }
+
+    #[test]
+    fn foreign_mount_namespace_does_not_block_root_unlink_or_rename_and_detaches() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        const MS_BIND_T: u64 = 4096;
+
+        let overlay_src = vfs
+            .create_trusted("/overlay_src", FileMode::regular(0o644))
+            .expect("create overlay_src");
+        let host_target = vfs
+            .create_trusted("/host_target", FileMode::regular(0o644))
+            .expect("create host_target");
+        let replacement = vfs
+            .create_trusted("/replacement", FileMode::regular(0o644))
+            .expect("create replacement");
+        let unlink_target = vfs
+            .create_trusted("/host_unlink_target", FileMode::regular(0o644))
+            .expect("create host_unlink_target");
+
+        let child_ns =
+            kernel_core::clone_mount_namespace(ROOT_MNT_NAMESPACE.clone()).expect("clone child ns");
+        vfs.materialize_namespace(&child_ns)
+            .expect("materialize child ns");
+
+        let root_ctx = || vfs.trusted_context(&ROOT_MNT_NAMESPACE).expect("root ctx");
+        let child_ctx = || vfs.trusted_context(&child_ns).expect("child ctx");
+
+        // Bind-mount /overlay_src over /host_target ONLY inside child_ns.
+        vfs.mount_syscall_with_context(
+            Some("/overlay_src"),
+            "/host_target",
+            None,
+            MS_BIND_T,
+            None,
+            true,
+            Some(child_ctx()),
+        )
+        .expect("bind mount in child ns");
+
+        // Child namespace sees the bind mount and cannot unlink its own mountpoint.
+        let child_seen = vfs
+            .lookup_using(
+                "/host_target",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &child_ctx(),
+            )
+            .expect("lookup covered file in child");
+        assert_eq!(child_seen.inode.ino(), overlay_src.ino());
+        assert_eq!(
+            vfs.unlink_using("/host_target", Some(false), child_ctx())
+                .err(),
+            Some(FsError::Busy),
+            "caller's own mountpoint must still return EBUSY"
+        );
+
+        // 1. Root namespace renames the covered file as source: must succeed,
+        //    and child_ns's bind mount must follow the moved directory entry.
+        vfs.rename_using("/host_target", "/host_moved", false, root_ctx())
+            .expect("root rename of file covered only in child_ns must succeed");
+        let child_after_move = vfs
+            .lookup_using(
+                "/host_moved",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &child_ctx(),
+            )
+            .expect("lookup moved file in child");
+        assert_eq!(
+            child_after_move.inode.ino(),
+            overlay_src.ino(),
+            "foreign mount on rename source must stay attached and follow moved entry"
+        );
+
+        // 2. Root namespace renames /replacement over /host_moved: must succeed
+        //    and lazily detach child_ns's mount covering the overwritten inode.
+        vfs.rename_using("/replacement", "/host_moved", false, root_ctx())
+            .expect("root rename over file covered only in child_ns must succeed");
+        let child_table = vfs.ensure_namespace_table(&child_ns).expect("child table");
+        assert!(
+            !child_table
+                .view
+                .read()
+                .covers_inode(host_target.fs_id(), host_target.ino()),
+            "foreign mount covering overwritten rename destination must be detached"
+        );
+        let child_after_overwrite = vfs
+            .lookup_using(
+                "/host_moved",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &child_ctx(),
+            )
+            .expect("lookup overwritten path in child");
+        assert_eq!(child_after_overwrite.inode.ino(), replacement.ino());
+
+        // 3. Bind-mount /overlay_src over /host_unlink_target in child_ns, then
+        //    unlink it from root_ns: must succeed and detach child_ns's mount.
+        vfs.mount_syscall_with_context(
+            Some("/overlay_src"),
+            "/host_unlink_target",
+            None,
+            MS_BIND_T,
+            None,
+            true,
+            Some(child_ctx()),
+        )
+        .expect("bind mount unlink target in child ns");
+        assert!(child_table
+            .view
+            .read()
+            .covers_inode(unlink_target.fs_id(), unlink_target.ino()));
+        vfs.unlink_using("/host_unlink_target", Some(false), root_ctx())
+            .expect("root unlink of file covered only in child_ns must succeed");
+        assert!(
+            !child_table
+                .view
+                .read()
+                .covers_inode(unlink_target.fs_id(), unlink_target.ino()),
+            "foreign mount covering unlinked inode must be detached"
         );
     }
 }
