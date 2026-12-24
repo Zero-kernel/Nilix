@@ -843,6 +843,11 @@ pub(super) fn exec_from_bytes(
         return Err(SyscallError::EINVAL);
     }
 
+    // Enforce Linux `PF_NPROC_EXCEEDED`: if a prior real-UID change placed this
+    // task over `RLIMIT_NPROC`, fail `execve` with `EAGAIN` before replacing
+    // any user state or draining sibling threads (`#450`).
+    crate::process::check_execve_nproc_exceeded(&process)?;
+
     // LSM hook uses SHA-256 of ELF content instead of argv[0]
     //
     // SECURITY: Previously used argv[0] (user-controlled) for policy checks,

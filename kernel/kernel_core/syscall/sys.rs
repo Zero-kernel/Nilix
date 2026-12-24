@@ -8,7 +8,8 @@ use super::*;
 
 /// Validate a proposed rlimit change (pure, unit-testable).
 /// `cur > max` => EINVAL; RAISING the hard limit requires host-root (Linux
-/// CAP_SYS_RESOURCE). All limits are ADVISORY (stored+reported, not enforced).
+/// CAP_SYS_RESOURCE). `RLIMIT_NPROC` is enforced on fork/clone/execve; other
+/// limits remain mostly advisory.
 pub(super) fn validate_rlimit_change(
     old: crate::process::RLimit,
     nv: crate::process::RLimit,

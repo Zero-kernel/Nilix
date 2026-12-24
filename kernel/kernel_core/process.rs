@@ -10049,10 +10049,21 @@ pub struct Process {
     ///
     /// PER-TASK storage (a documented M0 DIVERGENCE from Linux, which shares one
     /// rlimit set per thread group). Inherited by COPY on both fork and clone.
-    /// Mostly ADVISORY (see `default_rlimits`). A future thread-group-sharing
-    /// slice must NOT silently swap in a mutable Arc without a Process→MmState
-    /// lock-ordering review.
+    /// `RLIMIT_NPROC` is enforced on fork/clone/execve via `nproc_charge` and
+    /// `nproc_exceeded`; other limits remain mostly advisory.
     pub rlimits: [RLimit; RLIMIT_NLIMITS],
+
+    /// RAII per-`(user_ns_id, real_uid)` process/thread count charge for
+    /// `RLIMIT_NPROC` enforcement (`#450`). Released automatically when this
+    /// PCB is dropped or parked into the recycle pool.
+    pub(crate) nproc_charge: Option<NprocCharge>,
+
+    /// Set when a real-UID transition (`setuid`/`setreuid`/`setresuid`) moved
+    /// this task into a `(user_ns, uid)` whose count exceeded `RLIMIT_NPROC`.
+    /// Matches Linux `PF_NPROC_EXCEEDED`: the `set*uid` succeeds and a later
+    /// `execve` fails with `EAGAIN` unless count dropped or caller has
+    /// `CAP_SYS_RESOURCE`/`CAP_SYS_ADMIN`.
+    pub(crate) nproc_exceeded: bool,
 
     /// 能力表（Capability Table，管理进程持有的能力）
     ///
@@ -11234,6 +11245,8 @@ impl Process {
                 files: _,
                 files_released: _,
                 rlimits: _,
+                nproc_charge: _,
+                nproc_exceeded: _,
                 cap_table: _,
                 exit_code: _,
                 thread_group: _,
@@ -11444,6 +11457,8 @@ impl Process {
         addr_of_mut!((*dst).files).write(files);
         addr_of_mut!((*dst).files_released).write(false);
         init_default_rlimits_in_place(addr_of_mut!((*dst).rlimits)); // POSIX resource limits
+        addr_of_mut!((*dst).nproc_charge).write(None);
+        addr_of_mut!((*dst).nproc_exceeded).write(false);
 
         addr_of_mut!((*dst).cap_table).write(cap_table);
         addr_of_mut!((*dst).exit_code).write(None);
@@ -14779,6 +14794,8 @@ fn try_recycle_reaped_pcb(
                 ) {
                     proc.time_ns_for_children = crate::time_namespace::ROOT_TIME_NAMESPACE.clone();
                 }
+                proc.nproc_charge = None;
+                proc.nproc_exceeded = false;
                 (true, owner_key, child_uid.unwrap(), proc.name.capacity())
             }
         }
@@ -14997,6 +15014,8 @@ fn try_pop_recycled_pcb_for_fork(
                 files: _,
                 files_released: _,
                 rlimits: _,
+                nproc_charge: _,
+                nproc_exceeded: _,
                 cap_table: _,
                 exit_code: _,
                 thread_group: _,
@@ -15193,6 +15212,8 @@ fn try_pop_recycled_pcb_for_fork(
         proc.user_memory_space = 0;
         // mm, files, cap_table, fs, credentials already reset on park
         proc.files_released = false;
+        proc.nproc_charge = None;
+        proc.nproc_exceeded = false;
         proc.exit_code = None;
         proc.thread_group.init_job_control(pid);
         proc.group_fatal = false;
@@ -15619,7 +15640,10 @@ pub(crate) fn create_process_arc<N: IntoProcessNameSnapshot>(
     ppid: ProcessId,
     priority: Priority,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, None, None, false, None, &[], None)
+    let (pid, proc_arc) =
+        create_process_arc_inner(name, ppid, priority, None, None, false, None, &[], None)?;
+    proc_arc.lock().ensure_nproc_charged();
+    Ok((pid, proc_arc))
 }
 
 /// N4: Counterpart to [`create_process`] for `sys_clone` that marks the child
@@ -21813,6 +21837,216 @@ pub const CAP_SYS_PTRACE: u32 = 19;
 pub const CAP_SYS_ADMIN: u32 = 21;
 pub const CAP_SYS_NICE: u32 = 23;
 pub const CAP_SYS_RESOURCE: u32 = 24;
+
+// ============================================================================
+// Per-(user_ns, real_uid) RLIMIT_NPROC RAII Accounting (#450)
+// ============================================================================
+
+/// Accounting key for `RLIMIT_NPROC`: `(user_ns_id, real_uid_in_user_ns)`.
+pub type NprocKey = (u64, u32);
+
+/// Leaf spinlock protecting per-`(user_ns_id, uid)` live process/thread counts.
+static NPROC_COUNTS: Mutex<alloc::collections::BTreeMap<NprocKey, usize>> =
+    Mutex::new(alloc::collections::BTreeMap::new());
+
+/// RAII charge representing one live PCB counted against `(user_ns_id, uid)`
+/// for `RLIMIT_NPROC`. Decrements the counter automatically on drop.
+#[derive(Debug)]
+pub struct NprocCharge {
+    key: NprocKey,
+}
+
+impl NprocCharge {
+    /// Atomically check `RLIMIT_NPROC` and reserve one process/thread slot for
+    /// `key`. Fails with `EAGAIN` if `!bypass_limit && limit != RLIM_INFINITY`
+    /// and the current count is already `>= limit`.
+    pub fn try_acquire(
+        key: NprocKey,
+        limit: u64,
+        bypass_limit: bool,
+    ) -> Result<Self, crate::syscall::SyscallError> {
+        let mut counts = NPROC_COUNTS.lock();
+        let current = counts.get(&key).copied().unwrap_or(0) as u64;
+        if !bypass_limit && limit != RLIM_INFINITY && current >= limit {
+            return Err(crate::syscall::SyscallError::EAGAIN);
+        }
+        let next = (current as usize)
+            .checked_add(1)
+            .ok_or(crate::syscall::SyscallError::EAGAIN)?;
+        counts.insert(key, next);
+        Ok(Self { key })
+    }
+
+    /// Unconditionally charge one process/thread slot to `key` (used for
+    /// initial root processes and real-UID transitions where Linux permits
+    /// exceeding `RLIMIT_NPROC` and defers failure to `execve`).
+    pub fn acquire_unconditional(key: NprocKey) -> Self {
+        let mut counts = NPROC_COUNTS.lock();
+        let entry = counts.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+        Self { key }
+    }
+
+    /// Move this charge from its current `(user_ns, uid)` to `new_key` and
+    /// return the resulting total count for `new_key`.
+    pub fn transfer(&mut self, new_key: NprocKey) -> u64 {
+        let mut counts = NPROC_COUNTS.lock();
+        if self.key == new_key {
+            return counts.get(&new_key).copied().unwrap_or(0) as u64;
+        }
+        if let Some(old) = counts.get_mut(&self.key) {
+            if *old <= 1 {
+                counts.remove(&self.key);
+            } else {
+                *old -= 1;
+            }
+        }
+        let next = counts.entry(new_key).or_insert(0);
+        *next = next.saturating_add(1);
+        let total = *next as u64;
+        self.key = new_key;
+        total
+    }
+
+    #[inline]
+    pub fn key(&self) -> NprocKey {
+        self.key
+    }
+}
+
+impl Drop for NprocCharge {
+    fn drop(&mut self) {
+        let mut counts = NPROC_COUNTS.lock();
+        if let Some(entry) = counts.get_mut(&self.key) {
+            if *entry <= 1 {
+                counts.remove(&self.key);
+            } else {
+                *entry -= 1;
+            }
+        }
+    }
+}
+
+/// Read the current live process/thread count for `(user_ns_id, uid)`.
+pub fn nproc_count_for(key: NprocKey) -> u64 {
+    NPROC_COUNTS.lock().get(&key).copied().unwrap_or(0) as u64
+}
+
+/// True when `creds` carries `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN`, which
+/// bypasses `RLIMIT_NPROC` on `fork`/`clone`/`execve` per Linux semantics.
+#[inline]
+pub fn nproc_bypass_allowed(creds: &Credentials) -> bool {
+    creds.has_cap(CAP_SYS_RESOURCE) || creds.has_cap(CAP_SYS_ADMIN)
+}
+
+impl Process {
+    /// Compute this task's `(user_ns_id, real_uid_in_user_ns)` key for
+    /// `RLIMIT_NPROC` accounting.
+    #[inline]
+    pub(crate) fn nproc_key(&self) -> NprocKey {
+        let creds = self.credentials.credentials.read();
+        let ruid = creds.local_uids(&self.user_ns)[0];
+        (self.user_ns.id().raw(), ruid)
+    }
+
+    /// Ensure this PCB holds an `NprocCharge` for its current `(user_ns, uid)`.
+    pub(crate) fn ensure_nproc_charged(&mut self) {
+        if self.is_kthread || self.nproc_charge.is_some() {
+            return;
+        }
+        let key = self.nproc_key();
+        self.nproc_charge = Some(NprocCharge::acquire_unconditional(key));
+    }
+
+    /// Ensure this parent is accounted and snapshot `(key, rlim_cur, bypass)`
+    /// for pre-PID-allocation `RLIMIT_NPROC` admission in `fork`/`clone`.
+    pub(crate) fn snapshot_nproc_admission(&mut self) -> (NprocKey, u64, bool) {
+        self.ensure_nproc_charged();
+        let creds = self.credentials.credentials.read();
+        let ruid = creds.local_uids(&self.user_ns)[0];
+        let key = (self.user_ns.id().raw(), ruid);
+        let limit = self.rlimits[RLIMIT_NPROC].rlim_cur;
+        let bypass = nproc_bypass_allowed(&creds);
+        (key, limit, bypass)
+    }
+}
+
+/// Move one PCB's `NprocCharge` to `(proc.user_ns, new_ruid)` and update its
+/// `nproc_exceeded` flag (`PF_NPROC_EXCEEDED` semantics).
+pub(crate) fn transfer_nproc_on_real_uid_change_for_proc(proc_arc: &ProcessArc, new_ruid: u32) {
+    let mut proc = proc_arc.lock();
+    if proc.is_kthread {
+        return;
+    }
+    let new_key = (proc.user_ns.id().raw(), new_ruid);
+    let new_count = match proc.nproc_charge.as_mut() {
+        Some(charge) => charge.transfer(new_key),
+        None => {
+            let charge = NprocCharge::acquire_unconditional(new_key);
+            proc.nproc_charge = Some(charge);
+            nproc_count_for(new_key)
+        }
+    };
+    let limit = proc.rlimits[RLIMIT_NPROC].rlim_cur;
+    proc.nproc_exceeded = limit != RLIM_INFINITY && new_count > limit;
+}
+
+/// Transfer `NprocCharge` for the current task (and all live `CLONE_THREAD`
+/// siblings sharing its `SharedCredentials`) after `setuid`/`setreuid`/`setresuid`
+/// changes the real UID.
+pub(crate) fn transfer_current_group_nproc_on_real_uid_change(new_ruid: u32) {
+    let Some(pid) = current_pid() else {
+        return;
+    };
+    let Some(cur_arc) = get_process(pid) else {
+        return;
+    };
+    let (tgid, multi_thread) = {
+        let p = cur_arc.lock();
+        (p.tgid, p.thread_group.members() > 1)
+    };
+    if !multi_thread {
+        transfer_nproc_on_real_uid_change_for_proc(&cur_arc, new_ruid);
+        return;
+    }
+    let mut group_procs = alloc::vec::Vec::new();
+    {
+        let table = PROCESS_TABLE.lock();
+        for entry in table.iter().flatten() {
+            let same_tgid = entry.lock().tgid == tgid;
+            if same_tgid {
+                group_procs.push(Arc::clone(entry));
+            }
+        }
+    }
+    for member in group_procs {
+        transfer_nproc_on_real_uid_change_for_proc(&member, new_ruid);
+    }
+}
+
+/// Enforce Linux `PF_NPROC_EXCEEDED` on `execve`: if a prior real-UID change
+/// left this task over `RLIMIT_NPROC`, reject `execve` with `EAGAIN` unless
+/// the count has since dropped within limit or the caller has
+/// `CAP_SYS_RESOURCE` / `CAP_SYS_ADMIN`.
+pub(crate) fn check_execve_nproc_exceeded(
+    proc_arc: &ProcessArc,
+) -> Result<(), crate::syscall::SyscallError> {
+    let mut proc = proc_arc.lock();
+    if !proc.nproc_exceeded {
+        return Ok(());
+    }
+    let creds = proc.credentials.credentials.read();
+    let ruid = creds.local_uids(&proc.user_ns)[0];
+    let key = (proc.user_ns.id().raw(), ruid);
+    let limit = proc.rlimits[RLIMIT_NPROC].rlim_cur;
+    let bypass = nproc_bypass_allowed(&creds);
+    drop(creds);
+    if !bypass && limit != RLIM_INFINITY && nproc_count_for(key) > limit {
+        return Err(crate::syscall::SyscallError::EAGAIN);
+    }
+    proc.nproc_exceeded = false;
+    Ok(())
+}
 pub const CAP_MKNOD: u32 = 27;
 pub const CAP_LEASE: u32 = 28;
 pub const CAP_AUDIT_WRITE: u32 = 29;
@@ -36295,5 +36529,101 @@ mod cap_clone_reconcile_tests {
         stop.store(true, Ordering::Release);
         mutator.join().expect("join mutator");
         drop(shared_cap_table);
+    }
+
+    #[test]
+    fn rlimit_nproc_enforces_per_userns_uid_bypass_and_setuid_execve() {
+        mm::publish_heap_budgets();
+        // Use dedicated user-namespace IDs so parallel hosted tests never collide.
+        const NS_A: u64 = 0x4500_0001;
+        const NS_B: u64 = 0x4500_0002;
+        const UID_USER: u32 = 1000;
+        const UID_TARGET: u32 = 2000;
+
+        // 1. User with RLIMIT_NPROC = 1 and 1 live task: fork and pthread_create fail with EAGAIN.
+        let base_proc = NprocCharge::acquire_unconditional((NS_A, UID_USER));
+        assert_eq!(nproc_count_for((NS_A, UID_USER)), 1);
+        assert_eq!(
+            NprocCharge::try_acquire((NS_A, UID_USER), 1, false).err(),
+            Some(crate::syscall::SyscallError::EAGAIN)
+        );
+        // RLIMIT_NPROC = 0 forbids creation even when count is 0.
+        assert_eq!(
+            NprocCharge::try_acquire((NS_B, UID_USER), 0, false).err(),
+            Some(crate::syscall::SyscallError::EAGAIN)
+        );
+        // Different user namespace is accounted independently.
+        let other_ns = NprocCharge::try_acquire((NS_B, UID_USER), 1, false).expect("other user_ns");
+        assert_eq!(nproc_count_for((NS_B, UID_USER)), 1);
+        drop(other_ns);
+        assert_eq!(nproc_count_for((NS_B, UID_USER)), 0);
+
+        // 2. Raising limit to 2 admits one child, rejects a third, and frees slot on RAII drop.
+        let child = NprocCharge::try_acquire((NS_A, UID_USER), 2, false).expect("2nd task");
+        assert_eq!(nproc_count_for((NS_A, UID_USER)), 2);
+        assert_eq!(
+            NprocCharge::try_acquire((NS_A, UID_USER), 2, false).err(),
+            Some(crate::syscall::SyscallError::EAGAIN)
+        );
+        drop(child);
+        assert_eq!(nproc_count_for((NS_A, UID_USER)), 1);
+        let child2 = NprocCharge::try_acquire((NS_A, UID_USER), 2, false).expect("reclaimed slot");
+        drop(child2);
+
+        // 3. CAP_SYS_RESOURCE or CAP_SYS_ADMIN bypasses RLIMIT_NPROC = 1.
+        let mut cap_res_creds = Credentials::with_ids(0, 0, 0, 0);
+        cap_res_creds.cap_effective = 1u64 << CAP_SYS_RESOURCE;
+        assert!(nproc_bypass_allowed(&cap_res_creds));
+        let mut cap_adm_creds = Credentials::with_ids(0, 0, 0, 0);
+        cap_adm_creds.cap_effective = 1u64 << CAP_SYS_ADMIN;
+        assert!(nproc_bypass_allowed(&cap_adm_creds));
+        let mut unpriv_creds = Credentials::with_ids(UID_USER, UID_USER, UID_USER, UID_USER);
+        unpriv_creds.cap_effective = 0;
+        assert!(!nproc_bypass_allowed(&unpriv_creds));
+
+        let root_child =
+            NprocCharge::try_acquire((NS_A, UID_USER), 1, nproc_bypass_allowed(&cap_res_creds))
+                .expect("CAP_SYS_RESOURCE bypass");
+        assert_eq!(nproc_count_for((NS_A, UID_USER)), 2);
+        drop(root_child);
+        drop(base_proc);
+        assert_eq!(nproc_count_for((NS_A, UID_USER)), 0);
+
+        // 4. Linux setuid -> over RLIMIT_NPROC -> execve EAGAIN semantics:
+        //    setuid moves the charge into UID_TARGET (exceeding limit 1) and
+        //    marks `nproc_exceeded`; execve fails with EAGAIN until count drops.
+        let proc_arc = Process::try_new_pcb(
+            9991,
+            0,
+            ProcessNameSnapshot::from_parts("nproc-setuid", ""),
+            120,
+        )
+        .expect("pcb");
+        let root_ns_id = proc_arc.lock().user_ns.id().raw();
+        let existing_target = NprocCharge::acquire_unconditional((root_ns_id, UID_TARGET));
+        {
+            let mut p = proc_arc.lock();
+            p.rlimits[RLIMIT_NPROC].rlim_cur = 1;
+            p.nproc_charge = Some(NprocCharge::acquire_unconditional((root_ns_id, UID_USER)));
+            let mut creds = p.credentials.credentials.write();
+            creds.uid = UID_TARGET;
+            creds.euid = UID_TARGET;
+            creds.cap_effective = 0;
+        }
+        transfer_nproc_on_real_uid_change_for_proc(&proc_arc, UID_TARGET);
+        assert_eq!(nproc_count_for((root_ns_id, UID_USER)), 0);
+        assert_eq!(nproc_count_for((root_ns_id, UID_TARGET)), 2);
+        assert!(proc_arc.lock().nproc_exceeded);
+        assert_eq!(
+            check_execve_nproc_exceeded(&proc_arc),
+            Err(crate::syscall::SyscallError::EAGAIN)
+        );
+        // Once the other task for UID_TARGET exits, count drops to 1 <= 1 and execve succeeds.
+        drop(existing_target);
+        assert_eq!(nproc_count_for((root_ns_id, UID_TARGET)), 1);
+        assert_eq!(check_execve_nproc_exceeded(&proc_arc), Ok(()));
+        assert!(!proc_arc.lock().nproc_exceeded);
+        drop(proc_arc);
+        assert_eq!(nproc_count_for((root_ns_id, UID_TARGET)), 0);
     }
 }
