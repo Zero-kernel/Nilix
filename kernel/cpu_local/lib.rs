@@ -201,6 +201,19 @@ pub const SCHED_FLAG_SOFTIRQ_PENDING: u8 = 1 << 6;
 /// at the next lock-free scheduling boundary (syscall return / deferred drain).
 pub const SCHED_FLAG_WAKE_PREEMPT: u8 = 1 << 7;
 
+/// Per-CPU local fast-path flags stored on the same cache line as `need_resched`
+/// and `sched_pending_flags` (occupying 1 byte of existing struct padding so all
+/// assembly `PERCPU_*_OFFSET` values remain unchanged; fixes `cpu-local-3`).
+///
+/// Bit 0: a local timer tick occurred on this CPU and periodic housekeeping is
+/// due at the next process-context safepoint (replaces global `DEFERRED_BIT_PERIODIC_TICK`
+/// locked writes on every tick across all CPUs).
+pub const LOCAL_FAST_FLAG_PERIODIC_TICK: u8 = 1 << 0;
+/// Bit 1: the task currently running on this CPU carries a `PtraceRipRflags::Syscall`
+/// overlay requiring `IRETQ` instead of `SYSRETQ` (replaces the global IRETQ blocker
+/// count so a syscall-stopped tracee never disables Tier-0 on other CPUs).
+pub const LOCAL_FAST_FLAG_SYSCALL_IRETQ: u8 = 1 << 1;
+
 /// LAPIC ID to CPU index mapping table.
 ///
 /// Index = CPU logical index, Value = hardware LAPIC ID.
@@ -862,8 +875,11 @@ pub struct PerCpuData {
     /// Coalesced per-CPU pending reschedule/housekeeping flags (same cache line
     /// as `need_resched`) so syscall return skips `RESCHED_CB` when zero.
     pub sched_pending_flags: AtomicU8,
+    /// Per-CPU fast-path gate flags (`LOCAL_FAST_FLAG_*`) on the same cache line
+    /// as `need_resched` (uses 1 byte of existing padding; zero offset changes).
+    pub local_fast_flags: AtomicU8,
     /// Padding for alignment
-    _pad: [u8; 2],
+    _pad: [u8; 1],
     /// Currently running task (raw pointer to avoid scheduler dependency)
     pub current_task: AtomicPtr<()>,
     /// Top of the privilege 0 kernel stack
@@ -910,7 +926,8 @@ impl PerCpuData {
             fpu_owner: AtomicUsize::new(NO_FPU_OWNER),
             need_resched: AtomicBool::new(false),
             sched_pending_flags: AtomicU8::new(0),
-            _pad: [0; 2],
+            local_fast_flags: AtomicU8::new(0),
+            _pad: [0; 1],
             current_task: AtomicPtr::new(null_mut()),
             kernel_stack_top: AtomicUsize::new(0),
             irq_stack_top: AtomicUsize::new(0),
@@ -1093,6 +1110,56 @@ impl PerCpuData {
     #[inline]
     pub fn clear_sched_pending_flag(&self, bit: u8) {
         self.sched_pending_flags.fetch_and(!bit, Ordering::SeqCst);
+    }
+
+    /// Arm local periodic-tick deferred housekeeping on this CPU only (no global
+    /// cache-line write; test-before-write to avoid redundant RMWs).
+    #[inline(always)]
+    pub fn set_local_periodic_tick(&self) {
+        if (self.local_fast_flags.load(Ordering::Relaxed) & LOCAL_FAST_FLAG_PERIODIC_TICK) == 0 {
+            self.local_fast_flags
+                .fetch_or(LOCAL_FAST_FLAG_PERIODIC_TICK, Ordering::Release);
+        }
+    }
+
+    /// Check whether this CPU has pending periodic-tick housekeeping.
+    #[inline(always)]
+    pub fn local_periodic_tick_pending(&self) -> bool {
+        (self.local_fast_flags.load(Ordering::Acquire) & LOCAL_FAST_FLAG_PERIODIC_TICK) != 0
+    }
+
+    /// Claim and clear this CPU's local periodic-tick flag.
+    #[inline(always)]
+    pub fn take_local_periodic_tick(&self) -> bool {
+        if (self.local_fast_flags.load(Ordering::Acquire) & LOCAL_FAST_FLAG_PERIODIC_TICK) == 0 {
+            return false;
+        }
+        (self
+            .local_fast_flags
+            .fetch_and(!LOCAL_FAST_FLAG_PERIODIC_TICK, Ordering::AcqRel)
+            & LOCAL_FAST_FLAG_PERIODIC_TICK)
+            != 0
+    }
+
+    /// Record whether the task currently running on this CPU requires an `IRETQ`
+    /// syscall exit overlay (synced on context switch and local sigreturn/take).
+    #[inline(always)]
+    pub fn set_local_syscall_iretq(&self, pending: bool) {
+        let cur = self.local_fast_flags.load(Ordering::Relaxed);
+        let has = (cur & LOCAL_FAST_FLAG_SYSCALL_IRETQ) != 0;
+        if pending && !has {
+            self.local_fast_flags
+                .fetch_or(LOCAL_FAST_FLAG_SYSCALL_IRETQ, Ordering::Release);
+        } else if !pending && has {
+            self.local_fast_flags
+                .fetch_and(!LOCAL_FAST_FLAG_SYSCALL_IRETQ, Ordering::Release);
+        }
+    }
+
+    /// Check whether the task currently running on this CPU has an `IRETQ` overlay.
+    #[inline(always)]
+    pub fn has_local_syscall_iretq(&self) -> bool {
+        (self.local_fast_flags.load(Ordering::Acquire) & LOCAL_FAST_FLAG_SYSCALL_IRETQ) != 0
     }
 
     /// Get the current task pointer.
@@ -1567,19 +1634,11 @@ pub const SYSCALL_BLOCKER_ENTRY_MASK: u64 = SYSCALL_BLOCKER_NOT_GS_IDENTITY
     | SYSCALL_BLOCKER_LSM_NON_PERMISSIVE
     | SYSCALL_BLOCKER_AUDIT_ALL;
 pub const SYSCALL_BLOCKER_IRETQ_SHIFT: u32 = 40;
-const SYSCALL_BLOCKER_IRETQ_UNIT: u64 = 1u64 << SYSCALL_BLOCKER_IRETQ_SHIFT;
-const SYSCALL_BLOCKER_IRETQ_MAX: u64 = 0x00FF_FFFFu64 << SYSCALL_BLOCKER_IRETQ_SHIFT;
 
-/// Coalesced single-cache-line global fast-path gate state for Tier-0 / Tier-1
-/// syscall entry and exit. When `blockers == 0`, GS identity is active, LSM is
-/// permissive no-op, audit mode != All, deferred work == 0, port uncharges == 0,
-/// and pending syscall IRETQ count == 0 — checked in ONE single 64-bit load,
-/// with `slow_event_seq` on the exact same 64-byte cache line.
-#[repr(C, align(64))]
-struct GlobalSyscallFastState {
-    blockers: AtomicU64,
-    slow_event_seq: AtomicU64,
-}
+/// Number of cache-line-padded per-TGID syscall cache invalidation shards.
+/// 256 * 64B = 16 KiB in `.bss`, ensuring sequential PIDs/TGIDs (and distinct
+/// containers) land on independent cache lines (`cpu-local-3`).
+pub const SYSCALL_TASK_SEQ_SHARDS: usize = 256;
 
 #[cfg(not(feature = "host_harness"))]
 const INITIAL_SYSCALL_BLOCKERS: u64 = SYSCALL_BLOCKER_DEFERRED_NOT_READY
@@ -1589,92 +1648,120 @@ const INITIAL_SYSCALL_BLOCKERS: u64 = SYSCALL_BLOCKER_DEFERRED_NOT_READY
 #[cfg(feature = "host_harness")]
 const INITIAL_SYSCALL_BLOCKERS: u64 = SYSCALL_BLOCKER_DEFERRED_NOT_READY;
 
-static GLOBAL_SYSCALL_FAST_STATE: GlobalSyscallFastState = GlobalSyscallFastState {
-    blockers: AtomicU64::new(INITIAL_SYSCALL_BLOCKERS),
-    slow_event_seq: AtomicU64::new(1),
-};
+/// Global fast-path blockers on their own dedicated 64-byte cache line
+/// (separated from `SYSCALL_SLOW_EVENT_SEQ` and `PENDING_SYSCALL_IRETQ_COUNT`
+/// so unrelated mutations never false-share the syscall hot gate).
+static SYSCALL_FAST_BLOCKERS: CachePaddedAtomicU64 =
+    CachePaddedAtomicU64(AtomicU64::new(INITIAL_SYSCALL_BLOCKERS));
+
+/// Global syscall slow-event sequence on its own dedicated 64-byte cache line,
+/// reserved for truly system-wide invalidations (e.g. LSM/audit mode changes).
+static SYSCALL_SLOW_EVENT_SEQ: CachePaddedAtomicU64 = CachePaddedAtomicU64(AtomicU64::new(1));
+
+/// Diagnostic count of tasks with a pending `PtraceRipRflags::Syscall` overlay
+/// on its own cold cache line — deliberately kept OUT of `SYSCALL_FAST_BLOCKERS`
+/// so a syscall-stopped tracee never disables Tier-0 on unrelated CPUs.
+static PENDING_SYSCALL_IRETQ_COUNT: CachePaddedAtomicU64 = CachePaddedAtomicU64(AtomicU64::new(0));
+
+/// Cache-line-isolated per-TGID syscall event sequence shards. Task/process-local
+/// state changes (`brk`, `rt_sigreturn`, `sigprocmask`, `ppoll`, `setrlimit`,
+/// `sched_setaffinity`, signal delivery) bump only the owning TGID's shard so
+/// unrelated tasks on other CPUs keep 100% `SYSCALL_ENTRY_CACHE` hits.
+static SYSCALL_TASK_EVENT_SEQ: [CachePaddedAtomicU64; SYSCALL_TASK_SEQ_SHARDS] =
+    [const { CachePaddedAtomicU64(AtomicU64::new(0)) }; SYSCALL_TASK_SEQ_SHARDS];
 
 #[inline(always)]
 pub fn syscall_fast_blockers() -> u64 {
-    GLOBAL_SYSCALL_FAST_STATE.blockers.load(Ordering::Acquire)
+    SYSCALL_FAST_BLOCKERS.0.load(Ordering::Acquire)
 }
 
 #[inline(always)]
 pub fn set_syscall_fast_blocker(bits: u64) {
-    GLOBAL_SYSCALL_FAST_STATE
-        .blockers
-        .fetch_or(bits, Ordering::SeqCst);
+    // Test-before-write: avoid issuing a locked RMW / invalidating every CPU's
+    // shared cache line when the target bits are already set (`cpu-local-3`).
+    if (SYSCALL_FAST_BLOCKERS.0.load(Ordering::Acquire) & bits) == bits {
+        return;
+    }
+    SYSCALL_FAST_BLOCKERS.0.fetch_or(bits, Ordering::SeqCst);
 }
 
 #[inline(always)]
 pub fn clear_syscall_fast_blocker(bits: u64) {
-    GLOBAL_SYSCALL_FAST_STATE
-        .blockers
-        .fetch_and(!bits, Ordering::SeqCst);
+    if (SYSCALL_FAST_BLOCKERS.0.load(Ordering::Acquire) & bits) == 0 {
+        return;
+    }
+    SYSCALL_FAST_BLOCKERS.0.fetch_and(!bits, Ordering::SeqCst);
 }
 
 #[inline(always)]
 pub fn deferred_work_bits_raw() -> u32 {
-    (GLOBAL_SYSCALL_FAST_STATE.blockers.load(Ordering::Acquire) & SYSCALL_BLOCKER_DEFERRED_MASK)
-        as u32
+    (SYSCALL_FAST_BLOCKERS.0.load(Ordering::Acquire) & SYSCALL_BLOCKER_DEFERRED_MASK) as u32
 }
 
 #[inline(always)]
 pub fn claim_deferred_work_bits(clear_mask: u32) -> u32 {
-    (GLOBAL_SYSCALL_FAST_STATE
-        .blockers
+    let cur = SYSCALL_FAST_BLOCKERS.0.load(Ordering::Acquire) & SYSCALL_BLOCKER_DEFERRED_MASK;
+    if (cur & (clear_mask as u64)) == 0 {
+        return 0;
+    }
+    (SYSCALL_FAST_BLOCKERS
+        .0
         .fetch_and(!(clear_mask as u64), Ordering::SeqCst)
         & SYSCALL_BLOCKER_DEFERRED_MASK) as u32
 }
 
 #[inline(always)]
 pub fn has_pending_syscall_iretq() -> bool {
-    (GLOBAL_SYSCALL_FAST_STATE.blockers.load(Ordering::Acquire) >> SYSCALL_BLOCKER_IRETQ_SHIFT) != 0
+    PENDING_SYSCALL_IRETQ_COUNT.0.load(Ordering::Acquire) != 0
 }
 
 #[inline]
 pub fn inc_pending_syscall_iretq() {
-    let _ =
-        GLOBAL_SYSCALL_FAST_STATE
-            .blockers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                let cnt = v & SYSCALL_BLOCKER_IRETQ_MAX;
-                if cnt < SYSCALL_BLOCKER_IRETQ_MAX {
-                    Some(v + SYSCALL_BLOCKER_IRETQ_UNIT)
-                } else {
-                    None
-                }
-            });
+    let _ = PENDING_SYSCALL_IRETQ_COUNT
+        .0
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
 }
 
 #[inline]
 pub fn dec_pending_syscall_iretq() {
-    let _ =
-        GLOBAL_SYSCALL_FAST_STATE
-            .blockers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                let cnt = v & SYSCALL_BLOCKER_IRETQ_MAX;
-                if cnt >= SYSCALL_BLOCKER_IRETQ_UNIT {
-                    Some(v - SYSCALL_BLOCKER_IRETQ_UNIT)
-                } else {
-                    Some(v)
-                }
-            });
+    let _ = PENDING_SYSCALL_IRETQ_COUNT
+        .0
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.saturating_sub(1))
+        });
 }
 
 #[inline(always)]
 pub fn syscall_slow_event_seq() -> u64 {
-    GLOBAL_SYSCALL_FAST_STATE
-        .slow_event_seq
-        .load(Ordering::Acquire)
+    SYSCALL_SLOW_EVENT_SEQ.0.load(Ordering::Acquire)
 }
 
 #[inline]
 pub fn bump_syscall_slow_event_seq() {
     // Monotonic invalidation sequence for lock-free syscall fast paths, never an identity. lint-fetch-add: allow
-    GLOBAL_SYSCALL_FAST_STATE
-        .slow_event_seq
-        .fetch_add(1, Ordering::SeqCst);
+    SYSCALL_SLOW_EVENT_SEQ.0.fetch_add(1, Ordering::SeqCst);
+}
+
+#[inline(always)]
+pub fn syscall_task_event_seq(tgid: u64) -> u64 {
+    let idx = (tgid as usize) & (SYSCALL_TASK_SEQ_SHARDS - 1);
+    SYSCALL_TASK_EVENT_SEQ[idx].0.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn bump_task_syscall_event_seq(tgid: u64) {
+    let idx = (tgid as usize) & (SYSCALL_TASK_SEQ_SHARDS - 1);
+    // Monotonic per-TGID-shard invalidation sequence, never an identity. lint-fetch-add: allow
+    SYSCALL_TASK_EVENT_SEQ[idx].0.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Combined monotonic invalidation sequence for `tgid`: sum of the global
+/// system-wide sequence and `tgid`'s cache-line-isolated shard sequence.
+/// Because both components are strictly non-decreasing, any increment to either
+/// strictly advances the sum while unrelated TGIDs never dirty each other's line.
+#[inline(always)]
+pub fn syscall_combined_event_seq(tgid: u64) -> u64 {
+    syscall_slow_event_seq().wrapping_add(syscall_task_event_seq(tgid))
 }
 
 /// Cache-line-isolated wrapper for hot cross-CPU bitmasks.
@@ -2753,5 +2840,83 @@ mod host_harness_tests {
         assert!(!paranoid_needs_swap(kernel_slot, user_nonzero)); // normal Ring-0, user GS!=0
         assert!(paranoid_needs_swap(user_zero, kernel_slot)); // Ring-3 / swapgs window, user GS=0
         assert!(paranoid_needs_swap(user_nonzero, kernel_slot)); // Ring-3 / swapgs window, user GS!=0
+    }
+
+    #[test]
+    fn cpu_local3_blockers_and_event_seq_on_separate_cache_lines_and_task_isolation() {
+        let blockers_addr = core::ptr::addr_of!(super::SYSCALL_FAST_BLOCKERS) as usize;
+        let global_seq_addr = core::ptr::addr_of!(super::SYSCALL_SLOW_EVENT_SEQ) as usize;
+        let iretq_addr = core::ptr::addr_of!(super::PENDING_SYSCALL_IRETQ_COUNT) as usize;
+        let shard0_addr = core::ptr::addr_of!(super::SYSCALL_TASK_EVENT_SEQ[0]) as usize;
+        let shard1_addr = core::ptr::addr_of!(super::SYSCALL_TASK_EVENT_SEQ[1]) as usize;
+
+        assert_ne!(
+            blockers_addr / 64,
+            global_seq_addr / 64,
+            "blockers and global slow_event_seq must not share a cache line"
+        );
+        assert_ne!(
+            blockers_addr / 64,
+            iretq_addr / 64,
+            "global IRETQ counter must not share blockers cache line"
+        );
+        assert_ne!(
+            shard0_addr / 64,
+            shard1_addr / 64,
+            "adjacent per-TGID sequence shards must occupy distinct 64-byte cache lines"
+        );
+
+        // Per-TGID bump advances only the owning TGID's combined sequence, leaving
+        // unrelated TGIDs completely undisturbed.
+        let tgid_a = 1001u64;
+        let tgid_b = 1002u64;
+        let seq_a0 = super::syscall_combined_event_seq(tgid_a);
+        let seq_b0 = super::syscall_combined_event_seq(tgid_b);
+        super::bump_task_syscall_event_seq(tgid_a);
+        assert_eq!(super::syscall_combined_event_seq(tgid_a), seq_a0 + 1);
+        assert_eq!(
+            super::syscall_combined_event_seq(tgid_b),
+            seq_b0,
+            "unrelated TGID cache sequence must not move on another tenant's brk/sigreturn"
+        );
+
+        // Truly global sequence bump invalidates every TGID.
+        let seq_a1 = super::syscall_combined_event_seq(tgid_a);
+        super::bump_syscall_slow_event_seq();
+        assert_eq!(super::syscall_combined_event_seq(tgid_a), seq_a1 + 1);
+        assert_eq!(super::syscall_combined_event_seq(tgid_b), seq_b0 + 1);
+    }
+
+    #[test]
+    fn cpu_local3_local_periodic_tick_and_iretq_do_not_block_other_cpus() {
+        let before_blockers = super::syscall_fast_blockers();
+
+        // Global IRETQ diagnostic count (e.g. a syscall-stopped tracee with
+        // PTRACE_SETREGS) MUST NOT set any bit in SYSCALL_FAST_BLOCKERS.
+        super::inc_pending_syscall_iretq();
+        assert!(super::has_pending_syscall_iretq());
+        assert_eq!(
+            super::syscall_fast_blockers(),
+            before_blockers,
+            "stopped tracee IRETQ overlay must not flip global syscall_fast_blockers"
+        );
+        super::dec_pending_syscall_iretq();
+
+        // Local per-CPU periodic tick and IRETQ flags remain isolated on one
+        // PerCpuData instance and never touch global SYSCALL_FAST_BLOCKERS.
+        let cpu0 = super::PerCpuData::new();
+        let cpu1 = super::PerCpuData::new();
+        cpu0.set_local_periodic_tick();
+        cpu0.set_local_syscall_iretq(true);
+        assert!(cpu0.local_periodic_tick_pending());
+        assert!(cpu0.has_local_syscall_iretq());
+        assert!(!cpu1.local_periodic_tick_pending());
+        assert!(!cpu1.has_local_syscall_iretq());
+        assert_eq!(super::syscall_fast_blockers(), before_blockers);
+
+        assert!(cpu0.take_local_periodic_tick());
+        assert!(!cpu0.take_local_periodic_tick());
+        cpu0.set_local_syscall_iretq(false);
+        assert!(!cpu0.has_local_syscall_iretq());
     }
 }

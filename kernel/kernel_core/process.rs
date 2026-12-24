@@ -18759,6 +18759,20 @@ pub fn syscall_slow_event_seq() -> u64 {
     cpu_local::syscall_slow_event_seq()
 }
 
+/// Bump the cache-line-isolated per-TGID syscall event sequence (`cpu-local-3`),
+/// invalidating cached entry state for `tgid` without dirtying unrelated CPUs.
+#[inline]
+pub fn bump_task_syscall_event_seq(tgid: u64) {
+    cpu_local::bump_task_syscall_event_seq(tgid);
+}
+
+/// Read the combined monotonic syscall event sequence for `tgid`
+/// (`global_seq + per_tgid_shard_seq`).
+#[inline(always)]
+pub fn syscall_combined_event_seq(tgid: u64) -> u64 {
+    cpu_local::syscall_combined_event_seq(tgid)
+}
+
 /// Monotonic global epoch bumped whenever any task's filesystem context
 /// (`root`/`cwd`/`umask`), `mount_ns`, `user_ns`, or `SharedCredentials` mutates
 /// (or a task terminates). Lets `vfs::OperationContext::revalidate()` prove
@@ -19136,20 +19150,23 @@ fn try_read_syscall_entry_cache(
     args: &[u64; 6],
 ) -> Option<SyscallEntryState> {
     let slot = SYSCALL_ENTRY_CACHE.get(cpu)?;
-    let current_event_seq = syscall_slow_event_seq();
     let s1 = slot.seq.load(Ordering::Acquire);
     if (s1 & 1) != 0 {
         return None;
     }
-    let cached_event_seq = slot.event_seq.load(Ordering::Relaxed);
     let cached_pid = slot.pid.load(Ordering::Relaxed);
-    if cached_event_seq != current_event_seq || cached_pid != pid as u64 {
+    if cached_pid != pid as u64 {
+        return None;
+    }
+    let cached_tgid = slot.tgid.load(Ordering::Relaxed);
+    let current_event_seq = syscall_combined_event_seq(cached_tgid);
+    let cached_event_seq = slot.event_seq.load(Ordering::Relaxed);
+    if cached_event_seq != current_event_seq {
         return None;
     }
     if syscall_num == 127 && slot.blocked_sig_seq.load(Ordering::Relaxed) != blocked_signal_seq() {
         return None;
     }
-    let cached_tgid = slot.tgid.load(Ordering::Relaxed);
     let cached_ns_tgid = slot.ns_tgid.load(Ordering::Relaxed);
     let cached_ns_tid = slot.ns_tid.load(Ordering::Relaxed);
     let uid_gid = slot.uid_gid.load(Ordering::Relaxed);
@@ -19419,6 +19436,7 @@ pub struct FastLeafSlot {
     #[cfg(target_os = "none")]
     seq: u64,
     pub event_seq: u64,
+    pub tgid: u64,
 }
 
 impl FastLeafSlot {
@@ -20023,8 +20041,7 @@ impl FastLeafSlot {
 }
 
 /// Lock-free per-CPU seqlock borrow for Tier-0 leaf syscalls that validates
-/// `slot.event_seq == syscall_slow_event_seq()` ONCE at exit (same cache line
-/// as `blockers`) rather than loading `slow_event_seq` twice.
+/// `slot.event_seq == syscall_combined_event_seq(slot.tgid)` ONCE at exit.
 #[inline(always)]
 pub fn try_borrow_fast_leaf_slot_tier0(cpu: usize, pid: ProcessId) -> Option<FastLeafSlot> {
     #[cfg(target_os = "none")]
@@ -20035,10 +20052,12 @@ pub fn try_borrow_fast_leaf_slot_tier0(cpu: usize, pid: ProcessId) -> Option<Fas
             return None;
         }
         let slot_event_seq = slot.event_seq.load(Ordering::Relaxed);
+        let slot_tgid = slot.tgid.load(Ordering::Relaxed);
         Some(FastLeafSlot {
             slot,
             seq: s1,
             event_seq: slot_event_seq,
+            tgid: slot_tgid,
         })
     }
     #[cfg(not(target_os = "none"))]
@@ -20056,20 +20075,20 @@ pub fn try_borrow_fast_leaf_slot_on_cpu(cpu: usize, pid: ProcessId) -> Option<Fa
     #[cfg(target_os = "none")]
     {
         let slot = SYSCALL_ENTRY_CACHE.get(cpu)?;
-        let current_event_seq = syscall_slow_event_seq();
         let s1 = slot.seq.load(Ordering::Acquire);
-        if (s1 & 1) != 0 {
+        if (s1 & 1) != 0 || slot.pid.load(Ordering::Relaxed) != pid as u64 {
             return None;
         }
-        if slot.event_seq.load(Ordering::Relaxed) != current_event_seq
-            || slot.pid.load(Ordering::Relaxed) != pid as u64
-        {
+        let slot_tgid = slot.tgid.load(Ordering::Relaxed);
+        let current_event_seq = syscall_combined_event_seq(slot_tgid);
+        if slot.event_seq.load(Ordering::Relaxed) != current_event_seq {
             return None;
         }
         Some(FastLeafSlot {
             slot,
             seq: s1,
             event_seq: current_event_seq,
+            tgid: slot_tgid,
         })
     }
     #[cfg(not(target_os = "none"))]
@@ -20412,11 +20431,11 @@ pub fn syscall_entry_prepare(
         populate_current_task_proc_cache(entry_lifetime_seq, pid, Arc::as_ptr(proc_ref) as usize);
     }
     let mut proc = proc_ref.lock();
-    // Snapshot `SYSCALL_SLOW_EVENT_SEQ` under `proc.lock()` BEFORE inspecting
-    // any task state so any concurrent writer (signal, kill, exec_handoff,
-    // credentials, seccomp) that races after we release `proc.lock()` is
-    // guaranteed to advance `SYSCALL_SLOW_EVENT_SEQ` strictly after `entry_seq`.
-    let entry_event_seq = syscall_slow_event_seq();
+    let tgid = proc.tgid;
+    // Snapshot the combined global + per-TGID sequence under `proc.lock()`
+    // BEFORE inspecting any task state so any concurrent writer that races
+    // after we release `proc.lock()` advances the sequence strictly after `entry_event_seq`.
+    let entry_event_seq = syscall_combined_event_seq(tgid as u64);
     let decision = syscall_safe_point_locked(&mut proc, binding.is_some());
     if let SyscallSafePoint::Exit(exit_code) = decision {
         return SyscallEntryState::Exit(exit_code);
@@ -20453,7 +20472,6 @@ pub fn syscall_entry_prepare(
     } else {
         evaluate_seccomp_locked(&proc, syscall_num, args)
     };
-    let tgid = proc.tgid;
     let (creds, creds_extra) = match proc.credentials.try_read() {
         Some(c) => {
             let [uid, euid, suid, fsuid] = c.visible_uids(&proc.user_ns);
@@ -29810,6 +29828,13 @@ static ACTIVE_PTRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[inline(always)]
 pub fn has_pending_syscall_iretq() -> bool {
     cpu_local::has_pending_syscall_iretq()
+}
+
+/// Check whether the task currently running on THIS CPU has a pending
+/// `PtraceRipRflags::Syscall` overlay (`cpu-local-3` per-CPU fast flag).
+#[inline(always)]
+pub fn current_cpu_has_pending_syscall_iretq() -> bool {
+    cpu_local::current_cpu().has_local_syscall_iretq()
 }
 
 #[inline]

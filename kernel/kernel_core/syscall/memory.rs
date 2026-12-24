@@ -2949,6 +2949,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
 
     // Cgroup: Cache cgroup_id for memory accounting
     let cgroup_id = proc.cgroup_id;
+    let brk_tgid = proc.tgid as u64;
 
     // Use lsm_process_ctx_from() instead of ProcessCtx::from_current()
     // to avoid deadlock. from_current() calls current_credentials() which re-acquires
@@ -3181,7 +3182,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
             }
             let _ = mm.sample_hiwater_rss();
             mm.brk = addr;
-            crate::process::bump_syscall_slow_event_seq();
+            crate::process::bump_task_syscall_event_seq(brk_tgid);
             // saturating_sub to preserve concurrent brk pending.
             mm.brk_pending_growth = mm.brk_pending_growth.saturating_sub(grow_size as u64);
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(grow_size as u64);
@@ -3420,7 +3421,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
             }
             let _ = mm.sample_hiwater_rss();
             mm.brk = addr;
-            crate::process::bump_syscall_slow_event_seq();
+            crate::process::bump_task_syscall_event_seq(brk_tgid);
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(shrink_size as u64);
             cgroup::uncharge_memory(cgroup_id, shrink_size as u64);
             if pt_freed > 0 {
@@ -3449,7 +3450,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
     else {
         let mut mm = mm_arc.lock();
         mm.brk = addr;
-        crate::process::bump_syscall_slow_event_seq();
+        crate::process::bump_task_syscall_event_seq(brk_tgid);
         // Release the brk reservation under the same lock.
         mm.brk_in_progress = false;
         brk_resv.armed = false;

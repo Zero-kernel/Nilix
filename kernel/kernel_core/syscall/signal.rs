@@ -400,7 +400,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
 pub(super) fn try_dispatch_rt_sigreturn_fast(
     cpu: usize,
     pid: ProcessId,
-) -> Option<(i64, Option<u64>)> {
+) -> Option<(i64, Option<(u64, u64)>)> {
     if !lsm::is_permissive_noop() {
         return None;
     }
@@ -561,10 +561,12 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
         } else {
             proc.ptrace_irq_rip_rflags.clear();
         }
+        cpu_local::current_cpu().set_local_syscall_iretq(divergent_rcx_r11);
         proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
         restore_uc_stack_locked(&mut proc.sigaltstack, restored.rsp, restored_uc_stack);
         let _ = proc.signal_frames.pop_on_sigreturn();
-        crate::process::bump_syscall_slow_event_seq();
+        let tgid = proc.tgid as u64;
+        crate::process::bump_task_syscall_event_seq(tgid);
         let is_clean = !divergent_rcx_r11
             && proc.pending_bits() == 0
             && proc.ptrace_pending_bits() == 0
@@ -575,7 +577,7 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
             && proc.poll_restore_blocked.is_none()
             && !proc.ptrace_interrupt_restart
             && proc.thread_group.members() == 1;
-        is_clean.then(crate::process::syscall_slow_event_seq)
+        is_clean.then(|| (tgid, crate::process::syscall_combined_event_seq(tgid)))
     })
     .flatten();
 
@@ -2736,10 +2738,12 @@ pub(super) fn sys_rt_sigreturn(
         } else {
             proc.ptrace_irq_rip_rflags.clear();
         }
+        cpu_local::current_cpu().set_local_syscall_iretq(divergent_rcx_r11);
         proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
         restore_uc_stack_locked(&mut proc.sigaltstack, restored.rsp, restored_uc_stack);
         let _ = proc.signal_frames.pop_on_sigreturn();
-        crate::process::bump_syscall_slow_event_seq();
+        let tgid = proc.tgid as u64;
+        crate::process::bump_task_syscall_event_seq(tgid);
         let is_clean = !divergent_rcx_r11
             && proc.pending_bits() == 0
             && proc.ptrace_pending_bits() == 0
@@ -2749,7 +2753,7 @@ pub(super) fn sys_rt_sigreturn(
             && proc.rseq_addr == 0
             && proc.poll_restore_blocked.is_none()
             && !proc.ptrace_interrupt_restart;
-        is_clean.then(crate::process::syscall_slow_event_seq)
+        is_clean.then(|| crate::process::syscall_combined_event_seq(tgid))
     };
 
     // Return the interrupted syscall's saved RAX (the exit asm does NOT reload RAX

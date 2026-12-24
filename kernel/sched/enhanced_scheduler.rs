@@ -5264,6 +5264,7 @@ impl Scheduler {
                         drop(current_guard);
                         mm::heap_admission::set_current_owner(None);
                         process::set_current_pid(None);
+                        current_cpu().set_local_syscall_iretq(false);
                         kernel_core::syscall::publish_syscall_frame_binding(0, 0);
                         process::note_context_switch(local_cpu);
                         if !selection.complete_cycle || candidate_deferred {
@@ -5394,6 +5395,7 @@ impl Scheduler {
                                 drop(current_guard);
                                 mm::heap_admission::set_current_owner(None);
                                 process::set_current_pid(None);
+                                current_cpu().set_local_syscall_iretq(false);
                                 kernel_core::syscall::publish_syscall_frame_binding(0, 0);
                                 process::note_context_switch(local_cpu);
                                 if !selection.complete_cycle
@@ -5904,6 +5906,7 @@ impl Scheduler {
             next.time_slice = (next.eevdf.slice_remaining_ns / TICK_NS).max(1) as u32;
         }
 
+        let next_has_syscall_iretq = next.ptrace_irq_rip_rflags.is_syscall();
         drop(old);
         drop(next);
         drop(queue);
@@ -5913,6 +5916,7 @@ impl Scheduler {
         drop(current_guard);
         mm::heap_admission::set_current_owner(Some(next_heap_owner));
         process::set_current_pid(Some(next_pid));
+        current_cpu().set_local_syscall_iretq(next_has_syscall_iretq);
         process::set_current_cgroup_id_fast(next_cgroup_id);
         kernel_core::syscall::publish_syscall_frame_binding(0, next_pid as u64);
         process::note_context_switch(local_cpu);

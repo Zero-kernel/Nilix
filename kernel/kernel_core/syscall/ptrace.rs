@@ -498,6 +498,9 @@ pub(crate) fn write_tracee_regs(
         f.r11 = new_r11;
         proc.ptrace_irq_rip_rflags
             .set_syscall(new_rip, safe_rflags, frame_ptr as u64);
+        if current_pid() == Some(proc.pid) {
+            cpu_local::current_cpu().set_local_syscall_iretq(true);
+        }
     } else {
         f.rcx = new_rip;
         f.r11 = safe_rflags;
@@ -648,6 +651,9 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
                 if (rflags & RFLAGS_TF) != 0 {
                     proc.ptrace_irq_rip_rflags
                         .set_syscall(rip, rflags, frame_ptr as u64);
+                    if current_pid() == Some(proc.pid) {
+                        cpu_local::current_cpu().set_local_syscall_iretq(true);
+                    }
                 }
             }
         }
@@ -675,6 +681,9 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
         // instruction first. Promote every `TF=1` syscall exit to `IRETQ`.
         proc.ptrace_irq_rip_rflags
             .set_syscall(f.rcx, new_rflags, frame_ptr as u64);
+        if current_pid() == Some(proc.pid) {
+            cpu_local::current_cpu().set_local_syscall_iretq(true);
+        }
         proc.ptrace_single_step = true;
         Ok(())
     } else {
@@ -690,7 +699,9 @@ pub fn take_current_syscall_iretq() -> Option<(u64, u64, u64)> {
     let pid = current_pid()?;
     let proc_arc = get_process(pid)?;
     let mut proc = proc_arc.lock();
-    proc.ptrace_irq_rip_rflags.take_syscall()
+    let res = proc.ptrace_irq_rip_rflags.take_syscall();
+    cpu_local::current_cpu().set_local_syscall_iretq(false);
+    res
 }
 
 /// Translate a sender's global PID (`sender_global_tgid`) into the tracee's
