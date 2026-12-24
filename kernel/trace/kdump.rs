@@ -717,14 +717,12 @@ pub fn parse_hex_pubkey_32(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn init_recipient_pubkey_with_ephemeral(
-    mut recipient_pub: [u8; 32],
-    eph_priv: &mut [u8; 32],
-) -> bool {
-    // RFC 7748 §5: mask the unused MSB of the u-coordinate before both X25519
-    // and HKDF context binding so non-canonical inputs derive the exact same
-    // AEAD key as external decryptors that serialize the canonical public key.
-    recipient_pub[31] &= 0x7f;
+fn init_recipient_pubkey_with_ephemeral(recipient_pub: [u8; 32], eph_priv: &mut [u8; 32]) -> bool {
+    // RFC 7748 §5: canonically reduce the u-coordinate modulo 2^255 - 19
+    // (clearing bit 255 and reducing values >= p) before zero-check, X25519,
+    // and HKDF context binding so non-canonical inputs (e.g. p + 9) derive the
+    // exact same AEAD key as external canonicalizing decryptors.
+    let recipient_pub = Fe::from_bytes(&recipient_pub).to_bytes();
     if crypto::ct_eq(&recipient_pub, &[0u8; 32]) || KDUMP_EMITTED.load(Ordering::SeqCst) {
         secure_bzero(eph_priv);
         return false;
@@ -2073,6 +2071,17 @@ mod tests {
             decode_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
                 .try_into()
                 .unwrap();
+        // Verify non-canonical high-bit and unreduced >= p inputs canonicalize identically.
+        let mut p_plus_9 = [0u8; 32];
+        p_plus_9[0] = 0xf6; // (2^255 - 19) + 9 = 2^255 - 10 => low byte 0xf6, middle 0xff, high 0x7f
+        for b in &mut p_plus_9[1..31] {
+            *b = 0xff;
+        }
+        p_plus_9[31] = 0x7f;
+        let mut nine = [0u8; 32];
+        nine[0] = 9;
+        assert_eq!(Fe::from_bytes(&p_plus_9).to_bytes(), nine);
+
         let mut non_canonical_pub = recipient_pub;
         non_canonical_pub[31] |= 0x80;
         assert!(init_recipient_pubkey_with_ephemeral(

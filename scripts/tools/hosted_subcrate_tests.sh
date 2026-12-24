@@ -172,11 +172,11 @@ CARGO_TARGET_DIR="${target_root}/cpu-local" cargo +nightly-2025-12-08 test "${pr
     --manifest-path kernel/cpu_local/Cargo.toml \
     --target x86_64-unknown-linux-gnu --features host_harness --doc --locked
 
-run_suite livepatch 4 0 \
+run_suite livepatch 5 0 \
     --manifest-path kernel/livepatch/Cargo.toml \
     --target x86_64-unknown-linux-gnu --lib --locked
 
-run_suite mm 192 0 \
+run_suite mm 194 0 \
     --manifest-path kernel/mm/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -216,7 +216,7 @@ run_suite cap-cloexec 2 13 \
     --lib --locked -- cap_cloexec_
 
 # Includes the C3 port-uncharge drain's sequence gate, N2.8 loopback/firewall, N4.5 route/IPv6, and N4.6 firewall/TCP tests.
-run_suite net 248 0 \
+run_suite net 250 0 \
     --manifest-path kernel/net/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
@@ -250,7 +250,7 @@ run_suite cgroup-access 1 0 \
 
 # Includes the C3 aligned TID store and concurrent word tests, the C3
 # work-stealing hint with its model, and P2 wake-affine / placement / voluntary-yield policy tests.
-run_suite kernel-core 611 0 \
+run_suite kernel-core 615 0 \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -311,7 +311,7 @@ run_suite trace-kdump 2 1 \
 
 python3 scripts/tools/kdump_decrypt.py --self-test
 
-run_suite mitigation-mappings 5 611 \
+run_suite mitigation-mappings 5 615 \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness,mitigation_probe \
