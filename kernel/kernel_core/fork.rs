@@ -81,6 +81,9 @@ pub enum ForkError {
     InvalidCloneParent,
     /// `CLONE_INTO_CGROUP` target cgroup was deleted or does not exist.
     CgroupNotFound,
+    /// Target cgroup was killed (`cgroup.kill`) or the parent received a fatal
+    /// kill before the child could be committed to the scheduler.
+    CgroupKilled,
     /// `clone3(set_tid)` requested a PID that is already in use.
     PidAlreadyExists,
     /// `clone3(set_tid)` requested an invalid or out-of-range PID.
@@ -728,6 +731,11 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             }
         }
     }
+    // Snapshot the target cgroup's kill state BEFORE attaching the child so any
+    // concurrent `cgroup.kill` touching this cgroup (even before attach) is
+    // observed before the child is committed to the scheduler (#440 kc-cgroup-ns-3).
+    let cgroup_kill_token = crate::cgroup::snapshot_kill_state(target_cgroup_id);
+
     // Attach child to cgroup BEFORE the expensive fork_inner() PT copy.
     // This eliminates the pids.max TOCTOU window where multiple concurrent forks
     // all pass check_fork_allowed but waste kernel resources (kernel stack, PID,
@@ -1066,6 +1074,31 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         }
     };
 
+    // Close the `cgroup.kill` vs `fork()` race (#440 kc-cgroup-ns-3): if a kill
+    // touched the target cgroup at any point since `cgroup_kill_token` was
+    // captured (or the parent already has a fatal kill pending), roll the child
+    // back cleanly BEFORE any irrevocable commit so no child can survive
+    // `cgroup.kill`.
+    let parent_pending_kill = parent_process.lock().pending_kill.load(Ordering::Acquire);
+    if parent_pending_kill
+        || crate::cgroup::kill_state_triggered(target_cgroup_id, cgroup_kill_token)
+    {
+        crate::syscall::ptrace::rollback_child_ptrace_auto_attach(&child_process, ptrace_plan);
+        if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+            crate::event_fd::close_pidfd(pfd.id);
+        }
+        drop(charge_guard);
+        if actual_parent_pid == parent_pid {
+            parent_process.lock().remove_child(child_pid);
+        } else if let Some(actual_parent) = get_process(actual_parent_pid) {
+            actual_parent.lock().remove_child(child_pid);
+        }
+        crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
+        drop(scheduler_permit);
+        cleanup_partial_child(child_pid);
+        return Err(ForkError::CgroupKilled);
+    }
+
     // All fallible operations (including CLONE_PARENT_SETTID, CLONE_PIDFD, and
     // CLONE_PARENT) have succeeded. Commit pidfd FD/cap, cgroup memory/FD
     // ownership, cpuset membership, and scheduler runnability atomically together.
@@ -1086,6 +1119,9 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     child_process.lock().files.lock().fds_charged_count = child_fd_count;
     charge_guard.commit();
     crate::process::notify_cpuset_task_joined(child_cpuset_id);
+    if crate::cgroup::kill_state_triggered(target_cgroup_id, cgroup_kill_token) {
+        let _ = crate::signal::post_deferred_sigkill(child_pid);
+    }
     scheduler_permit.commit();
     Ok((child_pid, parent_view_pid, ptrace_plan))
 }
