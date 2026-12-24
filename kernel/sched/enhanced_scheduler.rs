@@ -1630,9 +1630,26 @@ fn drain_tick_debt_before_switch() -> bool {
             proc.thread_group
                 .account_cpu_itimer_tick(proc.tgid, user_ns, 0);
             cgroup::account_cpu_time(proc.cgroup_id, user_ns);
+            if !proc.needs_exit_progress()
+                && (proc.cpu_quota_debt_ns == 0 || proc.cpu_quota_debt_cgid == proc.cgroup_id)
+            {
+                proc.cpu_quota_debt_cgid = proc.cgroup_id;
+                proc.cpu_quota_debt_ns = proc.cpu_quota_debt_ns.saturating_add(user_ns);
+            }
             let now_ns = kernel_core::get_ticks().saturating_mul(TICK_NS);
             account_rt_tick(&proc, cpu_id, now_ns, user_ns);
+            if proc.sched_policy == sched_policy::SCHED_DEADLINE {
+                let (dl_rt, dl_dl, dl_per) =
+                    (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
+                if proc.dl.account_exec(user_ns, now_ns, dl_rt, dl_dl, dl_per)
+                    && proc.dl.throttled
+                    && proc.dl.replenish_ns > 0
+                {
+                    process::note_dl_replenish_ns(cpu_id, proc.dl.replenish_ns);
+                }
+            }
         }
+        proc.eevdf.exec_start_ns = 0;
         process::note_cpu_idle_ticks(cpu_id, sys_ticks);
         return true;
     }
@@ -1642,25 +1659,31 @@ fn drain_tick_debt_before_switch() -> bool {
     TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
     current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
     let ns = TICK_NS.saturating_mul(ticks);
+    let now_mono_ns = kernel_core::time::monotonic_ns();
+    let exec_delta_ns = proc.eevdf.take_elapsed_or_fallback(now_mono_ns, ns);
     process::note_cpu_user_ticks(cpu_id, user_ticks, proc.nice > 0);
     process::note_cpu_system_ticks(cpu_id, sys_ticks);
-    proc.cpu_time = proc.cpu_time.saturating_add(ticks);
+    let whole_ticks = proc.eevdf.credit_cpu_time_ticks(exec_delta_ns, TICK_NS);
+    proc.cpu_time = proc.cpu_time.saturating_add(whole_ticks);
     proc.sys_ticks = proc
         .sys_ticks
-        .saturating_add(sys_ticks.min(u32::MAX as u64) as u32);
+        .saturating_add(sys_ticks.min(u32::MAX as u64) as u32)
+        .min(proc.cpu_time.min(u32::MAX as u64) as u32);
     proc.thread_group.account_cpu_itimer_tick(
         proc.tgid,
         TICK_NS.saturating_mul(user_ticks),
         TICK_NS.saturating_mul(sys_ticks),
     );
-    cgroup::account_cpu_time(proc.cgroup_id, ns);
-    if proc.cpu_quota_debt_ns == 0 || proc.cpu_quota_debt_cgid == proc.cgroup_id {
+    cgroup::account_cpu_time(proc.cgroup_id, exec_delta_ns);
+    if !proc.needs_exit_progress()
+        && (proc.cpu_quota_debt_ns == 0 || proc.cpu_quota_debt_cgid == proc.cgroup_id)
+    {
         proc.cpu_quota_debt_cgid = proc.cgroup_id;
-        proc.cpu_quota_debt_ns = proc.cpu_quota_debt_ns.saturating_add(ns);
+        proc.cpu_quota_debt_ns = proc.cpu_quota_debt_ns.saturating_add(exec_delta_ns);
     }
     let now_tick = kernel_core::get_ticks();
     let now_ns = now_tick.saturating_mul(TICK_NS);
-    let running_class = account_rt_tick(&proc, cpu_id, now_ns, ns);
+    let running_class = account_rt_tick(&proc, cpu_id, now_ns, exec_delta_ns);
     match proc.sched_policy {
         sched_policy::SCHED_FIFO => {
             // Strict SCHED_FIFO: never expires a fair quantum or degrades priority.
@@ -1668,7 +1691,10 @@ fn drain_tick_debt_before_switch() -> bool {
         sched_policy::SCHED_DEADLINE => {
             let (dl_rt, dl_dl, dl_per) =
                 (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
-            if proc.dl.account_exec(ns, now_ns, dl_rt, dl_dl, dl_per) {
+            if proc
+                .dl
+                .account_exec(exec_delta_ns, now_ns, dl_rt, dl_dl, dl_per)
+            {
                 if proc.dl.throttled && proc.dl.replenish_ns > 0 {
                     process::note_dl_replenish_ns(cpu_id, proc.dl.replenish_ns);
                 }
@@ -1697,8 +1723,7 @@ fn drain_tick_debt_before_switch() -> bool {
         }
         _ => {
             proc.refresh_eevdf_weight();
-            let now_mono_ns = kernel_core::time::monotonic_ns();
-            let slice_expired = proc.eevdf.account_elapsed_or_fallback(now_mono_ns, ns);
+            let slice_expired = proc.eevdf.account_fair_exec(exec_delta_ns);
             if slice_expired {
                 // Immediately graduate `slice_ns` (e.g. short_burst -> base slice)
                 // on expiry instead of delaying one full slice.
@@ -4822,6 +4847,30 @@ impl Scheduler {
                 // enter_ready_at(). Blocked/stopped and stale-current tasks use
                 // the same fail-closed path.
                 if !Self::current_task_may_consume_tick(&proc) {
+                    if !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                        && proc.eevdf.exec_start_ns != 0
+                    {
+                        let now_mono_ns = kernel_core::time::monotonic_ns();
+                        let residual_ns = proc.eevdf.take_elapsed_ns(now_mono_ns);
+                        if residual_ns > 0 {
+                            let pre_class = dispatch_class(&proc, cpu_id, now_ns);
+                            let outcome = sched_policy::charge_task_exec_budgets(
+                                &mut proc,
+                                cpu_id,
+                                now_ns,
+                                residual_ns,
+                                TICK_NS,
+                            );
+                            if outcome.dl_replenish_ns > 0 {
+                                process::note_dl_replenish_ns(cpu_id, outcome.dl_replenish_ns);
+                            }
+                            if matches!(pre_class, Some(SchedClass::Fair | SchedClass::Idle)) {
+                                proc.refresh_eevdf_weight();
+                                let _ = proc.eevdf.account_fair_exec(residual_ns);
+                            }
+                        }
+                        proc.eevdf.exec_start_ns = 0;
+                    }
                     process::note_cpu_idle_ticks(cpu_id, tick_delta);
                     current_cpu().set_need_resched();
                     return;
@@ -4834,56 +4883,44 @@ impl Scheduler {
                     debt_sys.saturating_add(if !in_user_mode { tick_delta } else { 0 });
                 let accounted_ticks = accounted_user.saturating_add(accounted_sys);
                 let accounted_ns = TICK_NS.saturating_mul(accounted_ticks);
+                let now_mono_ns = kernel_core::time::monotonic_ns();
+                let exec_delta_ns = proc
+                    .eevdf
+                    .take_elapsed_or_fallback(now_mono_ns, accounted_ns);
 
-                // Account per-CPU user/nice/system ticks for `/proc/stat`,
-                // plus per-task CPU time, user/sys split, CPU itimers, and
-                // hierarchical cgroup cpu.max quota (including for SCHED_FIFO).
+                // Tick sampling provides the user/nice/system split for `/proc/stat`,
+                // sys_ticks, and CPU itimers; exact monotonic execution delta charges
+                // cpu_time, cgroup cpuacct/cpu.max, RT bandwidth, and CBS runtime.
                 process::note_cpu_user_ticks(cpu_id, accounted_user, proc.nice > 0);
                 process::note_cpu_system_ticks(cpu_id, accounted_sys);
-                proc.cpu_time = proc.cpu_time.saturating_add(accounted_ticks);
-                proc.sys_ticks = proc
-                    .sys_ticks
-                    .saturating_add(accounted_sys.min(u32::MAX as u64) as u32);
                 proc.thread_group.account_cpu_itimer_tick(
                     proc.tgid,
                     TICK_NS.saturating_mul(accounted_user),
                     TICK_NS.saturating_mul(accounted_sys),
                 );
-                cgroup::account_cpu_time(proc.cgroup_id, accounted_ns);
 
-                let debt_ns = if proc.cpu_quota_debt_cgid == proc.cgroup_id {
-                    proc.cpu_quota_debt_ns
-                } else {
-                    proc.cpu_quota_debt_ns = 0;
-                    0
-                };
-                let mut preempted_by_quota = false;
-                if !proc.needs_exit_progress() {
-                    match cgroup::charge_cpu_quota(
-                        proc.cgroup_id,
-                        accounted_ns.saturating_add(debt_ns),
-                        now_ns,
-                    ) {
-                        cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
-                            proc.cpu_quota_debt_ns = debt_ns.saturating_add(accounted_ns);
-                            proc.cpu_quota_debt_cgid = proc.cgroup_id;
-                            proc.enter_ready_at(now_tick);
-                            current_cpu().set_need_resched();
-                            preempted_by_quota = true;
-                        }
-                        cgroup::CpuQuotaStatus::Throttled(_) => {
-                            proc.cpu_quota_debt_ns = 0;
-                            proc.enter_ready_at(now_tick);
-                            current_cpu().set_need_resched();
-                            preempted_by_quota = true;
-                        }
-                        cgroup::CpuQuotaStatus::Allowed | cgroup::CpuQuotaStatus::Unlimited => {
-                            proc.cpu_quota_debt_ns = 0;
-                        }
-                    }
+                let budget = sched_policy::charge_task_exec_budgets(
+                    &mut proc,
+                    cpu_id,
+                    now_ns,
+                    exec_delta_ns,
+                    TICK_NS,
+                );
+                proc.sys_ticks = proc
+                    .sys_ticks
+                    .saturating_add(accounted_sys.min(u32::MAX as u64) as u32)
+                    .min(proc.cpu_time.min(u32::MAX as u64) as u32);
+
+                let preempted_by_quota = budget.preempted_by_quota;
+                if preempted_by_quota {
+                    proc.enter_ready_at(now_tick);
+                    current_cpu().set_need_resched();
+                }
+                if budget.rt_throttled {
+                    current_cpu().set_need_resched();
                 }
 
-                let running_class = account_rt_tick(&proc, cpu_id, now_ns, accounted_ns);
+                let running_class = budget.running_class;
                 let running_rt_bound: Priority = match running_class {
                     SchedClass::Deadline => 1, // inspect exclusive bucket 0 for earlier-deadline DL peers
                     SchedClass::RealTime => proc.sched_queue_bucket(), // bucket 0 (DL) + 1..bucket (higher RT)
@@ -4894,14 +4931,9 @@ impl Scheduler {
                 // Always charge CBS runtime on `SCHED_DEADLINE` tasks even when
                 // cgroup quota preempted the task on this same tick.
                 if proc.sched_policy == sched_policy::SCHED_DEADLINE {
-                    let (dl_rt, dl_dl, dl_per) =
-                        (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
-                    if proc
-                        .dl
-                        .account_exec(accounted_ns, now_ns, dl_rt, dl_dl, dl_per)
-                    {
-                        if proc.dl.throttled && proc.dl.replenish_ns > 0 {
-                            process::note_dl_replenish_ns(cpu_id, proc.dl.replenish_ns);
+                    if budget.dl_throttled {
+                        if budget.dl_replenish_ns > 0 {
+                            process::note_dl_replenish_ns(cpu_id, budget.dl_replenish_ns);
                         }
                         if proc.state == ProcessState::Running {
                             proc.enter_ready_at(now_tick);
@@ -4924,13 +4956,10 @@ impl Scheduler {
                         }
                         _ => {
                             // EEVDF virtual-runtime fair scheduling (no MLFQ priority decay).
-                            // Use monotonic_ns() elapsed accounting so sub-ms updates in
-                            // `prepare_switch` are never double-charged on the 1 ms tick.
+                            // Uses the exact `exec_delta_ns` already consumed above so sub-ms
+                            // updates in `prepare_switch` are never double-charged on the tick.
                             proc.refresh_eevdf_weight();
-                            let now_mono_ns = kernel_core::time::monotonic_ns();
-                            let slice_expired = proc
-                                .eevdf
-                                .account_elapsed_or_fallback(now_mono_ns, accounted_ns);
+                            let slice_expired = proc.eevdf.account_fair_exec(exec_delta_ns);
                             if slice_expired {
                                 proc.refresh_eevdf_weight();
                                 proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
@@ -5246,6 +5275,25 @@ impl Scheduler {
                         // stack. Keep on_cpu set until a real restore returns
                         // to this CPU's permanently parked no-process frame.
                         assert!(old.on_cpu.load(Ordering::Acquire));
+                        let now_ns = kernel_core::get_ticks().saturating_mul(TICK_NS);
+                        let now_mono_ns = kernel_core::time::monotonic_ns();
+                        let old_delta_ns = old.eevdf.take_elapsed_ns(now_mono_ns);
+                        if old_delta_ns > 0 || old.cpu_quota_debt_ns > 0 {
+                            let outcome = sched_policy::charge_task_exec_budgets(
+                                &mut old,
+                                local_cpu,
+                                now_ns,
+                                old_delta_ns,
+                                TICK_NS,
+                            );
+                            if outcome.rt_throttled {
+                                current_cpu().set_need_resched();
+                            }
+                            if outcome.dl_replenish_ns > 0 {
+                                process::note_dl_replenish_ns(local_cpu, outcome.dl_replenish_ns);
+                            }
+                        }
+                        old.eevdf.exec_start_ns = 0;
                         let bootstrap = bootstrap_context()
                             .target()
                             .expect("terminal idle handoff lacks a saved kernel context");
@@ -5303,6 +5351,30 @@ impl Scheduler {
                     let old_on_cpu = old.on_cpu.load(Ordering::Acquire);
                     let now_tick = kernel_core::get_ticks();
                     let now_ns = now_tick.saturating_mul(TICK_NS);
+                    let now_mono_ns = kernel_core::time::monotonic_ns();
+                    let pre_charge_class = dispatch_class(&old, local_cpu, now_ns);
+                    let old_delta_ns = old.eevdf.take_elapsed_ns(now_mono_ns);
+                    if old_delta_ns > 0 || old.cpu_quota_debt_ns > 0 {
+                        let outcome = sched_policy::charge_task_exec_budgets(
+                            &mut old,
+                            local_cpu,
+                            now_ns,
+                            old_delta_ns,
+                            TICK_NS,
+                        );
+                        if outcome.rt_throttled {
+                            current_cpu().set_need_resched();
+                        }
+                        if outcome.dl_replenish_ns > 0 {
+                            process::note_dl_replenish_ns(local_cpu, outcome.dl_replenish_ns);
+                        }
+                    }
+                    if old_delta_ns > 0
+                        && matches!(pre_charge_class, Some(SchedClass::Fair | SchedClass::Idle))
+                    {
+                        old.refresh_eevdf_weight();
+                        let _ = old.eevdf.account_fair_exec(old_delta_ns);
+                    }
                     let old_class = dispatch_class(&old, local_cpu, now_ns);
                     if old_runnable && !old.is_sched_stopped() && old_on_cpu {
                         let need_affinity_idle = match try_effective_allowed_cpus_state_inner(&old)
@@ -5370,12 +5442,7 @@ impl Scheduler {
                                     old.saved_frame_owner = owner;
                                 }
                                 Self::save_outgoing_tls_and_fpu(old_pid, &mut old);
-                                if matches!(old_class, Some(SchedClass::Fair | SchedClass::Idle)) {
-                                    let _ = old
-                                        .eevdf
-                                        .account_elapsed_ns(kernel_core::time::monotonic_ns());
-                                    old.eevdf.exec_start_ns = 0;
-                                }
+                                old.eevdf.exec_start_ns = 0;
                                 old.enter_ready_at(kernel_core::get_ticks());
                                 if queue.len() > SELECT_VISIT_BUDGET
                                     && disallowed_drain_handoff
@@ -5432,6 +5499,11 @@ impl Scheduler {
                                 });
                             }
                         }
+                    }
+                    if !old_runnable || old.is_sched_stopped() || old.is_sleep_armed() {
+                        // Task is parking in-place (sleep/block/stop); clear exec_start_ns
+                        // so HLT sleep time is never charged as CPU work.
+                        old.eevdf.exec_start_ns = 0;
                     }
                     if old.state == ProcessState::Ready && old_on_cpu {
                         old.enter_running_at(kernel_core::get_ticks());
@@ -5546,10 +5618,49 @@ impl Scheduler {
         let voluntary_yield = origin == kernel_core::ReschedOrigin::VoluntaryYield;
         let mut combined_avg = selection.avg_vruntime;
         let mut combined_idle_avg = selection.idle_avg_vruntime;
-        let old_class = old
+        let mut old_class = old
             .as_ref()
             .and_then(|proc| dispatch_class(proc, local_cpu, now_ns));
         if let Some(old_ref) = old.as_mut() {
+            let old_delta_ns = old_ref.eevdf.take_elapsed_ns(now_mono_ns);
+            if old_delta_ns > 0 || old_ref.cpu_quota_debt_ns > 0 {
+                let outcome = sched_policy::charge_task_exec_budgets(
+                    old_ref,
+                    local_cpu,
+                    now_ns,
+                    old_delta_ns,
+                    TICK_NS,
+                );
+                if outcome.rt_throttled {
+                    current_cpu().set_need_resched();
+                }
+                if outcome.dl_replenish_ns > 0 {
+                    process::note_dl_replenish_ns(local_cpu, outcome.dl_replenish_ns);
+                }
+            }
+            if old_delta_ns > 0
+                && matches!(old_class, Some(SchedClass::Fair | SchedClass::Idle))
+                && !old_ref.eevdf.needs_vruntime_place
+            {
+                // Sub-millisecond EEVDF `update_curr()`: bill `old_ref` for
+                // its exact elapsed execution since `exec_start_ns` before
+                // computing `combined_avg` so waking interactive tasks and
+                // newly forked children become strictly eligible immediately.
+                old_ref.refresh_eevdf_weight();
+                let slice_expired = old_ref.eevdf.account_fair_exec(old_delta_ns);
+                if slice_expired {
+                    old_ref.refresh_eevdf_weight();
+                    old_ref.eevdf.slice_remaining_ns = old_ref.eevdf.slice_ns;
+                    old_ref.eevdf.vdeadline = sched_policy::calc_vdeadline(
+                        old_ref.eevdf.vruntime,
+                        old_ref.eevdf.slice_ns,
+                        old_ref.eevdf.weight,
+                    );
+                }
+                old_ref.time_slice = (old_ref.eevdf.slice_remaining_ns / TICK_NS).max(1) as u32;
+            }
+            old_class = dispatch_class(old_ref, local_cpu, now_ns);
+
             let old_allowed = match try_effective_allowed_cpus_state_inner(old_ref) {
                 EffectiveMaskLookup::Allowed(mask) => Self::cpu_allowed(local_cpu, mask),
                 _ => true,
@@ -5593,32 +5704,15 @@ impl Scheduler {
                     // SAFETY: `queue` lock for `local_cpu` is held.
                     let rq = unsafe { &mut *EEVDF_RQ_STATE[local_cpu].0.get() };
                     old_ref.eevdf.rt_enqueue_seq = rq.alloc_rt_seq();
-                } else if !matches!(class, SchedClass::Deadline | SchedClass::RealTime) {
-                    if old_ref.eevdf.needs_vruntime_place {
-                        let target_avg = if class == SchedClass::Idle {
-                            combined_idle_avg
-                        } else {
-                            combined_avg
-                        };
-                        old_ref.eevdf.place(target_avg, false);
+                } else if !matches!(class, SchedClass::Deadline | SchedClass::RealTime)
+                    && old_ref.eevdf.needs_vruntime_place
+                {
+                    let target_avg = if class == SchedClass::Idle {
+                        combined_idle_avg
                     } else {
-                        // Sub-millisecond EEVDF `update_curr()`: bill `old_ref` for
-                        // its exact elapsed execution since `exec_start_ns` before
-                        // computing `combined_avg` so waking interactive tasks and
-                        // newly forked children become strictly eligible immediately.
-                        let (_, slice_expired) = old_ref.eevdf.account_elapsed_ns(now_mono_ns);
-                        if slice_expired {
-                            old_ref.refresh_eevdf_weight();
-                            old_ref.eevdf.slice_remaining_ns = old_ref.eevdf.slice_ns;
-                            old_ref.eevdf.vdeadline = sched_policy::calc_vdeadline(
-                                old_ref.eevdf.vruntime,
-                                old_ref.eevdf.slice_ns,
-                                old_ref.eevdf.weight,
-                            );
-                        }
-                        old_ref.time_slice =
-                            (old_ref.eevdf.slice_remaining_ns / TICK_NS).max(1) as u32;
-                    }
+                        combined_avg
+                    };
+                    old_ref.eevdf.place(target_avg, false);
                 }
                 if class == SchedClass::Fair {
                     if selection.fair_total_weight > 0 {
@@ -5845,10 +5939,10 @@ impl Scheduler {
                         old.eevdf.rt_enqueue_seq = 0;
                     }
                     SchedClass::Fair | SchedClass::Idle => {
-                        let _ = old.eevdf.account_elapsed_ns(now_mono_ns);
-                        // Linux EEVDF `update_entity_lag()`: compute pre-dequeue
-                        // weighted average INCLUDING `old` before saving lag so
-                        // short interactive tasks do not incur doubled negative lag.
+                        // Exact elapsed execution was already accounted above;
+                        // compute pre-dequeue weighted average INCLUDING `old`
+                        // before saving lag so short interactive tasks do not
+                        // incur doubled negative lag.
                         let target_avg = if class == SchedClass::Idle {
                             combined_idle_avg
                         } else if selection.fair_total_weight > 0 {
@@ -5865,6 +5959,7 @@ impl Scheduler {
                         old.eevdf.save_lag(target_avg);
                     }
                 }
+                old.eevdf.exec_start_ns = 0;
                 if let Some(wake_tick) = old.active_sleep_deadline(now_tick) {
                     process::note_sleep_wake_tick(local_cpu, wake_tick);
                 }
@@ -5900,9 +5995,11 @@ impl Scheduler {
             if next.eevdf.slice_remaining_ns == 0 {
                 next.eevdf.slice_remaining_ns = next.eevdf.slice_ns;
             }
-            next.eevdf.exec_start_ns = now_mono_ns;
             next.time_slice = (next.eevdf.slice_remaining_ns / TICK_NS).max(1) as u32;
         }
+        // Arm the shared per-task execution timestamp for ALL scheduling classes
+        // (DEADLINE, RT, Fair, Idle) so switch-out and tick accounting share one clock.
+        next.eevdf.exec_start_ns = now_mono_ns;
 
         drop(old);
         drop(next);

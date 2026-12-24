@@ -102,10 +102,12 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
             }
             if let Some(pid) = self.pid {
                 let _ = crate::process::with_process_ref(pid, |proc_arc| {
-                    proc_arc
-                        .lock()
-                        .sleep_until_tick
+                    let mut proc = proc_arc.lock();
+                    proc.sleep_until_tick
                         .store(0, core::sync::atomic::Ordering::Release);
+                    if !proc.is_sleep_armed() && proc.eevdf.exec_start_ns == 0 {
+                        proc.eevdf.exec_start_ns = crate::time::monotonic_ns();
+                    }
                 });
             }
         }
@@ -731,10 +733,12 @@ pub(super) fn sys_clock_nanosleep(
             }
             if let Some(pid) = self.pid {
                 let _ = crate::process::with_process_ref(pid, |proc_arc| {
-                    proc_arc
-                        .lock()
-                        .sleep_until_tick
+                    let mut proc = proc_arc.lock();
+                    proc.sleep_until_tick
                         .store(0, core::sync::atomic::Ordering::Release);
+                    if !proc.is_sleep_armed() && proc.eevdf.exec_start_ns == 0 {
+                        proc.eevdf.exec_start_ns = crate::time::monotonic_ns();
+                    }
                 });
             }
         }

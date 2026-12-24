@@ -12527,6 +12527,9 @@ impl Process {
         self.state = ProcessState::Running;
         self.wait_ticks = 0;
         self.wait_age_tick = now_tick;
+        if self.eevdf.exec_start_ns == 0 && !self.is_sleep_armed() {
+            self.eevdf.exec_start_ns = crate::time::monotonic_ns();
+        }
     }
 
     /// Mark a task blocked and exclude the blocked interval.
