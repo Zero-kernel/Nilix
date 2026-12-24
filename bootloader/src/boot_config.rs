@@ -540,6 +540,22 @@ pub fn try_append_cmdline_token(
     Ok(out)
 }
 
+/// Remove any existing `nilix.rollback_from=` token from `cmdline` so omitting
+/// an optional rollback marker never retains a stale generation ID.
+pub fn strip_rollback_marker(cmdline: &str) -> String {
+    let mut out = String::new();
+    for tok in cmdline.split_ascii_whitespace() {
+        if tok.starts_with("nilix.rollback_from=") {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
 /// Apply optional `nilix.pkgs=...` component selection to `base`, failing
 /// closed with `Err` if either `base` or the combined command line exceeds
 /// `limit` bytes (fixes `bootloader-3`).
@@ -711,24 +727,22 @@ pub fn apply_boot_tries_policy_with_limit(
 
     cfg.default_index = kg_idx;
     let rollback_tok = format!("nilix.rollback_from={}", failed_id);
-    if let Ok(updated) = try_append_cmdline_token(
-        &cfg.entries[kg_idx].cmdline,
-        &rollback_tok,
-        max_cmdline_bytes,
-    ) {
-        let default_enabled: Vec<bool> = cfg.components.iter().map(|c| c.default_enabled).collect();
-        if apply_components_to_cmdline_checked(
-            &updated,
-            &cfg.components,
-            &default_enabled,
-            false,
-            max_cmdline_bytes,
-        )
-        .is_ok()
-        {
-            cfg.entries[kg_idx].cmdline = updated;
-        }
-    }
+    let base_without_stale_rb = strip_rollback_marker(&cfg.entries[kg_idx].cmdline);
+    let default_enabled: Vec<bool> = cfg.components.iter().map(|c| c.default_enabled).collect();
+    let updated_ok =
+        try_append_cmdline_token(&base_without_stale_rb, &rollback_tok, max_cmdline_bytes)
+            .ok()
+            .filter(|candidate| {
+                apply_components_to_cmdline_checked(
+                    candidate,
+                    &cfg.components,
+                    &default_enabled,
+                    false,
+                    max_cmdline_bytes,
+                )
+                .is_ok()
+            });
+    cfg.entries[kg_idx].cmdline = updated_ok.unwrap_or(base_without_stale_rb);
     cfg.warning = Some(format!(
         "AUTO-ROLLBACK: {} exhausted tries -> {}",
         failed_id, kg_label
@@ -1068,5 +1082,16 @@ entry Staged Self KG
         assert_eq!(rolled.as_deref(), Some("g0042"));
         assert_eq!(cfg.default_index, 1);
         assert_eq!(cfg.entries[1].cmdline, "console=ttyS0 nilix.pkgs=a");
+
+        // Replacing a shorter stale `nilix.rollback_from=x` with a longer ID that
+        // exceeds the budget must strip the stale marker rather than keeping it.
+        let mut cfg_stale = parse_boot_config(
+            b"schema 2\ndefault longer_gen\nknown_good g0001\nentry New\n    id longer_gen\n    kernel \\k1.elf\n    tries 1\nentry Stable\n    id g0001\n    kernel \\k0.elf\n    cmdline console=ttyS0 nilix.rollback_from=x\n",
+        )
+        .unwrap();
+        let tries_stale = BootTriesState::parse_strict(b"longer_gen 0\n").unwrap();
+        let rolled_stale = apply_boot_tries_policy_with_limit(&mut cfg_stale, &tries_stale, 40);
+        assert_eq!(rolled_stale.as_deref(), Some("longer_gen"));
+        assert_eq!(cfg_stale.entries[1].cmdline, "console=ttyS0");
     }
 }

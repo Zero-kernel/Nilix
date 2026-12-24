@@ -204,6 +204,9 @@ pub struct FramebufferWriter {
     /// True when geometry was validated and recorded, but the physical range
     /// extends above 4 GiB so VRAM writes are deferred until `relocate()`.
     deferred: bool,
+    /// True while `fb_base` points into the low boot identity map rather than
+    /// the high-half direct map or a dedicated high-half MMIO relocation window.
+    uses_low_identity: bool,
     /// Validated framebuffer size in bytes
     /// All pixel writes must stay within this bound
     fb_size: usize,
@@ -264,6 +267,7 @@ impl FramebufferWriter {
             blank_rows: 0,
             initialized: false,
             deferred: false,
+            uses_low_identity: false,
             fb_size: 0,
             cells: [[b' '; MAX_CELL_COLS]; MAX_CELL_ROWS],
             presented: [[b' '; MAX_CELL_COLS]; MAX_CELL_ROWS],
@@ -283,6 +287,7 @@ impl FramebufferWriter {
     pub fn init(&mut self, info: &FramebufferInfo) {
         self.initialized = false;
         self.deferred = false;
+        self.uses_low_identity = false;
 
         // Validate framebuffer base and dimensions with checked arithmetic to
         // prevent null/overflowing stride or size calculations.
@@ -334,11 +339,19 @@ impl FramebufferWriter {
         }
 
         match strategy {
-            EarlyFramebufferAccess::HighHalfDirectMap(va)
-            | EarlyFramebufferAccess::LowIdentityMap(va) => {
+            EarlyFramebufferAccess::HighHalfDirectMap(va) => {
                 self.fb_base = va;
                 self.initialized = true;
                 self.deferred = false;
+                self.uses_low_identity = false;
+                // Clear screen with background color
+                self.clear_screen();
+            }
+            EarlyFramebufferAccess::LowIdentityMap(va) => {
+                self.fb_base = va;
+                self.initialized = true;
+                self.deferred = false;
+                self.uses_low_identity = true;
                 // Clear screen with background color
                 self.clear_screen();
             }
@@ -349,6 +362,7 @@ impl FramebufferWriter {
                 self.fb_base = 0;
                 self.initialized = false;
                 self.deferred = true;
+                self.uses_low_identity = false;
             }
         }
     }
@@ -366,12 +380,13 @@ impl FramebufferWriter {
     }
 
     /// True when the framebuffer console is either deferred (above 4 GiB) or
-    /// currently drawing through the low boot identity map (`fb_base < PHYS_OFFSET`),
-    /// and therefore MUST be relocated to a dedicated high-half MMIO mapping
-    /// before switching to user address spaces.
+    /// currently drawing through the low boot identity map, and therefore MUST
+    /// be relocated to a dedicated high-half MMIO mapping before switching to
+    /// user address spaces. Returns `false` once already on the high-half direct
+    /// map or after `activate_relocated()` succeeds.
     #[inline]
     pub fn needs_relocation(&self) -> bool {
-        self.deferred || (self.initialized && self.fb_base < PHYS_OFFSET)
+        self.deferred || (self.initialized && self.uses_low_identity)
     }
 
     /// Switch an active framebuffer to its high-half MMIO mapping, or activate
@@ -390,11 +405,13 @@ impl FramebufferWriter {
         if self.initialized {
             self.fb_base = virt;
             self.fb_size = self.fb_size.min(mapped_len);
+            self.uses_low_identity = false;
             true
         } else if self.deferred {
             self.fb_base = virt;
             self.fb_size = self.fb_size.min(mapped_len);
             self.deferred = false;
+            self.uses_low_identity = false;
             self.initialized = true;
             self.clear_screen();
             true
@@ -968,6 +985,7 @@ pub fn disable() {
         let mut writer = WRITER.lock();
         writer.initialized = false;
         writer.deferred = false;
+        writer.uses_low_identity = false;
         writer.redraw_pending = false;
         FB_INITIALIZED.store(false, Ordering::Release);
         FB_DEFERRED.store(false, Ordering::Release);
@@ -2115,9 +2133,16 @@ mod tests {
         {
             let mut straddle_writer = Box::new(FramebufferWriter::new());
             straddle_writer.fb_base = 0x3F80_0000;
+            straddle_writer.width = 32;
+            straddle_writer.height = 48;
+            straddle_writer.stride = 32 * 4;
+            straddle_writer.fb_size = 32 * 48 * 4;
             straddle_writer.initialized = true;
+            straddle_writer.uses_low_identity = true;
             assert!(straddle_writer.needs_relocation());
-            straddle_writer.fb_base = 0x1000_0000 + PHYS_OFFSET;
+            // Relocating to the dedicated high-half MMIO window (0xFFFFFFFF64000000,
+            // below PHYS_OFFSET) must clear `needs_relocation()`.
+            assert!(straddle_writer.activate_relocated(0xFFFF_FFFF_6400_0000, 32 * 48 * 4));
             assert!(!straddle_writer.needs_relocation());
         }
 
@@ -2161,6 +2186,7 @@ mod tests {
         assert!(writer.activate_relocated(vram.as_mut_ptr() as u64, fb_bytes));
         assert!(writer.is_initialized());
         assert!(!writer.is_deferred());
+        assert!(!writer.needs_relocation());
         assert!(vram.iter().all(|&p| p == ANSI_PALETTE[BG_INDEX as usize]));
 
         writer.write_string("OK");

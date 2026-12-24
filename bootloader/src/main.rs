@@ -1471,6 +1471,25 @@ fn apply_components_to_cmdline(
     match apply_components_to_cmdline_checked(base, &cfg.components, enabled, force_append, limit) {
         Ok(cmdline) => (cmdline, false),
         Err(_) => {
+            // If an optional auto-rollback marker pushed an imported entry over
+            // the Live medium's expanded component budget, omit the optional
+            // marker so the known-good entry remains bootable.
+            if !force_append
+                && base
+                    .split_ascii_whitespace()
+                    .any(|t| t.starts_with("nilix.rollback_from="))
+            {
+                let without_rb = boot_config::strip_rollback_marker(base);
+                if let Ok(cmdline) = apply_components_to_cmdline_checked(
+                    &without_rb,
+                    &cfg.components,
+                    enabled,
+                    force_append,
+                    limit,
+                ) {
+                    return (cmdline, false);
+                }
+            }
             // Retain the full untruncated command line so EditCmdline never
             // loses trailing tokens (e.g. `profile=secure`) and cannot clear
             // `cmdline_truncated` by saving an unchanged preview.
@@ -2716,10 +2735,11 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         });
 
         // Helper: validate that a fallback candidate's configured cmdline fits
-        // within `max_menu_bytes` without dropping any token; append the
-        // informational rollback marker only if it also fits.
+        // within `max_menu_bytes` without dropping any token; strip any stale
+        // `nilix.rollback_from=` marker and append the new marker only if it fits.
         let build_rollback_cmdline = |base: &str| -> (String, bool) {
-            match clamp_cmdline_tokens_checked(base, max_menu_bytes) {
+            let stripped = boot_config::strip_rollback_marker(base);
+            match clamp_cmdline_tokens_checked(&stripped, max_menu_bytes) {
                 Err(_) => (String::new(), true),
                 Ok(intact_base) => {
                     match try_append_cmdline_token(&intact_base, &rollback_tok, max_menu_bytes) {
@@ -3777,7 +3797,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         let boot_services = system_table.boot_services();
         let mut selected: Option<FramebufferInfo> = None;
         let mut bitmask_fallback: Option<FramebufferInfo> = None;
-        let mut blt_only_dims: Option<(u32, u32)> = None;
+        let mut graphics_mode_dims: Option<(u32, u32)> = None;
 
         if let Ok(handles) = boot_services.find_handles::<GraphicsOutput>() {
             for gop_handle in handles {
@@ -3800,8 +3820,8 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                             "Skipping Blt-only GOP handle ({}x{}, no linear framebuffer)",
                             width, height
                         );
-                        if blt_only_dims.is_none() && width > 0 && height > 0 {
-                            blt_only_dims = Some((width as u32, height as u32));
+                        if graphics_mode_dims.is_none() && width > 0 && height > 0 {
+                            graphics_mode_dims = Some((width as u32, height as u32));
                         }
                         continue;
                     }
@@ -3826,6 +3846,9 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         "Skipping unusable GOP handle ({}x{}, stride={}, base=0x{:x}, size={})",
                         width, height, stride, fb_base, fb_size
                     );
+                    if graphics_mode_dims.is_none() && width > 0 && height > 0 {
+                        graphics_mode_dims = Some((width as u32, height as u32));
+                    }
                     continue;
                 }
 
@@ -3853,9 +3876,9 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             );
             info!("Framebuffer at 0x{:x}, size {} bytes", fb.base, fb.size);
             fb
-        } else if let Some((w, h)) = blt_only_dims {
+        } else if let Some((w, h)) = graphics_mode_dims {
             info!(
-                "Only Blt-only GOP graphics mode ({}x{}) available: booting in serial-only mode without legacy VGA writes",
+                "GOP graphics mode ({}x{}) active without usable linear framebuffer: booting in serial-only mode without legacy VGA writes",
                 w, h
             );
             FramebufferInfo {
