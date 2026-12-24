@@ -5100,7 +5100,7 @@ where
         if opts.exited && has_ptrace_reports {
             let cached_match = {
                 let mut proc = parent.lock();
-                proc.ptrace_exit_reports.iter_mut().find_map(|rep| {
+                let found = proc.ptrace_exit_reports.iter_mut().find_map(|rep| {
                     if rep.claimed {
                         return None;
                     }
@@ -5121,7 +5121,15 @@ where
                     } else {
                         None
                     }
-                })
+                });
+                if found.is_some() {
+                    // Restore Ready and clear waiting_child strictly BEFORE
+                    // `publish(&outcome)` copies to user memory (which can fault
+                    // and reschedule under memory pressure or CoW/demand-ELF).
+                    proc.waiting_child = None;
+                    proc.enter_ready_at(crate::get_ticks());
+                }
+                found
             };
             if let Some(rep) = cached_match {
                 let event = if rep.term_sig != 0 {
@@ -5144,8 +5152,8 @@ where
                     },
                 };
                 if let Err(e) = publish(&outcome) {
-                    let mut proc = parent.lock();
                     if !nowait {
+                        let mut proc = parent.lock();
                         if let Some(slot) = proc.ptrace_exit_reports.iter_mut().find(|r| {
                             r.claimed
                                 && r.global_pid == rep.global_pid
@@ -5154,30 +5162,24 @@ where
                             slot.claimed = false;
                         }
                     }
-                    proc.enter_ready_at(crate::get_ticks());
-                    proc.waiting_child = None;
                     return Err(e);
                 }
                 let mut released = false;
-                {
+                if !nowait {
                     let mut proc = parent.lock();
-                    if !nowait {
-                        if let Some(pos) = proc.ptrace_exit_reports.iter().position(|r| {
-                            r.claimed
-                                && r.global_pid == rep.global_pid
-                                && r.tracee_generation == rep.tracee_generation
-                        }) {
-                            if proc.ptrace_attached_count > 0 {
-                                proc.ptrace_exit_reports.remove_retaining_capacity(pos);
-                            } else {
-                                proc.ptrace_exit_reports.remove(pos);
-                            }
-                            crate::process::dec_active_ptrace_count();
-                            released = true;
+                    if let Some(pos) = proc.ptrace_exit_reports.iter().position(|r| {
+                        r.claimed
+                            && r.global_pid == rep.global_pid
+                            && r.tracee_generation == rep.tracee_generation
+                    }) {
+                        if proc.ptrace_attached_count > 0 {
+                            proc.ptrace_exit_reports.remove_retaining_capacity(pos);
+                        } else {
+                            proc.ptrace_exit_reports.remove(pos);
                         }
+                        crate::process::dec_active_ptrace_count();
+                        released = true;
                     }
-                    proc.waiting_child = None;
-                    proc.enter_ready_at(crate::get_ticks());
                 }
                 if released {
                     crate::process::release_ptrace_exit_reservation(
@@ -5505,6 +5507,15 @@ where
             rusage,
         )) = reported_child
         {
+            // Restore Ready and clear waiting_child strictly BEFORE calling
+            // `publish(&outcome)` (which runs `copy_to_user` and may fault and
+            // reschedule under memory pressure or demand-paged buffers).
+            {
+                let mut proc = parent.lock();
+                proc.waiting_child = None;
+                proc.enter_ready_at(crate::get_ticks());
+            }
+
             let rusage = if matches!(
                 event,
                 WaitEventKind::Stopped(_)
@@ -5553,14 +5564,8 @@ where
                                 }
                             }
                         }
-                        let mut proc = parent.lock();
-                        proc.enter_ready_at(crate::get_ticks());
-                        proc.waiting_child = None;
                         return Err(e);
                     }
-                    let mut proc = parent.lock();
-                    proc.waiting_child = None;
-                    proc.enter_ready_at(crate::get_ticks());
                     return Ok(Some(outcome));
                 }
                 WaitEventKind::PtraceEvent {
@@ -5585,14 +5590,8 @@ where
                                 }
                             }
                         }
-                        let mut proc = parent.lock();
-                        proc.enter_ready_at(crate::get_ticks());
-                        proc.waiting_child = None;
                         return Err(e);
                     }
-                    let mut proc = parent.lock();
-                    proc.waiting_child = None;
-                    proc.enter_ready_at(crate::get_ticks());
                     return Ok(Some(outcome));
                 }
                 WaitEventKind::Continued => {
@@ -5612,14 +5611,8 @@ where
                                 }
                             }
                         }
-                        let mut proc = parent.lock();
-                        proc.enter_ready_at(crate::get_ticks());
-                        proc.waiting_child = None;
                         return Err(e);
                     }
-                    let mut proc = parent.lock();
-                    proc.waiting_child = None;
-                    proc.enter_ready_at(crate::get_ticks());
                     return Ok(Some(outcome));
                 }
                 WaitEventKind::Exited(_) | WaitEventKind::Signaled { .. } => {
@@ -5632,34 +5625,23 @@ where
                     // waiter claims the zombie. A loser rescans once the winner's reap
                     // has removed the child.
                     if !nowait && !crate::process::claim_wait_reap(child_pid) {
-                        {
-                            let mut proc = parent.lock();
-                            proc.enter_ready_at(crate::get_ticks());
-                            proc.waiting_child = None;
-                        }
                         crate::force_reschedule();
                         continue;
                     }
 
-                    // Report to the caller before committing the reap. A failure here
-                    // must restore Ready and leave the zombie reapable, matching Linux
-                    // EFAULT semantics for a bad status/siginfo pointer.
+                    // Report to the caller before committing the reap. Parent is
+                    // already Ready with `waiting_child == None`; a failure here
+                    // leaves the zombie reapable, matching Linux EFAULT semantics.
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
                             crate::process::release_wait_reap(child_pid);
                         }
-                        let mut proc = parent.lock();
-                        proc.enter_ready_at(crate::get_ticks());
-                        proc.waiting_child = None;
                         return Err(e);
                     }
 
                     if nowait {
                         // WNOWAIT: leave the child linked and un-cleaned so a later
-                        // wait can reap it. Only the parent's own wait state is undone.
-                        let mut proc = parent.lock();
-                        proc.waiting_child = None;
-                        proc.enter_ready_at(crate::get_ticks());
+                        // wait can reap it.
                         return Ok(Some(outcome));
                     }
 
@@ -5671,8 +5653,6 @@ where
                             outcome.rusage.maxrss_kb,
                         );
                         proc.remove_child(child_pid);
-                        proc.waiting_child = None;
-                        proc.enter_ready_at(crate::get_ticks());
                     }
 
                     // 清理僵尸进程资源
@@ -9732,5 +9712,309 @@ mod waitid_oracle_tests {
         assert_eq!((ru.ru_utime_sec, ru.ru_utime_usec), (3, 0));
         assert_eq!((ru.ru_stime_sec, ru.ru_stime_usec), (0, 500_000));
         assert_eq!(ru.ru_maxrss, 8192);
+    }
+
+    #[test]
+    fn wait_reap_core_restores_ready_before_publish_for_all_events() {
+        mm::publish_heap_budgets();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        let (parent_pid, child_pid, parent, child) = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let base = (4096..6144)
+                .step_by(2)
+                .find(|base| (*base..*base + 2).all(|p| table.get(p).is_none_or(Option::is_none)))
+                .expect("unused wait-publish fixture slots");
+            let parent = crate::process::Process::try_new_pcb(
+                base,
+                0,
+                crate::process::ProcessNameSnapshot::from_parts("wait-pub-p", ""),
+                120,
+            )
+            .expect("parent pcb");
+            let child = crate::process::Process::try_new_pcb(
+                base + 1,
+                base,
+                crate::process::ProcessNameSnapshot::from_parts("wait-pub-c", ""),
+                120,
+            )
+            .expect("child pcb");
+            {
+                let root_ns = crate::pid_namespace::ROOT_PID_NAMESPACE.clone();
+                let mut p = parent.lock();
+                p.pid_ns_chain.try_reserve(1).unwrap();
+                p.pid_ns_chain
+                    .push_reserved(crate::pid_namespace::PidNamespaceMembership {
+                        ns: root_ns.clone(),
+                        pid: base,
+                    })
+                    .unwrap();
+                p.children.try_reserve_exact(1).unwrap();
+                p.children.push_reserved(base + 1).unwrap();
+                p.enter_running_at(0);
+                drop(p);
+                let mut c = child.lock();
+                c.pid_ns_chain.try_reserve(1).unwrap();
+                c.pid_ns_chain
+                    .push_reserved(crate::pid_namespace::PidNamespaceMembership {
+                        ns: root_ns,
+                        pid: base + 1,
+                    })
+                    .unwrap();
+            }
+            if table.len() < base + 2 {
+                let missing = base + 2 - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() < base + 2 {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            table[base] = Some(parent.clone());
+            table[base + 1] = Some(child.clone());
+            (base, base + 1, parent, child)
+        };
+
+        struct Cleanup {
+            prev_pid: Option<ProcessId>,
+            parent_pid: ProcessId,
+            child_pid: ProcessId,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev_pid);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                if let Some(slot) = table.get_mut(self.parent_pid) {
+                    *slot = None;
+                }
+                if let Some(slot) = table.get_mut(self.child_pid) {
+                    *slot = None;
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            prev_pid: current_pid(),
+            parent_pid,
+            child_pid,
+        };
+        crate::process::set_current_pid(Some(parent_pid));
+
+        let assert_not_blocked_in_publish = |parent_arc: &ProcessArc| {
+            let p = parent_arc.lock();
+            assert_ne!(
+                p.state,
+                ProcessState::Blocked,
+                "parent must not be Blocked while publish() copies to userspace"
+            );
+            assert_eq!(
+                p.waiting_child, None,
+                "waiting_child must be cleared before publish() runs"
+            );
+        };
+
+        // 1. Exit event (WaitEventKind::Exited)
+        {
+            let mut c = child.lock();
+            c.state = ProcessState::Zombie;
+            c.exit_code = Some(42);
+            c.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+        let mut saw_exit = false;
+        let out = wait_reap_core_opts(
+            WaitTarget::Any,
+            WaitOptions {
+                exited: true,
+                stopped: false,
+                continued: false,
+                nohang: false,
+                nowait: true,
+                clone_filter: WaitCloneFilter::All,
+                no_thread: false,
+            },
+            |outcome| {
+                assert_not_blocked_in_publish(&parent);
+                assert_eq!(outcome.event, WaitEventKind::Exited(42));
+                saw_exit = true;
+                Ok(())
+            },
+            Some(parent.clone()),
+        )
+        .expect("exit wait")
+        .expect("exit outcome");
+        assert!(saw_exit);
+        assert_eq!(out.global_pid, child_pid);
+
+        // EFAULT from publish() must also leave parent Ready with waiting_child == None.
+        let err = wait_reap_core_opts(
+            WaitTarget::Any,
+            WaitOptions {
+                exited: true,
+                stopped: false,
+                continued: false,
+                nohang: false,
+                nowait: true,
+                clone_filter: WaitCloneFilter::All,
+                no_thread: false,
+            },
+            |_outcome| {
+                assert_not_blocked_in_publish(&parent);
+                Err(SyscallError::EFAULT)
+            },
+            Some(parent.clone()),
+        );
+        assert_eq!(err.err(), Some(SyscallError::EFAULT));
+        assert_not_blocked_in_publish(&parent);
+
+        // 2. Stopped event (WaitEventKind::Stopped)
+        {
+            let mut c = child.lock();
+            c.state = ProcessState::Stopped;
+            c.exit_code = None;
+            c.thread_group
+                .record_stop_event(crate::signal::Signal::SIGSTOP.as_u8());
+        }
+        let mut saw_stop = false;
+        let _ = wait_reap_core_opts(
+            WaitTarget::Any,
+            WaitOptions {
+                exited: false,
+                stopped: true,
+                continued: false,
+                nohang: false,
+                nowait: true,
+                clone_filter: WaitCloneFilter::All,
+                no_thread: false,
+            },
+            |outcome| {
+                assert_not_blocked_in_publish(&parent);
+                assert_eq!(
+                    outcome.event,
+                    WaitEventKind::Stopped(crate::signal::Signal::SIGSTOP.as_u8())
+                );
+                saw_stop = true;
+                Ok(())
+            },
+            Some(parent.clone()),
+        )
+        .expect("stop wait")
+        .expect("stop outcome");
+        assert!(saw_stop);
+
+        // 3. Continued event (WaitEventKind::Continued)
+        {
+            let mut c = child.lock();
+            c.state = ProcessState::Ready;
+            c.thread_group.record_continue_event();
+        }
+        let mut saw_cont = false;
+        let _ = wait_reap_core_opts(
+            WaitTarget::Any,
+            WaitOptions {
+                exited: false,
+                stopped: false,
+                continued: true,
+                nohang: false,
+                nowait: true,
+                clone_filter: WaitCloneFilter::All,
+                no_thread: false,
+            },
+            |outcome| {
+                assert_not_blocked_in_publish(&parent);
+                assert_eq!(outcome.event, WaitEventKind::Continued);
+                saw_cont = true;
+                Ok(())
+            },
+            Some(parent.clone()),
+        )
+        .expect("continue wait")
+        .expect("continue outcome");
+        assert!(saw_cont);
+
+        // 4. PtraceEvent (WaitEventKind::PtraceEvent)
+        let parent_gen = parent.lock().generation;
+        {
+            let mut c = child.lock();
+            c.state = ProcessState::Stopped;
+            c.tracer_pid = Some(parent_pid);
+            c.tracer_generation = parent_gen;
+            c.ptrace_stopped = true;
+            c.ptrace_stop_pending = true;
+            c.ptrace_stop_sig = crate::signal::Signal::SIGTRAP.as_u8();
+            c.ptrace_stop_event_code = 1;
+        }
+        let mut saw_ptrace_ev = false;
+        let _ = wait_reap_core_opts(
+            WaitTarget::Any,
+            WaitOptions {
+                exited: false,
+                stopped: true,
+                continued: false,
+                nohang: false,
+                nowait: true,
+                clone_filter: WaitCloneFilter::All,
+                no_thread: false,
+            },
+            |outcome| {
+                assert_not_blocked_in_publish(&parent);
+                assert_eq!(
+                    outcome.event,
+                    WaitEventKind::PtraceEvent {
+                        sig: crate::signal::Signal::SIGTRAP.as_u8(),
+                        event: 1,
+                    }
+                );
+                saw_ptrace_ev = true;
+                Ok(())
+            },
+            Some(parent.clone()),
+        )
+        .expect("ptrace event wait")
+        .expect("ptrace event outcome");
+        assert!(saw_ptrace_ev);
+
+        // 5. Cached ptrace exit report
+        {
+            let mut p = parent.lock();
+            p.ptrace_exit_reports.try_reserve(1).unwrap();
+            p.ptrace_exit_reports
+                .try_push(crate::process::PtraceExitReport {
+                    global_pid: child_pid,
+                    tracee_generation: child.lock().generation,
+                    view_pid: child_pid,
+                    pgid: parent_pid,
+                    exit_code: 7,
+                    term_sig: 0,
+                    core_dumped: false,
+                    host_uid: Some(0),
+                    user_ticks: 1,
+                    sys_ticks: 0,
+                    maxrss_kb: 0,
+                    claimed: false,
+                })
+                .unwrap();
+        }
+        let mut saw_cached = false;
+        let _ = wait_reap_core_opts(
+            WaitTarget::Any,
+            WaitOptions {
+                exited: true,
+                stopped: false,
+                continued: false,
+                nohang: false,
+                nowait: true,
+                clone_filter: WaitCloneFilter::All,
+                no_thread: false,
+            },
+            |outcome| {
+                assert_not_blocked_in_publish(&parent);
+                assert_eq!(outcome.event, WaitEventKind::Exited(7));
+                saw_cached = true;
+                Ok(())
+            },
+            Some(parent.clone()),
+        )
+        .expect("cached ptrace exit wait")
+        .expect("cached ptrace exit outcome");
+        assert!(saw_cached);
     }
 }
