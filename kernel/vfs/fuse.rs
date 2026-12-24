@@ -3,6 +3,7 @@
 //! Bridges Nilix VFS [`FileSystem`] and [`Inode`] traits to a userspace FUSE
 //! daemon over [`kernel_core::fuse_channel::FuseChannel`] (`/dev/fuse`).
 
+use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
@@ -463,11 +464,13 @@ impl FuseFs {
         if inode.fs_id() != self.fs_id {
             return Err(FsError::CrossDev);
         }
-        let fuse_ino = inode
-            .as_any()
-            .downcast_ref::<FuseInode>()
-            .ok_or(FsError::Invalid)?;
-        Ok(fuse_ino.nodeid)
+        if let Some(fuse_ino) = inode.as_any().downcast_ref::<FuseInode>() {
+            return Ok(fuse_ino.nodeid);
+        }
+        if let Some(open_dir) = inode.as_any().downcast_ref::<FuseOpenDirInode>() {
+            return Ok(open_dir.inode.nodeid);
+        }
+        Err(FsError::Invalid)
     }
 
     fn make_cstr_payload(prefix: &[u8], name: &str) -> Result<Vec<u8>, FsError> {
@@ -966,6 +969,264 @@ impl Drop for FuseInode {
     }
 }
 
+struct CachedFuseDirent {
+    start_offset: usize,
+    next_offset: usize,
+    ino: u64,
+    file_type: FileType,
+    name: String,
+}
+
+struct FuseDirReadCache {
+    entries: Vec<CachedFuseDirent>,
+    cursor: usize,
+    eof_offset: Option<usize>,
+}
+
+impl FuseDirReadCache {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            cursor: 0,
+            eof_offset: None,
+        }
+    }
+
+    fn lookup(&mut self, offset: usize) -> Option<Result<Option<(usize, DirEntry)>, FsError>> {
+        if let Some(entry) = self.entries.get(self.cursor) {
+            if entry.start_offset == offset {
+                let next = entry.next_offset;
+                let ino = entry.ino;
+                let file_type = entry.file_type;
+                let name = match try_dirent_name(&entry.name) {
+                    Ok(n) => n,
+                    Err(e) => return Some(Err(e)),
+                };
+                self.cursor += 1;
+                return Some(Ok(Some((
+                    next,
+                    DirEntry {
+                        name,
+                        ino,
+                        file_type,
+                    },
+                ))));
+            }
+        }
+        // Handle partial-buffer retries / rewinding within the cached 4 KiB batch.
+        if let Some((idx, entry)) = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.start_offset == offset)
+        {
+            let next = entry.next_offset;
+            let ino = entry.ino;
+            let file_type = entry.file_type;
+            let name = match try_dirent_name(&entry.name) {
+                Ok(n) => n,
+                Err(e) => return Some(Err(e)),
+            };
+            self.cursor = idx + 1;
+            return Some(Ok(Some((
+                next,
+                DirEntry {
+                    name,
+                    ino,
+                    file_type,
+                },
+            ))));
+        }
+        if self.eof_offset == Some(offset) {
+            return Some(Ok(None));
+        }
+        None
+    }
+}
+
+/// Decode all `struct fuse_dirent` records in a `FUSE_READDIR` reply buffer.
+/// Accepts any valid non-zero, non-repeating opaque FUSE cookie (including
+/// decreasing hash cookies) and rejects names containing `'/'` or NUL.
+fn parse_fuse_dirent_batch(
+    start_offset: usize,
+    reply: &[u8],
+) -> Result<Vec<CachedFuseDirent>, FsError> {
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    let mut cur_offset = start_offset;
+    while pos < reply.len() {
+        let remaining = reply.len() - pos;
+        if remaining < FUSE_DIRENT_HEADER_LEN {
+            if entries.is_empty() {
+                return Err(FsError::Io);
+            }
+            break;
+        }
+        let rec = &reply[pos..];
+        let ino = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+        let next_off = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        let namelen = u32::from_le_bytes(rec[16..20].try_into().unwrap()) as usize;
+        let dtype = u32::from_le_bytes(rec[20..24].try_into().unwrap());
+        if namelen == 0
+            || namelen > MAX_DIRENT_NAME_LEN
+            || FUSE_DIRENT_HEADER_LEN
+                .checked_add(namelen)
+                .is_none_or(|end| end > remaining)
+        {
+            return Err(FsError::Io);
+        }
+        let name_bytes = &rec[FUSE_DIRENT_HEADER_LEN..FUSE_DIRENT_HEADER_LEN + namelen];
+        if name_bytes.contains(&0) || name_bytes.contains(&b'/') {
+            return Err(FsError::Io);
+        }
+        let name_str = core::str::from_utf8(name_bytes).map_err(|_| FsError::Io)?;
+        let name = try_dirent_name(name_str)?;
+
+        let next = usize::try_from(next_off).map_err(|_| FsError::Io)?;
+        if next == 0 || next == cur_offset {
+            return Err(FsError::Io);
+        }
+
+        entries.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        // lint-fallible: PREALLOCATED(try_reserve(1) directly above)
+        entries.push(CachedFuseDirent {
+            start_offset: cur_offset,
+            next_offset: next,
+            ino,
+            file_type: file_type_from_dt(dtype),
+            name,
+        });
+
+        let padded = (FUSE_DIRENT_HEADER_LEN + namelen + 7) & !7;
+        pos = pos.saturating_add(padded.min(remaining));
+        cur_offset = next;
+    }
+    Ok(entries)
+}
+
+/// Per-open FUSE directory wrapper retaining the opened directory `fh` and a
+/// 4 KiB decoded `FUSE_READDIR` batch cache so listing N entries issues a
+/// single `FUSE_OPENDIR`, ~`bytes / 4096` `FUSE_READDIR` requests, and a
+/// single `FUSE_RELEASEDIR` (emitted when `FuseOpenFileState` drops).
+struct FuseOpenDirInode {
+    inode: Arc<FuseInode>,
+    fh: u64,
+    dir_cache: Mutex<FuseDirReadCache>,
+}
+
+impl FuseOpenDirInode {
+    fn readdir_cached(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        if let Some(hit) = self.dir_cache.lock().lookup(offset) {
+            return hit;
+        }
+        let fs = self.inode.fs.upgrade().ok_or(FsError::Io)?;
+        let mut req = [0u8; 40];
+        req[0..8].copy_from_slice(&self.fh.to_le_bytes());
+        req[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
+        req[16..20].copy_from_slice(&(4096u32).to_le_bytes());
+        let reply = fs.call_daemon(FUSE_READDIR, self.inode.nodeid, &req)?;
+        if reply.is_empty() {
+            let mut cache = self.dir_cache.lock();
+            cache.entries.clear();
+            cache.cursor = 0;
+            cache.eof_offset = Some(offset);
+            return Ok(None);
+        }
+        let batch = parse_fuse_dirent_batch(offset, &reply)?;
+        if batch.is_empty() {
+            let mut cache = self.dir_cache.lock();
+            cache.entries.clear();
+            cache.cursor = 0;
+            cache.eof_offset = Some(offset);
+            return Ok(None);
+        }
+        let first_next = batch[0].next_offset;
+        let first_ino = batch[0].ino;
+        let first_type = batch[0].file_type;
+        let first_name = try_dirent_name(&batch[0].name)?;
+        {
+            let mut cache = self.dir_cache.lock();
+            cache.entries = batch;
+            cache.cursor = 1;
+            cache.eof_offset = None;
+        }
+        Ok(Some((
+            first_next,
+            DirEntry {
+                name: first_name,
+                ino: first_ino,
+                file_type: first_type,
+            },
+        )))
+    }
+}
+
+impl Inode for FuseOpenDirInode {
+    fn ino(&self) -> u64 {
+        self.inode.nodeid
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.inode.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn is_file(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        false
+    }
+
+    fn is_fsync_eligible(&self) -> bool {
+        true
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        self.inode.stat()
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        self.inode.clone().open(flags, prepared)
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        self.readdir_cached(offset)
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::IsDir)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::IsDir)
+    }
+
+    fn setattr(&self, attr: &SetAttr, context: &MutationContext<'_>) -> Result<(), FsError> {
+        self.inode.setattr(attr, context)
+    }
+
+    fn flush_buffered(&self) -> Result<(), FsError> {
+        self.inode.fsync_with_fh(self.fh)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 impl FuseInode {
     fn read_at_with_fh(&self, fh: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         if self.is_dir() {
@@ -1117,7 +1378,7 @@ impl FuseInode {
         let name = try_dirent_name(name_str)?;
 
         let next = usize::try_from(next_off).map_err(|_| FsError::Io)?;
-        if next <= offset {
+        if next == 0 || next == offset {
             return Err(FsError::Io);
         }
         Ok(Some((
@@ -1227,7 +1488,16 @@ impl Inode for FuseInode {
             flags.0,
             is_dir,
         );
-        let inode: Arc<dyn Inode> = self;
+        let inode: Arc<dyn Inode> = if is_dir {
+            Arc::try_new(FuseOpenDirInode {
+                inode: self,
+                fh,
+                dir_cache: Mutex::new(FuseDirReadCache::new()),
+            })
+            .map_err(|_| FsError::NoMem)?
+        } else {
+            self
+        };
         prepared.finalize_fuse_file(inode, flags, !is_dir, open_state)
     }
 
@@ -1371,15 +1641,18 @@ pub(crate) fn fuse_inode_append_write_fh(
 
 /// Dispatch `fsync` with an explicit FUSE `fh` from a [`FileHandle`].
 pub(crate) fn fuse_inode_fsync_fh(inode: &dyn Inode, fh: u64) -> Option<Result<(), FsError>> {
+    if let Some(fi) = inode.as_any().downcast_ref::<FuseInode>() {
+        return Some(fi.fsync_with_fh(fh));
+    }
     inode
         .as_any()
-        .downcast_ref::<FuseInode>()
-        .map(|fi| fi.fsync_with_fh(fh))
+        .downcast_ref::<FuseOpenDirInode>()
+        .map(|od| od.inode.fsync_with_fh(fh))
 }
 
 /// True if `inode` belongs to a userspace-blocking [`FuseFs`].
 pub(crate) fn is_fuse_inode(inode: &dyn Inode) -> bool {
-    inode.as_any().is::<FuseInode>()
+    inode.as_any().is::<FuseInode>() || inode.as_any().is::<FuseOpenDirInode>()
 }
 
 /// Handle `/dev/fuse` ioctls (`FUSE_DEV_IOC_CLONE`).
@@ -1611,5 +1884,169 @@ mod tests {
             parse_fuse_attr(7, 42, &bad_attr),
             Err(FsError::Io)
         ));
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying batched FUSE readdir)
+    fn test_fuse_open_dir_batches_1000_entries_single_opendir_releasedir() {
+        extern crate std;
+        use core::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Arc as StdArc;
+
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        const TOTAL: usize = 1000;
+        const DIR_FH: u64 = 0x55AA_1234;
+
+        let dev = FuseDevEndpoint::open_new().expect("open /dev/fuse");
+        let ch = dev.channel();
+        let fs = FuseFs::mount(ch, FuseMountOptions::default()).expect("mount fuse");
+
+        let opendir_cnt = StdArc::new(AtomicUsize::new(0));
+        let readdir_cnt = StdArc::new(AtomicUsize::new(0));
+        let releasedir_cnt = StdArc::new(AtomicUsize::new(0));
+        let stop = StdArc::new(AtomicBool::new(false));
+
+        let d_open = opendir_cnt.clone();
+        let d_read = readdir_cnt.clone();
+        let d_rel = releasedir_cnt.clone();
+        let d_stop = stop.clone();
+
+        // Non-monotonic non-zero cookie mapping to verify FUSE accepts decreasing opaque cookies.
+        let cookie_for_index = |idx: usize| -> u64 { (((idx + 1) as u64) ^ 0xFF) + 1 };
+        let index_for_offset = |off: u64| -> usize {
+            if off == 0 {
+                0
+            } else {
+                ((off - 1) ^ 0xFF) as usize
+            }
+        };
+
+        let daemon = std::thread::spawn(move || {
+            let mut req_buf = alloc::vec![0u8; 4096];
+            loop {
+                match dev.read(&mut req_buf, true) {
+                    Ok(n) if n >= FUSE_IN_HEADER_LEN => {
+                        let opcode = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
+                        let unique = u64::from_le_bytes(req_buf[8..16].try_into().unwrap());
+                        let body = &req_buf[FUSE_IN_HEADER_LEN..n];
+                        match opcode {
+                            FUSE_INIT => {
+                                let mut init_out = [0u8; 64];
+                                init_out[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+                                init_out[4..8]
+                                    .copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+                                init_out[8..12].copy_from_slice(&(65536u32).to_le_bytes());
+                                init_out[20..24].copy_from_slice(&(32768u32).to_le_bytes());
+                                let reply = make_test_reply(unique, 0, &init_out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_OPENDIR => {
+                                // lint-fetch-add: allow (test opendir counter)
+                                d_open.fetch_add(1, Ordering::SeqCst);
+                                let mut out = [0u8; 16];
+                                out[0..8].copy_from_slice(&DIR_FH.to_le_bytes());
+                                let reply = make_test_reply(unique, 0, &out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_READDIR => {
+                                // lint-fetch-add: allow (test readdir counter)
+                                d_read.fetch_add(1, Ordering::SeqCst);
+                                let fh = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                                assert_eq!(fh, DIR_FH);
+                                let off = u64::from_le_bytes(body[8..16].try_into().unwrap());
+                                let max_sz =
+                                    u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
+                                let mut payload = Vec::new();
+                                let mut idx = index_for_offset(off);
+                                while idx < TOTAL {
+                                    let name = std::format!("entry_{:04}", idx);
+                                    let rec_len = (FUSE_DIRENT_HEADER_LEN + name.len() + 7) & !7;
+                                    if payload.len() + rec_len > max_sz {
+                                        break;
+                                    }
+                                    let start = payload.len();
+                                    payload.resize(start + rec_len, 0);
+                                    let ino = (1000 + idx) as u64;
+                                    let next = cookie_for_index(idx);
+                                    payload[start..start + 8].copy_from_slice(&ino.to_le_bytes());
+                                    payload[start + 8..start + 16]
+                                        .copy_from_slice(&next.to_le_bytes());
+                                    payload[start + 16..start + 20]
+                                        .copy_from_slice(&(name.len() as u32).to_le_bytes());
+                                    payload[start + 20..start + 24]
+                                        .copy_from_slice(&8u32.to_le_bytes()); // DT_REG
+                                    payload[start + 24..start + 24 + name.len()]
+                                        .copy_from_slice(name.as_bytes());
+                                    idx += 1;
+                                }
+                                let reply = make_test_reply(unique, 0, &payload);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_RELEASEDIR => {
+                                // lint-fetch-add: allow (test releasedir counter)
+                                d_rel.fetch_add(1, Ordering::SeqCst);
+                            }
+                            _ => {
+                                let reply = make_test_reply(unique, 0, &[]);
+                                let _ = dev.write(&reply);
+                            }
+                        }
+                    }
+                    _ => {
+                        if d_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        });
+
+        let root = fs.root_inode();
+        let prepared = PreparedFileHandle::try_new()
+            .expect("prepared handle")
+            .bind_filesystem(fs.clone());
+        let fd = root
+            .open(OpenFlags(OpenFlags::O_RDONLY), prepared)
+            .expect("open fuse root dir");
+        let fh = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("FileHandle");
+        let open_dir = fh.inode();
+
+        let mut names = Vec::new();
+        let mut off = 0usize;
+        while let Some((next, ent)) = open_dir.readdir(off).expect("fuse readdir") {
+            names.push(ent.name);
+            off = next;
+        }
+        assert_eq!(names.len(), TOTAL);
+        assert_eq!(names[0], "entry_0000");
+        assert_eq!(names[TOTAL - 1], "entry_0999");
+
+        drop(fd);
+        // Allow async FUSE_RELEASEDIR to be read by daemon thread.
+        for _ in 0..2000 {
+            if releasedir_cnt.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        drop(fs);
+        daemon.join().expect("daemon join");
+
+        assert_eq!(opendir_cnt.load(Ordering::SeqCst), 1);
+        assert_eq!(releasedir_cnt.load(Ordering::SeqCst), 1);
+        let rcnt = readdir_cnt.load(Ordering::SeqCst);
+        // 1,000 * 40 bytes = 40,000 bytes -> ~10 full 4 KiB batches + 1 EOF = 11.
+        assert!(
+            rcnt <= 12,
+            "expected ~11 FUSE_READDIR batches for 1,000 entries, got {}",
+            rcnt
+        );
     }
 }
