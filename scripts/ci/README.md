@@ -164,8 +164,10 @@ Hosted Debug and Release on PRs compare with the exact event base SHA; pushes
 compare with the previous revision. The base is checked out in a temporary
 worktree, and its own suite definitions are used to compile/list tests without
 running them. This works with the legacy count-pinned script during migration.
-The baseline requires additional compilation, but its private build directory
-is discarded. The existing workflow uploads the per-suite lists, JSON verdicts,
+The baseline requires additional compilation but reuses common dependency
+artifacts across its suites in one private Cargo target directory, discarded
+before any candidate build. Candidate suites remain isolated. The final gate
+also requires the declared, executed and reported suite sets to agree exactly. The existing workflow uploads the per-suite lists, JSON verdicts,
 `hosted-inventory.json`, `hosted-baseline.json` and the unchanged
 `hosted-summary.tsv` with its other Hosted artifacts.
 

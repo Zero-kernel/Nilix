@@ -41,6 +41,9 @@ class InventoryTests(unittest.TestCase):
                'run_standalone_rust_suite census 3 0 kernel tests/census.rs\n')
         new = old.replace('45 17 ', '').replace('3 0 ', '')
         self.assertEqual(inventory.suite_specs(old), inventory.suite_specs(new))
+        self.assertEqual(inventory.suite_specs(new), inventory.suite_specs(
+            new.replace('run_suite ', '    run_suite\t').replace(
+                'run_standalone_rust_suite ', '\trun_standalone_rust_suite\t')))
         kind, args = inventory.suite_specs(new)['ipc']
         self.assertEqual(kind, 'run_suite')
         self.assertEqual(inventory.split_cargo(args)[1], ['robust_', 'futex_'])
@@ -154,6 +157,39 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(observed['revision'], base)
             self.assertEqual(observed['profile'], 'release')
             self.assertEqual(json.loads((logs / 'hosted-baseline.json').read_text()), observed)
+
+    def test_declared_executed_and_reported_suite_sets_must_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp)
+            (logs / 'a.inventory.json').write_text(json.dumps(
+                {**record(['safe', 'unsafe'], ['safe']), 'passed': ['safe']}))
+            summary = logs / 'hosted-summary.tsv'
+            summary.write_text('a\t1\t1\n')
+            self.assertEqual(set(inventory.read_current_inventory(logs, {'a': ()})), {'a'})
+            for wrong in ('a\t1\t1\na\t1\t1\n', 'a\t1\t0\n', '', 'b\t1\t1\n'):
+                summary.write_text(wrong)
+                with self.subTest(wrong=wrong), self.assertRaises(inventory.InventoryError):
+                    inventory.read_current_inventory(logs, {'a': ()})
+            summary.write_text('a\t1\t1\n')
+            (logs / 'extra.inventory.json').write_text('{}')
+            with self.assertRaises(inventory.InventoryError):
+                inventory.read_current_inventory(logs, {'a': ()})
+
+    def test_base_cargo_shares_only_private_build_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / 'Cargo.toml'
+            artifact = json.dumps({'reason': 'compiler-artifact', 'profile': {'test': True},
+                                   'manifest_path': str(manifest), 'executable': str(root / 'binary')})
+            with patch.object(inventory, 'command', return_value=artifact) as run:
+                for base in (True, False):
+                    inventory.compile_suite(root, root / 'target', root, 'debug', 'a',
+                                            'run_suite', ['--manifest-path', 'Cargo.toml', '--lib'],
+                                            inventory_only=base)
+            self.assertEqual(run.call_args_list[0].args[2]['CARGO_TARGET_DIR'],
+                             str(root / 'target' / 'cargo-shared'))
+            self.assertEqual(run.call_args_list[1].args[2]['CARGO_TARGET_DIR'],
+                             str(root / 'target' / 'a'))
 
     def test_filters_cannot_override_harness_policy(self):
         for flag in ('--ignored', '--skip', '--test-threads=1', '--format=terse', '--list'):

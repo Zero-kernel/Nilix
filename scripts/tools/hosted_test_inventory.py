@@ -40,7 +40,9 @@ def suite_specs(script):
     """Parse only top-level literal run_suite/run_standalone_rust_suite calls."""
     specs = {}
     for line in script.replace('\\\n', ' ').splitlines():
-        if not line.startswith(('run_suite ', 'run_standalone_rust_suite ')):
+        # Accept indentation and tabs; Bash accepts both. Never let a literal
+        # invocation disappear from the baseline just because it was indented.
+        if not re.match(r'^\s*run_(?:suite|standalone_rust_suite)\s+', line):
             continue
         kind, name, *args = shlex.split(line)
         if name in specs or not re.fullmatch(r'[a-z0-9-]+', name):
@@ -138,8 +140,14 @@ def parse_execution(output, selected, total):
     return passed
 
 
-def compile_suite(root, target, logs, profile, name, kind, args):
-    env = dict(os.environ, CARGO_TARGET_DIR=str(target / name))
+def compile_suite(root, target, logs, profile, name, kind, args, *, inventory_only=False):
+    # Base discovery never executes test bodies. Share its *private* Cargo
+    # build directory across suites so common dependency artifacts are reused.
+    # Cargo still resolves each suite's exact features/profile/target and we
+    # inspect its own emitted test executable. Candidate runs keep their
+    # existing per-suite isolation, and no base artifact reaches the candidate.
+    build_target = target / ('cargo-shared' if inventory_only else name)
+    env = dict(os.environ, CARGO_TARGET_DIR=str(build_target))
     if env.get('RUST_TEST_THREADS'):
         raise InventoryError('RUST_TEST_THREADS must not be set for hosted tests')
     flags = ['--release'] if profile == 'release' else []
@@ -182,7 +190,8 @@ def compile_suite(root, target, logs, profile, name, kind, args):
 def collect_suite(root, target, logs, profile, name, kind, args, execute):
     print(f'=== hosted sub-crate: {name} ({profile}; {"run" if execute else "inventory only"}) ===',
           flush=True)
-    binary, cwd, env, filters, run_filters = compile_suite(root, target, logs, profile, name, kind, args)
+    binary, cwd, env, filters, run_filters = compile_suite(
+        root, target, logs, profile, name, kind, args, inventory_only=not execute)
     total = parse_list(command([str(binary), '--list'], cwd, env, logs / f'{name}.all.log'))
     selected = parse_list(command([str(binary), '--list', *filters], cwd, env,
                                   logs / f'{name}.selected.log'))
@@ -206,6 +215,36 @@ def collect_suite(root, target, logs, profile, name, kind, args, execute):
         print(f'OK: {name} matched {len(passed)} passed; {len(total)-len(selected)} filtered out.',
               flush=True)
     return record
+
+
+def read_current_inventory(logs, specs):
+    """Require a bijection between the declared, executed, and reported suites."""
+    expected = set(specs)
+    observed = {path.name.removesuffix('.inventory.json')
+                for path in logs.glob('*.inventory.json')}
+    if observed != expected:
+        raise InventoryError(f'suite inventory set differs: missing {sorted(expected-observed)}, '
+                             f'unexpected {sorted(observed-expected)}')
+    current = {name: json.loads((logs / f'{name}.inventory.json').read_text())
+               for name in specs}
+    rows = {}
+    for line in (logs / 'hosted-summary.tsv').read_text().splitlines():
+        fields = line.split('\t')
+        if len(fields) != 3 or fields[0] in rows or not all(x.isdecimal() for x in fields[1:]):
+            raise InventoryError(f'invalid or duplicate hosted summary row: {line!r}')
+        rows[fields[0]] = tuple(map(int, fields[1:]))
+    if set(rows) != expected:
+        raise InventoryError('hosted summary suite set differs from declarations')
+    for name, value in current.items():
+        all_names = value['all']
+        selected = value['selected']
+        if (not selected or len(set(all_names)) != len(all_names) or
+                len(set(selected)) != len(selected) or not set(selected) <= set(all_names) or
+                value.get('passed') != selected):
+            raise InventoryError(f'{name}: no complete passing execution inventory')
+        if rows[name] != (len(selected), len(all_names) - len(selected)):
+            raise InventoryError(f'{name}: hosted summary differs from execution inventory')
+    return current
 
 
 def read_retirements(root):
@@ -305,10 +344,7 @@ def main():
             collect_suite(root, target, logs, opts.profile, opts.name, opts.kind, args, True)
         else:
             specs = suite_specs((root / GATE).read_text())
-            current = {name: json.loads((logs / f'{name}.inventory.json').read_text()) for name in specs}
-            for name, value in current.items():
-                if value.get('passed') != value['selected']:
-                    raise InventoryError(f'{name}: no complete passing execution inventory')
+            current = read_current_inventory(logs, specs)
             base_path = logs / 'hosted-baseline.json'
             new_retirements = read_retirements(root)
             data = {'revision': command(['git', 'rev-parse', 'HEAD'], root).strip(),
