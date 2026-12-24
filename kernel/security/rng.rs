@@ -717,6 +717,7 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
                 if rng.needs_reseed(gen, now_ns, now_tsc) {
                     let mut hw_seed = [0u8; 32];
                     if let Err(err) = fill_entropy(&mut hw_seed) {
+                        rng.reseed_required = true;
                         explicit_bzero(&mut hw_seed);
                         return ChunkStatus::Err(err);
                     }
@@ -782,6 +783,7 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
                     if rng.needs_reseed(gen, now_ns, now_tsc) {
                         let mut hw_seed = [0u8; 32];
                         if let Err(err) = fill_entropy(&mut hw_seed) {
+                            rng.reseed_required = true;
                             explicit_bzero(&mut hw_seed);
                             return Err(err);
                         }
@@ -844,6 +846,7 @@ pub fn try_fill_random(out: &mut [u8]) -> Result<(), RngError> {
                     if rng.needs_reseed(gen, now_ns, now_tsc) {
                         let mut hw_seed = [0u8; 32];
                         if let Err(err) = fill_entropy(&mut hw_seed) {
+                            rng.reseed_required = true;
                             explicit_bzero(&mut hw_seed);
                             return TryStatus::Err(err);
                         }
@@ -1019,13 +1022,22 @@ pub fn chacha20_xor_keystream(
 // Hardware Entropy Sources
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawWordCheck {
+    Accepted,
+    Contended,
+    Stuck,
+}
+
 /// Check a single raw hardware word against degenerate stuck outputs (`0`,
 /// `u64::MAX`), consecutive repetition, and alternating two-value cycles on the
-/// calling CPU (NIST SP 800-90B continuous health test).
+/// calling CPU (NIST SP 800-90B continuous health test). Distinguishes lock
+/// contention (e.g. concurrent hosted callers sharing CPU 0) from actual
+/// stuck hardware so contention never permanently disables a healthy source.
 #[inline]
-fn accept_per_cpu_raw_word(is_rdseed: bool, word: u64) -> bool {
+fn accept_per_cpu_raw_word(is_rdseed: bool, word: u64) -> RawWordCheck {
     if word == 0 || word == u64::MAX {
-        return false;
+        return RawWordCheck::Stuck;
     }
     with_rng_irqs_disabled(|| {
         let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
@@ -1035,9 +1047,13 @@ fn accept_per_cpu_raw_word(is_rdseed: bool, word: u64) -> bool {
             &PER_CPU_RAW_WORDS[cpu].rdrand
         };
         let Some(mut tracker) = slot.try_lock() else {
-            return false;
+            return RawWordCheck::Contended;
         };
-        tracker.accept(word)
+        if tracker.accept(word) {
+            RawWordCheck::Accepted
+        } else {
+            RawWordCheck::Stuck
+        }
     })
 }
 
@@ -1048,18 +1064,24 @@ fn draw_fresh_hw_word() -> Result<u64, RngError> {
     with_rng_irqs_disabled(|| {
         if rdrand_supported() {
             if let Ok(w) = rdrand64() {
-                if accept_per_cpu_raw_word(false, w) {
-                    return Ok(w);
+                match accept_per_cpu_raw_word(false, w) {
+                    RawWordCheck::Accepted => return Ok(w),
+                    RawWordCheck::Stuck => {
+                        HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
+                    }
+                    RawWordCheck::Contended => {}
                 }
-                HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
             }
         }
         if rdseed_supported() {
             if let Ok(w) = rdseed64() {
-                if accept_per_cpu_raw_word(true, w) {
-                    return Ok(w);
+                match accept_per_cpu_raw_word(true, w) {
+                    RawWordCheck::Accepted => return Ok(w),
+                    RawWordCheck::Stuck => {
+                        HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
+                    }
+                    RawWordCheck::Contended => {}
                 }
-                HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
             }
         }
         Err(RngError::InsufficientEntropy)
@@ -1068,15 +1090,15 @@ fn draw_fresh_hw_word() -> Result<u64, RngError> {
 
 /// Draw a fresh hardware word for per-request CSPRNG mixing.
 ///
-/// Tolerates a transient CF=0 retry miss while at least one hardware source
-/// remains enabled, but fails closed (`Err`) once all hardware sources have
-/// been permanently disabled.
+/// Tolerates a transient CF=0 retry miss or tracker contention while at least
+/// one hardware source remains enabled, but fails closed (`Err`) once all
+/// hardware sources have been permanently disabled.
 #[inline]
 fn draw_fresh_hw_word_checked() -> Result<Option<u64>, RngError> {
     match draw_fresh_hw_word() {
         Ok(w) => Ok(Some(w)),
         Err(err) => {
-            if probe_hw_rng_caps() == 0 {
+            if (probe_hw_rng_caps() & (HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED)) == 0 {
                 Err(err)
             } else {
                 Ok(None)
@@ -1175,21 +1197,27 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
         || {
             with_rng_irqs_disabled(|| {
                 let w = rdseed64()?;
-                if !accept_per_cpu_raw_word(true, w) {
-                    HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
-                    return Ok(0);
+                match accept_per_cpu_raw_word(true, w) {
+                    RawWordCheck::Accepted => Ok(w),
+                    RawWordCheck::Stuck => {
+                        HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
+                        Ok(0)
+                    }
+                    RawWordCheck::Contended => Err(RngError::InsufficientEntropy),
                 }
-                Ok(w)
             })
         },
         || {
             with_rng_irqs_disabled(|| {
                 let w = rdrand64()?;
-                if !accept_per_cpu_raw_word(false, w) {
-                    HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
-                    return Ok(0);
+                match accept_per_cpu_raw_word(false, w) {
+                    RawWordCheck::Accepted => Ok(w),
+                    RawWordCheck::Stuck => {
+                        HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
+                        Ok(0)
+                    }
+                    RawWordCheck::Contended => Err(RngError::InsufficientEntropy),
                 }
-                Ok(w)
             })
         },
     );
@@ -1382,6 +1410,9 @@ pub(crate) struct ChaCha20Rng {
     /// intra-interval snapshot rollbacks (e.g. reseed at 100, generate at 300,
     /// rollback to 200).
     last_observed_tsc: u64,
+    /// Sticky latch set whenever a mandatory reseed fails so subsequent calls
+    /// cannot resume generation even if the TSC later catches up.
+    reseed_required: bool,
 }
 
 impl ChaCha20Rng {
@@ -1409,6 +1440,7 @@ impl ChaCha20Rng {
             last_reseed_ns: 0,
             last_reseed_tsc: 0,
             last_observed_tsc: 0,
+            reseed_required: false,
         };
 
         // Constants
@@ -1448,7 +1480,10 @@ impl ChaCha20Rng {
     /// - slot age reached `RESEED_MAX_AGE_NS` (60 s).
     #[inline]
     pub(crate) const fn needs_reseed(&self, current_gen: u64, now_ns: u64, now_tsc: u64) -> bool {
-        if self.bytes_generated >= RESEED_INTERVAL || self.last_generation != current_gen {
+        if self.reseed_required
+            || self.bytes_generated >= RESEED_INTERVAL
+            || self.last_generation != current_gen
+        {
             return true;
         }
         if now_tsc != 0
@@ -1484,6 +1519,7 @@ impl ChaCha20Rng {
         self.last_reseed_ns = now_ns;
         self.last_reseed_tsc = now_tsc;
         self.last_observed_tsc = now_tsc;
+        self.reseed_required = false;
         self.mix_in(seed);
     }
 
@@ -1968,6 +2004,7 @@ mod tests {
             last_reseed_ns: clone_a.last_reseed_ns,
             last_reseed_tsc: clone_a.last_reseed_tsc,
             last_observed_tsc: clone_a.last_observed_tsc,
+            reseed_required: clone_a.reseed_required,
         };
         assert!(clone_a.available > 0);
         assert!(!clone_a.needs_reseed(1, 2_000_000, 1_000));
