@@ -89,6 +89,9 @@ impl PerCpuRngSlot {
 struct PerCpuRawWordState {
     rdseed: Mutex<RawWordTracker>,
     rdrand: Mutex<RawWordTracker>,
+    /// Cached per-CPU CPUID capability bits (`HW_RNG_CAP_PROBED | HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED`)
+    /// so heterogeneous APs never execute an unsupported RDRAND/RDSEED (`#UD`).
+    cpuid_caps: AtomicU8,
     /// Subset of `HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED` that has passed the
     /// 8-word startup health probe on this CPU.
     validated_caps: AtomicU8,
@@ -99,6 +102,7 @@ impl PerCpuRawWordState {
         Self {
             rdseed: Mutex::new(RawWordTracker::new()),
             rdrand: Mutex::new(RawWordTracker::new()),
+            cpuid_caps: AtomicU8::new(0),
             validated_caps: AtomicU8::new(0),
         }
     }
@@ -496,6 +500,13 @@ fn probe_single_hw_source_on_current_cpu(is_rdseed: bool) -> Result<[u64; 8], Ra
     } else {
         (HW_RNG_CAP_RDRAND, rdrand64)
     };
+    if (probe_current_cpu_cpuid_caps_irqs_disabled() & bit) == 0 {
+        return Err(RawProbeError::Transient(if is_rdseed {
+            RngError::RdSeedUnsupported
+        } else {
+            RngError::RdRandUnsupported
+        }));
+    }
     let res = probe_raw_source(|| {
         let w = draw()?;
         match accept_per_cpu_raw_word(is_rdseed, w) {
@@ -523,8 +534,12 @@ fn probe_single_hw_source_on_current_cpu(is_rdseed: bool) -> Result<[u64; 8], Ra
 
 /// Ensure `is_rdseed` has passed the 8-word health probe on the calling CPU
 /// before returning any raw hardware entropy from it (caller must have IRQs
-/// masked). Returns `Ok(true)` if ready, `Ok(false)` if permanently disabled
-/// or stuck, and `Err(RngError::InsufficientEntropy)` on transient exhaustion.
+/// masked). Returns:
+/// - `Ok(true)` if ready on this CPU,
+/// - `Ok(false)` if globally disabled / stuck,
+/// - `Err(RdSeedUnsupported / RdRandUnsupported)` if this CPU's local CPUID
+///   lacks the instruction (without globally disabling the source for other CPUs),
+/// - `Err(InsufficientEntropy)` on transient CF=0 retry exhaustion.
 fn ensure_current_cpu_hw_source_validated(is_rdseed: bool) -> Result<bool, RngError> {
     let bit = if is_rdseed {
         HW_RNG_CAP_RDSEED
@@ -533,6 +548,13 @@ fn ensure_current_cpu_hw_source_validated(is_rdseed: bool) -> Result<bool, RngEr
     };
     if (probe_hw_rng_caps() & bit) == 0 {
         return Ok(false);
+    }
+    if (probe_current_cpu_cpuid_caps_irqs_disabled() & bit) == 0 {
+        return Err(if is_rdseed {
+            RngError::RdSeedUnsupported
+        } else {
+            RngError::RdRandUnsupported
+        });
     }
     let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
     let validated = PER_CPU_RAW_WORDS[cpu]
@@ -558,64 +580,66 @@ fn ensure_current_cpu_hw_source_validated(is_rdseed: bool) -> Result<bool, RngEr
 /// verified hardware seed material if at least one source passes the 8-word
 /// health check.
 fn health_probe_hw_sources() -> Result<[u8; 64], RngError> {
-    let mut caps = probe_hw_rng_caps();
-    let had_any = (caps & (HW_RNG_CAP_RDSEED | HW_RNG_CAP_RDRAND)) != 0;
-    if !had_any {
-        return Err(RngError::RdRandUnsupported);
-    }
+    with_rng_irqs_disabled(|| {
+        let mut caps = probe_hw_rng_caps() & probe_current_cpu_cpuid_caps_irqs_disabled();
+        let had_any = (caps & (HW_RNG_CAP_RDSEED | HW_RNG_CAP_RDRAND)) != 0;
+        if !had_any {
+            return Err(RngError::RdRandUnsupported);
+        }
 
-    let mut combined = [0u8; 64];
-    let mut any_healthy = false;
+        let mut combined = [0u8; 64];
+        let mut any_healthy = false;
 
-    if (caps & HW_RNG_CAP_RDSEED) != 0 {
-        match probe_single_hw_source_on_current_cpu(true) {
-            Ok(mut samples) => {
-                any_healthy = true;
-                for (i, w) in samples.iter().enumerate() {
-                    let bytes = w.to_le_bytes();
-                    for j in 0..8 {
-                        combined[i * 8 + j] ^= bytes[j];
+        if (caps & HW_RNG_CAP_RDSEED) != 0 {
+            match probe_single_hw_source_on_current_cpu(true) {
+                Ok(mut samples) => {
+                    any_healthy = true;
+                    for (i, w) in samples.iter().enumerate() {
+                        let bytes = w.to_le_bytes();
+                        for j in 0..8 {
+                            combined[i * 8 + j] ^= bytes[j];
+                        }
+                    }
+                    for w in samples.iter_mut() {
+                        unsafe { core::ptr::write_volatile(w, 0) };
                     }
                 }
-                for w in samples.iter_mut() {
-                    unsafe { core::ptr::write_volatile(w, 0) };
+                Err(RawProbeError::StuckSource) => {
+                    caps &= !HW_RNG_CAP_RDSEED;
+                }
+                Err(RawProbeError::Transient(_)) => {
+                    // Transient CF=0 retry exhaustion: try RDRAND without
+                    // permanently disabling RDSEED in `HW_RNG_CAPS`, and leave
+                    // RDSEED unvalidated until a subsequent probe succeeds.
                 }
             }
-            Err(RawProbeError::StuckSource) => {
-                caps &= !HW_RNG_CAP_RDSEED;
-            }
-            Err(RawProbeError::Transient(_)) => {
-                // Transient CF=0 retry exhaustion: try RDRAND without
-                // permanently disabling RDSEED in `HW_RNG_CAPS`, and leave
-                // RDSEED unvalidated until a subsequent probe succeeds.
-            }
         }
-    }
 
-    if (caps & HW_RNG_CAP_RDRAND) != 0 {
-        match probe_single_hw_source_on_current_cpu(false) {
-            Ok(mut samples) => {
-                any_healthy = true;
-                for (i, w) in samples.iter().enumerate() {
-                    let bytes = w.to_le_bytes();
-                    for j in 0..8 {
-                        combined[i * 8 + j] ^= bytes[j];
+        if (caps & HW_RNG_CAP_RDRAND) != 0 {
+            match probe_single_hw_source_on_current_cpu(false) {
+                Ok(mut samples) => {
+                    any_healthy = true;
+                    for (i, w) in samples.iter().enumerate() {
+                        let bytes = w.to_le_bytes();
+                        for j in 0..8 {
+                            combined[i * 8 + j] ^= bytes[j];
+                        }
+                    }
+                    for w in samples.iter_mut() {
+                        unsafe { core::ptr::write_volatile(w, 0) };
                     }
                 }
-                for w in samples.iter_mut() {
-                    unsafe { core::ptr::write_volatile(w, 0) };
-                }
+                Err(RawProbeError::StuckSource) | Err(RawProbeError::Transient(_)) => {}
             }
-            Err(RawProbeError::StuckSource) | Err(RawProbeError::Transient(_)) => {}
         }
-    }
 
-    if !any_healthy {
-        explicit_bzero(&mut combined);
-        return Err(RngError::InsufficientEntropy);
-    }
+        if !any_healthy {
+            explicit_bzero(&mut combined);
+            return Err(RngError::InsufficientEntropy);
+        }
 
-    Ok(combined)
+        Ok(combined)
+    })
 }
 
 /// Seed a fresh `ChaCha20Rng` from health-checked hardware entropy mixed with
@@ -1098,7 +1122,11 @@ fn draw_fresh_hw_word() -> Result<Option<u64>, RngError> {
                 }
             }
         }
-        if has_healthy_hw_rng_source() {
+        let local_healthy = (validated_hw_rng_caps()
+            & probe_current_cpu_cpuid_caps_irqs_disabled()
+            & (HW_RNG_CAP_RDRAND | HW_RNG_CAP_RDSEED))
+            != 0;
+        if local_healthy {
             Ok(None)
         } else {
             Err(RngError::InsufficientEntropy)
@@ -1113,85 +1141,124 @@ fn draw_fresh_hw_word() -> Result<Option<u64>, RngError> {
 pub(crate) fn fill_entropy_with_sources<FS, FR>(
     buf: &mut [u8],
     caps: &mut u8,
-    mut draw_rdseed: FS,
-    mut draw_rdrand: FR,
+    draw_rdseed: FS,
+    draw_rdrand: FR,
 ) -> Result<(), RngError>
 where
     FS: FnMut() -> Result<u64, RngError>,
     FR: FnMut() -> Result<u64, RngError>,
 {
+    fill_entropy_with_sources_checked(buf, caps, draw_rdseed, draw_rdrand, || {
+        HW_RNG_CAP_PROBED | HW_RNG_CAP_RDSEED | HW_RNG_CAP_RDRAND
+    })
+}
+
+/// Like [`fill_entropy_with_sources`], plus a post-fill `live_caps()` recheck:
+/// if any source that contributed bytes to `buf` was permanently disabled on
+/// another CPU mid-fill (for example, an RDRAND prefix drawn during transient
+/// RDSEED exhaustion before another CPU disables stuck RDRAND), `buf` is wiped
+/// and regenerated exclusively from the remaining live source (or fails closed
+/// if none remain).
+pub(crate) fn fill_entropy_with_sources_checked<FS, FR, FC>(
+    buf: &mut [u8],
+    caps: &mut u8,
+    mut draw_rdseed: FS,
+    mut draw_rdrand: FR,
+    mut live_caps: FC,
+) -> Result<(), RngError>
+where
+    FS: FnMut() -> Result<u64, RngError>,
+    FR: FnMut() -> Result<u64, RngError>,
+    FC: FnMut() -> u8,
+{
     let mut rdseed_tracker = RawWordTracker::new();
     let mut rdrand_tracker = RawWordTracker::new();
     let mut offset = 0;
-    let mut used_rdseed = false;
+    let mut used_sources: u8 = 0;
 
-    while offset < buf.len() {
-        let remaining = buf.len() - offset;
-        let chunk_size = remaining.min(8);
+    loop {
+        while offset < buf.len() {
+            let remaining = buf.len() - offset;
+            let chunk_size = remaining.min(8);
 
-        let mut value = None;
-        let mut from_rdseed = false;
+            let mut value = None;
+            let mut from_rdseed = false;
 
-        if (*caps & HW_RNG_CAP_RDSEED) != 0 {
-            if let Ok(w) = draw_rdseed() {
-                if rdseed_tracker.accept(w) {
-                    value = Some(w);
-                    from_rdseed = true;
-                } else {
-                    *caps &= !HW_RNG_CAP_RDSEED;
-                    if used_rdseed {
-                        // Discard previously accepted words from the now-failed
-                        // RDSEED source and regenerate the full buffer from RDRAND.
-                        explicit_bzero(&mut buf[..offset]);
-                        offset = 0;
-                        used_rdseed = false;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if value.is_none() && (*caps & HW_RNG_CAP_RDRAND) != 0 {
-            match draw_rdrand() {
-                Ok(w) => {
-                    if rdrand_tracker.accept(w) {
+            if (*caps & HW_RNG_CAP_RDSEED) != 0 {
+                if let Ok(w) = draw_rdseed() {
+                    if rdseed_tracker.accept(w) {
                         value = Some(w);
+                        from_rdseed = true;
                     } else {
-                        *caps &= !HW_RNG_CAP_RDRAND;
-                        explicit_bzero(&mut buf[..offset]);
-                        return Err(RngError::InsufficientEntropy);
+                        *caps &= !HW_RNG_CAP_RDSEED;
+                        if (used_sources & HW_RNG_CAP_RDSEED) != 0 {
+                            // Discard previously accepted words from the now-failed
+                            // RDSEED source and regenerate the full buffer from RDRAND.
+                            explicit_bzero(&mut buf[..offset]);
+                            offset = 0;
+                            used_sources = 0;
+                            continue;
+                        }
                     }
                 }
-                Err(_) => {}
             }
+
+            if value.is_none() && (*caps & HW_RNG_CAP_RDRAND) != 0 {
+                match draw_rdrand() {
+                    Ok(w) => {
+                        if rdrand_tracker.accept(w) {
+                            value = Some(w);
+                        } else {
+                            *caps &= !HW_RNG_CAP_RDRAND;
+                            explicit_bzero(&mut buf[..offset]);
+                            return Err(RngError::InsufficientEntropy);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            let Some(word) = value else {
+                explicit_bzero(&mut buf[..offset]);
+                return Err(RngError::InsufficientEntropy);
+            };
+
+            let bytes = word.to_le_bytes();
+            buf[offset..offset + chunk_size].copy_from_slice(&bytes[..chunk_size]);
+            offset += chunk_size;
+            used_sources |= if from_rdseed {
+                HW_RNG_CAP_RDSEED
+            } else {
+                HW_RNG_CAP_RDRAND
+            };
         }
 
-        let Some(word) = value else {
-            explicit_bzero(&mut buf[..offset]);
+        let current_live = live_caps();
+        *caps &= current_live | HW_RNG_CAP_PROBED;
+        if (used_sources & !current_live) != 0 {
+            explicit_bzero(buf);
+            if (*caps & (HW_RNG_CAP_RDSEED | HW_RNG_CAP_RDRAND)) != 0 {
+                offset = 0;
+                used_sources = 0;
+                continue;
+            }
             return Err(RngError::InsufficientEntropy);
-        };
-
-        let bytes = word.to_le_bytes();
-        buf[offset..offset + chunk_size].copy_from_slice(&bytes[..chunk_size]);
-        offset += chunk_size;
-        if from_rdseed {
-            used_rdseed = true;
         }
-    }
 
-    Ok(())
+        return Ok(());
+    }
 }
 
 /// Fill buffer with entropy from hardware RNG, applying both a call-local
 /// `RawWordTracker` and the per-CPU continuous repetition/alternating check.
 /// Any source that emits a stuck/repeating/alternating word has its capability
 /// bit cleared in `HW_RNG_CAPS` and returns degenerate `0` so
-/// `fill_entropy_with_sources` wipes any partial prefix from that source and
-/// cleanly fails over or fails closed.
+/// `fill_entropy_with_sources_checked` wipes any partial prefix from that
+/// source and cleanly fails over or fails closed.
 fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
     let initial_caps = probe_hw_rng_caps();
     let mut caps = initial_caps;
-    let res = fill_entropy_with_sources(
+    let res = fill_entropy_with_sources_checked(
         buf,
         &mut caps,
         || {
@@ -1202,9 +1269,15 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
                 let w = match rdseed64() {
                     Ok(w) => w,
                     // Another CPU permanently disabled RDSEED mid-fill: signal
-                    // source failure (`0`) so `fill_entropy_with_sources` wipes
-                    // any partial RDSEED prefix and restarts cleanly on RDRAND.
-                    Err(RngError::RdSeedUnsupported) => return Ok(0),
+                    // source failure (`0`) only if global RDSEED was cleared;
+                    // a CPU-local lack of RDSEED returns `Err` without poisoning
+                    // global `HW_RNG_CAPS`.
+                    Err(RngError::RdSeedUnsupported) => {
+                        if (probe_hw_rng_caps() & HW_RNG_CAP_RDSEED) == 0 {
+                            return Ok(0);
+                        }
+                        return Err(RngError::RdSeedUnsupported);
+                    }
                     Err(err) => return Err(err),
                 };
                 match accept_per_cpu_raw_word(true, w) {
@@ -1224,7 +1297,12 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
                 }
                 let w = match rdrand64() {
                     Ok(w) => w,
-                    Err(RngError::RdRandUnsupported) => return Ok(0),
+                    Err(RngError::RdRandUnsupported) => {
+                        if (probe_hw_rng_caps() & HW_RNG_CAP_RDRAND) == 0 {
+                            return Ok(0);
+                        }
+                        return Err(RngError::RdRandUnsupported);
+                    }
                     Err(err) => return Err(err),
                 };
                 match accept_per_cpu_raw_word(false, w) {
@@ -1237,6 +1315,7 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
                 }
             })
         },
+        probe_hw_rng_caps,
     );
     if (initial_caps & HW_RNG_CAP_RDSEED) != 0 && (caps & HW_RNG_CAP_RDSEED) == 0 {
         disable_hw_source(HW_RNG_CAP_RDSEED);
@@ -1372,13 +1451,9 @@ fn validated_hw_rng_caps() -> u8 {
     probe_hw_rng_caps() & HW_RNG_VALIDATED.load(Ordering::Acquire)
 }
 
+/// Query CPUID leaf 1 / leaf 7 directly on the currently executing CPU.
 #[inline]
-fn probe_hw_rng_caps() -> u8 {
-    let cached = HW_RNG_CAPS.load(Ordering::Acquire);
-    if (cached & HW_RNG_CAP_PROBED) != 0 {
-        return cached;
-    }
-
+fn probe_local_cpuid_caps_raw() -> u8 {
     let mut caps = HW_RNG_CAP_PROBED;
     // SAFETY: CPUID is always supported on x86-64; `__cpuid` / `__cpuid_count`
     // avoid manual `push rbx`/`pop rbx` and are red-zone safe on all targets.
@@ -1395,20 +1470,53 @@ fn probe_hw_rng_caps() -> u8 {
             caps |= HW_RNG_CAP_RDSEED;
         }
     }
+    caps
+}
+
+/// Return cached per-CPU CPUID capability bits for the currently pinned CPU
+/// (caller must have IRQs disabled so CPU migration cannot occur).
+#[inline]
+fn probe_current_cpu_cpuid_caps_irqs_disabled() -> u8 {
+    let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+    let cached = PER_CPU_RAW_WORDS[cpu].cpuid_caps.load(Ordering::Acquire);
+    if (cached & HW_RNG_CAP_PROBED) != 0 {
+        return cached;
+    }
+    let probed = probe_local_cpuid_caps_raw();
+    PER_CPU_RAW_WORDS[cpu]
+        .cpuid_caps
+        .store(probed, Ordering::Release);
+    probed
+}
+
+#[inline]
+fn probe_hw_rng_caps() -> u8 {
+    let cached = HW_RNG_CAPS.load(Ordering::Acquire);
+    if (cached & HW_RNG_CAP_PROBED) != 0 {
+        return cached;
+    }
+
+    let caps = probe_local_cpuid_caps_raw();
     HW_RNG_CAPS.store(caps, Ordering::Release);
     caps
 }
 
-/// Check if RDRAND is supported via cached CPUID leaf 1.
+/// Check if RDRAND is supported on the current CPU and not globally disabled.
 #[inline]
 fn rdrand_supported() -> bool {
-    (probe_hw_rng_caps() & HW_RNG_CAP_RDRAND) != 0
+    with_rng_irqs_disabled(|| {
+        (probe_hw_rng_caps() & probe_current_cpu_cpuid_caps_irqs_disabled() & HW_RNG_CAP_RDRAND)
+            != 0
+    })
 }
 
-/// Check if RDSEED is supported via cached CPUID leaf 7 (guarded by max leaf >= 7).
+/// Check if RDSEED is supported on the current CPU and not globally disabled.
 #[inline]
 fn rdseed_supported() -> bool {
-    (probe_hw_rng_caps() & HW_RNG_CAP_RDSEED) != 0
+    with_rng_irqs_disabled(|| {
+        (probe_hw_rng_caps() & probe_current_cpu_cpuid_caps_irqs_disabled() & HW_RNG_CAP_RDSEED)
+            != 0
+    })
 }
 
 // ============================================================================
@@ -1998,6 +2106,46 @@ mod tests {
         ));
         assert_eq!(both_stuck_caps & (HW_RNG_CAP_RDSEED | HW_RNG_CAP_RDRAND), 0);
         assert!(!is_ready());
+
+        // Mid-fill concurrent RDRAND disable after accepting an RDRAND prefix
+        // during transient RDSEED exhaustion must wipe the prefix and regenerate
+        // purely from RDSEED.
+        let mut caps_mid = HW_RNG_CAP_PROBED | HW_RNG_CAP_RDSEED | HW_RNG_CAP_RDRAND;
+        let mut out_mid = [0u8; 24];
+        let mut rdseed_calls = 0u64;
+        let rdrand_disabled = AtomicBool::new(false);
+        let rdrand_sentinel: u64 = 0xDEAD_BEEF_1234_5678;
+        fill_entropy_with_sources_checked(
+            &mut out_mid,
+            &mut caps_mid,
+            || {
+                rdseed_calls += 1;
+                if rdseed_calls == 1 {
+                    // Transient RDSEED miss forces word 0 onto RDRAND.
+                    Err(RngError::InsufficientEntropy)
+                } else {
+                    // Simulate another CPU permanently disabling RDRAND mid-fill.
+                    rdrand_disabled.store(true, Ordering::Release);
+                    Ok(splitmix64_mix(0x5000 + rdseed_calls))
+                }
+            },
+            || Ok(rdrand_sentinel),
+            || {
+                if rdrand_disabled.load(Ordering::Acquire) {
+                    HW_RNG_CAP_PROBED | HW_RNG_CAP_RDSEED
+                } else {
+                    HW_RNG_CAP_PROBED | HW_RNG_CAP_RDSEED | HW_RNG_CAP_RDRAND
+                }
+            },
+        )
+        .expect("mid-fill RDRAND disable must regenerate cleanly from RDSEED");
+        assert_eq!(caps_mid & HW_RNG_CAP_RDRAND, 0);
+        assert_ne!(caps_mid & HW_RNG_CAP_RDSEED, 0);
+        assert_ne!(
+            &out_mid[..8],
+            &rdrand_sentinel.to_le_bytes(),
+            "RDRAND prefix from concurrently disabled source must not survive"
+        );
     }
 
     #[test]
