@@ -1313,22 +1313,42 @@ struct IoUringOwnerCtx {
     root_phys: u64,
     mm_exec_gen: u64,
     user_ns: Arc<crate::user_namespace::UserNamespace>,
+    audit_tgid: u32,
+    audit_euid: u32,
+    audit_egid: u32,
 }
 
 impl IoUringOwnerCtx {
-    fn capture_current() -> Option<Self> {
-        let pid = current_pid()?;
-        let proc_arc = get_process(pid)?;
-        let proc = proc_arc.lock();
+    fn from_process(
+        pid: crate::process::ProcessId,
+        proc_arc: &crate::process::ProcessArc,
+        proc: &crate::process::Process,
+    ) -> Self {
         let mm_exec_gen = proc.mm.lock().mm_exec_gen;
-        Some(Self {
+        let (ns_euid, ns_egid) = proc
+            .try_credentials_read()
+            .map(|c| (c.euid, c.egid))
+            .unwrap_or((65534, 65534));
+        let audit_euid = proc.user_ns.map_uid_from_ns(ns_euid).unwrap_or(65534);
+        let audit_egid = proc.user_ns.map_gid_from_ns(ns_egid).unwrap_or(65534);
+        Self {
             pid,
-            proc_weak: Arc::downgrade(&proc_arc),
+            proc_weak: Arc::downgrade(proc_arc),
             mm_ptr: Arc::as_ptr(&proc.mm) as usize,
             root_phys: proc.memory_space as u64,
             mm_exec_gen,
             user_ns: Arc::clone(&proc.user_ns),
-        })
+            audit_tgid: proc.tgid as u32,
+            audit_euid,
+            audit_egid,
+        }
+    }
+
+    fn capture_current() -> Option<Self> {
+        let pid = current_pid()?;
+        let proc_arc = get_process(pid)?;
+        let proc = proc_arc.lock();
+        Some(Self::from_process(pid, &proc_arc, &proc))
     }
 
     #[inline]
@@ -2424,6 +2444,215 @@ fn publish_cqe_raw(
     Some(seq)
 }
 
+/// Map an `io_uring` SQE opcode (`IORING_OP_*`) to its Linux x86_64 syscall
+/// number for security-audit classification and `AuditKind::Syscall` emission.
+pub(crate) const fn io_uring_opcode_to_syscall_nr(opcode: u8) -> Option<u64> {
+    match opcode {
+        IORING_OP_READV => Some(19),
+        IORING_OP_WRITEV => Some(20),
+        IORING_OP_FSYNC => Some(74),
+        IORING_OP_READ_FIXED => Some(0),
+        IORING_OP_WRITE_FIXED => Some(1),
+        IORING_OP_POLL_ADD => Some(7),
+        IORING_OP_SYNC_FILE_RANGE => Some(277),
+        IORING_OP_SENDMSG => Some(46),
+        IORING_OP_RECVMSG => Some(47),
+        IORING_OP_ACCEPT => Some(288),
+        IORING_OP_CONNECT => Some(42),
+        IORING_OP_FALLOCATE => Some(285),
+        IORING_OP_OPENAT => Some(257),
+        IORING_OP_CLOSE => Some(3),
+        IORING_OP_STATX => Some(332),
+        IORING_OP_READ => Some(0),
+        IORING_OP_WRITE => Some(1),
+        IORING_OP_FADVISE => Some(221),
+        IORING_OP_MADVISE => Some(28),
+        IORING_OP_SEND => Some(44),
+        IORING_OP_RECV => Some(45),
+        IORING_OP_OPENAT2 => Some(437),
+        IORING_OP_EPOLL_CTL => Some(233),
+        IORING_OP_SPLICE => Some(275),
+        IORING_OP_TEE => Some(276),
+        IORING_OP_SHUTDOWN => Some(48),
+        IORING_OP_RENAMEAT => Some(316),
+        IORING_OP_UNLINKAT => Some(263),
+        IORING_OP_MKDIRAT => Some(258),
+        IORING_OP_SYMLINKAT => Some(266),
+        IORING_OP_LINKAT => Some(265),
+        IORING_OP_FSETXATTR => Some(190),
+        IORING_OP_SETXATTR => Some(188),
+        IORING_OP_FGETXATTR => Some(193),
+        IORING_OP_GETXATTR => Some(191),
+        IORING_OP_SOCKET => Some(41),
+        IORING_OP_FTRUNCATE => Some(77),
+        IORING_OP_BIND => Some(49),
+        IORING_OP_LISTEN => Some(50),
+        IORING_OP_NOP
+        | IORING_OP_POLL_REMOVE
+        | IORING_OP_TIMEOUT
+        | IORING_OP_TIMEOUT_REMOVE
+        | IORING_OP_ASYNC_CANCEL
+        | IORING_OP_LINK_TIMEOUT
+        | IORING_OP_FILES_UPDATE
+        | IORING_OP_PROVIDE_BUFFERS
+        | IORING_OP_REMOVE_BUFFERS
+        | IORING_OP_MSG_RING => Some(426),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn sqe_audit_args(sqe: &IoUringSqe) -> [u64; 6] {
+    [
+        sqe.fd as i64 as u64,
+        sqe.addr,
+        sqe.len as u64,
+        sqe.off,
+        sqe.op_flags as u64,
+        sqe.addr3,
+    ]
+}
+
+fn resolve_io_uring_audit_subject(owner_ctx: Option<&IoUringOwnerCtx>) -> (u32, u32, u32) {
+    if let Some(owner) = owner_ctx {
+        if current_pid() == Some(owner.pid) {
+            if let Some(proc_arc) = get_process(owner.pid) {
+                let (tgid, creds_arc, user_ns) = {
+                    let proc = proc_arc.lock();
+                    (
+                        proc.tgid as u32,
+                        proc.shared_credentials(),
+                        Arc::clone(&proc.user_ns),
+                    )
+                };
+                let auth = creds_arc.begin_authorization();
+                let creds = auth.read();
+                let euid = user_ns.map_uid_from_ns(creds.euid).unwrap_or(65534);
+                let egid = user_ns.map_gid_from_ns(creds.egid).unwrap_or(65534);
+                return (tgid, euid, egid);
+            }
+        }
+        return (owner.audit_tgid, owner.audit_euid, owner.audit_egid);
+    }
+    if let Some(proc_arc) = current_pid().and_then(get_process) {
+        let (tgid, creds_arc, user_ns) = {
+            let proc = proc_arc.lock();
+            (
+                proc.tgid as u32,
+                proc.shared_credentials(),
+                Arc::clone(&proc.user_ns),
+            )
+        };
+        let auth = creds_arc.begin_authorization();
+        let creds = auth.read();
+        let euid = user_ns.map_uid_from_ns(creds.euid).unwrap_or(65534);
+        let egid = user_ns.map_gid_from_ns(creds.egid).unwrap_or(65534);
+        return (tgid, euid, egid);
+    }
+    (0, 0, 0)
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordedIoUringAuditEvent {
+    syscall_nr: u64,
+    outcome: audit::AuditOutcome,
+    errno: i32,
+    tgid: u32,
+    euid: u32,
+    egid: u32,
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+struct TestIoUringAuditLog {
+    events: [Option<RecordedIoUringAuditEvent>; 64],
+    len: usize,
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+impl TestIoUringAuditLog {
+    const fn new() -> Self {
+        Self {
+            events: [None; 64],
+            len: 0,
+        }
+    }
+
+    fn record(&mut self, ev: RecordedIoUringAuditEvent) {
+        if self.len < self.events.len() {
+            self.events[self.len] = Some(ev);
+            self.len += 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.events = [None; 64];
+        self.len = 0;
+    }
+
+    fn take(&mut self) -> ([Option<RecordedIoUringAuditEvent>; 64], usize) {
+        let out = (self.events, self.len);
+        self.clear();
+        out
+    }
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+static TEST_IO_URING_AUDIT_EVENTS: spin::Mutex<TestIoUringAuditLog> =
+    spin::Mutex::new(TestIoUringAuditLog::new());
+
+/// Audit an `io_uring` SQE completion using the equivalent Linux x86_64
+/// syscall number and the submitter's host-mapped credentials.
+///
+/// Must be called strictly before publishing the CQE and outside any
+/// `IoUringState` spinlock.
+fn audit_io_uring_sqe_result(
+    opcode: u8,
+    args: &[u64; 6],
+    res: i32,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+) {
+    let Some(syscall_nr) = io_uring_opcode_to_syscall_nr(opcode) else {
+        return;
+    };
+    let errno = if res < 0 { res } else { 0 };
+    if !audit::should_audit_syscall(syscall_nr, args[0], args[2], errno) {
+        return;
+    }
+    let outcome = if res == SyscallError::EPERM as i32 || res == SyscallError::EACCES as i32 {
+        audit::AuditOutcome::Denied
+    } else if res < 0 {
+        audit::AuditOutcome::Error
+    } else {
+        audit::AuditOutcome::Success
+    };
+    let (tgid, euid, egid) = resolve_io_uring_audit_subject(owner_ctx);
+    #[cfg(all(test, feature = "host_harness"))]
+    {
+        if let Some(mut log) = TEST_IO_URING_AUDIT_EVENTS.try_lock() {
+            log.record(RecordedIoUringAuditEvent {
+                syscall_nr,
+                outcome,
+                errno,
+                tgid,
+                euid,
+                egid,
+            });
+        }
+    }
+    let _ = audit::emit_syscall_fast(
+        syscall_nr,
+        args,
+        false,
+        outcome,
+        errno,
+        tgid,
+        euid,
+        egid,
+        crate::time::get_ticks(),
+    );
+}
+
 /// Publish one CQE into `state`'s completion ring and iteratively drain any
 /// armed count-based `IORING_OP_TIMEOUT` entries and deferred linked chains in
 /// constant O(1) kernel stack space.
@@ -2440,6 +2669,21 @@ fn publish_cqe(
     } else {
         false
     }
+}
+
+/// Audit an SQE completion (when security-relevant or denied with EPERM/EACCES)
+/// and then publish its CQE into `state`.
+#[inline]
+fn publish_sqe_cqe(
+    state: &IoUringState,
+    sqe: &IoUringSqe,
+    res: i32,
+    cqe_flags: u32,
+    from_async: bool,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+) -> bool {
+    audit_io_uring_sqe_result(sqe.opcode, &sqe_audit_args(sqe), res, owner_ctx);
+    publish_cqe(state, sqe.user_data, res, cqe_flags, from_async)
 }
 
 /// Queue a deferred linked SQE chain for iterative execution on the outermost
@@ -3275,6 +3519,7 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
     enum ShotSnap {
         Accept {
             req_id: u64,
+            fd: i32,
             accept_flags: i32,
             file: Arc<FileDescriptor>,
             cap_entry: Option<cap::CapEntry>,
@@ -3282,6 +3527,7 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
         },
         Recv {
             req_id: u64,
+            fd: i32,
             recv_flags: i32,
             bgid: u16,
             is_stream: bool,
@@ -3311,6 +3557,7 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                 let req_id = reqs.as_slice()[idx].req_id;
                 match reqs.as_mut_slice()[idx].kind {
                     AsyncReqKind::MultishotAccept {
+                        fd,
                         accept_flags,
                         ref mut notify_pending,
                         ref mut shot_in_progress,
@@ -3335,6 +3582,7 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                             *notify_pending = false;
                             snap = Some(ShotSnap::Accept {
                                 req_id,
+                                fd,
                                 accept_flags,
                                 file: Arc::clone(f),
                                 cap_entry: cap_entry.as_ref().map(|c| {
@@ -3346,6 +3594,7 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                         }
                     }
                     AsyncReqKind::MultishotRecv {
+                        fd,
                         recv_flags,
                         bgid,
                         is_stream,
@@ -3372,6 +3621,7 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                             *notify_pending = false;
                             snap = Some(ShotSnap::Recv {
                                 req_id,
+                                fd,
                                 recv_flags,
                                 bgid,
                                 is_stream,
@@ -3409,6 +3659,7 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
         match shot {
             ShotSnap::Accept {
                 req_id,
+                fd,
                 accept_flags,
                 file,
                 cap_entry,
@@ -3475,6 +3726,12 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                                 shot_released = true;
                                 break;
                             }
+                            audit_io_uring_sqe_result(
+                                IORING_OP_ACCEPT,
+                                &[fd as i64 as u64, 0, 0, 0, accept_flags as u64, 0],
+                                new_fd as i32,
+                                Some(&owner),
+                            );
                             match commit_multishot_shot(
                                 state,
                                 req_id,
@@ -3504,6 +3761,12 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                             break;
                         }
                         Err(err) => {
+                            audit_io_uring_sqe_result(
+                                IORING_OP_ACCEPT,
+                                &[fd as i64 as u64, 0, 0, 0, accept_flags as u64, 0],
+                                err as i32,
+                                Some(&owner),
+                            );
                             match commit_multishot_shot(state, req_id, err as i32, 0, None) {
                                 MultishotCommit::PostedAndFinalized(entry, res) => {
                                     finalize_removed_async_req_already_posted(state, entry, res);
@@ -3531,6 +3794,7 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
             }
             ShotSnap::Recv {
                 req_id,
+                fd,
                 recv_flags,
                 bgid,
                 is_stream,
@@ -3572,6 +3836,12 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                     let picked = match pop_provided_or_pbuf_ring(state, bgid, Some(&owner)) {
                         Ok(b) => b,
                         Err(err) => {
+                            audit_io_uring_sqe_result(
+                                IORING_OP_RECV,
+                                &[fd as i64 as u64, 0, 0, 0, recv_flags as u64, 0],
+                                err as i32,
+                                Some(&owner),
+                            );
                             match commit_multishot_shot(state, req_id, err as i32, 0, None) {
                                 MultishotCommit::PostedAndFinalized(entry, res) => {
                                     finalize_removed_async_req_already_posted(state, entry, res);
@@ -3614,6 +3884,12 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                     match recv_res {
                         Ok(0) if is_stream => {
                             restore_provided_or_pbuf_ring(state, bgid, picked);
+                            audit_io_uring_sqe_result(
+                                IORING_OP_RECV,
+                                &[fd as i64 as u64, 0, 0, 0, recv_flags as u64, 0],
+                                0,
+                                Some(&owner),
+                            );
                             match commit_multishot_shot(state, req_id, 0, 0, None) {
                                 MultishotCommit::PostedAndFinalized(entry, res) => {
                                     finalize_removed_async_req_already_posted(state, entry, res);
@@ -3627,6 +3903,12 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                         }
                         Ok(n) => {
                             commit_provided_or_pbuf_ring(state, bgid, &picked);
+                            audit_io_uring_sqe_result(
+                                IORING_OP_RECV,
+                                &[fd as i64 as u64, 0, n as u64, 0, recv_flags as u64, 0],
+                                n as i32,
+                                Some(&owner),
+                            );
                             let cqe_flags = IORING_CQE_F_MORE
                                 | IORING_CQE_F_BUFFER
                                 | (u32::from(picked.buf.bid) << IORING_CQE_BUFFER_SHIFT);
@@ -3655,6 +3937,12 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                         }
                         Err(err) => {
                             restore_provided_or_pbuf_ring(state, bgid, picked);
+                            audit_io_uring_sqe_result(
+                                IORING_OP_RECV,
+                                &[fd as i64 as u64, 0, 0, 0, recv_flags as u64, 0],
+                                err as i32,
+                                Some(&owner),
+                            );
                             match commit_multishot_shot(state, req_id, err as i32, 0, None) {
                                 MultishotCommit::PostedAndFinalized(entry, res) => {
                                     finalize_removed_async_req_already_posted(state, entry, res);
@@ -6086,6 +6374,8 @@ fn io_uring_iowq_run_job(req_id_arg: usize) {
         };
         (claimed, expired)
     };
+    let job_sqe = job.sqe;
+    let job_owner = job.owner.clone();
     let had_slot = job.slot_acquired;
     drop(job);
     if had_slot {
@@ -6093,6 +6383,12 @@ fn io_uring_iowq_run_job(req_id_arg: usize) {
         pump_pending_iowq_jobs(&state);
     }
     if let Some(entry) = claimed {
+        audit_io_uring_sqe_result(
+            job_sqe.opcode,
+            &sqe_audit_args(&job_sqe),
+            res,
+            job_owner.as_ref(),
+        );
         publish_cqe(&state, entry.user_data, res, cqe_flags, true);
         if let Some(timer) = expired {
             finalize_removed_async_req(&state, timer, IORING_ERR_ETIME, 0);
@@ -6965,7 +7261,7 @@ fn submit_sqe_batch_inner(
                         preimported_iovecs.as_deref_mut(),
                         preimported_meta.as_deref_mut(),
                     );
-                    publish_cqe(state, sqe.user_data, r, cf, from_async_ctx);
+                    publish_sqe_cqe(state, sqe, r, cf, from_async_ctx, owner_ctx);
                     if r < 0 && is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -6981,7 +7277,7 @@ fn submit_sqe_batch_inner(
                         preimported_iovecs.as_deref_mut(),
                         preimported_meta.as_deref_mut(),
                     );
-                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    publish_sqe_cqe(state, sqe, e as i32, 0, from_async_ctx, owner_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -7055,7 +7351,7 @@ fn submit_sqe_batch_inner(
                         preimported_iovecs.as_deref_mut(),
                         preimported_meta.as_deref_mut(),
                     );
-                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    publish_sqe_cqe(state, sqe, e as i32, 0, from_async_ctx, owner_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -7122,7 +7418,7 @@ fn submit_sqe_batch_inner(
                         preimported_iovecs.as_deref_mut(),
                         preimported_meta.as_deref_mut(),
                     );
-                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    publish_sqe_cqe(state, sqe, e as i32, 0, from_async_ctx, owner_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -7203,7 +7499,7 @@ fn submit_sqe_batch_inner(
                         preimported_iovecs.as_deref_mut(),
                         preimported_meta.as_deref_mut(),
                     );
-                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    publish_sqe_cqe(state, sqe, e as i32, 0, from_async_ctx, owner_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -7319,7 +7615,7 @@ fn submit_sqe_batch_inner(
         if r < 0 && is_link && !is_hardlink {
             link_broken = true;
         }
-        publish_cqe(state, sqe.user_data, r, cf, from_async_ctx);
+        publish_sqe_cqe(state, sqe, r, cf, from_async_ctx, owner_ctx);
         if is_link || is_hardlink {
             in_link_chain = true;
         } else {
@@ -7508,17 +7804,9 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
     let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
     let (cgroup_id, owner_ctx) = {
         let proc = proc_arc.lock();
-        let mm_exec_gen = proc.mm.lock().mm_exec_gen;
         (
             proc.cgroup_id,
-            IoUringOwnerCtx {
-                pid,
-                proc_weak: Arc::downgrade(&proc_arc),
-                mm_ptr: Arc::as_ptr(&proc.mm) as usize,
-                root_phys: proc.memory_space as u64,
-                mm_exec_gen,
-                user_ns: Arc::clone(&proc.user_ns),
-            },
+            IoUringOwnerCtx::from_process(pid, &proc_arc, &proc),
         )
     };
 
@@ -22289,15 +22577,7 @@ mod uring_wave4_tests {
         .expect("owner");
         let owner = {
             let p = proc.lock();
-            let mm_exec_gen = p.mm.lock().mm_exec_gen;
-            IoUringOwnerCtx {
-                pid: 717,
-                proc_weak: Arc::downgrade(&proc),
-                mm_ptr: Arc::as_ptr(&p.mm) as usize,
-                root_phys: p.memory_space as u64,
-                mm_exec_gen,
-                user_ns: Arc::clone(&p.user_ns),
-            }
+            IoUringOwnerCtx::from_process(717, &proc, &p)
         };
         let id = crate::fs_notify::create_inotify(0).unwrap();
         let inst = crate::fs_notify::get_inotify(id).unwrap();
@@ -23113,6 +23393,9 @@ mod uring_wave4_tests {
             root_phys: 0x2000,
             mm_exec_gen: mm_a_gen,
             user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+            audit_tgid: 700,
+            audit_euid: 0,
+            audit_egid: 0,
         };
         let owner_a_post_exec = IoUringOwnerCtx {
             mm_exec_gen: mm_a_gen.wrapping_add(1),
@@ -23125,6 +23408,9 @@ mod uring_wave4_tests {
             root_phys: 0x3000,
             mm_exec_gen: mm_b_gen,
             user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+            audit_tgid: 701,
+            audit_euid: 0,
+            audit_egid: 0,
         };
 
         // N-1 / N-12: same_mm and matches_proc require matching mm_ptr AND mm_exec_gen.
@@ -23593,6 +23879,9 @@ mod uring_wave4_tests {
                 root_phys: 0x4000,
                 mm_exec_gen,
                 user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+                audit_tgid: 712,
+                audit_euid: 0,
+                audit_egid: 0,
             };
 
             let normal_ring = make_test_io_uring_state(98_301, 4, 4);
@@ -24000,5 +24289,250 @@ mod uring_wave4_tests {
             "N-27: dead Weak entry must be pruned on subsequent registration"
         );
         drop(btf2);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn io_uring_permission_denials_emit_audit_records_with_submitter_creds() {
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let prev_mode = audit::syscall_audit_mode();
+        let _ = audit::set_syscall_audit_mode(audit::SyscallAuditMode::SecurityRelevant);
+        TEST_IO_URING_AUDIT_EVENTS.lock().clear();
+
+        // 1. Verify opcode -> Linux x86_64 syscall number mapping for filesystem,
+        //    network, xattr, and ring-internal opcodes.
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_OPENAT), Some(257));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_OPENAT2), Some(437));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_UNLINKAT), Some(263));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_RENAMEAT), Some(316));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_MKDIRAT), Some(258));
+        assert_eq!(
+            io_uring_opcode_to_syscall_nr(IORING_OP_SYMLINKAT),
+            Some(266)
+        );
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_LINKAT), Some(265));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_CONNECT), Some(42));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_ACCEPT), Some(288));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_BIND), Some(49));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_LISTEN), Some(50));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_SOCKET), Some(41));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_SETXATTR), Some(188));
+        assert_eq!(
+            io_uring_opcode_to_syscall_nr(IORING_OP_FSETXATTR),
+            Some(190)
+        );
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_GETXATTR), Some(191));
+        assert_eq!(
+            io_uring_opcode_to_syscall_nr(IORING_OP_FGETXATTR),
+            Some(193)
+        );
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_FTRUNCATE), Some(77));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_READ), Some(0));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_WRITE), Some(1));
+        assert_eq!(io_uring_opcode_to_syscall_nr(IORING_OP_NOP), Some(426));
+
+        // 2. Build an unprivileged submitter context (tgid=4242, euid=1000, egid=1000)
+        //    and a container-mapped submitter (ns euid=0 -> host uid=100000).
+        let proc_unpriv = crate::process::Process::try_new_pcb(
+            4242,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("uring-audit-unpriv", ""),
+            120,
+        )
+        .expect("unpriv process");
+        {
+            let mut p = proc_unpriv.lock();
+            p.tgid = 4242;
+            let _ = p.replace_credentials_arc(Arc::new(crate::process::SharedCredentials::new(
+                crate::process::Credentials::with_ids(1000, 1000, 1000, 1000),
+            )));
+        }
+        let owner_unpriv = {
+            let p = proc_unpriv.lock();
+            IoUringOwnerCtx::from_process(4242, &proc_unpriv, &p)
+        };
+        assert_eq!(owner_unpriv.audit_tgid, 4242);
+        assert_eq!(owner_unpriv.audit_euid, 1000);
+        assert_eq!(owner_unpriv.audit_egid, 1000);
+
+        let child_ns = crate::user_namespace::UserNamespace::new_child(
+            crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+        )
+        .expect("child userns");
+        child_ns
+            .set_uid_map_from_parent(
+                alloc::vec![crate::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 100_000,
+                    count: 65_536,
+                }],
+                &crate::user_namespace::ROOT_USER_NAMESPACE,
+                0,
+                true,
+                true,
+            )
+            .expect("uid map");
+        child_ns
+            .set_gid_map_from_parent(
+                alloc::vec![crate::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 100_000,
+                    count: 65_536,
+                }],
+                &crate::user_namespace::ROOT_USER_NAMESPACE,
+                0,
+                true,
+                true,
+            )
+            .expect("gid map");
+        let proc_container = crate::process::Process::try_new_pcb(
+            4243,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("uring-audit-ns", ""),
+            120,
+        )
+        .expect("container process");
+        {
+            let mut p = proc_container.lock();
+            p.tgid = 4243;
+            p.user_ns = child_ns;
+            let _ = p.replace_credentials_arc(Arc::new(crate::process::SharedCredentials::new(
+                crate::process::Credentials::with_ids(0, 0, 0, 0),
+            )));
+        }
+        let owner_container = {
+            let p = proc_container.lock();
+            IoUringOwnerCtx::from_process(4243, &proc_container, &p)
+        };
+        assert_eq!(owner_container.audit_euid, 100_000);
+        assert_eq!(owner_container.audit_egid, 100_000);
+
+        let ring = make_test_io_uring_state(98_401, 8, 16);
+
+        // 3. End-to-end submit_sqe_batch_inner path:
+        //    - IORING_OP_NOP succeeds -> must NOT emit an audit event under SecurityOnly.
+        //    - IORING_OP_READ with IOSQE_BUFFER_SELECT against a foreign owner's buffer
+        //      group returns -EACCES (-13) -> MUST emit AuditOutcome::Denied with nr=0.
+        ring.provided_buffers
+            .lock()
+            .provide(9, 0x3000_0000, 64, 1, 1, Some(owner_container.clone()))
+            .expect("provide foreign buffer");
+        let nop_sqe = IoUringSqe {
+            opcode: IORING_OP_NOP,
+            user_data: 0xa001,
+            ..IoUringSqe::default()
+        };
+        let denied_read_sqe = IoUringSqe {
+            opcode: IORING_OP_READ,
+            flags: IOSQE_BUFFER_SELECT,
+            fd: 3,
+            len: 32,
+            buf_index: 9,
+            user_data: 0xa002,
+            ..IoUringSqe::default()
+        };
+        let _ = submit_sqe_batch_inner(
+            &ring,
+            &[nop_sqe, denied_read_sqe],
+            None,
+            None,
+            false,
+            false,
+            Some(&owner_unpriv),
+        );
+        assert_eq!(pop_test_cqe(&ring), Some((0xa001, 0, 0)));
+        assert_eq!(
+            pop_test_cqe(&ring),
+            Some((0xa002, SyscallError::EACCES as i32, 0))
+        );
+
+        // 4. Denied OPENAT (-EACCES), denied UNLINKAT (-EPERM) from container root
+        //    (host uid=100000), and ordinary ENOENT OPENAT (must not audit under SecurityOnly).
+        let openat_denied = IoUringSqe {
+            opcode: IORING_OP_OPENAT,
+            fd: AT_FDCWD,
+            addr: 0x7000_1000,
+            len: 0o600,
+            op_flags: 0,
+            user_data: 0xa003,
+            ..IoUringSqe::default()
+        };
+        assert!(publish_sqe_cqe(
+            &ring,
+            &openat_denied,
+            SyscallError::EACCES as i32,
+            0,
+            false,
+            Some(&owner_unpriv),
+        ));
+        let unlink_denied = IoUringSqe {
+            opcode: IORING_OP_UNLINKAT,
+            fd: AT_FDCWD,
+            addr: 0x7000_2000,
+            user_data: 0xa004,
+            ..IoUringSqe::default()
+        };
+        assert!(publish_sqe_cqe(
+            &ring,
+            &unlink_denied,
+            SyscallError::EPERM as i32,
+            0,
+            true,
+            Some(&owner_container),
+        ));
+        let openat_enoent = IoUringSqe {
+            opcode: IORING_OP_OPENAT,
+            fd: AT_FDCWD,
+            addr: 0x7000_3000,
+            user_data: 0xa005,
+            ..IoUringSqe::default()
+        };
+        assert!(publish_sqe_cqe(
+            &ring,
+            &openat_enoent,
+            SyscallError::ENOENT as i32,
+            0,
+            false,
+            Some(&owner_unpriv),
+        ));
+
+        let (raw_events, raw_len) = TEST_IO_URING_AUDIT_EVENTS.lock().take();
+        let new_events: alloc::vec::Vec<_> =
+            raw_events[..raw_len].iter().filter_map(|e| *e).collect();
+
+        let unpriv_events: alloc::vec::Vec<_> =
+            new_events.iter().filter(|e| e.tgid == 4242).collect();
+        assert_eq!(
+            unpriv_events.len(),
+            2,
+            "expected exactly 2 Denied events for unpriv submitter (READ + OPENAT; not NOP or ENOENT)"
+        );
+        assert_eq!(unpriv_events[0].outcome, audit::AuditOutcome::Denied);
+        assert_eq!(unpriv_events[0].syscall_nr, 0); // SYS_read
+        assert_eq!(unpriv_events[0].errno, SyscallError::EACCES as i32);
+        assert_eq!(unpriv_events[0].euid, 1000);
+        assert_eq!(unpriv_events[0].egid, 1000);
+
+        assert_eq!(unpriv_events[1].outcome, audit::AuditOutcome::Denied);
+        assert_eq!(unpriv_events[1].syscall_nr, 257); // SYS_openat
+        assert_eq!(unpriv_events[1].errno, SyscallError::EACCES as i32);
+        assert_eq!(unpriv_events[1].euid, 1000);
+        assert_eq!(unpriv_events[1].egid, 1000);
+
+        let container_events: alloc::vec::Vec<_> =
+            new_events.iter().filter(|e| e.tgid == 4243).collect();
+        assert_eq!(
+            container_events.len(),
+            1,
+            "expected exactly 1 Denied event for container submitter (UNLINKAT)"
+        );
+        assert_eq!(container_events[0].outcome, audit::AuditOutcome::Denied);
+        assert_eq!(container_events[0].syscall_nr, 263); // SYS_unlinkat
+        assert_eq!(container_events[0].errno, SyscallError::EPERM as i32);
+        assert_eq!(container_events[0].euid, 100_000);
+        assert_eq!(container_events[0].egid, 100_000);
+
+        let _ = audit::set_syscall_audit_mode(prev_mode);
     }
 }
