@@ -352,23 +352,65 @@ impl TimedWaiterHeap {
         false
     }
 
-    /// Collect up to `MAX_TIMEOUTS_PER_TICK` due entries in earliest-deadline
-    /// order without allocating or mutating the heap. When `skip_due > 0`
-    /// (after a tick where every popped due entry was lock-contended), skips
-    /// up to `skip_due` due entries so contended front entries cannot starve
-    /// later expired waiters. Returns `(collected_count, more_due_remain)`.
+    /// Collect up to `MAX_TIMEOUTS_PER_TICK` due entries without allocating or
+    /// mutating the heap.
+    ///
+    /// - When `cursor < MAX_EXAMINED_PER_TICK` (normal fast path and early
+    ///   contention rotation), extracts due entries in earliest-deadline order
+    ///   via a bounded min-heap frontier, skipping `cursor` earliest entries.
+    /// - Once `cursor >= MAX_EXAMINED_PER_TICK` (more than 64 earliest entries
+    ///   stayed contended), switches to a bounded O(1)-per-tick linear sweep
+    ///   over `self.entries[array_idx..len]` so the 65th+ expired waiter can
+    ///   never starve regardless of heap size.
+    ///
+    /// Returns `(collected_count, next_contended_cursor)` where
+    /// `next_contended_cursor == 0` wraps back to earliest-deadline heap mode.
     fn collect_due(
         &self,
         now_ticks: u64,
-        skip_due: usize,
+        cursor: usize,
         out: &mut [Option<TimedWaiter>; MAX_TIMEOUTS_PER_TICK],
-    ) -> (usize, bool) {
+    ) -> (usize, usize) {
         let len = self.entries.len();
         if len == 0 || self.entries[0].deadline_tick > now_ticks {
-            return (0, false);
+            return (0, 0);
         }
 
-        let mut pass_skip = skip_due.min(MAX_EXAMINED_PER_TICK - MAX_TIMEOUTS_PER_TICK);
+        // Mode 2: linear rotating sweep past the first `MAX_EXAMINED_PER_TICK`
+        // earliest entries when sustained contention blocks the heap front.
+        if cursor >= MAX_EXAMINED_PER_TICK {
+            let array_idx = cursor - MAX_EXAMINED_PER_TICK;
+            if array_idx < len {
+                let mut examined = 0usize;
+                let mut collected = 0usize;
+                while examined < MAX_EXAMINED_PER_TICK
+                    && array_idx + examined < len
+                    && collected < MAX_TIMEOUTS_PER_TICK
+                {
+                    let entry = self.entries[array_idx + examined];
+                    examined += 1;
+                    if entry.deadline_tick <= now_ticks {
+                        out[collected] = Some(entry);
+                        collected += 1;
+                    }
+                }
+                let next_array_idx = array_idx + examined;
+                let next_cursor = if next_array_idx < len {
+                    MAX_EXAMINED_PER_TICK.saturating_add(next_array_idx)
+                } else {
+                    0
+                };
+                return (collected, next_cursor);
+            }
+            // Heap shrank below `array_idx`: wrap immediately to Mode 1 below.
+        }
+
+        // Mode 1: bounded earliest-deadline-first min-heap frontier.
+        let mut pass_skip = if cursor < MAX_EXAMINED_PER_TICK {
+            cursor.min(MAX_EXAMINED_PER_TICK - MAX_TIMEOUTS_PER_TICK)
+        } else {
+            0
+        };
         for attempt in 0..2 {
             // Each popped due node adds at most 2 children (-1 + 2 = +1 net),
             // so `frontier` never exceeds `MAX_EXAMINED_PER_TICK + 1`.
@@ -423,13 +465,21 @@ impl TimedWaiterHeap {
             }
 
             if collected > 0 || pass_skip == 0 || attempt == 1 {
-                return (collected, flen > 0);
+                let next_cursor = if collected == MAX_TIMEOUTS_PER_TICK && flen > 0 {
+                    // Advances `0 -> 16 -> 32 -> 48 -> 64`; reaching
+                    // `MAX_EXAMINED_PER_TICK` transitions cleanly to Mode 2
+                    // linear sweep starting at `array_idx = 0`.
+                    pass_skip.saturating_add(collected)
+                } else {
+                    0
+                };
+                return (collected, next_cursor);
             }
-            // `skip_due` exceeded the current number of due entries: wrap to 0
+            // `pass_skip` exceeded the current number of due entries: wrap to 0
             // immediately so due waiters never wait an extra tick.
             pass_skip = 0;
         }
-        (0, false)
+        (0, 0)
     }
 
     fn install_prepared_deferred(
@@ -454,6 +504,9 @@ struct TimedWaiterShard {
     /// Rotation offset used only when a tick's full batch of due entries was
     /// contended, preventing front starvation under lock contention.
     scan_cursor: AtomicUsize,
+    /// Serializes concurrent drain attempts (primary owner CPU vs. CPU 0
+    /// backstop) so `scan_cursor` cannot double-advance or duplicate wakes.
+    draining: AtomicBool,
     /// Set by IRQ expiry when the shard empties so soft-progress reclaims its
     /// backing outside hardirq context.
     needs_reclaim: AtomicBool,
@@ -465,8 +518,27 @@ impl TimedWaiterShard {
             heap: Mutex::new(TimedWaiterHeap::new_indexed()),
             earliest_deadline: AtomicU64::new(u64::MAX),
             scan_cursor: AtomicUsize::new(0),
+            draining: AtomicBool::new(false),
             needs_reclaim: AtomicBool::new(false),
         }
+    }
+}
+
+struct ShardDrainGuard<'a>(&'a AtomicBool);
+
+impl<'a> ShardDrainGuard<'a> {
+    #[inline]
+    fn try_claim(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for ShardDrainGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -2176,10 +2248,10 @@ fn drain_expired_timeouts_with_hint(
     try_lock_only: bool,
     mut wake: impl FnMut(&TimedWaiter) -> bool,
 ) -> bool {
-    // Phase 1: COPY up to MAX_TIMEOUTS_PER_TICK earliest-due entries without
+    // Phase 1: COPY up to MAX_TIMEOUTS_PER_TICK due entries without
     // allocating or mutating the heap.
     let mut expired: [Option<TimedWaiter>; MAX_TIMEOUTS_PER_TICK] = [None; MAX_TIMEOUTS_PER_TICK];
-    let (count, more_due) = {
+    let (count, next_contended_cursor) = {
         let waits_guard = if try_lock_only {
             match waits.try_lock() {
                 Some(guard) => guard,
@@ -2196,8 +2268,8 @@ fn drain_expired_timeouts_with_hint(
             cursor.store(0, Ordering::Relaxed);
             return false;
         }
-        let skip_due = cursor.load(Ordering::Relaxed);
-        waits_guard.collect_due(now_ticks, skip_due, &mut expired)
+        let skip_cursor = cursor.load(Ordering::Relaxed);
+        waits_guard.collect_due(now_ticks, skip_cursor, &mut expired)
     };
 
     // Phase 2: wake each expired waiter WITHOUT holding the timer shard lock.
@@ -2210,27 +2282,29 @@ fn drain_expired_timeouts_with_hint(
         }
     }
 
-    // Advance rotation cursor ONLY when every popped due entry was contended
-    // and more due entries remain; otherwise reset to 0 so earliest deadlines
+    // Advance rotation cursor ONLY when no due entry made progress and more
+    // entries remain to inspect; otherwise reset to 0 so earliest deadlines
     // always fire immediately.
-    if woke_count == 0 && count == MAX_TIMEOUTS_PER_TICK && more_due {
-        let next_skip = cursor.load(Ordering::Relaxed).saturating_add(count);
-        cursor.store(
-            if next_skip >= MAX_EXAMINED_PER_TICK {
-                0
-            } else {
-                next_skip
-            },
-            Ordering::Relaxed,
-        );
+    if woke_count == 0 && next_contended_cursor != 0 {
+        cursor.store(next_contended_cursor, Ordering::Relaxed);
     } else {
         cursor.store(0, Ordering::Relaxed);
     }
 
     // Phase 3: remove completed waiters by exact `(pid, seq)` in O(log n) and
     // refresh `earliest_deadline` from the new min-heap root in O(1).
+    // In `try_lock_only` backstop mode, never spin on a contended shard lock:
+    // the woken task's disarm path or the next tick's stale-seq cleanup will
+    // remove any completed entry.
     if woke_count > 0 {
-        let mut waits_guard = waits.lock();
+        let mut waits_guard = if try_lock_only {
+            match waits.try_lock() {
+                Some(guard) => guard,
+                None => return false,
+            }
+        } else {
+            waits.lock()
+        };
         for done in woke.iter().take(woke_count).flatten() {
             let _ = waits_guard.remove_exact(done.pid, done.seq);
         }
@@ -2244,6 +2318,9 @@ fn drain_expired_timeouts_with_hint(
 }
 
 fn process_waitqueue_shard_timeouts(shard: &TimedWaiterShard, now_ticks: u64, try_lock_only: bool) {
+    let Some(_drain_guard) = ShardDrainGuard::try_claim(&shard.draining) else {
+        return;
+    };
     let needs_reclaim = drain_expired_timeouts_with_hint(
         &shard.heap,
         &shard.scan_cursor,
@@ -2994,6 +3071,75 @@ mod rwsem_tests {
         assert_eq!(woken_pid, Some(9999));
         assert_eq!(waits.lock().len(), 2000);
         assert_eq!(earliest.load(Ordering::Acquire), 50_000);
+
+        // Contended rotation past MAX_EXAMINED_PER_TICK (64): 80 due entries
+        // where the earliest 64 stay contended must still reach and wake the
+        // 65th..80th entries without starving.
+        let mut big_heap = TimedWaiterHeap::new_local();
+        big_heap
+            .entries
+            .try_reserve_exact(80)
+            .expect("reserve 80 entries");
+        for i in 0..80usize {
+            big_heap
+                .upsert_reserved(TimedWaiter {
+                    pid: 100 + i,
+                    deadline_tick: 10 + (i as u64),
+                    seq: (i + 1) as u64,
+                    generation: 1,
+                })
+                .expect("insert due waiter");
+        }
+        let big_waits = Mutex::new(big_heap);
+        let big_cursor = AtomicUsize::new(0);
+        let mut woke_late = 0usize;
+        for _ in 0..12 {
+            drain_expired_timeouts_with_hint(&big_waits, &big_cursor, None, 1000, false, |w| {
+                if w.pid >= 164 {
+                    woke_late += 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        assert_eq!(
+            woke_late, 16,
+            "65th..80th expired waiters must wake even while earliest 64 remain contended"
+        );
+        assert_eq!(big_waits.lock().len(), 64);
+
+        // `try_lock_only` must never spin/block in Phase 3 when the shard heap
+        // lock is held concurrently.
+        let mut try_heap = TimedWaiterHeap::new_local();
+        try_heap.entries.try_reserve_exact(1).expect("reserve 1");
+        try_heap
+            .upsert_reserved(TimedWaiter {
+                pid: 42,
+                deadline_tick: 1,
+                seq: 1,
+                generation: 1,
+            })
+            .expect("insert 1");
+        let try_waits = Mutex::new(try_heap);
+        let try_cursor = AtomicUsize::new(0);
+        let mut held_guard = None;
+        let emptied =
+            drain_expired_timeouts_with_hint(&try_waits, &try_cursor, None, 10, true, |_| {
+                held_guard = Some(try_waits.lock());
+                true
+            });
+        assert!(!emptied);
+        drop(held_guard);
+        assert_eq!(try_waits.lock().len(), 1);
+
+        // Shard drain claim prevents concurrent owner + CPU-0 backstop races.
+        let draining = AtomicBool::new(false);
+        let first = ShardDrainGuard::try_claim(&draining);
+        assert!(first.is_some());
+        assert!(ShardDrainGuard::try_claim(&draining).is_none());
+        drop(first);
+        assert!(ShardDrainGuard::try_claim(&draining).is_some());
     }
 
     #[test]
