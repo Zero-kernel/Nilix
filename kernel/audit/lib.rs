@@ -5833,6 +5833,7 @@ mod tests {
 
     #[test]
     fn test_is_active_requires_enabled_and_initialized() {
+        let _guard = PER_CPU_TEST_LOCK.lock();
         // Default state before audit::init(): AUDIT_ENABLED is true,
         // AUDIT_INITIALIZED is false, so is_active() must be false and emit()
         // must reject without touching the ring.
@@ -6378,6 +6379,7 @@ mod tests {
 
     #[test]
     fn test_set_syscall_audit_mode_upgrade_and_no_downgrade() {
+        let _guard = PER_CPU_TEST_LOCK.lock();
         // Test full pre-init and post-init transition matrix on an isolated slot
         // so parallel unit tests observing global `AUDIT_INITIALIZED` cannot race.
         let slot = AtomicU8::new(SyscallAuditMode::SecurityRelevant as u8);
