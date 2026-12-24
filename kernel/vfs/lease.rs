@@ -185,7 +185,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_lease_setlease_fails_closed_with_einval_until_break_enforced() {
+    fn file_lease_acquire_conflict_downgrade_and_release() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         let (fs, ino) = (999, 42);
 
