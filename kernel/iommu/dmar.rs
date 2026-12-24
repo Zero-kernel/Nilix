@@ -1281,7 +1281,7 @@ fn inspect_structure(
             let register_size = 4096u64 << size_order;
             let register_base = read_u64(table, start + 8)?;
             if register_base == 0
-                || register_base & 0xfff != 0
+                || register_base & (register_size - 1) != 0
                 || register_base.checked_add(register_size).is_none()
             {
                 return Err(DmarError::InvalidStructure);
@@ -1998,6 +1998,16 @@ mod tests {
         assert_eq!(parsed_drhd.register_size_bytes(), 8192);
         assert_eq!(parsed_drhd.register_window_limit_bytes(), Some(8192));
         assert_eq!(parsed_drhd.device_scopes().len(), 1);
+
+        // DRHD register_base must be aligned to its full declared register size (4096 << N).
+        let mut misaligned_body = vec![0x01, 0x01]; // size order N=1 (8 KiB)
+        misaligned_body.extend_from_slice(&0u16.to_le_bytes());
+        misaligned_body.extend_from_slice(&0xfed9_1000u64.to_le_bytes()); // only 4 KiB aligned
+        let misaligned = table_with_structures(vec![structure(DMAR_TYPE_DRHD, &misaligned_body)]);
+        assert!(matches!(
+            parse(&misaligned),
+            Err(DmarError::InvalidStructure)
+        ));
     }
 
     #[test]

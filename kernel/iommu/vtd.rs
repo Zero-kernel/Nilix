@@ -572,7 +572,7 @@ const _: () = assert!(
     VTD_MMIO_VIRT_BASE + (crate::MAX_IOMMU_UNITS as u64) * VTD_MMIO_SLOT_BYTES
         <= 0xffff_ffff_6200_0000
 );
-static VTD_MMIO_SLOTS: Mutex<[Option<(u64, usize)>; crate::MAX_IOMMU_UNITS]> =
+static VTD_MMIO_SLOTS: Mutex<[Option<(u64, u64)>; crate::MAX_IOMMU_UNITS]> =
     Mutex::new([None; crate::MAX_IOMMU_UNITS]);
 
 struct VtdRegisterMapping {
@@ -580,24 +580,30 @@ struct VtdRegisterMapping {
     phys_base: u64,
     virt_base: u64,
     mapped_bytes: usize,
+    reserved_bytes: u64,
 }
 
 impl VtdRegisterMapping {
+    #[cfg_attr(not(any(test, feature = "init_probe")), allow(dead_code))]
     fn new(phys_base: u64) -> Result<Self, VtdError> {
-        if phys_base == 0 || phys_base & (register_window::PAGE_BYTES as u64 - 1) != 0 {
+        Self::new_with_reserved_bytes(phys_base, register_window::PAGE_BYTES as u64)
+    }
+
+    fn new_with_reserved_bytes(phys_base: u64, reserved_bytes: u64) -> Result<Self, VtdError> {
+        let min_bytes = register_window::PAGE_BYTES as u64;
+        if phys_base == 0
+            || phys_base & (min_bytes - 1) != 0
+            || reserved_bytes < min_bytes
+            || reserved_bytes & (min_bytes - 1) != 0
+        {
             return Err(VtdError::InvalidRegisterWindow);
         }
-        mm::checked_physical_range(phys_base, register_window::PAGE_BYTES as u64)
+        mm::checked_physical_range(phys_base, reserved_bytes)
             .ok_or(VtdError::InvalidRegisterWindow)?;
         let slot = {
             let mut slots = VTD_MMIO_SLOTS.lock();
             if slots.iter().flatten().any(|&(base, length)| {
-                register_window::ranges_overlap(
-                    phys_base,
-                    register_window::PAGE_BYTES,
-                    base,
-                    length,
-                )
+                register_window::ranges_overlap_u64(phys_base, reserved_bytes, base, length)
             }) {
                 return Err(VtdError::InvalidRegisterWindow);
             }
@@ -605,7 +611,7 @@ impl VtdRegisterMapping {
                 .iter()
                 .position(Option::is_none)
                 .ok_or(VtdError::RegisterMappingFailed)?;
-            slots[slot] = Some((phys_base, register_window::PAGE_BYTES));
+            slots[slot] = Some((phys_base, reserved_bytes));
             slot
         };
         let mut mapping = Self {
@@ -613,6 +619,7 @@ impl VtdRegisterMapping {
             phys_base,
             virt_base: VTD_MMIO_VIRT_BASE + slot as u64 * VTD_MMIO_SLOT_BYTES,
             mapped_bytes: 0,
+            reserved_bytes,
         };
         mapping.extend(register_window::PAGE_BYTES)?;
         Ok(mapping)
@@ -625,19 +632,26 @@ impl VtdRegisterMapping {
         {
             return Err(VtdError::InvalidRegisterWindow);
         }
-        mm::checked_physical_range(self.phys_base, mapped_bytes as u64)
+        let next_reserved = self.reserved_bytes.max(mapped_bytes as u64);
+        mm::checked_physical_range(self.phys_base, next_reserved)
             .ok_or(VtdError::InvalidRegisterWindow)?;
         {
             let mut slots = VTD_MMIO_SLOTS.lock();
             if slots.iter().enumerate().any(|(index, entry)| {
                 index != self.slot
                     && entry.is_some_and(|(base, length)| {
-                        register_window::ranges_overlap(self.phys_base, mapped_bytes, base, length)
+                        register_window::ranges_overlap_u64(
+                            self.phys_base,
+                            next_reserved,
+                            base,
+                            length,
+                        )
                     })
             }) {
                 return Err(VtdError::InvalidRegisterWindow);
             }
-            slots[self.slot] = Some((self.phys_base, mapped_bytes));
+            slots[self.slot] = Some((self.phys_base, next_reserved));
+            self.reserved_bytes = next_reserved;
         }
         if mapped_bytes == self.mapped_bytes {
             return Ok(());
@@ -1390,7 +1404,10 @@ impl VtdUnit {
     ///
     /// Initialized VT-d unit or error
     pub fn new(drhd: &DrhdEntry) -> Result<Self, VtdError> {
-        let mut register_mapping = VtdRegisterMapping::new(drhd.register_base())?;
+        let mut register_mapping = VtdRegisterMapping::new_with_reserved_bytes(
+            drhd.register_base(),
+            drhd.register_size_bytes(),
+        )?;
         let reg_base = register_mapping.virt_base;
 
         // Read version register
@@ -1582,6 +1599,11 @@ impl VtdUnit {
         self.ir_table.lock().is_some() || self.qi_queue.lock().is_some()
     }
 
+    #[inline]
+    fn requires_queued_invalidation(&self) -> bool {
+        self.version.0 >= 6
+    }
+
     fn setup_queued_invalidation(&self) -> Result<(), VtdError> {
         let mut slot = self.qi_queue.lock();
         if self.qi_poisoned.load(Ordering::Acquire) {
@@ -1742,7 +1764,7 @@ impl VtdUnit {
         let enabled = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) } & GSTS_QIES != 0;
         match (enabled, slot.as_mut()) {
             (true, Some(queue)) => return self.submit_qi_locked(queue, request.descriptor()),
-            (false, None) => {}
+            (false, None) if !self.requires_queued_invalidation() => {}
             _ => {
                 self.qi_poisoned.store(true, Ordering::Release);
                 return Err(IommuError::HardwareInitFailed);
@@ -3159,6 +3181,12 @@ impl VtdUnit {
                 }
                 self.root_pointer_loaded.store(true, Ordering::Release);
             }
+        }
+
+        // VT-d major >= 6 hardware drops register-based invalidation; Queued
+        // Invalidation must be active before DMA translation is enabled.
+        if self.requires_queued_invalidation() {
+            self.setup_queued_invalidation()?;
         }
 
         // Flush write buffer if required

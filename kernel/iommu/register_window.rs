@@ -1,5 +1,6 @@
 pub(crate) const PAGE_BYTES: usize = 4096;
 pub(crate) const MAX_WINDOW_BYTES: usize = 5 * PAGE_BYTES;
+const ECAP_QI_BIT: u64 = 1 << 1;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RegisterWindow {
@@ -21,6 +22,12 @@ pub(crate) fn decode_bounded(
 ) -> Option<RegisterWindow> {
     let major = (version >> 4) & 0xf;
     if version & !0xff != 0 || major == 0 || capability == 0 || capability == u64::MAX {
+        return None;
+    }
+    // Intel VT-d Architecture Spec (v4.0+ / VER_REG.MAJOR >= 6): register-based
+    // invalidation is no longer supported and Queued Invalidation (ECAP.QI) is
+    // mandatory. Reject major >= 6 units that do not advertise ECAP.QI.
+    if major >= 6 && (extended & ECAP_QI_BIT) == 0 {
         return None;
     }
     let iotlb_offset = ((extended >> 8) & 0x3ff) as usize * 16;
@@ -59,14 +66,18 @@ pub(crate) fn decode_bounded(
     })
 }
 
-pub(crate) fn ranges_overlap(first: u64, first_len: usize, second: u64, second_len: usize) -> bool {
-    let Some(first_end) = first.checked_add(first_len as u64) else {
+pub(crate) fn ranges_overlap_u64(first: u64, first_len: u64, second: u64, second_len: u64) -> bool {
+    let Some(first_end) = first.checked_add(first_len) else {
         return true;
     };
-    let Some(second_end) = second.checked_add(second_len as u64) else {
+    let Some(second_end) = second.checked_add(second_len) else {
         return true;
     };
     first < second_end && second < first_end
+}
+
+pub(crate) fn ranges_overlap(first: u64, first_len: usize, second: u64, second_len: usize) -> bool {
+    ranges_overlap_u64(first, first_len as u64, second, second_len as u64)
 }
 
 pub(crate) fn address_width_encoding(address_bits: u8) -> Option<u8> {
@@ -157,7 +168,9 @@ mod tests {
         assert_eq!(v4.version, (4, 0));
         assert_eq!(v4.mapped_bytes, PAGE_BYTES);
 
-        let v6 = decode(0x60, capability(0x220, 4), extended(0xf0)).unwrap();
+        // VT-d major >= 6 requires Queued Invalidation (ECAP.QI).
+        assert!(decode(0x60, capability(0x220, 4), extended(0xf0)).is_none());
+        let v6 = decode(0x60, capability(0x220, 4), extended(0xf0) | ECAP_QI_BIT).unwrap();
         assert_eq!(v6.version, (6, 0));
         assert_eq!(v6.mapped_bytes, PAGE_BYTES);
     }
@@ -167,6 +180,7 @@ mod tests {
         let two_page_cap = capability(0xff0, 2);
         let three_page_cap = capability(0x1ff0, 2);
         let ext = extended(0x100);
+        let ext_qi = ext | ECAP_QI_BIT;
 
         let bounded_ok =
             decode_bounded(0x40, two_page_cap, ext, Some(2 * PAGE_BYTES as u64)).unwrap();
@@ -175,7 +189,7 @@ mod tests {
         assert!(decode_bounded(0x40, two_page_cap, ext, Some(0)).is_none());
         assert!(decode_bounded(0x40, two_page_cap, ext, Some(PAGE_BYTES as u64 + 1)).is_none());
         let larger_ok =
-            decode_bounded(0x60, three_page_cap, ext, Some(16 * PAGE_BYTES as u64)).unwrap();
+            decode_bounded(0x60, three_page_cap, ext_qi, Some(16 * PAGE_BYTES as u64)).unwrap();
         assert_eq!(larger_ok.mapped_bytes, 3 * PAGE_BYTES);
     }
 
