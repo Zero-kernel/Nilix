@@ -4553,10 +4553,11 @@ extern "C" fn timer_irq_exit_user(
                     // PCB, defer delivery + request resched instead of writing a
                     // default FPU image into the signal frame.
                     match kernel_core::syscall::try_has_deliverable_irq_signal(pid as u64) {
-                        Some(false) => {
-                            rseq_update = kernel_core::syscall::try_rseq_on_irq_return(pid, rip);
-                        }
-                        None => {
+                        Some(false) | None => {
+                            // Even when no catchable IRQ-return signal is deliverable
+                            // (normal tick, pending_kill, SIGKILL/SIGSTOP, or traced
+                            // task), we must still request reschedule so preemptive
+                            // scheduling and deferred fatal/stop/ptrace handling run.
                             rseq_update = kernel_core::syscall::try_rseq_on_irq_return(pid, rip);
                             kernel_core::request_resched_from_irq();
                         }
