@@ -2424,7 +2424,7 @@ fn allocate_user_stack_tracked(
 
     let charge_bytes = (eager_page_count * PAGE_SIZE) as u64;
     if cgroup::try_charge_memory(cgroup_id, charge_bytes).is_err() {
-        klog!(
+        klog_ratelimited!(
             Error,
             "ELF loader: cgroup memory limit exceeded for stack (need {} bytes)",
             charge_bytes
@@ -2522,7 +2522,7 @@ fn rollback_all_mappings(tracked: &mut Vec<MappedRange>, cgroup_id: cgroup::Cgro
     }
 
     let page_count: usize = tracked.iter().map(|r| r.page_count).sum();
-    klog!(Warn, "ELF loader: rolling back {} mapped pages", page_count);
+    klog_ratelimited!(Warn, "ELF loader: rolling back {} mapped pages", page_count);
 
     let uncharge_bytes = (page_count * PAGE_SIZE) as u64;
     cgroup::uncharge_memory(cgroup_id, uncharge_bytes);

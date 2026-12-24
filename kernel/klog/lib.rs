@@ -578,25 +578,36 @@ pub enum RateLimitDecision {
     Suppress,
 }
 
-/// Lock-free, zero-heap per-callsite token bucket for `klog_ratelimited!`.
-pub struct RateLimitState {
+struct RateLimitInner {
     /// Window start timestamp in ms (`0` = uninitialized; active timestamps are `>= 1`).
-    window_start_ms: AtomicU64,
+    window_start_ms: u64,
     /// Number of messages already emitted in the active window.
-    emitted: AtomicU32,
+    emitted: u32,
     /// Number of messages suppressed in the active window.
-    suppressed: AtomicU32,
+    suppressed: u32,
+}
+
+/// IRQ-safe, zero-heap per-callsite token bucket for `klog_ratelimited!`.
+pub struct RateLimitState {
+    lock: AtomicBool,
+    inner: UnsafeCell<RateLimitInner>,
     interval_ms: u64,
     burst: u32,
 }
+
+// SAFETY: Access to `inner` is serialized by `lock` (IRQ-safe acquire/release spinlock).
+unsafe impl Sync for RateLimitState {}
 
 impl RateLimitState {
     /// Construct a rate limiter with explicit `interval_ms` and `burst`.
     pub const fn new(interval_ms: u64, burst: u32) -> Self {
         Self {
-            window_start_ms: AtomicU64::new(0),
-            emitted: AtomicU32::new(0),
-            suppressed: AtomicU32::new(0),
+            lock: AtomicBool::new(false),
+            inner: UnsafeCell::new(RateLimitInner {
+                window_start_ms: 0,
+                emitted: 0,
+                suppressed: 0,
+            }),
             interval_ms,
             burst,
         }
@@ -615,40 +626,43 @@ impl RateLimitState {
 
     /// Check the rate limiter at explicit timestamp `now_ms`.
     pub fn check_at(&self, now_ms: u64) -> RateLimitDecision {
+        let restore_if = KlogIrqGuard::save_and_disable_irqs();
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let _guard = KlogIrqGuard {
+            lock: &self.lock,
+            restore_if,
+        };
+        // SAFETY: `self.lock` is held exclusively with local IRQs masked.
+        let inner = unsafe { &mut *self.inner.get() };
         // Encode active window starts as `now_ms.saturating_add(1)` so `0`
         // remains unambiguously "uninitialized" even when `now_ms == 0`.
         let encoded_now = now_ms.saturating_add(1);
-        let start = self.window_start_ms.load(Ordering::Acquire);
-        if start == 0 || encoded_now.saturating_sub(start) >= self.interval_ms {
-            if self
-                .window_start_ms
-                .compare_exchange(start, encoded_now, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                self.emitted.store(1, Ordering::Release);
-                let suppressed_prev = self.suppressed.swap(0, Ordering::AcqRel);
+        if inner.window_start_ms == 0
+            || encoded_now.saturating_sub(inner.window_start_ms) >= self.interval_ms
+        {
+            inner.window_start_ms = encoded_now;
+            let suppressed_prev = core::mem::replace(&mut inner.suppressed, 0);
+            if self.burst > 0 {
+                inner.emitted = 1;
                 return RateLimitDecision::Allow { suppressed_prev };
+            } else {
+                inner.emitted = 0;
+                inner.suppressed = 1;
+                return RateLimitDecision::Suppress;
             }
         }
 
-        let admitted = self
-            .emitted
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur < self.burst {
-                    Some(cur + 1)
-                } else {
-                    None
-                }
-            })
-            .is_ok();
-        if admitted {
+        if inner.emitted < self.burst {
+            inner.emitted += 1;
             RateLimitDecision::Allow { suppressed_prev: 0 }
         } else {
-            let _ = self
-                .suppressed
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_add(1))
-                });
+            inner.suppressed = inner.suppressed.saturating_add(1);
             RateLimitDecision::Suppress
         }
     }
@@ -727,12 +741,12 @@ pub fn ring_only_print(args: core::fmt::Arguments) {
 macro_rules! klog_always {
     () => {{
         if $crate::_klog_always_enabled() {
-            $crate::_klog_print(format_args!("\n"));
+            $crate::_klog_print_forced(format_args!("\n"));
         }
     }};
     ($($arg:tt)+) => {{
         if $crate::_klog_always_enabled() {
-            $crate::_klog_print(format_args!("{}\n", format_args!($($arg)+)));
+            $crate::_klog_print_forced(format_args!("{}\n", format_args!($($arg)+)));
         }
     }};
 }

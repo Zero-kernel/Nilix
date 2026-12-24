@@ -540,9 +540,12 @@ static SERIAL_UART_OWNER: AtomicUsize = AtomicUsize::new(NO_SERIAL_OWNER);
 static SERIAL_OWNER_CPU: AtomicUsize = AtomicUsize::new(NO_SERIAL_OWNER);
 
 /// Line state on the UART: the stream whose last chunk did not end with a
-/// newline, or `NO_OPEN_LINE`. Read and written only under the lock.
+/// newline, `NO_OPEN_LINE`, or `TRUNCATED_OPEN_LINE` (after a non-blocking
+/// drop of a continuation chunk, forcing a leading newline on the next write
+/// from ANY stream including the same CPU). Read and written only under the lock.
 static SERIAL_OPEN_LINE: AtomicUsize = AtomicUsize::new(NO_OPEN_LINE);
 const NO_OPEN_LINE: usize = usize::MAX;
+const TRUNCATED_OPEN_LINE: usize = usize::MAX - 3;
 
 /// Stream id of the kernel shell's raw echo and prompt.
 const SHELL_STREAM: usize = usize::MAX - 2;
@@ -1665,6 +1668,7 @@ fn serial_emit_nonblocking(stream: SerialStream, chunk: &[u8]) {
 
     let mut need_arm_tx_irq = false;
     let mut dropped = false;
+    let mut fallback_sync = false;
     let _ = with_serial(|owner, locked| {
         if !locked {
             for &byte in chunk {
@@ -1675,9 +1679,9 @@ fn serial_emit_nonblocking(stream: SerialStream, chunk: &[u8]) {
         if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire)
             || PANIC_CLAIM_STARTED.load(Ordering::Acquire)
         {
-            // Mode transitioned concurrently; drop out to sync fallback below?
-            // Keeping it simple and lock-safe: drop if ring cannot accept.
-            dropped = true;
+            // Mode transitioned concurrently (e.g. panic or shutdown): release
+            // the ring lock and fall back to synchronous `serial_emit`.
+            fallback_sync = true;
             return;
         }
         let start = read_tsc();
@@ -1704,11 +1708,20 @@ fn serial_emit_nonblocking(stream: SerialStream, chunk: &[u8]) {
             let held = read_tsc().wrapping_sub(start);
             record_serial_hold(held, chunk.len(), true);
         } else {
+            // If this stream previously left an open line in the ring and we
+            // just dropped its continuation/terminating newline, poison
+            // `SERIAL_OPEN_LINE` so the next write from ANY CPU (including this
+            // one) starts cleanly on a new line instead of concatenating.
+            if open == id {
+                SERIAL_OPEN_LINE.store(TRUNCATED_OPEN_LINE, Ordering::Relaxed);
+            }
             dropped = true;
         }
     });
 
-    if dropped {
+    if fallback_sync {
+        serial_emit(stream, chunk);
+    } else if dropped {
         SERIAL_KLOG_DROPPED_BYTES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
     } else if need_arm_tx_irq {
         arm_serial_tx_irq_if_needed();
