@@ -1333,10 +1333,22 @@ const RST_RATE_LIMIT: u32 = 100;
 /// RST rate limiting window in milliseconds.
 const RST_RATE_WINDOW_MS: u64 = 1000;
 
-/// Number of fixed zero-allocation fallback shards used only when a rate-limited
-/// packet arrives for a namespace that currently has zero live sockets in
-/// `SocketTable::per_ns_counts`.
+/// Maximum distinct active namespaces tracked in `SocketTable::per_ns_rate_windows`
+/// before falling back to hashed zero-allocation shards.
+const MAX_TRACKED_RATE_NS: usize = 512;
+
+/// Number of fixed zero-allocation fallback shards used only if more than
+/// `MAX_TRACKED_RATE_NS` namespaces are simultaneously active within one 1-second
+/// window or under allocation pressure.
 const FALLBACK_RATE_SHARDS: usize = 64;
+
+#[inline]
+fn fallback_rate_shard(ns_id: NamespaceId) -> usize {
+    let mut z = ns_id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((z ^ (z >> 31)) as usize) & (FALLBACK_RATE_SHARDS - 1)
+}
 
 /// Draw a randomized per-window budget in `[limit/2, limit + limit/2 - 1]`
 /// (Linux CVE-2016-5696 formula: `limit / 2 + prandom_u32_max(limit)`).
@@ -1386,6 +1398,44 @@ impl RandomizedRateWindow {
         self.remaining -= 1;
         true
     }
+
+    #[inline]
+    fn is_active(&self, now_ms: u64, window_ms: u64) -> bool {
+        self.initialized && now_ms.saturating_sub(self.start_ms) < window_ms
+    }
+}
+
+#[derive(Default)]
+struct NamespaceRateWindows {
+    challenge_acks: RandomizedRateWindow,
+    rsts: RandomizedRateWindow,
+}
+
+impl NamespaceRateWindows {
+    const fn new() -> Self {
+        Self {
+            challenge_acks: RandomizedRateWindow::new(),
+            rsts: RandomizedRateWindow::new(),
+        }
+    }
+
+    #[inline]
+    fn allow(&mut self, now_ms: u64, is_rst: bool) -> bool {
+        if is_rst {
+            self.rsts.allow(now_ms, RST_RATE_WINDOW_MS, RST_RATE_LIMIT)
+        } else {
+            self.challenge_acks
+                .allow(now_ms, CHALLENGE_ACK_WINDOW_MS, CHALLENGE_ACK_LIMIT)
+        }
+    }
+
+    #[inline]
+    fn is_expired(&self, now_ms: u64) -> bool {
+        !self
+            .challenge_acks
+            .is_active(now_ms, CHALLENGE_ACK_WINDOW_MS)
+            && !self.rsts.is_active(now_ms, RST_RATE_WINDOW_MS)
+    }
 }
 
 static CHALLENGE_ACK_FALLBACK_WINDOWS: [Mutex<RandomizedRateWindow>; FALLBACK_RATE_SHARDS] =
@@ -1424,8 +1474,6 @@ impl CookieWindow {
 struct NamespaceSockets {
     count: u64,
     cookies: CookieWindow,
-    challenge_acks: RandomizedRateWindow,
-    rsts: RandomizedRateWindow,
 }
 
 // ============================================================================
@@ -3095,17 +3143,31 @@ impl SocketState {
         })
     }
 
-    /// Per-socket challenge ACK cooldown gate (at most 1 per 500 ms).
-    fn allow_socket_challenge_ack(&self, now_ms: u64) -> bool {
+    /// Reserve the per-socket challenge ACK cooldown slot (at most 1 per 500 ms),
+    /// returning the previous timestamp so callers can roll back cleanly if the
+    /// namespace budget denies the challenge ACK.
+    fn try_reserve_socket_challenge_ack(&self, now_ms: u64) -> Option<u64> {
         let prev = self.last_challenge_ack_ms.load(Ordering::Acquire);
         if prev != CHALLENGE_ACK_NEVER_SENT
             && now_ms.saturating_sub(prev) < CHALLENGE_ACK_PER_SOCKET_INTERVAL_MS
         {
-            return false;
+            return None;
         }
         self.last_challenge_ack_ms
             .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
+            .ok()
+            .map(|_| prev)
+    }
+
+    /// Roll back an uncommitted per-socket challenge ACK reservation when the
+    /// namespace rate limiter rejects the emission.
+    fn rollback_socket_challenge_ack(&self, reserved_now_ms: u64, prev: u64) {
+        let _ = self.last_challenge_ack_ms.compare_exchange(
+            reserved_now_ms,
+            prev,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
     }
 
     /// Install a `SO_ATTACH_BPF` / `SO_ATTACH_FILTER` packet filter on this socket.
@@ -6315,6 +6377,12 @@ pub struct SocketTable {
     v6_tcp_conns: Mutex<AdmittedMap<(NamespaceId, [u8; 16], u16, [u8; 16], u16), SocketWeak>>,
     /// Per-namespace socket count for quota enforcement
     per_ns_counts: Mutex<AdmittedMap<NamespaceId, NamespaceSockets>>,
+    /// Per-namespace randomized RFC 5961 challenge-ACK & RST rate windows,
+    /// decoupled from `per_ns_counts` so closing/reopening the last socket
+    /// cannot reset an active 1-second budget and socketless namespaces remain
+    /// isolated by exact `NamespaceId`. Bounded at `MAX_TRACKED_RATE_NS` via
+    /// expired-window pruning. Pure leaf lock.
+    per_ns_rate_windows: Mutex<AdmittedMap<NamespaceId, NamespaceRateWindows>>,
     /// Per-namespace live TCP connection
     /// count. Bound to `tcp_conns` 4-tuple MEMBERSHIP (key.0 == net_ns_id), NOT a
     /// per-socket flag, so the six stale-Weak reapers cannot leak it. A strict
@@ -6719,6 +6787,7 @@ impl SocketTable {
             v6_tcp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             v6_tcp_conns: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             per_ns_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
+            per_ns_rate_windows: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             per_ns_conn_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             per_ns_syn_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             per_ns_send_bytes: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
@@ -6776,47 +6845,78 @@ impl SocketTable {
                 NamespaceSockets {
                     count: 1,
                     cookies: CookieWindow::default(),
-                    challenge_acks: RandomizedRateWindow::new(),
-                    rsts: RandomizedRateWindow::new(),
                 },
             )
             .map_err(|_| SocketError::NoMemory)?;
         Ok(())
     }
 
+    /// Evaluate and charge the per-namespace randomized challenge-ACK or RST
+    /// rate window. Keeps active windows across zero-socket transitions so
+    /// socket churn cannot bypass the 1-second budget, and prunes expired
+    /// entries to bound memory across short-lived namespaces.
+    fn allow_ns_rate_window(&self, net_ns_id: NamespaceId, now_ms: u64, is_rst: bool) -> bool {
+        let mut windows = self.per_ns_rate_windows.lock();
+        if let Some(row) = windows.get_mut(&net_ns_id) {
+            return row.allow(now_ms, is_rst);
+        }
+        if windows.len() >= 64 {
+            let mut expired = [NamespaceId(0); 32];
+            let mut n = 0usize;
+            for (&ns, row) in windows.iter() {
+                if row.is_expired(now_ms) {
+                    expired[n] = ns;
+                    n += 1;
+                    if n == expired.len() {
+                        break;
+                    }
+                }
+            }
+            for &ns in &expired[..n] {
+                windows.remove(&ns);
+            }
+        }
+        if windows.len() < MAX_TRACKED_RATE_NS {
+            let mut row = NamespaceRateWindows::new();
+            let allowed = row.allow(now_ms, is_rst);
+            if windows.try_insert(net_ns_id, row).is_ok() {
+                return allowed;
+            }
+        }
+        drop(windows);
+        let shard = fallback_rate_shard(net_ns_id);
+        if is_rst {
+            RST_FALLBACK_WINDOWS[shard]
+                .lock()
+                .allow(now_ms, RST_RATE_WINDOW_MS, RST_RATE_LIMIT)
+        } else {
+            CHALLENGE_ACK_FALLBACK_WINDOWS[shard].lock().allow(
+                now_ms,
+                CHALLENGE_ACK_WINDOW_MS,
+                CHALLENGE_ACK_LIMIT,
+            )
+        }
+    }
+
     /// Two-level RFC 5961 challenge-ACK rate limiter (CVE-2016-5696 fix):
-    /// 1) Per-socket cooldown (`CHALLENGE_ACK_PER_SOCKET_INTERVAL_MS`).
-    /// 2) Per-namespace randomized window budget (`per_ns_counts`, leaf lock).
+    /// 1) Per-socket cooldown (`CHALLENGE_ACK_PER_SOCKET_INTERVAL_MS`), rolled
+    ///    back if namespace admission rejects so a denial right before window
+    ///    refill never suppresses an eligible challenge ACK for 500 ms.
+    /// 2) Per-namespace randomized window budget (`per_ns_rate_windows`, leaf lock).
     fn allow_challenge_ack(&self, sock: &SocketState, now_ms: u64) -> bool {
-        if !sock.allow_socket_challenge_ack(now_ms) {
+        let Some(prev) = sock.try_reserve_socket_challenge_ack(now_ms) else {
             return false;
+        };
+        if self.allow_ns_rate_window(sock.net_ns_id, now_ms, false) {
+            return true;
         }
-        let mut counts = self.per_ns_counts.lock();
-        if let Some(ns) = counts.get_mut(&sock.net_ns_id) {
-            return ns
-                .challenge_acks
-                .allow(now_ms, CHALLENGE_ACK_WINDOW_MS, CHALLENGE_ACK_LIMIT);
-        }
-        drop(counts);
-        let shard = (sock.net_ns_id.0 as usize) & (FALLBACK_RATE_SHARDS - 1);
-        CHALLENGE_ACK_FALLBACK_WINDOWS[shard].lock().allow(
-            now_ms,
-            CHALLENGE_ACK_WINDOW_MS,
-            CHALLENGE_ACK_LIMIT,
-        )
+        sock.rollback_socket_challenge_ack(now_ms, prev);
+        false
     }
 
     /// Per-namespace randomized RST rate limiter (CVE-2016-5696 fix).
     fn allow_rst(&self, net_ns_id: NamespaceId, now_ms: u64) -> bool {
-        let mut counts = self.per_ns_counts.lock();
-        if let Some(ns) = counts.get_mut(&net_ns_id) {
-            return ns.rsts.allow(now_ms, RST_RATE_WINDOW_MS, RST_RATE_LIMIT);
-        }
-        drop(counts);
-        let shard = (net_ns_id.0 as usize) & (FALLBACK_RATE_SHARDS - 1);
-        RST_FALLBACK_WINDOWS[shard]
-            .lock()
-            .allow(now_ms, RST_RATE_WINDOW_MS, RST_RATE_LIMIT)
+        self.allow_ns_rate_window(net_ns_id, now_ms, true)
     }
 
     /// Decrement namespace socket count.
@@ -32472,5 +32572,62 @@ mod tests {
 
         table.close(sock_a.id);
         table.close(sock_b.id);
+    }
+
+    #[test]
+    fn rate_limiter_persists_across_socket_churn_isolates_mod64_and_rolls_back_cooldown() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns_a = NamespaceId(70_301);
+        let ns_a_plus_64 = NamespaceId(70_301 + 64);
+
+        // 1. Closing the last socket and reopening must NOT reset an exhausted RST budget.
+        let s1 = table
+            .create_tcp_socket(test_label(), ns_a)
+            .expect("create s1");
+        let t0 = 20_000u64;
+        while table.allow_rst(ns_a, t0) {}
+        assert!(!table.allow_rst(ns_a, t0 + 10));
+        table.close(s1.id);
+        let s2 = table
+            .create_tcp_socket(test_label(), ns_a)
+            .expect("create s2");
+        assert!(
+            !table.allow_rst(ns_a, t0 + 20),
+            "socket churn must not reset active namespace RST budget"
+        );
+        table.close(s2.id);
+
+        // 2. Socketless namespaces differing by 64 must not share an RST budget.
+        assert!(
+            table.allow_rst(ns_a_plus_64, t0 + 20),
+            "socketless namespace ns+64 must stay isolated from exhausted ns"
+        );
+
+        // 3. Challenge ACK denied by namespace exhaustion right before window refill
+        //    must NOT consume the socket's 500 ms cooldown.
+        let ns_c = NamespaceId(70_401);
+        let victim = table
+            .create_tcp_socket(test_label(), ns_c)
+            .expect("create victim");
+        let t1 = 30_000u64;
+        for _ in 0..(CHALLENGE_ACK_LIMIT + CHALLENGE_ACK_LIMIT / 2 + 4) {
+            let tmp = table
+                .create_tcp_socket(test_label(), ns_c)
+                .expect("create tmp");
+            let ok = table.allow_challenge_ack(&tmp, t1);
+            table.close(tmp.id);
+            if !ok {
+                break;
+            }
+        }
+        // Denied at t1 + 999 (1 ms before window refill).
+        assert!(!table.allow_challenge_ack(&victim, t1 + 999));
+        // Window refills at t1 + 1000: victim must be immediately eligible (not stuck in 500 ms cooldown).
+        assert!(
+            table.allow_challenge_ack(&victim, t1 + CHALLENGE_ACK_WINDOW_MS),
+            "namespace denial must roll back per-socket challenge-ACK cooldown"
+        );
+        table.close(victim.id);
     }
 }
