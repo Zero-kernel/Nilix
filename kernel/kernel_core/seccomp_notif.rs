@@ -266,6 +266,7 @@ struct NotifEntry {
     state: NotifState,
     addfd_in_flight: bool,
     send_atomic_pending: bool,
+    recv_rollback_pending: bool,
     addfds: AdmittedVec<AddfdRequest>,
 }
 
@@ -902,6 +903,7 @@ pub fn handle_seccomp_user_notif(
             state: NotifState::Init,
             addfd_in_flight: false,
             send_atomic_pending: false,
+            recv_rollback_pending: false,
             addfds: AdmittedVec::new(HeapClass::CoreProcess),
         };
         if inner.entries.try_push(entry).is_err() {
@@ -1018,6 +1020,7 @@ pub fn handle_seccomp_user_notif(
                 cloexec,
             );
             let mut completed_send: Option<i32> = None;
+            let mut deferred_rollback = false;
             let mut drop_fds: [Option<FileDescriptor>; MAX_PENDING_ADDFDS_PER_NOTIF] =
                 Default::default();
             let mut drop_len = 0usize;
@@ -1041,9 +1044,13 @@ pub fn handle_seccomp_user_notif(
                     {
                         let _ = entry.addfds.remove(pos);
                     }
-                    if send_atomic {
-                        match install_res {
-                            Ok(new_fd) => {
+                    match install_res {
+                        Ok(new_fd) => {
+                            // A supervisor successfully mutated the tracee's fd
+                            // table for this notification, so cancel any
+                            // deferred RECV rollback.
+                            entry.recv_rollback_pending = false;
+                            if send_atomic {
                                 // `ADDFD_FLAG_SEND` already installed `new_fd`
                                 // into the tracee; commit the atomic reply even
                                 // if listener close raced after we popped the
@@ -1063,8 +1070,23 @@ pub fn handle_seccomp_user_notif(
                                 );
                                 completed_send = Some(new_fd);
                             }
-                            Err(_) => {
+                        }
+                        Err(_) => {
+                            if send_atomic {
                                 entry.send_atomic_pending = false;
+                            }
+                            // If a concurrent `RECV` copyout faulted while this
+                            // `ADDFD` was in flight and installation failed with
+                            // no other pending `ADDFD`s, finish rolling back to
+                            // `Init` so another `RECV` can retrieve the event.
+                            if entry.recv_rollback_pending
+                                && matches!(entry.state, NotifState::Sent)
+                                && !entry.send_atomic_pending
+                                && entry.addfds.is_empty()
+                            {
+                                entry.state = NotifState::Init;
+                                entry.recv_rollback_pending = false;
+                                deferred_rollback = true;
                             }
                         }
                     }
@@ -1081,6 +1103,11 @@ pub fn handle_seccomp_user_notif(
                 if let Some(c) = other.take() {
                     c.wake_waiters();
                 }
+            }
+            if deferred_rollback {
+                listener.recv_wq.wake_all();
+                listener.reply_wq.wake_all();
+                notify_wait_key(WaitKey::SeccompNotif(listener.id));
             }
             if let Some(new_fd) = completed_send {
                 return UserNotifOutcome::Return(new_fd as i64);
@@ -1251,6 +1278,7 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
                 .find(|e| matches!(e.state, NotifState::Init))
                 .map(|entry| {
                     entry.state = NotifState::Sent;
+                    entry.recv_rollback_pending = false;
                     (entry.id, entry.tracee_global_pid, entry.data)
                 })
         };
@@ -1265,20 +1293,30 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
             };
             let raw = out.to_bytes();
             if let Err(e) = copy_to_user_checked(arg as *mut u8, &raw) {
-                // Roll back to `Init` if the user pointer faulted and no
-                // concurrent supervisor thread already acted on this `Sent`
-                // notification via `ADDFD`.
+                // Roll back to `Init` immediately if no concurrent supervisor
+                // thread has queued or started an `ADDFD`. Otherwise record a
+                // deferred rollback so if the in-flight `ADDFD` fails or is
+                // cancelled without mutating the tracee, the notification is
+                // restored to `Init` instead of stranding the tracee in `Sent`.
                 let rolled_back = {
                     let mut inner = listener.inner.lock();
-                    if let Some(entry) = inner.entries.as_mut_slice().iter_mut().find(|e| {
-                        e.id == notif_id
-                            && matches!(e.state, NotifState::Sent)
-                            && !e.addfd_in_flight
-                            && !e.send_atomic_pending
-                            && e.addfds.is_empty()
-                    }) {
-                        entry.state = NotifState::Init;
-                        true
+                    if let Some(entry) = inner
+                        .entries
+                        .as_mut_slice()
+                        .iter_mut()
+                        .find(|e| e.id == notif_id && matches!(e.state, NotifState::Sent))
+                    {
+                        if !entry.addfd_in_flight
+                            && !entry.send_atomic_pending
+                            && entry.addfds.is_empty()
+                        {
+                            entry.state = NotifState::Init;
+                            entry.recv_rollback_pending = false;
+                            true
+                        } else {
+                            entry.recv_rollback_pending = true;
+                            false
+                        }
                     } else {
                         false
                     }
@@ -1351,6 +1389,7 @@ fn handle_notif_send(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
                             error: resp.error,
                             flags: resp.flags,
                         };
+                        entry.recv_rollback_pending = false;
                         drain_entry_addfds_into_batch(
                             entry,
                             &mut drop_fds,
@@ -1545,6 +1584,7 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
             // is mid-install, sleep uninterruptibly on `completion.wait_q` until
             // `completion` resolves (no busy-yield).
             let mut cancelled_fd: Option<FileDescriptor> = None;
+            let mut deferred_rollback = false;
             let cancelled = {
                 let mut inner = listener.inner.lock();
                 if let Some(entry) = inner
@@ -1568,6 +1608,16 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
                             if was_send {
                                 entry.send_atomic_pending = false;
                             }
+                            if entry.recv_rollback_pending
+                                && matches!(entry.state, NotifState::Sent)
+                                && !entry.addfd_in_flight
+                                && !entry.send_atomic_pending
+                                && entry.addfds.is_empty()
+                            {
+                                entry.state = NotifState::Init;
+                                entry.recv_rollback_pending = false;
+                                deferred_rollback = true;
+                            }
                             true
                         } else {
                             false
@@ -1580,6 +1630,11 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
                 }
             };
             drop(cancelled_fd);
+            if deferred_rollback {
+                listener.recv_wq.wake_all();
+                listener.reply_wq.wake_all();
+                notify_wait_key(WaitKey::SeccompNotif(listener.id));
+            }
             if cancelled {
                 return Err(SyscallError::EINTR);
             }
@@ -1827,6 +1882,7 @@ mod tests {
                     state: NotifState::Init,
                     addfd_in_flight: false,
                     send_atomic_pending: false,
+                    recv_rollback_pending: false,
                     addfds: AdmittedVec::new(HeapClass::CoreProcess),
                 })
                 .is_ok());
