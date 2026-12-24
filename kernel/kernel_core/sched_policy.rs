@@ -792,8 +792,11 @@ pub struct EevdfEntity {
     /// re-anchors `vruntime = avg_vruntime - clamped_vlag` in the target CPU domain.
     pub needs_vruntime_place: bool,
     /// Monotonic clock timestamp (ns) when this task last began or accounted
-    /// uninterrupted on-CPU fair/idle execution (`0` while off-CPU or uninitialized).
+    /// uninterrupted on-CPU execution across all scheduling classes (`0` while
+    /// off-CPU, parked in sleep/block, or uninitialized).
     pub exec_start_ns: u64,
+    /// Sub-tick execution nanosecond remainder carried into whole `Process::cpu_time` ticks.
+    pub exec_rem_ns: u32,
     /// True for newly spawned tasks and interactive tasks that voluntarily block
     /// before exhausting half their slice; grants an EEVDF minimum-slice request
     /// (`MIN_SLICE_NS`) without altering fair `vruntime` share, and clears as
@@ -815,6 +818,7 @@ impl EevdfEntity {
             rt_enqueue_seq: 0,
             needs_vruntime_place: true,
             exec_start_ns: 0,
+            exec_rem_ns: 0,
             short_burst: true,
         }
     }
@@ -873,6 +877,53 @@ impl EevdfEntity {
         self.exec_start_ns = 0;
     }
 
+    /// Consume elapsed monotonic nanoseconds since `exec_start_ns` without
+    /// modifying fair `vruntime` (shared across Fair/Idle/RT/DEADLINE).
+    #[inline]
+    pub fn take_elapsed_ns(&mut self, now_mono_ns: u64) -> u64 {
+        if now_mono_ns == 0 {
+            return 0;
+        }
+        if self.exec_start_ns != 0 && now_mono_ns > self.exec_start_ns {
+            let delta = (now_mono_ns - self.exec_start_ns).min(MAX_SLICE_NS);
+            self.exec_start_ns = now_mono_ns;
+            delta
+        } else {
+            self.exec_start_ns = now_mono_ns;
+            0
+        }
+    }
+
+    /// Consume elapsed monotonic nanoseconds since `exec_start_ns`, falling back
+    /// to `fallback_delta_ns` on early boot or host harnesses where `now_mono_ns == 0`
+    /// or `exec_start_ns` was not armed yet.
+    #[inline]
+    pub fn take_elapsed_or_fallback(&mut self, now_mono_ns: u64, fallback_delta_ns: u64) -> u64 {
+        if now_mono_ns != 0 && self.exec_start_ns != 0 && now_mono_ns > self.exec_start_ns {
+            let delta = (now_mono_ns - self.exec_start_ns).min(MAX_SLICE_NS);
+            self.exec_start_ns = now_mono_ns;
+            delta
+        } else {
+            if now_mono_ns != 0 {
+                self.exec_start_ns = now_mono_ns;
+            }
+            fallback_delta_ns
+        }
+    }
+
+    /// Accumulate sub-tick execution nanoseconds and return whole `tick_ns`
+    /// ticks to add to `Process::cpu_time`.
+    #[inline]
+    pub fn credit_cpu_time_ticks(&mut self, delta_ns: u64, tick_ns: u64) -> u64 {
+        if delta_ns == 0 || tick_ns == 0 {
+            return 0;
+        }
+        let total = (self.exec_rem_ns as u64).saturating_add(delta_ns);
+        let whole = total / tick_ns;
+        self.exec_rem_ns = (total % tick_ns) as u32;
+        whole
+    }
+
     /// Account sub-millisecond on-CPU execution elapsed since `exec_start_ns`
     /// using the lock-free monotonic clock (`now_mono_ns`), returning
     /// `(charged_ns, slice_expired)`.
@@ -883,16 +934,11 @@ impl EevdfEntity {
     /// of a running CPU-bound task without waiting for a 1 ms timer tick.
     #[inline]
     pub fn account_elapsed_ns(&mut self, now_mono_ns: u64) -> (u64, bool) {
-        if now_mono_ns == 0 {
-            return (0, false);
-        }
-        if self.exec_start_ns != 0 && now_mono_ns > self.exec_start_ns {
-            let delta = (now_mono_ns - self.exec_start_ns).min(MAX_SLICE_NS);
-            self.exec_start_ns = now_mono_ns;
+        let delta = self.take_elapsed_ns(now_mono_ns);
+        if delta > 0 {
             let expired = self.account_fair_exec(delta);
             (delta, expired)
         } else {
-            self.exec_start_ns = now_mono_ns;
             (0, false)
         }
     }
@@ -906,16 +952,8 @@ impl EevdfEntity {
         now_mono_ns: u64,
         fallback_delta_ns: u64,
     ) -> bool {
-        if now_mono_ns != 0 && self.exec_start_ns != 0 && now_mono_ns > self.exec_start_ns {
-            let delta = (now_mono_ns - self.exec_start_ns).min(MAX_SLICE_NS);
-            self.exec_start_ns = now_mono_ns;
-            self.account_fair_exec(delta)
-        } else {
-            if now_mono_ns != 0 {
-                self.exec_start_ns = now_mono_ns;
-            }
-            self.account_fair_exec(fallback_delta_ns)
-        }
+        let delta = self.take_elapsed_or_fallback(now_mono_ns, fallback_delta_ns);
+        self.account_fair_exec(delta)
     }
 
     /// Account `delta_ns` of fair execution and return `true` if the current
@@ -1304,6 +1342,97 @@ pub fn should_preempt_current(
     }
 }
 
+/// Outcome of charging exact on-CPU execution `delta_ns` against cgroup
+/// `cpuacct`/`cpu.max`, local RT bandwidth, and `SCHED_DEADLINE` CBS runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecBudgetResult {
+    pub running_class: SchedClass,
+    pub preempted_by_quota: bool,
+    pub rt_throttled: bool,
+    pub dl_throttled: bool,
+    pub dl_replenish_ns: u64,
+}
+
+/// Charge exact on-CPU execution (`delta_ns`) for `proc` on `cpu_id`.
+///
+/// Called from both `on_clock_tick` and `prepare_switch` (switch-out, idle
+/// handoff, and sleep-in-place) while holding the local IRQ mask and `proc`'s
+/// PCB lock. Tick sampling remains responsible only for the user/system split.
+pub fn charge_task_exec_budgets(
+    proc: &mut crate::process::Process,
+    cpu_id: usize,
+    now_ns: u64,
+    delta_ns: u64,
+    tick_ns: u64,
+) -> ExecBudgetResult {
+    let whole_ticks = proc.eevdf.credit_cpu_time_ticks(delta_ns, tick_ns);
+    if whole_ticks > 0 {
+        proc.cpu_time = proc.cpu_time.saturating_add(whole_ticks);
+    }
+    crate::cgroup::account_cpu_time(proc.cgroup_id, delta_ns);
+
+    let debt_ns = if proc.cpu_quota_debt_cgid == proc.cgroup_id {
+        proc.cpu_quota_debt_ns
+    } else {
+        proc.cpu_quota_debt_ns = 0;
+        0
+    };
+    let mut preempted_by_quota = false;
+    let total_charge_ns = delta_ns.saturating_add(debt_ns);
+    if !proc.needs_exit_progress() && total_charge_ns > 0 {
+        match crate::cgroup::charge_cpu_quota(proc.cgroup_id, total_charge_ns, now_ns) {
+            crate::cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
+                proc.cpu_quota_debt_ns = total_charge_ns;
+                proc.cpu_quota_debt_cgid = proc.cgroup_id;
+                preempted_by_quota = true;
+            }
+            crate::cgroup::CpuQuotaStatus::Throttled(_) => {
+                proc.cpu_quota_debt_ns = 0;
+                preempted_by_quota = true;
+            }
+            crate::cgroup::CpuQuotaStatus::Allowed | crate::cgroup::CpuQuotaStatus::Unlimited => {
+                proc.cpu_quota_debt_ns = 0;
+            }
+        }
+    }
+
+    let class = dispatch_class(proc.sched_policy, proc.sched_class(), cpu_id, now_ns)
+        .unwrap_or(SchedClass::RealTime);
+    let rt_throttled = if delta_ns > 0 {
+        rt_bandwidth_account(cpu_id, now_ns, class, delta_ns)
+    } else {
+        false
+    };
+    let running_class = if rt_throttled {
+        classify_task(proc.sched_policy, false)
+    } else {
+        class
+    };
+
+    let mut dl_throttled = false;
+    let mut dl_replenish_ns = 0u64;
+    if delta_ns > 0 && proc.sched_policy == SCHED_DEADLINE {
+        let (dl_rt, dl_dl, dl_per) = (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
+        if proc.dl.account_exec(delta_ns, now_ns, dl_rt, dl_dl, dl_per) {
+            dl_throttled = true;
+            if proc.dl.throttled && proc.dl.replenish_ns > 0 {
+                dl_replenish_ns = proc.dl.replenish_ns;
+            }
+        }
+    }
+
+    ExecBudgetResult {
+        running_class,
+        preempted_by_quota,
+        rt_throttled,
+        dl_throttled,
+        dl_replenish_ns,
+    }
+}
+
+#[cfg(test)]
+static RT_BW_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1654,6 +1783,7 @@ mod tests {
 
     #[test]
     fn uclamp_and_rt_bandwidth_throttling_lifecycle() {
+        let _rt_guard = RT_BW_TEST_LOCK.lock();
         reset_uclamp_sysctl_for_test();
         reset_rt_bandwidth_for_test();
 
@@ -1813,5 +1943,166 @@ mod tests {
         task.save_lag(10_025_000);
         assert!(task.short_burst);
         assert_eq!(task.adaptive_slice_ns(DEFAULT_SLICE_NS), MIN_SLICE_NS);
+    }
+
+    #[test]
+    fn switch_out_exact_exec_charges_cgroup_quota_cpuacct_dl_and_rt_without_ticks() {
+        use crate::cgroup::{self, CgroupControllers, CgroupLimits, CpuQuotaStatus};
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        const TICK_NS: u64 = 1_000_000;
+        let _rt_guard = RT_BW_TEST_LOCK.lock();
+        reset_rt_bandwidth_for_test();
+
+        // 1. Sub-ms switch-out after 700 us charges exact 700 us to cgroup cpuacct,
+        //    cpu.max quota, SCHED_DEADLINE CBS runtime, and SCHED_FIFO RT bandwidth.
+        let cg = cgroup::create_cgroup(0, CgroupControllers::CPU)
+            .expect("create cgroup for sched-2 test");
+        cg.set_limit(CgroupLimits {
+            cpu_max: Some((10_000, 100_000)), // 10 ms per 100 ms period (10%)
+            ..Default::default()
+        })
+        .expect("set cpu.max limit");
+        let cgid = cg.id();
+
+        let pcb = Process::try_new_pcb(
+            910_001,
+            0,
+            ProcessNameSnapshot::from_parts("sched2_fair", ""),
+            120,
+        )
+        .expect("allocate fair test pcb");
+        {
+            let mut proc = pcb.lock();
+            proc.cgroup_id = cgid;
+            proc.eevdf.exec_start_ns = 1_000_000;
+
+            // Switch-out at +700 us without any 1 ms tick firing.
+            let delta = proc.eevdf.take_elapsed_ns(1_700_000);
+            assert_eq!(delta, 700_000);
+            let mut res = charge_task_exec_budgets(&mut proc, 2, 1_000_000, delta, TICK_NS);
+            while proc.cpu_quota_debt_ns != 0 {
+                res = charge_task_exec_budgets(&mut proc, 2, 1_000_000, 0, TICK_NS);
+            }
+            assert!(!res.preempted_by_quota);
+            assert_eq!(
+                cg.get_stats().cpu_time_ns,
+                700_000,
+                "switch-out after 700 us must charge exact 700 us to cgroup cpuacct"
+            );
+
+            // Subsequent 1 ms tick at 2_000_000 ns charges only the remaining 300 us (no double-bill).
+            let tick_delta = proc.eevdf.take_elapsed_or_fallback(2_000_000, TICK_NS);
+            assert_eq!(tick_delta, 300_000);
+            let _ = charge_task_exec_budgets(&mut proc, 2, 2_000_000, tick_delta, TICK_NS);
+            while proc.cpu_quota_debt_ns != 0 {
+                let _ = charge_task_exec_budgets(&mut proc, 2, 2_000_000, 0, TICK_NS);
+            }
+            assert_eq!(
+                cg.get_stats().cpu_time_ns,
+                1_000_000,
+                "700 us switch-out + 300 us tick remainder must sum to 1_000_000 ns"
+            );
+            assert_eq!(proc.cpu_time, 1);
+
+            // Tick-evasion loop: compute 800 us and sleep across every 1 ms tick
+            // (zero ticks ever hit while running). After 12 iterations (9.6 ms + 1 ms = 10.6 ms > 10 ms)
+            // cpu.max must throttle the cgroup and increment nr_throttled.
+            let mut throttled = false;
+            let mut clock_mono = 3_100_000u64;
+            for step in 0..13u64 {
+                proc.eevdf.exec_start_ns = clock_mono;
+                clock_mono += 800_000; // 800 us compute
+                let d = proc.eevdf.take_elapsed_ns(clock_mono);
+                assert_eq!(d, 800_000);
+                proc.eevdf.exec_start_ns = 0; // parked across tick
+                let period_now = (3 + step).saturating_mul(TICK_NS);
+                let mut out = charge_task_exec_budgets(&mut proc, 2, period_now, d, TICK_NS);
+                while proc.cpu_quota_debt_ns != 0 {
+                    out = charge_task_exec_budgets(&mut proc, 2, period_now, 0, TICK_NS);
+                }
+                if out.preempted_by_quota {
+                    throttled = true;
+                    break;
+                }
+                clock_mono += 200_000; // 200 us sleep across tick boundary
+            }
+            assert!(
+                throttled,
+                "tick-evading 800 us compute + 200 us sleep loop must hit cpu.max throttle"
+            );
+            assert!(
+                cg.get_stats().cpu_nr_throttled >= 1,
+                "nr_throttled must increment on sub-ms switch-out quota exhaustion"
+            );
+            loop {
+                match cgroup::charge_cpu_quota(cgid, 1, 20_000_000) {
+                    CpuQuotaStatus::ContentionDeferred(_) => core::hint::spin_loop(),
+                    CpuQuotaStatus::Throttled(_) => break,
+                    other => panic!("expected Throttled until period replenishment, got {other:?}"),
+                }
+            }
+            assert!(
+                proc.cpu_time >= 10,
+                "process cpu_time must reflect sub-ms accumulated execution"
+            );
+        }
+
+        // 2. SCHED_DEADLINE switch-out after 700 us charges exact 700 us CBS runtime.
+        let dl_pcb = Process::try_new_pcb(
+            910_002,
+            0,
+            ProcessNameSnapshot::from_parts("sched2_dl", ""),
+            0,
+        )
+        .expect("allocate dl test pcb");
+        {
+            let mut proc = dl_pcb.lock();
+            proc.sched_policy = SCHED_DEADLINE;
+            proc.sched_runtime = 1_000_000;
+            proc.sched_deadline = 10_000_000;
+            proc.sched_period = 10_000_000;
+            proc.dl.init_cbs(5_000_000, 1_000_000, 10_000_000);
+            proc.eevdf.exec_start_ns = 5_000_000;
+
+            let d1 = proc.eevdf.take_elapsed_ns(5_700_000);
+            let out1 = charge_task_exec_budgets(&mut proc, 2, 5_000_000, d1, TICK_NS);
+            assert!(!out1.dl_throttled);
+            assert_eq!(proc.dl.remaining_runtime_ns, 300_000);
+
+            // Another 400 us sub-ms burst exhausts CBS runtime and throttles the task.
+            let d2 = proc.eevdf.take_elapsed_ns(6_100_000);
+            let out2 = charge_task_exec_budgets(&mut proc, 2, 6_000_000, d2, TICK_NS);
+            assert!(out2.dl_throttled);
+            assert!(proc.dl.throttled);
+            assert!(out2.dl_replenish_ns > 6_000_000);
+        }
+
+        // 3. SCHED_FIFO switch-out after 700 us charges exact 700 us to local RT bandwidth.
+        let rt_pcb = Process::try_new_pcb(
+            910_003,
+            0,
+            ProcessNameSnapshot::from_parts("sched2_rt", ""),
+            10,
+        )
+        .expect("allocate rt test pcb");
+        {
+            let mut proc = rt_pcb.lock();
+            proc.sched_policy = SCHED_FIFO;
+            proc.priority = 50;
+            proc.eevdf.exec_start_ns = 10_000_000;
+
+            let d1 = proc.eevdf.take_elapsed_ns(10_700_000);
+            assert_eq!(d1, 700_000);
+            let out1 = charge_task_exec_budgets(&mut proc, 2, 10_000_000, d1, TICK_NS);
+            assert!(!out1.rt_throttled);
+            assert_eq!(
+                RT_BW_WINDOWS[2].consumed_ns.load(AtomicOrdering::Relaxed),
+                700_000
+            );
+        }
+
+        let _ = cgroup::delete_cgroup(cgid);
+        reset_rt_bandwidth_for_test();
     }
 }
