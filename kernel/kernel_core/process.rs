@@ -25714,6 +25714,8 @@ mod thread_group_tests {
 
     #[test]
     fn is_orphaned_pgrp_posix_rules() {
+        // The OOM test must not see the dying process of this test.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         // Use high PIDs to stay clear of any other hosted fixtures, and always clean up.
         let sid = 901usize;
@@ -34073,6 +34075,33 @@ fn oom_resident_pages(state: &MmState) -> u64 {
         / 4096
 }
 
+/// Adds `N` slots to `PROCESS_TABLE` for a test and returns their PIDs.
+///
+/// Each slot gets a placeholder that every scan skips. Empty slots would not be
+/// safe: when a process of another test goes away and all slots are empty,
+/// `reclaim_empty_process_table` frees the whole table.
+#[cfg(test)]
+pub(crate) fn reserve_test_pids<const N: usize>() -> [ProcessId; N] {
+    // Never dropped, so that filling a slot does not free it under the table lock.
+    static PLACEHOLDER: spin::Once<ProcessArc> = spin::Once::new();
+    let placeholder = PLACEHOLDER.call_once(|| {
+        let name = ProcessNameSnapshot::from_parts("reserved", "");
+        let pcb = Process::try_new_pcb(0, 0, name, 120).expect("create placeholder pcb");
+        pcb.lock().state = ProcessState::Provisioning;
+        pcb
+    });
+    let mut table = PROCESS_TABLE.write();
+    while table.len() < 2 {
+        table.try_push(None).expect("grow test PROCESS_TABLE");
+    }
+    core::array::from_fn(|_| {
+        table
+            .try_push(Some(Arc::clone(placeholder)))
+            .expect("grow test PROCESS_TABLE");
+        table.len() - 1
+    })
+}
+
 #[cfg(test)]
 #[test]
 fn oom_counts_heap_image_and_page_tables() {
@@ -34120,16 +34149,18 @@ fn oom_counts_heap_image_and_page_tables() {
     let tg_b = Arc::new(ThreadGroup::new());
     let tg_c = Arc::new(ThreadGroup::new());
 
-    // Allocate four fresh PID slots at the tail of PROCESS_TABLE so this test
-    // works even before `process::init()` and never collides with live entries.
-    let [pid_a1, pid_a2, pid_b1, pid_c1] = {
-        let mut table = PROCESS_TABLE.write();
-        let base = table.len().max(2);
-        while table.len() < base + 4 {
-            table.try_push(None).expect("grow test PROCESS_TABLE");
-        }
-        [base, base + 1, base + 2, base + 3]
+    // The OOM code never waits for a lock that another test holds.
+    let snapshot = |now| {
+        crate::retry_hosted_contention(|| match oom_snapshot_at(now) {
+            mm::oom_killer::OomSelection::Contended => None,
+            other => Some(other),
+        })
     };
+    let kill = |pid, generation| {
+        crate::retry_hosted_contention(|| oom_kill(pid, generation, -9).then_some(()))
+    };
+
+    let [pid_a1, pid_a2, pid_b1, pid_c1] = reserve_test_pids();
     let proc_a1 = make_proc(pid_a1, pid_a1, Arc::clone(&tg_a), 500);
     let proc_a2 = make_proc(pid_a2, pid_a1, Arc::clone(&tg_a), 500);
     let proc_b1 = make_proc(pid_b1, pid_b1, Arc::clone(&tg_b), 300);
@@ -34151,7 +34182,7 @@ fn oom_counts_heap_image_and_page_tables() {
     }
 
     // 1. Kill A1 -> group A is marked OOM_GROUP_KILLED and owns OOM_EXIT_GRACE.
-    assert!(oom_kill(pid_a1, gen_a1, -9));
+    kill(pid_a1, gen_a1);
     assert!(tg_a.is_oom_killed());
     // Immediate duplicate kill against sibling A2 is rejected.
     assert!(!oom_kill(pid_a2, gen_a2, -9));
@@ -34162,7 +34193,7 @@ fn oom_counts_heap_image_and_page_tables() {
         .expect("oom_kill armed grace")
         .since_ns;
     assert!(matches!(
-        oom_snapshot_at(t_start + 1_000_000),
+        snapshot(t_start + 1_000_000),
         mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_a1
     ));
 
@@ -34171,21 +34202,21 @@ fn oom_counts_heap_image_and_page_tables() {
     //    both A1 and A2 and selects B1.
     let t_after_a = t_start.saturating_add(OomExitGrace::TIMEOUT_NS + 1);
     assert!(matches!(
-        oom_snapshot_at(t_after_a),
+        snapshot(t_after_a),
         mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_b1
     ));
 
     // 4. Kill B1 (overwriting the single global OOM_EXIT_GRACE with B), then
     //    clear OOM_EXIT_GRACE (simulating B finishing teardown while A is
     //    still stuck before terminate_process).
-    assert!(oom_kill(pid_b1, gen_b1, -9));
+    kill(pid_b1, gen_b1);
     assert!(tg_b.is_oom_killed());
     *OOM_EXIT_GRACE.lock() = None;
 
     // 5. Snapshot must STILL skip A2 (never re-select A2 and never re-arm a
     //    fresh grace for A) and immediately select healthy group C1.
     assert!(matches!(
-        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 1)),
+        snapshot(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 1)),
         mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_c1
     ));
     assert!(OOM_EXIT_GRACE.lock().is_none());
@@ -34228,7 +34259,7 @@ fn oom_counts_heap_image_and_page_tables() {
     );
     assert!(!tg_b.is_oom_killed());
     assert!(matches!(
-        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 2)),
+        snapshot(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 2)),
         mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_c1
     ));
 
@@ -34244,7 +34275,7 @@ fn oom_counts_heap_image_and_page_tables() {
         tg_b.live.store(0, Ordering::Release);
     }
     assert!(matches!(
-        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 3)),
+        snapshot(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 3)),
         mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_b1
     ));
     assert_eq!(
@@ -34261,7 +34292,7 @@ fn oom_counts_heap_image_and_page_tables() {
         since_ns: t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 4),
     });
     assert!(matches!(
-        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 5)),
+        snapshot(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 5)),
         mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_b1
     ));
     assert_eq!(
@@ -34284,10 +34315,10 @@ fn oom_counts_heap_image_and_page_tables() {
     }
     let t_after_b = t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS * 3);
     assert!(matches!(
-        oom_snapshot_at(t_after_b),
+        snapshot(t_after_b),
         mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_b1
     ));
-    assert!(oom_kill(pid_b1, gen_b1, -9));
+    kill(pid_b1, gen_b1);
     assert!(tg_b.is_oom_killed());
 
     // 12. If an unscheduled CLONE_THREAD child was OOM-killed before failing
@@ -34297,13 +34328,7 @@ fn oom_counts_heap_image_and_page_tables() {
     let tg_d = Arc::new(ThreadGroup::new());
     tg_d.members.store(2, Ordering::Release);
     tg_d.live.store(2, Ordering::Release);
-    let [pid_d1, pid_d2] = {
-        let mut table = PROCESS_TABLE.write();
-        let base = table.len();
-        table.try_push(None).expect("grow table d1");
-        table.try_push(None).expect("grow table d2");
-        [base, base + 1]
-    };
+    let [pid_d1, pid_d2] = reserve_test_pids();
     let proc_d1 = make_proc(pid_d1, pid_d1, Arc::clone(&tg_d), 10);
     let proc_d2 = make_proc(pid_d2, pid_d1, Arc::clone(&tg_d), 10);
     let gen_d2 = proc_d2.lock().generation;
@@ -34312,7 +34337,7 @@ fn oom_counts_heap_image_and_page_tables() {
         table[pid_d1] = Some(Arc::clone(&proc_d1));
         table[pid_d2] = Some(Arc::clone(&proc_d2));
     }
-    assert!(oom_kill(pid_d2, gen_d2, -9));
+    kill(pid_d2, gen_d2);
     assert!(tg_d.is_oom_killed());
     assert_eq!(tg_d.oom_victim_pid.load(Ordering::Acquire), pid_d2 as u32);
     // Clear memory_space before host rollback so cleanup_unscheduled_process
@@ -35160,6 +35185,8 @@ mod process_hotpath_tests {
 
     #[test]
     fn vfork_detach_and_exec_swap_single_owner_contract() {
+        // The OOM test must not see the dying process of this test.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let parent = Process::try_new_pcb(
             1,
