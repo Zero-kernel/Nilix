@@ -814,16 +814,35 @@ impl Inode for ConsoleDevInode {
         // sanitized by `print!`). TD-SERIAL-1: one console write session.
         let mut session =
             drivers::vga_buffer::ConsoleWrite::begin(kernel_core::current_pid().unwrap_or(0));
-        if let Ok(s) = core::str::from_utf8(data) {
-            session.write_str(s);
+        let accepted = if let Ok(s) = core::str::from_utf8(data) {
+            session
+                .write_str_checked(s)
+                .map_err(|()| FsError::Interrupted)?
         } else {
             // Write raw bytes
             let mut utf8 = [0u8; 4];
+            let mut count = 0usize;
             for &b in data {
-                session.write_str((b as char).encode_utf8(&mut utf8));
+                match session.write_str_checked((b as char).encode_utf8(&mut utf8)) {
+                    Ok(_) => count += 1,
+                    Err(()) => {
+                        return if count > 0 {
+                            Ok(count)
+                        } else {
+                            Err(FsError::Interrupted)
+                        };
+                    }
+                }
+                if session.is_interrupted() {
+                    return Ok(count);
+                }
             }
+            count
+        };
+        match session.finish_checked() {
+            Ok(_) => Ok(accepted),
+            Err(()) => Err(FsError::Interrupted),
         }
-        Ok(data.len())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -939,15 +958,34 @@ impl Inode for TtyDevInode {
         }
         let mut session =
             drivers::vga_buffer::ConsoleWrite::begin(kernel_core::current_pid().unwrap_or(0));
-        if let Ok(s) = core::str::from_utf8(data) {
-            session.write_str(s);
+        let accepted = if let Ok(s) = core::str::from_utf8(data) {
+            session
+                .write_str_checked(s)
+                .map_err(|()| FsError::Interrupted)?
         } else {
             let mut utf8 = [0u8; 4];
+            let mut count = 0usize;
             for &b in data {
-                session.write_str((b as char).encode_utf8(&mut utf8));
+                match session.write_str_checked((b as char).encode_utf8(&mut utf8)) {
+                    Ok(_) => count += 1,
+                    Err(()) => {
+                        return if count > 0 {
+                            Ok(count)
+                        } else {
+                            Err(FsError::Interrupted)
+                        };
+                    }
+                }
+                if session.is_interrupted() {
+                    return Ok(count);
+                }
             }
+            count
+        };
+        match session.finish_checked() {
+            Ok(_) => Ok(accepted),
+            Err(()) => Err(FsError::Interrupted),
         }
-        Ok(data.len())
     }
 
     fn as_any(&self) -> &dyn Any {

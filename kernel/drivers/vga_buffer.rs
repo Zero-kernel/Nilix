@@ -592,7 +592,73 @@ static SERIAL_TX_YIELD_DEFER_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Monotonic drain progress counter updated under `SERIAL_OWNER_CPU` whenever
 /// bytes leave `SERIAL_TX_RING` to the UART (used by the BSP timer backstop).
+/// Monotonic sequence bumped each time `serial_tx_irq_drain()` drains bytes.
 static SERIAL_TX_DRAIN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of `SERIAL_TX_RING` reserved exclusively for kernel diagnostics and
+/// the kernel shell so queued user TTY writes never stall `print!`/`klog`.
+const SERIAL_USER_KERNEL_RESERVE: usize = 4 * 1024;
+
+/// Lock-free IRQ4 callback registered by `kernel_core::tty` to wake sleeping
+/// user console writers when `serial_tx_irq_drain()` frees ring space.
+static SERIAL_TX_SPACE_WAKER: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Process-context blocking wait callback registered by `kernel_core::tty`:
+/// receives the observed `SERIAL_TX_DRAIN_SEQ` and sleeps on a wait queue until
+/// UART space frees up or a fatal signal arrives (`false` => interrupted).
+static CONSOLE_TX_WAITER: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Register the IRQ-safe callback invoked from `serial_tx_irq_drain()` after
+/// releasing all serial locks whenever UART TX bytes were drained.
+pub fn register_serial_tx_space_waker(waker: fn()) {
+    SERIAL_TX_SPACE_WAKER.store(waker as *mut (), Ordering::Release);
+}
+
+/// Register the process-context waiter invoked by `ConsoleWrite` when the user
+/// portion of `SERIAL_TX_RING` is full.
+pub fn register_console_tx_waiter(waiter: fn(u64) -> bool) {
+    CONSOLE_TX_WAITER.store(waiter as *mut (), Ordering::Release);
+}
+
+#[inline]
+fn notify_serial_tx_space_waker() {
+    let ptr = SERIAL_TX_SPACE_WAKER.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: only non-null function pointers from `register_serial_tx_space_waker`.
+        let waker: fn() = unsafe { core::mem::transmute(ptr) };
+        waker();
+    }
+}
+
+#[inline]
+fn call_console_tx_waiter(observed_seq: u64) -> Option<bool> {
+    let ptr = CONSOLE_TX_WAITER.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: only non-null function pointers from `register_console_tx_waiter`.
+    let waiter: fn(u64) -> bool = unsafe { core::mem::transmute(ptr) };
+    Some(waiter(observed_seq))
+}
+
+/// Snapshot the monotonic UART drain sequence for race-free wait-queue sleep.
+#[inline]
+pub fn serial_tx_drain_seq() -> u64 {
+    SERIAL_TX_DRAIN_SEQ.load(Ordering::Acquire)
+}
+
+/// Returns `true` when user console writes can immediately enqueue at least one
+/// byte without encroaching on `SERIAL_USER_KERNEL_RESERVE`.
+#[inline]
+pub fn serial_tx_user_space_available() -> bool {
+    if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire) || PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+        return true;
+    }
+    let pending = SERIAL_TX_PENDING.load(Ordering::Acquire);
+    SERIAL_TX_BUF_CAP.saturating_sub(pending) > SERIAL_USER_KERNEL_RESERVE + 1
+}
 
 /// BSP timer-tick backstop state (accessed only on CPU 0 in timer IRQ).
 static SERIAL_TX_LAST_TICK_PENDING: AtomicBool = AtomicBool::new(false);
@@ -1138,6 +1204,9 @@ pub fn serial_tx_irq_drain(yield_to_lapic: bool) {
     }
 
     if finalized {
+        if drained > 0 {
+            notify_serial_tx_space_waker();
+        }
         return;
     }
 
@@ -1156,6 +1225,9 @@ pub fn serial_tx_irq_drain(yield_to_lapic: bool) {
         // observe `SERIAL_UART_OWNER` released when arming `THRI`.
         SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
         SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
+        if drained > 0 {
+            notify_serial_tx_space_waker();
+        }
         return;
     }
 
@@ -1175,6 +1247,9 @@ pub fn serial_tx_irq_drain(yield_to_lapic: bool) {
         SERIAL_TX_MISSED_LOCK.store(true, Ordering::Release);
     }
     SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
+    if drained > 0 {
+        notify_serial_tx_space_waker();
+    }
 }
 
 /// Finalize `THRI` / LAPIC deferral state and `TD-SERIAL-1` stats at the end
@@ -2118,17 +2193,144 @@ impl ChunkSink for SerialSink {
     }
 }
 
+/// Non-spinning async ring push for user TTY streams (`ConsoleWrite`).
+///
+/// Acquires ONLY the brief pure-RAM `SERIAL_OWNER_CPU` lock (never entering
+/// `BackpressureWaiterGuard` or spinning on `SERIAL_UART_OWNER`) and leaves
+/// `SERIAL_USER_KERNEL_RESERVE` bytes free for kernel diagnostics. Returns the
+/// number of payload bytes accepted (`0` when user ring headroom is full).
+fn try_serial_emit_user(stream: SerialStream, chunk: &[u8]) -> usize {
+    if chunk.is_empty() {
+        return 0;
+    }
+    if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire) || PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+        serial_emit(stream, chunk);
+        return chunk.len();
+    }
+
+    let mut accepted = 0usize;
+    let mut need_arm_tx_irq = false;
+    let _ = with_serial(|owner, locked| {
+        if !locked {
+            for &byte in chunk {
+                unsafe { serial_outb(SERIAL_PORT, byte) };
+            }
+            accepted = chunk.len();
+            return;
+        }
+        if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire)
+            || PANIC_CLAIM_STARTED.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let start = read_tsc();
+        let id = stream.id(owner);
+        let open = SERIAL_OPEN_LINE.load(Ordering::Relaxed);
+        // SAFETY: `SERIAL_OWNER_CPU` is exclusively held with IRQs masked.
+        let ring = unsafe { &mut *SERIAL_TX_RING.0.get() };
+        ring.apply_pending_yield_deferral();
+        let need_newline = open != NO_OPEN_LINE && open != id;
+        // Reserve `SERIAL_USER_KERNEL_RESERVE` bytes for kernel diagnostics so
+        // `print!`/`klog` always bypasses queued user writers.
+        let user_free = ring.free_space().saturating_sub(SERIAL_USER_KERNEL_RESERVE);
+        let payload_cap = user_free.saturating_sub(usize::from(need_newline));
+        if !backpressure_queue_active() && payload_cap > 0 {
+            let mut take = chunk.len().min(payload_cap);
+            if take < chunk.len() {
+                if let Some(nl) = chunk[..take].iter().rposition(|&b| b == b'\n') {
+                    take = nl + 1;
+                }
+            }
+            if need_newline {
+                ring.push_byte(b'\n');
+            }
+            ring.push_slice(&chunk[..take]);
+            SERIAL_TX_PENDING.store(ring.len, Ordering::Release);
+            need_arm_tx_irq = !ring.tx_irq_armed && !ring.tx_irq_deferred && ring.len > 0;
+            let next_open = match chunk[..take].last() {
+                Some(b'\n') => NO_OPEN_LINE,
+                Some(_) => id,
+                None => open,
+            };
+            SERIAL_OPEN_LINE.store(next_open, Ordering::Relaxed);
+            let held = read_tsc().wrapping_sub(start);
+            record_serial_hold(held, take, true);
+            accepted = take;
+        } else {
+            need_arm_tx_irq = !ring.tx_irq_armed && !ring.tx_irq_deferred && ring.len > 0;
+        }
+    });
+
+    if need_arm_tx_irq {
+        arm_serial_tx_irq_if_needed();
+    }
+    accepted
+}
+
 /// User TTY data: the display copy and the serial copy, chunk by chunk, so
-/// neither lock is held for a whole (up to 1 MiB) write.
-struct ConsoleSink(SerialStream);
+/// neither lock is held for a whole (up to 1 MiB) write. Uses the non-spinning
+/// `try_serial_emit_user()` path plus the wait-queue callback when the ring is
+/// full so large user writes never monopolize CPUs or block kernel diagnostics.
+struct ConsoleSink {
+    stream: SerialStream,
+    interrupted: bool,
+    emitted_bytes: usize,
+}
+
+impl ConsoleSink {
+    fn new(stream: SerialStream) -> Self {
+        Self {
+            stream,
+            interrupted: false,
+            emitted_bytes: 0,
+        }
+    }
+
+    fn emit_with_wait(
+        &mut self,
+        chunk: &[u8],
+        mut wait_fn: impl FnMut(u64) -> bool,
+    ) -> Result<usize, ()> {
+        if self.interrupted {
+            return Err(());
+        }
+        let mut sent = 0usize;
+        while sent < chunk.len() {
+            let n = try_serial_emit_user(self.stream, &chunk[sent..]);
+            if n > 0 {
+                if let Ok(text) = core::str::from_utf8(&chunk[sent..sent + n]) {
+                    write_display(format_args!("{}", text));
+                }
+                sent += n;
+                self.emitted_bytes = self.emitted_bytes.saturating_add(n);
+                continue;
+            }
+            let seq = serial_tx_drain_seq();
+            if !wait_fn(seq) {
+                self.interrupted = true;
+                return if sent > 0 { Ok(sent) } else { Err(()) };
+            }
+        }
+        Ok(sent)
+    }
+}
 
 impl ChunkSink for ConsoleSink {
     fn emit(&mut self, chunk: &[u8]) {
-        // Chunks hold whole characters of `&str` input, so this always holds.
-        if let Ok(text) = core::str::from_utf8(chunk) {
-            write_display(format_args!("{}", text));
+        if self.interrupted {
+            return;
         }
-        serial_emit(self.0, chunk);
+        if CONSOLE_TX_WAITER.load(Ordering::Acquire).is_null() {
+            // Early boot or hosted tests without a registered process waiter:
+            // preserve legacy direct behavior.
+            if let Ok(text) = core::str::from_utf8(chunk) {
+                write_display(format_args!("{}", text));
+            }
+            serial_emit(self.stream, chunk);
+            self.emitted_bytes = self.emitted_bytes.saturating_add(chunk.len());
+            return;
+        }
+        let _ = self.emit_with_wait(chunk, |seq| call_console_tx_waiter(seq).unwrap_or(false));
     }
 }
 
@@ -2248,12 +2450,98 @@ impl ConsoleWrite {
     pub fn begin(task: usize) -> Self {
         Self(SerialChunker::new(
             false,
-            ConsoleSink(SerialStream::User(task)),
+            ConsoleSink::new(SerialStream::User(task)),
         ))
     }
 
     pub fn write_str(&mut self, s: &str) {
+        if !self.0.sink.interrupted {
+            self.0.push_str(s);
+        }
+    }
+
+    /// Write `s`, returning `Ok(bytes_accepted)` or `Err(())` if interrupted by
+    /// a fatal signal before any byte in this call could be accepted.
+    pub fn write_str_checked(&mut self, s: &str) -> Result<usize, ()> {
+        if self.0.sink.interrupted {
+            return Err(());
+        }
+        let before = self.0.sink.emitted_bytes + self.0.len;
         self.0.push_str(s);
+        if self.0.sink.interrupted {
+            // Discard unemitted tail bytes so `Drop` will not block again.
+            self.0.len = 0;
+            let after = self.0.sink.emitted_bytes;
+            let delta = after.saturating_sub(before);
+            return if delta > 0 { Ok(delta) } else { Err(()) };
+        }
+        Ok(s.len())
+    }
+
+    /// Flush any remaining buffered bytes, returning total accepted bytes or
+    /// `Err(())` if interrupted before any byte was written.
+    pub fn finish_checked(mut self) -> Result<usize, ()> {
+        if self.0.len != 0 && !self.0.sink.interrupted {
+            let n = self.0.len;
+            self.0.len = 0;
+            self.0.sink.emit(&self.0.buf[..n]);
+        }
+        if self.0.sink.interrupted && self.0.sink.emitted_bytes == 0 {
+            Err(())
+        } else {
+            Ok(self.0.sink.emitted_bytes)
+        }
+    }
+
+    /// Stream raw bytes through the non-spinning user serial path using an
+    /// explicit wait closure (`wait_fn(observed_drain_seq) -> retry`).
+    pub fn write_bytes_with_wait(
+        &mut self,
+        bytes: &[u8],
+        mut wait_fn: impl FnMut(u64) -> bool,
+    ) -> Result<usize, ()> {
+        if self.0.sink.interrupted {
+            return Err(());
+        }
+        // Flush any buffered prefix first.
+        if self.0.len != 0 {
+            let prefix_len = self.0.len;
+            let mut prefix = [0u8; SERIAL_CHUNK];
+            prefix[..prefix_len].copy_from_slice(&self.0.buf[..prefix_len]);
+            self.0.len = 0;
+            if self
+                .0
+                .sink
+                .emit_with_wait(&prefix[..prefix_len], &mut wait_fn)
+                .is_err()
+            {
+                return Err(());
+            }
+            if self.0.sink.interrupted {
+                return Ok(0);
+            }
+        }
+        let mut total = 0usize;
+        for chunk in bytes.chunks(SERIAL_CHUNK) {
+            match self.0.sink.emit_with_wait(chunk, &mut wait_fn) {
+                Ok(n) => {
+                    total += n;
+                    if n < chunk.len() || self.0.sink.interrupted {
+                        return Ok(total);
+                    }
+                }
+                Err(()) => {
+                    return if total > 0 { Ok(total) } else { Err(()) };
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// Returns `true` if a fatal signal interrupted this write session.
+    #[inline]
+    pub fn is_interrupted(&self) -> bool {
+        self.0.sink.interrupted
     }
 }
 
@@ -2394,6 +2682,8 @@ mod tests {
         SERIAL_TX_MISSED_LOCK.store(false, Ordering::SeqCst);
         SERIAL_TX_YIELD_DEFER_PENDING.store(false, Ordering::SeqCst);
         SERIAL_TX_DRAIN_SEQ.store(0, Ordering::SeqCst);
+        SERIAL_TX_SPACE_WAKER.store(core::ptr::null_mut(), Ordering::SeqCst);
+        CONSOLE_TX_WAITER.store(core::ptr::null_mut(), Ordering::SeqCst);
         SERIAL_TX_LAST_TICK_PENDING.store(false, Ordering::SeqCst);
         SERIAL_TX_LAST_TICK_SEQ.store(0, Ordering::SeqCst);
         BACKPRESSURE_NEXT_TICKET.store(1, Ordering::SeqCst);
@@ -3172,6 +3462,96 @@ mod tests {
 
         flush_serial_sync();
         assert_eq!(port_log().len(), 45);
+    }
+
+    #[test]
+    fn user_console_large_write_waits_without_blocking_kernel_or_ignoring_sigkill() {
+        static WAKE_COUNT: AtomicUsize = AtomicUsize::new(0);
+        fn test_waker() {
+            WAKE_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let _guard = serial_test_state();
+        WAKE_COUNT.store(0, Ordering::SeqCst);
+        enable_serial_tx_irq();
+        register_serial_tx_space_waker(test_waker);
+
+        // 1. Fill the user budget with a large write (> SERIAL_TX_BUF_CAP).
+        //    User writers must yield to the wait callback without touching the
+        //    spinning FIFO backpressure ticket queue, and kernel diagnostics
+        //    must bypass immediately via SERIAL_USER_KERNEL_RESERVE.
+        let total_len = SERIAL_TX_BUF_CAP + 4096;
+        let payload = alloc::vec![b'U'; total_len];
+        let mut session = ConsoleWrite::begin(42);
+        let mut wait_calls = 0usize;
+        let mut kernel_bypassed = false;
+
+        let written = session
+            .write_bytes_with_wait(&payload, |seq| {
+                wait_calls += 1;
+                // User writer must NEVER spin on the kernel backpressure ticket queue.
+                assert_eq!(
+                    BACKPRESSURE_NEXT_TICKET.load(Ordering::SeqCst),
+                    BACKPRESSURE_SERVING_TICKET.load(Ordering::SeqCst),
+                    "user console write must not enter spinning FIFO backpressure queue"
+                );
+                // While user writer is blocked on a full user ring, a kernel
+                // diagnostic must bypass immediately using SERIAL_USER_KERNEL_RESERVE.
+                if !kernel_bypassed {
+                    serial_emit(SerialStream::Kernel, b"[kern] bypass\n");
+                    assert_eq!(
+                        BACKPRESSURE_NEXT_TICKET.load(Ordering::SeqCst),
+                        BACKPRESSURE_SERVING_TICKET.load(Ordering::SeqCst),
+                        "kernel diagnostic must bypass queued user writers via headroom reserve"
+                    );
+                    kernel_bypassed = true;
+                }
+                // Simulate UART IRQ draining one bounded burst while other tasks run.
+                let wakes_before = WAKE_COUNT.load(Ordering::Acquire);
+                serial_tx_irq_drain(false);
+                assert!(
+                    WAKE_COUNT.load(Ordering::Acquire) > wakes_before,
+                    "serial_tx_irq_drain must wake console TX waiters when space frees"
+                );
+                assert_ne!(
+                    serial_tx_drain_seq(),
+                    seq,
+                    "drain sequence must advance after UART progress"
+                );
+                true
+            })
+            .expect("completing large user write");
+
+        assert_eq!(written, total_len);
+        assert!(
+            wait_calls > 0,
+            "large write must yield through wait callback"
+        );
+        assert!(kernel_bypassed);
+
+        // 2. Simulate SIGKILL mid-write on a second large writer while ring is full:
+        //    must exit immediately with a short write or EINTR rather than spinning.
+        let mut killed_session = ConsoleWrite::begin(99);
+        let mut kill_waits = 0usize;
+        let res = killed_session.write_bytes_with_wait(&payload, |_seq| {
+            kill_waits += 1;
+            // Deliver SIGKILL on the first wait -> abort immediately.
+            false
+        });
+        assert_eq!(kill_waits, 1, "SIGKILL must abort on the very first wait");
+        assert!(killed_session.is_interrupted());
+        match res {
+            Ok(n) => assert!(n < total_len, "killed writer must return short write"),
+            Err(()) => {}
+        }
+
+        flush_serial_sync();
+        assert!(
+            port_log()
+                .windows(b"[kern] bypass\n".len())
+                .any(|w| w == b"[kern] bypass\n"),
+            "kernel bypass message must reach the UART"
+        );
     }
 }
 
