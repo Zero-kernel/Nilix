@@ -556,13 +556,14 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
         klog_always!("[IOMMU]   Interrupt remapping required by platform");
     }
 
-    // Platforms that advertise DMA_CTRL_PLATFORM_OPT_IN alongside RMRR entries
-    // rely on active pre-boot firmware DMA that must remain identity-mapped
-    // before enabling translation. Fail closed until RMRR mappings are active.
-    if dmar.dma_ctrl_platform_opt_in() && dmar.rmrr_count() > 0 {
+    // Fail closed whenever firmware reports RMRR entries (regardless of
+    // DMA_CTRL_PLATFORM_OPT_IN) until RMRR identity mappings are installed
+    // before translation enablement, so active firmware DMA (USB/iGPU) is not
+    // blocked by empty translation tables.
+    if dmar.rmrr_count() > 0 {
         klog!(
             Error,
-            "[IOMMU] DMAR sets DMA_CTRL_PLATFORM_OPT_IN with {} unmapped RMRR(s); refusing to enable empty translation tables",
+            "[IOMMU] DMAR reports {} unmapped RMRR(s); refusing to enable empty translation tables",
             dmar.rmrr_count()
         );
         IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
@@ -633,6 +634,23 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
         }
     };
     COMMON_DOMAIN_AGAW.store(kernel_domain_agaw, Ordering::Release);
+
+    // Preflight IR/QI/TES state across EVERY unit before enabling IR on ANY
+    // unit so a later unit with firmware-owned QI/IR or missing IR capability
+    // cannot leave earlier units blocking compatibility-format interrupts.
+    for (idx, unit) in units.iter().enumerate() {
+        if let Err(e) = unit.preflight_interrupt_remapping(ir_required) {
+            klog!(
+                Error,
+                "[IOMMU] Unit {} failed IR/QI preflight check: {:?}",
+                idx,
+                e
+            );
+            units.clear();
+            IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
+            return Err(IommuError::HardwareInitFailed);
+        }
+    }
 
     // Phase 2: enable interrupt remapping only after all units are constructed
     // and share a supported kernel domain address width.

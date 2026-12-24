@@ -1422,9 +1422,13 @@ impl VtdUnit {
             return Err(VtdError::InvalidRegisterWindow);
         }
 
-        let window =
-            register_window::decode_bounded(ver, cap, ecap, drhd.register_window_limit_bytes())
-                .ok_or(VtdError::InvalidRegisterWindow)?;
+        let declared_limit = if ((ver >> 4) & 0xf) >= 6 {
+            Some(drhd.register_size_bytes())
+        } else {
+            drhd.register_window_limit_bytes()
+        };
+        let window = register_window::decode_bounded(ver, cap, ecap, declared_limit)
+            .ok_or(VtdError::InvalidRegisterWindow)?;
         let supported_agaw = ((cap >> 8) & 0x1f) as u8;
         if register_window::common_kernel_address_width([supported_agaw]).is_none() {
             return Err(VtdError::InvalidRegisterWindow);
@@ -1937,6 +1941,36 @@ impl VtdUnit {
     /// 3. Program IRTA register with table address
     /// 4. Set SIRTP and await IRTPS before enabling IRE
     /// 5. Poll GSTS.IRES until set (hardware acknowledgment)
+    /// Validate IR/QI/TES preconditions before mutating hardware on any unit,
+    /// so an incompatible later unit cannot leave earlier units with active
+    /// empty interrupt-remapping tables on initialization failure.
+    pub(crate) fn preflight_interrupt_remapping(&self, required: bool) -> Result<(), VtdError> {
+        if self.ir_poisoned.load(Ordering::Acquire) || self.qi_poisoned.load(Ordering::Acquire) {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        let gsts = {
+            let _cmd_guard = self.cmd_lock.lock();
+            unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) }
+        };
+        if gsts & GSTS_TES != 0 {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        if !self.supports_interrupt_remapping() {
+            return if required {
+                Err(VtdError::MissingCapability)
+            } else {
+                Ok(())
+            };
+        }
+        if self.ecap & ECAP_QI == 0 {
+            return Err(VtdError::MissingCapability);
+        }
+        if gsts & (GSTS_IRES | GSTS_QIES) != 0 {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        Ok(())
+    }
+
     pub fn setup_interrupt_remapping(&self, required: bool) -> Result<bool, VtdError> {
         // Serialize setup to avoid double-programming IRTA/GCMD
         // and dropping a live table while hardware is racing.

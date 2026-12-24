@@ -1,6 +1,10 @@
 pub(crate) const PAGE_BYTES: usize = 4096;
 pub(crate) const MAX_WINDOW_BYTES: usize = 5 * PAGE_BYTES;
 const ECAP_QI_BIT: u64 = 1 << 1;
+// Intel VT-d 5.0 §5.1.4 / §11.4.4.1: Extended Interrupt Mode Enable Required
+// (ECAP bit 51). Nilix currently programs IRTA with EIME=0 (xAPIC mode);
+// enabling IR with EIME=0 on an EIMER=1 unit blocks all interrupts.
+const ECAP_EIMER_BIT: u64 = 1 << 51;
 // CAP.SAGAW bits 1 (39-bit) and 2 (48-bit), the legacy 3/4-level widths
 // supported by Nilix's Domain tables.
 const CAP_SAGAW_LEGACY_MASK: u64 = 0x06 << 8;
@@ -25,6 +29,11 @@ pub(crate) fn decode_bounded(
 ) -> Option<RegisterWindow> {
     let major = (version >> 4) & 0xf;
     if version & !0xff != 0 || major == 0 || capability == 0 || capability == u64::MAX {
+        return None;
+    }
+    // Reject units requiring Extended Interrupt Mode (ECAP.EIMER=1) because
+    // Nilix programs IRTA with EIME=0, which blocks all interrupts on EIMER=1.
+    if (extended & ECAP_EIMER_BIT) != 0 {
         return None;
     }
     // Intel VT-d Architecture Spec (v4.0+ / VER_REG.MAJOR >= 6): register-based
@@ -175,9 +184,16 @@ mod tests {
 
         let sagaw_48 = CAP_SAGAW_LEGACY_MASK;
         // VT-d major >= 6 requires Queued Invalidation (ECAP.QI) and a
-        // kernel-supported CAP.SAGAW width (39-bit or 48-bit).
+        // kernel-supported CAP.SAGAW width (39-bit or 48-bit); ECAP.EIMER=1
+        // is rejected because IRTA is programmed with EIME=0.
         assert!(decode(0x60, capability(0x220, 4) | sagaw_48, extended(0xf0)).is_none());
         assert!(decode(0x60, capability(0x220, 4), extended(0xf0) | ECAP_QI_BIT).is_none());
+        assert!(decode(
+            0x60,
+            capability(0x220, 4) | sagaw_48,
+            extended(0xf0) | ECAP_QI_BIT | ECAP_EIMER_BIT
+        )
+        .is_none());
         let v6 = decode(
             0x60,
             capability(0x220, 4) | sagaw_48,
