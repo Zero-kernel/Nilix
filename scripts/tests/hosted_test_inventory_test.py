@@ -186,21 +186,31 @@ class InventoryTests(unittest.TestCase):
             logs = Path(tmp)
             suite_dir = logs / inventory.SUITE_INVENTORY_DIR
             suite_dir.mkdir()
-            (suite_dir / 'a.inventory.json').write_text(json.dumps(
-                {**record(['safe', 'unsafe'], ['safe']), 'passed': ['safe']}))
+            spec_args = ['--manifest-path', 'a/Cargo.toml', '--lib', '--', 'safe_']
+            specs = {'a': ('run_suite', spec_args)}
+            (suite_dir / 'a.inventory.json').write_text(json.dumps({
+                **record(['safe', 'unsafe'], ['safe']),
+                'passed': ['safe'],
+                'kind': 'run_suite',
+                'args': spec_args,
+            }))
             # Unrelated inventory files at the caller-provided log root are ignored.
             (logs / 'unrelated.inventory.json').write_text('{"keep": true}')
             summary = logs / 'hosted-summary.tsv'
             summary.write_text('a\t1\t1\n')
-            self.assertEqual(set(inventory.read_current_inventory(logs, {'a': ()})), {'a'})
+            self.assertEqual(set(inventory.read_current_inventory(logs, specs)), {'a'})
+            # Shell expansion (e.g. brace expansion) causing literal vs executed args to differ fails closed.
+            brace_specs = {'a': ('run_suite', ['--manifest-path', 'a/Cargo.toml', '--lib', '--', 'pipe_{a,b}_'])}
+            with self.assertRaises(inventory.InventoryError):
+                inventory.read_current_inventory(logs, brace_specs)
             for wrong in ('a\t1\t1\na\t1\t1\n', 'a\t1\t0\n', '', 'b\t1\t1\n'):
                 summary.write_text(wrong)
                 with self.subTest(wrong=wrong), self.assertRaises(inventory.InventoryError):
-                    inventory.read_current_inventory(logs, {'a': ()})
+                    inventory.read_current_inventory(logs, specs)
             summary.write_text('a\t1\t1\n')
             (suite_dir / 'extra.inventory.json').write_text('{}')
             with self.assertRaises(inventory.InventoryError):
-                inventory.read_current_inventory(logs, {'a': ()})
+                inventory.read_current_inventory(logs, specs)
 
     def test_finish_succeeds_without_git_when_no_baseline_requested(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -212,8 +222,12 @@ class InventoryTests(unittest.TestCase):
             gate.write_text('run_suite ipc --manifest-path ipc/Cargo.toml --lib --locked\n')
             suite_dir = logs / inventory.SUITE_INVENTORY_DIR
             suite_dir.mkdir(parents=True)
-            (suite_dir / 'ipc.inventory.json').write_text(json.dumps(
-                {**record(['a'], ['a']), 'passed': ['a']}))
+            (suite_dir / 'ipc.inventory.json').write_text(json.dumps({
+                **record(['a'], ['a']),
+                'passed': ['a'],
+                'kind': 'run_suite',
+                'args': ['--manifest-path', 'ipc/Cargo.toml', '--lib', '--locked'],
+            }))
             (logs / 'hosted-summary.tsv').write_text('ipc\t1\t0\n')
             with patch.dict(os.environ, {'GIT_CEILING_DIRECTORIES': str(root.parent)}, clear=True):
                 with patch.object(inventory.sys, 'argv', [

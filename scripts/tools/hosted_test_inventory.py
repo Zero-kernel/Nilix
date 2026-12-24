@@ -205,7 +205,8 @@ def collect_suite(root, target, logs, profile, name, kind, args, execute, state_
     record = {'all': sorted(total), 'selected': sorted(selected)}
     suite_dir = (logs / SUITE_INVENTORY_DIR) if state_dir is None else state_dir
     suite_dir.mkdir(parents=True, exist_ok=True)
-    (suite_dir / f'{name}.inventory.json').write_text(json.dumps(record, indent=2) + '\n')
+    state_record = {**record, 'kind': kind, 'args': list(args)}
+    (suite_dir / f'{name}.inventory.json').write_text(json.dumps(state_record, indent=2) + '\n')
     if execute:
         # --nocapture permits arbitrary stdout mixed into JSON; it was only
         # used for diagnostic printing by crypto. Capture that output in the
@@ -215,7 +216,8 @@ def collect_suite(root, target, logs, profile, name, kind, args, execute, state_
                          cwd, env, logs / f'{name}.log')
         passed = parse_execution(output, selected, len(total))
         record['passed'] = sorted(passed)
-        (suite_dir / f'{name}.inventory.json').write_text(json.dumps(record, indent=2) + '\n')
+        state_record['passed'] = record['passed']
+        (suite_dir / f'{name}.inventory.json').write_text(json.dumps(state_record, indent=2) + '\n')
         with (logs / 'hosted-summary.tsv').open('a') as stream:
             stream.write(f'{name}\t{len(passed)}\t{len(total)-len(selected)}\n')
         print(f'OK: {name} matched {len(passed)} passed; {len(total)-len(selected)} filtered out.',
@@ -233,8 +235,8 @@ def read_current_inventory(logs, specs, state_dir=None):
     if observed != expected:
         raise InventoryError(f'suite inventory set differs: missing {sorted(expected-observed)}, '
                              f'unexpected {sorted(observed-expected)}')
-    current = {name: json.loads((suite_dir / f'{name}.inventory.json').read_text())
-               for name in specs}
+    raw = {name: json.loads((suite_dir / f'{name}.inventory.json').read_text())
+           for name in specs}
     rows = {}
     for line in (logs / 'hosted-summary.tsv').read_text().splitlines():
         fields = line.split('\t')
@@ -243,7 +245,14 @@ def read_current_inventory(logs, specs, state_dir=None):
         rows[fields[0]] = tuple(map(int, fields[1:]))
     if set(rows) != expected:
         raise InventoryError('hosted summary suite set differs from declarations')
-    for name, value in current.items():
+    current = {}
+    for name, value in raw.items():
+        declared_kind, declared_args = specs[name]
+        if value.get('kind') != declared_kind or value.get('args') != list(declared_args):
+            raise InventoryError(
+                f'{name}: executed invocation ({value.get("kind")}, {value.get("args")}) '
+                f'differs from literal declaration ({declared_kind}, {declared_args}); '
+                'avoid shell expansion in suite declarations')
         all_names = value['all']
         selected = value['selected']
         if (not selected or len(set(all_names)) != len(all_names) or
@@ -252,6 +261,7 @@ def read_current_inventory(logs, specs, state_dir=None):
             raise InventoryError(f'{name}: no complete passing execution inventory')
         if rows[name] != (len(selected), len(all_names) - len(selected)):
             raise InventoryError(f'{name}: hosted summary differs from execution inventory')
+        current[name] = {'all': all_names, 'selected': selected, 'passed': value['passed']}
     return current
 
 
