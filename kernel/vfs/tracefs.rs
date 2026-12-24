@@ -60,9 +60,6 @@ fn caller_is_root_tracing_admin() -> bool {
         .unwrap_or(false)
 }
 
-/// Configurable per-CPU trace buffer size reported by `buffer_size_kb` (default 64 KiB).
-static TRACE_BUFFER_SIZE_KB: AtomicU64 = AtomicU64::new(64);
-
 const TRACE_INO_EVENTS_DIR: u64 = 100;
 const TRACE_INO_EVENTS_ENABLE: u64 = 101;
 const TRACE_INO_CATEGORY_BASE: u64 = 110;
@@ -397,7 +394,8 @@ impl TraceFsFileInode {
                 out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
             }
             TraceFileKind::AvailableTracers => {
-                out.try_push_str("nop function function_graph kprobe uprobe\n")
+                // Report only wired, working tracers (exclude unwired function/function_graph).
+                out.try_push_str("nop kprobe uprobe\n")
                     .map_err(|_| FsError::NoMem)?;
             }
             TraceFileKind::AvailableEvents => {
@@ -481,14 +479,9 @@ impl TraceFsFileInode {
                 let listing = trace::probes::format_uprobe_events();
                 out.try_push_str(&listing).map_err(|_| FsError::NoMem)?;
             }
-            TraceFileKind::BufferSizeKb => {
-                writeln!(&mut out, "{}", TRACE_BUFFER_SIZE_KB.load(Ordering::Acquire))
-                    .map_err(|_| FsError::NoMem)?;
-            }
-            TraceFileKind::BufferTotalSizeKb => {
-                let per_cpu = TRACE_BUFFER_SIZE_KB.load(Ordering::Acquire);
-                let cpus = u64::from(kernel_core::online_cpu_mask().count_ones().max(1));
-                writeln!(&mut out, "{}", per_cpu.saturating_mul(cpus))
+            TraceFileKind::BufferSizeKb | TraceFileKind::BufferTotalSizeKb => {
+                // Report the actual fixed shared trace ring capacity (KiB).
+                writeln!(&mut out, "{}", trace::ring::ring_capacity_kb())
                     .map_err(|_| FsError::NoMem)?;
             }
             TraceFileKind::TracePipe | TraceFileKind::TraceMarker => {
@@ -795,8 +788,17 @@ impl Inode for TraceFsFileInode {
             TraceFileKind::CurrentTracer => {
                 let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
                 let kind = trace::ring::TracerKind::from_name(text).ok_or(FsError::Invalid)?;
-                trace::ring::set_current_tracer(kind);
-                Ok(data.len())
+                match kind {
+                    trace::ring::TracerKind::Nop
+                    | trace::ring::TracerKind::Kprobe
+                    | trace::ring::TracerKind::Uprobe => {
+                        trace::ring::set_current_tracer(kind);
+                        Ok(data.len())
+                    }
+                    trace::ring::TracerKind::Function | trace::ring::TracerKind::FunctionGraph => {
+                        Err(FsError::NotSupported)
+                    }
+                }
             }
             TraceFileKind::SetEvent => {
                 let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
@@ -840,10 +842,12 @@ impl Inode for TraceFsFileInode {
             TraceFileKind::BufferSizeKb => {
                 let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
                 let kb: u64 = text.trim().parse().map_err(|_| FsError::Invalid)?;
-                if kb == 0 || kb > 65536 {
+                if kb == 0 {
                     return Err(FsError::Invalid);
                 }
-                TRACE_BUFFER_SIZE_KB.store(kb, Ordering::Release);
+                if kb != trace::ring::ring_capacity_kb() {
+                    return Err(FsError::NotSupported);
+                }
                 Ok(data.len())
             }
             TraceFileKind::AvailableEvents
@@ -1554,6 +1558,12 @@ pub struct TraceFs {
 
 impl TraceFs {
     pub fn try_new() -> Result<Arc<Self>, FsError> {
+        fn trace_current_pid() -> u64 {
+            kernel_core::process::current_pid().unwrap_or(0) as u64
+        }
+        trace::ring::register_clock_provider(kernel_core::time::monotonic_ns);
+        trace::ring::register_pid_provider(trace_current_pid);
+
         let fs_id = alloc_tracefs_id()?;
         let root = alloc_trace_inode(|charge| TraceFsRootInode {
             fs_id,
@@ -1810,6 +1820,18 @@ mod tests {
         let mut ring_buf = [trace::ring::TraceRingEntry::empty(); 16];
         let count = trace::ring::snapshot_trace_ring(&mut ring_buf);
         assert!(count >= 4);
+        let kprobe_entry = ring_buf[..count]
+            .iter()
+            .find(|e| e.name_str() == "sys_open")
+            .expect("kprobe record in ring");
+        assert_eq!(kprobe_entry.pid, 7);
+        assert!(kprobe_entry.timestamp_ns > 0);
+        let uprobe_entry = ring_buf[..count]
+            .iter()
+            .find(|e| e.name_str() == "main_entry")
+            .expect("uprobe record in ring");
+        assert_eq!(uprobe_entry.pid, 7);
+        assert!(uprobe_entry.timestamp_ns >= kprobe_entry.timestamp_ns);
 
         trace::probes::apply_kprobe_event_line("-:sys_open").unwrap();
         trace::probes::apply_kprobe_event_line("-:sys_open_ret").unwrap();
@@ -1880,15 +1902,19 @@ mod tests {
             alloc::string::String::from(core::str::from_utf8(&buf[..n]).expect("utf8"))
         };
 
-        // 1. `buffer_size_kb` and `buffer_total_size_kb`
+        // 1. `buffer_size_kb`, `buffer_total_size_kb`, and `available_tracers`
         let bsz = fs.lookup(&root, "buffer_size_kb").expect("buffer_size_kb");
         let btot = fs
             .lookup(&root, "buffer_total_size_kb")
             .expect("buffer_total_size_kb");
-        assert_eq!(read_str(&bsz), "64\n");
-        let tot_val: u64 = read_str(&btot).trim().parse().expect("u64");
-        assert!(tot_val >= 64);
+        let avail_tracers = fs
+            .lookup(&root, "available_tracers")
+            .expect("available_tracers");
+        let expected_kb = trace::ring::ring_capacity_kb();
+        assert_eq!(read_str(&bsz).trim().parse::<u64>().unwrap(), expected_kb);
+        assert_eq!(read_str(&btot).trim().parse::<u64>().unwrap(), expected_kb);
         assert_eq!(btot.write_at(0, b"128\n"), Err(FsError::PermDenied));
+        assert_eq!(read_str(&avail_tracers), "nop kprobe uprobe\n");
 
         // 2. `events/` -> `sched/` -> `sched_test_m6/` -> `{id, enable, format}`
         let events_dir = fs.lookup(&root, "events").expect("events dir");
