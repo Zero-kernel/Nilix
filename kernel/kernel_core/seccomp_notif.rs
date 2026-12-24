@@ -489,16 +489,16 @@ impl SeccompNotifListener {
                         entry.state = NotifState::Closed;
                     }
                     for req in entry.addfds.as_mut_slice() {
+                        // Only abort unconsumed ADDFDs (`req.detached.is_some()`).
+                        // If the tracee already popped `detached`, it is mid-install
+                        // and will publish the true `Ok(new_fd)` / `Err(...)` to
+                        // `req.completion` and wake the supervisor itself.
                         if req.detached.is_some() {
-                            if batch_fds_len < batch_fds.len() {
+                            if batch_fds_len < batch_fds.len()
+                                && wake_addfds_len < wake_addfds.len()
+                            {
                                 batch_fds[batch_fds_len] = req.detached.take();
                                 batch_fds_len += 1;
-                            } else {
-                                more_work = true;
-                            }
-                        }
-                        if req.completion.poll().is_none() {
-                            if wake_addfds_len < wake_addfds.len() {
                                 if req.completion.complete_enoent_if_pending() {
                                     wake_addfds[wake_addfds_len] =
                                         Some(Arc::clone(&req.completion));
@@ -1124,6 +1124,33 @@ pub fn handle_seccomp_user_notif(
             && (crate::signal::has_deliverable_signal(pid)
                 || crate::signal::pending_fatal_signal(pid).is_some())
         {
+            if listener.wait_killable_recv {
+                // Atomically confirm the notification is still `Init` and
+                // withdraw it before interrupting so a concurrent `RECV` that
+                // already claimed it (`Sent`) cannot be broken by a catchable
+                // signal.
+                let still_init = {
+                    let mut inner = listener.inner.lock();
+                    if let Some(entry) = inner
+                        .entries
+                        .as_mut_slice()
+                        .iter_mut()
+                        .find(|e| e.id == notif_id)
+                    {
+                        if matches!(entry.state, NotifState::Init) {
+                            entry.state = NotifState::Closed;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                };
+                if !still_init {
+                    continue;
+                }
+            }
             return UserNotifOutcome::Interrupted;
         }
 
@@ -1251,6 +1278,10 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
                 notify_wait_key(WaitKey::SeccompNotif(listener.id));
                 return Err(e);
             }
+            // Wake tracees on `reply_wq` so any queued `ADDFD` (e.g. left over
+            // across an earlier failed RECV rollback) is processed immediately
+            // and `WAIT_KILLABLE_RECV` tracees transition to `TASK_KILLABLE`.
+            listener.reply_wq.wake_all();
             // Wake poll/epoll waiters watching for POLLOUT (`Sent` state transition).
             notify_wait_key(WaitKey::SeccompNotif(listener.id));
             return Ok(0);
