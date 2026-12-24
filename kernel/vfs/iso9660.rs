@@ -1187,6 +1187,43 @@ impl FileSystem for Iso9660Fs {
             .clone()
     }
 
+    fn encode_file_handle(
+        &self,
+        inode: &Arc<dyn Inode>,
+    ) -> Result<Option<Arc<dyn Any + Send + Sync>>, FsError> {
+        if inode.fs_id() != self.fs_id {
+            return Ok(None);
+        }
+        let Some(iso) = inode.as_any().downcast_ref::<Iso9660Inode>() else {
+            return Ok(None);
+        };
+        let tok: Arc<dyn Any + Send + Sync> =
+            Arc::try_new(iso.meta.clone()).map_err(|_| FsError::NoMem)?;
+        Ok(Some(tok))
+    }
+
+    fn decode_file_handle(
+        &self,
+        ino: u64,
+        token: &(dyn Any + Send + Sync),
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        let Some(meta) = token.downcast_ref::<Iso9660InodeMeta>() else {
+            return Ok(None);
+        };
+        if meta.ino != ino {
+            return Ok(None);
+        }
+        if ino == ROOT_INO {
+            return Ok(Some(self.root_inode()));
+        }
+        let fs = {
+            let root = self.root_inode.lock();
+            root.as_ref().and_then(|r| r.fs.upgrade())
+        }
+        .ok_or(FsError::Io)?;
+        fs.make_inode(meta.clone()).map(Some)
+    }
+
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
         let dir = self.require_dir(parent)?;
         if name.is_empty() {

@@ -138,6 +138,31 @@ pub trait FileSystem: Send + Sync {
     /// The child inode or FsError::NotFound
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError>;
 
+    /// Produce a non-owning, mount-independent reconstruction token for `inode`
+    /// so `open_by_handle_at` can re-instantiate still-linked inodes even after
+    /// their transient `Arc<dyn Inode>` is dropped or evicted from caches.
+    ///
+    /// Implementations MUST NOT retain strong `Arc<dyn Inode>`, `Arc<dyn FileSystem>`,
+    /// or `Arc<Mount>` references inside the returned token.
+    fn encode_file_handle(
+        &self,
+        _inode: &Arc<dyn Inode>,
+    ) -> Result<Option<Arc<dyn Any + Send + Sync>>, FsError> {
+        Ok(None)
+    }
+
+    /// Re-instantiate a still-linked inode from a token previously produced by
+    /// [`FileSystem::encode_file_handle`]. Returns `Ok(None)` (translated to
+    /// `ESTALE`) when the inode has been unlinked, recycled, or cannot be
+    /// reconstructed.
+    fn decode_file_handle(
+        &self,
+        _ino: u64,
+        _token: &(dyn Any + Send + Sync),
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        Ok(None)
+    }
+
     /// Observe real directory ancestry under the caller's topology guard. The
     /// generic disk/pseudo implementation uses an identity-bound `..` entry;
     /// mutable RAMFS overrides this with retained object metadata.

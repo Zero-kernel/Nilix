@@ -19277,6 +19277,12 @@ impl Ext2Fs {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Ext2ExportHandle {
+    ino: u32,
+    generation: u32,
+}
+
 impl FileSystem for Ext2Fs {
     fn supports_idmap(&self) -> bool {
         true
@@ -19331,6 +19337,58 @@ impl FileSystem for Ext2Fs {
                     .dev
                     .parent_name()
                     .is_some_and(|p| p.starts_with("loop"))
+    }
+
+    fn encode_file_handle(
+        &self,
+        inode: &Arc<dyn Inode>,
+    ) -> Result<Option<Arc<dyn Any + Send + Sync>>, FsError> {
+        if inode.fs_id() != self.fs_id {
+            return Ok(None);
+        }
+        let Some(ext2) = inode.as_any().downcast_ref::<Ext2Inode>() else {
+            return Ok(None);
+        };
+        if ext2.unlinked.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let generation = ext2.raw.read().generation;
+        let tok: Arc<dyn Any + Send + Sync> = Arc::try_new(Ext2ExportHandle {
+            ino: ext2.ino,
+            generation,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(Some(tok))
+    }
+
+    fn decode_file_handle(
+        &self,
+        ino: u64,
+        token: &(dyn Any + Send + Sync),
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        let Some(tok) = token.downcast_ref::<Ext2ExportHandle>() else {
+            return Ok(None);
+        };
+        if u64::from(tok.ino) != ino || tok.ino == 0 {
+            return Ok(None);
+        }
+        let fs = {
+            let root = self.root.read();
+            root.as_ref().and_then(|r| r.fs.upgrade())
+        }
+        .ok_or(FsError::Invalid)?;
+        match fs.load_inode(tok.ino) {
+            Ok(loaded) => {
+                if loaded.unlinked.load(Ordering::Acquire)
+                    || loaded.raw.read().generation != tok.generation
+                {
+                    return Ok(None);
+                }
+                Ok(Some(loaded as Arc<dyn Inode>))
+            }
+            Err(FsError::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// `Ok` means the mount is healthy, every buffered dirty write has
