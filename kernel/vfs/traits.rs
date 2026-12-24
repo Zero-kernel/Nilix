@@ -2784,6 +2784,64 @@ impl Drop for FileHandle {
     }
 }
 
+/// Returns `true` when `inode`/`owner` is backed by a block device or disk
+/// filesystem subject to cgroup v2 `io.max` throttling and `io.stat` accounting.
+#[inline]
+fn inode_is_block_io_throttled(
+    inode: &Arc<dyn Inode>,
+    owner: &FileLifetime,
+    is_special: bool,
+) -> bool {
+    if is_special {
+        return inode
+            .stat()
+            .map(|st| st.mode.file_type == FileType::BlockDevice)
+            .unwrap_or(false);
+    }
+    let fs_type = match owner {
+        FileLifetime::Mount(mount) => mount.fs.fs_type(),
+        FileLifetime::Filesystem(fs) => fs.fs_type(),
+    };
+    matches!(
+        fs_type,
+        "ext2" | "ext3" | "ext4" | "vfat" | "fat32" | "squashfs" | "iso9660" | "overlay"
+    )
+}
+
+/// Enforce cgroup v2 `io.max` BEFORE acquiring OFD/filesystem/device locks.
+/// Returns `Ok(Some(cgid))` when the I/O should be accounted on completion.
+#[inline]
+fn cgroup_io_begin(
+    inode: &Arc<dyn Inode>,
+    owner: &FileLifetime,
+    is_special: bool,
+    bytes: usize,
+    op: kernel_core::cgroup::IoDirection,
+) -> Result<Option<kernel_core::cgroup::CgroupId>, FsError> {
+    if bytes == 0 || !inode_is_block_io_throttled(inode, owner, is_special) {
+        return Ok(None);
+    }
+    let cgid = kernel_core::process::current_cgroup_id_fast();
+    match kernel_core::cgroup::wait_for_io_window(cgid, bytes as u64, op) {
+        kernel_core::cgroup::IoThrottleStatus::Interrupted => Err(FsError::Interrupted),
+        _ => Ok(Some(cgid)),
+    }
+}
+
+/// Account completed disk/block I/O bytes and IOPS outside filesystem/device locks.
+#[inline]
+fn cgroup_io_finish(
+    cgid: Option<kernel_core::cgroup::CgroupId>,
+    bytes: usize,
+    op: kernel_core::cgroup::IoDirection,
+) {
+    if let Some(id) = cgid {
+        if bytes > 0 {
+            kernel_core::cgroup::record_io_completion(id, bytes as u64, op);
+        }
+    }
+}
+
 impl FileHandle {
     #[inline(always)]
     pub(crate) fn landlock_allows_truncate(&self) -> bool {
@@ -3129,6 +3187,13 @@ impl FileHandle {
             return Ok(n);
         }
 
+        let io_cgid = cgroup_io_begin(
+            &self.inode,
+            self.offset.owner(),
+            self.is_special_cached(),
+            buf.len(),
+            kernel_core::cgroup::IoDirection::Read,
+        )?;
         let flags = self.flags();
         let _pos_guard = if self.seekable {
             Some(self.offset.lock_pos())
@@ -3155,6 +3220,7 @@ impl FileHandle {
             *self.offset.lock() = read_start.saturating_add(n as u64);
         }
         drop(_pos_guard);
+        cgroup_io_finish(io_cgid, n, kernel_core::cgroup::IoDirection::Read);
         if n > 0 {
             if !flags.is_direct()
                 && self.seekable
@@ -3260,6 +3326,14 @@ impl FileHandle {
             return Ok(n);
         }
 
+        let io_cgid = cgroup_io_begin(
+            &self.inode,
+            self.offset.owner(),
+            self.is_special_cached(),
+            data.len(),
+            kernel_core::cgroup::IoDirection::Write,
+        )?;
+
         // O_APPEND uses inode-level atomic append primitive for seekable files.
         // Non-seekable character devices (e.g. /dev/console, /dev/null, /dev/tty)
         // have no EOF concept and fall through to `write_at` as in Linux.
@@ -3285,6 +3359,7 @@ impl FileHandle {
             };
             *self.offset.lock() = final_offset;
             drop(_pos_guard);
+            cgroup_io_finish(io_cgid, n, kernel_core::cgroup::IoDirection::Write);
             if n > 0 {
                 maybe_clear_setid_on_modify(&self.inode);
                 crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -3325,6 +3400,7 @@ impl FileHandle {
             *self.offset.lock() = write_pos.saturating_add(n as u64);
         }
         drop(_pos_guard);
+        cgroup_io_finish(io_cgid, n, kernel_core::cgroup::IoDirection::Write);
         if n > 0 {
             maybe_clear_setid_on_modify(&self.inode);
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -3353,6 +3429,13 @@ impl FileHandle {
         if self.is_active_swap_inode() {
             return Err(FsError::Busy);
         }
+        let io_cgid = cgroup_io_begin(
+            &self.inode,
+            self.offset.owner(),
+            self.is_special_cached(),
+            data.len(),
+            kernel_core::cgroup::IoDirection::Write,
+        )?;
         let sync = flags.is_sync();
         let direct_align = if flags.is_direct() {
             self.inode.direct_io_align()
@@ -3397,15 +3480,18 @@ impl FileHandle {
         } else {
             self.inode.write_buffered_at(offset, data)
         };
-        if matches!(res, Ok(n) if n > 0) {
-            maybe_clear_setid_on_modify(&self.inode);
-            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
-            emit_file_io_notify(
-                &self.inode,
-                &self.offset,
-                self.flags,
-                kernel_core::fs_notify::IN_MODIFY,
-            );
+        if let Ok(n) = res {
+            cgroup_io_finish(io_cgid, n, kernel_core::cgroup::IoDirection::Write);
+            if n > 0 {
+                maybe_clear_setid_on_modify(&self.inode);
+                crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+                emit_file_io_notify(
+                    &self.inode,
+                    &self.offset,
+                    self.flags,
+                    kernel_core::fs_notify::IN_MODIFY,
+                );
+            }
         }
         res
     }
@@ -3759,6 +3845,14 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !cur_flags.is_readable() {
             return Err(SyscallError::EBADF);
         }
+        let io_cgid = cgroup_io_begin(
+            &self.inode,
+            self.offset.owner(),
+            self.is_special,
+            buf.len(),
+            kernel_core::cgroup::IoDirection::Read,
+        )
+        .map_err(SyscallError::from)?;
 
         // Exact transactional copyout-before-offset-advance contract
         // matching `ipc::fd_read_callback`, serialized via the sleepable
@@ -3851,6 +3945,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             }
         }
         drop(_pos_guard);
+        cgroup_io_finish(io_cgid, count, kernel_core::cgroup::IoDirection::Read);
         if count > 0 && direct_align.is_none() && self.seekable && !self.is_special && !self.is_dir
         {
             trigger_adaptive_readahead(&self.inode, &self.offset, read_start, count);
@@ -3871,6 +3966,14 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !cur_flags.is_readable() {
             return Err(SyscallError::EBADF);
         }
+        let io_cgid = cgroup_io_begin(
+            &self.inode,
+            self.offset.owner(),
+            self.is_special,
+            buf.len(),
+            kernel_core::cgroup::IoDirection::Read,
+        )
+        .map_err(SyscallError::from)?;
         let _pos_guard = if self.seekable {
             Some(self.offset.lock_pos())
         } else {
@@ -3965,6 +4068,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             }
         }
         drop(_pos_guard);
+        cgroup_io_finish(io_cgid, count, kernel_core::cgroup::IoDirection::Read);
         if count > 0 {
             if direct_align.is_none() && self.seekable && !self.is_special && !self.is_dir {
                 trigger_adaptive_readahead(&self.inode, &self.offset, read_start, count);
@@ -4008,6 +4112,14 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if inode_is_write_blocked(self.inode.as_ref()) {
             return Err(SyscallError::EBUSY);
         }
+        let io_cgid = cgroup_io_begin(
+            &self.inode,
+            self.offset.owner(),
+            self.is_special,
+            buf.len(),
+            kernel_core::cgroup::IoDirection::Write,
+        )
+        .map_err(SyscallError::from)?;
         let sync = cur_flags.is_sync() || (rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0);
         let direct_align = if cur_flags.is_direct() {
             self.inode.direct_io_align()
@@ -4043,6 +4155,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 *self.offset.lock() = final_offset;
             }
             drop(_pos_guard);
+            cgroup_io_finish(io_cgid, written, kernel_core::cgroup::IoDirection::Write);
             if written > 0 {
                 maybe_clear_setid_on_modify(&self.inode);
                 crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -4073,6 +4186,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             *self.offset.lock() = write_pos.saturating_add(written as u64);
         }
         drop(_pos_guard);
+        cgroup_io_finish(io_cgid, written, kernel_core::cgroup::IoDirection::Write);
         if written > 0 {
             maybe_clear_setid_on_modify(&self.inode);
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -4098,6 +4212,14 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !self.seekable {
             return Err(SyscallError::ESPIPE);
         }
+        let io_cgid = cgroup_io_begin(
+            &self.inode,
+            self.offset.owner(),
+            self.is_special,
+            buf.len(),
+            kernel_core::cgroup::IoDirection::Read,
+        )
+        .map_err(SyscallError::from)?;
         let direct_align = if cur_flags.is_direct() {
             self.inode.direct_io_align()
         } else {
@@ -4120,6 +4242,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if count > buf.len() {
             return Err(SyscallError::EIO);
         }
+        cgroup_io_finish(io_cgid, count, kernel_core::cgroup::IoDirection::Read);
         if count > 0 {
             if direct_align.is_none() && self.seekable && !self.is_special && !self.is_dir {
                 trigger_adaptive_readahead(&self.inode, &self.offset, offset, count);
@@ -4168,6 +4291,14 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if inode_is_write_blocked(self.inode.as_ref()) {
             return Err(SyscallError::EBUSY);
         }
+        let io_cgid = cgroup_io_begin(
+            &self.inode,
+            self.offset.owner(),
+            self.is_special,
+            data.len(),
+            kernel_core::cgroup::IoDirection::Write,
+        )
+        .map_err(SyscallError::from)?;
         let sync = cur_flags.is_sync() || (rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0);
         let direct_align = if cur_flags.is_direct() {
             self.inode.direct_io_align()
@@ -4204,6 +4335,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if count > data.len() {
             return Err(SyscallError::EIO);
         }
+        cgroup_io_finish(io_cgid, count, kernel_core::cgroup::IoDirection::Write);
         if count > 0 {
             maybe_clear_setid_on_modify(&self.inode);
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -5608,7 +5740,20 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
-        self.inode.read_at(offset, buf).map_err(SyscallError::from)
+        let io_cgid = cgroup_io_begin(
+            &self.inode,
+            &self._owner,
+            false,
+            buf.len(),
+            kernel_core::cgroup::IoDirection::Read,
+        )
+        .map_err(SyscallError::from)?;
+        let n = self
+            .inode
+            .read_at(offset, buf)
+            .map_err(SyscallError::from)?;
+        cgroup_io_finish(io_cgid, n, kernel_core::cgroup::IoDirection::Read);
+        Ok(n)
     }
 
     fn file_size(&self) -> Result<u64, SyscallError> {
