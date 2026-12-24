@@ -350,6 +350,57 @@ impl<T> FqPacingQdisc<T> {
         Ok(edt_ns)
     }
 
+    /// Compute the exact number of `wire_len`-byte segments that can be enqueued
+    /// for `(net_ns_id, flow_hash)` at `now_ns` without hitting `flow_plimit` or
+    /// `horizon_ns` (TCP Small Queues / TSQ pacing backpressure).
+    pub fn flow_available_slots(
+        &self,
+        net_ns_id: u64,
+        flow_hash: u64,
+        wire_len: usize,
+        pacing_rate_bps: u64,
+        now_ns: u64,
+    ) -> usize {
+        let eff_rate = match (pacing_rate_bps, self.cfg.max_rate_bps) {
+            (0, 0) => 0,
+            (0, m) => m,
+            (r, 0) => r,
+            (r, m) => r.min(m),
+        };
+        let (flow_len, flow_next_ns) = self
+            .flows
+            .as_slice()
+            .iter()
+            .find(|f| f.net_ns_id == net_ns_id && f.flow_hash == flow_hash)
+            .map_or((0usize, now_ns), |f| (f.queue.len(), f.time_next_packet_ns));
+        let plimit_avail = self.cfg.flow_plimit.saturating_sub(flow_len);
+        if plimit_avail == 0 {
+            return 0;
+        }
+        let first_edt = if eff_rate == 0 {
+            now_ns
+        } else {
+            flow_next_ns.max(now_ns)
+        };
+        if self.cfg.horizon_ns > 0 {
+            let lead_ns = first_edt.saturating_sub(now_ns);
+            if lead_ns > self.cfg.horizon_ns {
+                return 0;
+            }
+            if eff_rate > 0 {
+                let len_u32 = wire_len.clamp(1, u32::MAX as usize) as u32;
+                let delay_ns =
+                    ((len_u32 as u128).saturating_mul(1_000_000_000u128) / eff_rate as u128) as u64;
+                if delay_ns > 0 {
+                    let rem_horizon = self.cfg.horizon_ns.saturating_sub(lead_ns);
+                    let horizon_avail = 1usize.saturating_add((rem_horizon / delay_ns) as usize);
+                    return plimit_avail.min(horizon_avail);
+                }
+            }
+        }
+        plimit_avail
+    }
+
     /// Dequeue the next eligible packet whose `edt_ns <= now_ns` using fair
     /// DRR scheduling (prioritizing `new_flows` before `old_flows`).
     ///
@@ -488,6 +539,7 @@ impl<T> FqPacingQdisc<T> {
 
 /// Paced outbound TCPv4 segment stored inside the global [`FQ_TX_QDISC`].
 pub struct FqTxTcpSegment {
+    pub sock_id: Option<u64>,
     pub src_ip: Option<Ipv4Addr>,
     pub dst_ip: Ipv4Addr,
     pub net_ns_id: u64,
@@ -527,6 +579,25 @@ pub fn fq_flow_hash_v4(
 /// (`u64::MAX` when empty), safe to inspect from IRQ context and `NO_HZ_IDLE`.
 static FQ_TX_NEXT_WAKEUP_NS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Query how many `wire_len`-byte TCPv4 segments can be enqueued for this flow
+/// into `FQ_TX_QDISC` right now without hitting `flow_plimit` or `horizon_ns`.
+#[allow(clippy::too_many_arguments)]
+pub fn fq_flow_available_slots_v4(
+    net_ns_id: u64,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    wire_len: usize,
+    pacing_rate_bps: u64,
+    now_ns: u64,
+) -> usize {
+    let flow_hash = fq_flow_hash_v4(net_ns_id, src_ip, dst_ip, src_port, dst_port);
+    FQ_TX_QDISC
+        .lock()
+        .flow_available_slots(net_ns_id, flow_hash, wire_len, pacing_rate_bps, now_ns)
+}
 
 /// Enqueue a TCPv4 segment into the global FQ pacing qdisc using `pacing_rate_bps`
 /// computed from BBR or CUBIC.
@@ -744,5 +815,40 @@ mod tests {
         // Root namespace (0) and another namespace (11) remain unaffected.
         assert!(q.enqueue_for_ns(0, 1, 1, 1000, 0, now).is_ok());
         assert!(q.enqueue_for_ns(11, 2, 2, 1000, 0, now).is_ok());
+    }
+
+    #[test]
+    fn fq_flow_available_slots_matches_flow_plimit_and_horizon_exactly() {
+        mm::publish_heap_budgets();
+        // Low pacing rate where horizon_ns (10s) caps burst before flow_plimit (64):
+        // 1500 B at 1_000 B/s => 1.5s delay per packet => 7 packets fit within 10s horizon.
+        let mut q: FqPacingQdisc<u32> = FqPacingQdisc::new(FqConfig::default());
+        let now = 1_000_000_000u64;
+        let avail = q.flow_available_slots(0, 42, 1500, 1_000, now);
+        assert_eq!(avail, 7);
+        for i in 0..avail {
+            assert!(
+                q.enqueue_for_ns(0, 42, i as u32, 1500, 1_000, now).is_ok(),
+                "slot {} of {} must enqueue cleanly",
+                i,
+                avail
+            );
+        }
+        assert_eq!(q.flow_available_slots(0, 42, 1500, 1_000, now), 0);
+        assert_eq!(q.stats().drops_flow_limit, 0);
+        assert_eq!(q.stats().drops_horizon, 0);
+
+        // Higher pacing rate where flow_plimit (64) is the binding cap.
+        let mut q2: FqPacingQdisc<u32> = FqPacingQdisc::new(FqConfig::default());
+        let avail2 = q2.flow_available_slots(0, 99, 1500, 1_000_000, now);
+        assert_eq!(avail2, FQ_DEFAULT_FLOW_PLIMIT);
+        for i in 0..avail2 {
+            assert!(q2
+                .enqueue_for_ns(0, 99, i as u32, 1500, 1_000_000, now)
+                .is_ok());
+        }
+        assert_eq!(q2.flow_available_slots(0, 99, 1500, 1_000_000, now), 0);
+        assert_eq!(q2.stats().drops_flow_limit, 0);
+        assert_eq!(q2.stats().drops_horizon, 0);
     }
 }

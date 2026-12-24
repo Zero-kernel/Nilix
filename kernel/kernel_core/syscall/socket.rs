@@ -5491,7 +5491,8 @@ pub(super) fn send_tcp_payload(
                 let pacing_rate_bps = socket.tcp_pacing_rate_bps();
                 let now_ns = crate::time::monotonic_ns();
                 let gso_mss = socket.tcp_maxseg().min(u32::from(u16::MAX)) as u16;
-                let _ = net::transmit_tcp_batch_paced_opts(
+                let _ = net::transmit_tcp_batch_paced_for_socket(
+                    Some(socket.id),
                     local_ip,
                     remote_ip,
                     segments,

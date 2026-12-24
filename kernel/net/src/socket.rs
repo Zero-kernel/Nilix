@@ -4566,8 +4566,47 @@ impl SocketState {
                         let writable = if !early_tfo && !state.can_send() {
                             true
                         } else {
-                            cb.send_window_available() > 0
-                                && cb.send_buffer_bytes < TCP_MAX_SEND_BUFFER_BYTES
+                            let buf_ready = cb.send_window_available() > 0
+                                && cb.send_buffer_bytes < TCP_MAX_SEND_BUFFER_BYTES;
+                            if !buf_ready {
+                                false
+                            } else {
+                                let pacing_rate = cb.pacing_rate_bps();
+                                if pacing_rate > 0 {
+                                    let meta = self.meta_snapshot();
+                                    if let (Some(li), Some(lp), Some(ri), Some(rp)) = (
+                                        meta.local_ip.map(Ipv4Addr),
+                                        meta.local_port,
+                                        meta.remote_ip.map(Ipv4Addr),
+                                        meta.remote_port,
+                                    ) {
+                                        if !li.is_loopback() && !ri.is_loopback() {
+                                            let now_ns =
+                                                crate::socket::socket_wait_hooks_get_ticks()
+                                                    .unwrap_or(1)
+                                                    .saturating_mul(1_000_000);
+                                            let wire_len =
+                                                usize::from(cb.snd_mss).saturating_add(54);
+                                            crate::qdisc::fq_flow_available_slots_v4(
+                                                self.net_ns_id.0,
+                                                li,
+                                                ri,
+                                                lp,
+                                                rp,
+                                                wire_len,
+                                                pacing_rate,
+                                                now_ns,
+                                            ) > 0
+                                        } else {
+                                            true
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                } else {
+                                    true
+                                }
+                            }
                         };
                         SockPollReadiness {
                             readable,
@@ -11886,9 +11925,12 @@ impl SocketTable {
         ctx.cap = Some(cap_id);
         hook_net_send(current, &ctx, payload.len())?;
 
-        // Query egress link MTU before taking `sock.tcp` so physical/virtual
-        // IPv4 TCP segments respect the namespace's current MTU.
+        // Query egress link MTU and off-box pacing route eligibility BEFORE taking
+        // `sock.tcp` so route/config locks never nest under `sock.tcp`.
+        let is_loopback = local_ip.is_loopback() && remote_ip.is_loopback();
         let path_mtu = crate::stack::ipv4_tcp_path_mtu(sock.net_ns_id.0, remote_ip);
+        let is_offbox_paced_route =
+            !is_loopback && crate::stack::is_paced_offbox_v4(sock.net_ns_id.0, remote_ip, 1);
 
         // Build segment under TCP lock
         let mut guard = sock.tcp.lock();
@@ -11924,7 +11966,6 @@ impl SocketTable {
         // large `lo` MTU) so 4-16 KiB local stream writes transmit as a single
         // segment with a commensurately sized initial congestion window, while
         // external interfaces strictly preserve `TCP_ETHERNET_MSS` (1460 B).
-        let is_loopback = local_ip.is_loopback() && remote_ip.is_loopback();
         if is_loopback && tcp_state.control.snd_mss < TCP_LOOPBACK_MSS {
             tcp_state.control.snd_mss = TCP_LOOPBACK_MSS;
             let lb_iw = initial_cwnd(TCP_LOOPBACK_MSS);
@@ -11933,15 +11974,57 @@ impl SocketTable {
             }
         }
 
-        // POSIX SOCK_STREAM partial-write semantics.
-        // Respect peer-advertised send window, cwnd, and per-socket send buffer
-        // cap: admit up to min(window_avail, buf_avail) bytes and return
-        // WouldBlock (EAGAIN) only when 0 bytes can be admitted — matching
-        // poll_readiness() EPOLLOUT so non-blocking servers (nginx) drain cleanly.
+        // Compute effective segment MSS before admission so TSQ pacing backpressure
+        // bounds admitted bytes to exact available qdisc flow slots.
+        let base_mss = if is_loopback {
+            TCP_LOOPBACK_MSS as usize
+        } else {
+            TCP_ETHERNET_MSS as usize
+        };
+        let tcp_hdr_len = TCP_HEADER_MIN_LEN
+            + if tcp_state.control.ts_enabled {
+                crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
+            } else {
+                0
+            };
+        let mut mss = tcp_state.control.effective_data_mss(base_mss);
+        if let Some(mtu) = path_mtu {
+            let mtu_payload_cap = mtu
+                .saturating_sub(crate::ipv4::IPV4_HEADER_MIN_LEN + tcp_hdr_len)
+                .max(1);
+            mss = mss.min(mtu_payload_cap);
+        }
+
+        // POSIX SOCK_STREAM partial-write semantics + TSQ pacing backpressure.
+        // Respect peer-advertised send window, cwnd, per-socket send buffer cap,
+        // and the `sch_fq` per-flow pacing queue limit/horizon so off-box bulk
+        // sends never overflow the qdisc into self-inflicted packet drops.
         let window_avail = tcp_state.control.send_window_available() as usize;
         let buf_avail =
             TCP_MAX_SEND_BUFFER_BYTES.saturating_sub(tcp_state.control.send_buffer_bytes);
-        let send_cap = window_avail.min(buf_avail);
+        let tsq_cap = if is_offbox_paced_route {
+            let pacing_rate_bps = tcp_state.control.pacing_rate_bps();
+            if pacing_rate_bps > 0 {
+                let wire_len = mss.saturating_add(tcp_hdr_len).saturating_add(34);
+                let now_ns = now_ms.saturating_mul(1_000_000);
+                let avail_segs = crate::qdisc::fq_flow_available_slots_v4(
+                    sock.net_ns_id.0,
+                    local_ip,
+                    remote_ip,
+                    local_port,
+                    remote_port,
+                    wire_len,
+                    pacing_rate_bps,
+                    now_ns,
+                );
+                avail_segs.saturating_mul(mss)
+            } else {
+                usize::MAX
+            }
+        } else {
+            usize::MAX
+        };
+        let send_cap = window_avail.min(buf_avail).min(tsq_cap);
         if send_cap == 0 {
             return Err(SocketError::WouldBlock);
         }
@@ -11964,27 +12047,6 @@ impl SocketTable {
 
         // Advertise our scaled receive window
         let advertised_wnd = Self::current_adv_window(&tcp_state.control);
-
-        // TCP segmentation: split payload into MSS-sized chunks capped by the
-        // egress interface MTU minus IPv4 and TCP headers (including options).
-        let base_mss = if is_loopback {
-            TCP_LOOPBACK_MSS as usize
-        } else {
-            TCP_ETHERNET_MSS as usize
-        };
-        let mut mss = tcp_state.control.effective_data_mss(base_mss);
-        if let Some(mtu) = path_mtu {
-            let tcp_hdr_len = TCP_HEADER_MIN_LEN
-                + if tcp_state.control.ts_enabled {
-                    crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
-                } else {
-                    0
-                };
-            let mtu_payload_cap = mtu
-                .saturating_sub(crate::ipv4::IPV4_HEADER_MIN_LEN + tcp_hdr_len)
-                .max(1);
-            mss = mss.min(mtu_payload_cap);
-        }
         // Start with Vec::new() instead of Vec::with_capacity so
         // the segments list itself has no infallible reservation. Each slot is
         // reserved fallibly inside the loop via try_reserve(1) before push.
@@ -13809,6 +13871,31 @@ impl SocketTable {
     /// Get a socket by ID.
     pub fn get(&self, socket_id: u64) -> Option<SocketArc> {
         self.sockets.read().get(&socket_id).cloned()
+    }
+
+    /// Wake blocking TCP writers / pollers after `FQ_TX_QDISC` drains paced packets.
+    pub fn wake_tcp_writable_by_id(&self, socket_id: u64) {
+        if let Some(sock) = self.get(socket_id) {
+            sock.wake_tcp_waiters();
+        }
+    }
+
+    /// Mark a committed TCP segment starting at `seq` as `retransmit_pending` if
+    /// paced qdisc enqueue rejected it due to `FlowLimit` / `HorizonExceeded`.
+    pub fn mark_tcp_segment_retransmit_pending(&self, socket_id: u64, seq: u32) {
+        let Some(sock) = self.get(socket_id) else {
+            return;
+        };
+        let mut guard = sock.tcp.lock();
+        let Some(tcp_state) = guard.as_mut() else {
+            return;
+        };
+        for seg in tcp_state.control.send_buffer.iter_mut() {
+            if seg.seq == seq {
+                seg.retransmit_pending = true;
+                break;
+            }
+        }
     }
 }
 
@@ -32332,5 +32419,147 @@ mod tests {
 
         let _ = crate::veth::delete_veth_link(ns.0, if_a);
         table.close(ds_sock.id);
+    }
+
+    #[test]
+    fn net_tcp_stack3_paced_bulk_send_honors_tsq_with_zero_flow_limit_drops() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Isolated namespace with no virtual routes so `remote_ip` is off-box paced.
+        let ns_id = 88_300u64;
+        let ns = NamespaceId(ns_id);
+        let local_ip = Ipv4Addr::new(10, 230, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 10);
+        let local_port = 41_234u16;
+        let remote_port = 8080u16;
+        assert!(crate::stack::is_paced_offbox_v4(ns_id, remote_ip, 50_000));
+
+        let table = SocketTable::new();
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let sock = SocketState::try_new_arc(
+            1,
+            SocketDomain::Inet4,
+            SocketType::Stream,
+            SocketProtocol::Tcp,
+            SocketLabel {
+                creator: ctx,
+                secmark: 0,
+            },
+            ns,
+        )
+        .expect("create tcp socket");
+        let mut tcb =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 1000, 2000);
+        tcb.state = TcpState::Established;
+        tcb.snd_mss = TCP_ETHERNET_MSS;
+        // Set cwnd and peer window well above 128 segments (> 192 KiB).
+        tcb.cwnd = 256 * 1024;
+        tcb.snd_wnd = 256 * 1024;
+        tcb.snd_wscale = 0;
+        tcb.srtt_us = 200_000; // 200 ms RTT => low pacing rate
+        tcb.snd_nxt = 1001;
+        tcb.snd_una = 1001;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb).expect("attach tcp");
+
+        // Two back-to-back 64 KiB writes (128 KiB total > 64-packet FQ_DEFAULT_FLOW_PLIMIT).
+        let payload = alloc::vec![0x5Au8; 64 * 1024];
+        let stats_before = crate::qdisc::fq_tx_stats();
+        let mut now_ms = 1_000u64;
+        let mut total_bytes_admitted = 0usize;
+        let mut total_segments_enqueued = 0usize;
+        let mut total_segments_drained = 0usize;
+
+        for write_idx in 0..2 {
+            let mut written = 0usize;
+            while written < payload.len() {
+                table.time_wait_clock.store(now_ms, Ordering::Relaxed);
+                let pacing_rate_bps = sock.tcp_pacing_rate_bps();
+                assert!(pacing_rate_bps > 0, "pacing rate must be active");
+                match table.tcp_send(&sock, &ctx, CapId::INVALID, &payload[written..]) {
+                    Ok((n, segs)) => {
+                        assert!(n > 0);
+                        written += n;
+                        total_bytes_admitted += n;
+                        let now_ns = now_ms * 1_000_000;
+                        let flow_hash = crate::qdisc::fq_flow_hash_v4(
+                            ns_id,
+                            local_ip,
+                            remote_ip,
+                            local_port,
+                            remote_port,
+                        );
+                        for seg in segs {
+                            let item = crate::qdisc::FqTxTcpSegment {
+                                sock_id: Some(sock.id),
+                                src_ip: Some(local_ip),
+                                dst_ip: remote_ip,
+                                net_ns_id: ns_id,
+                                ttl: DEFAULT_IP_TTL,
+                                tx_device_pin: None,
+                                segment: seg,
+                            };
+                            crate::qdisc::fq_enqueue_tcp_v4(
+                                flow_hash,
+                                item,
+                                pacing_rate_bps,
+                                now_ns,
+                            )
+                            .map_err(|(e, _)| e)
+                            .expect("TSQ-admitted segment must never fail FQ enqueue");
+                            total_segments_enqueued += 1;
+                        }
+                    }
+                    Err(SocketError::WouldBlock) => {
+                        // Advance simulated clock and drain paced queue until headroom opens.
+                        now_ms += 100;
+                        let drained =
+                            crate::qdisc::fq_drain_ready_tcp_v4(now_ms * 1_000_000, 128, |_| {});
+                        total_segments_drained += drained;
+                        assert!(
+                            now_ms < 20_000,
+                            "write {} stalled waiting for paced queue drain",
+                            write_idx
+                        );
+                    }
+                    Err(e) => panic!("unexpected tcp_send error on write {}: {:?}", write_idx, e),
+                }
+            }
+        }
+
+        // Drain any remaining paced packets to completion.
+        while total_segments_drained < total_segments_enqueued {
+            now_ms += 100;
+            total_segments_drained +=
+                crate::qdisc::fq_drain_ready_tcp_v4(now_ms * 1_000_000, 128, |_| {});
+            assert!(now_ms < 30_000, "paced queue failed to drain all segments");
+        }
+
+        let stats_after = crate::qdisc::fq_tx_stats();
+        assert_eq!(total_bytes_admitted, 128 * 1024);
+        assert_eq!(total_segments_drained, total_segments_enqueued);
+        assert_eq!(
+            stats_after.drops_flow_limit - stats_before.drops_flow_limit,
+            0,
+            "TSQ backpressure must keep drops_flow_limit == 0"
+        );
+        assert_eq!(
+            stats_after.drops_horizon - stats_before.drops_horizon,
+            0,
+            "TSQ backpressure must keep drops_horizon == 0"
+        );
+        // Zero retransmissions needed: every buffered segment has retransmit_pending == false.
+        {
+            let tcp_guard = sock.tcp.lock();
+            let tcb = &tcp_guard.as_ref().unwrap().control;
+            assert!(
+                tcb.send_buffer.iter().all(|s| !s.retransmit_pending),
+                "no segment should require retransmission under TSQ backpressure"
+            );
+        }
+
+        table.close(sock.id);
     }
 }
