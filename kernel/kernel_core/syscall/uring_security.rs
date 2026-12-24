@@ -21799,11 +21799,19 @@ mod uring_wave4_tests {
             rsi: 23,
             ..Default::default()
         };
+        let xol_va = crate::probes::handle_kprobe_breakpoint(base + 5, &regs, &mut rflags)
+            .expect("kprobe #BP XOL address");
+        assert_ne!(xol_va, base + 4);
         assert_eq!(
-            crate::probes::handle_kprobe_breakpoint(base + 5, &regs, &mut rflags),
-            Some(base + 4)
+            unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
+            crate::probes::INT3_OPCODE
         );
-        assert!(crate::probes::handle_kprobe_singlestep(&mut rflags));
+        let mut step_rip = xol_va + 1;
+        assert!(crate::probes::handle_kprobe_singlestep(
+            &mut step_rip,
+            &mut rflags
+        ));
+        assert_eq!(step_rip, base + 5);
         assert_eq!(kp_state.tp_hits.load(Ordering::Acquire), 1);
         let mut out_val = [0u8; 8];
         assert!(crate::ebpf::BpfMapRuntime::lookup_copy(
