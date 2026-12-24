@@ -248,9 +248,20 @@ where
     F: FnMut() -> Result<u64, RngError>,
 {
     let mut samples = [0u64; RAW_SOURCE_HEALTH_SAMPLES];
-    for slot in samples.iter_mut() {
+    for idx in 0..RAW_SOURCE_HEALTH_SAMPLES {
         match draw() {
-            Ok(w) => *slot = w,
+            Ok(w) => {
+                // Reject degenerate or duplicate words immediately so a later
+                // transient draw failure cannot mask a demonstrably stuck source.
+                if w == 0 || w == u64::MAX || samples[..idx].contains(&w) {
+                    for s in samples.iter_mut() {
+                        unsafe { core::ptr::write_volatile(s, 0) };
+                    }
+                    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                    return Err(RawProbeError::StuckSource);
+                }
+                samples[idx] = w;
+            }
             Err(err) => {
                 for s in samples.iter_mut() {
                     unsafe { core::ptr::write_volatile(s, 0) };
@@ -583,6 +594,7 @@ fn seed_new_chacha20() -> Result<ChaCha20Rng, RngError> {
     rng.last_generation = gen;
     rng.last_reseed_ns = now_ns;
     rng.last_reseed_tsc = tsc_after;
+    rng.last_observed_tsc = tsc_after;
 
     explicit_bzero(&mut probe_bytes);
     explicit_bzero(&mut seed);
@@ -723,6 +735,7 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
                         None
                     };
                     rng.fill_bytes_with_fresh_word(&mut out[offset..end], fresh_word);
+                    rng.note_tsc(now_tsc);
                 }
                 ChunkStatus::Filled
             } else {
@@ -745,17 +758,48 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
                         return Err(err);
                     }
                 };
-                with_rng_irqs_disabled(|| {
-                    let fresh_word = if mix_fresh {
-                        draw_fresh_hw_word().ok()
-                    } else {
-                        None
-                    };
+                let lazy_res = with_rng_irqs_disabled(|| -> Result<(), RngError> {
+                    let gen = reseed_generation();
+                    let now_ns = monotonic_ns_now();
+                    let now_tsc = read_tsc();
+                    let cpu_id = cpu_local::current_cpu_id();
                     let slot = current_rng_slot();
                     let mut guard = slot.rng.lock();
-                    let rng = guard.get_or_insert(fresh);
-                    rng.fill_bytes_with_fresh_word(&mut out[offset..end], fresh_word);
+                    if guard.is_none()
+                        || (guard
+                            .as_ref()
+                            .is_some_and(|existing| existing.needs_reseed(gen, now_ns, now_tsc))
+                            && !fresh.needs_reseed(gen, now_ns, now_tsc))
+                    {
+                        *guard = Some(fresh);
+                    }
+                    let rng = guard.as_mut().expect("RNG slot populated above");
+                    if rng.needs_reseed(gen, now_ns, now_tsc) {
+                        let mut hw_seed = [0u8; 32];
+                        if let Err(err) = fill_entropy(&mut hw_seed) {
+                            explicit_bzero(&mut hw_seed);
+                            return Err(err);
+                        }
+                        let mut mixed = derive_reseed_block(&hw_seed, now_tsc, now_ns, cpu_id, gen);
+                        rng.reseed(&mixed, gen, now_ns, now_tsc);
+                        explicit_bzero(&mut mixed);
+                        explicit_bzero(&mut hw_seed);
+                        rng.fill_bytes(&mut out[offset..end]);
+                    } else {
+                        let fresh_word = if mix_fresh {
+                            draw_fresh_hw_word().ok()
+                        } else {
+                            None
+                        };
+                        rng.fill_bytes_with_fresh_word(&mut out[offset..end], fresh_word);
+                        rng.note_tsc(now_tsc);
+                    }
+                    Ok(())
                 });
+                if let Err(err) = lazy_res {
+                    explicit_bzero(&mut out[..offset]);
+                    return Err(err);
+                }
             }
         }
 
@@ -806,6 +850,7 @@ pub fn try_fill_random(out: &mut [u8]) -> Result<(), RngError> {
                     } else {
                         let fresh_word = draw_fresh_hw_word().ok();
                         rng.fill_bytes_with_fresh_word(out, fresh_word);
+                        rng.note_tsc(now_tsc);
                     }
                     return TryStatus::Filled;
                 }
@@ -990,23 +1035,25 @@ fn accept_per_cpu_raw_word(is_rdseed: bool, word: u64) -> bool {
 /// RDRAND for per-request mixing and falling back to RDSEED if RDRAND is
 /// unavailable or disabled. Clears any source that fails the repetition check.
 fn draw_fresh_hw_word() -> Result<u64, RngError> {
-    if rdrand_supported() {
-        if let Ok(w) = rdrand64() {
-            if accept_per_cpu_raw_word(false, w) {
-                return Ok(w);
+    with_rng_irqs_disabled(|| {
+        if rdrand_supported() {
+            if let Ok(w) = rdrand64() {
+                if accept_per_cpu_raw_word(false, w) {
+                    return Ok(w);
+                }
+                HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
             }
-            HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
         }
-    }
-    if rdseed_supported() {
-        if let Ok(w) = rdseed64() {
-            if accept_per_cpu_raw_word(true, w) {
-                return Ok(w);
+        if rdseed_supported() {
+            if let Ok(w) = rdseed64() {
+                if accept_per_cpu_raw_word(true, w) {
+                    return Ok(w);
+                }
+                HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
             }
-            HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
         }
-    }
-    Err(RngError::InsufficientEntropy)
+        Err(RngError::InsufficientEntropy)
+    })
 }
 
 /// Injectable raw-source entropy fill with continuous repetition-count and
@@ -1078,20 +1125,24 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
         buf,
         &mut caps,
         || {
-            let w = rdseed64()?;
-            if !accept_per_cpu_raw_word(true, w) {
-                HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
-                return Err(RngError::InsufficientEntropy);
-            }
-            Ok(w)
+            with_rng_irqs_disabled(|| {
+                let w = rdseed64()?;
+                if !accept_per_cpu_raw_word(true, w) {
+                    HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
+                    return Err(RngError::InsufficientEntropy);
+                }
+                Ok(w)
+            })
         },
         || {
-            let w = rdrand64()?;
-            if !accept_per_cpu_raw_word(false, w) {
-                HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
-                return Err(RngError::InsufficientEntropy);
-            }
-            Ok(w)
+            with_rng_irqs_disabled(|| {
+                let w = rdrand64()?;
+                if !accept_per_cpu_raw_word(false, w) {
+                    HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
+                    return Err(RngError::InsufficientEntropy);
+                }
+                Ok(w)
+            })
         },
     );
     if (caps & HW_RNG_CAP_RDSEED) == 0 {
@@ -1279,6 +1330,10 @@ pub(crate) struct ChaCha20Rng {
     /// Raw hardware TSC captured at last seed/reseed (unclamped, catches VM
     /// snapshot rollbacks even when `monotonic_ns()` clamps backwards jumps).
     last_reseed_tsc: u64,
+    /// Most recent unclamped raw TSC observed during generation, catching
+    /// intra-interval snapshot rollbacks (e.g. reseed at 100, generate at 300,
+    /// rollback to 200).
+    last_observed_tsc: u64,
 }
 
 impl ChaCha20Rng {
@@ -1305,6 +1360,7 @@ impl ChaCha20Rng {
             last_generation: 0,
             last_reseed_ns: 0,
             last_reseed_tsc: 0,
+            last_observed_tsc: 0,
         };
 
         // Constants
@@ -1347,7 +1403,10 @@ impl ChaCha20Rng {
         if self.bytes_generated >= RESEED_INTERVAL || self.last_generation != current_gen {
             return true;
         }
-        if self.last_reseed_tsc != 0 && now_tsc != 0 && now_tsc < self.last_reseed_tsc {
+        if now_tsc != 0
+            && ((self.last_reseed_tsc != 0 && now_tsc < self.last_reseed_tsc)
+                || (self.last_observed_tsc != 0 && now_tsc < self.last_observed_tsc))
+        {
             return true;
         }
         if now_ns == 0 {
@@ -1357,6 +1416,13 @@ impl ChaCha20Rng {
             return true;
         }
         (now_ns - self.last_reseed_ns) >= RESEED_MAX_AGE_NS
+    }
+
+    #[inline]
+    pub(crate) fn note_tsc(&mut self, now_tsc: u64) {
+        if now_tsc != 0 {
+            self.last_observed_tsc = now_tsc;
+        }
     }
 
     /// Perform a full reseed: wipe and discard any pre-existing buffered
@@ -1369,6 +1435,7 @@ impl ChaCha20Rng {
         self.last_generation = generation;
         self.last_reseed_ns = now_ns;
         self.last_reseed_tsc = now_tsc;
+        self.last_observed_tsc = now_tsc;
         self.mix_in(seed);
     }
 
@@ -1852,6 +1919,7 @@ mod tests {
             last_generation: clone_a.last_generation,
             last_reseed_ns: clone_a.last_reseed_ns,
             last_reseed_tsc: clone_a.last_reseed_tsc,
+            last_observed_tsc: clone_a.last_observed_tsc,
         };
         assert!(clone_a.available > 0);
         assert!(!clone_a.needs_reseed(1, 2_000_000, 1_000));
@@ -1887,6 +1955,23 @@ mod tests {
         assert!(rng.needs_reseed(5, 9_999_999_999, 600_000));
         // Unclamped raw TSC moved backwards (even if monotonic_ns clamped) -> must reseed
         assert!(rng.needs_reseed(5, 11_000_000_000, 400_000));
+        // Intra-interval TSC rollback (reseed@500k -> generate@700k -> rollback@600k) -> must reseed
+        rng.note_tsc(700_000);
+        assert!(!rng.needs_reseed(5, 11_000_000_000, 700_000));
+        assert!(rng.needs_reseed(5, 11_000_000_000, 600_000));
+        // Degenerate sample followed by transient error must report StuckSource, not Transient
+        let mut idx = 0usize;
+        assert!(matches!(
+            probe_raw_source(|| {
+                idx += 1;
+                if idx == 1 {
+                    Ok(0)
+                } else {
+                    Err(RngError::InsufficientEntropy)
+                }
+            }),
+            Err(RawProbeError::StuckSource)
+        ));
         // Byte interval hit -> must reseed
         rng.bytes_generated = RESEED_INTERVAL;
         assert!(rng.needs_reseed(5, 11_000_000_000, 600_000));
