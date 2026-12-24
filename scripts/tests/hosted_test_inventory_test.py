@@ -174,6 +174,9 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(args[-2][-1], 'old_')
             self.assertFalse(args[-1])  # never execute the baseline.
             self.assertFalse(args[0].exists())
+            # Baseline worktree must live strictly outside the candidate repo so
+            # Cargo never inherits candidate `.cargo/config.toml`.
+            self.assertNotIn(root.resolve(), args[0].resolve().parents)
             self.assertEqual(observed['revision'], base)
             self.assertEqual(observed['profile'], 'release')
             self.assertEqual(json.loads((logs / 'hosted-baseline.json').read_text()), observed)

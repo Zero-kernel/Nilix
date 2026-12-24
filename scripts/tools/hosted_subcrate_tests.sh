@@ -29,12 +29,14 @@ target_root="${HOSTED_SUBCRATE_TARGET_DIR:-${CARGO_TARGET_DIR:-${repo_root}/host
 if [[ "${target_root}" != /* ]]; then
     target_root="${repo_root}/${target_root}"
 fi
+state_root="$(mktemp -d "${TMPDIR:-/tmp}/zero-os-hosted-state.XXXXXX")"
 if [[ -n "${HOSTED_TEST_LOG_DIR:-}" ]]; then
     mkdir -p "$HOSTED_TEST_LOG_DIR"
     log_root="$(cd "$HOSTED_TEST_LOG_DIR" && pwd)"
+    trap 'rm -rf -- "${state_root}"' EXIT
 else
     log_root="$(mktemp -d "${TMPDIR:-/tmp}/zero-os-hosted-tests.XXXXXX")"
-    trap 'rm -rf -- "${log_root}"' EXIT
+    trap 'rm -rf -- "${log_root}" "${state_root}"' EXIT
 fi
 profile_flags=()
 case "${HOSTED_TEST_PROFILE:-debug}" in
@@ -43,7 +45,6 @@ case "${HOSTED_TEST_PROFILE:-debug}" in
     *) echo "Unknown HOSTED_TEST_PROFILE" >&2; exit 2 ;;
 esac
 rm -f -- "$log_root/hosted-baseline.json" "$log_root/hosted-inventory.json"
-rm -rf -- "$log_root/hosted-suites"
 : > "$log_root/hosted-summary.tsv"
 
 mkdir -p "${target_root}"
@@ -52,6 +53,7 @@ cd "${repo_root}"
 inventory() {
     python3 scripts/tools/hosted_test_inventory.py "$1" \
         --root "$repo_root" --target "$target_root" --logs "$log_root" \
+        --state "$state_root" \
         --profile "${HOSTED_TEST_PROFILE:-debug}" "${@:2}"
 }
 

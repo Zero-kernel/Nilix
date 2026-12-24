@@ -191,7 +191,7 @@ def compile_suite(root, target, logs, profile, name, kind, args, *, inventory_on
     return executables[0], manifest.parent, env, filters, run_filters
 
 
-def collect_suite(root, target, logs, profile, name, kind, args, execute):
+def collect_suite(root, target, logs, profile, name, kind, args, execute, state_dir=None):
     print(f'=== hosted sub-crate: {name} ({profile}; {"run" if execute else "inventory only"}) ===',
           flush=True)
     binary, cwd, env, filters, run_filters = compile_suite(
@@ -203,7 +203,7 @@ def collect_suite(root, target, logs, profile, name, kind, args, execute):
     if selected != expected:
         raise InventoryError(f'{name}: harness selection differs from declared filters')
     record = {'all': sorted(total), 'selected': sorted(selected)}
-    suite_dir = logs / SUITE_INVENTORY_DIR
+    suite_dir = (logs / SUITE_INVENTORY_DIR) if state_dir is None else state_dir
     suite_dir.mkdir(parents=True, exist_ok=True)
     (suite_dir / f'{name}.inventory.json').write_text(json.dumps(record, indent=2) + '\n')
     if execute:
@@ -223,10 +223,10 @@ def collect_suite(root, target, logs, profile, name, kind, args, execute):
     return record
 
 
-def read_current_inventory(logs, specs):
+def read_current_inventory(logs, specs, state_dir=None):
     """Require a bijection between the declared, executed, and reported suites."""
     expected = set(specs)
-    suite_dir = logs / SUITE_INVENTORY_DIR
+    suite_dir = (logs / SUITE_INVENTORY_DIR) if state_dir is None else state_dir
     observed = ({path.name.removesuffix('.inventory.json')
                  for path in suite_dir.glob('*.inventory.json')}
                 if suite_dir.exists() else set())
@@ -328,6 +328,18 @@ def ci_base_ref():
     return ref
 
 
+def outside_repo_tempdir(root):
+    """Create a temp directory outside `root` so Cargo never inherits candidate config."""
+    root_resolved = root.resolve()
+    for candidate in (Path(tempfile.gettempdir()), Path('/tmp')):
+        if not candidate.exists():
+            continue
+        resolved = candidate.resolve()
+        if resolved != root_resolved and root_resolved not in resolved.parents:
+            return tempfile.TemporaryDirectory(prefix='nilix-hosted-base-', dir=resolved)
+    return tempfile.TemporaryDirectory(prefix='nilix-hosted-base-')
+
+
 def baseline(root, target, logs, profile, ref):
     # Resolve a local ref, otherwise fetch only the exact event SHA.
     if subprocess.run(['git', 'cat-file', '-e', f'{ref}^{{commit}}'], cwd=root,
@@ -339,7 +351,7 @@ def baseline(root, target, logs, profile, ref):
     print(f'Hosted inventory baseline: {sha}', flush=True)
     base_logs = logs / 'baseline'
     base_logs.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='nilix-hosted-base-', dir=target) as tmp:
+    with outside_repo_tempdir(root) as tmp:
         worktree = Path(tmp) / 'checkout'
         command(['git', 'worktree', 'add', '--detach', str(worktree), sha], root)
         try:
@@ -378,6 +390,7 @@ def main():
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--target', type=Path, required=True)
     parser.add_argument('--logs', type=Path, required=True)
+    parser.add_argument('--state', type=Path)
     parser.add_argument('--profile', choices=['debug', 'release'], required=True)
     parser.add_argument('--name')
     parser.add_argument('--kind', choices=['run_suite', 'run_standalone_rust_suite'])
@@ -385,6 +398,7 @@ def main():
     if args[:1] == ['--']:
         args = args[1:]
     root, target, logs = (p.resolve() for p in (opts.root, opts.target, opts.logs))
+    state_dir = opts.state.resolve() if opts.state is not None else (logs / SUITE_INVENTORY_DIR)
     target.mkdir(parents=True, exist_ok=True)
     logs.mkdir(parents=True, exist_ok=True)
     try:
@@ -394,10 +408,11 @@ def main():
             else:
                 print('No baseline requested; local/dispatch discovery and execution checks remain strict.')
         elif opts.action == 'suite':
-            collect_suite(root, target, logs, opts.profile, opts.name, opts.kind, args, True)
+            collect_suite(root, target, logs, opts.profile, opts.name, opts.kind, args, True,
+                          state_dir=state_dir)
         else:
             specs = suite_specs((root / GATE).read_text())
-            current = read_current_inventory(logs, specs)
+            current = read_current_inventory(logs, specs, state_dir=state_dir)
             base_path = logs / 'hosted-baseline.json'
             ref = ci_base_ref()
             require_git = base_path.exists() or ref is not None
