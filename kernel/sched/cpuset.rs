@@ -211,15 +211,17 @@ fn bump_cpuset_generation() {
 }
 
 /// Synchronize `CPUSET_FAST_MASK_CACHE` for all live cpusets under `CPUSET_REGISTRY.write()`.
+///
+/// Updates every slot in place with a single atomic store so live cpusets never
+/// transiently publish `0` to concurrent lock-free scheduler admission checks.
 fn sync_fast_mask_cache_locked(registry: &CpusetRegistry) {
-    for slot in &CPUSET_FAST_MASK_CACHE {
-        slot.store(0, Ordering::Release);
-    }
-    for (&id, node) in &registry.sets {
-        let idx = id.0 as usize;
-        if idx < CPUSET_FAST_CACHE_SLOTS {
-            CPUSET_FAST_MASK_CACHE[idx].store(node.effective_cpus(), Ordering::Release);
-        }
+    for (idx, slot) in CPUSET_FAST_MASK_CACHE.iter().enumerate() {
+        let mask = registry
+            .sets
+            .get(&CpusetId(idx as u32))
+            .map(|node| node.effective_cpus())
+            .unwrap_or(0);
+        slot.store(mask, Ordering::Release);
     }
 }
 

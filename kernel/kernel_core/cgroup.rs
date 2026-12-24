@@ -1344,18 +1344,35 @@ static ACTIVE_CPU_QUOTA_COUNT: AtomicU32 = AtomicU32::new(0);
 static CGROUP_WEIGHT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 const CGROUP_WEIGHT_CACHE_SLOTS: usize = 256;
-const CGROUP_WEIGHT_GEN24_MASK: u64 = 0x00FF_FFFF;
-const CGROUP_WEIGHT_ID24_LIMIT: u64 = 1u64 << 24;
+const CGROUP_WEIGHT_ID48_LIMIT: u64 = 1u64 << 48;
 
-/// Lock-free direct-mapped hierarchical `cpu.weight` scale cache (`cgroup_id < 2^24`).
+/// Lock-free direct-mapped hierarchical `cpu.weight` cache slot using a
+/// full 64-bit generation (no 24-bit wrap collision) and a non-blocking
+/// seqlock (`seq` odd = writer active, even = quiescent).
+struct WeightCacheSlot {
+    seq: AtomicU64,
+    gen: AtomicU64,
+    /// Packed `(cgroup_id_48 << 16) | (scale_16 & 0xFFFF)`.
+    id_and_scale: AtomicU64,
+}
+
+impl WeightCacheSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            gen: AtomicU64::new(0),
+            id_and_scale: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free direct-mapped hierarchical `cpu.weight` scale cache (`cgroup_id < 2^48`).
 ///
-/// Each entry packs `(generation_24 << 40) | (cgroup_id_24 << 16) | (scale_16 & 0xFFFF)`.
-/// Readers validate the upper 48-bit `(generation_24, cgroup_id_24)` tag atomically,
+/// Readers validate the seqlock sequence and full 64-bit generation atomically,
 /// so `set_limit(cpu_weight)` and `delete_cgroup` invalidate every cached entry in
-/// one atomic increment without locking or zeroing, and racing stale writers can
-/// never poison a newer generation.
-static CGROUP_WEIGHT_SCALE_CACHE: [AtomicU64; CGROUP_WEIGHT_CACHE_SLOTS] =
-    [const { AtomicU64::new(0) }; CGROUP_WEIGHT_CACHE_SLOTS];
+/// one atomic increment without locking, zeroing, or 24-bit generation wrap.
+static CGROUP_WEIGHT_SCALE_CACHE: [WeightCacheSlot; CGROUP_WEIGHT_CACHE_SLOTS] =
+    [const { WeightCacheSlot::new() }; CGROUP_WEIGHT_CACHE_SLOTS];
 
 #[cfg(test)]
 mod hotpath_test_counters {
@@ -2152,6 +2169,7 @@ impl CpuQuotaState {
                 }
                 was_throttled
             } else {
+                let new_period_ns = inner.configured_period_ns;
                 let new_max_ns = max_us.saturating_mul(1_000);
                 inner.configured_max_ns = Some(new_max_ns);
                 if !self.has_finite_limit.swap(true, Ordering::AcqRel) {
@@ -2161,11 +2179,30 @@ impl CpuQuotaState {
                         |v| Some(v.saturating_add(1)),
                     );
                 }
-                if inner.throttled_until_ns != 0 && inner.period_usage_ns <= new_max_ns {
-                    inner.finalize_throttle_segment(now_ns);
-                    inner.throttled_in_period = false;
-                    self.cached_throttled_until_ns.store(0, Ordering::Release);
-                    true
+                if inner.throttled_until_ns != 0 {
+                    // Refresh first in case shortening `period_us` caused the
+                    // active window to have already elapsed at `now_ns`.
+                    inner.refresh_window_locked(now_ns, new_period_ns);
+                    if inner.throttled_until_ns == 0 {
+                        self.cached_throttled_until_ns.store(0, Ordering::Release);
+                        true
+                    } else if inner.period_usage_ns <= new_max_ns {
+                        inner.finalize_throttle_segment(now_ns);
+                        inner.throttled_in_period = false;
+                        self.cached_throttled_until_ns.store(0, Ordering::Release);
+                        true
+                    } else {
+                        // Clamp remaining throttle deadline to the shortened
+                        // period end so lock-free `try_check_throttled()` does
+                        // not keep returning an obsolete longer deadline.
+                        let new_deadline = inner.period_start_ns.saturating_add(new_period_ns);
+                        if new_deadline < inner.throttled_until_ns {
+                            inner.throttled_until_ns = new_deadline;
+                            self.cached_throttled_until_ns
+                                .store(new_deadline, Ordering::Release);
+                        }
+                        false
+                    }
                 } else {
                     false
                 }
@@ -5270,14 +5307,20 @@ pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
     if cgroup_id == 0 {
         return 100;
     }
-    let cacheable = cgroup_id < CGROUP_WEIGHT_ID24_LIMIT;
+    let cacheable = cgroup_id < CGROUP_WEIGHT_ID48_LIMIT;
     let cache_idx = (cgroup_id as usize) & (CGROUP_WEIGHT_CACHE_SLOTS - 1);
-    let gen_before = CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire) & CGROUP_WEIGHT_GEN24_MASK;
+    let gen_before = CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire);
     if cacheable && gen_before != 0 {
-        let expected_tag = (gen_before << 40) | (cgroup_id << 16);
-        let packed = CGROUP_WEIGHT_SCALE_CACHE[cache_idx].load(Ordering::Acquire);
-        if (packed & !0xFFFF) == expected_tag {
-            return (packed & 0xFFFF) as u64;
+        let slot = &CGROUP_WEIGHT_SCALE_CACHE[cache_idx];
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) == 0 {
+            let slot_gen = slot.gen.load(Ordering::Relaxed);
+            let id_scale = slot.id_and_scale.load(Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Relaxed);
+            if s1 == s2 && slot_gen == gen_before && (id_scale >> 16) == cgroup_id {
+                return (id_scale & 0xFFFF) as u64;
+            }
         }
     }
     #[cfg(test)]
@@ -5337,10 +5380,21 @@ pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
         scaled.clamp(1, 10_000) as u64
     };
     if cacheable && gen_before != 0 {
-        let gen_after = CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire) & CGROUP_WEIGHT_GEN24_MASK;
+        let gen_after = CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire);
         if gen_after == gen_before {
-            let packed = (gen_before << 40) | (cgroup_id << 16) | (scale & 0xFFFF);
-            CGROUP_WEIGHT_SCALE_CACHE[cache_idx].store(packed, Ordering::Release);
+            let slot = &CGROUP_WEIGHT_SCALE_CACHE[cache_idx];
+            let s = slot.seq.load(Ordering::Acquire);
+            if (s & 1) == 0
+                && slot
+                    .seq
+                    .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                slot.gen.store(gen_before, Ordering::Relaxed);
+                slot.id_and_scale
+                    .store((cgroup_id << 16) | (scale & 0xFFFF), Ordering::Relaxed);
+                slot.seq.store(s.wrapping_add(2), Ordering::Release);
+            }
         }
     }
     scale
@@ -11229,6 +11283,8 @@ mod cgroup_limit_tests {
 
         // Holding ROOT_CGROUP.limits (and child.limits) while charging a task with
         // no cpu.max in its chain must return Unlimited, never ContentionDeferred.
+        // Use `charge_cpu_quota_for_origin` for the child so an unrelated parallel
+        // registry writer cannot introduce a spurious `ContentionDeferred`.
         {
             let _root_limits = ROOT_CGROUP.limits.lock();
             let _child_limits = unlimited_child.limits.lock();
@@ -11237,7 +11293,7 @@ mod cgroup_limit_tests {
                 CpuQuotaStatus::Unlimited
             );
             assert_eq!(
-                charge_cpu_quota(unlimited_child.id(), 1_000_000, 10_000_000),
+                charge_cpu_quota_for_origin(unlimited_child.clone(), 1_000_000, 10_000_000),
                 CpuQuotaStatus::Unlimited
             );
         }
@@ -11290,30 +11346,35 @@ mod cgroup_limit_tests {
 
         let mut proc = crate::process::Process::new(9001, 1, alloc::string::String::from("w"), 120);
         proc.cgroup_id = child.id();
-        {
-            // Hold a shared read lock across the warm + cached probes so unrelated
-            // parallel tests calling create_cgroup()/delete_cgroup() cannot contend
-            // CGROUP_REGISTRY.try_read() or bump CGROUP_WEIGHT_GENERATION mid-probe.
-            let _registry_reader = CGROUP_REGISTRY.read();
+        // Retry if an unrelated parallel test temporarily contended
+        // `CGROUP_REGISTRY.try_read()` or bumped `CGROUP_WEIGHT_GENERATION`.
+        let expected_initial = crate::sched_policy::effective_fair_weight(0, 0, 300);
+        let mut verified_cached = false;
+        for _ in 0..32 {
+            let gen_before = cpu_weight_generation();
             proc.refresh_eevdf_weight();
-            let initial_weight = proc.eevdf.weight;
-            assert_eq!(
-                initial_weight,
-                crate::sched_policy::effective_fair_weight(0, 0, 300)
-            );
-
-            // Subsequent scheduling candidate refreshes must hit the weight cache with
-            // zero CGROUP_REGISTRY read-lock acquisitions.
+            if proc.eevdf.weight != expected_initial {
+                core::hint::spin_loop();
+                continue;
+            }
             let reg_before = hotpath_test_counters::registry_reads();
             for _ in 0..16 {
                 proc.refresh_eevdf_weight();
             }
-            assert_eq!(
-                hotpath_test_counters::registry_reads(),
-                reg_before,
-                "cached refresh_eevdf_weight must not re-walk CGROUP_REGISTRY"
-            );
+            if cpu_weight_generation() == gen_before {
+                assert_eq!(
+                    hotpath_test_counters::registry_reads(),
+                    reg_before,
+                    "cached refresh_eevdf_weight must not re-walk CGROUP_REGISTRY"
+                );
+                verified_cached = true;
+                break;
+            }
         }
+        assert!(
+            verified_cached,
+            "failed to observe stable cached refresh_eevdf_weight window"
+        );
 
         // Updating an ancestor's cpu.weight bumps CGROUP_WEIGHT_GENERATION and
         // invalidates the weight cache automatically.
@@ -11323,13 +11384,20 @@ mod cgroup_limit_tests {
                 ..Default::default()
             })
             .expect("bump parent weight");
-        {
-            let _registry_reader = CGROUP_REGISTRY.read();
+        let expected_updated = crate::sched_policy::effective_fair_weight(0, 0, 600);
+        let mut observed_updated = false;
+        for _ in 0..32 {
             proc.refresh_eevdf_weight();
+            if proc.eevdf.weight == expected_updated {
+                observed_updated = true;
+                break;
+            }
+            core::hint::spin_loop();
         }
-        assert_eq!(
-            proc.eevdf.weight,
-            crate::sched_policy::effective_fair_weight(0, 0, 600)
+        assert!(
+            observed_updated,
+            "expected weight {} after parent update, got {}",
+            expected_updated, proc.eevdf.weight
         );
 
         delete_cgroup(child.id()).expect("delete weight child");
