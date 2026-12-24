@@ -1083,7 +1083,7 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
     // publishing `BSP_SPECTRE_FLOOR` so AP admission enforces the same baseline
     // that `speculation_ctrl_caps()` advertises to userspace `prctl`.
     if status.spec_ctrl_supported {
-        status.ibrs_enabled |= status.ibrs_supported && (base_msr & SPEC_CTRL_IBRS) != 0;
+        status.ibrs_enabled |= status.enhanced_ibrs && (base_msr & SPEC_CTRL_IBRS) != 0;
         status.stibp_enabled |= status.stibp_supported && (base_msr & SPEC_CTRL_STIBP) != 0;
         status.ssbd_enabled |= status.ssbd_supported && (base_msr & SPEC_CTRL_SSBD) != 0;
         status.rrsba_dis_s_enabled |=
@@ -1205,7 +1205,7 @@ pub fn init_cpu() -> bool {
 
     let ap_msr = read_spec_ctrl_baseline(&status);
     if status.spec_ctrl_supported {
-        status.ibrs_enabled |= status.ibrs_supported && (ap_msr & SPEC_CTRL_IBRS) != 0;
+        status.ibrs_enabled |= status.enhanced_ibrs && (ap_msr & SPEC_CTRL_IBRS) != 0;
         status.stibp_enabled |= status.stibp_supported && (ap_msr & SPEC_CTRL_STIBP) != 0;
         status.ssbd_enabled |= status.ssbd_supported && (ap_msr & SPEC_CTRL_SSBD) != 0;
         status.rrsba_dis_s_enabled |=
