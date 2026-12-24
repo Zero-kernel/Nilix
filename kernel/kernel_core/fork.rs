@@ -11526,10 +11526,7 @@ mod tests {
             secret_aliases: 0,
             is_alias: false,
         };
-        assert_eq!(
-            parent_region.with_slots_ref_try(|slots| slots.len()),
-            Some(2)
-        );
+        assert_eq!(parent_region.page_count, 2);
         parent_region.with_slot_mut(1, |slot| {
             *slot = Some(installed);
         });
