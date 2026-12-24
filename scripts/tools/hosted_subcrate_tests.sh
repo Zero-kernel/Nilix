@@ -4,8 +4,8 @@
 # This is intentionally an allowlist, not `cargo test --workspace`: most kernel
 # crates are no_std and some test modules execute privileged instructions or
 # require the boot allocator. Every suite listed here has an explicit hosted
-# contract and an exact-count oracle so a filter/configuration regression cannot
-# silently turn a green job into a zero-test no-op.
+# contract and an exact identity oracle: enumerate and run the same test binary,
+# then compare the selected names to the target revision inventory in CI.
 
 set -euo pipefail
 
@@ -29,57 +29,39 @@ target_root="${HOSTED_SUBCRATE_TARGET_DIR:-${CARGO_TARGET_DIR:-${repo_root}/host
 if [[ "${target_root}" != /* ]]; then
     target_root="${repo_root}/${target_root}"
 fi
+state_root="$(mktemp -d "${TMPDIR:-/tmp}/zero-os-hosted-state.XXXXXX")"
 if [[ -n "${HOSTED_TEST_LOG_DIR:-}" ]]; then
     mkdir -p "$HOSTED_TEST_LOG_DIR"
     log_root="$(cd "$HOSTED_TEST_LOG_DIR" && pwd)"
+    trap 'rm -rf -- "${state_root}"' EXIT
 else
     log_root="$(mktemp -d "${TMPDIR:-/tmp}/zero-os-hosted-tests.XXXXXX")"
-    trap 'rm -rf -- "${log_root}"' EXIT
+    trap 'rm -rf -- "${log_root}" "${state_root}"' EXIT
 fi
 profile_flags=()
-rustc_flags=()
 case "${HOSTED_TEST_PROFILE:-debug}" in
     debug) ;;
-    release) profile_flags=(--release); rustc_flags=(-O) ;;
+    release) profile_flags=(--release) ;;
     *) echo "Unknown HOSTED_TEST_PROFILE" >&2; exit 2 ;;
 esac
+rm -f -- "$log_root/hosted-baseline.json" "$log_root/hosted-inventory.json"
 : > "$log_root/hosted-summary.tsv"
 
 mkdir -p "${target_root}"
 cd "${repo_root}"
 
-passed_unit_tests=0
+inventory() {
+    python3 scripts/tools/hosted_test_inventory.py "$1" \
+        --root "$repo_root" --target "$target_root" --logs "$log_root" \
+        --state "$state_root" \
+        --profile "${HOSTED_TEST_PROFILE:-debug}" "${@:2}"
+}
 
+inventory baseline
 run_suite() {
     local name="$1"
-    local expected_passed="$2"
-    local expected_filtered="$3"
-    shift 3
-
-    local log_file="${log_root}/${name}.log"
-    local suite_target="${target_root}/${name}"
-
-    echo "=== hosted sub-crate: ${name} (expected ${expected_passed} passed; default parallelism) ==="
-    if ! CARGO_TARGET_DIR="${suite_target}" \
-        cargo +nightly-2025-12-08 test "${profile_flags[@]}" "$@" 2>&1 | tee "${log_file}"; then
-        echo "ERROR: hosted sub-crate suite '${name}' failed." >&2
-        return 1
-    fi
-
-    local -a summaries=()
-    mapfile -t summaries < <(grep -E '^test result: ' "${log_file}" || true)
-    local expected_prefix="test result: ok. ${expected_passed} passed; 0 failed; 0 ignored; 0 measured; ${expected_filtered} filtered out; finished in "
-    if [[ ${#summaries[@]} -ne 1 || "${summaries[0]:-}" != "${expected_prefix}"?* ]]; then
-        echo "ERROR: hosted sub-crate suite '${name}' produced an unexpected summary." >&2
-        echo "Expected exactly one summary with prefix: ${expected_prefix}" >&2
-        printf 'Observed summaries (%s):\n' "${#summaries[@]}" >&2
-        printf '  %s\n' "${summaries[@]:-<missing>}" >&2
-        return 1
-    fi
-
-    passed_unit_tests=$((passed_unit_tests + expected_passed))
-    printf '%s\t%s\t%s\n' "$name" "$expected_passed" "$expected_filtered" >> "$log_root/hosted-summary.tsv"
-    echo "OK: ${name} matched its ${expected_passed}-test fail-closed oracle."
+    shift
+    inventory suite --kind run_suite --name "$name" -- "$@"
 }
 
 run_check() {
@@ -98,44 +80,11 @@ run_check() {
 
 run_standalone_rust_suite() {
     local name="$1"
-    local expected_passed="$2"
-    local expected_filtered="$3"
-    local source_dir="$4"
-    local source_file="$5"
-
-    local log_file="${log_root}/${name}.log"
-    local suite_target="${target_root}/${name}"
-    local test_binary="${suite_target}/${name}"
-
-    mkdir -p "${suite_target}"
-    echo "=== hosted standalone Rust suite: ${name} (expected ${expected_passed} passed; default parallelism) ==="
-    if ! (
-        cd "${repo_root}/${source_dir}"
-        NILIX_TEST_TOTAL=85 rustc +nightly-2025-12-08 \
-            --edition=2021 "${rustc_flags[@]}" --test "${source_file}" -o "${test_binary}"
-        "${test_binary}"
-    ) 2>&1 | tee "${log_file}"; then
-        echo "ERROR: hosted standalone Rust suite '${name}' failed." >&2
-        return 1
-    fi
-
-    local -a summaries=()
-    mapfile -t summaries < <(grep -E '^test result: ' "${log_file}" || true)
-    local expected_prefix="test result: ok. ${expected_passed} passed; 0 failed; 0 ignored; 0 measured; ${expected_filtered} filtered out; finished in "
-    if [[ ${#summaries[@]} -ne 1 || "${summaries[0]:-}" != "${expected_prefix}"?* ]]; then
-        echo "ERROR: hosted standalone Rust suite '${name}' produced an unexpected summary." >&2
-        echo "Expected exactly one summary with prefix: ${expected_prefix}" >&2
-        printf 'Observed summaries (%s):\n' "${#summaries[@]}" >&2
-        printf '  %s\n' "${summaries[@]:-<missing>}" >&2
-        return 1
-    fi
-
-    passed_unit_tests=$((passed_unit_tests + expected_passed))
-    printf '%s\t%s\t%s\n' "$name" "$expected_passed" "$expected_filtered" >> "$log_root/hosted-summary.tsv"
-    echo "OK: ${name} matched its ${expected_passed}-test fail-closed oracle."
+    shift
+    inventory suite --kind run_standalone_rust_suite --name "$name" -- "$@"
 }
 
-run_suite audit 28 0 \
+run_suite audit \
     --manifest-path kernel/audit/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --lib --locked
@@ -147,21 +96,21 @@ run_suite audit 28 0 \
 # C3 (#90): which display backend console output is mirrored to, and that
 # none is touched when the firmware's framebuffer was rejected, by the
 # memory-map check or by the driver for its geometry.
-run_suite drivers 50 0 \
+run_suite drivers \
     --manifest-path kernel/drivers/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features cpu_local/host_harness \
     --lib --locked
 
 # The syscall_test-only guest-oracle policy and missing-subject probe.
-run_suite lsm-syscall-test 10 0 \
+run_suite lsm-syscall-test \
     --manifest-path kernel/lsm/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features lsm,syscall_test \
     --lib --locked
 
 # Includes the C3 CPU-identity decoding and Issue #109 §2.1 GS-base method selection.
-run_suite cpu-local 18 0 \
+run_suite cpu-local \
     --manifest-path kernel/cpu_local/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -172,28 +121,28 @@ CARGO_TARGET_DIR="${target_root}/cpu-local" cargo +nightly-2025-12-08 test "${pr
     --manifest-path kernel/cpu_local/Cargo.toml \
     --target x86_64-unknown-linux-gnu --features host_harness --doc --locked
 
-run_suite livepatch 5 0 \
+run_suite livepatch \
     --manifest-path kernel/livepatch/Cargo.toml \
     --target x86_64-unknown-linux-gnu --lib --locked
 
-run_suite mm 194 0 \
+run_suite mm \
     --manifest-path kernel/mm/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
     --lib --locked
 
-run_suite block 57 0 \
+run_suite block \
     --manifest-path kernel/block/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
     --lib --locked
 
-run_suite compliance 2 0 \
+run_suite compliance \
     --manifest-path kernel/compliance/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --lib --locked
 
-run_suite seccomp 26 0 \
+run_suite seccomp \
     --manifest-path kernel/seccomp/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
@@ -201,22 +150,22 @@ run_suite seccomp 26 0 \
 
 # The complete cap test binary still contains an older privileged-interrupt
 # test that is invalid in a hosted process. Keep the security-relevant RF186
-# allocator lifecycle pair executable and count-pinned until that legacy test
+# allocator lifecycle tests executable and identity-checked until that legacy test
 # receives an explicit host-harness conversion.
-run_suite cap-backing 4 11 \
+run_suite cap-backing \
     --manifest-path kernel/cap/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
     --lib --locked -- cap_backing_
 
-run_suite cap-cloexec 2 13 \
+run_suite cap-cloexec \
     --manifest-path kernel/cap/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
     --lib --locked -- cap_cloexec_
 
 # Includes the C3 port-uncharge drain's sequence gate, N2.8 loopback/firewall, N4.5 route/IPv6, and N4.6 firewall/TCP tests.
-run_suite net 252 0 \
+run_suite net \
     --manifest-path kernel/net/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
@@ -225,24 +174,24 @@ run_suite net 252 0 \
 # Robust-list and futex decision tests only: the remaining ipc tests reach
 # wakes or other privileged paths (one pipe admission test crashes a hosted
 # process at HEAD too). Futex parity/PI tests defer every wake.
-run_suite ipc-robust-futex 48 17 \
+run_suite ipc-robust-futex \
     --manifest-path kernel/ipc/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
     --lib --locked -- robust_ futex_parity_ futex_pi_ pipe_close_ pipe_fionread_ pipe_lseek_ pipe_resize_ rwsem_
 
-run_suite crypto 4 0 \
+run_suite crypto \
     --manifest-path kernel/crypto/Cargo.toml \
     --target x86_64-unknown-linux-gnu --lib --locked -- --nocapture
 
-run_suite vfs 296 0 \
+run_suite vfs \
     --manifest-path kernel/vfs/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
     --lib --locked
 
 # Owns the current-process table so it must run in a separate integration binary.
-run_suite cgroup-access 1 0 \
+run_suite cgroup-access \
     --manifest-path kernel/vfs/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -250,14 +199,14 @@ run_suite cgroup-access 1 0 \
 
 # Includes the C3 aligned TID store and concurrent word tests, the C3
 # work-stealing hint with its model, and P2 wake-affine / placement / voluntary-yield policy tests.
-run_suite kernel-core 615 0 \
+run_suite kernel-core \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
     --lib --locked
 
 # Includes SMP AP trampoline GDT/CR4/CR3/page-separation invariants, x2APIC helpers, syscall frame layout, hardirq stack layout, and CMOS RTC tests.
-run_suite arch 28 0 \
+run_suite arch \
     --manifest-path kernel/arch/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
@@ -270,40 +219,40 @@ run_suite arch 28 0 \
 # This scanner is pure std source analysis and does not import the kernel.
 # Compile it directly so Cargo never tries to link the no_std kernel binary's
 # panic/allocation handlers into a hosted std test process.
-run_standalone_rust_suite kernel-coverage 3 0 kernel tests/test_coverage.rs
+run_standalone_rust_suite kernel-coverage kernel tests/test_coverage.rs
 # Every LSM hook has a production caller or a feature-absent entry.
-run_standalone_rust_suite lsm-hook-census 5 0 kernel tests/lsm_hook_census.rs
-run_standalone_rust_suite iommu-register-window 11 0 kernel/iommu register_window.rs
-run_standalone_rust_suite iommu-init-state 5 0 kernel/iommu init_state.rs
-run_standalone_rust_suite virtio-inflight 7 0 kernel/src virtio_inflight.rs
+run_standalone_rust_suite lsm-hook-census kernel tests/lsm_hook_census.rs
+run_standalone_rust_suite iommu-register-window kernel/iommu register_window.rs
+run_standalone_rust_suite iommu-init-state kernel/iommu init_state.rs
+run_standalone_rust_suite virtio-inflight kernel/src virtio_inflight.rs
 
 # Legacy VT-d encodings, QI completion/error handling and fault ownership are
 # pure hosted tests. The MM host harness supplies the hosted allocator contract.
-run_suite iommu 68 0 \
+run_suite iommu \
     --manifest-path kernel/iommu/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
     --lib --locked
 
-run_suite mitigation-status 7 20 \
+run_suite mitigation-status \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- spectre::status_tests
 
-run_suite security-wxorx 7 20 \
+run_suite security-wxorx \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- wxorx::tests
 
-run_suite security-hardening 3 24 \
+run_suite security-hardening \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- kptr::tests rng::tests
 
-run_suite mitigation-mappings 5 615 \
+run_suite mitigation-mappings \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness,mitigation_probe \
@@ -326,5 +275,8 @@ run_check kernel-tests \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
     --tests --locked
+
+inventory finish
+passed_unit_tests="$(awk -F '\t' '{ total += $2 } END { print total + 0 }' "$log_root/hosted-summary.tsv")"
 
 echo "OK: hosted kernel sub-crate CI gate passed (${passed_unit_tests} unit tests; CpuLocal doctests; 3 test-code compile checks; default parallelism)."
