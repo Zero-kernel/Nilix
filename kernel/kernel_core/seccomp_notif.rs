@@ -267,6 +267,7 @@ struct NotifEntry {
     addfd_in_flight: bool,
     send_atomic_pending: bool,
     recv_rollback_pending: bool,
+    addfd_succeeded: bool,
     addfds: AdmittedVec<AddfdRequest>,
 }
 
@@ -904,6 +905,7 @@ pub fn handle_seccomp_user_notif(
             addfd_in_flight: false,
             send_atomic_pending: false,
             recv_rollback_pending: false,
+            addfd_succeeded: false,
             addfds: AdmittedVec::new(HeapClass::CoreProcess),
         };
         if inner.entries.try_push(entry).is_err() {
@@ -1047,8 +1049,9 @@ pub fn handle_seccomp_user_notif(
                     match install_res {
                         Ok(new_fd) => {
                             // A supervisor successfully mutated the tracee's fd
-                            // table for this notification, so cancel any
-                            // deferred RECV rollback.
+                            // table for this notification, so permanently
+                            // suppress any immediate or deferred RECV rollback.
+                            entry.addfd_succeeded = true;
                             entry.recv_rollback_pending = false;
                             if send_atomic {
                                 // `ADDFD_FLAG_SEND` already installed `new_fd`
@@ -1080,6 +1083,7 @@ pub fn handle_seccomp_user_notif(
                             // no other pending `ADDFD`s, finish rolling back to
                             // `Init` so another `RECV` can retrieve the event.
                             if entry.recv_rollback_pending
+                                && !entry.addfd_succeeded
                                 && matches!(entry.state, NotifState::Sent)
                                 && !entry.send_atomic_pending
                                 && entry.addfds.is_empty()
@@ -1306,7 +1310,10 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
                         .iter_mut()
                         .find(|e| e.id == notif_id && matches!(e.state, NotifState::Sent))
                     {
-                        if !entry.addfd_in_flight
+                        if entry.addfd_succeeded {
+                            entry.recv_rollback_pending = false;
+                            false
+                        } else if !entry.addfd_in_flight
                             && !entry.send_atomic_pending
                             && entry.addfds.is_empty()
                         {
@@ -1609,6 +1616,7 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
                                 entry.send_atomic_pending = false;
                             }
                             if entry.recv_rollback_pending
+                                && !entry.addfd_succeeded
                                 && matches!(entry.state, NotifState::Sent)
                                 && !entry.addfd_in_flight
                                 && !entry.send_atomic_pending
@@ -1883,6 +1891,7 @@ mod tests {
                     addfd_in_flight: false,
                     send_atomic_pending: false,
                     recv_rollback_pending: false,
+                    addfd_succeeded: false,
                     addfds: AdmittedVec::new(HeapClass::CoreProcess),
                 })
                 .is_ok());
