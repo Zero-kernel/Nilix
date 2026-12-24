@@ -628,10 +628,11 @@ pub fn init_global() -> Result<(), RngError> {
         return Err(RngError::RdRandUnsupported);
     }
 
-    let rng = seed_new_chacha20()?;
-    with_rng_irqs_disabled(|| {
+    with_rng_irqs_disabled(|| -> Result<(), RngError> {
+        let rng = seed_new_chacha20()?;
         *current_rng_slot().rng.lock() = Some(rng);
-    });
+        Ok(())
+    })?;
     RNG_INITIALIZED.store(true, Ordering::Release);
     Ok(())
 }
@@ -701,123 +702,52 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
         }
 
         let end = (offset + RNG_FILL_CHUNK_SIZE).min(out.len());
-        let mix_fresh = offset == 0;
 
-        // Fast path: perform CPU-pinned clock/word draws and slot access
-        // strictly under IRQ masking so migration or same-CPU IRQs cannot race
-        // `PER_CPU_RAW_WORDS` or `PER_CPU_RNG`.
-        enum ChunkStatus {
-            Filled,
-            NeedsSeed,
-            Err(RngError),
-        }
-        let status = with_rng_irqs_disabled(|| {
+        // Perform CPU-pinned lazy startup health probes, clock/word draws, and
+        // per-CPU slot access strictly under IRQ masking so migration or
+        // same-CPU IRQs cannot race `PER_CPU_RAW_WORDS` or `PER_CPU_RNG`.
+        let status = with_rng_irqs_disabled(|| -> Result<(), RngError> {
+            let mut guard = current_rng_slot().rng.lock();
+            if guard.is_none() {
+                drop(guard);
+                let fresh = seed_new_chacha20()?;
+                guard = current_rng_slot().rng.lock();
+                if guard.is_none() {
+                    *guard = Some(fresh);
+                }
+            }
             let gen = reseed_generation();
             let now_ns = monotonic_ns_now();
             let now_tsc = read_tsc();
             let cpu_id = cpu_local::current_cpu_id();
-            let slot = current_rng_slot();
-            let mut guard = slot.rng.lock();
-            if let Some(rng) = guard.as_mut() {
-                if rng.needs_reseed(gen, now_ns, now_tsc) {
-                    let mut hw_seed = [0u8; 32];
-                    if let Err(err) = fill_entropy(&mut hw_seed) {
-                        rng.reseed_required = true;
-                        explicit_bzero(&mut hw_seed);
-                        return ChunkStatus::Err(err);
-                    }
-                    let mut mixed = derive_reseed_block(&hw_seed, now_tsc, now_ns, cpu_id, gen);
-                    rng.reseed(&mixed, gen, now_ns, now_tsc);
-                    explicit_bzero(&mut mixed);
+            let rng = guard.as_mut().expect("RNG slot populated above");
+            if rng.needs_reseed(gen, now_ns, now_tsc) {
+                let mut hw_seed = [0u8; 32];
+                if let Err(err) = fill_entropy(&mut hw_seed) {
+                    rng.reseed_required = true;
                     explicit_bzero(&mut hw_seed);
-                    rng.fill_bytes(&mut out[offset..end]);
-                } else {
-                    // Interim VM-clone defence: mix a fresh health-checked
-                    // hardware word at the start of every request (discarding
-                    // any pre-snapshot buffer) so restored snapshots diverge
-                    // immediately even without VMGENID. Fail closed on every
-                    // chunk if all hardware entropy sources have been
-                    // permanently disabled.
-                    let fresh_word = if mix_fresh {
-                        match draw_fresh_hw_word_checked() {
-                            Ok(w) => w,
-                            Err(err) => return ChunkStatus::Err(err),
-                        }
-                    } else if !has_healthy_hw_rng_source() {
-                        return ChunkStatus::Err(RngError::InsufficientEntropy);
-                    } else {
-                        None
-                    };
-                    rng.fill_bytes_with_fresh_word(&mut out[offset..end], fresh_word);
-                    rng.note_tsc(now_tsc);
-                }
-                ChunkStatus::Filled
-            } else {
-                ChunkStatus::NeedsSeed
-            }
-        });
-
-        match status {
-            ChunkStatus::Filled => {}
-            ChunkStatus::Err(err) => {
-                explicit_bzero(&mut out[..offset]);
-                return Err(err);
-            }
-            ChunkStatus::NeedsSeed => {
-                // Lazily seed this AP's slot outside the spinlock.
-                let fresh = match seed_new_chacha20() {
-                    Ok(rng) => rng,
-                    Err(err) => {
-                        explicit_bzero(&mut out[..offset]);
-                        return Err(err);
-                    }
-                };
-                let lazy_res = with_rng_irqs_disabled(|| -> Result<(), RngError> {
-                    let gen = reseed_generation();
-                    let now_ns = monotonic_ns_now();
-                    let now_tsc = read_tsc();
-                    let cpu_id = cpu_local::current_cpu_id();
-                    let slot = current_rng_slot();
-                    let mut guard = slot.rng.lock();
-                    if guard.is_none()
-                        || (guard
-                            .as_ref()
-                            .is_some_and(|existing| existing.needs_reseed(gen, now_ns, now_tsc))
-                            && !fresh.needs_reseed(gen, now_ns, now_tsc))
-                    {
-                        *guard = Some(fresh);
-                    }
-                    let rng = guard.as_mut().expect("RNG slot populated above");
-                    if rng.needs_reseed(gen, now_ns, now_tsc) {
-                        let mut hw_seed = [0u8; 32];
-                        if let Err(err) = fill_entropy(&mut hw_seed) {
-                            rng.reseed_required = true;
-                            explicit_bzero(&mut hw_seed);
-                            return Err(err);
-                        }
-                        let mut mixed = derive_reseed_block(&hw_seed, now_tsc, now_ns, cpu_id, gen);
-                        rng.reseed(&mixed, gen, now_ns, now_tsc);
-                        explicit_bzero(&mut mixed);
-                        explicit_bzero(&mut hw_seed);
-                        rng.fill_bytes(&mut out[offset..end]);
-                    } else {
-                        let fresh_word = if mix_fresh {
-                            draw_fresh_hw_word_checked()?
-                        } else if !has_healthy_hw_rng_source() {
-                            return Err(RngError::InsufficientEntropy);
-                        } else {
-                            None
-                        };
-                        rng.fill_bytes_with_fresh_word(&mut out[offset..end], fresh_word);
-                        rng.note_tsc(now_tsc);
-                    }
-                    Ok(())
-                });
-                if let Err(err) = lazy_res {
-                    explicit_bzero(&mut out[..offset]);
                     return Err(err);
                 }
+                let mut mixed = derive_reseed_block(&hw_seed, now_tsc, now_ns, cpu_id, gen);
+                rng.reseed(&mixed, gen, now_ns, now_tsc);
+                explicit_bzero(&mut mixed);
+                explicit_bzero(&mut hw_seed);
+                rng.fill_bytes(&mut out[offset..end]);
+            } else {
+                // Interim VM-clone defence: mix a fresh health-checked hardware
+                // word into EVERY chunk (failing closed on hardware exhaustion)
+                // so cross-CPU migration between chunks or restored snapshots
+                // can never serve identical pre-snapshot CSPRNG output.
+                let fresh_word = draw_fresh_hw_word()?;
+                rng.fill_bytes_with_fresh_word(&mut out[offset..end], Some(fresh_word));
+                rng.note_tsc(now_tsc);
             }
+            Ok(())
+        });
+
+        if let Err(err) = status {
+            explicit_bzero(&mut out[..offset]);
+            return Err(err);
         }
 
         offset = end;
@@ -866,11 +796,11 @@ pub fn try_fill_random(out: &mut [u8]) -> Result<(), RngError> {
                         explicit_bzero(&mut hw_seed);
                         rng.fill_bytes(out);
                     } else {
-                        let fresh_word = match draw_fresh_hw_word_checked() {
+                        let fresh_word = match draw_fresh_hw_word() {
                             Ok(w) => w,
                             Err(err) => return TryStatus::Err(err),
                         };
-                        rng.fill_bytes_with_fresh_word(out, fresh_word);
+                        rng.fill_bytes_with_fresh_word(out, Some(fresh_word));
                         rng.note_tsc(now_tsc);
                     }
                     return TryStatus::Filled;
@@ -1056,9 +986,12 @@ fn accept_per_cpu_raw_word(is_rdseed: bool, word: u64) -> RawWordCheck {
         } else {
             &PER_CPU_RAW_WORDS[cpu].rdrand
         };
+        #[cfg(target_os = "none")]
         let Some(mut tracker) = slot.try_lock() else {
             return RawWordCheck::Contended;
         };
+        #[cfg(not(target_os = "none"))]
+        let mut tracker = slot.lock();
         if tracker.accept(word) {
             RawWordCheck::Accepted
         } else {
@@ -1096,25 +1029,6 @@ fn draw_fresh_hw_word() -> Result<u64, RngError> {
         }
         Err(RngError::InsufficientEntropy)
     })
-}
-
-/// Draw a fresh hardware word for per-request CSPRNG mixing.
-///
-/// Tolerates a transient CF=0 retry miss or tracker contention while at least
-/// one hardware source remains enabled, but fails closed (`Err`) once all
-/// hardware sources have been permanently disabled.
-#[inline]
-fn draw_fresh_hw_word_checked() -> Result<Option<u64>, RngError> {
-    match draw_fresh_hw_word() {
-        Ok(w) => Ok(Some(w)),
-        Err(err) => {
-            if !has_healthy_hw_rng_source() {
-                Err(err)
-            } else {
-                Ok(None)
-            }
-        }
-    }
 }
 
 /// Injectable raw-source entropy fill with continuous repetition-count and
