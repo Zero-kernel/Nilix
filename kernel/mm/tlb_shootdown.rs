@@ -1850,11 +1850,34 @@ fn flush_all_impl(broadcast: bool) {
     STATS_FULL_FLUSHES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Determine whether a targeted remote address-space shootdown must flush the
+/// Local TLB invalidation strategy for a targeted remote address-space shootdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteLocalFlushKind {
+    /// Local CPU is running a known unrelated CR3 with no foreign non-zero PCIDs.
+    None,
+    /// Local CPU is running `target_cr3` with no foreign non-zero PCIDs; a range flush suffices.
+    Range,
+    /// Fail closed to a full local non-global flush (covers unknown local CR3,
+    /// wildcard target CR3, or active non-zero PCIDs that `flush_range_local`
+    /// cannot selectively invalidate).
+    Full,
+}
+
+/// Determine how a targeted remote address-space shootdown must flush the
 /// local CPU's TLB in addition to sending IPIs to matching remote CPUs.
 #[inline]
-fn remote_as_needs_local_flush(target_cr3: u64, local_cr3: u64, nonzero_pcid: bool) -> bool {
-    target_cr3 == 0 || local_cr3 == 0 || target_cr3 == local_cr3 || nonzero_pcid
+fn remote_as_local_flush_kind(
+    target_cr3: u64,
+    local_cr3: u64,
+    nonzero_pcid: bool,
+) -> RemoteLocalFlushKind {
+    if target_cr3 == 0 || local_cr3 == 0 || nonzero_pcid {
+        RemoteLocalFlushKind::Full
+    } else if target_cr3 == local_cr3 {
+        RemoteLocalFlushKind::Range
+    } else {
+        RemoteLocalFlushKind::None
+    }
 }
 
 /// Normalize a caller-provided canonical kernel page-table root for targeted
@@ -1899,13 +1922,17 @@ pub fn flush_address_space_range(root_phys: PhysAddr, start: VirtAddr, len: usiz
     let range_op = normalize_range(start, len);
     let _pin = ShootdownCpuPin::new();
     let local_cr3 = canonical_shootdown_cr3(_pin.cpu_id());
-    let nonzero_pcid = is_nonzero_pcid_active();
-    let local_needs_flush = remote_as_needs_local_flush(target_cr3, local_cr3, nonzero_pcid);
+    let mut nonzero_pcid = is_nonzero_pcid_active();
+    if !nonzero_pcid && is_untracked_foreign_pcid(current_cr3_pcid()) {
+        note_nonzero_pcid_in_use();
+        nonzero_pcid = true;
+    }
+    let local_flush = remote_as_local_flush_kind(target_cr3, local_cr3, nonzero_pcid);
 
     match range_op {
         RangeOp::Full => {
             let shoot = dispatch_shootdown_for_cr3(target_cr3, 0, 0);
-            if local_needs_flush {
+            if !matches!(local_flush, RemoteLocalFlushKind::None) {
                 flush_all_local();
             }
             if let Some(ref dispatch) = shoot {
@@ -1932,11 +1959,13 @@ pub fn flush_address_space_range(root_phys: PhysAddr, start: VirtAddr, len: usiz
                 .as_ref()
                 .map(|s| !s.fallback_cpus.is_empty())
                 .unwrap_or(false);
-            if local_needs_flush {
-                if needs_full_flush_fallback {
-                    flush_all_local();
-                } else {
+            match local_flush {
+                RemoteLocalFlushKind::None => {}
+                RemoteLocalFlushKind::Range if !needs_full_flush_fallback => {
                     flush_range_local(aligned_start, aligned_len);
+                }
+                RemoteLocalFlushKind::Range | RemoteLocalFlushKind::Full => {
+                    flush_all_local();
                 }
             }
             if let Some(ref dispatch) = shoot {
@@ -1951,7 +1980,7 @@ pub fn flush_address_space_range(root_phys: PhysAddr, start: VirtAddr, len: usiz
                     }
                 }
             }
-            if needs_full_flush_fallback {
+            if needs_full_flush_fallback || matches!(local_flush, RemoteLocalFlushKind::Full) {
                 STATS_FULL_FLUSHES.fetch_add(1, Ordering::Relaxed);
             } else {
                 STATS_RANGE_FLUSHES.fetch_add(1, Ordering::Relaxed);
@@ -2648,7 +2677,10 @@ mod tests {
         assert_eq!(target_cr3, 0x2000);
 
         // Local CPU (0x1000) does not need a local flush for target 0x2000.
-        assert!(!remote_as_needs_local_flush(target_cr3, active[0], false));
+        assert_eq!(
+            remote_as_local_flush_kind(target_cr3, active[0], false),
+            RemoteLocalFlushKind::None
+        );
         // Only remote CPUs 1 and 3 running 0x2000 should be targeted; CPU 2 is untouched.
         let sel = select_target_cpus_from_state(
             target_cr3,
@@ -2667,13 +2699,34 @@ mod tests {
             select_target_cpus_from_state(0x4000, 0, 0b1111, 4, false, |_| true, |cpu| active[cpu]);
         assert_eq!(idle_sel.kind, TargetSelectionKind::TargetedZeroIpi);
         assert!(idle_sel.targets.is_empty());
-        assert!(!remote_as_needs_local_flush(0x4000, active[0], false));
+        assert_eq!(
+            remote_as_local_flush_kind(0x4000, active[0], false),
+            RemoteLocalFlushKind::None
+        );
 
-        // Local CPU running target root requires local flush.
-        assert!(remote_as_needs_local_flush(0x1000, active[0], false));
-        // Unknown local root (0) or non-zero PCID fails closed to local flush.
-        assert!(remote_as_needs_local_flush(0x2000, 0, false));
-        assert!(remote_as_needs_local_flush(0x2000, active[0], true));
+        // Local CPU running target root requires a local range flush.
+        assert_eq!(
+            remote_as_local_flush_kind(0x1000, active[0], false),
+            RemoteLocalFlushKind::Range
+        );
+        // Unknown local root (0), wildcard target (0), or active non-zero PCID
+        // must fail closed to a full local flush (covering inactive foreign PCIDs).
+        assert_eq!(
+            remote_as_local_flush_kind(0x2000, 0, false),
+            RemoteLocalFlushKind::Full
+        );
+        assert_eq!(
+            remote_as_local_flush_kind(0x2000, active[0], true),
+            RemoteLocalFlushKind::Full
+        );
+        assert_eq!(
+            remote_as_local_flush_kind(0x1000, active[0], true),
+            RemoteLocalFlushKind::Full
+        );
+        assert_eq!(
+            remote_as_local_flush_kind(0, active[0], false),
+            RemoteLocalFlushKind::Full
+        );
 
         // Fail-closed CR3=0 broadcast on zero root_phys, kernel-half address, or overflow.
         assert_eq!(
