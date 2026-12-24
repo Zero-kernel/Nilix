@@ -3847,20 +3847,18 @@ where
                 }
                 contend_spins += 1;
                 if contend_spins >= MAX_CONTEND_SPINS {
-                    let (used, committed, drained_to_cutoff) =
-                        without_interrupts_if_bare_metal(|| {
-                            let mut ring = AUDIT_RING.lock();
-                            if let Some(ref mut r) = *ring {
-                                drain_all_per_cpu_locked_bounded_ex(
-                                    r,
-                                    &mut sha_scratch,
-                                    EMIT_DRAIN_QUANTUM,
-                                    true,
-                                )
-                            } else {
-                                (false, 0, true)
-                            }
-                        });
+                    let (used, committed, drained_to_cutoff) = with_audit_ring_irq_safe(|ring| {
+                        if let Some(ref mut r) = *ring {
+                            drain_all_per_cpu_locked_bounded_ex(
+                                r,
+                                &mut sha_scratch,
+                                EMIT_DRAIN_QUANTUM,
+                                true,
+                            )
+                        } else {
+                            (false, 0, true)
+                        }
+                    });
                     contend_spins = 0;
                     if used {
                         used_sha_ni_any = true;
@@ -3885,6 +3883,22 @@ where
     staged
 }
 
+/// Acquire `AUDIT_RING` with interrupts disabled on bare metal without ever
+/// spinning with interrupts masked while another CPU holds the lock.
+#[inline]
+fn with_audit_ring_irq_safe<R>(f: impl FnOnce(&mut Option<AuditRing>) -> R) -> R {
+    let mut f = Some(f);
+    loop {
+        if let Some(res) = without_interrupts_if_bare_metal(|| {
+            let mut guard = AUDIT_RING.0.try_lock()?;
+            Some((f.take().expect("audit ring callback"))(&mut guard))
+        }) {
+            return res;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// Commit a single pre-serialized event directly into `AUDIT_RING` after
 /// draining prior staged per-CPU events strictly in bounded `EMIT_DRAIN_QUANTUM`
 /// IRQ-off quantums (never an unbounded `usize::MAX` drain with IRQs off).
@@ -3901,8 +3915,7 @@ fn commit_event_bounded(
     let commit_cutoff = AUDIT_ACCEPT_SEQ.load(Ordering::SeqCst);
 
     let result = loop {
-        let (done, used, committed) = without_interrupts_if_bare_metal(|| {
-            let mut ring = AUDIT_RING.lock();
+        let (done, used, committed) = with_audit_ring_irq_safe(|ring| {
             if let Some(ref mut r) = *ring {
                 if r.hmac_key.is_set() {
                     // SAFETY: Executing under `without_interrupts_if_bare_metal`
@@ -4915,8 +4928,7 @@ fn pre_drain_staged_bounded(
         if PENDING_CPU_MASK.load(Ordering::Acquire) == 0 {
             break;
         }
-        let (used, committed, drained_to_tail) = without_interrupts_if_bare_metal(|| {
-            let mut ring = AUDIT_RING.lock();
+        let (used, committed, drained_to_tail) = with_audit_ring_irq_safe(|ring| {
             if let Some(ref mut r) = *ring {
                 drain_all_per_cpu_locked_bounded_ex(r, sha_scratch, PRE_DRAIN_QUANTUM, false)
             } else {
