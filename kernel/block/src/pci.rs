@@ -157,13 +157,14 @@ pub enum BusMasterDisableOutcome {
 }
 
 /// Classify a PCI config-space `(vendor_id, command)` readback after clearing
-/// MSE and BME.
+/// MSE and BME. Treats both `vendor_id == 0xFFFF` and `command == 0xFFFF` as
+/// `DeviceGone` so surprise removal mid-readback never triggers a false panic.
 #[inline]
 pub(crate) fn classify_bus_master_readback(
     vendor_id: u16,
     command: u16,
 ) -> BusMasterDisableOutcome {
-    if vendor_id == 0xFFFF {
+    if vendor_id == 0xFFFF || command == 0xFFFF {
         return BusMasterDisableOutcome::DeviceGone;
     }
     let disabled = PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER;
@@ -172,6 +173,22 @@ pub(crate) fn classify_bus_master_readback(
     } else {
         BusMasterDisableOutcome::StillEnabled
     }
+}
+
+/// Detach `pci_id` from the IOMMU or prove it is already unattached under an
+/// active VT-d unit covering its exact PCI scope.
+///
+/// Returns `true` iff `iommu::detach_device(pci_id)` succeeds (`Ok(())`) or
+/// confirms an active covering VT-d unit has no attachment for `pci_id`
+/// (`Err(IommuError::DeviceNotAttached)`). Returns `false` when IOMMU is
+/// disabled, no VT-d unit covers `pci_id` (`DeviceNotFound`), or detachment
+/// fails.
+#[inline]
+pub(crate) fn detach_or_verify_iommu_isolated(pci_id: PciDeviceId) -> bool {
+    matches!(
+        iommu::detach_device(pci_id),
+        Ok(()) | Err(iommu::IommuError::DeviceNotAttached)
+    )
 }
 
 /// True iff a present PCI device still has MSE/BME enabled with no IOMMU
@@ -229,8 +246,11 @@ fn clear_memory_and_bus_master(bus: u8, dev: u8, func: u8) -> BusMasterDisableOu
     let cmd = (pci_config_read32_locked(bus, dev, func, PCI_COMMAND_OFFSET) & 0xFFFF) as u16;
     let disabled = PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER;
     pci_config_write16_locked(bus, dev, func, PCI_COMMAND_OFFSET, cmd & !disabled);
-    let verify_vendor = (pci_config_read32_locked(bus, dev, func, 0x00) & 0xFFFF) as u16;
+    // Read command BEFORE re-reading vendor ID so surprise removal between the
+    // two reads produces `verify_vendor == 0xFFFF` rather than a valid vendor
+    // paired with a post-removal `0xFFFF` command word.
     let verify_cmd = (pci_config_read32_locked(bus, dev, func, PCI_COMMAND_OFFSET) & 0xFFFF) as u16;
+    let verify_vendor = (pci_config_read32_locked(bus, dev, func, 0x00) & 0xFFFF) as u16;
     let outcome = classify_bus_master_readback(verify_vendor, verify_cmd);
     match outcome {
         BusMasterDisableOutcome::Cleared => {}
@@ -639,19 +659,22 @@ pub fn probe_virtio_blk(
                     }
                     BusMasterDisableOutcome::StillEnabled => {
                         let pci_id = PciDeviceId::from_bdf(bus, dev, func);
-                        // When IOMMU translation is active, an unattached BDF has
-                        // an absent context entry that blocks DMA. Without an
-                        // IOMMU, a present device with stuck BME can continue
-                        // firmware-initiated DMA into reused kernel memory.
+                        // Verify this exact BDF is covered and unattached under
+                        // an active VT-d unit (releasing PCI_CONFIG_LOCK across
+                        // iommu::detach_device). Never rely on global
+                        // iommu::is_enabled(), which does not prove scope coverage.
+                        drop(pci_lock);
+                        let iommu_isolated = detach_or_verify_iommu_isolated(pci_id);
+                        pci_lock = iommu::PCI_CONFIG_LOCK.lock();
                         panic_if_uncontained_bme(
                             pci_id,
                             BusMasterDisableOutcome::StillEnabled,
-                            iommu::is_enabled(),
+                            iommu_isolated,
                             "virtio-blk PCI scan",
                         );
                         klog!(
                             Error,
-                            "    ! Refusing virtio-blk {:02x}:{:02x}.{} because PCI MSE/BME remained set (IOMMU active, device unattached)",
+                            "    ! Refusing virtio-blk {:02x}:{:02x}.{} because PCI MSE/BME remained set (IOMMU scope verified unattached)",
                             bus,
                             dev,
                             func
@@ -730,18 +753,10 @@ pub fn probe_virtio_blk(
                                 outcome
                             );
                         }
-                        let iommu_detached = if iommu_attached {
-                            // Release PCI_CONFIG_LOCK across iommu::detach_device()
-                            // which acquires PCI_CONFIG_LOCK internally.
-                            drop(pci_lock);
-                            let ok = iommu::detach_device(pci_id).is_ok();
-                            pci_lock = iommu::PCI_CONFIG_LOCK.lock();
-                            ok
-                        } else {
-                            false
-                        };
-                        let iommu_contained =
-                            iommu_detached || (!iommu_attached && iommu::is_enabled());
+                        // Release PCI_CONFIG_LOCK across iommu::detach_device().
+                        drop(pci_lock);
+                        let iommu_contained = detach_or_verify_iommu_isolated(pci_id);
+                        pci_lock = iommu::PCI_CONFIG_LOCK.lock();
                         panic_if_uncontained_bme(
                             pci_id,
                             outcome,
@@ -794,16 +809,9 @@ pub fn probe_virtio_blk(
                         "    virtio-blk ({}) at PCI {:02x}:{:02x}.{} lacks modern capabilities (bus master teardown={:?})",
                         dev_type, bus, dev, func, outcome
                     );
-                    let iommu_detached = if iommu_attached {
-                        drop(pci_lock);
-                        let ok = iommu::detach_device(pci_id).is_ok();
-                        pci_lock = iommu::PCI_CONFIG_LOCK.lock();
-                        ok
-                    } else {
-                        false
-                    };
-                    let iommu_contained =
-                        iommu_detached || (!iommu_attached && iommu::is_enabled());
+                    drop(pci_lock);
+                    let iommu_contained = detach_or_verify_iommu_isolated(pci_id);
+                    pci_lock = iommu::PCI_CONFIG_LOCK.lock();
                     panic_if_uncontained_bme(
                         pci_id,
                         outcome,
@@ -833,6 +841,10 @@ mod tests {
         );
         assert_eq!(
             classify_bus_master_readback(0xFFFF, 0x0000),
+            BusMasterDisableOutcome::DeviceGone
+        );
+        assert_eq!(
+            classify_bus_master_readback(0x1AF4, 0xFFFF),
             BusMasterDisableOutcome::DeviceGone
         );
         assert_eq!(

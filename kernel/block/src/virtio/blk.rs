@@ -1071,14 +1071,23 @@ impl VirtioBlkDevice {
             let reset_acked = device.transport.reset_and_await_ack(INIT_RESET_ACK_SPINS);
             mb();
             if !reset_acked {
-                contain_unacked_pci_reset(
-                    device.pci_id,
+                let pci_id = device.pci_id;
+                let teardown = contain_unacked_pci_reset(
+                    pci_id,
                     device.iommu_attached,
                     "initialization DRIVER_OK failure",
                     crate::pci::disable_bus_master,
-                    |id| iommu::detach_device(id).is_ok(),
+                    crate::pci::detach_or_verify_iommu_isolated,
                 );
                 core::mem::forget(device);
+                if let (Some(id), Some((outcome, iommu_detached))) = (pci_id, teardown) {
+                    crate::pci::panic_if_uncontained_bme(
+                        id,
+                        outcome,
+                        iommu_detached,
+                        "initialization DRIVER_OK failure",
+                    );
+                }
                 return Err(BlockError::Offline);
             }
             return Err(BlockError::Io);
@@ -1111,11 +1120,23 @@ impl VirtioBlkDevice {
             iommu_attached,
             phase,
             crate::pci::disable_bus_master,
-            |id| iommu::detach_device(id).is_ok(),
+            crate::pci::detach_or_verify_iommu_isolated,
         );
         mb();
-        if let (Some(id), Some((outcome, iommu_detached))) = (pci_id, teardown) {
-            crate::pci::panic_if_uncontained_bme(id, outcome, iommu_detached, phase);
+        match (pci_id, teardown) {
+            (Some(id), Some((outcome, iommu_detached))) => {
+                crate::pci::panic_if_uncontained_bme(id, outcome, iommu_detached, phase);
+            }
+            (None, _) => {
+                // MMIO transports have neither PCI BME control nor IOMMU
+                // attachment here; an already-active device that refuses initial
+                // reset can retain a prior queue configuration and continue DMA.
+                panic!(
+                    "SECURITY: virtio-blk MMIO transport did not acknowledge reset during {}",
+                    phase
+                );
+            }
+            _ => {}
         }
         Err(BlockError::Offline)
     }
@@ -1292,7 +1313,7 @@ impl VirtioBlkDevice {
                 self.iommu_attached,
                 "runtime reset timeout",
                 crate::pci::disable_bus_master,
-                |id| iommu::detach_device(id).is_ok(),
+                crate::pci::detach_or_verify_iommu_isolated,
             );
             klog!(
                 Error,
@@ -2680,13 +2701,21 @@ impl BlockDevice for VirtioBlkDevice {
         if let Some(ring_dma) = self.virtqueue_dma.lock().take() {
             core::mem::forget(ring_dma);
         }
-        let _ = contain_unacked_pci_reset(
+        let teardown = contain_unacked_pci_reset(
             self.pci_id,
             self.iommu_attached,
             "unpublished rollback",
             crate::pci::disable_bus_master,
-            |id| iommu::detach_device(id).is_ok(),
+            crate::pci::detach_or_verify_iommu_isolated,
         );
+        if let (Some(id), Some((outcome, iommu_detached))) = (self.pci_id, teardown) {
+            crate::pci::panic_if_uncontained_bme(
+                id,
+                outcome,
+                iommu_detached,
+                "unpublished rollback",
+            );
+        }
 
         Err(BlockError::Offline)
     }

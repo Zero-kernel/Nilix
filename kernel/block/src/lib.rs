@@ -2323,7 +2323,7 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
             Ok(mapping) => mapping,
             Err(e) => {
                 let outcome = pci::disable_memory_and_bus_master(pci_id);
-                let iommu_detached = iommu_attached && iommu::detach_device(pci_id).is_ok();
+                let iommu_detached = iommu_attached && pci::detach_or_verify_iommu_isolated(pci_id);
                 klog!(
                     Error,
                     "    Failed to map validated virtio-blk MMIO windows: {:?} (MSE/BME teardown={:?}, iommu_detached={})",
@@ -2368,7 +2368,7 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
             }
             Err(e) => {
                 let outcome = pci::disable_memory_and_bus_master(pci_id);
-                let iommu_detached = iommu_attached && iommu::detach_device(pci_id).is_ok();
+                let iommu_detached = iommu_attached && pci::detach_or_verify_iommu_isolated(pci_id);
                 klog!(Warn,
                     "    Failed to probe virtio-blk /dev/{} @ {:02x}:{:02x}.{} (pci caps @ {:#x}): {:?} (MSE/BME teardown={:?}, iommu_detached={})",
                     name,

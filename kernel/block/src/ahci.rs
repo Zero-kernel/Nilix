@@ -813,22 +813,30 @@ where
                         if attempt == 0 && is_retryable_atapi_unit_attention(valid_sense) {
                             continue;
                         }
-                        if is_media_invalidating_unit_attention(valid_sense) {
+                        // Retire the stale media handle on media-change/ambiguous
+                        // UNIT ATTENTION or any unrecognized sense response so a
+                        // lost media-change notification cannot serve replacement
+                        // media through cached ISO9660 extents.
+                        if parse_scsi_sense(valid_sense).is_none()
+                            || is_media_invalidating_unit_attention(valid_sense)
+                        {
                             quiesce(ctx);
                         }
-                        return Err(BlockError::Io);
-                    }
-                    Err(serr) if serr.task_file_error => {
-                        if recover(ctx).is_err() {
-                            quiesce(ctx);
-                            return Err(serr.err);
-                        }
-                        scrub(ctx);
                         return Err(BlockError::Io);
                     }
                     Err(serr) => {
+                        // Even if REQUEST SENSE failed with a recoverable TFES,
+                        // the original CHECK CONDITION may have been a media
+                        // change whose notification was lost: fail closed.
+                        if serr.task_file_error && recover(ctx).is_ok() {
+                            scrub(ctx);
+                        }
                         quiesce(ctx);
-                        return Err(serr.err);
+                        return Err(if serr.task_file_error {
+                            BlockError::Io
+                        } else {
+                            serr.err
+                        });
                     }
                 }
             }
@@ -2840,6 +2848,47 @@ mod tests {
         assert_eq!(res_mc, Err(BlockError::Io));
         assert_eq!(mc_reads, 1);
         assert_eq!(mc_quiesces, 1);
+
+        // 1c) Unrecognized sense response or failed REQUEST SENSE (even TFES)
+        //     must also quiesce fail-closed so a lost media-change cannot slip past.
+        let mut bad_sense_quiesces = 0usize;
+        let res_bad_sense = execute_atapi_chunk_with_retry(
+            &mut ctx,
+            |_| {
+                Err(Slot0Error {
+                    err: BlockError::Io,
+                    task_file_error: true,
+                })
+            },
+            |_| Ok(()),
+            |_| {},
+            |_| Ok(([0u8; 18], 18)),
+            |_| bad_sense_quiesces += 1,
+        );
+        assert_eq!(res_bad_sense, Err(BlockError::Io));
+        assert_eq!(bad_sense_quiesces, 1);
+
+        let mut sense_err_quiesces = 0usize;
+        let res_sense_err = execute_atapi_chunk_with_retry(
+            &mut ctx,
+            |_| {
+                Err(Slot0Error {
+                    err: BlockError::Io,
+                    task_file_error: true,
+                })
+            },
+            |_| Ok(()),
+            |_| {},
+            |_| {
+                Err(Slot0Error {
+                    err: BlockError::Io,
+                    task_file_error: true,
+                })
+            },
+            |_| sense_err_quiesces += 1,
+        );
+        assert_eq!(res_sense_err, Err(BlockError::Io));
+        assert_eq!(sense_err_quiesces, 1);
 
         // 2) CHECK CONDITION with MEDIUM ERROR (0x03) recovers and returns Io
         //    without retrying and without quiescing the port.
