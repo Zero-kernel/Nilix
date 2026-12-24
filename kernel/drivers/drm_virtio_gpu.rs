@@ -1216,7 +1216,7 @@ impl DrmKmsDevice {
     /// whose cached pages should now be invalidated.
     pub fn rm_fb_owned(&mut self, owner_id: u64, fb_id: u32) -> Result<Option<(u64, u64)>, ()> {
         let (range, dropped) = self.rm_fb_owned_deferred(owner_id, fb_id)?;
-        if let Ok(backing) = Arc::try_unwrap(dropped) {
+        if let Some(backing) = Arc::into_inner(dropped) {
             drop(backing);
             Ok(Some(range))
         } else {
@@ -1250,7 +1250,7 @@ impl DrmKmsDevice {
                 .saturating_mul(DRM_DUMB_MMAP_STRIDE),
             removed.backing.meta.size,
         );
-        // Caller drops `removed.backing` via `Arc::try_unwrap` outside
+        // Caller drops `removed.backing` via `Arc::into_inner` outside
         // `GLOBAL_DRM_DEVICE` so concurrent handle/FB teardowns cannot both
         // observe `strong_count > 1` and skip page-cache eviction.
         Ok((range, removed.backing))
@@ -1355,7 +1355,7 @@ impl DrmKmsDevice {
     ) -> Result<Option<(u64, u64)>, ()> {
         match self.destroy_dumb_owned_deferred(owner_id, handle)? {
             Some((range, dropped)) => {
-                if let Ok(backing) = Arc::try_unwrap(dropped) {
+                if let Some(backing) = Arc::into_inner(dropped) {
                     drop(backing);
                     Ok(Some(range))
                 } else {
@@ -2317,7 +2317,7 @@ pub fn create_dumb_owned_global(
     })
 }
 
-/// Drop each deferred backing outside `GLOBAL_DRM_DEVICE` via `Arc::try_unwrap`,
+/// Drop each deferred backing outside `GLOBAL_DRM_DEVICE` via `Arc::into_inner`,
 /// recording the mmap eviction range strictly for backings whose final strong
 /// reference was released here (immune to concurrent `Arc::strong_count` races).
 fn finalize_deferred_backings(
@@ -2327,7 +2327,7 @@ fn finalize_deferred_backings(
     let mut count = 0usize;
     for slot in deferred.iter_mut() {
         if let Some((range, arc)) = slot.take() {
-            if let Ok(backing) = Arc::try_unwrap(arc) {
+            if let Some(backing) = Arc::into_inner(arc) {
                 drop(backing);
                 if count < out.len() && !out[..count].contains(&range) {
                     out[count] = range;
@@ -2346,7 +2346,7 @@ pub fn destroy_dumb_owned_global(owner_id: u64, handle: u32) -> Result<Option<(u
     let dropped = with_drm_device(|drm| drm.destroy_dumb_owned_deferred(owner_id, handle))?;
     match dropped {
         Some((range, arc)) => {
-            if let Ok(backing) = Arc::try_unwrap(arc) {
+            if let Some(backing) = Arc::into_inner(arc) {
                 drop(backing);
                 Ok(Some(range))
             } else {
