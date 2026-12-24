@@ -729,42 +729,50 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                     bool,
                     bool,
                 )> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-                let _ = synced_prev.try_reserve_exact(siblings.len());
                 let mut tsync_err: Option<Result<usize, SyscallError>> = None;
-                for (sib_idx, sib_arc) in siblings.as_slice().iter().enumerate() {
-                    let mut sib = sib_arc.lock();
-                    if sib.state != crate::process::ProcessState::Zombie
-                        && sib.state != crate::process::ProcessState::Terminated
-                    {
-                        if !sib.seccomp_state.is_ancestor_of(post_state) {
-                            let sib_pid = sib.pid;
-                            drop(sib);
-                            tsync_err = Some(if tsync_esrch {
-                                Err(SyscallError::ESRCH)
-                            } else {
-                                Ok(sib_pid)
-                            });
-                            break;
-                        }
-                        let prev_sib_nnp = sib.seccomp_state.no_new_privs;
-                        let prev_sib_log = sib.seccomp_state.log_violations;
-                        let prev_sib_chain = match sib.seccomp_state.sync_from(post_state) {
-                            Ok(prev) => prev,
-                            Err(()) => {
+                if synced_prev.try_reserve_exact(siblings.len()).is_err() {
+                    tsync_err = Some(Err(SyscallError::ENOMEM));
+                } else {
+                    for (sib_idx, sib_arc) in siblings.as_slice().iter().enumerate() {
+                        let mut sib = sib_arc.lock();
+                        if sib.state != crate::process::ProcessState::Zombie
+                            && sib.state != crate::process::ProcessState::Terminated
+                        {
+                            if !sib.seccomp_state.is_ancestor_of(post_state) {
+                                let sib_pid = sib.pid;
                                 drop(sib);
-                                tsync_err = Some(Err(SyscallError::ENOMEM));
+                                tsync_err = Some(if tsync_esrch {
+                                    Err(SyscallError::ESRCH)
+                                } else {
+                                    Ok(sib_pid)
+                                });
                                 break;
                             }
-                        };
-                        sib.sync_seccomp_or_pledge_flag();
-                        sib.seccomp_generation = sib.seccomp_generation.saturating_add(1);
-                        drop(sib);
-                        let _ = synced_prev.try_push((
-                            sib_idx,
-                            prev_sib_chain,
-                            prev_sib_nnp,
-                            prev_sib_log,
-                        ));
+                            let prev_sib_nnp = sib.seccomp_state.no_new_privs;
+                            let prev_sib_log = sib.seccomp_state.log_violations;
+                            let prev_sib_chain = match sib.seccomp_state.sync_from(post_state) {
+                                Ok(prev) => prev,
+                                Err(()) => {
+                                    drop(sib);
+                                    tsync_err = Some(Err(SyscallError::ENOMEM));
+                                    break;
+                                }
+                            };
+                            sib.sync_seccomp_or_pledge_flag();
+                            sib.seccomp_generation = sib.seccomp_generation.saturating_add(1);
+                            drop(sib);
+                            if synced_prev
+                                .push_reserved((
+                                    sib_idx,
+                                    prev_sib_chain,
+                                    prev_sib_nnp,
+                                    prev_sib_log,
+                                ))
+                                .is_err()
+                            {
+                                unreachable!("synced_prev reserved for siblings.len()");
+                            }
+                        }
                     }
                 }
                 if let Some(err_outcome) = tsync_err {

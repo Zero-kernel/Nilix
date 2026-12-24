@@ -1706,13 +1706,13 @@ impl SeccompState {
         } else {
             MAX_FILTER_INSNS_TOTAL
         };
+        // Linux `seccomp_check_filter` charges `+SECCOMP_FILTER_CHAIN_OVERHEAD`
+        // (4) only for each *existing* filter in the chain, not the incoming one.
         let current_total: usize = existing
             .iter()
             .map(|f| f.prog_len().saturating_add(SECCOMP_FILTER_CHAIN_OVERHEAD))
             .fold(0usize, usize::saturating_add);
-        let added_cost = filter_arc
-            .prog_len()
-            .saturating_add(SECCOMP_FILTER_CHAIN_OVERHEAD);
+        let added_cost = filter_arc.prog_len();
         if current_total.saturating_add(added_cost) > max_total {
             return Err(PreparedSeccompFilter(filter_arc));
         }
@@ -2904,7 +2904,31 @@ mod invariant_tests {
         let eighth = SeccompFilter::new_linux_cbpf(&max_prog, SeccompFlags::empty()).unwrap();
         assert!(
             state.add_filter(eighth).is_err(),
-            "8th 4096-insn filter must be rejected because of per-filter overhead penalty"
+            "8th 4096-insn filter (28700 + 4096 = 32796 > 32768) must be rejected"
+        );
+        // 7 existing filters cost 7 * (4096 + 4) = 28700; incoming 4068-insn
+        // filter has no +4 overhead and reaches exact 32768 budget (Linux parity).
+        let exact_fit_len = MAX_LINUX_FILTER_INSNS_TOTAL - 7 * (LINUX_BPF_MAXINSNS + 4);
+        let mut exact_prog = Vec::with_capacity(exact_fit_len);
+        for _ in 0..(exact_fit_len - 1) {
+            exact_prog.push(LinuxSockFilter {
+                code: CBPF_LD_IMM,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            });
+        }
+        exact_prog.push(LinuxSockFilter {
+            code: CBPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        });
+        let eighth_exact =
+            SeccompFilter::new_linux_cbpf(&exact_prog, SeccompFlags::empty()).unwrap();
+        assert!(
+            state.add_filter(eighth_exact).is_ok(),
+            "8th 4068-insn filter (28700 + 4068 = 32768) must be accepted"
         );
     }
 }
