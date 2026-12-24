@@ -922,16 +922,15 @@ impl Inode for ProcRootInode {
         }
 
         // List PIDs filtered by access control (self/root/same owner) using the
-        // global PID as the directory cookie so a full `/proc` listing performs
-        // one linear pass across `PROCESS_TABLE` (O(N)) and never skips live
-        // processes when an earlier PID exits between `getdents64` calls.
+        // namespace-local PID as the directory cookie so a full `/proc` listing
+        // performs one linear pass with zero snapshot allocation, never skips
+        // live processes when an earlier PID exits, and never leaks global PIDs
+        // through `d_off` in non-root PID namespaces.
         let start_pid = offset.saturating_sub(static_entries.len()).max(1);
-        if let Some((global_pid, display_pid)) =
-            next_visible_proc_leader_in(self.pid_ns.as_ref(), start_pid)
-        {
+        if let Some(display_pid) = next_visible_proc_leader_in(self.pid_ns.as_ref(), start_pid) {
             let next_offset = static_entries
                 .len()
-                .checked_add(global_pid as usize)
+                .checked_add(display_pid as usize)
                 .and_then(|v| v.checked_add(1))
                 .ok_or(FsError::Invalid)?;
             return Ok(Some((
@@ -10052,7 +10051,7 @@ fn record_proc_readdir_slot_visit() {
 fn next_visible_proc_leader_in(
     pinned_ns: Option<&kernel_core::PidNamespaceArc>,
     start_pid: usize,
-) -> Option<(u32, u32)> {
+) -> Option<u32> {
     let cur_pid = process::current_pid();
     let caller_privileged =
         kernel_core::process::current_has_root_cap_or_admin(kernel_core::process::CAP_SYS_PTRACE)
@@ -10086,9 +10085,67 @@ fn next_visible_proc_leader_in(
         caller_ns_uid.and_then(|u| caller_user_ns.as_ref()?.map_uid_from_ns(u))
     };
     let view_ns = pinned_ns.cloned().or(caller_ns);
+    let start = start_pid.max(1);
+
+    // Non-root PID namespace: iterate `ns.next_member_from(cursor)` in ascending
+    // namespace-local PID order without holding `PROCESS_TABLE` across the
+    // namespace lock, so `d_off` cookies remain strictly namespace-local.
+    if let Some(ns) = view_ns.as_ref().filter(|ns| !ns.is_root()) {
+        let mut cursor = start;
+        while let Some((ns_pid, global_pid)) = ns.next_member_from(cursor) {
+            record_proc_readdir_slot_visit();
+            let allowed = {
+                let table = PROCESS_TABLE.read();
+                match table.get(global_pid).and_then(|slot| slot.as_ref()) {
+                    Some(proc_arc) => {
+                        let p = proc_arc.lock();
+                        if !proc_task_visible(&p)
+                            || !is_thread_group_leader(p.pid, p.tgid)
+                            || !p
+                                .pid_ns_chain
+                                .iter()
+                                .any(|m| Arc::ptr_eq(&m.ns, ns) && m.pid == ns_pid)
+                        {
+                            false
+                        } else {
+                            let same_group = cur_pid == Some(global_pid)
+                                || caller_group
+                                    .as_ref()
+                                    .is_some_and(|cg| Arc::ptr_eq(cg, &p.thread_group));
+                            if caller_privileged || same_group {
+                                drop(p);
+                                true
+                            } else {
+                                let target_ns_uid = p.try_credentials_read().map(|c| c.uid);
+                                let target_user_ns = Arc::clone(&p.user_ns);
+                                drop(p);
+                                match (
+                                    caller_host_uid,
+                                    target_ns_uid.and_then(|u| target_user_ns.map_uid_from_ns(u)),
+                                ) {
+                                    (Some(cur), Some(target)) => cur == target,
+                                    _ => false,
+                                }
+                            }
+                        }
+                    }
+                    None => false,
+                }
+            };
+            if allowed {
+                if let Ok(display_pid) = u32::try_from(ns_pid) {
+                    return Some(display_pid);
+                }
+            }
+            let Some(next) = ns_pid.checked_add(1) else {
+                break;
+            };
+            cursor = next;
+        }
+        return None;
+    }
 
     let table = PROCESS_TABLE.read();
-    let start = start_pid.max(1);
     for (pid, slot) in table.iter().enumerate().skip(start) {
         record_proc_readdir_slot_visit();
         let Some(proc_arc) = slot.as_ref() else {
@@ -10102,20 +10159,8 @@ fn next_visible_proc_leader_in(
         if !is_thread_group_leader(p.pid, p.tgid) {
             continue;
         }
-        let display_pid = match view_ns.as_ref() {
-            Some(ns) => match p
-                .pid_ns_chain
-                .iter()
-                .find(|m| Arc::ptr_eq(&m.ns, ns))
-                .and_then(|m| u32::try_from(m.pid).ok())
-            {
-                Some(local) => local,
-                None => continue,
-            },
-            None => match u32::try_from(pid) {
-                Ok(local) => local,
-                Err(_) => continue,
-            },
+        let Ok(display_pid) = u32::try_from(pid) else {
+            continue;
         };
         let same_group = cur_pid == Some(pid)
             || caller_group
@@ -10137,8 +10182,7 @@ fn next_visible_proc_leader_in(
             }
         };
         if allowed {
-            let global_pid = u32::try_from(pid).ok()?;
-            return Some((global_pid, display_pid));
+            return Some(display_pid);
         }
     }
     None
@@ -10148,20 +10192,20 @@ fn next_visible_proc_leader_in(
 ///
 /// Cookie `0` checks the thread-group leader first and returns `(1, leader_tid)`
 /// when visible; if the leader is absent/hidden or `offset >= 1`, resumes a linear
-/// scan of non-leader members starting at `tid = offset.max(1)` and returns
-/// `(tid + 1, display_tid)`.
+/// scan of non-leader members starting at namespace-local `tid = offset.max(1)`
+/// and returns `(display_tid + 1, display_tid)`.
 fn next_thread_group_member(
     bound: &BoundProcess,
     viewer_ns: Option<&kernel_core::PidNamespaceArc>,
     offset: usize,
 ) -> Option<(usize, u32)> {
-    let table = PROCESS_TABLE.read();
     let (group, leader_tgid) = {
         let guard = bound.lock();
         (Arc::clone(&guard.thread_group), guard.tgid)
     };
 
     if offset == 0 {
+        let table = PROCESS_TABLE.read();
         if let Some(Some(leader_arc)) = table.get(leader_tgid) {
             record_proc_readdir_slot_visit();
             let leader = leader_arc.lock();
@@ -10185,6 +10229,40 @@ fn next_thread_group_member(
     }
 
     let start_tid = offset.max(1);
+    if let Some(ns) = viewer_ns.filter(|ns| !ns.is_root()) {
+        let mut cursor = start_tid;
+        while let Some((ns_tid, global_tid)) = ns.next_member_from(cursor) {
+            record_proc_readdir_slot_visit();
+            let matched = {
+                let table = PROCESS_TABLE.read();
+                table
+                    .get(global_tid)
+                    .and_then(|slot| slot.as_ref())
+                    .is_some_and(|task_arc| {
+                        let task = task_arc.lock();
+                        Arc::ptr_eq(&task.thread_group, &group)
+                            && !is_thread_group_leader(task.pid, task.tgid)
+                            && proc_task_visible(&task)
+                            && task
+                                .pid_ns_chain
+                                .iter()
+                                .any(|m| Arc::ptr_eq(&m.ns, ns) && m.pid == ns_tid)
+                    })
+            };
+            if matched {
+                if let Ok(display_tid) = u32::try_from(ns_tid) {
+                    return Some((ns_tid.saturating_add(1), display_tid));
+                }
+            }
+            let Some(next) = ns_tid.checked_add(1) else {
+                break;
+            };
+            cursor = next;
+        }
+        return None;
+    }
+
+    let table = PROCESS_TABLE.read();
     for (pid, slot) in table.iter().enumerate().skip(start_tid) {
         record_proc_readdir_slot_visit();
         let Some(task_arc) = slot.as_ref() else {
@@ -10200,15 +10278,7 @@ fn next_thread_group_member(
         if !proc_task_visible(&task) {
             continue;
         }
-        let display = match viewer_ns {
-            Some(ns) => task
-                .pid_ns_chain
-                .iter()
-                .find(|m| Arc::ptr_eq(&m.ns, ns))
-                .and_then(|m| u32::try_from(m.pid).ok()),
-            None => u32::try_from(pid).ok(),
-        };
-        if let Some(display_tid) = display {
+        if let Ok(display_tid) = u32::try_from(pid) {
             return Some((pid.saturating_add(1), display_tid));
         }
     }
