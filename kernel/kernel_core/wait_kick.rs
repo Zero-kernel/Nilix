@@ -1812,9 +1812,9 @@ mod tests {
             note_ready_on(44);
             crate::reschedule_if_needed();
             let got = kicked();
-            if got == 0 && has_pending_wake_kicks(cpu_local::current_cpu_id()) {
-                // Another test using a private `WaitKicks` cleared CPU 0's global
-                // `SCHED_FLAG_WAKE_KICK` before `reschedule_if_needed()`; retry.
+            if kicks().take_pending(0) != 0 || got == 0 {
+                // Another test cleared `SCHED_FLAG_WAKE_KICK` (leaving `pending`
+                // undrained) or drained our kick before recording it; retry.
                 return None;
             }
             Some(got)
