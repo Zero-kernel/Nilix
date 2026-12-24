@@ -82,19 +82,20 @@ impl PerCpuRngSlot {
     }
 }
 
-/// Cache-line-aligned per-CPU continuous repetition-count tracker for raw
-/// RDSEED and RDRAND outputs (lock-free and IRQ/panic safe).
+/// Cache-line-aligned per-CPU continuous repetition-count and alternating-pattern
+/// tracker for raw RDSEED and RDRAND outputs. Always accessed with IRQs disabled
+/// on the owning CPU so the per-CPU mutex is never contended on normal/IRQ paths.
 #[repr(align(64))]
 struct PerCpuRawWordState {
-    last_rdseed: AtomicU64,
-    last_rdrand: AtomicU64,
+    rdseed: Mutex<RawWordTracker>,
+    rdrand: Mutex<RawWordTracker>,
 }
 
 impl PerCpuRawWordState {
     const fn new() -> Self {
         Self {
-            last_rdseed: AtomicU64::new(0),
-            last_rdrand: AtomicU64::new(0),
+            rdseed: Mutex::new(RawWordTracker::new()),
+            rdrand: Mutex::new(RawWordTracker::new()),
         }
     }
 }
@@ -728,9 +729,13 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
                     // Interim VM-clone defence: mix a fresh health-checked
                     // hardware word at the start of every request (discarding
                     // any pre-snapshot buffer) so restored snapshots diverge
-                    // immediately even without VMGENID.
+                    // immediately even without VMGENID. Fail closed if all
+                    // hardware entropy sources have been permanently disabled.
                     let fresh_word = if mix_fresh {
-                        draw_fresh_hw_word().ok()
+                        match draw_fresh_hw_word_checked() {
+                            Ok(w) => w,
+                            Err(err) => return ChunkStatus::Err(err),
+                        }
                     } else {
                         None
                     };
@@ -787,7 +792,7 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
                         rng.fill_bytes(&mut out[offset..end]);
                     } else {
                         let fresh_word = if mix_fresh {
-                            draw_fresh_hw_word().ok()
+                            draw_fresh_hw_word_checked()?
                         } else {
                             None
                         };
@@ -848,7 +853,10 @@ pub fn try_fill_random(out: &mut [u8]) -> Result<(), RngError> {
                         explicit_bzero(&mut hw_seed);
                         rng.fill_bytes(out);
                     } else {
-                        let fresh_word = draw_fresh_hw_word().ok();
+                        let fresh_word = match draw_fresh_hw_word_checked() {
+                            Ok(w) => w,
+                            Err(err) => return TryStatus::Err(err),
+                        };
                         rng.fill_bytes_with_fresh_word(out, fresh_word);
                         rng.note_tsc(now_tsc);
                     }
@@ -1012,8 +1020,8 @@ pub fn chacha20_xor_keystream(
 // ============================================================================
 
 /// Check a single raw hardware word against degenerate stuck outputs (`0`,
-/// `u64::MAX`) and the calling CPU's previous accepted word from the same
-/// source (NIST SP 800-90B continuous repetition-count test).
+/// `u64::MAX`), consecutive repetition, and alternating two-value cycles on the
+/// calling CPU (NIST SP 800-90B continuous health test).
 #[inline]
 fn accept_per_cpu_raw_word(is_rdseed: bool, word: u64) -> bool {
     if word == 0 || word == u64::MAX {
@@ -1022,18 +1030,20 @@ fn accept_per_cpu_raw_word(is_rdseed: bool, word: u64) -> bool {
     with_rng_irqs_disabled(|| {
         let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
         let slot = if is_rdseed {
-            &PER_CPU_RAW_WORDS[cpu].last_rdseed
+            &PER_CPU_RAW_WORDS[cpu].rdseed
         } else {
-            &PER_CPU_RAW_WORDS[cpu].last_rdrand
+            &PER_CPU_RAW_WORDS[cpu].rdrand
         };
-        let prev = slot.swap(word, Ordering::AcqRel);
-        prev == 0 || prev != word
+        let Some(mut tracker) = slot.try_lock() else {
+            return false;
+        };
+        tracker.accept(word)
     })
 }
 
 /// Draw one health-checked 64-bit hardware entropy word, preferring fast
 /// RDRAND for per-request mixing and falling back to RDSEED if RDRAND is
-/// unavailable or disabled. Clears any source that fails the repetition check.
+/// unavailable or disabled. Clears any source that fails the continuous check.
 fn draw_fresh_hw_word() -> Result<u64, RngError> {
     with_rng_irqs_disabled(|| {
         if rdrand_supported() {
@@ -1056,9 +1066,29 @@ fn draw_fresh_hw_word() -> Result<u64, RngError> {
     })
 }
 
+/// Draw a fresh hardware word for per-request CSPRNG mixing.
+///
+/// Tolerates a transient CF=0 retry miss while at least one hardware source
+/// remains enabled, but fails closed (`Err`) once all hardware sources have
+/// been permanently disabled.
+#[inline]
+fn draw_fresh_hw_word_checked() -> Result<Option<u64>, RngError> {
+    match draw_fresh_hw_word() {
+        Ok(w) => Ok(Some(w)),
+        Err(err) => {
+            if probe_hw_rng_caps() == 0 {
+                Err(err)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// Injectable raw-source entropy fill with continuous repetition-count and
-/// alternating-cycle checking. Disables a stuck RDSEED source in `caps` and
-/// falls back to RDRAND; disables RDRAND and fails closed if RDRAND is also stuck.
+/// alternating-cycle checking. Disables a stuck RDSEED source in `caps`,
+/// discards any prior words drawn from it, and restarts cleanly on RDRAND;
+/// disables RDRAND and fails closed if RDRAND is also stuck.
 pub(crate) fn fill_entropy_with_sources<FS, FR>(
     buf: &mut [u8],
     caps: &mut u8,
@@ -1072,19 +1102,30 @@ where
     let mut rdseed_tracker = RawWordTracker::new();
     let mut rdrand_tracker = RawWordTracker::new();
     let mut offset = 0;
+    let mut used_rdseed = false;
 
     while offset < buf.len() {
         let remaining = buf.len() - offset;
         let chunk_size = remaining.min(8);
 
         let mut value = None;
+        let mut from_rdseed = false;
 
         if (*caps & HW_RNG_CAP_RDSEED) != 0 {
             if let Ok(w) = draw_rdseed() {
                 if rdseed_tracker.accept(w) {
                     value = Some(w);
+                    from_rdseed = true;
                 } else {
                     *caps &= !HW_RNG_CAP_RDSEED;
+                    if used_rdseed {
+                        // Discard previously accepted words from the now-failed
+                        // RDSEED source and regenerate the full buffer from RDRAND.
+                        explicit_bzero(&mut buf[..offset]);
+                        offset = 0;
+                        used_rdseed = false;
+                        continue;
+                    }
                 }
             }
         }
@@ -1096,6 +1137,8 @@ where
                         value = Some(w);
                     } else {
                         *caps &= !HW_RNG_CAP_RDRAND;
+                        explicit_bzero(&mut buf[..offset]);
+                        return Err(RngError::InsufficientEntropy);
                     }
                 }
                 Err(_) => {}
@@ -1110,15 +1153,20 @@ where
         let bytes = word.to_le_bytes();
         buf[offset..offset + chunk_size].copy_from_slice(&bytes[..chunk_size]);
         offset += chunk_size;
+        if from_rdseed {
+            used_rdseed = true;
+        }
     }
 
     Ok(())
 }
 
 /// Fill buffer with entropy from hardware RNG, applying both a call-local
-/// `RawWordTracker` and the per-CPU continuous repetition-count check.
-/// Any source that emits a stuck/repeating word has its capability bit cleared
-/// in `HW_RNG_CAPS` so subsequent draws fail over or fail closed.
+/// `RawWordTracker` and the per-CPU continuous repetition/alternating check.
+/// Any source that emits a stuck/repeating/alternating word has its capability
+/// bit cleared in `HW_RNG_CAPS` and returns degenerate `0` so
+/// `fill_entropy_with_sources` wipes any partial prefix from that source and
+/// cleanly fails over or fails closed.
 fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
     let mut caps = probe_hw_rng_caps();
     let res = fill_entropy_with_sources(
@@ -1129,7 +1177,7 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
                 let w = rdseed64()?;
                 if !accept_per_cpu_raw_word(true, w) {
                     HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
-                    return Err(RngError::InsufficientEntropy);
+                    return Ok(0);
                 }
                 Ok(w)
             })
@@ -1139,7 +1187,7 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
                 let w = rdrand64()?;
                 if !accept_per_cpu_raw_word(false, w) {
                     HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
-                    return Err(RngError::InsufficientEntropy);
+                    return Ok(0);
                 }
                 Ok(w)
             })
