@@ -711,8 +711,13 @@ impl Meta {
     }
 }
 
-type DirectoryMap = FallibleOrderedMap<String, Edge<RamFsInode>>;
-type DirectoryBacking = PreparedOrderedMapBacking<String, Edge<RamFsInode>>;
+struct DirectoryEntry {
+    child: Edge<RamFsInode>,
+    cookie: u64,
+}
+
+type DirectoryMap = FallibleOrderedMap<String, DirectoryEntry>;
+type DirectoryBacking = PreparedOrderedMapBacking<String, DirectoryEntry>;
 
 /// Page chunk size for `RamFs` regular-file backing (mirrors Linux `mm/shmem.c`
 /// 4 KiB page granularity).
@@ -1908,6 +1913,68 @@ impl FileState {
 struct DirectoryState {
     entries: DirectoryMap,
     heap_charge: HeapCharge,
+    /// Next monotonic Linux `simple_offset` cookie for real entries (`0` = `.`,
+    /// `1` = `..`, `>= 2` = directory entries). Never decreases across unlinks
+    /// so active directory streams never skip or collide with deleted slots.
+    next_cookie: u64,
+    /// `true` while `entries` (name-sorted) is also strictly increasing in
+    /// `cookie` order, allowing direct streaming in `readdir*` fast paths.
+    cookies_sorted_with_names: bool,
+}
+
+const READDIR_STACK_BATCH: usize = 64;
+
+/// Collect up to `READDIR_STACK_BATCH` entries with the smallest `cookie >= min_cookie`,
+/// returned sorted ascending by `cookie`, with zero heap allocations.
+fn collect_smallest_by_cookie<'a>(
+    entries: &'a DirectoryMap,
+    min_cookie: u64,
+    out: &mut [Option<(u64, &'a str, &'a RamFsInode)>; READDIR_STACK_BATCH],
+) -> usize {
+    let mut len = 0usize;
+    for (name, entry) in entries.iter() {
+        let cookie = entry.cookie;
+        if cookie < min_cookie {
+            continue;
+        }
+        let item = (cookie, name.as_str(), entry.child.target().as_ref());
+        if len < READDIR_STACK_BATCH {
+            out[len] = Some(item);
+            let mut idx = len;
+            while idx > 0 {
+                let parent = (idx - 1) / 2;
+                if out[parent].unwrap().0 < out[idx].unwrap().0 {
+                    out.swap(parent, idx);
+                    idx = parent;
+                } else {
+                    break;
+                }
+            }
+            len += 1;
+        } else if cookie < out[0].unwrap().0 {
+            out[0] = Some(item);
+            let mut idx = 0usize;
+            loop {
+                let left = idx * 2 + 1;
+                let right = left + 1;
+                let mut largest = idx;
+                if left < len && out[left].unwrap().0 > out[largest].unwrap().0 {
+                    largest = left;
+                }
+                if right < len && out[right].unwrap().0 > out[largest].unwrap().0 {
+                    largest = right;
+                }
+                if largest != idx {
+                    out.swap(idx, largest);
+                    idx = largest;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    out[..len].sort_unstable_by_key(|slot| slot.unwrap().0);
+    len
 }
 
 /// Symlink target storage and the lifetime charge covering the inode Arc plus
@@ -2381,7 +2448,7 @@ fn string_buffer_charge(capacity: usize) -> Result<usize, FsError> {
 
 #[inline]
 fn directory_backing_charge(capacity: usize) -> Result<usize, FsError> {
-    heap_no_space(vec_charge_bytes::<(String, Edge<RamFsInode>)>(capacity))
+    heap_no_space(vec_charge_bytes::<(String, DirectoryEntry)>(capacity))
 }
 
 /// A detached, admitted directory key. The reservation remains rollback-armed
@@ -2548,22 +2615,37 @@ fn commit_directory_insert(
     prepared_backing: Option<PreparedDirectoryCapacity>,
     child: Edge<RamFsInode>,
 ) -> Result<(), FsError> {
+    let cookie = state.next_cookie;
+    let next_cookie = cookie.checked_add(1).ok_or(FsError::NoSpace)?;
+
     if let Some(prepared) = prepared_backing {
         let admitted = admit_directory_backing(state, prepared);
         install_admitted_backing(state, admitted);
     }
 
+    let at_end = state
+        .entries
+        .iter()
+        .next_back()
+        .is_none_or(|(last_k, _)| prepared_key.key.as_str() > last_k.as_str());
     let PreparedDirectoryKey {
         key,
         reservation,
         charge_bytes,
     } = prepared_key;
     absorb_prepared(&mut state.heap_charge, reservation);
-    if let Err((key, child)) = state.entries.insert_unique_reserved(key, child) {
+    if let Err((key, entry)) = state
+        .entries
+        .insert_unique_reserved(key, DirectoryEntry { child, cookie })
+    {
         drop(key);
-        drop(child);
+        drop(entry);
         release_deallocated(&mut state.heap_charge, charge_bytes);
         return Err(FsError::NoSpace);
+    }
+    state.next_cookie = next_cookie;
+    if !at_end {
+        state.cookies_sorted_with_names = false;
     }
     Ok(())
 }
@@ -2582,7 +2664,7 @@ fn commit_directory_remove(
     prepared: Option<PreparedDirectoryCapacity>,
 ) -> Edge<RamFsInode> {
     let admitted = prepared.map(|prepared| admit_directory_backing(state, prepared));
-    let (key, child) = state
+    let (key, entry) = state
         .entries
         .remove_entry(name)
         .expect("R180 RAMFS remove precondition changed under write lock");
@@ -2592,8 +2674,11 @@ fn commit_directory_remove(
     if let Some(admitted) = admitted {
         install_admitted_backing(state, admitted);
     }
+    if state.entries.is_empty() {
+        state.cookies_sorted_with_names = true;
+    }
     release_deallocated(&mut state.heap_charge, key_charge);
-    child
+    entry.child
 }
 
 /// Prepare compaction without turning a resource-releasing mutation into an
@@ -2985,6 +3070,8 @@ impl RamFsInode {
                 state: RwLock::new(DirectoryState {
                     entries: FallibleOrderedMap::new(),
                     heap_charge: charge,
+                    next_cookie: 2,
+                    cookies_sorted_with_names: true,
                 }),
             },
             tmpfile_linkable: AtomicBool::new(false),
@@ -3695,7 +3782,7 @@ impl RamFsInode {
                 .read()
                 .entries
                 .get(name)
-                .map(|edge| edge.target().clone())
+                .map(|entry| entry.child.target().clone())
                 .ok_or(FsError::NotFound),
             NodeKind::File { .. }
             | NodeKind::Symlink { .. }
@@ -4433,12 +4520,26 @@ impl Inode for RamFsInode {
                     )));
                 }
 
-                // Real entries start at offset 2
-                let real_offset = offset - 2;
-                let entry = entries.iter().nth(real_offset);
+                // Real entries carry stable monotonic cookies >= 2 (Linux `simple_offset`),
+                // so deleting earlier entries never shifts or skips later entries.
+                let min_cookie = offset as u64;
+                let entry = if state.cookies_sorted_with_names {
+                    entries.iter().find(|(_, e)| e.cookie >= min_cookie)
+                } else {
+                    entries
+                        .iter()
+                        .filter(|(_, e)| e.cookie >= min_cookie)
+                        .min_by_key(|(_, e)| e.cookie)
+                };
 
                 match entry {
-                    Some((name, inode)) => {
+                    Some((name, dir_entry)) => {
+                        let inode = dir_entry.child.target();
+                        let next_cookie = dir_entry
+                            .cookie
+                            .checked_add(1)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .ok_or(FsError::Invalid)?;
                         let file_type = match &inode.kind {
                             NodeKind::Dir { .. } => FileType::Directory,
                             NodeKind::Symlink { .. } => FileType::Symlink,
@@ -4448,7 +4549,7 @@ impl Inode for RamFsInode {
                             NodeKind::File { .. } => FileType::Regular,
                         };
                         Ok(Some((
-                            offset + 1,
+                            next_cookie,
                             DirEntry {
                                 // attacker-influenced length — the old
                                 // String::clone aborted the kernel on OOM.
@@ -4563,27 +4664,78 @@ impl Inode for RamFsInode {
                 Err(e) => return Some(Err(e)),
             }
         }
-        let real_offset = offset - 2;
-        for (name, inode) in state.entries.iter().skip(real_offset) {
-            let d_type = match &inode.kind {
+        let inode_d_type = |inode: &RamFsInode| -> u8 {
+            match &inode.kind {
                 NodeKind::Dir { .. } => DT_DIR,
                 NodeKind::Symlink { .. } => DT_LNK,
                 NodeKind::Fifo { .. } => DT_FIFO,
                 NodeKind::Socket { .. } => DT_SOCK,
                 NodeKind::CharDevice { .. } => 2, // DT_CHR
                 NodeKind::File { .. } => DT_REG,
-            };
-            match write_rec(
-                dst,
-                &mut pos,
-                inode.ino,
-                offset + 1,
-                d_type,
-                name.as_bytes(),
-            ) {
-                Ok(true) => offset += 1,
-                Ok(false) => break,
-                Err(e) => return Some(Err(e)),
+            }
+        };
+        if state.cookies_sorted_with_names {
+            let min_cookie = offset as u64;
+            for (name, dir_entry) in state.entries.iter() {
+                if dir_entry.cookie < min_cookie {
+                    continue;
+                }
+                let next = match dir_entry
+                    .cookie
+                    .checked_add(1)
+                    .and_then(|v| usize::try_from(v).ok())
+                {
+                    Some(n) => n,
+                    None => return Some(Err(FsError::Invalid)),
+                };
+                let inode = dir_entry.child.target();
+                match write_rec(
+                    dst,
+                    &mut pos,
+                    inode.ino,
+                    next,
+                    inode_d_type(inode),
+                    name.as_bytes(),
+                ) {
+                    Ok(true) => offset = next,
+                    Ok(false) => break,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        } else {
+            let mut batch: [Option<(u64, &str, &RamFsInode)>; READDIR_STACK_BATCH] =
+                [None; READDIR_STACK_BATCH];
+            loop {
+                let count = collect_smallest_by_cookie(&state.entries, offset as u64, &mut batch);
+                if count == 0 {
+                    break;
+                }
+                let mut full = false;
+                for slot in &batch[..count] {
+                    let (cookie, name, inode) = slot.unwrap();
+                    let next = match cookie.checked_add(1).and_then(|v| usize::try_from(v).ok()) {
+                        Some(n) => n,
+                        None => return Some(Err(FsError::Invalid)),
+                    };
+                    match write_rec(
+                        dst,
+                        &mut pos,
+                        inode.ino,
+                        next,
+                        inode_d_type(inode),
+                        name.as_bytes(),
+                    ) {
+                        Ok(true) => offset = next,
+                        Ok(false) => {
+                            full = true;
+                            break;
+                        }
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                if full || count < READDIR_STACK_BATCH {
+                    break;
+                }
             }
         }
         Some(Ok((pos, offset)))
@@ -4682,27 +4834,78 @@ impl Inode for RamFsInode {
                 Err(e) => return Some(Err(e)),
             }
         }
-        let real_offset = offset - 2;
-        for (name, inode) in state.entries.iter().skip(real_offset) {
-            let d_type = match &inode.kind {
+        let inode_d_type = |inode: &RamFsInode| -> u8 {
+            match &inode.kind {
                 NodeKind::Dir { .. } => DT_DIR,
                 NodeKind::Symlink { .. } => DT_LNK,
                 NodeKind::Fifo { .. } => DT_FIFO,
                 NodeKind::Socket { .. } => DT_SOCK,
                 NodeKind::CharDevice { .. } => 2, // DT_CHR
                 NodeKind::File { .. } => DT_REG,
-            };
-            match write_rec(
-                dst,
-                &mut pos,
-                inode.ino,
-                offset + 1,
-                d_type,
-                name.as_bytes(),
-            ) {
-                Ok(true) => offset += 1,
-                Ok(false) => break,
-                Err(e) => return Some(Err(e)),
+            }
+        };
+        if state.cookies_sorted_with_names {
+            let min_cookie = offset as u64;
+            for (name, dir_entry) in state.entries.iter() {
+                if dir_entry.cookie < min_cookie {
+                    continue;
+                }
+                let next = match dir_entry
+                    .cookie
+                    .checked_add(1)
+                    .and_then(|v| usize::try_from(v).ok())
+                {
+                    Some(n) => n,
+                    None => return Some(Err(FsError::Invalid)),
+                };
+                let inode = dir_entry.child.target();
+                match write_rec(
+                    dst,
+                    &mut pos,
+                    inode.ino,
+                    next,
+                    inode_d_type(inode),
+                    name.as_bytes(),
+                ) {
+                    Ok(true) => offset = next,
+                    Ok(false) => break,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        } else {
+            let mut batch: [Option<(u64, &str, &RamFsInode)>; READDIR_STACK_BATCH] =
+                [None; READDIR_STACK_BATCH];
+            loop {
+                let count = collect_smallest_by_cookie(&state.entries, offset as u64, &mut batch);
+                if count == 0 {
+                    break;
+                }
+                let mut full = false;
+                for slot in &batch[..count] {
+                    let (cookie, name, inode) = slot.unwrap();
+                    let next = match cookie.checked_add(1).and_then(|v| usize::try_from(v).ok()) {
+                        Some(n) => n,
+                        None => return Some(Err(FsError::Invalid)),
+                    };
+                    match write_rec(
+                        dst,
+                        &mut pos,
+                        inode.ino,
+                        next,
+                        inode_d_type(inode),
+                        name.as_bytes(),
+                    ) {
+                        Ok(true) => offset = next,
+                        Ok(false) => {
+                            full = true;
+                            break;
+                        }
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                if full || count < READDIR_STACK_BATCH {
+                    break;
+                }
             }
         }
         Some(Ok((pos, offset)))
@@ -6543,7 +6746,7 @@ impl FileSystem for RamFs {
             .read()
             .entries
             .get(name)
-            .map(|edge| edge.target().clone())
+            .map(|entry| entry.child.target().clone())
             .ok_or(FsError::NotFound)?;
 
         // Bind the manager's authorization and POSIX type decision to this inode.
@@ -6724,10 +6927,11 @@ impl FileSystem for RamFs {
                 None
             } else {
                 Some(core::mem::replace(
-                    state
+                    &mut state
                         .entries
                         .get_mut(new_name)
-                        .expect("validated RAMFS victim disappeared"),
+                        .expect("validated RAMFS victim disappeared")
+                        .child,
                     source,
                 ))
             }
@@ -6749,10 +6953,11 @@ impl FileSystem for RamFs {
                 None
             } else {
                 Some(core::mem::replace(
-                    new_state
+                    &mut new_state
                         .entries
                         .get_mut(new_name)
-                        .expect("validated RAMFS victim disappeared"),
+                        .expect("validated RAMFS victim disappeared")
+                        .child,
                     source,
                 ))
             }
@@ -6833,11 +7038,13 @@ impl FileSystem for RamFs {
                 .entries
                 .get_mut(old_name)
                 .expect("validated RAMFS exchange entry A disappeared")
+                .child
                 .replace_target(Arc::clone(&inode_b));
             let _prev_b = state
                 .entries
                 .get_mut(new_name)
                 .expect("validated RAMFS exchange entry B disappeared")
+                .child
                 .replace_target(prev_a);
         } else {
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
@@ -6857,7 +7064,7 @@ impl FileSystem for RamFs {
                 .entries
                 .get_mut(new_name)
                 .expect("validated RAMFS exchange entry B disappeared");
-            core::mem::swap(slot_a, slot_b);
+            core::mem::swap(&mut slot_a.child, &mut slot_b.child);
         }
         if a_is_dir {
             *inode_a.parent.write() = parent_record_a;
@@ -6993,10 +7200,11 @@ impl FileSystem for RamFs {
             let mut state = old_entries.write();
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut state));
             let source = core::mem::replace(
-                state
+                &mut state
                     .entries
                     .get_mut(old_name)
-                    .expect("validated RAMFS source disappeared"),
+                    .expect("validated RAMFS source disappeared")
+                    .child,
                 whiteout_edge,
             );
             if is_move {
@@ -7005,10 +7213,11 @@ impl FileSystem for RamFs {
                 None
             } else {
                 Some(core::mem::replace(
-                    state
+                    &mut state
                         .entries
                         .get_mut(new_name)
-                        .expect("validated RAMFS victim disappeared"),
+                        .expect("validated RAMFS victim disappeared")
+                        .child,
                     source,
                 ))
             }
@@ -7024,10 +7233,11 @@ impl FileSystem for RamFs {
             };
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut new_state));
             let source = core::mem::replace(
-                old_state
+                &mut old_state
                     .entries
                     .get_mut(old_name)
-                    .expect("validated RAMFS source disappeared"),
+                    .expect("validated RAMFS source disappeared")
+                    .child,
                 whiteout_edge,
             );
             if is_move {
@@ -7036,10 +7246,11 @@ impl FileSystem for RamFs {
                 None
             } else {
                 Some(core::mem::replace(
-                    new_state
+                    &mut new_state
                         .entries
                         .get_mut(new_name)
-                        .expect("validated RAMFS victim disappeared"),
+                        .expect("validated RAMFS victim disappeared")
+                        .child,
                     source,
                 ))
             }
@@ -8912,6 +9123,182 @@ mod tests {
         assert_eq!(fs.statfs().unwrap().f_bfree, 3);
 
         drop((sp, f2, root, fs));
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying stable getdents cookies during unlink)
+    fn tmpfs_getdents_delete_while_iterating_1000_files_allows_rmdir() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let before = mm::heap_class_snapshot(HeapClass::RamFs);
+
+        // 1. Non-monotonic creation names ("entry-0", "entry-1", "entry-10", "entry-2", ...)
+        //    exercise the general `simple_offset` cookie path across 1,000 entries
+        //    with a 4 KiB `getdents64` buffer while unlinking every returned entry.
+        //    Hard-linking one backing file creates 1,000 directory entries well
+        //    within the default 1x hosted `HeapClass::RamFs` budget.
+        const COUNT: usize = 1000;
+        let fs = RamFs::try_new_tmpfs_with_options(0o1777, 0, 0, None, Some(2048)).unwrap();
+        let root = fs.root_inode();
+        let (dir, seed) = {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            let dir = fs
+                .create(&root, "work", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let seed = fs
+                .create(&root, "seed", FileMode::regular(0o644), &ctx)
+                .unwrap();
+            for i in 0..COUNT {
+                let name = std::format!("entry-{i}");
+                fs.link(&dir, &name, &seed, &ctx).unwrap();
+            }
+            (dir, seed)
+        };
+        let dir_ino = dir.ino();
+
+        let mut removed = std::collections::BTreeSet::new();
+        let mut offset = 0usize;
+        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+        let mut batches = 0usize;
+        loop {
+            let (written, next_off) = dir
+                .readdir_dirent64_batch(offset, &mut buf)
+                .unwrap()
+                .unwrap();
+            if written == 0 {
+                break;
+            }
+            batches += 1;
+            assert!(next_off > offset);
+            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), written) };
+            let mut cursor = 0usize;
+            let mut to_unlink = Vec::new();
+            while cursor < written {
+                let ino = u64::from_ne_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+                let reclen = u16::from_ne_bytes(bytes[cursor + 16..cursor + 18].try_into().unwrap())
+                    as usize;
+                let name_area = &bytes[cursor + 19..cursor + reclen];
+                let nul_pos = name_area.iter().position(|&b| b == 0).unwrap();
+                let name = core::str::from_utf8(&name_area[..nul_pos]).unwrap();
+                if name != "." && name != ".." {
+                    assert!(
+                        removed.insert(String::from(name)),
+                        "duplicate entry returned during delete-while-iterating: {}",
+                        name
+                    );
+                    to_unlink.push((String::from(name), ino));
+                }
+                cursor += reclen;
+            }
+            {
+                let guard = crate::topology::write();
+                let ctx = guard.setup(0, 0);
+                for (name, ino) in to_unlink {
+                    fs.unlink(&dir, &name, ino, Some(false), &ctx).unwrap();
+                }
+            }
+            offset = next_off;
+        }
+        assert!(
+            batches > 1,
+            "1,000 entries must span multiple 4 KiB batches"
+        );
+        assert_eq!(
+            removed.len(),
+            COUNT,
+            "delete-while-iterating skipped entries: removed {} of {}",
+            removed.len(),
+            COUNT
+        );
+
+        // Directory is now completely empty so rmdir MUST succeed.
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            fs.unlink(&root, "work", dir_ino, Some(true), &ctx)
+                .expect("rmdir after delete-while-iterating must succeed");
+        }
+        drop((seed, dir, root, fs));
+
+        // 2. Monotonic creation names ("f-0000".."f-0199") exercise the
+        //    `cookies_sorted_with_names` fast path across both `readdir` and
+        //    `readdir_dirent_legacy_batch` while unlinking each entry.
+        let fs2 = RamFs::try_new_tmpfs_with_options(0o1777, 0, 0, None, Some(512)).unwrap();
+        let root2 = fs2.root_inode();
+        let dir2 = {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            let d = fs2
+                .create(&root2, "mono", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            for i in 0..200usize {
+                let name = std::format!("f-{i:04}");
+                fs2.create(&d, &name, FileMode::regular(0o644), &ctx)
+                    .unwrap();
+            }
+            d
+        };
+        let dir2_ino = dir2.ino();
+
+        // First half via single-entry `readdir`, second half via `readdir_dirent_legacy_batch`.
+        let mut seen2 = 0usize;
+        let mut off2 = 0usize;
+        while seen2 < 100 {
+            let Some((next, ent)) = dir2.readdir(off2).unwrap() else {
+                break;
+            };
+            off2 = next;
+            if ent.name != "." && ent.name != ".." {
+                let guard = crate::topology::write();
+                let ctx = guard.setup(0, 0);
+                fs2.unlink(&dir2, &ent.name, ent.ino, Some(false), &ctx)
+                    .unwrap();
+                seen2 += 1;
+            }
+        }
+        let mut leg_buf = [core::mem::MaybeUninit::<u8>::uninit(); 512];
+        loop {
+            let (written, next_off) = dir2
+                .readdir_dirent_legacy_batch(off2, &mut leg_buf)
+                .unwrap()
+                .unwrap();
+            if written == 0 {
+                break;
+            }
+            let bytes =
+                unsafe { core::slice::from_raw_parts(leg_buf.as_ptr().cast::<u8>(), written) };
+            let mut cursor = 0usize;
+            let mut to_unlink = Vec::new();
+            while cursor < written {
+                let ino = u64::from_ne_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+                let reclen = u16::from_ne_bytes(bytes[cursor + 16..cursor + 18].try_into().unwrap())
+                    as usize;
+                let name_area = &bytes[cursor + 18..cursor + reclen - 1];
+                let nul_pos = name_area.iter().position(|&b| b == 0).unwrap();
+                let name = core::str::from_utf8(&name_area[..nul_pos]).unwrap();
+                to_unlink.push((String::from(name), ino));
+                cursor += reclen;
+            }
+            {
+                let guard = crate::topology::write();
+                let ctx = guard.setup(0, 0);
+                for (name, ino) in to_unlink {
+                    fs2.unlink(&dir2, &name, ino, Some(false), &ctx).unwrap();
+                    seen2 += 1;
+                }
+            }
+            off2 = next_off;
+        }
+        assert_eq!(seen2, 200);
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            fs2.unlink(&root2, "mono", dir2_ino, Some(true), &ctx)
+                .expect("rmdir after mixed readdir+legacy delete must succeed");
+        }
+        drop((dir2, root2, fs2));
+        assert_eq!(mm::heap_class_snapshot(HeapClass::RamFs), before);
     }
 }
 
