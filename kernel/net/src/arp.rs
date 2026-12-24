@@ -805,8 +805,10 @@ impl ArpCache {
                 && now_ms >= slot.last_probe_ms
                 && now_ms.saturating_sub(slot.last_probe_ms) <= ARP_SOLICITED_WINDOW_MS
         };
+        // Only check `solicited_ring` (cleared on `clear_all()`), never
+        // `probe_ring` which intentionally survives reconfiguration to keep
+        // TX probe throttling monotonic.
         self.solicited_ring.iter().flatten().any(in_window)
-            || self.probe_ring.iter().flatten().any(in_window)
     }
 
     /// Clear any pending conflict-verification slot for `ip`.
@@ -822,18 +824,22 @@ impl ArpCache {
     /// dynamic cache entry (#457 net-filter-l2l3-9).
     ///
     /// Returns:
-    /// - `Ok(None)` if an earlier verification probe to `old_mac` timed out
-    ///   without a response and the entry was replaced with `new_mac`.
-    /// - `Ok(Some(old_mac))` if a new verification window was armed and the
-    ///   caller should emit a unicast ARP probe to `old_mac`.
-    /// - `Err(ArpError::CacheConflict)` if a static entry exists or a
-    ///   verification probe is still in flight.
+    /// - `Ok(None)` if an earlier verification probe to `old_mac` for the same
+    ///   `new_mac` timed out without a response and the entry was replaced.
+    /// - `Ok(Some(probe))` if policy + TX admission allowed a unicast probe to
+    ///   `old_mac`, the entry was marked unverified, and a new verification
+    ///   window was armed for `new_mac`.
+    /// - `Err(ArpError::CacheConflict)` if a static entry exists, a
+    ///   verification probe is still in flight, or probe emission was denied
+    ///   by policy/rate-limiting/allocation (leaving the entry untouched).
     fn handle_dynamic_conflict(
         &mut self,
         ip: Ipv4Addr,
         new_mac: EthAddr,
+        our_mac: EthAddr,
+        our_ip: Ipv4Addr,
         now_ms: u64,
-    ) -> Result<Option<EthAddr>, ArpError> {
+    ) -> Result<Option<WirePacket>, ArpError> {
         self.purge_expired(now_ms);
         let Some(pos) = self.entries.iter().position(|e| e.ip == ip) else {
             return Err(ArpError::CacheConflict);
@@ -857,37 +863,64 @@ impl ArpCache {
         {
             let slot = self.conflict_verify[slot_idx].unwrap();
             if now_ms >= slot.deadline_ms {
-                // Old owner did not answer our unicast verification probe within
-                // `ARP_CONFLICT_VERIFY_TIMEOUT_MS`: accept the MAC transition.
                 self.conflict_verify[slot_idx] = None;
-                let _ = self.entries.remove(pos);
-                self.entries
-                    .push_reserved(ArpEntry {
-                        ip,
-                        mac: new_mac,
-                        kind: ArpEntryKind::Dynamic,
-                        verified: true,
-                        updated_at: now_ms,
-                    })
-                    .map_err(|_| ArpError::NoMemory)?;
-                return Ok(None);
+                if slot.candidate_mac == new_mac {
+                    // Old owner did not answer our unicast verification probe
+                    // within `ARP_CONFLICT_VERIFY_TIMEOUT_MS` for this exact
+                    // candidate: accept the MAC transition.
+                    let _ = self.entries.remove(pos);
+                    self.entries
+                        .push_reserved(ArpEntry {
+                            ip,
+                            mac: new_mac,
+                            kind: ArpEntryKind::Dynamic,
+                            verified: true,
+                            updated_at: now_ms,
+                        })
+                        .map_err(|_| ArpError::NoMemory)?;
+                    return Ok(None);
+                }
+                // Different candidate arrived after an earlier probe expired:
+                // fall through to arm a fresh verification probe for `new_mac`
+                // rather than converging blindly to an unverified MAC.
+            } else {
+                // Verification still in flight: preserve original `candidate_mac`
+                // and keep `old_mac`.
+                return Err(ArpError::CacheConflict);
             }
-            // Verification still in flight: keep old MAC and reject for now.
-            self.conflict_verify[slot_idx] = Some(ConflictVerifySlot {
-                candidate_mac: new_mac,
-                ..slot
-            });
+        }
+
+        // Gate verification arming strictly on LSM policy, non-empty probe
+        // construction, and per-cache/global TX rate limits so a suppressed
+        // probe never marks the live entry unverified or starts a timeout.
+        if !arp_control_allowed(
+            lsm::NetControlOp::ArpReply,
+            our_ip,
+            ip,
+            arp_opcode(ArpOp::Request),
+        ) {
+            return Err(ArpError::CacheConflict);
+        }
+        let probe = build_unicast_arp_request(our_mac, our_ip, old_mac, ip);
+        if probe.is_empty() {
+            return Err(ArpError::CacheConflict);
+        }
+        if !self.tx_rate_limiter.allow(now_ms) || !ARP_TX_RATE_LIMITER.allow(now_ms) {
             return Err(ArpError::CacheConflict);
         }
 
-        // First conflicting reply for this dynamic entry: mark the entry
-        // unverified (so it is evicted ahead of verified entries) and arm a
-        // verification window while sending a unicast probe to `old_mac`.
+        // Mark the entry unverified (evicted ahead of verified entries) and
+        // arm the verification window now that the probe will be emitted.
         self.entries[pos].verified = false;
         let target_slot = self
             .conflict_verify
             .iter()
             .position(Option::is_none)
+            .or_else(|| {
+                self.conflict_verify
+                    .iter()
+                    .position(|s| s.is_some_and(|c| now_ms >= c.deadline_ms))
+            })
             .unwrap_or_else(|| {
                 let mut oldest = 0usize;
                 let mut oldest_deadline = u64::MAX;
@@ -907,7 +940,7 @@ impl ArpCache {
             candidate_mac: new_mac,
             deadline_ms: now_ms.saturating_add(ARP_CONFLICT_VERIFY_TIMEOUT_MS),
         });
-        Ok(Some(old_mac))
+        Ok(Some(probe))
     }
 
     /// Add a static entry that never expires and cannot be overwritten.
@@ -1286,6 +1319,7 @@ impl ArpCache {
         if !self.probe_rate_limiter.allow(now_ms) {
             return ProbeAdmission::RateLimited;
         }
+        self.record_solicited_request(ip, now_ms);
         ProbeAdmission::Admitted
     }
 
@@ -2016,35 +2050,20 @@ pub fn process_arp(
                         ) {
                             return ArpResult::Dropped(ArpError::PolicyDenied);
                         }
-                        match cache.handle_dynamic_conflict(pkt.sender_ip, pkt.sender_hw, now_ms) {
+                        match cache.handle_dynamic_conflict(
+                            pkt.sender_ip,
+                            pkt.sender_hw,
+                            our_mac,
+                            our_ip,
+                            now_ms,
+                        ) {
                             Ok(None) => {
                                 // Verification timed out without old owner reply:
                                 // cache already converged to `pkt.sender_hw`.
                             }
-                            Ok(Some(old_mac)) => {
+                            Ok(Some(probe)) => {
                                 stats.inc_cache_conflicts();
-                                // Emit unicast verification probe to `old_mac` if
-                                // TX rate limit and LSM policy allow it.
-                                if cache.tx_rate_limiter.allow(now_ms)
-                                    && ARP_TX_RATE_LIMITER.allow(now_ms)
-                                    && arp_control_allowed(
-                                        lsm::NetControlOp::ArpReply,
-                                        our_ip,
-                                        pkt.sender_ip,
-                                        arp_opcode(ArpOp::Request),
-                                    )
-                                {
-                                    let probe = build_unicast_arp_request(
-                                        our_mac,
-                                        our_ip,
-                                        old_mac,
-                                        pkt.sender_ip,
-                                    );
-                                    if !probe.is_empty() {
-                                        return ArpResult::Reply(probe);
-                                    }
-                                }
-                                return ArpResult::Dropped(ArpError::CacheConflict);
+                                return ArpResult::Reply(probe);
                             }
                             Err(e) => {
                                 stats.inc_cache_conflicts();
@@ -2497,6 +2516,122 @@ mod tests {
             assert_eq!(cache.lookup(ip2, base + 4_000), None);
             assert_eq!(cache.lookup(ip3, base + 4_000), Some(mac3));
             assert_eq!(core::mem::size_of::<ArpEntry>(), 24);
+        });
+    }
+
+    #[test]
+    fn test_arp_conflict_candidate_match_rate_limit_and_clear_all() {
+        with_arp_test_clock(|base| {
+            let mut cache = ArpCache::new(60_000, 10);
+            let stats = ArpStats::new();
+            let our_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x01);
+            let our_ip = Ipv4Addr::new(10, 23, 0, 1);
+            let peer_ip = Ipv4Addr::new(10, 23, 0, 2);
+            let old_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0xaa);
+            let cand_a = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0xbb);
+            let cand_b = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0xcc);
+
+            // 1) clear_all() must invalidate prior admit_probe() solicited claims even
+            //    though probe_ring survives reconfiguration for TX rate limiting.
+            assert_eq!(
+                cache.admit_probe(peer_ip, base + 100),
+                ProbeAdmission::Admitted
+            );
+            assert!(cache.has_solicited_claim(peer_ip, base + 100));
+            let _ = cache.clear_all();
+            assert!(!cache.has_solicited_claim(peer_ip, base + 150));
+
+            // 2) Timeout convergence requires matching candidate MAC and in-flight
+            //    conflicting candidates must not overwrite candidate_mac.
+            cache
+                .insert(peer_ip, old_mac, ArpEntryKind::Dynamic, base + 1_000)
+                .unwrap();
+            let reply_a = serialize_arp(&ArpPacket {
+                sender_hw: cand_a,
+                sender_ip: peer_ip,
+                target_hw: our_mac,
+                target_ip: our_ip,
+                op: ArpOp::Reply,
+            });
+            let reply_b = serialize_arp(&ArpPacket {
+                sender_hw: cand_b,
+                sender_ip: peer_ip,
+                target_hw: our_mac,
+                target_ip: our_ip,
+                op: ArpOp::Reply,
+            });
+            assert!(matches!(
+                process_arp(
+                    reply_a.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 2_000
+                ),
+                ArpResult::Reply(_)
+            ));
+            // In-flight reply from cand_b must not hijack cand_a's pending slot.
+            assert!(matches!(
+                process_arp(
+                    reply_b.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 2_500
+                ),
+                ArpResult::Dropped(ArpError::CacheConflict)
+            ));
+            // After timeout, cand_b does NOT match cand_a -> re-arms probe instead of converging.
+            assert!(matches!(
+                process_arp(
+                    reply_b.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 4_500
+                ),
+                ArpResult::Reply(_)
+            ));
+            assert_eq!(cache.lookup(peer_ip, base + 4_500), Some(old_mac));
+            // Once cand_b's own verification window expires, cand_b converges.
+            assert!(matches!(
+                process_arp(
+                    reply_b.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 7_000
+                ),
+                ArpResult::Handled
+            ));
+            assert_eq!(cache.lookup(peer_ip, base + 7_000), Some(cand_b));
+
+            // 3) Exhausted TX rate limiter must reject without unverifying or arming timeout.
+            while cache.tx_rate_limiter.allow(base + 8_000) {}
+            assert!(matches!(
+                process_arp(
+                    reply_a.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 8_000
+                ),
+                ArpResult::Dropped(ArpError::CacheConflict)
+            ));
+            assert!(
+                cache
+                    .entries
+                    .iter()
+                    .find(|e| e.ip == peer_ip)
+                    .unwrap()
+                    .verified
+            );
+            assert!(cache.conflict_verify.iter().all(Option::is_none));
         });
     }
 }
