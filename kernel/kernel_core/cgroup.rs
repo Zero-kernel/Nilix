@@ -2079,6 +2079,8 @@ impl CpuQuotaInner {
         if !self.throttled_in_period {
             self.throttled_in_period = true;
             self.nr_throttled = self.nr_throttled.saturating_add(1);
+        }
+        if self.throttled_start_ns == 0 {
             self.throttled_start_ns = now_ns;
         }
     }
@@ -2144,7 +2146,10 @@ impl CpuQuotaState {
             let now_ns = crate::get_ticks().saturating_mul(1_000_000);
             inner.deleted = true;
             inner.configured_max_ns = None;
-            inner.period_started = false;
+            if inner.period_started {
+                inner.nr_periods = inner.nr_periods.saturating_add(1);
+                inner.period_started = false;
+            }
             inner.period_start_ns = 0;
             inner.period_usage_ns = 0;
             inner.finalize_throttle_segment(now_ns);
@@ -2184,7 +2189,10 @@ impl CpuQuotaState {
             inner.configured_period_ns = new_period_ns;
             if max_us == u64::MAX {
                 inner.configured_max_ns = None;
-                inner.period_started = false;
+                if inner.period_started {
+                    inner.nr_periods = inner.nr_periods.saturating_add(1);
+                    inner.period_started = false;
+                }
                 inner.period_start_ns = 0;
                 inner.period_usage_ns = 0;
                 let was_throttled = inner.throttled_until_ns != 0;
