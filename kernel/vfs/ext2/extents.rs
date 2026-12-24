@@ -13,6 +13,8 @@ pub(super) const EXT4_EXT_MAX_WRITTEN_LEN: u16 = 32_768;
 pub(super) const EXT4_EXT_ROOT_MAX_ENTRIES: u16 = 4;
 const EXT4_EXT_HEADER_SIZE: usize = 12;
 const EXT4_EXT_ENTRY_SIZE: usize = 12;
+/// Bound the data we might need to initialize in place if the leaf is full.
+const PREALLOC_RUN_BLOCKS: u16 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Ext4ExtentHeader {
@@ -437,24 +439,31 @@ fn shift_entries_left(buf: &mut [u8], entries: usize, pos: usize, shift: usize) 
     buf[tail_start..tail_end].fill(0);
 }
 
-/// Try inserting a single written block `(logical, phys)` into a leaf buffer
-/// with coalescing (right-extend, left-extend, and double-merge).
+/// Coalesce adjacent blocks with matching initialization state. Keep unwritten
+/// runs small enough for bounded in-place conversion on a full filesystem.
 /// Returns `Ok(true)` if inserted/coalesced, `Ok(false)` if the leaf is full
 /// and needs a grow/split first.
-fn try_insert_written_in_leaf(
+fn try_insert_block_in_leaf(
     buf: &mut [u8],
     hdr: &mut Ext4ExtentHeader,
     logical: u32,
     phys: u32,
+    unwritten: bool,
 ) -> Result<bool, FsError> {
     let n = usize::from(hdr.entries);
     let pos = leaf_insert_pos(buf, hdr.entries, logical)?;
 
+    let max_len = if unwritten {
+        PREALLOC_RUN_BLOCKS
+    } else {
+        EXT4_EXT_MAX_WRITTEN_LEN
+    };
+
     // Check right-extension of predecessor (`pos - 1`).
     let can_merge_left = if pos > 0 {
         let left = decode_extent(buf, pos - 1)?;
-        !left.is_unwritten()
-            && left.len() < EXT4_EXT_MAX_WRITTEN_LEN
+        left.is_unwritten() == unwritten
+            && left.len() < max_len
             && left.logical_end()? == u64::from(logical)
             && u64::from(left.physical()?) + u64::from(left.len()) == u64::from(phys)
     } else {
@@ -464,8 +473,8 @@ fn try_insert_written_in_leaf(
     // Check left-extension of successor (`pos`).
     let can_merge_right = if pos < n {
         let right = decode_extent(buf, pos)?;
-        !right.is_unwritten()
-            && right.len() < EXT4_EXT_MAX_WRITTEN_LEN
+        right.is_unwritten() == unwritten
+            && right.len() < max_len
             && u64::from(logical) + 1 == u64::from(right.logical)
             && u64::from(phys) + 1 == u64::from(right.physical()?)
     } else {
@@ -477,8 +486,8 @@ fn try_insert_written_in_leaf(
         if can_merge_right {
             let right = decode_extent(buf, pos)?;
             let combined = u32::from(left.len()) + 1 + u32::from(right.len());
-            if combined <= u32::from(EXT4_EXT_MAX_WRITTEN_LEN) {
-                left.raw_len = combined as u16;
+            if combined <= u32::from(max_len) {
+                left.raw_len += 1 + right.len();
                 encode_extent(buf, pos - 1, left);
                 shift_entries_left(buf, n, pos, 1);
                 hdr.entries -= 1;
@@ -504,20 +513,26 @@ fn try_insert_written_in_leaf(
         return Ok(false);
     }
     shift_entries_right(buf, n, pos, 1);
-    encode_extent(buf, pos, Ext4Extent::written(logical, 1, phys));
+    let entry = if unwritten {
+        Ext4Extent::unwritten(logical, 1, phys)?
+    } else {
+        Ext4Extent::written(logical, 1, phys)
+    };
+    encode_extent(buf, pos, entry);
     hdr.entries += 1;
     encode_header(buf, *hdr);
     Ok(true)
 }
 
-/// Convert one logical block inside an existing unwritten extent at `slot`
-/// into a written 1-block extent, splitting into up to 3 extents.
+/// Isolate one block inside an unwritten extent, splitting into up to
+/// three extents. Only a data write converts the middle block to written.
 /// Returns `Ok(true)` on success, `Ok(false)` if the leaf lacks spare slots.
-fn try_convert_unwritten_in_leaf(
+fn try_isolate_unwritten_block(
     buf: &mut [u8],
     hdr: &mut Ext4ExtentHeader,
     slot: usize,
     logical: u32,
+    keep_unwritten: bool,
 ) -> Result<bool, FsError> {
     let ext = decode_extent(buf, slot)?;
     if !ext.is_unwritten() {
@@ -550,16 +565,17 @@ fn try_convert_unwritten_in_leaf(
         );
         write_idx += 1;
     }
-    let written_phys = phys_base.checked_add(rel).ok_or(FsError::Invalid)?;
-    encode_extent(
-        buf,
-        write_idx,
-        Ext4Extent::written(logical, 1, written_phys),
-    );
+    let phys = phys_base.checked_add(rel).ok_or(FsError::Invalid)?;
+    let middle = if keep_unwritten {
+        Ext4Extent::unwritten(logical, 1, phys)?
+    } else {
+        Ext4Extent::written(logical, 1, phys)
+    };
+    encode_extent(buf, write_idx, middle);
     write_idx += 1;
     if suffix_len > 0 {
         let suffix_logical = logical.checked_add(1).ok_or(FsError::Invalid)?;
-        let suffix_phys = written_phys.checked_add(1).ok_or(FsError::Invalid)?;
+        let suffix_phys = phys.checked_add(1).ok_or(FsError::Invalid)?;
         encode_extent(
             buf,
             write_idx,
@@ -578,6 +594,120 @@ struct ExtentPathLevel {
     block: Option<u32>,
     /// Index chosen at this level (for internal nodes).
     idx_pos: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ExtentWrite<'a> {
+    pub(super) cursor: u64,
+    pub(super) offset_in_block: usize,
+    pub(super) chunk: &'a [u8],
+    pub(super) published_size: u64,
+    pub(super) preserve_mapped_cache: bool,
+    pub(super) expected_dirty_gen: Option<u64>,
+}
+
+/// Lower bound for sequential allocation in an empty tree. A right-edge
+/// split leaves half the full leaf behind. Fragmentation may need more.
+fn preallocation_leaves(blocks: u64, block_size: usize) -> Result<usize, FsError> {
+    let runs = blocks.div_ceil(u64::from(PREALLOC_RUN_BLOCKS));
+    if runs <= u64::from(EXT4_EXT_ROOT_MAX_ENTRIES) {
+        return Ok(0);
+    }
+    let slots = u64::from(max_entries_for_len(block_size));
+    if slots < 2 {
+        return Err(FsError::Invalid);
+    }
+    let leaves = 1 + runs.saturating_sub(slots).div_ceil(slots / 2);
+    if leaves > u64::from(EXT4_EXT_ROOT_MAX_ENTRIES) {
+        return Err(FsError::OpNotSupp);
+    }
+    Ok(leaves as usize)
+}
+
+impl Ext2Inode {
+    pub(super) fn preallocate_extents(
+        &self,
+        fs: &Ext2Fs,
+        offset: u64,
+        end: u64,
+        keep_size: bool,
+    ) -> Result<(), FsError> {
+        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
+        let _writer = self.write_lock.lock();
+        self.flush_dirty_holding_write_lock_with_scratch(fs, &mut scratch, None, None)?;
+        let mut raw = self.raw.write();
+        if raw.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0 {
+            return Err(FsError::PermDenied);
+        }
+        if raw.flags & EXT4_EXTENTS_FL == 0 || raw.flags & EXT2_UNSUPPORTED_WRITE_LAYOUT_FL != 0 {
+            return Err(FsError::OpNotSupp);
+        }
+        let bs = u64::from(fs.block_size);
+        let mut logical = offset / bs;
+        let limit = end.div_ceil(bs);
+        if limit > u64::from(u32::MAX) + 1 {
+            return Err(FsError::OpNotSupp);
+        }
+        if raw.blocks_lo == 0 {
+            let blocks = limit - logical;
+            let leaves = preallocation_leaves(blocks, fs.block_size as usize)?;
+            let _meta = fs.meta_lock.lock();
+            fs.check_mapping_budget(leaves)?;
+            fs.check_allocation_budget(
+                u32::try_from(blocks + leaves as u64).map_err(|_| FsError::NoSpace)?,
+            )?;
+        }
+        let ts = ext2_now_timestamp();
+        let old_size = self.size.load(Ordering::Acquire);
+        // Each allocation is a complete journal transaction. Keep the inode
+        // serialized but release the filesystem gate between transactions.
+        // On error committed blocks remain valid, without extending EOF.
+        while logical < limit {
+            if let Some(pid) = kernel_core::current_pid() {
+                if kernel_core::process::wait_should_abort(pid)
+                    || kernel_core::signal::has_deliverable_signal(pid)
+                {
+                    return Err(FsError::Interrupted);
+                }
+            }
+            let _meta = fs.meta_lock.lock();
+            fs.ensure_io_healthy()?;
+            let target = fs.inode_write_target(self.ino)?;
+            let mut guard = fs.journal.lock();
+            let journal = guard.as_mut().ok_or(FsError::ReadOnly)?;
+            logical = fs.extent_mutate_block_locked(
+                self,
+                &mut raw,
+                journal,
+                target,
+                &mut scratch,
+                u32::try_from(logical).map_err(|_| FsError::Invalid)?,
+                ts,
+                None,
+            )?;
+        }
+        if !keep_size && end > old_size {
+            let _meta = fs.meta_lock.lock();
+            fs.ensure_io_healthy()?;
+            let target = fs.inode_write_target(self.ino)?;
+            let mut guard = fs.journal.lock();
+            let journal = guard.as_mut().ok_or(FsError::ReadOnly)?;
+            let mut slice = ReclaimSlice::new();
+            fs.extent_truncate_locked(
+                self,
+                &mut raw,
+                journal,
+                target,
+                &mut scratch,
+                old_size,
+                old_size,
+                end,
+                ts,
+                &mut slice,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl Ext2Fs {
@@ -1814,29 +1944,21 @@ impl Ext2Fs {
         Ok(())
     }
 
-    /// Ordered-data JBD2-journaled write of one chunk inside `file_block` for
-    /// an `EXT4_EXTENTS_FL` inode.
-    ///
-    /// Handles existing written extents, unwritten-to-written conversion, new
-    /// block allocation with contiguous coalescing, and multi-level tree
-    /// grow/split — all atomically through `commit_metadata_transaction_with_data`.
+    /// Write a chunk or, without data, reserve one unwritten block. Return
+    /// the next logical block, skipping whole written runs on preallocation.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn extent_write_chunk_locked(
+    pub(super) fn extent_mutate_block_locked(
         &self,
         inode: &Ext2Inode,
         raw_guard: &mut Ext2InodeRaw,
         journal: &mut Ext2Journal,
         inode_target: InodeWriteTarget,
         scratch: &mut Ext2MutationScratch,
-        cursor: u64,
         file_block: u32,
-        offset_in_block: usize,
-        chunk: &[u8],
-        published_size: u64,
         ts: u32,
-        preserve_mapped_cache: bool,
-        expected_dirty_gen: Option<u64>,
-    ) -> Result<(), FsError> {
+        write: Option<ExtentWrite<'_>>,
+    ) -> Result<u64, FsError> {
+        let next_block = u64::from(file_block) + 1;
         let block_size = self.block_size as usize;
 
         if journal.pending_txs > 0 {
@@ -1881,13 +2003,24 @@ impl Ext2Fs {
                 (found, hint)
             };
 
-            if let Some((slot, ext)) = existing_slot {
+            let (tx, mut next_raw, phys) = if let Some((slot, ext)) = existing_slot {
+                if write.is_none() {
+                    return ext.logical_end();
+                }
                 let phys = ext
                     .physical()?
                     .checked_add(file_block - ext.logical)
                     .ok_or(FsError::Invalid)?;
 
                 if !ext.is_unwritten() {
+                    let ExtentWrite {
+                        cursor,
+                        offset_in_block,
+                        chunk,
+                        published_size,
+                        preserve_mapped_cache,
+                        expected_dirty_gen,
+                    } = write.ok_or(FsError::Invalid)?;
                     // Existing written extent: prepare full block payload and commit
                     // ordered data + inode size/mtime atomically through JBD2.
                     let mut data_buf = Ext2BlockBuf::try_new_zeroed(block_size)?;
@@ -1908,7 +2041,7 @@ impl Ext2Fs {
                         tx.commit_with_inode(
                             self,
                             journal,
-                            inode.ino as u32,
+                            inode.ino,
                             inode_target,
                             raw_guard,
                             &next_raw,
@@ -1927,22 +2060,39 @@ impl Ext2Fs {
                         super::DirtyPublishMode::ClearIfGen(expected_dirty_gen),
                         !preserve_mapped_cache,
                     );
-                    return Ok(());
+                    return Ok(next_block);
                 }
 
                 // Existing unwritten extent: check if leaf has space to split before writing.
+                let extra = usize::from(file_block > ext.logical)
+                    + usize::from(next_block < ext.logical_end()?);
                 let needs_split = if let Some(lb) = leaf_block {
                     self.read_physical_block(lb, scratch.block_mut())?;
                     let hdr = decode_header(scratch.block())?;
-                    usize::from(hdr.entries) + 2 > usize::from(hdr.max)
+                    usize::from(hdr.entries) + extra > usize::from(hdr.max)
                 } else {
                     let root = root_bytes(raw_guard);
                     let hdr = decode_header(&root)?;
-                    usize::from(hdr.entries) + 2 > usize::from(hdr.max)
+                    usize::from(hdr.entries) + extra > usize::from(hdr.max)
                 };
-                if needs_split {
+                let initialize_run =
+                    needs_split && write.is_some() && ext.len() <= PREALLOC_RUN_BLOCKS;
+                if initialize_run {
+                    // No spare leaf slots are required to change the whole
+                    // run to written. Make every other block durably zero
+                    // before the transaction publishes the caller's data.
+                    let base = ext.physical()?;
+                    scratch.block_mut().fill(0);
+                    for offset in 0..u32::from(ext.len()) {
+                        let block = base.checked_add(offset).ok_or(FsError::Invalid)?;
+                        if block != phys {
+                            self.write_block(block, scratch.block())?;
+                        }
+                    }
+                    self.flush_device()?;
+                } else if needs_split {
                     self.extent_split_node(
-                        inode.ino as u32,
+                        inode.ino,
                         raw_guard,
                         journal,
                         inode_target,
@@ -1953,9 +2103,27 @@ impl Ext2Fs {
                     continue;
                 }
 
-                let mut data_buf = Ext2BlockBuf::try_new_zeroed(block_size)?;
-                data_buf[offset_in_block..offset_in_block + chunk.len()].copy_from_slice(chunk);
-
+                let update_leaf = |buf: &mut [u8]| -> Result<(), FsError> {
+                    if initialize_run {
+                        encode_extent(
+                            buf,
+                            slot,
+                            Ext4Extent::written(ext.logical, ext.len(), ext.physical()?),
+                        );
+                    } else {
+                        let mut hdr = decode_header(buf)?;
+                        if !try_isolate_unwritten_block(
+                            buf,
+                            &mut hdr,
+                            slot,
+                            file_block,
+                            write.is_none(),
+                        )? {
+                            return Err(FsError::Invalid);
+                        }
+                    }
+                    Ok(())
+                };
                 let mut tx = ExtentTxBuilder::try_new(block_size)?;
                 let mut next_raw = *raw_guard;
                 if let Some(lb) = leaf_block {
@@ -1963,137 +2131,123 @@ impl Ext2Fs {
                     self.read_physical_block(lb, &mut leaf_pre)?;
                     let mut leaf_post = Ext2BlockBuf::try_new_zeroed(block_size)?;
                     leaf_post.copy_from_slice(&leaf_pre);
-                    let mut hdr = decode_header(&leaf_post)?;
-                    let ok =
-                        try_convert_unwritten_in_leaf(&mut leaf_post, &mut hdr, slot, file_block)?;
-                    if !ok {
-                        return Err(FsError::Invalid);
-                    }
+                    update_leaf(&mut leaf_post)?;
                     tx.stage_home(lb, &leaf_pre, &leaf_post)?;
                 } else {
                     let mut root = root_bytes(&next_raw);
-                    let mut hdr = decode_header(&root)?;
-                    let ok = try_convert_unwritten_in_leaf(&mut root, &mut hdr, slot, file_block)?;
-                    if !ok {
-                        return Err(FsError::Invalid);
-                    }
+                    update_leaf(&mut root)?;
                     write_root_bytes(&mut next_raw, &root);
                 }
 
-                next_raw.size_lo = published_size as u32;
-                next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
-                next_raw.mtime = ts;
-                next_raw.ctime = ts;
-                tx.commit_with_inode(
-                    self,
-                    journal,
-                    inode.ino as u32,
-                    inode_target,
-                    raw_guard,
-                    &next_raw,
-                    Some((phys, &data_buf)),
-                    scratch,
-                )?;
-                let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
-                inode.size.store(logical_size, Ordering::Release);
-                let _ = inode.publish_cached_write_inner(
-                    cursor,
-                    chunk,
-                    super::DirtyPublishMode::ClearIfGen(expected_dirty_gen),
-                    !preserve_mapped_cache,
-                );
-                return Ok(());
-            }
-
-            // Hole: find a free physical block candidate read-only, probe in-memory
-            // whether it fits/coalesces in the leaf; if full, split/grow atomically
-            // BEFORE allocating the data block.
-            let phys = self.extent_find_free_block_candidate(journal, hint_phys, scratch)?;
-
-            let mut leaf_pre_opt: Option<(u32, Ext2BlockBuf, Ext2BlockBuf)> = None;
-            let mut next_raw = *raw_guard;
-            let mut leaf_min_logical = file_block;
-            let fits = if let Some(lb) = leaf_block {
-                let mut leaf_pre = Ext2BlockBuf::try_new_zeroed(block_size)?;
-                self.read_physical_block(lb, &mut leaf_pre)?;
-                let mut leaf_post = Ext2BlockBuf::try_new_zeroed(block_size)?;
-                leaf_post.copy_from_slice(&leaf_pre);
-                let mut hdr = decode_header(&leaf_post)?;
-                let ok = try_insert_written_in_leaf(&mut leaf_post, &mut hdr, file_block, phys)?;
-                if ok {
-                    leaf_min_logical = decode_extent(&leaf_post, 0)?.logical;
-                    leaf_pre_opt = Some((lb, leaf_pre, leaf_post));
-                }
-                ok
+                (tx, next_raw, phys)
             } else {
-                let mut root = root_bytes(&next_raw);
-                let mut hdr = decode_header(&root)?;
-                let ok = try_insert_written_in_leaf(&mut root, &mut hdr, file_block, phys)?;
-                if ok {
-                    write_root_bytes(&mut next_raw, &root);
+                // Hole: find a free physical block candidate read-only, probe in-memory
+                // whether it fits/coalesces in the leaf; if full, split/grow atomically
+                // BEFORE allocating the data block.
+                let phys = self.extent_find_free_block_candidate(journal, hint_phys, scratch)?;
+
+                let mut leaf_pre_opt: Option<(u32, Ext2BlockBuf, Ext2BlockBuf)> = None;
+                let mut next_raw = *raw_guard;
+                let mut leaf_min_logical = file_block;
+                let fits = if let Some(lb) = leaf_block {
+                    let mut leaf_pre = Ext2BlockBuf::try_new_zeroed(block_size)?;
+                    self.read_physical_block(lb, &mut leaf_pre)?;
+                    let mut leaf_post = Ext2BlockBuf::try_new_zeroed(block_size)?;
+                    leaf_post.copy_from_slice(&leaf_pre);
+                    let mut hdr = decode_header(&leaf_post)?;
+                    let ok = try_insert_block_in_leaf(
+                        &mut leaf_post,
+                        &mut hdr,
+                        file_block,
+                        phys,
+                        write.is_none(),
+                    )?;
+                    if ok {
+                        leaf_min_logical = decode_extent(&leaf_post, 0)?.logical;
+                        leaf_pre_opt = Some((lb, leaf_pre, leaf_post));
+                    }
+                    ok
+                } else {
+                    let mut root = root_bytes(&next_raw);
+                    let mut hdr = decode_header(&root)?;
+                    let ok = try_insert_block_in_leaf(
+                        &mut root,
+                        &mut hdr,
+                        file_block,
+                        phys,
+                        write.is_none(),
+                    )?;
+                    if ok {
+                        write_root_bytes(&mut next_raw, &root);
+                    }
+                    ok
+                };
+
+                if !fits {
+                    self.extent_split_node(
+                        inode.ino,
+                        raw_guard,
+                        journal,
+                        inode_target,
+                        &path[..path_len],
+                        path_len - 1,
+                        scratch,
+                    )?;
+                    continue;
                 }
-                ok
+
+                let mut tx = ExtentTxBuilder::try_new(block_size)?;
+                tx.stage_block_alloc(self, journal, phys, scratch)?;
+                if let Some((lb, leaf_pre, leaf_post)) = leaf_pre_opt {
+                    tx.stage_home(lb, &leaf_pre, &leaf_post)?;
+                    self.stage_fixup_min_logical(
+                        &mut tx,
+                        &mut next_raw,
+                        &path[..path_len],
+                        leaf_min_logical,
+                        scratch,
+                    )?;
+                }
+
+                let units = inode_block_units(&next_raw, self.block_size);
+                next_raw.blocks_lo = next_raw
+                    .blocks_lo
+                    .checked_add(units)
+                    .ok_or(FsError::Invalid)?;
+                (tx, next_raw, phys)
             };
-
-            if !fits {
-                self.extent_split_node(
-                    inode.ino as u32,
-                    raw_guard,
-                    journal,
-                    inode_target,
-                    &path[..path_len],
-                    path_len - 1,
-                    scratch,
-                )?;
-                continue;
-            }
-
-            let mut data_buf = Ext2BlockBuf::try_new_zeroed(block_size)?;
-            data_buf[offset_in_block..offset_in_block + chunk.len()].copy_from_slice(chunk);
-
-            let mut tx = ExtentTxBuilder::try_new(block_size)?;
-            tx.stage_block_alloc(self, journal, phys, scratch)?;
-            if let Some((lb, leaf_pre, leaf_post)) = leaf_pre_opt {
-                tx.stage_home(lb, &leaf_pre, &leaf_post)?;
-                self.stage_fixup_min_logical(
-                    &mut tx,
-                    &mut next_raw,
-                    &path[..path_len],
-                    leaf_min_logical,
-                    scratch,
-                )?;
-            }
-
-            let units = inode_block_units(&next_raw, self.block_size);
-            next_raw.blocks_lo = next_raw
-                .blocks_lo
-                .checked_add(units)
-                .ok_or(FsError::Invalid)?;
-            next_raw.size_lo = published_size as u32;
-            next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
+            let data_buf = if let Some(w) = write {
+                let mut buf = Ext2BlockBuf::try_new_zeroed(block_size)?;
+                buf[w.offset_in_block..w.offset_in_block + w.chunk.len()].copy_from_slice(w.chunk);
+                next_raw.size_lo = w.published_size as u32;
+                next_raw.size_high_or_dir_acl = (w.published_size >> 32) as u32;
+                Some(buf)
+            } else {
+                None
+            };
             next_raw.mtime = ts;
             next_raw.ctime = ts;
-
             tx.commit_with_inode(
                 self,
                 journal,
-                inode.ino as u32,
+                inode.ino,
                 inode_target,
                 raw_guard,
                 &next_raw,
-                Some((phys, &data_buf)),
+                data_buf.as_ref().map(|buf| (phys, &buf[..])),
                 scratch,
             )?;
-
-            let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
-            inode.size.store(logical_size, Ordering::Release);
-            let _ = inode.publish_cached_write_inner(
-                cursor,
-                chunk,
-                super::DirtyPublishMode::ClearIfGen(expected_dirty_gen),
-                !preserve_mapped_cache,
-            );
-            return Ok(());
+            if let Some(w) = write {
+                let logical_size = inode.size.load(Ordering::Acquire).max(w.published_size);
+                inode.size.store(logical_size, Ordering::Release);
+                let _ = inode.publish_cached_write_inner(
+                    w.cursor,
+                    w.chunk,
+                    super::DirtyPublishMode::ClearIfGen(w.expected_dirty_gen),
+                    !w.preserve_mapped_cache,
+                );
+            }
+            return Ok(next_block);
         }
 
         Err(FsError::NoSpace)
@@ -3455,14 +3609,14 @@ mod tests {
 
         // Insert block 0 -> phys 10, then block 1 -> phys 11 (right-extend),
         // then block 3 -> phys 13, then block 2 -> phys 12 (double-merge!).
-        assert!(try_insert_written_in_leaf(&mut buf, &mut hdr, 0, 10).unwrap());
-        assert!(try_insert_written_in_leaf(&mut buf, &mut hdr, 1, 11).unwrap());
+        assert!(try_insert_block_in_leaf(&mut buf, &mut hdr, 0, 10, false).unwrap());
+        assert!(try_insert_block_in_leaf(&mut buf, &mut hdr, 1, 11, false).unwrap());
         assert_eq!(hdr.entries, 1);
         assert_eq!(decode_extent(&buf, 0).unwrap().len(), 2);
 
-        assert!(try_insert_written_in_leaf(&mut buf, &mut hdr, 3, 13).unwrap());
+        assert!(try_insert_block_in_leaf(&mut buf, &mut hdr, 3, 13, false).unwrap());
         assert_eq!(hdr.entries, 2);
-        assert!(try_insert_written_in_leaf(&mut buf, &mut hdr, 2, 12).unwrap());
+        assert!(try_insert_block_in_leaf(&mut buf, &mut hdr, 2, 12, false).unwrap());
         assert_eq!(hdr.entries, 1);
         let merged = decode_extent(&buf, 0).unwrap();
         assert_eq!(merged.logical, 0);
@@ -3473,7 +3627,7 @@ mod tests {
         encode_extent(&mut buf, 1, Ext4Extent::unwritten(10, 5, 50).unwrap());
         hdr.entries = 2;
         encode_header(&mut buf, hdr);
-        assert!(try_convert_unwritten_in_leaf(&mut buf, &mut hdr, 1, 12).unwrap());
+        assert!(try_isolate_unwritten_block(&mut buf, &mut hdr, 1, 12, false).unwrap());
         assert_eq!(hdr.entries, 4);
         let p0 = decode_extent(&buf, 1).unwrap();
         let p1 = decode_extent(&buf, 2).unwrap();
@@ -3664,6 +3818,206 @@ mod tests {
         assert_eq!(byte, [0x44]);
         seed.truncate(0).unwrap();
         assert_eq!(recovered.statfs().unwrap().f_bfree, free + 4096);
+    }
+
+    #[test]
+    fn ext4_extent_preallocation_bounds_runs_without_exhausting_leaf_slots() {
+        let mut leaf = [0u8; 4096];
+        let mut hdr = Ext4ExtentHeader {
+            magic: EXT4_EXT_MAGIC,
+            entries: 0,
+            max: max_entries_for_len(leaf.len()),
+            depth: 0,
+            generation: 0,
+        };
+        encode_header(&mut leaf, hdr);
+        assert_eq!(preallocation_leaves(128, 4096), Ok(0));
+        assert_eq!(preallocation_leaves(129, 4096), Ok(1));
+        assert_eq!(preallocation_leaves(340 * 32 + 1, 4096), Ok(2));
+        assert_eq!(preallocation_leaves(850 * 32, 4096), Ok(4));
+        assert_eq!(
+            preallocation_leaves(850 * 32 + 1, 4096),
+            Err(FsError::OpNotSupp)
+        );
+        // Fill a 4 MiB region. Bridge a gap first to exercise both neighbors.
+        for logical in [0, 2, 1].into_iter().chain(3..1024) {
+            assert!(
+                try_insert_block_in_leaf(&mut leaf, &mut hdr, logical, 100 + logical, true)
+                    .unwrap()
+            );
+        }
+        assert_eq!(hdr.entries, 32);
+        for i in 0..usize::from(hdr.entries) {
+            let ext = decode_extent(&leaf, i).unwrap();
+            assert!(ext.is_unwritten());
+            assert_eq!(ext.len(), PREALLOC_RUN_BLOCKS);
+            assert_eq!(ext.logical, i as u32 * u32::from(PREALLOC_RUN_BLOCKS));
+            assert_eq!(ext.physical().unwrap(), 100 + ext.logical);
+        }
+    }
+
+    #[test]
+    fn ext4_extent_fallocate_survives_remount_and_full_disk() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut image = build_ext4_test_image();
+        // The free data area after the 16-block journal contains old bytes.
+        image[28 * PAGE_SIZE..].fill(0xa5);
+        let mut dev = MemBlockDev::new(image);
+        dev.coalesce = true;
+        let dev = Arc::try_new(dev).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let root = fs.root_inode();
+        let file = fs
+            .create(
+                &root,
+                "kept",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap();
+        let filler = fs
+            .create(
+                &root,
+                "other",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap();
+        let free = fs.statfs().unwrap().f_bfree;
+        let len = 4 * PAGE_SIZE as u64;
+        assert_eq!(file.fallocate(1, 0, 1 << 30), Err(FsError::OpNotSupp));
+        assert_eq!(
+            file.fallocate(0, 0, (free + 1) * PAGE_SIZE as u64),
+            Err(FsError::NoSpace)
+        );
+        assert_eq!(fs.statfs().unwrap().f_bfree, free);
+        file.fallocate(1, 1, len - 1).unwrap();
+        for i in [6, 8, 10] {
+            file.fallocate(1, i * PAGE_SIZE as u64, 1).unwrap();
+        }
+        assert_eq!(file.stat().unwrap().size, 0);
+        assert_eq!(fs.statfs().unwrap().f_bfree, free - 7);
+        // All four inline slots are occupied. No metadata or data block
+        // remains available for the first write after remount.
+        for i in 0..free - 7 {
+            assert_eq!(
+                filler.write_at(i * PAGE_SIZE as u64, &[0x5a; PAGE_SIZE]),
+                Ok(PAGE_SIZE)
+            );
+        }
+        assert_eq!(fs.statfs().unwrap().f_bfree, 0);
+        fs.sync().unwrap();
+        drop((file, filler, root, fs));
+        let fs = Ext2Fs::mount(dev).unwrap();
+        let file = fs.lookup(&fs.root_inode(), "kept").unwrap();
+        assert_eq!(file.stat().unwrap().size, 0);
+        assert_eq!(
+            file.write_buffered_at(2 * PAGE_SIZE as u64 + 1, b"x"),
+            Ok(1)
+        );
+        file.fallocate(0, 0, len).unwrap();
+        assert_eq!(file.stat().unwrap().size, len);
+        let mut buf = [0xff; PAGE_SIZE];
+        assert_eq!(file.read_at(0, &mut buf), Ok(PAGE_SIZE));
+        assert_eq!(buf, [0; PAGE_SIZE]);
+        assert_eq!(file.read_at(2 * PAGE_SIZE as u64, &mut buf), Ok(PAGE_SIZE));
+        assert_eq!(&buf[..3], b"\0x\0");
+        assert_eq!(file.write_buffered_at(0, b"a"), Ok(1));
+        assert_eq!(file.write_buffered_at(1, b"b"), Ok(1));
+        assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 1);
+        assert_eq!(
+            file.write_buffered_at(len, &[1; PAGE_SIZE]),
+            Err(FsError::NoSpace)
+        );
+        assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 0);
+        assert!(fs.dirty_inodes.lock().is_empty());
+        assert_eq!(file.fallocate(0, len, 1), Err(FsError::NoSpace));
+        assert_eq!(file.stat().unwrap().size, len);
+        assert_eq!(file.read_at(0, &mut buf[..2]), Ok(2));
+        assert_eq!(&buf[..2], b"ab");
+        file.truncate(0).unwrap();
+        assert_eq!(fs.statfs().unwrap().f_bfree, 7);
+    }
+
+    #[test]
+    fn ext4_extent_fallocate_preserves_existing_data_and_releases_split_leaf() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(MemBlockDev::new(build_ext4_test_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let file = fs.lookup(&fs.root_inode(), "seed.bin").unwrap();
+        let len = 10 * PAGE_SIZE as u64;
+        let free = fs.statfs().unwrap().f_bfree;
+        for i in [2, 4, 6, 8] {
+            file.fallocate(1, i * PAGE_SIZE as u64, 1).unwrap();
+        }
+        file.fallocate(0, 0, len).unwrap();
+        file.fallocate(1, 0, len).unwrap();
+        assert_eq!(file.stat().unwrap().size, len);
+        assert_eq!(fs.statfs().unwrap().f_bfree, free - 10);
+        let mut buf = [0; 16];
+        assert_eq!(file.read_at(0, &mut buf), Ok(16));
+        assert_eq!(&buf, b"EXT4-SEED-OKAY!!");
+        assert_eq!(file.write_at(len - 1, b"y"), Ok(1));
+        fs.sync().unwrap();
+        drop((file, fs));
+        let fs = Ext2Fs::mount(dev).unwrap();
+        let file = fs.lookup(&fs.root_inode(), "seed.bin").unwrap();
+        assert_eq!(file.read_at(len - 2, &mut buf[..2]), Ok(2));
+        assert_eq!(&buf[..2], b"\0y");
+        file.truncate(0).unwrap();
+        assert_eq!(fs.statfs().unwrap().f_bfree, free + 1);
+
+        // KEEP_SIZE blocks allocated beyond EOF must be reclaimable by PUNCH_HOLE.
+        let base_free = fs.statfs().unwrap().f_bfree;
+        file.fallocate(1, 0, 2 * PAGE_SIZE as u64).unwrap();
+        assert_eq!(file.stat().unwrap().size, 0);
+        assert_eq!(fs.statfs().unwrap().f_bfree, base_free - 2);
+        file.fallocate(3, 0, PAGE_SIZE as u64).unwrap();
+        assert_eq!(file.stat().unwrap().size, 0);
+        assert_eq!(fs.statfs().unwrap().f_bfree, base_free - 1);
+        file.fallocate(3, PAGE_SIZE as u64, PAGE_SIZE as u64)
+            .unwrap();
+        assert_eq!(fs.statfs().unwrap().f_bfree, base_free);
+
+        // Preallocating over an existing long (>32 blocks) unwritten extent must
+        // skip it intact rather than splitting it block-by-block.
+        let long_len: u16 = PREALLOC_RUN_BLOCKS + 2;
+        {
+            let ext2_inode = file.as_any().downcast_ref::<Ext2Inode>().unwrap();
+            let mut raw = ext2_inode.raw.write();
+            let mut root = root_bytes(&raw);
+            let mut hdr = decode_header(&root).unwrap();
+            hdr.entries = 1;
+            hdr.depth = 0;
+            encode_header(&mut root, hdr);
+            encode_extent(
+                &mut root,
+                0,
+                Ext4Extent::unwritten(0, long_len, 28).unwrap(),
+            );
+            write_root_bytes(&mut raw, &root);
+            raw.blocks_lo = u32::from(long_len) * (fs.block_size / 512);
+        }
+        file.fallocate(1, 0, u64::from(long_len) * PAGE_SIZE as u64)
+            .unwrap();
+        {
+            let ext2_inode = file.as_any().downcast_ref::<Ext2Inode>().unwrap();
+            let mut raw = ext2_inode.raw.write();
+            let mut root = root_bytes(&raw);
+            let mut hdr = decode_header(&root).unwrap();
+            assert_eq!(hdr.depth, 0);
+            assert_eq!(hdr.entries, 1);
+            let ext = decode_extent(&root, 0).unwrap();
+            assert!(ext.is_unwritten());
+            assert_eq!(ext.len(), long_len);
+            // Restore empty inline root so teardown matches the synthetic disk image.
+            hdr.entries = 0;
+            encode_header(&mut root, hdr);
+            write_root_bytes(&mut raw, &root);
+            raw.blocks_lo = 0;
+        }
     }
 
     #[test]
