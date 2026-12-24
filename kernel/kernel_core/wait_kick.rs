@@ -1802,6 +1802,7 @@ mod tests {
     #[test]
     fn wait_kick_syscall_return_flushes() {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         register_cpu_kick(record_kick);
         KICKED.store(0, Ordering::SeqCst);
         kicks().mark_halted(44);
@@ -2593,7 +2594,20 @@ mod tests {
         // the flag in between, but a defect here arms it in every attempt.
         crate::retry_hosted_contention(|| (armed_by_kick(None) == Some(false)).then_some(()));
 
-        // Publishing the local CPU bit MUST arm local need_resched.
+        // Publishing ONLY the local CPU bit MUST arm local need_resched
+        // (regression check when no remote CPUs are targeted).
+        assert!(crate::retry_hosted_contention(|| {
+            let _ = KICKS.take_published(this);
+            need_resched.store(false, Ordering::SeqCst);
+            KICKS.publish(this, this);
+            let sent = kick_published()?;
+            // `sent == 0` proves our local-only bit was consumed without
+            // falling back to an empty-mask broadcast (`!bit(this)`) and
+            // without a concurrent remote bit published by another test.
+            (sent == 0).then(|| need_resched.load(Ordering::SeqCst))
+        }));
+
+        // Publishing the local CPU bit alongside a remote CPU MUST also arm local need_resched.
         assert!(crate::retry_hosted_contention(|| armed_by_kick(Some(this))));
         need_resched.store(false, Ordering::SeqCst);
     }
