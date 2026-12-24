@@ -2295,7 +2295,8 @@ fn drain_expired_timeouts_full(
             waits.lock()
         };
         if let Some(last_tick) = last_drained_tick {
-            if last_tick.load(Ordering::Acquire) == now_ticks {
+            let prev = last_tick.load(Ordering::Acquire);
+            if prev != u64::MAX && now_ticks <= prev {
                 return false;
             }
             last_tick.store(now_ticks, Ordering::Release);
@@ -2390,7 +2391,8 @@ fn drain_expired_timeouts_full(
 }
 
 fn process_waitqueue_shard_timeouts(shard: &TimedWaiterShard, now_ticks: u64, try_lock_only: bool) {
-    if shard.last_drained_tick.load(Ordering::Acquire) == now_ticks {
+    let prev_tick = shard.last_drained_tick.load(Ordering::Acquire);
+    if prev_tick != u64::MAX && now_ticks <= prev_tick {
         return;
     }
     let Some(_drain_guard) = ShardDrainGuard::try_claim(&shard.draining) else {
@@ -3329,6 +3331,41 @@ mod rwsem_tests {
         assert!(
             woke_root,
             "new uncontended root must wake immediately after contended root cancellation"
+        );
+
+        // An out-of-order delayed drain for an older tick (199 after 200) must
+        // be skipped without overwriting `last_drained_tick`, so a repeat drain
+        // at tick 200 is still deduplicated.
+        let mut stale_called = false;
+        drain_expired_timeouts_full(
+            &mix_waits,
+            &mix_cursor,
+            None,
+            Some(&mix_root),
+            Some(&mix_tick),
+            199,
+            false,
+            |_| {
+                stale_called = true;
+                true
+            },
+        );
+        drain_expired_timeouts_full(
+            &mix_waits,
+            &mix_cursor,
+            None,
+            Some(&mix_root),
+            Some(&mix_tick),
+            200,
+            false,
+            |_| {
+                stale_called = true;
+                true
+            },
+        );
+        assert!(
+            !stale_called,
+            "older or repeated ticks must never regress last_drained_tick or drain twice"
         );
     }
 
