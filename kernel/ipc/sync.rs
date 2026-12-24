@@ -645,6 +645,13 @@ pub struct WaitQueue {
     /// drop after `queued_len` is published, so wakers can safely skip the lock
     /// when `queued_len == 0 && arming == 0` after a `SeqCst` fence.
     arming: AtomicUsize,
+    /// Hosted unit-test virtual-waiter mode: when enabled, `wake_one_locked`
+    /// and `wake_all_locked` pop queued virtual waiter PIDs without requiring
+    /// bare-metal `PROCESS_TABLE` PCBs and record woken PIDs for assertions.
+    #[cfg(test)]
+    test_virtual_waiters: AtomicBool,
+    #[cfg(test)]
+    test_woken_pids: Mutex<alloc::vec::Vec<ProcessId>>,
 }
 
 struct ArmingGuard<'a>(&'a AtomicUsize);
@@ -673,6 +680,10 @@ impl WaitQueue {
             wait_generation: AtomicU64::new(0),
             queued_len: AtomicUsize::new(0),
             arming: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_virtual_waiters: AtomicBool::new(false),
+            #[cfg(test)]
+            test_woken_pids: Mutex::new(alloc::vec::Vec::new()),
         }
     }
 
@@ -704,6 +715,10 @@ impl WaitQueue {
             wait_generation: AtomicU64::new(0),
             queued_len: AtomicUsize::new(0),
             arming: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_virtual_waiters: AtomicBool::new(false),
+            #[cfg(test)]
+            test_woken_pids: Mutex::new(alloc::vec::Vec::new()),
         })
     }
 
@@ -1414,6 +1429,11 @@ impl WaitQueue {
         let mut waiters = self.waiters.lock();
         while let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
             self.queued_len.store(waiters.len(), Ordering::Release);
+            #[cfg(test)]
+            if self.test_virtual_waiters.load(Ordering::Acquire) {
+                self.test_woken_pids.lock().push(pid);
+                return Some((pid, entry_gen));
+            }
             if let Some(proc_arc) = process::get_process(pid) {
                 let mut proc = proc_arc.lock();
                 if proc.state != ProcessState::Blocked {
@@ -1460,6 +1480,12 @@ impl WaitQueue {
         let mut woken = 0usize;
 
         while let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
+            #[cfg(test)]
+            if self.test_virtual_waiters.load(Ordering::Acquire) {
+                self.test_woken_pids.lock().push(pid);
+                woken += 1;
+                continue;
+            }
             // No PID-only timer cancel here.
             // process-generation identity gate (same as wake_one).
             if let Some(proc_arc) = process::get_process(pid) {
@@ -1844,6 +1870,56 @@ impl WaitQueue {
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.wake_all();
+    }
+
+    /// Hosted unit-test helper: enable virtual-waiter mode so `wake_one` /
+    /// `wake_all` pop queued PIDs and record wakeups without requiring live
+    /// bare-metal `PROCESS_TABLE` entries.
+    #[cfg(test)]
+    pub(crate) fn enable_virtual_waiters_for_test(&self) {
+        self.test_virtual_waiters.store(true, Ordering::Release);
+    }
+
+    /// Hosted unit-test helper: enqueue a virtual waiter PID into this queue.
+    #[cfg(test)]
+    pub(crate) fn push_virtual_waiter_for_test(&self, pid: ProcessId) {
+        let mut waiters = self.waiters.lock();
+        if waiters.len() == waiters.capacity() {
+            let target = (waiters.capacity() * 2).max(8);
+            let additional = target - waiters.len();
+            waiters
+                .try_reserve_exact(additional)
+                .expect("test virtual waiter capacity");
+        }
+        waiters
+            .push_back_reserved((pid, 1))
+            .expect("reserved virtual waiter slot");
+        self.queued_len.store(waiters.len(), Ordering::Release);
+    }
+
+    /// Hosted unit-test helper: drain all recorded virtual waiter wakeups.
+    #[cfg(test)]
+    pub(crate) fn take_virtual_woken_pids_for_test(&self) -> alloc::vec::Vec<ProcessId> {
+        core::mem::take(&mut *self.test_woken_pids.lock())
+    }
+
+    /// Hosted unit-test helper: inspect current queued waiter count.
+    #[cfg(test)]
+    pub(crate) fn queued_len_for_test(&self) -> usize {
+        self.queued_len.load(Ordering::Acquire)
+    }
+
+    /// Hosted unit-test helper: clear and release admitted waiter backing.
+    #[cfg(test)]
+    pub(crate) fn clear_virtual_waiters_for_test(&self) {
+        let retired = {
+            let mut waiters = self.waiters.lock();
+            waiters.clear_retaining_capacity();
+            self.queued_len.store(0, Ordering::Release);
+            waiters.take_empty_capacity()
+        };
+        drop(retired);
+        self.test_woken_pids.lock().clear();
     }
 }
 

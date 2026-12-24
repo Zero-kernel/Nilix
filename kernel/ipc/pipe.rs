@@ -538,6 +538,13 @@ pub struct Pipe {
     read_wait: WaitQueue,
     /// 等待写入的进程队列
     write_wait: WaitQueue,
+    /// Monotonic epoch bumped (while holding `self.inner`) whenever free write
+    /// space increases (read commit, backing growth, or `F_SETPIPE_SZ` grow).
+    /// Bounds baton-passing by unsatisfiable atomic (`<= PIPE_BUF`) writers to
+    /// at most once per space-freeing event, preventing ping-pong livelock when
+    /// multiple large atomic writers sleep behind insufficient free space while
+    /// still waking smaller queued writers immediately.
+    write_wake_epoch: AtomicU64,
     /// Allocator token used to reconstruct a raw poll strong owner without
     /// erasing the Arc allocator.
     arc_allocator: PipeArcAllocator,
@@ -827,6 +834,7 @@ fn try_push_recycled_pipe_arc(mut pipe: PipeArc) {
     p.write_status.store(0, Ordering::Relaxed);
     p.readers.store(1, Ordering::Relaxed);
     p.writers.store(1, Ordering::Relaxed);
+    p.write_wake_epoch.store(1, Ordering::Relaxed);
 
     if !try_reserve_pipe_pool_slot() {
         RecycledPipeEntry::Arc(pipe).drop_without_repush();
@@ -970,6 +978,7 @@ impl Pipe {
             writers: AtomicUsize::new(1),
             read_wait: WaitQueue::new(HeapClass::Pipe),
             write_wait: WaitQueue::new(HeapClass::Pipe),
+            write_wake_epoch: AtomicU64::new(1),
             arc_allocator,
         }
     }
@@ -1068,11 +1077,14 @@ impl Pipe {
             }
             self.backing_capacity.store(target, Ordering::Release);
             self.grow_oom_capped.store(false, Ordering::Release);
+            self.bump_write_wake_epoch();
             (old_buf, old_charge)
         };
         drop(old_buf);
         drop(old_charge);
-        self.write_wait.wake_all();
+        if self.write_wait.wake_one().is_some() {
+            kernel_core::flush_wake_kicks_or_preempt();
+        }
         self.notify_wait_key();
         true
     }
@@ -1154,13 +1166,19 @@ impl Pipe {
             self.backing_capacity.store(rounded, Ordering::Release);
             self.capacity.store(rounded, Ordering::Release);
             self.grow_oom_capped.store(false, Ordering::Release);
-            (old_buf, old_charge, rounded > old_cap)
+            let grew = rounded > old_cap;
+            if grew {
+                self.bump_write_wake_epoch();
+            }
+            (old_buf, old_charge, grew)
         };
         // Free old buffer strictly BEFORE releasing its admission charge.
         drop(old_buf);
         drop(old_charge);
         if grew {
-            self.write_wait.wake_all();
+            if self.write_wait.wake_one().is_some() {
+                kernel_core::flush_wake_kicks_or_preempt();
+            }
             kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::Pipe(self.id));
         }
         Ok(rounded)
@@ -1364,14 +1382,22 @@ impl Pipe {
                 if inner.len > 0 && !inner.read_inflight {
                     let count = inner.read(dst);
                     self.readable_len.store(inner.len, Ordering::Release);
+                    if count > 0 {
+                        self.bump_write_wake_epoch();
+                    }
                     let eof_now = inner.len == 0 && self.writers.load(Ordering::Acquire) == 0;
                     drop(inner);
-                    self.write_wait.wake_all();
+                    let mut woke = count > 0 && self.write_wait.wake_one().is_some();
                     self.notify_wait_key();
                     if eof_now {
-                        self.read_wait.wake_all();
+                        if self.read_wait.wake_all() > 0 {
+                            woke = true;
+                        }
                     } else if waited {
                         self.pass_on_read_wake();
+                    }
+                    if woke {
+                        kernel_core::flush_wake_kicks_or_preempt();
                     }
                     return Ok(count);
                 }
@@ -1405,14 +1431,22 @@ impl Pipe {
                 if inner.len > 0 && !inner.read_inflight {
                     let count = inner.read(dst);
                     self.readable_len.store(inner.len, Ordering::Release);
+                    if count > 0 {
+                        self.bump_write_wake_epoch();
+                    }
                     let eof_now = inner.len == 0 && self.writers.load(Ordering::Acquire) == 0;
                     drop(inner);
-                    self.write_wait.wake_all();
+                    let mut woke = count > 0 && self.write_wait.wake_one().is_some();
                     self.notify_wait_key();
                     if eof_now {
-                        self.read_wait.wake_all();
+                        if self.read_wait.wake_all() > 0 {
+                            woke = true;
+                        }
                     } else if waited {
                         self.pass_on_read_wake();
+                    }
+                    if woke {
+                        kernel_core::flush_wake_kicks_or_preempt();
                     }
                     return Ok(count);
                 }
@@ -1547,9 +1581,7 @@ impl Pipe {
     /// one). A reader that leaves bytes behind passes it on, so a reader that
     /// slept behind it, or behind a read transaction, does not wait for the
     /// next write: after a read that waited or held a transaction, and when a
-    /// woken reader returns Interrupted. Writers need no such chain: a read
-    /// wakes all of them (an atomic writer may need more space than one read
-    /// freed, while a smaller writer could proceed).
+    /// woken reader returns Interrupted.
     fn pass_on_read_wake(&self) {
         let (data_left, eof_now) = {
             let inner = self.inner.lock();
@@ -1562,6 +1594,65 @@ impl Pipe {
             self.read_wait.wake_all();
         } else if data_left {
             self.read_wait.wake_one();
+        }
+    }
+
+    /// Advance `write_wake_epoch` while holding `self.inner`. Serialized by the
+    /// `inner` mutex so no atomic RMW is required on the pipe read fast path.
+    /// Skips `0` (the sentinel value used by writers before their first pass).
+    #[inline]
+    fn bump_write_wake_epoch(&self) {
+        let next = self
+            .write_wake_epoch
+            .load(Ordering::Relaxed)
+            .wrapping_add(1);
+        self.write_wake_epoch
+            .store(if next == 0 { 1 } else { next }, Ordering::Release);
+    }
+
+    /// Mirror of `pass_on_read_wake` for blocked writers: pipe reads wake a
+    /// single queued writer (`wake_one`) to avoid O(N) thundering herds. A
+    /// woken writer passes the baton to the next queued writer whenever free
+    /// space remains (after writing, when interrupted/returning early, or when
+    /// an atomic `<= PIPE_BUF` write does not fit in the freed space so a
+    /// smaller queued writer can proceed).
+    fn pass_on_write_wake(&self) {
+        let (space_left, no_readers) = {
+            let inner = self.inner.lock();
+            (inner.space() > 0, self.readers.load(Ordering::Acquire) == 0)
+        };
+        if no_readers {
+            if self.write_wait.wake_all() > 0 {
+                kernel_core::flush_wake_kicks_or_preempt();
+            }
+        } else if space_left && self.write_wait.wake_one().is_some() {
+            kernel_core::flush_wake_kicks_or_preempt();
+        }
+    }
+
+    /// Decide whether a woken atomic (`<= PIPE_BUF`) writer that cannot fit in
+    /// `free_space` should pass the wake baton before re-sleeping.
+    ///
+    /// Each unsatisfiable atomic writer passes at most once per
+    /// `write_wake_epoch`, ensuring a smaller queued writer wakes immediately
+    /// while preventing ping-pong livelock when all queued writers exceed
+    /// `free_space`.
+    #[inline]
+    fn should_pass_atomic_write_wake(
+        &self,
+        waited: bool,
+        free_space: usize,
+        last_passed_epoch: &mut u64,
+    ) -> bool {
+        if !waited || free_space == 0 {
+            return false;
+        }
+        let cur_epoch = self.write_wake_epoch.load(Ordering::Acquire);
+        if *last_passed_epoch != cur_epoch {
+            *last_passed_epoch = cur_epoch;
+            true
+        } else {
+            false
         }
     }
 
@@ -1599,17 +1690,17 @@ impl Pipe {
             Ok(()) => {
                 inner.finish_read_transaction(count, true);
                 self.readable_len.store(inner.len, Ordering::Release);
+                self.bump_write_wake_epoch();
                 let data_left = inner.len > 0 && !inner.read_inflight;
                 let eof_now = inner.len == 0
                     && !inner.read_inflight
                     && self.writers.load(Ordering::Acquire) == 0;
-                let has_write_waiters = self.write_wait.has_waiters();
                 let has_read_waiters = (data_left || eof_now) && self.read_wait.has_waiters();
                 drop(inner);
                 if kernel_core::wait_key::has_active_waiters() {
                     self.notify_wait_key();
                 }
-                let mut woke = has_write_waiters && self.write_wait.wake_all() > 0;
+                let mut woke = self.write_wait.wake_one().is_some();
                 if has_read_waiters {
                     if eof_now {
                         if self.read_wait.wake_all() > 0 {
@@ -1676,16 +1767,14 @@ impl Pipe {
                             inner.finish_read_transaction(count, true);
                             self.readable_len.store(inner.len, Ordering::Release);
                             self.record_reader_cpu();
+                            self.bump_write_wake_epoch();
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             let eof_now = inner.len == 0
                                 && !inner.read_inflight
                                 && self.writers.load(Ordering::Acquire) == 0;
                             drop(inner);
-                            // `notify_wait_key` executes a `SeqCst` epoch bump
-                            // after releasing `inner`, satisfying the Dekker
-                            // barrier for `wake_all_after_seqcst` / `wake_one_after_seqcst`.
                             self.notify_wait_key();
-                            let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
+                            let mut woke = self.write_wait.wake_one().is_some();
                             // Another reader may have slept on the reservation; wake all on
                             // EOF (close_write already fired) or one when unread data remains.
                             if eof_now {
@@ -1754,16 +1843,14 @@ impl Pipe {
                             inner.finish_read_transaction(count, true);
                             self.readable_len.store(inner.len, Ordering::Release);
                             self.record_reader_cpu();
+                            self.bump_write_wake_epoch();
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             let eof_now = inner.len == 0
                                 && !inner.read_inflight
                                 && self.writers.load(Ordering::Acquire) == 0;
                             drop(inner);
-                            // `notify_wait_key` executes a `SeqCst` epoch bump
-                            // after releasing `inner`, satisfying the Dekker
-                            // barrier for `wake_all_after_seqcst` / `wake_one_after_seqcst`.
                             self.notify_wait_key();
-                            let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
+                            let mut woke = self.write_wait.wake_one().is_some();
                             // Another reader may have slept on the reservation; wake all on
                             // EOF (close_write already fired) or one when unread data remains.
                             if eof_now {
@@ -1884,6 +1971,7 @@ impl Pipe {
                                 self.readable_len.store(inner.len, Ordering::Release);
                                 if actual > 0 {
                                     self.clear_grow_oom_cap();
+                                    self.bump_write_wake_epoch();
                                 }
                                 let data_left = inner.len > 0 && !inner.read_inflight;
                                 let eof_now = inner.len == 0
@@ -1893,7 +1981,7 @@ impl Pipe {
                                 // A zero-length commit also releases the read reservation.
                                 self.notify_wait_key();
                                 if actual > 0 {
-                                    let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
+                                    let mut woke = self.write_wait.wake_one().is_some();
                                     if eof_now {
                                         if self.read_wait.wake_all_after_seqcst() > 0 {
                                             woke = true;
@@ -1954,6 +2042,7 @@ impl Pipe {
                             self.readable_len.store(inner.len, Ordering::Release);
                             if actual > 0 {
                                 self.clear_grow_oom_cap();
+                                self.bump_write_wake_epoch();
                             }
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             let eof_now = inner.len == 0
@@ -1963,7 +2052,7 @@ impl Pipe {
                             // A zero-length commit also releases the read reservation.
                             self.notify_wait_key();
                             if actual > 0 {
-                                let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
+                                let mut woke = self.write_wait.wake_one().is_some();
                                 if eof_now {
                                     if self.read_wait.wake_all_after_seqcst() > 0 {
                                         woke = true;
@@ -2041,9 +2130,13 @@ impl Pipe {
         if src.is_empty() {
             return Ok(0);
         }
+        let mut waited = false;
         loop {
             if let Some(pid) = current_pid() {
                 if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
+                    if waited {
+                        self.pass_on_write_wake();
+                    }
                     return Err(PipeError::Interrupted);
                 }
             }
@@ -2056,11 +2149,18 @@ impl Pipe {
                     let written = inner.write(src);
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
+                    let space_left = inner.space() > 0;
                     drop(inner);
                     self.notify_wait_key();
-                    if let Some((pid, generation)) = self.read_wait.wake_one_after_seqcst_with_gen()
-                    {
+                    let mut woke = false;
+                    if let Some((pid, generation)) = self.read_wait.wake_one_with_gen() {
                         kernel_core::wait_kick::note_wake_affine_sync(pid, generation);
+                        woke = true;
+                    }
+                    if waited && space_left && self.write_wait.wake_one_after_seqcst().is_some() {
+                        woke = true;
+                    }
+                    if woke {
                         kernel_core::flush_wake_kicks_or_preempt();
                     }
                     return Ok(written);
@@ -2072,14 +2172,22 @@ impl Pipe {
                     continue;
                 }
                 if flags.nonblock {
+                    if waited {
+                        self.pass_on_write_wake();
+                    }
                     return Err(PipeError::WouldBlock);
                 }
             }
 
-            let mut capacity = self
-                .write_wait
-                .prepare_current_wait_capacity()
-                .map_err(|_| PipeError::NoMemory)?;
+            let mut capacity = match self.write_wait.prepare_current_wait_capacity() {
+                Ok(capacity) => capacity,
+                Err(_) => {
+                    if waited {
+                        self.pass_on_write_wake();
+                    }
+                    return Err(PipeError::NoMemory);
+                }
+            };
             let arm = {
                 let mut inner = self.inner.lock();
                 if self.readers.load(Ordering::Acquire) == 0 {
@@ -2089,17 +2197,29 @@ impl Pipe {
                     let written = inner.write(src);
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
+                    let space_left = inner.space() > 0;
                     drop(inner);
                     drop(capacity);
                     self.notify_wait_key();
-                    if let Some((pid, generation)) = self.read_wait.wake_one_after_seqcst_with_gen()
-                    {
+                    let mut woke = false;
+                    if let Some((pid, generation)) = self.read_wait.wake_one_with_gen() {
                         kernel_core::wait_kick::note_wake_affine_sync(pid, generation);
+                        woke = true;
+                    }
+                    if waited && space_left && self.write_wait.wake_one_after_seqcst().is_some() {
+                        woke = true;
+                    }
+                    if woke {
                         kernel_core::flush_wake_kicks_or_preempt();
                     }
                     return Ok(written);
                 }
                 if flags.nonblock {
+                    drop(inner);
+                    drop(capacity);
+                    if waited {
+                        self.pass_on_write_wake();
+                    }
                     return Err(PipeError::WouldBlock);
                 }
                 self.write_wait
@@ -2108,9 +2228,15 @@ impl Pipe {
             drop(capacity);
 
             match arm {
-                PrepareToWaitCapacityOutcome::Prepared(true) => self.write_wait.finish_wait(),
+                PrepareToWaitCapacityOutcome::Prepared(true) => {
+                    self.write_wait.finish_wait();
+                    waited = true;
+                }
                 PrepareToWaitCapacityOutcome::RetryCapacity => continue,
                 PrepareToWaitCapacityOutcome::Prepared(false) => {
+                    if waited {
+                        self.pass_on_write_wake();
+                    }
                     if current_pid().is_none() {
                         return Err(PipeError::NoCurrentProcess);
                     }
@@ -2150,9 +2276,13 @@ impl Pipe {
         }
 
         let mut total_written = 0usize;
+        let mut waited = false;
         while total_written < src.len() {
             if let Some(pid) = current_pid() {
                 if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
+                    if waited {
+                        self.pass_on_write_wake();
+                    }
                     return if total_written > 0 {
                         Ok(total_written)
                     } else {
@@ -2174,11 +2304,23 @@ impl Pipe {
                     total_written += inner.write(&src[total_written..]);
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
+                    let space_left = inner.space() > 0;
                     let logical_cap = self.capacity.load(Ordering::Acquire);
                     let need_grow = inner.capacity < logical_cap;
                     drop(inner);
+                    let mut woke = false;
                     if let Some((pid, generation)) = self.read_wait.wake_one_with_gen() {
                         kernel_core::wait_kick::note_wake_affine_sync(pid, generation);
+                        woke = true;
+                    }
+                    if total_written == src.len()
+                        && waited
+                        && space_left
+                        && self.write_wait.wake_one_after_seqcst().is_some()
+                    {
+                        woke = true;
+                    }
+                    if woke {
                         kernel_core::flush_wake_kicks_or_preempt();
                     }
                     self.notify_wait_key();
@@ -2197,6 +2339,9 @@ impl Pipe {
                     }
                 }
                 if flags.nonblock {
+                    if waited {
+                        self.pass_on_write_wake();
+                    }
                     return if total_written > 0 {
                         Ok(total_written)
                     } else {
@@ -2207,8 +2352,16 @@ impl Pipe {
 
             let mut capacity = match self.write_wait.prepare_current_wait_capacity() {
                 Ok(capacity) => capacity,
-                Err(_) if total_written > 0 => return Ok(total_written),
-                Err(_) => return Err(PipeError::NoMemory),
+                Err(_) => {
+                    if waited {
+                        self.pass_on_write_wake();
+                    }
+                    return if total_written > 0 {
+                        Ok(total_written)
+                    } else {
+                        Err(PipeError::NoMemory)
+                    };
+                }
             };
             let arm = {
                 let mut inner = self.inner.lock();
@@ -2223,18 +2376,27 @@ impl Pipe {
                     total_written += inner.write(&src[total_written..]);
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
+                    let space_left = inner.space() > 0;
                     self.read_wait.wake_one();
                     if total_written == src.len() {
                         drop(inner);
+                        drop(capacity);
                         self.notify_wait_key();
+                        if waited && space_left && self.write_wait.wake_one().is_some() {
+                            kernel_core::flush_wake_kicks_or_preempt();
+                        }
                         return Ok(total_written);
                     }
                     debug_assert_eq!(inner.space(), 0);
                 }
                 if flags.nonblock {
                     drop(inner);
+                    drop(capacity);
                     if total_written > 0 {
                         self.notify_wait_key();
+                    }
+                    if waited {
+                        self.pass_on_write_wake();
                     }
                     return if total_written > 0 {
                         Ok(total_written)
@@ -2254,9 +2416,15 @@ impl Pipe {
             drop(capacity);
 
             match arm {
-                PrepareToWaitCapacityOutcome::Prepared(true) => self.write_wait.finish_wait(),
+                PrepareToWaitCapacityOutcome::Prepared(true) => {
+                    self.write_wait.finish_wait();
+                    waited = true;
+                }
                 PrepareToWaitCapacityOutcome::RetryCapacity => continue,
                 PrepareToWaitCapacityOutcome::Prepared(false) => {
+                    if waited {
+                        self.pass_on_write_wake();
+                    }
                     if total_written > 0 {
                         return Ok(total_written);
                     }
@@ -2286,10 +2454,12 @@ impl Pipe {
         debug_assert!(src.len() <= PIPE_BUF);
 
         let mut waited = false;
+        let mut last_passed_epoch = 0u64;
         loop {
             if waited {
                 if let Some(pid) = current_pid() {
                     if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
+                        self.pass_on_write_wake();
                         return Err(PipeError::Interrupted);
                     }
                 }
@@ -2305,23 +2475,35 @@ impl Pipe {
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
                     debug_assert_eq!(count, src.len());
+                    let space_left = inner.space() > 0;
                     drop(inner);
-                    // `notify_wait_key` executes a `SeqCst` epoch bump after
-                    // releasing `inner`, satisfying the Dekker barrier for
-                    // `wake_one_after_seqcst` without a redundant `mfence`.
                     self.notify_wait_key();
-                    if let Some((pid, generation)) = self.read_wait.wake_one_after_seqcst_with_gen()
-                    {
+                    let mut woke = false;
+                    if let Some((pid, generation)) = self.read_wait.wake_one_with_gen() {
                         kernel_core::wait_kick::note_wake_affine_sync(pid, generation);
+                        woke = true;
+                    }
+                    if waited && space_left && self.write_wait.wake_one_after_seqcst().is_some() {
+                        woke = true;
+                    }
+                    if woke {
                         kernel_core::flush_wake_kicks_or_preempt();
                     }
                     return Ok(count);
                 }
                 let logical_cap = self.capacity.load(Ordering::Acquire);
                 let need_grow = inner.capacity < logical_cap;
+                let should_pass = self.should_pass_atomic_write_wake(
+                    waited,
+                    inner.space(),
+                    &mut last_passed_epoch,
+                );
                 drop(inner);
                 if need_grow && self.try_grow_backing_to(logical_cap) {
                     continue;
+                }
+                if should_pass {
+                    self.pass_on_write_wake();
                 }
                 if flags.nonblock {
                     return Err(PipeError::WouldBlock);
@@ -2339,10 +2521,16 @@ impl Pipe {
                 }
             }
 
-            let mut capacity = self
-                .write_wait
-                .prepare_current_wait_capacity()
-                .map_err(|_| PipeError::NoMemory)?;
+            let mut capacity = match self.write_wait.prepare_current_wait_capacity() {
+                Ok(capacity) => capacity,
+                Err(_) => {
+                    if waited {
+                        self.pass_on_write_wake();
+                    }
+                    return Err(PipeError::NoMemory);
+                }
+            };
+            let mut pass_before_sleep = false;
             let arm = {
                 let mut inner = self.inner.lock();
                 if self.readers.load(Ordering::Acquire) == 0 {
@@ -2353,25 +2541,45 @@ impl Pipe {
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
                     debug_assert_eq!(count, src.len());
+                    let space_left = inner.space() > 0;
                     drop(inner);
-                    // `notify_wait_key` executes a `SeqCst` epoch bump after
-                    // releasing `inner`, satisfying the Dekker barrier for
-                    // `wake_one_after_seqcst` without a redundant `mfence`.
+                    drop(capacity);
                     self.notify_wait_key();
-                    if let Some((pid, generation)) = self.read_wait.wake_one_after_seqcst_with_gen()
-                    {
+                    let mut woke = false;
+                    if let Some((pid, generation)) = self.read_wait.wake_one_with_gen() {
                         kernel_core::wait_kick::note_wake_affine_sync(pid, generation);
+                        woke = true;
+                    }
+                    if waited && space_left && self.write_wait.wake_one_after_seqcst().is_some() {
+                        woke = true;
+                    }
+                    if woke {
                         kernel_core::flush_wake_kicks_or_preempt();
                     }
                     return Ok(count);
                 }
                 if flags.nonblock {
+                    drop(inner);
+                    drop(capacity);
+                    if waited {
+                        self.pass_on_write_wake();
+                    }
                     return Err(PipeError::WouldBlock);
                 }
-                self.write_wait
-                    .try_prepare_to_wait_with_capacity(&mut capacity)
+                if self.should_pass_atomic_write_wake(waited, inner.space(), &mut last_passed_epoch)
+                {
+                    pass_before_sleep = true;
+                    PrepareToWaitCapacityOutcome::RetryCapacity
+                } else {
+                    self.write_wait
+                        .try_prepare_to_wait_with_capacity(&mut capacity)
+                }
             };
             drop(capacity);
+            if pass_before_sleep {
+                self.pass_on_write_wake();
+                continue;
+            }
 
             match arm {
                 PrepareToWaitCapacityOutcome::Prepared(true) => {
@@ -2380,6 +2588,9 @@ impl Pipe {
                 }
                 PrepareToWaitCapacityOutcome::RetryCapacity => continue,
                 PrepareToWaitCapacityOutcome::Prepared(false) => {
+                    if waited {
+                        self.pass_on_write_wake();
+                    }
                     if current_pid().is_none() {
                         return Err(PipeError::NoCurrentProcess);
                     }
@@ -4006,6 +4217,216 @@ mod tests {
         assert_eq!(read_back, big);
         drop(r2);
         drop(w2);
+        let _ = drain_all_recycled_pipe_storage();
+    }
+
+    #[test]
+    fn pipe_close_wakes_all_while_reads_wake_one_writer_and_baton_pass() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+
+        let (read_end, write_end) = create_pipe(PipeFlags {
+            nonblock: true,
+            cloexec: false,
+        })
+        .expect("create nonblock pipe");
+        let pipe = &read_end.pipe;
+        pipe.write_wait.enable_virtual_waiters_for_test();
+
+        // Fill pipe to exact backing capacity (4096 via set_pipe_size for crisp math).
+        assert_eq!(read_end.set_pipe_size(PIPE_BUF), Ok(PIPE_BUF));
+        let fill = [0x42u8; PIPE_BUF];
+        assert_eq!(write_end.write(&fill), Ok(PIPE_BUF));
+        assert_eq!(pipe.available_write_space(), 0);
+
+        // 1. 256 blocked writers, 256 single-byte reads: total wakeups must be
+        //    exact O(N) (256), never O(N^2) from wake_all().
+        const WRITERS: usize = 256;
+        for pid in 1..=WRITERS {
+            pipe.write_wait.push_virtual_waiter_for_test(pid);
+        }
+        assert_eq!(pipe.write_wait.queued_len_for_test(), WRITERS);
+
+        let mut byte = [0u8; 1];
+        let mut total_woken = 0usize;
+        for step in 0..WRITERS {
+            let n = match step % 4 {
+                0 => pipe
+                    .read(
+                        &mut byte,
+                        PipeFlags {
+                            nonblock: true,
+                            cloexec: false,
+                        },
+                    )
+                    .expect("read"),
+                1 => {
+                    let mut uninit = [core::mem::MaybeUninit::uninit(); 1];
+                    pipe.read_nonblock_uninit_with_commit(&mut uninit, |_| Ok::<(), ()>(()))
+                        .ok()
+                        .expect("read_nonblock_uninit_with_commit")
+                }
+                2 => pipe
+                    .read_with_commit(
+                        &mut byte,
+                        PipeFlags {
+                            nonblock: true,
+                            cloexec: false,
+                        },
+                        |_| Ok::<(), ()>(()),
+                    )
+                    .ok()
+                    .expect("read_with_commit"),
+                _ => pipe
+                    .read_with_partial_commit(
+                        &mut byte,
+                        PipeFlags {
+                            nonblock: true,
+                            cloexec: false,
+                        },
+                        |s| Ok::<usize, ()>(s.len()),
+                    )
+                    .ok()
+                    .expect("read_with_partial_commit"),
+            };
+            assert_eq!(n, 1);
+            let woken = pipe.write_wait.take_virtual_woken_pids_for_test();
+            assert_eq!(
+                woken.len(),
+                1,
+                "each pipe read must wake exactly one writer, not all queued writers"
+            );
+            assert_eq!(woken[0], step + 1);
+            total_woken += woken.len();
+        }
+        assert_eq!(total_woken, WRITERS);
+        assert_eq!(pipe.write_wait.queued_len_for_test(), 0);
+
+        // Failed / zero-byte transactional reads must not wake any writer.
+        pipe.write_wait.push_virtual_waiter_for_test(900);
+        assert!(pipe
+            .read_with_commit(
+                &mut byte,
+                PipeFlags {
+                    nonblock: true,
+                    cloexec: false
+                },
+                |_| Err::<(), ()>(()),
+            )
+            .is_err());
+        assert_eq!(
+            pipe.read_with_partial_commit(
+                &mut byte,
+                PipeFlags {
+                    nonblock: true,
+                    cloexec: false
+                },
+                |_| Ok::<usize, ()>(0),
+            )
+            .ok(),
+            Some(0)
+        );
+        assert!(pipe
+            .write_wait
+            .take_virtual_woken_pids_for_test()
+            .is_empty());
+        pipe.write_wait.clear_virtual_waiters_for_test();
+
+        // 2. Baton-pass on partial space + atomic writer that cannot fit:
+        //    Refill pipe completely, then read 200 bytes. Queue:
+        //      W1 (atomic 4096B - cannot fit), W2 (100B), W3 (100B), W4 (100B).
+        let mut drain = [0u8; PIPE_BUF];
+        let _ = read_end.read(&mut drain).expect("drain");
+        assert_eq!(write_end.write(&fill), Ok(PIPE_BUF));
+        for pid in [10usize, 11, 12, 13] {
+            pipe.write_wait.push_virtual_waiter_for_test(pid);
+        }
+        let mut buf200 = [0u8; 200];
+        assert_eq!(read_end.read(&mut buf200), Ok(200));
+        // Reader woke only W1 (pid 10).
+        assert_eq!(
+            pipe.write_wait.take_virtual_woken_pids_for_test(),
+            alloc::vec![10]
+        );
+
+        // W1 (wants 4096 > 200) cannot proceed -> passes baton once for this epoch
+        // before re-enqueuing, waking W2 (pid 11).
+        let mut w1_epoch = 0u64;
+        assert!(pipe.should_pass_atomic_write_wake(true, 200, &mut w1_epoch));
+        pipe.pass_on_write_wake();
+        pipe.write_wait.push_virtual_waiter_for_test(10);
+        assert_eq!(
+            pipe.write_wait.take_virtual_woken_pids_for_test(),
+            alloc::vec![11]
+        );
+
+        // W2 writes 100 bytes (100 bytes remain) -> passes baton to W3 (pid 12).
+        assert_eq!(write_end.write(&[1u8; 100]), Ok(100));
+        pipe.pass_on_write_wake();
+        assert_eq!(
+            pipe.write_wait.take_virtual_woken_pids_for_test(),
+            alloc::vec![12]
+        );
+
+        // W3 writes 100 bytes (0 bytes remain) -> pass_on_write_wake is a no-op;
+        // W4 (pid 13) and W1 (pid 10) stay asleep.
+        assert_eq!(write_end.write(&[2u8; 100]), Ok(100));
+        pipe.pass_on_write_wake();
+        assert!(pipe
+            .write_wait
+            .take_virtual_woken_pids_for_test()
+            .is_empty());
+        assert_eq!(pipe.write_wait.queued_len_for_test(), 2);
+        pipe.write_wait.clear_virtual_waiters_for_test();
+
+        // 3. Livelock prevention: 4 large atomic writers (each wanting 4096B)
+        //    with only 100B free. Each passes at most once per write_wake_epoch;
+        //    when the first writer wakes again in the same epoch, the chain stops.
+        let mut buf100 = [0u8; 100];
+        assert_eq!(read_end.read(&mut buf100), Ok(100));
+        let mut epochs = [0u64; 4];
+        for pid in 1..=4 {
+            pipe.write_wait.push_virtual_waiter_for_test(pid);
+        }
+        // Trigger initial wake for the epoch.
+        pipe.pass_on_write_wake();
+        let mut pass_count = 0usize;
+        while let Some(pid) = pipe.write_wait.take_virtual_woken_pids_for_test().pop() {
+            let idx = pid - 1;
+            if pipe.should_pass_atomic_write_wake(true, 100, &mut epochs[idx]) {
+                pass_count += 1;
+                pipe.pass_on_write_wake();
+            }
+            pipe.write_wait.push_virtual_waiter_for_test(pid);
+            assert!(
+                pass_count <= 4,
+                "atomic writer baton-pass must terminate after one pass per waiter per epoch"
+            );
+        }
+        assert_eq!(pass_count, 4);
+
+        // Once another read frees more space, write_wake_epoch advances so W1
+        // can pass again on the new epoch.
+        assert_eq!(read_end.read(&mut buf100), Ok(100));
+        assert!(pipe.should_pass_atomic_write_wake(true, 200, &mut epochs[0]));
+        let _ = pipe.write_wait.take_virtual_woken_pids_for_test();
+
+        // 4. Closing the last read end must still wake ALL blocked writers (EPIPE).
+        pipe.write_wait.clear_virtual_waiters_for_test();
+        for pid in [20usize, 21, 22, 23] {
+            pipe.write_wait.push_virtual_waiter_for_test(pid);
+        }
+        let pipe_ref = Arc::clone(&read_end.pipe);
+        drop(read_end);
+        let epipe_woken = pipe_ref.write_wait.take_virtual_woken_pids_for_test();
+        assert_eq!(
+            epipe_woken,
+            alloc::vec![20, 21, 22, 23],
+            "closing the last read end must wake all writers for EPIPE"
+        );
+        pipe_ref.write_wait.clear_virtual_waiters_for_test();
+        drop(pipe_ref);
+        drop(write_end);
         let _ = drain_all_recycled_pipe_storage();
     }
 
