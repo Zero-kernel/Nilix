@@ -25022,10 +25022,44 @@ mod tests {
         );
     }
 
+    struct TestIsoDisk(alloc::vec::Vec<u8>);
+    impl block::BlockDevice for TestIsoDisk {
+        fn name(&self) -> &str {
+            "test-iso-hdl"
+        }
+        fn sector_size(&self) -> u32 {
+            2048
+        }
+        fn capacity_sectors(&self) -> u64 {
+            (self.0.len() / 2048) as u64
+        }
+        fn geometry(&self) -> Result<block::BlockGeometry, block::BlockError> {
+            block::BlockGeometry::from_logical(2048, self.capacity_sectors())
+        }
+        fn is_read_only(&self) -> bool {
+            true
+        }
+        fn durability(&self) -> block::DurabilityGuarantee {
+            block::DurabilityGuarantee::WriteThrough
+        }
+        fn submit_bio(&self, bio: block::Bio) -> Result<(), block::BlockError> {
+            bio.complete(Err(block::BlockError::NotSupported));
+            Err(block::BlockError::NotSupported)
+        }
+        fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, block::BlockError> {
+            let off = (sector as usize) * 2048;
+            buf.copy_from_slice(&self.0[off..off + buf.len()]);
+            Ok(buf.len())
+        }
+        fn write_sync(&self, _sector: u64, _buf: &[u8]) -> Result<usize, block::BlockError> {
+            Err(block::BlockError::ReadOnly)
+        }
+    }
+
     #[test]
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
     fn exported_file_handle_ms_move_iso9660_and_evicted_parent_reconstruct() {
-        use block::{Bio, BlockDevice, BlockError, BlockGeometry, DurabilityGuarantee};
+        use block::BlockDevice;
 
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
@@ -25119,39 +25153,6 @@ mod tests {
         // 2) ISO9660 does not retain strong inodes across lookup; exporting a
         //    handle must still reopen immediately via decode_file_handle and
         //    allow ordinary umount without EBUSY.
-        struct TestIsoDisk(alloc::vec::Vec<u8>);
-        impl BlockDevice for TestIsoDisk {
-            fn name(&self) -> &str {
-                "test-iso-hdl"
-            }
-            fn sector_size(&self) -> u32 {
-                2048
-            }
-            fn capacity_sectors(&self) -> u64 {
-                (self.0.len() / 2048) as u64
-            }
-            fn geometry(&self) -> Result<BlockGeometry, BlockError> {
-                BlockGeometry::from_logical(2048, self.capacity_sectors())
-            }
-            fn is_read_only(&self) -> bool {
-                true
-            }
-            fn durability(&self) -> DurabilityGuarantee {
-                DurabilityGuarantee::WriteThrough
-            }
-            fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
-                bio.complete(Err(BlockError::NotSupported));
-                Err(BlockError::NotSupported)
-            }
-            fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
-                let off = (sector as usize) * 2048;
-                buf.copy_from_slice(&self.0[off..off + buf.len()]);
-                Ok(buf.len())
-            }
-            fn write_sync(&self, _sector: u64, _buf: &[u8]) -> Result<usize, BlockError> {
-                Err(BlockError::ReadOnly)
-            }
-        }
         let make_rec = |lba: u32, len: u32, flags: u8, id: &[u8]| -> alloc::vec::Vec<u8> {
             let pad = usize::from(id.len() % 2 == 0);
             let mut rlen = 33 + id.len() + pad;
