@@ -152,6 +152,8 @@ def compile_suite(root, target, logs, profile, name, kind, args, *, inventory_on
     env = dict(os.environ, CARGO_TARGET_DIR=str(build_target))
     if env.get('RUST_TEST_THREADS'):
         raise InventoryError('RUST_TEST_THREADS must not be set for hosted tests')
+    # Never let an inherited RUST_TEST_NOCAPTURE mix raw test stdout into libtest's JSON stream.
+    env.pop('RUST_TEST_NOCAPTURE', None)
     flags = ['--release'] if profile == 'release' else []
     if kind == 'run_standalone_rust_suite':
         if len(args) != 2:

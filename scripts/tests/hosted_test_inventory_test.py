@@ -232,11 +232,14 @@ class InventoryTests(unittest.TestCase):
             manifest = root / 'Cargo.toml'
             artifact = json.dumps({'reason': 'compiler-artifact', 'profile': {'test': True},
                                    'manifest_path': str(manifest), 'executable': str(root / 'binary')})
-            with patch.object(inventory, 'command', return_value=artifact) as run:
+            with patch.dict(os.environ, {'RUST_TEST_NOCAPTURE': '1'}), \
+                 patch.object(inventory, 'command', return_value=artifact) as run:
                 for base in (True, False):
-                    inventory.compile_suite(root, root / 'target', root, 'debug', 'a',
-                                            'run_suite', ['--manifest-path', 'Cargo.toml', '--lib'],
-                                            inventory_only=base)
+                    _, _, env, _, _ = inventory.compile_suite(
+                        root, root / 'target', root, 'debug', 'a',
+                        'run_suite', ['--manifest-path', 'Cargo.toml', '--lib'],
+                        inventory_only=base)
+                    self.assertNotIn('RUST_TEST_NOCAPTURE', env)
             self.assertEqual(run.call_args_list[0].args[2]['CARGO_TARGET_DIR'],
                              str(root / 'target' / 'cargo-shared'))
             self.assertEqual(run.call_args_list[1].args[2]['CARGO_TARGET_DIR'],
