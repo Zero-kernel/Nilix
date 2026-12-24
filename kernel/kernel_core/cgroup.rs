@@ -2153,7 +2153,16 @@ impl CpuQuotaState {
     fn apply_limit(&self, max_us: u64, period_us: u64, now_ns: u64) -> bool {
         with_quota_irq_lock(|| {
             let mut inner = self.inner.lock();
-            inner.configured_period_ns = period_us.saturating_mul(1_000).max(1);
+            let old_period_ns = inner.configured_period_ns;
+            let new_period_ns = period_us.saturating_mul(1_000).max(1);
+            // Refresh any already-expired window under the previous period
+            // before installing the new period so stale usage never carries
+            // over when `cpu.max` lengthens the period after an unthrottled
+            // fast-path probe skipped locking.
+            if inner.configured_max_ns.is_some() && inner.period_started {
+                inner.refresh_window_locked(now_ns, old_period_ns);
+            }
+            inner.configured_period_ns = new_period_ns;
             if max_us == u64::MAX {
                 inner.configured_max_ns = None;
                 let was_throttled = inner.throttled_until_ns != 0;
@@ -2169,7 +2178,6 @@ impl CpuQuotaState {
                 }
                 was_throttled
             } else {
-                let new_period_ns = inner.configured_period_ns;
                 let new_max_ns = max_us.saturating_mul(1_000);
                 inner.configured_max_ns = Some(new_max_ns);
                 if !self.has_finite_limit.swap(true, Ordering::AcqRel) {
@@ -2180,8 +2188,9 @@ impl CpuQuotaState {
                     );
                 }
                 if inner.throttled_until_ns != 0 {
-                    // Refresh first in case shortening `period_us` caused the
-                    // active window to have already elapsed at `now_ns`.
+                    let old_deadline = inner.throttled_until_ns;
+                    // Refresh again against `new_period_ns` in case shortening
+                    // `period_us` caused the active window to have elapsed.
                     inner.refresh_window_locked(now_ns, new_period_ns);
                     if inner.throttled_until_ns == 0 {
                         self.cached_throttled_until_ns.store(0, Ordering::Release);
@@ -2192,22 +2201,21 @@ impl CpuQuotaState {
                         self.cached_throttled_until_ns.store(0, Ordering::Release);
                         true
                     } else {
-                        // Clamp remaining throttle deadline to the shortened
-                        // period end so lock-free `try_check_throttled()` does
-                        // not keep returning an obsolete longer deadline, and
-                        // kick rescheduling so per-CPU replenishment trackers
-                        // re-arm for the earlier deadline.
-                        let new_deadline = inner.period_start_ns.saturating_add(new_period_ns);
-                        if new_deadline < inner.throttled_until_ns {
-                            inner.throttled_until_ns = new_deadline;
-                            self.cached_throttled_until_ns
-                                .store(new_deadline, Ordering::Release);
-                            true
-                        } else {
-                            false
-                        }
+                        // Synchronize the throttle deadline with the updated
+                        // period end (both when shortening and when restoring
+                        // a longer period before expiry), and kick rescheduling
+                        // whenever the deadline moved earlier.
+                        let new_deadline = inner
+                            .period_start_ns
+                            .saturating_add(new_period_ns)
+                            .max(now_ns.saturating_add(1));
+                        inner.throttled_until_ns = new_deadline;
+                        self.cached_throttled_until_ns
+                            .store(new_deadline, Ordering::Release);
+                        new_deadline < old_deadline
                     }
                 } else {
+                    self.cached_throttled_until_ns.store(0, Ordering::Release);
                     false
                 }
             }
