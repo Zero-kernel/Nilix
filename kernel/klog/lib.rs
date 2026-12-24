@@ -44,7 +44,7 @@
 
 use core::cell::UnsafeCell;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 // ============================================================================
 // Log Levels
@@ -915,6 +915,7 @@ static TEST_CONSOLE_EMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::AtomicU64;
 
     #[test]
     fn trace_klog1_ratelimit_bounds_dmesg_ring_and_reports_suppressed() {
