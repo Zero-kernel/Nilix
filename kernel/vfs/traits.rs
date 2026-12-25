@@ -4756,19 +4756,18 @@ impl FileOps for FileHandle {
         dev: u64,
         ino: u64,
     ) -> Result<(u64, Arc<dyn Any + Send + Sync>), SyscallError> {
-        // Use exactly the identity compared by walk_landlock_ancestors.
-        // The canonical inode keeps an unlinked ext2 number unavailable
-        // until both the ruleset and all restricted domains release it, while
-        // `landlock_generation()` distinguishes dynamic recycled inodes (or
-        // rejects unstable synthetic wrappers).
-        if self.inode.fs_id() != dev || self.inode.ino() != ino {
+        // Use exactly the identity compared by walk_landlock_ancestors,
+        // unwrapping per-open directory wrappers so Landlock rules never keep
+        // an open daemon handle or readdir cache alive after closing the fd.
+        let inode = self
+            .inode
+            .persistent_inode()
+            .unwrap_or_else(|| Arc::clone(&self.inode));
+        if inode.fs_id() != dev || inode.ino() != ino {
             return Err(SyscallError::EBADF);
         }
-        let generation = self
-            .inode
-            .landlock_generation()
-            .ok_or(SyscallError::EBADF)?;
-        let pin = Arc::try_new(Arc::clone(&self.inode)).map_err(|_| SyscallError::ENOMEM)?;
+        let generation = inode.landlock_generation().ok_or(SyscallError::EBADF)?;
+        let pin = Arc::try_new(inode).map_err(|_| SyscallError::ENOMEM)?;
         Ok((generation, pin))
     }
 

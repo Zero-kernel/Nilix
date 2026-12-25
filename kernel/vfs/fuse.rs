@@ -983,6 +983,8 @@ impl Drop for FuseInode {
 }
 
 const FUSE_READDIR_BATCH_BYTES: usize = 4096;
+/// Linux FUSE opcode for directory fsync (`FUSE_FSYNCDIR = 30`).
+const FUSE_FSYNCDIR: u32 = 30;
 /// Maximum number of `struct fuse_dirent` records that can fit inside a
 /// 4096-byte `FUSE_READDIR` reply (each record is >= 24 + 8 = 32 bytes, or
 /// >= 25 bytes for the final unpadded record: 127 * 32 + 25 = 4089 <= 4096).
@@ -1150,6 +1152,11 @@ struct FuseDirReadCache {
     /// continuations by the same caller preserve Brent cycle state so
     /// credential changes and out-of-sequence retries never false-trip.
     expected_next_offset: Option<usize>,
+    /// When the previous reply could not be cached due to VFS heap admission
+    /// pressure, remember `(start_offset, caller)` so a same-offset retry
+    /// (e.g. after `EFAULT` copyout) preserves Brent cycle state instead of
+    /// resetting it.
+    last_uncached_start: Option<(usize, (u32, u32, u32))>,
     cycle_caller: Option<(u32, u32, u32)>,
     /// O(1)-space Brent cycle detector over cross-reply `FUSE_READDIR` offsets.
     cycle_tortoise: Option<usize>,
@@ -1171,6 +1178,7 @@ impl FuseDirReadCache {
             cached_caller: None,
             generation: 0,
             expected_next_offset: None,
+            last_uncached_start: None,
             cycle_caller: None,
             cycle_tortoise: None,
             cycle_power: 1,
@@ -1188,6 +1196,7 @@ impl FuseDirReadCache {
         self.cursor_offset = 0;
         self.cached_caller = None;
         self.expected_next_offset = None;
+        self.last_uncached_start = None;
         self.cycle_caller = None;
         self.cycle_tortoise = None;
         self.cycle_power = 1;
@@ -1207,8 +1216,13 @@ impl FuseDirReadCache {
         start_offset: usize,
         caller: (u32, u32, u32),
         next_offsets: &[usize],
-        last_next: usize,
+        expected_next: usize,
+        cached: bool,
     ) -> Result<(), (FsError, AdmittedVec<u8>)> {
+        if !cached && self.last_uncached_start == Some((start_offset, caller)) {
+            self.expected_next_offset = Some(expected_next);
+            return Ok(());
+        }
         if self.expected_next_offset != Some(start_offset) || self.cycle_caller != Some(caller) {
             self.cycle_tortoise = None;
             self.cycle_power = 1;
@@ -1228,7 +1242,8 @@ impl FuseDirReadCache {
             self.cycle_steps = 0;
         }
         self.cycle_steps = self.cycle_steps.saturating_add(1);
-        self.expected_next_offset = Some(last_next);
+        self.expected_next_offset = Some(expected_next);
+        self.last_uncached_start = (!cached).then_some((start_offset, caller));
         self.cycle_caller = Some(caller);
         Ok(())
     }
@@ -1392,11 +1407,21 @@ impl FuseOpenDirInode {
         {
             let mut cache = self.dir_cache.lock();
             if cache.generation == start_gen {
+                let will_cache = admitted_reply.as_ref().is_some_and(|b| !b.is_empty());
+                let (cycle_nexts, expected_next) = if will_cache {
+                    (
+                        &validated.next_offsets[..validated.next_count],
+                        validated.last_next,
+                    )
+                } else {
+                    (&validated.next_offsets[..1], validated.first_next)
+                };
                 match cache.check_and_advance_cycle(
                     offset,
                     caller,
-                    &validated.next_offsets[..validated.next_count],
-                    validated.last_next,
+                    cycle_nexts,
+                    expected_next,
+                    will_cache,
                 ) {
                     Ok(()) => {
                         let replacement = admitted_reply
@@ -1605,7 +1630,12 @@ impl FuseInode {
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
         let mut req = [0u8; 16];
         req[0..8].copy_from_slice(&fh.to_le_bytes());
-        match fs.call_daemon(FUSE_FSYNC, self.nodeid, &req) {
+        let opcode = if self.is_dir() {
+            FUSE_FSYNCDIR
+        } else {
+            FUSE_FSYNC
+        };
+        match fs.call_daemon(opcode, self.nodeid, &req) {
             Ok(_) | Err(FsError::NotSupported) => Ok(()),
             Err(e) => Err(e),
         }
