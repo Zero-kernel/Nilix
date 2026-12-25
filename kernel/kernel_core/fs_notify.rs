@@ -243,15 +243,53 @@ fn next_id(counter: &AtomicU64) -> Result<u64, SyscallError> {
         .map_err(|_| SyscallError::ENOMEM)
 }
 
+/// Resolve a process's host-mapped effective UID using canonical lock order
+/// (`begin_authorization()` -> `proc.lock()`) and `host_effective_ids(&user_ns)`
+/// so neither credential write contention nor `unshare(CLONE_NEWUSER)` before
+/// `uid_map` setup can divert a task into the unmapped `u32::MAX` quota bucket.
+fn resolve_process_host_euid(proc_arc: &crate::process::ProcessArc) -> u32 {
+    let mut creds_arc = {
+        let proc = proc_arc.lock();
+        proc.shared_credentials()
+    };
+    loop {
+        let auth = creds_arc.begin_authorization();
+        let verified = {
+            let proc = proc_arc.lock();
+            let live_creds = proc.shared_credentials();
+            if Arc::ptr_eq(&live_creds, &creds_arc) {
+                Ok(Arc::clone(&proc.user_ns))
+            } else {
+                Err(live_creds)
+            }
+        };
+        match verified {
+            Ok(user_ns) => {
+                let creds = auth.read();
+                let (host_uid, _) = creds.host_effective_ids(&user_ns);
+                return host_uid.unwrap_or(u32::MAX);
+            }
+            Err(next_creds) => {
+                drop(auth);
+                creds_arc = next_creds;
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
 /// Resolve the calling task's host-mapped effective UID for per-user quota
 /// accounting (`None` in an unmapped userns maps to non-root bucket `u32::MAX`;
 /// kernel/test contexts with no current task charge UID 0).
 #[inline]
 fn current_caller_host_uid() -> u32 {
-    if current_pid().is_none() {
+    let Some(pid) = current_pid() else {
         return 0;
-    }
-    crate::process::current_host_euid().unwrap_or(u32::MAX)
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        return u32::MAX;
+    };
+    resolve_process_host_euid(&proc_arc)
 }
 
 #[inline]
@@ -477,97 +515,301 @@ impl FsNotifyIndex {
         }
     }
 
-    fn collect_inotify_ids(&self, fs_id: u64, ino: u64, out: &mut MatchedIdList) {
+    fn max_inotify_id(&self, fs_id: u64, target_ino: u64, parent_ino: Option<u64>) -> Option<u64> {
         if self.inotify_by_inode.is_empty() {
-            return;
+            return None;
         }
-        for (&(_, _, id), _) in self
+        let mut max_id = self
             .inotify_by_inode
-            .range((fs_id, ino, 0)..=(fs_id, ino, u64::MAX))
-        {
-            out.push_unique(id);
+            .range((fs_id, target_ino, 0)..=(fs_id, target_ino, u64::MAX))
+            .next_back()
+            .map(|(&(_, _, id), _)| id);
+        if let Some(p_ino) = parent_ino {
+            if p_ino != target_ino {
+                if let Some((&(_, _, id), _)) = self
+                    .inotify_by_inode
+                    .range((fs_id, p_ino, 0)..=(fs_id, p_ino, u64::MAX))
+                    .next_back()
+                {
+                    max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
+                }
+            }
         }
+        max_id
     }
 
-    fn collect_fanotify_inode_ids(&self, fs_id: u64, ino: u64, out: &mut MatchedIdList) {
-        if self.fanotify_by_inode.is_empty() {
-            return;
+    fn collect_inotify_chunk(
+        &self,
+        fs_id: u64,
+        target_ino: u64,
+        parent_ino: Option<u64>,
+        cursor: u64,
+        max_id: u64,
+        out: &mut [u64; DISPATCH_CHUNK],
+    ) -> usize {
+        if self.inotify_by_inode.is_empty() || cursor > max_id {
+            return 0;
         }
-        for (&(_, _, id), _) in self
-            .fanotify_by_inode
-            .range((fs_id, ino, 0)..=(fs_id, ino, u64::MAX))
-        {
-            out.push_unique(id);
+        let mut it_a = self
+            .inotify_by_inode
+            .range((fs_id, target_ino, cursor)..=(fs_id, target_ino, max_id))
+            .map(|(&(_, _, id), _)| id)
+            .peekable();
+        let mut it_b = parent_ino.filter(|&p| p != target_ino).map(|p_ino| {
+            self.inotify_by_inode
+                .range((fs_id, p_ino, cursor)..=(fs_id, p_ino, max_id))
+                .map(|(&(_, _, id), _)| id)
+                .peekable()
+        });
+        let mut n = 0usize;
+        while n < out.len() {
+            let next_a = it_a.peek().copied();
+            let next_b = it_b.as_mut().and_then(|it| it.peek().copied());
+            let pick = match (next_a, next_b) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => break,
+            };
+            if next_a == Some(pick) {
+                let _ = it_a.next();
+            }
+            if next_b == Some(pick) {
+                if let Some(ref mut it) = it_b {
+                    let _ = it.next();
+                }
+            }
+            out[n] = pick;
+            n += 1;
         }
+        n
     }
 
-    fn collect_fanotify_event_ids(
+    fn max_fanotify_id(
         &self,
         fs_id: u64,
         mount_id: u64,
         ino: u64,
-        out: &mut MatchedIdList,
-    ) {
-        self.collect_fanotify_inode_ids(fs_id, ino, out);
-        if mount_id != 0 && !self.fanotify_by_mount.is_empty() {
-            for (&(_, id), _) in self
-                .fanotify_by_mount
-                .range((mount_id, 0)..=(mount_id, u64::MAX))
-            {
-                out.push_unique(id);
+        include_mount_and_fs: bool,
+    ) -> Option<u64> {
+        let mut max_id = if self.fanotify_by_inode.is_empty() {
+            None
+        } else {
+            self.fanotify_by_inode
+                .range((fs_id, ino, 0)..=(fs_id, ino, u64::MAX))
+                .next_back()
+                .map(|(&(_, _, id), _)| id)
+        };
+        if include_mount_and_fs {
+            if mount_id != 0 && !self.fanotify_by_mount.is_empty() {
+                if let Some((&(_, id), _)) = self
+                    .fanotify_by_mount
+                    .range((mount_id, 0)..=(mount_id, u64::MAX))
+                    .next_back()
+                {
+                    max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
+                }
+            }
+            if !self.fanotify_by_fs.is_empty() {
+                if let Some((&(_, id), _)) = self
+                    .fanotify_by_fs
+                    .range((fs_id, 0)..=(fs_id, u64::MAX))
+                    .next_back()
+                {
+                    max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
+                }
             }
         }
-        if !self.fanotify_by_fs.is_empty() {
-            for (&(_, id), _) in self.fanotify_by_fs.range((fs_id, 0)..=(fs_id, u64::MAX)) {
-                out.push_unique(id);
-            }
+        max_id
+    }
+
+    fn collect_fanotify_chunk(
+        &self,
+        fs_id: u64,
+        mount_id: u64,
+        ino: u64,
+        include_mount_and_fs: bool,
+        cursor: u64,
+        max_id: u64,
+        out: &mut [u64; DISPATCH_CHUNK],
+    ) -> usize {
+        if cursor > max_id {
+            return 0;
         }
+        let mut it_ino = (!self.fanotify_by_inode.is_empty()).then(|| {
+            self.fanotify_by_inode
+                .range((fs_id, ino, cursor)..=(fs_id, ino, max_id))
+                .map(|(&(_, _, id), _)| id)
+                .peekable()
+        });
+        let mut it_mnt = (include_mount_and_fs
+            && mount_id != 0
+            && !self.fanotify_by_mount.is_empty())
+        .then(|| {
+            self.fanotify_by_mount
+                .range((mount_id, cursor)..=(mount_id, max_id))
+                .map(|(&(_, id), _)| id)
+                .peekable()
+        });
+        let mut it_fs = (include_mount_and_fs && !self.fanotify_by_fs.is_empty()).then(|| {
+            self.fanotify_by_fs
+                .range((fs_id, cursor)..=(fs_id, max_id))
+                .map(|(&(_, id), _)| id)
+                .peekable()
+        });
+        let mut n = 0usize;
+        while n < out.len() {
+            let a = it_ino.as_mut().and_then(|it| it.peek().copied());
+            let b = it_mnt.as_mut().and_then(|it| it.peek().copied());
+            let c = it_fs.as_mut().and_then(|it| it.peek().copied());
+            let mut pick = None;
+            for v in [a, b, c].into_iter().flatten() {
+                pick = Some(pick.map_or(v, |cur: u64| cur.min(v)));
+            }
+            let Some(pick) = pick else {
+                break;
+            };
+            if a == Some(pick) {
+                if let Some(ref mut it) = it_ino {
+                    let _ = it.next();
+                }
+            }
+            if b == Some(pick) {
+                if let Some(ref mut it) = it_mnt {
+                    let _ = it.next();
+                }
+            }
+            if c == Some(pick) {
+                if let Some(ref mut it) = it_fs {
+                    let _ = it.next();
+                }
+            }
+            out[n] = pick;
+            n += 1;
+        }
+        n
     }
 }
 
 static FS_NOTIFY_INDEX: RwLock<FsNotifyIndex> = RwLock::new(FsNotifyIndex::new());
 
-/// Stack-backed deduplicated ID buffer avoiding heap allocation on the common
-/// VFS event delivery path when 0..=16 notify groups match.
-struct MatchedIdList {
-    inline: [u64; 16],
-    inline_len: usize,
-    overflow: AdmittedVec<u64>,
+/// Stack-backed chunk size for zero-allocation VFS event delivery and inode
+/// watch/mark teardown (common case `<= 16` watchers completes in one pass).
+const DISPATCH_CHUNK: usize = 16;
+
+/// Visit every inotify instance currently watching `(fs_id, target_ino)` or
+/// `(fs_id, parent_ino)` (deduplicated, strictly bounded by `max_id`, zero heap
+/// allocation so OOM can never silently drop events or leak watches on teardown).
+fn for_each_inotify_target(
+    fs_id: u64,
+    target_ino: u64,
+    parent_ino: Option<u64>,
+    mut f: impl FnMut(&InotifyInstance),
+) {
+    let mut ids = [0u64; DISPATCH_CHUNK];
+    let (max_id, mut count) = {
+        let idx = FS_NOTIFY_INDEX.read();
+        let Some(max_id) = idx.max_inotify_id(fs_id, target_ino, parent_ino) else {
+            return;
+        };
+        let count = idx.collect_inotify_chunk(fs_id, target_ino, parent_ino, 0, max_id, &mut ids);
+        (max_id, count)
+    };
+
+    while count > 0 {
+        let mut targets: [Option<Arc<InotifyInstance>>; DISPATCH_CHUNK] =
+            core::array::from_fn(|_| None);
+        let mut target_len = 0usize;
+        {
+            let table = INOTIFY_TABLE.read();
+            for &id in &ids[..count] {
+                if let Some(inst) = table.instances.get(&id) {
+                    targets[target_len] = Some(Arc::clone(inst));
+                    target_len += 1;
+                }
+            }
+        }
+        for inst in targets.iter().take(target_len).flatten() {
+            f(inst);
+        }
+        let last_id = ids[count - 1];
+        if count < DISPATCH_CHUNK || last_id >= max_id {
+            break;
+        }
+        let Some(next_cursor) = last_id.checked_add(1) else {
+            break;
+        };
+        count = FS_NOTIFY_INDEX.read().collect_inotify_chunk(
+            fs_id,
+            target_ino,
+            parent_ino,
+            next_cursor,
+            max_id,
+            &mut ids,
+        );
+    }
 }
 
-impl MatchedIdList {
-    fn new() -> Self {
-        Self {
-            inline: [0; 16],
-            inline_len: 0,
-            overflow: AdmittedVec::new(HeapClass::CoreProcess),
-        }
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.inline_len == 0
-    }
-
-    fn push_unique(&mut self, id: u64) {
-        if self.inline[..self.inline_len].contains(&id) || self.overflow.as_slice().contains(&id) {
+/// Visit every fanotify instance currently marking `(fs_id, ino)` (and optionally
+/// `mount_id` / `fs_id`), deduplicated, strictly bounded by `max_id`, and with
+/// zero heap allocation so OOM never silently drops events or leaks marks.
+fn for_each_fanotify_target(
+    fs_id: u64,
+    mount_id: u64,
+    ino: u64,
+    include_mount_and_fs: bool,
+    mut f: impl FnMut(&FanotifyInstance),
+) {
+    let mut ids = [0u64; DISPATCH_CHUNK];
+    let (max_id, mut count) = {
+        let idx = FS_NOTIFY_INDEX.read();
+        let Some(max_id) = idx.max_fanotify_id(fs_id, mount_id, ino, include_mount_and_fs) else {
             return;
-        }
-        if self.inline_len < self.inline.len() {
-            self.inline[self.inline_len] = id;
-            self.inline_len += 1;
-        } else {
-            let _ = self.overflow.try_push(id);
-        }
-    }
+        };
+        let count = idx.collect_fanotify_chunk(
+            fs_id,
+            mount_id,
+            ino,
+            include_mount_and_fs,
+            0,
+            max_id,
+            &mut ids,
+        );
+        (max_id, count)
+    };
 
-    fn for_each(&self, mut f: impl FnMut(u64)) {
-        for &id in &self.inline[..self.inline_len] {
-            f(id);
+    while count > 0 {
+        let mut targets: [Option<Arc<FanotifyInstance>>; DISPATCH_CHUNK] =
+            core::array::from_fn(|_| None);
+        let mut target_len = 0usize;
+        {
+            let table = FANOTIFY_TABLE.read();
+            for &id in &ids[..count] {
+                if let Some(inst) = table.instances.get(&id) {
+                    targets[target_len] = Some(Arc::clone(inst));
+                    target_len += 1;
+                }
+            }
         }
-        for &id in self.overflow.as_slice() {
-            f(id);
+        for inst in targets.iter().take(target_len).flatten() {
+            f(inst);
         }
+        let last_id = ids[count - 1];
+        if count < DISPATCH_CHUNK || last_id >= max_id {
+            break;
+        }
+        let Some(next_cursor) = last_id.checked_add(1) else {
+            break;
+        };
+        count = FS_NOTIFY_INDEX.read().collect_fanotify_chunk(
+            fs_id,
+            mount_id,
+            ino,
+            include_mount_and_fs,
+            next_cursor,
+            max_id,
+            &mut ids,
+        );
     }
 }
 
@@ -1517,24 +1759,44 @@ impl FanotifyInstance {
         }
 
         if op == FAN_MARK_FLUSH {
+            // Drain matching marks in exact BTreeMap key-range batches (O(log M + K),
+            // zero heap allocation) so OOM can never leave stale indexed marks or leak
+            // UID quota, and non-matching prefixes are never rescanned.
+            let (range_start, range_end) = if is_mount {
+                (
+                    FanotifyMarkKey::Mount { mount_id: 0 },
+                    FanotifyMarkKey::Mount { mount_id: u64::MAX },
+                )
+            } else if is_fs {
+                (
+                    FanotifyMarkKey::Filesystem { fs_id: 0 },
+                    FanotifyMarkKey::Filesystem { fs_id: u64::MAX },
+                )
+            } else {
+                (
+                    FanotifyMarkKey::Inode { fs_id: 0, ino: 0 },
+                    FanotifyMarkKey::Inode {
+                        fs_id: u64::MAX,
+                        ino: u64::MAX,
+                    },
+                )
+            };
             let mut removed = 0usize;
-            let mut to_remove: AdmittedVec<FanotifyMarkKey> =
-                AdmittedVec::new(HeapClass::CoreProcess);
-            for (&k, _) in inner.marks.iter() {
-                let matches_scope = if is_mount {
-                    matches!(k, FanotifyMarkKey::Mount { .. })
-                } else if is_fs {
-                    matches!(k, FanotifyMarkKey::Filesystem { .. })
-                } else {
-                    matches!(k, FanotifyMarkKey::Inode { .. })
-                };
-                if matches_scope {
-                    let _ = to_remove.try_push(k);
+            loop {
+                let mut batch: [Option<FanotifyMarkKey>; 32] = [None; 32];
+                let mut count = 0usize;
+                for (&k, _) in inner.marks.range(range_start..=range_end) {
+                    batch[count] = Some(k);
+                    count += 1;
+                    if count == batch.len() {
+                        break;
+                    }
                 }
-            }
-            if !to_remove.is_empty() {
+                if count == 0 {
+                    break;
+                }
                 let mut idx = FS_NOTIFY_INDEX.write();
-                for &k in to_remove.as_slice() {
+                for &k in batch.iter().take(count).flatten() {
                     if inner.marks.remove(&k).is_some() {
                         idx.remove_fanotify(k, self.id);
                         removed += 1;
@@ -1974,45 +2236,12 @@ pub fn notify_inode_destroyed(fs_id: u64, ino: u64) {
 
 #[inline(never)]
 fn notify_inode_destroyed_slow(fs_id: u64, ino: u64) {
-    let mut inotify_ids = MatchedIdList::new();
-    let mut fanotify_ids = MatchedIdList::new();
-    {
-        let idx = FS_NOTIFY_INDEX.read();
-        idx.collect_inotify_ids(fs_id, ino, &mut inotify_ids);
-        idx.collect_fanotify_inode_ids(fs_id, ino, &mut fanotify_ids);
-    }
-
-    if !inotify_ids.is_empty() {
-        let mut inotify_targets: AdmittedVec<Arc<InotifyInstance>> =
-            AdmittedVec::new(HeapClass::CoreProcess);
-        {
-            let table = INOTIFY_TABLE.read();
-            inotify_ids.for_each(|id| {
-                if let Some(inst) = table.instances.get(&id) {
-                    let _ = inotify_targets.try_push(Arc::clone(inst));
-                }
-            });
-        }
-        for inst in inotify_targets.as_slice() {
-            let _ = inst.retire_inode_watches(fs_id, ino);
-        }
-    }
-
-    if !fanotify_ids.is_empty() {
-        let mut fanotify_targets: AdmittedVec<Arc<FanotifyInstance>> =
-            AdmittedVec::new(HeapClass::CoreProcess);
-        {
-            let table = FANOTIFY_TABLE.read();
-            fanotify_ids.for_each(|id| {
-                if let Some(inst) = table.instances.get(&id) {
-                    let _ = fanotify_targets.try_push(Arc::clone(inst));
-                }
-            });
-        }
-        for inst in fanotify_targets.as_slice() {
-            inst.retire_inode_marks(fs_id, ino);
-        }
-    }
+    for_each_inotify_target(fs_id, ino, None, |inst| {
+        let _ = inst.retire_inode_watches(fs_id, ino);
+    });
+    for_each_fanotify_target(fs_id, 0, ino, false, |inst| {
+        inst.retire_inode_marks(fs_id, ino);
+    });
 }
 
 #[inline(never)]
@@ -2028,52 +2257,14 @@ fn emit_vfs_event_slow(
     object: Option<&Arc<dyn Any + Send + Sync>>,
 ) {
     let fan_mask = (in_mask & IN_ALL_EVENTS) as u64;
-    let mut inotify_ids = MatchedIdList::new();
-    let mut fanotify_ids = MatchedIdList::new();
-    {
-        let idx = FS_NOTIFY_INDEX.read();
-        idx.collect_inotify_ids(fs_id, target_ino, &mut inotify_ids);
-        if let Some(p_ino) = parent_ino {
-            if p_ino != target_ino {
-                idx.collect_inotify_ids(fs_id, p_ino, &mut inotify_ids);
-            }
-        }
-        if fan_mask != 0 {
-            idx.collect_fanotify_event_ids(fs_id, mount_id, target_ino, &mut fanotify_ids);
-        }
-    }
-
-    if !inotify_ids.is_empty() {
-        let mut inotify_targets: AdmittedVec<Arc<InotifyInstance>> =
-            AdmittedVec::new(HeapClass::CoreProcess);
-        {
-            let table = INOTIFY_TABLE.read();
-            inotify_ids.for_each(|id| {
-                if let Some(inst) = table.instances.get(&id) {
-                    let _ = inotify_targets.try_push(Arc::clone(inst));
-                }
-            });
-        }
-        for inst in inotify_targets.as_slice() {
-            let _ = inst.handle_fs_event(fs_id, target_ino, parent_ino, in_mask, cookie, name);
-        }
-    }
-
-    if !fanotify_ids.is_empty() {
-        let mut fanotify_targets: AdmittedVec<Arc<FanotifyInstance>> =
-            AdmittedVec::new(HeapClass::CoreProcess);
-        {
-            let table = FANOTIFY_TABLE.read();
-            fanotify_ids.for_each(|id| {
-                if let Some(inst) = table.instances.get(&id) {
-                    let _ = fanotify_targets.try_push(Arc::clone(inst));
-                }
-            });
-        }
+    for_each_inotify_target(fs_id, target_ino, parent_ino, |inst| {
+        let _ = inst.handle_fs_event(fs_id, target_ino, parent_ino, in_mask, cookie, name);
+    });
+    if fan_mask != 0 {
         let pid = crate::process::current_pid().unwrap_or(0) as i32;
-        for inst in fanotify_targets.as_slice() {
+        for_each_fanotify_target(fs_id, mount_id, target_ino, true, |inst| {
             let _ = inst.handle_fs_event(fs_id, mount_id, target_ino, fan_mask, pid, object);
-        }
+        });
     }
 }
 
@@ -2331,3 +2522,7 @@ mod tests {
         assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid), 0);
     }
 }
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/fs_notify_dispatch_uid.rs"]
+mod fs_notify_dispatch_uid_regression_tests;
