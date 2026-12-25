@@ -1285,6 +1285,12 @@ fn send_host_rst(src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32, expec
         if tuple_live {
             return;
         }
+        // If an RST for this exact tuple is already queued or actively
+        // transmitting, do not send a duplicate RST that would leave the
+        // queued copy behind to kill a subsequent host retry.
+        if pending.has_tuple_conflict(src_port, peer_cid_u32, dst_port) {
+            return;
+        }
         let cur_epoch = pending.reset_epoch;
         if let Some(idx) = pending.direct_tx.iter().position(|s| s.is_none()) {
             pending.direct_tx[idx] = Some(rst);
@@ -3558,6 +3564,11 @@ pub(super) fn sys_vsock_connect(
         };
         if st.closed {
             Err(SyscallError::EBADF)
+        } else if (svm.cid != VMADDR_CID_LOCAL as u32
+            && svm.cid != virtio_vsock::local_cid() as u32)
+            || (auto_bound_port && st.local_cid != live_local_cid)
+        {
+            Err(SyscallError::EAGAIN)
         } else if !lst.listening
             || lst.closed
             || lst.accept_queue.len().saturating_add(lst.reserved_backlog) >= lst.backlog.max(1)

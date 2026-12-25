@@ -4199,19 +4199,23 @@ impl VirtioVsockPciState {
         // Reserve two heads for control packets even under data pressure.
         let reserve = if payload.is_empty() { 0 } else { 2 };
         let Some(index) = self.tx.claim(true, reserve) else {
-            // Never stage REQUEST, RESPONSE, or RST in the secondary hardware
-            // control FIFO:
+            // Never stage REQUEST, RESPONSE, RST, or SHUTDOWN in the secondary
+            // hardware control FIFO:
             // - REQUEST retries in userspace;
             // - RESPONSE must reach the TX ring before the accepted socket is
             //   published so data/shutdown can never overtake it;
             // - RST stays in `VSOCK_PENDING_RSTS` (blocking tuple reuse) until
-            //   it is posted directly onto the hardware TX ring.
+            //   it is posted directly onto the hardware TX ring;
+            // - SHUTDOWN retries via `VsockEndpoint::pending_control` under
+            //   `(transport_gen, connect_attempt_gen)` validation so a stale
+            //   SHUTDOWN can never leak across peer-RST teardown & tuple reuse.
             if payload.is_empty()
                 && !matches!(
                     hdr.op,
                     drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST
                         | drivers::virtio_vsock::VIRTIO_VSOCK_OP_RESPONSE
                         | drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST
+                        | drivers::virtio_vsock::VIRTIO_VSOCK_OP_SHUTDOWN
                 )
             {
                 let (accepted, evicted) = self.enqueue_control(*hdr);
