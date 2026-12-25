@@ -952,12 +952,14 @@ pub fn current_owner_non_exec_remaining() -> Option<usize> {
 pub fn current_owner_key() -> usize {
     #[cfg(not(feature = "host_harness"))]
     {
-        let cpu = cpu_local::current_cpu();
-        if cpu.in_irq() || cpu.in_soft_progress() {
-            return 0;
-        }
-        let cpu_id = cpu.cpu_id.load(Ordering::Relaxed);
-        CURRENT_OWNER_KEYS[cpu_id].0.load(Ordering::Relaxed)
+        uid::without_interrupts(|| {
+            let cpu = cpu_local::current_cpu();
+            if cpu.in_irq() || cpu.in_soft_progress() {
+                return 0;
+            }
+            let cpu_id = cpu.cpu_id.load(Ordering::Relaxed);
+            CURRENT_OWNER_KEYS[cpu_id].0.load(Ordering::Relaxed)
+        })
     }
     #[cfg(feature = "host_harness")]
     {
@@ -1170,18 +1172,27 @@ fn reserve_owned_pair_with_uid(
     Ok(())
 }
 
+/// Refusal scope captured atomically during heap admission so fallback cache
+/// reclaim targets the exact owner or host UID that was refused without
+/// re-reading task/CPU state after a potential migration or credential change.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HeapRefusalScope {
+    pub owner_key: usize,
+    pub host_uid: Option<u32>,
+}
+
 /// Reserve bytes before a fallible allocation or side effect.
 pub fn try_reserve(class: HeapClass, bytes: usize) -> Result<HeapReservation, HeapAdmissionError> {
     try_reserve_owned(class, bytes, current_owner())
 }
 
-/// Reserve bytes and propagate the exact host UID captured under the owner's
-/// UID read lock if a UID-scoped refusal occurred.
-pub fn try_reserve_with_uid(
+/// Reserve bytes and propagate the exact owner key and host UID captured
+/// during admission if a scoped refusal occurred.
+pub fn try_reserve_with_scope(
     class: HeapClass,
     bytes: usize,
-) -> Result<HeapReservation, (HeapAdmissionError, Option<u32>)> {
-    try_reserve_owned_with_uid(class, bytes, current_owner())
+) -> Result<HeapReservation, (HeapAdmissionError, HeapRefusalScope)> {
+    try_reserve_owned_with_scope(class, bytes, current_owner())
 }
 
 /// Preserve the allocation's owner when growing a retained aggregate. Passing
@@ -1191,14 +1202,14 @@ pub fn try_reserve_owned(
     bytes: usize,
     owner: Option<Arc<HeapOwner>>,
 ) -> Result<HeapReservation, HeapAdmissionError> {
-    try_reserve_owned_with_uid(class, bytes, owner).map_err(|(err, _)| err)
+    try_reserve_owned_with_scope(class, bytes, owner).map_err(|(err, _)| err)
 }
 
-pub fn try_reserve_owned_with_uid(
+pub fn try_reserve_owned_with_scope(
     class: HeapClass,
     bytes: usize,
     owner: Option<Arc<HeapOwner>>,
-) -> Result<HeapReservation, (HeapAdmissionError, Option<u32>)> {
+) -> Result<HeapReservation, (HeapAdmissionError, HeapRefusalScope)> {
     // Hosted sub-crate tests link `mm` as a dependency, so the
     // kernel's normal boot publication hook is not executed before an admitted
     // container is exercised. Keep the production contract strict (the feature
@@ -1209,11 +1220,17 @@ pub fn try_reserve_owned_with_uid(
     if !is_published() {
         publish();
     }
+    let owner_key = owner.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
     if !is_published() {
-        return Err((HeapAdmissionError::NotPublished, None));
+        return Err((
+            HeapAdmissionError::NotPublished,
+            HeapRefusalScope {
+                owner_key,
+                host_uid: None,
+            },
+        ));
     }
     const MAX_RECLAIM_ROUNDS: usize = 8;
-    let owner_key = owner.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
     let mut tried_non_uid = 0u8;
     let mut tried_uid_scopes: [Option<(u8, Option<u32>)>; MAX_RECLAIM_ROUNDS] =
         [None; MAX_RECLAIM_ROUNDS];
@@ -1223,8 +1240,12 @@ pub fn try_reserve_owned_with_uid(
         match reserve_owned_pair_with_uid(class, bytes, &owner) {
             Ok(()) => break,
             Err((err, host_uid)) => {
+                let scope = HeapRefusalScope {
+                    owner_key,
+                    host_uid,
+                };
                 if rounds >= MAX_RECLAIM_ROUNDS {
-                    return Err((err, host_uid));
+                    return Err((err, scope));
                 }
                 match err {
                     HeapAdmissionError::GlobalLimit
@@ -1239,7 +1260,7 @@ pub fn try_reserve_owned_with_uid(
                             _ => unreachable!(),
                         };
                         if (tried_non_uid & bit) != 0 {
-                            return Err((err, host_uid));
+                            return Err((err, scope));
                         }
                         tried_non_uid |= bit;
                     }
@@ -1253,16 +1274,16 @@ pub fn try_reserve_owned_with_uid(
                         if tried_uid_scopes[..tried_uid_len].contains(&Some(key))
                             || tried_uid_len >= MAX_RECLAIM_ROUNDS
                         {
-                            return Err((err, host_uid));
+                            return Err((err, scope));
                         }
                         tried_uid_scopes[tried_uid_len] = Some(key);
                         tried_uid_len += 1;
                     }
-                    _ => return Err((err, host_uid)),
+                    _ => return Err((err, scope)),
                 }
                 rounds += 1;
                 if try_reclaim_heap_caches(err, class, owner_key, host_uid) == 0 {
-                    return Err((err, host_uid));
+                    return Err((err, scope));
                 }
             }
         }
@@ -1297,23 +1318,38 @@ impl HeapReservation {
     /// Reconcile an estimate with the allocator's actual resulting capacity.
     /// Increasing remains fallible; decreasing releases the excess immediately.
     pub fn resize(&mut self, new_bytes: usize) -> Result<(), HeapAdmissionError> {
-        self.resize_with_uid(new_bytes).map_err(|(err, _)| err)
+        self.resize_with_scope(new_bytes).map_err(|(err, _)| err)
     }
 
-    pub fn resize_with_uid(
+    pub fn resize_with_scope(
         &mut self,
         new_bytes: usize,
-    ) -> Result<(), (HeapAdmissionError, Option<u32>)> {
+    ) -> Result<(), (HeapAdmissionError, HeapRefusalScope)> {
+        let owner_key = self.owner.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
+        let empty_scope = HeapRefusalScope {
+            owner_key,
+            host_uid: None,
+        };
         if !self.armed {
-            return Err((HeapAdmissionError::CorruptState, None));
+            return Err((HeapAdmissionError::CorruptState, empty_scope));
         }
         match new_bytes.cmp(&self.bytes) {
             core::cmp::Ordering::Equal => Ok(()),
             core::cmp::Ordering::Greater => {
                 let additional = new_bytes
                     .checked_sub(self.bytes)
-                    .ok_or((HeapAdmissionError::ArithmeticOverflow, None))?;
-                reserve_owned_pair_with_uid(self.class, additional, &self.owner)?;
+                    .ok_or((HeapAdmissionError::ArithmeticOverflow, empty_scope))?;
+                reserve_owned_pair_with_uid(self.class, additional, &self.owner).map_err(
+                    |(err, host_uid)| {
+                        (
+                            err,
+                            HeapRefusalScope {
+                                owner_key,
+                                host_uid,
+                            },
+                        )
+                    },
+                )?;
                 self.bytes = new_bytes;
                 Ok(())
             }
@@ -1321,8 +1357,8 @@ impl HeapReservation {
                 let excess = self
                     .bytes
                     .checked_sub(new_bytes)
-                    .ok_or((HeapAdmissionError::ArithmeticOverflow, None))?;
-                release_reserved_pair(self.class, excess).map_err(|err| (err, None))?;
+                    .ok_or((HeapAdmissionError::ArithmeticOverflow, empty_scope))?;
+                release_reserved_pair(self.class, excess).map_err(|err| (err, empty_scope))?;
                 if let Some(owner) = &self.owner {
                     owner.release(self.class, excess);
                 }

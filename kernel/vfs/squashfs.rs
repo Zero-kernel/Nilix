@@ -579,19 +579,13 @@ fn zlib_measure_decompressed_len(src: &[u8], max_out: usize) -> Result<usize, Fs
 }
 
 /// Decompress an RFC 1950 ZLIB stream into a heap-admitted buffer bounded by `max_out`.
+///
+/// Always measures the exact decoded length in zero allocations before reserving
+/// so a small valid stream with a large `max_out` upper bound neither over-pins
+/// the VFS heap budget nor triggers unnecessary cache eviction.
 pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<u8>, FsError> {
-    match zlib_decompress_exact(src, max_out, max_out) {
-        Ok(out) => Ok(out),
-        Err(FsError::NoMem) => {
-            let exact_len = zlib_measure_decompressed_len(src, max_out)?;
-            if exact_len < max_out {
-                zlib_decompress_exact(src, max_out, exact_len)
-            } else {
-                Err(FsError::NoMem)
-            }
-        }
-        Err(err) => Err(err),
-    }
+    let exact_len = zlib_measure_decompressed_len(src, max_out)?;
+    zlib_decompress_exact(src, max_out, exact_len)
 }
 
 fn zlib_decompress_exact(
@@ -1463,7 +1457,7 @@ impl SquashFs {
     fn evict_one_for_alloc_error(
         &self,
         err: mm::AdmittedAllocError,
-        refusing_uid: Option<u32>,
+        scope: mm::heap_admission::HeapRefusalScope,
     ) -> bool {
         match err {
             mm::AdmittedAllocError::AllocationFailed
@@ -1473,12 +1467,12 @@ impl SquashFs {
             mm::AdmittedAllocError::Admission(
                 mm::HeapAdmissionError::OwnerLimit | mm::HeapAdmissionError::OwnerClassLimit,
             ) => {
-                let owner_key = mm::heap_admission::current_owner_key();
-                owner_key != 0 && self.evict_one_matching(|buf| buf.charge_owner_key() == owner_key)
+                scope.owner_key != 0
+                    && self.evict_one_matching(|buf| buf.charge_owner_key() == scope.owner_key)
             }
             mm::AdmittedAllocError::Admission(
                 mm::HeapAdmissionError::UidLimit | mm::HeapAdmissionError::UidClassLimit,
-            ) => match refusing_uid {
+            ) => match scope.host_uid {
                 Some(uid) => self.evict_one_matching(|buf| buf.charge_host_uid() == Some(uid)),
                 None => false,
             },
@@ -1492,11 +1486,11 @@ impl SquashFs {
             return Err(FsError::NoMem);
         }
         for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
-            match AdmittedVec::try_zeroed_with_uid(HeapClass::Vfs, len) {
+            match AdmittedVec::try_zeroed_with_scope(HeapClass::Vfs, len) {
                 Ok(v) => return Ok(v),
-                Err((err, refusing_uid)) => {
+                Err((err, scope)) => {
                     if attempt < Self::MAX_NOMEM_EVICTIONS
-                        && self.evict_one_for_alloc_error(err, refusing_uid)
+                        && self.evict_one_for_alloc_error(err, scope)
                     {
                         continue;
                     }
@@ -1514,12 +1508,12 @@ impl SquashFs {
         }
         for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
             let mut v = AdmittedVec::new(HeapClass::Vfs);
-            match v.try_reserve_exact_with_uid(cap) {
+            match v.try_reserve_exact_with_scope(cap) {
                 Ok(()) => return Ok(v),
-                Err((err, refusing_uid)) => {
+                Err((err, scope)) => {
                     drop(v);
                     if attempt < Self::MAX_NOMEM_EVICTIONS
-                        && self.evict_one_for_alloc_error(err, refusing_uid)
+                        && self.evict_one_for_alloc_error(err, scope)
                     {
                         continue;
                     }

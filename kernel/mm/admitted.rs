@@ -109,23 +109,24 @@ impl<T> PreparedAdmittedVecCapacity<T> {
         Self::with_reservation(target, reserve_vec::<T>(class, target)?)
     }
 
-    fn try_new_with_uid(
+    fn try_new_with_scope(
         class: HeapClass,
         target: usize,
-    ) -> Result<Self, (AdmittedAllocError, Option<u32>)> {
+    ) -> Result<Self, (AdmittedAllocError, crate::heap_admission::HeapRefusalScope)> {
+        let empty = crate::heap_admission::HeapRefusalScope::default();
         let bytes =
-            vec_charge_bytes::<T>(target).map_err(|err| (AdmittedAllocError::from(err), None))?;
-        let mut reservation = crate::heap_admission::try_reserve_with_uid(class, bytes)
-            .map_err(|(err, uid)| (AdmittedAllocError::from(err), uid))?;
+            vec_charge_bytes::<T>(target).map_err(|err| (AdmittedAllocError::from(err), empty))?;
+        let mut reservation = crate::heap_admission::try_reserve_with_scope(class, bytes)
+            .map_err(|(err, scope)| (AdmittedAllocError::from(err), scope))?;
         let mut values = Vec::new();
         values
             .try_reserve_exact(target)
-            .map_err(|_| (AdmittedAllocError::AllocationFailed, None))?;
+            .map_err(|_| (AdmittedAllocError::AllocationFailed, empty))?;
         let actual = vec_charge_bytes::<T>(values.capacity())
-            .map_err(|err| (AdmittedAllocError::from(err), None))?;
+            .map_err(|err| (AdmittedAllocError::from(err), empty))?;
         reservation
-            .resize_with_uid(actual)
-            .map_err(|(err, uid)| (AdmittedAllocError::from(err), uid))?;
+            .resize_with_scope(actual)
+            .map_err(|(err, scope)| (AdmittedAllocError::from(err), scope))?;
         Ok(Self {
             values,
             reservation,
@@ -388,19 +389,21 @@ impl<T> AdmittedVec<T> {
         Ok(())
     }
 
-    /// Reserve exact capacity, propagating the refusing host UID captured
-    /// inside the UID read lock on `UidLimit` / `UidClassLimit` refusals.
-    pub fn try_reserve_exact_with_uid(
+    /// Reserve exact capacity, propagating the refusing owner key and host UID
+    /// captured during admission on scoped limit refusals.
+    pub fn try_reserve_exact_with_scope(
         &mut self,
         additional: usize,
-    ) -> Result<(), (AdmittedAllocError, Option<u32>)> {
+    ) -> Result<(), (AdmittedAllocError, crate::heap_admission::HeapRefusalScope)> {
+        let empty = crate::heap_admission::HeapRefusalScope::default();
         let required = self.values.len().checked_add(additional).ok_or((
             AdmittedAllocError::Admission(HeapAdmissionError::ArithmeticOverflow),
-            None,
+            empty,
         ))?;
         if required > self.values.capacity() {
-            let prepared = PreparedAdmittedVecCapacity::try_new_with_uid(self.class, required)?;
-            self.install_prepared(prepared).map_err(|err| (err, None))?;
+            let prepared = PreparedAdmittedVecCapacity::try_new_with_scope(self.class, required)?;
+            self.install_prepared(prepared)
+                .map_err(|err| (err, empty))?;
         }
         Ok(())
     }
@@ -506,12 +509,12 @@ impl AdmittedVec<u8> {
         Ok(out)
     }
 
-    pub fn try_zeroed_with_uid(
+    pub fn try_zeroed_with_scope(
         class: HeapClass,
         len: usize,
-    ) -> Result<Self, (AdmittedAllocError, Option<u32>)> {
+    ) -> Result<Self, (AdmittedAllocError, crate::heap_admission::HeapRefusalScope)> {
         let mut out = Self::new(class);
-        out.try_reserve_exact_with_uid(len)?;
+        out.try_reserve_exact_with_scope(len)?;
         out.values.resize(len, 0);
         Ok(out)
     }
