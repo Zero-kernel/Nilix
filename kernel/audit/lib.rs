@@ -612,13 +612,14 @@ pub mod crypto {
     };
     #[cfg(feature = "test_fault_hooks")]
     pub use kernel_crypto::fips::{reset_fips_state_for_test, set_fips_state_for_test};
+    pub use kernel_crypto::sha256::{
+        disable_sha_ni, sha_ni_active, with_sha_ni_batch_irqs_disabled, Sha256 as RawSha256,
+        ShaNiBatchToken, ShaNiScratch, SwHmacBatchScratch,
+    };
     #[cfg(feature = "test_fault_hooks")]
     pub use kernel_crypto::sha256::{
-        set_sha_ni_compress_fault_for_test, set_sha_ni_hmac_fault_for_test,
-    };
-    pub use kernel_crypto::sha256::{
-        sha_ni_active, with_sha_ni_batch_irqs_disabled, Sha256 as RawSha256, ShaNiBatchToken,
-        ShaNiScratch, SwHmacBatchScratch,
+        reset_sha_ni_state_for_test, set_sha_ni_compress_fault_for_test,
+        set_sha_ni_hmac_fault_for_test,
     };
 }
 

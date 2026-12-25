@@ -27,6 +27,15 @@ pub mod fips {
 
     static FIPS_POLICY_STATE: AtomicU8 = AtomicU8::new(STATE_DISABLED);
 
+    /// Return a reference to the single canonical FIPS policy state atomic
+    /// shared directly by `security::fips::GLOBAL_FIPS`, `livepatch`, `lsm`,
+    /// `audit`, and `compliance` so every state transition publishes atomically
+    /// with zero mirror lag.
+    #[inline]
+    pub const fn state_atomic() -> &'static AtomicU8 {
+        &FIPS_POLICY_STATE
+    }
+
     /// Synchronize the mirrored FIPS state after a state transition in
     /// `security::fips::set_fips_state`.
     ///
@@ -436,6 +445,19 @@ pub mod sha256 {
             {
                 is_available()
             }
+        }
+
+        /// Permanently disable hardware SHA-NI acceleration at runtime (e.g.
+        /// after a FIPS KAT mismatch) so all subsequent SHA-256 and audit
+        /// HMAC-SHA256 operations fall back to portable software SHA-256.
+        #[inline]
+        pub(super) fn disable() {
+            SHA_NI_STATE.store(1, Ordering::SeqCst);
+        }
+
+        #[cfg(any(test, feature = "test_fault_hooks"))]
+        pub(super) fn reset_state_for_test() {
+            SHA_NI_STATE.store(0, Ordering::SeqCst);
         }
 
         #[inline]
@@ -1750,6 +1772,23 @@ pub mod sha256 {
         }
     }
 
+    /// Permanently disable hardware SHA-NI acceleration (e.g. after a runtime
+    /// FIPS KAT failure) so subsequent SHA-256 and audit HMAC-SHA256 operations
+    /// execute on the portable software implementation.
+    #[inline]
+    pub fn disable_sha_ni() {
+        #[cfg(target_arch = "x86_64")]
+        sha_ni::disable();
+    }
+
+    /// Hosted test-only reset restoring `SHA_NI_STATE` to unprobed (`0`) after
+    /// fault-injection KAT tests disable SHA-NI.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub fn reset_sha_ni_state_for_test() {
+        #[cfg(target_arch = "x86_64")]
+        sha_ni::reset_state_for_test();
+    }
+
     /// Hosted test-only fault hook: when enabled, flips one bit in the output
     /// state of `sha_ni::try_compress_blocks`.
     #[cfg(any(test, feature = "test_fault_hooks"))]
@@ -1848,10 +1887,10 @@ pub mod sha256 {
     /// value.
     #[repr(C, align(8))]
     pub struct Sha256 {
-        state: [u32; 8],
-        buffer: [u8; 64],
-        buffer_len: usize,
-        total_len: u64,
+        pub(crate) state: [u32; 8],
+        pub(crate) buffer: [u8; 64],
+        pub(crate) buffer_len: usize,
+        pub(crate) total_len: u64,
     }
 
     impl Drop for Sha256 {
@@ -2928,20 +2967,40 @@ mod tests {
         assert_eq!(sw_scratch.outer_state, [0u32; 8]);
         assert_eq!(sw_scratch.w, [0u32; 64]);
 
-        // 3) Verify Sha256::drop clears all state and buffer bytes via 64-bit stores.
+        // 3) Verify Sha256::drop clears every initialized field via 64-bit stores
+        // without reading struct padding bytes (which would be UB on 32-bit targets).
         let mut slot = core::mem::MaybeUninit::new(Sha256::from_midstate(&ipad_state, 64));
         unsafe {
             let hasher = slot.assume_init_mut();
             hasher.update(b"sensitive-key-tail-bytes");
             core::ptr::drop_in_place(hasher);
-            let raw = slot.as_ptr().cast::<u8>();
-            for off in 0..core::mem::size_of::<Sha256>() {
+            let ptr = slot.as_ptr();
+            let state_ptr = core::ptr::addr_of!((*ptr).state).cast::<u32>();
+            for i in 0..8 {
                 assert_eq!(
-                    core::ptr::read_volatile(raw.add(off)),
+                    core::ptr::read_volatile(state_ptr.add(i)),
                     0,
-                    "Sha256 byte at offset {off} was not zeroed by Drop"
+                    "Sha256.state[{i}] was not zeroed by Drop"
                 );
             }
+            let buf_ptr = core::ptr::addr_of!((*ptr).buffer).cast::<u8>();
+            for i in 0..64 {
+                assert_eq!(
+                    core::ptr::read_volatile(buf_ptr.add(i)),
+                    0,
+                    "Sha256.buffer[{i}] was not zeroed by Drop"
+                );
+            }
+            assert_eq!(
+                core::ptr::read_volatile(core::ptr::addr_of!((*ptr).buffer_len)),
+                0,
+                "Sha256.buffer_len was not zeroed by Drop"
+            );
+            assert_eq!(
+                core::ptr::read_volatile(core::ptr::addr_of!((*ptr).total_len)),
+                0,
+                "Sha256.total_len was not zeroed by Drop"
+            );
         }
     }
 

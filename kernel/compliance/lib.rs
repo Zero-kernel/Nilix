@@ -484,17 +484,19 @@ pub fn enable_fips_mode_for(subject: audit::AuditSubject) -> Result<(), FipsErro
     // Run FIPS Known Answer Tests covering SHA-256 (software + SHA-NI),
     // HMAC-SHA256 (streaming + midstate SHA-NI + midstate SW batch), and ECDSA P-256.
     if !run_fips_self_tests() {
-        let resulting = security::fips::set_fips_state(FipsState::Failed);
-        audit::crypto::sync_fips_state(resulting as u8);
+        // Ensure any faulty hardware SHA-NI path is disabled BEFORE emitting the
+        // failure audit record so the audit chain executes on portable software SHA-256.
+        audit::crypto::disable_sha_ni();
+        let _ = security::fips::set_fips_state(FipsState::Failed);
         emit_fips_audit_event(subject, false);
         return Err(FipsError::SelfTestFailed);
     }
 
     // Enable FIPS mode (sticky) and verify the actually published state:
-    // if active non-FIPS callers failed to drain in time, `set_fips_state`
-    // fails closed to `FipsState::Failed` and we must audit and return an error.
+    // `security::fips::GLOBAL_FIPS` writes directly to the canonical
+    // `kernel_crypto::fips` atomic, so `Failed` publishes atomically to
+    // `security`, `livepatch`, and `lsm::ima` with zero race window.
     let resulting = security::fips::set_fips_state(FipsState::Enabled);
-    audit::crypto::sync_fips_state(resulting as u8);
     if resulting != FipsState::Enabled {
         emit_fips_audit_event(subject, false);
         return Err(FipsError::EnableFailed);
@@ -712,9 +714,13 @@ mod fips_kat {
             used_hw |= hw_hasher.update_report_hw(&A_SLICE_4096[..rem_4k]);
         }
         if crypto::sha_ni_active() && !used_hw {
+            crypto::disable_sha_ni();
             return false;
         }
         if !ct_eq(&hw_hasher.finalize(), &EXPECT_1M_A) {
+            if used_hw {
+                crypto::disable_sha_ni();
+            }
             return false;
         }
 
@@ -865,9 +871,11 @@ mod fips_kat {
             if used_hw {
                 crypto::ShaNiScratch::scrub(&mut sha_scratch);
                 if !ct_eq(&hw_mac, expected) {
+                    crypto::disable_sha_ni();
                     return false;
                 }
             } else if sha_ni_expected {
+                crypto::disable_sha_ni();
                 return false;
             }
 
@@ -1126,6 +1134,7 @@ mod boot_profile_tests {
         fn drop(&mut self) {
             audit::crypto::set_sha_ni_compress_fault_for_test(false);
             audit::crypto::set_sha_ni_hmac_fault_for_test(false);
+            audit::crypto::reset_sha_ni_state_for_test();
             security::fips::reset_fips_state_for_test();
             audit::crypto::reset_fips_state_for_test();
         }
@@ -1201,14 +1210,25 @@ mod boot_profile_tests {
             !fips_kat::run_all(),
             "run_all() must return false when try_compress_blocks flips a bit"
         );
+        assert!(
+            !audit::crypto::sha_ni_active(),
+            "SHA-NI must be disabled after a compress KAT failure"
+        );
         audit::crypto::set_sha_ni_compress_fault_for_test(false);
+        audit::crypto::reset_sha_ni_state_for_test();
+        assert!(audit::crypto::sha_ni_active());
 
         audit::crypto::set_sha_ni_hmac_fault_for_test(true);
         assert!(
             !fips_kat::run_all(),
             "run_all() must return false when hmac_from_midstates_padded_asm_into flips a bit"
         );
+        assert!(
+            !audit::crypto::sha_ni_active(),
+            "SHA-NI must be disabled after an HMAC KAT failure"
+        );
         audit::crypto::set_sha_ni_hmac_fault_for_test(false);
+        audit::crypto::reset_sha_ni_state_for_test();
 
         assert!(fips_kat::run_all(), "KAT must pass again once faults clear");
     }

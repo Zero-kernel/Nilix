@@ -29,25 +29,52 @@ const DEFAULT_MAX_GATE_SPINS: u64 = 10_000_000;
 const GATE_CLOSED: usize = 1usize << (usize::BITS - 1);
 const GATE_ACTIVE_MASK: usize = GATE_CLOSED - 1;
 
+enum FipsModeCell {
+    Global(&'static AtomicU8),
+    #[cfg(test)]
+    Local(AtomicU8),
+}
+
+impl FipsModeCell {
+    #[inline]
+    fn atomic(&self) -> &AtomicU8 {
+        match self {
+            Self::Global(a) => a,
+            #[cfg(test)]
+            Self::Local(a) => a,
+        }
+    }
+}
+
 /// Encapsulates the FIPS state + non-FIPS admission gate pair so unit tests
 /// can exercise bounded drain timeouts on an isolated instance without racing
-/// with concurrent tests using the global state.
+/// with concurrent tests using the global state, while `GLOBAL_FIPS` binds
+/// directly to `kernel_crypto::fips::state_atomic()` so all subsystems observe
+/// FIPS transitions atomically with zero mirror window.
 struct FipsGateState {
-    mode: AtomicU8,
+    mode: FipsModeCell,
     gate: AtomicUsize,
 }
 
 impl FipsGateState {
+    const fn new_global() -> Self {
+        Self {
+            mode: FipsModeCell::Global(kernel_crypto::fips::state_atomic()),
+            gate: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
     const fn new() -> Self {
         Self {
-            mode: AtomicU8::new(FipsState::Disabled as u8),
+            mode: FipsModeCell::Local(AtomicU8::new(FipsState::Disabled as u8)),
             gate: AtomicUsize::new(0),
         }
     }
 
     #[inline]
     fn state(&self) -> FipsState {
-        match self.mode.load(Ordering::Acquire) {
+        match self.mode.atomic().load(Ordering::Acquire) {
             0 => FipsState::Disabled,
             1 => FipsState::Enabled,
             2 => FipsState::Failed,
@@ -149,7 +176,7 @@ impl FipsGateState {
                         if spins >= max_gate_spins {
                             // Fail closed without panicking the kernel if another
                             // transition stalls indefinitely.
-                            let _ = self.mode.compare_exchange(
+                            let _ = self.mode.atomic().compare_exchange(
                                 FipsState::Disabled as u8,
                                 FipsState::Failed as u8,
                                 Ordering::AcqRel,
@@ -186,7 +213,7 @@ impl FipsGateState {
             }
 
             // The gate remains closed permanently because FIPS state is sticky.
-            let _ = self.mode.compare_exchange(
+            let _ = self.mode.atomic().compare_exchange(
                 FipsState::Disabled as u8,
                 target,
                 Ordering::AcqRel,
@@ -198,7 +225,8 @@ impl FipsGateState {
 }
 
 /// Global FIPS mode flag and non-FIPS admission gate (sticky once enabled).
-static GLOBAL_FIPS: FipsGateState = FipsGateState::new();
+/// Backed directly by `kernel_crypto::fips::state_atomic()` for atomic publication.
+static GLOBAL_FIPS: FipsGateState = FipsGateState::new_global();
 
 #[cfg(any(test, feature = "test_hooks"))]
 static TEST_MAX_GATE_SPINS: core::sync::atomic::AtomicU64 =
@@ -308,6 +336,7 @@ pub fn set_gate_spin_limit_for_test(limit: u64) {
 pub fn reset_fips_state_for_test() {
     GLOBAL_FIPS
         .mode
+        .atomic()
         .store(FipsState::Disabled as u8, Ordering::Release);
     GLOBAL_FIPS.gate.store(0, Ordering::Release);
     TEST_MAX_GATE_SPINS.store(DEFAULT_MAX_GATE_SPINS, Ordering::Release);
