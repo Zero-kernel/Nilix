@@ -792,6 +792,59 @@ fn resolve_swap_in_inner_error(
     }
 }
 
+fn swap_pte_still_matches(process: &ProcessArc, page_base: usize, expected_swap_pte: u64) -> bool {
+    let proc = process.lock();
+    if proc.state == ProcessState::Terminated || proc.memory_space == 0 {
+        return false;
+    }
+    let root_phys = proc.memory_space as u64;
+    let user_root_phys = proc.user_memory_space as u64;
+    let _mm_guard = proc.mm.lock();
+    let virt = VirtAddr::new((page_base & !0xfff) as u64);
+    let matches = unsafe {
+        with_user_root_manager_sync(root_phys, user_root_phys, |mgr| -> (bool, bool) {
+            (
+                mgr.read_raw_user_pte(virt) == Some(expected_swap_pte),
+                false,
+            )
+        })
+    };
+    // Fail closed (`true`) if the page-table lock/lookup could not confirm the
+    // live PTE changed; only return `false` when the PTE is proven resolved or
+    // the process exited.
+    matches.unwrap_or(true)
+}
+
+#[inline]
+fn resolve_swap_in_fault_outcome<T>(
+    pid: ProcessId,
+    fault_addr: usize,
+    outcome: Result<T, SwapInInnerError>,
+    reclaim_fn: impl FnOnce(ProcessId, usize) -> bool,
+    pte_still_matches: impl FnOnce() -> bool,
+    clear_streak_fn: impl FnOnce(ProcessId, usize),
+) -> Result<(), SwapInError> {
+    match outcome {
+        Ok(_) => {
+            clear_streak_fn(pid, fault_addr);
+            Ok(())
+        }
+        Err(SwapInInnerError::NeedsReclaim) => {
+            if reclaim_fn(pid, fault_addr) {
+                Err(SwapInError::Retry)
+            } else if !pte_still_matches() {
+                clear_streak_fn(pid, fault_addr);
+                Ok(())
+            } else {
+                Err(SwapInError::Fatal)
+            }
+        }
+        Err(err) => Err(resolve_swap_in_inner_error(
+            pid, fault_addr, err, reclaim_fn,
+        )),
+    }
+}
+
 /// Synchronously swap in a page for `pid` at `fault_addr` matching `expected_swap_pte`.
 ///
 /// # Safety / Caller Contract
@@ -804,22 +857,17 @@ pub fn handle_swap_in_fault(
     expected_swap_pte: u64,
 ) -> Result<(), SwapInError> {
     let process = get_process(pid).ok_or(SwapInError::Fatal)?;
-    swap_in_page_for_process_inner(
-        &process,
-        fault_addr & !0xfff,
-        expected_swap_pte,
-        false,
-        false,
+    let page_base = fault_addr & !0xfff;
+    let outcome =
+        swap_in_page_for_process_inner(&process, page_base, expected_swap_pte, false, false);
+    resolve_swap_in_fault_outcome(
+        pid,
+        fault_addr,
+        outcome,
+        crate::fork::reclaim_for_page_fault_bounded,
+        || swap_pte_still_matches(&process, page_base, expected_swap_pte),
+        crate::fork::clear_pf_reclaim_streak,
     )
-    .map(|_| ())
-    .map_err(|err| {
-        resolve_swap_in_inner_error(
-            pid,
-            fault_addr,
-            err,
-            crate::fork::reclaim_for_page_fault_bounded,
-        )
-    })
 }
 
 #[inline]
@@ -849,17 +897,31 @@ pub(crate) fn swap_in_remote_page(
     page_base: usize,
     expected_swap_pte: u64,
 ) -> Result<bool, SwapInError> {
-    swap_in_page_for_process_inner(process, page_base, expected_swap_pte, false, false).map_err(
-        |err| {
-            let caller_pid = current_pid().unwrap_or(0);
-            resolve_swap_in_inner_error(
-                caller_pid,
-                page_base,
-                err,
-                crate::fork::reclaim_for_page_fault_bounded,
-            )
-        },
-    )
+    let mut reclaim_retries = 0usize;
+    loop {
+        match swap_in_page_for_process_inner(process, page_base, expected_swap_pte, false, false) {
+            Ok(resolved) => return Ok(resolved),
+            Err(SwapInInnerError::Retry) => return Err(SwapInError::Retry),
+            Err(SwapInInnerError::NeedsReclaim) if reclaim_retries < 4 => {
+                reclaim_retries += 1;
+                if !crate::fork::reclaim_for_page_fault() {
+                    if !swap_pte_still_matches(process, page_base, expected_swap_pte) {
+                        return Ok(false);
+                    }
+                    return Err(SwapInError::Fatal);
+                }
+            }
+            Err(SwapInInnerError::NeedsReclaim) => {
+                if !swap_pte_still_matches(process, page_base, expected_swap_pte) {
+                    return Ok(false);
+                }
+                return Err(SwapInError::Fatal);
+            }
+            Err(SwapInInnerError::Fatal) => {
+                return Err(SwapInError::Fatal);
+            }
+        }
+    }
 }
 
 /// Returns `Ok(true)` if the Swap PTE was replaced or cleared, `Ok(false)` if the
@@ -926,8 +988,9 @@ fn swap_in_page_for_process_inner(
     // Freshly allocated private frames start untracked (refcount slot == 0).
     let mut replaced_pte = false;
     let mut installed_frame = false;
+    let mut pre_flushed_for_swap_out = false;
     let is_current_as;
-    {
+    loop {
         let proc = process.lock();
         // Allow `ProcessState::Zombie` while `memory_space != 0` so `swapoff`
         // can drain Swap PTEs owned by unreaped zombies.
@@ -940,7 +1003,7 @@ fn swap_in_page_for_process_inner(
         }
         let root_phys = proc.memory_space as u64;
         let user_root_phys = proc.user_memory_space as u64;
-        is_current_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
+        let cur_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
         let mut mm_guard = proc.mm.lock();
         if mm_guard.fork_in_progress {
             drop(mm_guard);
@@ -950,6 +1013,25 @@ fn swap_in_page_for_process_inner(
             }
             return Err(SwapInInnerError::Retry);
         }
+        // If a concurrent `swap_out_user_range_inner` holds `swap_out_in_progress`,
+        // its `DeferredSwapFreeBatch` may not have flushed the old read-only TLB
+        // entry for `page_base` yet. Because `_pin_guard` pins `expected_swap_pte`
+        // (PRESENT == 0), shooting down all CPUs BEFORE publishing the replacement
+        // PTE guarantees zero CPUs retain a stale translation to the old frame once
+        // the new writable mapping becomes visible.
+        if mm_guard.swap_out_in_progress && !pre_flushed_for_swap_out {
+            drop(mm_guard);
+            drop(proc);
+            let virt = VirtAddr::new(page_base as u64);
+            if cur_as {
+                mm::tlb_shootdown::flush_current_as_page(virt);
+            } else {
+                mm::tlb_shootdown::flush_address_space_page(PhysAddr::new(root_phys), virt);
+            }
+            pre_flushed_for_swap_out = true;
+            continue;
+        }
+        is_current_as = cur_as;
 
         // Look up live VMA metadata so transient operations (`mprotect`/`mremap`)
         // force a clean retry and saved swap prot bits never exceed live VMA perms.
@@ -1046,10 +1128,11 @@ fn swap_in_page_for_process_inner(
             }
             return Err(SwapInInnerError::Fatal);
         }
+        break;
     }
 
     if replaced_pte {
-        if is_current_as {
+        if is_current_as && !pre_flushed_for_swap_out {
             mm::tlb_shootdown::flush_page_local(VirtAddr::new(page_base as u64));
         }
         mm::reclaim::record_swap_in(1);
@@ -1122,10 +1205,18 @@ pub fn swap_in_user_range(
                     Err(SwapInInnerError::NeedsReclaim) if reclaim_retries < 4 => {
                         reclaim_retries += 1;
                         if !crate::fork::reclaim_for_page_fault() {
+                            if !swap_pte_still_matches(process, va, raw) {
+                                break;
+                            }
                             return Err(SyscallError::ENOMEM);
                         }
                     }
-                    Err(SwapInInnerError::NeedsReclaim) => return Err(SyscallError::ENOMEM),
+                    Err(SwapInInnerError::NeedsReclaim) => {
+                        if !swap_pte_still_matches(process, va, raw) {
+                            break;
+                        }
+                        return Err(SyscallError::ENOMEM);
+                    }
                     Err(SwapInInnerError::Retry) if retries < 8 => {
                         retries += 1;
                         crate::scheduler_hook::force_reschedule();
@@ -1250,7 +1341,7 @@ pub fn try_swap_in_user_range_for_pid_access(
                     }
                     Err(SwapInInnerError::NeedsReclaim) if reclaim_retries < 4 => {
                         reclaim_retries += 1;
-                        if !crate::fork::reclaim_for_page_fault_bounded(pid, va) {
+                        if !crate::fork::reclaim_for_page_fault() {
                             break;
                         }
                     }
@@ -1648,6 +1739,103 @@ impl Drop for DeferredSwapFreeBatch {
     }
 }
 
+/// Coalesces TLB invalidations after clearing hardware `ACCESSED` bits during
+/// LRU second-chance promotion so cached TLB entries cannot keep `ACCESSED`
+/// cleared across subsequent reclaim sweeps while avoiding one IPI per page (#445).
+struct DeferredAccessedFlushBatch {
+    orig_root_phys: u64,
+    is_current_as: bool,
+    range_start: u64,
+    range_end: u64,
+    len: usize,
+}
+
+impl DeferredAccessedFlushBatch {
+    fn new(orig_root_phys: u64) -> Self {
+        Self {
+            orig_root_phys,
+            is_current_as: false,
+            range_start: 0,
+            range_end: 0,
+            len: 0,
+        }
+    }
+
+    fn flush_with(&mut self, mut flush_range: impl FnMut(u64, bool, VirtAddr, usize)) {
+        if self.len == 0 {
+            return;
+        }
+        let span = self.range_end.saturating_sub(self.range_start) as usize;
+        let root_phys = self.orig_root_phys;
+        let is_current_as = self.is_current_as;
+        let start = VirtAddr::new(self.range_start);
+        self.len = 0;
+        self.range_start = 0;
+        self.range_end = 0;
+        flush_range(root_phys, is_current_as, start, span);
+    }
+
+    fn flush(&mut self) {
+        self.flush_with(|root_phys, is_current_as, start, len| {
+            if is_current_as {
+                mm::tlb_shootdown::flush_current_as_range(start, len);
+            } else {
+                mm::tlb_shootdown::flush_address_space_range(PhysAddr::new(root_phys), start, len);
+            }
+        });
+    }
+
+    fn push_with(
+        &mut self,
+        virt: VirtAddr,
+        is_current_as: bool,
+        mut flush_range: impl FnMut(u64, bool, VirtAddr, usize),
+    ) {
+        let va = virt.as_u64();
+        let va_end = va.saturating_add(4096);
+        if self.len > 0 {
+            let new_start = self.range_start.min(va);
+            let new_end = self.range_end.max(va_end);
+            let contiguous_span_ok =
+                new_end.saturating_sub(new_start) <= (SWAP_OUT_DEFER_FREE_BATCH as u64) * 4096;
+            if self.len >= SWAP_OUT_DEFER_FREE_BATCH
+                || self.is_current_as != is_current_as
+                || !contiguous_span_ok
+            {
+                self.flush_with(&mut flush_range);
+            }
+        }
+        if self.len == 0 {
+            self.is_current_as = is_current_as;
+            self.range_start = va;
+            self.range_end = va_end;
+        } else {
+            self.range_start = self.range_start.min(va);
+            self.range_end = self.range_end.max(va_end);
+        }
+        self.len += 1;
+        if self.len >= SWAP_OUT_DEFER_FREE_BATCH {
+            self.flush_with(&mut flush_range);
+        }
+    }
+
+    fn push(&mut self, virt: VirtAddr, is_current_as: bool) {
+        self.push_with(virt, is_current_as, |root_phys, cur_as, start, len| {
+            if cur_as {
+                mm::tlb_shootdown::flush_current_as_range(start, len);
+            } else {
+                mm::tlb_shootdown::flush_address_space_range(PhysAddr::new(root_phys), start, len);
+            }
+        });
+    }
+}
+
+impl Drop for DeferredAccessedFlushBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 fn swap_out_user_range_inner(
     process: &ProcessArc,
     start: usize,
@@ -1731,12 +1919,14 @@ fn swap_out_user_range_inner(
     let mut swapped_out = 0usize;
     let mut pages_visited = 0usize;
     let mut deferred_frees = DeferredSwapFreeBatch::new(orig_root_phys);
+    let mut deferred_accessed_flushes = DeferredAccessedFlushBatch::new(orig_root_phys);
     let mut cur = start & !0xfff;
     while cur < end {
         if pages_visited > 0 && (pages_visited & 15) == 0 {
             // Flush any deferred swap-out TLB shootdowns & frames before
             // rescheduling so frames are promptly returned to the buddy pool.
             deferred_frees.flush();
+            deferred_accessed_flushes.flush();
             if let Some(pid) = current_pid() {
                 if crate::signal::pending_fatal_signal(pid).is_some() {
                     break;
@@ -1762,6 +1952,7 @@ fn swap_out_user_range_inner(
             },
             AccessedPromoted {
                 phys: usize,
+                is_current_as: bool,
             },
             Skip,
         }
@@ -1837,7 +2028,13 @@ fn swap_out_user_range_inner(
                                 if honor_accessed && flags.contains(PageTableFlags::ACCESSED) {
                                     let cleared = flags & !PageTableFlags::ACCESSED;
                                     let _ = mgr.update_flags(page, cleared);
-                                    return (Step1Outcome::AccessedPromoted { phys }, false);
+                                    return (
+                                        Step1Outcome::AccessedPromoted {
+                                            phys,
+                                            is_current_as,
+                                        },
+                                        false,
+                                    );
                                 }
                                 // Quiesce concurrent writers and detect any intervening
                                 // `mprotect` permission transitions on both writable and
@@ -1886,10 +2083,15 @@ fn swap_out_user_range_inner(
                     was_dirty,
                     wp_installed,
                 } => (phys, is_current_as, was_writable, was_dirty, wp_installed),
-                Step1Outcome::AccessedPromoted { phys } => {
-                    // Clearing the hardware ACCESSED bit for LRU second-chance
-                    // promotion only affects page ageing; skip cross-CPU TLB
-                    // shootdown broadcast (#445).
+                Step1Outcome::AccessedPromoted {
+                    phys,
+                    is_current_as,
+                } => {
+                    // Coalesce TLB invalidations across up to 16 contiguous
+                    // ACCESSED-cleared pages so cached TLB hits cannot leave
+                    // ACCESSED cleared on actively used pages while avoiding
+                    // one cross-CPU TLB broadcast per 4 KiB page (#445).
+                    deferred_accessed_flushes.push(virt, is_current_as);
                     let _ = mm::reclaim::lru_mark_accessed(phys as u64);
                     cur += 4096;
                     continue;
@@ -2164,6 +2366,7 @@ fn swap_out_user_range_inner(
     }
 
     deferred_frees.flush();
+    deferred_accessed_flushes.flush();
     Ok(swapped_out)
 }
 
@@ -2534,10 +2737,19 @@ pub fn swapoff_path(path: &str) -> Result<(), SyscallError> {
                             Err(SwapInInnerError::NeedsReclaim) if reclaim_retries < 4 => {
                                 reclaim_retries += 1;
                                 if !crate::fork::reclaim_for_page_fault() {
+                                    if !swap_pte_still_matches(&proc_arc, va, raw) {
+                                        break;
+                                    }
                                     return Err(SyscallError::ENOMEM);
                                 }
                             }
-                            Err(SwapInInnerError::NeedsReclaim) | Err(SwapInInnerError::Fatal) => {
+                            Err(SwapInInnerError::NeedsReclaim) => {
+                                if !swap_pte_still_matches(&proc_arc, va, raw) {
+                                    break;
+                                }
+                                return Err(SyscallError::ENOMEM);
+                            }
+                            Err(SwapInInnerError::Fatal) => {
                                 return Err(SyscallError::ENOMEM);
                             }
                         }
@@ -2878,3 +3090,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/swap_reclaim_tlb.rs"]
+mod swap_reclaim_tlb_regression_tests;
