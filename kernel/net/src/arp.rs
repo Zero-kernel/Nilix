@@ -109,6 +109,11 @@ pub const DEFAULT_TX_RATE_PPS: u64 = 20;
 /// Default ARP TX burst capacity
 pub const DEFAULT_TX_BURST: u64 = 40;
 
+/// Multiplier applied to global ARP backstop buckets relative to per-interface
+/// limits so a single noisy link/namespace saturating its own bucket cannot
+/// exhaust the shared global budget and starve other interfaces (#457).
+pub const ARP_GLOBAL_LIMITER_MULTIPLIER: u64 = 16;
+
 /// D3 ARP-PROBE: probe-throttle ring size — how many distinct unresolved
 /// on-link IPs one cache tracks for per-IP probe suppression. Heap-free by
 /// design (inline array); working sets beyond this let a hot IP re-claim
@@ -504,10 +509,14 @@ pub struct ArpCache {
     ttl_ms: u64,
     /// Maximum number of entries
     max_entries: usize,
-    /// Per-interface RX rate limiter.
+    /// Per-interface RX rate limiter for relevant requests / gratuitous traffic.
     /// Prevents a single malicious host on one interface from exhausting the
     /// global token bucket and starving ARP processing on all other interfaces.
     pub rx_rate_limiter: TokenBucket,
+    /// Per-interface RX rate limiter dedicated to expected ARP replies
+    /// (solicited replies and refreshes/conflicts for known entries) so a flood
+    /// of ARP requests cannot starve neighbor resolution replies.
+    pub reply_rx_rate_limiter: TokenBucket,
     /// Per-interface TX rate limiter.
     pub tx_rate_limiter: TokenBucket,
     /// D3 PENDING-FRAME v2: data frames parked on an on-link miss, awaiting
@@ -572,8 +581,10 @@ impl ArpCache {
             entries: AdmittedVec::new(class),
             ttl_ms,
             max_entries,
-            // Per-interface rate limiters with same defaults as global.
+            // Per-interface rate limiters (global backstops are scaled by
+            // `ARP_GLOBAL_LIMITER_MULTIPLIER` so one interface cannot starve others).
             rx_rate_limiter: TokenBucket::new(DEFAULT_RX_RATE_PPS, DEFAULT_RX_BURST),
+            reply_rx_rate_limiter: TokenBucket::new(DEFAULT_RX_RATE_PPS, DEFAULT_RX_BURST),
             tx_rate_limiter: TokenBucket::new(DEFAULT_TX_RATE_PPS, DEFAULT_TX_BURST),
             parked: core::array::from_fn(|_| None),
             next_park_seq: 0,
@@ -615,6 +626,7 @@ impl ArpCache {
             ttl_ms: DEFAULT_CACHE_TTL_MS,
             max_entries: runtime_cache_max_entries(),
             rx_rate_limiter: TokenBucket::new(DEFAULT_RX_RATE_PPS, DEFAULT_RX_BURST),
+            reply_rx_rate_limiter: TokenBucket::new(DEFAULT_RX_RATE_PPS, DEFAULT_RX_BURST),
             tx_rate_limiter: TokenBucket::new(DEFAULT_TX_RATE_PPS, DEFAULT_TX_BURST),
             parked: core::array::from_fn(|_| None),
             next_park_seq: 0,
@@ -1820,25 +1832,39 @@ pub fn build_gratuitous_arp(our_mac: EthAddr, our_ip: Ipv4Addr) -> WirePacket {
 // ARP Rate Limiter
 // ============================================================================
 
-/// Global ARP rate limiter for RX processing.
-pub static ARP_RX_RATE_LIMITER: TokenBucket =
-    TokenBucket::new(DEFAULT_RX_RATE_PPS, DEFAULT_RX_BURST);
+/// Global ARP backstop rate limiter for relevant RX requests / gratuitous frames.
+/// Scaled by [`ARP_GLOBAL_LIMITER_MULTIPLIER`] above a single interface's limit
+/// so one noisy interface cannot exhaust the shared budget.
+pub static ARP_RX_RATE_LIMITER: TokenBucket = TokenBucket::new(
+    DEFAULT_RX_RATE_PPS * ARP_GLOBAL_LIMITER_MULTIPLIER,
+    DEFAULT_RX_BURST * ARP_GLOBAL_LIMITER_MULTIPLIER,
+);
 
-/// Global ARP rate limiter for TX replies.
-pub static ARP_TX_RATE_LIMITER: TokenBucket =
-    TokenBucket::new(DEFAULT_TX_RATE_PPS, DEFAULT_TX_BURST);
+/// Global ARP backstop rate limiter dedicated to expected ARP replies so
+/// incoming request storms on any interface cannot starve reply learning.
+pub static ARP_EXPECTED_REPLY_RX_RATE_LIMITER: TokenBucket = TokenBucket::new(
+    DEFAULT_RX_RATE_PPS * ARP_GLOBAL_LIMITER_MULTIPLIER,
+    DEFAULT_RX_BURST * ARP_GLOBAL_LIMITER_MULTIPLIER,
+);
+
+/// Global ARP backstop rate limiter for TX replies.
+pub static ARP_TX_RATE_LIMITER: TokenBucket = TokenBucket::new(
+    DEFAULT_TX_RATE_PPS * ARP_GLOBAL_LIMITER_MULTIPLIER,
+    DEFAULT_TX_BURST * ARP_GLOBAL_LIMITER_MULTIPLIER,
+);
 
 /// D3 ARP-PROBE: global AGGREGATE probe backstop across every cache —
 /// bounds total ARP-request wire load as namespace counts grow (round-20:
 /// the separate probe bucket is the aggregate hard bound). Sits BEHIND
 /// each cache's own `probe_rate_limiter` and is drawn ONLY at EMISSION,
-/// after the motivating data frame passed the ownership-gated TX queue
-/// (Codex round-27 F3: an admission-time draw would let one gated-out
-/// namespace pin the shared bucket at empty — per-cache rate equals the
-/// global refill rate). Real-clock only — see `ArpCache::admit_probe`
-/// clock-domain note.
-pub static ARP_PROBE_RATE_LIMITER: TokenBucket =
-    TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST);
+/// after the motivating data frame passed the ownership-gated TX queue.
+/// Scaled by [`ARP_GLOBAL_LIMITER_MULTIPLIER`] so one namespace at its own
+/// per-cache limit cannot starve all other namespaces' probes. Real-clock
+/// only — see `ArpCache::admit_probe` clock-domain note.
+pub static ARP_PROBE_RATE_LIMITER: TokenBucket = TokenBucket::new(
+    DEFAULT_PROBE_RATE_PPS * ARP_GLOBAL_LIMITER_MULTIPLIER,
+    DEFAULT_PROBE_BURST * ARP_GLOBAL_LIMITER_MULTIPLIER,
+);
 
 // ============================================================================
 // ARP Processing Result
@@ -1928,14 +1954,9 @@ pub fn process_arp(
 ) -> ArpResult {
     stats.inc_rx_packets();
 
-    // Check per-interface rate limiter first, then global as backstop.
-    // This prevents a single malicious host on one interface from starving all others.
-    if !cache.rx_rate_limiter.allow(now_ms) || !ARP_RX_RATE_LIMITER.allow(now_ms) {
-        stats.inc_rx_rate_limited();
-        return ArpResult::Dropped(ArpError::RateLimited);
-    }
-
-    // Parse ARP packet
+    // Parse ARP packet first (fixed 28-byte slice check) so irrelevant broadcast
+    // requests and unsolicited replies are filtered out before charging any
+    // rate-limiter bucket (#457 net-filter-l2l3-8).
     let pkt = match parse_arp(payload) {
         Ok(p) => p,
         Err(e) => {
@@ -1953,6 +1974,29 @@ pub fn process_arp(
     // Determine if packet involves us or is gratuitous
     let is_gratuitous = pkt.sender_ip == pkt.target_ip;
     let for_us = pkt.target_ip == our_ip;
+
+    // Security: Detect reflection attack attempt
+    // If sender claims our IP but has different MAC, ignore completely
+    if pkt.sender_ip == our_ip && pkt.sender_hw != our_mac {
+        stats.inc_cache_conflicts();
+        return ArpResult::Dropped(ArpError::CacheConflict);
+    }
+
+    // Fast-path reject irrelevant non-gratuitous ARP requests (e.g., L2 broadcast
+    // traffic for unrelated hosts) before touching cache state or token buckets.
+    if pkt.op == ArpOp::Request && !for_us && !is_gratuitous {
+        return ArpResult::Handled;
+    }
+
+    // Validate reply target hardware address early before cache lookup or bucket charge.
+    if pkt.op == ArpOp::Reply
+        && (pkt.target_hw.is_broadcast()
+            || pkt.target_hw.is_multicast()
+            || pkt.target_hw == EthAddr::ZERO)
+    {
+        stats.inc_rx_errors();
+        return ArpResult::Dropped(ArpError::InvalidSender);
+    }
 
     // Strengthened gratuitous ARP anti-spoofing.
     //
@@ -1979,29 +2023,39 @@ pub fn process_arp(
             // Same-MAC refresh only (dynamic entries)
         );
 
-    // Security: Detect reflection attack attempt
-    // If sender claims our IP but has different MAC, ignore completely
-    if pkt.sender_ip == our_ip && pkt.sender_hw != our_mac {
-        stats.inc_cache_conflicts();
-        return ArpResult::Dropped(ArpError::CacheConflict);
-    }
-
-    // Drop ARP replies not directed at us to reduce poisoning surface
-    // Only accept replies that are:
-    // 1. Targeted at our IP and MAC, or
-    // 2. Gratuitous announcements that pass the R48-2 check
-    if pkt.op == ArpOp::Reply {
-        // Reject replies with invalid target MAC (broadcast/multicast/zero)
-        if pkt.target_hw.is_broadcast()
-            || pkt.target_hw.is_multicast()
-            || pkt.target_hw == EthAddr::ZERO
-        {
-            stats.inc_rx_errors();
-            return ArpResult::Dropped(ArpError::InvalidSender);
+    // Filter out irrelevant/unsolicited frames and charge the appropriate
+    // per-interface + global backstop rate limiter only for relevant traffic:
+    // - Expected replies (matching an existing entry or outstanding solicited claim)
+    //   use their own dedicated bucket so request floods cannot starve resolution.
+    // - Relevant requests (`for_us` or allowed gratuitous refreshes) use the
+    //   request RX bucket.
+    match pkt.op {
+        ArpOp::Reply => {
+            // Drop replies not directed at us (check allow_gratuitous instead of is_gratuitous)
+            if !allow_gratuitous && (!for_us || pkt.target_hw != our_mac) {
+                return ArpResult::Handled;
+            }
+            let is_expected_reply =
+                existing_mac.is_some() || cache.has_solicited_claim(pkt.sender_ip, now_ms);
+            if !is_expected_reply {
+                // Unsolicited reply for an unknown IP: ignore before charging any bucket.
+                return ArpResult::Handled;
+            }
+            if !cache.reply_rx_rate_limiter.allow(now_ms)
+                || !ARP_EXPECTED_REPLY_RX_RATE_LIMITER.allow(now_ms)
+            {
+                stats.inc_rx_rate_limited();
+                return ArpResult::Dropped(ArpError::RateLimited);
+            }
         }
-        // Drop replies not for us (check allow_gratuitous instead of is_gratuitous)
-        if !allow_gratuitous && (!for_us || pkt.target_hw != our_mac) {
-            return ArpResult::Handled;
+        ArpOp::Request => {
+            if !for_us && !allow_gratuitous {
+                return ArpResult::Handled;
+            }
+            if !cache.rx_rate_limiter.allow(now_ms) || !ARP_RX_RATE_LIMITER.allow(now_ms) {
+                stats.inc_rx_rate_limited();
+                return ArpResult::Dropped(ArpError::RateLimited);
+            }
         }
     }
 
@@ -2636,6 +2690,168 @@ mod tests {
                     .verified
             );
             assert!(cache.conflict_verify.iter().all(Option::is_none));
+        });
+    }
+
+    #[test]
+    fn test_irrelevant_arp_and_noisy_interface_do_not_starve_other_cache() {
+        with_arp_test_clock(|base| {
+            let mut noisy_cache = ArpCache::new(60_000, 16);
+            let mut victim_cache = ArpCache::new(60_000, 16);
+            let noisy_stats = ArpStats::new();
+            let victim_stats = ArpStats::new();
+
+            let noisy_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x01, 0x01);
+            let noisy_ip = Ipv4Addr::new(10, 30, 0, 1);
+            let victim_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x02, 0x01);
+            let victim_ip = Ipv4Addr::new(10, 31, 0, 1);
+            let peer_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x03, 0x02);
+            let peer_ip = Ipv4Addr::new(10, 31, 0, 2);
+
+            // 1) Feed 200 irrelevant broadcast ARP requests (targeting unrelated IPs)
+            //    and 200 unsolicited ARP replies to `noisy_cache` at one timestamp.
+            //    None should be rate-limited or consume tokens from any bucket.
+            let irrelevant_req = serialize_arp(&ArpPacket {
+                sender_hw: peer_mac,
+                sender_ip: Ipv4Addr::new(10, 30, 0, 99),
+                target_hw: EthAddr::ZERO,
+                target_ip: Ipv4Addr::new(10, 30, 0, 200),
+                op: ArpOp::Request,
+            });
+            let unsolicited_reply = serialize_arp(&ArpPacket {
+                sender_hw: peer_mac,
+                sender_ip: Ipv4Addr::new(10, 30, 0, 150),
+                target_hw: noisy_mac,
+                target_ip: noisy_ip,
+                op: ArpOp::Reply,
+            });
+            for _ in 0..200 {
+                assert!(matches!(
+                    process_arp(
+                        irrelevant_req.as_slice(),
+                        noisy_mac,
+                        noisy_ip,
+                        &mut noisy_cache,
+                        &noisy_stats,
+                        base
+                    ),
+                    ArpResult::Handled
+                ));
+                assert!(matches!(
+                    process_arp(
+                        unsolicited_reply.as_slice(),
+                        noisy_mac,
+                        noisy_ip,
+                        &mut noisy_cache,
+                        &noisy_stats,
+                        base
+                    ),
+                    ArpResult::Handled
+                ));
+            }
+            assert_eq!(
+                noisy_stats.rx_rate_limited.load(Ordering::Relaxed),
+                0,
+                "irrelevant requests and unsolicited replies must not trip rate limiters"
+            );
+
+            // 2) Saturate `noisy_cache`'s own RX and TX buckets with 150 `for_us`
+            //    requests at the same timestamp.
+            let flood_for_noisy = serialize_arp(&ArpPacket {
+                sender_hw: peer_mac,
+                sender_ip: Ipv4Addr::new(10, 30, 0, 50),
+                target_hw: EthAddr::ZERO,
+                target_ip: noisy_ip,
+                op: ArpOp::Request,
+            });
+            let mut noisy_replied = 0usize;
+            let mut noisy_limited = 0usize;
+            for _ in 0..150 {
+                match process_arp(
+                    flood_for_noisy.as_slice(),
+                    noisy_mac,
+                    noisy_ip,
+                    &mut noisy_cache,
+                    &noisy_stats,
+                    base,
+                ) {
+                    ArpResult::Reply(_) => noisy_replied += 1,
+                    ArpResult::Dropped(ArpError::RateLimited) => noisy_limited += 1,
+                    other => panic!("unexpected flood result: {:?}", other),
+                }
+            }
+            assert_eq!(noisy_replied, DEFAULT_TX_BURST as usize);
+            assert!(noisy_limited > 0);
+
+            // 3) Even with `noisy_cache`'s request RX/TX buckets completely empty,
+            //    an expected solicited reply on `noisy_cache` still succeeds via its
+            //    dedicated expected-reply bucket.
+            let gw_ip = Ipv4Addr::new(10, 30, 0, 254);
+            let gw_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x01, 0xfe);
+            noisy_cache.record_solicited_request(gw_ip, base);
+            let gw_reply = serialize_arp(&ArpPacket {
+                sender_hw: gw_mac,
+                sender_ip: gw_ip,
+                target_hw: noisy_mac,
+                target_ip: noisy_ip,
+                op: ArpOp::Reply,
+            });
+            assert!(matches!(
+                process_arp(
+                    gw_reply.as_slice(),
+                    noisy_mac,
+                    noisy_ip,
+                    &mut noisy_cache,
+                    &noisy_stats,
+                    base
+                ),
+                ArpResult::Handled
+            ));
+            assert_eq!(noisy_cache.lookup(gw_ip, base), Some(gw_mac));
+
+            // 4) `victim_cache` on another interface/namespace is completely unaffected
+            //    at the exact same timestamp: it still replies to `for_us` requests and
+            //    learns expected replies without being starved by `noisy_cache`.
+            let victim_req = serialize_arp(&ArpPacket {
+                sender_hw: peer_mac,
+                sender_ip: peer_ip,
+                target_hw: EthAddr::ZERO,
+                target_ip: victim_ip,
+                op: ArpOp::Request,
+            });
+            assert!(matches!(
+                process_arp(
+                    victim_req.as_slice(),
+                    victim_mac,
+                    victim_ip,
+                    &mut victim_cache,
+                    &victim_stats,
+                    base
+                ),
+                ArpResult::Reply(_)
+            ));
+
+            victim_cache.record_solicited_request(peer_ip, base);
+            let victim_reply = serialize_arp(&ArpPacket {
+                sender_hw: peer_mac,
+                sender_ip: peer_ip,
+                target_hw: victim_mac,
+                target_ip: victim_ip,
+                op: ArpOp::Reply,
+            });
+            assert!(matches!(
+                process_arp(
+                    victim_reply.as_slice(),
+                    victim_mac,
+                    victim_ip,
+                    &mut victim_cache,
+                    &victim_stats,
+                    base
+                ),
+                ArpResult::Handled
+            ));
+            assert_eq!(victim_cache.lookup(peer_ip, base), Some(peer_mac));
+            assert_eq!(victim_stats.rx_rate_limited.load(Ordering::Relaxed), 0);
         });
     }
 }
