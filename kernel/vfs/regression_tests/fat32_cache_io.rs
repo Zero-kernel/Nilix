@@ -322,17 +322,17 @@ fn failed_truncate_invalidates_cursors_and_cyclic_chain_is_caught_on_truncate_an
     };
     assert_eq!(chain_a.len(), 3);
 
-    // All 3 entries live in FAT0 sector 0. Skip the first 2 FAT0 writes
-    // (`chain_a[0] -> EOC` and `chain_a[1] -> FREE`) and fail the 3rd FAT0 write
-    // (`chain_a[2] -> FREE`).
+    // Tail-to-head trimming writes `chain_a[1] -> EOC` (FAT0 write #1), frees
+    // `chain_a[2]` (FAT0 write #2), then writes `chain_a[0] -> EOC` (FAT0 write #3)
+    // and frees `chain_a[1]` (FAT0 write #4). Fail FAT0 write #3 so `chain_a[2]`
+    // WAS freed while `chain_a[1]` remains reachable and is cleanly reclaimed on
+    // retrying `truncate(1024)`.
     let fat0_base = u64::from(fs.geom.reserved_sectors) * u64::from(fs.geom.bytes_per_sector);
     let fat0_sec0_end = fat0_base + u64::from(fs.geom.bytes_per_sector);
     dev.arm_fail_nth_write_in_range(fat0_base, fat0_sec0_end, 2);
     assert_eq!(file_a.truncate(1024), Err(FsError::Io));
-    // Prove `chain_a[1]` actually WAS freed before `chain_a[2]` failed,
-    // and both `size` (1024) and invalidated cursors remain consistent.
     assert_eq!(
-        fs.read_fat_entry(chain_a[1]).expect("chain_a[1] freed"),
+        fs.read_fat_entry(chain_a[2]).expect("chain_a[2] freed"),
         FAT32_FREE
     );
     {
@@ -345,6 +345,13 @@ fn failed_truncate_invalidates_cursors_and_cyclic_chain_is_caught_on_truncate_an
         );
         assert_eq!(meta.tail_cluster, None);
     }
+    // Retrying `truncate(1024)` finishes reclaiming `chain_a[1]` without orphaning it.
+    file_a.truncate(1024).expect("retry shrink finishes trim");
+    assert_eq!(
+        fs.read_fat_entry(chain_a[1])
+            .expect("chain_a[1] reclaimed on retry"),
+        FAT32_FREE
+    );
 
     // Part B: Cyclic chain `A -> B -> A` must be rejected BOTH by truncate
     // (preserving retained cluster `A`) AND by sequential single-cluster reads
@@ -380,19 +387,25 @@ fn failed_truncate_invalidates_cursors_and_cyclic_chain_is_caught_on_truncate_an
         "retained cluster A must NOT be freed when truncating cyclic chain A -> B -> A"
     );
 
-    // Sequential 1-cluster reads across the 4-cluster size MUST detect the
-    // 2-cluster cycle via persistent Brent state instead of looping forever.
+    // Sequential 1-cluster reads across `A -> B -> A` MUST detect the cycle on
+    // the VERY FIRST repeated cluster (index 2, never returning duplicate `A`),
+    // AND a subsequent append must fail with Io (never bypassing cycle detection
+    // via a stale cached `tail_cluster`).
     let mut cbuf = [0u8; 1024];
-    let mut saw_cycle_err = false;
-    for ci in 0..4usize {
-        if let Err(FsError::Io) = file_b.read_at((ci * 1024) as u64, &mut cbuf) {
-            saw_cycle_err = true;
-            break;
-        }
-    }
-    assert!(
-        saw_cycle_err,
-        "sequential single-cluster reads must detect cyclic chain A -> B -> A via persistent Brent cursor"
+    assert_eq!(file_b.read_at(0, &mut cbuf).expect("read cluster 0"), 1024);
+    assert_eq!(
+        file_b.read_at(1024, &mut cbuf).expect("read cluster 1"),
+        1024
+    );
+    assert_eq!(
+        file_b.read_at(2048, &mut cbuf),
+        Err(FsError::Io),
+        "sequential single-cluster read must reject cyclic A -> B -> A on first repeated cluster"
+    );
+    assert_eq!(
+        file_b.append_write(b"x"),
+        Err(FsError::Io),
+        "append after failed cyclic validation must not bypass via stale tail_cluster"
     );
 }
 
