@@ -12639,6 +12639,13 @@ impl Process {
         ) || self.stopped;
         let starts_new_epoch = self.state != ProcessState::Ready || self.stopped || on_cpu;
         self.state = ProcessState::Ready;
+        if !(self.sleep_uninterruptible.load(Ordering::Acquire)
+            && self.active_sleep_deadline(now_tick).is_some())
+        {
+            if let Some(ref wd) = self.watchdog_handle {
+                let _ = trace::watchdog::try_pause_uninterruptible(wd);
+            }
+        }
         if waking_from_non_runnable && self.sched_policy == crate::sched_policy::SCHED_DEADLINE {
             self.dl.needs_cbs_wakeup = true;
         }
@@ -12668,6 +12675,9 @@ impl Process {
     #[inline]
     pub fn enter_running_at(&mut self, now_tick: u64) {
         self.state = ProcessState::Running;
+        if let Some(ref wd) = self.watchdog_handle {
+            let _ = trace::watchdog::try_pause_uninterruptible(wd);
+        }
         self.wait_ticks = 0;
         self.wait_age_tick = now_tick;
     }
@@ -16130,7 +16140,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
             // so `watchdog_handle` installs under the SAME PCB lock (avoiding an
             // extra post-publish `process.lock()` on every fork/clone). On any
             // publish failure, `cleanup_unpublished_process_resources` unregisters it.
-            let now_ms = time::current_timestamp_ms();
+            let now_ms = time::monotonic_ns() / 1_000_000;
             let cfg = WatchdogConfig {
                 task_id: pid as u64,
                 timeout_ms: WATCHDOG_TIMEOUT_MS,
@@ -16485,7 +16495,7 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
 
     // Observability: Register watchdog for hung-task detection.
     // Best-effort registration - failure is logged but doesn't fail process creation.
-    let now_ms = time::current_timestamp_ms();
+    let now_ms = time::monotonic_ns() / 1_000_000;
     let cfg = WatchdogConfig {
         task_id: pid as u64,
         timeout_ms: WATCHDOG_TIMEOUT_MS,
@@ -21435,7 +21445,10 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
             StopBarrierState::Wait => {}
         }
         if attempted_schedule {
+            let cpu_id = cpu_local::current_cpu_id();
+            trace::watchdog::cpu_enter_idle(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             interrupts::enable_and_hlt();
+            trace::watchdog::cpu_heartbeat(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             attempted_schedule = false;
         } else {
             interrupts::enable();
@@ -21585,7 +21598,10 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
             // A scheduler attempt may have returned on contention or no runnable
             // candidate. The atomic STI/HLT pair admits pending timer/IPI work;
             // every wake repeats the identity/fatal/stop observation.
+            let cpu_id = cpu_local::current_cpu_id();
+            trace::watchdog::cpu_enter_idle(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             interrupts::enable_and_hlt();
+            trace::watchdog::cpu_heartbeat(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             attempted_schedule = false;
         } else {
             interrupts::enable();
@@ -27941,7 +27957,10 @@ pub fn terminate_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
             }
             TerminalSwitchRetryAction::HaltUntilInterrupt => {
                 attempt = 0;
+                let cpu_id = cpu_local::current_cpu_id();
+                trace::watchdog::cpu_enter_idle(cpu_id, crate::time::monotonic_ns() / 1_000_000);
                 x86_64::instructions::interrupts::enable_and_hlt();
+                trace::watchdog::cpu_heartbeat(cpu_id, crate::time::monotonic_ns() / 1_000_000);
                 x86_64::instructions::interrupts::disable();
             }
         }
