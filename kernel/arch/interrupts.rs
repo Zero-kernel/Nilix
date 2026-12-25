@@ -4593,18 +4593,24 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
         let timestamp_ms = if is_bsp {
             kernel_core::time::on_timer_tick_delta(delta_ticks);
             drivers::vga_buffer::serial_tx_kick_if_pending();
-
-            // Observability: Poll watchdogs for hung-task detection.
-            // Only BSP polls to avoid duplicate detections. The poll function
-            // internally fires the hung_task tracepoint for any timed-out tasks
-            // and increments the WatchdogTrips counter.
-            let now_ms = kernel_core::time::current_timestamp_ms();
-            let _tripped = poll_watchdogs(now_ms);
-            now_ms
+            kernel_core::time::current_timestamp_ms()
         } else {
             // APs also need a timestamp for profiling
             kernel_core::time::current_timestamp_ms()
         };
+
+        // Observability: Per-CPU heartbeat + 1 Hz online-neighbour lockup check
+        // + globally rate-limited 1 Hz hung-task table scan using hardware-backed
+        // monotonic ms (advances independently on APs even if BSP wedges with IF=0).
+        let mono_ms = kernel_core::time::monotonic_ns() / 1_000_000;
+        trace::watchdog::cpu_heartbeat(cpu_id, mono_ms);
+        let _ = trace::watchdog::poll_neighbor_cpu_lockup(
+            cpu_id,
+            cpu_local::online_cpu_mask(),
+            mono_ms,
+            trace::watchdog::DEFAULT_CPU_LOCKUP_TIMEOUT_MS,
+        );
+        let _tripped = poll_watchdogs(mono_ms);
 
         // Observability: Sample RIP for PC profiler on all CPUs.
         // This captures the instruction pointer where the timer interrupted execution.

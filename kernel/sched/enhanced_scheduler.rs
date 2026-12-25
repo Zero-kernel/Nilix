@@ -5970,7 +5970,7 @@ impl Scheduler {
 
         increment_counter(TraceCounter::ContextSwitches, 1);
         if let Some(ref handle) = prepared.next_wd_handle {
-            let _ = heartbeat(handle, kernel_core::time::current_timestamp_ms());
+            let _ = heartbeat(handle, kernel_core::time::monotonic_ns() / 1_000_000);
         }
 
         process::activate_memory_space_exclusive(

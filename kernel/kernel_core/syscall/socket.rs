@@ -499,7 +499,7 @@ impl KernelSocketWaitHooks {
         // or `without_interrupts`). Nilix kernel mode is non-preemptive, so
         // publishing Blocked with IF=1 cannot schedule this CPU away before
         // the leaf registration below.
-        {
+        let unint_wd_handle = {
             let mut proc = proc_arc.lock();
             // Even an uninterruptible wait must never republish a terminal
             // PCB as Blocked, stamp its generation, or enqueue it for wakeup.
@@ -541,7 +541,39 @@ impl KernelSocketWaitHooks {
             proc.active_socket_wait_gen
                 .store(my_gen, core::sync::atomic::Ordering::Release);
             proc.enter_blocked_at(crate::get_ticks());
+            if mode == SocketWaitMode::Uninterruptible {
+                proc.watchdog_handle
+            } else {
+                None
+            }
+        };
+        struct UninterruptibleWatchdogGuard {
+            handle: Option<trace::watchdog::WatchdogHandle>,
+            since_ms: u64,
         }
+        impl UninterruptibleWatchdogGuard {
+            fn enter(handle: Option<trace::watchdog::WatchdogHandle>) -> Self {
+                let since_ms = crate::time::monotonic_ns() / 1_000_000;
+                if let Some(ref h) = handle {
+                    let _ = trace::watchdog::mark_uninterruptible(h, since_ms);
+                }
+                Self { handle, since_ms }
+            }
+            fn remark(&self) {
+                if let Some(ref h) = self.handle {
+                    let _ = trace::watchdog::mark_uninterruptible(h, self.since_ms);
+                }
+            }
+        }
+        impl Drop for UninterruptibleWatchdogGuard {
+            fn drop(&mut self) {
+                if let Some(ref h) = self.handle {
+                    let _ =
+                        trace::watchdog::mark_runnable(h, crate::time::monotonic_ns() / 1_000_000);
+                }
+            }
+        }
+        let _unint_wd_guard = UninterruptibleWatchdogGuard::enter(unint_wd_handle);
 
         let (immediate_woken, registry_full) =
             x86_64::instructions::interrupts::without_interrupts(|| {
@@ -820,6 +852,7 @@ impl KernelSocketWaitHooks {
                         });
                         false
                     } else {
+                        _unint_wd_guard.remark();
                         let (full, wake_now, timed_out_reblock) =
                             x86_64::instructions::interrupts::without_interrupts(|| {
                                 let mut waiters = SOCKET_WAITERS.lock();
@@ -1347,7 +1380,38 @@ fn sleep_current_bounded_step(
         pid,
         suppress_signals: mode != SocketWaitMode::Interruptible,
     };
+    struct FallbackUninterruptibleGuard {
+        handle: Option<trace::watchdog::WatchdogHandle>,
+        since_ms: u64,
+    }
+    impl Drop for FallbackUninterruptibleGuard {
+        fn drop(&mut self) {
+            if let Some(ref h) = self.handle {
+                let _ = trace::watchdog::mark_runnable(h, crate::time::monotonic_ns() / 1_000_000);
+            }
+        }
+    }
+    let fallback_wd_handle = if mode == SocketWaitMode::Uninterruptible {
+        let mut h = None;
+        let _ = crate::process::with_process_ref(pid, |proc_arc| {
+            h = proc_arc.lock().watchdog_handle;
+        });
+        h
+    } else {
+        None
+    };
+    let fallback_since_ms = crate::time::monotonic_ns() / 1_000_000;
+    if let Some(ref h) = fallback_wd_handle {
+        let _ = trace::watchdog::mark_uninterruptible(h, fallback_since_ms);
+    }
+    let _fallback_wd_guard = FallbackUninterruptibleGuard {
+        handle: fallback_wd_handle,
+        since_ms: fallback_since_ms,
+    };
     while crate::get_ticks() < wake_tick {
+        if let Some(ref h) = _fallback_wd_guard.handle {
+            let _ = trace::watchdog::mark_uninterruptible(h, _fallback_wd_guard.since_ms);
+        }
         if queue.is_closed() {
             drop(guard);
             return net::WaitOutcome::Closed;
