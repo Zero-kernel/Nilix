@@ -10889,36 +10889,88 @@ mod tests {
     fn futex_parity_waitv_take_moved_record_bounded_under_concurrent_requeue_churn() {
         extern crate std;
 
+        struct ChurnThreadGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for ChurnThreadGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Futex);
         const SPACE: usize = 0x5054;
         const ORIG: FutexKey = (SPACE, 0x1000);
         const DEST: FutexKey = (SPACE, 0x2000);
+        const OTHER: FutexKey = (SPACE, 0x3000);
         const PID: u32 = 4394;
 
+        // 1) Deterministic proof: when `FUTEX_REQUEUE_SEQ` changes mid-scan,
+        //    `with_stable_requeue_scan` performs exactly one write-locked
+        //    fallback pass (bounded at 2 total calls, holding `FUTEX_REQUEUE_GATE`).
+        let mut passes = 0usize;
+        let fallback_hit = with_stable_requeue_scan(|| {
+            passes += 1;
+            if passes == 1 {
+                // lint-fetch-add: allow (deterministic mid-scan requeue bump)
+                FUTEX_REQUEUE_SEQ.fetch_add(1, Ordering::Release);
+                None
+            } else {
+                assert!(
+                    FUTEX_REQUEUE_GATE.try_read().is_none(),
+                    "fallback scan must hold FUTEX_REQUEUE_GATE exclusively"
+                );
+                Some(42u32)
+            }
+        });
+        assert_eq!(fallback_hit, Some(42));
+        assert_eq!(passes, 2);
+
+        // 2) Live concurrent churn under an RAII join guard so any panic still
+        //    stops and joins the background thread before releasing `_serial`.
+        let other_bucket = get_or_create_bucket(OTHER).expect("other bucket");
         let start_seq = FUTEX_REQUEUE_SEQ.load(Ordering::Acquire);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let churn = std::thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
-                let _moving = FUTEX_REQUEUE_GATE.read();
-                // lint-fetch-add: allow (concurrent requeue churn regression test)
-                FUTEX_REQUEUE_SEQ.fetch_add(1, Ordering::Release);
-                std::thread::yield_now();
-            }
-        });
+        let churn_guard = ChurnThreadGuard {
+            stop: Arc::clone(&stop),
+            handle: Some(std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let _moving = FUTEX_REQUEUE_GATE.read();
+                    // lint-fetch-add: allow (concurrent requeue churn regression test)
+                    FUTEX_REQUEUE_SEQ.fetch_add(1, Ordering::Release);
+                    std::thread::yield_now();
+                }
+            })),
+        };
 
-        // Wait briefly until the churn thread has bumped FUTEX_REQUEUE_SEQ at least once.
+        // Wait until the churn thread has started running.
         while FUTEX_REQUEUE_SEQ.load(Ordering::Acquire) == start_seq {
             std::thread::yield_now();
         }
 
-        // Under continuous concurrent FUTEX_REQUEUE_SEQ churn, both miss and hit
-        // scans must complete promptly via the single write-locked fallback pass.
-        for _ in 0..64 {
+        // Snapshot `FUTEX_REQUEUE_SEQ` AFTER startup and assert it advances
+        // DURING the miss-scan loop itself (with a live bucket in the table).
+        let seq_before_scans = FUTEX_REQUEUE_SEQ.load(Ordering::Acquire);
+        let mut miss_scans = 0usize;
+        while miss_scans < 64 || FUTEX_REQUEUE_SEQ.load(Ordering::Acquire) == seq_before_scans {
             assert!(take_moved_record_matching(SPACE, PID, Some((ORIG, 1))).is_none());
+            miss_scans += 1;
+            if miss_scans >= 64 {
+                std::thread::yield_now();
+            }
         }
+        assert_ne!(
+            FUTEX_REQUEUE_SEQ.load(Ordering::Acquire),
+            seq_before_scans,
+            "FUTEX_REQUEUE_SEQ must advance during active miss scans"
+        );
 
         let dest_bucket = get_or_create_bucket(DEST).expect("dest bucket");
         {
@@ -10936,18 +10988,14 @@ mod tests {
         assert_eq!(found_rec.waitv_idx(), Some(0));
         assert!(Arc::ptr_eq(&found_bucket, &dest_bucket));
 
-        stop.store(true, Ordering::Release);
-        churn.join().expect("churn thread join");
-        assert_ne!(
-            FUTEX_REQUEUE_SEQ.load(Ordering::Acquire),
-            start_seq,
-            "concurrent churn thread must have advanced FUTEX_REQUEUE_SEQ"
-        );
+        drop(churn_guard);
 
         drain_test_bucket(&dest_bucket);
         drop(found_bucket);
         cleanup_empty_bucket(DEST, &dest_bucket);
         drop(dest_bucket);
+        cleanup_empty_bucket(OTHER, &other_bucket);
+        drop(other_bucket);
         assert_eq!(active_futex_count(), 0);
         assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
     }
