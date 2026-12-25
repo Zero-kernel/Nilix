@@ -23095,28 +23095,55 @@ impl SocketTable {
             syn_seg.as_slice(),
         );
 
-        match sock.tcp_state() {
-            Some(TcpState::Established) => Ok(()),
-            _ => {
-                // Respect exclusive cleanup ownership: if RX RST or a timer
-                // sweep already completed or claimed teardown of this TCB,
-                // leave bindings/TCB/metadata to that owner so a concurrent
-                // reconnect cannot race stale cleanup.
-                let owns_rollback = {
-                    let mut tcp_guard = sock.tcp.lock();
-                    match tcp_guard.as_mut() {
-                        None => false,
-                        Some(ts) if ts.cleanup_in_progress => false,
-                        Some(ts) => {
-                            ts.control.state = TcpState::Closed;
-                            ts.cleanup_in_progress = true;
-                            true
-                        }
+        // Atomically inspect the post-loopback TCB identity and state under
+        // `sock.tcp.lock()` so a racing handshake completion (including an
+        // immediate peer FIN advancing to `CloseWait` or later post-handshake
+        // states) is recognized as success rather than rolled back, and a
+        // concurrent reconnect attempt can never be clobbered.
+        let outcome = {
+            let mut tcp_guard = sock.tcp.lock();
+            match tcp_guard.as_mut() {
+                Some(ts)
+                    if attempt_waiters
+                        .as_ref()
+                        .is_some_and(|w| Arc::ptr_eq(&ts.state_waiters, w)) =>
+                {
+                    if matches!(
+                        ts.control.state,
+                        TcpState::Established
+                            | TcpState::CloseWait
+                            | TcpState::FinWait1
+                            | TcpState::FinWait2
+                            | TcpState::Closing
+                            | TcpState::LastAck
+                            | TcpState::TimeWait
+                    ) {
+                        Ok(())
+                    } else if ts.cleanup_in_progress {
+                        Err(false)
+                    } else {
+                        ts.control.state = TcpState::Closed;
+                        ts.cleanup_in_progress = true;
+                        Err(true)
                     }
-                };
+                }
+                _ => Err(false),
+            }
+        };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(owns_rollback) => {
                 if owns_rollback {
                     self.remove_v6_tcp_conn_exact_owner(ckey, sock);
-                    *sock.tcp.lock() = None;
+                    let mut tcp_guard = sock.tcp.lock();
+                    if tcp_guard.as_ref().is_some_and(|ts| {
+                        attempt_waiters
+                            .as_ref()
+                            .is_some_and(|w| Arc::ptr_eq(&ts.state_waiters, w))
+                    }) {
+                        *tcp_guard = None;
+                    }
+                    drop(tcp_guard);
                     let mut meta = sock.meta.lock();
                     meta.local_ip6 = prev_local_ip6;
                     meta.remote_ip6 = None;
