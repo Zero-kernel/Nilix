@@ -3968,7 +3968,10 @@ impl VirtioVsockPciState {
             self.quiesce_and_poison();
             return Err(true);
         }
-        while self.tx.can_claim(0) {
+        // Keep one TX descriptor free while flushing secondary credit controls
+        // so sustained credit traffic can never starve pending RST or SHUTDOWN
+        // retries drained via `service_host_tx`.
+        while self.tx.can_claim(1) {
             if self.reset_tx_blocked || self.has_pending_event() {
                 if self.has_pending_event() {
                     VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
