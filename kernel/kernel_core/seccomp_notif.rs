@@ -20,10 +20,12 @@
 //! - `SECCOMP_IOCTL_NOTIF_ADDFD` NEVER acquires the tracee's `Process` or `FilesTable` lock
 //!   from the supervisor thread. Instead, matching Linux `kernel/seccomp.c`, the supervisor
 //!   extracts a detached descriptor from its own table, enqueues an `AddfdRequest` paired
-//!   with a shared `Arc<AddfdCompletion>`, and sleeps on `WaitKey::SeccompNotifAddfd`; the
-//!   blocked tracee wakes up, installs the descriptor into its own `FilesTable`/`CapTable`
-//!   with full cgroup + `RLIMIT_NOFILE` accounting, publishes the result into the shared
-//!   completion cell (decoupled from `NotifEntry`'s lifetime), and wakes the supervisor.
+//!   with a shared `Arc<AddfdCompletion>`, and sleeps on `completion.wait_q`; the
+//!   blocked tracee wakes up via `listener.reply_wq`, installs the descriptor into its own
+//!   `FilesTable`/`CapTable` with full cgroup + `RLIMIT_NOFILE` accounting, publishes the
+//!   result into the shared completion cell (decoupled from `NotifEntry`'s lifetime), and
+//!   wakes the supervisor on `completion.wait_q`. None of the notification wait paths
+//!   consume slots from the global 256-slot poll waiter pool.
 
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -35,7 +37,7 @@ use crate::syscall::helpers::{
     prepare_process_cap_allocation_authorized, release_posix_locks_for_closed_fd,
 };
 use crate::syscall::{FdPublicationReservation, SyscallError, SyscallResult};
-use crate::wait_key::{notify_wait_key, PollWaitGuard, WaitKey};
+use crate::wait_key::{notify_wait_key, WaitKey};
 use mm::fallible_map::FallibleOrderedMap;
 use mm::{AdmittedVec, HeapClass};
 
@@ -161,15 +163,18 @@ impl SeccompNotifAddfd {
 /// Decoupled one-shot completion cell shared between `handle_notif_addfd` and
 /// the tracee's `AddfdRequest`. Guarantees that `SECCOMP_ADDFD_FLAG_SEND` (or
 /// concurrent `SEND`/teardown) never loses a published `Ok(new_fd)` when
-/// `TraceeNotifCleanup::drop` removes the `NotifEntry`.
+/// `TraceeNotifCleanup::drop` removes the `NotifEntry`, and owns its own
+/// [`net::WaitQueue`] so `ADDFD` never depends on the global poll pool.
 struct AddfdCompletion {
     state: AtomicI64,
+    wait_q: net::WaitQueue,
 }
 
 impl AddfdCompletion {
     fn try_new() -> Result<Arc<Self>, SyscallError> {
         Arc::try_new(Self {
             state: AtomicI64::new(ADDFD_STATE_PENDING),
+            wait_q: net::WaitQueue::new(HeapClass::CoreProcess),
         })
         .map_err(|_| SyscallError::ENOMEM)
     }
@@ -191,6 +196,10 @@ impl AddfdCompletion {
 
     fn complete_enoent_if_pending(&self) -> bool {
         self.complete_result(Err(SyscallError::ENOENT))
+    }
+
+    fn wake_waiters(&self) {
+        self.wait_q.wake_all();
     }
 
     fn poll(&self) -> Option<Result<i32, SyscallError>> {
@@ -257,6 +266,8 @@ struct NotifEntry {
     state: NotifState,
     addfd_in_flight: bool,
     send_atomic_pending: bool,
+    recv_rollback_pending: bool,
+    addfd_succeeded: bool,
     addfds: AdmittedVec<AddfdRequest>,
 }
 
@@ -272,6 +283,10 @@ pub struct SeccompNotifListener {
     closed: AtomicBool,
     all_tracees_exited: AtomicBool,
     open_fds: AtomicUsize,
+    /// Listener-owned wait queue for supervisors blocked in `SECCOMP_IOCTL_NOTIF_RECV`.
+    recv_wq: net::WaitQueue,
+    /// Listener-owned wait queue for tracees waiting on reply, `ADDFD`, or close.
+    reply_wq: net::WaitQueue,
     inner: Mutex<SeccompNotifInner>,
 }
 
@@ -341,6 +356,7 @@ fn on_filter_dropped(notif_id: u64) {
     let listener = { SECCOMP_NOTIF_REGISTRY.read().get(&notif_id).cloned() };
     if let Some(st) = listener {
         st.all_tracees_exited.store(true, Ordering::Release);
+        st.recv_wq.wake_all();
         notify_wait_key(WaitKey::SeccompNotif(st.id));
     }
 }
@@ -362,6 +378,8 @@ pub fn create_listener(wait_killable_recv: bool) -> Result<(u64, SeccompNotifFil
         closed: AtomicBool::new(false),
         all_tracees_exited: AtomicBool::new(false),
         open_fds: AtomicUsize::new(1),
+        recv_wq: net::WaitQueue::new(HeapClass::CoreProcess),
+        reply_wq: net::WaitQueue::new(HeapClass::CoreProcess),
         inner: Mutex::new(SeccompNotifInner {
             entries: AdmittedVec::new(HeapClass::CoreProcess),
         }),
@@ -389,12 +407,12 @@ fn lookup_listener(id: u64) -> Option<Arc<SeccompNotifListener>> {
 }
 
 /// Abort all queued `addfds` on a single `NotifEntry`, extracting detached FDs
-/// and wake IDs into caller-provided stack batches (zero allocation under lock).
+/// and completion cells into caller-provided stack batches (zero allocation under lock).
 fn drain_entry_addfds_into_batch(
     entry: &mut NotifEntry,
     drop_fds: &mut [Option<FileDescriptor>; MAX_PENDING_ADDFDS_PER_NOTIF],
     drop_len: &mut usize,
-    wake_addfds: &mut [u64; MAX_PENDING_ADDFDS_PER_NOTIF],
+    wake_addfds: &mut [Option<Arc<AddfdCompletion>>; MAX_PENDING_ADDFDS_PER_NOTIF],
     wake_len: &mut usize,
 ) {
     for req in entry.addfds.as_mut_slice() {
@@ -405,7 +423,7 @@ fn drain_entry_addfds_into_batch(
             }
         }
         if req.completion.complete_enoent_if_pending() && *wake_len < wake_addfds.len() {
-            wake_addfds[*wake_len] = req.req_id;
+            wake_addfds[*wake_len] = Some(Arc::clone(&req.completion));
             *wake_len += 1;
         }
     }
@@ -463,36 +481,29 @@ impl SeccompNotifListener {
         loop {
             let mut batch_fds: [Option<FileDescriptor>; 16] = Default::default();
             let mut batch_fds_len = 0usize;
-            let mut wake_replies: [u64; 16] = [0; 16];
-            let mut wake_replies_len = 0usize;
-            let mut wake_addfds: [u64; 16] = [0; 16];
+            let mut wake_addfds: [Option<Arc<AddfdCompletion>>; 16] = Default::default();
             let mut wake_addfds_len = 0usize;
             let mut more_work = false;
             {
                 let mut inner = self.inner.lock();
                 for entry in inner.entries.as_mut_slice() {
                     if matches!(entry.state, NotifState::Init | NotifState::Sent) {
-                        if wake_replies_len < wake_replies.len() {
-                            entry.state = NotifState::Closed;
-                            wake_replies[wake_replies_len] = entry.id;
-                            wake_replies_len += 1;
-                        } else {
-                            more_work = true;
-                        }
+                        entry.state = NotifState::Closed;
                     }
                     for req in entry.addfds.as_mut_slice() {
+                        // Only abort unconsumed ADDFDs (`req.detached.is_some()`).
+                        // If the tracee already popped `detached`, it is mid-install
+                        // and will publish the true `Ok(new_fd)` / `Err(...)` to
+                        // `req.completion` and wake the supervisor itself.
                         if req.detached.is_some() {
-                            if batch_fds_len < batch_fds.len() {
+                            if batch_fds_len < batch_fds.len()
+                                && wake_addfds_len < wake_addfds.len()
+                            {
                                 batch_fds[batch_fds_len] = req.detached.take();
                                 batch_fds_len += 1;
-                            } else {
-                                more_work = true;
-                            }
-                        }
-                        if req.completion.poll().is_none() {
-                            if wake_addfds_len < wake_addfds.len() {
                                 if req.completion.complete_enoent_if_pending() {
-                                    wake_addfds[wake_addfds_len] = req.req_id;
+                                    wake_addfds[wake_addfds_len] =
+                                        Some(Arc::clone(&req.completion));
                                     wake_addfds_len += 1;
                                 }
                             } else {
@@ -504,16 +515,19 @@ impl SeccompNotifListener {
             }
             // Drop descriptors and wake all waiters strictly OUTSIDE `self.inner.lock()`.
             drop(batch_fds);
-            for &notif_id in &wake_replies[..wake_replies_len] {
-                notify_wait_key(WaitKey::SeccompNotifReply(notif_id));
-            }
-            for &req_id in &wake_addfds[..wake_addfds_len] {
-                notify_wait_key(WaitKey::SeccompNotifAddfd(req_id));
+            for cell in &mut wake_addfds[..wake_addfds_len] {
+                if let Some(c) = cell.take() {
+                    c.wake_waiters();
+                }
             }
             if !more_work {
                 break;
             }
         }
+        self.reply_wq.close();
+        self.reply_wq.wake_all();
+        self.recv_wq.close();
+        self.recv_wq.wake_all();
         notify_wait_key(WaitKey::SeccompNotif(self.id));
     }
 }
@@ -579,9 +593,13 @@ impl crate::process::FileOps for SeccompNotifFile {
     }
 
     fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
-        self.listener
-            .nonblock
-            .store((flags & O_NONBLOCK_U32) != 0, Ordering::Release);
+        let nonblock = (flags & O_NONBLOCK_U32) != 0;
+        self.listener.nonblock.store(nonblock, Ordering::Release);
+        if nonblock {
+            // Wake supervisors blocked indefinitely in `SECCOMP_IOCTL_NOTIF_RECV`
+            // so they observe `O_NONBLOCK` and return `EAGAIN`.
+            self.listener.recv_wq.wake_all();
+        }
         Ok(())
     }
 
@@ -871,11 +889,6 @@ pub fn handle_seccomp_user_notif(
         args: *args,
     };
 
-    // Arm reply wait key BEFORE enqueuing so an instant RECV+SEND on another CPU
-    // cannot miss our waiter.
-    let wait_keys = [WaitKey::SeccompNotifReply(notif_id)];
-    let guard = PollWaitGuard::try_acquire(&wait_keys);
-
     {
         let mut inner = listener.inner.lock();
         if listener.is_closed() {
@@ -891,6 +904,8 @@ pub fn handle_seccomp_user_notif(
             state: NotifState::Init,
             addfd_in_flight: false,
             send_atomic_pending: false,
+            recv_rollback_pending: false,
+            addfd_succeeded: false,
             addfds: AdmittedVec::new(HeapClass::CoreProcess),
         };
         if inner.entries.try_push(entry).is_err() {
@@ -898,6 +913,9 @@ pub fn handle_seccomp_user_notif(
         }
     }
 
+    // Wake all waiting supervisors rather than `wake_one()` so a job-control
+    // stopped waiter cannot absorb the sole wakeup and starve runnable peers.
+    listener.recv_wq.wake_all();
     notify_wait_key(WaitKey::SeccompNotif(listener.id));
 
     struct TraceeNotifCleanup<'a> {
@@ -909,8 +927,8 @@ pub fn handle_seccomp_user_notif(
             let mut drop_fds: [Option<FileDescriptor>; MAX_PENDING_ADDFDS_PER_NOTIF] =
                 Default::default();
             let mut drop_len = 0usize;
-            let mut wake_addfds: [u64; MAX_PENDING_ADDFDS_PER_NOTIF] =
-                [0; MAX_PENDING_ADDFDS_PER_NOTIF];
+            let mut wake_addfds: [Option<Arc<AddfdCompletion>>; MAX_PENDING_ADDFDS_PER_NOTIF] =
+                Default::default();
             let mut wake_len = 0usize;
             {
                 let mut inner = self.listener.inner.lock();
@@ -932,8 +950,10 @@ pub fn handle_seccomp_user_notif(
                 }
             }
             drop(drop_fds);
-            for &req_id in &wake_addfds[..wake_len] {
-                notify_wait_key(WaitKey::SeccompNotifAddfd(req_id));
+            for cell in &mut wake_addfds[..wake_len] {
+                if let Some(c) = cell.take() {
+                    c.wake_waiters();
+                }
             }
             notify_wait_key(WaitKey::SeccompNotif(self.listener.id));
         }
@@ -944,9 +964,10 @@ pub fn handle_seccomp_user_notif(
     };
 
     loop {
-        if let Some(ref g) = guard {
-            g.prepare_scan();
-        }
+        // Snapshot the listener's reply wait-queue epoch BEFORE inspecting
+        // `entries` so any concurrent `SEND`, `ADDFD`, or listener close advances
+        // the epoch and prevents a lost wakeup.
+        let reply_epoch = listener.reply_wq.wake_epoch();
 
         // 1. Pop at most one pending ADDFD request ONLY while `state == Sent`,
         //    marking `addfd_in_flight = true` to serialize against concurrent `SEND`.
@@ -1000,16 +1021,13 @@ pub fn handle_seccomp_user_notif(
                 target_newfd,
                 cloexec,
             );
-            // Publish result into decoupled completion cell BEFORE removing or
-            // returning so `handle_notif_addfd` always observes `install_res`.
-            let _ = completion.complete_result(install_res);
-
             let mut completed_send: Option<i32> = None;
+            let mut deferred_rollback = false;
             let mut drop_fds: [Option<FileDescriptor>; MAX_PENDING_ADDFDS_PER_NOTIF] =
                 Default::default();
             let mut drop_len = 0usize;
-            let mut wake_others: [u64; MAX_PENDING_ADDFDS_PER_NOTIF] =
-                [0; MAX_PENDING_ADDFDS_PER_NOTIF];
+            let mut wake_others: [Option<Arc<AddfdCompletion>>; MAX_PENDING_ADDFDS_PER_NOTIF] =
+                Default::default();
             let mut wake_others_len = 0usize;
             {
                 let mut inner = listener.inner.lock();
@@ -1028,9 +1046,18 @@ pub fn handle_seccomp_user_notif(
                     {
                         let _ = entry.addfds.remove(pos);
                     }
-                    if send_atomic {
-                        match install_res {
-                            Ok(new_fd) if matches!(entry.state, NotifState::Sent) => {
+                    match install_res {
+                        Ok(new_fd) => {
+                            // A supervisor successfully mutated the tracee's fd
+                            // table for this notification, so permanently
+                            // suppress any immediate or deferred RECV rollback.
+                            entry.addfd_succeeded = true;
+                            entry.recv_rollback_pending = false;
+                            if send_atomic {
+                                // `ADDFD_FLAG_SEND` already installed `new_fd`
+                                // into the tracee; commit the atomic reply even
+                                // if listener close raced after we popped the
+                                // request so supervisor and tracee agree.
                                 entry.state = NotifState::Replied {
                                     val: new_fd as i64,
                                     error: 0,
@@ -1046,17 +1073,45 @@ pub fn handle_seccomp_user_notif(
                                 );
                                 completed_send = Some(new_fd);
                             }
-                            _ => {
+                        }
+                        Err(_) => {
+                            if send_atomic {
                                 entry.send_atomic_pending = false;
+                            }
+                            // If a concurrent `RECV` copyout faulted while this
+                            // `ADDFD` was in flight and installation failed with
+                            // no other pending `ADDFD`s, finish rolling back to
+                            // `Init` so another `RECV` can retrieve the event.
+                            if entry.recv_rollback_pending
+                                && !entry.addfd_succeeded
+                                && matches!(entry.state, NotifState::Sent)
+                                && !entry.send_atomic_pending
+                                && entry.addfds.is_empty()
+                            {
+                                entry.state = NotifState::Init;
+                                entry.recv_rollback_pending = false;
+                                deferred_rollback = true;
                             }
                         }
                     }
                 }
             }
+            // Publish into the decoupled completion cell strictly AFTER
+            // `entry.addfd_in_flight = false` is visible under `listener.inner`
+            // so an immediately following `SECCOMP_IOCTL_NOTIF_SEND` never
+            // observes a spurious `EINPROGRESS`.
+            let _ = completion.complete_result(install_res);
             drop(drop_fds);
-            notify_wait_key(WaitKey::SeccompNotifAddfd(req_id));
-            for &other_req in &wake_others[..wake_others_len] {
-                notify_wait_key(WaitKey::SeccompNotifAddfd(other_req));
+            completion.wake_waiters();
+            for other in &mut wake_others[..wake_others_len] {
+                if let Some(c) = other.take() {
+                    c.wake_waiters();
+                }
+            }
+            if deferred_rollback {
+                listener.recv_wq.wake_all();
+                listener.reply_wq.wake_all();
+                notify_wait_key(WaitKey::SeccompNotif(listener.id));
             }
             if let Some(new_fd) = completed_send {
                 return UserNotifOutcome::Return(new_fd as i64);
@@ -1065,6 +1120,11 @@ pub fn handle_seccomp_user_notif(
         }
 
         // 2. Inspect current notification state.
+        //    `close_and_wake` transitions every un-replied entry to `Closed`
+        //    under `listener.inner.lock()` before closing/waking `reply_wq`, so
+        //    reading `cur_state` under the lock preserves any committed
+        //    `Replied` result even when the listener closes immediately after
+        //    `SEND`.
         let cur_state = {
             let inner = listener.inner.lock();
             inner
@@ -1089,9 +1149,6 @@ pub fn handle_seccomp_user_notif(
             Some(NotifState::Sent) => true,
         };
 
-        if listener.is_closed() {
-            return UserNotifOutcome::Return(SyscallError::ENOSYS.as_i64());
-        }
         // Linux `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`: once the notification
         // has been received (`is_sent`), only `TASK_KILLABLE` events (`SIGKILL` /
         // `exit_group` / `ExecHandoff` abort) may interrupt the tracee; both
@@ -1100,27 +1157,50 @@ pub fn handle_seccomp_user_notif(
         if crate::process::wait_should_abort(pid) || crate::signal::has_pending_sigkill(pid) {
             return UserNotifOutcome::Interrupted;
         }
-        let has_deliverable = crate::signal::has_deliverable_signal(pid);
-        if (!is_sent || !listener.wait_killable_recv)
-            && (has_deliverable || crate::signal::pending_fatal_signal(pid).is_some())
+        let killable_only = is_sent && listener.wait_killable_recv;
+        if !killable_only
+            && (crate::signal::has_deliverable_signal(pid)
+                || crate::signal::pending_fatal_signal(pid).is_some())
         {
+            if listener.wait_killable_recv {
+                // Atomically confirm the notification is still `Init` and
+                // withdraw it before interrupting so a concurrent `RECV` that
+                // already claimed it (`Sent`) cannot be broken by a catchable
+                // signal.
+                let still_init = {
+                    let mut inner = listener.inner.lock();
+                    if let Some(entry) = inner
+                        .entries
+                        .as_mut_slice()
+                        .iter_mut()
+                        .find(|e| e.id == notif_id)
+                    {
+                        if matches!(entry.state, NotifState::Init) {
+                            entry.state = NotifState::Closed;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                };
+                if !still_init {
+                    continue;
+                }
+            }
             return UserNotifOutcome::Interrupted;
         }
 
-        // When `WAIT_KILLABLE_RECV` deliberately ignores a pending catchable signal,
-        // `wait_with_timeout` would immediately return `Interrupted` without sleeping;
-        // yield cooperatively so we never busy-spin and starve the supervisor.
-        if has_deliverable {
-            crate::scheduler_hook::force_reschedule();
-        } else if let Some(ref g) = guard {
-            if matches!(
-                g.wait_with_timeout(Some(50_000_000)),
-                net::WaitOutcome::Interrupted
-            ) {
-                crate::scheduler_hook::force_reschedule();
-            }
+        // Park on the listener's own `reply_wq` (zero poll-pool slots consumed).
+        // Under `WAIT_KILLABLE_RECV`, use true `TASK_KILLABLE` waiting so a
+        // deferred catchable signal keeps the tracee blocked with 0% CPU usage
+        // instead of busy-yielding.
+        if killable_only {
+            let _ =
+                crate::syscall::wait_queue_killable_since(&listener.reply_wq, reply_epoch, None);
         } else {
-            crate::scheduler_hook::force_reschedule();
+            let _ = listener.reply_wq.wait_since(reply_epoch, None);
         }
     }
 }
@@ -1190,13 +1270,9 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
     }
 
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let wait_keys = [WaitKey::SeccompNotif(listener.id)];
-    let guard = PollWaitGuard::try_acquire(&wait_keys);
 
     loop {
-        if let Some(ref g) = guard {
-            g.prepare_scan();
-        }
+        let recv_epoch = listener.recv_wq.wake_epoch();
         let claimed = {
             let mut inner = listener.inner.lock();
             inner
@@ -1206,6 +1282,7 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
                 .find(|e| matches!(e.state, NotifState::Init))
                 .map(|entry| {
                     entry.state = NotifState::Sent;
+                    entry.recv_rollback_pending = false;
                     (entry.id, entry.tracee_global_pid, entry.data)
                 })
         };
@@ -1220,8 +1297,12 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
             };
             let raw = out.to_bytes();
             if let Err(e) = copy_to_user_checked(arg as *mut u8, &raw) {
-                // Roll back to `Init` if the user pointer faulted so no notification is lost.
-                {
+                // Roll back to `Init` immediately if no concurrent supervisor
+                // thread has queued or started an `ADDFD`. Otherwise record a
+                // deferred rollback so if the in-flight `ADDFD` fails or is
+                // cancelled without mutating the tracee, the notification is
+                // restored to `Init` instead of stranding the tracee in `Sent`.
+                let rolled_back = {
                     let mut inner = listener.inner.lock();
                     if let Some(entry) = inner
                         .entries
@@ -1229,12 +1310,38 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
                         .iter_mut()
                         .find(|e| e.id == notif_id && matches!(e.state, NotifState::Sent))
                     {
-                        entry.state = NotifState::Init;
+                        if entry.addfd_succeeded {
+                            entry.recv_rollback_pending = false;
+                            false
+                        } else if !entry.addfd_in_flight
+                            && !entry.send_atomic_pending
+                            && entry.addfds.is_empty()
+                        {
+                            entry.state = NotifState::Init;
+                            entry.recv_rollback_pending = false;
+                            true
+                        } else {
+                            entry.recv_rollback_pending = true;
+                            false
+                        }
+                    } else {
+                        false
                     }
+                };
+                if rolled_back {
+                    listener.recv_wq.wake_all();
+                    // Also wake the tracee on `reply_wq`: reverting `Sent` -> `Init`
+                    // restores interruptible waiting under `WAIT_KILLABLE_RECV` if a
+                    // catchable signal arrived while the entry was transiently `Sent`.
+                    listener.reply_wq.wake_all();
+                    notify_wait_key(WaitKey::SeccompNotif(listener.id));
                 }
-                notify_wait_key(WaitKey::SeccompNotif(listener.id));
                 return Err(e);
             }
+            // Wake tracees on `reply_wq` so any queued `ADDFD` (e.g. left over
+            // across an earlier failed RECV rollback) is processed immediately
+            // and `WAIT_KILLABLE_RECV` tracees transition to `TASK_KILLABLE`.
+            listener.reply_wq.wake_all();
             // Wake poll/epoll waiters watching for POLLOUT (`Sent` state transition).
             notify_wait_key(WaitKey::SeccompNotif(listener.id));
             return Ok(0);
@@ -1252,11 +1359,7 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
             return Err(SyscallError::EINTR);
         }
 
-        if let Some(ref g) = guard {
-            let _ = g.wait_with_timeout(Some(50_000_000));
-        } else {
-            crate::scheduler_hook::force_reschedule();
-        }
+        let _ = listener.recv_wq.wait_since(recv_epoch, None);
     }
 }
 
@@ -1271,7 +1374,8 @@ fn handle_notif_send(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
 
     let mut drop_fds: [Option<FileDescriptor>; MAX_PENDING_ADDFDS_PER_NOTIF] = Default::default();
     let mut drop_len = 0usize;
-    let mut wake_addfds: [u64; MAX_PENDING_ADDFDS_PER_NOTIF] = [0; MAX_PENDING_ADDFDS_PER_NOTIF];
+    let mut wake_addfds: [Option<Arc<AddfdCompletion>>; MAX_PENDING_ADDFDS_PER_NOTIF] =
+        Default::default();
     let mut wake_len = 0usize;
 
     let res = {
@@ -1292,6 +1396,7 @@ fn handle_notif_send(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
                             error: resp.error,
                             flags: resp.flags,
                         };
+                        entry.recv_rollback_pending = false;
                         drain_entry_addfds_into_batch(
                             entry,
                             &mut drop_fds,
@@ -1310,11 +1415,13 @@ fn handle_notif_send(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
         }
     };
     drop(drop_fds);
-    for &req_id in &wake_addfds[..wake_len] {
-        notify_wait_key(WaitKey::SeccompNotifAddfd(req_id));
+    for cell in &mut wake_addfds[..wake_len] {
+        if let Some(c) = cell.take() {
+            c.wake_waiters();
+        }
     }
     res?;
-    notify_wait_key(WaitKey::SeccompNotifReply(resp.id));
+    listener.reply_wq.wake_all();
     Ok(0)
 }
 
@@ -1409,10 +1516,6 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
         }
     };
 
-    // Arm waiter BEFORE queuing so an instant tracee install on another CPU is never missed.
-    let wait_keys = [WaitKey::SeccompNotifAddfd(req_id)];
-    let guard = PollWaitGuard::try_acquire(&wait_keys);
-
     let mut rejected_fd: Option<FileDescriptor> = None;
     let enqueue_res = {
         let mut inner = listener.inner.lock();
@@ -1472,12 +1575,10 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
     drop(rejected_fd);
     enqueue_res?;
 
-    notify_wait_key(WaitKey::SeccompNotifReply(addfd.id));
+    listener.reply_wq.wake_all();
 
     loop {
-        if let Some(ref g) = guard {
-            g.prepare_scan();
-        }
+        let addfd_epoch = completion.wait_q.wake_epoch();
         // Always check decoupled completion cell first (immune to NotifEntry teardown).
         if let Some(res) = completion.poll() {
             return res.map(|fd| fd as usize);
@@ -1487,8 +1588,10 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
             || crate::signal::has_deliverable_signal(caller_pid);
         if interrupted {
             // Cancel ONLY if tracee has not yet consumed `detached`; if tracee
-            // is mid-install, yield cooperatively until `completion` resolves.
+            // is mid-install, sleep uninterruptibly on `completion.wait_q` until
+            // `completion` resolves (no busy-yield).
             let mut cancelled_fd: Option<FileDescriptor> = None;
+            let mut deferred_rollback = false;
             let cancelled = {
                 let mut inner = listener.inner.lock();
                 if let Some(entry) = inner
@@ -1512,6 +1615,17 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
                             if was_send {
                                 entry.send_atomic_pending = false;
                             }
+                            if entry.recv_rollback_pending
+                                && !entry.addfd_succeeded
+                                && matches!(entry.state, NotifState::Sent)
+                                && !entry.addfd_in_flight
+                                && !entry.send_atomic_pending
+                                && entry.addfds.is_empty()
+                            {
+                                entry.state = NotifState::Init;
+                                entry.recv_rollback_pending = false;
+                                deferred_rollback = true;
+                            }
                             true
                         } else {
                             false
@@ -1524,26 +1638,26 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
                 }
             };
             drop(cancelled_fd);
+            if deferred_rollback {
+                listener.recv_wq.wake_all();
+                listener.reply_wq.wake_all();
+                notify_wait_key(WaitKey::SeccompNotif(listener.id));
+            }
             if cancelled {
                 return Err(SyscallError::EINTR);
             }
             if let Some(res) = completion.poll() {
                 return res.map(|fd| fd as usize);
             }
-            crate::scheduler_hook::force_reschedule();
+            let _ = crate::syscall::wait_queue_uninterruptible_since(
+                &completion.wait_q,
+                addfd_epoch,
+                Some(5_000_000),
+            );
             continue;
         }
 
-        if let Some(ref g) = guard {
-            if matches!(
-                g.wait_with_timeout(Some(50_000_000)),
-                net::WaitOutcome::Interrupted
-            ) {
-                crate::scheduler_hook::force_reschedule();
-            }
-        } else {
-            crate::scheduler_hook::force_reschedule();
-        }
+        let _ = completion.wait_q.wait_since(addfd_epoch, None);
     }
 }
 
@@ -1776,6 +1890,8 @@ mod tests {
                     state: NotifState::Init,
                     addfd_in_flight: false,
                     send_atomic_pending: false,
+                    recv_rollback_pending: false,
+                    addfd_succeeded: false,
                     addfds: AdmittedVec::new(HeapClass::CoreProcess),
                 })
                 .is_ok());
@@ -1818,5 +1934,34 @@ mod tests {
         drop(file);
         assert!(!is_listener_live(lid));
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn seccomp_notif_owned_wait_queues_wake_independently_of_poll_pool() {
+        mm::publish_heap_budgets();
+        let (lid, file) = create_listener(true).expect("create listener");
+        let listener = Arc::clone(&file.listener);
+
+        let recv_ep0 = listener.recv_wq.wake_epoch();
+        let reply_ep0 = listener.reply_wq.wake_epoch();
+
+        // AddfdCompletion owns its own WaitQueue and wakes waiters on completion.
+        let cell = AddfdCompletion::try_new().expect("completion");
+        let addfd_ep0 = cell.wait_q.wake_epoch();
+        assert!(cell.complete_result(Ok(9)));
+        cell.wake_waiters();
+        assert_ne!(cell.wait_q.wake_epoch(), addfd_ep0);
+
+        // Filter drop wakes listener-owned recv_wq without touching global PollWaitGuard pool.
+        on_filter_dropped(lid);
+        assert!(listener.all_tracees_exited());
+        assert_ne!(listener.recv_wq.wake_epoch(), recv_ep0);
+
+        // Listener close closes both owned wait queues so blocked tracees/supervisors wake immediately.
+        drop(file);
+        assert!(listener.is_closed());
+        assert!(listener.recv_wq.is_closed());
+        assert!(listener.reply_wq.is_closed());
+        assert_ne!(listener.reply_wq.wake_epoch(), reply_ep0);
     }
 }

@@ -12,6 +12,7 @@ path = "lib.rs"
 # Enables compiler retpoline reporting; requires verified `-Z retpoline` and
 # `--cfg nilix_retpoline` codegen (fail-closed compile_error! otherwise).
 retpoline = []
+host_harness = ["mm/host_harness", "cpu_local/host_harness"]
 # Hosted test-only hooks for deterministic FIPS transition drain-timeout testing.
 # Forbidden on bare metal via compile_error!.
 test_hooks = ["kernel_crypto/test_fault_hooks"]

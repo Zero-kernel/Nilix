@@ -4416,12 +4416,55 @@ impl Vfs {
             return Ok(());
         }
         let mut eval = domain.fs_evaluator();
-        path::walk_landlock_ancestors(target, target_parent, view, &mut eval);
+        path::walk_landlock_ancestors_until(
+            target,
+            target_parent,
+            view,
+            &mut eval,
+            required_access,
+        );
         if eval.permits(required_access) {
             Ok(())
         } else {
             Err(FsError::PermDenied)
         }
+    }
+
+    /// Evaluate `required_access` and optionally `LANDLOCK_ACCESS_FS_TRUNCATE`
+    /// in a single early-exiting Landlock ancestor walk.
+    ///
+    /// Returns `Ok(allow_truncate)` when `required_access` is permitted, or
+    /// `Err(FsError::PermDenied)` otherwise. When `check_truncate == false`,
+    /// returns `Ok(true)`.
+    fn landlock_check_path_with_truncate(
+        context: &OperationContext,
+        view: &MountView,
+        target: &ResolvedPath,
+        target_parent: Option<&ResolvedPath>,
+        required_access: u64,
+        check_truncate: bool,
+    ) -> Result<bool, FsError> {
+        let Some(ref domain) = context.landlock_domain else {
+            return Ok(true);
+        };
+        if !domain.has_fs_restrictions() {
+            return Ok(true);
+        }
+        let trunc_bit = if check_truncate {
+            kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE
+        } else {
+            0
+        };
+        let stop_mask = required_access | trunc_bit;
+        if stop_mask == 0 {
+            return Ok(true);
+        }
+        let mut eval = domain.fs_evaluator();
+        path::walk_landlock_ancestors_until(target, target_parent, view, &mut eval, stop_mask);
+        if !eval.permits(required_access) {
+            return Err(FsError::PermDenied);
+        }
+        Ok(!check_truncate || eval.permits(kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE))
     }
 
     /// Evaluate whether `context`'s Landlock domain allows `required_access`
@@ -6731,8 +6774,9 @@ impl Vfs {
         let table = self.resolve_namespace_table(&context)?;
 
         // Pass 1: resolve target directory under a releasable shared view lock.
-        let (dir, dir_stat, pass1_touched_blocking) = {
+        let (dir, dir_stat, pass1_touched_blocking, pass1_structural_seq, pass1_allow_truncate) = {
             let mut locks = path::ViewLock::new_releasable(&table);
+            let structural_seq = topology::structural_sequence();
             context.revalidate()?;
             let base = match base_handle {
                 Some(h) => Some(h.resolved_path(locks.view())?),
@@ -6767,9 +6811,22 @@ impl Vfs {
             }
             let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
                 | Self::landlock_open_access(flags, false);
-            Self::landlock_check_path(&context, locks.view(), &resolved, None, required)?;
+            let allow_trunc = Self::landlock_check_path_with_truncate(
+                &context,
+                locks.view(),
+                &resolved,
+                None,
+                required,
+                true,
+            )?;
             let touched_blocking = locks.touched_blocking();
-            (resolved, dir_stat, touched_blocking)
+            (
+                resolved,
+                dir_stat,
+                touched_blocking,
+                structural_seq,
+                allow_trunc,
+            )
         };
 
         let create_mode = context.creation_mode(FileMode::regular(mode & 0o7777));
@@ -6821,15 +6878,14 @@ impl Vfs {
                 }
                 let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
                     | Self::landlock_open_access(flags, false);
-                Self::landlock_check_path(&context, locks.view(), &cur_dir, None, required)?;
-                landlock_allow_truncate = Self::landlock_check_path(
+                landlock_allow_truncate = Self::landlock_check_path_with_truncate(
                     &context,
                     locks.view(),
                     &cur_dir,
                     None,
-                    kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                )
-                .is_ok();
+                    required,
+                    true,
+                )?;
                 let guard = Some(crate::path::MountWriterGuard::try_acquire(&cur_dir.mount)?);
                 let epoch = locks.view().epoch;
                 (cur_dir, epoch, guard)
@@ -6889,15 +6945,15 @@ impl Vfs {
             }
             let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
                 | Self::landlock_open_access(flags, false);
-            Self::landlock_check_path(&context, &view, &cur_dir, None, required)?;
-            landlock_allow_truncate = Self::landlock_check_path(
-                &context,
-                &view,
-                &cur_dir,
-                None,
-                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-            )
-            .is_ok();
+            landlock_allow_truncate = if !pass1_touched_blocking
+                && topology.prev_structural_sequence() == pass1_structural_seq
+            {
+                pass1_allow_truncate
+            } else {
+                Self::landlock_check_path_with_truncate(
+                    &context, &view, &cur_dir, None, required, true,
+                )?
+            };
             let mutation = topology.try_create_context_on_mount(&context, &cur_dir.mount)?;
             let writer_guard = Some(crate::path::MountWriterGuard::try_acquire(&cur_dir.mount)?);
             let tmp_inode = cur_dir.mount.fs.create_tmpfile(
@@ -7395,12 +7451,14 @@ impl Vfs {
                 plan,
                 static_no_symlink,
                 seq_before,
+                pass1_structural_seq,
                 mut open_parent_dir,
                 mut landlock_allow_truncate,
                 pass1_touched_blocking,
             ) = {
                 let mut locks = path::ViewLock::new_releasable(&table);
                 let seq = topology::sequence();
+                let structural_seq = topology::structural_sequence();
                 context.revalidate()?;
                 let base = match base_handle {
                     Some(h) => Some(h.resolved_path(locks.view())?),
@@ -7417,43 +7475,25 @@ impl Vfs {
                     need_open_parent,
                 )?;
                 let allow_trunc = match &plan {
-                    Resolution::Found(path) => {
-                        Self::landlock_check_path(
-                            &context,
-                            locks.view(),
-                            path,
-                            parent_dir.as_ref(),
-                            Self::landlock_open_access(flags, path.inode.is_dir()),
-                        )?;
-                        if flags.is_path() || path.inode.is_dir() {
-                            true
-                        } else {
-                            Self::landlock_check_path(
-                                &context,
-                                locks.view(),
-                                path,
-                                parent_dir.as_ref(),
-                                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                            )
-                            .is_ok()
-                        }
-                    }
+                    Resolution::Found(path) => Self::landlock_check_path_with_truncate(
+                        &context,
+                        locks.view(),
+                        path,
+                        parent_dir.as_ref(),
+                        Self::landlock_open_access(flags, path.inode.is_dir()),
+                        !flags.is_path() && !path.inode.is_dir(),
+                    )?,
                     Resolution::Missing { parent, .. } => {
                         let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
                             | Self::landlock_open_access(flags, false);
-                        Self::landlock_check_path(&context, locks.view(), parent, None, required)?;
-                        if flags.is_path() {
-                            true
-                        } else {
-                            Self::landlock_check_path(
-                                &context,
-                                locks.view(),
-                                parent,
-                                None,
-                                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                            )
-                            .is_ok()
-                        }
+                        Self::landlock_check_path_with_truncate(
+                            &context,
+                            locks.view(),
+                            parent,
+                            None,
+                            required,
+                            !flags.is_path(),
+                        )?
                     }
                 };
                 let captured_parent = match &plan {
@@ -7465,6 +7505,7 @@ impl Vfs {
                     plan,
                     stable,
                     seq,
+                    structural_seq,
                     captured_parent,
                     allow_trunc,
                     touched_blocking,
@@ -7586,22 +7627,17 @@ impl Vfs {
                     )?;
                     match current {
                         Resolution::Found(current) if expected.same(&current) => {
-                            Self::landlock_check_path(
+                            let check_trunc = !flags.is_path() && !current.inode.is_dir();
+                            let allow_trunc = Self::landlock_check_path_with_truncate(
                                 &context,
                                 locks.view(),
                                 &current,
                                 cur_parent.as_ref(),
                                 Self::landlock_open_access(flags, current.inode.is_dir()),
+                                check_trunc,
                             )?;
-                            if !flags.is_path() && !current.inode.is_dir() {
-                                landlock_allow_truncate = Self::landlock_check_path(
-                                    &context,
-                                    locks.view(),
-                                    &current,
-                                    cur_parent.as_ref(),
-                                    kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                                )
-                                .is_ok();
+                            if check_trunc {
+                                landlock_allow_truncate = allow_trunc;
                             }
                             if let Some(p) = cur_parent {
                                 open_parent_dir = Some(p.inode);
@@ -7663,22 +7699,16 @@ impl Vfs {
                             }
                             let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
                                 | Self::landlock_open_access(flags, false);
-                            Self::landlock_check_path(
+                            let allow_trunc = Self::landlock_check_path_with_truncate(
                                 &context,
                                 locks.view(),
                                 &parent,
                                 None,
                                 required,
+                                !flags.is_path(),
                             )?;
                             if !flags.is_path() {
-                                landlock_allow_truncate = Self::landlock_check_path(
-                                    &context,
-                                    locks.view(),
-                                    &parent,
-                                    None,
-                                    kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                                )
-                                .is_ok();
+                                landlock_allow_truncate = allow_trunc;
                             }
                             let epoch = locks.view().epoch;
                             (parent, name, epoch)
@@ -7786,16 +7816,20 @@ impl Vfs {
                         }
                         let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
                             | Self::landlock_open_access(flags, false);
-                        Self::landlock_check_path(&context, &view, &parent, None, required)?;
-                        if !flags.is_path() {
-                            landlock_allow_truncate = Self::landlock_check_path(
+                        if pass1_touched_blocking
+                            || topology.prev_structural_sequence() != pass1_structural_seq
+                        {
+                            let allow_trunc = Self::landlock_check_path_with_truncate(
                                 &context,
                                 &view,
                                 &parent,
                                 None,
-                                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                            )
-                            .is_ok();
+                                required,
+                                !flags.is_path(),
+                            )?;
+                            if !flags.is_path() {
+                                landlock_allow_truncate = allow_trunc;
+                            }
                         }
                         let mutation =
                             topology.try_create_context_on_mount(&context, &parent.mount)?;
@@ -7838,21 +7872,14 @@ impl Vfs {
                         let (found_stat, guard) = check_file(&found_path)?;
                         if !flags.is_path() {
                             let required = Self::landlock_open_access(flags, found_stat.is_dir());
-                            Self::landlock_check_path(
+                            landlock_allow_truncate = Self::landlock_check_path_with_truncate(
                                 &context,
                                 &view,
                                 &found_path,
                                 None,
                                 required,
+                                true,
                             )?;
-                            landlock_allow_truncate = Self::landlock_check_path(
-                                &context,
-                                &view,
-                                &found_path,
-                                None,
-                                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
-                            )
-                            .is_ok();
                         }
                         authorized_stat_summary =
                             Some((found_stat.dev, found_stat.ino, found_stat.mode_raw()));
@@ -24965,6 +24992,106 @@ mod tests {
                 false,
             ),
             Err(FsError::NotPermitted)
+        );
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn landlock_ancestor_walk_stops_early_at_first_satisfying_ancestor() {
+        use kernel_core::syscall::{
+            LandlockDomain, LandlockLayer, LandlockPathRule, LANDLOCK_ACCESS_FS_READ_FILE,
+        };
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = Vfs::new();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", RamFs::try_new().unwrap())
+            .expect("mount test root");
+        let ctx = vfs.trusted_context(&ROOT_MNT_NAMESPACE).unwrap();
+
+        let mut dir_path = alloc::string::String::new();
+        let mut target_dir_inode: Option<Arc<dyn Inode>> = None;
+        for depth in 0..8usize {
+            dir_path.push_str("/d");
+            dir_path.push((b'0' + depth as u8) as char);
+            let dir_inode = vfs
+                .create_trusted(&dir_path, FileMode::directory(0o755))
+                .expect("mkdir nested dir");
+            if depth == 6 {
+                target_dir_inode = Some(dir_inode);
+            }
+        }
+        let leaf_file_path = alloc::format!("{}/leaf", dir_path);
+        let leaf_inode = vfs
+            .create_trusted(&leaf_file_path, FileMode::regular(0o644))
+            .expect("create leaf file");
+
+        let allow_dir = target_dir_inode.expect("captured d6 inode");
+        let pin: Arc<dyn core::any::Any + Send + Sync> =
+            Arc::try_new(0u8).expect("allocate rule pin");
+        let mut path_rules = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        path_rules
+            .try_push(LandlockPathRule::new(
+                allow_dir.fs_id(),
+                allow_dir.ino(),
+                allow_dir.landlock_generation().unwrap_or(0),
+                LANDLOCK_ACCESS_FS_READ_FILE,
+                pin,
+            ))
+            .expect("push rule");
+        let domain = LandlockDomain::try_new(
+            None,
+            1,
+            LandlockLayer {
+                handled_access_fs: LANDLOCK_ACCESS_FS_READ_FILE,
+                handled_access_net: 0,
+                path_rules,
+                net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            },
+        )
+        .expect("build landlock domain");
+
+        let table = vfs.resolve_namespace_table(&ctx).expect("resolve ns table");
+        let view = table.view.read();
+        let leaf_parent = path::resolve_at(
+            &ctx,
+            &view,
+            None,
+            &dir_path,
+            ResolveFlags::empty(),
+            FinalLink::Follow,
+            false,
+        )
+        .expect("resolve leaf parent")
+        .found()
+        .expect("leaf parent found");
+        let leaf_rp = ResolvedPath {
+            mount: Arc::clone(&leaf_parent.mount),
+            inode: leaf_inode,
+            epoch: view.epoch,
+        };
+
+        // Early-exit walk stops at d6 (3 visited nodes: leaf -> d7 -> d6)
+        // instead of climbing all the way to root (10 nodes).
+        let mut early_eval = domain.fs_evaluator();
+        path::walk_landlock_ancestors_until(
+            &leaf_rp,
+            Some(&leaf_parent),
+            &view,
+            &mut early_eval,
+            LANDLOCK_ACCESS_FS_READ_FILE,
+        );
+        assert!(early_eval.permits(LANDLOCK_ACCESS_FS_READ_FILE));
+
+        let mut full_eval = domain.fs_evaluator();
+        path::walk_landlock_ancestors(&leaf_rp, Some(&leaf_parent), &view, &mut full_eval);
+        assert!(full_eval.permits(LANDLOCK_ACCESS_FS_READ_FILE));
+
+        assert_eq!(early_eval.rule_comparisons(), 3);
+        assert!(
+            full_eval.rule_comparisons() > early_eval.rule_comparisons() + 4,
+            "full walk ({}) should visit strictly more ancestors than early-exit walk ({})",
+            full_eval.rule_comparisons(),
+            early_eval.rule_comparisons()
         );
     }
 
