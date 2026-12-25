@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use block::{BlockDevice, BlockError};
 use kernel_core::process::FileDescriptor;
-use mm::{AdmittedMap, AdmittedVec, HeapClass};
+use mm::{arc_charge_bytes, try_reserve_heap, AdmittedMap, AdmittedVec, HeapCharge, HeapClass};
 use spin::Mutex;
 
 use crate::ext2::BlockMountLease;
@@ -862,6 +862,7 @@ impl MetaCache {
 struct SquashFsCaches {
     meta_cache: Mutex<MetaCache>,
     data_cache: Mutex<DataBlockCache>,
+    _heap_charge: HeapCharge,
 }
 
 const SQUASHFS_DATA_CACHE_SLOTS: usize = 8;
@@ -1323,9 +1324,14 @@ impl SquashFs {
 
         let fs_id = crate::identity::allocate_fs_id()?;
         let cache_mount_id = alloc_squashfs_cache_mount_id()?;
+        let caches_bytes = arc_charge_bytes::<SquashFsCaches>().map_err(|_| FsError::NoMem)?;
+        let caches_res =
+            try_reserve_heap(HeapClass::Vfs, caches_bytes).map_err(|_| FsError::NoMem)?;
+        let caches_charge = caches_res.commit().map_err(|_| FsError::NoMem)?;
         let caches = Arc::try_new(SquashFsCaches {
             meta_cache: Mutex::new(MetaCache::new()),
             data_cache: Mutex::new(DataBlockCache::new()),
+            _heap_charge: caches_charge,
         })
         .map_err(|_| FsError::NoMem)?;
         let fs = Arc::try_new(Self {
