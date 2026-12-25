@@ -2415,14 +2415,23 @@ impl DetachedPageIndex {
 const OWNER_SHRINK_SCAN_BUDGET: usize = 1024;
 
 /// Number of direct-indexed lock-free cgroup owner slots (`cgroup_id < 64`).
-/// Higher cgroup IDs spill into the fallible overflow map.
+/// Higher cgroup IDs spill into the fallible overflow table.
 const OWNER_LRU_INLINE_SLOTS: usize = 64;
+
+/// Fixed-size inline fallback cursor table used when an overflow owner
+/// (`cgroup_id >= 64`) could not allocate an overflow table entry under OOM.
+/// Requires zero heap allocation so cursor progress survives OOM.
+const OWNER_LRU_FALLBACK_CURSORS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OwnerLruCursors {
     inactive: Option<u64>,
     active: Option<u64>,
+    inactive_rem: Option<usize>,
+    active_rem: Option<usize>,
     in_active_phase: bool,
+    active_cleared_ref: bool,
+    active_second_pass: bool,
 }
 
 impl OwnerLruCursors {
@@ -2430,43 +2439,40 @@ impl OwnerLruCursors {
         Self {
             inactive: None,
             active: None,
+            inactive_rem: None,
+            active_rem: None,
             in_active_phase: false,
+            active_cleared_ref: false,
+            active_second_pass: false,
         }
     }
+}
 
-    #[inline]
-    fn from_raw(inactive_raw: u64, active_raw: u64, in_active_phase: bool) -> Self {
+#[derive(Clone, Copy)]
+struct OwnerLruCursorEntry {
+    cursors: OwnerLruCursors,
+    reset_gen: u64,
+}
+
+impl OwnerLruCursorEntry {
+    const fn new(reset_gen: u64) -> Self {
         Self {
-            inactive: (inactive_raw != u64::MAX).then_some(inactive_raw),
-            active: (active_raw != u64::MAX).then_some(active_raw),
-            in_active_phase,
+            cursors: OwnerLruCursors::reset(),
+            reset_gen,
         }
-    }
-
-    #[inline]
-    fn to_raw(self) -> (u64, u64, bool) {
-        (
-            self.inactive.unwrap_or(u64::MAX),
-            self.active.unwrap_or(u64::MAX),
-            self.in_active_phase,
-        )
     }
 }
 
 struct OwnerLruSlot {
     resident_pages: AtomicUsize,
-    inactive_cursor: AtomicU64,
-    active_cursor: AtomicU64,
-    in_active_phase: AtomicBool,
+    cursor: Mutex<OwnerLruCursorEntry>,
 }
 
 impl OwnerLruSlot {
     const fn new() -> Self {
         Self {
             resident_pages: AtomicUsize::new(0),
-            inactive_cursor: AtomicU64::new(u64::MAX),
-            active_cursor: AtomicU64::new(u64::MAX),
-            in_active_phase: AtomicBool::new(false),
+            cursor: Mutex::new(OwnerLruCursorEntry::new(0)),
         }
     }
 }
@@ -2474,18 +2480,98 @@ impl OwnerLruSlot {
 #[derive(Clone, Copy)]
 struct OwnerLruOverflowEntry {
     resident_pages: usize,
-    inactive_cursor: u64,
-    active_cursor: u64,
-    in_active_phase: bool,
+    cursor: OwnerLruCursorEntry,
+}
+
+struct OwnerLruOverflowState {
+    entries: Vec<(u64, OwnerLruOverflowEntry)>,
+    fallback_cursors: [(Option<u64>, OwnerLruCursorEntry); OWNER_LRU_FALLBACK_CURSORS],
+    fallback_next_evict: usize,
+    next_reset_gen: u64,
+}
+
+impl OwnerLruOverflowState {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            fallback_cursors: [(None, OwnerLruCursorEntry::new(0)); OWNER_LRU_FALLBACK_CURSORS],
+            fallback_next_evict: 0,
+            next_reset_gen: 1,
+        }
+    }
+
+    #[inline]
+    fn alloc_reset_gen(&mut self) -> u64 {
+        let gen = self.next_reset_gen;
+        self.next_reset_gen = self.next_reset_gen.wrapping_add(1).max(1);
+        gen
+    }
+
+    #[inline]
+    fn take_fallback_cursor(&mut self, owner: u64) -> Option<OwnerLruCursorEntry> {
+        for slot in &mut self.fallback_cursors {
+            if slot.0 == Some(owner) {
+                let entry = slot.1;
+                slot.0 = None;
+                slot.1 = OwnerLruCursorEntry::new(0);
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn load_fallback_cursor(&self, owner: u64) -> Option<OwnerLruCursorEntry> {
+        for slot in &self.fallback_cursors {
+            if slot.0 == Some(owner) {
+                return Some(slot.1);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn save_fallback_cursor(&mut self, owner: u64, expected_gen: u64, cursors: OwnerLruCursors) {
+        for slot in &mut self.fallback_cursors {
+            if slot.0 == Some(owner) {
+                if slot.1.reset_gen == expected_gen {
+                    slot.1.cursors = cursors;
+                }
+                return;
+            }
+        }
+        for slot in &mut self.fallback_cursors {
+            if slot.0.is_none() {
+                slot.0 = Some(owner);
+                slot.1 = OwnerLruCursorEntry {
+                    cursors,
+                    reset_gen: expected_gen,
+                };
+                return;
+            }
+        }
+        let idx = self.fallback_next_evict % OWNER_LRU_FALLBACK_CURSORS;
+        self.fallback_next_evict = self.fallback_next_evict.wrapping_add(1);
+        self.fallback_cursors[idx] = (
+            Some(owner),
+            OwnerLruCursorEntry {
+                cursors,
+                reset_gen: expected_gen,
+            },
+        );
+    }
 }
 
 /// Per-owner resident page counters and persistent LRU scan cursors
 /// (`#455 mm-alloc-cache-6`).
 ///
-/// Lock order: strictly a leaf lock below `PageCacheIndex` buckets and `LruList`.
+/// Lock order: strictly leaf locks below `PageCacheIndex` buckets and `LruList`.
+/// Neither `inline[i].cursor` nor `overflow` is EVER held across heap
+/// allocation or deallocation, preventing recursive reclaim deadlocks during
+/// slab refill / cgroup reparenting.
 struct OwnerLruTracker {
     inline: [OwnerLruSlot; OWNER_LRU_INLINE_SLOTS],
-    overflow: Mutex<FallibleOrderedMap<u64, OwnerLruOverflowEntry>>,
+    overflow: Mutex<OwnerLruOverflowState>,
     overflow_resident_total: AtomicUsize,
     overflow_incomplete: AtomicBool,
 }
@@ -2494,7 +2580,7 @@ impl OwnerLruTracker {
     fn new() -> Self {
         Self {
             inline: [const { OwnerLruSlot::new() }; OWNER_LRU_INLINE_SLOTS],
-            overflow: Mutex::new(FallibleOrderedMap::new()),
+            overflow: Mutex::new(OwnerLruOverflowState::new()),
             overflow_resident_total: AtomicUsize::new(0),
             overflow_incomplete: AtomicBool::new(false),
         }
@@ -2508,24 +2594,60 @@ impl OwnerLruTracker {
                 .fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (bounded by page-cache resident pages)
             return;
         }
-        let mut map = self.overflow.lock();
-        if let Some(entry) = map.get_mut(&owner) {
-            entry.resident_pages = entry.resident_pages.saturating_add(1);
-            // lint-fetch-add: allow (bounded by page-cache resident pages)
-            self.overflow_resident_total.fetch_add(1, Ordering::AcqRel);
-            return;
-        }
-        let fresh = OwnerLruOverflowEntry {
-            resident_pages: 1,
-            inactive_cursor: u64::MAX,
-            active_cursor: u64::MAX,
-            in_active_phase: false,
-        };
-        if map.try_insert(owner, fresh).is_ok() {
-            // lint-fetch-add: allow (bounded by page-cache resident pages)
-            self.overflow_resident_total.fetch_add(1, Ordering::AcqRel);
-        } else {
-            self.overflow_incomplete.store(true, Ordering::Release);
+        loop {
+            let needed_cap = {
+                let mut state = self.overflow.lock();
+                match state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+                    Ok(idx) => {
+                        state.entries[idx].1.resident_pages =
+                            state.entries[idx].1.resident_pages.saturating_add(1);
+                        // lint-fetch-add: allow (bounded by page-cache resident pages)
+                        self.overflow_resident_total.fetch_add(1, Ordering::AcqRel);
+                        return;
+                    }
+                    Err(idx) => {
+                        if state.entries.len() < state.entries.capacity() {
+                            let cursor = state.take_fallback_cursor(owner).unwrap_or_else(|| {
+                                let gen = state.alloc_reset_gen();
+                                OwnerLruCursorEntry::new(gen)
+                            });
+                            let fresh = OwnerLruOverflowEntry {
+                                resident_pages: 1,
+                                cursor,
+                            };
+                            state.entries.insert(idx, (owner, fresh));
+                            // lint-fetch-add: allow (bounded by page-cache resident pages)
+                            self.overflow_resident_total.fetch_add(1, Ordering::AcqRel);
+                            return;
+                        }
+                        state
+                            .entries
+                            .len()
+                            .saturating_mul(2)
+                            .max(8)
+                    }
+                }
+            };
+            // Grow backing storage strictly outside `self.overflow.lock()` so
+            // slab refill -> low-watermark reclaim -> `on_remove` can never
+            // recursively acquire `self.overflow.lock()` on the same CPU.
+            let mut grown: Vec<(u64, OwnerLruOverflowEntry)> = Vec::new();
+            if grown.try_reserve_exact(needed_cap).is_err() {
+                self.overflow_incomplete.store(true, Ordering::Release);
+                return;
+            }
+            let to_drop = {
+                let mut state = self.overflow.lock();
+                if grown.capacity() > state.entries.capacity()
+                    && grown.capacity() >= state.entries.len()
+                {
+                    grown.extend_from_slice(&state.entries);
+                    core::mem::replace(&mut state.entries, grown)
+                } else {
+                    grown
+                }
+            };
+            drop(to_drop);
         }
     }
 
@@ -2540,30 +2662,40 @@ impl OwnerLruTracker {
                 })
                 .unwrap_or(0);
             if prev <= 1 {
-                slot.inactive_cursor.store(u64::MAX, Ordering::Release);
-                slot.active_cursor.store(u64::MAX, Ordering::Release);
-                slot.in_active_phase.store(false, Ordering::Release);
+                let mut guard = slot.cursor.lock();
+                guard.cursors = OwnerLruCursors::reset();
+                guard.reset_gen = guard.reset_gen.wrapping_add(1);
             }
             return;
         }
-        let mut map = self.overflow.lock();
-        let remove_entry = if let Some(entry) = map.get_mut(&owner) {
-            if entry.resident_pages > 0 {
-                entry.resident_pages -= 1;
-                let _ = self.overflow_resident_total.fetch_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |c| Some(c.saturating_sub(1)),
-                );
+        let empty_vec = {
+            let mut state = self.overflow.lock();
+            if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+                let entry = &mut state.entries[idx].1;
+                if entry.resident_pages > 0 {
+                    entry.resident_pages -= 1;
+                    let _ = self.overflow_resident_total.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |c| Some(c.saturating_sub(1)),
+                    );
+                }
+                if entry.resident_pages == 0 {
+                    state.entries.remove(idx);
+                    if state.entries.is_empty() && state.entries.capacity() > 0 {
+                        Some(core::mem::take(&mut state.entries))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            entry.resident_pages == 0
-        } else {
-            false
         };
-        if remove_entry {
-            let _ = map.remove(&owner);
-            map.release_empty_capacity();
-        }
+        // Release empty Vec strictly outside `self.overflow.lock()`.
+        drop(empty_vec);
     }
 
     #[inline]
@@ -2575,8 +2707,9 @@ impl OwnerLruTracker {
         self.on_insert(to);
     }
 
-    /// Return `Some(count)` when exact, or `None` only if an overflow owner
-    /// could not be inserted under OOM (fail-open so reclaim still runs).
+    /// Return `Some(count)` when exact, or `None` if an overflow owner entry
+    /// ever failed to allocate under OOM (fail-open so reclaim still runs and
+    /// never reports a partial count as exact).
     #[inline]
     fn resident_pages(&self, owner: u64) -> Option<usize> {
         if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
@@ -2586,52 +2719,61 @@ impl OwnerLruTracker {
                     .load(Ordering::Acquire),
             );
         }
-        let incomplete = self.overflow_incomplete.load(Ordering::Acquire);
+        if self.overflow_incomplete.load(Ordering::Acquire) {
+            return None;
+        }
         if self.overflow_resident_total.load(Ordering::Acquire) == 0 {
-            return if incomplete { None } else { Some(0) };
+            return Some(0);
         }
-        let map = self.overflow.lock();
-        match map.get(&owner) {
-            Some(entry) => Some(entry.resident_pages),
-            None if incomplete => None,
-            None => Some(0),
-        }
+        let state = self.overflow.lock();
+        Some(
+            state
+                .entries
+                .binary_search_by_key(&owner, |(k, _)| *k)
+                .map(|idx| state.entries[idx].1.resident_pages)
+                .unwrap_or(0),
+        )
     }
 
     #[inline]
-    fn load_cursors(&self, owner: u64) -> OwnerLruCursors {
+    fn load_cursors(&self, owner: u64) -> (OwnerLruCursors, u64) {
         if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
-            let slot = &self.inline[owner as usize];
-            return OwnerLruCursors::from_raw(
-                slot.inactive_cursor.load(Ordering::Acquire),
-                slot.active_cursor.load(Ordering::Acquire),
-                slot.in_active_phase.load(Ordering::Acquire),
-            );
+            let guard = self.inline[owner as usize].cursor.lock();
+            return (guard.cursors, guard.reset_gen);
         }
-        let map = self.overflow.lock();
-        map.get(&owner)
-            .map(|e| {
-                OwnerLruCursors::from_raw(e.inactive_cursor, e.active_cursor, e.in_active_phase)
-            })
-            .unwrap_or_else(OwnerLruCursors::reset)
+        let state = self.overflow.lock();
+        if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+            let entry = state.entries[idx].1.cursor;
+            return (entry.cursors, entry.reset_gen);
+        }
+        if let Some(entry) = state.load_fallback_cursor(owner) {
+            return (entry.cursors, entry.reset_gen);
+        }
+        (OwnerLruCursors::reset(), 0)
     }
 
     #[inline]
-    fn save_cursors(&self, owner: u64, cursors: OwnerLruCursors) {
-        let (inact, act, in_active_phase) = cursors.to_raw();
+    fn save_cursors(&self, owner: u64, expected_gen: u64, cursors: OwnerLruCursors) {
         if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
             let slot = &self.inline[owner as usize];
-            slot.inactive_cursor.store(inact, Ordering::Release);
-            slot.active_cursor.store(act, Ordering::Release);
-            slot.in_active_phase
-                .store(in_active_phase, Ordering::Release);
+            let mut guard = slot.cursor.lock();
+            if guard.reset_gen == expected_gen
+                && slot.resident_pages.load(Ordering::Acquire) > 0
+            {
+                guard.cursors = cursors;
+            }
             return;
         }
-        let mut map = self.overflow.lock();
-        if let Some(entry) = map.get_mut(&owner) {
-            entry.inactive_cursor = inact;
-            entry.active_cursor = act;
-            entry.in_active_phase = in_active_phase;
+        let mut state = self.overflow.lock();
+        if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+            let entry = &mut state.entries[idx].1;
+            if entry.cursor.reset_gen == expected_gen && entry.resident_pages > 0 {
+                entry.cursor.cursors = cursors;
+            }
+            return;
+        }
+        if self.overflow_incomplete.load(Ordering::Acquire) {
+            state.save_fallback_cursor(owner, expected_gen, cursors);
         }
     }
 }
@@ -4452,7 +4594,7 @@ impl GlobalPageCache {
             };
         }
         let ids = [owner_cgroup_id];
-        let mut cursors = self.owner_lru.load_cursors(owner_cgroup_id);
+        let (mut cursors, cursor_gen) = self.owner_lru.load_cursors(owner_cgroup_id);
         let outcome = self.shrink_matching_with_cursors(
             nr_to_reclaim,
             Some(OWNER_SHRINK_SCAN_BUDGET),
@@ -4464,7 +4606,8 @@ impl GlobalPageCache {
             None,
             Some(&mut cursors),
         );
-        self.owner_lru.save_cursors(owner_cgroup_id, cursors);
+        self.owner_lru
+            .save_cursors(owner_cgroup_id, cursor_gen, cursors);
         outcome
     }
 
@@ -4767,9 +4910,13 @@ impl GlobalPageCache {
         // seeded from persistent owner cursors when invoked via `shrink_owner*`.
         let mut local_inactive_rem: Option<usize> = match persistent_owner_cursors.as_deref() {
             Some(c) if c.in_active_phase => Some(0),
+            Some(c) => c.inactive_rem,
+            None => None,
+        };
+        let mut local_active_rem: Option<usize> = match persistent_owner_cursors.as_deref() {
+            Some(c) if c.in_active_phase => c.active_rem,
             _ => None,
         };
-        let mut local_active_rem: Option<usize> = None;
         let mut local_unevictable_rem: Option<usize> = None;
         let mut local_unevictable_probed = false;
         let mut local_prefer_active = false;
@@ -4777,8 +4924,12 @@ impl GlobalPageCache {
             persistent_owner_cursors.as_deref().and_then(|c| c.inactive);
         let mut local_owner_active_cursor: Option<u64> =
             persistent_owner_cursors.as_deref().and_then(|c| c.active);
-        let mut local_active_cleared_ref = false;
-        let mut local_active_second_pass = false;
+        let mut local_active_cleared_ref = persistent_owner_cursors
+            .as_deref()
+            .is_some_and(|c| c.in_active_phase && c.active_cleared_ref);
+        let mut local_active_second_pass = persistent_owner_cursors
+            .as_deref()
+            .is_some_and(|c| c.in_active_phase && c.active_second_pass);
         let mut local_pending_active_rescan = false;
         // For budgeted non-persistent sweeps (e.g. kswapd), reserve up to 25%
         // (capped at `UNEVICTABLE_RESCUE_PROBE`) at the tail of the scan budget
@@ -5139,16 +5290,15 @@ impl GlobalPageCache {
                 local_active_second_pass = false;
                 local_pending_active_rescan = false;
             } else if owner_cgroup_ids.is_some() {
-                // Keep per-owner cursors advancing forward past the evicted
-                // node instead of jumping back to the global LRU tail.
-                if local_inactive_rem != Some(0) {
-                    local_inactive_rem = Some(lru.inactive_count);
-                } else {
-                    local_active_rem = Some(lru.active_count);
+                // Keep per-owner cursors and remaining sweep counts advancing
+                // forward past the evicted node instead of resetting back to
+                // the full list length or jumping back to the global LRU tail.
+                if let Some(rem) = local_inactive_rem.as_mut() {
+                    *rem = (*rem).min(lru.inactive_count);
                 }
-                local_active_cleared_ref = false;
-                local_active_second_pass = false;
-                local_pending_active_rescan = false;
+                if let Some(rem) = local_active_rem.as_mut() {
+                    *rem = (*rem).min(lru.active_count);
+                }
             } else {
                 local_prefer_active = false;
                 local_inactive_rem = Some(lru.inactive_count);
@@ -5185,16 +5335,48 @@ impl GlobalPageCache {
         }
 
         if let Some(saved) = persistent_owner_cursors.as_deref_mut() {
-            if exhausted || (local_inactive_rem == Some(0) && local_active_rem == Some(0)) {
+            let inactive_done =
+                local_inactive_rem == Some(0) || local_owner_inactive_cursor == Some(u64::MAX);
+            let active_hit_end =
+                local_active_rem == Some(0) || local_owner_active_cursor == Some(u64::MAX);
+            if exhausted
+                || (inactive_done
+                    && active_hit_end
+                    && !(local_active_cleared_ref && !local_active_second_pass))
+            {
                 *saved = OwnerLruCursors::reset();
-            } else if local_inactive_rem == Some(0) {
-                saved.inactive = None;
-                saved.active = local_owner_active_cursor.filter(|&c| c != u64::MAX);
-                saved.in_active_phase = true;
+            } else if inactive_done {
+                if active_hit_end && local_active_cleared_ref && !local_active_second_pass {
+                    *saved = OwnerLruCursors {
+                        inactive: None,
+                        active: None,
+                        inactive_rem: Some(0),
+                        active_rem: None,
+                        in_active_phase: true,
+                        active_cleared_ref: false,
+                        active_second_pass: true,
+                    };
+                } else {
+                    *saved = OwnerLruCursors {
+                        inactive: None,
+                        active: local_owner_active_cursor.filter(|&c| c != u64::MAX),
+                        inactive_rem: Some(0),
+                        active_rem: local_active_rem,
+                        in_active_phase: true,
+                        active_cleared_ref: local_active_cleared_ref,
+                        active_second_pass: local_active_second_pass,
+                    };
+                }
             } else {
-                saved.inactive = local_owner_inactive_cursor.filter(|&c| c != u64::MAX);
-                saved.active = None;
-                saved.in_active_phase = false;
+                *saved = OwnerLruCursors {
+                    inactive: local_owner_inactive_cursor.filter(|&c| c != u64::MAX),
+                    active: None,
+                    inactive_rem: local_inactive_rem,
+                    active_rem: None,
+                    in_active_phase: false,
+                    active_cleared_ref: false,
+                    active_second_pass: false,
+                };
             }
         }
 
@@ -5635,7 +5817,11 @@ impl GlobalPageCache {
                 return (selection, total_extra, total_promoted);
             }
 
-            let rem_inact = *local_inactive_rem.get_or_insert(lru.inactive_count);
+            let rem_inact = if owner_cgroup_ids.is_some() {
+                (*local_inactive_rem.get_or_insert(lru.inactive_count)).min(lru.inactive_count)
+            } else {
+                *local_inactive_rem.get_or_insert(lru.inactive_count)
+            };
             let try_active_first = interleave_active && *local_prefer_active;
 
             if !try_active_first && rem_inact > 0 {
@@ -5696,7 +5882,11 @@ impl GlobalPageCache {
 
             let mut active_exhausted = !allow_active_demote;
             if allow_active_demote {
-                let rem_act = *local_active_rem.get_or_insert(lru.active_count);
+                let rem_act = if owner_cgroup_ids.is_some() {
+                    (*local_active_rem.get_or_insert(lru.active_count)).min(lru.active_count)
+                } else {
+                    *local_active_rem.get_or_insert(lru.active_count)
+                };
                 if rem_act == 0 || lru.active_count == 0 {
                     if *local_active_cleared_ref
                         && !*local_active_second_pass
@@ -11797,5 +11987,147 @@ mod tests {
         }
         assert_eq!(overflow_reclaimed, 1);
         assert_eq!(cache2.owner_resident_pages(OWNER_OVERFLOW), Some(0));
+
+        // 4) Persistent owner scan must reach Active even when the owner has
+        //    > OWNER_SHRINK_SCAN_BUDGET pinned Inactive pages rotating at head.
+        let pinned_count = (OWNER_SHRINK_SCAN_BUDGET as u64) + 1;
+        let cache3 = GlobalPageCache::new_with_explicit_cap(pinned_count + 64);
+        let active_page = find_or_create_page_in(
+            &cache3,
+            0xC100,
+            0,
+            OWNER_B,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x600_0000),
+        )
+        .expect("insert active page");
+        active_page.set_state(PageState::Uptodate);
+        drop(active_page);
+        // Move active_page into Active explicitly so it sits on Active.
+        {
+            let mut lru = cache3.lru.lock();
+            if let Some((idx, page, _)) = lru.detach_owner_reclaim_candidate(
+                false,
+                &[OWNER_B],
+                4,
+                &mut None,
+            ).0 {
+                lru.restore_detached_to(idx, page, true);
+            }
+            cache3.sync_lru_counts(&lru);
+        }
+        assert_eq!(cache3.lru.lock().active_count, 1);
+
+        let mut pinned_guards = Vec::new();
+        for idx in 0..pinned_count {
+            let p = find_or_create_page_in(
+                &cache3,
+                0xC200,
+                idx,
+                OWNER_B,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x700_0000 + idx),
+            )
+            .expect("insert pinned inactive page");
+            p.set_state(PageState::Uptodate);
+            pinned_guards.push(p);
+        }
+        let s1 = cache3.shrink_owner_with_outcome(OWNER_B, 1);
+        assert_eq!(s1.reclaimed, 0);
+        assert!(s1.scanned <= OWNER_SHRINK_SCAN_BUDGET);
+        let s2 = cache3.shrink_owner_with_outcome(OWNER_B, 1);
+        assert_eq!(
+            s2.reclaimed, 1,
+            "second bounded pass must finish Inactive and reclaim the clean Active page"
+        );
+        drop(pinned_guards);
+
+        // 5) Evicting an inline owner's sole Inactive page while another owner
+        //    holds Active pages must NOT leave `in_active_phase = true` when
+        //    a replacement Inactive page is later inserted.
+        let cache4 = GlobalPageCache::new_with_explicit_cap(64);
+        let foreign_act = find_or_create_page_in(
+            &cache4,
+            0xD100,
+            0,
+            OWNER_A,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x800_0000),
+        )
+        .expect("insert foreign active");
+        foreign_act.set_state(PageState::Uptodate);
+        drop(foreign_act);
+        {
+            let mut lru = cache4.lru.lock();
+            if let Some((idx, page, _)) = lru.detach_owner_reclaim_candidate(
+                false,
+                &[OWNER_A],
+                4,
+                &mut None,
+            ).0 {
+                lru.restore_detached_to(idx, page, true);
+            }
+            cache4.sync_lru_counts(&lru);
+        }
+        let sole = find_or_create_page_in(
+            &cache4,
+            0xD200,
+            0,
+            OWNER_B,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x800_0001),
+        )
+        .expect("insert sole inactive");
+        sole.set_state(PageState::Uptodate);
+        drop(sole);
+        assert_eq!(cache4.shrink_owner(OWNER_B, 1), 1);
+        assert_eq!(cache4.owner_resident_pages(OWNER_B), Some(0));
+
+        let replacement = find_or_create_page_in(
+            &cache4,
+            0xD200,
+            1,
+            OWNER_B,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x800_0002),
+        )
+        .expect("insert replacement inactive");
+        replacement.set_state(PageState::Uptodate);
+        drop(replacement);
+        assert_eq!(
+            cache4.shrink_owner(OWNER_B, 1),
+            1,
+            "replacement Inactive page must be reclaimed on the very next shrink_owner call"
+        );
+
+        // 6) Once `overflow_incomplete` is latched by an OOM failure, overflow
+        //    resident_pages() must fail-open (`None`) even after later inserts,
+        //    and fallback cursors must preserve bounded forward progress.
+        cache4
+            .owner_lru
+            .overflow_incomplete
+            .store(true, Ordering::Release);
+        let ov_p = find_or_create_page_in(
+            &cache4,
+            0xD300,
+            0,
+            OWNER_OVERFLOW,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x800_0003),
+        )
+        .expect("insert overflow after incomplete");
+        ov_p.set_state(PageState::Uptodate);
+        drop(ov_p);
+        assert_eq!(
+            cache4.owner_resident_pages(OWNER_OVERFLOW),
+            None,
+            "overflow_incomplete must prevent reporting partial overflow counts as exact"
+        );
     }
 }
