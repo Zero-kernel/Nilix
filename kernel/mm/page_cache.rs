@@ -3070,11 +3070,12 @@ impl OwnerLruTracker {
             && self.reparent_epoch.load(Ordering::Acquire) == epoch0
     }
 
-    /// Mark the start of a fresh admission reclaim attempt for `owner`: if a
-    /// saved mid-sweep cursor exists (e.g. from an earlier admission that
-    /// exited early on `Existing`), clear `OWNER_FLAG_FULL_SWEEP_NO_PROGRESS`
-    /// so this attempt is guaranteed to wrap once to a fresh full sweep before
-    /// declaring exhaustion.
+    /// Mark the start of a fresh admission reclaim attempt for `owner`:
+    /// unconditionally bumps `cursor_gen` (preventing any older delayed scanner
+    /// from later overwriting the cursor with a stale `FULL_SWEEP_NO_PROGRESS`
+    /// snapshot) and, when a saved mid-sweep cursor exists, clears
+    /// `OWNER_FLAG_FULL_SWEEP_NO_PROGRESS` so this attempt is guaranteed to
+    /// wrap once to a fresh full sweep before declaring exhaustion.
     #[inline]
     fn prepare_new_admission_sweep(&self, owner: u64) {
         let is_mid_sweep = |c: OwnerLruCursors| {
@@ -3085,20 +3086,20 @@ impl OwnerLruTracker {
         };
         if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
             let mut guard = self.inline[owner as usize].cursor.lock();
-            if is_mid_sweep(guard.cursors) && guard.cursors.full_sweep_without_progress() {
+            if is_mid_sweep(guard.cursors) {
                 guard.cursors.flags &= !OWNER_FLAG_FULL_SWEEP_NO_PROGRESS;
-                guard.cursor_gen = guard.cursor_gen.wrapping_add(1);
             }
+            guard.cursor_gen = guard.cursor_gen.wrapping_add(1);
             return;
         }
         let mut state = self.overflow.lock();
         if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
             let next_gen = state.alloc_cursor_gen();
             let entry = &mut state.entries[idx].1.cursor;
-            if is_mid_sweep(entry.cursors) && entry.cursors.full_sweep_without_progress() {
+            if is_mid_sweep(entry.cursors) {
                 entry.cursors.flags &= !OWNER_FLAG_FULL_SWEEP_NO_PROGRESS;
-                entry.cursor_gen = next_gen;
             }
+            entry.cursor_gen = next_gen;
         }
     }
 
@@ -3523,12 +3524,12 @@ impl GlobalPageCache {
                         [const { None }; REPARENT_BATCH];
                     let mut batch_len = 0usize;
                     let mut last_key: Option<(InodeId, PageIndex)> = None;
-                    // Hold `reparent_lock` across both the bucket-locked owner
-                    // CAS and the lock-free `reparent_fn` charge transfer so
-                    // chained A->B / B->C reparents always transfer charges in
-                    // the exact order ownership changed.
-                    let _reparent_guard = self.reparent_lock.lock();
+                    // Hold `reparent_lock` strictly around the bucket-locked
+                    // `(owner_cgroup_id, owner_lru_tracked)` CAS + `owner_lru`
+                    // transfer and drop it BEFORE invoking `reparent_fn` so a
+                    // re-entrant callback can never self-deadlock.
                     {
+                        let _reparent_guard = self.reparent_lock.lock();
                         let guard = bucket.map.read();
                         if guard.is_empty() {
                             break;
@@ -4000,15 +4001,36 @@ impl GlobalPageCache {
                 .saturating_add(8);
             self.owner_lru.prepare_new_admission_sweep(owner_cgroup_id);
             let mut reclaimed = 0usize;
+            let mut last_exhausted = false;
             for _ in 0..max_scan_passes {
                 let outcome = self.shrink_owner_with_outcome(owner_cgroup_id, 1);
                 reclaimed = outcome.reclaimed;
-                if reclaimed > 0 || outcome.exhausted {
+                last_exhausted = outcome.exhausted;
+                if reclaimed > 0 || last_exhausted {
                     break;
                 }
                 if let Some(page) = self.find_get_page(inode_id, index) {
                     return CgroupChargeOutcome::Existing(page);
                 }
+            }
+            // If repeated concurrent cursor invalidations prevented the bounded
+            // passes from completing a full sweep, run one direct unbounded
+            // owner sweep before declaring Denial so a continuously reclaimable
+            // page is never falsely rejected.
+            if reclaimed == 0 && !last_exhausted {
+                let ids = [owner_cgroup_id];
+                let fallback = self.shrink_matching_with_cursors(
+                    1,
+                    None,
+                    Some(&ids),
+                    false,
+                    true,
+                    false,
+                    true,
+                    None,
+                    None,
+                );
+                reclaimed = fallback.reclaimed;
             }
             if reclaimed == 0 {
                 let (in_flight_after, epoch_after) = self.isolated_flight_snapshot();
