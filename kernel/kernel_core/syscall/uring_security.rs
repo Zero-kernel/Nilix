@@ -1319,26 +1319,54 @@ struct IoUringOwnerCtx {
 }
 
 impl IoUringOwnerCtx {
-    fn from_process(
-        pid: crate::process::ProcessId,
-        proc_arc: &crate::process::ProcessArc,
-        proc: &crate::process::Process,
-    ) -> Self {
-        let mm_exec_gen = proc.mm.lock().mm_exec_gen;
-        let (ns_euid, ns_egid) = proc
-            .try_credentials_read()
-            .map(|c| (c.euid, c.egid))
-            .unwrap_or((65534, 65534));
-        let audit_euid = proc.user_ns.map_uid_from_ns(ns_euid).unwrap_or(65534);
-        let audit_egid = proc.user_ns.map_gid_from_ns(ns_egid).unwrap_or(65534);
+    fn from_process(pid: crate::process::ProcessId, proc_arc: &crate::process::ProcessArc) -> Self {
+        let (mm, mm_ptr, root_phys, mut creds_arc, mut user_ns, mut audit_tgid) = {
+            let proc = proc_arc.lock();
+            (
+                Arc::clone(&proc.mm),
+                Arc::as_ptr(&proc.mm) as usize,
+                proc.memory_space as u64,
+                proc.shared_credentials(),
+                Arc::clone(&proc.user_ns),
+                proc.tgid as u32,
+            )
+        };
+        let mm_exec_gen = mm.lock().mm_exec_gen;
+        // Canonical lock order (`begin_authorization()` -> `proc.lock()`),
+        // retrying if `shared_credentials()` rotated across a concurrent
+        // `unshare(CLONE_NEWUSER)` so `creds` and `user_ns` always belong to
+        // the same generation without ever falling back to 65534 under lock
+        // contention.
+        let (audit_euid, audit_egid) = loop {
+            let auth = creds_arc.begin_authorization();
+            let rotated = {
+                let proc = proc_arc.lock();
+                let live_creds = proc.shared_credentials();
+                if Arc::ptr_eq(&live_creds, &creds_arc) {
+                    user_ns = Arc::clone(&proc.user_ns);
+                    audit_tgid = proc.tgid as u32;
+                    None
+                } else {
+                    Some(live_creds)
+                }
+            };
+            if let Some(next_creds) = rotated {
+                drop(auth);
+                creds_arc = next_creds;
+                continue;
+            }
+            let creds = auth.read();
+            let (h_uid, h_gid) = creds.host_effective_ids(&user_ns);
+            break (h_uid.unwrap_or(65534), h_gid.unwrap_or(65534));
+        };
         Self {
             pid,
             proc_weak: Arc::downgrade(proc_arc),
-            mm_ptr: Arc::as_ptr(&proc.mm) as usize,
-            root_phys: proc.memory_space as u64,
+            mm_ptr,
+            root_phys,
             mm_exec_gen,
-            user_ns: Arc::clone(&proc.user_ns),
-            audit_tgid: proc.tgid as u32,
+            user_ns,
+            audit_tgid,
             audit_euid,
             audit_egid,
         }
@@ -1347,8 +1375,60 @@ impl IoUringOwnerCtx {
     fn capture_current() -> Option<Self> {
         let pid = current_pid()?;
         let proc_arc = get_process(pid)?;
-        let proc = proc_arc.lock();
-        Some(Self::from_process(pid, &proc_arc, &proc))
+        Some(Self::from_process(pid, &proc_arc))
+    }
+
+    /// Re-snapshot the owning process's live `user_ns` and host-mapped
+    /// effective UID/GID at the start of an `SQPOLL` submission batch,
+    /// returning `None` if the owner exited or exec'd so the ring can preserve
+    /// its last valid persisted subject snapshot.
+    fn try_refresh_audit_subject(&self) -> Option<Self> {
+        let mut refreshed = self.clone();
+        let proc_arc = self.proc_weak.upgrade()?;
+        let mut creds_arc = {
+            let proc = proc_arc.lock();
+            if !self.matches_proc(&proc) {
+                return None;
+            }
+            proc.shared_credentials()
+        };
+        loop {
+            let auth = creds_arc.begin_authorization();
+            let verified = {
+                let proc = proc_arc.lock();
+                if !self.matches_proc(&proc) {
+                    return None;
+                }
+                let live_creds = proc.shared_credentials();
+                if Arc::ptr_eq(&live_creds, &creds_arc) {
+                    Ok((proc.tgid as u32, Arc::clone(&proc.user_ns)))
+                } else {
+                    Err(live_creds)
+                }
+            };
+            match verified {
+                Ok((tgid, user_ns)) => {
+                    let creds = auth.read();
+                    let (h_uid, h_gid) = creds.host_effective_ids(&user_ns);
+                    refreshed.user_ns = user_ns;
+                    refreshed.audit_tgid = tgid;
+                    refreshed.audit_euid = h_uid.unwrap_or(65534);
+                    refreshed.audit_egid = h_gid.unwrap_or(65534);
+                    return Some(refreshed);
+                }
+                Err(next_creds) => {
+                    drop(auth);
+                    creds_arc = next_creds;
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn refresh_audit_subject(&self) -> Self {
+        self.try_refresh_audit_subject()
+            .unwrap_or_else(|| self.clone())
     }
 
     #[inline]
@@ -2104,6 +2184,11 @@ pub struct IoUringState {
     provided_buffers: spin::Mutex<IoUringProvidedBufTable>,
     iowq_max_workers: spin::Mutex<[u32; 2]>,
     owner: Option<IoUringOwnerCtx>,
+    /// Serializes `SQPOLL` audit-subject refresh with fallback reads and stores
+    /// the last valid `IoUringOwnerCtx` (preserving `user_ns` and host-mapped
+    /// credentials from the same generation) so concurrent refreshes or owner
+    /// exit/exec never regress to stale credentials or mismatched namespaces.
+    sqpoll_last_audit: spin::Mutex<Option<IoUringOwnerCtx>>,
     closing: AtomicBool,
     poll_recheck_queued: AtomicBool,
     msg_drain_pending: AtomicBool,
@@ -2233,6 +2318,18 @@ impl Drop for IoUringState {
 }
 
 impl IoUringState {
+    fn refresh_sqpoll_owner(&self) -> Option<IoUringOwnerCtx> {
+        let base = self.owner.as_ref()?;
+        let mut guard = self.sqpoll_last_audit.lock();
+        match base.try_refresh_audit_subject() {
+            Some(refreshed) => {
+                *guard = Some(refreshed.clone());
+                Some(refreshed)
+            }
+            None => Some(guard.clone().unwrap_or_else(|| base.clone())),
+        }
+    }
+
     #[inline]
     fn has_pending_cqes(&self) -> bool {
         flush_cq_overflow(self);
@@ -2453,7 +2550,6 @@ pub(crate) const fn io_uring_opcode_to_syscall_nr(opcode: u8) -> Option<u64> {
         IORING_OP_FSYNC => Some(74),
         IORING_OP_READ_FIXED => Some(0),
         IORING_OP_WRITE_FIXED => Some(1),
-        IORING_OP_POLL_ADD => Some(7),
         IORING_OP_SYNC_FILE_RANGE => Some(277),
         IORING_OP_SENDMSG => Some(46),
         IORING_OP_RECVMSG => Some(47),
@@ -2488,6 +2584,7 @@ pub(crate) const fn io_uring_opcode_to_syscall_nr(opcode: u8) -> Option<u64> {
         IORING_OP_BIND => Some(49),
         IORING_OP_LISTEN => Some(50),
         IORING_OP_NOP
+        | IORING_OP_POLL_ADD
         | IORING_OP_POLL_REMOVE
         | IORING_OP_TIMEOUT
         | IORING_OP_TIMEOUT_REMOVE
@@ -2501,53 +2598,164 @@ pub(crate) const fn io_uring_opcode_to_syscall_nr(opcode: u8) -> Option<u64> {
     }
 }
 
+/// Disjoint tag placed in the upper 32 bits when an `io_uring` SQE addresses a
+/// registered-file table slot (`IOSQE_FIXED_FILE` / `SPLICE_F_FD_IN_FIXED`).
+/// Ordinary `i32` FDs sign-extended to `u64` always have upper 32 bits
+/// `0x0000_0000` (non-negative) or `0xffff_ffff` (negative sentinels like
+/// `AT_FDCWD`), so `0x8000_0000` is strictly disjoint while preserving the exact
+/// registered-file index in place without disturbing any other syscall argument.
+const AUDIT_FIXED_FILE_TAG: u64 = 1u64 << 63;
+
+#[inline]
+const fn audit_sqe_fd(fd: i32, fixed: bool) -> u64 {
+    if fixed {
+        AUDIT_FIXED_FILE_TAG | (fd as u32 as u64)
+    } else {
+        fd as i64 as u64
+    }
+}
+
 #[inline]
 const fn sqe_audit_args(sqe: &IoUringSqe) -> [u64; 6] {
-    [
-        sqe.fd as i64 as u64,
-        sqe.addr,
-        sqe.len as u64,
-        sqe.off,
-        sqe.op_flags as u64,
-        sqe.addr3,
-    ]
+    let fixed_file = (sqe.flags & IOSQE_FIXED_FILE) != 0;
+    let audit_fd = audit_sqe_fd(sqe.fd, fixed_file);
+    match sqe.opcode {
+        // openat(dirfd, pathname, flags, mode)
+        IORING_OP_OPENAT => [
+            audit_fd,
+            sqe.addr,
+            sqe.op_flags as u64,
+            sqe.len as u64,
+            0,
+            0,
+        ],
+        // openat2(dirfd, pathname, how, size)
+        IORING_OP_OPENAT2 => [audit_fd, sqe.addr, sqe.off, sqe.len as u64, 0, 0],
+        // unlinkat(dirfd, pathname, flags)
+        IORING_OP_UNLINKAT => [audit_fd, sqe.addr, sqe.op_flags as u64, 0, 0, 0],
+        // renameat2(olddirfd, oldpath, newdirfd, newpath, flags)
+        // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
+        IORING_OP_RENAMEAT | IORING_OP_LINKAT => [
+            audit_fd,
+            sqe.addr,
+            sqe.len as i32 as i64 as u64,
+            sqe.off,
+            sqe.op_flags as u64,
+            0,
+        ],
+        // mkdirat(dirfd, pathname, mode)
+        IORING_OP_MKDIRAT => [audit_fd, sqe.addr, sqe.len as u64, 0, 0, 0],
+        // symlinkat(target, newdirfd, linkpath)
+        IORING_OP_SYMLINKAT => [sqe.addr, audit_fd, sqe.off, 0, 0, 0],
+        // accept4(sockfd, addr, addrlen, flags)
+        IORING_OP_ACCEPT => [audit_fd, sqe.addr, sqe.off, sqe.op_flags as u64, 0, 0],
+        // connect/bind(sockfd, addr, addrlen)
+        IORING_OP_CONNECT | IORING_OP_BIND => [audit_fd, sqe.addr, sqe.off, 0, 0, 0],
+        // listen(sockfd, backlog)
+        IORING_OP_LISTEN => [audit_fd, sqe.len as u64, 0, 0, 0, 0],
+        // socket(domain, type, protocol)
+        IORING_OP_SOCKET => [sqe.fd as i64 as u64, sqe.off, sqe.len as u64, 0, 0, 0],
+        // ftruncate(fd, length)
+        IORING_OP_FTRUNCATE => [audit_fd, sqe.off, 0, 0, 0, 0],
+        // fallocate(fd, mode, offset, len)
+        IORING_OP_FALLOCATE => [audit_fd, sqe.len as u64, sqe.off, sqe.addr, 0, 0],
+        // read/write/read_fixed/write_fixed(fd, buf, count, off)
+        IORING_OP_READ | IORING_OP_WRITE | IORING_OP_READ_FIXED | IORING_OP_WRITE_FIXED => {
+            [audit_fd, sqe.addr, sqe.len as u64, sqe.off, 0, 0]
+        }
+        // sendto/recvfrom(fd, buf, len, flags, addr=0, addrlen=0)
+        IORING_OP_SEND | IORING_OP_RECV => [
+            audit_fd,
+            sqe.addr,
+            sqe.len as u64,
+            sqe.op_flags as u64,
+            0,
+            0,
+        ],
+        // sendmsg/recvmsg(sockfd, msg, flags)
+        IORING_OP_SENDMSG | IORING_OP_RECVMSG => [audit_fd, sqe.addr, sqe.op_flags as u64, 0, 0, 0],
+        // statx(dirfd, pathname, flags, mask, statxbuf)
+        IORING_OP_STATX => [
+            audit_fd,
+            sqe.addr,
+            sqe.op_flags as u64,
+            sqe.len as u64,
+            sqe.off,
+            0,
+        ],
+        // shutdown(sockfd, how)
+        IORING_OP_SHUTDOWN => [audit_fd, sqe.len as u64, 0, 0, 0, 0],
+        // close(fd)
+        IORING_OP_CLOSE => [audit_fd, 0, 0, 0, 0, 0],
+        // fsync(fd)
+        IORING_OP_FSYNC => [audit_fd, sqe.op_flags as u64, 0, 0, 0, 0],
+        // fadvise64(fd, offset, len, advice)
+        IORING_OP_FADVISE => [audit_fd, sqe.off, sqe.len as u64, sqe.op_flags as u64, 0, 0],
+        // madvise(addr, length, advice)
+        IORING_OP_MADVISE => [sqe.addr, sqe.len as u64, sqe.op_flags as u64, 0, 0, 0],
+        // epoll_ctl(epfd, op, fd, event)
+        IORING_OP_EPOLL_CTL => [audit_fd, sqe.len as u64, sqe.off, sqe.addr, 0, 0],
+        // sync_file_range(fd, offset, nbytes, flags)
+        IORING_OP_SYNC_FILE_RANGE => [audit_fd, sqe.off, sqe.len as u64, sqe.op_flags as u64, 0, 0],
+        // splice(fd_in, off_in, fd_out, off_out, len, flags)
+        IORING_OP_SPLICE => {
+            const SPLICE_F_FD_IN_FIXED: u32 = 1u32 << 31;
+            let fd_in = audit_sqe_fd(sqe.splice_fd_in, (sqe.op_flags & SPLICE_F_FD_IN_FIXED) != 0);
+            [
+                fd_in,
+                sqe.addr,
+                audit_fd,
+                sqe.off,
+                sqe.len as u64,
+                sqe.op_flags as u64,
+            ]
+        }
+        // tee(fd_in, fd_out, len, flags)
+        IORING_OP_TEE => {
+            const SPLICE_F_FD_IN_FIXED: u32 = 1u32 << 31;
+            let fd_in = audit_sqe_fd(sqe.splice_fd_in, (sqe.op_flags & SPLICE_F_FD_IN_FIXED) != 0);
+            [fd_in, audit_fd, sqe.len as u64, sqe.op_flags as u64, 0, 0]
+        }
+        // io_uring_enter(POLL_ADD): record target fd, poll events mask, and poll_add flags
+        IORING_OP_POLL_ADD => [audit_fd, sqe.op_flags as u64, sqe.len as u64, 0, 0, 0],
+        // setxattr/getxattr(path, name, value, size, flags)
+        IORING_OP_SETXATTR | IORING_OP_GETXATTR => [
+            sqe.addr3,
+            sqe.addr,
+            sqe.off,
+            sqe.len as u64,
+            sqe.op_flags as u64,
+            0,
+        ],
+        // fsetxattr/fgetxattr(fd, name, value, size, flags)
+        IORING_OP_FSETXATTR | IORING_OP_FGETXATTR => [
+            audit_fd,
+            sqe.addr,
+            sqe.off,
+            sqe.len as u64,
+            sqe.op_flags as u64,
+            0,
+        ],
+        _ => [
+            audit_fd,
+            sqe.addr,
+            sqe.len as u64,
+            sqe.off,
+            sqe.op_flags as u64,
+            sqe.addr3,
+        ],
+    }
 }
 
 fn resolve_io_uring_audit_subject(owner_ctx: Option<&IoUringOwnerCtx>) -> (u32, u32, u32) {
+    // Always preserve the submission-time credentials snapshotted on
+    // `owner_ctx` rather than substituting completion-time credentials if the
+    // process changed UID/GID or user namespace between submit and completion.
     if let Some(owner) = owner_ctx {
-        if current_pid() == Some(owner.pid) {
-            if let Some(proc_arc) = get_process(owner.pid) {
-                let (tgid, creds_arc, user_ns) = {
-                    let proc = proc_arc.lock();
-                    (
-                        proc.tgid as u32,
-                        proc.shared_credentials(),
-                        Arc::clone(&proc.user_ns),
-                    )
-                };
-                let auth = creds_arc.begin_authorization();
-                let creds = auth.read();
-                let euid = user_ns.map_uid_from_ns(creds.euid).unwrap_or(65534);
-                let egid = user_ns.map_gid_from_ns(creds.egid).unwrap_or(65534);
-                return (tgid, euid, egid);
-            }
-        }
         return (owner.audit_tgid, owner.audit_euid, owner.audit_egid);
     }
-    if let Some(proc_arc) = current_pid().and_then(get_process) {
-        let (tgid, creds_arc, user_ns) = {
-            let proc = proc_arc.lock();
-            (
-                proc.tgid as u32,
-                proc.shared_credentials(),
-                Arc::clone(&proc.user_ns),
-            )
-        };
-        let auth = creds_arc.begin_authorization();
-        let creds = auth.read();
-        let euid = user_ns.map_uid_from_ns(creds.euid).unwrap_or(65534);
-        let egid = user_ns.map_gid_from_ns(creds.egid).unwrap_or(65534);
-        return (tgid, euid, egid);
+    if let Some(live) = IoUringOwnerCtx::capture_current() {
+        return (live.audit_tgid, live.audit_euid, live.audit_egid);
     }
     (0, 0, 0)
 }
@@ -2556,6 +2764,7 @@ fn resolve_io_uring_audit_subject(owner_ctx: Option<&IoUringOwnerCtx>) -> (u32, 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RecordedIoUringAuditEvent {
     syscall_nr: u64,
+    args: [u64; 6],
     outcome: audit::AuditOutcome,
     errno: i32,
     tgid: u32,
@@ -2632,6 +2841,7 @@ fn audit_io_uring_sqe_result(
         if let Some(mut log) = TEST_IO_URING_AUDIT_EVENTS.try_lock() {
             log.record(RecordedIoUringAuditEvent {
                 syscall_nr,
+                args: *args,
                 outcome,
                 errno,
                 tgid,
@@ -3728,7 +3938,7 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                             }
                             audit_io_uring_sqe_result(
                                 IORING_OP_ACCEPT,
-                                &[fd as i64 as u64, 0, 0, 0, accept_flags as u64, 0],
+                                &[fd as i64 as u64, 0, 0, accept_flags as u64, 0, 0],
                                 new_fd as i32,
                                 Some(&owner),
                             );
@@ -3763,7 +3973,7 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                         Err(err) => {
                             audit_io_uring_sqe_result(
                                 IORING_OP_ACCEPT,
-                                &[fd as i64 as u64, 0, 0, 0, accept_flags as u64, 0],
+                                &[fd as i64 as u64, 0, 0, accept_flags as u64, 0, 0],
                                 err as i32,
                                 Some(&owner),
                             );
@@ -3838,7 +4048,7 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                         Err(err) => {
                             audit_io_uring_sqe_result(
                                 IORING_OP_RECV,
-                                &[fd as i64 as u64, 0, 0, 0, recv_flags as u64, 0],
+                                &[fd as i64 as u64, 0, 0, recv_flags as u64, 0, 0],
                                 err as i32,
                                 Some(&owner),
                             );
@@ -3881,12 +4091,20 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                             },
                         )
                     };
+                    let (picked_addr, picked_len) = (picked.buf.addr, picked.buf.len as u64);
                     match recv_res {
                         Ok(0) if is_stream => {
                             restore_provided_or_pbuf_ring(state, bgid, picked);
                             audit_io_uring_sqe_result(
                                 IORING_OP_RECV,
-                                &[fd as i64 as u64, 0, 0, 0, recv_flags as u64, 0],
+                                &[
+                                    fd as i64 as u64,
+                                    picked_addr,
+                                    picked_len,
+                                    recv_flags as u64,
+                                    0,
+                                    0,
+                                ],
                                 0,
                                 Some(&owner),
                             );
@@ -3905,7 +4123,14 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                             commit_provided_or_pbuf_ring(state, bgid, &picked);
                             audit_io_uring_sqe_result(
                                 IORING_OP_RECV,
-                                &[fd as i64 as u64, 0, n as u64, 0, recv_flags as u64, 0],
+                                &[
+                                    fd as i64 as u64,
+                                    picked_addr,
+                                    picked_len,
+                                    recv_flags as u64,
+                                    0,
+                                    0,
+                                ],
                                 n as i32,
                                 Some(&owner),
                             );
@@ -3939,7 +4164,14 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                             restore_provided_or_pbuf_ring(state, bgid, picked);
                             audit_io_uring_sqe_result(
                                 IORING_OP_RECV,
-                                &[fd as i64 as u64, 0, 0, 0, recv_flags as u64, 0],
+                                &[
+                                    fd as i64 as u64,
+                                    picked_addr,
+                                    picked_len,
+                                    recv_flags as u64,
+                                    0,
+                                    0,
+                                ],
                                 err as i32,
                                 Some(&owner),
                             );
@@ -6556,7 +6788,8 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
             }
             continue;
         }
-        processed += submit_sqe_batch(state, batch.as_slice(), true, state.owner.as_ref());
+        let batch_owner = state.refresh_sqpoll_owner();
+        processed += submit_sqe_batch(state, batch.as_slice(), true, batch_owner.as_ref());
         if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
             state.wake_sqpoll();
@@ -7038,12 +7271,13 @@ fn submit_sqe_batch_inner(
         let fixed = (sqe.flags & IOSQE_FIXED_FILE) != 0;
 
         if in_link_chain && link_broken {
-            publish_cqe(
+            publish_sqe_cqe(
                 state,
-                sqe.user_data,
+                sqe,
                 IORING_ERR_ECANCELED,
                 0,
                 from_async_ctx,
+                owner_ctx,
             );
             if is_link || is_hardlink {
                 in_link_chain = true;
@@ -7058,7 +7292,7 @@ fn submit_sqe_batch_inner(
 
         if (sqe.flags & !IOSQE_SUPPORTED_FLAGS) != 0 {
             let res = SyscallError::EOPNOTSUPP as i32;
-            publish_cqe(state, sqe.user_data, res, 0, from_async_ctx);
+            publish_sqe_cqe(state, sqe, res, 0, from_async_ctx, owner_ctx);
             if is_link && !is_hardlink {
                 link_broken = true;
             }
@@ -7089,12 +7323,13 @@ fn submit_sqe_batch_inner(
                             continue;
                         }
                         Ok(TimeoutArmOutcome::LinkedTargetGone) => {
-                            publish_cqe(
+                            publish_sqe_cqe(
                                 state,
-                                sqe.user_data,
+                                sqe,
                                 IORING_ERR_ECANCELED,
                                 0,
                                 from_async_ctx,
+                                owner_ctx,
                             );
                             if tail_already_deferred {
                                 break;
@@ -7133,24 +7368,26 @@ fn submit_sqe_batch_inner(
                             };
                             if let Some(t) = target_entry {
                                 finalize_removed_async_req(state, t, IORING_ERR_ECANCELED, 0);
-                                publish_cqe(
+                                publish_sqe_cqe(
                                     state,
-                                    sqe.user_data,
+                                    sqe,
                                     IORING_ERR_ETIME,
                                     0,
                                     from_async_ctx,
+                                    owner_ctx,
                                 );
                                 if is_link && !is_hardlink {
                                     link_broken = true;
                                 }
                             } else if !deferred {
                                 // Target already completed or is actively executing I/O.
-                                publish_cqe(
+                                publish_sqe_cqe(
                                     state,
-                                    sqe.user_data,
+                                    sqe,
                                     IORING_ERR_ECANCELED,
                                     0,
                                     from_async_ctx,
+                                    owner_ctx,
                                 );
                             }
                             if tail_already_deferred {
@@ -7161,7 +7398,7 @@ fn submit_sqe_batch_inner(
                             continue;
                         }
                         Err(e) => {
-                            publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                            publish_sqe_cqe(state, sqe, e as i32, 0, from_async_ctx, owner_ctx);
                             if tail_already_deferred {
                                 break;
                             }
@@ -7176,12 +7413,13 @@ fn submit_sqe_batch_inner(
                 }
             }
             // Preceding op already finished synchronously (or not linked): `-ECANCELED`.
-            publish_cqe(
+            publish_sqe_cqe(
                 state,
-                sqe.user_data,
+                sqe,
                 IORING_ERR_ECANCELED,
                 0,
                 from_async_ctx,
+                owner_ctx,
             );
             in_link_chain = is_link || is_hardlink;
             last_async_req_id = None;
@@ -7220,7 +7458,7 @@ fn submit_sqe_batch_inner(
             ) {
                 Ok(d) => d,
                 Err(e) => {
-                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    publish_sqe_cqe(state, sqe, e as i32, 0, from_async_ctx, owner_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -7301,7 +7539,7 @@ fn submit_sqe_batch_inner(
             ) {
                 Ok(d) => d,
                 Err(e) => {
-                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    publish_sqe_cqe(state, sqe, e as i32, 0, from_async_ctx, owner_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -7335,7 +7573,7 @@ fn submit_sqe_batch_inner(
                         preimported_iovecs.as_deref_mut(),
                         preimported_meta.as_deref_mut(),
                     );
-                    publish_cqe(state, sqe.user_data, IORING_ERR_ETIME, 0, from_async_ctx);
+                    publish_sqe_cqe(state, sqe, IORING_ERR_ETIME, 0, from_async_ctx, owner_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -7379,7 +7617,7 @@ fn submit_sqe_batch_inner(
             ) {
                 Ok(d) => d,
                 Err(e) => {
-                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    publish_sqe_cqe(state, sqe, e as i32, 0, from_async_ctx, owner_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -7446,7 +7684,7 @@ fn submit_sqe_batch_inner(
             ) {
                 Ok(d) => d,
                 Err(e) => {
-                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    publish_sqe_cqe(state, sqe, e as i32, 0, from_async_ctx, owner_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -7802,13 +8040,8 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let (cgroup_id, owner_ctx) = {
-        let proc = proc_arc.lock();
-        (
-            proc.cgroup_id,
-            IoUringOwnerCtx::from_process(pid, &proc_arc, &proc),
-        )
-    };
+    let cgroup_id = proc_arc.lock().cgroup_id;
+    let owner_ctx = IoUringOwnerCtx::from_process(pid, &proc_arc);
 
     let ring_pages = crate::fork::SharedAnonPages::try_new(ring_total_bytes)
         .map_err(|_| SyscallError::ENOMEM)?;
@@ -7926,6 +8159,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         provided_buffers: spin::Mutex::new(IoUringProvidedBufTable::new()),
         iowq_max_workers: spin::Mutex::new([16, 16]),
         owner: Some(owner_ctx),
+        sqpoll_last_audit: spin::Mutex::new(None),
         closing: AtomicBool::new(false),
         poll_recheck_queued: AtomicBool::new(false),
         msg_drain_pending: AtomicBool::new(false),
@@ -9868,11 +10102,17 @@ pub(super) fn sys_io_uring_enter(
         }
 
         let _inflight = InflightGuard { state: &state };
-        // On an `SQPOLL` ring, always use `state.owner` consistently across both
-        // `SQPOLL` and `io_uring_enter` so a child inheriting the ring cannot
-        // observe scheduling-dependent fd/mm ownership.
+        // On an `SQPOLL` ring, always use `state.owner` (refreshed to live
+        // submission-time credentials) consistently across both `SQPOLL` and
+        // `io_uring_enter` so a child inheriting the ring cannot observe
+        // scheduling-dependent fd/mm ownership.
+        let refreshed_sqpoll_owner = if state.sqpoll_enabled {
+            state.refresh_sqpoll_owner()
+        } else {
+            None
+        };
         let exec_ctx = if state.sqpoll_enabled {
-            state.owner.as_ref()
+            refreshed_sqpoll_owner.as_ref()
         } else {
             submitter_ctx.as_ref()
         };
@@ -20919,6 +21159,10 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
     }
 }
 
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "../regression_tests/uring_denial_audit.rs"]
+mod denial_audit_regression_tests;
+
 #[cfg(test)]
 mod uring_wave4_tests {
     use super::*;
@@ -23012,10 +23256,10 @@ mod uring_wave4_tests {
     /// Serializes host-harness tests that touch global `IO_URING_RINGS` /
     /// `MSG_RING_PENDING_DRAINS` or allocate large `CoreProcess`-admitted test rings.
     #[cfg(feature = "host_harness")]
-    static IO_URING_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+    pub(super) static IO_URING_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
     #[cfg(feature = "host_harness")]
-    fn make_test_io_uring_state(
+    pub(super) fn make_test_io_uring_state(
         ring_id: u64,
         sq_entries: u32,
         cq_entries: u32,
@@ -23059,6 +23303,7 @@ mod uring_wave4_tests {
             provided_buffers: spin::Mutex::new(IoUringProvidedBufTable::new()),
             iowq_max_workers: spin::Mutex::new([4, 4]),
             owner: None,
+            sqpoll_last_audit: spin::Mutex::new(None),
             closing: AtomicBool::new(false),
             poll_recheck_queued: AtomicBool::new(false),
             msg_drain_pending: AtomicBool::new(false),
@@ -23356,10 +23601,7 @@ mod uring_wave4_tests {
             120,
         )
         .expect("owner");
-        let owner = {
-            let p = proc.lock();
-            IoUringOwnerCtx::from_process(717, &proc, &p)
-        };
+        let owner = IoUringOwnerCtx::from_process(717, &proc);
         let id = crate::fs_notify::create_inotify(0).unwrap();
         let inst = crate::fs_notify::get_inotify(id).unwrap();
         let fd = FileDescriptor::try_new(InotifyFile::new_detached(id), mm::HeapClass::CoreProcess)
@@ -24690,6 +24932,7 @@ mod uring_wave4_tests {
                 provided_buffers: spin::Mutex::new(IoUringProvidedBufTable::new()),
                 iowq_max_workers: spin::Mutex::new([4, 4]),
                 owner: None,
+                sqpoll_last_audit: spin::Mutex::new(None),
                 closing: AtomicBool::new(false),
                 poll_recheck_queued: AtomicBool::new(false),
                 msg_drain_pending: AtomicBool::new(false),
@@ -25129,10 +25372,7 @@ mod uring_wave4_tests {
                 crate::process::Credentials::with_ids(1000, 1000, 1000, 1000),
             )));
         }
-        let owner_unpriv = {
-            let p = proc_unpriv.lock();
-            IoUringOwnerCtx::from_process(4242, &proc_unpriv, &p)
-        };
+        let owner_unpriv = IoUringOwnerCtx::from_process(4242, &proc_unpriv);
         assert_eq!(owner_unpriv.audit_tgid, 4242);
         assert_eq!(owner_unpriv.audit_euid, 1000);
         assert_eq!(owner_unpriv.audit_egid, 1000);
@@ -25182,10 +25422,7 @@ mod uring_wave4_tests {
                 crate::process::Credentials::with_ids(0, 0, 0, 0),
             )));
         }
-        let owner_container = {
-            let p = proc_container.lock();
-            IoUringOwnerCtx::from_process(4243, &proc_container, &p)
-        };
+        let owner_container = IoUringOwnerCtx::from_process(4243, &proc_container);
         assert_eq!(owner_container.audit_euid, 100_000);
         assert_eq!(owner_container.audit_egid, 100_000);
 
