@@ -1610,6 +1610,25 @@ impl Pipe {
             .store(if next == 0 { 1 } else { next }, Ordering::Release);
     }
 
+    /// Returns `true` when the backing ring is smaller than the pipe's logical
+    /// capacity and can currently be grown (no active read transaction and not
+    /// OOM-capped). Must be called while holding `self.inner`.
+    #[inline]
+    fn can_grow_backing_locked(&self, inner: &PipeInner) -> bool {
+        let logical_cap = self.capacity.load(Ordering::Acquire).min(MAX_PIPE_CAPACITY);
+        inner.capacity < logical_cap
+            && !inner.read_inflight
+            && !self.grow_oom_capped.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when another queued writer can immediately make progress:
+    /// either free bytes exist in the current backing ring, or the backing ring
+    /// can now demand-grow toward logical `capacity`.
+    #[inline]
+    fn has_write_space_or_can_grow_locked(&self, inner: &PipeInner) -> bool {
+        inner.space() > 0 || self.can_grow_backing_locked(inner)
+    }
+
     /// Mirror of `pass_on_read_wake` for blocked writers: pipe reads wake a
     /// single queued writer (`wake_one`) to avoid O(N) thundering herds. A
     /// woken writer passes the baton to the next queued writer whenever free
@@ -1619,7 +1638,10 @@ impl Pipe {
     fn pass_on_write_wake(&self) {
         let (space_left, no_readers) = {
             let inner = self.inner.lock();
-            (inner.space() > 0, self.readers.load(Ordering::Acquire) == 0)
+            (
+                self.has_write_space_or_can_grow_locked(&inner),
+                self.readers.load(Ordering::Acquire) == 0,
+            )
         };
         if no_readers {
             if self.write_wait.wake_all() > 0 {
@@ -1717,9 +1739,17 @@ impl Pipe {
             }
             Err(error) => {
                 inner.finish_read_transaction(count, false);
+                let can_grow = self.can_grow_backing_locked(&inner);
+                if can_grow {
+                    self.bump_write_wake_epoch();
+                }
                 drop(inner);
                 self.notify_wait_key();
-                if self.read_wait.wake_one().is_some() {
+                let mut woke = self.read_wait.wake_one().is_some();
+                if can_grow && self.write_wait.wake_one_after_seqcst().is_some() {
+                    woke = true;
+                }
+                if woke {
                     kernel_core::flush_wake_kicks_or_preempt();
                 }
                 Err(PipeReadTransactionError::Commit(error))
@@ -1792,13 +1822,22 @@ impl Pipe {
                         }
                         Err(error) => {
                             inner.finish_read_transaction(count, false);
+                            let can_grow = self.can_grow_backing_locked(&inner);
+                            if can_grow {
+                                self.bump_write_wake_epoch();
+                            }
                             // The bytes remain available after a failed
                             // userspace commit. Wake another reader that may
                             // have observed the temporary reservation and
-                            // gone to sleep.
+                            // gone to sleep, and wake a writer if backing
+                            // growth is now unblocked.
                             drop(inner);
                             self.notify_wait_key();
-                            if self.read_wait.wake_one().is_some() {
+                            let mut woke = self.read_wait.wake_one().is_some();
+                            if can_grow && self.write_wait.wake_one_after_seqcst().is_some() {
+                                woke = true;
+                            }
+                            if woke {
                                 kernel_core::flush_wake_kicks_or_preempt();
                             }
                             return Err(PipeReadTransactionError::Commit(error));
@@ -1868,9 +1907,17 @@ impl Pipe {
                         }
                         Err(error) => {
                             inner.finish_read_transaction(count, false);
+                            let can_grow = self.can_grow_backing_locked(&inner);
+                            if can_grow {
+                                self.bump_write_wake_epoch();
+                            }
                             drop(inner);
                             self.notify_wait_key();
-                            if self.read_wait.wake_one().is_some() {
+                            let mut woke = self.read_wait.wake_one().is_some();
+                            if can_grow && self.write_wait.wake_one_after_seqcst().is_some() {
+                                woke = true;
+                            }
+                            if woke {
                                 kernel_core::flush_wake_kicks_or_preempt();
                             }
                             return Err(PipeReadTransactionError::Commit(error));
@@ -1971,6 +2018,9 @@ impl Pipe {
                                 self.readable_len.store(inner.len, Ordering::Release);
                                 if actual > 0 {
                                     self.clear_grow_oom_cap();
+                                }
+                                let can_grow = actual == 0 && self.can_grow_backing_locked(&inner);
+                                if actual > 0 || can_grow {
                                     self.bump_write_wake_epoch();
                                 }
                                 let data_left = inner.len > 0 && !inner.read_inflight;
@@ -1980,7 +2030,7 @@ impl Pipe {
                                 drop(inner);
                                 // A zero-length commit also releases the read reservation.
                                 self.notify_wait_key();
-                                if actual > 0 {
+                                if actual > 0 || can_grow {
                                     let mut woke = self.write_wait.wake_one().is_some();
                                     if eof_now {
                                         if self.read_wait.wake_all_after_seqcst() > 0 {
@@ -2005,9 +2055,17 @@ impl Pipe {
                             }
                             Err(error) => {
                                 inner.finish_read_transaction(0, false);
+                                let can_grow = self.can_grow_backing_locked(&inner);
+                                if can_grow {
+                                    self.bump_write_wake_epoch();
+                                }
                                 drop(inner);
                                 self.notify_wait_key();
-                                if self.read_wait.wake_one().is_some() {
+                                let mut woke = self.read_wait.wake_one().is_some();
+                                if can_grow && self.write_wait.wake_one_after_seqcst().is_some() {
+                                    woke = true;
+                                }
+                                if woke {
                                     kernel_core::flush_wake_kicks_or_preempt();
                                 }
                                 return Err(PipeReadTransactionError::Commit(error));
@@ -2042,6 +2100,9 @@ impl Pipe {
                             self.readable_len.store(inner.len, Ordering::Release);
                             if actual > 0 {
                                 self.clear_grow_oom_cap();
+                            }
+                            let can_grow = actual == 0 && self.can_grow_backing_locked(&inner);
+                            if actual > 0 || can_grow {
                                 self.bump_write_wake_epoch();
                             }
                             let data_left = inner.len > 0 && !inner.read_inflight;
@@ -2051,7 +2112,7 @@ impl Pipe {
                             drop(inner);
                             // A zero-length commit also releases the read reservation.
                             self.notify_wait_key();
-                            if actual > 0 {
+                            if actual > 0 || can_grow {
                                 let mut woke = self.write_wait.wake_one().is_some();
                                 if eof_now {
                                     if self.read_wait.wake_all_after_seqcst() > 0 {
@@ -2076,9 +2137,17 @@ impl Pipe {
                         }
                         Err(error) => {
                             inner.finish_read_transaction(0, false);
+                            let can_grow = self.can_grow_backing_locked(&inner);
+                            if can_grow {
+                                self.bump_write_wake_epoch();
+                            }
                             drop(inner);
                             self.notify_wait_key();
-                            if self.read_wait.wake_one().is_some() {
+                            let mut woke = self.read_wait.wake_one().is_some();
+                            if can_grow && self.write_wait.wake_one_after_seqcst().is_some() {
+                                woke = true;
+                            }
+                            if woke {
                                 kernel_core::flush_wake_kicks_or_preempt();
                             }
                             return Err(PipeReadTransactionError::Commit(error));
@@ -2149,7 +2218,7 @@ impl Pipe {
                     let written = inner.write(src);
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
-                    let space_left = inner.space() > 0;
+                    let space_left = self.has_write_space_or_can_grow_locked(&inner);
                     drop(inner);
                     self.notify_wait_key();
                     let mut woke = false;
@@ -2197,7 +2266,7 @@ impl Pipe {
                     let written = inner.write(src);
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
-                    let space_left = inner.space() > 0;
+                    let space_left = self.has_write_space_or_can_grow_locked(&inner);
                     drop(inner);
                     drop(capacity);
                     self.notify_wait_key();
@@ -2222,8 +2291,12 @@ impl Pipe {
                     }
                     return Err(PipeError::WouldBlock);
                 }
-                self.write_wait
-                    .try_prepare_to_wait_with_capacity(&mut capacity)
+                if self.can_grow_backing_locked(&inner) {
+                    PrepareToWaitCapacityOutcome::RetryCapacity
+                } else {
+                    self.write_wait
+                        .try_prepare_to_wait_with_capacity(&mut capacity)
+                }
             };
             drop(capacity);
 
@@ -2304,7 +2377,7 @@ impl Pipe {
                     total_written += inner.write(&src[total_written..]);
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
-                    let space_left = inner.space() > 0;
+                    let space_left = self.has_write_space_or_can_grow_locked(&inner);
                     let logical_cap = self.capacity.load(Ordering::Acquire);
                     let need_grow = inner.capacity < logical_cap;
                     drop(inner);
@@ -2376,7 +2449,7 @@ impl Pipe {
                     total_written += inner.write(&src[total_written..]);
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
-                    let space_left = inner.space() > 0;
+                    let space_left = self.has_write_space_or_can_grow_locked(&inner);
                     self.read_wait.wake_one();
                     if total_written == src.len() {
                         drop(inner);
@@ -2404,14 +2477,22 @@ impl Pipe {
                         Err(PipeError::WouldBlock)
                     };
                 }
-                let res = self
-                    .write_wait
-                    .try_prepare_to_wait_with_capacity(&mut capacity);
-                drop(inner);
-                if total_written > 0 {
-                    self.notify_wait_key();
+                if self.can_grow_backing_locked(&inner) {
+                    drop(inner);
+                    if total_written > 0 {
+                        self.notify_wait_key();
+                    }
+                    PrepareToWaitCapacityOutcome::RetryCapacity
+                } else {
+                    let res = self
+                        .write_wait
+                        .try_prepare_to_wait_with_capacity(&mut capacity);
+                    drop(inner);
+                    if total_written > 0 {
+                        self.notify_wait_key();
+                    }
+                    res
                 }
-                res
             };
             drop(capacity);
 
@@ -2475,7 +2556,7 @@ impl Pipe {
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
                     debug_assert_eq!(count, src.len());
-                    let space_left = inner.space() > 0;
+                    let space_left = self.has_write_space_or_can_grow_locked(&inner);
                     drop(inner);
                     self.notify_wait_key();
                     let mut woke = false;
@@ -2541,7 +2622,7 @@ impl Pipe {
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
                     debug_assert_eq!(count, src.len());
-                    let space_left = inner.space() > 0;
+                    let space_left = self.has_write_space_or_can_grow_locked(&inner);
                     drop(inner);
                     drop(capacity);
                     self.notify_wait_key();
@@ -2566,8 +2647,13 @@ impl Pipe {
                     }
                     return Err(PipeError::WouldBlock);
                 }
-                if self.should_pass_atomic_write_wake(waited, inner.space(), &mut last_passed_epoch)
-                {
+                if self.can_grow_backing_locked(&inner) {
+                    PrepareToWaitCapacityOutcome::RetryCapacity
+                } else if self.should_pass_atomic_write_wake(
+                    waited,
+                    inner.space(),
+                    &mut last_passed_epoch,
+                ) {
                     pass_before_sleep = true;
                     PrepareToWaitCapacityOutcome::RetryCapacity
                 } else {

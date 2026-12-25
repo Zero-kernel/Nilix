@@ -1448,6 +1448,14 @@ impl WaitQueue {
                 }
                 let generation = proc.generation;
                 proc.enter_ready_at(kernel_core::get_ticks());
+                if proc.is_sched_stopped() {
+                    // A job-control / ptrace-stopped task cannot execute until
+                    // resumed (`SIGCONT` / `PTRACE_CONT`). Marking it `Ready`
+                    // preserves the H-34 resume invariant, while continuing the
+                    // loop prevents a stopped waiter from consuming the sole
+                    // `wake_one` baton and stranding runnable waiters.
+                    continue;
+                }
                 kernel_core::request_wake_preempt();
                 return Some((pid, generation));
             }
@@ -1787,11 +1795,12 @@ impl WaitQueue {
         match process::current_pid() {
             Some(pid) => {
                 let aborted = Self::block_until_resolved(pid, false);
-                // A kill or handler signal ended the wait while this task was
-                // still queued. Drop the entry, as `finish_prepared` does: a
-                // later `wake_one` must not be spent on a task that left (it
-                // may be blocked elsewhere by then) while a real waiter sleeps.
-                if aborted {
+                // Always ensure this task is no longer queued before returning:
+                // a caught signal readies a Blocked task without dequeuing it,
+                // and if another thread changes its disposition to `SIG_IGN`
+                // before `block_until_resolved` resumes, `aborted` is false
+                // even though our stale waiter entry still sits in `waiters`.
+                if aborted || self.queued_len.load(Ordering::Acquire) != 0 {
                     self.cancel_wait();
                 }
             }
