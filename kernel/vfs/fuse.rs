@@ -1565,11 +1565,12 @@ impl FuseInode {
         let mut opened = false;
         let open_in = [0u8; 8];
         match fs.call_daemon(FUSE_OPENDIR, self.nodeid, &open_in) {
-            Ok(rep) if rep.len() >= 8 => {
+            Ok(rep) if rep.len() >= 16 => {
                 dir_fh = u64::from_le_bytes(rep[0..8].try_into().unwrap());
                 opened = true;
             }
-            Ok(_) | Err(FsError::NotSupported) => {}
+            Ok(_) => return Err(FsError::Io),
+            Err(FsError::NotSupported) => {}
             Err(e) => return Err(e),
         }
 
@@ -1730,7 +1731,7 @@ impl Inode for FuseInode {
             .map_err(|_| FsError::NoMem)?;
 
             let open_state = match fs.call_daemon(FUSE_OPENDIR, open_dir.inode.nodeid, &open_in) {
-                Ok(reply) if reply.len() >= 8 => {
+                Ok(reply) if reply.len() >= 16 => {
                     let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                     Some(FuseOpenFileState::new(
                         Arc::downgrade(&fs.channel),

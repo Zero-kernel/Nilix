@@ -25,7 +25,7 @@ use mm::{allocation_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DirReadCycleState {
     expected_next_offset: Option<usize>,
-    tortoise: Option<(usize, (u32, u32, u32))>,
+    tortoise: Option<usize>,
     power: usize,
     steps: usize,
 }
@@ -41,16 +41,11 @@ impl DirReadCycleState {
         }
     }
 
-    /// Advance a working copy for one `(start_offset, caller) -> next_offset`
-    /// transition. Returns `false` if `next_offset` makes no progress or
-    /// `(start_offset, caller)` closes a cycle.
+    /// Advance a working copy for one `start_offset -> next_offset` transition
+    /// on an open directory description. Returns `false` if `next_offset` makes
+    /// no progress or closes a cycle.
     #[inline]
-    pub(crate) fn step(
-        &mut self,
-        start_offset: usize,
-        caller: (u32, u32, u32),
-        next_offset: usize,
-    ) -> bool {
+    pub(crate) fn step(&mut self, start_offset: usize, next_offset: usize) -> bool {
         if next_offset == 0 || next_offset == start_offset {
             return false;
         }
@@ -59,11 +54,11 @@ impl DirReadCycleState {
             self.power = 1;
             self.steps = 0;
         }
-        if self.tortoise == Some((start_offset, caller)) {
+        if self.tortoise == Some(start_offset) || self.tortoise == Some(next_offset) {
             return false;
         }
         if self.tortoise.is_none() || self.steps >= self.power {
-            self.tortoise = Some((start_offset, caller));
+            self.tortoise = Some(start_offset);
             self.power = self.power.saturating_mul(2).max(1);
             self.steps = 0;
         }

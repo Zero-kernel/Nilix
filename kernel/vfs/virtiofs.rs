@@ -1718,8 +1718,10 @@ impl FileSystem for VirtioFs {
                                 }));
                             }
                         }
-                        Err(FsError::NotFound) => {}
-                        Err(e) => return Err(e),
+                        Err(FsError::Interrupted) => return Err(FsError::Interrupted),
+                        Err(FsError::Io) => return Err(FsError::Io),
+                        Err(FsError::NoMem) => return Err(FsError::NoMem),
+                        Err(_) => {}
                     }
                 }
             }

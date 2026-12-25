@@ -2035,14 +2035,22 @@ fn vfs_readdir_callback(
             Ok(Some((next, entry))) => {
                 let mut next_cycle = pending_cycle;
                 if let Some(ref mut c) = next_cycle {
-                    if !c.step(offset, dir_caller, next) {
+                    if !c.step(offset, next) {
                         if entries.is_empty() {
                             return Err(SyscallError::EIO);
                         }
                         break;
                     }
                 }
-                let next_cookie = i64::try_from(next).map_err(|_| SyscallError::EOVERFLOW)?;
+                let next_cookie = match i64::try_from(next) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        if entries.is_empty() {
+                            return Err(SyscallError::EOVERFLOW);
+                        }
+                        break;
+                    }
+                };
                 // Estimate the serialized record length for this entry
                 let reclen = (DIRENT64_HEADER_SIZE + entry.name.len() + 1 + 7) & !7;
 
@@ -2334,14 +2342,22 @@ fn vfs_readdir_legacy_callback(
             Ok(Some((next, entry))) => {
                 let mut next_cycle = pending_cycle;
                 if let Some(ref mut c) = next_cycle {
-                    if !c.step(offset, dir_caller, next) {
+                    if !c.step(offset, next) {
                         if !saw_entry {
                             return Err(SyscallError::EIO);
                         }
                         break;
                     }
                 }
-                let next_cookie = i64::try_from(next).map_err(|_| SyscallError::EOVERFLOW)?;
+                let next_cookie = match i64::try_from(next) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        if !saw_entry {
+                            return Err(SyscallError::EOVERFLOW);
+                        }
+                        break;
+                    }
+                };
                 let name_bytes = entry.name.as_bytes();
                 let raw_len = 18usize
                     .checked_add(name_bytes.len())
