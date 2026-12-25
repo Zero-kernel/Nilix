@@ -385,6 +385,25 @@ static SOCKET_WAITER_COUNT: core::sync::atomic::AtomicUsize =
 /// reschedule when there is nothing to reap.
 pub(super) static SOCKET_WAITER_CLEANUP_PENDING: AtomicBool = AtomicBool::new(false);
 
+/// Interruptibility policy for [`KernelSocketWaitHooks::wait_impl`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SocketWaitMode {
+    /// Ignore all signals until queue wake/close or timeout.
+    Uninterruptible,
+    /// Abort only on fatal kill / `wait_abort_locked` (`SIGKILL` / `exit_group` /
+    /// `ExecHandoff`), keeping the task parked in `Blocked` across catchable or
+    /// non-`SIGKILL` signals (Linux `TASK_KILLABLE`, e.g. `WAIT_KILLABLE_RECV`).
+    Killable,
+    /// Abort on fatal kill, deliverable signals, or ptrace stops (Linux `TASK_INTERRUPTIBLE`).
+    Interruptible,
+}
+
+#[inline]
+fn killable_abort_locked(proc: &crate::process::Process) -> bool {
+    crate::process::wait_abort_locked(proc)
+        || (proc.wait_pending_bits() & crate::signal::Signal::SIGKILL.bit()) != 0
+}
+
 /// Kernel implementation of SocketWaitHooks trait.
 ///
 /// Provides true blocking waits with scheduler integration and timeout support.
@@ -396,7 +415,7 @@ impl KernelSocketWaitHooks {
         queue: &net::WaitQueue,
         expected_epoch: Option<u64>,
         timeout_ns: Option<u64>,
-        interruptible: bool,
+        mode: SocketWaitMode,
     ) -> net::WaitOutcome {
         if let Some(epoch) = expected_epoch {
             if queue.wake_epoch() != epoch {
@@ -498,7 +517,14 @@ impl KernelSocketWaitHooks {
             );
             proc.socket_timeout_marker
                 .store(0, core::sync::atomic::Ordering::Relaxed);
-            if interruptible && crate::signal::should_abort_pending_block(&proc) {
+            if mode == SocketWaitMode::Killable && killable_abort_locked(&proc) {
+                proc.active_socket_wait_gen
+                    .store(0, core::sync::atomic::Ordering::Release);
+                return net::WaitOutcome::Interrupted;
+            }
+            if mode == SocketWaitMode::Interruptible
+                && crate::signal::should_abort_pending_block(&proc)
+            {
                 proc.active_socket_wait_gen
                     .store(0, core::sync::atomic::Ordering::Release);
                 drop(proc);
@@ -559,16 +585,7 @@ impl KernelSocketWaitHooks {
                     .store(0, core::sync::atomic::Ordering::Release);
             }
             if registry_full {
-                if !interruptible {
-                    return sleep_current_uninterruptible_step(
-                        pid,
-                        queue,
-                        expected_epoch,
-                        deadline,
-                    );
-                }
-                crate::force_reschedule();
-                return net::WaitOutcome::Woken;
+                return sleep_current_bounded_step(pid, queue, expected_epoch, deadline, mode);
             }
             return net::WaitOutcome::Woken;
         }
@@ -612,7 +629,7 @@ impl KernelSocketWaitHooks {
 
             let step = {
                 let proc = proc_arc.lock();
-                if interruptible {
+                if mode == SocketWaitMode::Interruptible {
                     if crate::process::wait_abort_locked(&proc) {
                         drop(proc);
                         x86_64::instructions::interrupts::without_interrupts(|| {
@@ -674,6 +691,30 @@ impl KernelSocketWaitHooks {
                     } else {
                         WaitStep::Continue
                     }
+                } else if mode == SocketWaitMode::Killable && killable_abort_locked(&proc) {
+                    drop(proc);
+                    x86_64::instructions::interrupts::without_interrupts(|| {
+                        let mut w = SOCKET_WAITERS.lock();
+                        w.remove_waiter(queue_addr, pid, Some(my_gen));
+                        SOCKET_WAITER_COUNT
+                            .store(w.active_count, core::sync::atomic::Ordering::Release);
+                    });
+                    {
+                        let mut proc = proc_arc.lock();
+                        if proc
+                            .active_socket_wait_gen
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                            == my_gen
+                        {
+                            proc.active_socket_wait_gen
+                                .store(0, core::sync::atomic::Ordering::Release);
+                        }
+                        if matches!(proc.state, ProcessState::Blocked | ProcessState::Ready) {
+                            proc.enter_running_at(crate::get_ticks());
+                        }
+                    }
+                    aborted_by_kill = true;
+                    WaitStep::Break
                 } else if proc.state != ProcessState::Blocked {
                     let timed_out_now = if let Some(dl_mono) = deadline_mono {
                         crate::time::monotonic_ns() >= dl_mono
@@ -731,10 +772,13 @@ impl KernelSocketWaitHooks {
                     // Publish `active_socket_wait_gen` + `Blocked` BEFORE re-arming `SOCKET_WAITERS`.
                     let abort_reblock = {
                         let mut proc2 = proc_arc.lock();
-                        if proc2
-                            .socket_timeout_marker
-                            .load(core::sync::atomic::Ordering::Acquire)
-                            != 0
+                        let kill_abort =
+                            mode == SocketWaitMode::Killable && killable_abort_locked(&proc2);
+                        if kill_abort
+                            || proc2
+                                .socket_timeout_marker
+                                .load(core::sync::atomic::Ordering::Acquire)
+                                != 0
                             || matches!(
                                 proc2.state,
                                 ProcessState::Zombie | ProcessState::Terminated
@@ -748,6 +792,15 @@ impl KernelSocketWaitHooks {
                                 proc2
                                     .active_socket_wait_gen
                                     .store(0, core::sync::atomic::Ordering::Release);
+                            }
+                            if kill_abort {
+                                if matches!(
+                                    proc2.state,
+                                    ProcessState::Blocked | ProcessState::Ready
+                                ) {
+                                    proc2.enter_running_at(crate::get_ticks());
+                                }
+                                aborted_by_kill = true;
                             }
                             true
                         } else {
@@ -938,7 +991,7 @@ impl KernelSocketWaitHooks {
 
         if reblock_registry_full {
             crate::process::consume_socket_timeout(pid, my_gen);
-            return sleep_current_uninterruptible_step(pid, queue, expected_epoch, deadline);
+            return sleep_current_bounded_step(pid, queue, expected_epoch, deadline, mode);
         }
 
         // A pending-kill abort takes precedence over a coincident
@@ -969,7 +1022,8 @@ impl KernelSocketWaitHooks {
             return net::WaitOutcome::TimedOut;
         }
 
-        if interruptible && super::ptrace::has_pending_ptrace_wait_stop(pid) {
+        if mode == SocketWaitMode::Interruptible && super::ptrace::has_pending_ptrace_wait_stop(pid)
+        {
             // Dequeue our exact `(queue_addr, pid, my_gen)` waiter BEFORE
             // parking for ptrace or returning so an abandoned wait never leaves
             // a stale slot on the socket wait queue.
@@ -1005,7 +1059,7 @@ impl KernelSocketWaitHooks {
 
 impl net::SocketWaitHooks for KernelSocketWaitHooks {
     fn wait(&self, queue: &net::WaitQueue, timeout_ns: Option<u64>) -> net::WaitOutcome {
-        self.wait_impl(queue, None, timeout_ns, true)
+        self.wait_impl(queue, None, timeout_ns, SocketWaitMode::Interruptible)
     }
 
     fn wait_since(
@@ -1014,7 +1068,12 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
         expected_epoch: u64,
         timeout_ns: Option<u64>,
     ) -> net::WaitOutcome {
-        self.wait_impl(queue, Some(expected_epoch), timeout_ns, true)
+        self.wait_impl(
+            queue,
+            Some(expected_epoch),
+            timeout_ns,
+            SocketWaitMode::Interruptible,
+        )
     }
 
     fn wake_one(&self, queue: &net::WaitQueue) {
@@ -1229,27 +1288,31 @@ pub(crate) fn wake_unix_queue_all_sync(queue: &net::WaitQueue) {
 /// Static instance of KernelSocketWaitHooks for registration.
 pub(super) static KERNEL_SOCKET_WAIT_HOOKS: KernelSocketWaitHooks = KernelSocketWaitHooks;
 
-/// Per-PCB uninterruptible scheduler-timed sleep fallback used when all 512
-/// `SOCKET_WAITERS` slots are occupied during an uninterruptible kernel wait.
+/// Per-PCB bounded scheduler-timed sleep fallback used when all 512
+/// `SOCKET_WAITERS` slots are occupied during a kernel wait.
 ///
-/// Consumes zero global table slots and marks `Process::sleep_uninterruptible`
-/// so the scheduler treats the caller as sleeping (even for `SCHED_FIFO` with
-/// pending signals) until `queue` is notified/closed or the bounded tick expires.
-fn sleep_current_uninterruptible_step(
+/// Consumes zero global table slots. For `Uninterruptible` and `Killable` waits,
+/// marks `Process::sleep_uninterruptible` so catchable signals do not spin the
+/// task while sleeping until `queue` is notified/closed or the bounded tick expires.
+fn sleep_current_bounded_step(
     pid: ProcessId,
     queue: &net::WaitQueue,
     expected_epoch: Option<u64>,
     deadline: Option<u64>,
+    mode: SocketWaitMode,
 ) -> net::WaitOutcome {
-    struct UninterruptibleSleepGuard {
+    struct BoundedSleepGuard {
         pid: ProcessId,
+        suppress_signals: bool,
     }
-    impl UninterruptibleSleepGuard {
+    impl BoundedSleepGuard {
         fn arm(&self, wake_tick: u64) {
             let _ = crate::process::with_process_ref(self.pid, |proc_arc| {
                 let proc = proc_arc.lock();
-                proc.sleep_uninterruptible
-                    .store(true, core::sync::atomic::Ordering::Release);
+                if self.suppress_signals {
+                    proc.sleep_uninterruptible
+                        .store(true, core::sync::atomic::Ordering::Release);
+                }
                 proc.sleep_until_tick
                     .store(wake_tick, core::sync::atomic::Ordering::Release);
             });
@@ -1261,12 +1324,14 @@ fn sleep_current_uninterruptible_step(
                 let proc = proc_arc.lock();
                 proc.sleep_until_tick
                     .store(0, core::sync::atomic::Ordering::Release);
-                proc.sleep_uninterruptible
-                    .store(false, core::sync::atomic::Ordering::Release);
+                if self.suppress_signals {
+                    proc.sleep_uninterruptible
+                        .store(false, core::sync::atomic::Ordering::Release);
+                }
             });
         }
     }
-    impl Drop for UninterruptibleSleepGuard {
+    impl Drop for BoundedSleepGuard {
         fn drop(&mut self) {
             self.disarm();
         }
@@ -1278,7 +1343,10 @@ fn sleep_current_uninterruptible_step(
         Some(dl) => dl.min(now.saturating_add(2)).max(now.saturating_add(1)),
         None => now.saturating_add(2),
     };
-    let guard = UninterruptibleSleepGuard { pid };
+    let guard = BoundedSleepGuard {
+        pid,
+        suppress_signals: mode != SocketWaitMode::Interruptible,
+    };
     while crate::get_ticks() < wake_tick {
         if queue.is_closed() {
             drop(guard);
@@ -1287,6 +1355,24 @@ fn sleep_current_uninterruptible_step(
         if expected_epoch.is_some_and(|e| queue.wake_epoch() != e) {
             drop(guard);
             return net::WaitOutcome::Woken;
+        }
+        match mode {
+            SocketWaitMode::Uninterruptible => {}
+            SocketWaitMode::Killable => {
+                if crate::process::wait_should_abort(pid) || crate::signal::has_pending_sigkill(pid)
+                {
+                    drop(guard);
+                    return net::WaitOutcome::Interrupted;
+                }
+            }
+            SocketWaitMode::Interruptible => {
+                if crate::process::wait_should_abort(pid)
+                    || crate::signal::has_deliverable_signal(pid)
+                {
+                    drop(guard);
+                    return net::WaitOutcome::Interrupted;
+                }
+            }
         }
         guard.arm(wake_tick);
         crate::drain_and_force_reschedule();
@@ -1302,7 +1388,10 @@ fn sleep_current_uninterruptible_step(
             break;
         }
         let snapshot = crate::wait_kick::snapshot();
+        let kill_pending = mode == SocketWaitMode::Killable
+            && (crate::process::wait_should_abort(pid) || crate::signal::has_pending_sigkill(pid));
         if crate::get_ticks() < wake_tick
+            && !kill_pending
             && !queue.is_closed()
             && expected_epoch.is_none_or(|e| queue.wake_epoch() == e)
         {
@@ -1353,7 +1442,48 @@ pub(crate) fn wait_queue_uninterruptible_since(
     }
     #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
     {
-        KERNEL_SOCKET_WAIT_HOOKS.wait_impl(queue, Some(expected_epoch), timeout_ns, false)
+        KERNEL_SOCKET_WAIT_HOOKS.wait_impl(
+            queue,
+            Some(expected_epoch),
+            timeout_ns,
+            SocketWaitMode::Uninterruptible,
+        )
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    {
+        queue.wait_since(expected_epoch, timeout_ns)
+    }
+}
+
+/// Perform an epoch-aware `TASK_KILLABLE` wait on a [`net::WaitQueue`].
+///
+/// Parks the caller in `ProcessState::Blocked` while ignoring catchable and
+/// non-`SIGKILL` signals (preventing busy-yield livelocks when a signal is
+/// deferred under `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`), waking only when
+/// `queue` is notified/closed, `timeout_ns` expires, or a fatal `SIGKILL` /
+/// `exit_group` / `ExecHandoff` abort arrives.
+pub(crate) fn wait_queue_killable_since(
+    queue: &net::WaitQueue,
+    expected_epoch: u64,
+    timeout_ns: Option<u64>,
+) -> net::WaitOutcome {
+    if queue.is_closed() {
+        return net::WaitOutcome::Closed;
+    }
+    if timeout_ns == Some(0) {
+        return net::WaitOutcome::TimedOut;
+    }
+    if queue.wake_epoch() != expected_epoch {
+        return net::WaitOutcome::Woken;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    {
+        KERNEL_SOCKET_WAIT_HOOKS.wait_impl(
+            queue,
+            Some(expected_epoch),
+            timeout_ns,
+            SocketWaitMode::Killable,
+        )
     }
     #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
     {
@@ -11947,5 +12077,47 @@ mod tests {
         assert_eq!(saw_ctrl, Some((0, false)));
 
         table.close(sock.id);
+    }
+
+    #[test]
+    fn killable_wait_mode_ignores_catchable_signals_and_aborts_on_sigkill() {
+        mm::publish_heap_budgets();
+        let wq = net::WaitQueue::new(mm::HeapClass::CoreProcess);
+        let epoch0 = wq.wake_epoch();
+        wq.wake_all();
+        assert_eq!(
+            wait_queue_killable_since(&wq, epoch0, None),
+            net::WaitOutcome::Woken
+        );
+        wq.close();
+        assert_eq!(
+            wait_queue_killable_since(&wq, wq.wake_epoch(), None),
+            net::WaitOutcome::Closed
+        );
+
+        let proc_arc = crate::process::Process::try_new_pcb(
+            53_101,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("killable-test", ""),
+            120,
+        )
+        .expect("fixture pcb");
+        {
+            let mut proc = proc_arc.lock();
+            assert!(!killable_abort_locked(&proc));
+            // Catchable / default-terminate signals (SIGUSR1, SIGTERM) must NOT abort TASK_KILLABLE.
+            proc.pending_signals.set(crate::signal::Signal::SIGUSR1);
+            proc.pending_signals.set(crate::signal::Signal::SIGTERM);
+            assert!(!killable_abort_locked(&proc));
+            // SIGKILL must abort TASK_KILLABLE immediately.
+            proc.pending_signals.set(crate::signal::Signal::SIGKILL);
+            assert!(killable_abort_locked(&proc));
+            proc.pending_signals.clear_all();
+            assert!(!killable_abort_locked(&proc));
+            // pending_kill must also abort TASK_KILLABLE immediately.
+            proc.pending_kill
+                .store(true, core::sync::atomic::Ordering::Release);
+            assert!(killable_abort_locked(&proc));
+        }
     }
 }

@@ -600,12 +600,25 @@ enum EffectiveMaskLookup {
 }
 
 /// fail-closed, nonblocking affinity lookup for IRQ return.
+///
+/// Uses lock-free `ROOT_CPUSET_MASK` / `CPUSET_FAST_MASK_CACHE` via
+/// `cpuset::try_cpuset_effective_mask` so scheduling candidates avoid taking
+/// `CPUSET_REGISTRY.try_read()` on every pick/steal and never issue a second
+/// registry lookup when intersecting with `task_affinity` yields zero.
 #[inline]
 fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveMaskLookup {
+    let online = cpuset::online_cpu_mask();
     let cpuset_id = CpusetId(proc.cpuset_id);
-    let Some(effective) = cpuset::try_effective_cpus(cpuset_id, proc.allowed_cpus) else {
+    let Some(cpuset_mask) = cpuset::try_cpuset_effective_mask(cpuset_id) else {
         return EffectiveMaskLookup::Contended;
     };
+
+    let affinity = if proc.allowed_cpus == 0 {
+        online
+    } else {
+        proc.allowed_cpus
+    };
+    let effective = online & cpuset_mask & affinity;
     if effective != 0 {
         return EffectiveMaskLookup::Allowed(effective);
     }
@@ -617,9 +630,7 @@ fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveM
         return EffectiveMaskLookup::Empty;
     }
 
-    let Some(cpuset_only) = cpuset::try_effective_cpus(cpuset_id, 0) else {
-        return EffectiveMaskLookup::Contended;
-    };
+    let cpuset_only = online & cpuset_mask;
     if cpuset_only != 0 {
         EffectiveMaskLookup::Allowed(cpuset_only)
     } else {

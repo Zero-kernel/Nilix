@@ -355,6 +355,7 @@ fn ebpf_call(source: &str) -> String {
         // The rules judge addresses and sizes, and what is cleared.
         (7, ".fill(0)", ".forget()"),
         (1, ".copy_from_slice(", ".forget_like("),
+        (2, ".clone_from_slice(", ".forget_like("),
     ] {
         replace_exactly(count, &mut helpers, from, to);
     }

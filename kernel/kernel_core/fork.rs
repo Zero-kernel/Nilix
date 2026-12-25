@@ -1216,7 +1216,7 @@ mod shared_anon_region_tests {
         // The slot view used by the first-touch path exposes exactly the
         // admitted window and nothing beyond it.
         let observed = region
-            .with_slots_try(|slots| (slots.len(), slots.iter().all(|slot| slot.is_none())))
+            .with_slots_ref_try(|slots| (slots.len(), slots.iter().all(|slot| slot.is_none())))
             .expect("an uncontended region must lend its slots");
         assert_eq!(observed, (page_count, true));
     }
@@ -2064,6 +2064,26 @@ fn fork_prepare_child_state(
                 .map_err(|_| ForkError::MemoryAllocationFailed)?;
             child_files.copy_high_appraised_script_fds_from(&parent_files);
         }
+
+        // 克隆能力表（尊重 CLOFORK 标志），在仍持有 `parent_files` 的情况下完成
+        // (`FilesTable -> CapTable` 既定锁序)，避免兄弟线程在拷贝 FD 与克隆能力表之间
+        // 并发关闭 FD 并撤销对应槽位；并在共享能力表时将子进程引用计数对账为子进程
+        // 实际继承的 FD 数量 (#434 cap-2)。
+        let child_cap_counts = if parent.capability_table_is_shared() {
+            Some(
+                crate::process::build_cap_refcount_histogram(
+                    child_files.fd_table.values(),
+                    child_files.fd_table.len(),
+                )
+                .map_err(|_| ForkError::MemoryAllocationFailed)?,
+            )
+        } else {
+            None
+        };
+        drop(child_files);
+        parent
+            .try_populate_capability_table_for_fork(&child, child_cap_counts.as_deref())
+            .map_err(|_| ForkError::MemoryAllocationFailed)?;
     }
 
     // Inherit POSIX resource limits across fork (POSIX: child inherits
@@ -2086,64 +2106,6 @@ fn fork_prepare_child_state(
     // POSIX/Linux fork(2) inherits process group, session, and
     // controlling terminal; child starts with has_execed = false.
     child.thread_group.inherit_job_control(&parent.thread_group);
-
-    // 克隆能力表（尊重 CLOFORK 标志）
-    //
-    // clone_for_fork() 会过滤掉带有 CLOFORK 标志的能力条目，
-    // 并保持生成计数器的单调性以防止 wrap 攻击。
-    // Use fallible try_clone_for_fork to avoid OOM panic
-    //
-    // U.S3-SLICE-2 FIX: reconcile the child cap_table refcounts to match the
-    // child's ACTUAL fd count when the parent is a CLONE_THREAD thread sharing
-    // its cap_table Arc with siblings. CapSlot::clone copies refcounts VERBATIM
-    // (U.S3-A1), but fork's fd_table copy (loop above) copies ONLY the forking
-    // thread's fds, not sibling fds. So the child's cap refcounts include
-    // sibling-held references → over-count → child-local slot leak (TableFull
-    // DoS class, fail-safe: revoke-too-late, never premature). Reconciliation:
-    // COUNT the child's actual per-cap fd references and OVERWRITE each
-    // CapEntry.refcount to match. Safe under parent lock; child not visible yet.
-    // Reconcile only if parent's cap_table Arc::strong_count > 1 (shared).
-    // A non-shared parent (standalone process or the last survivor of a thread
-    // group) has cap refcounts that already equal its own fd count, so the
-    // verbatim copy is correct. Checking `> 1` avoids the O(fds × caps) scan
-    // on the common non-threaded fork path.
-    if parent.capability_table_is_shared() {
-        // Build a histogram: CapId → count of child fds carrying it.
-        // Allocate fallibly on the heap sized to the child's actual fd count
-        // rather than a `MAX_FD`-sized kernel-stack array (16 KiB at MAX_FD=1024).
-        let child_files = child.files.lock();
-        let mut child_cap_counts: alloc::vec::Vec<(cap::CapId, usize)> = alloc::vec::Vec::new();
-        child_cap_counts
-            .try_reserve_exact(child_files.fd_table.len())
-            .map_err(|_| ForkError::MemoryAllocationFailed)?;
-        for desc in child_files.fd_table.values() {
-            if let Some(cid) = desc.cap_id() {
-                child_cap_counts.push((cid, 1));
-            }
-        }
-        drop(child_files);
-        child_cap_counts.sort_unstable_by_key(|entry| entry.0);
-        let mut unique_len = 0usize;
-        for index in 0..child_cap_counts.len() {
-            let (cid, count) = child_cap_counts[index];
-            if unique_len != 0 && child_cap_counts[unique_len - 1].0 == cid {
-                child_cap_counts[unique_len - 1].1 = child_cap_counts[unique_len - 1]
-                    .1
-                    .checked_add(count)
-                    .ok_or(ForkError::MemoryAllocationFailed)?;
-            } else {
-                child_cap_counts[unique_len] = (cid, count);
-                unique_len += 1;
-            }
-        }
-        parent
-            .try_populate_capability_table_for_fork(&child, Some(&child_cap_counts[..unique_len]))
-            .map_err(|_| ForkError::MemoryAllocationFailed)?;
-    } else {
-        parent
-            .try_populate_capability_table_for_fork(&child, None)
-            .map_err(|_| ForkError::MemoryAllocationFailed)?;
-    }
 
     child.time_slice = parent.time_slice;
     child.cpu_time = 0;
@@ -2497,37 +2459,8 @@ fn fork_prepare_child_state(
             }
         };
 
-        // shared-anonymous region metadata is a second admitted
-        // map.  Its values are Arc handles to the parent's page slots, so
-        // regular fork inherits the same demand-paged frames and region
-        // pin; CLONE_VM already shares this MmState directly.
-        let mut child_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
-        if parent_mm.shared_regions.len() > max_maps {
-            return Err(ForkError::MemoryAllocationFailed);
-        }
-        if child_shared_regions
-            .try_reserve(parent_mm.shared_regions.len())
-            .is_err()
-        {
-            return Err(ForkError::MemoryAllocationFailed);
-        }
-        for (&base, region) in parent_mm.shared_regions.iter() {
-            if has_madv_flags
-                && (parent_mm.query_madv_flags(base) & crate::process::VMA_MADV_DONTFORK) != 0
-            {
-                continue;
-            }
-            let child_region = if region.shm_id.is_some() {
-                region
-                    .try_clone_for_fork()
-                    .map_err(|_| ForkError::MemoryAllocationFailed)?
-            } else {
-                Arc::clone(region)
-            };
-            if child_shared_regions.try_insert(base, child_region).is_err() {
-                return Err(ForkError::MemoryAllocationFailed);
-            }
-        }
+        let child_shared_regions =
+            clone_shared_regions_for_fork(&parent_mm, max_maps, has_madv_flags)?;
 
         // clone file-backed VMA metadata fallibly into the fork child.
         let child_peer_mm_id = child_mm_guard.peer_mm_id();
@@ -6094,11 +6027,10 @@ unsafe fn handle_shared_page_fault_locked(
         return SharedFaultResult::NotShared;
     }
 
-    let Some(result) = region.with_slots_try(|slots| {
-        if index >= slots.len() {
-            return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
-        }
-        let slot = &mut slots[index];
+    if index >= region.page_count {
+        return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+    }
+    let Some(result) = region.with_slot_mut_try(index, |slot| {
         let existing = *slot;
         if existing.is_none() && region.is_secret() {
             // `memfd_secret` pages are eagerly materialized and direct-map
@@ -7287,6 +7219,9 @@ pub struct SharedAnonPages {
     /// `true` for `memfd_secret(447)` backing whose physical frames are unmapped
     /// from the kernel direct map until final teardown + zero-scrub.
     is_secret: bool,
+    /// Atomic O(1) count of materialized (`Some`) slots in `pages` so `SHM_INFO`
+    /// and stats never walk all page slots under `SHM_TABLE.read()`.
+    resident_count: core::sync::atomic::AtomicUsize,
     pages: Mutex<Vec<Option<SharedPage>>>,
     #[cfg(feature = "host_harness")]
     hosted_buf: Option<Mutex<Vec<u8>>>,
@@ -7312,6 +7247,7 @@ impl SharedAnonPages {
             futex_space_id: alloc_shared_anon_futex_id(),
             page_count,
             is_secret: false,
+            resident_count: core::sync::atomic::AtomicUsize::new(0),
             pages: Mutex::new(Vec::new()),
             hosted_buf: Some(Mutex::new(alloc::vec![0u8; page_count * 0x1000])),
             _metadata_charge: charge,
@@ -7364,6 +7300,7 @@ impl SharedAnonPages {
             futex_space_id: alloc_shared_anon_futex_id(),
             page_count,
             is_secret,
+            resident_count: core::sync::atomic::AtomicUsize::new(0),
             pages: Mutex::new(pages),
             #[cfg(feature = "host_harness")]
             hosted_buf: None,
@@ -7391,12 +7328,9 @@ impl SharedAnonPages {
         self.page_count
     }
 
+    #[inline]
     pub fn resident_pages(&self) -> usize {
-        self.pages
-            .lock()
-            .iter()
-            .filter(|slot| slot.is_some())
-            .count()
+        self.resident_count.load(Ordering::Acquire)
     }
 
     /// Eagerly materialize, zero-fill, pin, and direct-map-unmap every backing
@@ -7447,6 +7381,9 @@ impl SharedAnonPages {
                 secret_aliases,
                 is_alias: false,
             });
+            // Bounded by `page_count <= 1 << 20`; paired symmetrically with teardown.
+            // lint-fetch-add: allow
+            self.resident_count.fetch_add(1, Ordering::Release);
             charge.commit();
         }
         Ok(())
@@ -7483,6 +7420,9 @@ impl SharedAnonPages {
                 secret_aliases: 0,
                 is_alias: false,
             });
+            // Bounded by `page_count <= 1 << 20`; paired symmetrically with teardown.
+            // lint-fetch-add: allow
+            self.resident_count.fetch_add(1, Ordering::Release);
             charge.commit();
         }
         Ok(())
@@ -7528,6 +7468,8 @@ impl SharedAnonPages {
                     secret_aliases: 0,
                     is_alias: false,
                 });
+                // lint-fetch-add: allow (bounded by ringbuf page_count)
+                backing.resident_count.fetch_add(1, Ordering::Release);
                 charge.commit();
             }
             // 2. Populate mirror slots `[prefix_pages + data_pages .. prefix_pages + 2*data_pages)`
@@ -7543,6 +7485,8 @@ impl SharedAnonPages {
                     secret_aliases: 0,
                     is_alias: true,
                 });
+                // lint-fetch-add: allow (bounded by ringbuf page_count)
+                backing.resident_count.fetch_add(1, Ordering::Release);
             }
         }
         Ok(backing)
@@ -7784,6 +7728,42 @@ impl Drop for SharedAnonPages {
     }
 }
 
+/// Clone shared-anonymous region metadata for a forked child address space.
+///
+/// Every region gets its own `SharedAnonRegion` handle (via `try_clone_for_fork`)
+/// so per-mapping `prot` updates (`mprotect`) stay isolated between parent and
+/// child while sharing the same underlying `SharedAnonPages` backing.
+fn clone_shared_regions_for_fork(
+    parent_mm: &crate::process::MmState,
+    max_maps: usize,
+    has_madv_flags: bool,
+) -> Result<mm::AdmittedMap<usize, Arc<SharedAnonRegion>>, ForkError> {
+    let mut child_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+    if parent_mm.shared_regions.len() > max_maps {
+        return Err(ForkError::MemoryAllocationFailed);
+    }
+    if child_shared_regions
+        .try_reserve(parent_mm.shared_regions.len())
+        .is_err()
+    {
+        return Err(ForkError::MemoryAllocationFailed);
+    }
+    for (&base, region) in parent_mm.shared_regions.iter() {
+        if has_madv_flags
+            && (parent_mm.query_madv_flags(base) & crate::process::VMA_MADV_DONTFORK) != 0
+        {
+            continue;
+        }
+        let child_region = region
+            .try_clone_for_fork()
+            .map_err(|_| ForkError::MemoryAllocationFailed)?;
+        if child_shared_regions.try_insert(base, child_region).is_err() {
+            return Err(ForkError::MemoryAllocationFailed);
+        }
+    }
+    Ok(child_shared_regions)
+}
+
 /// Shared-anonymous region metadata.  The inner lock is acquired with
 /// `try_lock` by the page-fault path and is never taken under PT_LOCK by
 /// teardown.  The retained heap charges keep metadata admission symmetric with
@@ -7951,22 +7931,73 @@ impl SharedAnonRegion {
     }
 
     #[inline]
-    pub fn with_slots_try<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> Option<T> {
-        let mut pages = self.backing.pages.try_lock()?;
+    pub fn with_slots_ref_try<T>(&self, f: impl FnOnce(&[Option<SharedPage>]) -> T) -> Option<T> {
+        let pages = self.backing.pages.try_lock()?;
         let end = self.page_offset.checked_add(self.page_count)?;
-        let slice = pages.get_mut(self.page_offset..end)?;
+        let slice = pages.get(self.page_offset..end)?;
         Some(f(slice))
     }
 
     #[inline]
-    pub fn with_slots<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> T {
-        let mut pages = self.backing.pages.lock();
-        let end = self
+    pub fn with_slot_ref<T>(&self, index: usize, f: impl FnOnce(Option<SharedPage>) -> T) -> T {
+        let pages = self.backing.pages.lock();
+        let slot = self
             .page_offset
-            .saturating_add(self.page_count)
-            .min(pages.len());
-        let start = self.page_offset.min(end);
-        f(&mut pages[start..end])
+            .checked_add(index)
+            .filter(|&abs| index < self.page_count && abs < pages.len())
+            .and_then(|abs| pages[abs]);
+        f(slot)
+    }
+
+    #[inline]
+    pub fn with_slot_mut_try<T>(
+        &self,
+        index: usize,
+        f: impl FnOnce(&mut Option<SharedPage>) -> T,
+    ) -> Option<T> {
+        if index >= self.page_count {
+            return None;
+        }
+        let abs = self.page_offset.checked_add(index)?;
+        let mut pages = self.backing.pages.try_lock()?;
+        let slot = pages.get_mut(abs)?;
+        let was_some = slot.is_some();
+        let out = f(slot);
+        let now_some = slot.is_some();
+        if !was_some && now_some {
+            // Bounded by `page_count <= 1 << 20`.
+            // lint-fetch-add: allow
+            self.backing.resident_count.fetch_add(1, Ordering::Release);
+        } else if was_some && !now_some {
+            self.backing.resident_count.fetch_sub(1, Ordering::Release);
+        }
+        Some(out)
+    }
+
+    #[inline]
+    pub fn with_slot_mut<T>(
+        &self,
+        index: usize,
+        f: impl FnOnce(&mut Option<SharedPage>) -> T,
+    ) -> T {
+        assert!(index < self.page_count, "SharedAnonRegion slot index OOB");
+        let abs = self
+            .page_offset
+            .checked_add(index)
+            .expect("SharedAnonRegion slot offset overflow");
+        let mut pages = self.backing.pages.lock();
+        let slot = &mut pages[abs];
+        let was_some = slot.is_some();
+        let out = f(slot);
+        let now_some = slot.is_some();
+        if !was_some && now_some {
+            // Bounded by `page_count <= 1 << 20`.
+            // lint-fetch-add: allow
+            self.backing.resident_count.fetch_add(1, Ordering::Release);
+        } else if was_some && !now_some {
+            self.backing.resident_count.fetch_sub(1, Ordering::Release);
+        }
+        out
     }
 
     pub fn resident_pages(&self) -> usize {
@@ -9806,8 +9837,8 @@ pub fn run_cow_refcount_self_test() {
         .expect("acquire shared probe PTE");
     crate::cgroup::charge_memory_forced(owner, 0x1000);
     region
-        .with_slots_try(|slots| {
-            slots[0] = Some(SharedPage {
+        .with_slot_mut_try(0, |slot| {
+            *slot = Some(SharedPage {
                 phys_addr: shared_phys,
                 owner,
                 secret_aliases: 0,
@@ -11423,5 +11454,90 @@ mod tests {
         drop(resv);
         assert!(!mm.lock().fork_in_progress);
         releaser.join().unwrap();
+    }
+
+    #[test]
+    fn fork_clones_shared_anon_region_so_child_mprotect_isolates_parent_prot() {
+        mm::publish_heap_budgets();
+        const PROT_NONE: i32 = 0;
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const PROT_RW: i32 = PROT_READ | PROT_WRITE;
+
+        let mut parent_mm = crate::process::MmState::new(0x1000_0000);
+        let shared_base = 0x2000_0000usize;
+        let dontfork_base = 0x2001_0000usize;
+
+        let parent_region =
+            SharedAnonRegion::try_new(shared_base, 0x2000, PROT_RW).expect("shared anon region");
+        let dontfork_region =
+            SharedAnonRegion::try_new(dontfork_base, 0x1000, PROT_RW).expect("dontfork region");
+
+        parent_mm
+            .shared_regions
+            .try_insert(shared_base, Arc::clone(&parent_region))
+            .expect("insert shared region");
+        parent_mm
+            .shared_regions
+            .try_insert(dontfork_base, dontfork_region)
+            .expect("insert dontfork region");
+        parent_mm
+            .madv_flags
+            .try_insert(
+                dontfork_base,
+                (dontfork_base + 0x1000, crate::process::VMA_MADV_DONTFORK),
+            )
+            .expect("insert madv dontfork");
+
+        let child_regions =
+            clone_shared_regions_for_fork(&parent_mm, 64, true).expect("clone shared regions");
+
+        // MADV_DONTFORK region must not be inherited.
+        assert!(!child_regions.contains_key(&dontfork_base));
+
+        let child_region = child_regions
+            .get(&shared_base)
+            .expect("child inherited shared region");
+
+        // Parent and child must have distinct SharedAnonRegion handles sharing
+        // the exact same SharedAnonPages backing.
+        assert!(!Arc::ptr_eq(&parent_region, child_region));
+        assert_eq!(
+            parent_region.backing_identity(),
+            child_region.backing_identity()
+        );
+        assert_eq!(parent_region.prot(), PROT_RW);
+        assert_eq!(child_region.prot(), PROT_RW);
+
+        // Child mprotect(PROT_READ) and mprotect(PROT_NONE) must never alter
+        // the parent's region protection.
+        child_region.set_prot(PROT_READ);
+        assert_eq!(child_region.prot(), PROT_READ);
+        assert_eq!(parent_region.prot(), PROT_RW);
+
+        child_region.set_prot(PROT_NONE);
+        assert_eq!(child_region.prot(), PROT_NONE);
+        assert_eq!(parent_region.prot(), PROT_RW);
+
+        // Pages installed into the shared backing remain visible to both sides.
+        let installed = SharedPage {
+            phys_addr: 0x4000_2000,
+            owner: 0,
+            secret_aliases: 0,
+            is_alias: false,
+        };
+        assert_eq!(parent_region.page_count, 2);
+        parent_region.with_slot_mut(1, |slot| {
+            *slot = Some(installed);
+        });
+        assert_eq!(
+            child_region.with_slot_ref(1, |slot| slot.map(|p| p.phys_addr)),
+            Some(0x4000_2000)
+        );
+        // Clear the synthetic physical address before drop so Drop does not
+        // try to release a fake frame to PAGE_REF_COUNT.
+        parent_region.with_slot_mut(1, |slot| {
+            *slot = None;
+        });
     }
 }
