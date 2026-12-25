@@ -2020,6 +2020,13 @@ fn vfs_readdir_callback(
     // starts immediately after d_type at byte 19; the 24-byte Rust struct size
     // includes tail padding and must never be used as the flexible-tail offset.
     const DIRENT64_HEADER_SIZE: usize = kernel_core::syscall::LINUX_DIRENT64_NAME_OFFSET;
+    struct ReaddirSyscallGuard<'a>(&'a dyn crate::traits::Inode);
+    impl Drop for ReaddirSyscallGuard<'_> {
+        fn drop(&mut self) {
+            self.0.on_readdir_syscall_done();
+        }
+    }
+    let _readdir_guard = ReaddirSyscallGuard(inode.as_ref());
     let mut entries = Vec::new();
     let mut offset = start_offset;
     let mut estimated_bytes: usize = 0;
@@ -2327,6 +2334,13 @@ fn vfs_readdir_legacy_callback(
         }
     }
     let cap = max_bytes.min(64 * 1024);
+    struct LegacyReaddirSyscallGuard<'a>(&'a dyn crate::traits::Inode);
+    impl Drop for LegacyReaddirSyscallGuard<'_> {
+        fn drop(&mut self) {
+            self.0.on_readdir_syscall_done();
+        }
+    }
+    let _readdir_guard = LegacyReaddirSyscallGuard(inode.as_ref());
     let mut wire = mm::AdmittedVec::new(mm::HeapClass::Vfs);
     let call_start_offset = offset;
     let mut last_next = offset;

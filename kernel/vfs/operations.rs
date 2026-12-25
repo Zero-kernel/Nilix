@@ -9086,10 +9086,11 @@ impl Vfs {
         }
         lsm::hook_file_permission(&context.subject, stat.ino, 5)
             .map_err(|_| FsError::PermDenied)?;
+        let scan_dir = path.inode.open_dir_scan(&path.inode)?;
         let mut result = Vec::new();
         let mut offset = 0usize;
         let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
-        while let Some((next, entry)) = path.inode.readdir(offset)? {
+        while let Some((next, entry)) = scan_dir.readdir(offset)? {
             if !cycle.step(offset, next) {
                 return Err(FsError::Io);
             }

@@ -6,7 +6,7 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static ACTIVE_FUSE_MOUNTS: AtomicUsize = AtomicUsize::new(0);
 
@@ -43,6 +43,9 @@ pub const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
 
 const FATTR_MODE: u32 = 1 << 0;
 const FATTR_UID: u32 = 1 << 1;
+/// Linux `<linux/fuse.h>`: `FOPEN_CACHE_DIR = (1 << 3)` permits retaining
+/// unread directory batch entries across separate `getdents` syscalls.
+const FOPEN_CACHE_DIR: u32 = 1 << 3;
 const FATTR_GID: u32 = 1 << 2;
 const FATTR_SIZE: u32 = 1 << 3;
 const FATTR_ATIME: u32 = 1 << 4;
@@ -1242,8 +1245,210 @@ impl FuseDirReadCache {
 struct FuseOpenDirInode {
     open_state: Mutex<Option<FuseOpenFileState>>,
     dir_cache: Mutex<FuseDirReadCache>,
+    cache_dir: AtomicBool,
     inode: Arc<FuseInode>,
     _heap_charge: HeapCharge,
+}
+
+fn fuse_readdir_cached_as(
+    fs: &FuseFs,
+    nodeid: u64,
+    fh: u64,
+    dir_cache: &Mutex<FuseDirReadCache>,
+    offset: usize,
+    caller: (u32, u32, u32),
+) -> Result<Option<(usize, DirEntry)>, FsError> {
+    // Thread the caller credentials tuple through access checks,
+    // `FUSE_READDIR` RPC headers, and cache publication.
+    fs.check_caller_access(caller.0)?;
+    if fs.channel.is_aborted() {
+        let old = dir_cache.lock().reset();
+        drop(old);
+        return Err(FsError::Io);
+    }
+
+    let (start_gen, hit, displaced) = {
+        let mut cache = dir_cache.lock();
+        if offset == 0 {
+            let old = cache.clear_reply();
+            (cache.generation, None, Some(old))
+        } else if let Some(res) = cache.lookup(offset, caller) {
+            let old = if res.is_err() {
+                Some(cache.clear_reply())
+            } else {
+                None
+            };
+            (cache.generation, Some(res), old)
+        } else {
+            (cache.generation, None, None)
+        }
+    };
+    drop(displaced);
+    if let Some(res) = hit {
+        return res;
+    }
+
+    let mut req = [0u8; 40];
+    req[0..8].copy_from_slice(&fh.to_le_bytes());
+    req[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
+    req[16..20].copy_from_slice(&(FUSE_READDIR_BATCH_BYTES as u32).to_le_bytes());
+    let reply = fs.call_daemon_as(FUSE_READDIR, nodeid, caller, &req)?;
+    if reply.len() > FUSE_READDIR_BATCH_BYTES {
+        return Err(FsError::Io);
+    }
+    let Some(validated) = (!reply.is_empty())
+        .then(|| validate_fuse_dirent_batch(offset, &reply))
+        .transpose()?
+        .flatten()
+    else {
+        // Do not cache nonzero EOF indefinitely: release cached capacity
+        // while preserving committed cycle history so alternating callers
+        // cannot reset cycle detection by hitting EOF between steps.
+        let old = {
+            let mut cache = dir_cache.lock();
+            if cache.generation == start_gen {
+                Some(cache.clear_reply())
+            } else {
+                None
+            }
+        };
+        drop(old);
+        return Ok(None);
+    };
+    let first_name_str =
+        core::str::from_utf8(&reply[validated.first_name_start..validated.first_name_end])
+            .map_err(|_| FsError::Io)?;
+    let first_name = try_dirent_name(first_name_str)?;
+
+    // Allocate the HeapClass::Vfs-admitted cache buffer strictly outside
+    // `dir_cache`. If Vfs admission denies the cache copy, degrade
+    // gracefully without caching rather than failing a valid readdir.
+    let mut admitted_reply: Option<AdmittedVec<u8>> = None;
+    if validated.valid_bytes > 0 {
+        let mut buf = AdmittedVec::new(HeapClass::Vfs);
+        if buf.try_reserve_exact(validated.valid_bytes).is_ok() {
+            let mut ok = true;
+            for &b in &reply[..validated.valid_bytes] {
+                if buf.push_reserved(b).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                admitted_reply = Some(buf);
+            }
+        }
+    }
+    drop(reply);
+
+    let mut old_buf: Option<AdmittedVec<u8>> = None;
+    {
+        let mut cache = dir_cache.lock();
+        if cache.generation == start_gen {
+            cache.generation = cache.generation.wrapping_add(1);
+            let replacement = admitted_reply
+                .take()
+                .unwrap_or_else(|| AdmittedVec::new(HeapClass::Vfs));
+            let has_cached = !replacement.is_empty();
+            old_buf = Some(core::mem::replace(&mut cache.raw_reply, replacement));
+            if has_cached {
+                cache.batch_start_offset = offset;
+                cache.cursor_pos = validated.first_end_pos;
+                cache.cursor_offset = validated.first_next;
+                cache.cached_caller = Some(caller);
+            } else {
+                cache.batch_start_offset = 0;
+                cache.cursor_pos = 0;
+                cache.cursor_offset = 0;
+                cache.cached_caller = None;
+            }
+        }
+    }
+    drop(old_buf);
+    drop(admitted_reply);
+    Ok(Some((
+        validated.first_next,
+        DirEntry {
+            name: first_name,
+            ino: validated.first_ino,
+            file_type: validated.first_type,
+        },
+    )))
+}
+
+/// Temporary single-handle FUSE directory scan view returned by
+/// `FuseInode::open_dir_scan` for internal multi-step scans (`Vfs::readdir`,
+/// default `directory_parent`). Field order ensures `open_state` drops
+/// (`FUSE_RELEASEDIR`) before `_pin` can drop (`FUSE_FORGET`).
+struct FuseDirScanInode {
+    open_state: Mutex<Option<FuseOpenFileState>>,
+    dir_cache: Mutex<FuseDirReadCache>,
+    fs: Weak<FuseFs>,
+    nodeid: u64,
+    fs_id: u64,
+    _pin: Arc<dyn Inode>,
+    _heap_charge: HeapCharge,
+}
+
+impl Inode for FuseDirScanInode {
+    fn ino(&self) -> u64 {
+        self.nodeid
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn is_file(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        false
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        self._pin.stat()
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        Arc::clone(&self._pin).open(flags, prepared)
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let fh = self
+            .open_state
+            .lock()
+            .as_ref()
+            .map(FuseOpenFileState::fh)
+            .unwrap_or(0);
+        fuse_readdir_cached_as(&fs, self.nodeid, fh, &self.dir_cache, offset, current_caller_ids())
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::IsDir)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::IsDir)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 impl FuseOpenDirInode {
@@ -1262,122 +1467,14 @@ impl FuseOpenDirInode {
         caller: (u32, u32, u32),
     ) -> Result<Option<(usize, DirEntry)>, FsError> {
         let fs = self.inode.fs.upgrade().ok_or(FsError::Io)?;
-        // Thread the caller credentials tuple through access checks,
-        // `FUSE_READDIR` RPC headers, and cache publication.
-        fs.check_caller_access(caller.0)?;
-        if fs.channel.is_aborted() {
-            let old = self.dir_cache.lock().reset();
-            drop(old);
-            return Err(FsError::Io);
-        }
-
-        let (start_gen, hit, displaced) = {
-            let mut cache = self.dir_cache.lock();
-            if offset == 0 {
-                let old = cache.clear_reply();
-                (cache.generation, None, Some(old))
-            } else if let Some(res) = cache.lookup(offset, caller) {
-                let old = if res.is_err() {
-                    Some(cache.clear_reply())
-                } else {
-                    None
-                };
-                (cache.generation, Some(res), old)
-            } else {
-                (cache.generation, None, None)
-            }
-        };
-        drop(displaced);
-        if let Some(res) = hit {
-            return res;
-        }
-
-        let mut req = [0u8; 40];
-        req[0..8].copy_from_slice(&self.fh().to_le_bytes());
-        req[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
-        req[16..20].copy_from_slice(&(FUSE_READDIR_BATCH_BYTES as u32).to_le_bytes());
-        let reply = fs.call_daemon_as(FUSE_READDIR, self.inode.nodeid, caller, &req)?;
-        if reply.len() > FUSE_READDIR_BATCH_BYTES {
-            return Err(FsError::Io);
-        }
-        let Some(validated) = (!reply.is_empty())
-            .then(|| validate_fuse_dirent_batch(offset, &reply))
-            .transpose()?
-            .flatten()
-        else {
-            // Do not cache nonzero EOF indefinitely: release cached capacity
-            // while preserving committed cycle history so alternating callers
-            // cannot reset cycle detection by hitting EOF between steps.
-            let old = {
-                let mut cache = self.dir_cache.lock();
-                if cache.generation == start_gen {
-                    Some(cache.clear_reply())
-                } else {
-                    None
-                }
-            };
-            drop(old);
-            return Ok(None);
-        };
-        let first_name_str =
-            core::str::from_utf8(&reply[validated.first_name_start..validated.first_name_end])
-                .map_err(|_| FsError::Io)?;
-        let first_name = try_dirent_name(first_name_str)?;
-
-        // Allocate the HeapClass::Vfs-admitted cache buffer strictly outside
-        // `self.dir_cache`. If Vfs admission denies the cache copy, degrade
-        // gracefully without caching rather than failing a valid readdir.
-        let mut admitted_reply: Option<AdmittedVec<u8>> = None;
-        if validated.valid_bytes > 0 {
-            let mut buf = AdmittedVec::new(HeapClass::Vfs);
-            if buf.try_reserve_exact(validated.valid_bytes).is_ok() {
-                let mut ok = true;
-                for &b in &reply[..validated.valid_bytes] {
-                    if buf.push_reserved(b).is_err() {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    admitted_reply = Some(buf);
-                }
-            }
-        }
-        drop(reply);
-
-        let mut old_buf: Option<AdmittedVec<u8>> = None;
-        {
-            let mut cache = self.dir_cache.lock();
-            if cache.generation == start_gen {
-                cache.generation = cache.generation.wrapping_add(1);
-                let replacement = admitted_reply
-                    .take()
-                    .unwrap_or_else(|| AdmittedVec::new(HeapClass::Vfs));
-                let has_cached = !replacement.is_empty();
-                old_buf = Some(core::mem::replace(&mut cache.raw_reply, replacement));
-                if has_cached {
-                    cache.batch_start_offset = offset;
-                    cache.cursor_pos = validated.first_end_pos;
-                    cache.cursor_offset = validated.first_next;
-                    cache.cached_caller = Some(caller);
-                } else {
-                    cache.batch_start_offset = 0;
-                    cache.cursor_pos = 0;
-                    cache.cursor_offset = 0;
-                    cache.cached_caller = None;
-                }
-            }
-        }
-        drop(old_buf);
-        drop(admitted_reply);
-        Ok(Some((
-            validated.first_next,
-            DirEntry {
-                name: first_name,
-                ino: validated.first_ino,
-                file_type: validated.first_type,
-            },
-        )))
+        fuse_readdir_cached_as(
+            &fs,
+            self.inode.nodeid,
+            self.fh(),
+            &self.dir_cache,
+            offset,
+            caller,
+        )
     }
 }
 
@@ -1449,6 +1546,13 @@ impl Inode for FuseOpenDirInode {
 
     fn commit_dir_cycle(&self, state: DirReadCycleState) {
         self.dir_cache.lock().cycle_state = state;
+    }
+
+    fn on_readdir_syscall_done(&self) {
+        if !self.cache_dir.load(Ordering::Acquire) {
+            let old = self.dir_cache.lock().clear_reply();
+            drop(old);
+        }
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
@@ -1757,38 +1861,45 @@ impl Inode for FuseInode {
                 inode: self,
                 open_state: Mutex::new(None),
                 dir_cache: Mutex::new(FuseDirReadCache::new()),
+                cache_dir: AtomicBool::new(false),
                 _heap_charge: open_dir_charge,
             })
             .map_err(|_| FsError::NoMem)?;
 
-            let open_state = match fs.call_daemon(FUSE_OPENDIR, open_dir.inode.nodeid, &open_in) {
-                Ok(reply) if reply.len() >= 16 => {
-                    let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                    Some(FuseOpenFileState::new(
-                        Arc::downgrade(&fs.channel),
-                        open_dir.inode.nodeid,
-                        fh,
-                        flags.0,
-                        true,
-                    ))
-                }
-                Ok(reply) => {
-                    if reply.len() >= 8 {
+            let (open_state, cache_dir) =
+                match fs.call_daemon(FUSE_OPENDIR, open_dir.inode.nodeid, &open_in) {
+                    Ok(reply) if reply.len() >= 16 => {
                         let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                        let _release = FuseOpenFileState::new(
-                            Arc::downgrade(&fs.channel),
-                            open_dir.inode.nodeid,
-                            fh,
-                            flags.0,
-                            true,
-                        );
+                        let resp_open_flags = u32::from_le_bytes(reply[8..12].try_into().unwrap());
+                        (
+                            Some(FuseOpenFileState::new(
+                                Arc::downgrade(&fs.channel),
+                                open_dir.inode.nodeid,
+                                fh,
+                                flags.0,
+                                true,
+                            )),
+                            (resp_open_flags & FOPEN_CACHE_DIR) != 0,
+                        )
                     }
-                    return Err(FsError::Io);
-                }
-                Err(FsError::NotSupported) => None,
-                Err(e) => return Err(e),
-            };
+                    Ok(reply) => {
+                        if reply.len() >= 8 {
+                            let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                            let _release = FuseOpenFileState::new(
+                                Arc::downgrade(&fs.channel),
+                                open_dir.inode.nodeid,
+                                fh,
+                                flags.0,
+                                true,
+                            );
+                        }
+                        return Err(FsError::Io);
+                    }
+                    Err(FsError::NotSupported) => (None, false),
+                    Err(e) => return Err(e),
+                };
 
+            open_dir.cache_dir.store(cache_dir, Ordering::Release);
             *open_dir.open_state.lock() = open_state;
             let inode: Arc<dyn Inode> = open_dir;
             return Ok(prepared.finalize(inode, flags, false));
@@ -1807,6 +1918,58 @@ impl Inode for FuseInode {
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         self.readdir_entry_at(offset)
+    }
+
+    fn open_dir_scan(&self, pin: &Arc<dyn Inode>) -> Result<Arc<dyn Inode>, FsError> {
+        if !self.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let scan_bytes = arc_charge_bytes::<FuseDirScanInode>().map_err(|_| FsError::NoMem)?;
+        let scan_res = try_reserve_heap(HeapClass::Vfs, scan_bytes).map_err(|_| FsError::NoMem)?;
+        let scan_charge = scan_res.commit().map_err(|_| FsError::NoMem)?;
+        let scan = Arc::try_new(FuseDirScanInode {
+            open_state: Mutex::new(None),
+            dir_cache: Mutex::new(FuseDirReadCache::new()),
+            fs: Weak::clone(&self.fs),
+            nodeid: self.nodeid,
+            fs_id: self.fs_id,
+            _pin: Arc::clone(pin),
+            _heap_charge: scan_charge,
+        })
+        .map_err(|_| FsError::NoMem)?;
+
+        let mut open_in = [0u8; 8];
+        open_in[0..4].copy_from_slice(&OpenFlags::O_RDONLY.to_le_bytes());
+        let open_state = match fs.call_daemon(FUSE_OPENDIR, self.nodeid, &open_in) {
+            Ok(reply) if reply.len() >= 16 => {
+                let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                Some(FuseOpenFileState::new(
+                    Arc::downgrade(&fs.channel),
+                    self.nodeid,
+                    fh,
+                    OpenFlags::O_RDONLY,
+                    true,
+                ))
+            }
+            Ok(reply) => {
+                if reply.len() >= 8 {
+                    let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                    let _release = FuseOpenFileState::new(
+                        Arc::downgrade(&fs.channel),
+                        self.nodeid,
+                        fh,
+                        OpenFlags::O_RDONLY,
+                        true,
+                    );
+                }
+                return Err(FsError::Io);
+            }
+            Err(FsError::NotSupported) => None,
+            Err(e) => return Err(e),
+        };
+        *scan.open_state.lock() = open_state;
+        Ok(scan)
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {

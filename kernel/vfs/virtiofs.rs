@@ -36,6 +36,9 @@ pub const VIRTIOFS_SUPER_MAGIC: u64 = 0x6573_5546;
 
 const FUSE_ROOT_ID: u64 = 1;
 const FOPEN_NONSEEKABLE: u32 = 1 << 2;
+/// Linux `<linux/fuse.h>`: `FOPEN_CACHE_DIR = (1 << 3)` permits retaining
+/// unread directory batch entries across separate `getdents` syscalls.
+const FOPEN_CACHE_DIR: u32 = 1 << 3;
 const FUSE_GETATTR_FH: u32 = 1 << 0;
 const FATTR_SIZE: u32 = 1 << 3;
 /// Linux `<linux/fuse.h>`: `FATTR_FH = (1 << 6)` (bit 7 is `FATTR_ATIME_NOW`).
@@ -861,7 +864,32 @@ impl Inode for VirtioFsInode {
             return Ok(prepared.finalize(inode, flags, false));
         }
         let node = Arc::clone(&self.node);
-        open_virtiofs_node(&node, Some(self), flags, prepared)
+        let persistent: Arc<dyn Inode> = self;
+        open_virtiofs_node(&node, Some(persistent), flags, prepared)
+    }
+
+    fn open_dir_scan(&self, pin: &Arc<dyn Inode>) -> Result<Arc<dyn Inode>, FsError> {
+        if !self.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        let opened = alloc_virtiofs_arc_vfs(|charge| VirtioFsOpenDirInode {
+            node: Arc::clone(&self.node),
+            persistent: Arc::clone(pin),
+            open_state: Mutex::new(None),
+            dir_cache: Mutex::new(VirtioFsDirReadCache::new()),
+            cache_dir: AtomicBool::new(false),
+            _heap_charge: charge,
+        })?;
+        let (fh, resp_open_flags) = self.node.core.fuse_open_with_opcode(
+            FUSE_OPENDIR,
+            self.node.nodeid,
+            OpenFlags::O_RDONLY,
+        )?;
+        opened
+            .cache_dir
+            .store((resp_open_flags & FOPEN_CACHE_DIR) != 0, Ordering::Release);
+        *opened.open_state.lock() = Some((fh, OpenFlags::O_RDONLY));
+        Ok(opened)
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
@@ -949,7 +977,7 @@ impl Inode for VirtioFsInode {
 /// so reopened descriptions get an independent FUSE handle and accurate seekability.
 fn open_virtiofs_node(
     node: &Arc<VirtioFsNodeState>,
-    existing_persistent: Option<Arc<VirtioFsInode>>,
+    existing_persistent: Option<Arc<dyn Inode>>,
     flags: OpenFlags,
     prepared: PreparedFileHandle,
 ) -> Result<FileDescriptor, FsError> {
@@ -958,7 +986,7 @@ fn open_virtiofs_node(
     // FUSE_SETATTR(FATTR_SIZE) only after all permission/lease checks pass.
     let wire_flags = flags.0 & !OpenFlags::O_TRUNC;
     if mode.is_dir() {
-        let persistent = match existing_persistent {
+        let persistent: Arc<dyn Inode> = match existing_persistent {
             Some(p) => p,
             None => alloc_virtiofs_arc_vfs(|charge| VirtioFsInode {
                 node: Arc::clone(node),
@@ -973,11 +1001,15 @@ fn open_virtiofs_node(
             persistent,
             open_state: Mutex::new(None),
             dir_cache: Mutex::new(VirtioFsDirReadCache::new()),
+            cache_dir: AtomicBool::new(false),
             _heap_charge: charge,
         })?;
         let (fh, resp_open_flags) =
             node.core
                 .fuse_open_with_opcode(FUSE_OPENDIR, node.nodeid, wire_flags)?;
+        opened
+            .cache_dir
+            .store((resp_open_flags & FOPEN_CACHE_DIR) != 0, Ordering::Release);
         *opened.open_state.lock() = Some((fh, wire_flags));
         let seekable = (resp_open_flags & FOPEN_NONSEEKABLE) == 0;
         let inode: Arc<dyn Inode> = opened;
@@ -1095,9 +1127,10 @@ impl Inode for VirtioFsOpenInode {
 /// batch cache.
 struct VirtioFsOpenDirInode {
     node: Arc<VirtioFsNodeState>,
-    persistent: Arc<VirtioFsInode>,
+    persistent: Arc<dyn Inode>,
     open_state: Mutex<Option<(u64, u32)>>,
     dir_cache: Mutex<VirtioFsDirReadCache>,
+    cache_dir: AtomicBool,
     _heap_charge: HeapCharge,
 }
 
@@ -1277,7 +1310,7 @@ impl Inode for VirtioFsOpenDirInode {
     }
 
     fn persistent_inode(&self) -> Option<Arc<dyn Inode>> {
-        Some(Arc::clone(&self.persistent) as Arc<dyn Inode>)
+        Some(Arc::clone(&self.persistent))
     }
 
     fn has_dir_read_cache(&self) -> bool {
@@ -1287,6 +1320,13 @@ impl Inode for VirtioFsOpenDirInode {
     fn on_dir_seek(&self) {
         let old = self.dir_cache.lock().reset();
         drop(old);
+    }
+
+    fn on_readdir_syscall_done(&self) {
+        if !self.cache_dir.load(Ordering::Acquire) {
+            let old = self.dir_cache.lock().clear_reply();
+            drop(old);
+        }
     }
 
     fn snapshot_dir_cycle(&self) -> Option<DirReadCycleState> {
@@ -1644,14 +1684,6 @@ impl FileSystem for VirtioFs {
             }
         }
 
-        let (fh, _) =
-            self.core
-                .fuse_open_with_opcode(FUSE_OPENDIR, parent.ino(), OpenFlags::O_RDONLY)?;
-        let guard = TempDirGuard {
-            core: &self.core,
-            nodeid: parent.ino(),
-            fh,
-        };
         let caller = caller_fuse_creds();
         let target_ino = inode.ino();
         const FUSE_DIRENT_HDR: usize = 24;
@@ -1661,10 +1693,18 @@ impl FileSystem for VirtioFs {
         // Pass 1 uses `dirent.ino == target_ino` as a fast hint, always
         // verifying the resolved FUSE node ID via `LOOKUP`. Pass 2 only runs
         // if Pass 1 hits EOF without a match (e.g. when the host backend's
-        // `dirent.ino` differs from the FUSE `nodeid`), verifying remaining
-        // `DT_DIR`/`DT_UNKNOWN` entries via `LOOKUP`.
+        // `dirent.ino` differs from the FUSE `nodeid`), opening a fresh
+        // directory handle so `FOPEN_NONSEEKABLE` backends are never rewound.
         let mut first_lookup_err: Option<FsError> = None;
         for require_ino_hint in [true, false] {
+            let (fh, _) =
+                self.core
+                    .fuse_open_with_opcode(FUSE_OPENDIR, parent.ino(), OpenFlags::O_RDONLY)?;
+            let guard = TempDirGuard {
+                core: &self.core,
+                nodeid: parent.ino(),
+                fh,
+            };
             let mut offset = 0usize;
             let mut cycle = OpaqueCookieCycleDetector::new();
             loop {

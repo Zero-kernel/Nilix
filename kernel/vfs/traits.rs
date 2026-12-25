@@ -342,11 +342,12 @@ pub trait FileSystem: Send + Sync {
         if parent.fs_id() != self.fs_id() || parent.ino() == inode.ino() {
             return Err(FsError::Invalid);
         }
+        let scan_dir = parent.open_dir_scan(&parent)?;
         let mut offset = 0usize;
         let mut cycle = OpaqueCookieCycleDetector::new();
         let blocking = self.is_userspace_blocking();
         let mut scanned = 0usize;
-        while let Some((next, entry)) = parent.readdir(offset)? {
+        while let Some((next, entry)) = scan_dir.readdir(offset)? {
             if !cycle.step(offset, next) {
                 return Err(FsError::Io);
             }
@@ -853,6 +854,19 @@ pub trait Inode: Send + Sync {
     /// Commit an updated directory cycle detector state atomically alongside
     /// the descriptor's file offset after user copyout succeeds.
     fn commit_dir_cycle(&self, _state: DirReadCycleState) {}
+
+    /// Called when a `getdents`/`getdents64` syscall finishes so open
+    /// directory handles without backend `FOPEN_CACHE_DIR` permission discard
+    /// any unread batch suffix while preserving committed `DirReadCycleState`.
+    fn on_readdir_syscall_done(&self) {}
+
+    /// Open a temporary single-handle directory view for multi-step internal
+    /// scans (`Vfs::readdir`, default `directory_parent`) so backends with
+    /// handle-scoped cookies never reuse a cookie across distinct `OPENDIR`
+    /// handles. Default returns `Ok(Arc::clone(pin))`.
+    fn open_dir_scan(&self, pin: &Arc<dyn Inode>) -> Result<Arc<dyn Inode>, FsError> {
+        Ok(Arc::clone(pin))
+    }
 
     /// Optional single-pass O(N) lookup of a direct child entry's name by inode
     /// number for in-memory filesystems (avoids repeated `readdir(offset)` scans
