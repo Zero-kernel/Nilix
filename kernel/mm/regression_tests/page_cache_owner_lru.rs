@@ -184,13 +184,18 @@ fn bloom_positive_zero_resident_owner_respects_per_call_scan_budget() {
         out.scanned
     );
 
-    // Directly exercise the admission helper (`shrink_owner_with_local_cursors`)
+    // Directly exercise the admission helper (`shrink_owner_for_admission_pass`)
     // across bounded passes until exhaustion and assert EVERY pass obeys the
-    // 1,024-node scan budget.
+    // 1,024-node scan budget and reports Bloom fallback membership.
     let mut local_cursors = OwnerLruCursors::reset();
     let mut passes = 0usize;
     loop {
-        let pass_out = cache.shrink_owner_with_local_cursors(bloom_owner, 1, &mut local_cursors);
+        let (pass_out, used_bloom) =
+            cache.shrink_owner_for_admission_pass(bloom_owner, 1, &mut local_cursors);
+        assert!(
+            used_bloom,
+            "Bloom-spilled owner must report used_bloom=true"
+        );
         assert_eq!(pass_out.reclaimed, 0);
         assert!(
             pass_out.scanned <= OWNER_SHRINK_SCAN_BUDGET,

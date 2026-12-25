@@ -4482,14 +4482,12 @@ impl GlobalPageCache {
             let mut reclaimed = 0usize;
             let mut last_exhausted = false;
             for _ in 0..max_scan_passes {
-                let outcome = if owner_cgroup_id >= OWNER_LRU_INLINE_SLOTS as u64
-                    && self.owner_lru.bloom_may_contain(owner_cgroup_id)
-                {
-                    saw_bloom_fallback = true;
-                    self.shrink_owner_with_local_cursors(owner_cgroup_id, 1, &mut bloom_cursors)
-                } else {
-                    self.shrink_owner_with_outcome(owner_cgroup_id, 1)
-                };
+                let (outcome, used_bloom) = self.shrink_owner_for_admission_pass(
+                    owner_cgroup_id,
+                    1,
+                    &mut bloom_cursors,
+                );
+                saw_bloom_fallback |= used_bloom;
                 reclaimed = outcome.reclaimed;
                 last_exhausted = outcome.exhausted;
                 if reclaimed > 0 || last_exhausted {
@@ -5599,71 +5597,35 @@ impl GlobalPageCache {
         self.owner_lru.resident_pages(owner_cgroup_id)
     }
 
-    fn shrink_owner_with_local_cursors(
+    /// Single-decision-point helper for `charge_owner_or_reclaim` returning
+    /// `(outcome, used_bloom_fallback)` so the sticky `saw_bloom_fallback` flag
+    /// can never diverge from whether the pass took the Bloom fallback path.
+    fn shrink_owner_for_admission_pass(
         &self,
         owner_cgroup_id: u64,
         nr_to_reclaim: usize,
-        local_cursors: &mut OwnerLruCursors,
-    ) -> ShrinkOutcome {
+        bloom_cursors: &mut OwnerLruCursors,
+    ) -> (ShrinkOutcome, bool) {
         if nr_to_reclaim == 0 || self.owner_lru.resident_pages(owner_cgroup_id) == Some(0) {
-            return ShrinkOutcome {
-                reclaimed: 0,
-                scanned: 0,
-                unevictable_scanned: 0,
-                promoted: 0,
-                contended: false,
-                exhausted: true,
-                low_protected_skipped: 0,
-                isolated_epoch_bumps: 0,
-            };
+            return (
+                ShrinkOutcome {
+                    reclaimed: 0,
+                    scanned: 0,
+                    unevictable_scanned: 0,
+                    promoted: 0,
+                    contended: false,
+                    exhausted: true,
+                    low_protected_skipped: 0,
+                    isolated_epoch_bumps: 0,
+                },
+                false,
+            );
         }
         let ids = [owner_cgroup_id];
-        self.shrink_matching_with_cursors(
-            nr_to_reclaim,
-            Some(OWNER_SHRINK_SCAN_BUDGET),
-            Some(&ids),
-            false,
-            true,
-            false,
-            true,
-            None,
-            Some(local_cursors),
-        )
-    }
-
-    /// Reclaim only pages charged to one origin cgroup, returning full scan
-    /// telemetry. Short-circuits in O(1) without touching `self.lru` when the
-    /// owner has zero resident cached pages, resumes from the owner's persistent
-    /// LRU cursors, and bounds each call to [`OWNER_SHRINK_SCAN_BUDGET`] nodes
-    /// (`#455 mm-alloc-cache-6`).
-    fn shrink_owner_with_outcome(
-        &self,
-        owner_cgroup_id: u64,
-        nr_to_reclaim: usize,
-    ) -> ShrinkOutcome {
-        if nr_to_reclaim == 0 || self.owner_lru.resident_pages(owner_cgroup_id) == Some(0) {
-            return ShrinkOutcome {
-                reclaimed: 0,
-                scanned: 0,
-                unevictable_scanned: 0,
-                promoted: 0,
-                contended: false,
-                exhausted: true,
-                low_protected_skipped: 0,
-                isolated_epoch_bumps: 0,
-            };
-        }
-        let ids = [owner_cgroup_id];
-        if (owner_cgroup_id as usize) >= OWNER_LRU_INLINE_SLOTS
+        if owner_cgroup_id >= OWNER_LRU_INLINE_SLOTS as u64
             && self.owner_lru.bloom_may_contain(owner_cgroup_id)
         {
-            // More than `max_single_overflow_entries + 64` distinct overflow
-            // owners spilled simultaneously: keep each call strictly bounded to
-            // `OWNER_SHRINK_SCAN_BUDGET` using a call-local cursor so neither
-            // cross-owner cursor interference nor an unbounded false-positive
-            // sweep can occur.
-            let mut local_cursors = OwnerLruCursors::reset();
-            return self.shrink_matching_with_cursors(
+            let outcome = self.shrink_matching_with_cursors(
                 nr_to_reclaim,
                 Some(OWNER_SHRINK_SCAN_BUDGET),
                 Some(&ids),
@@ -5672,8 +5634,9 @@ impl GlobalPageCache {
                 false,
                 true,
                 None,
-                Some(&mut local_cursors),
+                Some(bloom_cursors),
             );
+            return (outcome, true);
         }
         let (mut cursors, cursor_gen) = self.owner_lru.load_cursors(owner_cgroup_id);
         let outcome = self.shrink_matching_with_cursors(
@@ -5689,7 +5652,22 @@ impl GlobalPageCache {
         );
         self.owner_lru
             .save_cursors(owner_cgroup_id, cursor_gen, cursors);
-        outcome
+        (outcome, false)
+    }
+
+    /// Reclaim only pages charged to one origin cgroup, returning full scan
+    /// telemetry. Short-circuits in O(1) without touching `self.lru` when the
+    /// owner has zero resident cached pages, resumes from the owner's persistent
+    /// LRU cursors, and bounds each call to [`OWNER_SHRINK_SCAN_BUDGET`] nodes
+    /// (`#455 mm-alloc-cache-6`).
+    fn shrink_owner_with_outcome(
+        &self,
+        owner_cgroup_id: u64,
+        nr_to_reclaim: usize,
+    ) -> ShrinkOutcome {
+        let mut local_cursors = OwnerLruCursors::reset();
+        self.shrink_owner_for_admission_pass(owner_cgroup_id, nr_to_reclaim, &mut local_cursors)
+            .0
     }
 
     /// Reclaim only pages charged to one origin cgroup. Used after a memory.max
