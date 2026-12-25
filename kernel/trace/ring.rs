@@ -40,9 +40,13 @@ pub const fn ring_capacity_kb() -> u64 {
 static TRACE_CLOCK_PROVIDER: AtomicUsize = AtomicUsize::new(0);
 /// Optional lock-free current-PID provider registered by tracefs/boot.
 static TRACE_PID_PROVIDER: AtomicUsize = AtomicUsize::new(0);
-/// Monotonic fallback sequence used when no clock provider is registered yet
-/// (or when a hosted test clock returns 0), guaranteeing non-zero increasing timestamps.
-static FALLBACK_TRACE_TS: AtomicU64 = AtomicU64::new(0);
+/// Monotonic floor shared by both the clock provider and the fallback sequence,
+/// guaranteeing non-zero non-decreasing nanosecond timestamps even when a clock
+/// provider is registered later or transiently returns `0`.
+static LAST_TRACE_TS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) static TRACE_RING_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 /// Register a lock-free monotonic nanosecond clock callback for trace records.
 #[inline]
@@ -65,22 +69,22 @@ pub fn current_trace_timestamp_ns() -> u64 {
         let provider: fn() -> u64 = unsafe { core::mem::transmute(raw) };
         let ts = provider();
         if ts != 0 {
-            return ts;
+            let mut result = ts;
+            let _ = LAST_TRACE_TS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next = ts.max(cur).max(1);
+                result = next;
+                Some(next)
+            });
+            return result;
         }
     }
-    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-    {
-        let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-        if tsc != 0 {
-            return tsc;
-        }
-    }
-    FALLBACK_TRACE_TS
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            Some(cur.saturating_add(1))
-        })
-        .unwrap_or(0)
-        .saturating_add(1)
+    let mut next_ts = 1u64;
+    let _ = LAST_TRACE_TS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let next = cur.saturating_add(1).max(1);
+        next_ts = next;
+        Some(next)
+    });
+    next_ts
 }
 
 /// Return the current task PID if a PID provider is registered, or `0` otherwise.
@@ -584,6 +588,7 @@ mod tests {
 
     #[test]
     fn trace_ring_marker_snapshot_and_clear() {
+        let _serial = TRACE_RING_TEST_LOCK.lock();
         let _ = crate::install_read_guard(|| true);
         clear_trace_ring();
         set_tracing_on(true);

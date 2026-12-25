@@ -692,9 +692,9 @@ pub fn probe_hit_totals() -> (u64, u64) {
 mod tests {
     use super::*;
     use crate::counters::snapshot_counters;
-    use crate::ring::{clear_trace_ring, set_tracing_on, snapshot_trace_ring, TraceRingEntry};
-
-    static PROBE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    use crate::ring::{
+        clear_trace_ring, set_tracing_on, snapshot_trace_ring, TraceRingEntry, TRACE_RING_TEST_LOCK,
+    };
 
     fn dropped_total() -> u64 {
         let _ = crate::install_read_guard(|| true);
@@ -709,7 +709,7 @@ mod tests {
 
     #[test]
     fn probe_table_contention_increments_tracepoints_dropped() {
-        let _serial = PROBE_TEST_LOCK.lock();
+        let _serial = TRACE_RING_TEST_LOCK.lock();
         let _ = crate::install_read_guard(|| true);
         clear_kprobes();
         clear_uprobes();
@@ -751,7 +751,7 @@ mod tests {
 
     #[test]
     fn probe_records_carry_nonzero_monotonic_timestamps_and_pid() {
-        let _serial = PROBE_TEST_LOCK.lock();
+        let _serial = TRACE_RING_TEST_LOCK.lock();
         let _ = crate::install_read_guard(|| true);
         clear_kprobes();
         clear_uprobes();
