@@ -243,6 +243,334 @@ fn next_id(counter: &AtomicU64) -> Result<u64, SyscallError> {
         .map_err(|_| SyscallError::ENOMEM)
 }
 
+/// Resolve the calling task's host-mapped effective UID for per-user quota
+/// accounting (`None` in an unmapped userns maps to non-root bucket `u32::MAX`;
+/// kernel/test contexts with no current task charge UID 0).
+#[inline]
+fn current_caller_host_uid() -> u32 {
+    if current_pid().is_none() {
+        return 0;
+    }
+    crate::process::current_host_euid().unwrap_or(u32::MAX)
+}
+
+#[inline]
+fn instance_root_reserve(global_limit: usize) -> usize {
+    if global_limit >= 4 {
+        (global_limit / 8).clamp(1, 128)
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn instance_per_uid_cap(global_limit: usize) -> usize {
+    (global_limit / 4).max(1)
+}
+
+#[inline]
+fn check_instance_quota(
+    total: usize,
+    uid_count: usize,
+    global_limit: usize,
+    host_uid: u32,
+) -> Result<(), SyscallError> {
+    if total >= global_limit {
+        return Err(SyscallError::EMFILE);
+    }
+    if host_uid != 0 {
+        if uid_count >= instance_per_uid_cap(global_limit) {
+            return Err(SyscallError::EMFILE);
+        }
+        let reserve = instance_root_reserve(global_limit);
+        if total >= global_limit.saturating_sub(reserve) {
+            return Err(SyscallError::EMFILE);
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn check_uid_watch_quota(
+    uid_count: usize,
+    per_uid_limit: usize,
+    host_uid: u32,
+) -> Result<(), SyscallError> {
+    if host_uid != 0 && uid_count >= per_uid_limit {
+        return Err(SyscallError::ENOSPC);
+    }
+    Ok(())
+}
+
+/// Global registry table enforcing a global cap, per-unprivileged-host-UID
+/// 1/4 share, and root reserve for `inotify` / `fanotify` instances (#444).
+struct NotifyInstanceTable<T> {
+    instances: AdmittedMap<u64, Arc<T>>,
+    uid_counts: AdmittedMap<u32, usize>,
+}
+
+impl<T> NotifyInstanceTable<T> {
+    const fn new() -> Self {
+        Self {
+            instances: AdmittedMap::new(HeapClass::CoreProcess),
+            uid_counts: AdmittedMap::new(HeapClass::CoreProcess),
+        }
+    }
+
+    #[cfg(test)]
+    fn uid_count(&self, host_uid: u32) -> usize {
+        self.uid_counts.get(&host_uid).copied().unwrap_or(0)
+    }
+
+    fn try_register(
+        &mut self,
+        id: u64,
+        inst: Arc<T>,
+        host_uid: u32,
+        global_limit: usize,
+    ) -> Result<(), SyscallError> {
+        let cur_uid = self.uid_counts.get(&host_uid).copied().unwrap_or(0);
+        check_instance_quota(self.instances.len(), cur_uid, global_limit, host_uid)?;
+        if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
+            *slot = slot.checked_add(1).ok_or(SyscallError::EMFILE)?;
+        } else {
+            self.uid_counts
+                .try_insert(host_uid, 1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        if self.instances.try_insert(id, inst).is_err() {
+            if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
+                if *slot <= 1 {
+                    self.uid_counts.remove(&host_uid);
+                } else {
+                    *slot -= 1;
+                }
+            }
+            return Err(SyscallError::ENOMEM);
+        }
+        Ok(())
+    }
+
+    fn unregister(&mut self, id: u64, uid_of: impl FnOnce(&T) -> u32) -> Option<Arc<T>> {
+        let removed = self.instances.remove(&id)?;
+        let host_uid = uid_of(&removed);
+        if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
+            if *slot <= 1 {
+                self.uid_counts.remove(&host_uid);
+            } else {
+                *slot -= 1;
+            }
+        }
+        Some(removed)
+    }
+}
+
+/// Leaf-lock per-host-UID counter for cross-instance watch/mark caps (#444).
+struct UidCounterTable {
+    counts: AdmittedMap<u32, usize>,
+}
+
+impl UidCounterTable {
+    const fn new() -> Self {
+        Self {
+            counts: AdmittedMap::new(HeapClass::CoreProcess),
+        }
+    }
+
+    #[cfg(test)]
+    fn count(&self, host_uid: u32) -> usize {
+        self.counts.get(&host_uid).copied().unwrap_or(0)
+    }
+
+    fn try_charge(&mut self, host_uid: u32, per_uid_limit: usize) -> Result<(), SyscallError> {
+        let cur = self.counts.get(&host_uid).copied().unwrap_or(0);
+        check_uid_watch_quota(cur, per_uid_limit, host_uid)?;
+        if let Some(slot) = self.counts.get_mut(&host_uid) {
+            *slot = slot.checked_add(1).ok_or(SyscallError::ENOSPC)?;
+        } else {
+            self.counts
+                .try_insert(host_uid, 1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        Ok(())
+    }
+
+    fn uncharge(&mut self, host_uid: u32, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if let Some(slot) = self.counts.get_mut(&host_uid) {
+            if *slot <= count {
+                self.counts.remove(&host_uid);
+            } else {
+                *slot -= count;
+            }
+        }
+    }
+}
+
+static INOTIFY_UID_WATCHES: Mutex<UidCounterTable> = Mutex::new(UidCounterTable::new());
+static FANOTIFY_UID_MARKS: Mutex<UidCounterTable> = Mutex::new(UidCounterTable::new());
+
+/// Leaf-lock global watch/mark index keyed by `(target, instance_id)` so VFS
+/// event delivery and inode teardown only touch instances actually watching the
+/// affected `(fs_id, ino)`, `mount_id`, or `fs_id` (#444).
+///
+/// Lock order: `InotifyInstance::inner` / `FanotifyInstance::inner` ->
+/// `FS_NOTIFY_INDEX` (pure leaf lock; NEVER acquires any table or instance lock).
+struct FsNotifyIndex {
+    inotify_by_inode: AdmittedMap<(u64, u64, u64), ()>,
+    fanotify_by_inode: AdmittedMap<(u64, u64, u64), ()>,
+    fanotify_by_mount: AdmittedMap<(u64, u64), ()>,
+    fanotify_by_fs: AdmittedMap<(u64, u64), ()>,
+}
+
+impl FsNotifyIndex {
+    const fn new() -> Self {
+        Self {
+            inotify_by_inode: AdmittedMap::new(HeapClass::CoreProcess),
+            fanotify_by_inode: AdmittedMap::new(HeapClass::CoreProcess),
+            fanotify_by_mount: AdmittedMap::new(HeapClass::CoreProcess),
+            fanotify_by_fs: AdmittedMap::new(HeapClass::CoreProcess),
+        }
+    }
+
+    fn insert_inotify(&mut self, fs_id: u64, ino: u64, id: u64) -> Result<(), SyscallError> {
+        self.inotify_by_inode
+            .try_insert((fs_id, ino, id), ())
+            .map(|_| ())
+            .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    fn remove_inotify(&mut self, fs_id: u64, ino: u64, id: u64) {
+        let _ = self.inotify_by_inode.remove(&(fs_id, ino, id));
+    }
+
+    fn insert_fanotify(&mut self, key: FanotifyMarkKey, id: u64) -> Result<(), SyscallError> {
+        match key {
+            FanotifyMarkKey::Inode { fs_id, ino } => self
+                .fanotify_by_inode
+                .try_insert((fs_id, ino, id), ())
+                .map(|_| ()),
+            FanotifyMarkKey::Mount { mount_id } => self
+                .fanotify_by_mount
+                .try_insert((mount_id, id), ())
+                .map(|_| ()),
+            FanotifyMarkKey::Filesystem { fs_id } => {
+                self.fanotify_by_fs.try_insert((fs_id, id), ()).map(|_| ())
+            }
+        }
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    fn remove_fanotify(&mut self, key: FanotifyMarkKey, id: u64) {
+        match key {
+            FanotifyMarkKey::Inode { fs_id, ino } => {
+                let _ = self.fanotify_by_inode.remove(&(fs_id, ino, id));
+            }
+            FanotifyMarkKey::Mount { mount_id } => {
+                let _ = self.fanotify_by_mount.remove(&(mount_id, id));
+            }
+            FanotifyMarkKey::Filesystem { fs_id } => {
+                let _ = self.fanotify_by_fs.remove(&(fs_id, id));
+            }
+        }
+    }
+
+    fn collect_inotify_ids(&self, fs_id: u64, ino: u64, out: &mut MatchedIdList) {
+        if self.inotify_by_inode.is_empty() {
+            return;
+        }
+        for (&(_, _, id), _) in self
+            .inotify_by_inode
+            .range((fs_id, ino, 0)..=(fs_id, ino, u64::MAX))
+        {
+            out.push_unique(id);
+        }
+    }
+
+    fn collect_fanotify_inode_ids(&self, fs_id: u64, ino: u64, out: &mut MatchedIdList) {
+        if self.fanotify_by_inode.is_empty() {
+            return;
+        }
+        for (&(_, _, id), _) in self
+            .fanotify_by_inode
+            .range((fs_id, ino, 0)..=(fs_id, ino, u64::MAX))
+        {
+            out.push_unique(id);
+        }
+    }
+
+    fn collect_fanotify_event_ids(
+        &self,
+        fs_id: u64,
+        mount_id: u64,
+        ino: u64,
+        out: &mut MatchedIdList,
+    ) {
+        self.collect_fanotify_inode_ids(fs_id, ino, out);
+        if mount_id != 0 && !self.fanotify_by_mount.is_empty() {
+            for (&(_, id), _) in self
+                .fanotify_by_mount
+                .range((mount_id, 0)..=(mount_id, u64::MAX))
+            {
+                out.push_unique(id);
+            }
+        }
+        if !self.fanotify_by_fs.is_empty() {
+            for (&(_, id), _) in self.fanotify_by_fs.range((fs_id, 0)..=(fs_id, u64::MAX)) {
+                out.push_unique(id);
+            }
+        }
+    }
+}
+
+static FS_NOTIFY_INDEX: RwLock<FsNotifyIndex> = RwLock::new(FsNotifyIndex::new());
+
+/// Stack-backed deduplicated ID buffer avoiding heap allocation on the common
+/// VFS event delivery path when 0..=16 notify groups match.
+struct MatchedIdList {
+    inline: [u64; 16],
+    inline_len: usize,
+    overflow: AdmittedVec<u64>,
+}
+
+impl MatchedIdList {
+    fn new() -> Self {
+        Self {
+            inline: [0; 16],
+            inline_len: 0,
+            overflow: AdmittedVec::new(HeapClass::CoreProcess),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0
+    }
+
+    fn push_unique(&mut self, id: u64) {
+        if self.inline[..self.inline_len].contains(&id) || self.overflow.as_slice().contains(&id) {
+            return;
+        }
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = id;
+            self.inline_len += 1;
+        } else {
+            let _ = self.overflow.try_push(id);
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(u64)) {
+        for &id in &self.inline[..self.inline_len] {
+            f(id);
+        }
+        for &id in self.overflow.as_slice() {
+            f(id);
+        }
+    }
+}
+
 // ============================================================================
 // 1. Inotify Engine
 // ============================================================================
@@ -402,12 +730,14 @@ pub(crate) fn check_notification_overflow_and_rollback() {
 struct InotifyInner {
     next_wd: i32,
     watches: AdmittedMap<i32, InotifyWatch>,
+    by_inode: AdmittedMap<(u64, u64), i32>,
     queue: NotificationQueue<InotifyEvent>,
     closed: bool,
 }
 
 pub struct InotifyInstance {
     pub id: u64,
+    quota_host_uid: u32,
     nonblock: AtomicBool,
     refcount: AtomicUsize,
     rx_seq: AtomicU64,
@@ -417,10 +747,14 @@ pub struct InotifyInstance {
 }
 
 static NEXT_INOTIFY_ID: AtomicU64 = AtomicU64::new(1);
-static INOTIFY_TABLE: RwLock<AdmittedMap<u64, Arc<InotifyInstance>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static INOTIFY_TABLE: RwLock<NotifyInstanceTable<InotifyInstance>> =
+    RwLock::new(NotifyInstanceTable::new());
 
 pub fn create_inotify(flags: u32) -> Result<u64, SyscallError> {
+    create_inotify_for_host_uid(flags, current_caller_host_uid())
+}
+
+pub(crate) fn create_inotify_for_host_uid(flags: u32, host_uid: u32) -> Result<u64, SyscallError> {
     if (flags & !IN_VALID_INIT_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -432,6 +766,7 @@ pub fn create_inotify(flags: u32) -> Result<u64, SyscallError> {
         .map_err(|_| SyscallError::ENOMEM)?;
     let inst = Arc::try_new(InotifyInstance {
         id,
+        quota_host_uid: host_uid,
         nonblock: AtomicBool::new((flags & IN_NONBLOCK) != 0),
         refcount: AtomicUsize::new(1),
         rx_seq: AtomicU64::new(0),
@@ -439,6 +774,7 @@ pub fn create_inotify(flags: u32) -> Result<u64, SyscallError> {
         inner: Mutex::new(InotifyInner {
             next_wd: 1,
             watches: AdmittedMap::new(HeapClass::CoreProcess),
+            by_inode: AdmittedMap::new(HeapClass::CoreProcess),
             queue: NotificationQueue::new(&charge)?,
             closed: false,
         }),
@@ -447,32 +783,39 @@ pub fn create_inotify(flags: u32) -> Result<u64, SyscallError> {
     .map_err(|_| SyscallError::ENOMEM)?;
 
     let mut table = INOTIFY_TABLE.write();
-    if table.len() >= inotify_max_user_instances() {
-        return Err(SyscallError::EMFILE);
-    }
-    table
-        .try_insert(id, inst)
-        .map_err(|_| SyscallError::ENOMEM)?;
+    table.try_register(id, inst, host_uid, inotify_max_user_instances())?;
     Ok(id)
 }
 
 #[inline]
 pub fn get_inotify(id: u64) -> Option<Arc<InotifyInstance>> {
-    INOTIFY_TABLE.read().get(&id).cloned()
+    INOTIFY_TABLE.read().instances.get(&id).cloned()
 }
 
 pub fn close_inotify(id: u64) {
-    let removed = INOTIFY_TABLE.write().remove(&id);
+    let removed = INOTIFY_TABLE
+        .write()
+        .unregister(id, |inst| inst.quota_host_uid);
     if let Some(inst) = removed {
         let removed_watches = {
             let mut inner = inst.inner.lock();
             inner.closed = true;
             let count = inner.watches.len();
+            if count > 0 {
+                let mut idx = FS_NOTIFY_INDEX.write();
+                for (_, w) in inner.watches.iter() {
+                    idx.remove_inotify(w.fs_id, w.ino, inst.id);
+                }
+            }
             inner.watches.clear();
+            inner.by_inode.clear();
             inner.queue.events.clear_retaining_capacity();
             count
         };
         if removed_watches > 0 {
+            INOTIFY_UID_WATCHES
+                .lock()
+                .uncharge(inst.quota_host_uid, removed_watches);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(removed_watches, Ordering::Release);
         }
         let _ = inst
@@ -546,10 +889,7 @@ impl InotifyInstance {
         if inner.closed {
             return Err(SyscallError::EBADF);
         }
-        let existing_wd = inner
-            .watches
-            .iter()
-            .find_map(|(&wd, w)| (w.fs_id == fs_id && w.ino == ino).then_some(wd));
+        let existing_wd = inner.by_inode.get(&(fs_id, ino)).copied();
 
         if let Some(wd) = existing_wd {
             if create_bit {
@@ -565,12 +905,26 @@ impl InotifyInstance {
             return Ok(wd);
         }
 
-        if inner.watches.len() >= inotify_max_user_watches() {
+        let max_watches = inotify_max_user_watches();
+        if inner.watches.len() >= max_watches {
             return Err(SyscallError::ENOSPC);
         }
         let wd = inner.next_wd;
-        inner.next_wd = wd.checked_add(1).ok_or(SyscallError::ENOSPC)?;
-        inner
+        let next_wd = wd.checked_add(1).ok_or(SyscallError::ENOSPC)?;
+
+        INOTIFY_UID_WATCHES
+            .lock()
+            .try_charge(self.quota_host_uid, max_watches)?;
+        if let Err(err) = FS_NOTIFY_INDEX.write().insert_inotify(fs_id, ino, self.id) {
+            INOTIFY_UID_WATCHES.lock().uncharge(self.quota_host_uid, 1);
+            return Err(err);
+        }
+        if inner.by_inode.try_insert((fs_id, ino), wd).is_err() {
+            FS_NOTIFY_INDEX.write().remove_inotify(fs_id, ino, self.id);
+            INOTIFY_UID_WATCHES.lock().uncharge(self.quota_host_uid, 1);
+            return Err(SyscallError::ENOMEM);
+        }
+        if inner
             .watches
             .try_insert(
                 wd,
@@ -580,7 +934,14 @@ impl InotifyInstance {
                     mask: effective_mask,
                 },
             )
-            .map_err(|_| SyscallError::ENOMEM)?;
+            .is_err()
+        {
+            let _ = inner.by_inode.remove(&(fs_id, ino));
+            FS_NOTIFY_INDEX.write().remove_inotify(fs_id, ino, self.id);
+            INOTIFY_UID_WATCHES.lock().uncharge(self.quota_host_uid, 1);
+            return Err(SyscallError::ENOMEM);
+        }
+        inner.next_wd = next_wd;
         // lint-fetch-add: allow (bounded active watch count <= inotify/fanotify ceilings)
         FS_NOTIFY_ACTIVE_WATCHES.fetch_add(1, Ordering::Release);
         Ok(wd)
@@ -592,9 +953,14 @@ impl InotifyInstance {
         }
         let wake = {
             let mut inner = self.inner.lock();
-            if inner.watches.remove(&wd).is_none() {
+            let Some(removed) = inner.watches.remove(&wd) else {
                 return Err(SyscallError::EINVAL);
-            }
+            };
+            let _ = inner.by_inode.remove(&(removed.fs_id, removed.ino));
+            FS_NOTIFY_INDEX
+                .write()
+                .remove_inotify(removed.fs_id, removed.ino, self.id);
+            INOTIFY_UID_WATCHES.lock().uncharge(self.quota_host_uid, 1);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(1, Ordering::Release);
             self.push_event_locked(&mut inner, wd, IN_IGNORED, 0, None);
             true
@@ -661,27 +1027,45 @@ impl InotifyInstance {
             if inner.closed || inner.watches.is_empty() {
                 return false;
             }
-            let mut matches: [(i32, bool, bool); 16] = [(0, false, false); 16];
+            // At most two watches in one instance can match: `target_ino` and
+            // `parent_ino` (deduplicated when equal). O(log W) via `by_inode`.
+            let mut matches: [(i32, u64, bool, bool); 2] = [(0, 0, false, false); 2];
             let mut match_cnt = 0usize;
-            for (&wd, w) in inner.watches.iter() {
-                if w.fs_id != fs_id {
-                    continue;
-                }
-                let is_self = w.ino == target_ino;
-                let is_parent = parent_ino == Some(w.ino);
-                if (is_self || is_parent) && (w.mask & mask & IN_ALL_EVENTS) != 0 {
-                    if match_cnt < matches.len() {
-                        matches[match_cnt] = (wd, is_parent, (w.mask & IN_ONESHOT) != 0);
+            if let Some(&wd) = inner.by_inode.get(&(fs_id, target_ino)) {
+                if let Some(w) = inner.watches.get(&wd) {
+                    if (w.mask & mask & IN_ALL_EVENTS) != 0 {
+                        matches[match_cnt] = (
+                            wd,
+                            target_ino,
+                            parent_ino == Some(target_ino),
+                            (w.mask & IN_ONESHOT) != 0,
+                        );
                         match_cnt += 1;
                     }
                 }
             }
-            for &(wd, is_parent, oneshot) in matches.iter().take(match_cnt) {
+            if let Some(p_ino) = parent_ino {
+                if p_ino != target_ino {
+                    if let Some(&wd) = inner.by_inode.get(&(fs_id, p_ino)) {
+                        if let Some(w) = inner.watches.get(&wd) {
+                            if (w.mask & mask & IN_ALL_EVENTS) != 0 {
+                                matches[match_cnt] = (wd, p_ino, true, (w.mask & IN_ONESHOT) != 0);
+                                match_cnt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            for &(wd, w_ino, is_parent, oneshot) in matches.iter().take(match_cnt) {
                 let ev_name = if is_parent { name } else { None };
                 self.push_event_locked(&mut inner, wd, mask, cookie, ev_name);
                 fired = true;
                 if oneshot {
                     if inner.watches.remove(&wd).is_some() {
+                        let _ = inner.by_inode.remove(&(fs_id, w_ino));
+                        FS_NOTIFY_INDEX
+                            .write()
+                            .remove_inotify(fs_id, w_ino, self.id);
                         removed_oneshot += 1;
                         self.push_event_locked(&mut inner, wd, IN_IGNORED, 0, None);
                     }
@@ -689,6 +1073,9 @@ impl InotifyInstance {
             }
         }
         if removed_oneshot > 0 {
+            INOTIFY_UID_WATCHES
+                .lock()
+                .uncharge(self.quota_host_uid, removed_oneshot);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(removed_oneshot, Ordering::Release);
         }
         if fired {
@@ -711,16 +1098,11 @@ impl InotifyInstance {
             if inner.closed || inner.watches.is_empty() {
                 return false;
             }
-            let mut to_retire: AdmittedVec<(i32, bool)> = AdmittedVec::new(HeapClass::CoreProcess);
-            for (&wd, w) in inner.watches.iter() {
-                if w.fs_id == fs_id && w.ino == ino {
-                    let _ = to_retire.try_push((wd, (w.mask & IN_DELETE_SELF) != 0));
-                }
-            }
-            for &(wd, wants_delete_self) in to_retire.as_slice() {
-                if inner.watches.remove(&wd).is_some() {
+            if let Some(wd) = inner.by_inode.remove(&(fs_id, ino)) {
+                if let Some(w) = inner.watches.remove(&wd) {
+                    FS_NOTIFY_INDEX.write().remove_inotify(fs_id, ino, self.id);
                     removed_count += 1;
-                    if wants_delete_self {
+                    if (w.mask & IN_DELETE_SELF) != 0 {
                         self.push_event_locked(&mut inner, wd, IN_DELETE_SELF, 0, None);
                     }
                     self.push_event_locked(&mut inner, wd, IN_IGNORED, 0, None);
@@ -729,6 +1111,9 @@ impl InotifyInstance {
             }
         }
         if removed_count > 0 {
+            INOTIFY_UID_WATCHES
+                .lock()
+                .uncharge(self.quota_host_uid, removed_count);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(removed_count, Ordering::Release);
         }
         if fired {
@@ -931,6 +1316,7 @@ struct FanotifyInner {
 
 pub struct FanotifyInstance {
     pub id: u64,
+    quota_host_uid: u32,
     pub flags: u32,
     pub event_f_flags: u32,
     /// True if created without `CAP_SYS_ADMIN` in root user_ns (unprivileged
@@ -945,13 +1331,27 @@ pub struct FanotifyInstance {
 }
 
 static NEXT_FANOTIFY_ID: AtomicU64 = AtomicU64::new(1);
-static FANOTIFY_TABLE: RwLock<AdmittedMap<u64, Arc<FanotifyInstance>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static FANOTIFY_TABLE: RwLock<NotifyInstanceTable<FanotifyInstance>> =
+    RwLock::new(NotifyInstanceTable::new());
 
 pub fn create_fanotify(
     flags: u32,
     event_f_flags: u32,
     unprivileged: bool,
+) -> Result<u64, SyscallError> {
+    create_fanotify_for_host_uid(
+        flags,
+        event_f_flags,
+        unprivileged,
+        current_caller_host_uid(),
+    )
+}
+
+pub(crate) fn create_fanotify_for_host_uid(
+    flags: u32,
+    event_f_flags: u32,
+    unprivileged: bool,
+    host_uid: u32,
 ) -> Result<u64, SyscallError> {
     if (flags & !FAN_VALID_INIT_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
@@ -968,6 +1368,7 @@ pub fn create_fanotify(
         .map_err(|_| SyscallError::ENOMEM)?;
     let inst = Arc::try_new(FanotifyInstance {
         id,
+        quota_host_uid: host_uid,
         flags,
         event_f_flags,
         unprivileged,
@@ -985,32 +1386,38 @@ pub fn create_fanotify(
     .map_err(|_| SyscallError::ENOMEM)?;
 
     let mut table = FANOTIFY_TABLE.write();
-    if table.len() >= FANOTIFY_MAX_INSTANCES {
-        return Err(SyscallError::EMFILE);
-    }
-    table
-        .try_insert(id, inst)
-        .map_err(|_| SyscallError::ENOMEM)?;
+    table.try_register(id, inst, host_uid, FANOTIFY_MAX_INSTANCES)?;
     Ok(id)
 }
 
 #[inline]
 pub fn get_fanotify(id: u64) -> Option<Arc<FanotifyInstance>> {
-    FANOTIFY_TABLE.read().get(&id).cloned()
+    FANOTIFY_TABLE.read().instances.get(&id).cloned()
 }
 
 pub fn close_fanotify(id: u64) {
-    let removed = FANOTIFY_TABLE.write().remove(&id);
+    let removed = FANOTIFY_TABLE
+        .write()
+        .unregister(id, |inst| inst.quota_host_uid);
     if let Some(inst) = removed {
         let removed_marks = {
             let mut inner = inst.inner.lock();
             inner.closed = true;
             let count = inner.marks.len();
+            if count > 0 {
+                let mut idx = FS_NOTIFY_INDEX.write();
+                for (&key, _) in inner.marks.iter() {
+                    idx.remove_fanotify(key, inst.id);
+                }
+            }
             inner.marks.clear();
             inner.queue.events.clear_retaining_capacity();
             count
         };
         if removed_marks > 0 {
+            FANOTIFY_UID_MARKS
+                .lock()
+                .uncharge(inst.quota_host_uid, removed_marks);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(removed_marks, Ordering::Release);
         }
         let _ = inst
@@ -1125,12 +1532,19 @@ impl FanotifyInstance {
                     let _ = to_remove.try_push(k);
                 }
             }
-            for &k in to_remove.as_slice() {
-                if inner.marks.remove(&k).is_some() {
-                    removed += 1;
+            if !to_remove.is_empty() {
+                let mut idx = FS_NOTIFY_INDEX.write();
+                for &k in to_remove.as_slice() {
+                    if inner.marks.remove(&k).is_some() {
+                        idx.remove_fanotify(k, self.id);
+                        removed += 1;
+                    }
                 }
             }
             if removed > 0 {
+                FANOTIFY_UID_MARKS
+                    .lock()
+                    .uncharge(self.quota_host_uid, removed);
                 FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(removed, Ordering::Release);
             }
             return Ok(());
@@ -1165,10 +1579,18 @@ impl FanotifyInstance {
                         surv_modify: false,
                     }
                 };
-                inner
-                    .marks
-                    .try_insert(key, entry)
-                    .map_err(|_| SyscallError::ENOMEM)?;
+                FANOTIFY_UID_MARKS
+                    .lock()
+                    .try_charge(self.quota_host_uid, FANOTIFY_MAX_MARKS)?;
+                if let Err(err) = FS_NOTIFY_INDEX.write().insert_fanotify(key, self.id) {
+                    FANOTIFY_UID_MARKS.lock().uncharge(self.quota_host_uid, 1);
+                    return Err(err);
+                }
+                if inner.marks.try_insert(key, entry).is_err() {
+                    FS_NOTIFY_INDEX.write().remove_fanotify(key, self.id);
+                    FANOTIFY_UID_MARKS.lock().uncharge(self.quota_host_uid, 1);
+                    return Err(SyscallError::ENOMEM);
+                }
                 // lint-fetch-add: allow (bounded active mark count <= inotify/fanotify ceilings)
                 FS_NOTIFY_ACTIVE_WATCHES.fetch_add(1, Ordering::Release);
             }
@@ -1190,23 +1612,29 @@ impl FanotifyInstance {
             return Err(SyscallError::ENOENT);
         }
         if remove_key && inner.marks.remove(&key).is_some() {
+            FS_NOTIFY_INDEX.write().remove_fanotify(key, self.id);
+            FANOTIFY_UID_MARKS.lock().uncharge(self.quota_host_uid, 1);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(1, Ordering::Release);
         }
         Ok(())
     }
 
     fn retire_inode_marks(&self, fs_id: u64, ino: u64) {
+        let key = FanotifyMarkKey::Inode { fs_id, ino };
         let removed = {
             let mut inner = self.inner.lock();
             if inner.closed || inner.marks.is_empty() {
                 return;
             }
-            inner
-                .marks
-                .remove(&FanotifyMarkKey::Inode { fs_id, ino })
-                .is_some()
+            if inner.marks.remove(&key).is_some() {
+                FS_NOTIFY_INDEX.write().remove_fanotify(key, self.id);
+                true
+            } else {
+                false
+            }
         };
         if removed {
+            FANOTIFY_UID_MARKS.lock().uncharge(self.quota_host_uid, 1);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(1, Ordering::Release);
         }
     }
@@ -1546,32 +1974,44 @@ pub fn notify_inode_destroyed(fs_id: u64, ino: u64) {
 
 #[inline(never)]
 fn notify_inode_destroyed_slow(fs_id: u64, ino: u64) {
-    let mut inotify_targets: AdmittedVec<Arc<InotifyInstance>> =
-        AdmittedVec::new(HeapClass::CoreProcess);
+    let mut inotify_ids = MatchedIdList::new();
+    let mut fanotify_ids = MatchedIdList::new();
     {
-        let table = INOTIFY_TABLE.read();
-        for (_, inst) in table.iter() {
-            if inotify_targets.try_push(Arc::clone(inst)).is_err() {
-                break;
-            }
-        }
-    }
-    for inst in inotify_targets.as_slice() {
-        let _ = inst.retire_inode_watches(fs_id, ino);
+        let idx = FS_NOTIFY_INDEX.read();
+        idx.collect_inotify_ids(fs_id, ino, &mut inotify_ids);
+        idx.collect_fanotify_inode_ids(fs_id, ino, &mut fanotify_ids);
     }
 
-    let mut fanotify_targets: AdmittedVec<Arc<FanotifyInstance>> =
-        AdmittedVec::new(HeapClass::CoreProcess);
-    {
-        let table = FANOTIFY_TABLE.read();
-        for (_, inst) in table.iter() {
-            if fanotify_targets.try_push(Arc::clone(inst)).is_err() {
-                break;
-            }
+    if !inotify_ids.is_empty() {
+        let mut inotify_targets: AdmittedVec<Arc<InotifyInstance>> =
+            AdmittedVec::new(HeapClass::CoreProcess);
+        {
+            let table = INOTIFY_TABLE.read();
+            inotify_ids.for_each(|id| {
+                if let Some(inst) = table.instances.get(&id) {
+                    let _ = inotify_targets.try_push(Arc::clone(inst));
+                }
+            });
+        }
+        for inst in inotify_targets.as_slice() {
+            let _ = inst.retire_inode_watches(fs_id, ino);
         }
     }
-    for inst in fanotify_targets.as_slice() {
-        inst.retire_inode_marks(fs_id, ino);
+
+    if !fanotify_ids.is_empty() {
+        let mut fanotify_targets: AdmittedVec<Arc<FanotifyInstance>> =
+            AdmittedVec::new(HeapClass::CoreProcess);
+        {
+            let table = FANOTIFY_TABLE.read();
+            fanotify_ids.for_each(|id| {
+                if let Some(inst) = table.instances.get(&id) {
+                    let _ = fanotify_targets.try_push(Arc::clone(inst));
+                }
+            });
+        }
+        for inst in fanotify_targets.as_slice() {
+            inst.retire_inode_marks(fs_id, ino);
+        }
     }
 }
 
@@ -1587,36 +2027,307 @@ fn emit_vfs_event_slow(
     name: Option<&str>,
     object: Option<&Arc<dyn Any + Send + Sync>>,
 ) {
-    // Snapshot Arcs under read locks, then deliver outside the global tables.
-    let mut inotify_targets: AdmittedVec<Arc<InotifyInstance>> =
-        AdmittedVec::new(HeapClass::CoreProcess);
+    let fan_mask = (in_mask & IN_ALL_EVENTS) as u64;
+    let mut inotify_ids = MatchedIdList::new();
+    let mut fanotify_ids = MatchedIdList::new();
     {
-        let table = INOTIFY_TABLE.read();
-        for (_, inst) in table.iter() {
-            if inotify_targets.try_push(Arc::clone(inst)).is_err() {
-                break;
+        let idx = FS_NOTIFY_INDEX.read();
+        idx.collect_inotify_ids(fs_id, target_ino, &mut inotify_ids);
+        if let Some(p_ino) = parent_ino {
+            if p_ino != target_ino {
+                idx.collect_inotify_ids(fs_id, p_ino, &mut inotify_ids);
             }
         }
-    }
-    for inst in inotify_targets.as_slice() {
-        let _ = inst.handle_fs_event(fs_id, target_ino, parent_ino, in_mask, cookie, name);
+        if fan_mask != 0 {
+            idx.collect_fanotify_event_ids(fs_id, mount_id, target_ino, &mut fanotify_ids);
+        }
     }
 
-    let fan_mask = (in_mask & IN_ALL_EVENTS) as u64;
-    if fan_mask != 0 {
+    if !inotify_ids.is_empty() {
+        let mut inotify_targets: AdmittedVec<Arc<InotifyInstance>> =
+            AdmittedVec::new(HeapClass::CoreProcess);
+        {
+            let table = INOTIFY_TABLE.read();
+            inotify_ids.for_each(|id| {
+                if let Some(inst) = table.instances.get(&id) {
+                    let _ = inotify_targets.try_push(Arc::clone(inst));
+                }
+            });
+        }
+        for inst in inotify_targets.as_slice() {
+            let _ = inst.handle_fs_event(fs_id, target_ino, parent_ino, in_mask, cookie, name);
+        }
+    }
+
+    if !fanotify_ids.is_empty() {
         let mut fanotify_targets: AdmittedVec<Arc<FanotifyInstance>> =
             AdmittedVec::new(HeapClass::CoreProcess);
         {
             let table = FANOTIFY_TABLE.read();
-            for (_, inst) in table.iter() {
-                if fanotify_targets.try_push(Arc::clone(inst)).is_err() {
-                    break;
+            fanotify_ids.for_each(|id| {
+                if let Some(inst) = table.instances.get(&id) {
+                    let _ = fanotify_targets.try_push(Arc::clone(inst));
                 }
-            }
+            });
         }
         let pid = crate::process::current_pid().unwrap_or(0) as i32;
         for inst in fanotify_targets.as_slice() {
             let _ = inst.handle_fs_event(fs_id, mount_id, target_ino, fan_mask, pid, object);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test for #444 (`kc-fs-syscalls-3`): per-host-UID inotify and
+    /// fanotify instance quotas (with root reserve and unmapped userns isolation)
+    /// plus cross-instance per-UID watch/mark accounting and clean uncharge.
+    #[test]
+    fn fs_notify_per_uid_instance_and_watch_quotas_and_root_reserve() {
+        // 1) Pure instance quota boundaries at default limit (1024).
+        let limit = INOTIFY_MAX_INSTANCES;
+        let per_uid = instance_per_uid_cap(limit);
+        let reserve = instance_root_reserve(limit);
+        assert_eq!(per_uid, 256);
+        assert_eq!(reserve, 128);
+        assert_eq!(
+            check_instance_quota(per_uid - 1, per_uid - 1, limit, 1000),
+            Ok(())
+        );
+        assert_eq!(
+            check_instance_quota(per_uid, per_uid, limit, 1000),
+            Err(SyscallError::EMFILE)
+        );
+        // Unmapped userns sentinel UID (`u32::MAX`) is enforced as non-root.
+        assert_eq!(
+            check_instance_quota(per_uid, per_uid, limit, u32::MAX),
+            Err(SyscallError::EMFILE)
+        );
+        // Sibling UID can still allocate when UID 1000 is saturated.
+        assert_eq!(check_instance_quota(per_uid, 0, limit, 1001), Ok(()));
+        // Root reserve blocks unprivileged UIDs while host root (UID 0) succeeds.
+        let unpriv_ceiling = limit - reserve;
+        assert_eq!(
+            check_instance_quota(unpriv_ceiling - 1, 0, limit, 1002),
+            Ok(())
+        );
+        assert_eq!(
+            check_instance_quota(unpriv_ceiling, 0, limit, 1002),
+            Err(SyscallError::EMFILE)
+        );
+        assert_eq!(check_instance_quota(unpriv_ceiling, 0, limit, 0), Ok(()));
+        assert_eq!(
+            check_instance_quota(limit, limit, limit, 0),
+            Err(SyscallError::EMFILE)
+        );
+
+        // 2) Pure per-UID watch/mark quota boundaries.
+        assert_eq!(
+            check_uid_watch_quota(INOTIFY_MAX_WATCHES - 1, INOTIFY_MAX_WATCHES, 1000),
+            Ok(())
+        );
+        assert_eq!(
+            check_uid_watch_quota(INOTIFY_MAX_WATCHES, INOTIFY_MAX_WATCHES, 1000),
+            Err(SyscallError::ENOSPC)
+        );
+        assert_eq!(
+            check_uid_watch_quota(INOTIFY_MAX_WATCHES, INOTIFY_MAX_WATCHES, u32::MAX),
+            Err(SyscallError::ENOSPC)
+        );
+        assert_eq!(
+            check_uid_watch_quota(INOTIFY_MAX_WATCHES, INOTIFY_MAX_WATCHES, 0),
+            Ok(())
+        );
+
+        // 3) Live end-to-end UID instance & watch/mark accounting across lifecycle.
+        let uid_a = 51_001;
+        let uid_b = 51_002;
+        let in_a1 = create_inotify_for_host_uid(IN_NONBLOCK, uid_a).expect("in_a1");
+        let in_a2 = create_inotify_for_host_uid(IN_NONBLOCK, uid_a).expect("in_a2");
+        let in_b1 = create_inotify_for_host_uid(IN_NONBLOCK, uid_b).expect("in_b1");
+        assert_eq!(INOTIFY_TABLE.read().uid_count(uid_a), 2);
+        assert_eq!(INOTIFY_TABLE.read().uid_count(uid_b), 1);
+
+        let inst_a1 = get_inotify(in_a1).expect("get in_a1");
+        let inst_a2 = get_inotify(in_a2).expect("get in_a2");
+        let wd1 = inst_a1.add_watch(7001, 101, IN_MODIFY).expect("wd1");
+        let wd1_dup = inst_a1
+            .add_watch(7001, 101, IN_ATTRIB | IN_MASK_ADD)
+            .expect("wd1_dup");
+        assert_eq!(wd1, wd1_dup);
+        let wd2 = inst_a2
+            .add_watch(7001, 102, IN_MODIFY | IN_ONESHOT)
+            .expect("wd2");
+        assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid_a), 2);
+
+        // Oneshot delivery uncharges watch automatically.
+        emit_vfs_event(7001, 102, None, IN_MODIFY, 0, None);
+        assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid_a), 1);
+        assert_eq!(inst_a2.rm_watch(wd2), Err(SyscallError::EINVAL));
+
+        // rm_watch uncharges cleanly.
+        inst_a1.rm_watch(wd1).expect("rm wd1");
+        assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid_a), 0);
+
+        // Closing instance with live watch uncharges cleanly.
+        let _ = inst_a1.add_watch(7001, 103, IN_MODIFY).expect("wd3");
+        assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid_a), 1);
+        drop(inst_a1);
+        drop(inst_a2);
+        close_inotify(in_a1);
+        close_inotify(in_a2);
+        close_inotify(in_b1);
+        assert_eq!(INOTIFY_TABLE.read().uid_count(uid_a), 0);
+        assert_eq!(INOTIFY_TABLE.read().uid_count(uid_b), 0);
+        assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid_a), 0);
+
+        // Fanotify instance + mark lifecycle accounting.
+        let fan_a = create_fanotify_for_host_uid(
+            FAN_CLASS_NOTIF | FAN_REPORT_FID_BIT | FAN_NONBLOCK,
+            0,
+            true,
+            uid_a,
+        )
+        .expect("fan_a");
+        let fan_b = create_fanotify_for_host_uid(
+            FAN_CLASS_NOTIF | FAN_REPORT_FID_BIT | FAN_NONBLOCK,
+            0,
+            true,
+            uid_b,
+        )
+        .expect("fan_b");
+        assert_eq!(FANOTIFY_TABLE.read().uid_count(uid_a), 1);
+        assert_eq!(FANOTIFY_TABLE.read().uid_count(uid_b), 1);
+        let fan_inst_a = get_fanotify(fan_a).expect("get fan_a");
+        fan_inst_a
+            .apply_mark(FAN_MARK_ADD, FAN_MODIFY, 7002, 0, 201)
+            .expect("mark 201");
+        fan_inst_a
+            .apply_mark(FAN_MARK_ADD, FAN_ACCESS, 7002, 0, 202)
+            .expect("mark 202");
+        assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid_a), 2);
+        fan_inst_a
+            .apply_mark(FAN_MARK_FLUSH, 0, 0, 0, 0)
+            .expect("flush marks");
+        assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid_a), 0);
+
+        fan_inst_a
+            .apply_mark(FAN_MARK_ADD, FAN_MODIFY, 7002, 0, 203)
+            .expect("mark 203");
+        assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid_a), 1);
+        drop(fan_inst_a);
+        close_fanotify(fan_a);
+        close_fanotify(fan_b);
+        assert_eq!(FANOTIFY_TABLE.read().uid_count(uid_a), 0);
+        assert_eq!(FANOTIFY_TABLE.read().uid_count(uid_b), 0);
+        assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid_a), 0);
+    }
+
+    /// Regression test for #444 (`kc-fs-syscalls-2`): global `(fs_id, ino)` /
+    /// `mount_id` / `fs_id` watch index routes VFS events and inode destruction
+    /// strictly to subscribed groups without touching unrelated groups.
+    #[test]
+    fn fs_notify_indexed_delivery_skips_unrelated_groups() {
+        let uid = 51_010;
+        let in_watched_id = create_inotify_for_host_uid(IN_NONBLOCK, uid).expect("in_watched");
+        let in_unrelated_id = create_inotify_for_host_uid(IN_NONBLOCK, uid).expect("in_unrelated");
+        let fan_watched_id = create_fanotify_for_host_uid(
+            FAN_CLASS_NOTIF | FAN_REPORT_FID_BIT | FAN_NONBLOCK,
+            0,
+            false,
+            uid,
+        )
+        .expect("fan_watched");
+        let fan_unrelated_id = create_fanotify_for_host_uid(
+            FAN_CLASS_NOTIF | FAN_REPORT_FID_BIT | FAN_NONBLOCK,
+            0,
+            false,
+            uid,
+        )
+        .expect("fan_unrelated");
+
+        let in_watched = get_inotify(in_watched_id).expect("in_watched");
+        let in_unrelated = get_inotify(in_unrelated_id).expect("in_unrelated");
+        let fan_watched = get_fanotify(fan_watched_id).expect("fan_watched");
+        let fan_unrelated = get_fanotify(fan_unrelated_id).expect("fan_unrelated");
+
+        let fs_id = 88_001u64;
+        let watched_ino = 10u64;
+        let unrelated_ino = 20u64;
+        let _ = in_watched
+            .add_watch(fs_id, watched_ino, IN_MODIFY | IN_DELETE_SELF)
+            .expect("watch target");
+        let _ = in_unrelated
+            .add_watch(fs_id, unrelated_ino, IN_MODIFY)
+            .expect("watch unrelated");
+        fan_watched
+            .apply_mark(FAN_MARK_ADD, FAN_MODIFY, fs_id, 0, watched_ino)
+            .expect("fan mark target");
+        fan_unrelated
+            .apply_mark(FAN_MARK_ADD, FAN_MODIFY, fs_id, 0, unrelated_ino)
+            .expect("fan mark unrelated");
+
+        // Hold BOTH unrelated group inner locks on the current thread while
+        // emitting events and destroying `watched_ino`. If delivery scanned all
+        // global notify instances, attempting to re-lock either unrelated group
+        // would deadlock immediately.
+        {
+            let _hold_in = in_unrelated.inner.lock();
+            let _hold_fan = fan_unrelated.inner.lock();
+
+            // Completely unwatched inode: zero instances touched.
+            emit_vfs_event_with_object(fs_id, 55, 999, Some(998), IN_MODIFY, 0, Some("x"), None);
+            // Watched inode: only `in_watched` & `fan_watched` touched.
+            emit_vfs_event_with_object(fs_id, 55, watched_ino, None, IN_MODIFY, 0, None, None);
+            // Inode destruction: retires only `watched_ino` watches/marks.
+            notify_inode_destroyed(fs_id, watched_ino);
+        }
+
+        // Verify `in_watched` received IN_MODIFY, IN_DELETE_SELF, IN_IGNORED.
+        let mut got_in_masks = [0u32; 4];
+        let mut got_in_count = 0usize;
+        let _ = in_watched
+            .read_with_commit(256, |buf| {
+                let mut off = 0usize;
+                while off + INOTIFY_EVENT_HDR_SIZE <= buf.len() && got_in_count < 4 {
+                    let mask = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap());
+                    let name_len =
+                        u32::from_ne_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+                    got_in_masks[got_in_count] = mask;
+                    got_in_count += 1;
+                    off += INOTIFY_EVENT_HDR_SIZE + name_len;
+                }
+                Ok(())
+            })
+            .expect("read in_watched");
+        assert_eq!(got_in_count, 3);
+        assert_eq!(got_in_masks[0], IN_MODIFY);
+        assert_eq!(got_in_masks[1], IN_DELETE_SELF);
+        assert_eq!(got_in_masks[2], IN_IGNORED);
+
+        // Verify `fan_watched` received FAN_MODIFY and its inode mark was retired.
+        let mut got_fan_mask = 0u64;
+        let _ = fan_watched
+            .read_with_commit(256, |buf| {
+                assert!(buf.len() >= FANOTIFY_FID_RECORD_SIZE);
+                got_fan_mask = u64::from_ne_bytes(buf[8..16].try_into().unwrap());
+                Ok(())
+            })
+            .expect("read fan_watched");
+        assert_eq!(got_fan_mask, FAN_MODIFY);
+        assert!(fan_watched.inner.lock().marks.is_empty());
+
+        drop(in_watched);
+        drop(in_unrelated);
+        drop(fan_watched);
+        drop(fan_unrelated);
+        close_inotify(in_watched_id);
+        close_inotify(in_unrelated_id);
+        close_fanotify(fan_watched_id);
+        close_fanotify(fan_unrelated_id);
+        assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid), 0);
+        assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid), 0);
     }
 }
