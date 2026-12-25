@@ -180,6 +180,11 @@ impl<T> AdmittedVec<T> {
     }
 
     #[inline]
+    pub fn charge_host_uid(&self) -> Option<u32> {
+        self.charge.as_ref().and_then(HeapCharge::try_host_uid)
+    }
+
+    #[inline]
     pub fn as_slice(&self) -> &[T] {
         self.values.as_slice()
     }
@@ -668,6 +673,11 @@ impl<T> AdmittedDeque<T> {
     }
 
     #[inline]
+    pub fn charge_host_uid(&self) -> Option<u32> {
+        self.charge.as_ref().and_then(HeapCharge::try_host_uid)
+    }
+
+    #[inline]
     pub fn front(&self) -> Option<&T> {
         self.values.front()
     }
@@ -1048,6 +1058,11 @@ impl<K: Ord, V> AdmittedMap<K, V> {
     #[inline]
     pub fn charge_owner_key(&self) -> usize {
         self.charge.as_ref().map_or(0, HeapCharge::owner_key)
+    }
+
+    #[inline]
+    pub fn charge_host_uid(&self) -> Option<u32> {
+        self.charge.as_ref().and_then(HeapCharge::try_host_uid)
     }
 
     #[inline]

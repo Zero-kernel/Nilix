@@ -834,16 +834,20 @@ impl MetaCache {
         victim.and_then(|(idx, _)| self.slots[idx].take().map(|s| s.data))
     }
 
-    fn pop_matching_owner(&mut self, owner_key: usize) -> Option<Arc<AdmittedVec<u8>>> {
+    fn pop_matching<F>(&mut self, mut predicate: F) -> Option<Arc<AdmittedVec<u8>>>
+    where
+        F: FnMut(&AdmittedVec<u8>) -> bool,
+    {
         for slot in self.slots.iter_mut() {
-            if slot
-                .as_ref()
-                .is_some_and(|s| s.data.charge_owner_key() == owner_key)
-            {
+            if slot.as_ref().is_some_and(|s| predicate(&s.data)) {
                 return slot.take().map(|s| s.data);
             }
         }
         None
+    }
+
+    fn pop_matching_owner(&mut self, owner_key: usize) -> Option<Arc<AdmittedVec<u8>>> {
+        self.pop_matching(|buf| buf.charge_owner_key() == owner_key)
     }
 }
 
@@ -872,7 +876,7 @@ static SQUASHFS_RECLAIM_REG: spin::Once<()> = spin::Once::new();
 
 fn register_squashfs_mount(caches: &Arc<SquashFsCaches>) {
     SQUASHFS_RECLAIM_REG.call_once(|| {
-        mm::heap_admission::register_cache_reclaim_callback(reclaim_squashfs_caches_nonblocking);
+        mm::heap_admission::register_scoped_cache_reclaim_callback(reclaim_squashfs_caches_scoped);
         mm::heap_admission::register_owner_cache_drain_callback(drain_squashfs_caches_for_owner);
     });
     let mut reg = SQUASHFS_MOUNT_REGISTRY.lock();
@@ -903,10 +907,59 @@ fn unregister_squashfs_mount(caches_ptr: *const SquashFsCaches) {
     }
 }
 
-/// Non-blocking heap-admission cache reclaim callback (`try_lock()` only):
-/// evicts cached SquashFS data and metadata buffers across all live mounts and
-/// drops detached `AdmittedVec` buffers strictly outside every lock.
-fn reclaim_squashfs_caches_nonblocking() -> usize {
+/// Non-blocking scoped heap-admission reclaim callback (`try_lock()` only):
+/// - Global or `HeapClass::Vfs` class pressure reclaims all uncontended
+///   SquashFS data and metadata buffers across live mounts;
+/// - Owner-local (`OwnerLimit` / `OwnerClassLimit(Vfs)`) pressure reclaims
+///   ONLY buffers charged to `owner_key`;
+/// - UID-local (`UidLimit` / `UidClassLimit(Vfs)`) pressure reclaims ONLY
+///   buffers charged to `host_uid`;
+/// - Non-VFS class pressure (e.g. `Pipe`) leaves SquashFS caches untouched.
+fn reclaim_squashfs_caches_scoped(
+    err: mm::HeapAdmissionError,
+    class: HeapClass,
+    owner_key: usize,
+    host_uid: Option<u32>,
+) -> usize {
+    match err {
+        mm::HeapAdmissionError::GlobalLimit => reclaim_squashfs_caches_nonblocking(|_| true),
+        mm::HeapAdmissionError::ClassLimit if class == HeapClass::Vfs => {
+            reclaim_squashfs_caches_nonblocking(|_| true)
+        }
+        mm::HeapAdmissionError::OwnerLimit => {
+            if owner_key == 0 {
+                0
+            } else {
+                reclaim_squashfs_caches_nonblocking(|buf| buf.charge_owner_key() == owner_key)
+            }
+        }
+        mm::HeapAdmissionError::OwnerClassLimit if class == HeapClass::Vfs => {
+            if owner_key == 0 {
+                0
+            } else {
+                reclaim_squashfs_caches_nonblocking(|buf| buf.charge_owner_key() == owner_key)
+            }
+        }
+        mm::HeapAdmissionError::UidLimit => match host_uid {
+            Some(uid) => {
+                reclaim_squashfs_caches_nonblocking(|buf| buf.charge_host_uid() == Some(uid))
+            }
+            None => 0,
+        },
+        mm::HeapAdmissionError::UidClassLimit if class == HeapClass::Vfs => match host_uid {
+            Some(uid) => {
+                reclaim_squashfs_caches_nonblocking(|buf| buf.charge_host_uid() == Some(uid))
+            }
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn reclaim_squashfs_caches_nonblocking<F>(mut predicate: F) -> usize
+where
+    F: FnMut(&AdmittedVec<u8>) -> bool,
+{
     let mut mounts: [Option<Arc<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS] =
         [const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS];
     let mut mount_cnt = 0usize;
@@ -930,7 +983,7 @@ fn reclaim_squashfs_caches_nonblocking() -> usize {
     for caches in mounts[..mount_cnt].iter().flatten() {
         for _ in 0..SQUASHFS_DATA_CACHE_SLOTS {
             let popped = match caches.data_cache.try_lock() {
-                Some(mut cache) => cache.pop_lru(),
+                Some(mut cache) => cache.pop_matching(&mut predicate),
                 None => break,
             };
             if let Some(buf) = popped {
@@ -942,7 +995,7 @@ fn reclaim_squashfs_caches_nonblocking() -> usize {
         }
         for _ in 0..SQUASHFS_META_CACHE_SLOTS {
             let popped = match caches.meta_cache.try_lock() {
-                Some(mut cache) => cache.pop_lru(),
+                Some(mut cache) => cache.pop_matching(&mut predicate),
                 None => break,
             };
             if let Some(buf) = popped {
@@ -1116,16 +1169,20 @@ impl DataBlockCache {
         victim.and_then(|(idx, _)| self.slots[idx].take().map(|s| s.data))
     }
 
-    fn pop_matching_owner(&mut self, owner_key: usize) -> Option<Arc<AdmittedVec<u8>>> {
+    fn pop_matching<F>(&mut self, mut predicate: F) -> Option<Arc<AdmittedVec<u8>>>
+    where
+        F: FnMut(&AdmittedVec<u8>) -> bool,
+    {
         for slot in self.slots.iter_mut() {
-            if slot
-                .as_ref()
-                .is_some_and(|s| s.data.charge_owner_key() == owner_key)
-            {
+            if slot.as_ref().is_some_and(|s| predicate(&s.data)) {
                 return slot.take().map(|s| s.data);
             }
         }
         None
+    }
+
+    fn pop_matching_owner(&mut self, owner_key: usize) -> Option<Arc<AdmittedVec<u8>>> {
+        self.pop_matching(|buf| buf.charge_owner_key() == owner_key)
     }
 }
 
@@ -1904,6 +1961,9 @@ impl SquashFs {
         max_out_len: usize,
         exact_out: bool,
     ) -> Result<Arc<AdmittedVec<u8>>, FsError> {
+        if min_out_len > max_out_len {
+            return Err(FsError::Invalid);
+        }
         let validate_decoded_len = |len: usize| -> Result<(), FsError> {
             if exact_out {
                 if len != max_out_len {
