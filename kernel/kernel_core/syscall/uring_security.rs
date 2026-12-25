@@ -11913,7 +11913,10 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
         let Some(ref st) = *g else {
             continue;
         };
-        if !st.enabled.load(Ordering::Acquire) || st.ev_type != PERF_TYPE_HARDWARE {
+        if !st.enabled.load(Ordering::Acquire)
+            || st.ev_type != PERF_TYPE_HARDWARE
+            || st.hw_pmu_cpu.load(Ordering::Acquire) != cpu as i32
+        {
             continue;
         }
         if (is_user_ip && st.exclude_user) || (!is_user_ip && st.exclude_kernel) {
