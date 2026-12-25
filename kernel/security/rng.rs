@@ -33,7 +33,7 @@ use spin::Mutex;
 use crate::fips::FipsState;
 
 /// RNG errors
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RngError {
     /// RDRAND instruction not supported by CPU
     RdRandUnsupported,
@@ -992,22 +992,11 @@ pub(crate) fn random_range(max: u64) -> Result<u64, RngError> {
 /// untouched (it still holds the caller's plaintext, which the caller is
 /// responsible for handling). Returns `Err(RngError::FipsBlocked)` so callers
 /// cannot silently emit ChaCha-"encrypted" output under FIPS.
-pub fn chacha20_xor_keystream(
-    mut key: [u8; 32],
+fn chacha20_xor_keystream_inner(
+    key: &[u8; 32],
     nonce: [u8; 12],
     buf: &mut [u8],
 ) -> Result<(), RngError> {
-    // Fail-closed FIPS gate. Unlike fill_random() (which can fall
-    // back to the FIPS-validated hardware entropy path when Enabled), ChaCha20
-    // has no approved path at all — block it under both Enabled and Failed.
-    let _non_fips = match crate::fips::begin_non_fips_operation() {
-        Ok(guard) => guard,
-        Err(FipsState::Enabled | FipsState::Failed | FipsState::Disabled) => {
-            explicit_bzero(&mut key);
-            return Err(RngError::FipsBlocked);
-        }
-    };
-
     // RFC 8439 §2.4 ChaCha20 encryption (initial block counter = 1, 64B blocks).
     // Implemented directly over `ChaCha20Rng::chacha20_block` rather than
     // routing through the FKE CSPRNG so standard RFC 8439 decryptors can
@@ -1021,8 +1010,6 @@ pub fn chacha20_xor_keystream(
         state[4 + i] =
             u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
     }
-    // Wipe the caller-copied key bytes immediately after expanding into state.
-    explicit_bzero(&mut key);
 
     // RFC 8439 starts the stream cipher block counter at 1 (counter 0 is
     // reserved for Poly1305 one-time key derivation in AEAD constructions).
@@ -1070,6 +1057,347 @@ pub fn chacha20_xor_keystream(
     explicit_bzero(&mut keystream);
 
     result
+}
+
+pub fn chacha20_xor_keystream(
+    mut key: [u8; 32],
+    nonce: [u8; 12],
+    buf: &mut [u8],
+) -> Result<(), RngError> {
+    // Fail-closed FIPS gate. Unlike fill_random() (which can fall
+    // back to the FIPS-validated hardware entropy path when Enabled), ChaCha20
+    // has no approved path at all — block it under both Enabled and Failed.
+    let _non_fips = match crate::fips::begin_non_fips_operation() {
+        Ok(guard) => guard,
+        Err(FipsState::Enabled | FipsState::Failed | FipsState::Disabled) => {
+            explicit_bzero(&mut key);
+            return Err(RngError::FipsBlocked);
+        }
+    };
+
+    let result = chacha20_xor_keystream_inner(&key, nonce, buf);
+    explicit_bzero(&mut key);
+    result
+}
+
+/// Constant-time RFC 8439 §2.5 Poly1305 authenticator using pure integer
+/// 5x26-bit limb arithmetic (zero FPU/SSE, zero heap).
+struct Poly1305 {
+    r: [u64; 5],
+    s: [u64; 4],
+    h: [u64; 5],
+    pad: [u32; 4],
+    buf: [u8; 16],
+    buf_len: usize,
+}
+
+impl Poly1305 {
+    fn new(key: &[u8; 32]) -> Self {
+        let t0 = u32::from_le_bytes([key[0], key[1], key[2], key[3]]);
+        let t1 = u32::from_le_bytes([key[4], key[5], key[6], key[7]]);
+        let t2 = u32::from_le_bytes([key[8], key[9], key[10], key[11]]);
+        let t3 = u32::from_le_bytes([key[12], key[13], key[14], key[15]]);
+
+        // Clamp r per RFC 8439 §2.5 while splitting into 26-bit limbs.
+        let r0 = (t0 & 0x03ff_ffff) as u64;
+        let r1 = (((t0 >> 26) | (t1 << 6)) & 0x03ff_ff03) as u64;
+        let r2 = (((t1 >> 20) | (t2 << 12)) & 0x03ff_c0ff) as u64;
+        let r3 = (((t2 >> 14) | (t3 << 18)) & 0x03f0_3fff) as u64;
+        let r4 = ((t3 >> 8) & 0x000f_ffff) as u64;
+
+        let pad = [
+            u32::from_le_bytes([key[16], key[17], key[18], key[19]]),
+            u32::from_le_bytes([key[20], key[21], key[22], key[23]]),
+            u32::from_le_bytes([key[24], key[25], key[26], key[27]]),
+            u32::from_le_bytes([key[28], key[29], key[30], key[31]]),
+        ];
+
+        Self {
+            r: [r0, r1, r2, r3, r4],
+            s: [r1 * 5, r2 * 5, r3 * 5, r4 * 5],
+            h: [0; 5],
+            pad,
+            buf: [0; 16],
+            buf_len: 0,
+        }
+    }
+
+    fn block(&mut self, block: &[u8; 16], is_final: bool) {
+        let hibit = if is_final { 0u64 } else { 1u64 << 24 };
+        let t0 = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+        let t1 = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        let t2 = u32::from_le_bytes([block[8], block[9], block[10], block[11]]);
+        let t3 = u32::from_le_bytes([block[12], block[13], block[14], block[15]]);
+
+        let h0 = self.h[0] + ((t0 & 0x03ff_ffff) as u64);
+        let h1 = self.h[1] + ((((t0 >> 26) | (t1 << 6)) & 0x03ff_ffff) as u64);
+        let h2 = self.h[2] + ((((t1 >> 20) | (t2 << 12)) & 0x03ff_ffff) as u64);
+        let h3 = self.h[3] + ((((t2 >> 14) | (t3 << 18)) & 0x03ff_ffff) as u64);
+        let h4 = self.h[4] + ((t3 >> 8) as u64) + hibit;
+
+        let [r0, r1, r2, r3, r4] = self.r;
+        let [s1, s2, s3, s4] = self.s;
+
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+        let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+        let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+        let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+        let mut c = d0 >> 26;
+        let mut out0 = d0 & 0x03ff_ffff;
+        d1 += c;
+        c = d1 >> 26;
+        let mut out1 = d1 & 0x03ff_ffff;
+        d2 += c;
+        c = d2 >> 26;
+        let out2 = d2 & 0x03ff_ffff;
+        d3 += c;
+        c = d3 >> 26;
+        let out3 = d3 & 0x03ff_ffff;
+        d4 += c;
+        c = d4 >> 26;
+        let out4 = d4 & 0x03ff_ffff;
+
+        out0 += c * 5;
+        c = out0 >> 26;
+        out0 &= 0x03ff_ffff;
+        out1 += c;
+
+        self.h = [out0, out1, out2, out3, out4];
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        if self.buf_len > 0 {
+            let take = (16 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 16 {
+                let blk = self.buf;
+                self.block(&blk, false);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 16 {
+            let mut blk = [0u8; 16];
+            blk.copy_from_slice(&data[..16]);
+            self.block(&blk, false);
+            data = &data[16..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn pad16(&mut self) {
+        if self.buf_len > 0 {
+            let rem = 16 - self.buf_len;
+            const ZEROS: [u8; 16] = [0u8; 16];
+            self.update(&ZEROS[..rem]);
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 16] {
+        if self.buf_len > 0 {
+            let mut blk = [0u8; 16];
+            blk[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+            blk[self.buf_len] = 1;
+            self.block(&blk, true);
+        }
+
+        let [mut h0, mut h1, mut h2, mut h3, mut h4] = self.h;
+        let mut c = h1 >> 26;
+        h1 &= 0x03ff_ffff;
+        h2 += c;
+        c = h2 >> 26;
+        h2 &= 0x03ff_ffff;
+        h3 += c;
+        c = h3 >> 26;
+        h3 &= 0x03ff_ffff;
+        h4 += c;
+        c = h4 >> 26;
+        h4 &= 0x03ff_ffff;
+        h0 += c * 5;
+        c = h0 >> 26;
+        h0 &= 0x03ff_ffff;
+        h1 += c;
+
+        // Compute g = h + 5 - 2^130; select g iff h >= 2^130 - 5.
+        let mut g0 = h0.wrapping_add(5);
+        c = g0 >> 26;
+        g0 &= 0x03ff_ffff;
+        let mut g1 = h1.wrapping_add(c);
+        c = g1 >> 26;
+        g1 &= 0x03ff_ffff;
+        let mut g2 = h2.wrapping_add(c);
+        c = g2 >> 26;
+        g2 &= 0x03ff_ffff;
+        let mut g3 = h3.wrapping_add(c);
+        c = g3 >> 26;
+        g3 &= 0x03ff_ffff;
+        let g4 = h4.wrapping_add(c).wrapping_sub(1 << 26);
+
+        let mask = (g4 >> 63).wrapping_sub(1); // all-1s if g4 >= 0, else 0
+        h0 = (h0 & !mask) | (g0 & mask);
+        h1 = (h1 & !mask) | (g1 & mask);
+        h2 = (h2 & !mask) | (g2 & mask);
+        h3 = (h3 & !mask) | (g3 & mask);
+        h4 = (h4 & !mask) | (g4 & mask);
+
+        // Reassemble 128-bit integer mod 2^128 and add pad.
+        let mut f0 = ((h0) | (h1 << 26)) as u32 as u64;
+        let mut f1 = ((h1 >> 6) | (h2 << 20)) as u32 as u64;
+        let mut f2 = ((h2 >> 12) | (h3 << 14)) as u32 as u64;
+        let mut f3 = ((h3 >> 18) | (h4 << 8)) as u32 as u64;
+
+        f0 += self.pad[0] as u64;
+        f1 += self.pad[1] as u64 + (f0 >> 32);
+        f2 += self.pad[2] as u64 + (f1 >> 32);
+        f3 += self.pad[3] as u64 + (f2 >> 32);
+
+        let mut tag = [0u8; 16];
+        tag[0..4].copy_from_slice(&(f0 as u32).to_le_bytes());
+        tag[4..8].copy_from_slice(&(f1 as u32).to_le_bytes());
+        tag[8..12].copy_from_slice(&(f2 as u32).to_le_bytes());
+        tag[12..16].copy_from_slice(&(f3 as u32).to_le_bytes());
+        tag
+    }
+}
+
+impl Drop for Poly1305 {
+    fn drop(&mut self) {
+        for w in self.r.iter_mut() {
+            unsafe { core::ptr::write_volatile(w, 0) };
+        }
+        for w in self.s.iter_mut() {
+            unsafe { core::ptr::write_volatile(w, 0) };
+        }
+        for w in self.h.iter_mut() {
+            unsafe { core::ptr::write_volatile(w, 0) };
+        }
+        for w in self.pad.iter_mut() {
+            unsafe { core::ptr::write_volatile(w, 0) };
+        }
+        explicit_bzero(&mut self.buf);
+    }
+}
+
+fn poly1305_aead_tag(otk: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+    let mut mac = Poly1305::new(otk);
+    mac.update(aad);
+    mac.pad16();
+    mac.update(ciphertext);
+    mac.pad16();
+    mac.update(&(aad.len() as u64).to_le_bytes());
+    mac.update(&(ciphertext.len() as u64).to_le_bytes());
+    mac.finalize()
+}
+
+fn derive_poly1305_otk(key: &[u8; 32], nonce: &[u8; 12]) -> [u8; 32] {
+    let mut state = [0u32; 16];
+    state[0] = ChaCha20Rng::CONSTANTS[0];
+    state[1] = ChaCha20Rng::CONSTANTS[1];
+    state[2] = ChaCha20Rng::CONSTANTS[2];
+    state[3] = ChaCha20Rng::CONSTANTS[3];
+    for i in 0..8 {
+        state[4 + i] =
+            u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
+    }
+    state[12] = 0; // RFC 8439 §2.6: block counter 0 generates the Poly1305 OTK.
+    for i in 0..3 {
+        state[13 + i] = u32::from_le_bytes([
+            nonce[i * 4],
+            nonce[i * 4 + 1],
+            nonce[i * 4 + 2],
+            nonce[i * 4 + 3],
+        ]);
+    }
+    let mut block_words = ChaCha20Rng::chacha20_block(&state);
+    let mut block_bytes = [0u8; 64];
+    ChaCha20Rng::write_words_to_bytes(&block_words, &mut block_bytes);
+    let mut otk = [0u8; 32];
+    otk.copy_from_slice(&block_bytes[..32]);
+    for w in state.iter_mut() {
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    for w in block_words.iter_mut() {
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    explicit_bzero(&mut block_bytes);
+    otk
+}
+
+/// RFC 8439 §2.8 ChaCha20-Poly1305 authenticated encryption in-place.
+///
+/// Enforces the FIPS boundary identically to [`chacha20_xor_keystream`] (fails
+/// closed when FIPS is `Enabled` or `Failed`), encrypts `buf` starting at
+/// ChaCha20 block counter 1, computes the 16-byte Poly1305 tag over `aad` and
+/// ciphertext using block counter 0's one-time key, and scrubs all key material.
+pub fn chacha20_poly1305_seal(
+    mut key: [u8; 32],
+    nonce: [u8; 12],
+    aad: &[u8],
+    buf: &mut [u8],
+) -> Result<[u8; 16], RngError> {
+    let _non_fips = match crate::fips::begin_non_fips_operation() {
+        Ok(guard) => guard,
+        Err(FipsState::Enabled | FipsState::Failed | FipsState::Disabled) => {
+            explicit_bzero(&mut key);
+            return Err(RngError::FipsBlocked);
+        }
+    };
+
+    let mut otk = derive_poly1305_otk(&key, &nonce);
+    let res = chacha20_xor_keystream_inner(&key, nonce, buf);
+    explicit_bzero(&mut key);
+    if let Err(err) = res {
+        explicit_bzero(&mut otk);
+        return Err(err);
+    }
+
+    let tag = poly1305_aead_tag(&otk, aad, buf);
+    explicit_bzero(&mut otk);
+    Ok(tag)
+}
+
+/// RFC 8439 §2.8 ChaCha20-Poly1305 authenticated decryption in-place.
+///
+/// Verifies `expected_tag` in constant time before decrypting `buf`. Returns
+/// `Ok(false)` without modifying `buf` if authentication fails.
+pub fn chacha20_poly1305_open(
+    mut key: [u8; 32],
+    nonce: [u8; 12],
+    aad: &[u8],
+    buf: &mut [u8],
+    expected_tag: &[u8; 16],
+) -> Result<bool, RngError> {
+    let _non_fips = match crate::fips::begin_non_fips_operation() {
+        Ok(guard) => guard,
+        Err(FipsState::Enabled | FipsState::Failed | FipsState::Disabled) => {
+            explicit_bzero(&mut key);
+            return Err(RngError::FipsBlocked);
+        }
+    };
+
+    let mut otk = derive_poly1305_otk(&key, &nonce);
+    let computed = poly1305_aead_tag(&otk, aad, buf);
+    explicit_bzero(&mut otk);
+
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= computed[i] ^ expected_tag[i];
+    }
+    if diff != 0 {
+        explicit_bzero(&mut key);
+        return Ok(false);
+    }
+
+    let res = chacha20_xor_keystream_inner(&key, nonce, buf);
+    explicit_bzero(&mut key);
+    res?;
+    Ok(true)
 }
 
 // ============================================================================
@@ -2067,6 +2395,68 @@ mod tests {
 
         // Encrypting ciphertext again with the same key/nonce recovers plaintext.
         chacha20_xor_keystream(key, nonce, &mut buf).expect("ChaCha20 decryption must succeed");
+        assert_eq!(&buf, plaintext);
+    }
+
+    #[test]
+    fn rfc8439_chacha20_poly1305_seal_and_open_vector() {
+        // RFC 8439 Section 2.8.2 AEAD Test Vector.
+        let key: [u8; 32] = [
+            0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d,
+            0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b,
+            0x9c, 0x9d, 0x9e, 0x9f,
+        ];
+        let nonce: [u8; 12] = [
+            0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        ];
+        let aad: [u8; 12] = [
+            0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+        ];
+        let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let expected_ct: [u8; 114] = [
+            0xd3, 0x1a, 0x8d, 0x34, 0x64, 0x8e, 0x60, 0xdb, 0x7b, 0x86, 0xaf, 0xbc, 0x53, 0xef,
+            0x7e, 0xc2, 0xa4, 0xad, 0xed, 0x51, 0x29, 0x6e, 0x08, 0xfe, 0xa9, 0xe2, 0xb5, 0xa7,
+            0x36, 0xee, 0x62, 0xd6, 0x3d, 0xbe, 0xa4, 0x5e, 0x8c, 0xa9, 0x67, 0x12, 0x82, 0xfa,
+            0xfb, 0x69, 0xda, 0x92, 0x72, 0x8b, 0x1a, 0x71, 0xde, 0x0a, 0x9e, 0x06, 0x0b, 0x29,
+            0x05, 0xd6, 0xa5, 0xb6, 0x7e, 0xcd, 0x3b, 0x36, 0x92, 0xdd, 0xbd, 0x7f, 0x2d, 0x77,
+            0x8b, 0x8c, 0x98, 0x03, 0xae, 0xe3, 0x28, 0x09, 0x1b, 0x58, 0xfa, 0xb3, 0x24, 0xe4,
+            0xfa, 0xd6, 0x75, 0x94, 0x55, 0x85, 0x80, 0x8b, 0x48, 0x31, 0xd7, 0xbc, 0x3f, 0xf4,
+            0xde, 0xf0, 0x8e, 0x4b, 0x7a, 0x9d, 0xe5, 0x76, 0xd2, 0x65, 0x86, 0xce, 0xc6, 0x4b,
+            0x61, 0x16,
+        ];
+        let expected_tag: [u8; 16] = [
+            0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60,
+            0x06, 0x91,
+        ];
+
+        let mut buf = *plaintext;
+        let tag = chacha20_poly1305_seal(key, nonce, &aad, &mut buf).expect("AEAD seal must pass");
+        assert_eq!(buf, expected_ct);
+        assert_eq!(tag, expected_tag);
+
+        // Tampered ciphertext must fail authentication without modifying buffer.
+        let mut tampered = buf;
+        tampered[17] ^= 0x01;
+        let snapshot = tampered;
+        assert_eq!(
+            chacha20_poly1305_open(key, nonce, &aad, &mut tampered, &tag),
+            Ok(false)
+        );
+        assert_eq!(tampered, snapshot);
+
+        // Tampered AAD must fail authentication.
+        let mut bad_aad = aad;
+        bad_aad[0] ^= 0x80;
+        assert_eq!(
+            chacha20_poly1305_open(key, nonce, &bad_aad, &mut buf, &tag),
+            Ok(false)
+        );
+
+        // Valid open recovers exact plaintext.
+        assert_eq!(
+            chacha20_poly1305_open(key, nonce, &aad, &mut buf, &tag),
+            Ok(true)
+        );
         assert_eq!(&buf, plaintext);
     }
 

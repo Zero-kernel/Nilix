@@ -1151,6 +1151,7 @@ version = "0.1.0"
 dependencies = [
  "compliance",
  "cpu_local",
+ "crypto",
  "drivers",
  "klog",
  "security",
