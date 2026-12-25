@@ -15106,7 +15106,7 @@ impl SocketTable {
                         111 // ECONNREFUSED
                     } else if old_state == TcpState::Established
                         || (old_state == TcpState::SynReceived
-                            && (tcp_state.control.active_open_pending
+                            && (!tcp_state.control.passive_open
                                 || (was_early_tfo && was_detached_tfo)))
                     {
                         104 // ECONNRESET
@@ -18073,13 +18073,19 @@ impl SocketTable {
 
                 // Check if our FIN was ACKed
                 if seq_ge(header.ack_num, tcp_state.control.snd_nxt) {
+                    if tcp_state.cleanup_in_progress {
+                        drop(guard);
+                        return None;
+                    }
                     // LAST_ACK + ACK of FIN → CLOSED
-                    // FIN ACKed - clear retransmission timer
+                    // FIN ACKed - clear retransmission timer and claim exclusive cleanup.
                     tcp_state.control.fin_sent_time = 0;
                     tcp_state.control.reset_fin_retries();
                     tcp_state.control.state = TcpState::Closed;
+                    tcp_state.cleanup_in_progress = true;
+                    let expected_waiters = tcp_state.state_waiters.clone();
                     drop(guard);
-                    self.cleanup_tcp_connection(&sock);
+                    self.cleanup_tcp_connection_if_matching(&sock, &expected_waiters);
                     return None;
                 }
 
@@ -18267,14 +18273,20 @@ impl SocketTable {
                     || seq_in_window(header.seq_num, tcp_state.control.rcv_nxt, recv_wnd);
 
                 if !ack_valid || !seq_ok {
+                    if tcp_state.cleanup_in_progress {
+                        drop(guard);
+                        return None;
+                    }
                     // Invalid ACK - abort handshake, send RST
                     tcp_state.control.state = TcpState::Closed;
+                    tcp_state.cleanup_in_progress = true;
+                    let expected_waiters = tcp_state.state_waiters.clone();
                     drop(guard);
 
                     // Mark socket closed before cleanup to ensure
                     // it's removed from sockets map (cleanup checks is_closed())
                     sock.mark_closed();
-                    self.cleanup_tcp_connection(&sock);
+                    self.cleanup_tcp_connection_if_matching(&sock, &expected_waiters);
                     return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
                 }
 
@@ -23086,9 +23098,25 @@ impl SocketTable {
         match sock.tcp_state() {
             Some(TcpState::Established) => Ok(()),
             _ => {
-                self.remove_v6_tcp_conn_exact_owner(ckey, sock);
-                *sock.tcp.lock() = None;
-                {
+                // Respect exclusive cleanup ownership: if RX RST or a timer
+                // sweep already completed or claimed teardown of this TCB,
+                // leave bindings/TCB/metadata to that owner so a concurrent
+                // reconnect cannot race stale cleanup.
+                let owns_rollback = {
+                    let mut tcp_guard = sock.tcp.lock();
+                    match tcp_guard.as_mut() {
+                        None => false,
+                        Some(ts) if ts.cleanup_in_progress => false,
+                        Some(ts) => {
+                            ts.control.state = TcpState::Closed;
+                            ts.cleanup_in_progress = true;
+                            true
+                        }
+                    }
+                };
+                if owns_rollback {
+                    self.remove_v6_tcp_conn_exact_owner(ckey, sock);
+                    *sock.tcp.lock() = None;
                     let mut meta = sock.meta.lock();
                     meta.local_ip6 = prev_local_ip6;
                     meta.remote_ip6 = None;
