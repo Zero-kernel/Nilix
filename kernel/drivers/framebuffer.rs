@@ -2192,4 +2192,75 @@ mod tests {
         writer.write_string("OK");
         assert!(vram.contains(&ANSI_PALETTE[FG_INDEX as usize]));
     }
+
+    #[test]
+    fn ansi_clear_burst_coalesces_128_resets_to_single_vram_flush() {
+        use core::fmt::Write;
+
+        // 8 columns x 4 rows => 64 x 64 pixels (RGB).
+        let width = 64u32;
+        let height = 64u32;
+        let stride = width;
+        let mut vram = vec![0u32; (stride * height) as usize];
+
+        let mut writer = Box::new(FramebufferWriter::new());
+        writer.fb_base = vram.as_mut_ptr() as u64;
+        writer.width = width;
+        writer.height = height;
+        writer.stride = stride * 4;
+        writer.pixel_format = PixelFormat::Rgb;
+        writer.max_col = (width as usize) / CHAR_WIDTH;
+        writer.max_row = (height as usize) / CHAR_HEIGHT;
+        writer.fb_size = vram.len() * 4;
+        writer.initialized = true;
+        writer.last_flush_tsc = 1_000;
+
+        // Seed initial visible content across a scroll and flush it to VRAM.
+        writer.write_string("INIT\nLINE2\nLINE3\nLINE4\nLINE5");
+        assert!(writer.redraw_pending);
+        writer.flush_dirty_vram(1_000 + SCROLL_FLUSH_MIN_TSC);
+        assert!(!writer.redraw_pending);
+        let snapshot_before_burst = vram.clone();
+
+        // Feed 128 `ESC c` full-reset sequences via `write!` while staying
+        // inside a single rate-limit window: every clear must coalesce in RAM
+        // with zero intermediate VRAM writes.
+        let mut flushes = 0usize;
+        let base_tsc = writer.last_flush_tsc;
+        for step in 0..128usize {
+            let _ = write!(&mut *writer, "\x1bc");
+            let now = base_tsc + (step as u64);
+            if writer.redraw_pending && flush_interval_elapsed(now, writer.last_flush_tsc) {
+                writer.flush_dirty_vram(now);
+                flushes += 1;
+            }
+            assert_eq!(
+                vram, snapshot_before_burst,
+                "ESC c burst step {step} must not repaint VRAM before flush interval elapses"
+            );
+        }
+        assert_eq!(flushes, 0);
+        assert!(writer.redraw_pending);
+
+        // Apply deferred SGR colors after the 128 clears and flush once after
+        // the rate-limit interval elapses.
+        let _ = write!(&mut *writer, "\x1b[44m\x1b[2J\x1b[33mZ\x1b[0m!");
+        assert_eq!(vram, snapshot_before_burst);
+        let flush_tsc = base_tsc + SCROLL_FLUSH_MIN_TSC;
+        assert!(flush_interval_elapsed(flush_tsc, writer.last_flush_tsc));
+        writer.flush_dirty_vram(flush_tsc);
+        flushes += 1;
+
+        assert_eq!(
+            flushes, 1,
+            "128 ESC c sequences must coalesce into one flush"
+        );
+        assert!(!writer.redraw_pending);
+        assert_eq!(writer.blank_rows & ((1u128 << writer.max_row) - 1), 0);
+        assert_eq!(&writer.presented[0][..3], b"Z! ");
+        assert_eq!(writer.presented_styles[0][0], (4 << 4) | 3);
+        assert_eq!(writer.presented_styles[0][1], DEFAULT_STYLE);
+        assert!(vram.contains(&ANSI_PALETTE[3]));
+        assert!(vram.contains(&ANSI_PALETTE[4]));
+    }
 }
