@@ -184,6 +184,21 @@ fn bloom_positive_zero_resident_owner_respects_per_call_scan_budget() {
         out.scanned
     );
 
+    // Admission reclaim (`charge_owner_or_reclaim`) on a Bloom-positive owner
+    // with zero resident pages must terminate cleanly via bounded passes without
+    // evicting any foreign page.
+    let denied = find_or_create_page_in(
+        &cache,
+        0xE301,
+        0,
+        bloom_owner,
+        |_, _| false,
+        noop_uncharge,
+        || Some(0x31_0000),
+    );
+    assert!(denied.is_none());
+    assert_eq!(cache.owner_resident_pages(1), Some(2000));
+
     for (owner, kind) in spilled {
         cache.owner_lru.on_remove(owner, kind);
     }

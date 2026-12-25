@@ -4500,25 +4500,26 @@ impl GlobalPageCache {
                 }
             }
             // If repeated concurrent cursor invalidations prevented the bounded
-            // passes from completing a full sweep for a non-Bloom owner, run one
-            // direct owner sweep before declaring Denial so a continuously
-            // reclaimable page is never falsely rejected. Bloom-positive owners
-            // use stack-local cursors immune to cursor invalidation and must
-            // never bypass `OWNER_SHRINK_SCAN_BUDGET`.
+            // passes from completing a full sweep, run a bounded sweep using a
+            // call-local cursor (immune to concurrent cursor invalidation) so
+            // every single scan stays within `OWNER_SHRINK_SCAN_BUDGET` (never
+            // running an uncapped sweep even on Bloom false positives).
             if reclaimed == 0 && !last_exhausted && !saw_bloom_fallback {
-                let ids = [owner_cgroup_id];
-                let fallback = self.shrink_matching_with_cursors(
-                    1,
-                    None,
-                    Some(&ids),
-                    false,
-                    true,
-                    false,
-                    true,
-                    None,
-                    None,
-                );
-                reclaimed = fallback.reclaimed;
+                let mut fallback_cursors = OwnerLruCursors::reset();
+                for _ in 0..max_scan_passes {
+                    let fallback = self.shrink_owner_with_local_cursors(
+                        owner_cgroup_id,
+                        1,
+                        &mut fallback_cursors,
+                    );
+                    reclaimed = fallback.reclaimed;
+                    if reclaimed > 0 || fallback.exhausted {
+                        break;
+                    }
+                    if let Some(page) = self.find_get_page(inode_id, index) {
+                        return CgroupChargeOutcome::Existing(page);
+                    }
+                }
             }
             if reclaimed == 0 {
                 let (in_flight_after, epoch_after) = self.isolated_flight_snapshot();
