@@ -5126,6 +5126,126 @@ mod tests {
             "closed ns2 listener must be actively removed from VSOCK_LISTENERS"
         );
     }
+
+    #[test]
+    fn vsock_per_uid_socket_and_payload_budgets_isolate_tenants() {
+        struct CurrentOwnerGuard;
+        impl Drop for CurrentOwnerGuard {
+            fn drop(&mut self) {
+                mm::heap_admission::set_current_owner(None);
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let ns = cap::NamespaceId::new(44920);
+        let owner_a =
+            mm::heap_admission::HeapOwner::try_new_for_uid(44920).expect("vsock tenant A owner");
+        let owner_b =
+            mm::heap_admission::HeapOwner::try_new_for_uid(44921).expect("vsock tenant B owner");
+
+        let _owner_guard = CurrentOwnerGuard;
+        mm::heap_admission::set_current_owner(Some(Arc::clone(&owner_a)));
+
+        let ep_a = VsockEndpoint::try_new(ns, VsockSocketState::new()).expect("tenant A endpoint");
+        let ep_bytes = owner_a.snapshot().used_bytes;
+        assert!(ep_bytes > 0, "VsockEndpoint must charge SocketObject");
+
+        // Attach a connected stream to ep_a and seed an initial 4-byte payload.
+        let mut conn_a = VsockConnection::new(3, 100, 2, 200);
+        let mut hdr_a = conn_a.build_connect_request();
+        conn_a.state = VsockConnState::Connected;
+        hdr_a.op = VIRTIO_VSOCK_OP_RW;
+        hdr_a.len = 4;
+        ep_a.state.lock().conn = Some(conn_a);
+        ep_a.state
+            .lock()
+            .receive(&ep_a.object_charge, &hdr_a, b"seed")
+            .expect("initial rx payload");
+        let used_with_seed = owner_a.snapshot().used_bytes;
+        assert!(
+            used_with_seed > ep_bytes,
+            "RX backing must charge SocketPayload to tenant A"
+        );
+
+        // Saturate tenant A's remaining per-owner non-exec budget using disjoint
+        // classes so global SocketObject/SocketPayload budgets remain untouched
+        // for tenant B and any parallel test threads.
+        let remaining =
+            mm::heap_admission::runtime_owner_non_exec_bytes().saturating_sub(used_with_seed);
+        let p_part = (remaining / 2).min(256 * 1024);
+        let r_part = (remaining - p_part) / 2;
+        let c_part = remaining - p_part - r_part;
+        let f_pipe = mm::heap_admission::try_reserve_owned(
+            HeapClass::Pipe,
+            p_part,
+            Some(Arc::clone(&owner_a)),
+        )
+        .expect("pipe filler");
+        let f_ram = mm::heap_admission::try_reserve_owned(
+            HeapClass::RamFs,
+            r_part,
+            Some(Arc::clone(&owner_a)),
+        )
+        .expect("ramfs filler");
+        let f_cov = mm::heap_admission::try_reserve_owned(
+            HeapClass::Coverage,
+            c_part,
+            Some(Arc::clone(&owner_a)),
+        )
+        .expect("coverage filler");
+
+        // 1. Exhausted tenant A cannot allocate another VsockEndpoint or accept child.
+        assert_eq!(
+            VsockEndpoint::try_new(ns, VsockSocketState::new()).err(),
+            Some(SyscallError::ENOMEM)
+        );
+        assert_eq!(
+            VsockEndpoint::accepted(&ep_a, VsockSocketState::new()).err(),
+            Some(SyscallError::ENOMEM)
+        );
+
+        // 2. Exhausted tenant A fails RX growth with NoMem while keeping already-queued bytes intact.
+        let grow_buf = alloc::vec![0x5au8; 8192];
+        let mut grow_hdr = hdr_a;
+        grow_hdr.len = grow_buf.len() as u32;
+        assert_eq!(
+            ep_a.state
+                .lock()
+                .receive(&ep_a.object_charge, &grow_hdr, &grow_buf),
+            Err(VsockRxError::NoMem)
+        );
+        let mut peek = [0u8; 4];
+        assert_eq!(
+            ep_a.state.lock().conn.as_ref().unwrap().peek_rx(&mut peek),
+            4
+        );
+        assert_eq!(&peek, b"seed");
+
+        // 3. Tenant B (separate UID) can still allocate endpoints, accept children,
+        //    and receive payloads while tenant A is exhausted.
+        mm::heap_admission::set_current_owner(Some(Arc::clone(&owner_b)));
+        let ep_b = VsockEndpoint::try_new(ns, VsockSocketState::new()).expect("tenant B endpoint");
+        let child_b =
+            VsockEndpoint::accepted(&ep_b, VsockSocketState::new()).expect("tenant B accepted");
+        let mut conn_b = VsockConnection::new(3, 101, 2, 201);
+        let mut hdr_b = conn_b.build_connect_request();
+        conn_b.state = VsockConnState::Connected;
+        hdr_b.op = VIRTIO_VSOCK_OP_RW;
+        hdr_b.len = 5;
+        child_b.state.lock().conn = Some(conn_b);
+        child_b
+            .state
+            .lock()
+            .receive(&child_b.object_charge, &hdr_b, b"hello")
+            .expect("tenant B rx must succeed");
+        assert!(owner_b.snapshot().used_bytes > 0);
+
+        // 4. Dropping all endpoints and fillers returns both tenants' usage to exact zero.
+        drop((child_b, ep_b));
+        assert!(owner_b.is_empty());
+        drop((f_pipe, f_ram, f_cov, ep_a));
+        assert!(owner_a.is_empty());
+    }
 }
 
 #[cfg(test)]
