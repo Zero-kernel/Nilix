@@ -2031,7 +2031,7 @@ fn vfs_readdir_callback(
     };
 
     loop {
-        match inode.readdir(offset) {
+        match inode.readdir_for_caller(offset, dir_caller) {
             Ok(Some((next, entry))) => {
                 let mut next_cycle = pending_cycle;
                 if let Some(ref mut c) = next_cycle {
@@ -2330,7 +2330,7 @@ fn vfs_readdir_legacy_callback(
     };
 
     loop {
-        match inode.readdir(offset) {
+        match inode.readdir_for_caller(offset, dir_caller) {
             Ok(Some((next, entry))) => {
                 let mut next_cycle = pending_cycle;
                 if let Some(ref mut c) = next_cycle {

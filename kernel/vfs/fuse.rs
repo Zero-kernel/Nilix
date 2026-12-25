@@ -171,20 +171,7 @@ fn map_fuse_errno(errno: i32) -> FsError {
 }
 
 fn current_caller_ids() -> (u32, u32, u32) {
-    let Some(pid) = current_pid() else {
-        // Kernel context (no active user process, e.g. early boot / kernel thread).
-        return (0, 0, 0);
-    };
-    // Never fall back to `(0, 0)` (host root) or `(65534, 65534)` for unmapped
-    // child user namespaces; use Linux `FUSE_INVALID_UID` / `FUSE_INVALID_GID`
-    // (`u32::MAX`).
-    if let Some((uid, gid)) = crate::context::active_operation_creds(pid) {
-        return (uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX), pid as u32);
-    }
-    let (uid, gid) = current_host_fsuid_fsgid_mapped()
-        .map(|(u, g)| (u.unwrap_or(u32::MAX), g.unwrap_or(u32::MAX)))
-        .unwrap_or((u32::MAX, u32::MAX));
-    (uid, gid, pid as u32)
+    crate::traits::current_dir_caller_ids()
 }
 
 fn file_type_from_mode(mode: u32) -> Result<FileType, FsError> {
@@ -1044,9 +1031,6 @@ fn validate_fuse_dirent_batch(
         if name_bytes.contains(&0) || name_bytes.contains(&b'/') {
             return Err(FsError::Io);
         }
-        if core::str::from_utf8(name_bytes).is_err() {
-            return Err(FsError::Io);
-        }
 
         let next = usize::try_from(next_off).map_err(|_| FsError::Io)?;
         if next == 0
@@ -1258,11 +1242,14 @@ impl FuseOpenDirInode {
             .unwrap_or(0)
     }
 
-    fn readdir_cached(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+    fn readdir_cached_as(
+        &self,
+        offset: usize,
+        caller: (u32, u32, u32),
+    ) -> Result<Option<(usize, DirEntry)>, FsError> {
         let fs = self.inode.fs.upgrade().ok_or(FsError::Io)?;
-        // Capture caller credentials once and thread that exact tuple through
-        // access checks, `FUSE_READDIR` RPC headers, and cache publication.
-        let caller = current_caller_ids();
+        // Thread the caller credentials tuple through access checks,
+        // `FUSE_READDIR` RPC headers, and cache publication.
         fs.check_caller_access(caller.0)?;
         if fs.channel.is_aborted() {
             let old = self.dir_cache.lock().reset();
@@ -1413,7 +1400,15 @@ impl Inode for FuseOpenDirInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        self.readdir_cached(offset)
+        self.readdir_cached_as(offset, current_caller_ids())
+    }
+
+    fn readdir_for_caller(
+        &self,
+        offset: usize,
+        caller: (u32, u32, u32),
+    ) -> Result<Option<(usize, DirEntry)>, FsError> {
+        self.readdir_cached_as(offset, caller)
     }
 
     fn persistent_inode(&self) -> Option<Arc<dyn Inode>> {

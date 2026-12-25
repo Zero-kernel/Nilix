@@ -74,15 +74,21 @@ impl DirReadCycleState {
 }
 
 /// Capture the current caller's `(host_fsuid, host_fsgid, pid)` tuple for
-/// credential-aware directory cycle tracking.
+/// credential-aware directory cache lookup, FUSE/VirtIO-FS RPC headers, and
+/// cycle tracking. Never maps unmapped user-namespace IDs to root or nobody;
+/// uses Linux `FUSE_INVALID_UID` / `FUSE_INVALID_GID` (`u32::MAX`).
 #[inline]
 pub(crate) fn current_dir_caller_ids() -> (u32, u32, u32) {
     let Some(pid) = kernel_core::process::current_pid() else {
         return (0, 0, 0);
     };
-    let (uid, gid) =
-        kernel_core::process::current_host_fsuid_fsgid_mapped().unwrap_or((None, None));
-    (uid.unwrap_or(65534), gid.unwrap_or(65534), pid as u32)
+    if let Some((uid, gid)) = crate::context::active_operation_creds(pid) {
+        return (uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX), pid as u32);
+    }
+    let (uid, gid) = kernel_core::process::current_host_fsuid_fsgid_mapped()
+        .map(|(u, g)| (u.unwrap_or(u32::MAX), g.unwrap_or(u32::MAX)))
+        .unwrap_or((u32::MAX, u32::MAX));
+    (uid, gid, pid as u32)
 }
 
 /// O(1)-space Brent cycle detector for opaque (possibly non-monotonic)
@@ -805,6 +811,18 @@ pub trait Inode: Send + Sync {
     /// caches (e.g. FUSE / VirtIO-FS) to discard stale cached entries and reset
     /// committed cross-call cycle state.
     fn on_dir_seek(&self) {}
+
+    /// Read one directory entry using an already-captured caller credential
+    /// tuple `(uid, gid, pid)` so `getdents`/`getdents64` cycle tracking,
+    /// per-open cache lookups, and FUSE/VirtIO-FS RPCs observe identical
+    /// caller identity.
+    fn readdir_for_caller(
+        &self,
+        offset: usize,
+        _caller: (u32, u32, u32),
+    ) -> Result<Option<(usize, DirEntry)>, FsError> {
+        self.readdir(offset)
+    }
 
     /// Snapshot the committed cross-call directory cycle detector state for
     /// open directory handles with opaque backend cookies (`FUSE` / `VirtIO-FS`).

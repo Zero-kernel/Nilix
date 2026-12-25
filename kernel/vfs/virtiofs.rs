@@ -49,19 +49,7 @@ const VIRTIOFS_MAX_WRITE_CHUNK: usize = VIRTIOFS_MAX_FRAME_BYTES - 80;
 
 #[inline]
 fn caller_fuse_creds() -> (u32, u32, u32) {
-    let Some(pid) = kernel_core::current_pid() else {
-        // Kernel context (no active user process).
-        return (0, 0, 0);
-    };
-    // Never impersonate host root `(0, 0)` or `nobody` `(65534, 65534)` for
-    // unmapped child user namespaces; send Linux `FUSE_INVALID_UID` (`u32::MAX`).
-    if let Some((uid, gid)) = crate::context::active_operation_creds(pid) {
-        return (uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX), pid as u32);
-    }
-    let (uid, gid) = kernel_core::process::current_host_fsuid_fsgid_mapped()
-        .map(|(u, g)| (u.unwrap_or(u32::MAX), g.unwrap_or(u32::MAX)))
-        .unwrap_or((u32::MAX, u32::MAX));
-    (uid, gid, pid as u32)
+    crate::traits::current_dir_caller_ids()
 }
 
 #[inline]
@@ -368,14 +356,14 @@ struct ValidatedVirtioBatch {
     first_name_end: usize,
 }
 
-/// Validate every `struct fuse_dirent` record in a VirtIO-FS `FUSE_READDIR`
-/// reply with zero heap allocations, rejecting names containing `'/'`, NUL,
-/// > 255 bytes, and (when `require_utf8` is true) invalid UTF-8, while
-/// preserving any non-zero non-repeating opaque FUSE cookie.
-fn validate_virtiofs_dirent_batch_inner(
+/// Validate every `struct fuse_dirent` record structurally in a VirtIO-FS
+/// `FUSE_READDIR` reply with zero heap allocations, rejecting names containing
+/// `'/'`, NUL, or > 255 bytes and preserving any non-zero non-repeating opaque
+/// FUSE cookie. UTF-8 decoding is deferred to per-record consumption so a
+/// later unrepresentable sibling never invalidates an earlier valid prefix.
+fn validate_virtiofs_dirent_batch(
     start_offset: usize,
     resp: &[u8],
-    require_utf8: bool,
 ) -> Result<Option<ValidatedVirtioBatch>, FsError> {
     const FUSE_DIRENT_HDR: usize = 24;
     const MAX_NAME_LEN: usize = 255;
@@ -416,9 +404,6 @@ fn validate_virtiofs_dirent_batch_inner(
         if name_bytes.contains(&0) || name_bytes.contains(&b'/') {
             return Err(FsError::Io);
         }
-        if require_utf8 && core::str::from_utf8(name_bytes).is_err() {
-            return Err(FsError::Io);
-        }
         let next_off = usize::try_from(next_off_u64).map_err(|_| FsError::Io)?;
         if next_off == 0
             || next_off == start_offset
@@ -456,13 +441,6 @@ fn validate_virtiofs_dirent_batch_inner(
         first_name_start,
         first_name_end,
     }))
-}
-
-fn validate_virtiofs_dirent_batch(
-    start_offset: usize,
-    resp: &[u8],
-) -> Result<Option<ValidatedVirtioBatch>, FsError> {
-    validate_virtiofs_dirent_batch_inner(start_offset, resp, true)
 }
 
 fn decode_validated_virtiofs_dirent_at(
@@ -1107,92 +1085,12 @@ impl VirtioFsOpenDirInode {
     fn fh(&self) -> u64 {
         self.open_state.lock().map_or(0, |(fh, _)| fh)
     }
-}
 
-impl Drop for VirtioFsOpenDirInode {
-    fn drop(&mut self) {
-        if let Some((fh, open_flags)) = self.open_state.lock().take() {
-            self.node.core.fuse_release_with_opcode(
-                FUSE_RELEASEDIR,
-                self.node.nodeid,
-                fh,
-                open_flags,
-            );
-        }
-    }
-}
-
-impl Inode for VirtioFsOpenDirInode {
-    fn ino(&self) -> u64 {
-        self.node.nodeid
-    }
-
-    fn fs_id(&self) -> u64 {
-        self.node.fs_id
-    }
-
-    fn is_dir(&self) -> bool {
-        true
-    }
-
-    fn is_file(&self) -> bool {
-        false
-    }
-
-    fn is_symlink(&self) -> bool {
-        false
-    }
-
-    fn stat(&self) -> Result<Stat, FsError> {
-        self.node.stat_with_fh(Some(self.fh()))
-    }
-
-    fn open(
-        self: Arc<Self>,
-        flags: OpenFlags,
-        prepared: PreparedFileHandle,
-    ) -> Result<FileDescriptor, FsError> {
-        if flags.is_path() {
-            let inode: Arc<dyn Inode> = Arc::clone(&self.persistent) as Arc<dyn Inode>;
-            return Ok(prepared.finalize(inode, flags, false));
-        }
-        open_virtiofs_node(
-            &self.node,
-            Some(Arc::clone(&self.persistent)),
-            flags,
-            prepared,
-        )
-    }
-
-    fn flush_buffered(&self) -> Result<(), FsError> {
-        self.node
-            .core
-            .fuse_fsync_with_opcode(FUSE_FSYNCDIR, self.node.nodeid, self.fh())
-    }
-
-    fn persistent_inode(&self) -> Option<Arc<dyn Inode>> {
-        Some(Arc::clone(&self.persistent) as Arc<dyn Inode>)
-    }
-
-    fn has_dir_read_cache(&self) -> bool {
-        true
-    }
-
-    fn on_dir_seek(&self) {
-        let old = self.dir_cache.lock().reset();
-        drop(old);
-    }
-
-    fn snapshot_dir_cycle(&self) -> Option<DirReadCycleState> {
-        Some(self.dir_cache.lock().cycle_state)
-    }
-
-    fn commit_dir_cycle(&self, state: DirReadCycleState) {
-        self.dir_cache.lock().cycle_state = state;
-    }
-
-    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        let caller = caller_fuse_creds();
+    fn readdir_as(
+        &self,
+        offset: usize,
+        caller: (u32, u32, u32),
+    ) -> Result<Option<(usize, DirEntry)>, FsError> {
         let (start_gen, hit, displaced) = {
             let mut cache = self.dir_cache.lock();
             if offset == 0 {
@@ -1288,6 +1186,101 @@ impl Inode for VirtioFsOpenDirInode {
                 file_type: validated.first_type,
             },
         )))
+    }
+}
+
+impl Drop for VirtioFsOpenDirInode {
+    fn drop(&mut self) {
+        if let Some((fh, open_flags)) = self.open_state.lock().take() {
+            self.node.core.fuse_release_with_opcode(
+                FUSE_RELEASEDIR,
+                self.node.nodeid,
+                fh,
+                open_flags,
+            );
+        }
+    }
+}
+
+impl Inode for VirtioFsOpenDirInode {
+    fn ino(&self) -> u64 {
+        self.node.nodeid
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.node.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn is_file(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        false
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        self.node.stat_with_fh(Some(self.fh()))
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = Arc::clone(&self.persistent) as Arc<dyn Inode>;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        open_virtiofs_node(
+            &self.node,
+            Some(Arc::clone(&self.persistent)),
+            flags,
+            prepared,
+        )
+    }
+
+    fn flush_buffered(&self) -> Result<(), FsError> {
+        self.node
+            .core
+            .fuse_fsync_with_opcode(FUSE_FSYNCDIR, self.node.nodeid, self.fh())
+    }
+
+    fn persistent_inode(&self) -> Option<Arc<dyn Inode>> {
+        Some(Arc::clone(&self.persistent) as Arc<dyn Inode>)
+    }
+
+    fn has_dir_read_cache(&self) -> bool {
+        true
+    }
+
+    fn on_dir_seek(&self) {
+        let old = self.dir_cache.lock().reset();
+        drop(old);
+    }
+
+    fn snapshot_dir_cycle(&self) -> Option<DirReadCycleState> {
+        Some(self.dir_cache.lock().cycle_state)
+    }
+
+    fn commit_dir_cycle(&self, state: DirReadCycleState) {
+        self.dir_cache.lock().cycle_state = state;
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        self.readdir_as(offset, caller_fuse_creds())
+    }
+
+    fn readdir_for_caller(
+        &self,
+        offset: usize,
+        caller: (u32, u32, u32),
+    ) -> Result<Option<(usize, DirEntry)>, FsError> {
+        self.readdir_as(offset, caller)
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
@@ -1475,15 +1468,26 @@ impl VirtioFs {
         attr: FuseAttrDecoded,
     ) -> Result<Arc<VirtioFsNodeState>, FsError> {
         if nodeid == FUSE_ROOT_ID {
+            if !fuse_raw_mode_to_file_mode(attr.raw_mode).is_dir() {
+                return Err(FsError::Io);
+            }
             self.root.node.apply_attrs(attr);
             return Ok(self.root.node.clone());
         }
-        // Fast path: reuse an already-cached live node.
+        // Fast path: reuse an already-cached live node, verifying its
+        // established file type matches before updating cached attributes.
         {
             let mut nodes = self.core.nodes.lock();
             nodes.retain(|(_, w)| w.strong_count() > 0);
             if let Some((_, existing)) = nodes.iter().find(|(id, _)| *id == nodeid) {
                 if let Some(node) = existing.upgrade() {
+                    if (node.mode_raw.load(Ordering::Acquire) & 0o170000)
+                        != (attr.raw_mode & 0o170000)
+                    {
+                        drop(nodes);
+                        self.core.send_forget(nodeid, 1);
+                        return Err(FsError::Io);
+                    }
                     node.apply_attrs(attr);
                     let _ = node
                         .nlookup
@@ -1527,6 +1531,13 @@ impl VirtioFs {
         nodes.retain(|(_, w)| w.strong_count() > 0);
         if let Some((_, existing)) = nodes.iter().find(|(id, _)| *id == nodeid) {
             if let Some(node) = existing.upgrade() {
+                if (node.mode_raw.load(Ordering::Acquire) & 0o170000) != (attr.raw_mode & 0o170000)
+                {
+                    drop(nodes);
+                    drop(candidate); // in_cache == false && nlookup == 0 -> clean no-op drop
+                    self.core.send_forget(nodeid, 1);
+                    return Err(FsError::Io);
+                }
                 node.apply_attrs(attr);
                 let _ = node
                     .nlookup
@@ -1643,8 +1654,7 @@ impl FileSystem for VirtioFs {
                 if resp.is_empty() {
                     break;
                 }
-                let Some(validated) = validate_virtiofs_dirent_batch_inner(offset, &resp, false)?
-                else {
+                let Some(validated) = validate_virtiofs_dirent_batch(offset, &resp)? else {
                     break;
                 };
                 let buf = &resp[..validated.valid_bytes];
@@ -1743,19 +1753,19 @@ impl FileSystem for VirtioFs {
         if nodeid == 0 {
             return Err(FsError::NotFound);
         }
+        let attr_valid = u64::from_le_bytes(body[24..32].try_into().map_err(|_| FsError::Io)?);
+        let attr_valid_nsec = u32::from_le_bytes(body[36..40].try_into().map_err(|_| FsError::Io)?);
+        let attr = decode_fuse_attr_slice(&body[40..128], attr_valid, attr_valid_nsec)?;
         // Permit `FUSE_ROOT_ID` specifically for `".."` lookups from a direct
-        // child of the mount root, returning the existing root inode without
-        // overwriting its cached attributes; reject root aliasing on any other
-        // child name.
+        // child of the mount root when the reply confirms directory mode,
+        // returning the existing root inode without overwriting its cached
+        // attributes; reject root aliasing on any other child name or mode.
         if nodeid == FUSE_ROOT_ID {
-            if name == ".." {
+            if name == ".." && fuse_raw_mode_to_file_mode(attr.raw_mode).is_dir() {
                 return Ok(self.root.clone());
             }
             return Err(FsError::Io);
         }
-        let attr_valid = u64::from_le_bytes(body[24..32].try_into().map_err(|_| FsError::Io)?);
-        let attr_valid_nsec = u32::from_le_bytes(body[36..40].try_into().map_err(|_| FsError::Io)?);
-        let attr = decode_fuse_attr_slice(&body[40..128], attr_valid, attr_valid_nsec)?;
         let node = self.get_or_insert_node(nodeid, attr)?;
         let inode = alloc_virtiofs_arc_vfs(|charge| VirtioFsInode {
             node,
