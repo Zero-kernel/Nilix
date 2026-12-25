@@ -67,6 +67,7 @@ fn peer_rst_during_connect_tx_sets_skip_rst_and_blocks_delayed_response() {
     st.bound = true;
     st.remote_transport = true;
     st.connect_tx_in_flight = true;
+    st.connect_req_sent = true;
     st.conn = Some(conn);
 
     let ep = VsockEndpoint::try_new(ns, st).expect("create ep");

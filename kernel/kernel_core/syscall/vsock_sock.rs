@@ -313,29 +313,6 @@ fn vsock_so_error_to_syscall(err: i32) -> SyscallError {
 /// created post-reset handshakes from `VSOCK_PENDING_CONNECTS`.
 static VSOCK_TRANSPORT_GEN: AtomicU64 = AtomicU64::new(1);
 
-/// Monotonic host RX batch epoch advanced under `VIRTIO_VSOCK_HW` right after
-/// draining each RX batch. Any handshake submitted later under `VIRTIO_VSOCK_HW`
-/// records the post-drain epoch as `connect_min_rx_epoch` so earlier staged RX
-/// packets can never bleed into a replacement connection on the same tuple.
-static VSOCK_RX_EPOCH: AtomicU64 = AtomicU64::new(1);
-
-/// Return the current host RX batch epoch (sampled under `VIRTIO_VSOCK_HW`).
-#[inline]
-pub fn current_host_rx_epoch() -> u64 {
-    VSOCK_RX_EPOCH.load(Ordering::Acquire)
-}
-
-/// Advance the host RX batch epoch after draining an RX batch under
-/// `VIRTIO_VSOCK_HW`, returning the epoch tag assigned to the just-drained batch.
-#[inline]
-pub fn advance_host_rx_epoch() -> u64 {
-    VSOCK_RX_EPOCH
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |e| {
-            Some(e.saturating_add(1))
-        })
-        .unwrap_or(1)
-}
-
 /// Outermost TX/reset serialization gate (`VSOCK_TRANSPORT_TX_GATE` ->
 /// `VSOCK_BOUND_PORTS` -> `VSOCK_LISTENERS` -> `VSOCK_HOST_CONNS` ->
 /// `VSOCK_PENDING_CONNECTS` -> `VSOCK_PENDING_RSTS` -> `endpoint.state`).
@@ -1430,7 +1407,7 @@ pub fn reject_dropped_reset_request(hdr: &VirtioVsockHdr) {
 /// `RW`, `CREDIT_UPDATE`, `SHUTDOWN`, `RST`) to the matching local listener or
 /// endpoint and wake waiters.
 pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
-    deliver_host_vsock_packet_at_epoch(hdr, payload, current_host_rx_epoch());
+    deliver_host_vsock_packet_at_epoch(hdr, payload, u64::MAX);
 }
 
 /// Deliver an incoming VirtIO-vsock host transport packet tagged with the
@@ -1470,6 +1447,11 @@ pub fn deliver_host_vsock_packet_at_epoch(
 
     // Handle incoming host-initiated stream connections (`VIRTIO_VSOCK_OP_REQUEST`).
     if op == VIRTIO_VSOCK_OP_REQUEST {
+        // VirtIO-vsock §5.10.6: REQUEST is a control packet with zero payload.
+        if { hdr.len } != 0 || !payload.is_empty() {
+            send_host_rst(dst_cid, raw_src_cid, dst_port, src_port, packet_gen);
+            return;
+        }
         // Only match host-reachable listeners (explicitly excluding `VMADDR_CID_LOCAL`),
         // verifying `packet_gen` and `local_cid()` under `VSOCK_LISTENERS`
         // so a concurrent same-CID reset or CID migration cannot let a pre-reset
@@ -1565,9 +1547,22 @@ pub fn deliver_host_vsock_packet_at_epoch(
                 InboundReserve::TransportReset
             } else {
                 conns.retain(|(_, _, _, w)| w.strong_count() > 0);
-                let dup = conns
-                    .iter()
-                    .any(|(lp, pc, pp, _)| *lp == dst_port && *pc == src_cid && *pp == src_port);
+                // During guest CID migration, a pre-migration pinned connection
+                // using the superseded `local_cid != dst_cid` does not conflict
+                // with a fresh inbound REQUEST addressed to the new `dst_cid`.
+                let dup = conns.iter().any(|(lp, pc, pp, w)| {
+                    *lp == dst_port
+                        && *pc == src_cid
+                        && *pp == src_port
+                        && w.upgrade().is_some_and(|e| {
+                            e.transport_gen.load(Ordering::Acquire) == req_gen
+                                || e.state
+                                    .lock()
+                                    .conn
+                                    .as_ref()
+                                    .is_some_and(|c| c.local_cid == dst_cid)
+                        })
+                });
                 let rst_conflict = pending_rsts.has_tuple_conflict(dst_port, src_cid, src_port);
                 if dup || rst_conflict {
                     InboundReserve::Reject
@@ -1733,14 +1728,17 @@ pub fn deliver_host_vsock_packet_at_epoch(
     let target = {
         let mut conns = VSOCK_HOST_CONNS.lock();
         conns.retain(|(_, _, _, w)| w.strong_count() > 0);
-        conns
-            .iter()
-            .find(|(lp, pc, pp, _)| *lp == dst_port && *pc == src_cid && *pp == src_port)
-            .and_then(|(_, _, _, w)| w.upgrade())
-            .map(|ep| {
-                let attempt_gen = ep.connect_attempt_gen_atomic.load(Ordering::Acquire);
-                (ep, attempt_gen)
-            })
+        conns.iter().find_map(|(lp, pc, pp, w)| {
+            if *lp != dst_port || *pc != src_cid || *pp != src_port {
+                return None;
+            }
+            let ep = w.upgrade()?;
+            if ep.transport_gen.load(Ordering::Acquire) != packet_gen {
+                return None;
+            }
+            let attempt_gen = ep.connect_attempt_gen_atomic.load(Ordering::Acquire);
+            Some((ep, attempt_gen))
+        })
     };
     let Some((ep, target_attempt_gen)) = target else {
         return;
@@ -1754,7 +1752,9 @@ pub fn deliver_host_vsock_packet_at_epoch(
     let mut should_notify = true;
     let mut credit_reply: Option<VirtioVsockHdr> = None;
     {
-        let _connect_tx_guard = (op == VIRTIO_VSOCK_OP_RST || op == VIRTIO_VSOCK_OP_RESPONSE)
+        let _connect_tx_guard = (op == VIRTIO_VSOCK_OP_RST
+            || op == VIRTIO_VSOCK_OP_RESPONSE
+            || op == VIRTIO_VSOCK_OP_SHUTDOWN)
             .then(|| ep.connect_tx_lock.lock());
         let mut st = ep.state.lock();
         if packet_gen != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
@@ -1776,9 +1776,12 @@ pub fn deliver_host_vsock_packet_at_epoch(
             return;
         }
         // Ignore packets arriving for an endpoint that has already detached
-        // from the host transport or been closed; its tuple may already be
-        // reused by a replacement connection.
-        if !st.remote_transport || st.closed {
+        // from the host transport or been closed, or whose outgoing REQUEST
+        // has not yet been accepted onto hardware.
+        if !st.remote_transport
+            || st.closed
+            || (st.connect_tx_in_flight && !st.connect_req_sent && !st.connect_established)
+        {
             return;
         }
         let flags = { hdr.flags };
@@ -2911,7 +2914,7 @@ pub(super) fn sys_vsock_connect(
             st.connect_tx_in_flight = true;
             st.connect_req_sent = false;
             st.connect_established = false;
-            st.connect_min_rx_epoch = current_host_rx_epoch();
+            st.connect_min_rx_epoch = 0;
             st.connect_tx_deferred_teardown = false;
             st.connect_tx_skip_rst = false;
             st.connect_deferred_errno = 0;
