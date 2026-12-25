@@ -279,14 +279,14 @@ impl VsockConnection {
                 }
                 self.rx_queue.extend(payload.iter().copied());
                 self.peer_buf_alloc = hdr.buf_alloc;
-                if hdr.fwd_cnt.wrapping_sub(self.peer_fwd_cnt) < (u32::MAX / 2) {
+                if hdr.fwd_cnt.wrapping_sub(self.peer_fwd_cnt) <= (u32::MAX / 2) {
                     self.peer_fwd_cnt = hdr.fwd_cnt;
                 }
                 Ok(())
             }
             VIRTIO_VSOCK_OP_CREDIT_UPDATE | VIRTIO_VSOCK_OP_CREDIT_REQUEST => {
                 self.peer_buf_alloc = hdr.buf_alloc;
-                if hdr.fwd_cnt.wrapping_sub(self.peer_fwd_cnt) < (u32::MAX / 2) {
+                if hdr.fwd_cnt.wrapping_sub(self.peer_fwd_cnt) <= (u32::MAX / 2) {
                     self.peer_fwd_cnt = hdr.fwd_cnt;
                 }
                 Ok(())

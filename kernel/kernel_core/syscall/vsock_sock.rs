@@ -1192,8 +1192,19 @@ impl VsockEndpoint {
     }
 
     fn lsm_ctx(&self, cap: Option<cap::CapId>) -> lsm::NetCtx {
+        self.lsm_ctx_with_attempt(cap).0
+    }
+
+    /// Snapshot LSM peer metadata and `(transport_gen, connect_attempt_gen)`
+    /// atomically under the same `state` lock so send/recv authorization stays
+    /// pinned to the exact connection attempt that passed the LSM hook.
+    fn lsm_ctx_with_attempt(&self, cap: Option<cap::CapId>) -> (lsm::NetCtx, (u64, u64)) {
         let st = self.state.lock();
-        lsm::NetCtx {
+        let attempt = (
+            self.transport_gen.load(Ordering::Acquire),
+            st.connect_attempt_gen,
+        );
+        let ctx = lsm::NetCtx {
             socket_id: self.id,
             proto: AF_VSOCK,
             local: st.local_cid as u64,
@@ -1201,7 +1212,8 @@ impl VsockEndpoint {
             remote: st.peer_cid as u64,
             remote_port: st.peer_port as u16,
             cap,
-        }
+        };
+        (ctx, attempt)
     }
 }
 
@@ -1266,20 +1278,20 @@ fn send_host_rst(src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32, expec
         if VSOCK_TRANSPORT_GEN.load(Ordering::Acquire) != expected_gen {
             return;
         }
-        // If a current-generation host connection currently owns this tuple
-        // (or already holds a pinned teardown), never emit an unpinned
-        // rejection RST that could reset that connection. Pre-reset pinned
-        // endpoints (`transport_gen != expected_gen`) have stale reservations
-        // and must not suppress post-reset rejection RSTs.
+        // If a current-generation live host connection currently owns this
+        // tuple, never emit an unpinned rejection RST that could reset it.
+        // An endpoint already detached (`!st.remote_transport`) whose RST is
+        // still in flight/queued is already covered by `has_tuple_conflict`
+        // below; if its RST already left the wire while it is releasing its
+        // pin, allow rejecting a racing replacement REQUEST so the peer does
+        // not hang until timeout.
         let tuple_live = conns.iter().any(|(lp, pc, pp, w)| {
             *lp == src_port
                 && *pc == peer_cid_u32
                 && *pp == dst_port
                 && w.upgrade().is_some_and(|e| {
-                    e.transport_gen.load(Ordering::Acquire) == expected_gen && {
-                        let st = e.state.lock();
-                        st.remote_transport || st.connect_tx_in_flight
-                    }
+                    e.transport_gen.load(Ordering::Acquire) == expected_gen
+                        && e.state.lock().remote_transport
                 })
         });
         if tuple_live {
@@ -1547,7 +1559,8 @@ pub fn deliver_host_vsock_packet_at_epoch(
         // future teardown of the accepted flow always has a guaranteed RST slot.
         enum InboundReserve {
             Reserved,
-            Reject,
+            RejectSendRst,
+            RejectRstPending,
             TransportReset,
         }
         let reserved = {
@@ -1574,8 +1587,13 @@ pub fn deliver_host_vsock_packet_at_epoch(
                         })
                 });
                 let rst_conflict = pending_rsts.has_tuple_conflict(dst_port, src_cid, src_port);
-                if dup || rst_conflict {
-                    InboundReserve::Reject
+                if rst_conflict {
+                    // An RST for this exact tuple is already queued or actively
+                    // transmitting; do not emit a second RST that could outlive
+                    // it and kill a subsequent host retry.
+                    InboundReserve::RejectRstPending
+                } else if dup {
+                    InboundReserve::RejectSendRst
                 } else {
                     let mut lst = listener.state.lock();
                     let needed_additional = lst.reserved_backlog.saturating_add(1);
@@ -1603,18 +1621,18 @@ pub fn deliver_host_vsock_packet_at_epoch(
                             lst.reserved_backlog = needed_additional;
                             InboundReserve::Reserved
                         } else {
-                            InboundReserve::Reject
+                            InboundReserve::RejectSendRst
                         }
                     } else {
-                        InboundReserve::Reject
+                        InboundReserve::RejectSendRst
                     }
                 }
             }
         };
         match reserved {
             InboundReserve::Reserved => {}
-            InboundReserve::TransportReset => return,
-            InboundReserve::Reject => {
+            InboundReserve::TransportReset | InboundReserve::RejectRstPending => return,
+            InboundReserve::RejectSendRst => {
                 send_host_rst(dst_cid, src_cid as u64, dst_port, src_port, packet_gen);
                 return;
             }
@@ -3793,11 +3811,12 @@ fn vsock_send_inner(
     endpoint: &Arc<VsockEndpoint>,
     data: &[u8],
     nonblock: bool,
+    initial_attempt: Option<(u64, u64)>,
 ) -> Result<usize, SyscallError> {
     if data.is_empty() {
         return Ok(0);
     }
-    let mut pinned_attempt: Option<(u64, u64)> = None;
+    let mut pinned_attempt: Option<(u64, u64)> = initial_attempt;
     let (hdr, payload, peer_opt) = loop {
         let mut epoch = endpoint.wait_q.wake_epoch();
         let (attempt, credit_req) = {
@@ -4002,19 +4021,23 @@ fn vsock_recv_inner_with_commit(
     max_len: usize,
     nonblock: bool,
     peek: bool,
+    initial_attempt: Option<(u64, u64)>,
     commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
 ) -> Result<usize, SyscallError> {
     if max_len == 0 {
         return Ok(0);
     }
-    // Pin to the connection attempt that existed when `recv()` began BEFORE
-    // potentially parking behind another reader on `recv_lock_q`.
-    let pinned_attempt = {
-        let st = endpoint.state.lock();
-        Some((
-            endpoint.transport_gen.load(Ordering::Acquire),
-            st.connect_attempt_gen,
-        ))
+    // Pin to the connection attempt authorized by LSM (or the current attempt
+    // for direct unit-test callers) BEFORE potentially parking on `recv_lock_q`.
+    let pinned_attempt = match initial_attempt {
+        Some(a) => Some(a),
+        None => {
+            let st = endpoint.state.lock();
+            Some((
+                endpoint.transport_gen.load(Ordering::Acquire),
+                st.connect_attempt_gen,
+            ))
+        }
     };
     loop {
         // Acquire `recv_in_flight` ONLY while inspecting and copying available data;
@@ -4245,7 +4268,9 @@ pub(super) fn sys_vsock_sendto(
     if !resolved.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
     }
-    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    let (lsm_ctx, auth_attempt) = resolved
+        .endpoint
+        .lsm_ctx_with_attempt(Some(resolved.cap_id));
     lsm::hook_net_send(&resolved.ctx, &lsm_ctx, len).map_err(lsm_error_to_syscall)?;
 
     if len == 0 {
@@ -4260,7 +4285,12 @@ pub(super) fn sys_vsock_sendto(
     crate::usercopy::copy_from_user_safe(kbuf.as_mut_slice(), buf_ptr)
         .map_err(|_| SyscallError::EFAULT)?;
     let eff_nonblock = resolved.nonblock || (flags & VSOCK_MSG_DONTWAIT) != 0;
-    vsock_send_inner(&resolved.endpoint, kbuf.as_slice(), eff_nonblock)
+    vsock_send_inner(
+        &resolved.endpoint,
+        kbuf.as_slice(),
+        eff_nonblock,
+        Some(auth_attempt),
+    )
 }
 
 pub(super) fn sys_vsock_recvfrom(
@@ -4275,7 +4305,9 @@ pub(super) fn sys_vsock_recvfrom(
     if !resolved.rights.allows(cap::CapRights::READ) {
         return Err(SyscallError::EACCES);
     }
-    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    let (lsm_ctx, auth_attempt) = resolved
+        .endpoint
+        .lsm_ctx_with_attempt(Some(resolved.cap_id));
     lsm::hook_net_recv(&resolved.ctx, &lsm_ctx, len).map_err(lsm_error_to_syscall)?;
 
     if len == 0 {
@@ -4290,7 +4322,14 @@ pub(super) fn sys_vsock_recvfrom(
     let mut commit = |slice: &[u8]| -> Result<(), SyscallError> {
         crate::usercopy::copy_to_user_safe(buf_ptr, slice).map_err(|_| SyscallError::EFAULT)
     };
-    vsock_recv_inner_with_commit(&resolved.endpoint, clamped, eff_nonblock, peek, &mut commit)
+    vsock_recv_inner_with_commit(
+        &resolved.endpoint,
+        clamped,
+        eff_nonblock,
+        peek,
+        Some(auth_attempt),
+        &mut commit,
+    )
 }
 
 /// Send a pre-gathered byte slice on a connected `AF_VSOCK` stream (`sendmsg`).
@@ -4305,11 +4344,20 @@ pub(super) fn sys_vsock_send_slice(
     if !resolved.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
     }
-    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    let (lsm_ctx, auth_attempt) = resolved
+        .endpoint
+        .lsm_ctx_with_attempt(Some(resolved.cap_id));
     lsm::hook_net_send(&resolved.ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
 
     if data.is_empty() {
         let st = resolved.endpoint.state.lock();
+        let cur_attempt = (
+            resolved.endpoint.transport_gen.load(Ordering::Acquire),
+            st.connect_attempt_gen,
+        );
+        if cur_attempt != auth_attempt {
+            return Err(SyscallError::EPIPE);
+        }
         if st.shut_wr || st.peer_shut_rd || st.peer_closed {
             return Err(SyscallError::EPIPE);
         }
@@ -4319,7 +4367,7 @@ pub(super) fn sys_vsock_send_slice(
         return Ok(0);
     }
     let eff_nonblock = resolved.nonblock || (flags & VSOCK_MSG_DONTWAIT) != 0;
-    vsock_send_inner(&resolved.endpoint, data, eff_nonblock)
+    vsock_send_inner(&resolved.endpoint, data, eff_nonblock, Some(auth_attempt))
 }
 
 /// Transactionally receive bytes from a connected `AF_VSOCK` stream into a custom
@@ -4339,7 +4387,9 @@ where
     if !resolved.rights.allows(cap::CapRights::READ) {
         return Err(SyscallError::EACCES);
     }
-    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
+    let (lsm_ctx, auth_attempt) = resolved
+        .endpoint
+        .lsm_ctx_with_attempt(Some(resolved.cap_id));
     lsm::hook_net_recv(&resolved.ctx, &lsm_ctx, max_len).map_err(lsm_error_to_syscall)?;
 
     if max_len == 0 {
@@ -4355,7 +4405,14 @@ where
     let clamped = max_len.min(64 * 1024);
     let eff_nonblock = resolved.nonblock || (flags & VSOCK_MSG_DONTWAIT) != 0;
     let peek = (flags & VSOCK_MSG_PEEK) != 0;
-    vsock_recv_inner_with_commit(&resolved.endpoint, clamped, eff_nonblock, peek, commit)
+    vsock_recv_inner_with_commit(
+        &resolved.endpoint,
+        clamped,
+        eff_nonblock,
+        peek,
+        Some(auth_attempt),
+        commit,
+    )
 }
 
 /// `getsockopt(2)` handler for `AF_VSOCK` sockets (`SO_ERROR`, `SO_TYPE`, `SO_DOMAIN`, `SO_ACCEPTCONN`).
@@ -4752,7 +4809,7 @@ mod tests {
         assert_eq!(&data, b"datamore");
         let charged = owner.snapshot().used_bytes;
         assert_eq!(
-            vsock_recv_inner_with_commit(&child, 65536, true, false, &mut |_| Err(
+            vsock_recv_inner_with_commit(&child, 65536, true, false, None, &mut |_| Err(
                 SyscallError::EFAULT
             )),
             Err(SyscallError::EFAULT)
