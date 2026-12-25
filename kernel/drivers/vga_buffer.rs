@@ -540,9 +540,12 @@ static SERIAL_UART_OWNER: AtomicUsize = AtomicUsize::new(NO_SERIAL_OWNER);
 static SERIAL_OWNER_CPU: AtomicUsize = AtomicUsize::new(NO_SERIAL_OWNER);
 
 /// Line state on the UART: the stream whose last chunk did not end with a
-/// newline, or `NO_OPEN_LINE`. Read and written only under the lock.
+/// newline, `NO_OPEN_LINE`, or `TRUNCATED_OPEN_LINE` (after a non-blocking
+/// drop of a continuation chunk, forcing a leading newline on the next write
+/// from ANY stream including the same CPU). Read and written only under the lock.
 static SERIAL_OPEN_LINE: AtomicUsize = AtomicUsize::new(NO_OPEN_LINE);
 const NO_OPEN_LINE: usize = usize::MAX;
+const TRUNCATED_OPEN_LINE: usize = usize::MAX - 3;
 
 /// Stream id of the kernel shell's raw echo and prompt.
 const SHELL_STREAM: usize = usize::MAX - 2;
@@ -958,19 +961,33 @@ fn try_acquire_ring_lock(owner: usize) -> bool {
 /// Acquire `SERIAL_UART_OWNER` with IRQs masked, returning `SerialHold::Reentered`
 /// if the calling context already owns it (e.g. NMI/exception on the same CPU).
 fn acquire_uart_lock() -> (usize, bool, SerialHold) {
+    acquire_uart_lock_inner(false).expect("blocking uart lock always returns")
+}
+
+/// Like [`acquire_uart_lock`], but returns `None` immediately with IRQs
+/// restored if a panic claim (`PANIC_CLAIM_STARTED`) begins while waiting.
+fn acquire_uart_lock_unless_panic() -> Option<(usize, bool, SerialHold)> {
+    acquire_uart_lock_inner(true)
+}
+
+fn acquire_uart_lock_inner(abort_on_panic: bool) -> Option<(usize, bool, SerialHold)> {
     let mut irqs_enabled = irq_save_disable();
     let owner = console_owner_token();
     loop {
+        if abort_on_panic && PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+            irq_restore(irqs_enabled);
+            return None;
+        }
         let current = SERIAL_UART_OWNER.load(Ordering::Relaxed);
         if current == owner {
-            return (owner, irqs_enabled, SerialHold::Reentered);
+            return Some((owner, irqs_enabled, SerialHold::Reentered));
         }
         if current == NO_SERIAL_OWNER
             && SERIAL_UART_OWNER
                 .compare_exchange_weak(NO_SERIAL_OWNER, owner, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
         {
-            return (owner, irqs_enabled, SerialHold::Locked);
+            return Some((owner, irqs_enabled, SerialHold::Locked));
         }
         irq_restore(irqs_enabled);
         core::hint::spin_loop();
@@ -1640,11 +1657,162 @@ impl Drop for BackpressureWaiterGuard {
     }
 }
 
+/// Bytes dropped from non-panic kernel console logs when the async serial TX
+/// ring was full or under backpressure, avoiding non-preemptible UART spinning.
+static SERIAL_KLOG_DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Total non-panic kernel log bytes dropped from serial console output because
+/// the async TX ring was saturated (the dmesg ring still received them).
+pub fn serial_klog_dropped_bytes() -> u64 {
+    SERIAL_KLOG_DROPPED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Acquire `SERIAL_OWNER_CPU` like [`with_serial`], but abort immediately with
+/// `None` if a panic claim (`PANIC_CLAIM_STARTED`) begins while waiting so
+/// non-blocking callers never spin forever on a permanently panic-owned lock.
+fn with_serial_unless_panic(write: impl FnOnce(usize, bool)) -> Option<SerialHold> {
+    let mut irqs_enabled = irq_save_disable();
+    let owner = console_owner_token();
+    loop {
+        if PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+            irq_restore(irqs_enabled);
+            return None;
+        }
+        let current = SERIAL_OWNER_CPU.load(Ordering::Relaxed);
+        if current == owner {
+            write(owner, false);
+            irq_restore(irqs_enabled);
+            return Some(SerialHold::Reentered);
+        }
+        if current == NO_SERIAL_OWNER
+            && SERIAL_OWNER_CPU
+                .compare_exchange_weak(NO_SERIAL_OWNER, owner, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            write(owner, true);
+            SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
+            irq_restore(irqs_enabled);
+            return Some(SerialHold::Locked);
+        }
+        irq_restore(irqs_enabled);
+        core::hint::spin_loop();
+        irqs_enabled = irq_save_disable();
+    }
+}
+
+/// Non-blocking serial emit for non-panic `klog!` output: pushes into the async
+/// TX ring when space is available, drops with `SERIAL_KLOG_DROPPED_BYTES` when
+/// saturated or when a panic claim has started (never spinning on a FIFO
+/// backpressure ticket or permanently panic-owned lock), and falls back to
+/// synchronous `serial_emit` during early boot / shutdown.
+fn serial_emit_nonblocking(stream: SerialStream, chunk: &[u8]) {
+    if chunk.is_empty() {
+        return;
+    }
+    if PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+        SERIAL_KLOG_DROPPED_BYTES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        return;
+    }
+    if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire) {
+        let dropped_bytes = serial_emit_impl(stream, chunk, true);
+        if dropped_bytes > 0 {
+            SERIAL_KLOG_DROPPED_BYTES.fetch_add(dropped_bytes as u64, Ordering::Relaxed);
+        }
+        return;
+    }
+
+    let mut need_arm_tx_irq = false;
+    let mut dropped = false;
+    let mut fallback_sync = false;
+    if with_serial_unless_panic(|owner, locked| {
+        if !locked {
+            for &byte in chunk {
+                unsafe { serial_outb(SERIAL_PORT, byte) };
+            }
+            return;
+        }
+        let id = stream.id(owner);
+        let open = SERIAL_OPEN_LINE.load(Ordering::Relaxed);
+        if PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+            // Another CPU is claiming the UART for panic output; account the
+            // drop explicitly instead of entering `serial_emit()` where
+            // `acquire_ring_lock_under_uart()` would reject and silently drop.
+            if open == id {
+                SERIAL_OPEN_LINE.store(TRUNCATED_OPEN_LINE, Ordering::Relaxed);
+            }
+            dropped = true;
+            return;
+        }
+        if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire) {
+            // Shutdown/early-boot transition without panic: fall back to sync emit.
+            fallback_sync = true;
+            return;
+        }
+        let start = read_tsc();
+        // SAFETY: `SERIAL_OWNER_CPU` is exclusively held with IRQs masked.
+        let ring = unsafe { &mut *SERIAL_TX_RING.0.get() };
+        ring.apply_pending_yield_deferral();
+        let need_newline = open != NO_OPEN_LINE && open != id;
+        let needed = chunk.len() + usize::from(need_newline);
+        if !backpressure_queue_active() && ring.free_space() >= needed {
+            if need_newline {
+                ring.push_byte(b'\n');
+            }
+            ring.push_slice(chunk);
+            SERIAL_TX_PENDING.store(ring.len, Ordering::Release);
+            need_arm_tx_irq = !ring.tx_irq_armed && !ring.tx_irq_deferred && ring.len > 0;
+            let next_open = match chunk.last() {
+                Some(b'\n') => NO_OPEN_LINE,
+                Some(_) => id,
+                None => open,
+            };
+            SERIAL_OPEN_LINE.store(next_open, Ordering::Relaxed);
+            let held = read_tsc().wrapping_sub(start);
+            record_serial_hold(held, chunk.len(), true);
+        } else {
+            // If this stream previously left an open line in the ring and we
+            // just dropped its continuation/terminating newline, poison
+            // `SERIAL_OPEN_LINE` so the next write from ANY CPU (including this
+            // one) starts cleanly on a new line instead of concatenating.
+            if open == id {
+                SERIAL_OPEN_LINE.store(TRUNCATED_OPEN_LINE, Ordering::Relaxed);
+            }
+            dropped = true;
+        }
+    })
+    .is_none()
+    {
+        dropped = true;
+    }
+
+    if fallback_sync {
+        let dropped_bytes = serial_emit_impl(stream, chunk, true);
+        if dropped_bytes > 0 {
+            SERIAL_KLOG_DROPPED_BYTES.fetch_add(dropped_bytes as u64, Ordering::Relaxed);
+        }
+    } else if dropped {
+        SERIAL_KLOG_DROPPED_BYTES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+    } else if need_arm_tx_irq {
+        arm_serial_tx_irq_if_needed();
+    }
+}
+
 fn serial_emit(stream: SerialStream, chunk: &[u8]) {
+    let _ = serial_emit_impl(stream, chunk, false);
+}
+
+/// Core serial emitter. When `abort_on_panic` is true (used by non-blocking
+/// `klog!` synchronous fallbacks during early boot/shutdown), never spins on a
+/// permanently panic-claimed lock and never enters async FIFO backpressure;
+/// returns the number of unsent bytes dropped on abort (0 if fully emitted).
+fn serial_emit_impl(stream: SerialStream, chunk: &[u8], abort_on_panic: bool) -> usize {
     let mut ready_wait_spins = 0usize;
     let mut sync_sent = 0usize;
     let mut bp_guard = BackpressureWaiterGuard::new();
     loop {
+        if abort_on_panic && PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+            return chunk.len().saturating_sub(sync_sent);
+        }
         // Fast path: acquire only the pure-RAM ring lock (`SERIAL_OWNER_CPU`)
         // unless this caller already owns the active FIFO backpressure turn.
         if !bp_guard.has_turn {
@@ -1652,13 +1820,22 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
             let mut entering_backpressure = false;
             let mut need_arm_tx_irq = false;
             let mut async_pushed = false;
+            let mut dropped_async = false;
             let mut caller_owner = NO_SERIAL_OWNER;
-            let _ = with_serial(|owner, locked| {
+            let body = |owner: usize, locked: bool| {
                 caller_owner = owner;
                 if !locked {
                     for &byte in &chunk[sync_sent..] {
                         unsafe { serial_outb(SERIAL_PORT, byte) };
                     }
+                    return;
+                }
+                if abort_on_panic && PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+                    let id = stream.id(owner);
+                    if SERIAL_OPEN_LINE.load(Ordering::Relaxed) == id {
+                        SERIAL_OPEN_LINE.store(TRUNCATED_OPEN_LINE, Ordering::Relaxed);
+                    }
+                    dropped_async = true;
                     return;
                 }
                 if SERIAL_TX_IRQ_READY.load(Ordering::Acquire)
@@ -1692,6 +1869,13 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
                         async_pushed = true;
                         return;
                     }
+                    if abort_on_panic {
+                        if open == id {
+                            SERIAL_OPEN_LINE.store(TRUNCATED_OPEN_LINE, Ordering::Relaxed);
+                        }
+                        dropped_async = true;
+                        return;
+                    }
                     entering_backpressure = true;
                 }
                 // Either async ring is full / has an active FIFO backpressure
@@ -1700,8 +1884,18 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
                 // lock order (`BACKPRESSURE_SERVING_TICKET` -> `SERIAL_UART_OWNER`
                 // -> `SERIAL_OWNER_CPU`).
                 need_uart_path = true;
-            });
+            };
+            if abort_on_panic {
+                if with_serial_unless_panic(body).is_none() {
+                    return chunk.len().saturating_sub(sync_sent);
+                }
+            } else {
+                let _ = with_serial(body);
+            }
 
+            if dropped_async {
+                return chunk.len().saturating_sub(sync_sent);
+            }
             if async_pushed {
                 if need_arm_tx_irq {
                     arm_serial_tx_irq_if_needed();
@@ -1722,7 +1916,13 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
                         }
                         break;
                     }
-                    Err(BackpressureAbort::PanicClaimed) => break,
+                    Err(BackpressureAbort::PanicClaimed) => {
+                        return if abort_on_panic {
+                            chunk.len().saturating_sub(sync_sent)
+                        } else {
+                            0
+                        };
+                    }
                 }
             }
         }
@@ -1732,7 +1932,14 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
         // RAM updates.
         let mut retry_after_unlock = false;
         let mut made_progress = false;
-        let (owner, irqs_enabled, uart_hold) = acquire_uart_lock();
+        let (owner, irqs_enabled, uart_hold) = if abort_on_panic {
+            match acquire_uart_lock_unless_panic() {
+                Some(acquired) => acquired,
+                None => return chunk.len().saturating_sub(sync_sent),
+            }
+        } else {
+            acquire_uart_lock()
+        };
         if uart_hold == SerialHold::Reentered {
             for &byte in &chunk[sync_sent..] {
                 unsafe { serial_outb(SERIAL_PORT, byte) };
@@ -1743,9 +1950,37 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
 
         let start = read_tsc();
         let id = stream.id(owner);
-        let async_mode = SERIAL_TX_IRQ_READY.load(Ordering::Acquire)
-            && !PANIC_CLAIM_STARTED.load(Ordering::Acquire)
-            && sync_sent == 0;
+        let tx_irq_ready = SERIAL_TX_IRQ_READY.load(Ordering::Acquire);
+        let panic_started = PANIC_CLAIM_STARTED.load(Ordering::Acquire);
+        if abort_on_panic && sync_sent > 0 && (tx_irq_ready || panic_started) {
+            // Non-blocking fallback had already written a synchronous prefix
+            // when async IRQ TX became active (or a panic claim started). Do
+            // not keep draining live async producers indefinitely: poison the
+            // open line if we left an unterminated prefix and drop the rest.
+            let incomplete_line = !chunk[..sync_sent].ends_with(b"\n");
+            if acquire_ring_lock_under_uart(owner) {
+                if incomplete_line {
+                    let _ = SERIAL_OPEN_LINE.compare_exchange(
+                        id,
+                        TRUNCATED_OPEN_LINE,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                }
+                SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
+            } else if incomplete_line {
+                let _ = SERIAL_OPEN_LINE.compare_exchange(
+                    id,
+                    TRUNCATED_OPEN_LINE,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
+            SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
+            irq_restore(irqs_enabled);
+            return chunk.len().saturating_sub(sync_sent);
+        }
+        let async_mode = tx_irq_ready && !panic_started && sync_sent == 0;
 
         if async_mode {
             // While this caller holds the active FIFO backpressure turn, no
@@ -1757,7 +1992,8 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
                 ring.apply_pending_yield_deferral();
                 let need_newline = open != NO_OPEN_LINE && open != id;
                 let needed = chunk.len() + usize::from(need_newline);
-                if ring.free_space() >= needed {
+                if (!abort_on_panic || !backpressure_queue_active()) && ring.free_space() >= needed
+                {
                     if need_newline {
                         ring.push_byte(b'\n');
                     }
@@ -1781,13 +2017,26 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
                     irq_restore(irqs_enabled);
                     break;
                 }
+                if abort_on_panic {
+                    if open == id {
+                        SERIAL_OPEN_LINE.store(TRUNCATED_OPEN_LINE, Ordering::Relaxed);
+                    }
+                    SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
+                    SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
+                    irq_restore(irqs_enabled);
+                    return chunk.len().saturating_sub(sync_sent);
+                }
                 let overflow = needed - ring.free_space();
                 SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
                 overflow.min(SERIAL_CHUNK)
             } else {
                 SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
                 irq_restore(irqs_enabled);
-                break;
+                return if abort_on_panic {
+                    chunk.len().saturating_sub(sync_sent)
+                } else {
+                    0
+                };
             };
 
             let force = ready_wait_spins >= BACKPRESSURE_TX_READY_SPINS;
@@ -1835,6 +2084,12 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
                 SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
             } else {
                 SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
+                irq_restore(irqs_enabled);
+                return if abort_on_panic {
+                    chunk.len().saturating_sub(sync_sent)
+                } else {
+                    0
+                };
             }
             irq_restore(irqs_enabled);
         } else {
@@ -1875,7 +2130,11 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
                 } else {
                     SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
                     irq_restore(irqs_enabled);
-                    break;
+                    return if abort_on_panic {
+                        chunk.len().saturating_sub(sync_sent)
+                    } else {
+                        0
+                    };
                 }
             }
 
@@ -1886,7 +2145,11 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
             } else {
                 SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
                 irq_restore(irqs_enabled);
-                break;
+                return if abort_on_panic {
+                    chunk.len().saturating_sub(sync_sent)
+                } else {
+                    0
+                };
             };
 
             let need_nl = open != NO_OPEN_LINE && open != id;
@@ -1952,7 +2215,37 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
                 SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
                 SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
             } else {
+                // Another CPU started a panic claim while we held
+                // `SERIAL_UART_OWNER` and wrote to COM1. If we emitted an
+                // unterminated prefix, ensure `SERIAL_OPEN_LINE` is non-closed
+                // BEFORE releasing `SERIAL_UART_OWNER` (without ever clearing
+                // an intervening async writer's queued open line to
+                // `NO_OPEN_LINE`).
+                if payload_written > 0 && !chunk[..sync_sent].ends_with(b"\n") {
+                    if SERIAL_OPEN_LINE
+                        .compare_exchange(
+                            NO_OPEN_LINE,
+                            TRUNCATED_OPEN_LINE,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        )
+                        .is_err()
+                    {
+                        let _ = SERIAL_OPEN_LINE.compare_exchange(
+                            id,
+                            TRUNCATED_OPEN_LINE,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
                 SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
+                irq_restore(irqs_enabled);
+                return if abort_on_panic {
+                    chunk.len().saturating_sub(sync_sent)
+                } else {
+                    0
+                };
             }
             irq_restore(irqs_enabled);
         }
@@ -1967,6 +2260,7 @@ fn serial_emit(stream: SerialStream, chunk: &[u8]) {
             core::hint::spin_loop();
         }
     }
+    0
 }
 
 /// A consistent snapshot, under the same lock as the writers. Reentry from
@@ -2208,6 +2502,14 @@ impl<S: ChunkSink> Drop for SerialChunker<S> {
     }
 }
 
+struct NonBlockingSerialSink(SerialStream);
+
+impl ChunkSink for NonBlockingSerialSink {
+    fn emit(&mut self, chunk: &[u8]) {
+        serial_emit_nonblocking(self.0, chunk);
+    }
+}
+
 /// Kernel console output (`print!`/`println!`/klog). The serial copy is
 /// sanitized.
 #[doc(hidden)]
@@ -2216,6 +2518,31 @@ pub fn _print(args: fmt::Arguments) {
     write_display(args);
     // 始终同时发送到串口，便于在 -nographic 模式下查看
     let _ = SerialChunker::new(true, SerialSink(SerialStream::Kernel)).write_fmt(args);
+}
+
+/// Pre-formatted kernel console output for non-panic `klog!`: writes the
+/// already-formatted line to the display and pushes to the serial TX ring
+/// non-blockingly (dropping with `SERIAL_KLOG_DROPPED_BYTES` if saturated).
+#[doc(hidden)]
+pub fn _print_preformatted_nonblocking(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    write_display(format_args!("{}", text));
+    let mut chunker = SerialChunker::new(true, NonBlockingSerialSink(SerialStream::Kernel));
+    chunker.push_str(text);
+}
+
+/// Pre-formatted kernel console output for forced/panic-critical logs: writes
+/// the already-formatted line synchronously to display and serial without dropping.
+#[doc(hidden)]
+pub fn _print_preformatted(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    write_display(format_args!("{}", text));
+    let mut chunker = SerialChunker::new(true, SerialSink(SerialStream::Kernel));
+    chunker.push_str(text);
 }
 
 /// Kernel diagnostics for the serial console only (the
@@ -2396,6 +2723,7 @@ mod tests {
         SERIAL_TX_DRAIN_SEQ.store(0, Ordering::SeqCst);
         SERIAL_TX_LAST_TICK_PENDING.store(false, Ordering::SeqCst);
         SERIAL_TX_LAST_TICK_SEQ.store(0, Ordering::SeqCst);
+        SERIAL_KLOG_DROPPED_BYTES.store(0, Ordering::SeqCst);
         BACKPRESSURE_NEXT_TICKET.store(1, Ordering::SeqCst);
         BACKPRESSURE_SERVING_TICKET.store(1, Ordering::SeqCst);
         BP_IN_WAIT.with(|flag| flag.set(false));
@@ -3172,6 +3500,27 @@ mod tests {
 
         flush_serial_sync();
         assert_eq!(port_log().len(), 45);
+    }
+
+    #[test]
+    fn nonblocking_klog_emit_drops_with_counter_when_tx_ring_full() {
+        let _guard = serial_test_state();
+        enable_serial_tx_irq();
+
+        // Fill the async TX ring to capacity using small chunks.
+        let fill = [b'A'; SERIAL_CHUNK];
+        while unsafe { (*SERIAL_TX_RING.0.get()).free_space() } >= SERIAL_CHUNK {
+            serial_emit_nonblocking(SerialStream::Kernel, &fill);
+        }
+        assert_eq!(serial_klog_dropped_bytes(), 0);
+
+        // Next non-blocking klog emit must NOT spin; it must drop and account bytes.
+        let overflow = b"saturated-line\n";
+        serial_emit_nonblocking(SerialStream::Kernel, overflow);
+        assert_eq!(serial_klog_dropped_bytes(), overflow.len() as u64);
+
+        // Drain and verify clean state.
+        flush_serial_sync();
     }
 }
 

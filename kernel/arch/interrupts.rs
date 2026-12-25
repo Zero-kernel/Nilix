@@ -1435,6 +1435,190 @@ define_hw_irq_stub!(tlb_shootdown_ipi_stub, tlb_shootdown_ipi_handler);
 define_idt_stub_no_err!(panic_ipi_stub, panic_ipi_handler);
 define_idt_stub_no_err!(spurious_interrupt_stub, spurious_interrupt_handler);
 define_hw_irq_stub!(pmu_overflow_stub, pmu_overflow_handler);
+define_hw_irq_stub!(pic_irq7_stub, pic_irq7_handler);
+define_hw_irq_stub!(pic_irq15_stub, pic_irq15_handler);
+
+const UNEXPECTED_VECTOR_STUB_STRIDE: usize = 8;
+
+/// Common KPTI/HARDIRQ-safe naked stub for unallocated external vectors
+/// (`32..=255`). Entered from `unexpected_vector_stub_table` with the 1-byte
+/// sign-extended vector number already pushed onto the stack immediately below
+/// the hardware `InterruptStackFrameValue` (identical layout to an error-code
+/// exception frame).
+#[unsafe(naked)]
+#[cfg_attr(target_os = "none", link_section = ".kpti.text")]
+unsafe extern "C" fn unexpected_vector_common_stub() -> ! {
+    core::arch::naked_asm!(
+        "push rax",
+        "push rbx",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push rbp",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        // CS sits at [rsp + IRQ_GPR_FRAME_BYTES + 16] (pushed vector occupies +0..+8).
+        "mov rax, [rsp + {gpr_bytes} + 16]",
+        "test al, 3",
+        "jz 1f",
+        "swapgs",
+        "lfence",
+        "mov rax, qword ptr gs:[{percpu_kpti_kernel_cr3}]",
+        "test rax, rax",
+        "jz 1f",
+        "cmp rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
+        "je 1f",
+        "mov cr3, rax",
+        "1:",
+        // KPTI: if entered from Ring 3 on the user-only per-address-space entry
+        // stack, remap `rsp` to its direct-map alias under `kernel_cr3`.
+        "mov rax, {kpti_tramp_va_base}",
+        "cmp rsp, rax",
+        "jb 15f",
+        "mov rax, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+        "test rax, rax",
+        "jz 15f",
+        "sub rax, {frame_bytes}",
+        "mov rsp, rax",
+        "15:",
+        // rdi = &mut InterruptStackFrameValue, esi = exact delivered vector (32..=255).
+        "lea rdi, [rsp + {gpr_bytes} + 8]",
+        "movzx esi, byte ptr [rsp + {gpr_bytes}]",
+        "mov rbp, rsp",
+        // Switch to this CPU's dedicated hardirq stack if initialized & idle.
+        "xor r12d, r12d",
+        "mov rax, qword ptr gs:[{percpu_hardirq_top}]",
+        "test rax, rax",
+        "jz 10f",
+        "cmp qword ptr gs:[{percpu_hardirq_in_use}], 0",
+        "jne 10f",
+        "mov qword ptr gs:[{percpu_hardirq_in_use}], 1",
+        "mov r12d, 1",
+        "mov rsp, rax",
+        "jmp 11f",
+        "10:",
+        "and rsp, -16",
+        "11:",
+        "cld",
+        "call {body}",
+        "mov rsp, rbp",
+        "test r12d, r12d",
+        "jz 12f",
+        "mov qword ptr gs:[{percpu_hardirq_in_use}], 0",
+        "12:",
+        "mov rax, [rsp + {gpr_bytes} + 16]",
+        "test al, 3",
+        "jz 2f",
+        "cli",
+        check_user_iret!(8),
+        "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
+        "test rax, rax",
+        "jz 3f",
+        "cmp rax, qword ptr gs:[{percpu_kpti_kernel_cr3}]",
+        "je 3f",
+        "mov cr3, rax",
+        "3:",
+        "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+        "je 31f",
+        "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+        "sub rsp, {frame_bytes}",
+        "31:",
+        "swapgs",
+        "2:",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rbp",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rbx",
+        "pop rax",
+        "add rsp, 8",
+        "iretq",
+        bad_return = sym crate::syscall::syscall_bad_return,
+        gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+        frame_bytes = const IRQ_ERR_FRAME_BYTES,
+        kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
+        percpu_kernel_rsp0 = const crate::syscall::PERCPU_KERNEL_RSP0_OFFSET,
+        percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+        percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
+        percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
+        percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
+        percpu_hardirq_top = const crate::syscall::PERCPU_HARDIRQ_STACK_TOP_OFFSET,
+        percpu_hardirq_in_use = const crate::syscall::PERCPU_HARDIRQ_STACK_IN_USE_OFFSET,
+        body = sym unexpected_vector_handler,
+    );
+}
+
+/// 224-entry per-vector trampoline table (vectors `32..=255`, 8 bytes per entry)
+/// pushing the exact IDT vector number before jumping to `unexpected_vector_common_stub`.
+///
+/// Defined via `global_asm!` with `.balign 8` strictly BEFORE the exported symbol
+/// so the symbol itself is 8-byte aligned in `.kpti.text` (no leading NOP padding
+/// between the symbol address and entry 32).
+#[cfg(target_os = "none")]
+core::arch::global_asm!(
+    ".pushsection .kpti.text, \"ax\", @progbits",
+    ".balign 8",
+    ".globl nilix_unexpected_vector_stub_table",
+    ".type nilix_unexpected_vector_stub_table, @function",
+    "nilix_unexpected_vector_stub_table:",
+    ".set _uvec, 32",
+    ".rept 224",
+    ".byte 0x6a, _uvec",
+    "jmp {common}",
+    ".balign 8",
+    ".set _uvec, _uvec + 1",
+    ".endr",
+    ".size nilix_unexpected_vector_stub_table, . - nilix_unexpected_vector_stub_table",
+    ".popsection",
+    common = sym unexpected_vector_common_stub,
+);
+
+#[cfg(not(target_os = "none"))]
+core::arch::global_asm!(
+    ".pushsection .text, \"ax\", @progbits",
+    ".balign 8",
+    ".globl nilix_unexpected_vector_stub_table",
+    ".type nilix_unexpected_vector_stub_table, @function",
+    "nilix_unexpected_vector_stub_table:",
+    ".set _uvec, 32",
+    ".rept 224",
+    ".byte 0x6a, _uvec",
+    "jmp {common}",
+    ".balign 8",
+    ".set _uvec, _uvec + 1",
+    ".endr",
+    ".size nilix_unexpected_vector_stub_table, . - nilix_unexpected_vector_stub_table",
+    ".popsection",
+    common = sym unexpected_vector_common_stub,
+);
+
+unsafe extern "C" {
+    fn nilix_unexpected_vector_stub_table();
+}
+
+#[inline]
+fn unexpected_vector_stub_addr(vector: u8) -> u64 {
+    debug_assert!(vector >= 32);
+    let base = nilix_unexpected_vector_stub_table as *const () as usize as u64;
+    debug_assert_eq!(base & 7, 0);
+    base + ((vector - 32) as u64) * (UNEXPECTED_VECTOR_STUB_STRIDE as u64)
+}
 
 // PCI MSI / MSI-X vectors (0x40..0x50): 16 SWAPGS+KPTI-safe naked stubs with
 // per-CPU HARDIRQ_STACK switching, SMAP restoration (`clac_if_smap`), and IRQ
@@ -1475,15 +1659,9 @@ static mut IDT_STORAGE: InterruptDescriptorTable = InterruptDescriptorTable::new
 
 static IDT_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Populate `IDT_STORAGE` once on the BSP before loading IDTR and before SMP.
-unsafe fn init_idt_storage() {
-    if IDT_INITIALIZED.load(Ordering::Acquire) {
-        return;
-    }
-    let idt = &mut *(&raw mut IDT_STORAGE);
-    *idt = InterruptDescriptorTable::new();
-
-    // Issue #109 §2.1: ALL 27+ IDT entries target naked SWAPGS/KPTI stubs in `.kpti.text`
+/// Populate CPU exception gates (0..32) on `idt`.
+unsafe fn populate_exception_idt_entries(idt: &mut InterruptDescriptorTable) {
+    // Issue #109 §2.1: ALL IDT entries target naked SWAPGS/KPTI stubs in `.kpti.text`
     // so `IA32_GS_BASE == &SYSCALL_PERCPU[cpu]` holds across every Ring-0 vector.
     // SAFETY: Every stub is a valid naked interrupt/exception entry in `.kpti.text`
     // that saves/restores all 15 GPRs, establishes kernel GS/KPTI CR3 on entry,
@@ -1538,6 +1716,19 @@ unsafe fn init_idt_storage() {
         .set_handler_addr(x86_64::VirtAddr::new(simd_floating_point_stub as u64));
     idt.virtualization
         .set_handler_addr(x86_64::VirtAddr::new(virtualization_stub as u64));
+}
+
+/// Populate all external interrupt gates (32..=255) on `idt`.
+///
+/// Every external vector `32..=255` receives at minimum the safe default
+/// `unexpected_vector_stub` so no unexpected or spurious vector can ever raise
+/// `#NP` (kernel panic at CPL0 or process death at CPL3).
+unsafe fn populate_external_idt_entries(idt: &mut InterruptDescriptorTable) {
+    // Default safe handler for all external vectors 32..=255 so no unallocated
+    // or spurious hardware vector can ever hit a not-present gate (#NP).
+    for vector in 32u8..=255u8 {
+        idt[vector].set_handler_addr(x86_64::VirtAddr::new(unexpected_vector_stub_addr(vector)));
+    }
 
     // 硬件中断处理器 (32-255)
     // IRQ 0: Timer (also passes &mut IrqGprFrame for preemptive signal delivery)
@@ -1548,8 +1739,12 @@ unsafe fn init_idt_storage() {
     idt[0x31].set_handler_addr(x86_64::VirtAddr::new(iommu_probe_irq_stub as u64));
     // IRQ 4: Serial COM1
     idt[36].set_handler_addr(x86_64::VirtAddr::new(serial_interrupt_stub as u64));
+    // IRQ 7: Master 8259 PIC spurious/LPT1 vector (32 + 7 = 39)
+    idt[PIC1_OFFSET + 7].set_handler_addr(x86_64::VirtAddr::new(pic_irq7_stub as u64));
     // IRQ 12: PS/2 Auxiliary Mouse (vector 32 + 12 = 44)
     idt[44].set_handler_addr(x86_64::VirtAddr::new(mouse_interrupt_stub as u64));
+    // IRQ 15: Slave 8259 PIC spurious/secondary IDE vector (40 + 7 = 47)
+    idt[PIC2_OFFSET + 7].set_handler_addr(x86_64::VirtAddr::new(pic_irq15_stub as u64));
 
     // PCI MSI / MSI-X vectors (0x40..0x50)
     let msi_stubs: [u64; crate::msi::MSI_VECTOR_COUNT] = [
@@ -1586,14 +1781,25 @@ unsafe fn init_idt_storage() {
     // Register PMU overflow handler (vector 0xF9)
     idt[crate::pmu::PMU_OVERFLOW_VECTOR]
         .set_handler_addr(x86_64::VirtAddr::new(pmu_overflow_stub as u64));
-    kernel_core::syscall::register_pmu_hw_callbacks(kernel_core::syscall::PmuHwCallbacks {
-        arm: crate::pmu::arm_pmu_overflow_irq,
-        disarm: crate::pmu::disarm_pmu_overflow_irq,
-    });
     // LAPIC Spurious Interrupt Vector (SIVR = 0xFF).
     // Per Intel SDM Vol. 3A Section 10.9, spurious interrupts must NOT
     // receive EOI. This handler is intentionally a no-op.
     idt[0xFF].set_handler_addr(x86_64::VirtAddr::new(spurious_interrupt_stub as u64));
+}
+
+/// Populate `IDT_STORAGE` once on the BSP before loading IDTR and before SMP.
+unsafe fn init_idt_storage() {
+    if IDT_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let idt = &mut *(&raw mut IDT_STORAGE);
+    *idt = InterruptDescriptorTable::new();
+    populate_exception_idt_entries(idt);
+    populate_external_idt_entries(idt);
+    kernel_core::syscall::register_pmu_hw_callbacks(kernel_core::syscall::PmuHwCallbacks {
+        arm: crate::pmu::arm_pmu_overflow_irq,
+        disarm: crate::pmu::disarm_pmu_overflow_irq,
+    });
 
     IDT_INITIALIZED.store(true, Ordering::Release);
 }
@@ -1828,12 +2034,11 @@ extern "C" fn divide_error_handler(
             crate::syscall::assert_kernel_gs_base();
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
             const FPE_INTDIV: i32 = 1;
             const X86_TRAP_DE: u64 = 0;
             let fault_rip = stack_frame.instruction_pointer.as_u64();
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
                 pid as u64,
                 kernel_core::signal::Signal::SIGFPE,
@@ -2111,9 +2316,8 @@ fn deliver_approved_handler_on_exception_return(
     if let Some(pid) = kernel_core::process::current_pid() {
         let mut fpu_state = AlignedFpuBuf::zeroed();
         unsafe {
-            capture_irq_sigframe_fpu(pid, &mut fpu_state);
+            capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
         }
-        x86_64::instructions::interrupts::enable();
         let outcome = kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
             pid as u64,
             stack_frame.instruction_pointer.as_u64(),
@@ -2317,9 +2521,8 @@ extern "C" fn breakpoint_handler(
             let outcome = if let Some(pid) = kernel_core::process::current_pid() {
                 let mut fpu_state = AlignedFpuBuf::zeroed();
                 unsafe {
-                    capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                    capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
                 }
-                x86_64::instructions::interrupts::enable();
                 let res = kernel_core::syscall::deliver_forced_sigtrap_on_exception_return(
                     pid as u64,
                     stack_frame.instruction_pointer.as_u64(),
@@ -2452,12 +2655,11 @@ extern "C" fn invalid_opcode_handler(
             crate::syscall::assert_kernel_gs_base();
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
             const ILL_ILLOPC: i32 = 1;
             const X86_TRAP_UD: u64 = 6;
             let fault_rip = stack_frame.instruction_pointer.as_u64();
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
                 pid as u64,
                 kernel_core::signal::Signal::SIGILL,
@@ -2774,11 +2976,10 @@ extern "C" fn general_protection_fault_handler(
             crate::syscall::assert_kernel_gs_base();
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
             const SI_KERNEL: i32 = 0x80;
             const X86_TRAP_GP: u64 = 13;
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
                 pid as u64,
                 kernel_core::signal::Signal::SIGSEGV,
@@ -3082,7 +3283,7 @@ extern "C" fn page_fault_handler(
                         if reclaimed {
                             return;
                         }
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
                             fault_addr,
                             pid
@@ -3090,7 +3291,7 @@ extern "C" fn page_fault_handler(
                     } else if usercopy::is_in_usercopy() {
                         usercopy::mark_usercopy_needs_reclaim();
                     } else {
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory",
                             fault_addr,
                             pid
@@ -3102,7 +3303,7 @@ extern "C" fn page_fault_handler(
                     // correct, but the reason must be recorded: the previous
                     // code reported allocator exhaustion and refcount
                     // corruption as "not a COW page", making both invisible.
-                    klog_force!(
+                    klog_force_ratelimited!(
                         "R186-10: COW resolution failed at {:#x} (pid {}): {:?}",
                         fault_addr,
                         pid,
@@ -3154,7 +3355,7 @@ extern "C" fn page_fault_handler(
                         match res {
                             Ok(()) | Err(kernel_core::swap::SwapInError::Retry) => return,
                             Err(kernel_core::swap::SwapInError::Fatal) => {
-                                klog_force!(
+                                klog_force_ratelimited!(
                                     "MM: swap-in fault failed at {:#x} (pid {})",
                                     fault_addr,
                                     pid
@@ -3210,7 +3411,7 @@ extern "C" fn page_fault_handler(
                                 demand_file_sigbus = true;
                             }
                             Err(kernel_core::fork::ElfDemandFaultError::Fatal) => {
-                                klog_force!(
+                                klog_force_ratelimited!(
                                     "MM: demand ELF fault failed at {:#x} (pid {})",
                                     fault_addr,
                                     pid
@@ -3269,7 +3470,7 @@ extern "C" fn page_fault_handler(
                         if reclaimed {
                             return;
                         }
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
                             fault_addr,
                             pid
@@ -3277,7 +3478,7 @@ extern "C" fn page_fault_handler(
                     } else if usercopy::is_in_usercopy() {
                         usercopy::mark_usercopy_needs_reclaim();
                     } else {
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory",
                             fault_addr,
                             pid
@@ -3285,7 +3486,7 @@ extern "C" fn page_fault_handler(
                     }
                 }
                 kernel_core::fork::SharedFaultResult::Fatal(reason) => {
-                    klog_force!(
+                    klog_force_ratelimited!(
                         "MM: demand fault resolution failed at {:#x} (pid {}): {:?}",
                         fault_addr,
                         pid,
@@ -3496,9 +3697,8 @@ extern "C" fn page_fault_handler(
             }
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_page_fault_on_exception_return(
                 pid as u64,
                 user_file_sigbus,
@@ -3699,14 +3899,13 @@ extern "C" fn x87_floating_point_handler(
             crate::syscall::assert_kernel_gs_base();
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
             const X86_TRAP_MF: u64 = 16;
             let fcw = u16::from_le_bytes([fpu_state.0[0], fpu_state.0[1]]) as u32;
             let fsw = u16::from_le_bytes([fpu_state.0[2], fpu_state.0[3]]) as u32;
             let si_code = decode_fp_si_code(fsw & 0x3f, fcw & 0x3f);
             let fault_rip = stack_frame.instruction_pointer.as_u64();
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
                 pid as u64,
                 kernel_core::signal::Signal::SIGFPE,
@@ -3776,12 +3975,11 @@ extern "C" fn alignment_check_handler(
             crate::syscall::assert_kernel_gs_base();
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
             const BUS_ADRALN: i32 = 1;
             const X86_TRAP_AC: u64 = 17;
             let fault_rip = stack_frame.instruction_pointer.as_u64();
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
                 pid as u64,
                 kernel_core::signal::Signal::SIGBUS,
@@ -3859,7 +4057,7 @@ extern "C" fn simd_floating_point_handler(
             crate::syscall::assert_kernel_gs_base();
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
             const X86_TRAP_XF: u64 = 19;
             let mxcsr = u32::from_le_bytes([
@@ -3870,7 +4068,6 @@ extern "C" fn simd_floating_point_handler(
             ]);
             let si_code = decode_fp_si_code(mxcsr & 0x3f, (mxcsr >> 7) & 0x3f);
             let fault_rip = stack_frame.instruction_pointer.as_u64();
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
                 pid as u64,
                 kernel_core::signal::Signal::SIGFPE,
@@ -4247,36 +4444,103 @@ fn extract_irq_user_context(
     ))
 }
 
-/// Capture the FPU/XSAVE state for a signal frame directly into `out`.
+/// Outcome of non-blocking signal-frame FPU capture (`arch-3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SigframeFpuCaptureOutcome {
+    /// Captured live hardware FPU state owned by `pid` on this CPU.
+    CapturedLive,
+    /// Captured saved FPU state from `proc.context.fx` without contention.
+    CapturedFromPcb,
+    /// FPU state is not live on this CPU and `PROCESS_TABLE` or PCB lock
+    /// contended. Caller MUST NOT fabricate a default FPU image.
+    Contended,
+}
+
+#[inline]
+fn capture_irq_sigframe_fpu_core<FLive, FPcb>(
+    ts_was_set: bool,
+    fpu_owner: usize,
+    pid: usize,
+    out: &mut [u8; kernel_core::fpu::FPU_STATE_SIZE],
+    save_live: FLive,
+    try_load_pcb: FPcb,
+) -> SigframeFpuCaptureOutcome
+where
+    FLive: FnOnce(&mut [u8; kernel_core::fpu::FPU_STATE_SIZE]),
+    FPcb: FnOnce(&mut [u8; kernel_core::fpu::FPU_STATE_SIZE]) -> bool,
+{
+    if !ts_was_set && fpu_owner == pid {
+        save_live(out);
+        kernel_core::syscall::sanitize_fxsave_for_export(out);
+        SigframeFpuCaptureOutcome::CapturedLive
+    } else if try_load_pcb(out) {
+        kernel_core::syscall::sanitize_fxsave_for_export(out);
+        SigframeFpuCaptureOutcome::CapturedFromPcb
+    } else {
+        SigframeFpuCaptureOutcome::Contended
+    }
+}
+
+/// Non-blocking capture of FPU/XSAVE state for a signal frame directly into `out`.
 ///
-/// Must be called with interrupts disabled (`IF == 0`). When `CR0.TS == 0` and
-/// this CPU's live hardware FPU belongs to `pid`, saves live state directly into
-/// `out` via `save_fpu_state_syscall` (zero intermediate copies, no `CR0.TS`
-/// toggle). Otherwise loads `proc.context.fx` with a single `try_lock`, falling
-/// back to architectural defaults on contention, and sanitizes reserved bytes.
-unsafe fn capture_irq_sigframe_fpu(pid: usize, out: &mut AlignedFpuBuf) {
+/// Must be called with interrupts disabled (`IF == 0`). Returns `true` if the
+/// task's real FPU state was captured (either live from hardware when
+/// `CR0.TS == 0 && fpu_owner == pid`, or from `proc.context.fx` via `try_lock`).
+/// Returns `false` on lock contention without fabricating a default FPU image
+/// (fixes `arch-3` so `rt_sigreturn` never silently wipes user FP/SIMD registers).
+unsafe fn try_capture_irq_sigframe_fpu(pid: usize, out: &mut AlignedFpuBuf) -> bool {
     let ts_was_set = Cr0::read().contains(Cr0Flags::TASK_SWITCHED);
     let fpu_owner = current_cpu().get_fpu_owner();
 
-    if !ts_was_set && fpu_owner == pid {
-        // Live hardware FPU belongs to `pid` and `CR0.TS == 0`, so `xsave64`/
-        // `fxsave64` cannot `#NM` and captures the exact live user state directly
-        // into the caller's 64-byte-aligned buffer.
-        kernel_core::fpu::save_fpu_state_syscall(out.0.as_mut_ptr());
-    } else {
-        let mut loaded = false;
-        if let Some(Some(arc)) = kernel_core::process::try_get_process(pid) {
-            if let Some(proc) = arc.try_lock() {
-                out.0.copy_from_slice(&proc.context.fx.data);
-                loaded = true;
-            }
-        }
-        if !loaded {
-            out.0
-                .copy_from_slice(&kernel_core::syscall::default_fxsave_area());
-        }
+    !matches!(
+        capture_irq_sigframe_fpu_core(
+            ts_was_set,
+            fpu_owner,
+            pid,
+            &mut out.0,
+            |buf| {
+                // Live hardware FPU belongs to `pid` and `CR0.TS == 0`, so `xsave64`/
+                // `fxsave64` cannot `#NM` and captures exact live user state directly.
+                kernel_core::fpu::save_fpu_state_syscall(buf.as_mut_ptr());
+            },
+            |buf| {
+                if let Some(Some(arc)) = kernel_core::process::try_get_process(pid) {
+                    if let Some(proc) = arc.try_lock() {
+                        buf.copy_from_slice(&proc.context.fx.data);
+                        return true;
+                    }
+                }
+                false
+            },
+        ),
+        SigframeFpuCaptureOutcome::Contended
+    )
+}
+
+/// Capture FPU/XSAVE state for synchronous Ring-3 exception / ptrace-resume
+/// delivery and leave interrupts enabled (`IF == 1`) on return.
+///
+/// First attempts non-blocking capture with `IF == 0` so live hardware FPU state
+/// is saved atomically before enabling interrupts. If FPU state is parked in the
+/// PCB and `PROCESS_TABLE`/PCB try-locks contend, enables interrupts first and
+/// reads `proc.context.fx` using blocking locks so user FP/SIMD state is never
+/// silently replaced with architectural defaults (`arch-3`).
+unsafe fn capture_exception_sigframe_fpu_and_enable_irqs(pid: usize, out: &mut AlignedFpuBuf) {
+    if try_capture_irq_sigframe_fpu(pid, out) {
+        x86_64::instructions::interrupts::enable();
+        return;
     }
 
+    // FPU state is parked in the PCB (not live on this CPU) and try-lock
+    // contended. Enable interrupts before taking blocking locks.
+    x86_64::instructions::interrupts::enable();
+    if let Some(arc) = kernel_core::process::get_process(pid) {
+        let proc = arc.lock();
+        out.0.copy_from_slice(&proc.context.fx.data);
+    } else {
+        out.0
+            .copy_from_slice(&kernel_core::syscall::default_fxsave_area());
+    }
     kernel_core::syscall::sanitize_fxsave_for_export(&mut out.0);
 }
 
@@ -4329,18 +4593,32 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
         let timestamp_ms = if is_bsp {
             kernel_core::time::on_timer_tick_delta(delta_ticks);
             drivers::vga_buffer::serial_tx_kick_if_pending();
-
-            // Observability: Poll watchdogs for hung-task detection.
-            // Only BSP polls to avoid duplicate detections. The poll function
-            // internally fires the hung_task tracepoint for any timed-out tasks
-            // and increments the WatchdogTrips counter.
-            let now_ms = kernel_core::time::current_timestamp_ms();
-            let _tripped = poll_watchdogs(now_ms);
-            now_ms
+            kernel_core::time::current_timestamp_ms()
         } else {
             // APs also need a timestamp for profiling
             kernel_core::time::current_timestamp_ms()
         };
+
+        // Observability: Refresh per-CPU heartbeat ONLY when interrupting user
+        // mode (non-preemptible kernel loops with IF=1 must NOT self-refresh so
+        // soft lockups are detected by the online neighbour CPU; `execute_switch`,
+        // `cond_resched`, and `wait_kick` idle/halt record Ring-0 progress).
+        // Run the 1 Hz online-neighbour lockup check and globally rate-limited
+        // 1 Hz hung-task scan using hardware-backed monotonic ms on all CPUs.
+        let in_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
+        let mono_ms = kernel_core::time::monotonic_ns() / 1_000_000;
+        if in_user_mode {
+            trace::watchdog::cpu_heartbeat(cpu_id, mono_ms);
+        } else {
+            trace::watchdog::cpu_exit_idle_on_tick(cpu_id, mono_ms);
+        }
+        let _ = trace::watchdog::poll_neighbor_cpu_lockup(
+            cpu_id,
+            cpu_local::online_cpu_mask(),
+            mono_ms,
+            trace::watchdog::DEFAULT_CPU_LOCKUP_TIMEOUT_MS,
+        );
+        let _tripped = poll_watchdogs(mono_ms);
 
         // Observability: Sample RIP for PC profiler on all CPUs.
         // This captures the instruction pointer where the timer interrupted execution.
@@ -4363,7 +4641,6 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
         // 通过钩子调用调度器的时钟 tick 处理
         // 调度器会更新时间片并设置 NEED_RESCHED 标志（如需要）
         // All CPUs need scheduler ticks for time slice management
-        let in_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
         on_scheduler_tick_with_mode_and_delta(in_user_mode, delta_ticks);
     }
 
@@ -4489,69 +4766,95 @@ extern "C" fn timer_irq_exit_user(
                     r15,
                 )) = extract_irq_user_context(gpr, stack_frame)
                 {
-                    // FIX C: Capture FPU directly into an aligned buffer only when needed.
-                    let mut fpu_state = AlignedFpuBuf::zeroed();
-                    unsafe {
-                        capture_irq_sigframe_fpu(pid, &mut fpu_state);
-                    }
-
-                    // Try to deliver (all-try_lock call graph, FIX A).
-                    let delivery = kernel_core::syscall::try_deliver_signal_on_irq_return(
-                        pid as u64,
-                        rip,
-                        rsp,
-                        rflags,
-                        rax,
-                        rbx,
-                        rcx,
-                        rdx,
-                        rsi,
-                        rdi,
-                        rbp,
-                        r8,
-                        r9,
-                        r10,
-                        r11,
-                        r12,
-                        r13,
-                        r14,
-                        r15,
-                        &fpu_state.0,
-                    );
-                    if let Ok(Some(redir)) = delivery {
-                        // Delivery succeeded — redirect the interrupted context and
-                        // install x86-64 signal-handler ABI args (rdi/rsi/rdx).
-                        gpr.rax = 0;
-                        gpr.rbx = rbx;
-                        gpr.rcx = rcx;
-                        gpr.rdx = redir.rdx;
-                        gpr.rsi = redir.rsi;
-                        gpr.rdi = redir.rdi;
-                        gpr.rbp = rbp;
-                        gpr.r8 = r8;
-                        gpr.r9 = r9;
-                        gpr.r10 = r10;
-                        gpr.r11 = r11;
-                        gpr.r12 = r12;
-                        gpr.r13 = r13;
-                        gpr.r14 = r14;
-                        gpr.r15 = r15;
-                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(redir.handler_rip);
-                        stack_frame.stack_pointer = x86_64::VirtAddr::new(redir.handler_rsp);
-                        stack_frame.cpu_flags =
-                            x86_64::registers::rflags::RFlags::from_bits_truncate(redir.new_rflags);
-                        if redir.retarget_shared || redir.promote_frame.is_some() {
-                            irq_signal_post =
-                                Some((pid, redir.retarget_shared, redir.promote_frame));
+                    // arch-3: Check whether this task actually has a deliverable
+                    // signal before capturing FPU state (avoids an XSAVE on every
+                    // user-mode tick), and if FPU capture contends on a parked
+                    // PCB, defer delivery + request resched instead of writing a
+                    // default FPU image into the signal frame.
+                    match kernel_core::syscall::try_has_deliverable_irq_signal(pid as u64) {
+                        Some(false) | None => {
+                            // Even when no catchable IRQ-return signal is deliverable
+                            // (normal tick, pending_kill, SIGKILL/SIGSTOP, or traced
+                            // task), we must still request reschedule so preemptive
+                            // scheduling and deferred fatal/stop/ptrace handling run.
+                            rseq_update = kernel_core::syscall::try_rseq_on_irq_return(pid, rip);
+                            kernel_core::request_resched_from_irq();
                         }
-                        // Do NOT call request_resched_from_irq — we just redirected the return.
-                        // Fall through to irq_restore_fpu and IRETQ.
-                    } else {
-                        // Only deferred delivery needs a migration check. A
-                        // failed signal-time fixup already owes one SIGSEGV.
-                        rseq_update = delivery
-                            .and_then(|_| kernel_core::syscall::try_rseq_on_irq_return(pid, rip));
-                        kernel_core::request_resched_from_irq();
+                        Some(true) => {
+                            let mut fpu_state = AlignedFpuBuf::zeroed();
+                            if unsafe { try_capture_irq_sigframe_fpu(pid, &mut fpu_state) } {
+                                // Try to deliver (all-try_lock call graph, FIX A).
+                                let delivery =
+                                    kernel_core::syscall::try_deliver_signal_on_irq_return(
+                                        pid as u64,
+                                        rip,
+                                        rsp,
+                                        rflags,
+                                        rax,
+                                        rbx,
+                                        rcx,
+                                        rdx,
+                                        rsi,
+                                        rdi,
+                                        rbp,
+                                        r8,
+                                        r9,
+                                        r10,
+                                        r11,
+                                        r12,
+                                        r13,
+                                        r14,
+                                        r15,
+                                        &fpu_state.0,
+                                    );
+                                if let Ok(Some(redir)) = delivery {
+                                    // Delivery succeeded — redirect the interrupted context and
+                                    // install x86-64 signal-handler ABI args (rdi/rsi/rdx).
+                                    gpr.rax = 0;
+                                    gpr.rbx = rbx;
+                                    gpr.rcx = rcx;
+                                    gpr.rdx = redir.rdx;
+                                    gpr.rsi = redir.rsi;
+                                    gpr.rdi = redir.rdi;
+                                    gpr.rbp = rbp;
+                                    gpr.r8 = r8;
+                                    gpr.r9 = r9;
+                                    gpr.r10 = r10;
+                                    gpr.r11 = r11;
+                                    gpr.r12 = r12;
+                                    gpr.r13 = r13;
+                                    gpr.r14 = r14;
+                                    gpr.r15 = r15;
+                                    stack_frame.instruction_pointer =
+                                        x86_64::VirtAddr::new(redir.handler_rip);
+                                    stack_frame.stack_pointer =
+                                        x86_64::VirtAddr::new(redir.handler_rsp);
+                                    stack_frame.cpu_flags =
+                                        x86_64::registers::rflags::RFlags::from_bits_truncate(
+                                            redir.new_rflags,
+                                        );
+                                    if redir.retarget_shared || redir.promote_frame.is_some() {
+                                        irq_signal_post =
+                                            Some((pid, redir.retarget_shared, redir.promote_frame));
+                                    }
+                                    // Do NOT call request_resched_from_irq — we just redirected the return.
+                                    // Fall through to irq_restore_fpu and IRETQ.
+                                } else {
+                                    // Only deferred delivery needs a migration check. A
+                                    // failed signal-time fixup already owes one SIGSEGV.
+                                    rseq_update = delivery.and_then(|_| {
+                                        kernel_core::syscall::try_rseq_on_irq_return(pid, rip)
+                                    });
+                                    kernel_core::request_resched_from_irq();
+                                }
+                            } else {
+                                // FPU state parked in PCB and lock contended — defer
+                                // delivery rather than corrupting user FP/SIMD state.
+                                rseq_update =
+                                    kernel_core::syscall::try_rseq_on_irq_return(pid, rip);
+                                kernel_core::request_resched_from_irq();
+                            }
+                        }
                     }
                 } else {
                     // Kernel-mode interrupt — original path.
@@ -4702,9 +5005,8 @@ extern "C" fn timer_irq_exit_user(
                 {
                     let mut fpu_state = AlignedFpuBuf::zeroed();
                     unsafe {
-                        capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                        capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
                     }
-                    x86_interrupts::enable();
                     let outcome = kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
                         pid as u64,
                         rip,
@@ -5113,6 +5415,107 @@ pub unsafe fn pic_init() {
     );
 }
 
+/// OCW3 command: read 8259 PIC In-Service Register (ISR).
+const PIC_OCW3_READ_ISR: u8 = 0x0B;
+
+/// Count of 8259 master spurious IRQ7 interrupts (vector 39, ISR bit 7 clear).
+static PIC_SPURIOUS_IRQ7_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Count of 8259 slave spurious IRQ15 interrupts (vector 47, ISR bit 7 clear).
+static PIC_SPURIOUS_IRQ15_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Count of unexpected external vectors (32..=255) hitting the default gate.
+static UNEXPECTED_VECTOR_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of 8259 master spurious IRQ7 interrupts observed since boot.
+#[inline]
+pub fn pic_spurious_irq7_count() -> u64 {
+    PIC_SPURIOUS_IRQ7_COUNT.load(Ordering::Relaxed)
+}
+
+/// Number of 8259 slave spurious IRQ15 interrupts observed since boot.
+#[inline]
+pub fn pic_spurious_irq15_count() -> u64 {
+    PIC_SPURIOUS_IRQ15_COUNT.load(Ordering::Relaxed)
+}
+
+/// Number of unexpected external interrupts (vectors 32..=255) observed since boot.
+#[inline]
+pub fn unexpected_interrupt_count() -> u64 {
+    UNEXPECTED_VECTOR_COUNT.load(Ordering::Relaxed)
+}
+
+/// EOI decision for 8259 PIC IRQ7 (master) or IRQ15 (slave) based on OCW3 ISR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PicSpuriousDecision {
+    spurious: bool,
+    eoi_master: bool,
+    eoi_slave: bool,
+}
+
+/// Classify an 8259 PIC IRQ7 (vector 39) or IRQ15 (vector 47) interrupt from
+/// the controller's OCW3 In-Service Register byte.
+///
+/// - Master IRQ7 (`is_slave == false`): if bit 7 is clear it is spurious ->
+///   send NO EOI to either PIC. If bit 7 is set -> send master EOI only.
+/// - Slave IRQ15 (`is_slave == true`): if bit 7 is clear it is spurious ->
+///   send EOI to master PIC ONLY (cascade line IR2), NOT to slave PIC. If bit 7
+///   is set -> send EOI to both slave and master PIC.
+/// Pure decision helper for 8259 PIC IRQ7 (master) and IRQ15 (slave) spurious
+/// handling, also accounting for LAPIC delivery (where 8259 PIC must NOT be
+/// acknowledged) and master cascade IR2 ISR state for slave IRQ15.
+#[inline]
+const fn classify_pic_irq7_or_15(is_slave: bool, isr: u8) -> PicSpuriousDecision {
+    classify_pic_irq_delivery(is_slave, isr, 1 << 2, false)
+}
+
+#[inline]
+const fn classify_pic_irq_delivery(
+    is_slave: bool,
+    target_pic_isr: u8,
+    master_pic_isr: u8,
+    lapic_in_service: bool,
+) -> PicSpuriousDecision {
+    if lapic_in_service {
+        // Delivered via Local APIC / IOAPIC: never issue an 8259 PIC EOI, which
+        // on an AP could prematurely acknowledge an unrelated PIC IRQ on the BSP.
+        return PicSpuriousDecision {
+            spurious: false,
+            eoi_master: false,
+            eoi_slave: false,
+        };
+    }
+    let real = (target_pic_isr & 0x80) != 0;
+    if !is_slave {
+        PicSpuriousDecision {
+            spurious: !real,
+            eoi_master: real,
+            eoi_slave: false,
+        }
+    } else {
+        let master_cascade_in_service = (master_pic_isr & (1 << 2)) != 0;
+        PicSpuriousDecision {
+            spurious: !real,
+            eoi_master: real || master_cascade_in_service,
+            eoi_slave: real,
+        }
+    }
+}
+
+/// 8259A specific EOI command (`OCW2 = 0x60 | irq_level`).
+const PIC_OCW2_SPECIFIC_EOI_BASE: u8 = 0x60;
+/// Specific EOI for master PIC cascade line IR2 (slave PIC).
+const PIC1_SPECIFIC_EOI_IRQ2: u8 = PIC_OCW2_SPECIFIC_EOI_BASE | 2;
+/// Specific EOI for IRQ7 (on master PIC) or IRQ15 (level 7 on slave PIC).
+const PIC_SPECIFIC_EOI_LEVEL7: u8 = PIC_OCW2_SPECIFIC_EOI_BASE | 7;
+
+/// Read the 8259 PIC In-Service Register (OCW3 = 0x0B) from `cmd_port`.
+#[inline]
+unsafe fn pic_read_isr(cmd_port: u16) -> u8 {
+    core::arch::asm!("out dx, al", in("dx") cmd_port, in("al") PIC_OCW3_READ_ISR, options(nostack, nomem));
+    let isr: u8;
+    core::arch::asm!("in al, dx", out("al") isr, in("dx") cmd_port, options(nostack, nomem));
+    isr
+}
+
 /// 发送 EOI (End of Interrupt) 到 PIC
 ///
 /// # Arguments
@@ -5124,6 +5527,101 @@ pub unsafe fn pic_send_eoi(irq: u8) {
         core::arch::asm!("out dx, al", in("dx") PIC2_CMD, in("al") 0x20u8, options(nostack, nomem));
     }
     core::arch::asm!("out dx, al", in("dx") PIC1_CMD, in("al") 0x20u8, options(nostack, nomem));
+}
+
+/// 8259 Master PIC IRQ7 handler (vector 39).
+///
+/// If delivered via LAPIC, acknowledges ONLY the LAPIC without touching the
+/// 8259 PIC. Otherwise checks the master PIC ISR (OCW3 0x0B): if bit 7 is
+/// clear the interrupt is spurious, so it increments `PIC_SPURIOUS_IRQ7_COUNT`
+/// and issues NO PIC EOI; if real, sends specific EOI for IRQ7.
+extern "C" fn pic_irq7_handler(_stack_frame: &mut InterruptStackFrameValue) {
+    clac_if_smap();
+    current_cpu().irq_enter();
+    let lapic_active = unsafe { apic::lapic_is_vector_in_service(PIC1_OFFSET + 7) };
+    if lapic_active {
+        unsafe {
+            apic::lapic_eoi();
+        }
+        current_cpu().irq_exit();
+        return;
+    }
+    let master_isr = unsafe { pic_read_isr(PIC1_CMD) };
+    let decision = classify_pic_irq_delivery(false, master_isr, master_isr, false);
+    if decision.spurious {
+        // Pure diagnostic counter. lint-fetch-add: allow
+        PIC_SPURIOUS_IRQ7_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe {
+        if decision.eoi_master {
+            core::arch::asm!("out dx, al", in("dx") PIC1_CMD, in("al") PIC_SPECIFIC_EOI_LEVEL7, options(nostack, nomem));
+        }
+    }
+    current_cpu().irq_exit();
+}
+
+/// 8259 Slave PIC IRQ15 handler (vector 47).
+///
+/// If delivered via LAPIC (e.g. unexpected vector 47 on an AP), acknowledges
+/// ONLY the LAPIC and never touches the 8259 PIC. Otherwise checks the slave
+/// PIC ISR (OCW3 0x0B) and master cascade IR2 ISR: spurious IRQ15 increments
+/// `PIC_SPURIOUS_IRQ15_COUNT` and issues specific EOI for cascade IR2 (`0x62`)
+/// to the master PIC ONLY when master IR2 is actually in service.
+extern "C" fn pic_irq15_handler(_stack_frame: &mut InterruptStackFrameValue) {
+    clac_if_smap();
+    current_cpu().irq_enter();
+    let lapic_active = unsafe { apic::lapic_is_vector_in_service(PIC2_OFFSET + 7) };
+    if lapic_active {
+        unsafe {
+            apic::lapic_eoi();
+        }
+        current_cpu().irq_exit();
+        return;
+    }
+    let slave_isr = unsafe { pic_read_isr(PIC2_CMD) };
+    let master_isr = unsafe { pic_read_isr(PIC1_CMD) };
+    let decision = classify_pic_irq_delivery(true, slave_isr, master_isr, false);
+    if decision.spurious {
+        // Pure diagnostic counter. lint-fetch-add: allow
+        PIC_SPURIOUS_IRQ15_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe {
+        if decision.eoi_slave {
+            core::arch::asm!("out dx, al", in("dx") PIC2_CMD, in("al") PIC_SPECIFIC_EOI_LEVEL7, options(nostack, nomem));
+        }
+        if decision.eoi_master {
+            core::arch::asm!("out dx, al", in("dx") PIC1_CMD, in("al") PIC1_SPECIFIC_EOI_IRQ2, options(nostack, nomem));
+        }
+    }
+    current_cpu().irq_exit();
+}
+
+/// Default catch-all handler for unallocated external interrupt vectors (32..=255).
+///
+/// Counts occurrences, emits a rate-limited diagnostic warning, and issues a
+/// LAPIC EOI ONLY if the Local APIC In-Service Register bit for THIS EXACT
+/// delivered `vector` is set (so a nested software `INT` can never prematurely
+/// acknowledge an unrelated hardware IRQ in service).
+extern "C" fn unexpected_vector_handler(_stack_frame: &mut InterruptStackFrameValue, vector: u8) {
+    clac_if_smap();
+    current_cpu().irq_enter();
+    // Pure diagnostic counter. lint-fetch-add: allow
+    let count = UNEXPECTED_VECTOR_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let in_service = unsafe { apic::lapic_is_vector_in_service(vector) };
+    if count <= 8 || count.is_power_of_two() {
+        klog_always!(
+            "IRQ: unexpected interrupt vector {} (lapic_in_service={}, count={})",
+            vector,
+            in_service,
+            count
+        );
+    }
+    if in_service {
+        unsafe {
+            apic::lapic_eoi();
+        }
+    }
+    current_cpu().irq_exit();
 }
 
 // ============================================================================
@@ -5309,4 +5807,222 @@ extern "C" fn pmu_overflow_handler(stack_frame: &mut InterruptStackFrameValue) {
         apic::lapic_eoi();
     }
     current_cpu().irq_exit();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arch3_sigframe_fpu_capture_never_fabricates_default_on_contention() {
+        let mut sentinel_xmm = [0u8; kernel_core::fpu::FPU_STATE_SIZE];
+        sentinel_xmm[24..28].copy_from_slice(&0x1fa0u32.to_le_bytes()); // non-default MXCSR
+        sentinel_xmm[160..176].copy_from_slice(&[0x5Au8; 16]); // XMM0 payload
+
+        // 1. Live hardware FPU owned by `pid` with CR0.TS == 0 captures live
+        //    state without touching the PCB path.
+        let mut out = AlignedFpuBuf::zeroed();
+        let mut pcb_called = false;
+        let outcome = capture_irq_sigframe_fpu_core(
+            false,
+            42,
+            42,
+            &mut out.0,
+            |buf| buf.copy_from_slice(&sentinel_xmm),
+            |_| {
+                pcb_called = true;
+                true
+            },
+        );
+        assert_eq!(outcome, SigframeFpuCaptureOutcome::CapturedLive);
+        assert!(!pcb_called);
+        assert_eq!(&out.0[160..176], &[0x5Au8; 16]);
+
+        // 2. When FPU is not live (CR0.TS == 1) and PCB try-lock contends,
+        //    capture MUST report Contended and MUST NOT overwrite `out` with
+        //    architectural default MXCSR (0x1F80).
+        let mut contended_out = AlignedFpuBuf::zeroed();
+        let outcome = capture_irq_sigframe_fpu_core(
+            true,
+            42,
+            42,
+            &mut contended_out.0,
+            |_| panic!("live save must not run when CR0.TS is set"),
+            |_| false,
+        );
+        assert_eq!(outcome, SigframeFpuCaptureOutcome::Contended);
+        assert_eq!(
+            u32::from_le_bytes([
+                contended_out.0[24],
+                contended_out.0[25],
+                contended_out.0[26],
+                contended_out.0[27],
+            ]),
+            0,
+            "contended capture must not fabricate default MXCSR"
+        );
+
+        // 3. When FPU is owned by another task and PCB load succeeds, exact
+        //    saved XMM/MXCSR state is exported.
+        let mut pcb_out = AlignedFpuBuf::zeroed();
+        let outcome = capture_irq_sigframe_fpu_core(
+            false,
+            99,
+            42,
+            &mut pcb_out.0,
+            |_| panic!("live save must not run when another task owns FPU"),
+            |buf| {
+                buf.copy_from_slice(&sentinel_xmm);
+                true
+            },
+        );
+        assert_eq!(outcome, SigframeFpuCaptureOutcome::CapturedFromPcb);
+        assert_eq!(&pcb_out.0[160..176], &[0x5Au8; 16]);
+        assert_eq!(
+            u32::from_le_bytes([pcb_out.0[24], pcb_out.0[25], pcb_out.0[26], pcb_out.0[27]]),
+            0x1fa0
+        );
+    }
+}
+
+#[cfg(test)]
+mod spurious_idt_tests {
+    use super::*;
+
+    #[test]
+    fn idt_vectors_32_to_255_all_have_present_gates_including_pic_spurious() {
+        let mut idt = InterruptDescriptorTable::new();
+        unsafe {
+            populate_external_idt_entries(&mut idt);
+        }
+
+        for vector in 32u8..=255u8 {
+            let entry = &idt[vector];
+            let raw: &[u16; 8] = unsafe { &*(entry as *const _ as *const [u16; 8]) };
+            // IDT gate descriptor bytes [4..6] = options, bit 15 = Present.
+            assert_ne!(
+                raw[2] & 0x8000,
+                0,
+                "IDT vector {} must have Present bit set",
+                vector
+            );
+            assert_ne!(
+                entry.handler_addr().as_u64(),
+                0,
+                "IDT vector {} must have non-zero handler address",
+                vector
+            );
+        }
+
+        // Master/slave 8259 spurious vectors (39 / 47) and LAPIC SIVR (0xFF).
+        assert_eq!(idt[39].handler_addr().as_u64(), pic_irq7_stub as u64);
+        assert_eq!(idt[47].handler_addr().as_u64(), pic_irq15_stub as u64);
+        assert_eq!(
+            idt[0xFF].handler_addr().as_u64(),
+            spurious_interrupt_stub as u64
+        );
+
+        // Unallocated vectors fall through to their distinct per-vector catch-all stubs.
+        for unused in [34u8, 35, 37, 38, 40, 46, 0x50, 0xF0] {
+            let addr = idt[unused].handler_addr().as_u64();
+            assert_eq!(
+                addr,
+                unexpected_vector_stub_addr(unused),
+                "unallocated vector {} should use its per-vector unexpected stub",
+                unused
+            );
+            // Verify exact 8-byte trampoline stride: each slot begins with `push imm8` (0x6a, vector).
+            let opcode = unsafe { *(addr as *const u8) };
+            let imm = unsafe { *((addr + 1) as *const u8) };
+            assert_eq!(
+                opcode, 0x6a,
+                "vector {} stub must start with push imm8",
+                unused
+            );
+            assert_eq!(
+                imm, unused,
+                "vector {} stub must push its exact vector",
+                unused
+            );
+        }
+        assert_ne!(
+            idt[34].handler_addr().as_u64(),
+            idt[0xF0].handler_addr().as_u64(),
+            "distinct unallocated vectors must enter distinct vector-tagged stubs"
+        );
+    }
+
+    #[test]
+    fn pic_spurious_irq7_and_irq15_eoi_policy() {
+        // Master IRQ7: ISR bit 7 clear => spurious, NO EOI.
+        assert_eq!(
+            classify_pic_irq7_or_15(false, 0x00),
+            PicSpuriousDecision {
+                spurious: true,
+                eoi_master: false,
+                eoi_slave: false,
+            }
+        );
+        assert_eq!(
+            classify_pic_irq7_or_15(false, 0x7F),
+            PicSpuriousDecision {
+                spurious: true,
+                eoi_master: false,
+                eoi_slave: false,
+            }
+        );
+        // Master IRQ7: ISR bit 7 set => real IRQ7, EOI to master only.
+        assert_eq!(
+            classify_pic_irq7_or_15(false, 0x80),
+            PicSpuriousDecision {
+                spurious: false,
+                eoi_master: true,
+                eoi_slave: false,
+            }
+        );
+        // Slave IRQ15: ISR bit 7 clear with cascade IR2 in master ISR => spurious, EOI to master ONLY.
+        assert_eq!(
+            classify_pic_irq7_or_15(true, 0x00),
+            PicSpuriousDecision {
+                spurious: true,
+                eoi_master: true,
+                eoi_slave: false,
+            }
+        );
+        assert_eq!(
+            classify_pic_irq7_or_15(true, 0x7F),
+            PicSpuriousDecision {
+                spurious: true,
+                eoi_master: true,
+                eoi_slave: false,
+            }
+        );
+        // Slave IRQ15: spurious with NO master cascade IR2 in service => NO PIC EOI.
+        assert_eq!(
+            classify_pic_irq_delivery(true, 0x00, 0x00, false),
+            PicSpuriousDecision {
+                spurious: true,
+                eoi_master: false,
+                eoi_slave: false,
+            }
+        );
+        // LAPIC-delivered vector 47/39 => NEVER touch 8259 PICs.
+        assert_eq!(
+            classify_pic_irq_delivery(true, 0x00, 0x04, true),
+            PicSpuriousDecision {
+                spurious: false,
+                eoi_master: false,
+                eoi_slave: false,
+            }
+        );
+        // Slave IRQ15: ISR bit 7 set => real IRQ15, EOI to both slave and master.
+        assert_eq!(
+            classify_pic_irq7_or_15(true, 0x80),
+            PicSpuriousDecision {
+                spurious: false,
+                eoi_master: true,
+                eoi_slave: true,
+            }
+        );
+    }
 }

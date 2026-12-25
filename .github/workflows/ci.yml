@@ -119,7 +119,9 @@ jobs:
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.jobs), 'hosted')
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Discovery compiles the exact base as well as the candidate, without
+    # running base test bodies. Leave room for cold caches on both revisions.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
