@@ -3262,15 +3262,10 @@ fn vfs_fcntl_lease_callback(fd: i32, cmd: i32, arg: i32) -> Result<usize, Syscal
             if !caller_is_owner && !caller_has_cap_lease {
                 return Err(SyscallError::EACCES);
             }
-            let ofd_id = if arg == crate::lease::F_UNLCK {
-                let id = file.offset.flock_owner_id();
-                if id == 0 {
-                    return Ok(0);
-                }
-                id
-            } else {
-                file.offset.get_or_init_flock_owner_id()?
-            };
+            // Fail closed consistently for F_RDLCK, F_WRLCK, and F_UNLCK
+            // without allocating an flock owner ID or short-circuiting F_UNLCK
+            // to success while leases are unsupported.
+            let ofd_id = file.offset.flock_owner_id();
             let sig_id =
                 kernel_core::process::current_signal_identity().ok_or(SyscallError::ESRCH)?;
             // `file` holds a local Arc clone + the process FD table holds 1 clone +
