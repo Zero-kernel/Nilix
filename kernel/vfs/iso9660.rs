@@ -447,15 +447,15 @@ fn parse_susp_area(
     volume_bytes: u64,
     initial_area: &[u8],
     susp_skip: usize,
+    ce_budget: &mut SuspCeBudget,
 ) -> Result<RockRidgeAttrs, FsError> {
-    let mut budget = SuspCeBudget::new();
     parse_susp_area_with(
         |off, out| read_device_bytes(dev, off, out),
         volume_bytes,
         initial_area,
         susp_skip,
         SuspParseMode::Full,
-        Some(&mut budget),
+        Some(ce_budget),
     )
 }
 
@@ -1033,6 +1033,7 @@ impl Iso9660Fs {
         let mut root_dot_skip = 0usize;
         let mut susp_skip = 0usize;
         let mut dot_rr: Option<RockRidgeAttrs> = None;
+        let mut probe_ce_budget = SuspCeBudget::new();
         while pos < probe_len {
             let rec_len = buf[pos] as usize;
             if rec_len == 0 {
@@ -1057,7 +1058,7 @@ impl Iso9660Fs {
                 } else {
                     susp_skip
                 };
-                let rr = parse_susp_area(dev, volume_bytes, su_slice, skip)?;
+                let rr = parse_susp_area(dev, volume_bytes, su_slice, skip, &mut probe_ce_budget)?;
                 if rr.saw_rr {
                     saw_rr = true;
                 }
@@ -2013,7 +2014,7 @@ impl Iso9660Inode {
             if loaded_sec != Some(sec_base) {
                 match fs.read_cached_bytes(dir_off + sec_base as u64, &mut sec_buf[..sec_bytes]) {
                     Ok(()) => {}
-                    Err(FsError::NoMem) if written > 0 => break,
+                    Err(_) if written > 0 => break,
                     Err(e) => return Some(Err(e)),
                 }
                 loaded_sec = Some(sec_base);
@@ -2029,6 +2030,9 @@ impl Iso9660Inode {
                 continue;
             }
             if rec_len < 33 || in_sec + rec_len > sec_bytes {
+                if written > 0 {
+                    break;
+                }
                 return Some(Err(FsError::Invalid));
             }
             if (sec_buf[in_sec + 25] & ISO_FLAG_ASSOCIATED) != 0 {
@@ -2042,12 +2046,14 @@ impl Iso9660Inode {
                 Some(&mut ce_budget),
             ) {
                 Ok(entry) => entry,
-                Err(FsError::NoMem) if written > 0 => break,
-                Err(FsError::Invalid) if written > 0 && ce_budget.exhausted => break,
+                Err(_) if written > 0 => break,
                 Err(e) => return Some(Err(e)),
             };
             let next_pos = pos + rec_len;
             let Ok(next_cookie) = i64::try_from(next_pos) else {
+                if written > 0 {
+                    break;
+                }
                 return None;
             };
             let name_bytes = entry.name.as_bytes();
@@ -2056,6 +2062,9 @@ impl Iso9660Inode {
                     .checked_add(name_bytes.len())
                     .and_then(|v| v.checked_add(2))
                 else {
+                    if written > 0 {
+                        break;
+                    }
                     return Some(Err(FsError::Invalid));
                 };
                 (raw + 7) & !7
@@ -2063,6 +2072,9 @@ impl Iso9660Inode {
                 (HEADER_64 + name_bytes.len() + 1 + 7) & !7
             };
             if reclen > u16::MAX as usize {
+                if written > 0 {
+                    break;
+                }
                 return Some(Err(FsError::Invalid));
             }
             if written == 0 && reclen > dst.len() {
