@@ -976,6 +976,11 @@ pub struct VsockEndpoint {
     pub recv_in_flight: AtomicBool,
     /// Transport generation stamped when registered in `VSOCK_HOST_CONNS`.
     pub transport_gen: AtomicU64,
+    /// Serializes initial handshake TX (`REQUEST`/`RESPONSE` pre-TX check +
+    /// non-blocking `try_send_packet`) against concurrent `VIRTIO_VSOCK_OP_RST`
+    /// delivery on the same endpoint (ordered `VSOCK_TRANSPORT_TX_GATE.read()`
+    /// -> `connect_tx_lock` -> `state`).
+    connect_tx_lock: Mutex<()>,
     pending_control: AtomicUsize,
     object_charge: HeapCharge,
 }
@@ -1025,6 +1030,7 @@ impl VsockEndpoint {
             nonblock: AtomicBool::new(false),
             recv_in_flight: AtomicBool::new(false),
             transport_gen: AtomicU64::new(0),
+            connect_tx_lock: Mutex::new(()),
             pending_control: AtomicUsize::new(0),
         })
         .map_err(|_| SyscallError::ENOMEM)
@@ -1460,6 +1466,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         };
         let resp_sent = {
             let _tx_gate = VSOCK_TRANSPORT_TX_GATE.read();
+            let _connect_tx_guard = server_ep.connect_tx_lock.lock();
             let aborted_before_tx = server_ep.transport_gen.load(Ordering::Acquire)
                 != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
                 || server_ep.state.lock().connect_tx_deferred_teardown;
@@ -1580,6 +1587,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
     let mut should_notify = true;
     let mut credit_reply: Option<VirtioVsockHdr> = None;
     {
+        let _connect_tx_guard = (op == VIRTIO_VSOCK_OP_RST).then(|| ep.connect_tx_lock.lock());
         let mut st = ep.state.lock();
         if packet_gen != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
             || ep.transport_gen.load(Ordering::Acquire) != packet_gen
@@ -2681,6 +2689,7 @@ pub(super) fn sys_vsock_connect(
             let attempt_gen = st.connect_attempt_gen;
             st.connect_tx_in_flight = true;
             st.connect_tx_deferred_teardown = false;
+            st.connect_tx_skip_rst = false;
             st.connect_deferred_errno = 0;
             // lint-fetch-add: allow (bounded by active connecting VSOCK sockets)
             VSOCK_CONNECTING_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -2738,6 +2747,7 @@ pub(super) fn sys_vsock_connect(
                 };
                 st.connect_tx_in_flight = false;
                 st.connect_tx_deferred_teardown = false;
+                st.connect_tx_skip_rst = false;
                 st.connect_deferred_errno = 0;
                 st.remote_transport = false;
                 st.peer_shut_rd = true;
@@ -2807,6 +2817,7 @@ pub(super) fn sys_vsock_connect(
         }
         let sent = {
             let _tx_gate = VSOCK_TRANSPORT_TX_GATE.read();
+            let _connect_tx_guard = resolved.endpoint.connect_tx_lock.lock();
             let aborted_before_tx = resolved.endpoint.transport_gen.load(Ordering::Acquire)
                 != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
                 || {
