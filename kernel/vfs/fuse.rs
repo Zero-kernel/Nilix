@@ -1219,8 +1219,16 @@ impl FuseDirReadCache {
         expected_next: usize,
         cached: bool,
     ) -> Result<(), (FsError, AdmittedVec<u8>)> {
-        if !cached && self.last_uncached_start == Some((start_offset, caller)) {
+        if self.last_uncached_start == Some((start_offset, caller)) {
+            if let Some(tortoise) = self.cycle_tortoise {
+                if start_offset == tortoise || next_offsets.contains(&tortoise) {
+                    let old = self.reset_entries_preserve_cycle_error();
+                    self.cycle_error = Some((start_offset, caller));
+                    return Err((FsError::Io, old));
+                }
+            }
             self.expected_next_offset = Some(expected_next);
+            self.last_uncached_start = (!cached).then_some((start_offset, caller));
             return Ok(());
         }
         if self.expected_next_offset != Some(start_offset) || self.cycle_caller != Some(caller) {

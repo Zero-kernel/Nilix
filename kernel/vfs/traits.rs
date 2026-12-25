@@ -2880,7 +2880,9 @@ pub(crate) fn make_fanotify_object(
     }
     let obj = Arc::try_new(FanotifyObjectRef {
         mount: Arc::clone(mount),
-        inode: Arc::clone(inode),
+        inode: inode
+            .persistent_inode()
+            .unwrap_or_else(|| Arc::clone(inode)),
     })
     .ok()?;
     Some(obj as Arc<dyn Any + Send + Sync>)
