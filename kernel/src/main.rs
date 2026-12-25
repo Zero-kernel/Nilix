@@ -530,6 +530,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
     } else {
         klog::set_profile(klog::KlogProfile::Balanced);
     }
+    klog::register_monotonic_ms(kernel_core::time::current_timestamp_ms);
 
     klog_always!("==============================");
     klog_always!("  Nilix OS Kernel v1.6.0");
