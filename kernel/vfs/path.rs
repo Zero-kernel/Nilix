@@ -4939,6 +4939,7 @@ fn resolve_at_inner(
                         if flags.no_xdev() && mount.id != next.mount.id {
                             return Err(FsError::CrossDev);
                         }
+                        let target_inode = target_inode.persistent_inode().unwrap_or(target_inode);
                         let target = ResolvedPath {
                             mount,
                             inode: target_inode,
@@ -4952,6 +4953,7 @@ fn resolve_at_inner(
                         last_step = None;
                         last_parent_dir = if track_parent {
                             parent_dir.and_then(|p| {
+                                let p = p.persistent_inode().unwrap_or(p);
                                 if parent_still_contains_child(&current.mount, &p, &current.inode) {
                                     Some(ResolvedPath {
                                         mount: current.mount.clone(),
