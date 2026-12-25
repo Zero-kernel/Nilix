@@ -3440,16 +3440,19 @@ pub(super) fn sys_vsock_connect(
                 .lock()
                 .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, ep)));
         }
-        let mut st = ep.state.lock();
-        st.peer_cid = VMADDR_CID_ANY;
-        st.peer_port = VMADDR_PORT_ANY;
-        st.conn = None;
-        st.rx_charge = None;
-        st.peer = None;
-        if unbind {
-            st.bound = false;
-            st.local_port = 0;
+        {
+            let mut st = ep.state.lock();
+            st.peer_cid = VMADDR_CID_ANY;
+            st.peer_port = VMADDR_PORT_ANY;
+            st.conn = None;
+            st.rx_charge = None;
+            st.peer = None;
+            if unbind {
+                st.bound = false;
+                st.local_port = 0;
+            }
         }
+        ep.notify_waiters();
     };
 
     // Establish credit-tracked bidirectional VsockConnection handshake using VirtioVsockHdr.
@@ -3993,7 +3996,15 @@ fn vsock_recv_inner_with_commit(
     if max_len == 0 {
         return Ok(0);
     }
-    let mut pinned_attempt: Option<(u64, u64)> = None;
+    // Pin to the connection attempt that existed when `recv()` began BEFORE
+    // potentially parking behind another reader on `recv_lock_q`.
+    let pinned_attempt = {
+        let st = endpoint.state.lock();
+        Some((
+            endpoint.transport_gen.load(Ordering::Acquire),
+            st.connect_attempt_gen,
+        ))
+    };
     loop {
         // Acquire `recv_in_flight` ONLY while inspecting and copying available data;
         // never hold it across an indefinite data wait, and park competing readers
@@ -4042,10 +4053,8 @@ fn vsock_recv_inner_with_commit(
                 endpoint.transport_gen.load(Ordering::Acquire),
                 st.connect_attempt_gen,
             );
-            match pinned_attempt {
-                None => pinned_attempt = Some(cur_attempt),
-                Some(expected) if expected != cur_attempt => return Ok(0),
-                Some(_) => {}
+            if pinned_attempt != Some(cur_attempt) {
+                return Ok(0);
             }
             if st.shut_rd {
                 return Ok(0);
