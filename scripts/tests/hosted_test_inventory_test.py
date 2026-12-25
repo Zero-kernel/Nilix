@@ -6,6 +6,8 @@ import shutil
 import subprocess
 from pathlib import Path
 import tempfile
+import sys
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -242,6 +244,131 @@ class InventoryTests(unittest.TestCase):
                 # Baseline-required mode still fails closed without Git metadata.
                 with self.assertRaises(inventory.InventoryError):
                     inventory.current_revision(root, required=True)
+
+    @unittest.skipUnless(shutil.which('git') and shutil.which('bash'), 'git and bash required')
+    def test_gate_runs_candidate_after_broken_exact_base_and_fails_closed(self):
+        # Real gate entrypoint and inventory implementation with a synthetic
+        # Cargo/libtest adapter. No Rust toolchain or kernel behavior assumed.
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp)
+            root, bin_dir, logs = top / 'repo', top / 'bin', top / 'logs'
+            gate = root / inventory.GATE
+            gate.parent.mkdir(parents=True)
+            bin_dir.mkdir()
+            production = Path(__file__).resolve().parents[1] / 'tools'
+            shell = (production / gate.name).read_text()
+            header, _ = shell.split('\nrun_suite audit ', 1)
+            _, footer = shell.rsplit('\ninventory finish\n', 1)
+            gate.write_text(header + '\nexport PATH="$FIXTURE_BIN:$PATH"\nrun_suite fixture --manifest-path Cargo.toml --lib --locked\n'
+                            'run_check fixture-check --manifest-path Cargo.toml --tests --locked\n'
+                            'inventory finish\n' + footer)
+            shutil.copyfile(production / 'hosted_test_inventory.py',
+                            gate.parent / 'hosted_test_inventory.py')
+            (root / 'Cargo.toml').write_text('[package]\nname = "fixture"\n')
+            binary = bin_dir / 'fixture'
+            binary.write_text('#!' + sys.executable + '\n' + textwrap.dedent("""
+                import json, sys
+                if '--list' in sys.argv:
+                    print('tests::one: test\\n\\n1 test, 0 benchmarks')
+                else:
+                    for event in [
+                        dict(type='suite', event='started', test_count=1),
+                        dict(type='test', event='started', name='tests::one'),
+                        dict(type='test', event='ok', name='tests::one'),
+                        dict(type='suite', event='ok', passed=1, failed=0, ignored=0,
+                             measured=0, filtered_out=0),
+                    ]:
+                        print(json.dumps(event))
+                """))
+            binary.chmod(0o755)
+            cargo = bin_dir / 'cargo'
+            cargo.write_text('#!' + sys.executable + '\n' + textwrap.dedent("""
+                import json, os, pathlib, shutil, sys
+                cwd = pathlib.Path.cwd()
+                if (cwd / 'broken').exists():
+                    print('simulated base compiler failure', file=sys.stderr)
+                    sys.exit(42)
+                if '--no-run' in sys.argv:
+                    exe = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'fixture'
+                    exe.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(os.environ['FIXTURE_BINARY'], exe)
+                    exe.chmod(0o755)
+                    print(json.dumps(dict(reason='compiler-artifact', profile=dict(test=True),
+                                          manifest_path=str(cwd / 'Cargo.toml'), executable=str(exe))))
+                elif 'check' in sys.argv:
+                    print('fixture compile check passed')
+                else:
+                    sys.exit(43)
+                """))
+            cargo.chmod(0o755)
+
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+
+            git('init', '-q')
+            (root / 'broken').touch()
+            git('add', '.')
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                'commit', '-qm', 'broken baseline')
+            broken = git('rev-parse', 'HEAD')
+            (root / 'broken').unlink()
+            git('add', '-u')
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                'commit', '-qm', 'repair')
+            healthy = git('rev-parse', 'HEAD')
+            event = top / 'event.json'
+
+            for trigger in ('pull_request', 'push'):
+                for profile in inventory.PROFILES:
+                    for base, should_pass in ((healthy, True), (broken, False)):
+                        self._check_recovery_fixture(root, gate, bin_dir, logs, top, binary,
+                                                     event, trigger, profile, base, healthy,
+                                                     should_pass)
+
+    def _check_recovery_fixture(self, root, gate, bin_dir, logs, top, binary,
+                                event, trigger, profile, base, healthy, should_pass):
+        with self.subTest(trigger=trigger, profile=profile, base=base):
+            event.write_text(json.dumps({'pull_request': {'base': {'sha': base}}}
+                                        if trigger == 'pull_request' else {'before': base}))
+            env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],
+                       FIXTURE_BINARY=str(binary), FIXTURE_BIN=str(bin_dir), HOSTED_TEST_LOG_DIR=str(logs),
+                       HOSTED_SUBCRATE_TARGET_DIR=str(top / 'target'),
+                       HOSTED_TEST_PROFILE=profile, GITHUB_EVENT_NAME=trigger,
+                       GITHUB_EVENT_PATH=str(event), HOSTED_TEST_BASE_REF=healthy)
+            env.pop('RUST_TEST_THREADS', None)
+            result = subprocess.run(['bash', str(gate)], cwd=root, env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, should_pass,
+                             result.stdout + result.stderr)
+            self.assertEqual('CI gate passed' in result.stdout, should_pass)
+            self.assertIn('fixture compile check passed', result.stdout)
+            status = json.loads((logs / inventory.BASELINE_STATUS).read_text())
+            self.assertEqual(status['requested_ref'], base)
+            self.assertEqual(status['profile'], profile)
+            self.assertEqual(status['status'], 'complete' if should_pass else 'failed')
+            candidate = json.loads((logs / 'hosted-inventory.json').read_text())
+            self.assertEqual(candidate['revision'], healthy)
+            self.assertEqual(candidate['suites']['fixture']['passed'], ['tests::one'])
+            self.assertEqual((logs / 'hosted-baseline.json').exists(), should_pass)
+            if not should_pass:
+                self.assertIn('simulated base compiler failure', status['error'])
+                self.assertIn('no baseline comparison was performed', result.stderr)
+
+    def test_baseline_status_must_match_event_ref_and_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp)
+            ref = 'a' * 40
+            with self.assertRaises(inventory.InventoryError):
+                inventory.verify_baseline_status(logs, 'debug', ref)
+            status_file = logs / inventory.BASELINE_STATUS
+            valid = dict(status='complete', profile='debug', requested_ref=ref, revision=ref)
+            for invalid in (dict(valid, status='failed'), dict(valid, status='not_requested'),
+                            dict(valid, profile='release'), dict(valid, requested_ref='b' * 40)):
+                status_file.write_text(json.dumps(invalid))
+                with self.assertRaises(inventory.InventoryError):
+                    inventory.verify_baseline_status(logs, 'debug', ref)
+            status_file.write_text(json.dumps(valid))
+            self.assertEqual(inventory.verify_baseline_status(logs, 'debug', ref), valid)
 
     def test_base_cargo_shares_only_private_build_target(self):
         with tempfile.TemporaryDirectory() as tmp:

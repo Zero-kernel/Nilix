@@ -7322,6 +7322,92 @@ impl FdState {
         self.fd_table.get(&fd)
     }
 
+    #[inline]
+    fn map_cap_increment_error(err: cap::CapError) -> SyscallError {
+        match err {
+            cap::CapError::OutOfMemory => SyscallError::EMFILE,
+            _ => SyscallError::EBADF,
+        }
+    }
+
+    /// Atomically clone `oldfd`, acquire its capability refcount (if any), and
+    /// publish the new FD at the lowest available slot `>= min_fd` under a
+    /// single `FilesTable` lock guard.
+    ///
+    /// Acquiring the capability refcount BEFORE inserting into `fd_table`
+    /// prevents sibling `close()` from observing an unreferenced FD or revoking
+    /// the capability between clone and publish; any allocation/EMFILE failure
+    /// rolls the refcount back before returning.
+    pub(crate) fn dup_from_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        min_fd: i32,
+        cloexec: bool,
+        limit: i32,
+        cap_table: &CapTable,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<i32, SyscallError> {
+        let src = self.get_fd_direct(oldfd).ok_or(SyscallError::EBADF)?;
+        let cloned = src.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
+        let cid = cloned.cap_id();
+        if let Some(cid) = cid {
+            if let Err(err) = cap_table.increment_refcount(cid) {
+                *rejected_out = Some(cloned);
+                return Err(Self::map_cap_increment_error(err));
+            }
+        }
+        match self.allocate_fd_from_with_cloexec(cloned, min_fd, cloexec, limit) {
+            Ok(fd) => Ok(fd),
+            Err(rejected) => {
+                if let Some(cid) = cid {
+                    let _ = cap_table.decrement_refcount_or_revoke(cid);
+                }
+                *rejected_out = Some(rejected);
+                Err(SyscallError::EMFILE)
+            }
+        }
+    }
+
+    /// Atomically clone `oldfd`, acquire its capability refcount (if any), and
+    /// install/replace `newfd` under a single `FilesTable` lock guard.
+    ///
+    /// Incrementing the source capability refcount BEFORE `replace_fd_charged_with_cloexec`
+    /// ensures both that sibling `close()` cannot observe an unreferenced FD and
+    /// that replacing an FD sharing the same `CapId` never transiently drops the
+    /// refcount to zero.
+    pub(crate) fn dup_replace_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        newfd: i32,
+        cloexec: bool,
+        limit: i32,
+        cap_table: &CapTable,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<Option<FileDescriptor>, SyscallError> {
+        if newfd >= limit {
+            return Err(SyscallError::EBADF);
+        }
+        let src = self.get_fd_direct(oldfd).ok_or(SyscallError::EBADF)?;
+        let cloned = src.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
+        let cid = cloned.cap_id();
+        if let Some(cid) = cid {
+            if let Err(err) = cap_table.increment_refcount(cid) {
+                *rejected_out = Some(cloned);
+                return Err(Self::map_cap_increment_error(err));
+            }
+        }
+        match self.replace_fd_charged_with_cloexec(newfd, cloned, cloexec, limit, cap_table) {
+            Ok(displaced) => Ok(displaced),
+            Err(rejected) => {
+                if let Some(cid) = cid {
+                    let _ = cap_table.decrement_refcount_or_revoke(cid);
+                }
+                *rejected_out = Some(rejected);
+                Err(SyscallError::EMFILE)
+            }
+        }
+    }
+
     /// Single-lock fast `dup(oldfd)` for both cap-free and cap-bearing descriptors
     /// under `FilesTable -> CapTable` lock order (no `Process.lock()`).
     #[inline]
@@ -7353,6 +7439,9 @@ impl FdState {
         cap_table: &CapTable,
         rejected_out: &mut Option<FileDescriptor>,
     ) -> Result<i32, SyscallError> {
+        if self.charge_cgroup != 0 {
+            return self.dup_from_with_cloexec(oldfd, 0, cloexec, limit, cap_table, rejected_out);
+        }
         let src = match self.get_fd_direct(oldfd) {
             Some(d) => d,
             None => return Err(SyscallError::EBADF),
@@ -7362,20 +7451,6 @@ impl FdState {
             Err(()) => return Err(SyscallError::ENOMEM),
         };
         let cid = cloned.cap_id();
-        if self.charge_cgroup != 0 {
-            return match self.allocate_fd_from_with_cloexec(cloned, 0, cloexec, limit) {
-                Ok(fd) => {
-                    if let Some(cid) = cid {
-                        let _ = cap_table.increment_refcount(cid);
-                    }
-                    Ok(fd)
-                }
-                Err(rejected) => {
-                    *rejected_out = Some(rejected);
-                    Err(SyscallError::EMFILE)
-                }
-            };
-        }
         let upper = limit.min(MAX_FD);
         let chosen = if self.fd_reservations_charged_count == 0 {
             let mut cand = 0i32;
@@ -7414,18 +7489,31 @@ impl FdState {
             *rejected_out = Some(cloned);
             return Err(SyscallError::ENOMEM);
         }
+        if cloexec && self.cloexec_fds.ensure_capacity_for_fd(fd).is_err() {
+            *rejected_out = Some(cloned);
+            return Err(SyscallError::ENOMEM);
+        }
         let Some(next_charged) = self.fds_charged_count.checked_add(1) else {
             *rejected_out = Some(cloned);
             return Err(SyscallError::ENOMEM);
         };
+        if let Some(cid) = cid {
+            if let Err(err) = cap_table.increment_refcount(cid) {
+                *rejected_out = Some(cloned);
+                return Err(Self::map_cap_increment_error(err));
+            }
+        }
         if let Err((_fd, rejected)) = self.fd_table.insert_unique_reserved(fd, cloned) {
+            if let Some(cid) = cid {
+                let _ = cap_table.decrement_refcount_or_revoke(cid);
+            }
             *rejected_out = Some(rejected);
             return Err(SyscallError::EMFILE);
         }
-        self.fds_charged_count = next_charged;
-        if let Some(cid) = cid {
-            let _ = cap_table.increment_refcount(cid);
+        if cloexec {
+            let _ = self.cloexec_fds.insert_reserved(fd);
         }
+        self.fds_charged_count = next_charged;
         Ok(fd)
     }
 
@@ -7638,9 +7726,19 @@ impl FdState {
             *rejected_out = Some(cloned);
             return Some(Err(SyscallError::ENOMEM));
         };
+        if let Some(cid) = cid {
+            if let Err(err) = cap_table.increment_refcount(cid) {
+                *rejected_out = Some(cloned);
+                return Some(Err(Self::map_cap_increment_error(err)));
+            }
+        }
         // Single-pass non-displacing insert: O(1) tail push when `newfd > last_k`;
-        // on duplicate key (`newfd` already occupied) fall back to slow displacing path.
+        // on duplicate key (`newfd` already occupied) roll back the refcount and
+        // fall back to slow displacing path.
         if let Err((_fd, rejected)) = self.fd_table.insert_unique_reserved(newfd, cloned) {
+            if let Some(cid) = cid {
+                let _ = cap_table.decrement_refcount_or_revoke(cid);
+            }
             *rejected_out = Some(rejected);
             return None;
         }
@@ -7648,9 +7746,6 @@ impl FdState {
             let _ = self.cloexec_fds.insert_reserved(newfd);
         }
         self.fds_charged_count = next_charged;
-        if let Some(cid) = cid {
-            let _ = cap_table.increment_refcount(cid);
-        }
         Some(Ok(newfd))
     }
 
@@ -9708,6 +9803,12 @@ pub struct Process {
     /// 避免 SIGSTOP 覆盖 Blocked 状态导致丢失唤醒（H-34）。
     pub stopped: bool,
 
+    /// Address of the `ipc::WaitQueue` currently holding this task's queued
+    /// entry (`0` when not queued). Set on enqueue and cleared on dequeue under
+    /// the PCB lock so `finish_wait()` skips O(N) `cancel_wait()` scans on normal
+    /// wakeups while still detecting signal-readied stale entries in O(1).
+    pub waitq_addr: usize,
+
     /// 挂起的信号位图（1-64）
     pub pending_signals: PendingSignals,
 
@@ -11163,6 +11264,7 @@ impl Process {
                 exe_path: _,
                 state: _,
                 stopped: _,
+                waitq_addr: _,
                 pending_signals: _,
                 blocked: _,
                 sigactions: _,
@@ -11360,6 +11462,7 @@ impl Process {
         addr_of_mut!((*dst).exe_path).write(None);
         addr_of_mut!((*dst).state).write(ProcessState::Ready);
         addr_of_mut!((*dst).stopped).write(false); // Job-control stop flag starts cleared
+        addr_of_mut!((*dst).waitq_addr).write(0);
         addr_of_mut!((*dst).pending_signals).write(PendingSignals::new());
         // M0 item 5: signal-handler state born clean (no handlers, empty mask,
         // no live handler frame).
@@ -11741,6 +11844,46 @@ impl Process {
         self.files
             .lock()
             .allocate_fd_from_with_cloexec(desc, min_fd, cloexec, limit)
+    }
+
+    /// Atomically clone `oldfd`, acquire its capability refcount, and publish
+    /// the new descriptor at the lowest slot `>= min_fd` under one `files.lock()`.
+    pub fn dup_fd_from_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        min_fd: i32,
+        cloexec: bool,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<i32, SyscallError> {
+        let limit = self.effective_fd_limit();
+        self.files.lock().dup_from_with_cloexec(
+            oldfd,
+            min_fd,
+            cloexec,
+            limit,
+            &self.cap_table,
+            rejected_out,
+        )
+    }
+
+    /// Atomically clone `oldfd`, acquire its capability refcount, and install or
+    /// replace `newfd` under one `files.lock()`.
+    pub fn dup_fd_replace_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        newfd: i32,
+        cloexec: bool,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<Option<FileDescriptor>, SyscallError> {
+        let limit = self.effective_fd_limit();
+        self.files.lock().dup_replace_with_cloexec(
+            oldfd,
+            newfd,
+            cloexec,
+            limit,
+            &self.cap_table,
+            rejected_out,
+        )
     }
 
     /// 获取指定 fd 对应的描述符引用
@@ -12925,8 +13068,24 @@ impl Process {
     }
 
     #[inline]
-    pub(crate) fn capability_increment_refcount(&self, cap_id: cap::CapId) {
-        let _ = self.cap_table.increment_refcount(cap_id);
+    #[must_use = "capability refcount increment can fail if the slot was concurrently revoked"]
+    pub(crate) fn capability_increment_refcount(
+        &self,
+        cap_id: cap::CapId,
+    ) -> Result<(), cap::CapError> {
+        self.cap_table.increment_refcount(cap_id)
+    }
+
+    #[inline]
+    #[must_use = "pipe capability increment fails if the CapId is foreign, mismatched, or revoked"]
+    pub(crate) fn capability_increment_pipe_refcount(
+        &self,
+        cap_id: cap::CapId,
+        pipe_id: u64,
+        end_type: cap::PipeEndType,
+    ) -> Result<(), cap::CapError> {
+        self.cap_table
+            .increment_pipe_refcount(cap_id, pipe_id, end_type)
     }
 
     #[inline]
@@ -14926,6 +15085,7 @@ fn try_pop_recycled_pcb_for_fork(
                 exe_path: _,
                 state: _,
                 stopped: _,
+                waitq_addr: _,
                 pending_signals: _,
                 blocked: _,
                 sigactions: _,
@@ -15124,6 +15284,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.exe_path = None;
         proc.state = ProcessState::Ready;
         proc.stopped = false;
+        proc.waitq_addr = 0;
         proc.pending_signals = PendingSignals::new();
         proc.blocked = 0;
         // sigactions already reset on park
@@ -20477,10 +20638,13 @@ pub fn syscall_entry_prepare(
         proc.saved_frame_owner = 0;
     }
     let exec_handoff = matches!(decision, SyscallSafePoint::ExecHandoff);
-    let verdict = if exec_handoff {
-        SeccompVerdict::allow()
+    // Snapshot the immutable seccomp/pledge evaluation inputs under `proc.lock()`
+    // (O(1) `Arc::clone`, zero heap allocation) so filter interpretation runs
+    // strictly AFTER releasing both `proc.lock()` and `PROCESS_TABLE.read()`.
+    let seccomp_eval_job = if exec_handoff {
+        None
     } else {
-        evaluate_seccomp_locked(&proc, syscall_num, args)
+        capture_seccomp_eval_job_locked(&proc)
     };
     let tgid = proc.tgid;
     let (creds, creds_extra) = match proc.credentials.try_read() {
@@ -20719,6 +20883,10 @@ pub fn syscall_entry_prepare(
                 (c, ntgid, ntid, ext, line2)
             });
         drop(table);
+        let verdict = match seccomp_eval_job {
+            Some(job) => job.evaluate(syscall_num, args),
+            None => SeccompVerdict::allow(),
+        };
         let fast_cache = if syscall_needs_extended_entry_cache(syscall_num) {
             cache_payload.as_ref().map(|(_, _, _, ext, _)| *ext)
         } else {
@@ -20775,6 +20943,10 @@ pub fn syscall_entry_prepare(
         (c, ntgid, ntid, ext, line2)
     });
     drop(table);
+    let verdict = match seccomp_eval_job {
+        Some(job) => job.evaluate(syscall_num, args),
+        None => SeccompVerdict::allow(),
+    };
     if let Some((group, released)) = retarget {
         retarget_shared_signals_mask(pid, &group, released);
     }
@@ -21169,6 +21341,7 @@ fn ptrace_barrier_state(proc: &Process, pid: ProcessId, generation: u64) -> Stop
 pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<i32> {
     use x86_64::instructions::interrupts;
 
+    notify_job_stopped(pid);
     let entered_with_interrupts = interrupts::are_enabled();
     let mut attempted_schedule = false;
     loop {
@@ -21293,6 +21466,7 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
 pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, defer_fatal: bool) {
     use x86_64::instructions::interrupts;
 
+    notify_job_stopped(pid);
     let entered_with_interrupts = interrupts::are_enabled();
     let mut attempted_schedule = false;
     loop {
@@ -22654,6 +22828,13 @@ pub struct CapabilityTableAuthority {
 
 pub(crate) struct CapabilityTableInheritance {
     table: Arc<CapTable>,
+}
+
+impl CapabilityTableInheritance {
+    #[inline]
+    pub(crate) fn clone_table(&self) -> Arc<CapTable> {
+        Arc::clone(&self.table)
+    }
 }
 
 impl CredentialAuthorization {
@@ -24562,6 +24743,84 @@ impl Process {
     }
 }
 
+/// Unlocked evaluation inputs snapshotted under `proc.lock()` so cBPF filter
+/// interpretation never holds `PROCESS_TABLE.read()` or `proc.lock()`.
+struct SeccompEvalJob {
+    pledge_state: Option<PledgeState>,
+    chain: Option<seccomp::SeccompChainSnapshot>,
+    log_violations: bool,
+    user_ip: u64,
+}
+
+#[cfg(test)]
+static SECCOMP_EVAL_TEST_HOOK: spin::Mutex<Option<fn()>> = spin::Mutex::new(None);
+
+#[inline]
+fn read_saved_user_ip_locked(proc: &Process) -> u64 {
+    let ptr = proc.saved_frame_ptr;
+    let lo = proc.kernel_stack.as_u64();
+    let hi = proc.kernel_stack_top.as_u64();
+    let frame_sz = core::mem::size_of::<crate::syscall::SyscallFrame>() as u64;
+    if ptr != 0
+        && proc.saved_frame_owner == proc.pid as u64
+        && (ptr & 0x7) == 0
+        && lo != 0
+        && hi > lo
+        && ptr >= lo
+        && ptr.checked_add(frame_sz).is_some_and(|end| end <= hi)
+    {
+        // SAFETY: `ptr` is aligned and bounded within the task's live kernel stack.
+        unsafe { (*(ptr as *const crate::syscall::SyscallFrame)).rcx }
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn capture_seccomp_eval_job_locked(proc: &Process) -> Option<SeccompEvalJob> {
+    if !ANY_SECCOMP_OR_PLEDGE_ACTIVE.load(Ordering::Acquire)
+        || !proc.has_seccomp_or_pledge.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let pledge_state = proc.pledge_state.clone();
+    let chain = proc.seccomp_state.snapshot_chain();
+    if pledge_state.is_none() && chain.is_none() {
+        return None;
+    }
+    let user_ip = if chain.is_some() {
+        read_saved_user_ip_locked(proc)
+    } else {
+        0
+    };
+    Some(SeccompEvalJob {
+        pledge_state,
+        chain,
+        log_violations: proc.seccomp_state.log_violations,
+        user_ip,
+    })
+}
+
+impl SeccompEvalJob {
+    fn evaluate(self, syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
+        #[cfg(test)]
+        if let Some(hook) = *SECCOMP_EVAL_TEST_HOOK.lock() {
+            hook();
+        }
+        if let Some(ref pledge) = self.pledge_state {
+            if !pledge.allows(syscall_nr, args) {
+                return SeccompVerdict::kill(0);
+            }
+        }
+        match self.chain {
+            Some(chain) => {
+                chain.evaluate_with_ip(syscall_nr, args, self.user_ip, self.log_violations)
+            }
+            None => SeccompVerdict::allow(),
+        }
+    }
+}
+
 /// Evaluate seccomp/pledge filters for an already-locked `Process`, gated by
 /// the fail-closed `Acquire`/`Release` atomic fast-path flags.
 #[inline]
@@ -24584,39 +24843,9 @@ pub(crate) fn evaluate_seccomp_locked(
     }
 
     // Then evaluate seccomp filters
-    if proc.seccomp_state.has_filters() {
-        let user_ip = {
-            let ptr = proc.saved_frame_ptr;
-            let lo = proc.kernel_stack.as_u64();
-            let hi = proc.kernel_stack_top.as_u64();
-            let frame_sz = core::mem::size_of::<crate::syscall::SyscallFrame>() as u64;
-            if ptr != 0
-                && proc.saved_frame_owner == proc.pid as u64
-                && (ptr & 0x7) == 0
-                && lo != 0
-                && hi > lo
-                && ptr >= lo
-                && ptr.checked_add(frame_sz).is_some_and(|end| end <= hi)
-            {
-                // SAFETY: `ptr` is aligned and bounded within the task's live kernel stack.
-                unsafe { (*(ptr as *const crate::syscall::SyscallFrame)).rcx }
-            } else {
-                0
-            }
-        };
-        let mut verdict = proc
-            .seccomp_state
-            .evaluate_with_ip(syscall_nr, args, user_ip);
-
-        // Honor log_violations flag
-        // When log_violations is set, convert Allow to Log for auditing
-        if proc.seccomp_state.log_violations {
-            if matches!(verdict.action, seccomp::SeccompAction::Allow) {
-                verdict.action = seccomp::SeccompAction::Log;
-            }
-        }
-
-        verdict
+    if let Some(chain) = proc.seccomp_state.snapshot_chain() {
+        let user_ip = read_saved_user_ip_locked(proc);
+        chain.evaluate_with_ip(syscall_nr, args, user_ip, proc.seccomp_state.log_violations)
     } else {
         SeccompVerdict::allow()
     }
@@ -24628,17 +24857,21 @@ pub fn evaluate_seccomp(syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
         None => return SeccompVerdict::kill(0),
     };
 
-    // Use get_process() instead of holding PROCESS_TABLE lock
-    // for the entire seccomp evaluation.  get_process() briefly locks the
-    // table to clone the Arc, then releases.  Only the per-process Mutex is
-    // held during the O(n) filter evaluation, removing PROCESS_TABLE as a
-    // global contention point on every syscall.
+    // Clone the immutable seccomp chain Arc under `proc.lock()`, then drop
+    // both `proc.lock()` and `PROCESS_TABLE` before interpreting the chain.
     let proc_arc = match get_process(pid) {
         Some(p) => p,
         None => return SeccompVerdict::kill(0),
     };
-    let proc = proc_arc.lock();
-    evaluate_seccomp_locked(&proc, syscall_nr, args)
+    let job = {
+        let proc = proc_arc.lock();
+        capture_seccomp_eval_job_locked(&proc)
+    };
+    drop(proc_arc);
+    match job {
+        Some(job) => job.evaluate(syscall_nr, args),
+        None => SeccompVerdict::allow(),
+    }
 }
 
 /// 检查当前进程是否启用了 seccomp
@@ -26063,6 +26296,109 @@ mod thread_group_tests {
             SyscallEntryState::MissingProcess => {}
             other => panic!("expected MissingProcess, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn syscall_entry_prepare_evaluates_seccomp_after_dropping_table_and_pcb_locks() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize};
+
+        static PROBE_RAN: AtomicBool = AtomicBool::new(false);
+        static TABLE_UNLOCKED: AtomicBool = AtomicBool::new(false);
+        static PCB_UNLOCKED: AtomicBool = AtomicBool::new(false);
+        static TARGET_PID: AtomicUsize = AtomicUsize::new(0);
+
+        fn probe_locks() {
+            extern crate std;
+            let pid = TARGET_PID.load(Ordering::Acquire);
+            if pid == 0 {
+                return;
+            }
+            PROBE_RAN.store(true, Ordering::Release);
+            // Retry while yielding in case a parallel hosted test momentarily
+            // holds PROCESS_TABLE; if THIS thread held PROCESS_TABLE.read(),
+            // try_lock() would never succeed.
+            let mut got_table = false;
+            for _ in 0..4096 {
+                if let Some(table) = PROCESS_TABLE.try_lock() {
+                    got_table = true;
+                    if let Some(Some(arc)) = table.get(pid) {
+                        if arc.try_lock().is_some() {
+                            PCB_UNLOCKED.store(true, Ordering::Release);
+                        }
+                    }
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if got_table {
+                TABLE_UNLOCKED.store(true, Ordering::Release);
+            }
+        }
+
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let pid = {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= 200 {
+                let need = 201 - table.len();
+                table.try_reserve(need).expect("reserve table");
+                for _ in 0..need {
+                    table
+                        .push_reserved(None)
+                        .unwrap_or_else(|_| panic!("table slot"));
+                }
+            }
+            let free_pid = (150..table.len())
+                .find(|&i| table.get(i).is_some_and(Option::is_none))
+                .unwrap_or_else(|| {
+                    let next = table.len();
+                    table.try_push(None).unwrap_or_else(|_| panic!("push slot"));
+                    next
+                });
+            let proc_arc = pcb(free_pid, 1);
+            {
+                let mut proc = proc_arc.lock();
+                proc.seccomp_state
+                    .add_filter(seccomp::strict_filter())
+                    .expect("strict filter");
+                proc.sync_seccomp_or_pledge_flag();
+            }
+            *table.get_mut(free_pid).unwrap() = Some(proc_arc);
+            free_pid
+        };
+
+        PROBE_RAN.store(false, Ordering::Release);
+        TABLE_UNLOCKED.store(false, Ordering::Release);
+        PCB_UNLOCKED.store(false, Ordering::Release);
+        TARGET_PID.store(pid, Ordering::Release);
+        *SECCOMP_EVAL_TEST_HOOK.lock() = Some(probe_locks);
+
+        let result = syscall_entry_prepare(pid, 57, &[0; 6], None, false);
+
+        *SECCOMP_EVAL_TEST_HOOK.lock() = None;
+        TARGET_PID.store(0, Ordering::Release);
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if let Some(slot) = table.get_mut(pid) {
+                *slot = None;
+            }
+        }
+
+        match result {
+            SyscallEntryState::Ready { verdict, .. } => {
+                assert_eq!(verdict.action, seccomp::SeccompAction::Kill);
+            }
+            other => panic!("expected Ready with Kill verdict, got {:?}", other),
+        }
+        assert!(PROBE_RAN.load(Ordering::Acquire), "eval hook must run");
+        assert!(
+            TABLE_UNLOCKED.load(Ordering::Acquire),
+            "PROCESS_TABLE.read() must be dropped before evaluating seccomp filters"
+        );
+        assert!(
+            PCB_UNLOCKED.load(Ordering::Acquire),
+            "proc.lock() must be dropped before evaluating seccomp filters"
+        );
     }
 
     #[test]
@@ -29674,6 +30010,9 @@ pub(crate) fn notify_job_parent_if_current(
     stopped: bool,
     event_sig: u8,
 ) {
+    if stopped {
+        notify_job_stopped(child_pid);
+    }
     let expected_group = expected.map(|orig| {
         let p = orig.lock();
         (p.tgid, p.thread_group.id())
@@ -30525,6 +30864,27 @@ pub(crate) fn propagate_group_job_control(
 /// Carry the already authorized transition to siblings even if the
 /// selected PID no longer names the same process. `expected_seq` aborts
 /// the walk if a newer stop/continue transition has already superseded it.
+static JOB_STOP_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Register a process-context hook invoked strictly outside PCB / `PROCESS_TABLE`
+/// locks whenever a task enters a job-control stop, allowing `ipc::Pipe` to
+/// hand off any in-flight `wake_one` write baton to the next runnable writer.
+pub fn register_job_stop_hook(hook: fn(ProcessId)) {
+    JOB_STOP_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// Notify the registered job-stop hook (if any) for `pid`. Must be called
+/// strictly outside PCB and `PROCESS_TABLE` locks.
+#[inline]
+pub fn notify_job_stopped(pid: ProcessId) {
+    let raw = JOB_STOP_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: `raw` was stored from a valid `fn(ProcessId)` function pointer.
+        let f: fn(ProcessId) = unsafe { core::mem::transmute(raw) };
+        f(pid);
+    }
+}
+
 pub(crate) fn propagate_pinned_job_control(
     selected: &ProcessArc,
     group: &Arc<ThreadGroup>,
@@ -30533,33 +30893,59 @@ pub(crate) fn propagate_pinned_job_control(
 ) -> bool {
     // Check membership only while the selected PCB is still locked at
     // the call site. A sole survivor here can be a different member.
-    let table = PROCESS_TABLE.read();
+    // Flush stopped-sibling notifications in stack batches outside
+    // `PROCESS_TABLE` so groups with >32 threads never drop a notification.
+    let mut stopped_siblings = [0usize; 32];
+    let mut cursor = 0usize;
     let mut kick = false;
-    for (member, slot) in table.iter().enumerate() {
-        let Some(arc) = slot else {
-            continue;
-        };
-        if Arc::ptr_eq(arc, selected) {
-            continue;
-        }
-        let mut proc = arc.lock();
-        if !Arc::ptr_eq(&proc.thread_group, group)
-            || matches!(
-                proc.state,
-                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
-            )
+    loop {
+        let mut stopped_count = 0usize;
+        let mut done = true;
         {
-            continue;
+            let table = PROCESS_TABLE.read();
+            for (member, slot) in table.iter().enumerate().skip(cursor) {
+                let Some(arc) = slot else {
+                    continue;
+                };
+                if Arc::ptr_eq(arc, selected) {
+                    continue;
+                }
+                let mut proc = arc.lock();
+                if !Arc::ptr_eq(&proc.thread_group, group)
+                    || matches!(
+                        proc.state,
+                        ProcessState::Provisioning
+                            | ProcessState::Zombie
+                            | ProcessState::Terminated
+                    )
+                {
+                    continue;
+                }
+                if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
+                    break;
+                }
+                if resume {
+                    let generation = proc.generation;
+                    kick |= resume_job_control_locked(&mut proc, member, generation);
+                } else {
+                    // A posted fatal exit wins over the stop (RF178-35 precedence).
+                    if try_mark_job_control_stopped_locked(&mut proc) {
+                        stopped_siblings[stopped_count] = member;
+                        stopped_count += 1;
+                        if stopped_count == stopped_siblings.len() {
+                            cursor = member + 1;
+                            done = false;
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
+        for &member in &stopped_siblings[..stopped_count] {
+            notify_job_stopped(member);
+        }
+        if done {
             break;
-        }
-        if resume {
-            let generation = proc.generation;
-            kick |= resume_job_control_locked(&mut proc, member, generation);
-        } else {
-            // A posted fatal exit wins over the stop (RF178-35 precedence).
-            let _ = try_mark_job_control_stopped_locked(&mut proc);
         }
     }
     kick
@@ -36002,6 +36388,163 @@ mod process_hotpath_tests {
             core::mem::size_of::<SharedCredentials>() <= 160,
             "SharedCredentials size must stay within the 160-byte 1x boot CoreProcess budget"
         );
+    }
+
+    #[test]
+    fn dup_fd_atomic_refcount_fails_closed_on_revoked_cap_and_rolls_back_on_emfile() {
+        struct CapTestFd {
+            cap: cap::CapId,
+        }
+        impl FileOps for CapTestFd {
+            fn cap_id(&self) -> Option<cap::CapId> {
+                Some(self.cap)
+            }
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(CapTestFd { cap: self.cap }, HeapClass::CoreProcess)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "CapTestFd"
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let cap_table = CapTable::new();
+        let cap_id = cap_table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::Pipe(cap::Pipe {
+                    pipe_id: 9001,
+                    end_type: cap::PipeEndType::Read,
+                }),
+                cap::CapRights::READ,
+            ))
+            .expect("allocate capability");
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 1);
+
+        let mut files = FdState::new();
+        let desc = FileDescriptor::try_new(CapTestFd { cap: cap_id }, HeapClass::CoreProcess)
+            .expect("box fd");
+        let fd0 = files
+            .allocate_fd_from_with_cloexec(desc, 0, false, 4)
+            .expect("install fd 0");
+        assert_eq!(fd0, 0);
+
+        // 1. Atomic dup increments capability refcount before publication.
+        let mut rejected = None;
+        let fd1 = files
+            .dup_from_with_cloexec(fd0, 1, true, 4, &cap_table, &mut rejected)
+            .expect("atomic F_DUPFD_CLOEXEC");
+        assert_eq!(fd1, 1);
+        assert!(files.cloexec_fds.contains(&fd1));
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 2);
+
+        // 2. EMFILE on dup must roll back the pre-acquired capability refcount.
+        let err = files
+            .dup_from_with_cloexec(fd0, 2, false, 2, &cap_table, &mut rejected)
+            .expect_err("limit=2 with min_fd=2 must return EMFILE");
+        assert_eq!(err, SyscallError::EMFILE);
+        assert!(rejected.take().is_some());
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 2);
+
+        // 3. Revoking the capability causes all dup paths to fail closed with
+        // EBADF without publishing a dead FD in fd_table.
+        cap_table.revoke(cap_id).expect("revoke capability");
+        let prev_len = files.fd_table.len();
+        assert_eq!(
+            files.dup_from_with_cloexec(fd0, 0, false, 4, &cap_table, &mut rejected),
+            Err(SyscallError::EBADF)
+        );
+        assert!(rejected.take().is_some());
+        assert_eq!(
+            files.dup_fast(fd0, 4, &cap_table, &mut rejected),
+            Err(SyscallError::EBADF)
+        );
+        assert!(rejected.take().is_some());
+        assert!(matches!(
+            files.dup_replace_with_cloexec(fd0, 2, false, 4, &cap_table, &mut rejected),
+            Err(SyscallError::EBADF)
+        ));
+        assert!(rejected.take().is_some());
+        assert_eq!(
+            files.dup_target_fast(fd0, 2, false, 4, &cap_table, &mut rejected),
+            Some(Err(SyscallError::EBADF))
+        );
+        assert!(rejected.take().is_some());
+        assert_eq!(files.fd_table.len(), prev_len);
+    }
+
+    #[test]
+    fn dup_fd_replace_same_cap_and_close_immediately_after_cap_install() {
+        struct CapTestFd {
+            cap: cap::CapId,
+        }
+        impl FileOps for CapTestFd {
+            fn cap_id(&self) -> Option<cap::CapId> {
+                Some(self.cap)
+            }
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(CapTestFd { cap: self.cap }, HeapClass::CoreProcess)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "CapTestFd"
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let cap_table = CapTable::new();
+        let initial_len = cap_table.len();
+
+        // Install reserved capability BEFORE publishing FD; immediate close
+        // returns CapTable::len() to its exact earlier value with zero leak.
+        let cap_id = cap_table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::RegularFile(cap::RegularFile {
+                    inode_id: 77,
+                    fs_id: 1,
+                }),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+            ))
+            .expect("allocate file cap");
+        assert_eq!(cap_table.len(), initial_len + 1);
+
+        let mut files = FdState::new();
+        let desc = FileDescriptor::try_new(CapTestFd { cap: cap_id }, HeapClass::CoreProcess)
+            .expect("box fd");
+        let fd0 = files
+            .allocate_fd_from_with_cloexec(desc, 0, false, 8)
+            .expect("publish fd 0");
+
+        // Dup fd 0 -> fd 1 (refcount 2), then dup2(0, 1) replacing a descriptor
+        // backed by the SAME CapId: refcount goes 2 -> 3 -> 2 (never hits 0).
+        let mut rejected = None;
+        let fd1 = files
+            .dup_fast(fd0, 8, &cap_table, &mut rejected)
+            .expect("dup_fast fd 0 -> fd 1");
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 2);
+
+        let displaced = files
+            .dup_replace_with_cloexec(fd0, fd1, true, 8, &cap_table, &mut rejected)
+            .expect("dup_replace same cap");
+        assert!(displaced.is_some());
+        assert!(files.cloexec_fds.contains(&fd1));
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 2);
+
+        // Close both FDs -> CapTable::len() returns to initial_len.
+        let _ = files.remove_fd_fast(fd1, &cap_table).expect("close fd 1");
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 1);
+        let _ = files.remove_fd_fast(fd0, &cap_table).expect("close fd 0");
+        assert_eq!(cap_table.len(), initial_len);
     }
 }
 
