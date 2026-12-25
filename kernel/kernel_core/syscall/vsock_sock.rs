@@ -381,6 +381,9 @@ struct PendingRstQueue {
     /// while holding `VSOCK_PENDING_RSTS.lock()` so a stale pre-reset reservation
     /// can never enqueue an entry after a transport reset cleared the queue.
     reset_epoch: u64,
+    /// Alternates draining priority between `inline_unreserved` and `entries`
+    /// so neither class can starve the other under sustained 1-slot TX pressure.
+    prefer_inline: bool,
 }
 
 impl PendingRstQueue {
@@ -390,6 +393,7 @@ impl PendingRstQueue {
             inline_unreserved: [None; 16],
             reserved: 0,
             reset_epoch: 0,
+            prefer_inline: false,
         }
     }
 
@@ -565,19 +569,22 @@ fn drain_pending_rsts(transport: &dyn virtio_vsock::VsockHostTransport) {
     loop {
         let _tx_gate = VSOCK_TRANSPORT_TX_GATE.read();
         let mut pending = VSOCK_PENDING_RSTS.lock();
-        let (next, inline_idx) = if let Some((idx, hdr)) = pending
+        let first_inline = pending
             .inline_unreserved
             .iter()
             .enumerate()
-            .find_map(|(i, s)| s.map(|h| (i, h)))
-        {
-            // Drain scarce static inline fallback slots first so sustained
-            // heap-backed RST arrivals can never starve an inline rejection.
-            (hdr, Some(idx))
-        } else if let Some(hdr) = pending.entries.first().copied() {
-            (hdr, None)
+            .find_map(|(i, s)| s.map(|h| (h, Some(i))));
+        let first_entry = pending.entries.first().copied().map(|h| (h, None));
+        let (next, inline_idx) = if pending.prefer_inline {
+            match first_inline.or(first_entry) {
+                Some(pair) => pair,
+                None => return,
+            }
         } else {
-            return;
+            match first_entry.or(first_inline) {
+                Some(pair) => pair,
+                None => return,
+            }
         };
         let res = transport.try_send_packet(&next, &[]);
         if res == Ok(true) {
@@ -587,6 +594,7 @@ fn drain_pending_rsts(transport: &dyn virtio_vsock::VsockHostTransport) {
                     let _ = pending.entries.remove_retaining_capacity(0);
                 }
             }
+            pending.prefer_inline = !pending.prefer_inline;
             pending.release_if_idle();
             drop(pending);
             drop(_tx_gate);

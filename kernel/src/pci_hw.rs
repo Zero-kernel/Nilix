@@ -4188,10 +4188,12 @@ impl VirtioVsockPciState {
             drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST
                 | drivers::virtio_vsock::VIRTIO_VSOCK_OP_RESPONSE
                 | drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST
+                | drivers::virtio_vsock::VIRTIO_VSOCK_OP_SHUTDOWN
         ) {
-            // A freshly admitted handshake or terminal RST supersedes any stale
-            // queued SHUTDOWN/CREDIT controls from an earlier connection on
-            // this tuple; purge them BEFORE `reap_tx()` can flush them.
+            // A freshly admitted handshake, SHUTDOWN (carrying the newest
+            // `fwd_cnt`), or terminal RST supersedes any stale queued
+            // CREDIT controls from an earlier advertisement on this tuple;
+            // purge them BEFORE `reap_tx()` can flush them.
             self.clear_non_rst_controls(hdr.src_cid, hdr.dst_cid, hdr.src_port, hdr.dst_port);
         }
         self.reap_tx()?;
@@ -4825,9 +4827,30 @@ fn drain_virtio_vsock_rx_process_context() {
             );
         }
     } else {
-        for (hdr, payload, pkt_seq) in packets {
+        for idx in 0..packets.len() {
+            let (hdr, ref payload, pkt_seq) = packets[idx];
+            if hdr.sock_type == drivers::virtio_vsock::VIRTIO_VSOCK_TYPE_STREAM
+                && hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST
+                && hdr.len == 0
+                && payload.is_empty()
+            {
+                // If a cancelling STREAM RST for the same tuple already arrived
+                // in this same RX batch before we ever sent RESPONSE, skip
+                // creating and queuing a dead child in the listener's backlog.
+                let cancelled_in_batch = packets[idx + 1..].iter().any(|(later, _, _)| {
+                    later.sock_type == drivers::virtio_vsock::VIRTIO_VSOCK_TYPE_STREAM
+                        && later.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST
+                        && later.src_cid == hdr.src_cid
+                        && later.dst_cid == hdr.dst_cid
+                        && later.src_port == hdr.src_port
+                        && later.dst_port == hdr.dst_port
+                });
+                if cancelled_in_batch {
+                    continue;
+                }
+            }
             kernel_core::syscall::vsock_sock::deliver_host_vsock_packet_at_epoch(
-                &hdr, &payload, pkt_seq,
+                &hdr, payload, pkt_seq,
             );
         }
     }
