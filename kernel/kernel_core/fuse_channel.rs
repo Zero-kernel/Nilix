@@ -127,30 +127,37 @@ enum RequestOutcome {
     Aborted,
 }
 
-struct CancelReleaseSpec {
-    release_opcode: u32,
-    /// Target inode `nodeid`, or `None` for `FUSE_CREATE` where the newly
-    /// created `nodeid` is read from `reply[0..8]`.
-    nodeid: Option<u64>,
-    /// Byte offset of `fh: u64` inside the reply payload (`0` for
-    /// `FUSE_OPEN`/`FUSE_OPENDIR`, `128` for `FUSE_CREATE`).
-    fh_offset: usize,
-    flags: u32,
-    uid: u32,
-    gid: u32,
-    pid: u32,
-    reservation: FuseReleaseReservation,
-    /// Optional pre-allocated forget node for `FUSE_CREATE` so an interrupted
-    /// `FUSE_CREATE` whose daemon reply arrives late both releases `fh` and
-    /// forgets the newly created node after `FUSE_RELEASE` completes.
-    forget_node: Option<FuseFinalForgetNode>,
+enum CancelCleanup {
+    Release {
+        release_opcode: u32,
+        /// Target inode `nodeid`, or `None` for `FUSE_CREATE` where the newly
+        /// created `nodeid` is read from `reply[0..8]`.
+        nodeid: Option<u64>,
+        /// Byte offset of `fh: u64` inside the reply payload (`0` for
+        /// `FUSE_OPEN`/`FUSE_OPENDIR`, `128` for `FUSE_CREATE`).
+        fh_offset: usize,
+        flags: u32,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+        reservation: FuseReleaseReservation,
+        /// Optional pre-allocated forget node for `FUSE_CREATE` so an interrupted
+        /// `FUSE_CREATE` whose daemon reply arrives late both releases `fh` and
+        /// forgets the newly created node after `FUSE_RELEASE` completes.
+        forget_node: Option<FuseFinalForgetNode>,
+    },
+    /// Reserved zero-allocation compensating forget for entry-granting requests
+    /// (`FUSE_LOOKUP`, `FUSE_MKDIR`, `FUSE_MKNOD`, `FUSE_SYMLINK`, `FUSE_LINK`).
+    /// Owns one `st.reserved_forgets` slot until either returned to the caller
+    /// on normal completion or consumed/released on cancellation/abort.
+    EntryForget,
 }
 
-impl CancelReleaseSpec {
+impl CancelCleanup {
     fn extract_target_nodeid(&self, reply: &[u8]) -> Option<u64> {
-        match self.nodeid {
-            Some(id) => (id != 0).then_some(id),
-            None => {
+        match self {
+            CancelCleanup::Release { nodeid: Some(id), .. } => (*id != 0).then_some(*id),
+            CancelCleanup::Release { nodeid: None, .. } | CancelCleanup::EntryForget => {
                 if reply.len() < 8 {
                     return None;
                 }
@@ -161,12 +168,15 @@ impl CancelReleaseSpec {
     }
 
     fn extract_nodeid_and_fh(&self, reply: &[u8]) -> Option<(u64, u64)> {
-        let fh_end = self.fh_offset.checked_add(8)?;
+        let CancelCleanup::Release { fh_offset, .. } = self else {
+            return None;
+        };
+        let fh_end = fh_offset.checked_add(8)?;
         if reply.len() < fh_end {
             return None;
         }
         let target_nodeid = self.extract_target_nodeid(reply)?;
-        let fh = u64::from_le_bytes(reply[self.fh_offset..fh_end].try_into().unwrap());
+        let fh = u64::from_le_bytes(reply[*fh_offset..fh_end].try_into().unwrap());
         Some((target_nodeid, fh))
     }
 }
@@ -180,16 +190,15 @@ struct FusePendingRequest {
     /// exact same open description (preventing cross-open deadlocks when a
     /// daemon returns identical `fh`, such as `fh = 0`, for independent opens).
     open_id: Option<u64>,
-    /// True when this request carries a `CancelReleaseSpec` (`OPEN`, `OPENDIR`,
-    /// or `CREATE`), allowing `has_pending_release_for_node` to check canceled
-    /// opens without acquiring `cancel_release`.
+    /// True when this request carries a `CancelCleanup` (`OPEN`, `OPENDIR`,
+    /// `CREATE`, or entry-granting `LOOKUP`/`MKDIR`/`MKNOD`/`SYMLINK`/`LINK`).
     has_cancel_release: bool,
     /// Wire request frame; drained once successfully copied out to userspace
     /// so in-flight requests do not retain up to 256 KiB buffers until reply.
     bytes: Mutex<Vec<u8>>,
     fire_and_forget: bool,
     canceled: AtomicBool,
-    cancel_release: Mutex<Option<CancelReleaseSpec>>,
+    cancel_release: Mutex<Option<CancelCleanup>>,
     outcome: Mutex<RequestOutcome>,
 }
 
@@ -559,11 +568,22 @@ impl<T, A: AvlAdapter<T>> IntrusiveAvl<T, A> {
         self.find_first_primary(primary).is_some()
     }
 
-    #[inline]
-    unsafe fn pop_any(&mut self) -> Option<NonNull<T>> {
-        let root = self.root?;
-        self.remove(root);
-        Some(root)
+    /// Destroy all nodes in this tree in O(N) time and O(1) stack space without
+    /// AVL rebalancing (for out-of-lock teardown after `abort()` / `Drop`).
+    unsafe fn drain_linear_and_drop(&mut self) {
+        let mut root = self.root.take();
+        while let Some(cur) = root {
+            let l = &mut *A::links(cur);
+            if let Some(left) = l.left.take() {
+                let left_right = (*A::links(left)).right;
+                (*A::links(cur)).left = left_right;
+                (*A::links(left)).right = Some(cur);
+                root = Some(left);
+            } else {
+                root = l.right.take();
+                drop(Box::from_raw(cur.as_ptr()));
+            }
+        }
     }
 }
 
@@ -683,9 +703,14 @@ impl PendingForgetQueue {
         moved
     }
 
-    fn clear_iterative(&mut self) {
-        while let Some(node) = self.pop_front() {
-            drop(node);
+    /// O(N) iterative teardown without AVL rebalancing (safe to call outside
+    /// `FuseChannelInner`'s lock after moving the queue out in O(1)).
+    fn clear_linear(&mut self) {
+        self.by_nodeid.root = None;
+        unsafe {
+            while let Some(ptr) = self.fifo.pop_front() {
+                drop(Box::from_raw(ptr.as_ptr()));
+            }
         }
     }
 }
@@ -700,6 +725,8 @@ struct PendingReleaseNode {
     nodeid: u64,
     fh: u64,
     flags: u32,
+    release_flags: u32,
+    lock_owner: u64,
     uid: u32,
     gid: u32,
     pid: u32,
@@ -817,11 +844,33 @@ struct FuseChannelInner {
     reserved_forgets: usize,
 }
 
+/// Owned batch of detached intrusive queues moved out of `FuseChannelInner`
+/// in O(1) under lock and freed in O(N) strictly outside the channel spinlock.
+struct DetachedChannelQueues {
+    ready_releases: IntrusiveFifo<PendingReleaseNode, ReleaseFifoAdapter>,
+    blocked_releases: IntrusiveAvl<PendingReleaseNode, ReleaseOpenIdAvlAdapter>,
+    in_flight_releases: IntrusiveAvl<PendingReleaseNode, ReleaseUniqueAvlAdapter>,
+    ready_owned_forgets: PendingForgetQueue,
+    blocked_owned_forgets: PendingForgetQueue,
+}
+
+impl Drop for DetachedChannelQueues {
+    fn drop(&mut self) {
+        unsafe {
+            while let Some(ptr) = self.ready_releases.pop_front() {
+                drop(Box::from_raw(ptr.as_ptr()));
+            }
+            self.blocked_releases.drain_linear_and_drop();
+            self.in_flight_releases.drain_linear_and_drop();
+        }
+        self.ready_owned_forgets.clear_linear();
+        self.blocked_owned_forgets.clear_linear();
+    }
+}
+
 impl Drop for FuseChannelInner {
     fn drop(&mut self) {
-        self.clear_all_release_nodes();
-        self.ready_owned_forgets.clear_iterative();
-        self.blocked_owned_forgets.clear_iterative();
+        drop(self.detach_all_intrusive_queues());
     }
 }
 
@@ -833,20 +882,25 @@ impl FuseChannelInner {
         s
     }
 
-    fn clear_all_release_nodes(&mut self) {
-        unsafe {
-            while let Some(ptr) = self.ready_releases.pop_front() {
-                self.release_by_nodeid.remove(ptr);
-                drop(Box::from_raw(ptr.as_ptr()));
-            }
-            while let Some(ptr) = self.blocked_releases.pop_any() {
-                self.release_by_nodeid.remove(ptr);
-                drop(Box::from_raw(ptr.as_ptr()));
-            }
-            while let Some(ptr) = self.in_flight_releases.pop_any() {
-                self.release_by_nodeid.remove(ptr);
-                drop(Box::from_raw(ptr.as_ptr()));
-            }
+    /// Detach all intrusive release and forget queues in O(1) so their O(N)
+    /// deallocation runs strictly outside `FuseChannel::inner`'s spinlock.
+    fn detach_all_intrusive_queues(&mut self) -> DetachedChannelQueues {
+        self.release_by_nodeid.root = None;
+        DetachedChannelQueues {
+            ready_releases: core::mem::replace(&mut self.ready_releases, IntrusiveFifo::new()),
+            blocked_releases: core::mem::replace(&mut self.blocked_releases, IntrusiveAvl::new()),
+            in_flight_releases: core::mem::replace(
+                &mut self.in_flight_releases,
+                IntrusiveAvl::new(),
+            ),
+            ready_owned_forgets: core::mem::replace(
+                &mut self.ready_owned_forgets,
+                PendingForgetQueue::new(),
+            ),
+            blocked_owned_forgets: core::mem::replace(
+                &mut self.blocked_owned_forgets,
+                PendingForgetQueue::new(),
+            ),
         }
     }
 
@@ -1524,7 +1578,8 @@ impl FuseChannel {
     }
 
     /// Abort the channel (on `/dev/fuse` close or `umount`), immediately waking
-    /// every blocked VFS caller and `/dev/fuse` reader with zero heap allocation.
+    /// every blocked VFS caller and `/dev/fuse` reader with zero heap allocation
+    /// and O(1) lock-held detachment of intrusive release/forget queues.
     pub fn abort(&self) {
         const BATCH: usize = 64;
         let conn_id = self.conn_id;
@@ -1533,6 +1588,7 @@ impl FuseChannel {
             let mut batch = [0u64; BATCH];
             let mut count = 0usize;
             let mut more = false;
+            let mut detached_queues: Option<DetachedChannelQueues> = None;
 
             {
                 let mut st = self.inner.lock();
@@ -1544,6 +1600,12 @@ impl FuseChannel {
                 }
                 while count < BATCH {
                     if let Some(req) = st.pending_reqs.pop_front() {
+                        if matches!(
+                            req.cancel_release.lock().take(),
+                            Some(CancelCleanup::EntryForget)
+                        ) {
+                            st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                        }
                         *req.outcome.lock() = RequestOutcome::Aborted;
                         batch[count] = req.unique;
                         count += 1;
@@ -1551,6 +1613,12 @@ impl FuseChannel {
                         let next_key = st.in_flight.iter().next().map(|(&k, _)| k);
                         if let Some(k) = next_key {
                             if let Some(req) = st.in_flight.remove(&k) {
+                                if matches!(
+                                    req.cancel_release.lock().take(),
+                                    Some(CancelCleanup::EntryForget)
+                                ) {
+                                    st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                                }
                                 *req.outcome.lock() = RequestOutcome::Aborted;
                                 batch[count] = req.unique;
                                 count += 1;
@@ -1566,15 +1634,17 @@ impl FuseChannel {
                     st.active_open_counts.clear();
                     st.node_inflight_barriers.clear();
                     st.async_in_flight.clear();
-                    st.clear_all_release_nodes();
-                    st.ready_owned_forgets.clear_iterative();
-                    st.blocked_owned_forgets.clear_iterative();
+                    detached_queues = Some(st.detach_all_intrusive_queues());
                     st.forgets.clear();
                     st.ready_legacy_forgets = 0;
                     st.queued_unreserved_forgets = 0;
                     st.queued_reserved_forgets = 0;
                 }
             }
+
+            // Free all detached release/forget nodes in O(N) strictly outside
+            // `self.inner.lock()` so abort never stalls concurrent channel users.
+            drop(detached_queues);
 
             for &u in &batch[..count] {
                 wait_key::notify_wait_key(reply_wait_key(conn_id, u));
@@ -1633,6 +1703,8 @@ impl FuseChannel {
             nodeid: 0,
             fh: 0,
             flags: 0,
+            release_flags: 0,
+            lock_owner: 0,
             uid: 0,
             gid: 0,
             pid: 0,
@@ -1726,6 +1798,16 @@ impl FuseChannel {
             }
             let fh = u64::from_le_bytes(payload[0..8].try_into().unwrap());
             let flags = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+            let release_flags = if payload.len() >= 16 {
+                u32::from_le_bytes(payload[12..16].try_into().unwrap())
+            } else {
+                0
+            };
+            let lock_owner = if payload.len() >= 24 {
+                u64::from_le_bytes(payload[16..24].try_into().unwrap())
+            } else {
+                0
+            };
             let Ok(bytes) = allocation_charge_bytes(
                 core::mem::size_of::<PendingReleaseNode>(),
                 core::mem::align_of::<PendingReleaseNode>(),
@@ -1743,6 +1825,8 @@ impl FuseChannel {
                 nodeid,
                 fh,
                 flags,
+                release_flags,
+                lock_owner,
                 uid,
                 gid,
                 pid,
@@ -1903,6 +1987,46 @@ impl FuseChannel {
         .map(|(reply, _)| reply)
     }
 
+    /// Send a synchronous entry-granting FUSE request (`FUSE_LOOKUP`,
+    /// `FUSE_MKDIR`, `FUSE_MKNOD`, `FUSE_SYMLINK`, `FUSE_LINK`) carrying a
+    /// pre-reserved zero-allocation [`FuseForgetReservation`]. If interrupted
+    /// after daemon pickup, a late successful daemon reply automatically emits
+    /// a compensating `FUSE_FORGET(nodeid, 1)` using the reserved slot so the
+    /// daemon's lookup reference never leaks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_entry<'a>(
+        &'a self,
+        opcode: u32,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+        payload: &[u8],
+        mut forget_res: FuseForgetReservation<'a>,
+    ) -> Result<(Vec<u8>, FuseForgetReservation<'a>), i32> {
+        forget_res.active = false;
+        let (reply, returned_cleanup) = self.call_inner(
+            opcode,
+            nodeid,
+            uid,
+            gid,
+            pid,
+            payload,
+            None,
+            Some(CancelCleanup::EntryForget),
+        )?;
+        if !matches!(returned_cleanup, Some(CancelCleanup::EntryForget)) {
+            return Err(-12);
+        }
+        Ok((
+            reply,
+            FuseForgetReservation {
+                channel: self,
+                active: true,
+            },
+        ))
+    }
+
     /// Send a synchronous `FUSE_OPEN` or `FUSE_OPENDIR` request carrying a
     /// pre-allocated [`FuseReleaseReservation`]. If a signal interrupts the
     /// wait after the daemon has read the request, any subsequent successful
@@ -1921,7 +2045,7 @@ impl FuseChannel {
         release_flags: u32,
         release_res: FuseReleaseReservation,
     ) -> Result<(Vec<u8>, FuseReleaseReservation), i32> {
-        let spec = CancelReleaseSpec {
+        let spec = CancelCleanup::Release {
             release_opcode,
             nodeid: Some(nodeid),
             fh_offset: 0,
@@ -1934,8 +2058,10 @@ impl FuseChannel {
         };
         let (reply, returned_spec) =
             self.call_inner(opcode, nodeid, uid, gid, pid, payload, None, Some(spec))?;
-        let res = returned_spec.ok_or(-12)?.reservation;
-        Ok((reply, res))
+        let Some(CancelCleanup::Release { reservation, .. }) = returned_spec else {
+            return Err(-12);
+        };
+        Ok((reply, reservation))
     }
 
     /// Send a synchronous `FUSE_CREATE` request carrying both a pre-allocated
@@ -1956,7 +2082,7 @@ impl FuseChannel {
         release_res: FuseReleaseReservation,
         forget_node: FuseFinalForgetNode,
     ) -> Result<(Vec<u8>, FuseReleaseReservation, FuseFinalForgetNode), i32> {
-        let spec = CancelReleaseSpec {
+        let spec = CancelCleanup::Release {
             release_opcode: FUSE_RELEASE,
             nodeid: None,
             fh_offset,
@@ -1977,9 +2103,15 @@ impl FuseChannel {
             None,
             Some(spec),
         )?;
-        let spec = returned_spec.ok_or(-12)?;
-        let forget = spec.forget_node.ok_or(-12)?;
-        Ok((reply, spec.reservation, forget))
+        let Some(CancelCleanup::Release {
+            reservation,
+            forget_node: Some(forget),
+            ..
+        }) = returned_spec
+        else {
+            return Err(-12);
+        };
+        Ok((reply, reservation, forget))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1992,26 +2124,48 @@ impl FuseChannel {
         pid: u32,
         payload: &[u8],
         open_id: Option<u64>,
-        cancel_release: Option<CancelReleaseSpec>,
-    ) -> Result<(Vec<u8>, Option<CancelReleaseSpec>), i32> {
+        mut cancel_release: Option<CancelCleanup>,
+    ) -> Result<(Vec<u8>, Option<CancelCleanup>), i32> {
+        let release_unsubmitted_entry_forget = |cleanup: &mut Option<CancelCleanup>| {
+            if matches!(cleanup.take(), Some(CancelCleanup::EntryForget)) {
+                let mut st = self.inner.lock();
+                st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+            }
+        };
+
         if opcode != FUSE_INIT {
-            self.wait_for_init()?;
+            if let Err(e) = self.wait_for_init() {
+                release_unsubmitted_entry_forget(&mut cancel_release);
+                return Err(e);
+            }
         }
 
-        let total_len = FUSE_IN_HEADER_LEN
+        let Some(total_len) = FUSE_IN_HEADER_LEN
             .checked_add(payload.len())
             .filter(|&l| l <= FUSE_MAX_PACKET_SIZE)
-            .ok_or(-22)?; // -EINVAL
-        let unique = self.alloc_unique().map_err(|_| -12)?; // -ENOMEM
+        else {
+            release_unsubmitted_entry_forget(&mut cancel_release);
+            return Err(-22); // -EINVAL
+        };
+        let unique = match self.alloc_unique() {
+            Ok(u) => u,
+            Err(_) => {
+                release_unsubmitted_entry_forget(&mut cancel_release);
+                return Err(-12); // -ENOMEM
+            }
+        };
 
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(total_len).map_err(|_| -12)?;
+        if bytes.try_reserve_exact(total_len).is_err() {
+            release_unsubmitted_entry_forget(&mut cancel_release);
+            return Err(-12);
+        }
         let hdr = serialize_in_header(total_len as u32, opcode, unique, nodeid, uid, gid, pid);
         bytes.extend_from_slice(&hdr);
         bytes.extend_from_slice(payload);
 
         let has_cancel_release = cancel_release.is_some();
-        let req = Arc::try_new(FusePendingRequest {
+        let req = match Arc::try_new(FusePendingRequest {
             unique,
             opcode,
             nodeid,
@@ -2020,21 +2174,39 @@ impl FuseChannel {
             bytes: Mutex::new(bytes),
             fire_and_forget: false,
             canceled: AtomicBool::new(false),
-            cancel_release: Mutex::new(cancel_release),
+            cancel_release: Mutex::new(None),
             outcome: Mutex::new(RequestOutcome::Pending),
-        })
-        .map_err(|_| -12)?;
+        }) {
+            Ok(r) => r,
+            Err(_) => {
+                release_unsubmitted_entry_forget(&mut cancel_release);
+                return Err(-12);
+            }
+        };
 
         {
             let mut st = self.inner.lock();
             if st.aborted || !st.mounted {
+                if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget)) {
+                    st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                }
                 return Err(-107); // -ENOTCONN
             }
             if st.pending_reqs.len() >= MAX_PENDING_REQUESTS {
+                if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget)) {
+                    st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                }
                 return Err(-11); // -EAGAIN
             }
-            st.pending_reqs.try_reserve(1).map_err(|_| -12)?;
-            st.track_request_admission(open_id, nodeid)?;
+            if st.pending_reqs.try_reserve(1).is_err()
+                || st.track_request_admission(open_id, nodeid).is_err()
+            {
+                if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget)) {
+                    st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                }
+                return Err(-12);
+            }
+            *req.cancel_release.lock() = cancel_release.take();
             st.pending_reqs.push_back(req.clone());
         }
 
@@ -2043,33 +2215,79 @@ impl FuseChannel {
         let reply_key = reply_wait_key(self.conn_id, unique);
         let cancel_and_reap_late_open = |req: &Arc<FusePendingRequest>| {
             self.cancel_request(unique);
-            // If `write_reply` completed this open/create right before `cancel_request`
-            // acquired `self.inner`, release the granted handle (and forget any
-            // newly created node for FUSE_CREATE, even on truncated replies that
-            // carry a valid `nodeid` without a full `fh`) immediately.
-            if let RequestOutcome::Completed(Ok(reply)) =
-                core::mem::replace(&mut *req.outcome.lock(), RequestOutcome::Pending)
-            {
-                if let Some(spec) = req.cancel_release.lock().take() {
-                    if let Some((target_nodeid, fh)) = spec.extract_nodeid_and_fh(&reply) {
-                        spec.reservation.commit_release_with_creds(
-                            spec.release_opcode,
-                            target_nodeid,
-                            fh,
-                            spec.flags,
-                            spec.uid,
-                            spec.gid,
-                            spec.pid,
-                        );
-                        if let Some(forget_node) = spec.forget_node {
-                            forget_node.commit_forget(target_nodeid, 1);
-                        }
-                    } else if let Some(target_nodeid) = spec.extract_target_nodeid(&reply) {
-                        if let Some(forget_node) = spec.forget_node {
-                            forget_node.commit_forget(target_nodeid, 1);
+            // If `write_reply` completed this open/create/lookup right before
+            // `cancel_request` acquired `self.inner`, release any granted handle
+            // and forget any newly granted lookup reference immediately.
+            match core::mem::replace(&mut *req.outcome.lock(), RequestOutcome::Pending) {
+                RequestOutcome::Completed(Ok(reply)) => {
+                    if let Some(spec) = req.cancel_release.lock().take() {
+                        match spec {
+                            CancelCleanup::Release {
+                                release_opcode,
+                                nodeid: spec_nodeid,
+                                fh_offset,
+                                flags,
+                                uid,
+                                gid,
+                                pid,
+                                reservation,
+                                forget_node,
+                            } => {
+                                let target_nodeid = match spec_nodeid {
+                                    Some(id) => (id != 0).then_some(id),
+                                    None if reply.len() >= 8 => {
+                                        let id = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                                        (id != 0).then_some(id)
+                                    }
+                                    None => None,
+                                };
+                                if let Some(tid) = target_nodeid {
+                                    if let Some(fh_end) = fh_offset.checked_add(8) {
+                                        if reply.len() >= fh_end {
+                                            let fh = u64::from_le_bytes(
+                                                reply[fh_offset..fh_end].try_into().unwrap(),
+                                            );
+                                            reservation.commit_release_with_creds(
+                                                release_opcode,
+                                                tid,
+                                                fh,
+                                                flags,
+                                                uid,
+                                                gid,
+                                                pid,
+                                            );
+                                        }
+                                    }
+                                    if let Some(fnode) = forget_node {
+                                        fnode.commit_forget(tid, 1);
+                                    }
+                                }
+                            }
+                            CancelCleanup::EntryForget => {
+                                let res = FuseForgetReservation {
+                                    channel: self,
+                                    active: true,
+                                };
+                                if reply.len() >= 8 {
+                                    let tid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                                    if tid != 0 && tid != FUSE_ROOT_ID {
+                                        res.commit_forget(tid, 1);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                RequestOutcome::Completed(Err(_)) | RequestOutcome::Aborted => {
+                    if matches!(
+                        req.cancel_release.lock().take(),
+                        Some(CancelCleanup::EntryForget)
+                    ) {
+                        let mut st = self.inner.lock();
+                        st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                    }
+                }
+                RequestOutcome::Pending => {}
             }
         };
         loop {
@@ -2081,8 +2299,26 @@ impl FuseChannel {
                         let spec = req.cancel_release.lock().take();
                         return Ok((reply, spec));
                     }
-                    RequestOutcome::Completed(Err(e)) => return Err(e),
-                    RequestOutcome::Aborted => return Err(-107),
+                    RequestOutcome::Completed(Err(e)) => {
+                        if matches!(
+                            req.cancel_release.lock().take(),
+                            Some(CancelCleanup::EntryForget)
+                        ) {
+                            let mut st = self.inner.lock();
+                            st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                        }
+                        return Err(e);
+                    }
+                    RequestOutcome::Aborted => {
+                        if matches!(
+                            req.cancel_release.lock().take(),
+                            Some(CancelCleanup::EntryForget)
+                        ) {
+                            let mut st = self.inner.lock();
+                            st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                        }
+                        return Err(-107);
+                    }
                 }
             }
 
@@ -2120,6 +2356,12 @@ impl FuseChannel {
             let mut st = self.inner.lock();
             if let Some(pos) = st.pending_reqs.iter().position(|r| r.unique == unique) {
                 let removed = st.pending_reqs.remove(pos).unwrap();
+                if matches!(
+                    removed.cancel_release.lock().take(),
+                    Some(CancelCleanup::EntryForget)
+                ) {
+                    st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                }
                 let wake = st.untrack_request(&removed, false);
                 dropped_req = Some(removed);
                 wake
@@ -2201,6 +2443,8 @@ impl FuseChannel {
                 nodeid: u64,
                 fh: u64,
                 flags: u32,
+                release_flags: u32,
+                lock_owner: u64,
                 uid: u32,
                 gid: u32,
                 pid: u32,
@@ -2237,6 +2481,8 @@ impl FuseChannel {
                             nodeid: node.nodeid,
                             fh: node.fh,
                             flags: node.flags,
+                            release_flags: node.release_flags,
+                            lock_owner: node.lock_owner,
                             uid: node.uid,
                             gid: node.gid,
                             pid: node.pid,
@@ -2323,6 +2569,8 @@ impl FuseChannel {
                     let mut payload = [0u8; 24];
                     payload[0..8].copy_from_slice(&rel.fh.to_le_bytes());
                     payload[8..12].copy_from_slice(&rel.flags.to_le_bytes());
+                    payload[12..16].copy_from_slice(&rel.release_flags.to_le_bytes());
+                    payload[16..24].copy_from_slice(&rel.lock_owner.to_le_bytes());
                     dst[..FUSE_IN_HEADER_LEN].copy_from_slice(&hdr);
                     dst[FUSE_IN_HEADER_LEN..total_len].copy_from_slice(&payload);
 
@@ -2499,12 +2747,24 @@ impl FuseChannel {
                                     // Copyout itself failed (`EFAULT`), so the daemon never
                                     // saw this canceled request; drop without requeueing and
                                     // unblock any RELEASE/FORGET waiting on it.
+                                    if matches!(
+                                        restored.cancel_release.lock().take(),
+                                        Some(CancelCleanup::EntryForget)
+                                    ) {
+                                        st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                                    }
                                     let wake = st.untrack_request(&restored, true);
                                     (wake, None)
                                 } else if st.pending_reqs.try_reserve(1).is_ok() {
                                     st.pending_reqs.push_front(restored);
                                     (true, None)
                                 } else {
+                                    if matches!(
+                                        restored.cancel_release.lock().take(),
+                                        Some(CancelCleanup::EntryForget)
+                                    ) {
+                                        st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                                    }
                                     let wake = st.untrack_request(&restored, false);
                                     *restored.outcome.lock() = RequestOutcome::Aborted;
                                     if matches!(st.init_state, FuseInitState::InFlight(u) if u == restored.unique)
@@ -2629,50 +2889,79 @@ impl FuseChannel {
 
                 if req.canceled.load(Ordering::Acquire) {
                     let mut wake_dev = false;
-                    if error == 0 {
-                        if let Some(spec) = req.cancel_release.lock().take() {
-                            if let Some((target_nodeid, fh)) =
-                                spec.extract_nodeid_and_fh(payload_slice)
-                            {
-                                if let Some(mut node) = spec.reservation.into_node() {
-                                    node.opcode = spec.release_opcode;
-                                    node.nodeid = target_nodeid;
-                                    node.fh = fh;
-                                    node.flags = spec.flags;
-                                    node.uid = spec.uid;
-                                    node.gid = spec.gid;
-                                    node.pid = spec.pid;
-                                    node.unique = 0;
-                                    wake_dev |= st.enqueue_release_node(node, false);
-                                }
-                                if let Some(forget_res) = spec.forget_node {
-                                    if target_nodeid != FUSE_ROOT_ID {
-                                        if let Some(fnode) = forget_res.into_node() {
-                                            let (ready, spare) = st.push_owned_forget_coalesced(
-                                                fnode,
-                                                target_nodeid,
-                                                1,
-                                                false,
-                                            );
-                                            wake_dev |= ready;
-                                            completed_forget_node = spare;
+                    if let Some(spec) = req.cancel_release.lock().take() {
+                        match spec {
+                            CancelCleanup::EntryForget => {
+                                st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                                if error == 0 {
+                                    if let Some(target_nodeid) =
+                                        CancelCleanup::EntryForget.extract_target_nodeid(payload_slice)
+                                    {
+                                        if target_nodeid != FUSE_ROOT_ID
+                                            && st.push_forget_coalesced(target_nodeid, 1, false, true)
+                                            && !st.has_pending_release_for_node(target_nodeid)
+                                        {
+                                            wake_dev = true;
                                         }
                                     }
                                 }
-                            } else if let Some(target_nodeid) =
-                                spec.extract_target_nodeid(payload_slice)
-                            {
-                                if target_nodeid != FUSE_ROOT_ID {
-                                    if let Some(forget_res) = spec.forget_node {
-                                        if let Some(fnode) = forget_res.into_node() {
-                                            let (ready, spare) = st.push_owned_forget_coalesced(
-                                                fnode,
-                                                target_nodeid,
-                                                1,
-                                                false,
+                            }
+                            CancelCleanup::Release {
+                                release_opcode,
+                                nodeid: spec_nodeid,
+                                fh_offset,
+                                flags,
+                                uid,
+                                gid,
+                                pid,
+                                reservation,
+                                forget_node,
+                            } => {
+                                if error == 0 {
+                                    let target_nodeid = match spec_nodeid {
+                                        Some(id) => (id != 0).then_some(id),
+                                        None if payload_slice.len() >= 8 => {
+                                            let id = u64::from_le_bytes(
+                                                payload_slice[0..8].try_into().unwrap(),
                                             );
-                                            wake_dev |= ready;
-                                            completed_forget_node = spare;
+                                            (id != 0).then_some(id)
+                                        }
+                                        None => None,
+                                    };
+                                    if let Some(tid) = target_nodeid {
+                                        if let Some(fh_end) = fh_offset.checked_add(8) {
+                                            if payload_slice.len() >= fh_end {
+                                                let fh = u64::from_le_bytes(
+                                                    payload_slice[fh_offset..fh_end]
+                                                        .try_into()
+                                                        .unwrap(),
+                                                );
+                                                if let Some(mut node) = reservation.into_node() {
+                                                    node.opcode = release_opcode;
+                                                    node.nodeid = tid;
+                                                    node.fh = fh;
+                                                    node.flags = flags;
+                                                    node.release_flags = 0;
+                                                    node.lock_owner = 0;
+                                                    node.uid = uid;
+                                                    node.gid = gid;
+                                                    node.pid = pid;
+                                                    node.unique = 0;
+                                                    wake_dev |= st.enqueue_release_node(node, false);
+                                                }
+                                            }
+                                        }
+                                        if let Some(forget_res) = forget_node {
+                                            if tid != FUSE_ROOT_ID {
+                                                if let Some(fnode) = forget_res.into_node() {
+                                                    let (ready, spare) =
+                                                        st.push_owned_forget_coalesced(
+                                                            fnode, tid, 1, false,
+                                                        );
+                                                    wake_dev |= ready;
+                                                    completed_forget_node = spare;
+                                                }
+                                            }
                                         }
                                     }
                                 }
