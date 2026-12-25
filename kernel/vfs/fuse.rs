@@ -1224,8 +1224,9 @@ impl FuseDirReadCache {
         next_offset: usize,
     ) -> Result<(), (FsError, AdmittedVec<u8>)> {
         if self.last_step_offset == Some(start_offset) {
-            if !self.tortoise_is_current_step && self.cycle_tortoise == Some((start_offset, caller))
-            {
+            if self.tortoise_is_current_step {
+                self.cycle_tortoise = Some((start_offset, caller));
+            } else if self.cycle_tortoise == Some((start_offset, caller)) {
                 let old = self.reset_entries_preserve_cycle_error();
                 self.cycle_error = Some((start_offset, caller));
                 return Err((FsError::Io, old));
@@ -1317,10 +1318,13 @@ impl FuseDirReadCache {
 /// 4 KiB `FUSE_READDIR` batch cache so listing N entries issues a single
 /// `FUSE_OPENDIR`, ~`bytes / 4096` `FUSE_READDIR` requests, and a single
 /// `FUSE_RELEASEDIR`.
+// Field drop order is significant: `open_state` MUST be declared before `inode`
+// so `FUSE_RELEASEDIR` is queued while the `FuseInode` is still pinned, before
+// `inode`'s `Drop` can queue `FUSE_FORGET`.
 struct FuseOpenDirInode {
-    inode: Arc<FuseInode>,
     open_state: Mutex<Option<FuseOpenFileState>>,
     dir_cache: Mutex<FuseDirReadCache>,
+    inode: Arc<FuseInode>,
     _heap_charge: HeapCharge,
 }
 

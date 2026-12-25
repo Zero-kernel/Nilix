@@ -594,8 +594,9 @@ impl VirtioFsDirReadCache {
         next_offset: usize,
     ) -> Result<(), (FsError, AdmittedVec<u8>)> {
         if self.last_step_offset == Some(start_offset) {
-            if !self.tortoise_is_current_step && self.cycle_tortoise == Some((start_offset, caller))
-            {
+            if self.tortoise_is_current_step {
+                self.cycle_tortoise = Some((start_offset, caller));
+            } else if self.cycle_tortoise == Some((start_offset, caller)) {
                 let old = self.reset_entries_preserve_cycle_error();
                 self.cycle_error = Some((start_offset, caller));
                 return Err((FsError::Io, old));
@@ -1763,15 +1764,19 @@ impl FileSystem for VirtioFs {
                         return Err(FsError::Interrupted);
                     }
                     let name_str = core::str::from_utf8(name_bytes).map_err(|_| FsError::Io)?;
-                    if let Ok(resolved) = self.lookup(&parent, name_str) {
-                        if resolved.fs_id() == self.fs_id() && resolved.ino() == target_ino {
-                            let name = try_dirent_name(name_str)?;
-                            return Ok(Some(DirectoryParent {
-                                inode: parent,
-                                name,
-                                attached: true,
-                            }));
+                    match self.lookup(&parent, name_str) {
+                        Ok(resolved) => {
+                            if resolved.fs_id() == self.fs_id() && resolved.ino() == target_ino {
+                                let name = try_dirent_name(name_str)?;
+                                return Ok(Some(DirectoryParent {
+                                    inode: parent,
+                                    name,
+                                    attached: true,
+                                }));
+                            }
                         }
+                        Err(FsError::NotFound) => {}
+                        Err(e) => return Err(e),
                     }
                 }
             }
