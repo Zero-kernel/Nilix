@@ -3784,13 +3784,25 @@ impl FileHandle {
                 }
                 _ => unreachable!(),
             };
-            *self.offset.lock() = new_offset;
+            let _dir_pos = if dir_seek {
+                Some(self.offset.lock_pos())
+            } else {
+                None
+            };
+            let mut offset = self.offset.lock();
+            *offset = new_offset;
             if dir_seek {
                 self.inode.on_dir_seek();
             }
+            drop(offset);
             return Ok(new_offset);
         }
 
+        let _dir_pos = if dir_seek {
+            Some(self.offset.lock_pos())
+        } else {
+            None
+        };
         let mut offset = self.offset.lock();
         let new_offset = match whence {
             crate::types::SeekWhence::Set => {
@@ -3813,10 +3825,10 @@ impl FileHandle {
         };
 
         *offset = new_offset;
-        drop(offset);
         if dir_seek && !(matches!(whence, crate::types::SeekWhence::Cur) && off == 0) {
             self.inode.on_dir_seek();
         }
+        drop(offset);
         Ok(new_offset)
     }
 

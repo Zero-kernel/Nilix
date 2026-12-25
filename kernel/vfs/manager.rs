@@ -2128,10 +2128,13 @@ fn vfs_readdir_callback(
         estimated_bytes,
         copyout(user_dst, max_bytes, &entries),
     )?;
-    *shared_offset.lock() = cookie;
-    if written > 0 {
-        if let Some(c) = pending_cycle {
-            inode.commit_dir_cycle(c);
+    {
+        let mut offset_guard = shared_offset.lock();
+        *offset_guard = cookie;
+        if written > 0 {
+            if let Some(c) = pending_cycle {
+                inode.commit_dir_cycle(c);
+            }
         }
     }
     Ok(written)
@@ -2428,9 +2431,12 @@ fn vfs_readdir_legacy_callback(
     }
     kernel_core::usercopy::copy_to_user_safe(user_dst, wire.as_slice())
         .map_err(|_| SyscallError::EFAULT)?;
-    *shared_offset.lock() = last_next as u64;
-    if let Some(c) = pending_cycle {
-        inode.commit_dir_cycle(c);
+    {
+        let mut offset_guard = shared_offset.lock();
+        *offset_guard = last_next as u64;
+        if let Some(c) = pending_cycle {
+            inode.commit_dir_cycle(c);
+        }
     }
     Ok(wire.len())
 }

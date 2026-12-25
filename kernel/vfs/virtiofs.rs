@@ -1251,7 +1251,8 @@ impl VirtioFsOpenDirInode {
 
 impl Drop for VirtioFsOpenDirInode {
     fn drop(&mut self) {
-        if let Some((fh, open_flags)) = self.open_state.lock().take() {
+        let open_state = self.open_state.lock().take();
+        if let Some((fh, open_flags)) = open_state {
             self.node.core.fuse_release_with_opcode(
                 FUSE_RELEASEDIR,
                 self.node.nodeid,

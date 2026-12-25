@@ -20,6 +20,8 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::marker::PhantomData;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use mm::fallible_map::FallibleOrderedMap;
@@ -145,20 +147,25 @@ struct CancelReleaseSpec {
 }
 
 impl CancelReleaseSpec {
+    fn extract_target_nodeid(&self, reply: &[u8]) -> Option<u64> {
+        match self.nodeid {
+            Some(id) => (id != 0).then_some(id),
+            None => {
+                if reply.len() < 8 {
+                    return None;
+                }
+                let id = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                (id != 0).then_some(id)
+            }
+        }
+    }
+
     fn extract_nodeid_and_fh(&self, reply: &[u8]) -> Option<(u64, u64)> {
         let fh_end = self.fh_offset.checked_add(8)?;
         if reply.len() < fh_end {
             return None;
         }
-        let target_nodeid = match self.nodeid {
-            Some(id) => id,
-            None => {
-                if reply.len() < 8 {
-                    return None;
-                }
-                u64::from_le_bytes(reply[0..8].try_into().unwrap())
-            }
-        };
+        let target_nodeid = self.extract_target_nodeid(reply)?;
         let fh = u64::from_le_bytes(reply[self.fh_offset..fh_end].try_into().unwrap());
         Some((target_nodeid, fh))
     }
@@ -194,6 +201,372 @@ struct PendingForget {
     blocked: bool,
 }
 
+/// Intrusive doubly-linked FIFO pointers giving strict worst-case O(1)
+/// `push_back`, `push_front`, `pop_front`, and `unlink` with zero allocation.
+struct FifoLinks<T> {
+    prev: Option<NonNull<T>>,
+    next: Option<NonNull<T>>,
+}
+
+impl<T> FifoLinks<T> {
+    const fn new() -> Self {
+        Self {
+            prev: None,
+            next: None,
+        }
+    }
+}
+
+trait FifoAdapter<T> {
+    unsafe fn links(node: NonNull<T>) -> *mut FifoLinks<T>;
+}
+
+struct IntrusiveFifo<T, A> {
+    head: Option<NonNull<T>>,
+    tail: Option<NonNull<T>>,
+    _adapter: PhantomData<A>,
+}
+
+// SAFETY: `IntrusiveFifo` exclusively owns its heap-allocated nodes inside
+// `FuseChannelInner`, which is synchronized by a `Mutex`.
+unsafe impl<T: Send, A> Send for IntrusiveFifo<T, A> {}
+
+impl<T, A: FifoAdapter<T>> IntrusiveFifo<T, A> {
+    const fn new() -> Self {
+        Self {
+            head: None,
+            tail: None,
+            _adapter: PhantomData,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
+
+    #[inline]
+    unsafe fn push_back(&mut self, node: NonNull<T>) {
+        let l = &mut *A::links(node);
+        l.prev = self.tail;
+        l.next = None;
+        match self.tail {
+            Some(old_tail) => (*A::links(old_tail)).next = Some(node),
+            None => self.head = Some(node),
+        }
+        self.tail = Some(node);
+    }
+
+    #[inline]
+    unsafe fn push_front(&mut self, node: NonNull<T>) {
+        let l = &mut *A::links(node);
+        l.prev = None;
+        l.next = self.head;
+        match self.head {
+            Some(old_head) => (*A::links(old_head)).prev = Some(node),
+            None => self.tail = Some(node),
+        }
+        self.head = Some(node);
+    }
+
+    #[inline]
+    unsafe fn pop_front(&mut self) -> Option<NonNull<T>> {
+        let head = self.head?;
+        let next = (*A::links(head)).next;
+        self.head = next;
+        match next {
+            Some(n) => (*A::links(n)).prev = None,
+            None => self.tail = None,
+        }
+        let l = &mut *A::links(head);
+        l.prev = None;
+        l.next = None;
+        Some(head)
+    }
+
+    #[inline]
+    unsafe fn unlink(&mut self, node: NonNull<T>) {
+        let l = &mut *A::links(node);
+        let prev = l.prev.take();
+        let next = l.next.take();
+        match prev {
+            Some(p) => (*A::links(p)).next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => (*A::links(n)).prev = prev,
+            None => self.tail = prev,
+        }
+    }
+}
+
+/// Intrusive AVL tree links giving strict worst-case O(log N) insert, remove,
+/// and primary-key lookup with zero heap allocation.
+struct AvlLinks<T> {
+    parent: Option<NonNull<T>>,
+    left: Option<NonNull<T>>,
+    right: Option<NonNull<T>>,
+    height: u8,
+}
+
+impl<T> AvlLinks<T> {
+    const fn new() -> Self {
+        Self {
+            parent: None,
+            left: None,
+            right: None,
+            height: 0,
+        }
+    }
+}
+
+trait AvlAdapter<T> {
+    unsafe fn links(node: NonNull<T>) -> *mut AvlLinks<T>;
+    unsafe fn key(node: NonNull<T>) -> (u64, u64);
+}
+
+struct IntrusiveAvl<T, A> {
+    root: Option<NonNull<T>>,
+    _adapter: PhantomData<A>,
+}
+
+// SAFETY: `IntrusiveAvl` nodes are owned by `FuseChannelInner` under its `Mutex`.
+unsafe impl<T: Send, A> Send for IntrusiveAvl<T, A> {}
+
+impl<T, A: AvlAdapter<T>> IntrusiveAvl<T, A> {
+    const fn new() -> Self {
+        Self {
+            root: None,
+            _adapter: PhantomData,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    #[inline]
+    unsafe fn node_height(opt: Option<NonNull<T>>) -> u8 {
+        match opt {
+            Some(p) => (*A::links(p)).height,
+            None => 0,
+        }
+    }
+
+    #[inline]
+    unsafe fn update_height(p: NonNull<T>) {
+        let l = &mut *A::links(p);
+        let hl = Self::node_height(l.left);
+        let hr = Self::node_height(l.right);
+        l.height = 1 + if hl >= hr { hl } else { hr };
+    }
+
+    #[inline]
+    unsafe fn balance_factor(p: NonNull<T>) -> i8 {
+        let l = &*A::links(p);
+        (Self::node_height(l.left) as i8) - (Self::node_height(l.right) as i8)
+    }
+
+    #[inline]
+    unsafe fn replace_child(
+        &mut self,
+        parent: Option<NonNull<T>>,
+        old_child: NonNull<T>,
+        new_child: Option<NonNull<T>>,
+    ) {
+        match parent {
+            Some(p) => {
+                let pl = &mut *A::links(p);
+                if pl.left == Some(old_child) {
+                    pl.left = new_child;
+                } else {
+                    pl.right = new_child;
+                }
+            }
+            None => self.root = new_child,
+        }
+        if let Some(nc) = new_child {
+            (*A::links(nc)).parent = parent;
+        }
+    }
+
+    unsafe fn rotate_left(&mut self, x: NonNull<T>) -> NonNull<T> {
+        let y = (*A::links(x)).right.expect("rotate_left requires right child");
+        let y_left = (*A::links(y)).left;
+        let x_parent = (*A::links(x)).parent;
+
+        (*A::links(x)).right = y_left;
+        if let Some(yl) = y_left {
+            (*A::links(yl)).parent = Some(x);
+        }
+        self.replace_child(x_parent, x, Some(y));
+        (*A::links(y)).left = Some(x);
+        (*A::links(x)).parent = Some(y);
+
+        Self::update_height(x);
+        Self::update_height(y);
+        y
+    }
+
+    unsafe fn rotate_right(&mut self, y: NonNull<T>) -> NonNull<T> {
+        let x = (*A::links(y)).left.expect("rotate_right requires left child");
+        let x_right = (*A::links(x)).right;
+        let y_parent = (*A::links(y)).parent;
+
+        (*A::links(y)).left = x_right;
+        if let Some(xr) = x_right {
+            (*A::links(xr)).parent = Some(y);
+        }
+        self.replace_child(y_parent, y, Some(x));
+        (*A::links(x)).right = Some(y);
+        (*A::links(y)).parent = Some(x);
+
+        Self::update_height(y);
+        Self::update_height(x);
+        x
+    }
+
+    unsafe fn rebalance_upward(&mut self, mut cur: Option<NonNull<T>>) {
+        while let Some(mut node) = cur {
+            Self::update_height(node);
+            let bf = Self::balance_factor(node);
+            if bf > 1 {
+                let left = (*A::links(node)).left.unwrap();
+                if Self::balance_factor(left) < 0 {
+                    self.rotate_left(left);
+                }
+                node = self.rotate_right(node);
+            } else if bf < -1 {
+                let right = (*A::links(node)).right.unwrap();
+                if Self::balance_factor(right) > 0 {
+                    self.rotate_right(right);
+                }
+                node = self.rotate_left(node);
+            }
+            cur = (*A::links(node)).parent;
+        }
+    }
+
+    unsafe fn insert(&mut self, node: NonNull<T>) {
+        let nl = &mut *A::links(node);
+        nl.parent = None;
+        nl.left = None;
+        nl.right = None;
+        nl.height = 1;
+
+        let target_key = A::key(node);
+        let mut parent: Option<NonNull<T>> = None;
+        let mut cur = self.root;
+        let mut go_left = false;
+        while let Some(c) = cur {
+            parent = Some(c);
+            let c_key = A::key(c);
+            if target_key < c_key {
+                cur = (*A::links(c)).left;
+                go_left = true;
+            } else {
+                cur = (*A::links(c)).right;
+                go_left = false;
+            }
+        }
+        (*A::links(node)).parent = parent;
+        match parent {
+            None => self.root = Some(node),
+            Some(p) => {
+                if go_left {
+                    (*A::links(p)).left = Some(node);
+                } else {
+                    (*A::links(p)).right = Some(node);
+                }
+                self.rebalance_upward(Some(p));
+            }
+        }
+    }
+
+    unsafe fn remove(&mut self, node: NonNull<T>) {
+        let nl = &*A::links(node);
+        let left = nl.left;
+        let right = nl.right;
+        let parent = nl.parent;
+
+        let rebal_start = match (left, right) {
+            (Some(l), Some(r)) => {
+                // Find in-order successor (leftmost descendant of `r`).
+                let mut succ = r;
+                while let Some(next_l) = (*A::links(succ)).left {
+                    succ = next_l;
+                }
+                let succ_r = (*A::links(succ)).right;
+                let succ_p = (*A::links(succ)).parent;
+                if succ == r {
+                    self.replace_child(parent, node, Some(succ));
+                    (*A::links(succ)).left = Some(l);
+                    (*A::links(l)).parent = Some(succ);
+                    Some(succ)
+                } else {
+                    let sp = succ_p.expect("non-direct successor must have parent");
+                    (*A::links(sp)).left = succ_r;
+                    if let Some(sr) = succ_r {
+                        (*A::links(sr)).parent = Some(sp);
+                    }
+                    self.replace_child(parent, node, Some(succ));
+                    (*A::links(succ)).left = Some(l);
+                    (*A::links(l)).parent = Some(succ);
+                    (*A::links(succ)).right = Some(r);
+                    (*A::links(r)).parent = Some(succ);
+                    Some(sp)
+                }
+            }
+            (Some(child), None) | (None, Some(child)) => {
+                self.replace_child(parent, node, Some(child));
+                parent
+            }
+            (None, None) => {
+                self.replace_child(parent, node, None);
+                parent
+            }
+        };
+
+        let clear = &mut *A::links(node);
+        clear.parent = None;
+        clear.left = None;
+        clear.right = None;
+        clear.height = 0;
+
+        self.rebalance_upward(rebal_start);
+    }
+
+    unsafe fn find_first_primary(&self, primary: u64) -> Option<NonNull<T>> {
+        let mut cur = self.root;
+        let mut best: Option<NonNull<T>> = None;
+        while let Some(c) = cur {
+            let (k, _) = A::key(c);
+            if k >= primary {
+                if k == primary {
+                    best = Some(c);
+                }
+                cur = (*A::links(c)).left;
+            } else {
+                cur = (*A::links(c)).right;
+            }
+        }
+        best
+    }
+
+    #[inline]
+    unsafe fn contains_primary(&self, primary: u64) -> bool {
+        self.find_first_primary(primary).is_some()
+    }
+
+    #[inline]
+    unsafe fn pop_any(&mut self) -> Option<NonNull<T>> {
+        let root = self.root?;
+        self.remove(root);
+        Some(root)
+    }
+}
+
 /// Pre-allocated, heap-admitted intrusive node guaranteeing zero-allocation
 /// delivery of a final `FUSE_FORGET` when a `FuseInode` drops (or when an
 /// interrupted `FUSE_CREATE` completes late), regardless of how many distinct
@@ -201,125 +574,119 @@ struct PendingForget {
 struct PendingForgetNode {
     nodeid: u64,
     nlookup: u64,
-    next: Option<Box<PendingForgetNode>>,
+    seq: u64,
+    fifo: FifoLinks<Self>,
+    avl: AvlLinks<Self>,
     _heap_charge: HeapCharge,
 }
 
-/// Safe, zero-allocation two-stack FIFO of pre-allocated `PendingForgetNode`s.
+// SAFETY: `PendingForgetNode` has no interior mutability and its links are
+// mutated exclusively while owned by `FuseChannelInner` under its `Mutex`.
+unsafe impl Send for PendingForgetNode {}
+unsafe impl Sync for PendingForgetNode {}
+
+struct ForgetFifoAdapter;
+impl FifoAdapter<PendingForgetNode> for ForgetFifoAdapter {
+    #[inline]
+    unsafe fn links(node: NonNull<PendingForgetNode>) -> *mut FifoLinks<PendingForgetNode> {
+        core::ptr::addr_of_mut!((*node.as_ptr()).fifo)
+    }
+}
+
+struct ForgetNodeIdAvlAdapter;
+impl AvlAdapter<PendingForgetNode> for ForgetNodeIdAvlAdapter {
+    #[inline]
+    unsafe fn links(node: NonNull<PendingForgetNode>) -> *mut AvlLinks<PendingForgetNode> {
+        core::ptr::addr_of_mut!((*node.as_ptr()).avl)
+    }
+
+    #[inline]
+    unsafe fn key(node: NonNull<PendingForgetNode>) -> (u64, u64) {
+        let n = &*node.as_ptr();
+        (n.nodeid, n.seq)
+    }
+}
+
+/// Zero-allocation indexed queue of `PendingForgetNode`s providing strict O(1)
+/// FIFO readiness/pop and strict worst-case O(log N) `nodeid` lookup, coalescing,
+/// and promotion between blocked/ready queues.
 struct PendingForgetQueue {
-    front: Option<Box<PendingForgetNode>>,
-    back: Option<Box<PendingForgetNode>>,
+    fifo: IntrusiveFifo<PendingForgetNode, ForgetFifoAdapter>,
+    by_nodeid: IntrusiveAvl<PendingForgetNode, ForgetNodeIdAvlAdapter>,
 }
 
 impl PendingForgetQueue {
     const fn new() -> Self {
         Self {
-            front: None,
-            back: None,
+            fifo: IntrusiveFifo::new(),
+            by_nodeid: IntrusiveAvl::new(),
         }
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.front.is_none() && self.back.is_none()
+        self.fifo.is_empty()
     }
 
-    #[inline]
-    fn push_back(&mut self, mut node: Box<PendingForgetNode>) {
-        node.next = self.back.take();
-        self.back = Some(node);
+    fn push_back(&mut self, node: Box<PendingForgetNode>) {
+        let ptr = NonNull::from(Box::leak(node));
+        unsafe {
+            self.fifo.push_back(ptr);
+            self.by_nodeid.insert(ptr);
+        }
     }
 
-    #[inline]
-    fn push_front(&mut self, mut node: Box<PendingForgetNode>) {
-        node.next = self.front.take();
-        self.front = Some(node);
+    fn push_front(&mut self, node: Box<PendingForgetNode>) {
+        let ptr = NonNull::from(Box::leak(node));
+        unsafe {
+            self.fifo.push_front(ptr);
+            self.by_nodeid.insert(ptr);
+        }
     }
 
     fn pop_front(&mut self) -> Option<Box<PendingForgetNode>> {
-        if self.front.is_none() {
-            self.normalize_back_into_front();
+        unsafe {
+            let ptr = self.fifo.pop_front()?;
+            self.by_nodeid.remove(ptr);
+            Some(Box::from_raw(ptr.as_ptr()))
         }
-        let mut head = self.front.take()?;
-        self.front = head.next.take();
-        Some(head)
     }
 
     fn try_coalesce(&mut self, nodeid: u64, nlookup: u64) -> bool {
-        let mut cur = self.front.as_deref_mut();
-        while let Some(node) = cur {
-            if node.nodeid == nodeid {
-                if let Some(sum) = node.nlookup.checked_add(nlookup) {
-                    node.nlookup = sum;
-                    return true;
-                }
-            }
-            cur = node.next.as_deref_mut();
-        }
-        let mut cur = self.back.as_deref_mut();
-        while let Some(node) = cur {
-            if node.nodeid == nodeid {
-                if let Some(sum) = node.nlookup.checked_add(nlookup) {
-                    node.nlookup = sum;
-                    return true;
-                }
-            }
-            cur = node.next.as_deref_mut();
-        }
-        false
-    }
-
-    fn normalize_back_into_front(&mut self) {
-        if self.back.is_none() {
-            return;
-        }
-        let mut rev: Option<Box<PendingForgetNode>> = None;
-        let mut cur = self.back.take();
-        while let Some(mut node) = cur {
-            cur = node.next.take();
-            node.next = rev;
-            rev = Some(node);
-        }
-        let mut tail = &mut self.front;
-        while tail.is_some() {
-            tail = &mut tail.as_mut().unwrap().next;
-        }
-        *tail = rev;
-    }
-
-    /// Move every node with `node.nodeid == target_nodeid` into `dst` in O(len)
-    /// without allocating. Returns `true` if at least one node moved.
-    fn move_matching_nodeid_to(&mut self, target_nodeid: u64, dst: &mut PendingForgetQueue) -> bool {
-        self.normalize_back_into_front();
-        let mut moved = false;
-        let mut cursor = &mut self.front;
-        loop {
-            let matches = match cursor.as_deref() {
-                Some(node) => node.nodeid == target_nodeid,
-                None => break,
+        unsafe {
+            let Some(ptr) = self.by_nodeid.find_first_primary(nodeid) else {
+                return false;
             };
-            if matches {
-                let mut found = cursor.take().unwrap();
-                *cursor = found.next.take();
-                dst.push_back(found);
-                moved = true;
+            let node = &mut *ptr.as_ptr();
+            if let Some(sum) = node.nlookup.checked_add(nlookup) {
+                node.nlookup = sum;
+                true
             } else {
-                cursor = &mut cursor.as_mut().unwrap().next;
+                false
+            }
+        }
+    }
+
+    /// Move every node with `node.nodeid == target_nodeid` into `dst` in
+    /// O(k log N) without allocating. Returns `true` if at least one node moved.
+    fn move_matching_nodeid_to(&mut self, target_nodeid: u64, dst: &mut PendingForgetQueue) -> bool {
+        let mut moved = false;
+        unsafe {
+            while let Some(ptr) = self.by_nodeid.find_first_primary(target_nodeid) {
+                self.by_nodeid.remove(ptr);
+                self.fifo.unlink(ptr);
+                dst.fifo.push_back(ptr);
+                dst.by_nodeid.insert(ptr);
+                moved = true;
             }
         }
         moved
     }
 
     fn clear_iterative(&mut self) {
-        drain_forget_chain(self.front.take());
-        drain_forget_chain(self.back.take());
-    }
-}
-
-fn drain_forget_chain(mut head: Option<Box<PendingForgetNode>>) {
-    while let Some(mut node) = head {
-        head = node.next.take();
-        drop(node);
+        while let Some(node) = self.pop_front() {
+            drop(node);
+        }
     }
 }
 
@@ -340,152 +707,65 @@ struct PendingReleaseNode {
     /// one-shot `FUSE_CREATE` releases with no exposed open description).
     open_id: u64,
     unique: u64,
-    next: Option<Box<PendingReleaseNode>>,
+    seq: u64,
+    fifo: FifoLinks<Self>,
+    node_avl: AvlLinks<Self>,
+    state_avl: AvlLinks<Self>,
     _heap_charge: HeapCharge,
 }
 
-/// Safe, zero-allocation two-stack FIFO of pre-allocated `PendingReleaseNode`s.
-struct PendingReleaseQueue {
-    front: Option<Box<PendingReleaseNode>>,
-    back: Option<Box<PendingReleaseNode>>,
+// SAFETY: `PendingReleaseNode` has no interior mutability and its links are
+// mutated exclusively while owned by `FuseChannelInner` under its `Mutex`.
+unsafe impl Send for PendingReleaseNode {}
+unsafe impl Sync for PendingReleaseNode {}
+
+struct ReleaseFifoAdapter;
+impl FifoAdapter<PendingReleaseNode> for ReleaseFifoAdapter {
+    #[inline]
+    unsafe fn links(node: NonNull<PendingReleaseNode>) -> *mut FifoLinks<PendingReleaseNode> {
+        core::ptr::addr_of_mut!((*node.as_ptr()).fifo)
+    }
 }
 
-impl PendingReleaseQueue {
-    const fn new() -> Self {
-        Self {
-            front: None,
-            back: None,
-        }
+struct ReleaseNodeIdAvlAdapter;
+impl AvlAdapter<PendingReleaseNode> for ReleaseNodeIdAvlAdapter {
+    #[inline]
+    unsafe fn links(node: NonNull<PendingReleaseNode>) -> *mut AvlLinks<PendingReleaseNode> {
+        core::ptr::addr_of_mut!((*node.as_ptr()).node_avl)
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
-        self.front.is_none() && self.back.is_none()
+    unsafe fn key(node: NonNull<PendingReleaseNode>) -> (u64, u64) {
+        let n = &*node.as_ptr();
+        (n.nodeid, n.seq)
+    }
+}
+
+struct ReleaseOpenIdAvlAdapter;
+impl AvlAdapter<PendingReleaseNode> for ReleaseOpenIdAvlAdapter {
+    #[inline]
+    unsafe fn links(node: NonNull<PendingReleaseNode>) -> *mut AvlLinks<PendingReleaseNode> {
+        core::ptr::addr_of_mut!((*node.as_ptr()).state_avl)
     }
 
     #[inline]
-    fn push_back(&mut self, mut node: Box<PendingReleaseNode>) {
-        node.next = self.back.take();
-        self.back = Some(node);
+    unsafe fn key(node: NonNull<PendingReleaseNode>) -> (u64, u64) {
+        let n = &*node.as_ptr();
+        (n.open_id, n.seq)
+    }
+}
+
+struct ReleaseUniqueAvlAdapter;
+impl AvlAdapter<PendingReleaseNode> for ReleaseUniqueAvlAdapter {
+    #[inline]
+    unsafe fn links(node: NonNull<PendingReleaseNode>) -> *mut AvlLinks<PendingReleaseNode> {
+        core::ptr::addr_of_mut!((*node.as_ptr()).state_avl)
     }
 
     #[inline]
-    fn push_front(&mut self, mut node: Box<PendingReleaseNode>) {
-        node.next = self.front.take();
-        self.front = Some(node);
-    }
-
-    fn pop_front(&mut self) -> Option<Box<PendingReleaseNode>> {
-        if self.front.is_none() {
-            self.normalize_back_into_front();
-        }
-        let mut head = self.front.take()?;
-        self.front = head.next.take();
-        Some(head)
-    }
-
-    fn normalize_back_into_front(&mut self) {
-        if self.back.is_none() {
-            return;
-        }
-        let mut rev: Option<Box<PendingReleaseNode>> = None;
-        let mut cur = self.back.take();
-        while let Some(mut node) = cur {
-            cur = node.next.take();
-            node.next = rev;
-            rev = Some(node);
-        }
-        let mut tail = &mut self.front;
-        while tail.is_some() {
-            tail = &mut tail.as_mut().unwrap().next;
-        }
-        *tail = rev;
-    }
-
-    /// Move every release node with `node.open_id == target_open_id` into `dst`
-    /// in O(len) without allocating. Returns `true` if at least one node moved.
-    fn move_matching_open_id_to(
-        &mut self,
-        target_open_id: u64,
-        dst: &mut PendingReleaseQueue,
-    ) -> bool {
-        self.normalize_back_into_front();
-        let mut moved = false;
-        let mut cursor = &mut self.front;
-        loop {
-            let matches = match cursor.as_deref() {
-                Some(node) => node.open_id == target_open_id,
-                None => break,
-            };
-            if matches {
-                let mut found = cursor.take().unwrap();
-                *cursor = found.next.take();
-                dst.push_back(found);
-                moved = true;
-            } else {
-                cursor = &mut cursor.as_mut().unwrap().next;
-            }
-        }
-        moved
-    }
-
-    fn contains_nodeid(&self, nodeid: u64) -> bool {
-        let mut cur = self.front.as_deref();
-        while let Some(node) = cur {
-            if node.nodeid == nodeid {
-                return true;
-            }
-            cur = node.next.as_deref();
-        }
-        let mut cur = self.back.as_deref();
-        while let Some(node) = cur {
-            if node.nodeid == nodeid {
-                return true;
-            }
-            cur = node.next.as_deref();
-        }
-        false
-    }
-
-    fn clear_iterative(&mut self) {
-        drain_release_chain(self.front.take());
-        drain_release_chain(self.back.take());
-    }
-}
-
-fn drain_release_chain(mut head: Option<Box<PendingReleaseNode>>) {
-    while let Some(mut node) = head {
-        head = node.next.take();
-        drop(node);
-    }
-}
-
-fn release_chain_contains_nodeid(mut cur: Option<&PendingReleaseNode>, nodeid: u64) -> bool {
-    while let Some(node) = cur {
-        if node.nodeid == nodeid {
-            return true;
-        }
-        cur = node.next.as_deref();
-    }
-    false
-}
-
-fn release_chain_remove_by_unique(
-    head: &mut Option<Box<PendingReleaseNode>>,
-    unique: u64,
-) -> Option<Box<PendingReleaseNode>> {
-    let mut cursor = head;
-    loop {
-        let matches = match cursor.as_deref() {
-            Some(node) => node.unique == unique,
-            None => return None,
-        };
-        if matches {
-            let mut found = cursor.take().unwrap();
-            *cursor = found.next.take();
-            return Some(found);
-        }
-        cursor = &mut cursor.as_mut().unwrap().next;
+    unsafe fn key(node: NonNull<PendingReleaseNode>) -> (u64, u64) {
+        let n = &*node.as_ptr();
+        (n.unique, n.seq)
     }
 }
 
@@ -494,26 +774,38 @@ struct FuseChannelInner {
     aborted: bool,
     dev_open_count: usize,
     init_state: FuseInitState,
+    next_node_seq: u64,
     pending_reqs: VecDeque<Arc<FusePendingRequest>>,
     in_flight: FallibleOrderedMap<u64, Arc<FusePendingRequest>>,
-    /// Fire-and-forget / canceled requests awaiting reply, retaining
-    /// `(open_id, release_nodeid)` when the request operated on an open
-    /// description or is a legacy `enqueue_async` release.
-    async_in_flight: FallibleOrderedMap<u64, (Option<u64>, Option<u64>)>,
+    /// Exact O(log N) count of active (pending + in-flight) requests per
+    /// `open_id`, pre-inserted fallibly in `call_inner` and decremented in place.
+    active_open_counts: FallibleOrderedMap<u64, usize>,
+    /// Exact O(log N) `(total_active_reqs, canceled_in_flight_reqs)` per
+    /// `nodeid != 0`, pre-inserted fallibly in `call_inner` so `cancel_request`
+    /// and `has_pending_release_for_node` are allocation-free O(log N).
+    node_inflight_barriers: FallibleOrderedMap<u64, (usize, usize)>,
+    /// Fire-and-forget / non-node canceled requests awaiting reply.
+    async_in_flight: FallibleOrderedMap<u64, ()>,
+    /// Global O(log N) index over ALL live `PendingReleaseNode`s (`ready`,
+    /// `blocked`, and `in_flight`) keyed by `(nodeid, seq)` for O(log N)
+    /// `has_pending_release_for_node`.
+    release_by_nodeid: IntrusiveAvl<PendingReleaseNode, ReleaseNodeIdAvlAdapter>,
     /// Immediately deliverable `FUSE_RELEASE` / `FUSE_RELEASEDIR` nodes
-    /// (O(1) readiness & pop in `poll_status` / `read_request_with_commit`).
-    ready_releases: PendingReleaseQueue,
+    /// (strict worst-case O(1) readiness, push, and pop).
+    ready_releases: IntrusiveFifo<PendingReleaseNode, ReleaseFifoAdapter>,
     /// `FUSE_RELEASE` / `FUSE_RELEASEDIR` nodes waiting for an active or
-    /// interrupted operation on the exact same `open_id` to complete.
-    blocked_releases: PendingReleaseQueue,
+    /// interrupted operation on the exact same `open_id` to complete, indexed
+    /// in O(log N) by `(open_id, seq)`.
+    blocked_releases: IntrusiveAvl<PendingReleaseNode, ReleaseOpenIdAvlAdapter>,
     /// Delivered `FUSE_RELEASE` / `FUSE_RELEASEDIR` nodes currently in copyout
-    /// or awaiting daemon completion reply (`write_reply`). Blocks `FUSE_FORGET`
-    /// for the same `nodeid` until the daemon replies, matching Linux FUSE.
-    in_flight_releases: Option<Box<PendingReleaseNode>>,
-    /// Immediately deliverable per-inode `FUSE_FORGET` nodes (O(1) readiness & pop).
+    /// or awaiting daemon completion reply (`write_reply`), indexed in O(log N)
+    /// by `(unique, seq)`.
+    in_flight_releases: IntrusiveAvl<PendingReleaseNode, ReleaseUniqueAvlAdapter>,
+    /// Immediately deliverable per-inode `FUSE_FORGET` nodes (O(1) pop, O(log N)
+    /// `nodeid` lookup/coalescing).
     ready_owned_forgets: PendingForgetQueue,
     /// Per-inode `FUSE_FORGET` nodes deferred behind pending/in-flight releases
-    /// or canceled opens for the same `nodeid`.
+    /// or canceled ops for the same `nodeid` (O(log N) lookup/promotion).
     blocked_owned_forgets: PendingForgetQueue,
     forgets: VecDeque<PendingForget>,
     /// Exact count of entries in `forgets` whose `blocked == false` (O(1) readiness).
@@ -527,15 +819,37 @@ struct FuseChannelInner {
 
 impl Drop for FuseChannelInner {
     fn drop(&mut self) {
-        self.ready_releases.clear_iterative();
-        self.blocked_releases.clear_iterative();
-        drain_release_chain(self.in_flight_releases.take());
+        self.clear_all_release_nodes();
         self.ready_owned_forgets.clear_iterative();
         self.blocked_owned_forgets.clear_iterative();
     }
 }
 
 impl FuseChannelInner {
+    #[inline]
+    fn alloc_node_seq(&mut self) -> u64 {
+        let s = self.next_node_seq;
+        self.next_node_seq = self.next_node_seq.wrapping_add(1).max(1);
+        s
+    }
+
+    fn clear_all_release_nodes(&mut self) {
+        unsafe {
+            while let Some(ptr) = self.ready_releases.pop_front() {
+                self.release_by_nodeid.remove(ptr);
+                drop(Box::from_raw(ptr.as_ptr()));
+            }
+            while let Some(ptr) = self.blocked_releases.pop_any() {
+                self.release_by_nodeid.remove(ptr);
+                drop(Box::from_raw(ptr.as_ptr()));
+            }
+            while let Some(ptr) = self.in_flight_releases.pop_any() {
+                self.release_by_nodeid.remove(ptr);
+                drop(Box::from_raw(ptr.as_ptr()));
+            }
+        }
+    }
+
     #[inline]
     fn unreserved_forget_slots(&self) -> usize {
         self.queued_unreserved_forgets + self.in_flight_unreserved_forgets
@@ -546,20 +860,93 @@ impl FuseChannelInner {
         self.queued_reserved_forgets + self.in_flight_reserved_forgets + self.reserved_forgets
     }
 
+    fn track_request_admission(
+        &mut self,
+        open_id: Option<u64>,
+        nodeid: u64,
+    ) -> Result<(), i32> {
+        let mut incremented_open = false;
+        if let Some(oid) = open_id {
+            if let Some(cnt) = self.active_open_counts.get_mut(&oid) {
+                *cnt = cnt.saturating_add(1);
+            } else {
+                self.active_open_counts
+                    .try_insert(oid, 1)
+                    .map_err(|_| -12)?;
+            }
+            incremented_open = true;
+        }
+        if nodeid != 0 {
+            if let Some(pair) = self.node_inflight_barriers.get_mut(&nodeid) {
+                pair.0 = pair.0.saturating_add(1);
+            } else if self.node_inflight_barriers.try_insert(nodeid, (1, 0)).is_err() {
+                if incremented_open {
+                    if let Some(oid) = open_id {
+                        let remove_open = match self.active_open_counts.get_mut(&oid) {
+                            Some(cnt) => {
+                                *cnt = cnt.saturating_sub(1);
+                                *cnt == 0
+                            }
+                            None => false,
+                        };
+                        if remove_open {
+                            let _ = self.active_open_counts.remove(&oid);
+                        }
+                    }
+                }
+                return Err(-12);
+            }
+        }
+        Ok(())
+    }
+
+    fn untrack_request(&mut self, req: &FusePendingRequest, dec_canceled_barrier: bool) -> bool {
+        let mut wake = false;
+        if let Some(oid) = req.open_id {
+            let became_zero = match self.active_open_counts.get_mut(&oid) {
+                Some(cnt) => {
+                    *cnt = cnt.saturating_sub(1);
+                    *cnt == 0
+                }
+                None => false,
+            };
+            if became_zero {
+                let _ = self.active_open_counts.remove(&oid);
+                wake |= self.maybe_unblock_releases_for_open(oid);
+            }
+        }
+        if req.nodeid != 0 {
+            let (remove_entry, canceled_cleared) =
+                match self.node_inflight_barriers.get_mut(&req.nodeid) {
+                    Some(pair) => {
+                        pair.0 = pair.0.saturating_sub(1);
+                        let cleared = if dec_canceled_barrier {
+                            pair.1 = pair.1.saturating_sub(1);
+                            pair.1 == 0
+                        } else {
+                            false
+                        };
+                        (pair.0 == 0, cleared)
+                    }
+                    None => (false, false),
+                };
+            if remove_entry {
+                let _ = self.node_inflight_barriers.remove(&req.nodeid);
+            }
+            if canceled_cleared {
+                wake |= self.maybe_unblock_forgets_for_node(req.nodeid);
+            }
+        }
+        wake
+    }
+
     #[inline]
     fn has_active_open_id(&self, open_id: u64) -> bool {
-        if open_id == 0 {
-            return false;
-        }
-        self.pending_reqs.iter().any(|r| r.open_id == Some(open_id))
-            || self
-                .in_flight
-                .values()
-                .any(|r| r.open_id == Some(open_id))
-            || self
-                .async_in_flight
-                .values()
-                .any(|(oid, _)| *oid == Some(open_id))
+        open_id != 0
+            && self
+                .active_open_counts
+                .get(&open_id)
+                .is_some_and(|&c| c > 0)
     }
 
     #[inline]
@@ -569,20 +956,12 @@ impl FuseChannelInner {
 
     #[inline]
     fn has_pending_release_for_node(&self, nodeid: u64) -> bool {
-        self.ready_releases.contains_nodeid(nodeid)
-            || self.blocked_releases.contains_nodeid(nodeid)
-            || release_chain_contains_nodeid(self.in_flight_releases.as_deref(), nodeid)
-            || self.pending_reqs.iter().any(|r| {
-                r.nodeid == nodeid && matches!(r.opcode, FUSE_RELEASE | FUSE_RELEASEDIR)
-            })
+        let has_rel = unsafe { self.release_by_nodeid.contains_primary(nodeid) };
+        has_rel
             || self
-                .async_in_flight
-                .values()
-                .any(|(_, rel_nid)| *rel_nid == Some(nodeid))
-            || self
-                .in_flight
-                .values()
-                .any(|r| r.nodeid == nodeid && r.canceled.load(Ordering::Acquire))
+                .node_inflight_barriers
+                .get(&nodeid)
+                .is_some_and(|(_, canceled)| *canceled > 0)
     }
 
     #[inline]
@@ -599,7 +978,7 @@ impl FuseChannelInner {
     }
 
     /// Park any currently-ready forgets for `nodeid` behind a newly queued
-    /// release or canceled open for `nodeid`.
+    /// release or canceled op for `nodeid` in O(k log N).
     fn block_forgets_for_node(&mut self, nodeid: u64) {
         self.ready_owned_forgets
             .move_matching_nodeid_to(nodeid, &mut self.blocked_owned_forgets);
@@ -613,9 +992,9 @@ impl FuseChannelInner {
         }
     }
 
-    /// If `nodeid` no longer has any pending/in-flight release or canceled open,
-    /// promote all blocked forgets for `nodeid` into the O(1) ready queues.
-    /// Returns `true` if any forget became deliverable.
+    /// If `nodeid` no longer has any pending/in-flight release or canceled op,
+    /// promote all blocked forgets for `nodeid` into the O(1) ready queues in
+    /// O(k log N). Returns `true` if any forget became deliverable.
     fn maybe_unblock_forgets_for_node(&mut self, nodeid: u64) -> bool {
         if self.has_pending_release_for_node(nodeid) {
             return false;
@@ -623,47 +1002,84 @@ impl FuseChannelInner {
         let mut unblocked = self
             .blocked_owned_forgets
             .move_matching_nodeid_to(nodeid, &mut self.ready_owned_forgets);
-        for entry in &mut self.forgets {
-            if entry.nodeid == nodeid && entry.blocked {
-                entry.blocked = false;
-                self.ready_legacy_forgets = self.ready_legacy_forgets.saturating_add(1);
-                unblocked = true;
+        if self.forgets.len() > self.ready_legacy_forgets {
+            for entry in &mut self.forgets {
+                if entry.nodeid == nodeid && entry.blocked {
+                    entry.blocked = false;
+                    self.ready_legacy_forgets = self.ready_legacy_forgets.saturating_add(1);
+                    unblocked = true;
+                }
             }
         }
         unblocked
     }
 
     /// If `open_id` no longer has any active/canceled operation in flight,
-    /// promote its blocked release node into `ready_releases`.
+    /// promote its blocked release node(s) into `ready_releases` in O(k log N).
     fn maybe_unblock_releases_for_open(&mut self, open_id: u64) -> bool {
         if open_id == 0 || self.blocked_releases.is_empty() || self.has_active_open_id(open_id) {
             return false;
         }
-        self.blocked_releases
-            .move_matching_open_id_to(open_id, &mut self.ready_releases)
+        let mut moved = false;
+        unsafe {
+            while let Some(ptr) = self.blocked_releases.find_first_primary(open_id) {
+                self.blocked_releases.remove(ptr);
+                self.ready_releases.push_back(ptr);
+                moved = true;
+            }
+        }
+        moved
     }
 
-    /// Enqueue a release node into `ready_releases` or `blocked_releases` and
-    /// park any ready forgets for `node.nodeid` behind it. Returns `true` if
-    /// the release is immediately deliverable.
-    fn enqueue_release_node(&mut self, node: Box<PendingReleaseNode>, front: bool) -> bool {
+    /// Enqueue a release node into `release_by_nodeid` and either
+    /// `ready_releases` (O(1)) or `blocked_releases` (O(log N)), parking any
+    /// ready forgets for `node.nodeid` behind it. Returns `true` if immediately
+    /// deliverable.
+    fn enqueue_release_node(&mut self, mut node: Box<PendingReleaseNode>, front: bool) -> bool {
         let nodeid = node.nodeid;
         let blocked = self.has_active_open_id(node.open_id);
+        node.seq = self.alloc_node_seq();
+        let ptr = NonNull::from(Box::leak(node));
+        unsafe {
+            self.release_by_nodeid.insert(ptr);
+        }
         self.block_forgets_for_node(nodeid);
         if blocked {
-            if front {
-                self.blocked_releases.push_front(node);
-            } else {
-                self.blocked_releases.push_back(node);
+            unsafe {
+                self.blocked_releases.insert(ptr);
             }
             false
         } else {
-            if front {
-                self.ready_releases.push_front(node);
-            } else {
-                self.ready_releases.push_back(node);
+            unsafe {
+                if front {
+                    self.ready_releases.push_front(ptr);
+                } else {
+                    self.ready_releases.push_back(ptr);
+                }
             }
             true
+        }
+    }
+
+    /// Pop the next deliverable `PendingReleaseNode` in O(1) and index it in
+    /// `in_flight_releases` by `(unique, seq)` in O(log N) with zero allocation.
+    fn claim_ready_release_in_flight(&mut self, unique: u64) -> Option<NonNull<PendingReleaseNode>> {
+        unsafe {
+            let ptr = self.ready_releases.pop_front()?;
+            (*ptr.as_ptr()).unique = unique;
+            self.in_flight_releases.insert(ptr);
+            Some(ptr)
+        }
+    }
+
+    /// Remove an in-flight release by `unique` in O(log N) from both
+    /// `in_flight_releases` and `release_by_nodeid`.
+    fn remove_in_flight_release(&mut self, unique: u64) -> Option<Box<PendingReleaseNode>> {
+        unsafe {
+            let ptr = self.in_flight_releases.find_first_primary(unique)?;
+            self.in_flight_releases.remove(ptr);
+            self.release_by_nodeid.remove(ptr);
+            Some(Box::from_raw(ptr.as_ptr()))
         }
     }
 
@@ -692,6 +1108,7 @@ impl FuseChannelInner {
         }
         node.nodeid = nodeid;
         node.nlookup = nlookup;
+        node.seq = self.alloc_node_seq();
         let blocked = self.has_pending_release_for_node(nodeid);
         if blocked {
             if front {
@@ -999,12 +1416,16 @@ impl FuseChannel {
                 aborted: false,
                 dev_open_count: 1,
                 init_state: FuseInitState::NotStarted,
+                next_node_seq: 1,
                 pending_reqs: VecDeque::new(),
                 in_flight: FallibleOrderedMap::new(),
+                active_open_counts: FallibleOrderedMap::new(),
+                node_inflight_barriers: FallibleOrderedMap::new(),
                 async_in_flight: FallibleOrderedMap::new(),
-                ready_releases: PendingReleaseQueue::new(),
-                blocked_releases: PendingReleaseQueue::new(),
-                in_flight_releases: None,
+                release_by_nodeid: IntrusiveAvl::new(),
+                ready_releases: IntrusiveFifo::new(),
+                blocked_releases: IntrusiveAvl::new(),
+                in_flight_releases: IntrusiveAvl::new(),
                 ready_owned_forgets: PendingForgetQueue::new(),
                 blocked_owned_forgets: PendingForgetQueue::new(),
                 forgets,
@@ -1142,10 +1563,10 @@ impl FuseChannel {
                 if !st.pending_reqs.is_empty() || !st.in_flight.is_empty() {
                     more = true;
                 } else {
+                    st.active_open_counts.clear();
+                    st.node_inflight_barriers.clear();
                     st.async_in_flight.clear();
-                    st.ready_releases.clear_iterative();
-                    st.blocked_releases.clear_iterative();
-                    drain_release_chain(st.in_flight_releases.take());
+                    st.clear_all_release_nodes();
                     st.ready_owned_forgets.clear_iterative();
                     st.blocked_owned_forgets.clear_iterative();
                     st.forgets.clear();
@@ -1217,7 +1638,10 @@ impl FuseChannel {
             pid: 0,
             open_id,
             unique: 0,
-            next: None,
+            seq: 0,
+            fifo: FifoLinks::new(),
+            node_avl: AvlLinks::new(),
+            state_avl: AvlLinks::new(),
             _heap_charge: charge,
         })
         .map_err(|_| SyscallError::ENOMEM)?;
@@ -1249,7 +1673,9 @@ impl FuseChannel {
         let node = Box::try_new(PendingForgetNode {
             nodeid: 0,
             nlookup: 0,
-            next: None,
+            seq: 0,
+            fifo: FifoLinks::new(),
+            avl: AvlLinks::new(),
             _heap_charge: charge,
         })
         .map_err(|_| SyscallError::ENOMEM)?;
@@ -1290,6 +1716,61 @@ impl FuseChannel {
         pid: u32,
         payload: &[u8],
     ) {
+        // Route legacy async `FUSE_RELEASE` / `FUSE_RELEASEDIR` through the
+        // unbounded, barrier-preserving release pipeline so `MAX_ASYNC_IN_FLIGHT`
+        // saturation can never drop a `FUSE_FORGET` barrier before the daemon
+        // replies to `RELEASE`.
+        if matches!(opcode, FUSE_RELEASE | FUSE_RELEASEDIR) {
+            if payload.len() < 12 {
+                return;
+            }
+            let fh = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+            let flags = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+            let Ok(bytes) = allocation_charge_bytes(
+                core::mem::size_of::<PendingReleaseNode>(),
+                core::mem::align_of::<PendingReleaseNode>(),
+            ) else {
+                return;
+            };
+            let Ok(res) = try_reserve_heap(HeapClass::Device, bytes) else {
+                return;
+            };
+            let Ok(charge) = res.commit() else {
+                return;
+            };
+            let Ok(node) = Box::try_new(PendingReleaseNode {
+                opcode,
+                nodeid,
+                fh,
+                flags,
+                uid,
+                gid,
+                pid,
+                open_id: 0,
+                unique: 0,
+                seq: 0,
+                fifo: FifoLinks::new(),
+                node_avl: AvlLinks::new(),
+                state_avl: AvlLinks::new(),
+                _heap_charge: charge,
+            }) else {
+                return;
+            };
+            let (notify, discarded) = {
+                let mut st = self.inner.lock();
+                if st.aborted || !st.mounted {
+                    (false, Some(node))
+                } else {
+                    (st.enqueue_release_node(node, false), None)
+                }
+            };
+            drop(discarded);
+            if notify {
+                wait_key::notify_wait_key(WaitKey::FuseDev(self.conn_id));
+            }
+            return;
+        }
+
         let total_len = match FUSE_IN_HEADER_LEN.checked_add(payload.len()) {
             Some(l) if l <= FUSE_MAX_PACKET_SIZE => l as u32,
             _ => return,
@@ -1325,9 +1806,6 @@ impl FuseChannel {
             if st.aborted || !st.mounted || st.pending_reqs.len() >= MAX_PENDING_REQUESTS {
                 false
             } else if st.pending_reqs.try_reserve(1).is_ok() {
-                if matches!(opcode, FUSE_RELEASE | FUSE_RELEASEDIR) {
-                    st.block_forgets_for_node(nodeid);
-                }
                 st.pending_reqs.push_back(req);
                 true
             } else {
@@ -1556,6 +2034,7 @@ impl FuseChannel {
                 return Err(-11); // -EAGAIN
             }
             st.pending_reqs.try_reserve(1).map_err(|_| -12)?;
+            st.track_request_admission(open_id, nodeid)?;
             st.pending_reqs.push_back(req.clone());
         }
 
@@ -1566,7 +2045,8 @@ impl FuseChannel {
             self.cancel_request(unique);
             // If `write_reply` completed this open/create right before `cancel_request`
             // acquired `self.inner`, release the granted handle (and forget any
-            // newly created node for FUSE_CREATE) immediately.
+            // newly created node for FUSE_CREATE, even on truncated replies that
+            // carry a valid `nodeid` without a full `fh`) immediately.
             if let RequestOutcome::Completed(Ok(reply)) =
                 core::mem::replace(&mut *req.outcome.lock(), RequestOutcome::Pending)
             {
@@ -1581,6 +2061,10 @@ impl FuseChannel {
                             spec.gid,
                             spec.pid,
                         );
+                        if let Some(forget_node) = spec.forget_node {
+                            forget_node.commit_forget(target_nodeid, 1);
+                        }
+                    } else if let Some(target_nodeid) = spec.extract_target_nodeid(&reply) {
                         if let Some(forget_node) = spec.forget_node {
                             forget_node.commit_forget(target_nodeid, 1);
                         }
@@ -1636,13 +2120,7 @@ impl FuseChannel {
             let mut st = self.inner.lock();
             if let Some(pos) = st.pending_reqs.iter().position(|r| r.unique == unique) {
                 let removed = st.pending_reqs.remove(pos).unwrap();
-                let mut wake = false;
-                if let Some(oid) = removed.open_id {
-                    wake |= st.maybe_unblock_releases_for_open(oid);
-                }
-                if matches!(removed.opcode, FUSE_RELEASE | FUSE_RELEASEDIR) {
-                    wake |= st.maybe_unblock_forgets_for_node(removed.nodeid);
-                }
+                let wake = st.untrack_request(&removed, false);
                 dropped_req = Some(removed);
                 wake
             } else if let Some(req) = st.in_flight.get(&unique) {
@@ -1655,15 +2133,17 @@ impl FuseChannel {
                     // READ/WRITE/READDIR/FSYNC) inside `in_flight` with zero
                     // allocation until the daemon replies, holding a node-level
                     // FORGET barrier so final FORGET never overtakes in-flight I/O.
-                    req.canceled.store(true, Ordering::Release);
-                    if nodeid != 0 {
+                    if !req.canceled.swap(true, Ordering::AcqRel) && nodeid != 0 {
+                        if let Some(pair) = st.node_inflight_barriers.get_mut(&nodeid) {
+                            pair.1 = pair.1.saturating_add(1);
+                        }
                         st.block_forgets_for_node(nodeid);
                     }
                     false
                 } else {
                     dropped_req = st.in_flight.remove(&unique);
                     if dropped_req.is_some() && st.async_in_flight.len() < MAX_ASYNC_IN_FLIGHT {
-                        let _ = st.async_in_flight.try_insert(unique, (None, None));
+                        let _ = st.async_in_flight.try_insert(unique, ());
                     }
                     false
                 }
@@ -1750,7 +2230,8 @@ impl FuseChannel {
                     if dst.len() < needed {
                         ClaimedItem::BufferTooSmall
                     } else if let Ok(unique) = self.alloc_unique() {
-                        let mut node = st.ready_releases.pop_front().unwrap();
+                        let ptr = st.claim_ready_release_in_flight(unique).unwrap();
+                        let node = unsafe { &*ptr.as_ptr() };
                         let frame = ReleaseFrame {
                             opcode: node.opcode,
                             nodeid: node.nodeid,
@@ -1761,13 +2242,6 @@ impl FuseChannel {
                             pid: node.pid,
                             unique,
                         };
-                        // Track this release node in `in_flight_releases` until
-                        // the daemon writes its completion reply in `write_reply`,
-                        // holding back any `FUSE_FORGET` for `node.nodeid` until
-                        // the daemon finishes processing `RELEASE`/`RELEASEDIR`.
-                        node.unique = unique;
-                        node.next = st.in_flight_releases.take();
-                        st.in_flight_releases = Some(node);
                         ClaimedItem::Release(frame)
                     } else {
                         ClaimedItem::NoMem
@@ -1806,18 +2280,10 @@ impl FuseChannel {
                         ClaimedItem::BufferTooSmall
                     } else {
                         let req = st.pending_reqs.pop_front().unwrap();
-                        let is_async_release = req.fire_and_forget
-                            && matches!(req.opcode, FUSE_RELEASE | FUSE_RELEASEDIR);
                         let track_res = if req.fire_and_forget {
-                            let rel_nid = is_async_release.then_some(req.nodeid);
                             if st.async_in_flight.len() < MAX_ASYNC_IN_FLIGHT {
-                                st.async_in_flight
-                                    .try_insert(req.unique, (req.open_id, rel_nid))
-                                    .map(|_| ())
+                                st.async_in_flight.try_insert(req.unique, ()).map(|_| ())
                             } else {
-                                if let Some(nid) = rel_nid {
-                                    let _ = st.maybe_unblock_forgets_for_node(nid);
-                                }
                                 Ok(())
                             }
                         } else {
@@ -1863,10 +2329,7 @@ impl FuseChannel {
                     if let Err(err) = commit(&dst[..total_len]) {
                         let (notify, discarded) = {
                             let mut st = self.inner.lock();
-                            if let Some(mut node) = release_chain_remove_by_unique(
-                                &mut st.in_flight_releases,
-                                rel.unique,
-                            ) {
+                            if let Some(mut node) = st.remove_in_flight_release(rel.unique) {
                                 if !st.aborted {
                                     node.unique = 0;
                                     (st.enqueue_release_node(node, true), None)
@@ -2020,51 +2483,35 @@ impl FuseChannel {
                             if st.aborted {
                                 (false, None)
                             } else if req.fire_and_forget {
-                                let removed_async = st.async_in_flight.remove(&req.unique);
+                                let _ = st.async_in_flight.remove(&req.unique);
                                 if st.pending_reqs.try_reserve(1).is_ok() {
                                     st.pending_reqs.push_front(req);
                                     (true, None)
+                                } else if matches!(st.init_state, FuseInitState::InFlight(u) if u == req.unique)
+                                {
+                                    st.init_state = FuseInitState::Failed(-107);
+                                    (false, Some(req.unique))
                                 } else {
-                                    let mut wake_dev = false;
-                                    if let Some((oid, rel_nid)) = removed_async {
-                                        if let Some(o) = oid {
-                                            wake_dev |= st.maybe_unblock_releases_for_open(o);
-                                        }
-                                        if let Some(nid) = rel_nid {
-                                            wake_dev |= st.maybe_unblock_forgets_for_node(nid);
-                                        }
-                                    }
-                                    if matches!(st.init_state, FuseInitState::InFlight(u) if u == req.unique)
-                                    {
-                                        st.init_state = FuseInitState::Failed(-107);
-                                        (wake_dev, Some(req.unique))
-                                    } else {
-                                        (wake_dev, None)
-                                    }
+                                    (false, None)
                                 }
                             } else if let Some(restored) = st.in_flight.remove(&req.unique) {
                                 if restored.canceled.load(Ordering::Acquire) {
                                     // Copyout itself failed (`EFAULT`), so the daemon never
                                     // saw this canceled request; drop without requeueing and
                                     // unblock any RELEASE/FORGET waiting on it.
-                                    let mut wake = false;
-                                    if let Some(oid) = restored.open_id {
-                                        wake |= st.maybe_unblock_releases_for_open(oid);
-                                    }
-                                    if restored.nodeid != 0 {
-                                        wake |= st.maybe_unblock_forgets_for_node(restored.nodeid);
-                                    }
+                                    let wake = st.untrack_request(&restored, true);
                                     (wake, None)
                                 } else if st.pending_reqs.try_reserve(1).is_ok() {
                                     st.pending_reqs.push_front(restored);
                                     (true, None)
                                 } else {
+                                    let wake = st.untrack_request(&restored, false);
                                     *restored.outcome.lock() = RequestOutcome::Aborted;
                                     if matches!(st.init_state, FuseInitState::InFlight(u) if u == restored.unique)
                                     {
                                         st.init_state = FuseInitState::Failed(-107);
                                     }
-                                    (false, Some(restored.unique))
+                                    (wake, Some(restored.unique))
                                 }
                             } else {
                                 // Request was canceled concurrently while copyout failed.
@@ -2168,24 +2615,13 @@ impl FuseChannel {
             if st.aborted {
                 return Err(SyscallError::ENODEV);
             }
-            if let Some(rel_node) =
-                release_chain_remove_by_unique(&mut st.in_flight_releases, unique)
-            {
+            if let Some(rel_node) = st.remove_in_flight_release(unique) {
                 let released_nodeid = rel_node.nodeid;
                 completed_release_node = Some(rel_node);
                 let wake_dev = st.maybe_unblock_forgets_for_node(released_nodeid);
                 ReplyHandled::ReleaseOrCanceled { wake_dev }
-            } else if let Some((async_open_id, async_rel_nodeid)) =
-                st.async_in_flight.remove(&unique)
-            {
-                let mut wake_dev = false;
-                if let Some(oid) = async_open_id {
-                    wake_dev |= st.maybe_unblock_releases_for_open(oid);
-                }
-                if let Some(nid) = async_rel_nodeid {
-                    wake_dev |= st.maybe_unblock_forgets_for_node(nid);
-                }
-                ReplyHandled::ReleaseOrCanceled { wake_dev }
+            } else if st.async_in_flight.remove(&unique).is_some() {
+                ReplyHandled::ReleaseOrCanceled { wake_dev: false }
             } else {
                 let Some(req) = st.in_flight.remove(&unique) else {
                     return Err(SyscallError::ENOENT);
@@ -2193,10 +2629,6 @@ impl FuseChannel {
 
                 if req.canceled.load(Ordering::Acquire) {
                     let mut wake_dev = false;
-                    if let Some(oid) = req.open_id {
-                        wake_dev |= st.maybe_unblock_releases_for_open(oid);
-                    }
-                    let mut queued_release_for_req_node = false;
                     if error == 0 {
                         if let Some(spec) = req.cancel_release.lock().take() {
                             if let Some((target_nodeid, fh)) =
@@ -2211,9 +2643,6 @@ impl FuseChannel {
                                     node.gid = spec.gid;
                                     node.pid = spec.pid;
                                     node.unique = 0;
-                                    if target_nodeid == req.nodeid {
-                                        queued_release_for_req_node = true;
-                                    }
                                     wake_dev |= st.enqueue_release_node(node, false);
                                 }
                                 if let Some(forget_res) = spec.forget_node {
@@ -2230,12 +2659,27 @@ impl FuseChannel {
                                         }
                                     }
                                 }
+                            } else if let Some(target_nodeid) =
+                                spec.extract_target_nodeid(payload_slice)
+                            {
+                                if target_nodeid != FUSE_ROOT_ID {
+                                    if let Some(forget_res) = spec.forget_node {
+                                        if let Some(fnode) = forget_res.into_node() {
+                                            let (ready, spare) = st.push_owned_forget_coalesced(
+                                                fnode,
+                                                target_nodeid,
+                                                1,
+                                                false,
+                                            );
+                                            wake_dev |= ready;
+                                            completed_forget_node = spare;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    if req.nodeid != 0 && !queued_release_for_req_node {
-                        wake_dev |= st.maybe_unblock_forgets_for_node(req.nodeid);
-                    }
+                    wake_dev |= st.untrack_request(&req, true);
                     dropped_canceled_req = Some(req);
                     ReplyHandled::ReleaseOrCanceled { wake_dev }
                 } else if req.opcode == FUSE_INIT {
@@ -2291,9 +2735,7 @@ impl FuseChannel {
                         RequestOutcome::Completed(Ok(prealloc_copy.unwrap_or_default()))
                     };
                     *req.outcome.lock() = outcome;
-                    let wake_dev = req
-                        .open_id
-                        .is_some_and(|oid| st.maybe_unblock_releases_for_open(oid));
+                    let wake_dev = st.untrack_request(&req, false);
                     ReplyHandled::Completed { req, wake_dev }
                 }
             }
@@ -2719,5 +3161,96 @@ mod tests {
         assert!(!cloned.poll_status().err);
         drop(cloned);
         assert!(ch.poll_status().err);
+    }
+
+    #[test]
+    fn intrusive_avl_release_forget_ordering_and_async_release_barrier() {
+        let ep = FuseDevEndpoint::open_new().expect("new fuse endpoint");
+        let ch = ep.channel().clone();
+        ch.bind_mount().expect("bind mount");
+
+        let mut buf = [0u8; 256];
+        // Complete FUSE_INIT handshake.
+        let n = ep.read(&mut buf, true).expect("read FUSE_INIT");
+        assert_eq!(n, FUSE_IN_HEADER_LEN + 64);
+        let init_unique = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let mut init_reply = [0u8; FUSE_OUT_HEADER_LEN + 64];
+        let init_reply_len = init_reply.len() as u32;
+        init_reply[0..4].copy_from_slice(&init_reply_len.to_le_bytes());
+        init_reply[8..16].copy_from_slice(&init_unique.to_le_bytes());
+        init_reply[16..20].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+        init_reply[20..24].copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+        ep.write(&init_reply).expect("reply FUSE_INIT");
+
+        // Enqueue 128 owned releases + owned forgets (including coalescing),
+        // exercising AVL rotations, FIFO ordering, out-of-order reply removal,
+        // and barrier-gated forget promotion.
+        const COUNT: u64 = 128;
+        for i in 0..COUNT {
+            let nid = 2000 + ((i * 37) % COUNT);
+            let rel = ch.reserve_release_slot().expect("reserve release");
+            rel.commit_release(FUSE_RELEASE, nid, i + 1, 0);
+            let f1 = ch.reserve_forget_node().expect("reserve forget 1");
+            f1.commit_forget(nid, 1);
+            let f2 = ch.reserve_forget_node().expect("reserve forget 2");
+            f2.commit_forget(nid, 2);
+        }
+        // Also verify legacy `enqueue_async` release blocks its forget until replied.
+        let mut async_rel_payload = [0u8; 24];
+        async_rel_payload[0..8].copy_from_slice(&999u64.to_le_bytes());
+        ch.enqueue_async(FUSE_RELEASE, 9001, 0, 0, 0, &async_rel_payload);
+        let async_f = ch.reserve_forget_node().expect("reserve async forget");
+        async_f.commit_forget(9001, 1);
+
+        // Read all 129 releases before any forget becomes deliverable.
+        let mut release_uniques = Vec::new();
+        release_uniques.try_reserve_exact(COUNT as usize + 1).unwrap();
+        for _ in 0..(COUNT as usize + 1) {
+            let n = ep.read(&mut buf, true).expect("read release");
+            assert_eq!(n, FUSE_IN_HEADER_LEN + 24);
+            let op = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            assert_eq!(op, FUSE_RELEASE);
+            let u = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+            // lint-fallible: PREALLOCATED(COUNT + 1 reserved above)
+            release_uniques.push(u);
+        }
+        assert!(
+            !ep.poll_status().readable,
+            "no FORGET may be readable before its RELEASE reply"
+        );
+
+        // Reply in reverse/interleaved order to exercise AVL remove rebalance.
+        for &u in release_uniques.iter().rev() {
+            let mut rep = [0u8; FUSE_OUT_HEADER_LEN];
+            let rep_len = rep.len() as u32;
+            rep[0..4].copy_from_slice(&rep_len.to_le_bytes());
+            rep[8..16].copy_from_slice(&u.to_le_bytes());
+            ep.write(&rep).expect("reply release");
+        }
+
+        // All 128 coalesced forgets (nlookup=3) + 1 async forget (nlookup=1) must drain.
+        let mut seen = 0usize;
+        let mut saw_async_forget = false;
+        while let Ok(n) = ep.read(&mut buf, true) {
+            assert_eq!(n, FUSE_IN_HEADER_LEN + 8);
+            let op = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            assert_eq!(op, FUSE_FORGET);
+            let nid = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+            let cnt = u64::from_le_bytes(
+                buf[FUSE_IN_HEADER_LEN..FUSE_IN_HEADER_LEN + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            if nid == 9001 {
+                assert_eq!(cnt, 1);
+                saw_async_forget = true;
+            } else {
+                assert_eq!(cnt, 3);
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, COUNT as usize + 1);
+        assert!(saw_async_forget);
+        drop(ep);
     }
 }
