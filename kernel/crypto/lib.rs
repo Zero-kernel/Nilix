@@ -10,64 +10,286 @@
 #[cfg(all(feature = "test_fault_hooks", target_os = "none"))]
 compile_error!("crypto: feature `test_fault_hooks` must never be enabled on bare metal");
 
-/// Canonical fail-closed FIPS algorithm policy mirror shared by `crypto`,
-/// `livepatch`, `audit`, `lsm`, and `compliance` without introducing cyclic
-/// crate dependencies.
+/// Canonical fail-closed FIPS state and non-FIPS admission gate shared by
+/// `crypto`, `security`, `livepatch`, `audit`, `lsm`, and `compliance` without
+/// introducing cyclic crate dependencies.
 ///
-/// State encoding matches `security::fips::FipsState`:
-/// - `0`: `Disabled` (all algorithms permitted)
-/// - `1`: `Enabled` (FIPS-approved, KAT-verified algorithms permitted)
-/// - `2` (or any other value): `Failed` (fail-closed: all algorithms denied)
+/// The backing `AtomicU8` is kept strictly private inside this module and every
+/// production transition is routed through [`set_fips_state`], which masks local
+/// IRQs on bare metal, closes and drains the non-FIPS operation gate, and
+/// publishes the resulting state atomically in a single CAS.
 pub mod fips {
-    use core::sync::atomic::{AtomicU8, Ordering};
+    use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-    const STATE_DISABLED: u8 = 0;
-    const STATE_ENABLED: u8 = 1;
-    const STATE_FAILED: u8 = 2;
-
-    static FIPS_POLICY_STATE: AtomicU8 = AtomicU8::new(STATE_DISABLED);
-
-    /// Return a reference to the single canonical FIPS policy state atomic
-    /// shared directly by `security::fips::GLOBAL_FIPS`, `livepatch`, `lsm`,
-    /// `audit`, and `compliance` so every state transition publishes atomically
-    /// with zero mirror lag.
-    #[inline]
-    pub const fn state_atomic() -> &'static AtomicU8 {
-        &FIPS_POLICY_STATE
+    /// FIPS mode states.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum FipsState {
+        /// FIPS mode not enabled.
+        Disabled = 0,
+        /// FIPS mode enabled (sticky until reboot).
+        Enabled = 1,
+        /// FIPS mode enable failed (e.g., self-test failure) or state corrupted.
+        Failed = 2,
     }
 
-    /// Synchronize the mirrored FIPS state after a state transition in
-    /// `security::fips::set_fips_state`.
-    ///
-    /// Enforces monotonic fail-closed semantics:
-    /// - Never downgrades `Enabled` or `Failed` back to `Disabled`.
-    /// - Never overwrites `Failed` with `Enabled`.
-    /// - Unknown values fail closed to `Failed`.
+    const DEFAULT_MAX_GATE_SPINS: u64 = 10_000_000;
+    const GATE_CLOSED: usize = 1usize << (usize::BITS - 1);
+    const GATE_ACTIVE_MASK: usize = GATE_CLOSED - 1;
+
+    /// Execute `f` with local hardware interrupts masked on bare metal so an
+    /// IRQ handler on the transitioning CPU cannot preempt `set_fips_state`
+    /// between closing `GATE_CLOSED` and publishing `mode`.
     #[inline]
-    pub fn sync_fips_state(raw: u8) {
-        match raw {
-            STATE_DISABLED => {}
-            STATE_ENABLED => {
-                let _ = FIPS_POLICY_STATE.compare_exchange(
-                    STATE_DISABLED,
-                    STATE_ENABLED,
+    fn with_fips_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        {
+            let rflags: u64;
+            // SAFETY: Reading RFLAGS and masking/restoring IF is valid in ring 0.
+            unsafe {
+                core::arch::asm!(
+                    "pushfq",
+                    "pop {}",
+                    out(reg) rflags,
+                    options(preserves_flags),
+                );
+                if (rflags & (1 << 9)) != 0 {
+                    core::arch::asm!("cli", options(nostack, preserves_flags));
+                }
+            }
+            let res = f();
+            if (rflags & (1 << 9)) != 0 {
+                // SAFETY: Restores the prior IF=1 interrupt state.
+                unsafe {
+                    core::arch::asm!("sti", options(nostack, preserves_flags));
+                }
+            }
+            res
+        }
+        #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+        {
+            f()
+        }
+    }
+
+    /// RAII guard holding an active non-FIPS operation slot on `GLOBAL_FIPS`.
+    pub struct NonFipsOperationGuard {
+        gate: *const AtomicUsize,
+    }
+
+    impl Drop for NonFipsOperationGuard {
+        fn drop(&mut self) {
+            // SAFETY: `gate` always points to `&'static GLOBAL_FIPS.gate`.
+            let previous = unsafe { (*self.gate).fetch_sub(1, Ordering::Release) };
+            debug_assert!(
+                previous & GATE_ACTIVE_MASK != 0,
+                "non-FIPS operation counter underflow"
+            );
+        }
+    }
+
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    struct LocalNonFipsGuard<'a> {
+        gate: &'a AtomicUsize,
+    }
+
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    impl Drop for LocalNonFipsGuard<'_> {
+        fn drop(&mut self) {
+            let previous = self.gate.fetch_sub(1, Ordering::Release);
+            debug_assert!(
+                previous & GATE_ACTIVE_MASK != 0,
+                "local non-FIPS operation counter underflow"
+            );
+        }
+    }
+
+    struct FipsGateState {
+        mode: AtomicU8,
+        gate: AtomicUsize,
+    }
+
+    impl FipsGateState {
+        const fn new() -> Self {
+            Self {
+                mode: AtomicU8::new(FipsState::Disabled as u8),
+                gate: AtomicUsize::new(0),
+            }
+        }
+
+        #[inline]
+        fn state(&self) -> FipsState {
+            match self.mode.load(Ordering::Acquire) {
+                0 => FipsState::Disabled,
+                1 => FipsState::Enabled,
+                2 => FipsState::Failed,
+                _ => FipsState::Failed,
+            }
+        }
+
+        fn begin_non_fips_operation(&'static self) -> Result<NonFipsOperationGuard, FipsState> {
+            const MAX_TRANSITION_SPINS: u64 = 10_000_000;
+
+            let state = self.state();
+            if state != FipsState::Disabled {
+                return Err(state);
+            }
+
+            let mut gate = self.gate.load(Ordering::Acquire);
+            loop {
+                if gate & GATE_CLOSED != 0 {
+                    let mut spins = 0u64;
+                    loop {
+                        let current = self.state();
+                        if current != FipsState::Disabled {
+                            return Err(current);
+                        }
+                        spins = spins.saturating_add(1);
+                        if spins >= MAX_TRANSITION_SPINS {
+                            return Err(FipsState::Failed);
+                        }
+                        core::hint::spin_loop();
+                    }
+                }
+                if gate & GATE_ACTIVE_MASK == GATE_ACTIVE_MASK {
+                    return Err(FipsState::Failed);
+                }
+                match self.gate.compare_exchange_weak(
+                    gate,
+                    gate + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => gate = observed,
+                }
+            }
+
+            Ok(NonFipsOperationGuard {
+                gate: &self.gate as *const AtomicUsize,
+            })
+        }
+
+        #[cfg(any(test, feature = "test_fault_hooks"))]
+        fn begin_non_fips_operation_local(&self) -> Result<LocalNonFipsGuard<'_>, FipsState> {
+            let state = self.state();
+            if state != FipsState::Disabled {
+                return Err(state);
+            }
+            let mut gate = self.gate.load(Ordering::Acquire);
+            loop {
+                if gate & GATE_CLOSED != 0 || gate & GATE_ACTIVE_MASK == GATE_ACTIVE_MASK {
+                    return Err(FipsState::Failed);
+                }
+                match self.gate.compare_exchange_weak(
+                    gate,
+                    gate + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => gate = observed,
+                }
+            }
+            Ok(LocalNonFipsGuard { gate: &self.gate })
+        }
+
+        fn set_state(&self, state: FipsState, max_gate_spins: u64) -> FipsState {
+            let desired = state as u8;
+            if desired == FipsState::Disabled as u8 {
+                return self.state();
+            }
+            with_fips_irqs_disabled(|| {
+                let mut gate = self.gate.load(Ordering::Acquire);
+                loop {
+                    let current = self.state();
+                    if current != FipsState::Disabled {
+                        return current;
+                    }
+                    if gate & GATE_CLOSED != 0 {
+                        let mut spins = 0u64;
+                        while self.state() == FipsState::Disabled {
+                            spins = spins.saturating_add(1);
+                            if spins >= max_gate_spins {
+                                let _ = self.mode.compare_exchange(
+                                    FipsState::Disabled as u8,
+                                    FipsState::Failed as u8,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
+                                return self.state();
+                            }
+                            core::hint::spin_loop();
+                        }
+                        return self.state();
+                    }
+                    match self.gate.compare_exchange_weak(
+                        gate,
+                        gate | GATE_CLOSED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(observed) => gate = observed,
+                    }
+                }
+
+                let mut spins = 0u64;
+                let mut target = desired;
+                while self.gate.load(Ordering::Acquire) & GATE_ACTIVE_MASK != 0 {
+                    spins = spins.saturating_add(1);
+                    if spins >= max_gate_spins {
+                        target = FipsState::Failed as u8;
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+
+                let _ = self.mode.compare_exchange(
+                    FipsState::Disabled as u8,
+                    target,
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 );
-            }
-            _ => {
-                FIPS_POLICY_STATE.store(STATE_FAILED, Ordering::Release);
-            }
+                self.state()
+            })
         }
+    }
+
+    static GLOBAL_FIPS: FipsGateState = FipsGateState::new();
+
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    static TEST_MAX_GATE_SPINS: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(DEFAULT_MAX_GATE_SPINS);
+
+    /// Get the current canonical FIPS state (fail-closed on corruption).
+    #[inline]
+    pub fn fips_state() -> FipsState {
+        GLOBAL_FIPS.state()
+    }
+
+    /// Enter a non-FIPS-approved primitive only while FIPS is stably `Disabled`.
+    #[inline]
+    pub fn begin_non_fips_operation() -> Result<NonFipsOperationGuard, FipsState> {
+        GLOBAL_FIPS.begin_non_fips_operation()
+    }
+
+    /// Transition the canonical global FIPS state through the non-FIPS
+    /// admission gate and return the state actually published.
+    #[inline]
+    pub fn set_fips_state(state: FipsState) -> FipsState {
+        #[cfg(any(test, feature = "test_fault_hooks"))]
+        let max_spins = TEST_MAX_GATE_SPINS.load(Ordering::Acquire);
+        #[cfg(not(any(test, feature = "test_fault_hooks")))]
+        let max_spins = DEFAULT_MAX_GATE_SPINS;
+
+        GLOBAL_FIPS.set_state(state, max_spins)
     }
 
     /// Returns `true` when FIPS is in the fail-closed `Failed` (or corrupted) state.
     #[inline]
     pub fn is_fips_failed() -> bool {
-        !matches!(
-            FIPS_POLICY_STATE.load(Ordering::Acquire),
-            STATE_DISABLED | STATE_ENABLED
-        )
+        fips_state() == FipsState::Failed
     }
 
     /// Returns `true` when SHA-256 is permitted by the active FIPS policy.
@@ -88,17 +310,58 @@ pub mod fips {
         !is_fips_failed()
     }
 
+    /// Hosted test-only RAII guard holding an active non-FIPS operation slot.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub struct TestNonFipsGuard {
+        _inner: NonFipsOperationGuard,
+    }
+
+    /// Hosted test-only helper to acquire a `NonFipsOperationGuard` on the global
+    /// FIPS gate so `compliance` tests can deterministically trigger drain timeout.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub fn acquire_non_fips_guard_for_test() -> Result<TestNonFipsGuard, FipsState> {
+        begin_non_fips_operation().map(|inner| TestNonFipsGuard { _inner: inner })
+    }
+
+    /// Hosted test-only helper to configure the bounded drain spin limit.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub fn set_gate_spin_limit_for_test(limit: u64) {
+        TEST_MAX_GATE_SPINS.store(limit.max(1), Ordering::Release);
+    }
+
     /// Hosted test-only setter allowing regression tests to force `Failed`
     /// or restore `Disabled`.
     #[cfg(any(test, feature = "test_fault_hooks"))]
     pub fn set_fips_state_for_test(raw: u8) {
-        FIPS_POLICY_STATE.store(raw, Ordering::Release);
+        GLOBAL_FIPS.mode.store(raw, Ordering::Release);
     }
 
-    /// Hosted test-only reset restoring `Disabled` between tests.
+    /// Hosted test-only reset restoring `Disabled`, gate, and spin limit between tests.
     #[cfg(any(test, feature = "test_fault_hooks"))]
     pub fn reset_fips_state_for_test() {
-        FIPS_POLICY_STATE.store(STATE_DISABLED, Ordering::Release);
+        GLOBAL_FIPS
+            .mode
+            .store(FipsState::Disabled as u8, Ordering::Release);
+        GLOBAL_FIPS.gate.store(0, Ordering::Release);
+        TEST_MAX_GATE_SPINS.store(DEFAULT_MAX_GATE_SPINS, Ordering::Release);
+    }
+
+    /// Hosted test-only self-test verifying bounded drain timeout returns `Failed`.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub fn assert_non_fips_guard_drain_timeout_returns_failed() {
+        let local = FipsGateState::new();
+        let guard = local
+            .begin_non_fips_operation_local()
+            .expect("fresh FipsGateState must admit non-FIPS operation");
+        let resulting = local.set_state(FipsState::Enabled, 64);
+        assert_eq!(
+            resulting,
+            FipsState::Failed,
+            "holding NonFipsOperationGuard past spin limit must return FipsState::Failed"
+        );
+        assert_eq!(local.state(), FipsState::Failed);
+        assert_eq!(local.set_state(FipsState::Enabled, 64), FipsState::Failed);
+        drop(guard);
     }
 }
 

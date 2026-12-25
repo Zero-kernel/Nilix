@@ -608,7 +608,6 @@ pub mod crypto {
     // exact production paths without introducing extra crate edges.
     pub use kernel_crypto::fips::{
         is_ecdsa_p256_permitted, is_fips_failed, is_hmac_sha256_permitted, is_sha256_permitted,
-        sync_fips_state,
     };
     #[cfg(feature = "test_fault_hooks")]
     pub use kernel_crypto::fips::{reset_fips_state_for_test, set_fips_state_for_test};
