@@ -989,6 +989,9 @@ struct FuseDirReadCache {
     cycle_tortoise: Option<usize>,
     cycle_power: usize,
     cycle_steps: usize,
+    /// Latched offending offset when a cycle is detected, preserved across
+    /// legacy `getdents` partial-prefix returns until explicit seek/rewind.
+    cycle_error_offset: Option<usize>,
 }
 
 impl FuseDirReadCache {
@@ -1001,6 +1004,7 @@ impl FuseDirReadCache {
             cycle_tortoise: None,
             cycle_power: 1,
             cycle_steps: 0,
+            cycle_error_offset: None,
         }
     }
 
@@ -1012,6 +1016,7 @@ impl FuseDirReadCache {
         self.cycle_tortoise = None;
         self.cycle_power = 1;
         self.cycle_steps = 0;
+        self.cycle_error_offset = None;
     }
 
     fn check_and_advance_cycle(
@@ -1023,10 +1028,12 @@ impl FuseDirReadCache {
             self.cycle_tortoise = None;
             self.cycle_power = 1;
             self.cycle_steps = 0;
+            self.cycle_error_offset = None;
         }
         if let Some(tortoise) = self.cycle_tortoise {
             if start_offset == tortoise || batch.iter().any(|e| e.next_offset == tortoise) {
                 self.reset();
+                self.cycle_error_offset = Some(start_offset);
                 return Err(FsError::Io);
             }
         }
@@ -1041,6 +1048,9 @@ impl FuseDirReadCache {
     }
 
     fn lookup(&mut self, offset: usize) -> Option<Result<Option<(usize, DirEntry)>, FsError>> {
+        if self.cycle_error_offset == Some(offset) {
+            return Some(Err(FsError::Io));
+        }
         if let Some(entry) = self.entries.get(self.cursor) {
             if entry.start_offset == offset {
                 let next = entry.next_offset;
