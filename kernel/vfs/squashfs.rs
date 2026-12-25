@@ -1764,6 +1764,9 @@ impl SquashFs {
         let (_, blk) = self.load_meta_block(meta_disk_off)?;
         let start = read_u64_le(blk.as_slice(), in_blk_off)?;
         let size_word = read_u32_le(blk.as_slice(), in_blk_off + 8)?;
+        // Drop the metadata Arc before allocating/decompressing the fragment so
+        // its Vfs reservation cannot pin headroom during tight-budget reads.
+        drop(blk);
         self.read_data_block(
             start,
             size_word,
@@ -1881,15 +1884,20 @@ impl SquashFs {
             if !has_fragment {
                 return Err(FsError::Invalid);
             }
+            let tail_len =
+                usize::try_from(file_size - full_bytes_end).map_err(|_| FsError::Invalid)?;
             let tail_start = (offset + (total_copied as u64))
                 .checked_sub(full_bytes_end)
                 .ok_or(FsError::Invalid)? as usize;
             let want = max_read - total_copied;
+            let frag_min_len = (fragment_off as usize)
+                .checked_add(tail_len)
+                .ok_or(FsError::Invalid)?;
             let src_start = (fragment_off as usize)
                 .checked_add(tail_start)
                 .ok_or(FsError::Invalid)?;
             let src_end = src_start.checked_add(want).ok_or(FsError::Invalid)?;
-            let frag_data = self.read_fragment_block(fragment_idx, src_end)?;
+            let frag_data = self.read_fragment_block(fragment_idx, frag_min_len)?;
             if src_end > frag_data.len() {
                 return Err(FsError::Invalid);
             }
