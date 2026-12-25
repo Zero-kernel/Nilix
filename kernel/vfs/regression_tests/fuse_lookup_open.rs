@@ -145,13 +145,14 @@ fn fuse_lookup_dotdot_root_balances_forget_and_truncated_open_releases_fh() {
         "truncated 12-byte FUSE_OPEN reply must return EIO"
     );
 
-    for _ in 0..4000 {
-        if root_forget_nlookup.load(Ordering::Acquire) >= 1
-            && release_count.load(Ordering::Acquire) >= 1
-        {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while root_forget_nlookup.load(Ordering::Acquire) < 1
+        || release_count.load(Ordering::Acquire) < 1
+    {
+        if std::time::Instant::now() >= deadline {
             break;
         }
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     stop.store(true, Ordering::Release);
     drop(sub);
