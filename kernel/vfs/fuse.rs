@@ -998,9 +998,6 @@ struct ValidatedFuseBatch {
     first_type: FileType,
     first_name_start: usize,
     first_name_end: usize,
-    last_next: usize,
-    next_count: usize,
-    next_offsets: [usize; FUSE_READDIR_MAX_BATCH_ENTRIES],
 }
 
 /// Validate every `struct fuse_dirent` record in a `FUSE_READDIR` reply buffer
@@ -1021,7 +1018,6 @@ fn validate_fuse_dirent_batch(
     let mut first_type = FileType::Regular;
     let mut first_name_start = 0usize;
     let mut first_name_end = 0usize;
-    let mut last_next = 0usize;
 
     while pos < reply.len() {
         let remaining = reply.len() - pos;
@@ -1073,7 +1069,6 @@ fn validate_fuse_dirent_batch(
             first_name_end = first_name_start + namelen;
         }
         next_count += 1;
-        last_next = next;
         pos += step;
         cur_offset = next;
     }
@@ -1089,9 +1084,6 @@ fn validate_fuse_dirent_batch(
         first_type,
         first_name_start,
         first_name_end,
-        last_next,
-        next_count,
-        next_offsets,
     }))
 }
 
@@ -1132,6 +1124,14 @@ fn decode_validated_fuse_dirent_at(
     )))
 }
 
+enum FuseDirLookup {
+    Miss,
+    Hit(
+        Result<Option<(usize, DirEntry)>, FsError>,
+        Option<AdmittedVec<u8>>,
+    ),
+}
+
 struct FuseDirReadCache {
     /// Heap-admitted (`HeapClass::Vfs`) raw validated `FUSE_READDIR` reply
     /// buffer (<= 4 KiB). Replaced with an empty `AdmittedVec` on seek,
@@ -1144,22 +1144,22 @@ struct FuseDirReadCache {
     /// caller sharing the open directory description cannot bypass daemon-side
     /// credential checks via cached entries.
     cached_caller: Option<(u32, u32, u32)>,
-    /// Monotonic invalidation generation bumped on every `reset` / rewind so an
-    /// in-flight `FUSE_READDIR` reply that raced with `on_dir_seek()` or an
-    /// unrelated `readdir(0)` never repopulates stale cache or cycle state.
+    /// Monotonic invalidation generation bumped on every `reset`, rewind, or
+    /// committed step so an in-flight `FUSE_READDIR` reply never repopulates
+    /// stale cache or cycle state.
     generation: u64,
-    /// Last batch's trailing `next_offset`; sequential continuations preserve
-    /// Brent cycle state even across caller changes on a shared directory
-    /// description, while credential-scoped cache reuse remains gated on
-    /// `cached_caller`.
+    /// Next offset expected from the most recently consumed `readdir()` entry.
+    /// Sequential continuations preserve Brent cycle state even across caller
+    /// changes and partial-batch switches on a shared directory description,
+    /// while credential-scoped cache reuse remains gated on `cached_caller`.
     expected_next_offset: Option<usize>,
-    /// When the previous reply could not be cached due to VFS heap admission
-    /// pressure, remember `(start_offset, caller)` so a same-offset retry
-    /// (e.g. after `EFAULT` copyout) preserves Brent cycle state instead of
-    /// resetting it.
-    last_uncached_start: Option<(usize, (u32, u32, u32))>,
-    /// O(1)-space Brent cycle detector over cross-reply `FUSE_READDIR`
-    /// `(offset, caller)` pairs.
+    /// Most recently delivered `(start_offset, caller, next_offset)` so a
+    /// same-offset retry by the same caller (e.g. after `EFAULT` or a
+    /// too-small `getdents` buffer) preserves Brent state without advancing it
+    /// twice or false-tripping.
+    last_step: Option<(usize, (u32, u32, u32), usize)>,
+    /// O(1)-space Brent cycle detector over actual consumed `(offset, caller)`
+    /// transitions (never prefetched unused cookies).
     cycle_tortoise: Option<(usize, (u32, u32, u32))>,
     cycle_power: usize,
     cycle_steps: usize,
@@ -1179,7 +1179,7 @@ impl FuseDirReadCache {
             cached_caller: None,
             generation: 0,
             expected_next_offset: None,
-            last_uncached_start: None,
+            last_step: None,
             cycle_tortoise: None,
             cycle_power: 1,
             cycle_steps: 0,
@@ -1196,7 +1196,7 @@ impl FuseDirReadCache {
         self.cursor_offset = 0;
         self.cached_caller = None;
         self.expected_next_offset = None;
-        self.last_uncached_start = None;
+        self.last_step = None;
         self.cycle_tortoise = None;
         self.cycle_power = 1;
         self.cycle_steps = 0;
@@ -1210,24 +1210,19 @@ impl FuseDirReadCache {
         old
     }
 
-    fn check_and_advance_cycle(
+    /// Track actual consumed `(start_offset, caller) -> next_offset` steps
+    /// uniformly across both cache hits and RPC misses.
+    fn advance_consumed_step(
         &mut self,
         start_offset: usize,
         caller: (u32, u32, u32),
-        next_offsets: &[usize],
-        expected_next: usize,
-        cached: bool,
+        next_offset: usize,
     ) -> Result<(), (FsError, AdmittedVec<u8>)> {
-        if self.last_uncached_start == Some((start_offset, caller)) {
-            if let Some((tortoise_off, tortoise_caller)) = self.cycle_tortoise {
-                if tortoise_caller == caller && next_offsets.contains(&tortoise_off) {
-                    let old = self.reset_entries_preserve_cycle_error();
-                    self.cycle_error = Some((start_offset, caller));
-                    return Err((FsError::Io, old));
-                }
-            }
-            self.expected_next_offset = Some(expected_next);
-            self.last_uncached_start = (!cached).then_some((start_offset, caller));
+        if self.last_step.is_some_and(|(prev_off, prev_caller, _)| {
+            prev_off == start_offset && prev_caller == caller
+        }) {
+            self.expected_next_offset = Some(next_offset);
+            self.last_step = Some((start_offset, caller, next_offset));
             return Ok(());
         }
         if self.expected_next_offset != Some(start_offset) {
@@ -1235,14 +1230,10 @@ impl FuseDirReadCache {
             self.cycle_power = 1;
             self.cycle_steps = 0;
         }
-        if let Some((tortoise_off, tortoise_caller)) = self.cycle_tortoise {
-            if tortoise_caller == caller
-                && (start_offset == tortoise_off || next_offsets.contains(&tortoise_off))
-            {
-                let old = self.reset_entries_preserve_cycle_error();
-                self.cycle_error = Some((start_offset, caller));
-                return Err((FsError::Io, old));
-            }
+        if self.cycle_tortoise == Some((start_offset, caller)) {
+            let old = self.reset_entries_preserve_cycle_error();
+            self.cycle_error = Some((start_offset, caller));
+            return Err((FsError::Io, old));
         }
         if self.cycle_tortoise.is_none() || self.cycle_steps >= self.cycle_power {
             self.cycle_tortoise = Some((start_offset, caller));
@@ -1250,62 +1241,63 @@ impl FuseDirReadCache {
             self.cycle_steps = 0;
         }
         self.cycle_steps = self.cycle_steps.saturating_add(1);
-        self.expected_next_offset = Some(expected_next);
-        self.last_uncached_start = (!cached).then_some((start_offset, caller));
+        self.expected_next_offset = Some(next_offset);
+        self.last_step = Some((start_offset, caller, next_offset));
         Ok(())
     }
 
-    fn lookup(
-        &mut self,
-        offset: usize,
-        caller: (u32, u32, u32),
-    ) -> Option<Result<Option<(usize, DirEntry)>, FsError>> {
+    fn lookup(&mut self, offset: usize, caller: (u32, u32, u32)) -> FuseDirLookup {
         if self.cycle_error == Some((offset, caller)) {
-            return Some(Err(FsError::Io));
+            return FuseDirLookup::Hit(Err(FsError::Io), None);
         }
         if self.cached_caller != Some(caller) || self.raw_reply.is_empty() {
-            return None;
+            return FuseDirLookup::Miss;
         }
-        let buf = self.raw_reply.as_slice();
-        if self.cursor_pos < buf.len() && self.cursor_offset == offset {
-            return match decode_validated_fuse_dirent_at(buf, self.cursor_pos) {
-                Ok(Some((next_pos, next_off, entry))) => {
-                    self.cursor_pos = next_pos;
-                    self.cursor_offset = next_off;
-                    Some(Ok(Some((next_off, entry))))
-                }
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            };
-        }
-        // Handle partial-buffer retries / rewinding within the cached 4 KiB batch.
-        let mut pos = 0usize;
-        let mut cur_off = self.batch_start_offset;
-        while pos < buf.len() {
-            let remaining = buf.len() - pos;
-            if remaining < FUSE_DIRENT_HEADER_LEN {
-                break;
-            }
-            if cur_off == offset {
-                return match decode_validated_fuse_dirent_at(buf, pos) {
-                    Ok(Some((next_pos, next_off, entry))) => {
-                        self.cursor_pos = next_pos;
-                        self.cursor_offset = next_off;
-                        Some(Ok(Some((next_off, entry))))
+        let decoded = {
+            let buf = self.raw_reply.as_slice();
+            if self.cursor_pos < buf.len() && self.cursor_offset == offset {
+                decode_validated_fuse_dirent_at(buf, self.cursor_pos)
+            } else {
+                // Handle partial-buffer retries / rewinding within the cached 4 KiB batch.
+                let mut pos = 0usize;
+                let mut cur_off = self.batch_start_offset;
+                let mut found = Ok(None);
+                while pos < buf.len() {
+                    let remaining = buf.len() - pos;
+                    if remaining < FUSE_DIRENT_HEADER_LEN {
+                        break;
                     }
-                    Ok(None) => None,
-                    Err(e) => Some(Err(e)),
-                };
+                    if cur_off == offset {
+                        found = decode_validated_fuse_dirent_at(buf, pos);
+                        break;
+                    }
+                    let rec = &buf[pos..];
+                    let Ok(next_off) =
+                        usize::try_from(u64::from_le_bytes(rec[8..16].try_into().unwrap()))
+                    else {
+                        break;
+                    };
+                    let namelen = u32::from_le_bytes(rec[16..20].try_into().unwrap()) as usize;
+                    let padded = (FUSE_DIRENT_HEADER_LEN + namelen + 7) & !7;
+                    pos += padded.min(remaining);
+                    cur_off = next_off;
+                }
+                found
             }
-            let rec = &buf[pos..];
-            let next_off =
-                usize::try_from(u64::from_le_bytes(rec[8..16].try_into().unwrap())).ok()?;
-            let namelen = u32::from_le_bytes(rec[16..20].try_into().unwrap()) as usize;
-            let padded = (FUSE_DIRENT_HEADER_LEN + namelen + 7) & !7;
-            pos += padded.min(remaining);
-            cur_off = next_off;
+        };
+        match decoded {
+            Ok(Some((next_pos, next_off, entry))) => {
+                if let Err((err, old)) = self.advance_consumed_step(offset, caller, next_off) {
+                    return FuseDirLookup::Hit(Err(err), Some(old));
+                }
+                self.generation = self.generation.wrapping_add(1);
+                self.cursor_pos = next_pos;
+                self.cursor_offset = next_off;
+                FuseDirLookup::Hit(Ok(Some((next_off, entry))), None)
+            }
+            Ok(None) => FuseDirLookup::Miss,
+            Err(e) => FuseDirLookup::Hit(Err(e), None),
         }
-        None
     }
 }
 
@@ -1344,18 +1336,22 @@ impl FuseOpenDirInode {
             return Err(FsError::Io);
         }
 
-        let (start_gen, displaced) = {
+        let (start_gen, hit, displaced) = {
             let mut cache = self.dir_cache.lock();
             if offset == 0 {
                 let old = cache.reset_entries_preserve_cycle_error();
-                (cache.generation, Some(old))
-            } else if let Some(hit) = cache.lookup(offset, caller) {
-                return hit;
+                (cache.generation, None, Some(old))
             } else {
-                (cache.generation, None)
+                match cache.lookup(offset, caller) {
+                    FuseDirLookup::Hit(res, old) => (cache.generation, Some(res), old),
+                    FuseDirLookup::Miss => (cache.generation, None, None),
+                }
             }
         };
         drop(displaced);
+        if let Some(res) = hit {
+            return res;
+        }
 
         let mut req = [0u8; 40];
         req[0..8].copy_from_slice(&self.fh().to_le_bytes());
@@ -1415,22 +1411,7 @@ impl FuseOpenDirInode {
         {
             let mut cache = self.dir_cache.lock();
             if cache.generation == start_gen {
-                let will_cache = admitted_reply.as_ref().is_some_and(|b| !b.is_empty());
-                let (cycle_nexts, expected_next) = if will_cache {
-                    (
-                        &validated.next_offsets[..validated.next_count],
-                        validated.last_next,
-                    )
-                } else {
-                    (&validated.next_offsets[..1], validated.first_next)
-                };
-                match cache.check_and_advance_cycle(
-                    offset,
-                    caller,
-                    cycle_nexts,
-                    expected_next,
-                    will_cache,
-                ) {
+                match cache.advance_consumed_step(offset, caller, validated.first_next) {
                     Ok(()) => {
                         cache.generation = cache.generation.wrapping_add(1);
                         let replacement = admitted_reply

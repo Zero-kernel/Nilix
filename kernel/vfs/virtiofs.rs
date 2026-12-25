@@ -23,7 +23,9 @@ use drivers::virtio_fs::{
 use kernel_core::FileDescriptor;
 
 use crate::topology::MutationContext;
-use crate::traits::{FileSystem, Inode, PreparedFileHandle};
+use crate::traits::{
+    DirectoryParent, FileSystem, Inode, OpaqueCookieCycleDetector, PreparedFileHandle,
+};
 use crate::types::{
     try_dirent_name, DirEntry, FileMode, FileType, FsError, OpenFlags, Stat, TimeSpec,
 };
@@ -363,9 +365,6 @@ struct ValidatedVirtioBatch {
     first_type: FileType,
     first_name_start: usize,
     first_name_end: usize,
-    last_next: usize,
-    next_count: usize,
-    next_offsets: [usize; VIRTIOFS_READDIR_MAX_BATCH_ENTRIES],
 }
 
 /// Validate every `struct fuse_dirent` record in a VirtIO-FS `FUSE_READDIR`
@@ -389,7 +388,6 @@ fn validate_virtiofs_dirent_batch(
     let mut first_type = FileType::Regular;
     let mut first_name_start = 0usize;
     let mut first_name_end = 0usize;
-    let mut last_next = 0usize;
 
     while pos < resp.len() {
         let remaining = resp.len() - pos;
@@ -440,7 +438,6 @@ fn validate_virtiofs_dirent_batch(
             first_name_end = first_name_start + namelen;
         }
         next_count += 1;
-        last_next = next_off;
         pos += step;
         cur_offset = next_off;
     }
@@ -456,9 +453,6 @@ fn validate_virtiofs_dirent_batch(
         first_type,
         first_name_start,
         first_name_end,
-        last_next,
-        next_count,
-        next_offsets,
     }))
 }
 
@@ -500,6 +494,14 @@ fn decode_validated_virtiofs_dirent_at(
     )))
 }
 
+enum VirtioFsDirLookup {
+    Miss,
+    Hit(
+        Result<Option<(usize, DirEntry)>, FsError>,
+        Option<AdmittedVec<u8>>,
+    ),
+}
+
 struct VirtioFsDirReadCache {
     /// Heap-admitted (`HeapClass::Vfs`) raw validated `FUSE_READDIR` reply
     /// buffer (<= 4 KiB). Replaced with an empty `AdmittedVec` on seek,
@@ -512,22 +514,22 @@ struct VirtioFsDirReadCache {
     /// caller sharing the open directory description cannot bypass daemon-side
     /// credential checks via cached entries.
     cached_caller: Option<(u32, u32, u32)>,
-    /// Monotonic invalidation generation bumped on every `reset` / rewind so an
-    /// in-flight `FUSE_READDIR` reply that raced with `on_dir_seek()` or an
-    /// unrelated `readdir(0)` never repopulates stale cache or cycle state.
+    /// Monotonic invalidation generation bumped on every `reset`, rewind, or
+    /// committed step so an in-flight `FUSE_READDIR` reply never repopulates
+    /// stale cache or cycle state.
     generation: u64,
-    /// Last batch's trailing `next_offset`; sequential continuations preserve
-    /// Brent cycle state even across caller changes on a shared directory
-    /// description, while credential-scoped cache reuse remains gated on
-    /// `cached_caller`.
+    /// Next offset expected from the most recently consumed `readdir()` entry.
+    /// Sequential continuations preserve Brent cycle state even across caller
+    /// changes and partial-batch switches on a shared directory description,
+    /// while credential-scoped cache reuse remains gated on `cached_caller`.
     expected_next_offset: Option<usize>,
-    /// When the previous reply could not be cached due to VFS heap admission
-    /// pressure, remember `(start_offset, caller)` so a same-offset retry
-    /// (e.g. after `EFAULT` copyout) preserves Brent cycle state instead of
-    /// resetting it.
-    last_uncached_start: Option<(usize, (u32, u32, u32))>,
-    /// O(1)-space Brent cycle detector over cross-reply `FUSE_READDIR`
-    /// `(offset, caller)` pairs.
+    /// Most recently delivered `(start_offset, caller, next_offset)` so a
+    /// same-offset retry by the same caller (e.g. after `EFAULT` or a
+    /// too-small `getdents` buffer) preserves Brent state without advancing it
+    /// twice or false-tripping.
+    last_step: Option<(usize, (u32, u32, u32), usize)>,
+    /// O(1)-space Brent cycle detector over actual consumed `(offset, caller)`
+    /// transitions (never prefetched unused cookies).
     cycle_tortoise: Option<(usize, (u32, u32, u32))>,
     cycle_power: usize,
     cycle_steps: usize,
@@ -547,7 +549,7 @@ impl VirtioFsDirReadCache {
             cached_caller: None,
             generation: 0,
             expected_next_offset: None,
-            last_uncached_start: None,
+            last_step: None,
             cycle_tortoise: None,
             cycle_power: 1,
             cycle_steps: 0,
@@ -564,7 +566,7 @@ impl VirtioFsDirReadCache {
         self.cursor_offset = 0;
         self.cached_caller = None;
         self.expected_next_offset = None;
-        self.last_uncached_start = None;
+        self.last_step = None;
         self.cycle_tortoise = None;
         self.cycle_power = 1;
         self.cycle_steps = 0;
@@ -578,24 +580,19 @@ impl VirtioFsDirReadCache {
         old
     }
 
-    fn check_and_advance_cycle(
+    /// Track actual consumed `(start_offset, caller) -> next_offset` steps
+    /// uniformly across both cache hits and RPC misses.
+    fn advance_consumed_step(
         &mut self,
         start_offset: usize,
         caller: (u32, u32, u32),
-        next_offsets: &[usize],
-        expected_next: usize,
-        cached: bool,
+        next_offset: usize,
     ) -> Result<(), (FsError, AdmittedVec<u8>)> {
-        if self.last_uncached_start == Some((start_offset, caller)) {
-            if let Some((tortoise_off, tortoise_caller)) = self.cycle_tortoise {
-                if tortoise_caller == caller && next_offsets.contains(&tortoise_off) {
-                    let old = self.reset_entries_preserve_cycle_error();
-                    self.cycle_error = Some((start_offset, caller));
-                    return Err((FsError::Io, old));
-                }
-            }
-            self.expected_next_offset = Some(expected_next);
-            self.last_uncached_start = (!cached).then_some((start_offset, caller));
+        if self.last_step.is_some_and(|(prev_off, prev_caller, _)| {
+            prev_off == start_offset && prev_caller == caller
+        }) {
+            self.expected_next_offset = Some(next_offset);
+            self.last_step = Some((start_offset, caller, next_offset));
             return Ok(());
         }
         if self.expected_next_offset != Some(start_offset) {
@@ -603,14 +600,10 @@ impl VirtioFsDirReadCache {
             self.cycle_power = 1;
             self.cycle_steps = 0;
         }
-        if let Some((tortoise_off, tortoise_caller)) = self.cycle_tortoise {
-            if tortoise_caller == caller
-                && (start_offset == tortoise_off || next_offsets.contains(&tortoise_off))
-            {
-                let old = self.reset_entries_preserve_cycle_error();
-                self.cycle_error = Some((start_offset, caller));
-                return Err((FsError::Io, old));
-            }
+        if self.cycle_tortoise == Some((start_offset, caller)) {
+            let old = self.reset_entries_preserve_cycle_error();
+            self.cycle_error = Some((start_offset, caller));
+            return Err((FsError::Io, old));
         }
         if self.cycle_tortoise.is_none() || self.cycle_steps >= self.cycle_power {
             self.cycle_tortoise = Some((start_offset, caller));
@@ -618,61 +611,67 @@ impl VirtioFsDirReadCache {
             self.cycle_steps = 0;
         }
         self.cycle_steps = self.cycle_steps.saturating_add(1);
-        self.expected_next_offset = Some(expected_next);
-        self.last_uncached_start = (!cached).then_some((start_offset, caller));
+        self.expected_next_offset = Some(next_offset);
+        self.last_step = Some((start_offset, caller, next_offset));
         Ok(())
     }
 
-    fn lookup(
-        &mut self,
-        offset: usize,
-        caller: (u32, u32, u32),
-    ) -> Option<Result<Option<(usize, DirEntry)>, FsError>> {
+    fn lookup(&mut self, offset: usize, caller: (u32, u32, u32)) -> VirtioFsDirLookup {
         if self.cycle_error == Some((offset, caller)) {
-            return Some(Err(FsError::Io));
+            return VirtioFsDirLookup::Hit(Err(FsError::Io), None);
         }
         if self.cached_caller != Some(caller) || self.raw_reply.is_empty() {
-            return None;
+            return VirtioFsDirLookup::Miss;
         }
-        let buf = self.raw_reply.as_slice();
-        if self.cursor_pos < buf.len() && self.cursor_offset == offset {
-            return match decode_validated_virtiofs_dirent_at(buf, self.cursor_pos) {
-                Ok(Some((next_pos, next_off, entry))) => {
-                    self.cursor_pos = next_pos;
-                    self.cursor_offset = next_off;
-                    Some(Ok(Some((next_off, entry))))
-                }
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            };
-        }
-        const FUSE_DIRENT_HDR: usize = 24;
-        let mut pos = 0usize;
-        let mut cur_off = self.batch_start_offset;
-        while pos < buf.len() {
-            let remaining = buf.len() - pos;
-            if remaining < FUSE_DIRENT_HDR {
-                break;
-            }
-            if cur_off == offset {
-                return match decode_validated_virtiofs_dirent_at(buf, pos) {
-                    Ok(Some((next_pos, next_off, entry))) => {
-                        self.cursor_pos = next_pos;
-                        self.cursor_offset = next_off;
-                        Some(Ok(Some((next_off, entry))))
+        let decoded = {
+            let buf = self.raw_reply.as_slice();
+            if self.cursor_pos < buf.len() && self.cursor_offset == offset {
+                decode_validated_virtiofs_dirent_at(buf, self.cursor_pos)
+            } else {
+                const FUSE_DIRENT_HDR: usize = 24;
+                let mut pos = 0usize;
+                let mut cur_off = self.batch_start_offset;
+                let mut found = Ok(None);
+                while pos < buf.len() {
+                    let remaining = buf.len() - pos;
+                    if remaining < FUSE_DIRENT_HDR {
+                        break;
                     }
-                    Ok(None) => None,
-                    Err(e) => Some(Err(e)),
-                };
+                    if cur_off == offset {
+                        found = decode_validated_virtiofs_dirent_at(buf, pos);
+                        break;
+                    }
+                    let rec = &buf[pos..];
+                    let Ok(next_raw) = rec[8..16].try_into() else {
+                        break;
+                    };
+                    let Ok(next_off) = usize::try_from(u64::from_le_bytes(next_raw)) else {
+                        break;
+                    };
+                    let Ok(name_raw) = rec[16..20].try_into() else {
+                        break;
+                    };
+                    let namelen = u32::from_le_bytes(name_raw) as usize;
+                    let padded = (FUSE_DIRENT_HDR + namelen + 7) & !7;
+                    pos += padded.min(remaining);
+                    cur_off = next_off;
+                }
+                found
             }
-            let rec = &buf[pos..];
-            let next_off = usize::try_from(u64::from_le_bytes(rec[8..16].try_into().ok()?)).ok()?;
-            let namelen = u32::from_le_bytes(rec[16..20].try_into().ok()?) as usize;
-            let padded = (FUSE_DIRENT_HDR + namelen + 7) & !7;
-            pos += padded.min(remaining);
-            cur_off = next_off;
+        };
+        match decoded {
+            Ok(Some((next_pos, next_off, entry))) => {
+                if let Err((err, old)) = self.advance_consumed_step(offset, caller, next_off) {
+                    return VirtioFsDirLookup::Hit(Err(err), Some(old));
+                }
+                self.generation = self.generation.wrapping_add(1);
+                self.cursor_pos = next_pos;
+                self.cursor_offset = next_off;
+                VirtioFsDirLookup::Hit(Ok(Some((next_off, entry))), None)
+            }
+            Ok(None) => VirtioFsDirLookup::Miss,
+            Err(e) => VirtioFsDirLookup::Hit(Err(e), None),
         }
-        None
     }
 }
 
@@ -1246,18 +1245,22 @@ impl Inode for VirtioFsOpenDirInode {
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         let caller = caller_fuse_creds();
-        let (start_gen, displaced) = {
+        let (start_gen, hit, displaced) = {
             let mut cache = self.dir_cache.lock();
             if offset == 0 {
                 let old = cache.reset_entries_preserve_cycle_error();
-                (cache.generation, Some(old))
-            } else if let Some(hit) = cache.lookup(offset, caller) {
-                return hit;
+                (cache.generation, None, Some(old))
             } else {
-                (cache.generation, None)
+                match cache.lookup(offset, caller) {
+                    VirtioFsDirLookup::Hit(res, old) => (cache.generation, Some(res), old),
+                    VirtioFsDirLookup::Miss => (cache.generation, None, None),
+                }
             }
         };
         drop(displaced);
+        if let Some(res) = hit {
+            return res;
+        }
 
         let resp =
             self.node
@@ -1310,22 +1313,7 @@ impl Inode for VirtioFsOpenDirInode {
         {
             let mut cache = self.dir_cache.lock();
             if cache.generation == start_gen {
-                let will_cache = admitted_reply.as_ref().is_some_and(|b| !b.is_empty());
-                let (cycle_nexts, expected_next) = if will_cache {
-                    (
-                        &validated.next_offsets[..validated.next_count],
-                        validated.last_next,
-                    )
-                } else {
-                    (&validated.next_offsets[..1], validated.first_next)
-                };
-                match cache.check_and_advance_cycle(
-                    offset,
-                    caller,
-                    cycle_nexts,
-                    expected_next,
-                    will_cache,
-                ) {
+                match cache.advance_consumed_step(offset, caller, validated.first_next) {
                     Ok(()) => {
                         cache.generation = cache.generation.wrapping_add(1);
                         let replacement = admitted_reply
@@ -1648,6 +1636,100 @@ impl FileSystem for VirtioFs {
 
     fn root_inode(&self) -> Arc<dyn Inode> {
         self.root.clone()
+    }
+
+    fn directory_parent(&self, inode: &Arc<dyn Inode>) -> Result<Option<DirectoryParent>, FsError> {
+        if inode.fs_id() != self.fs_id() {
+            return Err(FsError::CrossDev);
+        }
+        if !inode.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        if inode.ino() == self.root.ino() {
+            return Ok(None);
+        }
+        let parent = self.lookup(inode, "..")?;
+        if parent.fs_id() != self.fs_id() || parent.ino() == inode.ino() {
+            return Err(FsError::Invalid);
+        }
+
+        struct TempDirGuard<'a> {
+            core: &'a VirtioFsCore,
+            nodeid: u64,
+            fh: u64,
+        }
+        impl Drop for TempDirGuard<'_> {
+            fn drop(&mut self) {
+                self.core.fuse_release_with_opcode(
+                    FUSE_RELEASEDIR,
+                    self.nodeid,
+                    self.fh,
+                    OpenFlags::O_RDONLY,
+                );
+            }
+        }
+
+        let (fh, _) =
+            self.core
+                .fuse_open_with_opcode(FUSE_OPENDIR, parent.ino(), OpenFlags::O_RDONLY)?;
+        let guard = TempDirGuard {
+            core: &self.core,
+            nodeid: parent.ino(),
+            fh,
+        };
+        let caller = caller_fuse_creds();
+        let target_ino = inode.ino();
+        let mut offset = 0usize;
+        let mut cycle = OpaqueCookieCycleDetector::new();
+        const MAX_PARENT_SCAN_BATCHES: usize = 4096;
+        for _ in 0..MAX_PARENT_SCAN_BATCHES {
+            let resp = self
+                .core
+                .fuse_readdir_raw_as(parent.ino(), guard.fh, offset, caller)?;
+            if resp.is_empty() {
+                return Err(FsError::NotFound);
+            }
+            let Some(validated) = validate_virtiofs_dirent_batch(offset, &resp)? else {
+                return Err(FsError::NotFound);
+            };
+            const FUSE_DIRENT_HDR: usize = 24;
+            let buf = &resp[..validated.valid_bytes];
+            let mut pos = 0usize;
+            while pos < buf.len() {
+                let remaining = buf.len() - pos;
+                if remaining < FUSE_DIRENT_HDR {
+                    break;
+                }
+                let rec = &buf[pos..];
+                let ino = u64::from_le_bytes(rec[0..8].try_into().map_err(|_| FsError::Io)?);
+                let next_off_u64 =
+                    u64::from_le_bytes(rec[8..16].try_into().map_err(|_| FsError::Io)?);
+                let namelen =
+                    u32::from_le_bytes(rec[16..20].try_into().map_err(|_| FsError::Io)?) as usize;
+                let name_end = FUSE_DIRENT_HDR + namelen;
+                if name_end > remaining {
+                    return Err(FsError::Io);
+                }
+                let next_off = usize::try_from(next_off_u64).map_err(|_| FsError::Io)?;
+                if !cycle.step(offset, next_off) {
+                    return Err(FsError::Io);
+                }
+                offset = next_off;
+                let padded = (FUSE_DIRENT_HDR + namelen + 7) & !7;
+                pos += padded.min(remaining);
+                let name_bytes = &rec[FUSE_DIRENT_HDR..name_end];
+                if ino == target_ino && name_bytes != b"." && name_bytes != b".." {
+                    let name_str = core::str::from_utf8(name_bytes).map_err(|_| FsError::Io)?;
+                    let name = try_dirent_name(name_str)?;
+                    return Ok(Some(DirectoryParent {
+                        inode: parent,
+                        name,
+                        attached: true,
+                    }));
+                }
+            }
+        }
+        Err(FsError::Io)
     }
 
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
