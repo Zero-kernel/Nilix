@@ -4039,7 +4039,18 @@ where
                 };
             }
             net::WaitOutcome::NoProcess => {
-                return Err(SyscallError::EINPROGRESS);
+                return match table.abort_tcp_connect_if_matching(socket, &attempt_waiters) {
+                    net::ConnectAbortOutcome::AlreadyEstablished => Ok(tfo_sent),
+                    net::ConnectAbortOutcome::Aborted => Err(SyscallError::ESRCH),
+                    net::ConnectAbortOutcome::AlreadyClosed
+                    | net::ConnectAbortOutcome::Replaced => {
+                        Err(classify_tcp_connect_failure_for_attempt(
+                            socket,
+                            &attempt_waiters,
+                            attempt_gen,
+                        ))
+                    }
+                };
             }
         }
     }
