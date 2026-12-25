@@ -876,7 +876,17 @@ pub fn cond_resched() -> bool {
         return false;
     }
     let cpu = current_cpu();
-    if cpu.preemptible() && !cpu.in_irq() && !crate::softirq::in_softirq() {
+    let interrupts_enabled = {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::are_enabled()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            true
+        }
+    };
+    if interrupts_enabled && cpu.preemptible() && !cpu.in_irq() && !crate::softirq::in_softirq() {
         trace::watchdog::cpu_heartbeat(
             cpu_local::current_cpu_id(),
             crate::time::monotonic_ns() / 1_000_000,

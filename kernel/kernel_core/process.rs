@@ -12639,8 +12639,12 @@ impl Process {
         ) || self.stopped;
         let starts_new_epoch = self.state != ProcessState::Ready || self.stopped || on_cpu;
         self.state = ProcessState::Ready;
-        if let Some(ref wd) = self.watchdog_handle {
-            let _ = trace::watchdog::try_pause_uninterruptible(wd);
+        if !(self.sleep_uninterruptible.load(Ordering::Acquire)
+            && self.active_sleep_deadline(now_tick).is_some())
+        {
+            if let Some(ref wd) = self.watchdog_handle {
+                let _ = trace::watchdog::try_pause_uninterruptible(wd);
+            }
         }
         if waking_from_non_runnable && self.sched_policy == crate::sched_policy::SCHED_DEADLINE {
             self.dl.needs_cbs_wakeup = true;

@@ -165,24 +165,41 @@ fn try_heartbeat_and_try_pause_never_block_and_reconcile_under_contention() {
 
     // Simulate a remote CPU or interrupted task holding `slot.inner`.
     // `heartbeat`, `try_heartbeat`, and `try_pause_uninterruptible` must all
-    // return immediately without spinning, and record the lock-free epoch clear
-    // so subsequent polls never false-trip.
+    // return immediately without spinning, record the lock-free epoch clear,
+    // AND preserve the fresh `last_seen_ms` for subsequent snapshots.
     {
         let _held = state().slots[h.slot].inner.lock();
         assert_eq!(heartbeat(&h, 1_400), Ok(()));
         assert_eq!(try_heartbeat(&h, 1_500), Ok(false));
         assert_eq!(try_pause_uninterruptible(&h), Ok(()));
     }
+    let _ = crate::install_read_guard(|| true);
+    let snaps = snapshot_watchdogs(1_600).expect("snapshot");
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(
+        snaps[0].last_seen_ms, 1_500,
+        "contended heartbeat must still preserve fresh last_seen_ms for snapshots"
+    );
     assert_eq!(
         poll_watchdogs(10_000),
         0,
         "lock-free clear recorded under contention must prevent false hung-task trip"
     );
 
-    // Entering a fresh uninterruptible wait afterwards gets a strictly higher
-    // epoch and MUST still trip normally if it hangs.
-    mark_uninterruptible(&h, 11_000).expect("second wait");
-    assert_eq!(poll_watchdogs(14_000), 1);
+    // Bounded uninterruptible wait expires cleanly once `until_ms` elapses so a
+    // runnable task waiting on CPU dispatch does not false-trip as `state=D`.
+    enter_uninterruptible_wait_bounded(&h, 10_500, 10_502).expect("bounded enter");
+    assert_eq!(
+        poll_watchdogs(15_000),
+        0,
+        "expired bounded fallback wait must not false-trip as state=D"
+    );
+    exit_uninterruptible_wait(&h, 15_100).expect("bounded exit");
+
+    // Entering a fresh unbounded uninterruptible wait afterwards gets a strictly
+    // higher epoch and MUST still trip normally if it hangs.
+    mark_uninterruptible(&h, 16_000).expect("second wait");
+    assert_eq!(poll_watchdogs(19_000), 1);
 
     unregister_watchdog(&h).expect("unregister");
     reset_watchdog_state_for_test();
@@ -370,14 +387,28 @@ fn idle_cpu_wedged_in_non_timer_irq_is_detected_via_irq_count() {
     assert_eq!(
         check_neighbor_cpu_lockup_with_mask(observer_cpu, mask, 21_000, 10_000),
         None,
-        "first observation clears CPU_IDLE_BIT and seeds IRQ-stuck baseline"
+        "first observation records IRQ-stuck baseline for this idle_seq without clearing CPU_IDLE_BIT"
     );
     assert_eq!(
         check_neighbor_cpu_lockup_with_mask(observer_cpu, mask, 31_000, 10_000),
         Some((target_cpu, 10_000)),
         "idle CPU wedged inside a non-timer IRQ must be caught by its neighbour"
     );
+    // One-shot for this idle_seq episode.
+    assert_eq!(
+        check_neighbor_cpu_lockup_with_mask(observer_cpu, mask, 32_000, 10_000),
+        None
+    );
     cpu_local::current_cpu().irq_exit();
+
+    // Same-millisecond IRQ exit + re-enter idle advances `idle_seq`, so
+    // prolonged tickless idle never false-trips from an earlier IRQ observation.
+    cpu_heartbeat(target_cpu, 32_000);
+    cpu_enter_idle(target_cpu, 32_000);
+    assert_eq!(
+        check_neighbor_cpu_lockup_with_mask(observer_cpu, mask, 60_000, 10_000),
+        None
+    );
 
     reset_watchdog_state_for_test();
 }

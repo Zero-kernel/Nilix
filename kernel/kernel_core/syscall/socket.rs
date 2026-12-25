@@ -493,13 +493,42 @@ impl KernelSocketWaitHooks {
         // exact same token and leaf-popping wakers can reject stale / ABA wakes.
         let my_gen = crate::process::alloc_wait_seq();
 
+        struct UninterruptibleWatchdogGuard {
+            handle: Option<trace::watchdog::WatchdogHandle>,
+            since_ms: u64,
+        }
+        impl UninterruptibleWatchdogGuard {
+            fn enter_locked(handle: Option<trace::watchdog::WatchdogHandle>) -> Self {
+                let since_ms = crate::time::monotonic_ns() / 1_000_000;
+                if let Some(ref h) = handle {
+                    let _ = trace::watchdog::enter_uninterruptible_wait(h, since_ms);
+                }
+                Self { handle, since_ms }
+            }
+            fn remark_locked(&self) {
+                if let Some(ref h) = self.handle {
+                    let _ = trace::watchdog::resume_uninterruptible_wait(h, self.since_ms);
+                }
+            }
+        }
+        impl Drop for UninterruptibleWatchdogGuard {
+            fn drop(&mut self) {
+                if let Some(ref h) = self.handle {
+                    let _ = trace::watchdog::exit_uninterruptible_wait(
+                        h,
+                        crate::time::monotonic_ns() / 1_000_000,
+                    );
+                }
+            }
+        }
+
         // Phase 1: Stamp `active_socket_wait_gen` + `Blocked` BEFORE inserting
         // into `SOCKET_WAITERS` so `SOCKET_WAITERS` stays a strict leaf lock
         // (zero `PROCESS_TABLE` or `PCB` locks nested inside `SOCKET_WAITERS`
         // or `without_interrupts`). Nilix kernel mode is non-preemptive, so
         // publishing Blocked with IF=1 cannot schedule this CPU away before
         // the leaf registration below.
-        let unint_wd_handle = {
+        let _unint_wd_guard = {
             let mut proc = proc_arc.lock();
             // Even an uninterruptible wait must never republish a terminal
             // PCB as Blocked, stamp its generation, or enqueue it for wakeup.
@@ -538,44 +567,21 @@ impl KernelSocketWaitHooks {
                     }
                 }
             }
+            // Arm the watchdog BEFORE publishing `Blocked` under `proc.lock()`
+            // so a concurrent wakeup cannot transition `Blocked -> Ready` and
+            // pause the watchdog before it is armed.
+            let wd_guard = UninterruptibleWatchdogGuard::enter_locked(
+                if mode == SocketWaitMode::Uninterruptible {
+                    proc.watchdog_handle
+                } else {
+                    None
+                },
+            );
             proc.active_socket_wait_gen
                 .store(my_gen, core::sync::atomic::Ordering::Release);
             proc.enter_blocked_at(crate::get_ticks());
-            if mode == SocketWaitMode::Uninterruptible {
-                proc.watchdog_handle
-            } else {
-                None
-            }
+            wd_guard
         };
-        struct UninterruptibleWatchdogGuard {
-            handle: Option<trace::watchdog::WatchdogHandle>,
-            since_ms: u64,
-        }
-        impl UninterruptibleWatchdogGuard {
-            fn enter(handle: Option<trace::watchdog::WatchdogHandle>) -> Self {
-                let since_ms = crate::time::monotonic_ns() / 1_000_000;
-                if let Some(ref h) = handle {
-                    let _ = trace::watchdog::enter_uninterruptible_wait(h, since_ms);
-                }
-                Self { handle, since_ms }
-            }
-            fn remark(&self) {
-                if let Some(ref h) = self.handle {
-                    let _ = trace::watchdog::resume_uninterruptible_wait(h, self.since_ms);
-                }
-            }
-        }
-        impl Drop for UninterruptibleWatchdogGuard {
-            fn drop(&mut self) {
-                if let Some(ref h) = self.handle {
-                    let _ = trace::watchdog::exit_uninterruptible_wait(
-                        h,
-                        crate::time::monotonic_ns() / 1_000_000,
-                    );
-                }
-            }
-        }
-        let _unint_wd_guard = UninterruptibleWatchdogGuard::enter(unint_wd_handle);
 
         let (immediate_woken, registry_full) =
             x86_64::instructions::interrupts::without_interrupts(|| {
@@ -838,6 +844,9 @@ impl KernelSocketWaitHooks {
                             }
                             true
                         } else {
+                            // Re-arm BEFORE publishing `Blocked` under `proc2.lock()`
+                            // so a racing waker cannot clear the watchdog first.
+                            _unint_wd_guard.remark_locked();
                             proc2
                                 .active_socket_wait_gen
                                 .store(my_gen, core::sync::atomic::Ordering::Release);
@@ -854,7 +863,6 @@ impl KernelSocketWaitHooks {
                         });
                         false
                     } else {
-                        _unint_wd_guard.remark();
                         let (full, wake_now, timed_out_reblock) =
                             x86_64::instructions::interrupts::without_interrupts(|| {
                                 let mut waiters = SOCKET_WAITERS.lock();
@@ -1406,8 +1414,13 @@ fn sleep_current_bounded_step(
         None
     };
     let fallback_since_ms = crate::time::monotonic_ns() / 1_000_000;
+    let fallback_until_ms = fallback_since_ms.saturating_add(wake_tick.saturating_sub(now));
     if let Some(ref h) = fallback_wd_handle {
-        let _ = trace::watchdog::enter_uninterruptible_wait(h, fallback_since_ms);
+        let _ = trace::watchdog::enter_uninterruptible_wait_bounded(
+            h,
+            fallback_since_ms,
+            fallback_until_ms,
+        );
     }
     let _fallback_wd_guard = FallbackUninterruptibleGuard {
         handle: fallback_wd_handle,
@@ -1415,7 +1428,13 @@ fn sleep_current_bounded_step(
     };
     while crate::get_ticks() < wake_tick {
         if let Some(ref h) = _fallback_wd_guard.handle {
-            let _ = trace::watchdog::resume_uninterruptible_wait(h, _fallback_wd_guard.since_ms);
+            let now_ms = crate::time::monotonic_ns() / 1_000_000;
+            let rem_ms = wake_tick.saturating_sub(crate::get_ticks());
+            let _ = trace::watchdog::resume_uninterruptible_wait_bounded(
+                h,
+                _fallback_wd_guard.since_ms,
+                now_ms.saturating_add(rem_ms),
+            );
         }
         if queue.is_closed() {
             drop(guard);
