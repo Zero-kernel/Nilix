@@ -1074,10 +1074,22 @@ impl SquashFs {
         shrink_squashfs_caches(1) > 0
     }
 
+    /// Effective `HeapClass::Vfs` allocation ceiling for the current caller:
+    /// respects the per-owner 3/4 class limit when an owner is active so
+    /// impossible allocations fail immediately without evicting unrelated caches.
+    #[inline]
+    fn effective_vfs_ceiling() -> usize {
+        let vfs_cap = mm::heap_class_snapshot(HeapClass::Vfs).capacity_bytes;
+        if mm::heap_admission::current_owner_key() != 0 {
+            vfs_cap / 4 * 3
+        } else {
+            vfs_cap
+        }
+    }
+
     fn alloc_vfs_zeroed_with_reclaim(&self, len: usize) -> Result<AdmittedVec<u8>, FsError> {
         let needed = mm::vec_charge_bytes::<u8>(len).map_err(|_| FsError::NoMem)?;
-        let vfs_cap = mm::heap_class_snapshot(HeapClass::Vfs).capacity_bytes;
-        if needed > vfs_cap {
+        if needed > Self::effective_vfs_ceiling() {
             return Err(FsError::NoMem);
         }
         for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
@@ -1103,8 +1115,7 @@ impl SquashFs {
         if let Some(exact) = exact_out_len {
             let raw_bytes = DataBlockCache::slot_admitted_bytes(raw);
             let out_bytes = mm::vec_charge_bytes::<u8>(exact).map_err(|_| FsError::NoMem)?;
-            let vfs_cap = mm::heap_class_snapshot(HeapClass::Vfs).capacity_bytes;
-            if raw_bytes.saturating_add(out_bytes) > vfs_cap {
+            if raw_bytes.saturating_add(out_bytes) > Self::effective_vfs_ceiling() {
                 return Err(FsError::NoMem);
             }
         }
@@ -1632,6 +1643,15 @@ impl SquashFs {
         }
         if !uncompressed && self.sb.compression != SQUASHFS_COMP_GZIP {
             return Err(FsError::NotSupported);
+        }
+        if !uncompressed {
+            if let Some(exact) = exact_out_len {
+                let raw_est = mm::vec_charge_bytes::<u8>(disk_len).map_err(|_| FsError::NoMem)?;
+                let out_est = mm::vec_charge_bytes::<u8>(exact).map_err(|_| FsError::NoMem)?;
+                if raw_est.saturating_add(out_est) > Self::effective_vfs_ceiling() {
+                    return Err(FsError::NoMem);
+                }
+            }
         }
         let mut raw = self.alloc_vfs_zeroed_with_reclaim(disk_len)?;
         self.read_disk(phys_off, raw.as_mut_slice())?;
