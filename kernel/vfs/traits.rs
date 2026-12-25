@@ -23,7 +23,7 @@ use mm::{allocation_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 /// only alongside `*shared_offset`, failed copyouts (`EFAULT`), small-buffer
 /// probes, and EOF responses never corrupt or reset cross-call cycle detection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct DirReadCycleState {
+pub struct DirReadCycleState {
     expected_next_offset: Option<usize>,
     tortoise: Option<(usize, (u32, u32, u32))>,
     power: usize,
