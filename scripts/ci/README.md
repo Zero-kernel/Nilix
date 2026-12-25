@@ -168,8 +168,29 @@ The baseline requires additional compilation but reuses common dependency
 artifacts across its suites in one private Cargo target directory, discarded
 before any candidate build. Candidate suites remain isolated. The final gate
 also requires the declared, executed and reported suite sets to agree exactly. The existing workflow uploads the per-suite lists, JSON verdicts,
-`hosted-inventory.json`, `hosted-baseline.json` and the unchanged
-`hosted-summary.tsv` with its other Hosted artifacts.
+`hosted-inventory.json`, `hosted-baseline.json`,
+`hosted-baseline-status.json` and the unchanged `hosted-summary.tsv` with its
+other Hosted artifacts.
+
+When the exact baseline cannot be compiled, resolved or listed (for example,
+a test on main calls a removed API), discovery records the requested ref,
+profile and failure in `hosted-baseline-status.json`. The gate still runs
+candidate suites, doctests and compile checks under the same policy. If they
+all succeed, `hosted-inventory.json` is retained as candidate-only evidence.
+The final job **remains failed**: no exact baseline comparison occurred.
+Missing, incomplete or inconsistent baseline evidence cannot be silently
+accepted, and there is no automatic fallback to an older revision.
+
+For recovery, a maintainer should inspect the exact baseline logs, verify
+that the repair preserves test identities and scope, and check candidate
+Debug and Release receipts plus all other required jobs. If helpful, an
+explicit local `HOSTED_TEST_BASE_REF=<last-known-good-SHA>` comparison can
+provide supplementary evidence; it is not an exact-base CI pass.
+Any exceptional merge is a separate maintainer decision. The repair push
+may still fail against its broken predecessor; do not rerun that unchanged
+event expecting a different baseline. Verify a subsequent normal CI run
+whose exact base is the repaired revision. No retirement or automatic
+approval should be created merely because the baseline cannot compile.
 
 New tests are accepted automatically. Deleting a previously discovered test
 or filtering out a previously selected test fails the gate with the exact

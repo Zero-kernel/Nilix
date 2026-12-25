@@ -100,6 +100,7 @@ struct CgroupCreateFault {
     fail_registry_prepare: bool,
     fail_children_prepare: bool,
     fail_after_children_insert: bool,
+    fail_parent_leaf_full: bool,
     interleave_sibling_once: bool,
     check_prepare_unlocked: bool,
     check_deallocate_unlocked: bool,
@@ -3277,6 +3278,7 @@ impl CgroupNode {
                 retired_registry: Option<RetiredAdmittedMapCapacity<CgroupId, CgroupArc>>,
                 retired_children: Option<RetiredAdmittedSetCapacity<CgroupId>>,
                 rejected_node: Option<CgroupArc>,
+                error: CgroupError,
             },
         }
 
@@ -3382,12 +3384,19 @@ impl CgroupNode {
                         .unwrap_or_else(|_| panic!("prepared cgroup child slot vanished"));
 
                     let mut rejected_node = None;
+                    let mut fail_error = CgroupError::OutOfMemory;
                     let publication_failed = if fault.fail_after_children_insert {
+                        true
+                    } else if fault.fail_parent_leaf_full
+                        || try_record_cgroup_parent_leaf(id, parent.id).is_err()
+                    {
+                        fail_error = CgroupError::CgroupLimit;
                         true
                     } else {
                         match registry.insert_unique_reserved(id, node.clone()) {
                             Ok(()) => false,
                             Err((_id, rejected)) => {
+                                remove_cgroup_parent_leaf(id);
                                 rejected_node = Some(rejected);
                                 true
                             }
@@ -3415,6 +3424,7 @@ impl CgroupNode {
                             retired_registry,
                             retired_children,
                             rejected_node,
+                            error: fail_error,
                         }
                     } else {
                         PublishOutcome::Published {
@@ -3501,13 +3511,14 @@ impl CgroupNode {
                     retired_registry,
                     retired_children,
                     rejected_node,
+                    error,
                 } => {
                     drop(prepared_registry.take());
                     drop(prepared_children.take());
                     drop(retired_registry);
                     drop(retired_children);
                     drop(rejected_node);
-                    return Err(CgroupError::OutOfMemory);
+                    return Err(error);
                 }
             }
         }
@@ -4509,47 +4520,142 @@ pub fn try_lookup_cgroup(id: CgroupId) -> Option<CgroupArc> {
 /// Creates a new child cgroup under the specified parent.
 ///
 /// This is a convenience wrapper around `CgroupNode::new_child()`.
-/// Fixed-size leaf mirror of `(child_cgroup_id, parent_cgroup_id)` pairs so
-/// Level-8 net dataplane hooks (`BPF_CGROUP_INET_INGRESS` / `EGRESS`) can walk
-/// a socket's cgroup ancestor chain WITHOUT ever acquiring Level-5 `CGROUP_REGISTRY`.
+/// Fixed-size Level-8 leaf hash mirror of `(child_cgroup_id, parent_cgroup_id)`
+/// pairs so net dataplane hooks (`BPF_CGROUP_INET_INGRESS` / `EGRESS`) can walk
+/// a socket's cgroup ancestor chain in O(depth) WITHOUT ever acquiring Level-5
+/// `CGROUP_REGISTRY`.
+///
+/// Updates are performed strictly while holding `CGROUP_REGISTRY.write()` inside
+/// `CgroupNode::new_child()` and `delete_cgroup()` so create/delete races can
+/// never leave permanent stale rows, and a full table fails creation closed with
+/// `CgroupError::CgroupLimit`.
 const CGROUP_PARENT_LEAF_CAP: usize = MAX_CGROUPS;
-static CGROUP_PARENT_LEAF: spin::RwLock<[(u64, u64); CGROUP_PARENT_LEAF_CAP]> =
-    spin::RwLock::new([(0, 0); CGROUP_PARENT_LEAF_CAP]);
+const CGROUP_PARENT_LEAF_SLOTS: usize = MAX_CGROUPS * 2;
+const CGROUP_PARENT_LEAF_MASK: usize = CGROUP_PARENT_LEAF_SLOTS - 1;
+const _: () = assert!(CGROUP_PARENT_LEAF_SLOTS.is_power_of_two());
+
+struct CgroupParentLeafTable {
+    slots: [(u64, u64); CGROUP_PARENT_LEAF_SLOTS],
+    len: usize,
+}
+
+impl CgroupParentLeafTable {
+    const fn new() -> Self {
+        Self {
+            slots: [(0, 0); CGROUP_PARENT_LEAF_SLOTS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    const fn hash_slot(id: u64) -> usize {
+        ((id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 51) as usize & CGROUP_PARENT_LEAF_MASK
+    }
+
+    #[inline]
+    fn lookup(&self, child_id: u64) -> Option<u64> {
+        if child_id == 0 {
+            return None;
+        }
+        let mut idx = Self::hash_slot(child_id);
+        for _ in 0..CGROUP_PARENT_LEAF_SLOTS {
+            let (cid, pid) = self.slots[idx];
+            if cid == 0 {
+                return None;
+            }
+            if cid == child_id {
+                return Some(pid);
+            }
+            idx = (idx + 1) & CGROUP_PARENT_LEAF_MASK;
+        }
+        None
+    }
+
+    fn insert(&mut self, child_id: u64, parent_id: u64) -> Result<(), CgroupError> {
+        if child_id == 0 {
+            return Ok(());
+        }
+        let mut idx = Self::hash_slot(child_id);
+        for _ in 0..CGROUP_PARENT_LEAF_SLOTS {
+            let (cid, pid) = &mut self.slots[idx];
+            if *cid == child_id {
+                *pid = parent_id;
+                return Ok(());
+            }
+            if *cid == 0 {
+                if self.len >= CGROUP_PARENT_LEAF_CAP {
+                    return Err(CgroupError::CgroupLimit);
+                }
+                *cid = child_id;
+                *pid = parent_id;
+                self.len += 1;
+                return Ok(());
+            }
+            idx = (idx + 1) & CGROUP_PARENT_LEAF_MASK;
+        }
+        Err(CgroupError::CgroupLimit)
+    }
+
+    fn remove(&mut self, child_id: u64) -> bool {
+        if child_id == 0 {
+            return false;
+        }
+        let mut idx = Self::hash_slot(child_id);
+        for _ in 0..CGROUP_PARENT_LEAF_SLOTS {
+            let cid = self.slots[idx].0;
+            if cid == 0 {
+                return false;
+            }
+            if cid == child_id {
+                // Backward-shift deletion preserves probe chains with zero
+                // tombstones across arbitrary create/delete churn.
+                let mut hole = idx;
+                let mut cur = (hole + 1) & CGROUP_PARENT_LEAF_MASK;
+                loop {
+                    let entry = self.slots[cur];
+                    if entry.0 == 0 {
+                        self.slots[hole] = (0, 0);
+                        break;
+                    }
+                    let natural = Self::hash_slot(entry.0);
+                    let dist_cur = cur.wrapping_sub(natural) & CGROUP_PARENT_LEAF_MASK;
+                    let dist_hole = hole.wrapping_sub(natural) & CGROUP_PARENT_LEAF_MASK;
+                    if dist_hole < dist_cur {
+                        self.slots[hole] = entry;
+                        hole = cur;
+                    }
+                    cur = (cur + 1) & CGROUP_PARENT_LEAF_MASK;
+                }
+                self.len -= 1;
+                return true;
+            }
+            idx = (idx + 1) & CGROUP_PARENT_LEAF_MASK;
+        }
+        false
+    }
+}
+
+static CGROUP_PARENT_LEAF: spin::RwLock<CgroupParentLeafTable> =
+    spin::RwLock::new(CgroupParentLeafTable::new());
+
+pub(crate) fn try_record_cgroup_parent_leaf(
+    child_id: CgroupId,
+    parent_id: CgroupId,
+) -> Result<(), CgroupError> {
+    CGROUP_PARENT_LEAF.write().insert(child_id, parent_id)
+}
 
 pub(crate) fn record_cgroup_parent_leaf(child_id: CgroupId, parent_id: CgroupId) {
-    if child_id == 0 {
-        return;
-    }
-    let mut table = CGROUP_PARENT_LEAF.write();
-    for slot in table.iter_mut() {
-        if slot.0 == child_id {
-            slot.1 = parent_id;
-            return;
-        }
-    }
-    for slot in table.iter_mut() {
-        if slot.0 == 0 {
-            *slot = (child_id, parent_id);
-            return;
-        }
-    }
+    let _ = try_record_cgroup_parent_leaf(child_id, parent_id);
 }
 
 pub(crate) fn remove_cgroup_parent_leaf(child_id: CgroupId) {
-    if child_id == 0 {
-        return;
-    }
-    let mut table = CGROUP_PARENT_LEAF.write();
-    for slot in table.iter_mut() {
-        if slot.0 == child_id {
-            *slot = (0, 0);
-            return;
-        }
-    }
+    let _ = CGROUP_PARENT_LEAF.write().remove(child_id);
 }
 
 /// Populate `out` with `[cgroup_id, parent, ..., 0]` (up to `MAX_CGROUP_DEPTH + 1` = 9
-/// entries) using strictly the Level-8 leaf mirror (never locks `CGROUP_REGISTRY`).
+/// entries) using strictly the Level-8 leaf hash mirror (O(depth), never locks
+/// `CGROUP_REGISTRY`).
 pub(crate) fn cgroup_ancestor_chain_leaf(
     cgroup_id: CgroupId,
     out: &mut [u64; MAX_CGROUP_DEPTH as usize + 1],
@@ -4563,13 +4669,7 @@ pub(crate) fn cgroup_ancestor_chain_leaf(
     let table = CGROUP_PARENT_LEAF.read();
     let mut cur = cgroup_id;
     while cur != 0 && len < out.len() {
-        let mut parent = 0u64;
-        for &(cid, pid) in table.iter() {
-            if cid == cur {
-                parent = pid;
-                break;
-            }
-        }
+        let parent = table.lookup(cur).unwrap_or(0);
         out[len] = parent;
         len += 1;
         if parent == cur {
@@ -4585,9 +4685,7 @@ pub fn create_cgroup(
     controllers: CgroupControllers,
 ) -> Result<CgroupArc, CgroupError> {
     let parent = lookup_cgroup(parent_id).ok_or(CgroupError::NotFound)?;
-    let child = CgroupNode::new_child(&parent, controllers)?;
-    record_cgroup_parent_leaf(child.id, parent_id);
-    Ok(child)
+    CgroupNode::new_child(&parent, controllers)
 }
 
 /// Delegate management of a cgroup subtree to `uid`.
@@ -4886,6 +4984,10 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
             return Err(CgroupError::NotFound);
         }
     };
+    // Remove the Level-8 parent-mirror row atomically under CGROUP_REGISTRY.write()
+    // (same critical section as registry removal) so concurrent create/delete
+    // sequences can never leave permanent stale rows behind.
+    remove_cgroup_parent_leaf(id);
     let retired_children = children.take_empty_capacity();
     let retired_registry = registry.take_empty_capacity();
     drop(children);
@@ -4909,7 +5011,6 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
     drop(removed);
     drop(parent);
     drop(node);
-    remove_cgroup_parent_leaf(id);
     Ok(())
 }
 
@@ -11503,14 +11604,16 @@ mod cgroup_limit_tests {
         let shared =
             crate::fork::SharedAnonRegion::try_new(0x1000_0000, 0x2000, 3).expect("shared anon");
         try_charge_memory(c_id, 0x1000).expect("charge C shared anon");
-        shared.with_slots(|slots| {
-            slots[0] = Some(crate::fork::SharedPage {
+        shared.with_slot_mut(0, |slot| {
+            *slot = Some(crate::fork::SharedPage {
                 phys_addr: 0x0,
                 owner: c_id,
                 secret_aliases: 0,
                 is_alias: false,
             });
-            slots[1] = Some(crate::fork::SharedPage {
+        });
+        shared.with_slot_mut(1, |slot| {
+            *slot = Some(crate::fork::SharedPage {
                 phys_addr: 0x0,
                 owner: c_id,
                 secret_aliases: 0,
@@ -11581,5 +11684,143 @@ mod cgroup_limit_tests {
 
         // 6. Unbacked synthetic charges must still be rejected fail-closed.
         run_cgroup_mem_pinned_delete_gate_self_test();
+    }
+
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    #[test]
+    fn cgroup_parent_leaf_is_atomic_across_concurrent_create_delete_and_rejects_full_table() {
+        extern crate std;
+        use core::sync::atomic::AtomicBool;
+        use std::sync::Arc as StdArc;
+
+        mm::publish_heap_budgets();
+
+        // 1. Multi-level ancestor walk works for `create_cgroup` and clears
+        //    parent rows atomically on delete.
+        let p = create_cgroup(0, CgroupControllers::all()).expect("create parent");
+        let c = create_cgroup(p.id, CgroupControllers::all()).expect("create child");
+        let mut chain = [0u64; MAX_CGROUP_DEPTH as usize + 1];
+        let len = cgroup_ancestor_chain_leaf(c.id, &mut chain);
+        assert_eq!(&chain[..len], &[c.id, p.id, 0]);
+        assert_eq!(CGROUP_PARENT_LEAF.read().lookup(c.id), Some(p.id));
+        assert_eq!(CGROUP_PARENT_LEAF.read().lookup(p.id), Some(0));
+
+        delete_cgroup(c.id).expect("delete child");
+        assert_eq!(CGROUP_PARENT_LEAF.read().lookup(c.id), None);
+
+        // 2. Hammer concurrent creation and immediate deletion strictly scoped to
+        //    children of `p` (zero interference with sibling parallel tests):
+        //    no deleted ID may ever leave a stale row in CGROUP_PARENT_LEAF.
+        let created_ids = StdArc::new(spin::Mutex::new(alloc::vec::Vec::new()));
+        let done = StdArc::new(AtomicBool::new(false));
+        let p_id = p.id;
+        let p_for_deleter = Arc::clone(&p);
+        let created_prod = StdArc::clone(&created_ids);
+        let done_prod = StdArc::clone(&done);
+        let producer = std::thread::spawn(move || {
+            for _ in 0..128 {
+                if let Ok(child) = create_cgroup(p_id, CgroupControllers::all()) {
+                    created_prod.lock().push(child.id);
+                }
+            }
+            done_prod.store(true, Ordering::Release);
+        });
+        let done_del = StdArc::clone(&done);
+        let deleter = std::thread::spawn(move || {
+            while !done_del.load(Ordering::Acquire) {
+                let target = p_for_deleter.children.lock().iter().next().copied();
+                if let Some(cid) = target {
+                    let _ = delete_cgroup(cid);
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        producer.join().expect("producer join");
+        deleter.join().expect("deleter join");
+
+        let all_ids = core::mem::take(&mut *created_ids.lock());
+        for &cid in &all_ids {
+            let _ = delete_cgroup(cid);
+        }
+        {
+            let table = CGROUP_PARENT_LEAF.read();
+            for &cid in &all_ids {
+                assert_eq!(
+                    table.lookup(cid),
+                    None,
+                    "stale parent-table row survived concurrent create/delete for cgroup {cid}"
+                );
+            }
+        }
+
+        // 3. Standalone CgroupParentLeafTable full-table rejection and
+        //    backward-shift tombstone-free deletion under full capacity churn.
+        let mut local_table = alloc::boxed::Box::new(CgroupParentLeafTable::new());
+        for i in 1..=(CGROUP_PARENT_LEAF_CAP as u64) {
+            local_table
+                .insert(i, i.saturating_sub(1))
+                .expect("insert up to cap");
+        }
+        assert_eq!(local_table.len, CGROUP_PARENT_LEAF_CAP);
+        assert_eq!(
+            local_table.insert((CGROUP_PARENT_LEAF_CAP as u64) + 1, 0),
+            Err(CgroupError::CgroupLimit)
+        );
+        // Delete every odd ID and verify every even ID stays reachable via O(1) lookup.
+        for i in (1..=(CGROUP_PARENT_LEAF_CAP as u64)).step_by(2) {
+            assert!(local_table.remove(i));
+        }
+        assert_eq!(local_table.len, CGROUP_PARENT_LEAF_CAP / 2);
+        for i in 1..=(CGROUP_PARENT_LEAF_CAP as u64) {
+            if i % 2 == 1 {
+                assert_eq!(local_table.lookup(i), None);
+            } else {
+                assert_eq!(local_table.lookup(i), Some(i - 1));
+            }
+        }
+        // Refill freed slots with fresh IDs to prove zero tombstone exhaustion.
+        for i in 1..=((CGROUP_PARENT_LEAF_CAP / 2) as u64) {
+            let fresh = 1_000_000 + i;
+            local_table
+                .insert(fresh, 42)
+                .expect("refill freed slot after churn");
+            assert_eq!(local_table.lookup(fresh), Some(42));
+        }
+        assert_eq!(local_table.len, CGROUP_PARENT_LEAF_CAP);
+
+        // 4. Full-table failure inside `CgroupNode::new_child_with_fault` must
+        //    fail closed with CgroupError::CgroupLimit and cleanly roll back
+        //    CGROUP_REGISTRY and `p.children` without polluting global state.
+        let children_before = p.children.lock().len();
+        let next_id_before = NEXT_CGROUP_ID.load(Ordering::Relaxed);
+        let err = CgroupNode::new_child_with_fault(
+            &p,
+            CgroupControllers::all(),
+            CgroupCreateFault {
+                fail_parent_leaf_full: true,
+                ..CgroupCreateFault::default()
+            },
+        )
+        .expect_err("creation must fail closed when CGROUP_PARENT_LEAF is full");
+        assert_eq!(err, CgroupError::CgroupLimit);
+        assert_eq!(
+            p.children.lock().len(),
+            children_before,
+            "failed creation must roll back parent.children"
+        );
+        {
+            let reg = CGROUP_REGISTRY.read();
+            let leaf = CGROUP_PARENT_LEAF.read();
+            assert!(
+                reg.get(&next_id_before).is_none_or(|other| {
+                    other.parent_id != Some(p.id) && leaf.lookup(next_id_before).is_some()
+                }),
+                "rolled-back cgroup ID must not leak into CGROUP_REGISTRY"
+            );
+        }
+
+        delete_cgroup(p.id).expect("delete parent");
+        assert_eq!(CGROUP_PARENT_LEAF.read().lookup(p.id), None);
     }
 }

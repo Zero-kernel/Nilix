@@ -1794,9 +1794,10 @@ fn sys_clone_with_extra(
         parent_fd_table_snapshot,     // fd_table snapshot under parent lock
         parent_cloexec_snapshot,      // cloexec_fds snapshot under parent lock
         parent_cap_table_clone,       // cap_table clone under parent lock
-        parent_files_table,           // Shared under CLONE_FILES
-        parent_environ_snapshot,      // /proc/<pid>/environ snapshot under parent lock
-        parent_cmdline_snapshot,      // /proc/<pid>/cmdline snapshot under parent lock
+        mut thread_clone_cap_refs, // RAII rollback guard for CLONE_THREAD && !CLONE_FILES cap bumps
+        parent_files_table,        // Shared under CLONE_FILES
+        parent_environ_snapshot,   // /proc/<pid>/environ snapshot under parent lock
+        parent_cmdline_snapshot,   // /proc/<pid>/cmdline snapshot under parent lock
     ) = {
         let mut parent = parent_arc.lock();
         if creating_user_ns && parent.fs.is_chrooted() {
@@ -1836,11 +1837,42 @@ fn sys_clone_with_extra(
         // (`FilesTable -> CapTable` lock order) and reconcile shared capability
         // refcounts to the exact child FD histogram so concurrent sibling
         // `dup`/`close` cannot leave undercounted or leaked slots (#434 cap-2).
+        /// RAII guard for shared capability refcounts acquired under
+        /// `parent.files.lock()` for `CLONE_THREAD && !CLONE_FILES`. Rolls back
+        /// all acquired refcounts on any early error before `child.files` and
+        /// `child.cap_table` take ownership.
+        struct ThreadCloneCapRefs {
+            table: Option<Arc<cap::CapTable>>,
+            caps: Vec<cap::CapId>,
+        }
+        impl ThreadCloneCapRefs {
+            fn empty() -> Self {
+                Self {
+                    table: None,
+                    caps: Vec::new(),
+                }
+            }
+            fn disarm(&mut self) {
+                self.caps.clear();
+                self.table = None;
+            }
+        }
+        impl Drop for ThreadCloneCapRefs {
+            fn drop(&mut self) {
+                if let Some(ref table) = self.table {
+                    for cid in self.caps.drain(..) {
+                        let _ = table.decrement_refcount_or_revoke(cid);
+                    }
+                }
+            }
+        }
+
         let is_thread = (flags & CLONE_THREAD) != 0;
-        let (fd_snapshot, cloexec_snapshot, cap_clone): (
+        let (fd_snapshot, cloexec_snapshot, cap_clone, thread_cap_refs): (
             Vec<(i32, crate::process::FileDescriptor, bool)>,
             Vec<i32>,
             crate::process::CapabilityTableInheritance,
+            ThreadCloneCapRefs,
         ) = if share_files {
             let cap_clone = if is_thread {
                 parent.share_capability_table()
@@ -1857,7 +1889,12 @@ fn sys_clone_with_extra(
                     }
                 }
             };
-            (Vec::new(), Vec::new(), cap_clone)
+            (
+                Vec::new(),
+                Vec::new(),
+                cap_clone,
+                ThreadCloneCapRefs::empty(),
+            )
         } else {
             let parent_files = parent.files.lock();
             let fd_snapshot = {
@@ -1902,13 +1939,58 @@ fn sys_clone_with_extra(
                 snap.extend(parent_files.cloexec_fds.iter().take(source_len));
                 snap
             };
-            let cap_res = if is_thread {
-                Ok(parent.share_capability_table())
+            let (cap_res, thread_cap_refs) = if is_thread {
+                // For `CLONE_THREAD` without `CLONE_FILES`, acquire every
+                // copied FD's shared capability refcount while STILL holding
+                // `parent_files` (`FilesTable -> CapTable` lock order) so a
+                // concurrent sibling `close()` cannot revoke a snapshotted
+                // capability before the child publishes its FD table.
+                let shared = parent.share_capability_table();
+                let mut refs = ThreadCloneCapRefs {
+                    table: Some(shared.clone_table()),
+                    caps: Vec::new(),
+                };
+                if refs.caps.try_reserve_exact(fd_snapshot.len()).is_err() {
+                    drop(parent_files);
+                    drop(parent);
+                    drop(refs);
+                    drop(fd_snapshot);
+                    drop(cloexec_snapshot);
+                    return Err(SyscallError::ENOMEM);
+                }
+                let mut bump_err: Option<SyscallError> = None;
+                for (_, desc, _) in &fd_snapshot {
+                    if let Some(cid) = desc.cap_id() {
+                        match parent.capability_increment_refcount(cid) {
+                            Ok(()) => refs.caps.push(cid),
+                            Err(cap::CapError::OutOfMemory) => {
+                                bump_err = Some(SyscallError::EMFILE);
+                                break;
+                            }
+                            Err(_) => {
+                                bump_err = Some(SyscallError::EBADF);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = bump_err {
+                    drop(parent_files);
+                    drop(parent);
+                    drop(refs);
+                    drop(fd_snapshot);
+                    drop(cloexec_snapshot);
+                    return Err(err);
+                }
+                (Ok(shared), refs)
             } else {
-                parent.clone_capability_table_for_non_thread_clone(
-                    &fd_snapshot,
-                    false,
-                    &parent_files,
+                (
+                    parent.clone_capability_table_for_non_thread_clone(
+                        &fd_snapshot,
+                        false,
+                        &parent_files,
+                    ),
+                    ThreadCloneCapRefs::empty(),
                 )
             };
             drop(parent_files);
@@ -1916,12 +1998,13 @@ fn sys_clone_with_extra(
                 Ok(cloned) => cloned,
                 Err(_) => {
                     drop(parent);
+                    drop(thread_cap_refs);
                     drop(fd_snapshot);
                     drop(cloexec_snapshot);
                     return Err(SyscallError::ENOMEM);
                 }
             };
-            (fd_snapshot, cloexec_snapshot, cap_clone)
+            (fd_snapshot, cloexec_snapshot, cap_clone, thread_cap_refs)
         };
 
         // Do NOT Arc::clone(parent.mm) here for later
@@ -2007,6 +2090,7 @@ fn sys_clone_with_extra(
             fd_snapshot,                          // fd_table snapshot
             cloexec_snapshot,                     // cloexec_fds snapshot
             cap_clone,                            // cap_table clone
+            thread_cap_refs,                      // CLONE_THREAD && !CLONE_FILES cap ref guard
             Arc::clone(&parent.files),            // fd table handle
             environ_snapshot,                     // /proc/<pid>/environ snapshot
             cmdline_snapshot,                     // /proc/<pid>/cmdline snapshot
@@ -2108,7 +2192,7 @@ fn sys_clone_with_extra(
                 Some(ns)
             }
             Err(crate::user_namespace::UserNsError::MaxDepthExceeded) => {
-                klog!(
+                klog_ratelimited!(
                     Error,
                     "[sys_clone] Failed to create user namespace: max depth exceeded"
                 );
@@ -2118,7 +2202,7 @@ fn sys_clone_with_extra(
                 crate::user_namespace::UserNsError::MaxNamespaces
                 | crate::user_namespace::UserNsError::NamespaceIdOverflow,
             ) => {
-                klog!(
+                klog_ratelimited!(
                     Error,
                     "[sys_clone] Failed to create user namespace: max namespaces exceeded"
                 );
@@ -3046,28 +3130,12 @@ fn sys_clone_with_extra(
             child.install_capability_table(cap_inheritance);
         }
 
-        // U.S3-A3 FIX: pay the per-fd cap refcounts for the CLONE_THREAD case.
-        // A thread SHARES the parent's cap_table (Arc), while its fd_table is a
-        // DEEP COPY (snapshot loop above) — so every cap-bearing fd installed
-        // in the child adds one real reference to a SHARED CapEntry and must
-        // bump it (+1 each), exactly like dup. The non-thread case must NOT
-        // bump: `clone_capability_table_for_non_thread_clone` gave the child
-        // its OWN table with refcounts reconciled to the child's exact FD
-        // histogram (#434 cap-2). Failure (InvalidCapId) = a sibling revoked the
-        // cap between snapshot and install; the child fd is then a documented
-        // dead handle (its close decrement is a no-op) — accepted race class.
-        // Balanced at thread exit by free_process_resources' per-fd decrement
-        // (U.S3-B), and on clone-abort by cleanup_unscheduled_process → the
-        // same teardown path.
-        // A shared table installs no copies, so it adds no references.
-        if flags & CLONE_THREAD != 0 && !share_files {
-            let child_files = Arc::clone(&child.files);
-            for desc in child_files.lock().fd_table.values() {
-                if let Some(cid) = desc.cap_id() {
-                    child.capability_increment_refcount(cid);
-                }
-            }
-        }
+        // Ownership of any `CLONE_THREAD && !CLONE_FILES` capability refcounts
+        // pre-acquired under `parent.files.lock()` now transfers to `child`
+        // (both `child.files` and `child.cap_table` are installed; subsequent
+        // abort or exit cleans them up via `cleanup_unscheduled_process` /
+        // `free_process_resources`).
+        thread_clone_cap_refs.disarm();
 
         // Mount Namespace: Assign mount namespace to child
         if let Some(ref ns) = new_mount_ns {

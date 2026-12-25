@@ -2728,11 +2728,11 @@ pub const fn is_security_relevant_syscall(
         | 444 | 446 => true,
         // Mutating prctl (read-only PR_GET_* queries do not alter security state)
         157 => !matches!(arg0, 2 | 3 | 7 | 16 | 21 | 23 | 30 | 37 | 39 | 52),
-        // DAC mode/ownership/device-node mutations, mounts (incl. New Mount API), chroot/fchroot,
-        // namespaces, kernel/system/time/kexec/iopl admin
-        90 | 91 | 92 | 93 | 94 | 133 | 155 | 161 | 164 | 165 | 166 | 169 | 170 | 171 | 172
-        | 173 | 175 | 176 | 227 | 246 | 259 | 260 | 268 | 272 | 304 | 308 | 313 | 320 | 321
-        | 428 | 429 | 430 | 431 | 432 | 433 | 442 | 452 | 467 | 472 => true,
+        // DAC mode/ownership/device-node mutations, mounts (incl. New Mount API), swap admin,
+        // chroot/fchroot, namespaces, kernel/system/time/kexec/iopl admin
+        90 | 91 | 92 | 93 | 94 | 133 | 155 | 161 | 164 | 165 | 166 | 167 | 168 | 169 | 170
+        | 171 | 172 | 173 | 175 | 176 | 227 | 246 | 259 | 260 | 268 | 272 | 304 | 308 | 313
+        | 320 | 321 | 428 | 429 | 430 | 431 | 432 | 433 | 442 | 452 | 467 | 472 => true,
         // Zero-OS native governance, FIPS, audit export, livepatch, netns device move, KCOV
         500 | 501 | 502 | 503 | 506 | 508 | 509 | 510 | 511 | 512 | 513 | 514 | 515 | 518 | 520
         | 521 | 522 | 523 | 524 => true,
@@ -6399,6 +6399,8 @@ mod tests {
         assert!(is_security_relevant_syscall(133, 0, 0, 0)); // mknod
         assert!(is_security_relevant_syscall(259, 0, 0, 0)); // mknodat
         assert!(is_security_relevant_syscall(165, 0, 0, 0)); // mount
+        assert!(is_security_relevant_syscall(167, 0, 0, 0)); // swapon
+        assert!(is_security_relevant_syscall(168, 0, 0, 0)); // swapoff
         assert!(is_security_relevant_syscall(272, 0, 0, 0)); // unshare
                                                              // Signal-sending syscalls are audited unconditionally (no PID-ns bypass).
         assert!(is_security_relevant_syscall(62, 10, 0, 0)); // kill
