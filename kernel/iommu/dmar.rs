@@ -1935,7 +1935,7 @@ mod tests {
     }
 
     #[test]
-    fn total_scope_and_path_counts_include_unmaterialized_scopes() {
+    fn total_scope_and_path_counts_include_skipped_structures() {
         let minimal_scope = device_scope(0x7f, 0, 0, &[]);
         let mut full_scope_body = Vec::new();
         for _ in 0..MAX_DEVICE_SCOPES_PER_STRUCTURE {
