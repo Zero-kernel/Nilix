@@ -10117,6 +10117,40 @@ pub struct LandlockPathRule {
     pub(super) _inode: Arc<dyn core::any::Any + Send + Sync>,
 }
 
+impl LandlockPathRule {
+    #[inline]
+    pub fn new(
+        dev: u64,
+        ino: u64,
+        generation: u64,
+        allowed_access: u64,
+        inode: Arc<dyn core::any::Any + Send + Sync>,
+    ) -> Self {
+        Self {
+            dev,
+            ino,
+            generation,
+            allowed_access,
+            _inode: inode,
+        }
+    }
+}
+
+/// Compact per-(inode, layer) rule entry stored in sorted
+/// `(dev, ino, generation, layer_idx)` order inside a [`LandlockDomain`].
+///
+/// All 15 Landlock ABI v4 filesystem rights fit in `u16`, keeping each entry to
+/// 32 bytes (~128 KiB for the worst-case 16 × 256 = 4,096 rules) while letting
+/// each ancestor visit perform a single `O(log R)` binary search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MergedLandlockFsRule {
+    pub dev: u64,
+    pub ino: u64,
+    pub generation: u64,
+    pub access: u16,
+    pub layer_idx: u8,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LandlockNetRule {
     pub port: u16,
@@ -10132,13 +10166,40 @@ pub struct LandlockLayer {
     pub net_rules: mm::AdmittedVec<LandlockNetRule>,
 }
 
+/// Lightweight immutable identity node for `LandlockDomain::is_same_or_ancestor`
+/// so superseded parent domains can release their merged FS rule tables.
+#[derive(Debug)]
+struct LandlockDomainId {
+    parent: Option<Arc<LandlockDomainId>>,
+}
+
+/// Shared chain keeping rule-referenced inodes pinned for the lifetime of a
+/// domain and its descendants.
+#[derive(Debug)]
+struct LandlockPinNode {
+    parent: Option<Arc<LandlockPinNode>>,
+    _inodes: mm::AdmittedVec<Arc<dyn core::any::Any + Send + Sync>>,
+}
+
+/// Shared chain of active network-restriction layers.
+#[derive(Debug)]
+struct LandlockNetNode {
+    parent: Option<Arc<LandlockNetNode>>,
+    handled_access_net: u64,
+    net_rules: mm::AdmittedVec<LandlockNetRule>,
+}
+
 /// Process-attached immutable Landlock domain (stack of up to 16 layers, inherited on fork/clone/exec).
 #[derive(Debug)]
 pub struct LandlockDomain {
-    pub parent: Option<Arc<LandlockDomain>>,
+    id: Arc<LandlockDomainId>,
     pub depth: u8,
-    pub layer: LandlockLayer,
     tracks_fs: bool,
+    fs_handled: [u64; LANDLOCK_MAX_LAYERS],
+    fs_layer_count: u8,
+    merged_fs_rules: mm::AdmittedVec<MergedLandlockFsRule>,
+    net_layers: Option<Arc<LandlockNetNode>>,
+    _pin_chain: Option<Arc<LandlockPinNode>>,
 }
 
 #[cfg(test)]
@@ -10183,37 +10244,175 @@ impl LandlockDomain {
     /// Ptrace authority follows domain identity, including network-only layers.
     /// Restriction only adds immutable descendants. Equal rulesets installed
     /// independently create distinct domains and confer no tracing authority.
-    pub fn is_same_or_ancestor(tracer: Option<&Arc<Self>>, mut target: Option<&Arc<Self>>) -> bool {
+    pub fn is_same_or_ancestor(tracer: Option<&Arc<Self>>, target: Option<&Arc<Self>>) -> bool {
         let Some(tracer) = tracer else {
             return true;
         };
-        while let Some(domain) = target {
-            if Arc::ptr_eq(tracer, domain) {
+        let mut cur = target.map(|d| &d.id);
+        while let Some(id) = cur {
+            if Arc::ptr_eq(&tracer.id, id) {
                 return true;
             }
-            target = domain.parent.as_ref();
+            cur = id.parent.as_ref();
         }
         false
     }
 
-    /// Construct a new immutable Landlock domain layer, updating the global
-    /// active-FS-domain counter when `layer.handled_access_fs != 0`.
+    /// Construct a new immutable Landlock domain layer, merging all active
+    /// filesystem rules into one `(dev, ino, generation, layer_idx)`-sorted
+    /// compact table for `O(log R)` ancestor lookups and updating the global
+    /// active-FS-domain counter when any layer restricts filesystem access.
     pub fn try_new(
         parent: Option<Arc<LandlockDomain>>,
         depth: u8,
-        layer: LandlockLayer,
+        mut layer: LandlockLayer,
     ) -> Result<Arc<Self>, ()> {
-        let tracks_fs = layer.handled_access_fs != 0;
+        let id = Arc::try_new(LandlockDomainId {
+            parent: parent.as_ref().map(|p| Arc::clone(&p.id)),
+        })
+        .map_err(|_| ())?;
+
+        let layer_tracks_fs = layer.handled_access_fs != 0;
+
+        let (fs_handled, fs_layer_count, merged_fs_rules, pin_chain) = if !layer_tracks_fs {
+            if let Some(ref p) = parent {
+                let copied = mm::AdmittedVec::try_copy_from_slice(
+                    mm::HeapClass::CoreProcess,
+                    p.merged_fs_rules.as_slice(),
+                )
+                .map_err(|_| ())?;
+                (p.fs_handled, p.fs_layer_count, copied, p._pin_chain.clone())
+            } else {
+                (
+                    [0u64; LANDLOCK_MAX_LAYERS],
+                    0u8,
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    None,
+                )
+            }
+        } else {
+            let (mut handled, parent_count, parent_rules, parent_pins) = if let Some(ref p) = parent
+            {
+                (
+                    p.fs_handled,
+                    p.fs_layer_count as usize,
+                    p.merged_fs_rules.as_slice(),
+                    p._pin_chain.clone(),
+                )
+            } else {
+                ([0u64; LANDLOCK_MAX_LAYERS], 0usize, &[][..], None)
+            };
+            if parent_count >= LANDLOCK_MAX_LAYERS {
+                return Err(());
+            }
+            handled[parent_count] = layer.handled_access_fs;
+            let new_layer_idx = parent_count as u8;
+
+            layer
+                .path_rules
+                .as_mut_slice()
+                .sort_unstable_by_key(|r| (r.dev, r.ino, r.generation));
+
+            let mut pins = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            pins.try_reserve(layer.path_rules.len()).map_err(|_| ())?;
+            for r in layer.path_rules.as_slice() {
+                pins.try_push(Arc::clone(&r._inode)).map_err(|_| ())?;
+            }
+            let new_pin_chain = if pins.is_empty() {
+                parent_pins
+            } else {
+                Some(
+                    Arc::try_new(LandlockPinNode {
+                        parent: parent_pins,
+                        _inodes: pins,
+                    })
+                    .map_err(|_| ())?,
+                )
+            };
+
+            let new_rules = layer.path_rules.as_slice();
+            let mut merged = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            merged
+                .try_reserve(parent_rules.len().saturating_add(new_rules.len()))
+                .map_err(|_| ())?;
+
+            let mut pi = 0usize;
+            let mut ni = 0usize;
+            while pi < parent_rules.len() || ni < new_rules.len() {
+                let p_key = parent_rules
+                    .get(pi)
+                    .map(|r| (r.dev, r.ino, r.generation, r.layer_idx));
+                let n_key = new_rules
+                    .get(ni)
+                    .map(|r| (r.dev, r.ino, r.generation, new_layer_idx));
+
+                match (p_key, n_key) {
+                    (Some(pk), Some(nk)) if pk < nk => {
+                        merged.try_push(parent_rules[pi]).map_err(|_| ())?;
+                        pi += 1;
+                    }
+                    (_, Some(nk)) => {
+                        let mut acc = 0u64;
+                        while ni < new_rules.len()
+                            && (
+                                new_rules[ni].dev,
+                                new_rules[ni].ino,
+                                new_rules[ni].generation,
+                            ) == (nk.0, nk.1, nk.2)
+                        {
+                            acc |= new_rules[ni].allowed_access;
+                            ni += 1;
+                        }
+                        merged
+                            .try_push(MergedLandlockFsRule {
+                                dev: nk.0,
+                                ino: nk.1,
+                                generation: nk.2,
+                                access: (acc & LANDLOCK_ACCESS_FS_SUPPORTED) as u16,
+                                layer_idx: new_layer_idx,
+                            })
+                            .map_err(|_| ())?;
+                    }
+                    (Some(_), None) => {
+                        merged.try_push(parent_rules[pi]).map_err(|_| ())?;
+                        pi += 1;
+                    }
+                    (None, None) => break,
+                }
+            }
+
+            (handled, (parent_count + 1) as u8, merged, new_pin_chain)
+        };
+
+        let parent_net = parent.as_ref().and_then(|p| p.net_layers.clone());
+        let net_layers = if layer.handled_access_net != 0 {
+            Some(
+                Arc::try_new(LandlockNetNode {
+                    parent: parent_net,
+                    handled_access_net: layer.handled_access_net,
+                    net_rules: layer.net_rules,
+                })
+                .map_err(|_| ())?,
+            )
+        } else {
+            parent_net
+        };
+
+        let tracks_fs = fs_layer_count > 0;
         if tracks_fs {
             ACTIVE_LANDLOCK_FS_DOMAINS
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
                 .map_err(|_| ())?;
         }
         match Arc::try_new(Self {
-            parent,
+            id,
             depth,
-            layer,
             tracks_fs,
+            fs_handled,
+            fs_layer_count,
+            merged_fs_rules,
+            net_layers,
+            _pin_chain: pin_chain,
         }) {
             Ok(dom) => Ok(dom),
             Err(_) => {
@@ -10228,38 +10427,25 @@ impl LandlockDomain {
     /// Returns `true` if any layer in this domain stack restricts filesystem access.
     #[inline]
     pub fn has_fs_restrictions(&self) -> bool {
-        let mut cur = Some(self);
-        while let Some(dom) = cur {
-            if dom.layer.handled_access_fs != 0 {
-                return true;
-            }
-            cur = dom.parent.as_deref();
-        }
-        false
+        self.fs_layer_count > 0
     }
 
-    /// Build a zero-allocation streaming evaluator across all active filesystem
-    /// layers in this domain stack (up to `LANDLOCK_MAX_LAYERS`).
+    /// Build a zero-allocation streaming evaluator over the merged sorted rule
+    /// table for all active filesystem layers in this domain stack.
+    #[inline]
     pub fn fs_evaluator(&self) -> LandlockFsEvaluator<'_> {
-        let mut layers: [Option<&LandlockLayer>; LANDLOCK_MAX_LAYERS] = [None; LANDLOCK_MAX_LAYERS];
-        let mut count = 0usize;
-        let mut cur = Some(self);
-        while let Some(dom) = cur {
-            if dom.layer.handled_access_fs != 0 && count < LANDLOCK_MAX_LAYERS {
-                layers[count] = Some(&dom.layer);
-                count += 1;
-            }
-            cur = dom.parent.as_deref();
-        }
         LandlockFsEvaluator {
-            layers,
+            handled: &self.fs_handled,
+            rules: self.merged_fs_rules.as_slice(),
             granted: [0u64; LANDLOCK_MAX_LAYERS],
-            count,
+            count: self.fs_layer_count as usize,
+            comparisons: 0,
         }
     }
 
     /// Check whether `required_access` is permitted by EVERY layer in this domain
-    /// stack along the resolved `(dev, ino, generation)` ancestor chain.
+    /// stack along the resolved `(dev, ino, generation)` ancestor chain, stopping
+    /// early as soon as all layers satisfy `required_access`.
     pub fn permits_fs_access(&self, required_access: u64, ancestors: &[(u64, u64, u64)]) -> bool {
         if required_access == 0 {
             return true;
@@ -10267,6 +10453,9 @@ impl LandlockDomain {
         let mut eval = self.fs_evaluator();
         for &(dev, ino, generation) in ancestors {
             eval.visit_ancestor(dev, ino, generation);
+            if eval.permits(required_access) {
+                return true;
+            }
         }
         eval.permits(required_access)
     }
@@ -10295,11 +10484,10 @@ impl LandlockDomain {
 
     /// Check whether TCP `port` access (`1 = BIND_TCP`, `2 = CONNECT_TCP`) is allowed by all layers.
     pub fn permits_net_port(&self, port: u16, access: u64) -> bool {
-        let mut cur = Some(self);
-        while let Some(dom) = cur {
-            if (dom.layer.handled_access_net & access) != 0 {
-                let allowed = dom
-                    .layer
+        let mut cur = self.net_layers.as_deref();
+        while let Some(node) = cur {
+            if (node.handled_access_net & access) != 0 {
+                let allowed = node
                     .net_rules
                     .as_slice()
                     .iter()
@@ -10308,7 +10496,7 @@ impl LandlockDomain {
                     return false;
                 }
             }
-            cur = dom.parent.as_deref();
+            cur = node.parent.as_deref();
         }
         true
     }
@@ -10316,24 +10504,49 @@ impl LandlockDomain {
 
 /// Zero-allocation streaming evaluator for stacked Landlock filesystem layers.
 pub struct LandlockFsEvaluator<'a> {
-    layers: [Option<&'a LandlockLayer>; LANDLOCK_MAX_LAYERS],
+    handled: &'a [u64; LANDLOCK_MAX_LAYERS],
+    rules: &'a [MergedLandlockFsRule],
     granted: [u64; LANDLOCK_MAX_LAYERS],
     count: usize,
+    comparisons: usize,
 }
 
 impl<'a> LandlockFsEvaluator<'a> {
-    /// Accumulate rights granted at ancestor `(dev, ino, generation)` across every active layer.
+    /// Accumulate rights granted at ancestor `(dev, ino, generation)` across
+    /// every active layer via a single `O(log R)` lower-bound binary search in
+    /// the domain's merged sorted rule table.
     #[inline]
     pub fn visit_ancestor(&mut self, dev: u64, ino: u64, generation: u64) {
-        for i in 0..self.count {
-            if let Some(layer) = self.layers[i] {
-                for rule in layer.path_rules.as_slice() {
-                    if rule.dev == dev && rule.ino == ino && rule.generation == generation {
-                        self.granted[i] |= rule.allowed_access;
-                    }
-                }
+        let key = (dev, ino, generation);
+        let mut lo = 0usize;
+        let mut hi = self.rules.len();
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            self.comparisons = self.comparisons.saturating_add(1);
+            let rule = &self.rules[mid];
+            if (rule.dev, rule.ino, rule.generation) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
+        while lo < self.rules.len() {
+            let rule = &self.rules[lo];
+            if (rule.dev, rule.ino, rule.generation) != key {
+                break;
+            }
+            let idx = rule.layer_idx as usize;
+            if idx < self.count {
+                self.granted[idx] |= rule.access as u64;
+            }
+            lo += 1;
+        }
+    }
+
+    /// Total binary-search rule comparisons performed by this evaluator.
+    #[inline]
+    pub fn rule_comparisons(&self) -> usize {
+        self.comparisons
     }
 
     /// Returns `true` iff every layer permits all bits in `required_access` that it handles.
@@ -10343,11 +10556,9 @@ impl<'a> LandlockFsEvaluator<'a> {
             return true;
         }
         for i in 0..self.count {
-            if let Some(layer) = self.layers[i] {
-                let scoped = required_access & layer.handled_access_fs;
-                if (self.granted[i] & scoped) != scoped {
-                    return false;
-                }
+            let scoped = required_access & self.handled[i];
+            if (self.granted[i] & scoped) != scoped {
+                return false;
             }
         }
         true
@@ -10363,32 +10574,96 @@ impl<'a> LandlockFsEvaluator<'a> {
     pub fn permits_reparent(src: &Self, dst: &Self, is_dir: bool) -> bool {
         let count = src.count.min(dst.count);
         for i in 0..count {
-            if let Some(layer) = src.layers[i] {
-                let handled = layer.handled_access_fs;
-                if handled == 0 {
-                    continue;
-                }
-                if (handled & LANDLOCK_ACCESS_FS_REFER) == 0 {
-                    return false;
-                }
-                if (src.granted[i] & LANDLOCK_ACCESS_FS_REFER) == 0
-                    || (dst.granted[i] & LANDLOCK_ACCESS_FS_REFER) == 0
-                {
-                    return false;
-                }
-                let scope = if is_dir {
-                    handled
-                } else {
-                    handled & !LANDLOCK_ACCESS_FS_DIR_ONLY
-                };
-                let widened = (dst.granted[i] & scope) & !(src.granted[i] & scope);
-                if widened != 0 {
-                    return false;
-                }
+            let handled = src.handled[i];
+            if handled == 0 {
+                continue;
+            }
+            if (handled & LANDLOCK_ACCESS_FS_REFER) == 0 {
+                return false;
+            }
+            if (src.granted[i] & LANDLOCK_ACCESS_FS_REFER) == 0
+                || (dst.granted[i] & LANDLOCK_ACCESS_FS_REFER) == 0
+            {
+                return false;
+            }
+            let scope = if is_dir {
+                handled
+            } else {
+                handled & !LANDLOCK_ACCESS_FS_DIR_ONLY
+            };
+            let widened = (dst.granted[i] & scope) & !(src.granted[i] & scope);
+            if widened != 0 {
+                return false;
             }
         }
         true
     }
+}
+
+#[cfg(test)]
+#[test]
+fn landlock_merged_sorted_table_bounds_comparisons_to_depth_times_log_rules() {
+    mm::publish_heap_budgets();
+    let pin: Arc<dyn core::any::Any + Send + Sync> = Arc::new(0u8);
+    let target_ino = 9_999_999u64;
+    // Stack all 16 layers with 64 rules/layer (1,024 merged rules total) so peak
+    // CoreProcess heap usage stays ~83 KiB (well below the 512 KiB shared hosted
+    // budget under parallel test execution) while still giving a ~100x gap between
+    // O(depth * log(rules)) binary search and O(depth * layers * rules) scans.
+    const RULES_PER_LAYER: usize = 64;
+
+    let dom = crate::retry_hosted_contention(|| {
+        let mut domain: Option<Arc<LandlockDomain>> = None;
+        for layer_idx in 0..LANDLOCK_MAX_LAYERS {
+            let mut path_rules = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            path_rules.try_reserve(RULES_PER_LAYER).ok()?;
+            path_rules
+                .try_push(LandlockPathRule::new(
+                    1,
+                    target_ino,
+                    1,
+                    LANDLOCK_ACCESS_FS_READ_FILE,
+                    Arc::clone(&pin),
+                ))
+                .ok()?;
+            for rule_idx in 1..RULES_PER_LAYER {
+                let ino = ((layer_idx as u64) << 16) + (rule_idx as u64);
+                path_rules
+                    .try_push(LandlockPathRule::new(
+                        1,
+                        ino,
+                        1,
+                        LANDLOCK_ACCESS_FS_READ_FILE,
+                        Arc::clone(&pin),
+                    ))
+                    .ok()?;
+            }
+            let layer = LandlockLayer {
+                handled_access_fs: LANDLOCK_ACCESS_FS_READ_FILE,
+                handled_access_net: 0,
+                path_rules,
+                net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            };
+            domain = Some(LandlockDomain::try_new(domain, (layer_idx + 1) as u8, layer).ok()?);
+        }
+        domain
+    });
+
+    let mut eval = dom.fs_evaluator();
+    // Depth-512 walk: 511 non-matching descendants, then the matching ancestor.
+    for d in 0..511u64 {
+        eval.visit_ancestor(1, 5_000_000 + d, 1);
+        assert!(!eval.permits(LANDLOCK_ACCESS_FS_READ_FILE));
+    }
+    eval.visit_ancestor(1, target_ino, 1);
+    assert!(eval.permits(LANDLOCK_ACCESS_FS_READ_FILE));
+    // Binary search over 1,024 merged rules takes <= 11 comparisons per ancestor
+    // (<= 6,144 total vs 524,288 for an O(layers * rules) linear scan).
+    assert!(
+        eval.rule_comparisons() <= 512 * 12,
+        "expected O(depth * log(rules)) comparisons, got {}",
+        eval.rule_comparisons()
+    );
 }
 
 pub struct LandlockRulesetState {
@@ -11833,13 +12108,28 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
         let Some(ref st) = *g else {
             continue;
         };
-        if !st.enabled.load(Ordering::Acquire) {
+        // Snapshot `(hw_pmu_state, enabled, sample_period)` atomically via
+        // `sample_cfg_seq` so concurrent `enable()`/`disable()`/`IOC_PERIOD`
+        // transitions can never produce a torn or spurious timer sample.
+        let seq1 = st.sample_cfg_seq.load(Ordering::Acquire);
+        if (seq1 & 1) != 0 {
             continue;
         }
-        if matches!(
-            st.ev_type,
-            PERF_TYPE_TRACEPOINT | PERF_TYPE_KPROBE | PERF_TYPE_UPROBE
-        ) || st.hw_pmu_cpu.load(Ordering::Acquire) >= 0
+        let hw_raw = st.hw_pmu_state.load(Ordering::Acquire);
+        let enabled = st.enabled.load(Ordering::Acquire);
+        let period = st.sample_period.load(Ordering::Acquire);
+        core::sync::atomic::fence(Ordering::Acquire);
+        if st.sample_cfg_seq.load(Ordering::Acquire) != seq1 {
+            continue;
+        }
+        if !enabled
+            || matches!(
+                st.ev_type,
+                PERF_TYPE_TRACEPOINT | PERF_TYPE_KPROBE | PERF_TYPE_UPROBE
+            )
+            || hw_raw == HW_PMU_STATE_TRANSITIONING
+            || decode_hw_pmu_state(hw_raw).is_some_and(|(armed_cpu, _)| armed_cpu == cpu)
+            || period == 0
         {
             continue;
         }
@@ -11852,10 +12142,6 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
             }
         }
         if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
-            continue;
-        }
-        let period = st.sample_period.load(Ordering::Acquire);
-        if period == 0 {
             continue;
         }
         let tick_stride = (period / 100_000).clamp(1, 100);
@@ -11913,7 +12199,23 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
         let Some(ref st) = *g else {
             continue;
         };
-        if !st.enabled.load(Ordering::Acquire) || st.ev_type != PERF_TYPE_HARDWARE {
+        let seq1 = st.sample_cfg_seq.load(Ordering::Acquire);
+        if (seq1 & 1) != 0 {
+            continue;
+        }
+        let enabled = st.enabled.load(Ordering::Acquire);
+        let hw_raw = st.hw_pmu_state.load(Ordering::Acquire);
+        core::sync::atomic::fence(Ordering::Acquire);
+        if st.sample_cfg_seq.load(Ordering::Acquire) != seq1 {
+            continue;
+        }
+        if !enabled || st.ev_type != PERF_TYPE_HARDWARE {
+            continue;
+        }
+        let Some((armed_cpu, period)) = decode_hw_pmu_state(hw_raw) else {
+            continue;
+        };
+        if armed_cpu != cpu {
             continue;
         }
         if (is_user_ip && st.exclude_user) || (!is_user_ip && st.exclude_kernel) {
@@ -11927,7 +12229,7 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
         if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
             continue;
         }
-        let period = st.sample_period.load(Ordering::Acquire).max(1);
+        let period = period.max(1);
         let mut emit_sample = true;
         if let Some(bpf_guard) = st.attached_bpf.try_lock() {
             if let Some(ref prog) = *bpf_guard {
@@ -12106,6 +12408,31 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
     }
 }
 
+/// Bounds mirroring `arch::pmu::{PMC0_MIN_PERIOD, PMC0_MAX_PERIOD}` so the
+/// hardware sampling period published in `hw_pmu_state` matches the value
+/// programmed into `IA32_PMC0`.
+const HW_PMU_MIN_PERIOD: u64 = 10_000;
+const HW_PMU_MAX_PERIOD: u64 = 0x7FFF_FFFF;
+/// Sentinel stored in `hw_pmu_state` while `PERF_EVENT_IOC_PERIOD` disarms and
+/// re-arms PMC0 so neither timer IRQs nor overflow IRQs emit a torn sample.
+const HW_PMU_STATE_TRANSITIONING: u64 = u64::MAX;
+
+#[inline]
+fn encode_hw_pmu_state(cpu: usize, period: u64) -> u64 {
+    let clamped = period.clamp(HW_PMU_MIN_PERIOD, HW_PMU_MAX_PERIOD);
+    (((cpu as u64) + 1) << 32) | (clamped & 0xFFFF_FFFF)
+}
+
+#[inline]
+fn decode_hw_pmu_state(raw: u64) -> Option<(u32, u64)> {
+    if raw == 0 || raw == HW_PMU_STATE_TRANSITIONING {
+        return None;
+    }
+    let cpu = ((raw >> 32) - 1) as u32;
+    let period = raw & 0xFFFF_FFFF;
+    Some((cpu, period))
+}
+
 pub struct PerfEventState {
     pub id: u64,
     pub ev_type: u32,
@@ -12120,8 +12447,21 @@ pub struct PerfEventState {
     pub sample_ticks: AtomicU64,
     pub enabled: AtomicBool,
     pub registered: AtomicBool,
-    /// Hardware PMU arm state: `-1` = disarmed, `-2` = arming in progress, `>= 0` = armed CPU ID.
-    pub hw_pmu_cpu: AtomicI32,
+    /// Packed hardware PMU arm state (`0` = disarmed; otherwise
+    /// `((cpu + 1) << 32) | clamped_period`), read atomically in hard-IRQ context.
+    pub hw_pmu_state: AtomicU64,
+    /// Process-context lock serializing counter accounting (`enable`, `disable`,
+    /// `reset`, `current_value`) with state transitions. Strictly ordered above
+    /// `Process` locks (for `sample_task_clock_ns`) and `pmu_ctl_lock`, and never
+    /// acquired from `Drop` or hard-IRQ context.
+    pub acct_lock: spin::Mutex<()>,
+    /// Leaf process-context lock serializing PMU arm/disarm, enable/disable, and
+    /// `IOC_PERIOD` transitions (never acquired from hard-IRQ context, and never
+    /// nested above a `Process` lock).
+    pub pmu_ctl_lock: spin::Mutex<()>,
+    /// Even/odd seqlock sequence bumped around `(enabled, sample_period, hw_pmu_state)`
+    /// mutations under `pmu_ctl_lock` so IRQ readers observe a consistent tuple.
+    pub sample_cfg_seq: AtomicU64,
     pub base_ns: AtomicU64,
     pub accumulated_ns: AtomicU64,
     pub base_task_ns: AtomicU64,
@@ -12151,11 +12491,11 @@ impl Drop for PerfEventFdOwner {
         if self.state.registered.swap(false, Ordering::AcqRel) {
             unregister_active_perf_sampler(self.state.id);
         }
-        let armed_cpu = self.state.hw_pmu_cpu.swap(-1, Ordering::AcqRel);
-        if armed_cpu >= 0 {
-            if let Some(cb) = PMU_HW_CALLBACKS.get() {
-                (cb.disarm)(armed_cpu as usize);
-            }
+        {
+            let _ctl = self.state.pmu_ctl_lock.lock();
+            self.state.with_cfg_seq_locked(|| {
+                self.state.disarm_hw_pmu_locked();
+            });
         }
         let probe_slot = self.state.probe_slot_id.swap(0, Ordering::AcqRel);
         if probe_slot != 0 {
@@ -12237,6 +12577,7 @@ impl PerfEventState {
     }
 
     fn current_value(&self) -> (u64, u64) {
+        let _acct = self.acct_lock.lock();
         let now = crate::time::monotonic_ns();
         let enabled_ns = if self.enabled.load(Ordering::Acquire) {
             self.accumulated_ns
@@ -12294,19 +12635,110 @@ impl PerfEventState {
         (value, enabled_ns)
     }
 
+    #[inline]
+    fn with_cfg_seq_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        // lint-fetch-add: allow (wrapping seqlock sequence counter)
+        self.sample_cfg_seq.fetch_add(1, Ordering::AcqRel);
+        let res = f();
+        // lint-fetch-add: allow (wrapping seqlock sequence counter)
+        self.sample_cfg_seq.fetch_add(1, Ordering::AcqRel);
+        res
+    }
+
+    fn disarm_hw_pmu_locked(&self) {
+        let prev = self.hw_pmu_state.swap(0, Ordering::AcqRel);
+        if let Some((armed_cpu, _)) = decode_hw_pmu_state(prev) {
+            if let Some(cb) = PMU_HW_CALLBACKS.get() {
+                (cb.disarm)(armed_cpu as usize);
+            }
+        }
+    }
+
+    fn arm_hw_pmu_if_needed_locked(&self) {
+        let cur = self.hw_pmu_state.load(Ordering::Acquire);
+        if self.ev_type != PERF_TYPE_HARDWARE
+            || !self.registered.load(Ordering::Acquire)
+            || !self.enabled.load(Ordering::Acquire)
+            || decode_hw_pmu_state(cur).is_some()
+        {
+            if cur == HW_PMU_STATE_TRANSITIONING {
+                self.hw_pmu_state.store(0, Ordering::Release);
+            }
+            return;
+        }
+        if self.target_cpu >= 0 && self.target_cpu as usize != cpu_local::current_cpu_id() {
+            if cur == HW_PMU_STATE_TRANSITIONING {
+                self.hw_pmu_state.store(0, Ordering::Release);
+            }
+            return;
+        }
+        let period = self.sample_period.load(Ordering::Acquire);
+        if period == 0 {
+            if cur == HW_PMU_STATE_TRANSITIONING {
+                self.hw_pmu_state.store(0, Ordering::Release);
+            }
+            return;
+        }
+        let armed_cpu = PMU_HW_CALLBACKS
+            .get()
+            .and_then(|cb| (cb.arm)(self.config, period, self.exclude_user, self.exclude_kernel));
+        if let Some(cpu) = armed_cpu {
+            if self.target_cpu >= 0 && self.target_cpu != cpu as i32 {
+                if let Some(cb) = PMU_HW_CALLBACKS.get() {
+                    (cb.disarm)(cpu);
+                }
+                if cur == HW_PMU_STATE_TRANSITIONING {
+                    self.hw_pmu_state.store(0, Ordering::Release);
+                }
+                return;
+            }
+            self.hw_pmu_state
+                .store(encode_hw_pmu_state(cpu, period), Ordering::Release);
+        } else if cur == HW_PMU_STATE_TRANSITIONING {
+            self.hw_pmu_state.store(0, Ordering::Release);
+        }
+    }
+
     fn enable(&self) {
-        if !self.enabled.swap(true, Ordering::AcqRel) {
-            self.base_ns
-                .store(crate::time::monotonic_ns(), Ordering::Release);
-            self.base_task_ns
-                .store(self.sample_task_clock_ns(), Ordering::Release);
-            self.base_raw_counter
-                .store(self.sample_raw_counter(), Ordering::Release);
+        let _acct = self.acct_lock.lock();
+        if !self.enabled.load(Ordering::Acquire) {
+            // Sample process-backed clocks BEFORE acquiring the leaf `pmu_ctl_lock`
+            // so `pmu_ctl_lock` never nests above a target `Process` lock, while
+            // holding `acct_lock` so concurrent enable/disable/reset/read cannot race.
+            let now_ns = crate::time::monotonic_ns();
+            let task_ns = self.sample_task_clock_ns();
+            let raw_ctr = self.sample_raw_counter();
+            self.base_ns.store(now_ns, Ordering::Release);
+            self.base_task_ns.store(task_ns, Ordering::Release);
+            self.base_raw_counter.store(raw_ctr, Ordering::Release);
+            let _ctl = self.pmu_ctl_lock.lock();
+            self.with_cfg_seq_locked(|| {
+                self.enabled.store(true, Ordering::Release);
+                if self.ev_type == PERF_TYPE_HARDWARE {
+                    self.arm_hw_pmu_if_needed_locked();
+                }
+            });
+        } else if self.ev_type == PERF_TYPE_HARDWARE {
+            let _ctl = self.pmu_ctl_lock.lock();
+            self.with_cfg_seq_locked(|| {
+                self.arm_hw_pmu_if_needed_locked();
+            });
         }
     }
 
     fn disable(&self) {
-        if self.enabled.swap(false, Ordering::AcqRel) {
+        let _acct = self.acct_lock.lock();
+        let was_enabled = {
+            let _ctl = self.pmu_ctl_lock.lock();
+            self.with_cfg_seq_locked(|| {
+                let prev = self.enabled.swap(false, Ordering::AcqRel);
+                if self.ev_type == PERF_TYPE_HARDWARE {
+                    self.disarm_hw_pmu_locked();
+                }
+                prev
+            })
+        };
+        if was_enabled {
             let delta =
                 crate::time::monotonic_ns().saturating_sub(self.base_ns.load(Ordering::Acquire));
             self.accumulated_ns.fetch_add(delta, Ordering::AcqRel);
@@ -12463,6 +12895,7 @@ impl PerfEventState {
     }
 
     fn reset(&self) {
+        let _acct = self.acct_lock.lock();
         self.accumulated_ns.store(0, Ordering::Release);
         self.base_ns
             .store(crate::time::monotonic_ns(), Ordering::Release);
@@ -12489,31 +12922,16 @@ pub(super) fn extract_perf_event_for_mmap(
 }
 
 /// Arm hardware PMU overflow sampling on a `PERF_TYPE_HARDWARE` event if a
-/// positive sample period is configured and no CPU counter is armed yet.
+/// positive sample period is configured, the event is enabled, and no CPU
+/// counter is armed yet.
 fn arm_hw_pmu_if_needed(state: &Arc<PerfEventState>) {
     if state.ev_type != PERF_TYPE_HARDWARE {
         return;
     }
-    let period = state.sample_period.load(Ordering::Acquire);
-    if period > 0
-        && state
-            .hw_pmu_cpu
-            .compare_exchange(-1, -2, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    {
-        let armed_cpu = PMU_HW_CALLBACKS.get().and_then(|cb| {
-            (cb.arm)(
-                state.config,
-                period,
-                state.exclude_user,
-                state.exclude_kernel,
-            )
-        });
-        match armed_cpu {
-            Some(cpu) => state.hw_pmu_cpu.store(cpu as i32, Ordering::Release),
-            None => state.hw_pmu_cpu.store(-1, Ordering::Release),
-        }
-    }
+    let _ctl = state.pmu_ctl_lock.lock();
+    state.with_cfg_seq_locked(|| {
+        state.arm_hw_pmu_if_needed_locked();
+    });
 }
 
 /// Initialize (or re-attach to) a `perf_event` shared mmap ring strictly outside `Process` lock.
@@ -13105,7 +13523,10 @@ pub(super) fn sys_perf_event_open(
         sample_ticks: AtomicU64::new(0),
         enabled: AtomicBool::new(!disabled),
         registered: AtomicBool::new(false),
-        hw_pmu_cpu: AtomicI32::new(-1),
+        hw_pmu_state: AtomicU64::new(0),
+        acct_lock: spin::Mutex::new(()),
+        pmu_ctl_lock: spin::Mutex::new(()),
+        sample_cfg_seq: AtomicU64::new(0),
         base_ns: AtomicU64::new(crate::time::monotonic_ns()),
         accumulated_ns: AtomicU64::new(0),
         base_task_ns: AtomicU64::new(init_task_ns),
@@ -13246,7 +13667,38 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                     if new_period == 0 {
                         return Some(Err(SyscallError::EINVAL));
                     }
-                    st.sample_period.store(new_period, Ordering::Release);
+                    let _ctl = st.pmu_ctl_lock.lock();
+                    st.with_cfg_seq_locked(|| {
+                        if st.ev_type == PERF_TYPE_HARDWARE {
+                            let new_clamped =
+                                new_period.clamp(HW_PMU_MIN_PERIOD, HW_PMU_MAX_PERIOD);
+                            let cur_armed =
+                                decode_hw_pmu_state(st.hw_pmu_state.load(Ordering::Acquire));
+                            if cur_armed
+                                .is_some_and(|(_, armed_period)| armed_period == new_clamped)
+                            {
+                                // Effective hardware reload period is unchanged: keep the
+                                // existing PMC0 arming intact (even if invoked on another CPU).
+                                st.sample_period.store(new_period, Ordering::Release);
+                            } else {
+                                // Hold `HW_PMU_STATE_TRANSITIONING` across disarm -> period
+                                // store -> re-arm so timer IRQs cannot emit a spurious fallback
+                                // sample in the middle of a hardware period update.
+                                let prev = st
+                                    .hw_pmu_state
+                                    .swap(HW_PMU_STATE_TRANSITIONING, Ordering::AcqRel);
+                                if let Some((armed_cpu, _)) = decode_hw_pmu_state(prev) {
+                                    if let Some(cb) = PMU_HW_CALLBACKS.get() {
+                                        (cb.disarm)(armed_cpu as usize);
+                                    }
+                                }
+                                st.sample_period.store(new_period, Ordering::Release);
+                                st.arm_hw_pmu_if_needed_locked();
+                            }
+                        } else {
+                            st.sample_period.store(new_period, Ordering::Release);
+                        }
+                    });
                     Ok(0)
                 }
                 PERF_EVENT_IOC_SET_BPF => {
@@ -14747,20 +15199,93 @@ fn bpf_seq_inc(s: u32) -> u32 {
     }
 }
 
-/// Fast FNV-1a + SplitMix64 finalizer for O(1) eBPF hash-map indexing.
+/// Generate an independent 128-bit per-map SipHash key from the kernel CSPRNG
+/// (with a monotonic counter mixed in so back-to-back maps never collide even
+/// under early-boot or hosted test clocks).
+fn next_bpf_hash_seed() -> [u64; 2] {
+    static SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+    // lint-fetch-add: allow (monotonic u64 per-map SipHash seed salt)
+    let seq = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut raw = [0u8; 16];
+    let (mut k0, mut k1) = if security::fill_random(&mut raw).is_ok() {
+        (
+            u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]),
+            u64::from_le_bytes([
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+            ]),
+        )
+    } else {
+        let now = crate::time::monotonic_ns();
+        let addr_ent = (&raw as *const [u8; 16] as usize) as u64;
+        (
+            now.wrapping_add(0x9e37_79b9_7f4a_7c15),
+            addr_ent ^ 0xbf58_476d_1ce4_e5b9,
+        )
+    };
+    let mix = |mut x: u64| -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    k0 ^= mix(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    k1 ^= mix(seq.wrapping_mul(0x94d0_49bb_1331_11eb) ^ 0x517c_c1b7_2722_0a95);
+    [k0, k1]
+}
+
+/// Keyed SipHash-1-3 PRF for DoS-resistant O(1) eBPF hash-map indexing (`#441`).
 #[inline]
-fn bpf_hash_key(key: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in key {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+fn bpf_hash_key(seed: [u64; 2], key: &[u8]) -> u64 {
+    #[inline(always)]
+    fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+        *v0 = v0.wrapping_add(*v1);
+        *v1 = v1.rotate_left(13);
+        *v1 ^= *v0;
+        *v0 = v0.rotate_left(32);
+        *v2 = v2.wrapping_add(*v3);
+        *v3 = v3.rotate_left(16);
+        *v3 ^= *v2;
+        *v0 = v0.wrapping_add(*v3);
+        *v3 = v3.rotate_left(21);
+        *v3 ^= *v0;
+        *v2 = v2.wrapping_add(*v1);
+        *v1 = v1.rotate_left(17);
+        *v1 ^= *v2;
+        *v2 = v2.rotate_left(32);
     }
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    h ^= h >> 33;
-    h
+
+    let (k0, k1) = (seed[0], seed[1]);
+    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
+    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
+
+    let mut chunks = key.chunks_exact(8);
+    for chunk in &mut chunks {
+        let m = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        v3 ^= m;
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m;
+    }
+
+    let rem = chunks.remainder();
+    let mut b = ((key.len() & 0xff) as u64) << 56;
+    for (i, &byte) in rem.iter().enumerate() {
+        b |= u64::from(byte) << (i * 8);
+    }
+    v3 ^= b;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= b;
+
+    v2 ^= 0xff;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+
+    v0 ^ v1 ^ v2 ^ v3
 }
 
 #[derive(Debug)]
@@ -14797,6 +15322,7 @@ impl BpfMapEntry {
 pub struct BpfMapEntries {
     pub items: mm::AdmittedVec<BpfMapEntry>,
     pub hash_index: mm::AdmittedVec<u32>,
+    pub hash_seed: [u64; 2],
     pub seq_index: mm::AdmittedVec<u32>,
     pub lru_head: u32,
     pub lru_tail: u32,
@@ -14813,6 +15339,7 @@ impl BpfMapEntries {
         Self {
             items: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             hash_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            hash_seed: next_bpf_hash_seed(),
             seq_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             lru_head: BPF_HASH_EMPTY,
             lru_tail: BPF_HASH_EMPTY,
@@ -14829,6 +15356,7 @@ impl BpfMapEntries {
         Self {
             items,
             hash_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            hash_seed: next_bpf_hash_seed(),
             seq_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             lru_head: BPF_HASH_EMPTY,
             lru_tail: BPF_HASH_EMPTY,
@@ -14839,6 +15367,11 @@ impl BpfMapEntries {
             batch_hints: [BPF_HASH_EMPTY; BPF_BATCH_HINT_SLOTS],
             batch_hint_cursor: 0,
         }
+    }
+
+    #[inline]
+    fn hash_key(&self, key: &[u8]) -> u64 {
+        bpf_hash_key(self.hash_seed, key)
     }
 
     #[inline]
@@ -14901,7 +15434,7 @@ impl BpfMapEntries {
             return None;
         }
         let mask = m - 1;
-        let mut slot = (bpf_hash_key(key) as usize) & mask;
+        let mut slot = (self.hash_key(key) as usize) & mask;
         let mut steps = 0usize;
         while steps < m {
             let idx = self.hash_index.as_slice()[slot];
@@ -14947,7 +15480,7 @@ impl BpfMapEntries {
             return;
         }
         let mask = m - 1;
-        let mut slot = (bpf_hash_key(self.items.as_slice()[pos].key.as_slice()) as usize) & mask;
+        let mut slot = (self.hash_key(self.items.as_slice()[pos].key.as_slice()) as usize) & mask;
         let mut steps = 0usize;
         while steps < m {
             if self.hash_index.as_slice()[slot] == BPF_HASH_EMPTY {
@@ -14995,7 +15528,7 @@ impl BpfMapEntries {
                 self.hash_index.as_mut_slice()[hole] = BPF_HASH_EMPTY;
                 break;
             }
-            let ideal = (bpf_hash_key(self.items.as_slice()[entry_idx as usize].key.as_slice())
+            let ideal = (self.hash_key(self.items.as_slice()[entry_idx as usize].key.as_slice())
                 as usize)
                 & mask;
             let dist_hole = hole.wrapping_sub(ideal) & mask;
@@ -15376,7 +15909,7 @@ impl BpfMapEntries {
         let (pos_hash, pos_seq, pos_next) = {
             let entry = &self.items.as_slice()[pos];
             (
-                bpf_hash_key(entry.key.as_slice()),
+                self.hash_key(entry.key.as_slice()),
                 entry.seq,
                 entry.iter_next,
             )
@@ -15395,7 +15928,7 @@ impl BpfMapEntries {
         if pos != last {
             let (last_hash, last_seq) = {
                 let entry = &self.items.as_slice()[last];
-                (bpf_hash_key(entry.key.as_slice()), entry.seq)
+                (self.hash_key(entry.key.as_slice()), entry.seq)
             };
             self.hash_update_pos(last_hash, last, pos);
             self.seq_update_pos(last_seq, last, pos);
@@ -15937,7 +16470,11 @@ impl BpfMapState {
                             let new_seq = entries.alloc_seq();
                             let (old_hash, old_seq, old_next) = {
                                 let slot = &entries.items.as_slice()[evict_pos];
-                                (bpf_hash_key(slot.key.as_slice()), slot.seq, slot.iter_next)
+                                (
+                                    entries.hash_key(slot.key.as_slice()),
+                                    slot.seq,
+                                    slot.iter_next,
+                                )
                             };
                             entries.hash_remove_pos(old_hash, evict_pos);
                             entries.seq_remove_pos(old_seq, evict_pos);
@@ -16083,6 +16620,42 @@ impl BpfMapState {
                 prepared_seq_index = Some(seq_vec);
             }
         }
+    }
+
+    /// Stores the 8-byte words of `val` that differ from `orig` in an existing
+    /// entry. Single bytes would mix two integers: 254 + 2 and 254 + 1 at the same
+    /// time would give 511.
+    fn merge_value(
+        &self,
+        entries: &mut BpfMapEntries,
+        key: &[u8],
+        cpu_id: u32,
+        orig: &[u8],
+        val: &[u8],
+    ) -> Result<(), SyscallError> {
+        let vsz = self.value_size as usize;
+        if key.len() != self.key_size as usize
+            || val.len() != vsz
+            || orig.len() != vsz
+            || !(self.is_array_like() || self.is_hash_family())
+        {
+            return Err(SyscallError::EINVAL);
+        }
+        let pos = entries
+            .find_pos(self.is_array_like(), self.is_hash_family(), key)
+            .ok_or(SyscallError::ENOENT)?;
+        let off = if self.is_percpu() {
+            cpu_id as usize % self.num_cpus.max(1) as usize * bpf_percpu_stride(self.value_size)
+        } else {
+            0
+        };
+        let stored = &mut entries.items.as_mut_slice()[pos].val.as_mut_slice()[off..off + vsz];
+        for ((to, new), old) in stored.chunks_mut(8).zip(val.chunks(8)).zip(orig.chunks(8)) {
+            if new != old {
+                to.copy_from_slice(new);
+            }
+        }
+        Ok(())
     }
 
     /// Update ONLY `cpu_id`'s slice inside a `PERCPU_HASH` or `PERCPU_ARRAY` map entry
@@ -16473,6 +17046,20 @@ impl crate::ebpf::BpfMapRuntime for RestrictedBpfMapRuntime {
             return SyscallError::EPERM as i64;
         }
         self.inner.delete_key_irq(key)
+    }
+
+    fn write_back(&self, key: &[u8], cpu_id: u32, orig: &[u8], val: &[u8]) -> i64 {
+        if !self.can_write {
+            return SyscallError::EPERM as i64;
+        }
+        self.inner.write_back(key, cpu_id, orig, val)
+    }
+
+    fn write_back_irq(&self, key: &[u8], cpu_id: u32, orig: &[u8], val: &[u8]) -> i64 {
+        if !self.can_write {
+            return SyscallError::EPERM as i64;
+        }
+        self.inner.write_back_irq(key, cpu_id, orig, val)
     }
 
     fn ringbuf_output_irq(&self, data: &[u8], flags: u64) -> i64 {
@@ -17000,6 +17587,23 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
     fn delete_key_irq(&self, _key: &[u8]) -> i64 {
         // Deleting a hash entry frees `AdmittedVec` via GlobalAlloc; refuse inside `#BP`/IRQ.
         SyscallError::EAGAIN as i64
+    }
+
+    fn write_back(&self, key: &[u8], cpu_id: u32, orig: &[u8], val: &[u8]) -> i64 {
+        match self.merge_value(&mut self.entries.lock(), key, cpu_id, orig, val) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        }
+    }
+
+    fn write_back_irq(&self, key: &[u8], cpu_id: u32, orig: &[u8], val: &[u8]) -> i64 {
+        let Some(mut entries) = self.entries.try_lock() else {
+            return SyscallError::EAGAIN as i64;
+        };
+        match self.merge_value(&mut entries, key, cpu_id, orig, val) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        }
     }
 
     fn ringbuf_output_irq(&self, data: &[u8], flags: u64) -> i64 {
@@ -20756,6 +21360,7 @@ mod uring_wave4_tests {
             entries: spin::Mutex::new(BpfMapEntries {
                 items: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
                 hash_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                hash_seed: next_bpf_hash_seed(),
                 seq_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
                 lru_head: BPF_HASH_EMPTY,
                 lru_tail: BPF_HASH_EMPTY,
@@ -21185,7 +21790,10 @@ mod uring_wave4_tests {
                     sample_ticks: AtomicU64::new(0),
                     enabled: AtomicBool::new(false),
                     registered: AtomicBool::new(false),
-                    hw_pmu_cpu: AtomicI32::new(-1),
+                    hw_pmu_state: AtomicU64::new(0),
+                    acct_lock: spin::Mutex::new(()),
+                    pmu_ctl_lock: spin::Mutex::new(()),
+                    sample_cfg_seq: AtomicU64::new(0),
                     base_ns: AtomicU64::new(0),
                     accumulated_ns: AtomicU64::new(0),
                     base_task_ns: AtomicU64::new(0),
@@ -21228,6 +21836,168 @@ mod uring_wave4_tests {
             child.resolve_group_leader().expect("leader resolved").id,
             501
         );
+    }
+
+    /// An empty map for `write_back_value`s.
+    fn write_back_map(map_type: u32) -> Arc<BpfMapState> {
+        Arc::try_new(BpfMapState {
+            id: 9120,
+            map_type,
+            key_size: 4,
+            value_size: 20,
+            max_entries: 4,
+            map_flags: 0,
+            name: [0u8; 16],
+            num_cpus: 2,
+            uref: AtomicUsize::new(0),
+            owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: spin::Once::new(),
+            ringbuf_bytes: AtomicU64::new(0),
+        })
+        .expect("map")
+    }
+
+    /// Two 8-byte words and a shorter rest.
+    fn write_back_value(a: u64, b: u64, c: u32) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        out[..8].copy_from_slice(&a.to_ne_bytes());
+        out[8..16].copy_from_slice(&b.to_ne_bytes());
+        out[16..].copy_from_slice(&c.to_ne_bytes());
+        out
+    }
+
+    const WRITE_BACK_MAP_TYPES: [u32; 5] = [
+        BPF_MAP_TYPE_HASH,
+        BPF_MAP_TYPE_LRU_HASH,
+        BPF_MAP_TYPE_PERCPU_HASH,
+        BPF_MAP_TYPE_ARRAY,
+        BPF_MAP_TYPE_PERCPU_ARRAY,
+    ];
+
+    #[test]
+    fn bpf_write_back_stores_only_changed_words() {
+        use crate::ebpf::BpfMapRuntime;
+        mm::publish_heap_budgets();
+        let value = write_back_value;
+        let key = 1u32.to_ne_bytes();
+        for map_type in WRITE_BACK_MAP_TYPES {
+            for irq in [false, true] {
+                let case = (map_type, irq);
+                let map = write_back_map(map_type);
+                let get = |cpu| {
+                    let mut out = [0u8; 20];
+                    map.lookup_copy_cpu(&key, cpu, &mut out).then_some(out)
+                };
+                let write_back = |orig: &[u8], val: &[u8]| {
+                    if irq {
+                        map.write_back_irq(&key, 1, orig, val)
+                    } else {
+                        map.write_back(&key, 1, orig, val)
+                    }
+                };
+                let before = get(1);
+                assert_eq!(
+                    write_back(&value(0, 0, 0), &value(1, 0, 0)),
+                    SyscallError::ENOENT as i64
+                );
+                assert_eq!(get(1), before, "{case:?}");
+
+                // A counter at 254: this program adds 1 and another one adds 2.
+                // The result must be one of the two sums, not a mix of their bytes.
+                assert_eq!(map.update_copy_cpu(&key, 0, &value(3, 4, 5), BPF_ANY), 0);
+                assert_eq!(map.update_copy_cpu(&key, 1, &value(256, 7, 9), BPF_ANY), 0);
+                assert_eq!(write_back(&value(254, 1, 2), &value(255, 1, 2)), 0);
+                assert_eq!(get(1), Some(value(255, 7, 9)), "{case:?}");
+                assert_eq!(write_back(&value(254, 1, 2), &value(254, 1, 3)), 0);
+                assert_eq!(get(1), Some(value(255, 7, 3)), "{case:?}");
+                if map.is_percpu() {
+                    assert_eq!(get(0), Some(value(3, 4, 5)), "{case:?}");
+                }
+                assert_eq!(write_back(b"abc", b"xbc"), SyscallError::EINVAL as i64);
+
+                // Someone else holds the lock: an interrupt must not wait.
+                if irq {
+                    let held = map.entries.lock();
+                    assert_eq!(
+                        write_back(&value(255, 7, 3), &value(0, 7, 3)),
+                        SyscallError::EAGAIN as i64
+                    );
+                    drop(held);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bpf_program_writes_reach_real_maps() {
+        use crate::ebpf::{BpfExecEnv, BpfIrqScratch, BpfMapMeta, BpfMapRuntime};
+        mm::publish_heap_budgets();
+        fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+            let mut b = [0u8; 8];
+            b[0] = code;
+            b[1] = (dst & 0x0f) | ((src & 0x0f) << 4);
+            b[2..4].copy_from_slice(&off.to_le_bytes());
+            b[4..8].copy_from_slice(&imm.to_le_bytes());
+            b
+        }
+        let prog = [
+            insn(0x62, 10, 0, -4, 1), // *(u32*)(r10 - 4) = 1 (key)
+            insn(0x18, 1, 1, 0, 3),   // r1 = map_fd (pseudo map)
+            insn(0x00, 0, 0, 0, 0),
+            insn(0xbf, 2, 10, 0, 0), // r2 = r10
+            insn(0x07, 2, 0, 0, -4), // r2 -= 4
+            insn(0x85, 0, 0, 0, 1),  // call bpf_map_lookup_elem
+            insn(0x55, 0, 0, 2, 0),  // if r0 != 0 goto +2
+            insn(0xb7, 0, 0, 0, 0),  // return 0
+            insn(0x95, 0, 0, 0, 0),
+            insn(0x79, 1, 0, 0, 0), // r1 = *(u64*)(r0 + 0)
+            insn(0x07, 1, 0, 0, 1), // r1 += 1
+            insn(0x7b, 0, 1, 0, 0), // *(u64*)(r0 + 0) = r1
+            insn(0xb7, 0, 0, 0, 1), // return 1
+            insn(0x95, 0, 0, 0, 0),
+        ];
+        let key = 1u32.to_ne_bytes();
+        for map_type in WRITE_BACK_MAP_TYPES {
+            let meta = |_| {
+                Ok(BpfMapMeta {
+                    map_idx: 0,
+                    map_type,
+                    key_size: 4,
+                    value_size: 20,
+                    can_read: true,
+                    can_write: true,
+                })
+            };
+            let verified = crate::ebpf::verify_ebpf_program(&prog, meta, None).expect("verify");
+            for irq in [false, true] {
+                let map = write_back_map(map_type);
+                let start = write_back_value(254, 1, 2);
+                assert_eq!(map.update_copy_cpu(&key, 0, &start, BPF_ANY), 0);
+                let bound = [Arc::clone(&map) as Arc<dyn BpfMapRuntime>];
+                let mut scratch = BpfIrqScratch::empty();
+                let mut env = BpfExecEnv::new(&bound, 0, 0, 0);
+                if irq {
+                    // SAFETY: `scratch` outlives `env`, and nothing else uses it.
+                    env = unsafe { env.with_irq_scratch(&mut scratch) };
+                }
+                assert_eq!(
+                    crate::ebpf::interpret_ebpf(&verified, &[0; 64], &mut env),
+                    1
+                );
+                drop(env);
+                let mut out = [0u8; 20];
+                assert!(map.lookup_copy_cpu(&key, 0, &mut out));
+                assert_eq!(
+                    out,
+                    write_back_value(255, 1, 2),
+                    "type={map_type} irq={irq}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -21771,7 +22541,10 @@ mod uring_wave4_tests {
             sample_ticks: AtomicU64::new(0),
             enabled: AtomicBool::new(true),
             registered: AtomicBool::new(false),
-            hw_pmu_cpu: AtomicI32::new(-1),
+            hw_pmu_state: AtomicU64::new(0),
+            acct_lock: spin::Mutex::new(()),
+            pmu_ctl_lock: spin::Mutex::new(()),
+            sample_cfg_seq: AtomicU64::new(0),
             base_ns: AtomicU64::new(0),
             accumulated_ns: AtomicU64::new(0),
             base_task_ns: AtomicU64::new(0),
@@ -21845,7 +22618,10 @@ mod uring_wave4_tests {
             sample_ticks: AtomicU64::new(0),
             enabled: AtomicBool::new(true),
             registered: AtomicBool::new(false),
-            hw_pmu_cpu: AtomicI32::new(-1),
+            hw_pmu_state: AtomicU64::new(0),
+            acct_lock: spin::Mutex::new(()),
+            pmu_ctl_lock: spin::Mutex::new(()),
+            sample_cfg_seq: AtomicU64::new(0),
             base_ns: AtomicU64::new(0),
             accumulated_ns: AtomicU64::new(0),
             base_task_ns: AtomicU64::new(0),
@@ -21908,7 +22684,10 @@ mod uring_wave4_tests {
             sample_ticks: AtomicU64::new(0),
             enabled: AtomicBool::new(true),
             registered: AtomicBool::new(false),
-            hw_pmu_cpu: AtomicI32::new(-1),
+            hw_pmu_state: AtomicU64::new(0),
+            acct_lock: spin::Mutex::new(()),
+            pmu_ctl_lock: spin::Mutex::new(()),
+            sample_cfg_seq: AtomicU64::new(0),
             base_ns: AtomicU64::new(0),
             accumulated_ns: AtomicU64::new(0),
             base_task_ns: AtomicU64::new(0),
@@ -24002,5 +24781,126 @@ mod uring_wave4_tests {
             "N-27: dead Weak entry must be pruned on subsequent registration"
         );
         drop(btf2);
+    }
+
+    #[test]
+    fn bpf_hash_map_seeded_siphash_resists_legacy_fnv_collision_flood() {
+        mm::publish_heap_budgets();
+
+        // Reproduce the old unseeded FNV-1a + SplitMix64 hash and craft 4096 keys
+        // whose legacy hashes all land in a tiny 8-slot cluster of an 8192-bucket table.
+        fn legacy_unseeded_hash(key: &[u8]) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in key {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            h ^= h >> 33;
+            h
+        }
+
+        const N_KEYS: usize = 4096;
+        const BUCKETS: usize = 8192;
+        const MASK: usize = BUCKETS - 1;
+
+        let mut flood_keys = alloc::vec::Vec::with_capacity(N_KEYS);
+        let mut candidate: u64 = 0;
+        while flood_keys.len() < N_KEYS {
+            let kb = candidate.to_le_bytes();
+            if ((legacy_unseeded_hash(&kb) as usize) & MASK) < 8 {
+                flood_keys.push(kb);
+            }
+            candidate += 1;
+        }
+
+        // Verify two independently seeded maps get distinct seeds, break the 4096-key
+        // legacy collision cluster, and place >90% of keys into different buckets.
+        let mut map1 = BpfMapEntries::new();
+        let map2 = BpfMapEntries::new();
+        assert_ne!(
+            map1.hash_seed, map2.hash_seed,
+            "independently created maps must receive distinct SipHash seeds"
+        );
+
+        let mut sim_table = alloc::vec![BPF_HASH_EMPTY; BUCKETS];
+        let mut total_probes_4096: usize = 0;
+        let mut diff_buckets: usize = 0;
+        for (i, kb) in flood_keys.iter().enumerate() {
+            let ideal1 = (map1.hash_key(kb) as usize) & MASK;
+            let ideal2 = (map2.hash_key(kb) as usize) & MASK;
+            if ideal1 != ideal2 {
+                diff_buckets += 1;
+            }
+            let mut slot = ideal1;
+            let mut probes = 1usize;
+            while sim_table[slot] != BPF_HASH_EMPTY {
+                slot = (slot + 1) & MASK;
+                probes += 1;
+                assert!(probes <= BUCKETS);
+            }
+            sim_table[slot] = i as u32;
+            total_probes_4096 += probes;
+        }
+        // At 50% load factor, ideal random linear probing averages ~1.5 probes
+        // (vs >2000 under the old unseeded FNV collision cluster).
+        assert!(
+            total_probes_4096 < N_KEYS * 4,
+            "seeded SipHash average probe length too high: {total_probes_4096}/{N_KEYS}"
+        );
+        assert!(
+            diff_buckets > (N_KEYS * 9) / 10,
+            "two seeded maps must place keys in different buckets: {diff_buckets}/{N_KEYS}"
+        );
+
+        // Exercise real `BpfMapEntries` insert, lookup, probe-bound, and delete relocation
+        // on 256 legacy-colliding keys (keeping CoreProcess heap usage well below budget
+        // under parallel hosted tests).
+        const LIVE_KEYS: usize = 256;
+        const LIVE_BUCKETS: usize = 512;
+        const LIVE_MASK: usize = LIVE_BUCKETS - 1;
+        map1.hash_index
+            .try_reserve(LIVE_BUCKETS)
+            .expect("hash_index");
+        for _ in 0..LIVE_BUCKETS {
+            map1.hash_index.try_push(BPF_HASH_EMPTY).unwrap();
+        }
+        map1.items.try_reserve(LIVE_KEYS).expect("items");
+        for (i, kb) in flood_keys.iter().take(LIVE_KEYS).enumerate() {
+            let val_bytes = (i as u64).to_le_bytes();
+            let k1 = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, kb).unwrap();
+            let v1 = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &val_bytes)
+                .unwrap();
+            map1.items.try_push(BpfMapEntry::new(k1, v1)).unwrap();
+            map1.hash_insert_pos(i);
+        }
+
+        let mut live_probes = 0usize;
+        for (i, kb) in flood_keys.iter().take(LIVE_KEYS).enumerate() {
+            assert_eq!(map1.find_hash_pos(kb), Some(i));
+            let mut slot = (map1.hash_key(kb) as usize) & LIVE_MASK;
+            let mut probes = 1usize;
+            while map1.hash_index.as_slice()[slot] != i as u32 {
+                slot = (slot + 1) & LIVE_MASK;
+                probes += 1;
+                assert!(probes <= LIVE_BUCKETS);
+            }
+            live_probes += probes;
+        }
+        assert!(
+            live_probes < LIVE_KEYS * 4,
+            "live BpfMapEntries probe length too high: {live_probes}/{LIVE_KEYS}"
+        );
+
+        // Verify delete + relocation preserves lookup integrity for all remaining keys.
+        let del_hash = map1.hash_key(&flood_keys[0]);
+        map1.hash_remove_pos(del_hash, 0);
+        assert_eq!(map1.find_hash_pos(&flood_keys[0]), None);
+        for (i, kb) in flood_keys.iter().take(LIVE_KEYS).enumerate().skip(1) {
+            assert_eq!(map1.find_hash_pos(kb), Some(i));
+        }
     }
 }

@@ -1432,9 +1432,13 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
     let mut old_name_refs: Vec<&str> = Vec::new();
     let mut new_name_refs: Vec<&str> = Vec::new();
     let mut new_devs: Vec<Arc<dyn BlockDevice>> = Vec::new();
+    let mut removed_devfs_scratch: Vec<(Arc<dyn crate::traits::Inode>, Option<u64>)> = Vec::new();
     if old_name_refs.try_reserve_exact(old_parts.len()).is_err()
         || new_name_refs.try_reserve_exact(staged_new.len()).is_err()
         || new_devs.try_reserve_exact(staged_new.len()).is_err()
+        || removed_devfs_scratch
+            .try_reserve_exact(old_parts.len())
+            .is_err()
     {
         rollback_old_retire(&old_parts);
         return Err(FsError::NoMem);
@@ -1482,7 +1486,9 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
 
     // Atomically swap `devfs` entries with zero allocations; on failure restore
     // `block` registry entries into their exact original slots and minors.
-    if let Err(err) = vfs.commit_block_device_replacement(&old_name_refs, prepared_devfs) {
+    if let Err(err) =
+        vfs.commit_block_device_replacement(&old_name_refs, prepared_devfs, removed_devfs_scratch)
+    {
         block::restore_devices(&new_name_refs, reg_backup);
         rollback_old_retire(&old_parts);
         return Err(err);

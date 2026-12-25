@@ -58,6 +58,66 @@ fn alloc_zeroed_dma_page() -> Option<(u64, *mut u8)> {
     Some((phys, virt))
 }
 
+/// Allocate one zeroed 4 KiB physical frame strictly below 4 GiB for 32-bit
+/// DMA engines such as Intel AC97 (`BDL` and PCM sample buffer descriptors).
+fn alloc_zeroed_dma_page_below_4g() -> Option<(u32, *mut u8)> {
+    let frame = mm::buddy_allocator::alloc_physical_pages_below(1, 1u64 << 32)?;
+    let phys64 = frame.start_address().as_u64();
+    let Ok(phys32) = u32::try_from(phys64) else {
+        free_dma_page(phys64);
+        return None;
+    };
+    let virt = mm::phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
+    // SAFETY: `frame` was freshly allocated and mapped in the linear direct map.
+    unsafe {
+        ptr::write_bytes(virt, 0, 4096);
+    }
+    Some((phys32, virt))
+}
+
+/// Stack-backed RAII rollback guard that frees recorded single-page DMA
+/// allocations on drop unless [`disarm`](Self::disarm) is called after
+/// initialization succeeds.
+struct DmaPageRollbackGuard<F: FnMut(u64), const N: usize> {
+    pages: [u64; N],
+    len: usize,
+    armed: bool,
+    free_fn: F,
+}
+
+impl<F: FnMut(u64), const N: usize> DmaPageRollbackGuard<F, N> {
+    fn new(free_fn: F) -> Self {
+        Self {
+            pages: [0u64; N],
+            len: 0,
+            armed: true,
+            free_fn,
+        }
+    }
+
+    fn record(&mut self, phys: u64) {
+        debug_assert!(self.len < N);
+        if self.len < N {
+            self.pages[self.len] = phys;
+            self.len += 1;
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<F: FnMut(u64), const N: usize> Drop for DmaPageRollbackGuard<F, N> {
+    fn drop(&mut self) {
+        if self.armed {
+            for i in (0..self.len).rev() {
+                (self.free_fn)(self.pages[i]);
+            }
+        }
+    }
+}
+
 /// Reclaim a single 4 KiB physical DMA frame once the hardware has stopped accessing it.
 fn free_dma_page(phys: u64) {
     if phys != 0 {
@@ -1283,6 +1343,50 @@ fn ac97_reset_callback() -> bool {
     }
 }
 
+/// Allocate and populate the AC97 32-entry BDL page and 32 PCM slot pages
+/// strictly below 4 GiB, rolling back all allocated frames on any failure.
+fn allocate_ac97_dma_ring<A, F>(
+    mut alloc_below_4g: A,
+    free_page: F,
+) -> Option<(
+    u32,
+    *mut Ac97BdlEntry,
+    [*mut u8; AC97_BDL_ENTRIES],
+    [u32; AC97_BDL_ENTRIES],
+)>
+where
+    A: FnMut() -> Option<(u32, *mut u8)>,
+    F: FnMut(u64),
+{
+    let mut rollback = DmaPageRollbackGuard::<F, { AC97_BDL_ENTRIES + 1 }>::new(free_page);
+
+    let (bdl_phys, bdl_va_u8) = alloc_below_4g()?;
+    rollback.record(bdl_phys as u64);
+    let bdl_va = bdl_va_u8 as *mut Ac97BdlEntry;
+
+    let mut slot_va = [ptr::null_mut::<u8>(); AC97_BDL_ENTRIES];
+    let mut slot_phys = [0u32; AC97_BDL_ENTRIES];
+    for i in 0..AC97_BDL_ENTRIES {
+        let (p32, va) = alloc_below_4g()?;
+        rollback.record(p32 as u64);
+        slot_va[i] = va;
+        slot_phys[i] = p32;
+        unsafe {
+            ptr::write_volatile(
+                bdl_va.add(i),
+                Ac97BdlEntry {
+                    phys_addr: p32,
+                    samples: (AC97_SLOT_BYTES / 2) as u16,
+                    flags: 0,
+                },
+            );
+        }
+    }
+
+    rollback.disarm();
+    Some((bdl_phys, bdl_va, slot_va, slot_phys))
+}
+
 /// Initialize the Intel AC97 Bus Master BDL DMA playback engine if AC97 was discovered
 /// and raw guest-physical DMA is permitted by the active IOMMU policy.
 pub fn init_ac97_dma_hw(iommu_required: bool) -> bool {
@@ -1303,36 +1407,11 @@ pub fn init_ac97_dma_hw(iommu_required: bool) -> bool {
         return false;
     }
 
-    let Some((bdl_phys64, bdl_va_u8)) = alloc_zeroed_dma_page() else {
+    let Some((bdl_phys, bdl_va, slot_va, slot_phys)) =
+        allocate_ac97_dma_ring(alloc_zeroed_dma_page_below_4g, free_dma_page)
+    else {
         return false;
     };
-    let Ok(bdl_phys) = u32::try_from(bdl_phys64) else {
-        return false;
-    };
-    let bdl_va = bdl_va_u8 as *mut Ac97BdlEntry;
-
-    let mut slot_va = [ptr::null_mut::<u8>(); AC97_BDL_ENTRIES];
-    let mut slot_phys = [0u32; AC97_BDL_ENTRIES];
-    for i in 0..AC97_BDL_ENTRIES {
-        let Some((p64, va)) = alloc_zeroed_dma_page() else {
-            return false;
-        };
-        let Ok(p32) = u32::try_from(p64) else {
-            return false;
-        };
-        slot_va[i] = va;
-        slot_phys[i] = p32;
-        unsafe {
-            ptr::write_volatile(
-                bdl_va.add(i),
-                Ac97BdlEntry {
-                    phys_addr: p32,
-                    samples: (AC97_SLOT_BYTES / 2) as u16,
-                    flags: 0,
-                },
-            );
-        }
-    }
 
     // Enable PCI I/O Space (bit 0) + Bus Master (bit 2) only after all DMA pages exist.
     pci_enable_command_bits(bus, device, function, 0x0005);

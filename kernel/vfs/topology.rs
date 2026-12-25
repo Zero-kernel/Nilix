@@ -103,7 +103,19 @@ pub(crate) struct WriteGuard {
     lock: Option<RwLockWriteGuard<'static, ()>>,
     structural: bool,
     untargeted_cache_flush: bool,
+    prev_structural_seq: u64,
     deferred: Mutex<[Option<(usize, Arc<dyn DeferredDrain>)>; 8]>,
+}
+
+impl WriteGuard {
+    /// Returns the `STRUCTURAL_SEQ` value observed immediately before this
+    /// write guard incremented it. Comparing against a sequence sampled under
+    /// an earlier `topology::read()` proves zero structural writers ran in
+    /// between.
+    #[inline]
+    pub(crate) fn prev_structural_sequence(&self) -> u64 {
+        self.prev_structural_seq
+    }
 }
 
 pub(crate) fn write() -> WriteGuard {
@@ -111,7 +123,7 @@ pub(crate) fn write() -> WriteGuard {
     // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
     TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
     // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
-    STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+    let prev_structural_seq = STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
     // Monotonic directory DAC generation counter, never an identity. lint-fetch-add: allow
     DIR_META_GEN.fetch_add(1, Ordering::Release);
     // Invalidate all per-CPU open-path cache entries and VFS dcache/icache
@@ -125,6 +137,7 @@ pub(crate) fn write() -> WriteGuard {
         lock: Some(lock),
         structural: true,
         untargeted_cache_flush: true,
+        prev_structural_seq,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
 }
@@ -138,12 +151,13 @@ pub(crate) fn write_targeted() -> WriteGuard {
     // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
     TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
     // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
-    STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+    let prev_structural_seq = STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
     crate::manager::operations::clear_open_path_cache();
     WriteGuard {
         lock: Some(lock),
         structural: true,
         untargeted_cache_flush: false,
+        prev_structural_seq,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
 }
@@ -156,10 +170,12 @@ pub(crate) fn write_inode_metadata() -> WriteGuard {
     let lock = acquire_write();
     // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
     TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+    let prev_structural_seq = STRUCTURAL_SEQ.load(Ordering::Acquire);
     WriteGuard {
         lock: Some(lock),
         structural: false,
         untargeted_cache_flush: false,
+        prev_structural_seq,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
 }
@@ -173,6 +189,7 @@ pub(crate) fn unlocked_for_userspace_fs() -> WriteGuard {
         lock: None,
         structural: false,
         untargeted_cache_flush: false,
+        prev_structural_seq: STRUCTURAL_SEQ.load(Ordering::Acquire),
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
 }
