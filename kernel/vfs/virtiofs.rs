@@ -143,8 +143,8 @@ impl VirtioFsCore {
         Ok(resp_frame)
     }
 
-    fn send_forget(&self, nodeid: u64, nlookup: u64) {
-        if nodeid == FUSE_ROOT_ID || nlookup == 0 {
+    fn send_forget_raw(&self, nodeid: u64, nlookup: u64) {
+        if nodeid == 0 || nlookup == 0 {
             return;
         }
         let creds = caller_fuse_creds();
@@ -156,6 +156,13 @@ impl VirtioFsCore {
         frame[..40].copy_from_slice(&header.encode());
         frame[40..].copy_from_slice(&nlookup.to_le_bytes());
         let _ = self.transport.submit_fuse_forget(&frame);
+    }
+
+    fn send_forget(&self, nodeid: u64, nlookup: u64) {
+        if nodeid == FUSE_ROOT_ID {
+            return;
+        }
+        self.send_forget_raw(nodeid, nlookup);
     }
 
     fn fuse_open_with_opcode(
@@ -392,13 +399,17 @@ fn validate_virtiofs_dirent_batch(
         let next_off_u64 = u64::from_le_bytes(rec[8..16].try_into().map_err(|_| FsError::Io)?);
         let namelen = u32::from_le_bytes(rec[16..20].try_into().map_err(|_| FsError::Io)?) as usize;
         let dtype = u32::from_le_bytes(rec[20..24].try_into().map_err(|_| FsError::Io)?);
-        if namelen == 0
-            || namelen > MAX_NAME_LEN
-            || FUSE_DIRENT_HDR
-                .checked_add(namelen)
-                .is_none_or(|end| end > remaining)
-        {
+        if namelen == 0 || namelen > MAX_NAME_LEN {
             return Err(FsError::Io);
+        }
+        if FUSE_DIRENT_HDR
+            .checked_add(namelen)
+            .is_none_or(|end| end > remaining)
+        {
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
         }
         let name_bytes = &rec[FUSE_DIRENT_HDR..FUSE_DIRENT_HDR + namelen];
         if name_bytes.contains(&0) || name_bytes.contains(&b'/') {
@@ -1725,7 +1736,6 @@ impl FileSystem for VirtioFs {
                             }
                         }
                         Err(FsError::Interrupted) => return Err(FsError::Interrupted),
-                        Err(FsError::Io) => return Err(FsError::Io),
                         Err(FsError::NoMem) => return Err(FsError::NoMem),
                         Err(FsError::NotFound) => {}
                         Err(e) => {
@@ -1774,6 +1784,10 @@ impl FileSystem for VirtioFs {
         // returning the existing root inode without overwriting its cached
         // attributes; reject root aliasing on any other child name or mode.
         if nodeid == FUSE_ROOT_ID {
+            // Balance the extra lookup reference the host daemon granted for
+            // this FUSE_LOOKUP reply while retaining the mount's permanent
+            // root reference.
+            self.core.send_forget_raw(FUSE_ROOT_ID, 1);
             if name == ".." && fuse_raw_mode_to_file_mode(attr.raw_mode).is_dir() {
                 return Ok(self.root.clone());
             }

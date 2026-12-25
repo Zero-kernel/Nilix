@@ -1019,13 +1019,17 @@ fn validate_fuse_dirent_batch(
         let next_off = u64::from_le_bytes(rec[8..16].try_into().unwrap());
         let namelen = u32::from_le_bytes(rec[16..20].try_into().unwrap()) as usize;
         let dtype = u32::from_le_bytes(rec[20..24].try_into().unwrap());
-        if namelen == 0
-            || namelen > MAX_DIRENT_NAME_LEN
-            || FUSE_DIRENT_HEADER_LEN
-                .checked_add(namelen)
-                .is_none_or(|end| end > remaining)
-        {
+        if namelen == 0 || namelen > MAX_DIRENT_NAME_LEN {
             return Err(FsError::Io);
+        }
+        if FUSE_DIRENT_HEADER_LEN
+            .checked_add(namelen)
+            .is_none_or(|end| end > remaining)
+        {
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
         }
         let name_bytes = &rec[FUSE_DIRENT_HEADER_LEN..FUSE_DIRENT_HEADER_LEN + namelen];
         if name_bytes.contains(&0) || name_bytes.contains(&b'/') {
