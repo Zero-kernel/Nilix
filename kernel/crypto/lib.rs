@@ -259,8 +259,7 @@ pub mod fips {
     static GLOBAL_FIPS: FipsGateState = FipsGateState::new();
 
     #[cfg(any(test, feature = "test_fault_hooks"))]
-    static TEST_MAX_GATE_SPINS: core::sync::atomic::AtomicU64 =
-        core::sync::atomic::AtomicU64::new(DEFAULT_MAX_GATE_SPINS);
+    static TEST_MAX_GATE_SPINS: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_GATE_SPINS as usize);
 
     /// Get the current canonical FIPS state (fail-closed on corruption).
     #[inline]
@@ -279,7 +278,7 @@ pub mod fips {
     #[inline]
     pub fn set_fips_state(state: FipsState) -> FipsState {
         #[cfg(any(test, feature = "test_fault_hooks"))]
-        let max_spins = TEST_MAX_GATE_SPINS.load(Ordering::Acquire);
+        let max_spins = TEST_MAX_GATE_SPINS.load(Ordering::Acquire) as u64;
         #[cfg(not(any(test, feature = "test_fault_hooks")))]
         let max_spins = DEFAULT_MAX_GATE_SPINS;
 
@@ -326,7 +325,8 @@ pub mod fips {
     /// Hosted test-only helper to configure the bounded drain spin limit.
     #[cfg(any(test, feature = "test_fault_hooks"))]
     pub fn set_gate_spin_limit_for_test(limit: u64) {
-        TEST_MAX_GATE_SPINS.store(limit.max(1), Ordering::Release);
+        let clamped = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
+        TEST_MAX_GATE_SPINS.store(clamped, Ordering::Release);
     }
 
     /// Hosted test-only setter allowing regression tests to force `Failed`
@@ -343,7 +343,7 @@ pub mod fips {
             .mode
             .store(FipsState::Disabled as u8, Ordering::Release);
         GLOBAL_FIPS.gate.store(0, Ordering::Release);
-        TEST_MAX_GATE_SPINS.store(DEFAULT_MAX_GATE_SPINS, Ordering::Release);
+        TEST_MAX_GATE_SPINS.store(DEFAULT_MAX_GATE_SPINS as usize, Ordering::Release);
     }
 
     /// Hosted test-only self-test verifying bounded drain timeout returns `Failed`.
