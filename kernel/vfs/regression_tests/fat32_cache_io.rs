@@ -505,3 +505,131 @@ fn subsector_512b_clusters_on_4096b_device_serialize_concurrent_rmw_without_lost
     assert!(b1.iter().all(|&x| x == 0x30u8.wrapping_add(39)));
     assert!(b2.iter().all(|&x| x == 0x80u8.wrapping_add(39)));
 }
+
+#[test]
+// lint-fallible-fn: INFALLIBLE-OK(regression test for Floyd cursor detecting A->B->C->D->C cycle)
+fn fat32_floyd_cursor_rejects_rho_cycle_a_b_c_d_c_before_duplicate_read() {
+    let _lock = crate::HEAP_TEST_LOCK.lock();
+    let img = format_fat32_buffer(4096, 1);
+    let dev = FaultBlockDevice::new("fat32_rho5", 512, img);
+    let fs = Fat32Fs::mount(dev.clone()).expect("mount");
+    let root = fs.root_inode();
+    let file = {
+        let guard = topology::write();
+        let ctx = guard.setup(0, 0);
+        fs.create(&root, "rho5.bin", FileMode::regular(0o644), &ctx)
+            .expect("create rho5.bin")
+    };
+    let cs = fs.geom.cluster_size;
+    // Create a 5-cluster file (`A -> B -> C -> D -> E`).
+    let mut payload = alloc::vec![0u8; cs * 5];
+    for i in 0..5 {
+        payload[i * cs..(i + 1) * cs].fill(0xA0 + i as u8);
+    }
+    assert_eq!(
+        file.write_at(0, &payload).expect("write 5 clusters"),
+        cs * 5
+    );
+
+    let chain = {
+        let st = fs.state.lock();
+        let fc = st.metas.get(&file.ino()).unwrap().first_cluster;
+        fs.collect_chain(fc).expect("collect 5 clusters")
+    };
+    assert_eq!(chain.len(), 5);
+    // Corrupt FAT0+FAT1 to form `A -> B -> C -> D -> C` (tail=2, period=2).
+    // Index 4 would return duplicate cluster `C` if undetected.
+    fs.write_fat_entry(chain[3], chain[2])
+        .expect("corrupt D -> C");
+    {
+        let mut st = fs.state.lock();
+        let meta = st.metas.get_mut(&file.ino()).unwrap();
+        meta.cluster_cursor = None;
+        meta.tail_cluster = None;
+    }
+
+    // Sequential 1-cluster reads MUST fail with `FsError::Io` strictly before
+    // ever returning duplicate cluster `C` at logical index 4.
+    let mut seen_err = false;
+    let mut chunk = alloc::vec![0u8; cs];
+    for idx in 0..5 {
+        match file.read_at((idx * cs) as u64, &mut chunk) {
+            Ok(_) => {
+                assert!(
+                    idx < 4,
+                    "read at index 4 must not return duplicate cluster C"
+                );
+            }
+            Err(FsError::Io) => {
+                seen_err = true;
+                break;
+            }
+            Err(other) => panic!("expected FsError::Io on rho cycle, got {:?}", other),
+        }
+    }
+    assert!(seen_err, "rho cycle A->B->C->D->C must trigger FsError::Io");
+
+    // Single-call 5-cluster read from offset 0 MUST also reject the cycle.
+    {
+        let mut st = fs.state.lock();
+        st.metas.get_mut(&file.ino()).unwrap().cluster_cursor = None;
+    }
+    let mut all = alloc::vec![0u8; cs * 5];
+    assert_eq!(
+        file.read_at(0, &mut all),
+        Err(FsError::Io),
+        "whole-file read of A->B->C->D->C must fail with Io"
+    );
+}
+
+#[test]
+// lint-fallible-fn: INFALLIBLE-OK(regression test for free_chain_slice mirror failure cleanup)
+fn fat32_free_chain_slice_mirror_failure_still_frees_all_remaining_clusters_on_fat0() {
+    let _lock = crate::HEAP_TEST_LOCK.lock();
+    let img = format_fat32_buffer(4096, 1);
+    let dev = FaultBlockDevice::new("fat32_free_mirror", 512, img);
+    let fs = Fat32Fs::mount(dev.clone()).expect("mount");
+    let root = fs.root_inode();
+    let file = {
+        let guard = topology::write();
+        let ctx = guard.setup(0, 0);
+        fs.create(&root, "detach.bin", FileMode::regular(0o644), &ctx)
+            .expect("create detach.bin")
+    };
+    let cs = fs.geom.cluster_size;
+    assert_eq!(
+        file.write_at(0, &alloc::vec![0x55u8; cs * 4])
+            .expect("write 4 clusters"),
+        cs * 4
+    );
+
+    let chain = {
+        let st = fs.state.lock();
+        let fc = st.metas.get(&file.ino()).unwrap().first_cluster;
+        fs.collect_chain(fc).expect("collect 4 clusters")
+    };
+    assert_eq!(chain.len(), 4);
+
+    // Inject a failure on the mirror FAT1 sector of `chain[0]` while FAT0
+    // remains writable. `free_chain_slice` MUST return Err(Io) yet STILL free
+    // `chain[1]`, `chain[2]`, and `chain[3]` on FAT0 without leaking them.
+    let fat1_off = fs.geom.fat_entry_offset(1, chain[0]).expect("fat1 offset");
+    let fat1_end = fat1_off + u64::from(fs.geom.bytes_per_sector);
+    dev.arm_fail_next_write_in_range(fat1_off, fat1_end);
+
+    let res = {
+        let mut st = fs.state.lock();
+        fs.free_chain_slice(&mut st, &chain)
+    };
+    assert_eq!(res, Err(FsError::Io));
+
+    for (i, &c) in chain.iter().enumerate() {
+        assert_eq!(
+            fs.read_fat_entry(c).expect("read fat0 entry"),
+            FAT32_FREE,
+            "cluster {} (index {}) must be freed on FAT0 despite mirror failure",
+            c,
+            i
+        );
+    }
+}
