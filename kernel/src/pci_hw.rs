@@ -4658,7 +4658,10 @@ fn drain_virtio_vsock_rx_process_context() {
         // obsolete queued RST/SHUTDOWN controls for that tuple before `reap_tx()`
         // can flush queued controls onto the TX ring.
         let (effective_reset_cid, packets, preserved, preserved_len, dropped, dropped_len) =
-            if let Some(cid) = reset_cid {
+            if let Some(mut cid) = reset_cid {
+                while let Some(newer_cid) = unsafe { hw.drain_event_queue() } {
+                    cid = newer_cid;
+                }
                 let cid_changed = cid >= 3 && cid != drivers::virtio_vsock::local_cid();
                 let (p, p_len, d, d_len) =
                     unsafe { hw.drain_rx_packets_on_reset::<RESET_BATCH_CAP>(cid, cid_changed) };
@@ -4809,6 +4812,13 @@ fn drain_virtio_vsock_rx_process_context() {
             );
         }
     } else {
+        // Drain pending RSTs and SHUTDOWN retries BEFORE processing new
+        // inbound REQUEST packets so sustained incoming requests can never
+        // starve previously queued teardown/control retries.
+        kernel_core::syscall::vsock_sock::service_host_tx(
+            VSOCK_TX_WAKE_PENDING.swap(false, Ordering::AcqRel),
+            control_ready,
+        );
         for (hdr, payload, pkt_seq) in packets {
             kernel_core::syscall::vsock_sock::deliver_host_vsock_packet_at_epoch(
                 &hdr, &payload, pkt_seq,

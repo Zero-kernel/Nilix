@@ -3825,7 +3825,7 @@ pub(super) fn sys_vsock_connect(
             Err(SyscallError::EBADF)
         } else if (svm.cid != VMADDR_CID_LOCAL as u32
             && svm.cid != virtio_vsock::local_cid() as u32)
-            || (auto_bound_port && st.local_cid != live_local_cid)
+            || st.local_cid != live_local_cid
         {
             Err(SyscallError::EAGAIN)
         } else if !lst.listening
@@ -3867,6 +3867,7 @@ pub(super) fn sys_vsock_connect(
         return Err(err);
     }
     listener.notify_waiters();
+    resolved.endpoint.notify_waiters();
 
     Ok(0)
 }
