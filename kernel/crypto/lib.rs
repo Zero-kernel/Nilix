@@ -737,12 +737,12 @@ pub mod sha256 {
                     1 => false,
                     _ => {
                         let ok = detect_current_cpu() && self_test_hw();
-                        let _ = SHA_NI_STATE.compare_exchange(
-                            0,
-                            if ok { 2 } else { 1 },
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        );
+                        if !ok {
+                            SHA_NI_STATE.store(1, Ordering::SeqCst);
+                            return false;
+                        }
+                        let _ =
+                            SHA_NI_STATE.compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
                         SHA_NI_STATE.load(Ordering::Acquire) == 2
                     }
                 }
