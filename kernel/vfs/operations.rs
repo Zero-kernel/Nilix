@@ -909,6 +909,18 @@ impl Vfs {
         if dir_inode.fs_id() != target_fs_id {
             return Ok(None);
         }
+        if !blocking {
+            if let Some(fast) = dir_inode.find_child_name_by_ino(target_ino) {
+                if let Some(name) = fast? {
+                    if let Ok(resolved) = mount.fs.lookup(dir_inode, &name) {
+                        if resolved.fs_id() == target_fs_id && resolved.ino() == target_ino {
+                            return Ok(Some(name));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+        }
         let mut offset = 0usize;
         let max_entries = if blocking { 4096 } else { usize::MAX };
         for _ in 0..max_entries {
@@ -960,6 +972,25 @@ impl Vfs {
             visited += 1;
             if visited > MAX_DIRS {
                 break;
+            }
+            if let Some(fast) = dir.find_child_name_by_ino(target_ino) {
+                if let Ok(Some(name)) = fast {
+                    if let Ok(resolved) = mount.fs.lookup(&dir, &name) {
+                        if resolved.fs_id() == target_fs_id && resolved.ino() == target_ino {
+                            let parent_rp = ResolvedPath {
+                                mount: Arc::clone(mount),
+                                inode: dir,
+                                epoch: locks.view().epoch,
+                            };
+                            return Ok(Some((parent_rp, name)));
+                        }
+                    }
+                }
+                let room = MAX_DIRS.saturating_sub(visited + queue.len());
+                if let Some(res) = dir.collect_child_dirs(room, &mut queue) {
+                    res?;
+                    continue;
+                }
             }
             let mut offset = 0usize;
             for _ in 0..4096 {
@@ -11235,7 +11266,7 @@ impl Vfs {
         value: &[u8],
         flags: u32,
     ) -> Result<(), kernel_core::syscall::SyscallError> {
-        use crate::xattr::{classify_xattr_name, store_setxattr, XattrNamespace};
+        use crate::xattr::{classify_xattr_name, store_setxattr_for_uid, XattrNamespace};
         use kernel_core::syscall::SyscallError;
 
         let ns = classify_xattr_name(name)?;
@@ -11289,7 +11320,7 @@ impl Vfs {
                         }
                     }
                 }
-                return store_setxattr(fs_id, ino, name, value, flags);
+                return store_setxattr_for_uid(fs_id, ino, name, value, flags, euid);
             }
         }
 
@@ -11332,7 +11363,7 @@ impl Vfs {
         value: &[u8],
         flags: u32,
     ) -> Result<(), kernel_core::syscall::SyscallError> {
-        use crate::xattr::{store_setxattr, XattrNamespace};
+        use crate::xattr::{store_setxattr_for_uid, XattrNamespace};
         use kernel_core::syscall::SyscallError;
 
         if !resolved.mount.fs.supports_in_memory_xattr() {
@@ -11361,7 +11392,16 @@ impl Vfs {
             lsm::hook_file_permission(&context.subject, stat.ino, 2)
                 .map_err(|_| SyscallError::EACCES)?;
         }
-        store_setxattr(resolved.inode.fs_id(), stat.ino, name, value, flags)?;
+        const OVERFLOW_UID: u32 = 65534;
+        let owner_uid = context.fsuid.unwrap_or(OVERFLOW_UID);
+        store_setxattr_for_uid(
+            resolved.inode.fs_id(),
+            stat.ino,
+            name,
+            value,
+            flags,
+            owner_uid,
+        )?;
         if kernel_core::fs_notify::has_active_watches() {
             let obj = crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode);
             kernel_core::fs_notify::emit_vfs_event_with_object(

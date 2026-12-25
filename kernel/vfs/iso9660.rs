@@ -33,6 +33,13 @@ const MAX_VOLUME_DESCRIPTORS: usize = 64;
 const MAX_DIR_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SUSP_CONTINUATIONS: usize = 8;
 const MAX_SUSP_AREA_BYTES: usize = 4096;
+/// Cumulative SUSP `CE` continuation byte budget across a single directory
+/// scan (`#466 vfs-otherfs-18`), preventing crafted directories from amplifying
+/// one lookup into hundreds of thousands of continuation reads.
+const MAX_DIR_SCAN_CE_BYTES: usize = 256 * 1024;
+/// Number of cached 2 KiB logical ISO blocks per mount (64 KiB max, allocated
+/// lazily and fallibly on demand).
+const ISO_SECTOR_CACHE_SLOTS: usize = 32;
 const MAX_NAME_LEN: usize = 255;
 const MAX_SYMLINK_LEN: usize = 4096;
 const ROOT_INO: u64 = 1;
@@ -114,12 +121,19 @@ fn read_device_bytes(dev: &dyn BlockDevice, offset: u64, out: &mut [u8]) -> Resu
 
         if in_sec == 0 && rem >= sector_size {
             let chunk = (rem.min(max_bio_bytes) / sector_size) * sector_size;
-            dev.read_sync(sector, &mut out[done..done + chunk])
+            let got = dev
+                .read_sync(sector, &mut out[done..done + chunk])
                 .map_err(map_block_err)?;
+            if got < chunk {
+                return Err(FsError::Io);
+            }
             done += chunk;
             cur_off += chunk as u64;
         } else {
-            dev.read_sync(sector, &mut scratch).map_err(map_block_err)?;
+            let got = dev.read_sync(sector, &mut scratch).map_err(map_block_err)?;
+            if got < sector_size {
+                return Err(FsError::Io);
+            }
             let take = (sector_size - in_sec).min(rem);
             out[done..done + take].copy_from_slice(&scratch[in_sec..in_sec + take]);
             done += take;
@@ -334,12 +348,128 @@ fn detect_susp_skip(dot_su: &[u8]) -> (usize, usize) {
     (0, 0)
 }
 
+#[derive(Clone, Copy)]
+struct SuspCeBudget {
+    remaining_bytes: usize,
+    exhausted: bool,
+}
+
+impl SuspCeBudget {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            remaining_bytes: MAX_DIR_SCAN_CE_BYTES,
+            exhausted: false,
+        }
+    }
+
+    #[inline]
+    fn consume(&mut self, bytes: usize) -> Result<(), FsError> {
+        if bytes > self.remaining_bytes {
+            self.exhausted = true;
+            return Err(FsError::Invalid);
+        }
+        self.remaining_bytes -= bytes;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuspParseMode {
+    /// Parse all supported Rock Ridge / SUSP fields (`NM`, `PX`, `SL`, `ER`, etc.).
+    Full,
+    /// Lookup fast path: parse only `NM` entries and stop following `CE`
+    /// continuations as soon as the name is complete (`#466 vfs-otherfs-18`).
+    NameOnly,
+}
+
+struct IsoSectorCacheEntry {
+    block_idx: u64,
+    last_use: u64,
+    data: Vec<u8>,
+}
+
+/// Bounded per-mount LRU cache of 2 KiB logical ISO sectors (max 64 KiB).
+///
+/// Allocated lazily with fallible reservations; device I/O always runs with the
+/// cache lock dropped so blocking reads never serialize unrelated lookups.
+struct IsoSectorCache {
+    clock: u64,
+    entries: Vec<IsoSectorCacheEntry>,
+}
+
+impl IsoSectorCache {
+    const fn new() -> Self {
+        Self {
+            clock: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn copy_hit(&mut self, block_idx: u64, in_block: usize, dst: &mut [u8]) -> bool {
+        if let Some(slot) = self.entries.iter_mut().find(|e| e.block_idx == block_idx) {
+            self.clock = self.clock.wrapping_add(1);
+            slot.last_use = self.clock;
+            dst.copy_from_slice(&slot.data[in_block..in_block + dst.len()]);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cache_block(&mut self, block_idx: u64, block_data: Vec<u8>) {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(slot) = self.entries.iter_mut().find(|e| e.block_idx == block_idx) {
+            slot.last_use = tick;
+            slot.data = block_data;
+            return;
+        }
+        if self.entries.len() < ISO_SECTOR_CACHE_SLOTS && self.entries.try_reserve(1).is_ok() {
+            // lint-fallible: PREALLOCATED(try_reserve(1) succeeded above)
+            self.entries.push(IsoSectorCacheEntry {
+                block_idx,
+                last_use: tick,
+                data: block_data,
+            });
+            return;
+        }
+        if let Some(victim) = self.entries.iter_mut().min_by_key(|e| e.last_use) {
+            victim.block_idx = block_idx;
+            victim.last_use = tick;
+            victim.data = block_data;
+        }
+    }
+}
+
 fn parse_susp_area(
     dev: &dyn BlockDevice,
     volume_bytes: u64,
     initial_area: &[u8],
     susp_skip: usize,
+    ce_budget: &mut SuspCeBudget,
 ) -> Result<RockRidgeAttrs, FsError> {
+    parse_susp_area_with(
+        |off, out| read_device_bytes(dev, off, out),
+        volume_bytes,
+        initial_area,
+        susp_skip,
+        SuspParseMode::Full,
+        Some(ce_budget),
+    )
+}
+
+fn parse_susp_area_with<R>(
+    mut read_bytes: R,
+    volume_bytes: u64,
+    initial_area: &[u8],
+    susp_skip: usize,
+    mode: SuspParseMode,
+    mut ce_budget: Option<&mut SuspCeBudget>,
+) -> Result<RockRidgeAttrs, FsError>
+where
+    R: FnMut(u64, &mut [u8]) -> Result<(), FsError>,
+{
     let mut attrs = RockRidgeAttrs::default();
     let mut name_raw: Option<Vec<u8>> = None;
     let mut name_done = false;
@@ -375,6 +505,9 @@ fn parse_susp_area(
                     // SUSP presence alone does not imply Rock Ridge (RRIP).
                 }
                 b"ER" => {
+                    if mode == SuspParseMode::NameOnly {
+                        continue;
+                    }
                     // Only recognize RRIP extension identifiers in SUSP ER records.
                     if len >= 8 {
                         let id_len = entry[4] as usize;
@@ -390,6 +523,9 @@ fn parse_susp_area(
                     attrs.saw_rr = true;
                 }
                 b"SF" | b"CL" => {
+                    if mode == SuspParseMode::NameOnly {
+                        continue;
+                    }
                     // Reject Rock Ridge sparse files (RRIP §4.1.8) and relocated
                     // directory placeholders (RRIP §4.1.5.1) fail-closed.
                     return Err(FsError::NotSupported);
@@ -422,6 +558,9 @@ fn parse_susp_area(
                 }
                 b"PX" => {
                     attrs.saw_rr = true;
+                    if mode == SuspParseMode::NameOnly {
+                        continue;
+                    }
                     if len >= 36 {
                         let raw_mode = read_le_u32(entry, 4);
                         let nlink = read_le_u32(entry, 12).max(1);
@@ -453,6 +592,9 @@ fn parse_susp_area(
                         if (nm_flags & 0x01) == 0 {
                             name_done = true;
                             name_continuing = false;
+                            if mode == SuspParseMode::NameOnly {
+                                break;
+                            }
                         } else {
                             name_continuing = true;
                         }
@@ -460,6 +602,9 @@ fn parse_susp_area(
                 }
                 b"SL" => {
                     attrs.saw_rr = true;
+                    if mode == SuspParseMode::NameOnly {
+                        continue;
+                    }
                     if len >= 5 {
                         let sl_flags = entry[4];
                         let mut cpos = 5usize;
@@ -520,22 +665,38 @@ fn parse_susp_area(
             }
         }
 
+        if mode == SuspParseMode::NameOnly && name_done {
+            break;
+        }
         let Some((ce_off, ce_len)) = next_ce else {
             break;
         };
         if continuations >= MAX_SUSP_CONTINUATIONS {
             return Err(FsError::Invalid);
         }
+        if let Some(budget) = ce_budget.as_deref_mut() {
+            // Charge whole 2 KiB ISO logical blocks spanned by this CE read so
+            // small (e.g. 4-byte) continuations across distinct sectors cannot
+            // bypass the I/O budget.
+            let first_blk = ce_off / (ISO_BLOCK_SIZE as u64);
+            let last_blk = (ce_off + (ce_len as u64).saturating_sub(1)) / (ISO_BLOCK_SIZE as u64);
+            let spanned_blocks = usize::try_from(last_blk.saturating_sub(first_blk))
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            budget.consume(spanned_blocks.saturating_mul(ISO_BLOCK_SIZE))?;
+        }
         continuations += 1;
         let mut buf = alloc_zero_vec(ce_len)?;
-        read_device_bytes(dev, ce_off, &mut buf)?;
+        read_bytes(ce_off, &mut buf)?;
         current_owned = Some(buf);
         cur_slice = current_owned.as_deref().unwrap_or(&[]);
     }
 
     // Fail closed if any Rock Ridge NM or SL field promised continuation that
     // never arrived (RRIP §§4.1.3-4.1.4).
-    if name_continuing || symlink_continuing || symlink_continue_component {
+    if name_continuing
+        || (mode == SuspParseMode::Full && (symlink_continuing || symlink_continue_component))
+    {
         return Err(FsError::Invalid);
     }
 
@@ -544,9 +705,11 @@ fn parse_susp_area(
         validate_component_name(&nm)?;
         attrs.name = Some(nm);
     }
-    if let Some(raw) = symlink_raw {
-        let sl = String::from_utf8(raw).map_err(|_| FsError::Invalid)?;
-        attrs.symlink = Some(sl);
+    if mode == SuspParseMode::Full {
+        if let Some(raw) = symlink_raw {
+            let sl = String::from_utf8(raw).map_err(|_| FsError::Invalid)?;
+            attrs.symlink = Some(sl);
+        }
     }
     Ok(attrs)
 }
@@ -609,6 +772,7 @@ pub struct Iso9660Fs {
     root_extent_lba: u32,
     root_data_len: u32,
     use_joliet: bool,
+    sector_cache: Mutex<IsoSectorCache>,
     root_inode: Mutex<Option<Arc<Iso9660Inode>>>,
     _mount_lease: BlockMountLease,
 }
@@ -813,6 +977,7 @@ impl Iso9660Fs {
             root_extent_lba: chosen_root.extent_lba,
             root_data_len: chosen_root.data_len,
             use_joliet,
+            sector_cache: Mutex::new(IsoSectorCache::new()),
             root_inode: Mutex::new(None),
             _mount_lease: mount_lease,
         })
@@ -868,6 +1033,7 @@ impl Iso9660Fs {
         let mut root_dot_skip = 0usize;
         let mut susp_skip = 0usize;
         let mut dot_rr: Option<RockRidgeAttrs> = None;
+        let mut probe_ce_budget = SuspCeBudget::new();
         while pos < probe_len {
             let rec_len = buf[pos] as usize;
             if rec_len == 0 {
@@ -892,7 +1058,7 @@ impl Iso9660Fs {
                 } else {
                     susp_skip
                 };
-                let rr = parse_susp_area(dev, volume_bytes, su_slice, skip)?;
+                let rr = parse_susp_area(dev, volume_bytes, su_slice, skip, &mut probe_ce_budget)?;
                 if rr.saw_rr {
                     saw_rr = true;
                 }
@@ -908,11 +1074,116 @@ impl Iso9660Fs {
         Ok((saw_rr, root_dot_skip, susp_skip, dot_rr))
     }
 
+    /// Read an arbitrary byte range through the per-mount 2 KiB logical sector
+    /// cache so repeated directory/CE reads avoid redundant block I/O.
+    fn read_cached_bytes(&self, offset: u64, out: &mut [u8]) -> Result<(), FsError> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(out.len() as u64)
+            .ok_or(FsError::Invalid)?;
+        if end > self.volume_bytes {
+            return Err(FsError::Io);
+        }
+        let mut done = 0usize;
+        let mut cur_off = offset;
+        while done < out.len() {
+            let block_idx = cur_off / (ISO_BLOCK_SIZE as u64);
+            let in_block = (cur_off % (ISO_BLOCK_SIZE as u64)) as usize;
+            let take = (ISO_BLOCK_SIZE - in_block).min(out.len() - done);
+
+            if self
+                .sector_cache
+                .lock()
+                .copy_hit(block_idx, in_block, &mut out[done..done + take])
+            {
+                done += take;
+                cur_off += take as u64;
+                continue;
+            }
+
+            let block_off = block_idx
+                .checked_mul(ISO_BLOCK_SIZE as u64)
+                .ok_or(FsError::Invalid)?;
+            let block_len = self
+                .volume_bytes
+                .saturating_sub(block_off)
+                .min(ISO_BLOCK_SIZE as u64) as usize;
+            if in_block + take > block_len {
+                return Err(FsError::Io);
+            }
+            let mut block_buf = alloc_zero_vec(ISO_BLOCK_SIZE)?;
+            read_device_bytes(self.dev.as_ref(), block_off, &mut block_buf[..block_len])?;
+            out[done..done + take].copy_from_slice(&block_buf[in_block..in_block + take]);
+            self.sector_cache.lock().cache_block(block_idx, block_buf);
+            done += take;
+            cur_off += take as u64;
+        }
+        Ok(())
+    }
+
+    fn parse_dir_record_name_matches(
+        &self,
+        dir_extent_lba: u32,
+        rec: &[u8],
+        target_name: &str,
+        ce_budget: &mut SuspCeBudget,
+    ) -> Result<bool, FsError> {
+        let rec_len = rec.len();
+        if rec_len < 33 {
+            return Err(FsError::Invalid);
+        }
+        if rec[1] != 0 || rec[26] != 0 || rec[27] != 0 {
+            return Err(FsError::NotSupported);
+        }
+        let rec_vol_seq = read_le_u16(rec, 28);
+        if self.volume_seq != 0 && rec_vol_seq != 0 && rec_vol_seq != self.volume_seq {
+            return Err(FsError::NotSupported);
+        }
+        let flags = rec[25];
+        let id_len = rec[32] as usize;
+        if 33 + id_len > rec_len || id_len == 0 {
+            return Err(FsError::Invalid);
+        }
+        if (flags & ISO_FLAG_MULTI_EXTENT) != 0 {
+            return Err(FsError::NotSupported);
+        }
+        let id_bytes = &rec[33..33 + id_len];
+        if id_bytes == [0x00] || id_bytes == [0x01] {
+            return Ok(false);
+        }
+        let is_dir = (flags & ISO_FLAG_DIRECTORY) != 0;
+        let su_off = 33 + id_len + usize::from(id_len % 2 == 0);
+        let rr_name = if su_off < rec_len {
+            let rr = parse_susp_area_with(
+                |off, out| self.read_cached_bytes(off, out),
+                self.volume_bytes,
+                &rec[su_off..rec_len],
+                self.susp_skip,
+                SuspParseMode::NameOnly,
+                Some(ce_budget),
+            )?;
+            rr.name
+        } else {
+            None
+        };
+        let _ = dir_extent_lba;
+        if let Some(nm) = rr_name {
+            Ok(nm == target_name)
+        } else if self.use_joliet {
+            Ok(decode_joliet_name(id_bytes, is_dir)? == target_name)
+        } else {
+            Ok(decode_iso9660_name(id_bytes, is_dir)? == target_name)
+        }
+    }
+
     fn parse_dir_record(
         &self,
         dir_extent_lba: u32,
         rec_offset: usize,
         rec: &[u8],
+        ce_budget: Option<&mut SuspCeBudget>,
     ) -> Result<ParsedDirEntry, FsError> {
         let rec_len = rec.len();
         if rec_len < 33 {
@@ -953,11 +1224,13 @@ impl Iso9660Fs {
             self.susp_skip
         };
         let rr = if su_off < rec_len {
-            parse_susp_area(
-                self.dev.as_ref(),
+            parse_susp_area_with(
+                |off, out| self.read_cached_bytes(off, out),
                 self.volume_bytes,
                 &rec[su_off..rec_len],
                 skip,
+                SuspParseMode::Full,
+                ce_budget,
             )?
         } else {
             RockRidgeAttrs::default()
@@ -1075,11 +1348,7 @@ impl Iso9660Fs {
             let sec_base = (pos / ISO_BLOCK_SIZE) * ISO_BLOCK_SIZE;
             let sec_bytes = (len - sec_base).min(ISO_BLOCK_SIZE);
             if loaded_sec != Some(sec_base) {
-                read_device_bytes(
-                    self.dev.as_ref(),
-                    dir_off + sec_base as u64,
-                    &mut sec_buf[..sec_bytes],
-                )?;
+                self.read_cached_bytes(dir_off + sec_base as u64, &mut sec_buf[..sec_bytes])?;
                 loaded_sec = Some(sec_base);
             }
             let in_sec = pos - sec_base;
@@ -1101,9 +1370,71 @@ impl Iso9660Fs {
                 pos += rec_len;
                 continue;
             }
-            let entry =
-                self.parse_dir_record(dir_extent_lba, pos, &sec_buf[in_sec..in_sec + rec_len])?;
+            let mut ce_budget = SuspCeBudget::new();
+            let entry = self.parse_dir_record(
+                dir_extent_lba,
+                pos,
+                &sec_buf[in_sec..in_sec + rec_len],
+                Some(&mut ce_budget),
+            )?;
             return Ok(Some((pos + rec_len, entry)));
+        }
+        Ok(None)
+    }
+
+    /// Name-filtered lookup over directory records: inspects only `NM` entries
+    /// (with a cumulative continuation budget) until a record matches
+    /// `target_name`, then parses full Rock Ridge attributes strictly for that
+    /// matching record (`#466 vfs-otherfs-18`).
+    fn find_dir_entry_by_name(
+        &self,
+        dir_extent_lba: u32,
+        dir_data_len: u32,
+        target_name: &str,
+    ) -> Result<Option<ParsedDirEntry>, FsError> {
+        let (dir_off, len) = self.validate_dir_extent(dir_extent_lba, dir_data_len)?;
+        let mut sec_buf = alloc_zero_vec(ISO_BLOCK_SIZE)?;
+        let mut ce_budget = SuspCeBudget::new();
+        let mut sec_base = 0usize;
+
+        while sec_base < len {
+            let sec_bytes = (len - sec_base).min(ISO_BLOCK_SIZE);
+            self.read_cached_bytes(dir_off + sec_base as u64, &mut sec_buf[..sec_bytes])?;
+            let mut in_sec = 0usize;
+            while in_sec < sec_bytes {
+                let rec_len = sec_buf[in_sec] as usize;
+                if rec_len == 0 {
+                    break;
+                }
+                if rec_len < 33 || in_sec + rec_len > sec_bytes {
+                    return Err(FsError::Invalid);
+                }
+                if (sec_buf[in_sec + 25] & ISO_FLAG_ASSOCIATED) != 0 {
+                    in_sec += rec_len;
+                    continue;
+                }
+                let rec = &sec_buf[in_sec..in_sec + rec_len];
+                let budget_before_record = ce_budget;
+                if self.parse_dir_record_name_matches(
+                    dir_extent_lba,
+                    rec,
+                    target_name,
+                    &mut ce_budget,
+                )? {
+                    // Restore pre-record budget before full parse so the
+                    // matching record's CE chain is charged once rather than twice.
+                    ce_budget = budget_before_record;
+                    let entry = self.parse_dir_record(
+                        dir_extent_lba,
+                        sec_base + in_sec,
+                        rec,
+                        Some(&mut ce_budget),
+                    )?;
+                    return Ok(Some(entry));
+                }
+                in_sec += rec_len;
+            }
+            sec_base += ISO_BLOCK_SIZE;
         }
         Ok(None)
     }
@@ -1121,15 +1452,12 @@ impl Iso9660Fs {
     {
         let (dir_off, len) = self.validate_dir_extent(dir_extent_lba, dir_data_len)?;
         let mut sec_buf = alloc_zero_vec(ISO_BLOCK_SIZE)?;
+        let mut ce_budget = SuspCeBudget::new();
         let mut sec_base = 0usize;
 
         while sec_base < len {
             let sec_bytes = (len - sec_base).min(ISO_BLOCK_SIZE);
-            read_device_bytes(
-                self.dev.as_ref(),
-                dir_off + sec_base as u64,
-                &mut sec_buf[..sec_bytes],
-            )?;
+            self.read_cached_bytes(dir_off + sec_base as u64, &mut sec_buf[..sec_bytes])?;
             let mut in_sec = 0usize;
             while in_sec < sec_bytes {
                 let rec_len = sec_buf[in_sec] as usize;
@@ -1147,8 +1475,63 @@ impl Iso9660Fs {
                     dir_extent_lba,
                     sec_base + in_sec,
                     &sec_buf[in_sec..in_sec + rec_len],
+                    Some(&mut ce_budget),
                 )?;
                 if pred(&entry) {
+                    return Ok(Some(entry));
+                }
+                in_sec += rec_len;
+            }
+            sec_base += ISO_BLOCK_SIZE;
+        }
+        Ok(None)
+    }
+
+    /// Locate a directory child matching `target_extent_lba` without parsing
+    /// SUSP/CE fields on non-matching records (`directory_parent` fast path).
+    fn find_dir_entry_by_extent_lba(
+        &self,
+        dir_extent_lba: u32,
+        dir_data_len: u32,
+        target_extent_lba: u32,
+    ) -> Result<Option<ParsedDirEntry>, FsError> {
+        let (dir_off, len) = self.validate_dir_extent(dir_extent_lba, dir_data_len)?;
+        let mut sec_buf = alloc_zero_vec(ISO_BLOCK_SIZE)?;
+        let mut ce_budget = SuspCeBudget::new();
+        let mut sec_base = 0usize;
+
+        while sec_base < len {
+            let sec_bytes = (len - sec_base).min(ISO_BLOCK_SIZE);
+            self.read_cached_bytes(dir_off + sec_base as u64, &mut sec_buf[..sec_bytes])?;
+            let mut in_sec = 0usize;
+            while in_sec < sec_bytes {
+                let rec_len = sec_buf[in_sec] as usize;
+                if rec_len == 0 {
+                    break;
+                }
+                if rec_len < 33 || in_sec + rec_len > sec_bytes {
+                    return Err(FsError::Invalid);
+                }
+                if (sec_buf[in_sec + 25] & ISO_FLAG_ASSOCIATED) != 0 {
+                    in_sec += rec_len;
+                    continue;
+                }
+                let rec = &sec_buf[in_sec..in_sec + rec_len];
+                let id_len = rec[32] as usize;
+                if 33 + id_len > rec_len || id_len == 0 {
+                    return Err(FsError::Invalid);
+                }
+                let id_bytes = &rec[33..33 + id_len];
+                if id_bytes != [0x00]
+                    && id_bytes != [0x01]
+                    && read_le_u32(rec, 2) == target_extent_lba
+                {
+                    let entry = self.parse_dir_record(
+                        dir_extent_lba,
+                        sec_base + in_sec,
+                        rec,
+                        Some(&mut ce_budget),
+                    )?;
                     return Ok(Some(entry));
                 }
                 in_sec += rec_len;
@@ -1309,9 +1692,7 @@ impl FileSystem for Iso9660Fs {
         }
 
         let found = self
-            .find_dir_entry(dir.meta.extent_lba, dir.meta.data_len, |e| {
-                !e.is_dot && !e.is_dotdot && e.name == name
-            })?
+            .find_dir_entry_by_name(dir.meta.extent_lba, dir.meta.data_len, name)?
             .ok_or(FsError::NotFound)?;
 
         fs.make_inode(Iso9660InodeMeta {
@@ -1338,9 +1719,11 @@ impl FileSystem for Iso9660Fs {
         let parent_inode = self.lookup(dir, "..")?;
         let parent_iso = self.require_dir(&parent_inode)?;
         let entry = self
-            .find_dir_entry(parent_iso.meta.extent_lba, parent_iso.meta.data_len, |e| {
-                !e.is_dot && !e.is_dotdot && e.extent_lba == iso.meta.extent_lba
-            })?
+            .find_dir_entry_by_extent_lba(
+                parent_iso.meta.extent_lba,
+                parent_iso.meta.data_len,
+                iso.meta.extent_lba,
+            )?
             .ok_or(FsError::NotFound)?;
         Ok(Some(DirectoryParent {
             inode: parent_inode,
@@ -1549,12 +1932,195 @@ impl Inode for Iso9660Inode {
         )))
     }
 
+    fn supports_dirent64_batch(&self) -> bool {
+        self.meta.mode.file_type == FileType::Directory
+    }
+
+    fn supports_dirent64_leaf_fast(&self) -> bool {
+        // ISO 9660 may perform synchronous block-device I/O on sector cache
+        // misses and must never execute while holding the `FilesTable` leaf lock.
+        false
+    }
+
+    fn readdir_dirent64_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        self.readdir_wire_batch(start_offset, dst, false)
+    }
+
+    fn readdir_dirent_legacy_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        self.readdir_wire_batch(start_offset, dst, true)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+impl Iso9660Inode {
+    fn readdir_wire_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+        legacy: bool,
+    ) -> Option<Result<(usize, usize), FsError>> {
+        const HEADER_64: usize = kernel_core::syscall::LINUX_DIRENT64_NAME_OFFSET;
+        const HEADER_LEGACY: usize = 18;
+        const MIN_RECORD_LEN: usize = 24;
+
+        if self.meta.mode.file_type != FileType::Directory {
+            return Some(Err(FsError::NotDir));
+        }
+        let fs = match self.fs.upgrade() {
+            Some(fs) => fs,
+            None => return Some(Err(FsError::Io)),
+        };
+        let (dir_off, len) = match fs.validate_dir_extent(self.meta.extent_lba, self.meta.data_len)
+        {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if start_offset >= len {
+            return Some(Ok((0, start_offset)));
+        }
+        let mut sec_buf = match alloc_zero_vec(ISO_BLOCK_SIZE) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut loaded_sec: Option<usize> = None;
+        let mut ce_budget = SuspCeBudget::new();
+        let mut pos = start_offset;
+        let mut committed_pos = start_offset;
+        let mut written = 0usize;
+
+        while pos < len {
+            // Stop before parsing another entry (or burning CE budget) once
+            // the remaining output buffer cannot fit even the smallest record.
+            if written > 0 && dst.len().saturating_sub(written) < MIN_RECORD_LEN {
+                break;
+            }
+            let sec_base = (pos / ISO_BLOCK_SIZE) * ISO_BLOCK_SIZE;
+            let sec_bytes = (len - sec_base).min(ISO_BLOCK_SIZE);
+            if loaded_sec != Some(sec_base) {
+                match fs.read_cached_bytes(dir_off + sec_base as u64, &mut sec_buf[..sec_bytes]) {
+                    Ok(()) => {}
+                    Err(_) if written > 0 => break,
+                    Err(e) => return Some(Err(e)),
+                }
+                loaded_sec = Some(sec_base);
+            }
+            let in_sec = pos - sec_base;
+            let rec_len = sec_buf[in_sec] as usize;
+            if rec_len == 0 {
+                let next = sec_base + ISO_BLOCK_SIZE;
+                if next <= pos || next >= len {
+                    break;
+                }
+                pos = next;
+                continue;
+            }
+            if rec_len < 33 || in_sec + rec_len > sec_bytes {
+                if written > 0 {
+                    break;
+                }
+                return Some(Err(FsError::Invalid));
+            }
+            if (sec_buf[in_sec + 25] & ISO_FLAG_ASSOCIATED) != 0 {
+                pos += rec_len;
+                continue;
+            }
+            let entry = match fs.parse_dir_record(
+                self.meta.extent_lba,
+                pos,
+                &sec_buf[in_sec..in_sec + rec_len],
+                Some(&mut ce_budget),
+            ) {
+                Ok(entry) => entry,
+                Err(_) if written > 0 => break,
+                Err(e) => return Some(Err(e)),
+            };
+            let next_pos = pos + rec_len;
+            let Ok(next_cookie) = i64::try_from(next_pos) else {
+                if written > 0 {
+                    break;
+                }
+                return None;
+            };
+            let name_bytes = entry.name.as_bytes();
+            let reclen = if legacy {
+                let Some(raw) = HEADER_LEGACY
+                    .checked_add(name_bytes.len())
+                    .and_then(|v| v.checked_add(2))
+                else {
+                    if written > 0 {
+                        break;
+                    }
+                    return Some(Err(FsError::Invalid));
+                };
+                (raw + 7) & !7
+            } else {
+                (HEADER_64 + name_bytes.len() + 1 + 7) & !7
+            };
+            if reclen > u16::MAX as usize {
+                if written > 0 {
+                    break;
+                }
+                return Some(Err(FsError::Invalid));
+            }
+            if written == 0 && reclen > dst.len() {
+                return Some(Err(FsError::Invalid));
+            }
+            if written + reclen > dst.len() {
+                break;
+            }
+            let d_type: u8 = match entry.mode.file_type {
+                FileType::Regular => 8,
+                FileType::Directory => 4,
+                FileType::CharDevice => 2,
+                FileType::BlockDevice => 6,
+                FileType::Symlink => 10,
+                FileType::Fifo => 1,
+                FileType::Socket => 12,
+            };
+            // SAFETY: `written + reclen <= dst.len()` and every byte in
+            // `[0..reclen)` is initialized before returning `written`.
+            unsafe {
+                let p = dst.as_mut_ptr().add(written).cast::<u8>();
+                core::ptr::write_unaligned(p.add(reclen - 8).cast::<u64>(), 0u64);
+                core::ptr::write_unaligned(p.cast::<u64>(), entry.ino);
+                core::ptr::write_unaligned(p.add(8).cast::<i64>(), next_cookie);
+                core::ptr::write_unaligned(p.add(16).cast::<u16>(), reclen as u16);
+                if legacy {
+                    let dp = p.add(HEADER_LEGACY);
+                    // lint-repr-c-copy: allow (raw filename bytes)
+                    core::ptr::copy_nonoverlapping(name_bytes.as_ptr(), dp, name_bytes.len());
+                    dp.add(name_bytes.len()).write(0);
+                    p.add(reclen - 1).write(d_type);
+                } else {
+                    p.add(18).write(d_type);
+                    // lint-repr-c-copy: allow (raw filename bytes)
+                    core::ptr::copy_nonoverlapping(
+                        name_bytes.as_ptr(),
+                        p.add(HEADER_64),
+                        name_bytes.len(),
+                    );
+                }
+            }
+            written += reclen;
+            pos = next_pos;
+            committed_pos = next_pos;
+        }
+        Some(Ok((written, committed_pos)))
     }
 }
 
@@ -2021,6 +2587,270 @@ mod tests {
         assert_eq!(
             trunc_fs.lookup(&trunc_root_ino, "part").err(),
             Some(FsError::Invalid)
+        );
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test for #466 vfs-otherfs-18)
+    fn crafted_iso_ce_storm_is_bounded_by_ce_budget_name_filter_and_sector_cache() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingOpticalDisk {
+            name: &'static str,
+            data: Vec<u8>,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl BlockDevice for CountingOpticalDisk {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn sector_size(&self) -> u32 {
+                ISO_BLOCK_SIZE as u32
+            }
+            fn capacity_sectors(&self) -> u64 {
+                (self.data.len() / ISO_BLOCK_SIZE) as u64
+            }
+            fn geometry(&self) -> Result<BlockGeometry, BlockError> {
+                BlockGeometry::from_logical(ISO_BLOCK_SIZE as u32, self.capacity_sectors())
+            }
+            fn is_read_only(&self) -> bool {
+                true
+            }
+            fn durability(&self) -> DurabilityGuarantee {
+                DurabilityGuarantee::WriteThrough
+            }
+            fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
+                bio.complete(Err(BlockError::NotSupported));
+                Err(BlockError::NotSupported)
+            }
+            fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+                self.reads.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (test read counter)
+                let off = (sector as usize)
+                    .checked_mul(ISO_BLOCK_SIZE)
+                    .ok_or(BlockError::Invalid)?;
+                if off
+                    .checked_add(buf.len())
+                    .is_none_or(|e| e > self.data.len())
+                {
+                    return Err(BlockError::Invalid);
+                }
+                buf.copy_from_slice(&self.data[off..off + buf.len()]);
+                Ok(buf.len())
+            }
+            fn write_sync(&self, _sector: u64, _buf: &[u8]) -> Result<usize, BlockError> {
+                Err(BlockError::ReadOnly)
+            }
+        }
+
+        // lint-fallible-fn: INFALLIBLE-OK(hosted unit test Rock Ridge CE builder)
+        fn rr_ce(block: u32, offset: u32, len: u32) -> Vec<u8> {
+            let mut out = alloc::vec![0u8; 28];
+            out[0] = b'C';
+            out[1] = b'E';
+            out[2] = 28;
+            out[3] = 1;
+            out[4..8].copy_from_slice(&block.to_le_bytes());
+            out[8..12].copy_from_slice(&block.to_be_bytes());
+            out[12..16].copy_from_slice(&offset.to_le_bytes());
+            out[16..20].copy_from_slice(&offset.to_be_bytes());
+            out[20..24].copy_from_slice(&len.to_le_bytes());
+            out[24..28].copy_from_slice(&len.to_be_bytes());
+            out
+        }
+
+        // Case 1: 32-sector directory where each sector holds 20 records
+        // (640 records total), each carrying an inline `NM` PLUS a `CE` entry
+        // pointing to a shared 8-sector chain (would be 5,120 CE reads without
+        // NameOnly fast path). Plus 1 matching record whose `PX` lives in CE.
+        const DIR_SECTORS: usize = 32;
+        const DIR_START_LBA: u32 = 18;
+        const CE_CHAIN_START_LBA: u32 = DIR_START_LBA + DIR_SECTORS as u32;
+        const TOTAL_SECTORS: usize = (CE_CHAIN_START_LBA as usize) + 10;
+
+        let mut img = alloc::vec![0u8; TOTAL_SECTORS * ISO_BLOCK_SIZE];
+        img[16 * ISO_BLOCK_SIZE..17 * ISO_BLOCK_SIZE].copy_from_slice(&build_pvd(
+            TOTAL_SECTORS as u32,
+            DIR_START_LBA,
+            (DIR_SECTORS * ISO_BLOCK_SIZE) as u32,
+        ));
+        img[17 * ISO_BLOCK_SIZE..18 * ISO_BLOCK_SIZE].copy_from_slice(&build_term());
+
+        // Populate 8-link CE chain at CE_CHAIN_START_LBA..+8, ending with PX.
+        for link in 0..8u32 {
+            let lba = CE_CHAIN_START_LBA + link;
+            let off = (lba as usize) * ISO_BLOCK_SIZE;
+            if link < 7 {
+                let next = rr_ce(CE_CHAIN_START_LBA + link + 1, 0, ISO_BLOCK_SIZE as u32);
+                img[off..off + next.len()].copy_from_slice(&next);
+            } else {
+                let px = rr_px(S_IFREG | 0o440, 1, 42, 43);
+                img[off..off + px.len()].copy_from_slice(&px);
+            }
+        }
+
+        let mut sec0 = Vec::new();
+        sec0.extend_from_slice(&make_dir_record(
+            DIR_START_LBA,
+            (DIR_SECTORS * ISO_BLOCK_SIZE) as u32,
+            ISO_FLAG_DIRECTORY,
+            &[0x00],
+            &rr_px(S_IFDIR | 0o755, 2, 0, 0),
+        ));
+        sec0.extend_from_slice(&make_dir_record(
+            DIR_START_LBA,
+            (DIR_SECTORS * ISO_BLOCK_SIZE) as u32,
+            ISO_FLAG_DIRECTORY,
+            &[0x01],
+            &[],
+        ));
+        // One valid record with inline NM + PX inside the 8-link CE chain.
+        let mut target_su = rr_nm("target_via_ce");
+        target_su.extend_from_slice(&rr_ce(CE_CHAIN_START_LBA, 0, ISO_BLOCK_SIZE as u32));
+        sec0.extend_from_slice(&make_dir_record(
+            CE_CHAIN_START_LBA + 8,
+            0,
+            0,
+            b"TARGET.TXT;1",
+            &target_su,
+        ));
+        img[(DIR_START_LBA as usize) * ISO_BLOCK_SIZE
+            ..(DIR_START_LBA as usize) * ISO_BLOCK_SIZE + sec0.len()]
+            .copy_from_slice(&sec0);
+
+        for s in 1..DIR_SECTORS {
+            let mut sec_data = Vec::new();
+            for r in 0..20usize {
+                let mut su = rr_nm("file_entry");
+                su.extend_from_slice(&rr_ce(CE_CHAIN_START_LBA, 0, ISO_BLOCK_SIZE as u32));
+                let rec = make_dir_record(CE_CHAIN_START_LBA + 8, 0, 0, b"F.TXT;1", &su);
+                assert!(sec_data.len() + rec.len() <= ISO_BLOCK_SIZE, "r={}", r);
+                sec_data.extend_from_slice(&rec);
+            }
+            let off = ((DIR_START_LBA as usize) + s) * ISO_BLOCK_SIZE;
+            img[off..off + sec_data.len()].copy_from_slice(&sec_data);
+        }
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let dev: Arc<dyn BlockDevice> = Arc::new(CountingOpticalDisk {
+            name: "sr_ce_storm1",
+            data: img,
+            reads: Arc::clone(&reads),
+        });
+        let fs = Iso9660Fs::mount(dev).expect("mount");
+        let root = fs.root_inode();
+
+        // Failed lookup must skip CE chains on inline-NM records: <= 32 reads!
+        reads.store(0, Ordering::SeqCst);
+        assert_eq!(
+            fs.lookup(&root, "missing_name").err(),
+            Some(FsError::NotFound)
+        );
+        let first_miss_reads = reads.load(Ordering::SeqCst);
+        assert!(
+            first_miss_reads <= DIR_SECTORS,
+            "failed lookup with inline NM must not follow CE chains (reads={})",
+            first_miss_reads
+        );
+
+        // Repeating the failed lookup hits the 32-slot sector cache: 0 device reads!
+        reads.store(0, Ordering::SeqCst);
+        assert_eq!(
+            fs.lookup(&root, "missing_name_2").err(),
+            Some(FsError::NotFound)
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "second lookup of 32-sector directory must be served entirely from sector cache"
+        );
+
+        // Matching lookup still follows CE to parse full Rock Ridge PX metadata!
+        let matched = fs
+            .lookup(&root, "target_via_ce")
+            .expect("matching entry with PX in CE chain must resolve");
+        let st = matched.stat().expect("stat");
+        assert_eq!(st.uid, 42);
+        assert_eq!(st.gid, 43);
+        assert_eq!(st.mode.perm, 0o440);
+
+        // Case 2: Records with NO inline NM, each pointing to a 4-sector CE
+        // chain (8 KiB per record). Without MAX_DIR_SCAN_CE_BYTES (256 KiB),
+        // 200 records would consume 1.6 MiB of CE data; with the budget, lookup
+        // fails closed with FsError::Invalid once cumulative CE bytes exceed
+        // 256 KiB and shared CE sectors are cached on first read.
+        let mut storm_img = alloc::vec![0u8; TOTAL_SECTORS * ISO_BLOCK_SIZE];
+        storm_img[16 * ISO_BLOCK_SIZE..17 * ISO_BLOCK_SIZE].copy_from_slice(&build_pvd(
+            TOTAL_SECTORS as u32,
+            DIR_START_LBA,
+            (DIR_SECTORS * ISO_BLOCK_SIZE) as u32,
+        ));
+        storm_img[17 * ISO_BLOCK_SIZE..18 * ISO_BLOCK_SIZE].copy_from_slice(&build_term());
+
+        // 4-link CE chain without NM (forces NameOnly to follow CE until budget trips).
+        for link in 0..4u32 {
+            let lba = CE_CHAIN_START_LBA + link;
+            let off = (lba as usize) * ISO_BLOCK_SIZE;
+            if link < 3 {
+                let next = rr_ce(CE_CHAIN_START_LBA + link + 1, 0, ISO_BLOCK_SIZE as u32);
+                storm_img[off..off + next.len()].copy_from_slice(&next);
+            } else {
+                let px = rr_px(S_IFREG | 0o444, 1, 0, 0);
+                storm_img[off..off + px.len()].copy_from_slice(&px);
+            }
+        }
+
+        let mut storm_sec0 = Vec::new();
+        storm_sec0.extend_from_slice(&make_dir_record(
+            DIR_START_LBA,
+            (DIR_SECTORS * ISO_BLOCK_SIZE) as u32,
+            ISO_FLAG_DIRECTORY,
+            &[0x00],
+            &rr_px(S_IFDIR | 0o755, 2, 0, 0),
+        ));
+        storm_sec0.extend_from_slice(&make_dir_record(
+            DIR_START_LBA,
+            (DIR_SECTORS * ISO_BLOCK_SIZE) as u32,
+            ISO_FLAG_DIRECTORY,
+            &[0x01],
+            &[],
+        ));
+        storm_img[(DIR_START_LBA as usize) * ISO_BLOCK_SIZE
+            ..(DIR_START_LBA as usize) * ISO_BLOCK_SIZE + storm_sec0.len()]
+            .copy_from_slice(&storm_sec0);
+
+        for s in 1..DIR_SECTORS {
+            let mut sec_data = Vec::new();
+            for _ in 0..20usize {
+                let su = rr_ce(CE_CHAIN_START_LBA, 0, ISO_BLOCK_SIZE as u32);
+                let rec = make_dir_record(CE_CHAIN_START_LBA + 8, 0, 0, b"F.TXT;1", &su);
+                sec_data.extend_from_slice(&rec);
+            }
+            let off = ((DIR_START_LBA as usize) + s) * ISO_BLOCK_SIZE;
+            storm_img[off..off + sec_data.len()].copy_from_slice(&sec_data);
+        }
+
+        let storm_reads = Arc::new(AtomicUsize::new(0));
+        let storm_dev: Arc<dyn BlockDevice> = Arc::new(CountingOpticalDisk {
+            name: "sr_ce_storm2",
+            data: storm_img,
+            reads: Arc::clone(&storm_reads),
+        });
+        let storm_fs = Iso9660Fs::mount(storm_dev).expect("mount storm");
+        let storm_root = storm_fs.root_inode();
+
+        storm_reads.store(0, Ordering::SeqCst);
+        assert_eq!(
+            storm_fs.lookup(&storm_root, "missing_storm").err(),
+            Some(FsError::Invalid),
+            "directory exceeding MAX_DIR_SCAN_CE_BYTES must fail closed with Invalid"
+        );
+        // 32 records * 8 KiB = 256 KiB hits budget on sector 2 (~3 dir sectors + 4 cached CE sectors = 7 reads)!
+        let total_storm_reads = storm_reads.load(Ordering::SeqCst);
+        assert!(
+            total_storm_reads <= 16,
+            "CE budget + sector cache must bound device reads tightly (got {})",
+            total_storm_reads
         );
     }
 }
