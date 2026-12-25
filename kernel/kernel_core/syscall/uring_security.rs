@@ -11839,7 +11839,7 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
         if matches!(
             st.ev_type,
             PERF_TYPE_TRACEPOINT | PERF_TYPE_KPROBE | PERF_TYPE_UPROBE
-        ) || st.hw_pmu_cpu.load(Ordering::Acquire) >= 0
+        ) || st.hw_pmu_cpu.load(Ordering::Acquire) == cpu as i32
         {
             continue;
         }
@@ -11930,7 +11930,7 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
         if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
             continue;
         }
-        let period = st.sample_period.load(Ordering::Acquire).max(1);
+        let period = st.hw_pmu_period.load(Ordering::Acquire).max(1);
         let mut emit_sample = true;
         if let Some(bpf_guard) = st.attached_bpf.try_lock() {
             if let Some(ref prog) = *bpf_guard {
@@ -12015,7 +12015,7 @@ fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
         }
         if emit_sample && !st.paused_output.load(Ordering::Acquire) {
             if let Some(ring) = st.ring.get() {
-                let period = st.sample_period.load(Ordering::Acquire).max(1);
+                let period = st.hw_pmu_period.load(Ordering::Acquire).max(1);
                 let _ = ring.try_write_sample(
                     st.sample_type,
                     st.id,
@@ -12093,7 +12093,7 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
         }
         if emit_sample && !st.paused_output.load(Ordering::Acquire) {
             if let Some(ring) = st.ring.get() {
-                let period = st.sample_period.load(Ordering::Acquire).max(1);
+                let period = st.hw_pmu_period.load(Ordering::Acquire).max(1);
                 let _ = ring.try_write_sample(
                     st.sample_type,
                     st.id,
@@ -12123,8 +12123,14 @@ pub struct PerfEventState {
     pub sample_ticks: AtomicU64,
     pub enabled: AtomicBool,
     pub registered: AtomicBool,
-    /// Hardware PMU arm state: `-1` = disarmed, `-2` = arming in progress, `>= 0` = armed CPU ID.
+    /// Hardware PMU arm state: `-1` = disarmed, `>= 0` = armed CPU ID.
     pub hw_pmu_cpu: AtomicI32,
+    /// Period actually programmed into PMC0 for the current `hw_pmu_cpu` arming
+    /// (read lock-free in hard-IRQ overflow callbacks).
+    pub hw_pmu_period: AtomicU64,
+    /// Process-context lock serializing PMU arm/disarm and `IOC_PERIOD`
+    /// transitions (never acquired from hard-IRQ context).
+    pub pmu_ctl_lock: spin::Mutex<()>,
     pub base_ns: AtomicU64,
     pub accumulated_ns: AtomicU64,
     pub base_task_ns: AtomicU64,
@@ -12154,10 +12160,13 @@ impl Drop for PerfEventFdOwner {
         if self.state.registered.swap(false, Ordering::AcqRel) {
             unregister_active_perf_sampler(self.state.id);
         }
-        let armed_cpu = self.state.hw_pmu_cpu.swap(-1, Ordering::AcqRel);
-        if armed_cpu >= 0 {
-            if let Some(cb) = PMU_HW_CALLBACKS.get() {
-                (cb.disarm)(armed_cpu as usize);
+        {
+            let _ctl = self.state.pmu_ctl_lock.lock();
+            let armed_cpu = self.state.hw_pmu_cpu.swap(-1, Ordering::AcqRel);
+            if armed_cpu >= 0 {
+                if let Some(cb) = PMU_HW_CALLBACKS.get() {
+                    (cb.disarm)(armed_cpu as usize);
+                }
             }
         }
         let probe_slot = self.state.probe_slot_id.swap(0, Ordering::AcqRel);
@@ -12491,46 +12500,47 @@ pub(super) fn extract_perf_event_for_mmap(
     Some((Arc::clone(&perf.owner), proc.cgroup_id))
 }
 
-/// Arm hardware PMU overflow sampling on a `PERF_TYPE_HARDWARE` event if a
-/// positive sample period is configured and no CPU counter is armed yet.
-fn arm_hw_pmu_if_needed(state: &Arc<PerfEventState>) {
-    if state.ev_type != PERF_TYPE_HARDWARE {
+/// Arm hardware PMU overflow sampling on a `PERF_TYPE_HARDWARE` event while
+/// `state.pmu_ctl_lock` is held.
+fn arm_hw_pmu_if_needed_locked(state: &Arc<PerfEventState>) {
+    if state.ev_type != PERF_TYPE_HARDWARE || state.hw_pmu_cpu.load(Ordering::Acquire) >= 0 {
         return;
     }
     if state.target_cpu >= 0 && state.target_cpu as usize != cpu_local::current_cpu_id() {
         return;
     }
     let period = state.sample_period.load(Ordering::Acquire);
-    if period > 0
-        && state
-            .hw_pmu_cpu
-            .compare_exchange(-1, -2, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    {
-        let armed_cpu = PMU_HW_CALLBACKS.get().and_then(|cb| {
-            (cb.arm)(
-                state.config,
-                period,
-                state.exclude_user,
-                state.exclude_kernel,
-            )
-        });
-        match armed_cpu {
-            Some(cpu) => {
-                let target_mismatch = state.target_cpu >= 0 && state.target_cpu != cpu as i32;
-                let period_changed = state.sample_period.load(Ordering::Acquire) != period;
-                if target_mismatch || period_changed {
-                    if let Some(cb) = PMU_HW_CALLBACKS.get() {
-                        (cb.disarm)(cpu);
-                    }
-                    state.hw_pmu_cpu.store(-1, Ordering::Release);
-                } else {
-                    state.hw_pmu_cpu.store(cpu as i32, Ordering::Release);
-                }
-            }
-            None => state.hw_pmu_cpu.store(-1, Ordering::Release),
-        }
+    if period == 0 {
+        return;
     }
+    let armed_cpu = PMU_HW_CALLBACKS.get().and_then(|cb| {
+        (cb.arm)(
+            state.config,
+            period,
+            state.exclude_user,
+            state.exclude_kernel,
+        )
+    });
+    if let Some(cpu) = armed_cpu {
+        if state.target_cpu >= 0 && state.target_cpu != cpu as i32 {
+            if let Some(cb) = PMU_HW_CALLBACKS.get() {
+                (cb.disarm)(cpu);
+            }
+            return;
+        }
+        state.hw_pmu_period.store(period, Ordering::Release);
+        state.hw_pmu_cpu.store(cpu as i32, Ordering::Release);
+    }
+}
+
+/// Arm hardware PMU overflow sampling on a `PERF_TYPE_HARDWARE` event if a
+/// positive sample period is configured and no CPU counter is armed yet.
+fn arm_hw_pmu_if_needed(state: &Arc<PerfEventState>) {
+    if state.ev_type != PERF_TYPE_HARDWARE {
+        return;
+    }
+    let _ctl = state.pmu_ctl_lock.lock();
+    arm_hw_pmu_if_needed_locked(state);
 }
 
 /// Initialize (or re-attach to) a `perf_event` shared mmap ring strictly outside `Process` lock.
@@ -13123,6 +13133,8 @@ pub(super) fn sys_perf_event_open(
         enabled: AtomicBool::new(!disabled),
         registered: AtomicBool::new(false),
         hw_pmu_cpu: AtomicI32::new(-1),
+        hw_pmu_period: AtomicU64::new(0),
+        pmu_ctl_lock: spin::Mutex::new(()),
         base_ns: AtomicU64::new(crate::time::monotonic_ns()),
         accumulated_ns: AtomicU64::new(0),
         base_task_ns: AtomicU64::new(init_task_ns),
@@ -13263,22 +13275,20 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                     if new_period == 0 {
                         return Some(Err(SyscallError::EINVAL));
                     }
-                    let old_period = st.sample_period.swap(new_period, Ordering::AcqRel);
-                    if st.ev_type == PERF_TYPE_HARDWARE && old_period != new_period {
-                        let prev_cpu = st
-                            .hw_pmu_cpu
-                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                                (c >= 0).then_some(-1)
-                            })
-                            .ok();
-                        if let Some(cpu) = prev_cpu {
+                    if st.ev_type == PERF_TYPE_HARDWARE {
+                        let _ctl = st.pmu_ctl_lock.lock();
+                        let prev_cpu = st.hw_pmu_cpu.swap(-1, Ordering::AcqRel);
+                        if prev_cpu >= 0 {
                             if let Some(cb) = PMU_HW_CALLBACKS.get() {
-                                (cb.disarm)(cpu as usize);
-                            }
-                            if st.registered.load(Ordering::Acquire) {
-                                arm_hw_pmu_if_needed(st);
+                                (cb.disarm)(prev_cpu as usize);
                             }
                         }
+                        st.sample_period.store(new_period, Ordering::Release);
+                        if st.registered.load(Ordering::Acquire) {
+                            arm_hw_pmu_if_needed_locked(st);
+                        }
+                    } else {
+                        st.sample_period.store(new_period, Ordering::Release);
                     }
                     Ok(0)
                 }
@@ -21372,6 +21382,8 @@ mod uring_wave4_tests {
                     enabled: AtomicBool::new(false),
                     registered: AtomicBool::new(false),
                     hw_pmu_cpu: AtomicI32::new(-1),
+                    hw_pmu_period: AtomicU64::new(0),
+                    pmu_ctl_lock: spin::Mutex::new(()),
                     base_ns: AtomicU64::new(0),
                     accumulated_ns: AtomicU64::new(0),
                     base_task_ns: AtomicU64::new(0),
@@ -22120,6 +22132,8 @@ mod uring_wave4_tests {
             enabled: AtomicBool::new(true),
             registered: AtomicBool::new(false),
             hw_pmu_cpu: AtomicI32::new(-1),
+            hw_pmu_period: AtomicU64::new(0),
+            pmu_ctl_lock: spin::Mutex::new(()),
             base_ns: AtomicU64::new(0),
             accumulated_ns: AtomicU64::new(0),
             base_task_ns: AtomicU64::new(0),
@@ -22194,6 +22208,8 @@ mod uring_wave4_tests {
             enabled: AtomicBool::new(true),
             registered: AtomicBool::new(false),
             hw_pmu_cpu: AtomicI32::new(-1),
+            hw_pmu_period: AtomicU64::new(0),
+            pmu_ctl_lock: spin::Mutex::new(()),
             base_ns: AtomicU64::new(0),
             accumulated_ns: AtomicU64::new(0),
             base_task_ns: AtomicU64::new(0),
@@ -22257,6 +22273,8 @@ mod uring_wave4_tests {
             enabled: AtomicBool::new(true),
             registered: AtomicBool::new(false),
             hw_pmu_cpu: AtomicI32::new(-1),
+            hw_pmu_period: AtomicU64::new(0),
+            pmu_ctl_lock: spin::Mutex::new(()),
             base_ns: AtomicU64::new(0),
             accumulated_ns: AtomicU64::new(0),
             base_task_ns: AtomicU64::new(0),
