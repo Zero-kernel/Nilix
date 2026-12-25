@@ -225,6 +225,8 @@ impl WatchdogSlotInner {
 struct WatchdogSlot {
     /// Lock-free pre-filter so inactive slots are skipped without locking.
     active_hint: AtomicBool,
+    /// Lock-free fast-path flag indicating an active `uninterruptible_since_ms`.
+    unint_active: AtomicBool,
     /// Active handle generation (0 when inactive) for lock-free fallback checks.
     active_gen: AtomicU64,
     /// Latest slot-local uninterruptible-wait epoch published under `inner`.
@@ -243,6 +245,7 @@ impl WatchdogSlot {
     const fn new() -> Self {
         Self {
             active_hint: AtomicBool::new(false),
+            unint_active: AtomicBool::new(false),
             active_gen: AtomicU64::new(0),
             unint_epoch: AtomicU64::new(0),
             cleared_epoch: AtomicU64::new(0),
@@ -264,6 +267,7 @@ impl WatchdogSlot {
         inner.scoped_wait_depth = 0;
         inner.scoped_since_ms = 0;
         // Note: `inner.generation` and `inner.unint_epoch` monotonically increase.
+        self.unint_active.store(false, Ordering::Release);
         self.active_gen.store(0, Ordering::Release);
         self.active_hint.store(false, Ordering::Release);
     }
@@ -276,6 +280,7 @@ impl WatchdogSlot {
             && self.cleared_epoch.load(Ordering::Acquire) >= inner.unint_epoch
         {
             inner.uninterruptible_since_ms = 0;
+            self.unint_active.store(false, Ordering::Release);
             if inner.scoped_wait_depth == 0
                 && inner.tripped_gen == inner.generation
                 && inner.generation != 0
@@ -357,6 +362,10 @@ struct WatchdogState {
     next_generation: AtomicU64,
     /// O(1) slot search hint (updated under `alloc_guard`).
     next_slot_hint: core::sync::atomic::AtomicUsize,
+    /// Round-robin start index for `poll_watchdogs` so recurring hangs in
+    /// low-index slots never starve higher-index hung tasks when the per-tick
+    /// `MAX_HANG_LOGS_PER_POLL` cap is reached.
+    poll_cursor: core::sync::atomic::AtomicUsize,
     /// Active watchdog count for O(1) skip in `poll_watchdogs` and `register_watchdog`.
     active_count: core::sync::atomic::AtomicUsize,
     /// Earliest monotonic timestamp (`ms`) at which the next full table scan may run.
@@ -375,6 +384,7 @@ impl WatchdogState {
             alloc_guard: Mutex::new(()),
             next_generation: AtomicU64::new(1), // Start at 1 so 0 is never valid
             next_slot_hint: core::sync::atomic::AtomicUsize::new(0),
+            poll_cursor: core::sync::atomic::AtomicUsize::new(0),
             active_count: core::sync::atomic::AtomicUsize::new(0),
             next_poll_ms: AtomicU64::new(0),
         }
@@ -476,6 +486,7 @@ pub fn register_watchdog(
                 inner.scoped_since_ms = 0;
                 inner.generation = gen;
                 inner.active = true;
+                slot.unint_active.store(false, Ordering::Release);
                 slot.active_gen.store(gen, Ordering::Release);
                 slot.active_hint.store(true, Ordering::Release);
             }
@@ -530,6 +541,7 @@ pub fn unregister_watchdog(handle: &WatchdogHandle) -> Result<(), WatchdogError>
         inner.tripped_gen = 0;
         inner.scoped_wait_depth = 0;
         inner.scoped_since_ms = 0;
+        slot.unint_active.store(false, Ordering::Release);
         slot.active_gen.store(0, Ordering::Release);
         slot.active_hint.store(false, Ordering::Release);
     }
@@ -587,6 +599,7 @@ pub fn mark_uninterruptible(handle: &WatchdogHandle, now_ms: u64) -> Result<(), 
             inner.unint_epoch = next_ep;
             slot.unint_epoch.store(next_ep, Ordering::Release);
             inner.uninterruptible_since_ms = now_ms.saturating_add(1);
+            slot.unint_active.store(true, Ordering::Release);
         }
         inner.last_cpu = cpu_local::current_cpu_id() as u32;
         rec
@@ -636,6 +649,7 @@ pub fn enter_uninterruptible_wait(
             inner.unint_epoch = next_ep;
             slot.unint_epoch.store(next_ep, Ordering::Release);
             inner.uninterruptible_since_ms = inner.scoped_since_ms;
+            slot.unint_active.store(true, Ordering::Release);
         }
         inner.last_cpu = cpu_local::current_cpu_id() as u32;
         rec
@@ -674,6 +688,7 @@ pub fn resume_uninterruptible_wait(
             inner.unint_epoch = next_ep;
             slot.unint_epoch.store(next_ep, Ordering::Release);
             inner.uninterruptible_since_ms = target_since;
+            slot.unint_active.store(true, Ordering::Release);
         }
         inner.last_cpu = cpu_local::current_cpu_id() as u32;
         rec
@@ -708,6 +723,7 @@ pub fn exit_uninterruptible_wait(
         if inner.scoped_wait_depth == 0 {
             inner.scoped_since_ms = 0;
             inner.uninterruptible_since_ms = 0;
+            slot.unint_active.store(false, Ordering::Release);
             if inner.tripped_gen == handle.generation {
                 inner.tripped_gen = 0;
                 rec = true;
@@ -735,6 +751,15 @@ pub fn try_pause_uninterruptible(handle: &WatchdogHandle) -> Result<(), Watchdog
         return Err(WatchdogError::StaleHandle);
     }
     let slot = &st.slots[handle.slot];
+    // Lock-free fast-path: skip lock acquisition completely for the 99.9%+ of
+    // wakeups where the task is not in an uninterruptible wait.
+    if !slot.unint_active.load(Ordering::Acquire) {
+        return if slot.active_gen.load(Ordering::Acquire) == handle.generation {
+            Ok(())
+        } else {
+            Err(WatchdogError::StaleHandle)
+        };
+    }
     let recovered = match slot.inner.try_lock() {
         Some(mut inner) => {
             if !inner.active || inner.generation != handle.generation {
@@ -742,6 +767,7 @@ pub fn try_pause_uninterruptible(handle: &WatchdogHandle) -> Result<(), Watchdog
             }
             let mut rec = slot.reconcile_lockfree_clear(&mut inner);
             inner.uninterruptible_since_ms = 0;
+            slot.unint_active.store(false, Ordering::Release);
             if inner.scoped_wait_depth == 0 && inner.tripped_gen == handle.generation {
                 inner.tripped_gen = 0;
                 rec = true;
@@ -865,7 +891,22 @@ pub fn check_neighbor_cpu_lockup_with_mask(
     let target_cpu = next_online_neighbor(my_cpu, online_mask, st.cpu_slots.len())?;
     let slot = st.cpu_slots.get(target_cpu)?;
     let raw = slot.state.load(Ordering::Acquire);
-    if (raw & (CPU_TRIPPED_BIT | CPU_IDLE_BIT)) != 0 {
+    if (raw & CPU_TRIPPED_BIT) != 0 {
+        return None;
+    }
+    if (raw & CPU_IDLE_BIT) != 0 {
+        if !cpu_local::is_cpu_in_irq(target_cpu) {
+            return None;
+        }
+        // Target CPU woke from `hlt` into a hard-IRQ handler (e.g. a non-timer
+        // device IRQ). Clear `CPU_IDLE_BIT` once with a baseline timestamp so
+        // if that IRQ handler wedges with `IF=0`, neither timer ticks nor
+        // post-halt heartbeat can run, yet the neighbour still detects the
+        // hard lockup after `threshold_ms`.
+        let seed = now_ms.min(CPU_TS_MASK - 1).saturating_add(1);
+        let _ = slot
+            .state
+            .compare_exchange(raw, seed, Ordering::AcqRel, Ordering::Relaxed);
         return None;
     }
     let encoded = raw & CPU_TS_MASK;
@@ -990,6 +1031,7 @@ pub fn try_heartbeat(handle: &WatchdogHandle, now_ms: u64) -> Result<bool, Watch
             let mut rec = slot.reconcile_lockfree_clear(&mut inner);
             inner.last_seen_ms = now_ms;
             inner.uninterruptible_since_ms = 0;
+            slot.unint_active.store(false, Ordering::Release);
             inner.last_cpu = cpu_local::current_cpu_id() as u32;
             if inner.scoped_wait_depth == 0 && inner.tripped_gen == handle.generation {
                 inner.tripped_gen = 0;
@@ -1010,36 +1052,13 @@ pub fn try_heartbeat(handle: &WatchdogHandle, now_ms: u64) -> Result<bool, Watch
     Ok(locked)
 }
 
+/// Non-blocking, IRQ-safe heartbeat delegating to [`try_heartbeat`].
+///
+/// Never acquires a blocking spinlock so callers in hard-IRQ, NMI-adjacent, or
+/// IRQ-disabled context can invoke it safely without risk of self-deadlock.
 #[inline]
 pub fn heartbeat(handle: &WatchdogHandle, now_ms: u64) -> Result<(), WatchdogError> {
-    let st = state();
-
-    if handle.slot >= st.slots.len() {
-        return Err(WatchdogError::StaleHandle);
-    }
-
-    let slot = &st.slots[handle.slot];
-    let recovered = {
-        let mut inner = slot.inner.lock();
-        if !inner.active || inner.generation != handle.generation {
-            return Err(WatchdogError::StaleHandle);
-        }
-        let mut rec = slot.reconcile_lockfree_clear(&mut inner);
-        inner.last_seen_ms = now_ms;
-        inner.uninterruptible_since_ms = 0;
-        inner.last_cpu = cpu_local::current_cpu_id() as u32;
-        if inner.scoped_wait_depth == 0 && inner.tripped_gen == handle.generation {
-            inner.tripped_gen = 0;
-            rec = true;
-        }
-        rec
-    };
-
-    if recovered {
-        increment_counter(TraceCounter::WatchdogRecoveries, 1);
-    }
-
-    Ok(())
+    try_heartbeat(handle, now_ms).map(|_| ())
 }
 
 /// Poll active watchdogs (at most once per [`WATCHDOG_POLL_INTERVAL_MS`]) and
@@ -1065,15 +1084,23 @@ pub fn poll_watchdogs(now_ms: u64) -> usize {
         return 0;
     }
 
+    let slot_count = st.slots.len();
+    let start = st.poll_cursor.load(Ordering::Relaxed) % slot_count;
+    let mut next_cursor = start;
     let mut tripped_count = 0;
 
-    for slot in st.slots.iter() {
+    for offset in 0..slot_count {
         // Bound trips per 1 Hz poll to `MAX_HANG_LOGS_PER_POLL` BEFORE marking
         // additional slots tripped so every hung task receives its klog
-        // diagnostic (remaining overdue tasks are reported on the next 1 Hz tick).
+        // diagnostic (remaining overdue tasks are resumed round-robin on the
+        // next 1 Hz tick, preventing starvation of higher-index slots).
         if tripped_count >= MAX_HANG_LOGS_PER_POLL {
             break;
         }
+
+        let idx = (start + offset) % slot_count;
+        next_cursor = (idx + 1) % slot_count;
+        let slot = &st.slots[idx];
 
         #[cfg(test)]
         TEST_POLL_SLOT_VISITS.fetch_add(1, Ordering::Relaxed);
@@ -1144,6 +1171,7 @@ pub fn poll_watchdogs(now_ms: u64) -> usize {
         );
     }
 
+    st.poll_cursor.store(next_cursor, Ordering::Relaxed);
     tripped_count
 }
 
@@ -1238,6 +1266,7 @@ mod tests {
         }
         st.active_count.store(0, Ordering::Release);
         st.next_slot_hint.store(0, Ordering::Release);
+        st.poll_cursor.store(0, Ordering::Release);
         st.next_poll_ms.store(0, Ordering::Release);
         TEST_POLL_SLOT_VISITS.store(0, Ordering::Release);
     }

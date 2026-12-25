@@ -163,12 +163,13 @@ fn try_heartbeat_and_try_pause_never_block_and_reconcile_under_contention() {
     .expect("register");
     mark_uninterruptible(&h, 1_000).expect("mark_uninterruptible");
 
-    // Simulate a remote CPU holding `slot.inner` (e.g. inside `snapshot_watchdogs`).
-    // Both `try_heartbeat` (scheduler switch) and `try_pause_uninterruptible`
-    // (wakeup path) must return immediately without spinning, and record the
-    // lock-free epoch clear so subsequent polls never false-trip.
+    // Simulate a remote CPU or interrupted task holding `slot.inner`.
+    // `heartbeat`, `try_heartbeat`, and `try_pause_uninterruptible` must all
+    // return immediately without spinning, and record the lock-free epoch clear
+    // so subsequent polls never false-trip.
     {
         let _held = state().slots[h.slot].inner.lock();
+        assert_eq!(heartbeat(&h, 1_400), Ok(()));
         assert_eq!(try_heartbeat(&h, 1_500), Ok(false));
         assert_eq!(try_pause_uninterruptible(&h), Ok(()));
     }
@@ -316,11 +317,67 @@ fn poll_watchdogs_reports_mass_hang_in_batches_without_dropping_diagnostics() {
     // the remaining 4 untripped for the next 1 Hz scan instead of silently
     // dropping their klog diagnostics.
     assert_eq!(poll_watchdogs(3_000), 8);
-    assert_eq!(poll_watchdogs(4_000), 4);
-    assert_eq!(poll_watchdogs(5_000), 0);
+
+    // Even if all 8 low-index slots immediately recover and hang again before
+    // the next tick, the round-robin `poll_cursor` resumes at slot 8 so the
+    // higher-index hung tasks (8..12) are never starved.
+    for h in &handles[..8] {
+        mark_runnable(h, 3_100).expect("recover low slot");
+        mark_uninterruptible(h, 3_100).expect("re-hang low slot");
+    }
+    assert_eq!(poll_watchdogs(4_500), 8);
+    let _ = crate::install_read_guard(|| true);
+    let snaps = snapshot_watchdogs(4_500).expect("snapshot");
+    for tid in 9008..9012u64 {
+        let ev = snaps
+            .iter()
+            .find(|e| e.task_id == tid)
+            .expect("high-index task present");
+        assert!(
+            ev.tripped,
+            "high-index hung task {tid} must not be starved by recurring low-index hangs"
+        );
+    }
 
     for h in handles {
         unregister_watchdog(&h).expect("unregister");
     }
+    reset_watchdog_state_for_test();
+}
+
+#[test]
+fn idle_cpu_wedged_in_non_timer_irq_is_detected_via_irq_count() {
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    reset_watchdog_state_for_test();
+
+    // CPU 0 is the current host CPU (cpu_local::current_cpu_id() == 0); have
+    // CPU 1 observe CPU 0 while CPU 0 is parked in idle and then enters a hard
+    // IRQ that never exits (simulating a non-timer IRQ wedging with IF=0).
+    let mask: u64 = 0b11;
+    let target_cpu = cpu_local::current_cpu_id();
+    let observer_cpu = if target_cpu == 0 { 1 } else { 0 };
+    cpu_heartbeat(observer_cpu, 1_000);
+    cpu_enter_idle(target_cpu, 1_000);
+
+    // Genuine idle (not in IRQ): skipped cleanly even after threshold.
+    assert_eq!(
+        check_neighbor_cpu_lockup_with_mask(observer_cpu, mask, 20_000, 10_000),
+        None
+    );
+
+    // Non-timer IRQ wakes `hlt` and calls `irq_enter()` without returning.
+    cpu_local::current_cpu().irq_enter();
+    assert_eq!(
+        check_neighbor_cpu_lockup_with_mask(observer_cpu, mask, 21_000, 10_000),
+        None,
+        "first observation clears CPU_IDLE_BIT and seeds IRQ-stuck baseline"
+    );
+    assert_eq!(
+        check_neighbor_cpu_lockup_with_mask(observer_cpu, mask, 31_000, 10_000),
+        Some((target_cpu, 10_000)),
+        "idle CPU wedged inside a non-timer IRQ must be caught by its neighbour"
+    );
+    cpu_local::current_cpu().irq_exit();
+
     reset_watchdog_state_for_test();
 }

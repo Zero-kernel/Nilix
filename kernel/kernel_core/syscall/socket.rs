@@ -341,9 +341,6 @@ impl SocketWaiters {
                             }
                             proc.active_socket_wait_gen
                                 .store(0, core::sync::atomic::Ordering::Release);
-                            if let Some(ref wd) = proc.watchdog_handle {
-                                let _ = trace::watchdog::try_pause_uninterruptible(wd);
-                            }
                             proc.enter_ready_at(crate::get_ticks());
                         }
                         // Lock succeeded — clear our exact slot (woken or stale).
@@ -1139,9 +1136,6 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
                     {
                         proc.active_socket_wait_gen
                             .store(0, core::sync::atomic::Ordering::Release);
-                        if let Some(ref wd) = proc.watchdog_handle {
-                            let _ = trace::watchdog::try_pause_uninterruptible(wd);
-                        }
                         proc.enter_ready_at(now);
                         cpu_local::current_cpu()
                             .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
@@ -1188,9 +1182,6 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
                         {
                             proc.active_socket_wait_gen
                                 .store(0, core::sync::atomic::Ordering::Release);
-                            if let Some(ref wd) = proc.watchdog_handle {
-                                let _ = trace::watchdog::try_pause_uninterruptible(wd);
-                            }
                             proc.enter_ready_at(now);
                             cpu_local::current_cpu()
                                 .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
@@ -1249,9 +1240,6 @@ pub(crate) fn wake_unix_queue_one_sync(queue: &net::WaitQueue) {
                     proc.active_socket_wait_gen
                         .store(0, core::sync::atomic::Ordering::Release);
                     let generation = proc.generation;
-                    if let Some(ref wd) = proc.watchdog_handle {
-                        let _ = trace::watchdog::try_pause_uninterruptible(wd);
-                    }
                     proc.enter_ready_at(now);
                     cpu_local::current_cpu()
                         .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
@@ -1306,9 +1294,6 @@ pub(crate) fn wake_unix_queue_all_sync(queue: &net::WaitQueue) {
                         proc.active_socket_wait_gen
                             .store(0, core::sync::atomic::Ordering::Release);
                         let generation = proc.generation;
-                        if let Some(ref wd) = proc.watchdog_handle {
-                            let _ = trace::watchdog::try_pause_uninterruptible(wd);
-                        }
                         proc.enter_ready_at(now);
                         cpu_local::current_cpu()
                             .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
