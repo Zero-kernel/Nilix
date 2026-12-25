@@ -16,7 +16,7 @@ class GuestEvidenceTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.output = ""
-        for index, (name, slots) in enumerate((("getpid", 1), ("uname", 1), ("sched_yield", 0))):
+        for index, (name, slots) in enumerate((("getpid", 1), ("uname", 1), ("getcwd_recovery", 0), ("sched_yield", 0))):
             run = self.root / f"nilix-syz-v2-{index}"
             run.mkdir()
             identity = f"seq={index:016x} run={'a' * 32} program={'b' * 64}"
@@ -26,22 +26,25 @@ class GuestEvidenceTests(unittest.TestCase):
             )
             (run / "authenticated-returns.json").write_text(json.dumps({
                 "sequence": f"{index:016x}", "run": "a" * 32, "program": "b" * 64,
-                "returns": [42, 42] if index == 0 else [0],
+                "returns": [42, 42] if index == 0 else ([-34, 2, -34, 2] if index == 2 else [0]),
             }))
             (run / "syz-result.host.bin").write_bytes(b"synthetic fixture")
             (run / "syz-disk.img").write_bytes(b"synthetic disk fixture")
             disk_hash = sha256(run / "syz-disk.img")
             (run / "extraction-disk.sha256").write_text(f"before={disk_hash}\nafter={disk_hash}\n")
             self.output += f"NILIX_SYZ_QEMU_STARTED pid={index + 1} artifacts={run}\n"
-            if slots:
+            if name == "getcwd_recovery":
+                self.output += f"QEMU-FUZZ-WORKFLOW PASS name={name} occupied={slots}\n"
+            elif slots:
                 self.output += f"QEMU-FUZZ-SEED PASS name={name} occupied=1\n"
             else:
                 self.output += f"QEMU-FUZZ-ZERO-SMOKE PASS name={name} occupied=0\n"
-        self.output += "QEMU-FUZZ-SMOKE PASS seeds=3\n"
+        self.output += "QEMU-FUZZ-SMOKE PASS seeds=4\n"
 
     def test_coverage_success_does_not_hide_wrong_syscall_results(self):
         for index, values in [(0, [42, 43]), (0, [0, 0]), (0, [42]),
-                              (0, [True, True]), (1, [-14]), (2, [1])]:
+                              (0, [True, True]), (1, [-14]), (3, [1]), (2, [0, 2, -34, 2]), (2, [-34, 2, -34, 3]),
+                              (2, [-34, 0, -34, 0]), (2, [-34, 4097, -34, 4097])]:
             path = self.root / f"nilix-syz-v2-{index}/authenticated-returns.json"
             original = path.read_text()
             receipt = json.loads(original)
@@ -52,6 +55,13 @@ class GuestEvidenceTests(unittest.TestCase):
                     check_guest_evidence(self.root, self.output)
             finally:
                 path.write_text(original)
+
+    def test_workflow_completion_and_coverage_must_match(self):
+        marker = "QEMU-FUZZ-WORKFLOW PASS name=getcwd_recovery occupied=0\n"
+        for output in (self.output.replace(marker, ""), self.output + marker,
+                       self.output.replace(marker, marker.replace("occupied=0", "occupied=1"))):
+            with self.subTest(output=output), self.assertRaises(RuntimeError):
+                check_guest_evidence(self.root, output)
 
     def test_semantic_receipt_must_match_authenticated_run(self):
         path = self.root / "nilix-syz-v2-0/authenticated-returns.json"
@@ -66,11 +76,11 @@ class GuestEvidenceTests(unittest.TestCase):
 
     def test_constant_success_without_launch_cannot_pass(self):
         with self.assertRaises(RuntimeError):
-            check_guest_evidence(self.root, "QEMU-FUZZ-SMOKE PASS seeds=3\n")
+            check_guest_evidence(self.root, "QEMU-FUZZ-SMOKE PASS seeds=4\n")
 
     def test_missing_or_duplicate_completion_cannot_pass(self):
-        for output in (self.output.replace("QEMU-FUZZ-SMOKE PASS seeds=3", ""),
-                       self.output + "QEMU-FUZZ-SMOKE PASS seeds=3\n",
+        for output in (self.output.replace("QEMU-FUZZ-SMOKE PASS seeds=4", ""),
+                       self.output + "QEMU-FUZZ-SMOKE PASS seeds=4\n",
                        self.output.replace("occupied=1", "occupied=0")):
             with self.subTest(output=output), self.assertRaises(RuntimeError):
                 check_guest_evidence(self.root, output)
@@ -82,7 +92,7 @@ class GuestEvidenceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             check_guest_evidence(self.root, missing)
 
-        path = self.root / "nilix-syz-v2-2/serial.log"
+        path = self.root / "nilix-syz-v2-3/serial.log"
         path.write_text(path.read_text().replace("slots=0", "slots=1"))
         with self.assertRaises(RuntimeError):
             check_guest_evidence(self.root, self.output)

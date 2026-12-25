@@ -417,3 +417,18 @@ those established checks as newly added coverage.
 Remaining scope: cross-subsystem allocator/I/O fault schedules, nested invalid signal
 frames, cross-subsystem resource ownership during process migration, and a
 coverage-guided guest mutator are not established by these bounded probes.
+
+The `getcwd_recovery` corpus seed executes four syscalls in one real guest:
+1-byte output (ERANGE), 4096-byte output (success), then the same pair again.
+Authenticated return values must preserve errno, bounds and successful length.
+This workflow may legitimately have zero KCOV coverage; its oracle checks
+returns independently and does not claim getcwd instrumentation.
+The Linux oracle performs the same sequence with libc; CWD contents are outside
+this return-value contract. This does not claim descriptor lifecycle coverage.
+
+`kernel/mm/heap_workflow_test_support.rs` is shared by `fuzz_ipc_message`, hosted
+regressions and the guest runtime `heap_owner_workflow` test. It checks exact
+owner-local accounting after each reserve/resize/refusal/commit/abort/absorb/drop,
+and empty teardown, including 64 seeded replay sequences in the guest. The
+existing runtime CI runs it at 1 and 4 vCPUs; it is not itself a simultaneous
+multi-CPU race test, nor does it replace stack/SMP/long-soak gates.
