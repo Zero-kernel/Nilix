@@ -1,5 +1,6 @@
 //! Regression tests for FAT32 FAT-sector cache coherency, partial-sector RMW
-//! serialization, detached cluster zero-fill rollback, and truncate cycle/cursor safety.
+//! serialization, detached cluster zero-fill rollback, pre-allocated beyond-EOF
+//! zeroing, persistent Brent cycle detection, and truncate cursor safety.
 
 use super::*;
 use crate::topology;
@@ -7,16 +8,21 @@ use alloc::vec;
 use block::Bio;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-/// Fault-injecting in-memory block device with configurable logical sector size.
+/// Fault-injecting in-memory block device with configurable logical sector size,
+/// skip-counted write failure injection, and concurrent RMW overlap detection.
 struct FaultBlockDevice {
     name: &'static str,
     sector_size: u64,
     data: Mutex<Vec<u8>>,
-    /// If non-zero, fail the next write whose byte range intersects
-    /// `[fail_range_start, fail_range_end)` once (and clear `fail_once`).
-    fail_once: AtomicBool,
+    /// When `fail_armed` is true, skip `fail_skip` matching writes in
+    /// `[fail_range_start, fail_range_end)` and then fail one write with `Io`.
+    fail_armed: AtomicBool,
+    fail_skip: AtomicUsize,
     fail_range_start: AtomicU64,
     fail_range_end: AtomicU64,
+    /// Optional target sector watched for concurrent RMW interleaving.
+    watch_rmw_sector: AtomicU64,
+    rmw_active: AtomicUsize,
     rmw_overlap_seen: AtomicUsize,
 }
 
@@ -27,17 +33,25 @@ impl FaultBlockDevice {
             name,
             sector_size,
             data: Mutex::new(data),
-            fail_once: AtomicBool::new(false),
+            fail_armed: AtomicBool::new(false),
+            fail_skip: AtomicUsize::new(0),
             fail_range_start: AtomicU64::new(0),
             fail_range_end: AtomicU64::new(0),
+            watch_rmw_sector: AtomicU64::new(u64::MAX),
+            rmw_active: AtomicUsize::new(0),
             rmw_overlap_seen: AtomicUsize::new(0),
         })
     }
 
     fn arm_fail_next_write_in_range(&self, start_byte: u64, end_byte: u64) {
+        self.arm_fail_nth_write_in_range(start_byte, end_byte, 0);
+    }
+
+    fn arm_fail_nth_write_in_range(&self, start_byte: u64, end_byte: u64, skip: usize) {
         self.fail_range_start.store(start_byte, Ordering::Release);
         self.fail_range_end.store(end_byte, Ordering::Release);
-        self.fail_once.store(true, Ordering::Release);
+        self.fail_skip.store(skip, Ordering::Release);
+        self.fail_armed.store(true, Ordering::Release);
     }
 }
 
@@ -64,6 +78,17 @@ impl BlockDevice for FaultBlockDevice {
     }
 
     fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+        let watched = self.watch_rmw_sector.load(Ordering::Acquire);
+        if watched != u64::MAX && sector == watched {
+            // lint-fetch-add: allow (test-only concurrency overlap probe)
+            let prev = self.rmw_active.fetch_add(1, Ordering::AcqRel);
+            if prev > 0 {
+                // lint-fetch-add: allow (test-only concurrency overlap probe)
+                self.rmw_overlap_seen.fetch_add(1, Ordering::AcqRel);
+            }
+            extern crate std;
+            std::thread::yield_now();
+        }
         let off = (sector * self.sector_size) as usize;
         let data = self.data.lock();
         if off + buf.len() > data.len() {
@@ -74,21 +99,37 @@ impl BlockDevice for FaultBlockDevice {
     }
 
     fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+        let watched = self.watch_rmw_sector.load(Ordering::Acquire);
         let off = sector * self.sector_size;
         let end = off + buf.len() as u64;
-        if self.fail_once.load(Ordering::Acquire) {
+        if self.fail_armed.load(Ordering::Acquire) {
             let fs = self.fail_range_start.load(Ordering::Acquire);
             let fe = self.fail_range_end.load(Ordering::Acquire);
-            if off < fe && end > fs && self.fail_once.swap(false, Ordering::AcqRel) {
-                return Err(BlockError::Io);
+            if off < fe && end > fs {
+                let rem = self.fail_skip.load(Ordering::Acquire);
+                if rem > 0 {
+                    self.fail_skip.store(rem - 1, Ordering::Release);
+                } else if self.fail_armed.swap(false, Ordering::AcqRel) {
+                    if watched != u64::MAX && sector == watched {
+                        self.rmw_active.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    return Err(BlockError::Io);
+                }
             }
         }
         let mut data = self.data.lock();
         let off_u = off as usize;
         if off_u + buf.len() > data.len() {
+            if watched != u64::MAX && sector == watched {
+                self.rmw_active.fetch_sub(1, Ordering::AcqRel);
+            }
             return Err(BlockError::Invalid);
         }
         data[off_u..off_u + buf.len()].copy_from_slice(buf);
+        drop(data);
+        if watched != u64::MAX && sector == watched {
+            self.rmw_active.fetch_sub(1, Ordering::AcqRel);
+        }
         Ok(buf.len())
     }
 
@@ -142,7 +183,7 @@ fn stale_fat_cache_refill_is_rejected_after_concurrent_fat_write() {
 }
 
 #[test]
-fn mirrored_fat_write_failure_keeps_fat0_cache_coherent() {
+fn mirrored_fat_write_failure_keeps_fat0_cache_coherent_and_rolls_back_alloc() {
     let _lock = crate::HEAP_TEST_LOCK.lock();
     let img = format_fat32_buffer(2048, 2);
     let dev = FaultBlockDevice::new("fat32_mirror_fail", 512, img);
@@ -160,19 +201,41 @@ fn mirrored_fat_write_failure_keeps_fat0_cache_coherent() {
         Err(FsError::Io),
         "mirror FAT1 failure must return Io"
     );
-
     // Authoritative FAT0 succeeded on disk; `fat_cache` MUST already reflect EOC.
     assert_eq!(
         fs.read_fat_entry(6).expect("read fat0 after mirror fail"),
         FAT32_EOC_WRITE
     );
+    // Clean up cluster 6 back to FREE.
+    fs.write_fat_entry(6, FAT32_FREE).expect("reset 6");
+
+    // Now fail mirror FAT1 during `alloc_cluster`: cluster must be rolled back
+    // to FREE on FAT0 instead of leaking.
+    let fat1_base = u64::from(fs.geom.reserved_sectors) * u64::from(fs.geom.bytes_per_sector)
+        + u64::from(fs.geom.fat_size_sectors) * u64::from(fs.geom.bytes_per_sector);
+    let fat1_end =
+        fat1_base + u64::from(fs.geom.fat_size_sectors) * u64::from(fs.geom.bytes_per_sector);
+    let free_before = fs.statfs().expect("statfs").f_bfree;
+    dev.arm_fail_next_write_in_range(fat1_base, fat1_end);
+    {
+        let mut st = fs.state.lock();
+        assert_eq!(fs.alloc_cluster(&mut st, false), Err(FsError::Io));
+    }
+    assert_eq!(
+        fs.statfs().expect("statfs after alloc rollback").f_bfree,
+        free_before
+    );
+    assert_eq!(
+        fs.read_fat_entry(3).expect("cluster 3 rolled back to FREE"),
+        FAT32_FREE
+    );
 }
 
 #[test]
-fn failed_zero_fill_rolls_back_detached_clusters_without_exposing_stale_data() {
+fn failed_zero_fill_and_dir_writeback_roll_back_without_exposing_stale_data() {
     let _lock = crate::HEAP_TEST_LOCK.lock();
-    let mut img = format_fat32_buffer(2048, 2); // 1 KiB clusters
-    let dev = FaultBlockDevice::new("fat32_zerofill_rb", 512, img.clone());
+    let img = format_fat32_buffer(2048, 2); // 1 KiB clusters
+    let dev = FaultBlockDevice::new("fat32_zerofill_rb", 512, img);
     let fs = Fat32Fs::mount(dev.clone()).expect("mount fat32");
 
     let root = fs.root_inode();
@@ -191,25 +254,36 @@ fn failed_zero_fill_rolls_back_detached_clusters_without_exposing_stale_data() {
         for b in &mut raw[cluster3_off..] {
             *b = 0xDD;
         }
-        img.copy_from_slice(&raw);
     }
 
     let free_before = fs.statfs().expect("statfs").f_bfree;
-    // Arm a one-shot I/O failure on the data region during truncate's zero-fill.
+    // 1. Arm a one-shot I/O failure on the data region during truncate's zero-fill.
     dev.arm_fail_next_write_in_range(cluster3_off as u64, u64::MAX);
     assert_eq!(
         file.truncate(2048),
         Err(FsError::Io),
         "failed zero-fill must fail truncate"
     );
-    // Detached clusters must have been rolled back and freed (no leak, no attached chain).
     assert_eq!(
         fs.statfs().expect("statfs after rollback").f_bfree,
         free_before
     );
     assert_eq!(file.stat().expect("stat").size, 0);
 
-    // Retry truncate: must allocate & zero-fill cleanly (ZERO 0xDD leaked!).
+    // 2. Arm a one-shot I/O failure on root directory writeback during extend:
+    //    must roll back metadata AND free newly attached clusters (no orphan).
+    let root_off = fs.geom.cluster_byte_offset(2).expect("root off");
+    dev.arm_fail_next_write_in_range(root_off, root_off + fs.geom.cluster_size as u64);
+    assert_eq!(file.truncate(2048), Err(FsError::Io));
+    assert_eq!(
+        fs.statfs()
+            .expect("statfs after dir-writeback rollback")
+            .f_bfree,
+        free_before
+    );
+    assert_eq!(file.stat().expect("stat").size, 0);
+
+    // 3. Retry truncate: must allocate & zero-fill cleanly (ZERO 0xDD leaked!).
     file.truncate(2048).expect("retry truncate");
     let mut readback = vec![0xAAu8; 2048];
     assert_eq!(file.read_at(0, &mut readback).expect("readback"), 2048);
@@ -220,14 +294,15 @@ fn failed_zero_fill_rolls_back_detached_clusters_without_exposing_stale_data() {
 }
 
 #[test]
-fn failed_truncate_invalidates_cursors_and_cyclic_chain_preserves_retained_cluster() {
+fn failed_truncate_invalidates_cursors_and_cyclic_chain_is_caught_on_truncate_and_seq_read() {
     let _lock = crate::HEAP_TEST_LOCK.lock();
     let img = format_fat32_buffer(2048, 2); // 1 KiB clusters
     let dev = FaultBlockDevice::new("fat32_trunc_safety", 512, img);
     let fs = Fat32Fs::mount(dev.clone()).expect("mount fat32");
     let root = fs.root_inode();
 
-    // Part A: Failed truncate partway through freeing must invalidate cursors.
+    // Part A: Failed truncate partway through freeing (after `chain_a[1]` IS freed,
+    // failing on `chain_a[2]`) must leave `meta.size` reduced and cursors invalidated.
     let file_a = {
         let guard = topology::write();
         let ctx = guard.setup(0, 0);
@@ -236,23 +311,34 @@ fn failed_truncate_invalidates_cursors_and_cyclic_chain_preserves_retained_clust
     };
     let payload = vec![0x42u8; 3072]; // 3 clusters
     assert_eq!(file_a.write_at(0, &payload).expect("write a"), 3072);
-    let (first_a, chain_a) = {
+    // Warm `cluster_cursor` via a read to cluster 2.
+    let mut tmp = [0u8; 16];
+    assert_eq!(file_a.read_at(2048, &mut tmp).expect("warm cursor"), 16);
+    let chain_a = {
         let st = fs.state.lock();
         let meta = st.metas.get(&file_a.ino()).expect("meta a");
         assert!(meta.cluster_cursor.is_some());
-        let first = meta.first_cluster;
-        (first, fs.collect_chain(first).expect("chain a"))
+        fs.collect_chain(meta.first_cluster).expect("chain a")
     };
     assert_eq!(chain_a.len(), 3);
-    assert_eq!(first_a, chain_a[0]);
 
-    // Fail freeing the third cluster (`chain_a[2]`) while freeing `chain_a[1]` succeeds.
-    let fail_fat_off = fs.geom.fat_entry_offset(0, chain_a[2]).expect("fat off");
-    dev.arm_fail_next_write_in_range(fail_fat_off, fail_fat_off + 4);
+    // All 3 entries live in FAT0 sector 0. Skip the first 2 FAT0 writes
+    // (`chain_a[0] -> EOC` and `chain_a[1] -> FREE`) and fail the 3rd FAT0 write
+    // (`chain_a[2] -> FREE`).
+    let fat0_base = u64::from(fs.geom.reserved_sectors) * u64::from(fs.geom.bytes_per_sector);
+    let fat0_sec0_end = fat0_base + u64::from(fs.geom.bytes_per_sector);
+    dev.arm_fail_nth_write_in_range(fat0_base, fat0_sec0_end, 2);
     assert_eq!(file_a.truncate(1024), Err(FsError::Io));
+    // Prove `chain_a[1]` actually WAS freed before `chain_a[2]` failed,
+    // and both `size` (1024) and invalidated cursors remain consistent.
+    assert_eq!(
+        fs.read_fat_entry(chain_a[1]).expect("chain_a[1] freed"),
+        FAT32_FREE
+    );
     {
         let st = fs.state.lock();
         let meta = st.metas.get(&file_a.ino()).expect("meta a");
+        assert_eq!(meta.size, 1024);
         assert_eq!(
             meta.cluster_cursor, None,
             "failed truncate must invalidate cluster_cursor so it never points into freed clusters"
@@ -260,8 +346,9 @@ fn failed_truncate_invalidates_cursors_and_cyclic_chain_preserves_retained_clust
         assert_eq!(meta.tail_cluster, None);
     }
 
-    // Part B: Truncating a corrupt cyclic chain `A -> B -> A` to 1 cluster must
-    // fail with Io WITHOUT freeing the retained cluster `A`.
+    // Part B: Cyclic chain `A -> B -> A` must be rejected BOTH by truncate
+    // (preserving retained cluster `A`) AND by sequential single-cluster reads
+    // (persistent Brent cycle state across `cluster_cursor`).
     let file_b = {
         let guard = topology::write();
         let ctx = guard.setup(0, 0);
@@ -269,17 +356,17 @@ fn failed_truncate_invalidates_cursors_and_cyclic_chain_preserves_retained_clust
             .expect("create b")
     };
     assert_eq!(
-        file_b.write_at(0, &vec![0x77u8; 2048]).expect("write b"),
-        2048
+        file_b.write_at(0, &vec![0x77u8; 4096]).expect("write b"),
+        4096
     );
     let (c_a, c_b) = {
         let st = fs.state.lock();
         let first = st.metas.get(&file_b.ino()).expect("meta b").first_cluster;
         let chain = fs.collect_chain(first).expect("chain b");
-        assert_eq!(chain.len(), 2);
+        assert_eq!(chain.len(), 4);
         (chain[0], chain[1])
     };
-    // Introduce cycle: `c_b -> c_a` (`A -> B -> A`).
+    // Introduce cycle `A -> B -> A` while `meta.size` is 4096 (4 clusters).
     fs.write_fat_entry(c_b, c_a).expect("inject cycle");
 
     assert_eq!(
@@ -292,10 +379,26 @@ fn failed_truncate_invalidates_cursors_and_cyclic_chain_preserves_retained_clust
         FAT32_FREE,
         "retained cluster A must NOT be freed when truncating cyclic chain A -> B -> A"
     );
+
+    // Sequential 1-cluster reads across the 4-cluster size MUST detect the
+    // 2-cluster cycle via persistent Brent state instead of looping forever.
+    let mut cbuf = [0u8; 1024];
+    let mut saw_cycle_err = false;
+    for ci in 0..4usize {
+        if let Err(FsError::Io) = file_b.read_at((ci * 1024) as u64, &mut cbuf) {
+            saw_cycle_err = true;
+            break;
+        }
+    }
+    assert!(
+        saw_cycle_err,
+        "sequential single-cluster reads must detect cyclic chain A -> B -> A via persistent Brent cursor"
+    );
 }
 
 #[test]
-fn subsector_512b_clusters_on_4096b_device_preserve_sibling_writes() {
+fn subsector_512b_clusters_on_4096b_device_serialize_concurrent_rmw_without_lost_updates() {
+    extern crate std;
     let _lock = crate::HEAP_TEST_LOCK.lock();
     // 512 B FAT32 sectors, 1 sector/cluster (512 B clusters) on a 4096 B
     // logical-sector block device so adjacent clusters share one device sector.
@@ -303,29 +406,74 @@ fn subsector_512b_clusters_on_4096b_device_preserve_sibling_writes() {
     let dev = FaultBlockDevice::new("fat32_4k_subsec", 4096, img);
     let fs = Fat32Fs::mount(dev.clone()).expect("mount 512B-cluster fat32 on 4KiB sector dev");
     let root = fs.root_inode();
-    let (f1, f2) = {
+    let (filler, f1, f2) = {
         let guard = topology::write();
         let ctx = guard.setup(0, 0);
+        let pad = fs
+            .create(&root, "pad.bin", FileMode::regular(0o644), &ctx)
+            .expect("create pad");
         let a = fs
             .create(&root, "sub1.bin", FileMode::regular(0o644), &ctx)
             .expect("create sub1");
         let b = fs
             .create(&root, "sub2.bin", FileMode::regular(0o644), &ctx)
             .expect("create sub2");
-        (a, b)
+        (pad, a, b)
     };
 
-    assert_eq!(f1.write_at(0, &[0x11u8; 512]).expect("write f1"), 512);
-    assert_eq!(f2.write_at(0, &[0x22u8; 512]).expect("write f2"), 512);
-    // Overwrite both sub-sector clusters and confirm zero lost updates.
-    assert_eq!(f1.write_at(0, &[0x33u8; 512]).expect("rewrite f1"), 512);
-    assert_eq!(f2.write_at(0, &[0x44u8; 512]).expect("rewrite f2"), 512);
+    // Allocate 4 KiB in `pad.bin` so `f1` and `f2` land in a fresh 4 KiB
+    // physical sector separate from the root directory cluster (so directory
+    // reads during `write_back_dir_entry` do not touch `watch_rmw_sector`).
+    assert_eq!(filler.write_at(0, &[0xEEu8; 4096]).expect("init pad"), 4096);
+    assert_eq!(f1.write_at(0, &[0x11u8; 512]).expect("init f1"), 512);
+    assert_eq!(f2.write_at(0, &[0x22u8; 512]).expect("init f2"), 512);
+    let (root_sec, sec1, sec2) = {
+        let st = fs.state.lock();
+        let c1 = st.metas.get(&f1.ino()).unwrap().first_cluster;
+        let c2 = st.metas.get(&f2.ino()).unwrap().first_cluster;
+        (
+            fs.geom.cluster_byte_offset(2).unwrap() / 4096,
+            fs.geom.cluster_byte_offset(c1).unwrap() / 4096,
+            fs.geom.cluster_byte_offset(c2).unwrap() / 4096,
+        )
+    };
+    assert_ne!(
+        sec1, root_sec,
+        "f1/f2 sector must be separate from root dir"
+    );
+    assert_eq!(sec1, sec2, "f1 and f2 must share one 4 KiB physical sector");
+    dev.watch_rmw_sector.store(sec1, Ordering::Release);
+
+    // Hammer both sibling sub-sector files concurrently from two OS threads.
+    // `FaultBlockDevice` yields inside `read_sync` and counts any overlapping RMW.
+    std::thread::scope(|s| {
+        let f1_ref = &f1;
+        let f2_ref = &f2;
+        s.spawn(move || {
+            for iter in 0..40u8 {
+                let val = 0x30u8.wrapping_add(iter);
+                assert_eq!(f1_ref.write_at(0, &[val; 512]).expect("conc f1"), 512);
+            }
+        });
+        s.spawn(move || {
+            for iter in 0..40u8 {
+                let val = 0x80u8.wrapping_add(iter);
+                assert_eq!(f2_ref.write_at(0, &[val; 512]).expect("conc f2"), 512);
+            }
+        });
+    });
+
+    dev.watch_rmw_sector.store(u64::MAX, Ordering::Release);
+    assert_eq!(
+        dev.rmw_overlap_seen.load(Ordering::Acquire),
+        0,
+        "concurrent sibling sub-sector writes must be serialized by rmw_lock"
+    );
 
     let mut b1 = [0u8; 512];
     let mut b2 = [0u8; 512];
     assert_eq!(f1.read_at(0, &mut b1).expect("read f1"), 512);
     assert_eq!(f2.read_at(0, &mut b2).expect("read f2"), 512);
-    assert!(b1.iter().all(|&x| x == 0x33));
-    assert!(b2.iter().all(|&x| x == 0x44));
-    assert_eq!(dev.rmw_overlap_seen.load(Ordering::Acquire), 0);
+    assert!(b1.iter().all(|&x| x == 0x30u8.wrapping_add(39)));
+    assert!(b2.iter().all(|&x| x == 0x80u8.wrapping_add(39)));
 }

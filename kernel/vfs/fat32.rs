@@ -238,6 +238,16 @@ impl FatSectorCache {
         }
     }
 
+    fn invalidate_sector(&mut self, fat_sector: u64) {
+        self.bump_write_epoch();
+        for slot in self.slots.iter_mut() {
+            if slot.as_ref().is_some_and(|e| e.fat_sector == fat_sector) {
+                *slot = None;
+                return;
+            }
+        }
+    }
+
     fn cache_sector_if_epoch(&mut self, fat_sector: u64, sector_data: &[u8], expected_epoch: u64) {
         if self.write_epoch != expected_epoch {
             return;
@@ -294,6 +304,18 @@ impl FatSectorCache {
     }
 }
 
+/// Persistent per-inode FAT chain cursor carrying Brent cycle-detection state
+/// so sequential single-cluster reads stay O(1) while still detecting cyclic
+/// chains (e.g. `A -> B -> A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClusterCursor {
+    idx: usize,
+    cluster: u32,
+    tortoise: u32,
+    power: usize,
+    lam: usize,
+}
+
 /// Live in-memory metadata for an active or cached FAT32 inode.
 #[derive(Debug, Clone)]
 struct Fat32InodeMeta {
@@ -310,8 +332,8 @@ struct Fat32InodeMeta {
     mtime: TimeSpec,
     ctime: TimeSpec,
     unlinked: bool,
-    /// Last resolved `(file_cluster_index, disk_cluster)` for O(1) sequential access.
-    cluster_cursor: Option<(usize, u32)>,
+    /// Last resolved cluster + Brent state for O(1) sequential cycle-safe access.
+    cluster_cursor: Option<ClusterCursor>,
     /// Last known end-of-chain `(tail_cluster_index, tail_disk_cluster)` for O(1) extends.
     tail_cluster: Option<(usize, u32)>,
     /// Cached disk cluster containing `short_slot` in `parent_cluster`.
@@ -385,6 +407,8 @@ pub struct Fat32Fs {
     /// `io_lock` and `state`, and strictly outside `fat_cache`.
     rmw_lock: Mutex<()>,
     fat_cache: Mutex<FatSectorCache>,
+    #[cfg(test)]
+    fat_entry_lookups: core::sync::atomic::AtomicUsize,
     self_ref: Mutex<Option<Weak<Fat32Fs>>>,
     root_inode: Mutex<Option<Arc<Fat32Inode>>>,
     next_dynamic_ino: AtomicU64,
@@ -1329,6 +1353,8 @@ impl Fat32Fs {
             }),
             rmw_lock: Mutex::new(()),
             fat_cache: Mutex::new(FatSectorCache::new()),
+            #[cfg(test)]
+            fat_entry_lookups: core::sync::atomic::AtomicUsize::new(0),
             self_ref: Mutex::new(None),
             root_inode: Mutex::new(None),
             next_dynamic_ino: AtomicU64::new(1u64 << 52),
@@ -1407,6 +1433,11 @@ impl Fat32Fs {
     }
 
     fn read_fat_entry_raw(&self, cluster: u32) -> Result<u32, FsError> {
+        #[cfg(test)]
+        {
+            // lint-fetch-add: allow (test-only FAT lookup counter)
+            self.fat_entry_lookups.fetch_add(1, Ordering::Relaxed);
+        }
         let (fat_sec, off_in_sec) = self.fat0_sector_and_offset(cluster)?;
         let epoch = match self.fat_cache.lock().lookup_entry(fat_sec, off_in_sec) {
             Ok(raw) => return Ok(raw),
@@ -1441,7 +1472,13 @@ impl Fat32Fs {
         self.fat_cache.lock().bump_write_epoch();
         if self.geom.num_fats > 0 {
             let fat0_off = self.geom.fat_entry_offset(0, cluster)?;
-            self.write_bytes(fat0_off, &encoded)?;
+            if let Err(e) = self.write_bytes(fat0_off, &encoded) {
+                // A short or partial FAT0 write may have modified the on-disk
+                // sector before returning an error; evict it from `fat_cache`
+                // so future reads re-fetch ground truth from disk.
+                self.fat_cache.lock().invalidate_sector(fat_sec);
+                return Err(e);
+            }
             // Update cached FAT0 entry immediately once authoritative FAT0
             // succeeds on disk, so a mirror FAT failure below cannot leave
             // `fat_cache` out of sync with FAT0.
@@ -1468,18 +1505,18 @@ impl Fat32Fs {
     }
 
     /// Resolve the contiguous logical cluster range `start_ci .. start_ci + count`,
-    /// resuming from `cursor = Some((cur_ci, cur_disk_cluster))` when `cur_ci <= start_ci`.
-    /// Uses O(1) Brent cycle detection and the per-mount `fat_cache`.
+    /// resuming from `cursor` (with persistent Brent cycle-detection state) when
+    /// `cursor.idx <= start_ci`.
     fn resolve_cluster_range(
         &self,
         first_cluster: u32,
-        cursor: Option<(usize, u32)>,
+        cursor: Option<ClusterCursor>,
         start_ci: usize,
         count: usize,
-    ) -> Result<Vec<u32>, FsError> {
+    ) -> Result<(Vec<u32>, Option<ClusterCursor>), FsError> {
         let mut out = Vec::new();
         if first_cluster == 0 || count == 0 {
-            return Ok(out);
+            return Ok((out, cursor));
         }
         let end_ci = start_ci.checked_add(count).ok_or(FsError::Io)?;
         let max_clusters = self.geom.data_clusters as usize;
@@ -1488,15 +1525,17 @@ impl Fat32Fs {
         }
         out.try_reserve_exact(count).map_err(|_| FsError::NoMem)?;
 
-        let (mut cur_idx, mut cur) = match cursor {
-            Some((c_idx, c_disk)) if c_idx <= start_ci && self.geom.is_valid_cluster(c_disk) => {
-                (c_idx, c_disk)
+        let (mut cur_idx, mut cur, mut tortoise, mut power, mut lam) = match cursor {
+            Some(c)
+                if c.idx <= start_ci
+                    && c.power > 0
+                    && self.geom.is_valid_cluster(c.cluster)
+                    && self.geom.is_valid_cluster(c.tortoise) =>
+            {
+                (c.idx, c.cluster, c.tortoise, c.power, c.lam)
             }
-            _ => (0usize, first_cluster),
+            _ => (0usize, first_cluster, first_cluster, 1usize, 0usize),
         };
-        let mut power = 1usize;
-        let mut lam = 0usize;
-        let mut tortoise = cur;
 
         loop {
             if !self.geom.is_valid_cluster(cur) || cur_idx >= max_clusters {
@@ -1505,7 +1544,16 @@ impl Fat32Fs {
             if cur_idx >= start_ci {
                 out.push(cur);
                 if out.len() >= count {
-                    return Ok(out);
+                    return Ok((
+                        out,
+                        Some(ClusterCursor {
+                            idx: cur_idx,
+                            cluster: cur,
+                            tortoise,
+                            power,
+                            lam,
+                        }),
+                    ));
                 }
             }
             match self.next_cluster(cur)? {
@@ -1811,7 +1859,12 @@ impl Fat32Fs {
             self.write_bytes(off, &zero_buf)?;
         }
 
-        self.write_fat_entry(cluster, FAT32_EOC_WRITE)?;
+        if let Err(e) = self.write_fat_entry(cluster, FAT32_EOC_WRITE) {
+            // If FAT0 succeeded and a mirror FAT write failed, roll the
+            // cluster back to FREE so it is not orphaned or miscounted.
+            let _ = self.write_fat_entry(cluster, FAT32_FREE);
+            return Err(e);
+        }
 
         if let Some(ref mut free) = st.free_clusters {
             *free = free.saturating_sub(1);
@@ -2175,7 +2228,8 @@ impl Fat32Fs {
         let slot_cluster = match meta.parent_slot_cluster {
             Some(c) if self.geom.is_valid_cluster(c) => c,
             _ => {
-                let resolved = self.resolve_cluster_range(meta.parent_cluster, None, slot_ci, 1)?;
+                let (resolved, _) =
+                    self.resolve_cluster_range(meta.parent_cluster, None, slot_ci, 1)?;
                 let c = *resolved.first().ok_or(FsError::Io)?;
                 meta.parent_slot_cluster = Some(c);
                 c
@@ -2491,7 +2545,8 @@ impl Fat32Fs {
 
     /// Link a previously zeroed detached cluster chain `new_clusters` onto
     /// `old_tail` (or publish `meta.first_cluster` for an empty file).
-    /// Rolls back and frees `new_clusters` if linking `old_tail -> new_clusters[0]` fails.
+    /// Restores `old_tail -> EOC` and frees `new_clusters` if linking fails
+    /// (including partial mirror-FAT failure after FAT0 updated `old_tail`).
     fn attach_detached_chain_locked(
         &self,
         st: &mut Fat32State,
@@ -2505,6 +2560,9 @@ impl Fat32Fs {
         let last_new = *new_clusters.last().expect("non-empty new_clusters");
         if let Some((tail_idx, tail_c)) = old_tail {
             if let Err(e) = self.write_fat_entry(tail_c, first_new) {
+                // FAT0 may already point `tail_c -> first_new` if a mirror FAT
+                // failed; restore `tail_c -> EOC` BEFORE freeing `new_clusters`.
+                let _ = self.write_fat_entry(tail_c, FAT32_EOC_WRITE);
                 let _ = self.free_chain_slice(st, new_clusters);
                 return Err(e);
             }
@@ -2516,6 +2574,37 @@ impl Fat32Fs {
             meta.tail_cluster = Some((new_clusters.len() - 1, last_new));
         }
         Ok(())
+    }
+
+    /// Best-effort detach and free `new_clusters` that were attached to `ino`
+    /// when a subsequent step (existing-cluster write or dir-entry writeback)
+    /// fails.
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_attached_chain_locked(
+        &self,
+        st: &mut Fat32State,
+        ino: u64,
+        orig_first: u32,
+        orig_size: u32,
+        orig_mtime: TimeSpec,
+        orig_ctime: TimeSpec,
+        attach_tail: Option<(usize, u32)>,
+        new_clusters: &[u32],
+    ) {
+        if let Some(meta) = st.metas.get_mut(&ino) {
+            meta.first_cluster = orig_first;
+            meta.size = orig_size;
+            meta.mtime = orig_mtime;
+            meta.ctime = orig_ctime;
+            meta.cluster_cursor = None;
+            meta.tail_cluster = None;
+        }
+        if !new_clusters.is_empty() {
+            if let Some((_, tail_c)) = attach_tail {
+                let _ = self.write_fat_entry(tail_c, FAT32_EOC_WRITE);
+            }
+            let _ = self.free_chain_slice(st, new_clusters);
+        }
     }
 
     fn truncate_with_io_lock(&self, ino: u64, new_len: u64) -> Result<(), FsError> {
@@ -2531,12 +2620,18 @@ impl Fat32Fs {
         };
 
         let mut new_clusters = Vec::new();
+        let mut existing_zero_clusters = Vec::new();
         let mut attach_tail: Option<(usize, u32)> = None;
         let mut partial_zero: Option<(u32, usize, usize)> = None;
+        let mut shrink_done = false;
+        let orig_first: u32;
+        let orig_size: u32;
+        let orig_mtime: TimeSpec;
+        let orig_ctime: TimeSpec;
 
         {
             let mut st = self.state.lock();
-            let (is_dir, old_size, first_cluster, old_cursor, tail_cluster) = {
+            let (is_dir, old_size, first_cluster, old_cursor, tail_cluster, old_mtime, old_ctime) = {
                 let meta = st.metas.get(&ino).ok_or(FsError::NotFound)?;
                 (
                     meta.is_dir,
@@ -2544,11 +2639,17 @@ impl Fat32Fs {
                     meta.first_cluster,
                     meta.cluster_cursor,
                     meta.tail_cluster,
+                    meta.mtime,
+                    meta.ctime,
                 )
             };
             if is_dir {
                 return Err(FsError::IsDir);
             }
+            orig_first = first_cluster;
+            orig_size = old_size;
+            orig_mtime = old_mtime;
+            orig_ctime = old_ctime;
 
             if new_size < old_size {
                 if first_cluster != 0 {
@@ -2557,10 +2658,10 @@ impl Fat32Fs {
                     // cyclic chain can never free a retained cluster.
                     let chain = self.collect_chain(first_cluster)?;
                     if needed_clusters == 0 {
-                        // Invalidate cached cursors and detach the chain on
-                        // disk/in-memory BEFORE freeing clusters so a partial
-                        // free failure never leaves cursors or `first_cluster`
-                        // pointing into freed clusters.
+                        // Invalidate cached cursors and commit the empty
+                        // directory entry BEFORE freeing clusters so a partial
+                        // free failure never leaves metadata pointing into freed
+                        // clusters.
                         let now = TimeSpec::realtime_now();
                         {
                             let meta = st.metas.get_mut(&ino).ok_or(FsError::NotFound)?;
@@ -2573,6 +2674,8 @@ impl Fat32Fs {
                             if let Err(e) = self.write_back_dir_entry(meta) {
                                 meta.first_cluster = first_cluster;
                                 meta.size = old_size;
+                                meta.mtime = old_mtime;
+                                meta.ctime = old_ctime;
                                 return Err(e);
                             }
                         }
@@ -2584,26 +2687,37 @@ impl Fat32Fs {
                         }
                         let new_last = chain[needed_clusters - 1];
                         let to_free = &chain[needed_clusters..];
-                        // Invalidate cached cursors BEFORE writing EOC or
-                        // freeing any clusters so a partial failure never
-                        // leaves stale cursors pointing into freed clusters.
-                        if let Some(meta) = st.metas.get_mut(&ino) {
+                        // Commit the reduced size to disk & memory BEFORE
+                        // cutting the chain or freeing clusters so any partial
+                        // free or tail-zeroing failure never leaves `meta.size`
+                        // extending past the shortened chain.
+                        let now = TimeSpec::realtime_now();
+                        {
+                            let meta = st.metas.get_mut(&ino).ok_or(FsError::NotFound)?;
                             meta.cluster_cursor = None;
                             meta.tail_cluster = None;
+                            meta.size = new_size;
+                            meta.mtime = now;
+                            meta.ctime = now;
+                            if let Err(e) = self.write_back_dir_entry(meta) {
+                                meta.size = old_size;
+                                meta.mtime = old_mtime;
+                                meta.ctime = old_ctime;
+                                return Err(e);
+                            }
                         }
                         if !to_free.is_empty() {
                             self.write_fat_entry(new_last, FAT32_EOC_WRITE)?;
                             self.free_chain_slice(&mut st, to_free)?;
                         }
-                        let kept_tail = Some((needed_clusters - 1, new_last));
                         if let Some(meta) = st.metas.get_mut(&ino) {
-                            meta.tail_cluster = kept_tail;
-                            meta.cluster_cursor = kept_tail;
+                            meta.tail_cluster = Some((needed_clusters - 1, new_last));
                         }
                         let tail_off = (new_size as usize) % cs;
                         if tail_off != 0 {
                             partial_zero = Some((new_last, tail_off, cs - tail_off));
                         }
+                        shrink_done = true;
                     }
                 } else if needed_clusters != 0 {
                     return Err(FsError::Io);
@@ -2612,7 +2726,8 @@ impl Fat32Fs {
                 let (cur_len, cur_tail) = if first_cluster == 0 {
                     (0usize, None)
                 } else {
-                    let best_hint = match (tail_cluster, old_cursor) {
+                    let cursor_hint = old_cursor.map(|c| (c.idx, c.cluster));
+                    let best_hint = match (tail_cluster, cursor_hint) {
                         (Some((ti, tc)), Some((ci, cc))) if ci > ti => Some((ci, cc)),
                         (Some(t), _) => Some(t),
                         (None, Some(c)) => Some(c),
@@ -2634,13 +2749,30 @@ impl Fat32Fs {
                             cs
                         };
                         if gap_end > old_tail_off {
-                            let resolved =
+                            let (resolved, _) =
                                 self.resolve_cluster_range(first_cluster, old_cursor, old_ci, 1)?;
                             if let Some(&c) = resolved.first() {
                                 partial_zero = Some((c, old_tail_off, gap_end - old_tail_off));
                             }
                         }
                     }
+                }
+                // Any pre-allocated clusters already present beyond `old_size`
+                // must also be zeroed when extending EOF across them.
+                let old_data_clusters = if old_size == 0 {
+                    0usize
+                } else {
+                    (u64::from(old_size).div_ceil(cs as u64)) as usize
+                };
+                let prealloc_end = cur_len.min(needed_clusters);
+                if prealloc_end > old_data_clusters {
+                    let (resolved, _) = self.resolve_cluster_range(
+                        first_cluster,
+                        old_cursor,
+                        old_data_clusters,
+                        prealloc_end - old_data_clusters,
+                    )?;
+                    existing_zero_clusters = resolved;
                 }
                 let extra = needed_clusters.saturating_sub(cur_len);
                 if extra > 0 {
@@ -2650,30 +2782,29 @@ impl Fat32Fs {
             }
         }
 
-        // Perform newly allocated cluster zeroing and partial-cluster zeroing
-        // strictly outside `Fat32Fs::state` (serialized by per-inode `io_lock`).
-        // If zero-fill fails, roll back and free the detached chain so retry
-        // never exposes uninitialized disk data.
-        if let Err(e) = self.zero_fill_clusters_coalesced(&new_clusters) {
+        // Perform newly allocated cluster zeroing, pre-allocated beyond-EOF
+        // cluster zeroing, and partial-cluster zeroing strictly outside
+        // `Fat32Fs::state` (serialized by per-inode `io_lock`).
+        let zero_res = (|| -> Result<(), FsError> {
+            self.zero_fill_clusters_coalesced(&new_clusters)?;
+            self.zero_fill_clusters_coalesced(&existing_zero_clusters)?;
+            if let Some((cluster, off_in_c, zero_len)) = partial_zero {
+                let zeros = alloc_zero_vec(zero_len)?;
+                let c_off = self.geom.cluster_byte_offset(cluster)?;
+                self.write_bytes(c_off + off_in_c as u64, &zeros)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = zero_res {
             if !new_clusters.is_empty() {
                 let mut st = self.state.lock();
                 let _ = self.free_chain_slice(&mut st, &new_clusters);
             }
             return Err(e);
         }
-        if let Some((cluster, off_in_c, zero_len)) = partial_zero {
-            let zero_res = (|| -> Result<(), FsError> {
-                let zeros = alloc_zero_vec(zero_len)?;
-                let c_off = self.geom.cluster_byte_offset(cluster)?;
-                self.write_bytes(c_off + off_in_c as u64, &zeros)
-            })();
-            if let Err(e) = zero_res {
-                if !new_clusters.is_empty() {
-                    let mut st = self.state.lock();
-                    let _ = self.free_chain_slice(&mut st, &new_clusters);
-                }
-                return Err(e);
-            }
+
+        if shrink_done {
+            return Ok(());
         }
 
         let mut st = self.state.lock();
@@ -2681,11 +2812,26 @@ impl Fat32Fs {
             self.attach_detached_chain_locked(&mut st, ino, attach_tail, &new_clusters)?;
         }
         let now = TimeSpec::realtime_now();
-        let meta = st.metas.get_mut(&ino).ok_or(FsError::NotFound)?;
-        meta.size = new_size;
-        meta.mtime = now;
-        meta.ctime = now;
-        self.write_back_dir_entry(meta)?;
+        let writeback_res = {
+            let meta = st.metas.get_mut(&ino).ok_or(FsError::NotFound)?;
+            meta.size = new_size;
+            meta.mtime = now;
+            meta.ctime = now;
+            self.write_back_dir_entry(meta)
+        };
+        if let Err(e) = writeback_res {
+            self.rollback_attached_chain_locked(
+                &mut st,
+                ino,
+                orig_first,
+                orig_size,
+                orig_mtime,
+                orig_ctime,
+                attach_tail,
+                &new_clusters,
+            );
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -2704,14 +2850,20 @@ impl Fat32Fs {
             start_off,
             end_u32,
             start_ci,
-            end_ci,
+            existing_count,
+            existing_cursor,
             write_clusters,
             new_clusters,
+            existing_zero_clusters,
             attach_tail,
             gap_zero,
+            orig_first,
+            orig_size,
+            orig_mtime,
+            orig_ctime,
         ) = {
             let mut st = self.state.lock();
-            let (is_dir, old_size, first_cluster, old_cursor, tail_cluster) = {
+            let (is_dir, old_size, first_cluster, old_cursor, tail_cluster, old_mtime, old_ctime) = {
                 let meta = st.metas.get(&ino).ok_or(FsError::NotFound)?;
                 (
                     meta.is_dir,
@@ -2719,6 +2871,8 @@ impl Fat32Fs {
                     meta.first_cluster,
                     meta.cluster_cursor,
                     meta.tail_cluster,
+                    meta.mtime,
+                    meta.ctime,
                 )
             };
             if is_dir {
@@ -2748,7 +2902,8 @@ impl Fat32Fs {
             let (cur_len, cur_tail) = if first_cluster == 0 {
                 (0usize, None)
             } else {
-                let best_hint = match (tail_cluster, old_cursor) {
+                let cursor_hint = old_cursor.map(|c| (c.idx, c.cluster));
+                let best_hint = match (tail_cluster, cursor_hint) {
                     (Some((ti, tc)), Some((ci, cc))) if ci > ti => Some((ci, cc)),
                     (Some(t), _) => Some(t),
                     (None, Some(c)) => Some(c),
@@ -2761,17 +2916,37 @@ impl Fat32Fs {
                 (tail_idx + 1, Some((tail_idx, tail_c)))
             };
 
-            // Resolve the existing portion of `start_ci..=end_ci` and any
-            // intra-cluster gap BEFORE allocating detached new clusters.
+            // Resolve the existing portion of `start_ci..=end_ci`, any
+            // pre-allocated clusters beyond `old_size`, and any intra-cluster
+            // gap BEFORE allocating detached new clusters.
             let existing_count = cur_len.saturating_sub(start_ci).min(count);
+            let mut existing_cursor = None;
             if existing_count > 0 {
-                let existing = self.resolve_cluster_range(
+                let (existing, next_cur) = self.resolve_cluster_range(
                     first_cluster,
                     old_cursor,
                     start_ci,
                     existing_count,
                 )?;
                 write_clusters.extend_from_slice(&existing);
+                existing_cursor = next_cur;
+            }
+
+            let mut existing_zero_clusters = Vec::new();
+            let old_data_clusters = if old_size == 0 {
+                0usize
+            } else {
+                (u64::from(old_size).div_ceil(cs as u64)) as usize
+            };
+            let prealloc_end = cur_len.min(needed_clusters);
+            if prealloc_end > old_data_clusters {
+                let (resolved, _) = self.resolve_cluster_range(
+                    first_cluster,
+                    old_cursor,
+                    old_data_clusters,
+                    prealloc_end - old_data_clusters,
+                )?;
+                existing_zero_clusters = resolved;
             }
 
             let mut gap_zero: Option<(u32, usize, usize)> = None;
@@ -2785,7 +2960,7 @@ impl Fat32Fs {
                         cs
                     };
                     if gap_end > old_tail_off {
-                        let resolved =
+                        let (resolved, _) =
                             self.resolve_cluster_range(first_cluster, old_cursor, old_ci, 1)?;
                         if let Some(&c) = resolved.first() {
                             gap_zero = Some((c, old_tail_off, gap_end - old_tail_off));
@@ -2811,50 +2986,124 @@ impl Fat32Fs {
                 start_off,
                 end_u32,
                 start_ci,
-                end_ci,
+                existing_count,
+                existing_cursor,
                 write_clusters,
                 new_clusters,
+                existing_zero_clusters,
                 cur_tail,
                 gap_zero,
+                first_cluster,
+                old_size,
+                old_mtime,
+                old_ctime,
             )
         };
 
-        // Zero-fill newly allocated detached clusters, zero any intra-cluster
-        // gap, and write the user payload strictly outside `Fat32Fs::state`.
-        // Roll back and free the detached chain on any I/O or OOM failure.
-        let io_res = (|| -> Result<(), FsError> {
-            self.zero_fill_clusters_coalesced(&new_clusters)?;
+        let first_in_c = (start_off as usize) - start_ci * cs;
+        let existing_bytes = if existing_count == 0 {
+            0usize
+        } else {
+            ((cs - first_in_c) + (existing_count - 1) * cs).min(data.len())
+        };
+
+        // Phase 2 (outside `state`): zero-fill detached `new_clusters` and write
+        // the payload slice targeting `new_clusters` BEFORE touching any
+        // previously visible file clusters or attaching the new chain.
+        if !new_clusters.is_empty() {
+            let stage_res = (|| -> Result<(), FsError> {
+                self.zero_fill_clusters_coalesced(&new_clusters)?;
+                if existing_bytes < data.len() {
+                    let new_in_c = if existing_count == 0 { first_in_c } else { 0 };
+                    self.write_clusters_coalesced(
+                        &write_clusters[existing_count..],
+                        new_in_c,
+                        &data[existing_bytes..],
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = stage_res {
+                let mut st = self.state.lock();
+                let _ = self.free_chain_slice(&mut st, &new_clusters);
+                return Err(e);
+            }
+
+            // Phase 3: Attach the already-staged detached chain BEFORE mutating
+            // existing visible clusters so an attachment failure leaves all
+            // previously visible file data untouched.
+            let mut st = self.state.lock();
+            self.attach_detached_chain_locked(&mut st, ino, attach_tail, &new_clusters)?;
+        }
+
+        // Phase 4 (outside `state`): zero any pre-allocated beyond-EOF clusters
+        // + intra-cluster gap and write the payload slice targeting existing clusters.
+        let existing_io_res = (|| -> Result<(), FsError> {
+            self.zero_fill_clusters_coalesced(&existing_zero_clusters)?;
             if let Some((cluster, off_in_c, zero_len)) = gap_zero {
                 let zeros = alloc_zero_vec(zero_len)?;
                 let c_off = self.geom.cluster_byte_offset(cluster)?;
                 self.write_bytes(c_off + off_in_c as u64, &zeros)?;
             }
-            let first_in_c = (start_off as usize) - start_ci * cs;
-            self.write_clusters_coalesced(&write_clusters, first_in_c, data)
+            if existing_bytes > 0 {
+                self.write_clusters_coalesced(
+                    &write_clusters[..existing_count],
+                    first_in_c,
+                    &data[..existing_bytes],
+                )?;
+            }
+            Ok(())
         })();
-        if let Err(e) = io_res {
+        if let Err(e) = existing_io_res {
             if !new_clusters.is_empty() {
                 let mut st = self.state.lock();
-                let _ = self.free_chain_slice(&mut st, &new_clusters);
+                self.rollback_attached_chain_locked(
+                    &mut st,
+                    ino,
+                    orig_first,
+                    orig_size,
+                    orig_mtime,
+                    orig_ctime,
+                    attach_tail,
+                    &new_clusters,
+                );
             }
             return Err(e);
         }
 
+        // Phase 5: Commit size/timestamps and write back directory entry; roll
+        // back newly attached clusters if directory-entry writeback fails.
         let mut st = self.state.lock();
-        if !new_clusters.is_empty() {
-            self.attach_detached_chain_locked(&mut st, ino, attach_tail, &new_clusters)?;
-        }
         let now = TimeSpec::realtime_now();
-        let meta = st.metas.get_mut(&ino).ok_or(FsError::NotFound)?;
-        if end_u32 > meta.size {
-            meta.size = end_u32;
+        let writeback_res = {
+            let meta = st.metas.get_mut(&ino).ok_or(FsError::NotFound)?;
+            if end_u32 > meta.size {
+                meta.size = end_u32;
+            }
+            if new_clusters.is_empty() {
+                if let Some(cur) = existing_cursor {
+                    meta.cluster_cursor = Some(cur);
+                }
+            } else {
+                meta.cluster_cursor = None;
+            }
+            meta.mtime = now;
+            meta.ctime = now;
+            self.write_back_dir_entry(meta)
+        };
+        if let Err(e) = writeback_res {
+            self.rollback_attached_chain_locked(
+                &mut st,
+                ino,
+                orig_first,
+                orig_size,
+                orig_mtime,
+                orig_ctime,
+                attach_tail,
+                &new_clusters,
+            );
+            return Err(e);
         }
-        if let Some(&last_c) = write_clusters.last() {
-            meta.cluster_cursor = Some((end_ci, last_c));
-        }
-        meta.mtime = now;
-        meta.ctime = now;
-        self.write_back_dir_entry(meta)?;
         Ok((data.len(), start_off + data.len() as u64))
     }
 }
@@ -3749,15 +3998,16 @@ impl Inode for Fat32Inode {
         let start_ci = (offset as usize) / cs;
         let end_ci = ((end_u64 as usize) - 1) / cs;
         let count = end_ci - start_ci + 1;
-        let clusters = fs.resolve_cluster_range(first_cluster, cursor, start_ci, count)?;
+        let (clusters, next_cursor) =
+            fs.resolve_cluster_range(first_cluster, cursor, start_ci, count)?;
         let first_in_c = (offset as usize) - start_ci * cs;
         fs.read_clusters_coalesced(&clusters, first_in_c, &mut buf[..to_read])?;
 
-        if let Some(&last_c) = clusters.last() {
+        if let Some(cur) = next_cursor {
             let mut st = fs.state.lock();
             if let Some(meta) = st.metas.get_mut(&self.ino) {
                 if meta.first_cluster == first_cluster {
-                    meta.cluster_cursor = Some((end_ci, last_c));
+                    meta.cluster_cursor = Some(cur);
                 }
             }
         }
@@ -4417,10 +4667,11 @@ mod tests {
         );
 
         // 1. Read the 1,024-cluster file sequentially in 1-cluster steps:
-        //    device read count MUST be linear (~1,024 data reads + <= 32 FAT
-        //    sector misses), NOT quadratic (~525,000 FAT reads), and `fs.state`
-        //    must NEVER be held during data reads.
+        //    BOTH device reads AND FAT entry lookups MUST be linear O(N)
+        //    (proving `cluster_cursor` avoids O(N^2) cached FAT walks), and
+        //    `fs.state` must NEVER be held during data reads.
         dev.reset_counts();
+        fs.fat_entry_lookups.store(0, Ordering::SeqCst);
         let mut buf = [0u8; CLUSTER_BYTES];
         for c in 0..CLUSTERS {
             let off = (c * CLUSTER_BYTES) as u64;
@@ -4431,11 +4682,18 @@ mod tests {
             assert_eq!(buf[CLUSTER_BYTES - 1], ((c * 37 + 11) & 0xFF) as u8);
         }
         let seq_reads = dev.read_ops.load(Ordering::SeqCst);
+        let seq_lookups = fs.fat_entry_lookups.load(Ordering::SeqCst);
         assert!(
             seq_reads <= (CLUSTERS as u64) + 32,
             "1,024-cluster sequential read issued {} device reads (expected linear <= {})",
             seq_reads,
             CLUSTERS + 32
+        );
+        assert!(
+            seq_lookups <= CLUSTERS * 2,
+            "1,024-cluster sequential read performed {} FAT lookups (expected O(N) <= {})",
+            seq_lookups,
+            CLUSTERS * 2
         );
         assert!(
             !dev.saw_state_locked_during_read.load(Ordering::SeqCst),
