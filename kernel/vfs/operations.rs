@@ -909,6 +909,18 @@ impl Vfs {
         if dir_inode.fs_id() != target_fs_id {
             return Ok(None);
         }
+        if !blocking {
+            if let Some(fast) = dir_inode.find_child_name_by_ino(target_ino) {
+                if let Some(name) = fast? {
+                    if let Ok(resolved) = mount.fs.lookup(dir_inode, &name) {
+                        if resolved.fs_id() == target_fs_id && resolved.ino() == target_ino {
+                            return Ok(Some(name));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+        }
         let mut offset = 0usize;
         let max_entries = if blocking { 4096 } else { usize::MAX };
         for _ in 0..max_entries {
@@ -960,6 +972,25 @@ impl Vfs {
             visited += 1;
             if visited > MAX_DIRS {
                 break;
+            }
+            if let Some(fast) = dir.find_child_name_by_ino(target_ino) {
+                if let Ok(Some(name)) = fast {
+                    if let Ok(resolved) = mount.fs.lookup(&dir, &name) {
+                        if resolved.fs_id() == target_fs_id && resolved.ino() == target_ino {
+                            let parent_rp = ResolvedPath {
+                                mount: Arc::clone(mount),
+                                inode: dir,
+                                epoch: locks.view().epoch,
+                            };
+                            return Ok(Some((parent_rp, name)));
+                        }
+                    }
+                }
+                let room = MAX_DIRS.saturating_sub(visited + queue.len());
+                if let Some(res) = dir.collect_child_dirs(room, &mut queue) {
+                    res?;
+                    continue;
+                }
             }
             let mut offset = 0usize;
             for _ in 0..4096 {
