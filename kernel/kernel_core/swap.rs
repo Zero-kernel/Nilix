@@ -476,6 +476,11 @@ pub fn swapon_path(path: &str, swapflags: i32) -> Result<(), SyscallError> {
 
 impl SwapArea {
     fn claim_write(&self, slot: u32) -> bool {
+        // Pre-check with a shared Relaxed load before issuing an exclusive
+        // LOCK CMPXCHG so scanning occupied slots does not bounce cache lines (#445).
+        if self.slots[slot as usize].load(Ordering::Relaxed) != 0 {
+            return false;
+        }
         if self.slots[slot as usize]
             .compare_exchange(0, SLOT_WRITING, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
@@ -562,6 +567,12 @@ fn alloc_swap_slot() -> Option<(Arc<SwapArea>, u8, u32)> {
         let last = area.last_page;
         let start = area.next_hint.load(Ordering::Relaxed).clamp(1, last);
         for offset in 0..last {
+            if offset > 0 && (offset & 0x3ff) == 0 {
+                if area.swapoff_in_progress.load(Ordering::Acquire) {
+                    break;
+                }
+                crate::cond_resched();
+            }
             let candidate = if start + offset <= last {
                 start + offset
             } else {
@@ -752,6 +763,35 @@ pub enum SwapInError {
     Fatal,
 }
 
+/// Internal swap-in error distinguishing transient memory exhaustion
+/// (`NeedsReclaim`) from permanent I/O / PTE faults (`Fatal`) (#445).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapInInnerError {
+    Retry,
+    NeedsReclaim,
+    Fatal,
+}
+
+#[inline]
+fn resolve_swap_in_inner_error(
+    pid: ProcessId,
+    fault_addr: usize,
+    err: SwapInInnerError,
+    reclaim_fn: impl FnOnce(ProcessId, usize) -> bool,
+) -> SwapInError {
+    match err {
+        SwapInInnerError::Retry => SwapInError::Retry,
+        SwapInInnerError::Fatal => SwapInError::Fatal,
+        SwapInInnerError::NeedsReclaim => {
+            if reclaim_fn(pid, fault_addr) {
+                SwapInError::Retry
+            } else {
+                SwapInError::Fatal
+            }
+        }
+    }
+}
+
 /// Synchronously swap in a page for `pid` at `fault_addr` matching `expected_swap_pte`.
 ///
 /// # Safety / Caller Contract
@@ -764,7 +804,7 @@ pub fn handle_swap_in_fault(
     expected_swap_pte: u64,
 ) -> Result<(), SwapInError> {
     let process = get_process(pid).ok_or(SwapInError::Fatal)?;
-    swap_in_page_for_process(
+    swap_in_page_for_process_inner(
         &process,
         fault_addr & !0xfff,
         expected_swap_pte,
@@ -772,6 +812,14 @@ pub fn handle_swap_in_fault(
         false,
     )
     .map(|_| ())
+    .map_err(|err| {
+        resolve_swap_in_inner_error(
+            pid,
+            fault_addr,
+            err,
+            crate::fork::reclaim_for_page_fault_bounded,
+        )
+    })
 }
 
 #[inline]
@@ -801,28 +849,38 @@ pub(crate) fn swap_in_remote_page(
     page_base: usize,
     expected_swap_pte: u64,
 ) -> Result<bool, SwapInError> {
-    swap_in_page_for_process(process, page_base, expected_swap_pte, false, false)
+    swap_in_page_for_process_inner(process, page_base, expected_swap_pte, false, false).map_err(
+        |err| {
+            let caller_pid = current_pid().unwrap_or(0);
+            resolve_swap_in_inner_error(
+                caller_pid,
+                page_base,
+                err,
+                crate::fork::reclaim_for_page_fault_bounded,
+            )
+        },
+    )
 }
 
 /// Returns `Ok(true)` if the Swap PTE was replaced or cleared, `Ok(false)` if the
-/// slot/PTE was already resolved or the process exited, or `Err(SwapInError)`.
-fn swap_in_page_for_process(
+/// slot/PTE was already resolved or the process exited, or `Err(SwapInInnerError)`.
+fn swap_in_page_for_process_inner(
     process: &ProcessArc,
     page_base: usize,
     expected_swap_pte: u64,
     for_swapoff: bool,
     allow_transient: bool,
-) -> Result<bool, SwapInError> {
+) -> Result<bool, SwapInInnerError> {
     let (_, _, prot_r, prot_w, prot_x) =
-        decode_swap_pte(expected_swap_pte).ok_or(SwapInError::Fatal)?;
-    let cb = swap_callbacks().map_err(|_| SwapInError::Fatal)?;
+        decode_swap_pte(expected_swap_pte).ok_or(SwapInInnerError::Fatal)?;
+    let cb = swap_callbacks().map_err(|_| SwapInInnerError::Fatal)?;
 
     // Pin the swap slot (+1 refcount) before VFS read so a racing sibling
     // swapping in the same page cannot free and reallocate the slot under us.
     let (area, swap_slot) = match pin_swap_slot_for_read(expected_swap_pte) {
         SwapPin::Pinned(area, slot) => (area, slot),
         SwapPin::AlreadyFreed => return Ok(false),
-        SwapPin::Saturated => return Err(SwapInError::Retry),
+        SwapPin::Saturated => return Err(SwapInInnerError::Retry),
     };
 
     // Guard to guarantee our in-flight reader pin is always released on any exit path.
@@ -835,24 +893,28 @@ fn swap_in_page_for_process(
     let _pin_guard = SwapPinGuard(expected_swap_pte);
 
     // Allocate staging buffer on heap (keeps 16 KiB kernel stack tiny during #PF).
-    let mut page_buf = alloc_zeroed_page_buf().map_err(|_| SwapInError::Fatal)?;
+    // Transient heap/slab pressure is recoverable via direct reclaim (#445).
+    let mut page_buf = alloc_zeroed_page_buf().map_err(|_| SwapInInnerError::NeedsReclaim)?;
 
     let offset = (swap_slot as u64)
         .checked_mul(4096)
-        .ok_or(SwapInError::Fatal)?;
+        .ok_or(SwapInInnerError::Fatal)?;
     let read_bytes = (cb.read_at)(&area.file, offset, page_buf.as_mut_slice())
-        .map_err(|_| SwapInError::Fatal)?;
+        .map_err(|_| SwapInInnerError::Fatal)?;
     if read_bytes < 4096 {
-        return Err(SwapInError::Fatal);
+        return Err(SwapInInnerError::Fatal);
     }
 
     // Allocate the destination 4 KiB physical frame and copy the swapped-in data.
+    // Transient physical exhaustion or allocator Busy is recoverable via reclaim (#445).
     let mut frame_alloc = FrameAllocator::new();
-    let new_frame = frame_alloc.allocate_frame().ok_or(SwapInError::Fatal)?;
+    let new_frame = frame_alloc
+        .allocate_frame()
+        .ok_or(SwapInInnerError::NeedsReclaim)?;
     let new_phys = new_frame.start_address().as_u64() as usize;
     let Some(dst_virt) = mm::try_phys_to_virt(new_frame.start_address(), 4096) else {
         frame_alloc.deallocate_frame(new_frame);
-        return Err(SwapInError::Fatal);
+        return Err(SwapInInnerError::Fatal);
     };
     unsafe {
         core::ptr::copy_nonoverlapping(page_buf.as_ptr(), dst_virt.as_mut_ptr::<u8>(), 4096);
@@ -886,7 +948,7 @@ fn swap_in_page_for_process(
             if PAGE_REF_COUNT.release(new_phys).should_free_unmapped() {
                 frame_alloc.deallocate_frame(new_frame);
             }
-            return Err(SwapInError::Retry);
+            return Err(SwapInInnerError::Retry);
         }
 
         // Look up live VMA metadata so transient operations (`mprotect`/`mremap`)
@@ -904,7 +966,7 @@ fn swap_in_page_for_process(
             if PAGE_REF_COUNT.release(new_phys).should_free_unmapped() {
                 frame_alloc.deallocate_frame(new_frame);
             }
-            return Err(SwapInError::Retry);
+            return Err(SwapInInnerError::Retry);
         }
 
         let (eff_r, eff_w, eff_x) = match vma_entry {
@@ -982,7 +1044,7 @@ fn swap_in_page_for_process(
             if PAGE_REF_COUNT.release(new_phys).should_free_unmapped() {
                 frame_alloc.deallocate_frame(new_frame);
             }
-            return Err(SwapInError::Fatal);
+            return Err(SwapInInnerError::Fatal);
         }
     }
 
@@ -1049,19 +1111,27 @@ pub fn swap_in_user_range(
 
         for &(va, raw) in &batch[..batch_len] {
             let mut retries = 0usize;
+            let mut reclaim_retries = 0usize;
             loop {
-                match swap_in_page_for_process(process, va, raw, false, true) {
+                match swap_in_page_for_process_inner(process, va, raw, false, true) {
                     Ok(true) => {
                         swapped_in += 1;
                         break;
                     }
                     Ok(false) => break,
-                    Err(SwapInError::Retry) if retries < 8 => {
+                    Err(SwapInInnerError::NeedsReclaim) if reclaim_retries < 4 => {
+                        reclaim_retries += 1;
+                        if !crate::fork::reclaim_for_page_fault() {
+                            return Err(SyscallError::ENOMEM);
+                        }
+                    }
+                    Err(SwapInInnerError::NeedsReclaim) => return Err(SyscallError::ENOMEM),
+                    Err(SwapInInnerError::Retry) if retries < 8 => {
                         retries += 1;
                         crate::scheduler_hook::force_reschedule();
                     }
-                    Err(SwapInError::Retry) => return Err(SyscallError::EAGAIN),
-                    Err(SwapInError::Fatal) => return Err(SyscallError::ENOMEM),
+                    Err(SwapInInnerError::Retry) => return Err(SyscallError::EAGAIN),
+                    Err(SwapInInnerError::Fatal) => return Err(SyscallError::ENOMEM),
                 }
             }
         }
@@ -1171,11 +1241,21 @@ pub fn try_swap_in_user_range_for_pid_access(
         }
 
         for &(va, raw) in &batch[..batch_len] {
-            if matches!(
-                swap_in_page_for_process(&process, va, raw, false, false),
-                Ok(true)
-            ) {
-                resolved += 1;
+            let mut reclaim_retries = 0usize;
+            loop {
+                match swap_in_page_for_process_inner(&process, va, raw, false, false) {
+                    Ok(true) => {
+                        resolved += 1;
+                        break;
+                    }
+                    Err(SwapInInnerError::NeedsReclaim) if reclaim_retries < 4 => {
+                        reclaim_retries += 1;
+                        if !crate::fork::reclaim_for_page_fault_bounded(pid, va) {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
             }
         }
 
@@ -1408,12 +1488,163 @@ fn rollback_swap_wp_pte(
         }
     }
 
-    if let Some(is_current_as) = flushed_current_as {
-        if is_current_as {
-            mm::tlb_shootdown::flush_current_as_page(virt);
-        } else {
-            mm::tlb_shootdown::flush_address_space_page(PhysAddr::new(orig_root_phys), virt);
+    // Clearing software-only `PTE_SWAP_WP` and optionally restoring `WRITABLE`
+    // only widens permissions on the same physical frame, so remote CPUs never
+    // need a cross-CPU TLB shootdown (a stale RO TLB entry faults harmlessly and
+    // reloads the live PTE). Flush locally only when running in this AS (#445).
+    if flushed_current_as == Some(true) {
+        mm::tlb_shootdown::flush_page_local(virt);
+    }
+}
+
+const SWAP_OUT_DEFER_FREE_BATCH: usize = 16;
+
+/// Coalesces post-commit TLB shootdowns and physical frame frees across up to
+/// 16 contiguous swapped-out pages so multi-page reclaim/MADV_PAGEOUT avoids
+/// one cross-CPU TLB broadcast per 4 KiB page while strictly guaranteeing every
+/// frame is freed AFTER its TLB shootdown completes (#445).
+struct DeferredSwapFreeBatch {
+    orig_root_phys: u64,
+    is_current_as: bool,
+    range_start: u64,
+    range_end: u64,
+    len: usize,
+    entries: [Option<(PhysFrame<Size4KiB>, usize)>; SWAP_OUT_DEFER_FREE_BATCH],
+}
+
+impl DeferredSwapFreeBatch {
+    fn new(orig_root_phys: u64) -> Self {
+        Self {
+            orig_root_phys,
+            is_current_as: false,
+            range_start: 0,
+            range_end: 0,
+            len: 0,
+            entries: [None; SWAP_OUT_DEFER_FREE_BATCH],
         }
+    }
+
+    fn flush_with(
+        &mut self,
+        mut flush_range: impl FnMut(u64, bool, VirtAddr, usize),
+        mut free_frame: impl FnMut(PhysFrame<Size4KiB>, usize),
+    ) {
+        if self.len == 0 {
+            return;
+        }
+        let span = self.range_end.saturating_sub(self.range_start) as usize;
+        // Mandatory ordering: complete TLB shootdown BEFORE releasing frames.
+        flush_range(
+            self.orig_root_phys,
+            self.is_current_as,
+            VirtAddr::new(self.range_start),
+            span,
+        );
+        let count = self.len;
+        self.len = 0;
+        self.range_start = 0;
+        self.range_end = 0;
+        for slot in self.entries.iter_mut().take(count) {
+            if let Some((frame, phys)) = slot.take() {
+                free_frame(frame, phys);
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        self.flush_with(
+            |root_phys, is_current_as, start, len| {
+                if is_current_as {
+                    mm::tlb_shootdown::flush_current_as_range(start, len);
+                } else {
+                    mm::tlb_shootdown::flush_address_space_range(
+                        PhysAddr::new(root_phys),
+                        start,
+                        len,
+                    );
+                }
+            },
+            |frame, phys| {
+                if PAGE_REF_COUNT.release(phys).should_free_unmapped() {
+                    FrameAllocator::new().deallocate_frame(frame);
+                }
+            },
+        );
+    }
+
+    fn push_with(
+        &mut self,
+        virt: VirtAddr,
+        frame: PhysFrame<Size4KiB>,
+        phys: usize,
+        is_current_as: bool,
+        mut flush_range: impl FnMut(u64, bool, VirtAddr, usize),
+        mut free_frame: impl FnMut(PhysFrame<Size4KiB>, usize),
+    ) {
+        let va = virt.as_u64();
+        let va_end = va.saturating_add(4096);
+        if self.len > 0 {
+            let new_start = self.range_start.min(va);
+            let new_end = self.range_end.max(va_end);
+            let contiguous_span_ok =
+                new_end.saturating_sub(new_start) <= (SWAP_OUT_DEFER_FREE_BATCH as u64) * 4096;
+            if self.len >= SWAP_OUT_DEFER_FREE_BATCH
+                || self.is_current_as != is_current_as
+                || !contiguous_span_ok
+            {
+                self.flush_with(&mut flush_range, &mut free_frame);
+            }
+        }
+        if self.len == 0 {
+            self.is_current_as = is_current_as;
+            self.range_start = va;
+            self.range_end = va_end;
+        } else {
+            self.range_start = self.range_start.min(va);
+            self.range_end = self.range_end.max(va_end);
+        }
+        self.entries[self.len] = Some((frame, phys));
+        self.len += 1;
+        if self.len >= SWAP_OUT_DEFER_FREE_BATCH {
+            self.flush_with(&mut flush_range, &mut free_frame);
+        }
+    }
+
+    fn push(
+        &mut self,
+        virt: VirtAddr,
+        frame: PhysFrame<Size4KiB>,
+        phys: usize,
+        is_current_as: bool,
+    ) {
+        self.push_with(
+            virt,
+            frame,
+            phys,
+            is_current_as,
+            |root_phys, cur_as, start, len| {
+                if cur_as {
+                    mm::tlb_shootdown::flush_current_as_range(start, len);
+                } else {
+                    mm::tlb_shootdown::flush_address_space_range(
+                        PhysAddr::new(root_phys),
+                        start,
+                        len,
+                    );
+                }
+            },
+            |f, p| {
+                if PAGE_REF_COUNT.release(p).should_free_unmapped() {
+                    FrameAllocator::new().deallocate_frame(f);
+                }
+            },
+        );
+    }
+}
+
+impl Drop for DeferredSwapFreeBatch {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -1499,9 +1730,13 @@ fn swap_out_user_range_inner(
         .map_err(|_| SyscallError::EINVAL)?;
     let mut swapped_out = 0usize;
     let mut pages_visited = 0usize;
+    let mut deferred_frees = DeferredSwapFreeBatch::new(orig_root_phys);
     let mut cur = start & !0xfff;
     while cur < end {
         if pages_visited > 0 && (pages_visited & 15) == 0 {
+            // Flush any deferred swap-out TLB shootdowns & frames before
+            // rescheduling so frames are promptly returned to the buddy pool.
+            deferred_frees.flush();
             if let Some(pid) = current_pid() {
                 if crate::signal::pending_fatal_signal(pid).is_some() {
                     break;
@@ -1522,11 +1757,11 @@ fn swap_out_user_range_inner(
                 phys: usize,
                 is_current_as: bool,
                 was_writable: bool,
+                was_dirty: bool,
                 wp_installed: bool,
             },
             AccessedPromoted {
                 phys: usize,
-                is_current_as: bool,
             },
             Skip,
         }
@@ -1602,13 +1837,7 @@ fn swap_out_user_range_inner(
                                 if honor_accessed && flags.contains(PageTableFlags::ACCESSED) {
                                     let cleared = flags & !PageTableFlags::ACCESSED;
                                     let _ = mgr.update_flags(page, cleared);
-                                    return (
-                                        Step1Outcome::AccessedPromoted {
-                                            phys,
-                                            is_current_as,
-                                        },
-                                        false,
-                                    );
+                                    return (Step1Outcome::AccessedPromoted { phys }, false);
                                 }
                                 // Quiesce concurrent writers and detect any intervening
                                 // `mprotect` permission transitions on both writable and
@@ -1618,6 +1847,7 @@ fn swap_out_user_range_inner(
                                 // concurrent writes return `CowFaultResult::SwapOutInProgress`
                                 // until Swap PTE commit or rollback completes.
                                 let was_writable = flags.contains(PageTableFlags::WRITABLE);
+                                let was_dirty = flags.contains(PageTableFlags::DIRTY);
                                 let needs_wp = true;
                                 let mut quiesced_flags = flags & !PageTableFlags::DIRTY;
                                 quiesced_flags.remove(PageTableFlags::WRITABLE);
@@ -1632,6 +1862,7 @@ fn swap_out_user_range_inner(
                                         phys,
                                         is_current_as,
                                         was_writable,
+                                        was_dirty,
                                         wp_installed: needs_wp,
                                     },
                                     false,
@@ -1646,34 +1877,28 @@ fn swap_out_user_range_inner(
             }
         };
 
-        let (cand_phys, cand_is_current_as, cand_was_writable, cand_wp_installed) = match step1 {
-            Step1Outcome::Candidate {
-                phys,
-                is_current_as,
-                was_writable,
-                wp_installed,
-            } => (phys, is_current_as, was_writable, wp_installed),
-            Step1Outcome::AccessedPromoted {
-                phys,
-                is_current_as,
-            } => {
-                if is_current_as {
-                    mm::tlb_shootdown::flush_current_as_page(virt);
-                } else {
-                    mm::tlb_shootdown::flush_address_space_page(
-                        PhysAddr::new(orig_root_phys),
-                        virt,
-                    );
+        let (cand_phys, cand_is_current_as, cand_was_writable, cand_was_dirty, cand_wp_installed) =
+            match step1 {
+                Step1Outcome::Candidate {
+                    phys,
+                    is_current_as,
+                    was_writable,
+                    was_dirty,
+                    wp_installed,
+                } => (phys, is_current_as, was_writable, was_dirty, wp_installed),
+                Step1Outcome::AccessedPromoted { phys } => {
+                    // Clearing the hardware ACCESSED bit for LRU second-chance
+                    // promotion only affects page ageing; skip cross-CPU TLB
+                    // shootdown broadcast (#445).
+                    let _ = mm::reclaim::lru_mark_accessed(phys as u64);
+                    cur += 4096;
+                    continue;
                 }
-                let _ = mm::reclaim::lru_mark_accessed(phys as u64);
-                cur += 4096;
-                continue;
-            }
-            Step1Outcome::Skip => {
-                cur += 4096;
-                continue;
-            }
-        };
+                Step1Outcome::Skip => {
+                    cur += 4096;
+                    continue;
+                }
+            };
 
         // RAII guard guaranteeing `PTE_SWAP_WP` is always rolled back (restoring
         // `WRITABLE` if still appropriate) on any non-commit exit path.
@@ -1721,12 +1946,16 @@ fn swap_out_user_range_inner(
             continue;
         }
 
-        // Complete TLB shootdown across all CPUs BEFORE snapshotting so NO CPU
-        // retains a writable TLB entry for `virt`.
-        if cand_is_current_as {
-            mm::tlb_shootdown::flush_current_as_page(virt);
-        } else {
-            mm::tlb_shootdown::flush_address_space_page(PhysAddr::new(orig_root_phys), virt);
+        // Complete TLB shootdown across CPUs running this AS BEFORE snapshotting
+        // whenever WRITABLE or DIRTY was cleared so NO CPU retains a writable
+        // TLB entry for `virt`. Already read-only & clean leaves cannot be
+        // written through any cached TLB entry (#445).
+        if cand_was_writable || cand_was_dirty {
+            if cand_is_current_as {
+                mm::tlb_shootdown::flush_current_as_page(virt);
+            } else {
+                mm::tlb_shootdown::flush_address_space_page(PhysAddr::new(orig_root_phys), virt);
+            }
         }
 
         // Step 1b: Re-check PTE still maps `cand.phys` with refcount 1 and copy
@@ -1921,15 +2150,9 @@ fn swap_out_user_range_inner(
         if let Some((frame, is_current_as)) = frame_to_free {
             // Swap PTE replaced the `PTE_SWAP_WP` leaf cleanly; disarm rollback.
             wp_guard.active = false;
-            // Mandatory ordering: flush TLB across all CPUs BEFORE releasing refcount/frame!
-            if is_current_as {
-                mm::tlb_shootdown::flush_current_as_page(virt);
-            } else {
-                mm::tlb_shootdown::flush_address_space_page(PhysAddr::new(orig_root_phys), virt);
-            }
-            if PAGE_REF_COUNT.release(cand_phys).should_free_unmapped() {
-                FrameAllocator::new().deallocate_frame(frame);
-            }
+            // Batch post-commit TLB shootdowns across up to 16 contiguous pages
+            // while strictly ordering range flush BEFORE frame deallocation (#445).
+            deferred_frees.push(virt, frame, cand_phys, is_current_as);
             mm::reclaim::record_swap_out(1);
             swapped_out += 1;
         } else {
@@ -1940,6 +2163,7 @@ fn swap_out_user_range_inner(
         cur += 4096;
     }
 
+    deferred_frees.flush();
     Ok(swapped_out)
 }
 
@@ -2299,10 +2523,24 @@ pub fn swapoff_path(path: &str) -> Result<(), SyscallError> {
                 }
                 let mut made_progress = false;
                 for &(va, raw) in &batch[..batch_len] {
-                    match swap_in_page_for_process(&proc_arc, va, raw, true, false) {
-                        Ok(true) => made_progress = true,
-                        Ok(false) | Err(SwapInError::Retry) => {}
-                        Err(SwapInError::Fatal) => return Err(SyscallError::ENOMEM),
+                    let mut reclaim_retries = 0usize;
+                    loop {
+                        match swap_in_page_for_process_inner(&proc_arc, va, raw, true, false) {
+                            Ok(true) => {
+                                made_progress = true;
+                                break;
+                            }
+                            Ok(false) | Err(SwapInInnerError::Retry) => break,
+                            Err(SwapInInnerError::NeedsReclaim) if reclaim_retries < 4 => {
+                                reclaim_retries += 1;
+                                if !crate::fork::reclaim_for_page_fault() {
+                                    return Err(SyscallError::ENOMEM);
+                                }
+                            }
+                            Err(SwapInInnerError::NeedsReclaim) | Err(SwapInInnerError::Fatal) => {
+                                return Err(SyscallError::ENOMEM);
+                            }
+                        }
                     }
                 }
                 if !made_progress {
@@ -2524,5 +2762,119 @@ mod tests {
         assert_eq!(decode_kernel_swap_key(0), None);
         assert_eq!(decode_kernel_swap_key(encode_kernel_swap_key(0, 0)), None);
         assert_eq!(decode_kernel_swap_key(42), None);
+    }
+
+    /// Regression test for #445 (`kc-infra-3`): transient staging/frame
+    /// allocation shortage during swap-in triggers bounded reclaim and returns
+    /// `SwapInError::Retry` rather than killing the process with `Fatal`, while
+    /// unrecoverable OOM or genuine I/O faults remain `Fatal`.
+    #[test]
+    fn swap_in_needs_reclaim_retries_on_progress_and_fails_closed_when_exhausted() {
+        let mut reclaim_calls = 0usize;
+        let res = resolve_swap_in_inner_error(
+            7,
+            0x4000_0000,
+            SwapInInnerError::NeedsReclaim,
+            |pid, va| {
+                assert_eq!(pid, 7);
+                assert_eq!(va, 0x4000_0000);
+                reclaim_calls += 1;
+                true
+            },
+        );
+        assert_eq!(res, SwapInError::Retry);
+        assert_eq!(reclaim_calls, 1);
+
+        let exhausted =
+            resolve_swap_in_inner_error(7, 0x4000_0000, SwapInInnerError::NeedsReclaim, |_, _| {
+                reclaim_calls += 1;
+                false
+            });
+        assert_eq!(exhausted, SwapInError::Fatal);
+        assert_eq!(reclaim_calls, 2);
+
+        // Permanent I/O or bad-PTE errors must never invoke reclaim.
+        let fatal = resolve_swap_in_inner_error(7, 0x4000_0000, SwapInInnerError::Fatal, |_, _| {
+            panic!("reclaim must not run on permanent Fatal error");
+        });
+        assert_eq!(fatal, SwapInError::Fatal);
+
+        let retry = resolve_swap_in_inner_error(7, 0x4000_0000, SwapInInnerError::Retry, |_, _| {
+            panic!("reclaim must not run on Retry");
+        });
+        assert_eq!(retry, SwapInError::Retry);
+    }
+
+    /// Regression test for #445 (`kc-infra-4`): `DeferredSwapFreeBatch` coalesces
+    /// contiguous swapped-out pages into a single range TLB shootdown and
+    /// strictly executes the shootdown BEFORE deallocating any physical frame.
+    #[test]
+    fn deferred_swap_free_batch_coalesces_flushes_strictly_before_frame_free() {
+        let mut batch = DeferredSwapFreeBatch::new(0x1000_0000);
+        let events = core::cell::RefCell::new(alloc::vec::Vec::<(u8, u64, usize)>::new());
+        let base_va = 0x2000_0000u64;
+
+        // Push 16 contiguous pages: must emit exactly 1 range flush (64 KiB)
+        // followed by 16 frame frees.
+        for i in 0..SWAP_OUT_DEFER_FREE_BATCH {
+            let va = VirtAddr::new(base_va + (i as u64) * 4096);
+            let phys = 0x5000_0000usize + i * 4096;
+            let frame = PhysFrame::containing_address(PhysAddr::new(phys as u64));
+            batch.push_with(
+                va,
+                frame,
+                phys,
+                false,
+                |_root, _cur_as, start, len| events.borrow_mut().push((1, start.as_u64(), len)),
+                |_f, p| events.borrow_mut().push((2, p as u64, 4096)),
+            );
+        }
+        {
+            let log = events.borrow();
+            assert_eq!(log.len(), 1 + SWAP_OUT_DEFER_FREE_BATCH);
+            assert_eq!(log[0], (1, base_va, SWAP_OUT_DEFER_FREE_BATCH * 4096));
+            for (idx, ev) in log[1..].iter().enumerate() {
+                assert_eq!(*ev, (2, (0x5000_0000usize + idx * 4096) as u64, 4096));
+            }
+        }
+
+        // Non-contiguous jump (> 64 KiB span) flushes previous batch before starting new one.
+        events.borrow_mut().clear();
+        let f1 = PhysFrame::containing_address(PhysAddr::new(0x6000_0000));
+        let f2 = PhysFrame::containing_address(PhysAddr::new(0x6000_1000));
+        batch.push_with(
+            VirtAddr::new(0x3000_0000),
+            f1,
+            0x6000_0000,
+            true,
+            |_r, _c, s, l| events.borrow_mut().push((1, s.as_u64(), l)),
+            |_f, p| events.borrow_mut().push((2, p as u64, 4096)),
+        );
+        assert!(events.borrow().is_empty());
+        batch.push_with(
+            VirtAddr::new(0x3010_0000),
+            f2,
+            0x6000_1000,
+            true,
+            |_r, _c, s, l| events.borrow_mut().push((1, s.as_u64(), l)),
+            |_f, p| events.borrow_mut().push((2, p as u64, 4096)),
+        );
+        assert_eq!(
+            *events.borrow(),
+            alloc::vec![(1, 0x3000_0000, 4096), (2, 0x6000_0000, 4096)]
+        );
+        batch.flush_with(
+            |_r, _c, s, l| events.borrow_mut().push((1, s.as_u64(), l)),
+            |_f, p| events.borrow_mut().push((2, p as u64, 4096)),
+        );
+        assert_eq!(
+            *events.borrow(),
+            alloc::vec![
+                (1, 0x3000_0000, 4096),
+                (2, 0x6000_0000, 4096),
+                (1, 0x3010_0000, 4096),
+                (2, 0x6000_1000, 4096),
+            ]
+        );
     }
 }
