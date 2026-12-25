@@ -66,6 +66,8 @@ struct CallerIpcAuth {
     has_cap_dac_override: bool,
     has_cap_ipc_owner: bool,
     has_cap_sys_admin: bool,
+    has_cap_sys_resource: bool,
+    rlimit_msgqueue: u64,
     user_ns: alloc::sync::Arc<crate::user_namespace::UserNamespace>,
     lsm_ctx: lsm::ProcessCtx,
 }
@@ -97,6 +99,8 @@ fn current_ipc_auth() -> Result<CallerIpcAuth, SyscallError> {
             has_cap_dac_override: root_ns && creds.has_cap(CAP_DAC_OVERRIDE_IPC),
             has_cap_ipc_owner: root_ns && creds.has_cap(CAP_IPC_OWNER),
             has_cap_sys_admin: root_ns && creds.has_cap(CAP_SYS_ADMIN_IPC),
+            has_cap_sys_resource: root_ns && creds.has_cap(crate::process::CAP_SYS_RESOURCE),
+            rlimit_msgqueue: proc.rlimits[crate::process::RLIMIT_MSGQUEUE].rlim_cur,
             user_ns: alloc::sync::Arc::clone(&proc.user_ns),
             lsm_ctx,
         })
@@ -761,7 +765,7 @@ pub(super) fn sys_mq_open(
     let fd_reservation = FdPublicationReservation::try_new(proc_arc, cloexec)?;
 
     let (mq_id, mq_arc) = with_user_path_str(name, |name_str| {
-        ipc_sysv::mq_open_arc(
+        ipc_sysv::mq_open_arc_with_limits(
             auth.ipc_ns_id,
             name_str,
             oflag_u32,
@@ -771,6 +775,8 @@ pub(super) fn sys_mq_open(
             auth.euid,
             auth.egid,
             auth.has_cap_dac_override,
+            auth.has_cap_sys_resource,
+            auth.rlimit_msgqueue,
         )
     })?;
 
@@ -1058,8 +1064,9 @@ pub(super) fn sys_mq_open_fast_on_cpu(
     mode: u32,
     attr: *const u8,
 ) -> Option<SyscallResult> {
-    // Child namespace creation needs a strong pin and a retirement slot.
-    if ipc_ns_id != 0 && (oflag as u32 & O_CREAT_MQ != 0) {
+    // Queue creation must enforce live `RLIMIT_MSGQUEUE`, `CAP_SYS_RESOURCE`,
+    // and child-namespace retirement pinning through the full `sys_mq_open` path.
+    if (oflag as u32 & O_CREAT_MQ) != 0 {
         return None;
     }
     if files_ptr == 0 || fs_ptr == 0 || name.is_null() {
