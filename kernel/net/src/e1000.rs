@@ -638,11 +638,13 @@ impl E1000Device {
 
     /// Post a single RX buffer into the hardware ring at `self.rx_tail` without
     /// ringing `REG_RDT` (caller batches one `REG_RDT` write per replenish pass).
-    fn post_one_rx_buffer_no_doorbell(&mut self, mut buf: NetBuf) -> Result<(), NetBuf> {
+    ///
+    /// Callers supply buffers already reset by `BufPool::free` or the local
+    /// `rx_recycle` error/overflow paths, avoiding a redundant full-page scrub.
+    fn post_one_rx_buffer_no_doorbell(&mut self, buf: NetBuf) -> Result<(), NetBuf> {
         if !self.activated || self.rx_posted_count >= RX_RING_SIZE - 1 {
             return Err(buf);
         }
-        buf.reset();
         // Hardware is configured for 2048-byte RX buffers (`RCTL_BSIZE_2048`);
         // refuse any buffer whose backing DMA tailroom cannot hold 2048 bytes.
         if buf.dma_tail_capacity() < E1000_RX_BUF_BYTES {
