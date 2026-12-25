@@ -282,30 +282,52 @@ const fn unpack(state: u64) -> (u32, u32) {
     )
 }
 
+/// Cache-line-isolated packed `(committed, reserved)` ledger counter so
+/// concurrent admissions across independent `HeapClass` buckets never
+/// false-share a 64-byte cache line (#455 `mm-alloc-cache-11`).
+#[repr(align(64))]
+struct CachePaddedState(AtomicU64);
+
+impl CachePaddedState {
+    const fn new(val: u64) -> Self {
+        Self(AtomicU64::new(val))
+    }
+
+    #[inline]
+    const fn as_atomic(&self) -> &AtomicU64 {
+        &self.0
+    }
+}
+
+const _: () = {
+    assert!(core::mem::align_of::<CachePaddedState>() == 64);
+    assert!(core::mem::size_of::<CachePaddedState>() == 64);
+};
+
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
-static GLOBAL_STATE: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_STATE: CachePaddedState = CachePaddedState::new(0);
 /// Host tests share the process-global ledger and run in parallel by default.
 /// Serialize exact snapshot assertions without weakening their invariants.
 #[cfg(test)]
 pub(crate) static TEST_LEDGER_LOCK: spin::Mutex<()> = spin::Mutex::new(());
-static CLASS_STATES: [AtomicU64; HEAP_CLASS_COUNT] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
+static CLASS_STATES: [CachePaddedState; HEAP_CLASS_COUNT] = [
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
+    CachePaddedState::new(0),
 ];
 
 #[inline]
@@ -444,26 +466,93 @@ fn subtract_committed(cell: &AtomicU64, bytes: usize) -> Result<(), HeapAdmissio
     }
 }
 
+#[inline]
+fn add_committed(cell: &AtomicU64, bytes: usize, limit: usize) -> Result<(), HeapAdmissionError> {
+    let bytes = u32::try_from(bytes).map_err(|_| HeapAdmissionError::ArithmeticOverflow)?;
+    loop {
+        let old = cell.load(Ordering::Acquire);
+        let (committed, reserved) = unpack(old);
+        let next_committed = committed
+            .checked_add(bytes)
+            .ok_or(HeapAdmissionError::ArithmeticOverflow)?;
+        let total = (next_committed as usize)
+            .checked_add(reserved as usize)
+            .ok_or(HeapAdmissionError::ArithmeticOverflow)?;
+        if total > limit {
+            return Err(HeapAdmissionError::GlobalLimit);
+        }
+        if cell
+            .compare_exchange_weak(
+                old,
+                pack(next_committed, reserved),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn commit_direct_pair(class: HeapClass, bytes: usize) -> Result<(), HeapAdmissionError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    add_committed(
+        GLOBAL_STATE.as_atomic(),
+        bytes,
+        runtime_admitted_heap_bytes(),
+    )?;
+    match add_committed(
+        CLASS_STATES[class.index()].as_atomic(),
+        bytes,
+        class.runtime_limit_bytes(),
+    ) {
+        Ok(()) => Ok(()),
+        Err(HeapAdmissionError::GlobalLimit) => {
+            subtract_committed(GLOBAL_STATE.as_atomic(), bytes).unwrap_or_else(|error| {
+                panic!("heap admission global commit rollback failed after class limit: {error:?}")
+            });
+            Err(HeapAdmissionError::ClassLimit)
+        }
+        Err(error) => {
+            subtract_committed(GLOBAL_STATE.as_atomic(), bytes).unwrap_or_else(|rollback_error| {
+                panic!(
+                    "heap admission global commit rollback failed after class error {error:?}: \
+                     {rollback_error:?}"
+                )
+            });
+            Err(error)
+        }
+    }
+}
+
 fn reserve_pair(class: HeapClass, bytes: usize) -> Result<(), HeapAdmissionError> {
     if bytes == 0 {
         return Ok(());
     }
-    add_reserved(&GLOBAL_STATE, bytes, runtime_admitted_heap_bytes())?;
+    add_reserved(
+        GLOBAL_STATE.as_atomic(),
+        bytes,
+        runtime_admitted_heap_bytes(),
+    )?;
     match add_reserved(
-        &CLASS_STATES[class.index()],
+        CLASS_STATES[class.index()].as_atomic(),
         bytes,
         class.runtime_limit_bytes(),
     ) {
         Ok(()) => Ok(()),
         Err(HeapAdmissionError::GlobalLimit) => {
             // The second gate is the class gate; retain a precise public error.
-            subtract_reserved(&GLOBAL_STATE, bytes).unwrap_or_else(|error| {
+            subtract_reserved(GLOBAL_STATE.as_atomic(), bytes).unwrap_or_else(|error| {
                 panic!("heap admission global rollback failed after class limit: {error:?}")
             });
             Err(HeapAdmissionError::ClassLimit)
         }
         Err(error) => {
-            subtract_reserved(&GLOBAL_STATE, bytes).unwrap_or_else(|rollback_error| {
+            subtract_reserved(GLOBAL_STATE.as_atomic(), bytes).unwrap_or_else(|rollback_error| {
                 panic!(
                     "heap admission global rollback failed after class error {error:?}: \
                      {rollback_error:?}"
@@ -482,10 +571,10 @@ fn release_reserved_pair(class: HeapClass, bytes: usize) -> Result<(), HeapAdmis
     // until both counters have been updated. A CorruptState result here means
     // a prior owner/ledger invariant was already broken; fail-stop rather than
     // silently under-counting retained memory.
-    subtract_reserved(&CLASS_STATES[class.index()], bytes).unwrap_or_else(|error| {
+    subtract_reserved(CLASS_STATES[class.index()].as_atomic(), bytes).unwrap_or_else(|error| {
         panic!("heap admission class reservation release corrupt: {error:?}")
     });
-    subtract_reserved(&GLOBAL_STATE, bytes).unwrap_or_else(|error| {
+    subtract_reserved(GLOBAL_STATE.as_atomic(), bytes).unwrap_or_else(|error| {
         panic!("heap admission global reservation release corrupt: {error:?}")
     });
     Ok(())
@@ -497,12 +586,12 @@ fn commit_pair(class: HeapClass, bytes: usize) -> Result<(), HeapAdmissionError>
     }
     // Neither transition changes total admitted bytes.  Global first ensures a
     // concurrent global snapshot never observes the bytes as absent.
-    commit_reserved(&GLOBAL_STATE, bytes)?;
-    if let Err(error) = commit_reserved(&CLASS_STATES[class.index()], bytes) {
+    commit_reserved(GLOBAL_STATE.as_atomic(), bytes)?;
+    if let Err(error) = commit_reserved(CLASS_STATES[class.index()].as_atomic(), bytes) {
         // Restore the first transition before returning.  If the rollback
         // itself detects corruption, surface that stronger error; do not
         // silently leave a split ledger or abort from an allocation path.
-        rollback_commit(&GLOBAL_STATE, bytes)?;
+        rollback_commit(GLOBAL_STATE.as_atomic(), bytes)?;
         return Err(error);
     }
     Ok(())
@@ -515,10 +604,10 @@ fn release_committed_pair(class: HeapClass, bytes: usize) -> Result<(), HeapAdmi
     // A committed release is only valid for the exact charge owner. Counter
     // underflow therefore indicates prior ledger corruption, and the Drop
     // owner deliberately fail-stops instead of hiding an accounting breach.
-    subtract_committed(&CLASS_STATES[class.index()], bytes).unwrap_or_else(|error| {
+    subtract_committed(CLASS_STATES[class.index()].as_atomic(), bytes).unwrap_or_else(|error| {
         panic!("heap admission class committed release corrupt: {error:?}")
     });
-    subtract_committed(&GLOBAL_STATE, bytes).unwrap_or_else(|error| {
+    subtract_committed(GLOBAL_STATE.as_atomic(), bytes).unwrap_or_else(|error| {
         panic!("heap admission global committed release corrupt: {error:?}")
     });
     Ok(())
@@ -1181,6 +1270,62 @@ pub struct HeapRefusalScope {
     pub host_uid: Option<u32>,
 }
 
+fn commit_owned_direct_with_uid(
+    class: HeapClass,
+    bytes: usize,
+    owner: &Option<Arc<HeapOwner>>,
+) -> Result<(), (HeapAdmissionError, Option<u32>)> {
+    if let Some(owner) = owner {
+        owner.reserve_with_uid(class, bytes)?;
+    }
+    if let Err(error) = commit_direct_pair(class, bytes) {
+        if let Some(owner) = owner {
+            owner.release(class, bytes);
+        }
+        return Err((error, None));
+    }
+    Ok(())
+}
+
+/// Reserve and commit `bytes` in a single global+class CAS pair for fixed-size
+/// objects whose exact footprint is already known (#455 `mm-alloc-cache-11`).
+pub fn try_commit(class: HeapClass, bytes: usize) -> Result<HeapCharge, HeapAdmissionError> {
+    try_commit_owned(class, bytes, current_owner())
+}
+
+/// Reserve and commit `bytes` directly against an explicit owner in one CAS pair.
+pub fn try_commit_owned(
+    class: HeapClass,
+    bytes: usize,
+    owner: Option<Arc<HeapOwner>>,
+) -> Result<HeapCharge, HeapAdmissionError> {
+    #[cfg(feature = "host_harness")]
+    if !is_published() {
+        publish();
+    }
+    if !is_published() {
+        return Err(HeapAdmissionError::NotPublished);
+    }
+    if bytes == 0 {
+        return Ok(HeapCharge {
+            class,
+            bytes: 0,
+            owner,
+            armed: true,
+        });
+    }
+    if commit_owned_direct_with_uid(class, bytes, &owner).is_ok() {
+        return Ok(HeapCharge {
+            class,
+            bytes,
+            owner,
+            armed: true,
+        });
+    }
+    // Fall back to the full reclaim-aware reservation path on limit pressure.
+    try_reserve_owned(class, bytes, owner)?.commit()
+}
+
 /// Reserve bytes before a fallible allocation or side effect.
 pub fn try_reserve(class: HeapClass, bytes: usize) -> Result<HeapReservation, HeapAdmissionError> {
     try_reserve_owned(class, bytes, current_owner())
@@ -1599,11 +1744,14 @@ fn snapshot_cell(cell: &AtomicU64, capacity_bytes: usize) -> HeapAdmissionSnapsh
 }
 
 pub fn snapshot() -> HeapAdmissionSnapshot {
-    snapshot_cell(&GLOBAL_STATE, runtime_admitted_heap_bytes())
+    snapshot_cell(GLOBAL_STATE.as_atomic(), runtime_admitted_heap_bytes())
 }
 
 pub fn class_snapshot(class: HeapClass) -> HeapAdmissionSnapshot {
-    snapshot_cell(&CLASS_STATES[class.index()], class.runtime_limit_bytes())
+    snapshot_cell(
+        CLASS_STATES[class.index()].as_atomic(),
+        class.runtime_limit_bytes(),
+    )
 }
 
 const ALLOCATOR_LINK_SLACK: usize = 2 * size_of::<usize>();
@@ -2687,6 +2835,54 @@ mod tests {
 
         drop(owner);
         super::configure_for_scale(restore_scale);
+    }
+
+    /// Regression test for #455 (`mm-alloc-cache-11`): `GLOBAL_STATE` and every
+    /// `CLASS_STATES` slot occupy disjoint 64-byte cache lines, and `try_commit`
+    /// commits fixed-size charges in a single CAS pair with exact rollback/drop.
+    #[test]
+    fn ledger_state_cells_are_cache_line_isolated_and_try_commit_round_trips() {
+        let global_addr = (&super::GLOBAL_STATE as *const super::CachePaddedState) as usize;
+        assert_eq!(global_addr % 64, 0);
+        for i in 0..super::HEAP_CLASS_COUNT {
+            let addr_i = (&super::CLASS_STATES[i] as *const super::CachePaddedState) as usize;
+            assert_eq!(addr_i % 64, 0);
+            assert_ne!(addr_i / 64, global_addr / 64);
+            for j in (i + 1)..super::HEAP_CLASS_COUNT {
+                let addr_j = (&super::CLASS_STATES[j] as *const super::CachePaddedState) as usize;
+                assert_ne!(addr_i / 64, addr_j / 64);
+            }
+        }
+
+        let _guard = super::TEST_LEDGER_LOCK.lock();
+        super::publish();
+        let before_global = super::snapshot();
+        let before_class = super::class_snapshot(HeapClass::SocketObject);
+
+        let charge =
+            super::try_commit_owned(HeapClass::SocketObject, 256, None).expect("try_commit_owned");
+        let mid_global = super::snapshot();
+        let mid_class = super::class_snapshot(HeapClass::SocketObject);
+        assert_eq!(mid_global.reserved_bytes, before_global.reserved_bytes);
+        assert_eq!(mid_class.reserved_bytes, before_class.reserved_bytes);
+        assert_eq!(
+            mid_global.committed_bytes,
+            before_global.committed_bytes + 256
+        );
+        assert_eq!(
+            mid_class.committed_bytes,
+            before_class.committed_bytes + 256
+        );
+
+        drop(charge);
+        assert_eq!(
+            super::snapshot().committed_bytes,
+            before_global.committed_bytes
+        );
+        assert_eq!(
+            super::class_snapshot(HeapClass::SocketObject).committed_bytes,
+            before_class.committed_bytes
+        );
     }
 }
 
