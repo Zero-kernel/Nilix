@@ -4274,18 +4274,28 @@ impl VirtioVsockPciState {
     }
     /// Drain strictly the RX descriptors already completed when a transport
     /// reset was observed (without failing on OOM and without re-reading
-    /// `used.idx` after reposting descriptors). When the guest CID changed
-    /// (`cid_changed == true`), preserve zero-payload `VIRTIO_VSOCK_OP_REQUEST`
-    /// packets addressed to `new_cid`, canceling any preserved REQUEST if a
-    /// matching `VIRTIO_VSOCK_OP_RST` for `new_cid` appears later in the batch.
+    /// `used.idx` after reposting descriptors).
+    ///
+    /// - When the guest CID changed (`cid_changed == true`), preserve
+    ///   zero-payload `VIRTIO_VSOCK_OP_REQUEST` packets addressed to `new_cid`
+    ///   in the first Vec (canceling on a matching `RST` later in the batch).
+    /// - When the guest CID did not change (`cid_changed == false`), collect
+    ///   discarded zero-payload `VIRTIO_VSOCK_OP_REQUEST` packets addressed to
+    ///   `new_cid` in the second Vec (canceling on a matching `RST`) so the
+    ///   caller can promptly reply with `RST` after reset notification instead
+    ///   of leaving a racing post-reset peer waiting for timeout.
     unsafe fn drain_rx_packets_on_reset(
         &mut self,
         new_cid: u64,
         cid_changed: bool,
-    ) -> Vec<(drivers::virtio_vsock::VirtioVsockHdr, Vec<u8>)> {
+    ) -> (
+        Vec<(drivers::virtio_vsock::VirtioVsockHdr, Vec<u8>)>,
+        Vec<drivers::virtio_vsock::VirtioVsockHdr>,
+    ) {
         let mut preserved: Vec<(drivers::virtio_vsock::VirtioVsockHdr, Vec<u8>)> = Vec::new();
+        let mut dropped_requests: Vec<drivers::virtio_vsock::VirtioVsockHdr> = Vec::new();
         if self.poisoned {
-            return preserved;
+            return (preserved, dropped_requests);
         }
         let used = self.rx_ring_va.add(2048) as *mut VringUsed;
         let end_used_idx = ptr::read_volatile(&(*used).idx);
@@ -4296,22 +4306,31 @@ impl VirtioVsockPciState {
             let elem = ptr::read_volatile(&(*used).ring[used_slot]);
             let desc_idx = elem.id as usize;
             let rx_len = (elem.len as usize).min(VSOCK_PKT_BUF_BYTES);
-            if cid_changed && desc_idx < VSOCK_RX_SLOTS && rx_len >= 44 {
+            if desc_idx < VSOCK_RX_SLOTS && rx_len >= 44 {
                 let mut hdr_raw = [0u8; 44];
                 ptr::copy_nonoverlapping(self.rx_buf_va[desc_idx], hdr_raw.as_mut_ptr(), 44);
                 if let Some(hdr) = drivers::virtio_vsock::VirtioVsockHdr::decode(&hdr_raw) {
                     if hdr.dst_cid == new_cid {
-                        if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST
-                            && hdr.len == 0
-                            && preserved.try_reserve(1).is_ok()
+                        if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST && hdr.len == 0
                         {
-                            preserved.push((hdr, Vec::new()));
+                            if cid_changed {
+                                if preserved.try_reserve(1).is_ok() {
+                                    preserved.push((hdr, Vec::new()));
+                                }
+                            } else if dropped_requests.try_reserve(1).is_ok() {
+                                dropped_requests.push(hdr);
+                            }
                         } else if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST {
                             // A matching RST later in the same reset batch cancels
-                            // any preserved inbound REQUEST for that tuple.
+                            // any tracked inbound REQUEST for that tuple.
                             preserved.retain(|(h, _)| {
                                 !(h.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST
                                     && h.src_cid == hdr.src_cid
+                                    && h.src_port == hdr.src_port
+                                    && h.dst_port == hdr.dst_port)
+                            });
+                            dropped_requests.retain(|h| {
+                                !(h.src_cid == hdr.src_cid
                                     && h.src_port == hdr.src_port
                                     && h.dst_port == hdr.dst_port)
                             });
@@ -4325,7 +4344,7 @@ impl VirtioVsockPciState {
                 self.post_rx_slot(desc_idx);
             }
         }
-        preserved
+        (preserved, dropped_requests)
     }
 }
 
@@ -4452,7 +4471,7 @@ fn drain_virtio_vsock_rx_process_context() {
         kernel_core::request_soft_progress_from_irq();
         return;
     };
-    let (reset_cid, packets, control_ready) = {
+    let (reset_cid, packets, dropped_reset_requests, control_ready) = {
         let Some(mut guard) = VIRTIO_VSOCK_HW.try_lock() else {
             VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
             kernel_core::request_soft_progress_from_irq();
@@ -4490,13 +4509,13 @@ fn drain_virtio_vsock_rx_process_context() {
         // A single free head or a preallocated FIFO position is enough to
         // drain pending RSTs or retryable controls, even while data blocks.
         let control_ready = hw.tx.can_claim(0) || hw.controls.len() < VSOCK_CONTROL_CAP;
-        let packets = if let Some(cid) = reset_cid {
+        let (packets, dropped_reset_requests) = if let Some(cid) = reset_cid {
             let cid_changed = cid >= 3 && cid != drivers::virtio_vsock::local_cid();
             unsafe { hw.drain_rx_packets_on_reset(cid, cid_changed) }
         } else {
-            unsafe { hw.drain_rx_packets() }
+            (unsafe { hw.drain_rx_packets() }, Vec::new())
         };
-        (reset_cid, packets, control_ready)
+        (reset_cid, packets, dropped_reset_requests, control_ready)
     };
     if let Some(cid) = reset_cid {
         // Quiesce all in-flight TX holders under `VSOCK_TRANSPORT_TX_GATE.write()`,
@@ -4509,6 +4528,11 @@ fn drain_virtio_vsock_rx_process_context() {
                 hw.reset_tx_blocked = false;
             }
         });
+        // Reject any inbound REQUESTs discarded during a same-CID reset window
+        // so a racing post-reset peer receives a prompt RST instead of timing out.
+        for hdr in dropped_reset_requests {
+            kernel_core::syscall::vsock_sock::reject_dropped_reset_request(&hdr);
+        }
         // Deliver any preserved post-reset inbound REQUESTs addressed to a newly
         // migrated guest CID after `local_cid` and `VSOCK_TRANSPORT_GEN` updated.
         for (hdr, payload) in packets {
