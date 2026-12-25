@@ -135,7 +135,11 @@ impl Ord for XattrKey {
 }
 
 struct XattrEntry {
-    owner_uid: u32,
+    /// Host UID charged for user-initiated `setxattr(2)` / `io_uring` writes,
+    /// or `None` for kernel-internal filesystem metadata (e.g. OverlayFS
+    /// opaque/metacopy/redirect markers), which must not nest credential
+    /// authorization locks or fail due to a user's per-UID xattr quota.
+    owner_uid: Option<u32>,
     value: AdmittedVec<u8>,
 }
 
@@ -174,25 +178,6 @@ fn sub_uid_bytes_map(uid_bytes: &mut AdmittedMap<u32, usize>, uid: u32, bytes: u
     if remove_uid {
         let _ = uid_bytes.remove(&uid);
     }
-}
-
-/// Resolve the host-mapped UID to charge when `store_setxattr` is invoked
-/// without an explicit `OperationContext` (e.g. internal overlayfs metadata or
-/// kernel/unit-test callers).
-///
-/// Uses `current_host_fsuid_fsgid()` (which waits on `begin_authorization()`
-/// and maps inherited credential origins through `host_fs_ids()`, falling back
-/// to `OVERFLOW_UID = 65534` when unmapped). Falls back to `0` only when there
-/// is no current user process (kernel thread / host unit test).
-#[inline]
-fn current_xattr_owner_uid() -> u32 {
-    const OVERFLOW_UID: u32 = 65534;
-    if kernel_core::process::current_pid().is_none() {
-        return 0;
-    }
-    kernel_core::process::current_host_fsuid_fsgid()
-        .map(|(uid, _)| uid)
-        .unwrap_or(OVERFLOW_UID)
 }
 
 static XATTR_STORE: RwLock<XattrStore> = RwLock::new(XattrStore::new());
@@ -261,7 +246,9 @@ pub fn purge_inode_xattrs(fs_id: u64, ino: u64) {
         for (k, entry) in removed.iter() {
             let entry_bytes = k.len().saturating_add(entry.value.len());
             freed = freed.saturating_add(entry_bytes);
-            sub_uid_bytes_map(&mut store.uid_bytes, entry.owner_uid, entry_bytes);
+            if let Some(uid) = entry.owner_uid {
+                sub_uid_bytes_map(&mut store.uid_bytes, uid, entry_bytes);
+            }
         }
         store.total_bytes = store.total_bytes.saturating_sub(freed);
         XATTR_ACTIVE_INODES.store(store.inodes.len(), Ordering::Release);
@@ -291,7 +278,9 @@ pub fn purge_fs_xattrs(fs_id: u64) {
             for (k, entry) in map.iter() {
                 let entry_bytes = k.len().saturating_add(entry.value.len());
                 freed = freed.saturating_add(entry_bytes);
-                sub_uid_bytes_map(uid_bytes, entry.owner_uid, entry_bytes);
+                if let Some(uid) = entry.owner_uid {
+                    sub_uid_bytes_map(uid_bytes, uid, entry_bytes);
+                }
             }
             false
         } else {
@@ -302,8 +291,13 @@ pub fn purge_fs_xattrs(fs_id: u64) {
     XATTR_ACTIVE_INODES.store(inodes.len(), Ordering::Release);
 }
 
-/// Set or replace an extended attribute on `(fs_id, ino)`, charging the
-/// current process's host-mapped filesystem UID.
+/// Set or replace a kernel-internal extended attribute on `(fs_id, ino)`
+/// (e.g. OverlayFS opaque/metacopy/redirect metadata).
+///
+/// Exempt from per-UID user quotas and avoids acquiring credential locks inside
+/// active VFS operations (preventing nested `begin_authorization()` deadlocks
+/// and OverlayFS rename rollback metadata loss), while still enforcing global
+/// byte, per-inode count, and heap-admission limits.
 pub fn store_setxattr(
     fs_id: u64,
     ino: u64,
@@ -311,13 +305,13 @@ pub fn store_setxattr(
     value: &[u8],
     flags: u32,
 ) -> Result<(), SyscallError> {
-    let owner_uid = current_xattr_owner_uid();
-    store_setxattr_for_uid(fs_id, ino, name, value, flags, owner_uid)
+    store_setxattr_inner(fs_id, ino, name, value, flags, None)
 }
 
-/// Set or replace an extended attribute on `(fs_id, ino)`, charging the
-/// explicitly authorized host UID `owner_uid` (e.g. from `OperationContext`
-/// for both synchronous syscalls and deferred `io_uring` operations).
+/// Set or replace a user-initiated extended attribute on `(fs_id, ino)`,
+/// charging the explicitly authorized host UID `owner_uid` (e.g. from
+/// `OperationContext` for both synchronous syscalls and deferred `io_uring`
+/// operations).
 pub fn store_setxattr_for_uid(
     fs_id: u64,
     ino: u64,
@@ -325,6 +319,17 @@ pub fn store_setxattr_for_uid(
     value: &[u8],
     flags: u32,
     owner_uid: u32,
+) -> Result<(), SyscallError> {
+    store_setxattr_inner(fs_id, ino, name, value, flags, Some(owner_uid))
+}
+
+fn store_setxattr_inner(
+    fs_id: u64,
+    ino: u64,
+    name: &str,
+    value: &[u8],
+    flags: u32,
+    owner_uid: Option<u32>,
 ) -> Result<(), SyscallError> {
     if (flags & !(XATTR_CREATE | XATTR_REPLACE)) != 0 {
         return Err(SyscallError::EINVAL);
@@ -363,16 +368,18 @@ pub fn store_setxattr_for_uid(
             }
             let old_entry_bytes = name.len().saturating_add(old_len);
             let new_entry_bytes = name.len().saturating_add(value.len());
-            let new_uid_used = if old_uid == owner_uid {
-                store
-                    .uid_used(owner_uid)
-                    .saturating_sub(old_len)
-                    .saturating_add(value.len())
-            } else {
-                store.uid_used(owner_uid).saturating_add(new_entry_bytes)
-            };
-            if new_uid_used > max_uid {
-                return Err(SyscallError::ENOSPC);
+            if let Some(new_uid) = owner_uid {
+                let new_uid_used = if old_uid == Some(new_uid) {
+                    store
+                        .uid_used(new_uid)
+                        .saturating_sub(old_len)
+                        .saturating_add(value.len())
+                } else {
+                    store.uid_used(new_uid).saturating_add(new_entry_bytes)
+                };
+                if new_uid_used > max_uid {
+                    return Err(SyscallError::ENOSPC);
+                }
             }
 
             let replacement_vec = if old_len == value.len() {
@@ -384,16 +391,20 @@ pub fn store_setxattr_for_uid(
                 )
             };
 
-            let uid_delta = if old_uid != owner_uid {
-                new_entry_bytes
-            } else {
-                value.len().saturating_sub(old_len)
-            };
-            let prepared_uid = if uid_delta > 0 && !store.uid_bytes.contains_key(&owner_uid) {
-                store
-                    .uid_bytes
-                    .prepare_capacity_for(1)
-                    .map_err(|_| SyscallError::ENOMEM)?
+            let prepared_uid = if let Some(new_uid) = owner_uid {
+                let uid_delta = if old_uid != Some(new_uid) {
+                    new_entry_bytes
+                } else {
+                    value.len().saturating_sub(old_len)
+                };
+                if uid_delta > 0 && !store.uid_bytes.contains_key(&new_uid) {
+                    store
+                        .uid_bytes
+                        .prepare_capacity_for(1)
+                        .map_err(|_| SyscallError::ENOMEM)?
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -407,25 +418,31 @@ pub fn store_setxattr_for_uid(
             }
 
             if old_uid != owner_uid {
-                if new_entry_bytes > 0 {
-                    if let Some(used) = store.uid_bytes.get_mut(&owner_uid) {
-                        *used = used.saturating_add(new_entry_bytes);
-                    } else {
-                        let _ = store
-                            .uid_bytes
-                            .insert_unique_reserved(owner_uid, new_entry_bytes);
+                if let Some(new_uid) = owner_uid {
+                    if new_entry_bytes > 0 {
+                        if let Some(used) = store.uid_bytes.get_mut(&new_uid) {
+                            *used = used.saturating_add(new_entry_bytes);
+                        } else {
+                            let _ = store
+                                .uid_bytes
+                                .insert_unique_reserved(new_uid, new_entry_bytes);
+                        }
                     }
                 }
-                sub_uid_bytes_map(&mut store.uid_bytes, old_uid, old_entry_bytes);
-            } else if value.len() > old_len {
-                let inc = value.len() - old_len;
-                if let Some(used) = store.uid_bytes.get_mut(&owner_uid) {
-                    *used = used.saturating_add(inc);
-                } else {
-                    let _ = store.uid_bytes.insert_unique_reserved(owner_uid, inc);
+                if let Some(prev_uid) = old_uid {
+                    sub_uid_bytes_map(&mut store.uid_bytes, prev_uid, old_entry_bytes);
                 }
-            } else if old_len > value.len() {
-                sub_uid_bytes_map(&mut store.uid_bytes, owner_uid, old_len - value.len());
+            } else if let Some(uid) = owner_uid {
+                if value.len() > old_len {
+                    let inc = value.len() - old_len;
+                    if let Some(used) = store.uid_bytes.get_mut(&uid) {
+                        *used = used.saturating_add(inc);
+                    } else {
+                        let _ = store.uid_bytes.insert_unique_reserved(uid, inc);
+                    }
+                } else if old_len > value.len() {
+                    sub_uid_bytes_map(&mut store.uid_bytes, uid, old_len - value.len());
+                }
             }
 
             if let Some(existing) = store
@@ -449,8 +466,10 @@ pub fn store_setxattr_for_uid(
             if store.total_bytes.saturating_add(add_bytes) > max_total {
                 return Err(SyscallError::ENOSPC);
             }
-            if store.uid_used(owner_uid).saturating_add(add_bytes) > max_uid {
-                return Err(SyscallError::ENOSPC);
+            if let Some(uid) = owner_uid {
+                if store.uid_used(uid).saturating_add(add_bytes) > max_uid {
+                    return Err(SyscallError::ENOSPC);
+                }
             }
             if let Some(inode_map) = store.inodes.get(&(fs_id, ino)) {
                 if inode_map.len() >= MAX_XATTRS_PER_INODE {
@@ -469,13 +488,12 @@ pub fn store_setxattr_for_uid(
             // either `store.uid_bytes` or `store.inodes`. On any OOM, all
             // prepared reservations drop cleanly without leaving enlarged
             // backing capacity or leaked heap charges behind.
-            let prepared_uid = if add_bytes > 0 && !store.uid_bytes.contains_key(&owner_uid) {
-                store
+            let prepared_uid = match owner_uid {
+                Some(uid) if add_bytes > 0 && !store.uid_bytes.contains_key(&uid) => store
                     .uid_bytes
                     .prepare_capacity_for(1)
-                    .map_err(|_| SyscallError::ENOMEM)?
-            } else {
-                None
+                    .map_err(|_| SyscallError::ENOMEM)?,
+                _ => None,
             };
 
             if let Some(inode_map_ref) = store.inodes.get(&(fs_id, ino)) {
@@ -576,11 +594,13 @@ pub fn store_setxattr_for_uid(
                 }
             }
 
-            if add_bytes > 0 {
-                if let Some(used) = store.uid_bytes.get_mut(&owner_uid) {
-                    *used = used.saturating_add(add_bytes);
-                } else {
-                    let _ = store.uid_bytes.insert_unique_reserved(owner_uid, add_bytes);
+            if let Some(uid) = owner_uid {
+                if add_bytes > 0 {
+                    if let Some(used) = store.uid_bytes.get_mut(&uid) {
+                        *used = used.saturating_add(add_bytes);
+                    } else {
+                        let _ = store.uid_bytes.insert_unique_reserved(uid, add_bytes);
+                    }
                 }
             }
             XATTR_ACTIVE_INODES.store(store.inodes.len(), Ordering::Release);
@@ -696,7 +716,9 @@ pub fn store_removexattr(fs_id: u64, ino: u64, name: &str) -> Result<(), Syscall
         let _ = store.inodes.remove(&(fs_id, ino));
         XATTR_ACTIVE_INODES.store(store.inodes.len(), Ordering::Release);
     }
-    sub_uid_bytes_map(&mut store.uid_bytes, owner_uid, freed);
+    if let Some(uid) = owner_uid {
+        sub_uid_bytes_map(&mut store.uid_bytes, uid, freed);
+    }
     store.total_bytes = store.total_bytes.saturating_sub(freed);
     Ok(())
 }
