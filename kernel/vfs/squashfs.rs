@@ -499,9 +499,12 @@ pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<
     // Try reserving the bounded output once up front so full data blocks avoid
     // doubling from 4 KiB (charging old + new buffers simultaneously). If
     // `max_out` itself exceeds current headroom (e.g. a small fragment or tail
-    // on a 1 MiB-block image under a 1 MiB VFS budget), fall back cleanly to
-    // incremental `try_reserve` so valid small payloads still decompress.
-    let _ = out.try_reserve_exact(max_out);
+    // on a 1 MiB-block image under a 1 MiB VFS budget), fall back to the
+    // bounded 4 KiB initial reservation before incremental growth so valid
+    // 4 KiB payloads never pay doubling overhead from zero.
+    if out.try_reserve_exact(max_out).is_err() {
+        let _ = out.try_reserve_exact(max_out.min(4096));
+    }
 
     loop {
         let bfinal = br.read_bits(1)?;
@@ -787,7 +790,9 @@ pub fn shrink_squashfs_caches(max_slots: usize) -> usize {
     // Cap total evictions to the snapshot slot capacity across live mounts so
     // `shrink_squashfs_caches(usize::MAX)` (e.g. `drop_caches`) always
     // terminates even if concurrent readers continuously refill evicted slots.
-    let target = max_slots.min(mount_cnt.saturating_mul(SQUASHFS_DATA_CACHE_SLOTS));
+    // Reclaim data caches first, then metadata caches when data caches are empty.
+    let target = max_slots
+        .min(mount_cnt.saturating_mul(SQUASHFS_DATA_CACHE_SLOTS + SQUASHFS_META_CACHE_SLOTS));
     let mut evicted = 0usize;
     while evicted < target {
         let mut made_progress = false;
@@ -800,6 +805,19 @@ pub fn shrink_squashfs_caches(max_slots: usize) -> usize {
                 drop(buf);
                 evicted += 1;
                 made_progress = true;
+            }
+        }
+        if !made_progress {
+            for mount in mounts[..mount_cnt].iter().flatten() {
+                if evicted >= target {
+                    break;
+                }
+                let popped = mount.meta_cache.lock().pop_lru();
+                if let Some(buf) = popped {
+                    drop(buf);
+                    evicted += 1;
+                    made_progress = true;
+                }
             }
         }
         if !made_progress {
@@ -1097,7 +1115,7 @@ impl SquashFs {
             return Err(FsError::Invalid);
         }
 
-        const MAX_NOMEM_EVICTIONS: usize = SQUASHFS_DATA_CACHE_SLOTS * 2 + 8;
+        const MAX_NOMEM_EVICTIONS: usize = 128;
         let mut decoded = None;
         for attempt in 0..=MAX_NOMEM_EVICTIONS {
             let mut raw = match AdmittedVec::try_zeroed(HeapClass::Vfs, disk_len) {
@@ -1574,7 +1592,7 @@ impl SquashFs {
         if disk_len == 0 || disk_len > max_disk {
             return Err(FsError::Invalid);
         }
-        const MAX_NOMEM_EVICTIONS: usize = SQUASHFS_DATA_CACHE_SLOTS * 2 + 8;
+        const MAX_NOMEM_EVICTIONS: usize = 128;
         let mut decoded = None;
         for attempt in 0..=MAX_NOMEM_EVICTIONS {
             let mut raw = match AdmittedVec::try_zeroed(HeapClass::Vfs, disk_len) {
