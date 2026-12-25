@@ -18,12 +18,12 @@ pub(crate) fn has_active_fuse_mounts() -> bool {
 }
 
 use kernel_core::fuse_channel::{
-    FuseChannel, FuseForgetReservation, FuseOpenFileState, FuseReleaseReservation, FUSE_CREATE,
-    FUSE_DESTROY,
-    FUSE_DEV_IOC_CLONE, FUSE_FSYNC, FUSE_GETATTR, FUSE_LINK, FUSE_LOOKUP, FUSE_MKDIR, FUSE_MKNOD,
-    FUSE_OPEN, FUSE_OPENDIR, FUSE_READ, FUSE_READDIR, FUSE_READLINK, FUSE_RELEASE, FUSE_RELEASEDIR,
-    FUSE_RENAME, FUSE_RENAME2, FUSE_RMDIR, FUSE_ROOT_ID, FUSE_SETATTR, FUSE_STATFS, FUSE_SYMLINK,
-    FUSE_UNLINK, FUSE_WRITE,
+    FuseChannel, FuseFinalForgetNode, FuseForgetReservation, FuseOpenFileState,
+    FuseReleaseReservation, FUSE_CREATE, FUSE_DESTROY, FUSE_DEV_IOC_CLONE, FUSE_FSYNC,
+    FUSE_GETATTR, FUSE_LINK, FUSE_LOOKUP, FUSE_MKDIR, FUSE_MKNOD, FUSE_OPEN, FUSE_OPENDIR,
+    FUSE_READ, FUSE_READDIR, FUSE_READLINK, FUSE_RELEASE, FUSE_RELEASEDIR, FUSE_RENAME,
+    FUSE_RENAME2, FUSE_RMDIR, FUSE_ROOT_ID, FUSE_SETATTR, FUSE_STATFS, FUSE_SYMLINK, FUSE_UNLINK,
+    FUSE_WRITE,
 };
 use kernel_core::process::{current_host_fsuid_fsgid_mapped, current_pid, FileDescriptor};
 use kernel_core::syscall::{SyscallError, SyscallResult};
@@ -303,6 +303,10 @@ pub struct FuseInode {
     /// Immutable inode file type (Linux FUSE rejects `S_IFMT` changes on a live nodeid).
     file_type: FileType,
     nlookup: AtomicU64,
+    /// Pre-allocated final `FUSE_FORGET` node owned by every live non-root
+    /// inode so `Drop` never loses a `FORGET` behind `FUSE_RELEASE` barriers
+    /// and never allocates heap on drop.
+    final_forget: Option<FuseFinalForgetNode>,
 }
 
 impl FuseFs {
@@ -340,6 +344,7 @@ impl FuseFs {
             nodeid: FUSE_ROOT_ID,
             file_type: FileType::Directory,
             nlookup: AtomicU64::new(1),
+            final_forget: None,
         })
         .map_err(|_| FsError::NoMem)?;
 
@@ -415,6 +420,39 @@ impl FuseFs {
         })
     }
 
+    fn reserve_forget_node(&self) -> Result<FuseFinalForgetNode, FsError> {
+        self.channel.reserve_forget_node().map_err(|e| match e {
+            SyscallError::EAGAIN => FsError::Again,
+            SyscallError::ENOMEM => FsError::NoMem,
+            _ => FsError::Io,
+        })
+    }
+
+    fn call_daemon_create_with_creds(
+        &self,
+        parent_id: u64,
+        uid: u32,
+        gid: u32,
+        payload: &[u8],
+        release_res: FuseReleaseReservation,
+        forget_node: FuseFinalForgetNode,
+    ) -> Result<(Vec<u8>, FuseReleaseReservation, FuseFinalForgetNode), FsError> {
+        self.check_caller_access(uid)?;
+        let pid = current_pid().unwrap_or(0) as u32;
+        self.channel
+            .call_create(
+                parent_id,
+                uid,
+                gid,
+                pid,
+                payload,
+                FUSE_ENTRY_OUT_LEN,
+                release_res,
+                forget_node,
+            )
+            .map_err(map_fuse_errno)
+    }
+
     fn call_daemon_open(
         &self,
         opcode: u32,
@@ -453,12 +491,22 @@ impl FuseFs {
         ftype: FileType,
         forget: FuseForgetReservation<'_>,
     ) -> Result<Arc<FuseInode>, FsError> {
+        self.get_or_create_inode_with_reservation_and_node(nodeid, ftype, forget, None)
+    }
+
+    fn get_or_create_inode_with_reservation_and_node(
+        &self,
+        nodeid: u64,
+        ftype: FileType,
+        forget: FuseForgetReservation<'_>,
+        preallocated_forget_node: Option<FuseFinalForgetNode>,
+    ) -> Result<Arc<FuseInode>, FsError> {
         if nodeid == FUSE_ROOT_ID {
             return Err(FsError::Io);
         }
         // The daemon has granted one lookup. If we cannot retain it,
         // return it via the pre-reserved forget slot after leaving the cache lock.
-        match self.cache_lookup(nodeid, ftype) {
+        match self.cache_lookup(nodeid, ftype, preallocated_forget_node) {
             Ok(inode) => Ok(inode),
             Err(err) => {
                 forget.commit_forget(nodeid, 1);
@@ -467,11 +515,39 @@ impl FuseFs {
         }
     }
 
-    fn cache_lookup(&self, nodeid: u64, ftype: FileType) -> Result<Arc<FuseInode>, FsError> {
+    fn cache_lookup(
+        &self,
+        nodeid: u64,
+        ftype: FileType,
+        preallocated_forget_node: Option<FuseFinalForgetNode>,
+    ) -> Result<Arc<FuseInode>, FsError> {
+        // Fast check under `inodes` lock before allocating a per-inode forget node
+        // so duplicate lookups of an existing inode do zero extra heap allocation.
+        {
+            let map = self.inodes.lock();
+            if let Some(existing) = map.get(&nodeid).and_then(Weak::upgrade) {
+                drop(map);
+                if existing.file_type != ftype {
+                    return Err(FsError::Io);
+                }
+                existing
+                    .nlookup
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
+                    .map_err(|_| FsError::Io)?;
+                return Ok(existing);
+            }
+        }
+        // Pre-allocate the per-inode final `FUSE_FORGET` node strictly OUTSIDE
+        // `self.inodes.lock()` so `FuseInode::drop` never hits a fixed queue cap.
+        let final_forget = match preallocated_forget_node {
+            Some(node) => node,
+            None => self.reserve_forget_node()?,
+        };
         let mut map = self.inodes.lock();
         if let Some(existing) = map.get(&nodeid).and_then(Weak::upgrade) {
             // This upgrade can be the last strong reference on rejection.
             drop(map);
+            drop(final_forget);
             if existing.file_type != ftype {
                 return Err(FsError::Io);
             }
@@ -490,6 +566,7 @@ impl FuseFs {
             // Both try_new and try_insert may drop this value under the
             // map lock. Only published inodes own lookup references.
             nlookup: AtomicU64::new(0),
+            final_forget: Some(final_forget),
         })
         .map_err(|_| FsError::NoMem)?;
         map.try_insert(nodeid, Arc::downgrade(&inode))
@@ -620,14 +697,17 @@ impl FileSystem for FuseFs {
                 hdr[4..8].copy_from_slice(&raw_mode.to_le_bytes());
                 let payload = Self::make_cstr_payload(&hdr, name)?;
                 let forget = self.reserve_forget_slot()?;
-                match self.call_daemon_with_creds(
-                    FUSE_CREATE,
+                let release_res = self.reserve_release_slot()?;
+                let cancel_forget = self.reserve_forget_node()?;
+                match self.call_daemon_create_with_creds(
                     parent_id,
                     context.uid,
                     context.gid,
                     &payload,
+                    release_res,
+                    cancel_forget,
                 ) {
-                    Ok(reply) => {
+                    Ok((reply, release_res, cancel_forget)) => {
                         if reply.len() < FUSE_ENTRY_OUT_LEN + FUSE_OPEN_OUT_LEN {
                             return Err(FsError::Io);
                         }
@@ -637,20 +717,16 @@ impl FileSystem for FuseFs {
                                 .try_into()
                                 .unwrap(),
                         );
-                        let mut rel = [0u8; 24];
-                        rel[0..8].copy_from_slice(&fh.to_le_bytes());
-                        self.channel.enqueue_async(
-                            FUSE_RELEASE,
-                            nodeid,
-                            context.uid,
-                            context.gid,
-                            current_pid().unwrap_or(0) as u32,
-                            &rel,
-                        );
-                        Ok(self.get_or_create_inode_with_reservation(
+                        // Route the temporary FUSE_CREATE handle through the
+                        // guaranteed release-node queue + daemon reply barrier
+                        // so FUSE_FORGET for `nodeid` can never overtake
+                        // FUSE_RELEASE and queue saturation never drops it.
+                        release_res.commit_release(FUSE_RELEASE, nodeid, fh, 0);
+                        Ok(self.get_or_create_inode_with_reservation_and_node(
                             nodeid,
                             stat.mode.file_type,
                             forget,
+                            Some(cancel_forget),
                         )?)
                     }
                     Err(FsError::NotSupported) => {
@@ -1002,7 +1078,11 @@ impl Drop for FuseInode {
                     map.remove(&self.nodeid);
                 }
             }
-            fs.channel.queue_forget(self.nodeid, nlookup);
+            if let Some(forget_node) = self.final_forget.take() {
+                forget_node.commit_forget(self.nodeid, nlookup);
+            } else {
+                fs.channel.queue_forget(self.nodeid, nlookup);
+            }
         }
     }
 }
