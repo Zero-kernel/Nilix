@@ -348,6 +348,10 @@ struct VirtioFsDirReadCache {
     entries: Vec<CachedVirtioDirent>,
     cursor: usize,
     eof_offset: Option<usize>,
+    /// Last batch's trailing `next_offset`; only sequential continuations
+    /// (`start_offset == expected_next_offset`) preserve Brent cycle state so
+    /// out-of-sequence retries after failed copyout (`EFAULT`) never false-trip.
+    expected_next_offset: Option<usize>,
     /// O(1)-space Brent cycle detector over cross-reply `FUSE_READDIR` offsets.
     cycle_tortoise: Option<usize>,
     cycle_power: usize,
@@ -360,6 +364,7 @@ impl VirtioFsDirReadCache {
             entries: Vec::new(),
             cursor: 0,
             eof_offset: None,
+            expected_next_offset: None,
             cycle_tortoise: None,
             cycle_power: 1,
             cycle_steps: 0,
@@ -370,6 +375,7 @@ impl VirtioFsDirReadCache {
         self.entries.clear();
         self.cursor = 0;
         self.eof_offset = None;
+        self.expected_next_offset = None;
         self.cycle_tortoise = None;
         self.cycle_power = 1;
         self.cycle_steps = 0;
@@ -380,11 +386,14 @@ impl VirtioFsDirReadCache {
         start_offset: usize,
         batch: &[CachedVirtioDirent],
     ) -> Result<(), FsError> {
+        if self.expected_next_offset != Some(start_offset) {
+            self.cycle_tortoise = None;
+            self.cycle_power = 1;
+            self.cycle_steps = 0;
+        }
         if let Some(tortoise) = self.cycle_tortoise {
             if start_offset == tortoise || batch.iter().any(|e| e.next_offset == tortoise) {
-                self.entries.clear();
-                self.cursor = 0;
-                self.eof_offset = None;
+                self.reset();
                 return Err(FsError::Io);
             }
         }
@@ -394,6 +403,7 @@ impl VirtioFsDirReadCache {
             self.cycle_steps = 0;
         }
         self.cycle_steps = self.cycle_steps.saturating_add(1);
+        self.expected_next_offset = batch.last().map(|e| e.next_offset);
         Ok(())
     }
 
