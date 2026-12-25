@@ -1,14 +1,11 @@
 //! VFS File Leases (`fcntl(F_SETLEASE)` / `fcntl(F_GETLEASE)`)
 //!
-//! Implements Linux `fs/locks.c` file lease semantics keyed by canonical
-//! `(fs_id, ino)` and open-file-description identity (`ofd_id`):
-//! - `F_RDLCK` (0): shared read lease; succeeds when no conflicting write lease
-//!   or writable opener exists (else `EAGAIN`).
-//! - `F_WRLCK` (1): exclusive write lease; succeeds when no other lease or
-//!   external open file description conflicts (else `EAGAIN`).
-//! - `F_UNLCK` (2): releases the caller's lease on this open file description.
-//! - Zero-overhead atomic fast path (`ACTIVE_LEASES`) skips lock acquisition on
-//!   normal FD close/open when no leases exist.
+//! Lease break notifications and blocking open/truncate waits (with per-inode
+//! reader/writer counts replacing `Arc::strong_count`) are not yet wired into
+//! all VFS open and truncate paths. Until full lease-break enforcement exists,
+//! `F_SETLEASE` fails closed with `EINVAL` (matching Linux on filesystems
+//! without lease support) so file servers are never falsely granted unbreakable
+//! leases, while `F_GETLEASE` continues returning `F_UNLCK`.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel_core::process::ProcessId;
@@ -25,7 +22,6 @@ pub const F_RDLCK: i32 = 0;
 pub const F_WRLCK: i32 = 1;
 pub const F_UNLCK: i32 = 2;
 
-const MAX_LEASED_INODES: usize = 1024;
 const MAX_LEASES_PER_INODE: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,105 +45,21 @@ pub fn has_active_leases() -> bool {
 
 /// Set or release a file lease (`F_SETLEASE`) on `(fs_id, ino)` for `ofd_id`.
 ///
-/// `other_openers_exist` indicates whether any other open file description
-/// currently references this inode (`Arc::strong_count` > 1).
+/// Fails closed with `EINVAL` until conflicting `open(2)`/`truncate(2)` paths
+/// enforce blocking lease breaks and per-inode reader/writer counts replace
+/// `Arc::strong_count` heuristics.
 pub fn set_lease(
-    fs_id: u64,
-    ino: u64,
-    ofd_id: u64,
-    owner_pid: ProcessId,
-    owner_group_id: u64,
-    owner_mm_exec_gen: u64,
-    lease_type: i32,
-    is_writable_fd: bool,
-    other_openers_exist: bool,
+    _fs_id: u64,
+    _ino: u64,
+    _ofd_id: u64,
+    _owner_pid: ProcessId,
+    _owner_group_id: u64,
+    _owner_mm_exec_gen: u64,
+    _lease_type: i32,
+    _is_writable_fd: bool,
+    _other_openers_exist: bool,
 ) -> Result<(), SyscallError> {
-    if !matches!(lease_type, F_RDLCK | F_WRLCK | F_UNLCK) {
-        return Err(SyscallError::EINVAL);
-    }
-    // Linux: F_RDLCK cannot be taken on a writable FD unless no writers exist;
-    // F_WRLCK requires exclusive access (no other open file descriptions).
-    if lease_type == F_WRLCK && other_openers_exist {
-        return Err(SyscallError::EAGAIN);
-    }
-    if lease_type == F_RDLCK && is_writable_fd {
-        return Err(SyscallError::EAGAIN);
-    }
-
-    let mut tbl = LEASE_TABLE.lock();
-    let key = (fs_id, ino);
-
-    if lease_type == F_UNLCK {
-        let mut remove_inode = false;
-        if let Some(list) = tbl.get_mut(&key) {
-            if let Some(pos) = list.as_slice().iter().position(|r| r.ofd_id == ofd_id) {
-                list.remove(pos);
-                let _ = ACTIVE_LEASES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                    Some(v.saturating_sub(1))
-                });
-            }
-            remove_inode = list.is_empty();
-        }
-        if remove_inode {
-            tbl.remove(&key);
-        }
-        return Ok(());
-    }
-
-    // Check conflicts against existing leases held by OTHER open file descriptions.
-    if let Some(list) = tbl.get(&key) {
-        for rec in list.as_slice() {
-            if rec.ofd_id == ofd_id {
-                continue;
-            }
-            if lease_type == F_WRLCK || rec.lease_type == F_WRLCK {
-                return Err(SyscallError::EAGAIN);
-            }
-        }
-    }
-
-    // Update existing lease for `ofd_id` in place if present.
-    if let Some(list) = tbl.get_mut(&key) {
-        if let Some(rec) = list.as_mut_slice().iter_mut().find(|r| r.ofd_id == ofd_id) {
-            rec.lease_type = lease_type;
-            rec.owner_pid = owner_pid;
-            rec.owner_group_id = owner_group_id;
-            rec.owner_mm_exec_gen = owner_mm_exec_gen;
-            rec.breaking_to = None;
-            return Ok(());
-        }
-        if list.len() >= MAX_LEASES_PER_INODE {
-            return Err(SyscallError::ENOMEM);
-        }
-        list.try_push(LeaseRecord {
-            ofd_id,
-            owner_pid,
-            owner_group_id,
-            owner_mm_exec_gen,
-            lease_type,
-            breaking_to: None,
-        })
-        .map_err(|_| SyscallError::ENOMEM)?;
-    } else {
-        if tbl.len() >= MAX_LEASED_INODES {
-            return Err(SyscallError::ENOMEM);
-        }
-        let mut list = AdmittedVec::new(HeapClass::Vfs);
-        list.try_push(LeaseRecord {
-            ofd_id,
-            owner_pid,
-            owner_group_id,
-            owner_mm_exec_gen,
-            lease_type,
-            breaking_to: None,
-        })
-        .map_err(|_| SyscallError::ENOMEM)?;
-        tbl.try_insert(key, list)
-            .map_err(|_| SyscallError::ENOMEM)?;
-    }
-
-    let _ = ACTIVE_LEASES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
-    Ok(())
+    Err(SyscallError::EINVAL)
 }
 
 /// Query the current lease type (`F_GETLEASE`) held by `ofd_id` on `(fs_id, ino)`.
@@ -277,33 +189,24 @@ mod tests {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         let (fs, ino) = (999, 42);
 
+        assert!(!has_active_leases());
         assert_eq!(get_lease(fs, ino, 1), F_UNLCK);
-        // Exclusive write lease fails if other openers exist.
         assert_eq!(
-            set_lease(fs, ino, 1, 0, 0, 0, F_WRLCK, true, true),
-            Err(SyscallError::EAGAIN)
+            set_lease(fs, ino, 1, 0, 0, 0, F_WRLCK, true, false),
+            Err(SyscallError::EINVAL)
         );
-        // Succeeds when sole opener.
-        assert_eq!(set_lease(fs, ino, 1, 0, 0, 0, F_WRLCK, true, false), Ok(()));
-        assert_eq!(get_lease(fs, ino, 1), F_WRLCK);
-
-        // Second OFD cannot take F_RDLCK while F_WRLCK is active.
         assert_eq!(
-            set_lease(fs, ino, 2, 0, 0, 0, F_RDLCK, false, true),
-            Err(SyscallError::EAGAIN)
+            set_lease(fs, ino, 1, 0, 0, 0, F_RDLCK, false, false),
+            Err(SyscallError::EINVAL)
         );
-
-        // Read open downgrades F_WRLCK -> F_RDLCK.
-        break_leases_on_open(fs, ino, false);
-        assert_eq!(get_lease(fs, ino, 1), F_RDLCK);
-
-        // Now second OFD CAN take a shared F_RDLCK.
-        assert_eq!(set_lease(fs, ino, 2, 0, 0, 0, F_RDLCK, false, true), Ok(()));
-        assert_eq!(get_lease(fs, ino, 2), F_RDLCK);
-
-        // Write open breaks all leases.
+        assert_eq!(
+            set_lease(fs, ino, 1, 0, 0, 0, F_UNLCK, false, false),
+            Err(SyscallError::EINVAL)
+        );
+        assert!(!has_active_leases());
+        assert_eq!(get_lease(fs, ino, 1), F_UNLCK);
+        release_leases_for_ofd(fs, ino, 1);
+        release_leases_for_owner(1);
         break_leases_on_open(fs, ino, true);
-        assert_eq!(get_lease(fs, ino, 1), F_UNLCK);
-        assert_eq!(get_lease(fs, ino, 2), F_UNLCK);
     }
 }

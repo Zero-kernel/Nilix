@@ -233,6 +233,7 @@ run_standalone_rust_suite lsm-hook-census kernel tests/lsm_hook_census.rs
 run_standalone_rust_suite iommu-register-window kernel/iommu register_window.rs
 run_standalone_rust_suite iommu-init-state kernel/iommu init_state.rs
 run_standalone_rust_suite virtio-inflight kernel/src virtio_inflight.rs
+run_standalone_rust_suite bootloader-config bootloader/src boot_config_host_test.rs
 
 # Legacy VT-d encodings, QI completion/error handling and fault ownership are
 # pure hosted tests. The MM host harness supplies the hosted allocator contract.
