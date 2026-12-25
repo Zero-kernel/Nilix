@@ -2742,10 +2742,6 @@ struct OwnerLruOverflowState {
     /// short-circuiting and per-owner bounded cursors with zero Bloom collisions.
     untracked_exact: [(u64, OwnerLruOverflowEntry); OWNER_LRU_EXACT_SPILL_SLOTS],
     untracked_exact_slots_used: usize,
-    /// Shared persistent bounded cursor used only if more than
-    /// `max_single_overflow_entries + OWNER_LRU_EXACT_SPILL_SLOTS` distinct
-    /// overflow owners are simultaneously resident.
-    untracked_fallback_cursor: OwnerLruCursorEntry,
     next_cursor_gen: u64,
 }
 
@@ -2755,8 +2751,7 @@ impl OwnerLruOverflowState {
             entries: Vec::new(),
             untracked_exact: [(0, OwnerLruOverflowEntry::empty()); OWNER_LRU_EXACT_SPILL_SLOTS],
             untracked_exact_slots_used: 0,
-            untracked_fallback_cursor: OwnerLruCursorEntry::new(1),
-            next_cursor_gen: 2,
+            next_cursor_gen: 1,
         }
     }
 
@@ -2809,9 +2804,11 @@ struct OwnerLruTracker {
     /// Atomic sum of capacities across `overflow.entries` and all in-flight
     /// growth / pending-drop Vecs.
     overflow_live_capacity: AtomicUsize,
-    overflow_resident_total: AtomicUsize,
-    /// Total resident pages accounted in `overflow.untracked_exact`.
-    overflow_exact_spill_total: AtomicUsize,
+    /// Combined atomic count of resident pages across BOTH `overflow.entries`
+    /// and `overflow.untracked_exact` (updated under `overflow.lock()`), so the
+    /// lock-free single-owner zero-resident fast path can never observe a torn
+    /// `(vec == 0, spill == 0)` snapshot across concurrent vec/spill transitions.
+    overflow_exact_total: AtomicUsize,
     /// Number of currently resident overflow-owned pages that spilled beyond
     /// BOTH `overflow.entries` AND all 64 static `untracked_exact` slots.
     /// Zero in all normal and budget-exhaustion workloads up to 64 spilled
@@ -2852,8 +2849,7 @@ impl OwnerLruTracker {
             max_total_overflow_entries,
             max_single_overflow_entries,
             overflow_live_capacity: AtomicUsize::new(0),
-            overflow_resident_total: AtomicUsize::new(0),
-            overflow_exact_spill_total: AtomicUsize::new(0),
+            overflow_exact_total: AtomicUsize::new(0),
             overflow_untracked_bloom_pages: AtomicUsize::new(0),
             untracked_owner_bloom: [const { AtomicU64::new(0) }; OWNER_LRU_BLOOM_WORDS],
             mutation_active: AtomicUsize::new(0),
@@ -2901,14 +2897,24 @@ impl OwnerLruTracker {
     #[inline]
     fn record_spilled_overflow_owner(&self, owner: u64) -> OwnerTrackKind {
         let mut state = self.overflow.lock();
+        // If another thread already inserted `owner` into `state.entries` while
+        // our growth/reservation attempt ran, keep all of `owner`'s pages in
+        // `state.entries` so an owner never splits across `entries` and
+        // `untracked_exact`.
+        if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+            state.entries[idx].1.resident_pages =
+                state.entries[idx].1.resident_pages.saturating_add(1);
+            // lint-fetch-add: allow (bounded by page-cache resident pages)
+            self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
+            return OwnerTrackKind::OverflowVec;
+        }
         if let Some(idx) = state.find_exact_spill(owner) {
             state.untracked_exact[idx].1.resident_pages = state.untracked_exact[idx]
                 .1
                 .resident_pages
                 .saturating_add(1);
             // lint-fetch-add: allow (bounded by page-cache resident pages)
-            self.overflow_exact_spill_total
-                .fetch_add(1, Ordering::AcqRel);
+            self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
             return OwnerTrackKind::UntrackedExact;
         }
         if !self.bloom_may_contain(owner) {
@@ -2923,8 +2929,7 @@ impl OwnerLruTracker {
                 );
                 state.untracked_exact_slots_used += 1;
                 // lint-fetch-add: allow (bounded by page-cache resident pages)
-                self.overflow_exact_spill_total
-                    .fetch_add(1, Ordering::AcqRel);
+                self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
                 return OwnerTrackKind::UntrackedExact;
             }
         }
@@ -2958,7 +2963,7 @@ impl OwnerLruTracker {
             let entry = &mut state.untracked_exact[idx].1;
             if entry.resident_pages > 0 {
                 entry.resident_pages -= 1;
-                let _ = self.overflow_exact_spill_total.fetch_update(
+                let _ = self.overflow_exact_total.fetch_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
                     |c| Some(c.saturating_sub(1)),
@@ -3008,10 +3013,22 @@ impl OwnerLruTracker {
                         state.entries[idx].1.resident_pages =
                             state.entries[idx].1.resident_pages.saturating_add(1);
                         // lint-fetch-add: allow (bounded by page-cache resident pages)
-                        self.overflow_resident_total.fetch_add(1, Ordering::AcqRel);
+                        self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
                         return OwnerTrackKind::OverflowVec;
                     }
                     Err(idx) => {
+                        // Never split one owner across both `entries` and
+                        // `untracked_exact` (which would leave two cursors).
+                        if let Some(spill_idx) = state.find_exact_spill(owner) {
+                            state.untracked_exact[spill_idx].1.resident_pages = state
+                                .untracked_exact[spill_idx]
+                                .1
+                                .resident_pages
+                                .saturating_add(1);
+                            // lint-fetch-add: allow (bounded by page-cache resident pages)
+                            self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
+                            return OwnerTrackKind::UntrackedExact;
+                        }
                         if state.entries.len() < state.entries.capacity() {
                             let gen = state.alloc_cursor_gen();
                             let fresh = OwnerLruOverflowEntry {
@@ -3020,7 +3037,7 @@ impl OwnerLruTracker {
                             };
                             state.entries.insert(idx, (owner, fresh));
                             // lint-fetch-add: allow (bounded by page-cache resident pages)
-                            self.overflow_resident_total.fetch_add(1, Ordering::AcqRel);
+                            self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
                             return OwnerTrackKind::OverflowVec;
                         }
                         if state.entries.len() >= self.max_single_overflow_entries {
@@ -3115,7 +3132,7 @@ impl OwnerLruTracker {
                 let entry = &mut state.entries[idx].1;
                 if entry.resident_pages > 0 {
                     entry.resident_pages -= 1;
-                    let _ = self.overflow_resident_total.fetch_update(
+                    let _ = self.overflow_exact_total.fetch_update(
                         Ordering::AcqRel,
                         Ordering::Acquire,
                         |c| Some(c.saturating_sub(1)),
@@ -3186,9 +3203,7 @@ impl OwnerLruTracker {
         if self.bloom_may_contain(owner) {
             return None;
         }
-        if self.overflow_resident_total.load(Ordering::Acquire) == 0
-            && self.overflow_exact_spill_total.load(Ordering::Acquire) == 0
-        {
+        if self.overflow_exact_total.load(Ordering::Acquire) == 0 {
             return if self.bloom_may_contain(owner) {
                 None
             } else {
@@ -3199,16 +3214,13 @@ impl OwnerLruTracker {
         if self.bloom_may_contain(owner) {
             return None;
         }
-        let in_vec = state
-            .entries
-            .binary_search_by_key(&owner, |(k, _)| *k)
-            .map(|idx| state.entries[idx].1.resident_pages)
-            .unwrap_or(0);
-        let in_spill = state
-            .find_exact_spill(owner)
-            .map(|idx| state.untracked_exact[idx].1.resident_pages)
-            .unwrap_or(0);
-        Some(in_vec.saturating_add(in_spill))
+        if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+            return Some(state.entries[idx].1.resident_pages);
+        }
+        if let Some(idx) = state.find_exact_spill(owner) {
+            return Some(state.untracked_exact[idx].1.resident_pages);
+        }
+        Some(0)
     }
 
     /// Return `true` only when every cgroup in `cgroup_ids` is provably at
@@ -3266,13 +3278,6 @@ impl OwnerLruTracker {
                 entry.cursors.flags &= !OWNER_FLAG_FULL_SWEEP_NO_PROGRESS;
             }
             entry.cursor_gen = next_gen;
-        } else if self.bloom_may_contain(owner) {
-            let next_gen = state.alloc_cursor_gen();
-            if is_mid_sweep(state.untracked_fallback_cursor.cursors) {
-                state.untracked_fallback_cursor.cursors.flags &=
-                    !OWNER_FLAG_FULL_SWEEP_NO_PROGRESS;
-            }
-            state.untracked_fallback_cursor.cursor_gen = next_gen;
         }
     }
 
@@ -3289,10 +3294,6 @@ impl OwnerLruTracker {
         }
         if let Some(idx) = state.find_exact_spill(owner) {
             let entry = state.untracked_exact[idx].1.cursor;
-            return (entry.cursors, entry.cursor_gen);
-        }
-        if self.bloom_may_contain(owner) {
-            let entry = state.untracked_fallback_cursor;
             return (entry.cursors, entry.cursor_gen);
         }
         (OwnerLruCursors::reset(), 0)
@@ -3327,14 +3328,6 @@ impl OwnerLruTracker {
             if entry.cursor.cursor_gen == expected_gen && entry.resident_pages > 0 {
                 entry.cursor.cursors = cursors;
                 entry.cursor.cursor_gen = next_gen;
-            }
-            return;
-        }
-        if self.bloom_may_contain(owner) {
-            let next_gen = state.alloc_cursor_gen();
-            if state.untracked_fallback_cursor.cursor_gen == expected_gen {
-                state.untracked_fallback_cursor.cursors = cursors;
-                state.untracked_fallback_cursor.cursor_gen = next_gen;
             }
         }
     }
@@ -3393,7 +3386,7 @@ impl OwnerLruRemoveLock<'_> {
                     let entry = &mut state.entries[idx].1;
                     if entry.resident_pages > 0 {
                         entry.resident_pages -= 1;
-                        let _ = tracker.overflow_resident_total.fetch_update(
+                        let _ = tracker.overflow_exact_total.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
                             |c| Some(c.saturating_sub(1)),
@@ -5334,6 +5327,24 @@ impl GlobalPageCache {
             };
         }
         let ids = [owner_cgroup_id];
+        if (owner_cgroup_id as usize) >= OWNER_LRU_INLINE_SLOTS
+            && self.owner_lru.bloom_may_contain(owner_cgroup_id)
+        {
+            // More than `max_single_overflow_entries + 64` distinct overflow
+            // owners spilled simultaneously: scan directly without sharing a
+            // cursor across distinct owners so admission can never falsely exhaust.
+            return self.shrink_matching_with_cursors(
+                nr_to_reclaim,
+                None,
+                Some(&ids),
+                false,
+                true,
+                false,
+                true,
+                None,
+                None,
+            );
+        }
         let (mut cursors, cursor_gen) = self.owner_lru.load_cursors(owner_cgroup_id);
         let outcome = self.shrink_matching_with_cursors(
             nr_to_reclaim,
@@ -12998,11 +13009,11 @@ mod tests {
         let spill_kind = cache4
             .owner_lru
             .record_spilled_overflow_owner(OWNER_OVERFLOW);
-        assert_eq!(spill_kind, OwnerTrackKind::UntrackedExact);
+        assert_eq!(spill_kind, OwnerTrackKind::OverflowVec);
         assert_eq!(
             cache4.owner_resident_pages(OWNER_OVERFLOW),
             Some(2),
-            "exact spill slots must preserve exact overflow counts without Bloom fallback"
+            "existing overflow owner must stay unified in entries without splitting cursors"
         );
         // Previously colliding overflow owners (64 vs 135) must not trigger
         // false positives when spilling into the static exact spill table.
