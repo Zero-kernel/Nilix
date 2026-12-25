@@ -2463,6 +2463,16 @@ pub struct GlobalPageCache {
     /// concurrent scans detect a batch that started and finished mid-scan
     /// (whether it evicted or restored candidates).
     isolated_epoch: AtomicU64,
+    // Per-cache, one-shot test rendezvous at the actual isolation wait. This
+    // field and its use are absent from production kernel builds.
+    #[cfg(all(test, feature = "host_harness"))]
+    isolation_wait_pause: Mutex<Option<TestIsolationWaitPause>>,
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+struct TestIsolationWaitPause {
+    reached: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
 }
 
 /// Bounded wait parameters when concurrent batch isolation temporarily hides
@@ -2647,6 +2657,8 @@ impl GlobalPageCache {
             memcg_low_breach_hook: AtomicUsize::new(0),
             isolated_in_flight: AtomicUsize::new(0),
             isolated_epoch: AtomicU64::new(0),
+            #[cfg(all(test, feature = "host_harness"))]
+            isolation_wait_pause: Mutex::new(None),
         }
     }
 
@@ -3059,6 +3071,8 @@ impl GlobalPageCache {
     #[inline]
     fn wait_for_isolated_in_flight(&self, wait_for_free_slot: bool) {
         let start_epoch = self.isolated_epoch.load(Ordering::Acquire);
+        #[cfg(all(test, feature = "host_harness"))]
+        let mut pause = self.isolation_wait_pause.lock().take();
         for _ in 0..IN_FLIGHT_SPIN_ITERS {
             if self.isolated_in_flight.load(Ordering::Acquire) == 0
                 || self.isolated_epoch.load(Ordering::Acquire) != start_epoch
@@ -3066,6 +3080,14 @@ impl GlobalPageCache {
                     && self.allocated_slots.load(Ordering::Acquire) < self.max_pages())
             {
                 break;
+            }
+            // Rendezvous only after observing the actual blocked condition,
+            // not merely when the calling thread has started. The test can
+            // let the competing reclaimer settle before this waiter resumes.
+            #[cfg(all(test, feature = "host_harness"))]
+            if let Some(pause) = pause.take() {
+                pause.reached.send(()).expect("test wait observer dropped");
+                pause.resume.recv().expect("test wait controller dropped");
             }
             #[cfg(test)]
             std::thread::yield_now();
@@ -7665,6 +7687,43 @@ mod tests {
 
     fn noop_uncharge(_owner: u64, _bytes: u64) {}
 
+    fn pause_next_isolation_wait(
+        cache: &GlobalPageCache,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, observed) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let old = cache
+            .isolation_wait_pause
+            .lock()
+            .replace(TestIsolationWaitPause {
+                reached,
+                resume: resumed,
+            });
+        assert!(old.is_none(), "isolation wait hook already armed");
+        (observed, resume)
+    }
+
+    // Do not use a fixed number of host yields as a synchronization protocol:
+    // a descheduled controller can otherwise let the waiter exhaust its
+    // deliberately bounded retry budget before the held bucket is released.
+    // Always settle/unblock before asserting, including on observer timeout,
+    // so a broken wait path cannot strand scoped worker threads.
+    fn settle_observed_isolation_wait<T>(
+        observed: std::sync::mpsc::Receiver<()>,
+        resume: std::sync::mpsc::Sender<()>,
+        settle: impl FnOnce() -> T,
+    ) -> T {
+        let reached = observed.recv_timeout(std::time::Duration::from_secs(10));
+        let result = settle();
+        let resumed = resume.send(());
+        assert!(
+            reached.is_ok(),
+            "admission did not observe an in-flight wait"
+        );
+        assert!(resumed.is_ok(), "admission exited before resuming the wait");
+        result
+    }
+
     #[test]
     fn page_cache_ram_scaling_and_dirty_clear_for_writeback() {
         const MIB: u64 = 1024 * 1024;
@@ -9955,6 +10014,117 @@ mod tests {
     }
 
     #[test]
+    fn page_cache_admission_remains_bounded_when_competing_shrink_cannot_progress() {
+        // The production wait is intentionally finite. Prove that a stalled
+        // reclaimer cannot keep admission blocked indefinitely and that a
+        // subsequent admission succeeds after the slots are actually freed.
+        let cache = GlobalPageCache::new_with_explicit_cap(2);
+        let first = (0x94A0u64, 0u64);
+        let mut second_index = 1u64;
+        while core::ptr::eq(
+            cache.index.bucket_for(first),
+            cache.index.bucket_for((first.0, second_index)),
+        ) {
+            second_index += 1;
+        }
+        for (i, key) in [first, (first.0, second_index)].into_iter().enumerate() {
+            let page = find_or_create_page_in(
+                &cache,
+                key.0,
+                key.1,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xD7_0000 + i as u64),
+            )
+            .expect("insert clean victim");
+            page.set_state(PageState::Uptodate);
+            drop(page);
+        }
+        let hold_bucket = cache.index.bucket_for(first).read();
+        let (before_release, shrunk, admitted) = std::thread::scope(|s| {
+            let h_shrink = s.spawn(|| cache.shrink(2));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while cache.isolated_in_flight.load(Ordering::Acquire) < 2 {
+                if std::time::Instant::now() >= deadline {
+                    drop(hold_bucket);
+                    h_shrink.join().expect("shrink joined");
+                    panic!("shrink never isolated both victims");
+                }
+                std::thread::yield_now();
+            }
+            let (done, observed) = std::sync::mpsc::channel();
+            let cache_ref = &cache;
+            let h_admission = s.spawn(move || {
+                let result = find_or_create_page_in(
+                    cache_ref,
+                    0x94A1,
+                    0,
+                    0,
+                    |_, _| true,
+                    noop_uncharge,
+                    || Some(0xD7_0002),
+                );
+                // A denied cgroup charge with no owner victims must also
+                // respect the bounded wait and never poll the accounting
+                // callback while the competing shrink cannot make progress.
+                let calls = AtomicUsize::new(0);
+                let denied = find_or_create_page_in(
+                    cache_ref,
+                    0x94A2,
+                    0,
+                    8197,
+                    |_, _| {
+                        // lint-fetch-add: allow (test counter)
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        false
+                    },
+                    noop_uncharge,
+                    || panic!("denied charge must not allocate a frame"),
+                )
+                .is_none();
+                done.send((result.is_none(), denied, calls.load(Ordering::Acquire)))
+                    .expect("admission observer dropped");
+                result
+            });
+            // Deliberately keep the victim bucket locked until admission
+            // reports its bounded refusal, or the test watchdog expires.
+            let before_release = observed.recv_timeout(std::time::Duration::from_secs(10));
+            drop(hold_bucket);
+            (
+                before_release,
+                h_shrink.join().expect("shrink joined"),
+                h_admission.join().expect("admission joined"),
+            )
+        });
+        let (capacity_refused, charge_refused, charge_calls) = before_release
+            .expect("admission and charge must return before a stalled shrink settles");
+        assert!(capacity_refused && charge_refused);
+        assert!(
+            (1..=2).contains(&charge_calls),
+            "charge callback must not be polled without isolation progress: got {charge_calls}"
+        );
+        assert!(admitted.is_none());
+        assert_eq!(shrunk, 2);
+        assert_eq!(cache.isolated_in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(cache.allocated_slots.load(Ordering::Acquire), 0);
+        let recovered = find_or_create_page_in(
+            &cache,
+            0x94A1,
+            0,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0xD7_0003),
+        )
+        .expect("admission must succeed after shrink frees slots");
+        recovered.set_state(PageState::Uptodate);
+        drop(recovered);
+        cache.retire_inode(0x94A1);
+        assert_eq!(cache.allocated_slots.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn page_cache_batched_shrink_uncharges_immediately_to_enforce_memory_min_and_low() {
         use core::sync::atomic::AtomicU64;
 
@@ -10180,14 +10350,13 @@ mod tests {
             k_b
         };
         let hold_bucket = cache_conc.index.bucket_for(first_key).read();
-        let b_started = AtomicBool::new(false);
         let (shrunk, admit_c) = std::thread::scope(|s| {
             let h_shrink = s.spawn(|| cache_conc.shrink(2));
             while cache_conc.isolated_in_flight.load(Ordering::Acquire) < 2 {
                 std::thread::yield_now();
             }
+            let (observed, resume) = pause_next_isolation_wait(&cache_conc);
             let h_b = s.spawn(|| {
-                b_started.store(true, Ordering::Release);
                 find_or_create_page_in(
                     &cache_conc,
                     0x9484,
@@ -10198,14 +10367,10 @@ mod tests {
                     || Some(0xD4_0003),
                 )
             });
-            while !b_started.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            for _ in 0..8 {
-                std::thread::yield_now();
-            }
-            drop(hold_bucket);
-            let s_res = h_shrink.join().expect("shrink thread joined");
+            let s_res = settle_observed_isolation_wait(observed, resume, || {
+                drop(hold_bucket);
+                h_shrink.join().expect("shrink thread joined")
+            });
             let c_res = h_b.join().expect("admission thread joined");
             (s_res, c_res)
         });
@@ -10290,14 +10455,13 @@ mod tests {
             );
 
             let hold_a = cache_cg.index.bucket_for(key_a).read();
-            let b_started = AtomicBool::new(false);
             let (shrunk_cg, res_cg) = std::thread::scope(|s| {
                 let h_shrink = s.spawn(|| cache_cg.shrink(2));
                 while cache_cg.isolated_in_flight.load(Ordering::Acquire) < 2 {
                     std::thread::yield_now();
                 }
+                let (observed, resume) = pause_next_isolation_wait(&cache_cg);
                 let h_b = s.spawn(|| {
-                    b_started.store(true, Ordering::Release);
                     if is_detached {
                         read_detached_page_in(
                             &cache_cg,
@@ -10321,17 +10485,11 @@ mod tests {
                         )
                     }
                 });
-                while !b_started.load(Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
-                for _ in 0..8 {
-                    std::thread::yield_now();
-                }
-                drop(hold_a);
-                (
-                    h_shrink.join().expect("shrink joined"),
-                    h_b.join().expect("tenant B joined"),
-                )
+                let shrunk = settle_observed_isolation_wait(observed, resume, || {
+                    drop(hold_a);
+                    h_shrink.join().expect("shrink joined")
+                });
+                (shrunk, h_b.join().expect("tenant B joined"))
             });
             assert_eq!(shrunk_cg, 2);
             let new_b = res_cg.expect("tenant B must succeed after in-flight shrink uncharges B");
@@ -10394,14 +10552,13 @@ mod tests {
         }
         let hold_ka1 = cache_cb.index.bucket_for(ka1).read();
         let cb_calls = AtomicUsize::new(0);
-        let cb_started = AtomicBool::new(false);
         let (shrunk_a, denied_b) = std::thread::scope(|s| {
             let h_s = s.spawn(|| cache_cb.shrink(2));
             while cache_cb.isolated_in_flight.load(Ordering::Acquire) < 2 {
                 std::thread::yield_now();
             }
+            let (observed, resume) = pause_next_isolation_wait(&cache_cb);
             let h_b = s.spawn(|| {
-                cb_started.store(true, Ordering::Release);
                 find_or_create_page_in(
                     &cache_cb,
                     0x9497,
@@ -10416,17 +10573,11 @@ mod tests {
                     || Some(0xD5_3000),
                 )
             });
-            while !cb_started.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            for _ in 0..8 {
-                std::thread::yield_now();
-            }
-            drop(hold_ka1);
-            (
-                h_s.join().expect("shrink A joined"),
-                h_b.join().expect("B joined"),
-            )
+            let shrunk = settle_observed_isolation_wait(observed, resume, || {
+                drop(hold_ka1);
+                h_s.join().expect("shrink A joined")
+            });
+            (shrunk, h_b.join().expect("B joined"))
         });
         assert_eq!(shrunk_a, 2);
         assert!(denied_b.is_none());

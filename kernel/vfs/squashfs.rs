@@ -756,6 +756,14 @@ enum SquashFsInodeKind {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct SquashFsExportHandle {
+    inode_ref: u64,
+    parent_ref: u64,
+    parent_ino: u64,
+    meta: ParsedInode,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct ParsedInode {
     ino: u64,
     mode: FileMode,
@@ -1616,6 +1624,61 @@ impl FileSystem for SquashFs {
             .as_ref()
             .expect("squashfs: root inode missing")
             .clone()
+    }
+
+    fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
+        true
+    }
+
+    fn encode_file_handle(
+        &self,
+        inode: &Arc<dyn Inode>,
+    ) -> Result<Option<crate::traits::ExportHandleToken>, FsError> {
+        if inode.fs_id() != self.fs_id {
+            return Ok(None);
+        }
+        let Some(sq) = inode.as_any().downcast_ref::<SquashFsInode>() else {
+            return Ok(None);
+        };
+        let payload: Arc<dyn Any + Send + Sync> = Arc::try_new(SquashFsExportHandle {
+            inode_ref: sq.inode_ref,
+            parent_ref: sq.parent_ref,
+            parent_ino: sq.parent_ino,
+            meta: sq.meta,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(Some(crate::traits::ExportHandleToken {
+            inode_gen: 1,
+            payload,
+        }))
+    }
+
+    fn decode_file_handle(
+        &self,
+        ino: u64,
+        token: &(dyn Any + Send + Sync),
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        let Some(tok) = token.downcast_ref::<SquashFsExportHandle>() else {
+            return Ok(None);
+        };
+        if tok.meta.ino != ino {
+            return Ok(None);
+        }
+        if tok.inode_ref == self.sb.root_inode_ref {
+            return Ok(Some(self.root_inode()));
+        }
+        let weak_self = self.self_ref.lock().clone().ok_or(FsError::Io)?;
+        let node = Arc::try_new(SquashFsInode {
+            fs: weak_self,
+            fs_id: self.fs_id,
+            inode_ref: tok.inode_ref,
+            parent_ref: tok.parent_ref,
+            parent_ino: tok.parent_ino,
+            meta: tok.meta,
+            last_blk_pos: Mutex::new(None),
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(Some(node as Arc<dyn Inode>))
     }
 
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {

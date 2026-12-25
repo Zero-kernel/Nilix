@@ -222,7 +222,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         .ok_or(SyscallError::EAGAIN)?;
         let new_ns = crate::pid_namespace::PidNamespace::new_child(current_pid_children_ns.clone())
             .map_err(|e| {
-                klog!(
+                klog_ratelimited!(
                     Error,
                     "[sys_unshare] Failed to prepare PID namespace: {:?}",
                     e
@@ -286,7 +286,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 owner_user_ns,
             )
             .map_err(|e| {
-                klog!(
+                klog_ratelimited!(
                     Error,
                     "[sys_unshare] Failed to prepare mount namespace: {:?}",
                     e
