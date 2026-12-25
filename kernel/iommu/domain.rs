@@ -1262,3 +1262,220 @@ impl SlPageTable {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::sync::Arc;
+
+    struct CurrentOwnerGuard;
+    impl Drop for CurrentOwnerGuard {
+        fn drop(&mut self) {
+            mm::heap_admission::set_current_owner(None);
+        }
+    }
+
+    #[test]
+    fn map_range_staging_quota_exhaustion_rolls_back_without_poison() {
+        mm::publish_heap_budgets();
+        let owner =
+            mm::heap_admission::HeapOwner::try_new_for_uid(43802).expect("iommu test heap owner");
+        let domain = Domain::new_paged(1).expect("paged domain");
+        // Populate a non-zero root physical address so `install_mapping` enters
+        // the detached `HeapClass::Device` staging reservation without invoking
+        // the bare-metal frame allocator; clear it via RAII before `Domain::drop`
+        // so drop does not walk the synthetic address.
+        struct FakeRootGuard<'a>(&'a Domain);
+        impl Drop for FakeRootGuard<'_> {
+            fn drop(&mut self) {
+                self.0.page_table_root.store(0, Ordering::Release);
+            }
+        }
+        domain.page_table_root.store(0x1000, Ordering::Release);
+        let _root_guard = FakeRootGuard(&domain);
+
+        // Seed one live mapping and pre-reserve capacity for one additional
+        // registry entry so `map_range` publishes `Installing` before reaching
+        // `install_mapping`'s staging `AdmittedVec::try_reserve_exact`.
+        {
+            let mut registry = domain.mappings.lock();
+            registry
+                .entries
+                .try_insert(
+                    0x2000,
+                    TrackedMapping {
+                        entry: MappingEntry {
+                            iova: 0x2000,
+                            phys: 0x2000,
+                            size: IOMMU_PAGE_SIZE,
+                            write: true,
+                        },
+                        state: MappingState::Live,
+                    },
+                )
+                .expect("seed live entry");
+            registry.owned_bytes = IOMMU_PAGE_SIZE as u64;
+            registry
+                .entries
+                .ensure_capacity_for(1)
+                .expect("pre-reserve registry slot");
+        }
+
+        mm::heap_admission::set_current_owner(Some(Arc::clone(&owner)));
+        let _owner_guard = CurrentOwnerGuard;
+
+        // Exhaust only this owner's non-exec budget using disjoint classes so
+        // global `HeapClass::Device` headroom remains unaffected for parallel tests.
+        let non_exec = mm::heap_admission::runtime_owner_non_exec_bytes();
+        let p_part = (non_exec / 2).min(256 * 1024);
+        let r_part = (non_exec - p_part) / 2;
+        let c_part = non_exec - p_part - r_part;
+        let f_pipe = mm::heap_admission::try_reserve_owned(
+            HeapClass::Pipe,
+            p_part,
+            Some(Arc::clone(&owner)),
+        )
+        .expect("pipe filler");
+        let f_ram = mm::heap_admission::try_reserve_owned(
+            HeapClass::RamFs,
+            r_part,
+            Some(Arc::clone(&owner)),
+        )
+        .expect("ramfs filler");
+        let f_cov = mm::heap_admission::try_reserve_owned(
+            HeapClass::Coverage,
+            c_part,
+            Some(Arc::clone(&owner)),
+        )
+        .expect("coverage filler");
+
+        let res = domain.map_range(0x4000, 0x4000, 16 * IOMMU_PAGE_SIZE, true);
+        assert_eq!(
+            res,
+            Err(IommuError::PageTableAllocFailed),
+            "staging quota failure must report PageTableAllocFailed, not HardwareInitFailed"
+        );
+
+        {
+            let registry = domain.mappings.lock();
+            assert_eq!(
+                registry.entries.len(),
+                1,
+                "failed staging reservation must not leave a MapPoisoned tombstone"
+            );
+            assert!(registry.entries.get(&0x4000).is_none());
+            assert_eq!(
+                registry.owned_bytes, IOMMU_PAGE_SIZE as u64,
+                "owned_bytes must roll back exactly on PageTableAllocFailed"
+            );
+            assert_eq!(
+                registry.entries.get(&0x2000).map(|t| t.state),
+                Some(MappingState::Live),
+                "unrelated live mapping must remain intact"
+            );
+        }
+
+        drop((f_pipe, f_ram, f_cov));
+        assert!(owner.is_empty());
+    }
+
+    #[test]
+    fn abort_install_distinguishes_alloc_rollback_from_poison_and_corruption() {
+        mm::publish_heap_budgets();
+        let mut registry = MappingRegistry::new();
+        let make_entry = |iova| MappingEntry {
+            iova,
+            phys: iova,
+            size: IOMMU_PAGE_SIZE,
+            write: true,
+        };
+
+        // 1. Missing entry fails closed.
+        assert_eq!(
+            registry.abort_install(0x1000, IommuError::PageTableAllocFailed),
+            IommuError::HardwareInitFailed
+        );
+
+        // 2. Installing + PageTableAllocFailed rolls back entry and owned_bytes cleanly.
+        registry
+            .entries
+            .try_insert(
+                0x2000,
+                TrackedMapping {
+                    entry: make_entry(0x2000),
+                    state: MappingState::Installing,
+                },
+            )
+            .expect("insert 0x2000");
+        registry.owned_bytes = IOMMU_PAGE_SIZE as u64;
+        assert_eq!(
+            registry.abort_install(0x2000, IommuError::PageTableAllocFailed),
+            IommuError::PageTableAllocFailed
+        );
+        assert!(registry.entries.is_empty());
+        assert_eq!(registry.owned_bytes, 0);
+
+        // 3. Installing + non-alloc error quarantines as MapPoisoned and keeps owned_bytes.
+        registry
+            .entries
+            .try_insert(
+                0x3000,
+                TrackedMapping {
+                    entry: make_entry(0x3000),
+                    state: MappingState::Installing,
+                },
+            )
+            .expect("insert 0x3000");
+        registry.owned_bytes = IOMMU_PAGE_SIZE as u64;
+        assert_eq!(
+            registry.abort_install(0x3000, IommuError::InvalidRange),
+            IommuError::HardwareInitFailed
+        );
+        assert_eq!(
+            registry.entries.get(&0x3000).map(|t| t.state),
+            Some(MappingState::MapPoisoned)
+        );
+        assert_eq!(registry.owned_bytes, IOMMU_PAGE_SIZE as u64);
+
+        // 4. Non-Installing state marks AccountingCorrupt.
+        registry
+            .entries
+            .try_insert(
+                0x4000,
+                TrackedMapping {
+                    entry: make_entry(0x4000),
+                    state: MappingState::Live,
+                },
+            )
+            .expect("insert 0x4000");
+        assert_eq!(
+            registry.abort_install(0x4000, IommuError::PageTableAllocFailed),
+            IommuError::HardwareInitFailed
+        );
+        assert_eq!(
+            registry.entries.get(&0x4000).map(|t| t.state),
+            Some(MappingState::AccountingCorrupt)
+        );
+
+        // 5. owned_bytes underflow marks AccountingCorrupt.
+        registry
+            .entries
+            .try_insert(
+                0x5000,
+                TrackedMapping {
+                    entry: make_entry(0x5000),
+                    state: MappingState::Installing,
+                },
+            )
+            .expect("insert 0x5000");
+        registry.owned_bytes = 0;
+        assert_eq!(
+            registry.abort_install(0x5000, IommuError::PageTableAllocFailed),
+            IommuError::HardwareInitFailed
+        );
+        assert_eq!(
+            registry.entries.get(&0x5000).map(|t| t.state),
+            Some(MappingState::AccountingCorrupt)
+        );
+    }
+}
