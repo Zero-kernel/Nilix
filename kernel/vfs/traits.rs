@@ -16,18 +16,30 @@ use kernel_core::process::{mutable_file_status_bits, FILE_STATUS_MUTABLE};
 use kernel_core::{FileDescriptor, FileOps, PreparedFileDescriptor, SyscallError, VfsStat};
 use mm::{allocation_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 
-/// O(1)-space `Copy` Brent cycle detector snapshot committed atomically
-/// alongside a directory descriptor's file offset after copyout succeeds.
+const DIR_CYCLE_RECENT_WINDOW: usize = 16;
+
+/// O(1)-space `Copy` Brent + recent-window cycle detector snapshot committed
+/// atomically alongside a directory descriptor's file offset after copyout
+/// succeeds.
 ///
 /// Because `getdents`/`getdents64` advance a working stack copy and commit it
 /// only alongside `*shared_offset`, failed copyouts (`EFAULT`), small-buffer
 /// probes, and EOF responses never corrupt or reset cross-call cycle detection.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DirReadCycleState {
     expected_next_offset: Option<usize>,
     tortoise: Option<usize>,
     power: usize,
     steps: usize,
+    recent: [usize; DIR_CYCLE_RECENT_WINDOW],
+    recent_len: u8,
+    recent_head: u8,
+}
+
+impl Default for DirReadCycleState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DirReadCycleState {
@@ -38,6 +50,9 @@ impl DirReadCycleState {
             tortoise: None,
             power: 1,
             steps: 0,
+            recent: [0; DIR_CYCLE_RECENT_WINDOW],
+            recent_len: 0,
+            recent_head: 0,
         }
     }
 
@@ -53,14 +68,24 @@ impl DirReadCycleState {
             self.tortoise = None;
             self.power = 1;
             self.steps = 0;
+            self.recent_len = 0;
+            self.recent_head = 0;
         }
-        if self.tortoise == Some(start_offset) || self.tortoise == Some(next_offset) {
+        if self.tortoise == Some(start_offset)
+            || self.tortoise == Some(next_offset)
+            || self.recent[..self.recent_len as usize].contains(&next_offset)
+        {
             return false;
         }
         if self.tortoise.is_none() || self.steps >= self.power {
             self.tortoise = Some(start_offset);
             self.power = self.power.saturating_mul(2).max(1);
             self.steps = 0;
+        }
+        self.recent[self.recent_head as usize] = start_offset;
+        self.recent_head = ((self.recent_head as usize + 1) % DIR_CYCLE_RECENT_WINDOW) as u8;
+        if (self.recent_len as usize) < DIR_CYCLE_RECENT_WINDOW {
+            self.recent_len += 1;
         }
         self.steps = self.steps.saturating_add(1);
         self.expected_next_offset = Some(next_offset);

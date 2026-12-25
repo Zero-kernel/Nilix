@@ -1019,12 +1019,11 @@ fn validate_fuse_dirent_batch(
         let next_off = u64::from_le_bytes(rec[8..16].try_into().unwrap());
         let namelen = u32::from_le_bytes(rec[16..20].try_into().unwrap()) as usize;
         let dtype = u32::from_le_bytes(rec[20..24].try_into().unwrap());
-        if namelen == 0 || namelen > MAX_DIRENT_NAME_LEN {
-            return Err(FsError::Io);
-        }
-        if FUSE_DIRENT_HEADER_LEN
-            .checked_add(namelen)
-            .is_none_or(|end| end > remaining)
+        if namelen == 0
+            || namelen > MAX_DIRENT_NAME_LEN
+            || FUSE_DIRENT_HEADER_LEN
+                .checked_add(namelen)
+                .is_none_or(|end| end > remaining)
         {
             if next_count == 0 {
                 return Err(FsError::Io);
@@ -1033,17 +1032,28 @@ fn validate_fuse_dirent_batch(
         }
         let name_bytes = &rec[FUSE_DIRENT_HEADER_LEN..FUSE_DIRENT_HEADER_LEN + namelen];
         if name_bytes.contains(&0) || name_bytes.contains(&b'/') {
-            return Err(FsError::Io);
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
         }
 
-        let next = usize::try_from(next_off).map_err(|_| FsError::Io)?;
+        let Ok(next) = usize::try_from(next_off) else {
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
+        };
         if next == 0
             || next == start_offset
             || next == cur_offset
             || next_offsets[..next_count].contains(&next)
             || next_count >= FUSE_READDIR_MAX_BATCH_ENTRIES
         {
-            return Err(FsError::Io);
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
         }
         next_offsets[next_count] = next;
         let padded = (FUSE_DIRENT_HEADER_LEN + namelen + 7) & !7;

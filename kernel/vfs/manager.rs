@@ -2035,7 +2035,7 @@ fn vfs_readdir_callback(
             Ok(Some((next, entry))) => {
                 let mut next_cycle = pending_cycle;
                 if let Some(ref mut c) = next_cycle {
-                    if !c.step(offset, next) {
+                    if next == start_offset || !c.step(offset, next) {
                         if entries.is_empty() {
                             return Err(SyscallError::EIO);
                         }
@@ -2328,6 +2328,7 @@ fn vfs_readdir_legacy_callback(
     }
     let cap = max_bytes.min(64 * 1024);
     let mut wire = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+    let call_start_offset = offset;
     let mut last_next = offset;
     let mut saw_entry = false;
     let mut pending_cycle = inode.snapshot_dir_cycle();
@@ -2342,7 +2343,7 @@ fn vfs_readdir_legacy_callback(
             Ok(Some((next, entry))) => {
                 let mut next_cycle = pending_cycle;
                 if let Some(ref mut c) = next_cycle {
-                    if !c.step(offset, next) {
+                    if next == call_start_offset || !c.step(offset, next) {
                         if !saw_entry {
                             return Err(SyscallError::EIO);
                         }

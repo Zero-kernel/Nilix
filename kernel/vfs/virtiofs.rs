@@ -399,12 +399,11 @@ fn validate_virtiofs_dirent_batch(
         let next_off_u64 = u64::from_le_bytes(rec[8..16].try_into().map_err(|_| FsError::Io)?);
         let namelen = u32::from_le_bytes(rec[16..20].try_into().map_err(|_| FsError::Io)?) as usize;
         let dtype = u32::from_le_bytes(rec[20..24].try_into().map_err(|_| FsError::Io)?);
-        if namelen == 0 || namelen > MAX_NAME_LEN {
-            return Err(FsError::Io);
-        }
-        if FUSE_DIRENT_HDR
-            .checked_add(namelen)
-            .is_none_or(|end| end > remaining)
+        if namelen == 0
+            || namelen > MAX_NAME_LEN
+            || FUSE_DIRENT_HDR
+                .checked_add(namelen)
+                .is_none_or(|end| end > remaining)
         {
             if next_count == 0 {
                 return Err(FsError::Io);
@@ -413,16 +412,27 @@ fn validate_virtiofs_dirent_batch(
         }
         let name_bytes = &rec[FUSE_DIRENT_HDR..FUSE_DIRENT_HDR + namelen];
         if name_bytes.contains(&0) || name_bytes.contains(&b'/') {
-            return Err(FsError::Io);
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
         }
-        let next_off = usize::try_from(next_off_u64).map_err(|_| FsError::Io)?;
+        let Ok(next_off) = usize::try_from(next_off_u64) else {
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
+        };
         if next_off == 0
             || next_off == start_offset
             || next_off == cur_offset
             || next_offsets[..next_count].contains(&next_off)
             || next_count >= VIRTIOFS_READDIR_MAX_BATCH_ENTRIES
         {
-            return Err(FsError::Io);
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
         }
         next_offsets[next_count] = next_off;
         let padded = (FUSE_DIRENT_HDR + namelen + 7) & !7;
@@ -1706,7 +1716,7 @@ impl FileSystem for VirtioFs {
                         continue;
                     }
                     let hint_matches = ino == target_ino;
-                    if require_ino_hint != hint_matches {
+                    if require_ino_hint && !hint_matches {
                         continue;
                     }
                     let name_bytes = &rec[FUSE_DIRENT_HDR..name_end];
