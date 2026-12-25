@@ -595,7 +595,12 @@ fn write_raw_bytes(
         .max(sec_sz);
     let mut cur_off = byte_off;
     let mut consumed = 0usize;
-    let mut scratch: Option<Vec<u8>> = None;
+    let needs_scratch = (byte_off % dev_sector_size) != 0 || (end % dev_sector_size) != 0;
+    let mut scratch: Option<Vec<u8>> = if needs_scratch {
+        Some(alloc_zero_vec(sec_sz)?)
+    } else {
+        None
+    };
 
     // 1. Unaligned leading partial sector (at most one sector RMW, serialized
     //    via `rmw_lock` so concurrent writes to sibling sub-sector clusters
@@ -604,7 +609,7 @@ fn write_raw_bytes(
     if lead_in_sec != 0 {
         let sector = cur_off / dev_sector_size;
         let take = (data.len() - consumed).min(sec_sz - lead_in_sec);
-        let buf = scratch.get_or_insert(alloc_zero_vec(sec_sz)?);
+        let buf = scratch.as_mut().expect("scratch pre-allocated");
         let _rmw = rmw_lock.map(Mutex::lock);
         let n = dev.read_sync(sector, buf).map_err(map_block_error)?;
         if n < sec_sz {
@@ -640,10 +645,7 @@ fn write_raw_bytes(
     if consumed < data.len() {
         let sector = cur_off / dev_sector_size;
         let take = data.len() - consumed;
-        if scratch.is_none() {
-            scratch = Some(alloc_zero_vec(sec_sz)?);
-        }
-        let buf = scratch.as_mut().expect("scratch allocated");
+        let buf = scratch.as_mut().expect("scratch pre-allocated");
         let _rmw = rmw_lock.map(Mutex::lock);
         let n = dev.read_sync(sector, buf).map_err(map_block_error)?;
         if n < sec_sz {
@@ -1879,19 +1881,16 @@ impl Fat32Fs {
             self.write_bytes(off, &zero_buf)?;
         }
 
-        let (fat0_ok, write_res) = self.write_fat_entry_report_fat0(cluster, FAT32_EOC_WRITE);
+        let (_fat0_ok, write_res) = self.write_fat_entry_report_fat0(cluster, FAT32_EOC_WRITE);
         if let Err(e) = write_res {
-            if fat0_ok {
-                // FAT0 succeeded before a mirror FAT failed: try to return the
-                // cluster to FREE; if FAT0 stays allocated, keep free-space
-                // accounting consistent with FAT0.
-                let (rb_fat0_ok, _) = self.write_fat_entry_report_fat0(cluster, FAT32_FREE);
-                if !rb_fat0_ok {
-                    if let Some(ref mut free) = st.free_clusters {
-                        *free = free.saturating_sub(1);
-                    }
-                    st.fsinfo_dirty = true;
-                }
+            // Even when `fat0_ok` is false (e.g. a short sector write may have
+            // persisted EOC before failing), unconditionally attempt to return
+            // `cluster` to FREE; if FAT0 cannot be confirmed free, clear the
+            // cached free count so `statfs` recomputes exact free space.
+            let (rb_fat0_ok, _) = self.write_fat_entry_report_fat0(cluster, FAT32_FREE);
+            if !rb_fat0_ok {
+                st.free_clusters = None;
+                st.fsinfo_dirty = true;
             }
             return Err(e);
         }
@@ -2592,16 +2591,13 @@ impl Fat32Fs {
         };
         let last_new = *new_clusters.last().expect("non-empty new_clusters");
         if let Some((tail_idx, tail_c)) = old_tail {
-            let (fat0_linked, res) = self.write_fat_entry_report_fat0(tail_c, first_new);
+            let (_fat0_linked, res) = self.write_fat_entry_report_fat0(tail_c, first_new);
             if let Err(e) = res {
-                // Only free `new_clusters` if `tail_c` is NOT left pointing at
-                // `first_new` on FAT0. If FAT0 linked and restoring EOC fails,
-                // keep `new_clusters` allocated rather than risking cross-linking.
-                let safe_to_free = if fat0_linked {
-                    self.write_fat_entry_report_fat0(tail_c, FAT32_EOC_WRITE).0
-                } else {
-                    true
-                };
+                // Even if `fat0_linked` is false, a short sector write may have
+                // persisted `tail_c -> first_new` on FAT0. Unconditionally
+                // confirm `tail_c -> EOC` on FAT0 BEFORE freeing `new_clusters`
+                // so a double failure can never cross-link files.
+                let safe_to_free = self.write_fat_entry_report_fat0(tail_c, FAT32_EOC_WRITE).0;
                 if safe_to_free {
                     let _ = self.free_chain_slice(st, new_clusters);
                 }
@@ -2674,9 +2670,35 @@ impl Fat32Fs {
         }
         for idx in (needed_clusters..chain.len()).rev() {
             if idx > 0 {
-                self.write_fat_entry(chain[idx - 1], FAT32_EOC_WRITE)?;
+                let (eoc_fat0, eoc_res) =
+                    self.write_fat_entry_report_fat0(chain[idx - 1], FAT32_EOC_WRITE);
+                if let Err(e) = eoc_res {
+                    if eoc_fat0 {
+                        // Mirror FAT failed while `chain[idx]` is still allocated;
+                        // re-link `chain[idx - 1] -> chain[idx]` so retry reaches it.
+                        let _ = self.write_fat_entry(chain[idx - 1], chain[idx]);
+                    }
+                    return Err(e);
+                }
             }
-            self.free_chain_slice(st, &[chain[idx]])?;
+            let (free_fat0, free_res) = self.write_fat_entry_report_fat0(chain[idx], FAT32_FREE);
+            if free_fat0 {
+                if let Some(ref mut free) = st.free_clusters {
+                    *free = (*free).saturating_add(1).min(self.geom.data_clusters);
+                }
+                if chain[idx] < st.next_free_hint {
+                    st.next_free_hint = chain[idx];
+                }
+                st.fsinfo_dirty = true;
+            }
+            if let Err(e) = free_res {
+                if !free_fat0 && idx > 0 {
+                    // `chain[idx]` was not freed on FAT0; re-link predecessor so
+                    // retrying truncate reclaims it instead of orphaning it.
+                    let _ = self.write_fat_entry(chain[idx - 1], chain[idx]);
+                }
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -2770,7 +2792,28 @@ impl Fat32Fs {
                                 return Err(e);
                             }
                         }
-                        self.free_chain_slice(&mut st, &[chain[0]])?;
+                        let (free_fat0, free_res) =
+                            self.write_fat_entry_report_fat0(chain[0], FAT32_FREE);
+                        if free_fat0 {
+                            if let Some(ref mut free) = st.free_clusters {
+                                *free = (*free).saturating_add(1).min(self.geom.data_clusters);
+                            }
+                            if chain[0] < st.next_free_hint {
+                                st.next_free_hint = chain[0];
+                            }
+                            st.fsinfo_dirty = true;
+                        }
+                        if let Err(e) = free_res {
+                            if !free_fat0 {
+                                // `chain[0]` was not freed on FAT0; re-attach in
+                                // the directory entry so retry reaches it.
+                                if let Some(meta) = st.metas.get_mut(&ino) {
+                                    meta.first_cluster = first_cluster;
+                                    let _ = self.write_back_dir_entry(meta);
+                                }
+                            }
+                            return Err(e);
+                        }
                         return Ok(());
                     } else if new_size < old_size || chain.len() > needed_clusters {
                         if chain.len() < needed_clusters {

@@ -407,6 +407,21 @@ fn failed_truncate_invalidates_cursors_and_cyclic_chain_is_caught_on_truncate_an
         Err(FsError::Io),
         "append after failed cyclic validation must not bypass via stale tail_cluster"
     );
+
+    // Remount the cyclic image cold and verify direct append_write fails
+    // immediately without any intervening truncate.
+    drop(file_a);
+    drop(file_b);
+    drop(root);
+    drop(fs);
+    let fs2 = Fat32Fs::mount(dev).expect("remount cyclic fat32");
+    let root2 = fs2.root_inode();
+    let cyclic2 = fs2.lookup(&root2, "cyclic.bin").expect("lookup cyclic");
+    assert_eq!(
+        cyclic2.append_write(b"y"),
+        Err(FsError::Io),
+        "direct append on a mounted cyclic chain must fail with Io"
+    );
 }
 
 #[test]
