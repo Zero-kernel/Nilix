@@ -597,9 +597,6 @@ pub fn notify_host_transport_reset(new_cid: Option<u64>) {
         let mut listeners = VSOCK_LISTENERS.lock();
         let _conns = VSOCK_HOST_CONNS.lock();
         let _pending = VSOCK_PENDING_CONNECTS.lock();
-        VSOCK_PENDING_RSTS
-            .lock()
-            .clear_entries_preserving_reservations();
         if let Some(cid) = new_cid {
             if cid >= 3 {
                 let old_cid = virtio_vsock::local_cid() as u32;
@@ -637,11 +634,14 @@ pub fn notify_host_transport_reset(new_cid: Option<u64>) {
                 }
             }
         }
-        VSOCK_TRANSPORT_GEN
+        let mut pending_rsts = VSOCK_PENDING_RSTS.lock();
+        let prev_gen = VSOCK_TRANSPORT_GEN
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| {
                 Some(g.saturating_add(1))
             })
-            .unwrap_or(1)
+            .unwrap_or(1);
+        pending_rsts.clear_entries_preserving_reservations();
+        prev_gen
     };
     const BATCH_CAP: usize = 16;
     loop {
@@ -1088,7 +1088,13 @@ impl Drop for DirectRstTxGuard {
 /// late `RESPONSE` on a closed socket) without racing a replacement connection
 /// on the same 4-tuple. Checks `VSOCK_HOST_CONNS` and pins the tuple inside
 /// `VSOCK_PENDING_RSTS::direct_tx` atomically before leaving the lock.
-fn send_host_rst(src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32) {
+fn send_host_rst(
+    src_cid: u64,
+    dst_cid: u64,
+    src_port: u32,
+    dst_port: u32,
+    expected_gen: u64,
+) {
     let Some(transport) = virtio_vsock::host_transport() else {
         return;
     };
@@ -1108,6 +1114,11 @@ fn send_host_rst(src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32) {
     let (slot, epoch_before) = {
         let conns = VSOCK_HOST_CONNS.lock();
         let mut pending = VSOCK_PENDING_RSTS.lock();
+        // Drop stale rejection RSTs if a host transport reset occurred after
+        // the incoming packet was sampled and before we acquired the RST lock.
+        if VSOCK_TRANSPORT_GEN.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
         // If a live host connection currently owns this tuple (or already holds
         // a pinned teardown), never emit an unpinned rejection RST that could
         // reset that connection.
@@ -1209,6 +1220,10 @@ fn release_pinned_host_conn(endpoint: &VsockEndpoint) {
 /// `RW`, `CREDIT_UPDATE`, `SHUTDOWN`, `RST`) to the matching local listener or
 /// endpoint and wake waiters.
 pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
+    // Capture the transport generation before inspecting CID/listeners so a
+    // pre-reset packet delayed across a same-CID reset fails generation checks
+    // both during acceptance and before emitting rejection RSTs.
+    let packet_gen = VSOCK_TRANSPORT_GEN.load(Ordering::Acquire);
     let op = { hdr.op };
     let dst_cid = { hdr.dst_cid };
     let dst_port = { hdr.dst_port };
@@ -1226,7 +1241,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
     // active-flow lookup or credit updates (avoiding RST replies to RST packets).
     if sock_type != VIRTIO_VSOCK_TYPE_STREAM {
         if op != VIRTIO_VSOCK_OP_RST {
-            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port, packet_gen);
         }
         return;
     }
@@ -1234,17 +1249,18 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
     // Handle incoming host-initiated stream connections (`VIRTIO_VSOCK_OP_REQUEST`).
     if op == VIRTIO_VSOCK_OP_REQUEST {
         // Only match host-reachable listeners (explicitly excluding `VMADDR_CID_LOCAL`),
-        // capturing `req_gen` and rechecking `local_cid()` under `VSOCK_LISTENERS`
+        // verifying `packet_gen` and `local_cid()` under `VSOCK_LISTENERS`
         // so a concurrent same-CID reset or CID migration cannot let a pre-reset
         // REQUEST acquire the new transport generation.
-        let (listener, req_gen) = {
+        let listener = {
             let mut listeners = VSOCK_LISTENERS.lock();
-            let cur_gen = VSOCK_TRANSPORT_GEN.load(Ordering::Acquire);
-            if dst_cid != virtio_vsock::local_cid() {
+            if VSOCK_TRANSPORT_GEN.load(Ordering::Acquire) != packet_gen
+                || dst_cid != virtio_vsock::local_cid()
+            {
                 return;
             }
             listeners.retain(|(_, _, _, w)| w.strong_count() > 0);
-            let found = listeners.iter().find_map(|(_, scope_cid, p, w)| {
+            listeners.iter().find_map(|(_, scope_cid, p, w)| {
                 if *p == dst_port
                     && *scope_cid != VMADDR_CID_LOCAL as u32
                     && (*scope_cid == VMADDR_CID_ANY || *scope_cid == dst_cid as u32)
@@ -1253,11 +1269,11 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 } else {
                     None
                 }
-            });
-            (found, cur_gen)
+            })
         };
+        let req_gen = packet_gen;
         let Some(listener) = listener else {
-            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port, packet_gen);
             return;
         };
         let Some(transport) = virtio_vsock::host_transport() else {
@@ -1301,7 +1317,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 credit_request_sent: false,
             },
         ) else {
-            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port, packet_gen);
             return;
         };
 
@@ -1368,7 +1384,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
             InboundReserve::Reserved => {}
             InboundReserve::TransportReset => return,
             InboundReserve::Reject => {
-                send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+                send_host_rst(dst_cid, src_cid as u64, dst_port, src_port, packet_gen);
                 return;
             }
         }
@@ -1399,7 +1415,12 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
             release_pinned_host_conn(&server_ep);
             return;
         }
-        let (published, abort_rst_res) = {
+        enum InboundPublishOutcome {
+            Published,
+            PublishedCleanShutdownRst(Option<PendingRstReservation>),
+            Abort(Option<PendingRstReservation>),
+        }
+        let publish_outcome = {
             let mut lst = listener.state.lock();
             lst.reserved_backlog = lst.reserved_backlog.saturating_sub(1);
             let mut st = server_ep.state.lock();
@@ -1410,20 +1431,44 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 && !st.connect_tx_deferred_teardown
                 && !transport_reset
             {
-                st.connect_tx_in_flight = false;
                 assert!(lst.accept_queue.push_reserved(server_ep.clone()).is_ok());
-                (true, None)
+                if st.remote_transport
+                    && st.peer_shut_rd
+                    && st.peer_shut_wr
+                    && st.conn.as_ref().is_none_or(|c| c.rx_available() == 0)
+                {
+                    // Peer completed a clean bidirectional shutdown with no
+                    // queued RX bytes while RESPONSE TX held the tuple pin.
+                    // Keep `connect_tx_in_flight = true` across the RST and
+                    // tuple detach while still exposing the accepted socket.
+                    st.remote_transport = false;
+                    InboundPublishOutcome::PublishedCleanShutdownRst(
+                        st.pending_rst_reservation.take(),
+                    )
+                } else {
+                    st.connect_tx_in_flight = false;
+                    InboundPublishOutcome::Published
+                }
             } else {
                 st.remote_transport = false;
                 st.connect_tx_deferred_teardown = false;
-                (false, st.pending_rst_reservation.take())
+                InboundPublishOutcome::Abort(st.pending_rst_reservation.take())
             }
         };
-        if published {
-            listener.notify_waiters();
-        } else {
-            send_host_rst_reserved(dst_cid, src_cid as u64, dst_port, src_port, abort_rst_res);
-            release_pinned_host_conn(&server_ep);
+        match publish_outcome {
+            InboundPublishOutcome::Published => {
+                listener.notify_waiters();
+            }
+            InboundPublishOutcome::PublishedCleanShutdownRst(rst_res) => {
+                send_host_rst_reserved(dst_cid, src_cid as u64, dst_port, src_port, rst_res);
+                release_pinned_host_conn(&server_ep);
+                server_ep.notify_waiters();
+                listener.notify_waiters();
+            }
+            InboundPublishOutcome::Abort(abort_rst_res) => {
+                send_host_rst_reserved(dst_cid, src_cid as u64, dst_port, src_port, abort_rst_res);
+                release_pinned_host_conn(&server_ep);
+            }
         }
         return;
     }
@@ -1673,7 +1718,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         drop(rx_rst_reservation);
     }
     if reject_late_response {
-        send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
+        send_host_rst(dst_cid, src_cid as u64, dst_port, src_port, packet_gen);
         return;
     }
     if let Some(reply_hdr) = credit_reply {
@@ -2818,6 +2863,7 @@ pub(super) fn sys_vsock_connect(
                 send_host_rst_reserved_hdr(&rst, rst_res);
                 release_pinned_host_conn(&resolved.endpoint);
                 resolved.endpoint.notify_waiters();
+                return Ok(0);
             }
             PostTxOutcome::Abort(err, rst_res) => {
                 let rst = VirtioVsockHdr {
