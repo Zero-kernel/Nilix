@@ -66,7 +66,7 @@ EXTRA_PKGS = [
 ]
 
 PANIC_RE = re.compile(
-    r"(KERNEL PANIC|!!! PANIC|DOUBLE FAULT|DEADLOCK DETECTED|BUG: |fatal runtime error|panicked at )",
+    r"(KERNEL PANIC|!!! PANIC|\[DOUBLE FAULT\]|DEADLOCK DETECTED|BUG: |fatal runtime error|panicked at )",
     re.IGNORECASE,
 )
 
@@ -257,9 +257,11 @@ def run_kvm_boot(
                     saw_done = True
                     time.sleep(0.3)
                     break
-                if PANIC_RE.search(chunk.decode("utf-8", errors="ignore")):
-                    saw_panic = True
-                    deadline = min(deadline, time.monotonic() + 2.0)
+                if not saw_panic:
+                    window = buf[-(len(chunk) + 64):]
+                    if PANIC_RE.search(window.decode("utf-8", errors="ignore")):
+                        saw_panic = True
+                        deadline = min(deadline, time.monotonic() + 2.0)
             elif proc.poll() is not None:
                 break
 
