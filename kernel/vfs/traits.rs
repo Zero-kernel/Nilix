@@ -665,6 +665,12 @@ pub trait Inode: Send + Sync {
         Err(FsError::NotDir)
     }
 
+    /// True if this open directory inode retains a per-open readdir cache that
+    /// must be invalidated on `lseek` / `rewinddir` / `seekdir`.
+    fn has_dir_read_cache(&self) -> bool {
+        false
+    }
+
     /// Notify an open directory inode that its descriptor offset was sought
     /// (`lseek` / `rewinddir` / `seekdir`), allowing per-open directory read
     /// caches (e.g. FUSE / VirtIO-FS) to discard stale cached entries.
@@ -3543,7 +3549,7 @@ impl FileHandle {
 
         *offset = new_offset;
         drop(offset);
-        if dir_seek {
+        if dir_seek && !(matches!(whence, crate::types::SeekWhence::Cur) && off == 0) {
             self.inode.on_dir_seek();
         }
         Ok(new_offset)
@@ -4394,6 +4400,12 @@ impl FileOps for FileHandle {
         let dir_seek = self.is_dir_cached() && !self.flags.is_path();
         if !self.seekable && !dir_seek {
             return Some(Err(SyscallError::EINVAL));
+        }
+        // Directory descriptors with per-open readdir caches (FUSE / VirtIO-FS)
+        // must invalidate their cache outside the leaf FilesTable lock on any
+        // actual seek/rewind (keep `telldir` = `SEEK_CUR(0)` on the fast path).
+        if dir_seek && self.inode.has_dir_read_cache() && !(whence == 1 && offset == 0) {
+            return None;
         }
         // SEEK_END(2), SEEK_DATA(3), SEEK_HOLE(4) on regular files require
         // `inode.stat()` outside Process lock; on directories Linux rejects them
