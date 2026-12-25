@@ -3975,6 +3975,19 @@ impl VirtioVsockPciState {
                 }
                 break;
             }
+            // If an old RST is at the head of the control FIFO while unread RX
+            // descriptors are already completed (which may contain a fresh
+            // replacement REQUEST on that tuple), let RX drain first before
+            // flushing that RST onto the wire.
+            if self
+                .controls
+                .front()
+                .is_some_and(|c| c.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST)
+                && self.has_pending_rx()
+            {
+                VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
+                break;
+            }
             let Some(control) = self.controls.pop_front() else {
                 break;
             };
@@ -4143,6 +4156,22 @@ impl VirtioVsockPciState {
         });
     }
 
+    fn clear_non_response_controls(
+        &mut self,
+        src_cid: u64,
+        dst_cid: u64,
+        src_port: u32,
+        dst_port: u32,
+    ) {
+        self.controls.retain(|c| {
+            !(c.op != drivers::virtio_vsock::VIRTIO_VSOCK_OP_RESPONSE
+                && c.src_cid == src_cid
+                && c.dst_cid == dst_cid
+                && c.src_port == src_port
+                && c.dst_port == dst_port)
+        });
+    }
+
     fn has_queued_rst(&self, src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32) -> bool {
         self.controls.iter().any(|c| {
             c.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST
@@ -4178,6 +4207,16 @@ impl VirtioVsockPciState {
         ptr::read_volatile(&(*used).idx) != self.event_last_used_idx
     }
 
+    /// True when the VirtIO-vsock RX ring already has a completed descriptor
+    /// waiting to be drained.
+    unsafe fn has_pending_rx(&self) -> bool {
+        if self.poisoned || self.rx_ring_va.is_null() {
+            return false;
+        }
+        let used = self.rx_ring_va.add(2048) as *mut VringUsed;
+        ptr::read_volatile(&(*used).idx) != self.rx_last_used_idx
+    }
+
     /// Success means accepted into the queue. A full ring is transient.
     /// Returns `(accepted, rx_watermark_at_post, evicted_control)`.
     unsafe fn send_tx_packet(
@@ -4202,6 +4241,14 @@ impl VirtioVsockPciState {
             self.clear_all_controls(hdr.src_cid, hdr.dst_cid, hdr.src_port, hdr.dst_port);
         }
         self.reap_tx()?;
+        // Re-check for a transport-reset event after `reap_tx()` before
+        // claiming a TX descriptor or posting a packet.
+        if self.reset_tx_blocked || self.has_pending_event() {
+            if self.has_pending_event() {
+                VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
+            }
+            return Ok((false, 0, None));
+        }
         if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST {
             // Do not bypass an older queued RST for the same tuple; wait for
             // `reap_tx()` to post that RST onto the TX ring first.
@@ -4342,8 +4389,10 @@ impl VirtioVsockPciState {
                         {
                             // Peer initiated a fresh REQUEST on this tuple: purge
                             // any stale queued RST/SHUTDOWN/CREDIT before `reap_tx()`
-                            // can flush it ahead of our replacement RESPONSE.
-                            self.clear_all_controls(
+                            // can flush it ahead of our replacement RESPONSE, while
+                            // preserving any queued RESPONSE (in case this REQUEST is
+                            // a duplicate of an already-accepted handshake).
+                            self.clear_non_response_controls(
                                 hdr.dst_cid,
                                 hdr.src_cid,
                                 hdr.dst_port,
