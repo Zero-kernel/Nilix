@@ -7,3 +7,9 @@ description = "Shared cryptographic primitives for Zero-OS kernel (no_std)"
 
 [lib]
 path = "lib.rs"
+
+[features]
+default = []
+# Hosted test-only fault injection and FIPS state reset hooks for KAT/policy
+# regression tests. Forbidden on bare metal via compile_error!.
+test_fault_hooks = []

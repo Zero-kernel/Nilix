@@ -764,6 +764,26 @@ pub fn ima_measure_and_appraise_digest(
         return Ok(digest);
     }
 
+    // Enforce FIPS algorithm policy fail-closed in Enforce mode: when FIPS
+    // self-tests failed, SHA-256 / HMAC-SHA256 appraisal cannot be trusted.
+    let fips_crypto_ok = audit::crypto::is_sha256_permitted()
+        && (evm_check.is_none() || audit::crypto::is_hmac_sha256_permitted());
+    if mode == ImaMode::Enforce && !fips_crypto_ok {
+        with_ima_irqs_disabled(|| {
+            let mut state = IMA_STATE.lock();
+            let ref_len = state.ref_len;
+            if let Some(reference) = state.refs[..ref_len]
+                .iter_mut()
+                .filter_map(ImaRefSlot::as_mut)
+                .find(|r| r.path_hash == path_hash)
+            {
+                reference.last_appraised_ok = false;
+            }
+            state.violations = state.violations.saturating_add(1);
+        });
+        return Err(LsmError::Denied);
+    }
+
     // Compute any EVM HMAC verification outside the `IMA_STATE` spinlock so
     // crypto work does not inflate the IRQ-off critical section, then wipe the
     // temporary stack key copy immediately.
@@ -907,6 +927,9 @@ impl LsmPolicy for ImaPolicy {
     fn task_exec(&self, _task: &ProcessCtx, path_hash: u64) -> LsmResult {
         if ima_mode() != ImaMode::Enforce {
             return Ok(());
+        }
+        if !audit::crypto::is_sha256_permitted() {
+            return Err(LsmError::Denied);
         }
         with_ima_irqs_disabled(|| {
             let state = IMA_STATE.lock();
@@ -1134,5 +1157,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(DENY_INST.syscall_exit(&sc, 0), Err(LsmError::Denied));
+    }
+
+    #[test]
+    fn ima_enforce_mode_fails_closed_when_fips_is_failed() {
+        let _guard = IMA_TEST_LOCK.lock();
+        reset_ima_for_test();
+
+        struct FipsResetGuard;
+        impl Drop for FipsResetGuard {
+            fn drop(&mut self) {
+                audit::crypto::reset_fips_state_for_test();
+                reset_ima_for_test();
+            }
+        }
+        let _fips_reset = FipsResetGuard;
+        audit::crypto::reset_fips_state_for_test();
+
+        let key = [0x33u8; 32];
+        set_evm_key(key);
+        set_ima_mode(ImaMode::Enforce);
+
+        let payload = b"#!/bin/sh\necho fips-checked\n";
+        let expected = sha256_digest(payload);
+        let path_hash = hash_ima_path("/usr/bin/fips-checked");
+        register_reference_hash(path_hash, expected).unwrap();
+        let meta = EvmMetadata {
+            inode: 99,
+            uid: 0,
+            gid: 0,
+            mode: 0o100755,
+        };
+        let valid_tag = compute_evm_tag(&key, meta, &expected);
+        let task = ProcessCtx::new(40, 40, 0, 0, 0, 0);
+
+        // Succeeds before FIPS enters Failed.
+        assert!(ima_measure_and_appraise(path_hash, payload, Some((meta, valid_tag))).is_ok());
+        assert!(IMA_POLICY.task_exec(&task, path_hash).is_ok());
+
+        // Force FipsState::Failed (2): Enforce-mode appraisal AND exec must fail closed.
+        audit::crypto::set_fips_state_for_test(2);
+        assert_eq!(
+            IMA_POLICY.task_exec(&task, path_hash),
+            Err(LsmError::Denied)
+        );
+        assert_eq!(
+            ima_measure_and_appraise(path_hash, payload, Some((meta, valid_tag))),
+            Err(LsmError::Denied)
+        );
+        assert_eq!(
+            ima_measure_and_appraise(path_hash, payload, None),
+            Err(LsmError::Denied)
+        );
     }
 }

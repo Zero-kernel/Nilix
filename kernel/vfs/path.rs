@@ -3044,6 +3044,9 @@ pub(crate) fn parent_still_contains_child(
     if parent_dir.fs_id() != child_fs_id {
         return false;
     }
+    if let Some(found) = parent_dir.contains_child_ino(child_ino) {
+        return found;
+    }
     let mut offset = 0usize;
     loop {
         match parent_dir.readdir(offset) {

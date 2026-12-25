@@ -22,6 +22,15 @@ pub struct DirectoryParent {
     pub attached: bool,
 }
 
+/// Non-owning filesystem reconstruction token paired with an inode generation
+/// tag so `EXPORTED_FILE_HANDLES` can reload evicted inodes while rejecting
+/// recycled inode numbers.
+#[derive(Clone)]
+pub struct ExportHandleToken {
+    pub inode_gen: u64,
+    pub payload: Arc<dyn Any + Send + Sync>,
+}
+
 /// Caching policy for VFS `dcache` and `icache`.
 ///
 /// Backends opting into `WeakInode` or `StrongInode` MUST guarantee that
@@ -137,6 +146,50 @@ pub trait FileSystem: Send + Sync {
     /// # Returns
     /// The child inode or FsError::NotFound
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError>;
+
+    /// Whether this filesystem supports `name_to_handle_at(303)` /
+    /// `open_by_handle_at(304)` export handles.
+    ///
+    /// Defaults to `false` (returning `EOPNOTSUPP`) so filesystems that
+    /// construct transient/weak inodes without reconstruction tokens (such as
+    /// `fat32`, `fuse`, `virtiofs`, `overlayfs`, `devpts`, and pseudo-FSes)
+    /// never hand out handles that immediately go stale.
+    fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
+        false
+    }
+
+    /// Produce a non-owning, mount-independent reconstruction token for `inode`
+    /// so `open_by_handle_at` can re-instantiate still-linked inodes even after
+    /// their transient `Arc<dyn Inode>` is dropped or evicted from caches.
+    ///
+    /// Implementations MUST NOT retain strong `Arc<dyn Inode>`, `Arc<dyn FileSystem>`,
+    /// or `Arc<Mount>` references inside the returned token.
+    fn encode_file_handle(
+        &self,
+        _inode: &Arc<dyn Inode>,
+    ) -> Result<Option<ExportHandleToken>, FsError> {
+        Ok(None)
+    }
+
+    /// Re-instantiate a still-linked inode from a token previously produced by
+    /// [`FileSystem::encode_file_handle`]. Returns `Ok(None)` (translated to
+    /// `ESTALE`) when the inode has been unlinked, recycled, or cannot be
+    /// reconstructed.
+    fn decode_file_handle(
+        &self,
+        _ino: u64,
+        _token: &(dyn Any + Send + Sync),
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        Ok(None)
+    }
+
+    /// Lock-free, allocation-free check whether an already-instantiated inode
+    /// has been removed from this filesystem's namespace even if its reported
+    /// `stat().nlink` remains non-zero (for example a removed RAMFS directory
+    /// still pinned by an open FD or an unregistered DevFS block device).
+    fn is_inode_unlinked(&self, _inode: &Arc<dyn Inode>) -> bool {
+        false
+    }
 
     /// Observe real directory ancestry under the caller's topology guard. The
     /// generic disk/pseudo implementation uses an identity-bound `..` entry;
@@ -612,10 +665,46 @@ pub trait Inode: Send + Sync {
         Err(FsError::NotDir)
     }
 
+    /// Optional single-pass O(N) lookup of a direct child entry's name by inode
+    /// number for in-memory filesystems (avoids repeated `readdir(offset)` scans
+    /// under the global topology lock). Returns `None` to fall back to `readdir`.
+    fn find_child_name_by_ino(
+        &self,
+        _target_ino: u64,
+    ) -> Option<Result<Option<alloc::string::String>, FsError>> {
+        None
+    }
+
+    /// Optional allocation-free single-pass O(N) membership check for a direct
+    /// child inode number. Returns `None` to fall back to `readdir`.
+    fn contains_child_ino(&self, _target_ino: u64) -> Option<bool> {
+        None
+    }
+
+    /// Optional single-pass O(N) discovery of direct child subdirectories (up to
+    /// `max_dirs`) for in-memory filesystems, avoiding repeated `readdir(offset)`
+    /// scans during BFS parent search on misses. Returns `None` to fall back.
+    fn collect_child_dirs(
+        &self,
+        _max_dirs: usize,
+        _out: &mut alloc::collections::VecDeque<alloc::sync::Arc<dyn Inode>>,
+    ) -> Option<Result<(), FsError>> {
+        None
+    }
+
     /// True if `readdir_dirent64_batch` is implemented for this inode so
     /// `vfs_readdir_callback` avoids zeroing a 4 KiB stack buffer on fallback FSs.
     fn supports_dirent64_batch(&self) -> bool {
         false
+    }
+
+    /// True if `readdir_dirent64_batch` / `readdir_dirent_legacy_batch` is
+    /// strictly non-blocking and leaf-lock-safe to invoke while holding the
+    /// `FilesTable` spinlock (e.g. pure in-memory `RamFs`). Block-backed
+    /// filesystems like ISO 9660 must return `false` so I/O runs only in the
+    /// ordinary VFS path outside `FilesTable` locks.
+    fn supports_dirent64_leaf_fast(&self) -> bool {
+        self.supports_dirent64_batch()
     }
 
     /// Optional zero-allocation O(N) Linux `linux_dirent64` batch serializer.
@@ -4874,7 +4963,7 @@ impl FileOps for FileHandle {
         &self,
         dst: &mut [core::mem::MaybeUninit<u8>],
     ) -> Option<Result<(usize, u64), SyscallError>> {
-        if !self.inode.supports_dirent64_batch() || !lsm::is_permissive_noop() {
+        if !self.inode.supports_dirent64_leaf_fast() || !lsm::is_permissive_noop() {
             return None;
         }
         if !self.flags.allows_readdir() {
@@ -4908,7 +4997,7 @@ impl FileOps for FileHandle {
         &self,
         dst: &mut [core::mem::MaybeUninit<u8>],
     ) -> Option<Result<(usize, u64), SyscallError>> {
-        if !self.inode.supports_dirent64_batch() || !lsm::is_permissive_noop() {
+        if !self.inode.supports_dirent64_leaf_fast() || !lsm::is_permissive_noop() {
             return None;
         }
         if !self.flags.allows_readdir() {
