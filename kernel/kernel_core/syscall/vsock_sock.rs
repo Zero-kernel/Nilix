@@ -606,6 +606,10 @@ fn drain_pending_rsts(transport: &dyn virtio_vsock::VsockHostTransport) {
 // live endpoint. The next TX poll rebuilds the current credit counters.
 const PENDING_CREDIT: usize = 4;
 static RETRY_CONTROLS: AtomicBool = AtomicBool::new(false);
+/// Alternates retry priority between endpoint `SHUTDOWN`/credit controls and
+/// `VSOCK_PENDING_RSTS` so neither class can starve the other when only one
+/// TX descriptor frees per poll.
+static RETRY_ENDPOINTS_FIRST: AtomicBool = AtomicBool::new(false);
 
 fn host_tx_batch(cursor: usize, len: usize) -> core::ops::Range<usize> {
     let end = cursor.min(len);
@@ -625,7 +629,8 @@ pub fn service_host_tx(writable_edge: bool, control_ready: bool) {
     if !writable_edge && !retry {
         return;
     }
-    if retry {
+    let endpoints_first = retry && RETRY_ENDPOINTS_FIRST.fetch_xor(true, Ordering::AcqRel);
+    if retry && !endpoints_first {
         if let Some(transport) = virtio_vsock::host_transport() {
             drain_pending_rsts(transport.as_ref());
         }
@@ -650,6 +655,11 @@ pub fn service_host_tx(writable_edge: bool, control_ready: bool) {
             if writable_edge {
                 ep.notify_waiters();
             }
+        }
+    }
+    if retry && endpoints_first {
+        if let Some(transport) = virtio_vsock::host_transport() {
+            drain_pending_rsts(transport.as_ref());
         }
     }
 }
@@ -3031,6 +3041,11 @@ pub(super) fn sys_vsock_connect(
         let send_res = {
             let _tx_gate = VSOCK_TRANSPORT_TX_GATE.read();
             let _connect_tx_guard = resolved.endpoint.connect_tx_lock.lock();
+            // Serialize initial REQUEST TX + `connect_req_sent = true` against
+            // concurrent rejection RST checks (`VSOCK_PENDING_RSTS`) so a
+            // racing rejection RST can never observe `!connect_req_sent` and
+            // then transmit/queue an RST after our REQUEST hits the wire.
+            let pending_rsts = VSOCK_PENDING_RSTS.lock();
             let aborted_before_tx = resolved.endpoint.transport_gen.load(Ordering::Acquire)
                 != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
                 || {
@@ -3044,6 +3059,8 @@ pub(super) fn sys_vsock_connect(
                 };
             if aborted_before_tx {
                 PreTxSendResult::Aborted
+            } else if pending_rsts.has_tuple_conflict(req_hdr.src_port, svm.cid, svm.port) {
+                PreTxSendResult::WouldBlock
             } else {
                 match transport.try_send_packet_with_rx_epoch(&req_hdr, &[]) {
                     Ok(Some(min_rx_epoch)) => {

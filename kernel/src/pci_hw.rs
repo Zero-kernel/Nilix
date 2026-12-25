@@ -3854,6 +3854,7 @@ static VIRTIO_VSOCK_HW: Mutex<Option<VirtioVsockPciState>> = Mutex::new(None);
 static VSOCK_RX_DELIVER_LOCK: Mutex<()> = Mutex::new(());
 static VSOCK_HW_ACTIVE: AtomicBool = AtomicBool::new(false);
 static VSOCK_TX_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static VSOCK_POISON_NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
 static VSOCK_RX_POLL_PENDING: AtomicBool = AtomicBool::new(false);
 static VSOCK_POLL_DIVIDER: AtomicU32 = AtomicU32::new(0);
 
@@ -4549,9 +4550,13 @@ impl drivers::virtio_vsock::VsockHostTransport for VirtioVsockPciTransport {
             }
             Err(newly_poisoned) => {
                 if newly_poisoned {
-                    // Propagate malformed TX completions outside the lock so
-                    // every sleeping host reader/writer wakes with ECONNRESET.
-                    kernel_core::syscall::vsock_sock::notify_host_transport_poisoned();
+                    // Defer poison propagation to process-context soft progress:
+                    // callers hold `VSOCK_TRANSPORT_TX_GATE.read()` (and RST
+                    // paths hold `VSOCK_PENDING_RSTS`), so synchronous
+                    // `notify_host_transport_poisoned()` would self-deadlock.
+                    VSOCK_POISON_NOTIFY_PENDING.store(true, Ordering::Release);
+                    VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
+                    kernel_core::request_soft_progress_from_irq();
                 }
                 Err(())
             }
@@ -4753,8 +4758,9 @@ fn drain_virtio_vsock_rx_process_context() {
                 }
             };
         if let Err(newly_poisoned) = unsafe { hw.reap_tx() } {
+            let deferred_poison = VSOCK_POISON_NOTIFY_PENDING.swap(false, Ordering::AcqRel);
             drop(guard);
-            if newly_poisoned {
+            if newly_poisoned || deferred_poison {
                 kernel_core::syscall::vsock_sock::notify_host_transport_reset_with(None, || {
                     if let Some(hw) = VIRTIO_VSOCK_HW.lock().as_mut() {
                         hw.controls.clear();
