@@ -380,6 +380,19 @@ impl FuseFs {
             .map_err(map_fuse_errno)
     }
 
+    fn call_daemon_as(
+        &self,
+        opcode: u32,
+        nodeid: u64,
+        (uid, gid, pid): (u32, u32, u32),
+        payload: &[u8],
+    ) -> Result<Vec<u8>, FsError> {
+        self.check_caller_access(uid)?;
+        self.channel
+            .call(opcode, nodeid, uid, gid, pid, payload)
+            .map_err(map_fuse_errno)
+    }
+
     fn call_daemon_with_creds(
         &self,
         opcode: u32,
@@ -985,6 +998,10 @@ struct FuseDirReadCache {
     /// different caller sharing the open directory description cannot bypass
     /// daemon-side credential checks via cached entries.
     cached_caller: Option<(u32, u32, u32)>,
+    /// Monotonic invalidation generation bumped on every `reset` / rewind so an
+    /// in-flight `FUSE_READDIR` reply that raced with `on_dir_seek()` or an
+    /// unrelated `readdir(0)` never repopulates stale cache/EOF/cycle state.
+    generation: u64,
     /// Last batch's trailing `next_offset`; only sequential continuations
     /// (`start_offset == expected_next_offset` for the same caller) preserve
     /// Brent cycle state so out-of-sequence retries after failed copyout
@@ -1007,6 +1024,7 @@ impl FuseDirReadCache {
             cursor: 0,
             eof_offset: None,
             cached_caller: None,
+            generation: 0,
             expected_next_offset: None,
             cycle_tortoise: None,
             cycle_power: 1,
@@ -1016,6 +1034,7 @@ impl FuseDirReadCache {
     }
 
     fn reset_entries_preserve_cycle_error(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.entries.clear();
         self.cursor = 0;
         self.eof_offset = None;
@@ -1194,16 +1213,24 @@ const FUSE_READDIR_BATCH_BYTES: usize = 4096;
 /// ~`bytes / 4096` `FUSE_READDIR` requests, and a single `FUSE_RELEASEDIR`.
 struct FuseOpenDirInode {
     inode: Arc<FuseInode>,
-    open_state: FuseOpenFileState,
+    open_state: Mutex<Option<FuseOpenFileState>>,
     dir_cache: Mutex<FuseDirReadCache>,
 }
 
 impl FuseOpenDirInode {
+    #[inline]
+    fn fh(&self) -> u64 {
+        self.open_state
+            .lock()
+            .as_ref()
+            .map(FuseOpenFileState::fh)
+            .unwrap_or(0)
+    }
+
     fn readdir_cached(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         let fs = self.inode.fs.upgrade().ok_or(FsError::Io)?;
-        // Enforce FUSE `allow_other` / owner access checks before serving any
-        // cached directory entries so a different UID sharing this fd cannot
-        // bypass access control.
+        // Capture caller credentials once and thread that exact tuple through
+        // access checks, `FUSE_READDIR` RPC headers, and cache publication.
         let caller = current_caller_ids();
         fs.check_caller_access(caller.0)?;
         if fs.channel.is_aborted() {
@@ -1211,36 +1238,44 @@ impl FuseOpenDirInode {
             return Err(FsError::Io);
         }
 
-        if offset == 0 {
-            self.dir_cache.lock().reset_entries_preserve_cycle_error();
-        } else if let Some(hit) = self.dir_cache.lock().lookup(offset, caller) {
-            return hit;
-        }
+        let start_gen = {
+            let mut cache = self.dir_cache.lock();
+            if offset == 0 {
+                cache.reset_entries_preserve_cycle_error();
+            } else if let Some(hit) = cache.lookup(offset, caller) {
+                return hit;
+            }
+            cache.generation
+        };
 
         let mut req = [0u8; 40];
-        req[0..8].copy_from_slice(&self.open_state.fh().to_le_bytes());
+        req[0..8].copy_from_slice(&self.fh().to_le_bytes());
         req[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
         req[16..20].copy_from_slice(&(FUSE_READDIR_BATCH_BYTES as u32).to_le_bytes());
-        let reply = fs.call_daemon(FUSE_READDIR, self.inode.nodeid, &req)?;
+        let reply = fs.call_daemon_as(FUSE_READDIR, self.inode.nodeid, caller, &req)?;
         if reply.len() > FUSE_READDIR_BATCH_BYTES {
             return Err(FsError::Io);
         }
         if reply.is_empty() {
             let mut cache = self.dir_cache.lock();
-            cache.reset_entries_preserve_cycle_error();
-            if offset != 0 {
-                cache.eof_offset = Some(offset);
-                cache.cached_caller = Some(caller);
+            if cache.generation == start_gen {
+                cache.reset_entries_preserve_cycle_error();
+                if offset != 0 {
+                    cache.eof_offset = Some(offset);
+                    cache.cached_caller = Some(caller);
+                }
             }
             return Ok(None);
         }
         let batch = parse_fuse_dirent_batch(offset, &reply)?;
         if batch.is_empty() {
             let mut cache = self.dir_cache.lock();
-            cache.reset_entries_preserve_cycle_error();
-            if offset != 0 {
-                cache.eof_offset = Some(offset);
-                cache.cached_caller = Some(caller);
+            if cache.generation == start_gen {
+                cache.reset_entries_preserve_cycle_error();
+                if offset != 0 {
+                    cache.eof_offset = Some(offset);
+                    cache.cached_caller = Some(caller);
+                }
             }
             return Ok(None);
         }
@@ -1250,11 +1285,13 @@ impl FuseOpenDirInode {
         let first_name = try_dirent_name(&batch[0].name)?;
         {
             let mut cache = self.dir_cache.lock();
-            cache.check_and_advance_cycle(offset, caller, &batch)?;
-            cache.entries = batch;
-            cache.cursor = 1;
-            cache.eof_offset = None;
-            cache.cached_caller = Some(caller);
+            if cache.generation == start_gen {
+                cache.check_and_advance_cycle(offset, caller, &batch)?;
+                cache.entries = batch;
+                cache.cursor = 1;
+                cache.eof_offset = None;
+                cache.cached_caller = Some(caller);
+            }
         }
         Ok(Some((
             first_next,
@@ -1329,7 +1366,7 @@ impl Inode for FuseOpenDirInode {
     }
 
     fn flush_buffered(&self) -> Result<(), FsError> {
-        self.inode.fsync_with_fh(self.open_state.fh())
+        self.inode.fsync_with_fh(self.fh())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1590,34 +1627,45 @@ impl Inode for FuseInode {
         let wire_flags = flags.0 & !(OpenFlags::O_TRUNC | OpenFlags::O_CREAT | OpenFlags::O_EXCL);
         let mut open_in = [0u8; 8];
         open_in[0..4].copy_from_slice(&wire_flags.to_le_bytes());
-        let opcode = if is_dir { FUSE_OPENDIR } else { FUSE_OPEN };
+        if is_dir {
+            // Pre-allocate the directory wrapper BEFORE issuing `FUSE_OPENDIR`
+            // so OOM can never occur after the daemon has granted a live handle
+            // (avoiding any lossy post-OOM `FUSE_RELEASEDIR` enqueue path).
+            let open_dir = Arc::try_new(FuseOpenDirInode {
+                inode: self,
+                open_state: Mutex::new(None),
+                dir_cache: Mutex::new(FuseDirReadCache::new()),
+            })
+            .map_err(|_| FsError::NoMem)?;
 
-        let fh = match fs.call_daemon(opcode, self.nodeid, &open_in) {
+            let fh = match fs.call_daemon(FUSE_OPENDIR, open_dir.inode.nodeid, &open_in) {
+                Ok(reply) if reply.len() >= 8 => {
+                    u64::from_le_bytes(reply[0..8].try_into().unwrap())
+                }
+                Ok(_) | Err(FsError::NotSupported) => 0,
+                Err(e) => return Err(e),
+            };
+
+            let open_state = FuseOpenFileState::new(
+                Arc::downgrade(&fs.channel),
+                open_dir.inode.nodeid,
+                fh,
+                flags.0,
+                true,
+            );
+            *open_dir.open_state.lock() = Some(open_state);
+            let inode: Arc<dyn Inode> = open_dir;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+
+        let fh = match fs.call_daemon(FUSE_OPEN, self.nodeid, &open_in) {
             Ok(reply) if reply.len() >= 8 => u64::from_le_bytes(reply[0..8].try_into().unwrap()),
             Ok(_) | Err(FsError::NotSupported) => 0,
             Err(e) => return Err(e),
         };
 
-        let open_state = FuseOpenFileState::new(
-            Arc::downgrade(&fs.channel),
-            self.nodeid,
-            fh,
-            flags.0,
-            is_dir,
-        );
-        if is_dir {
-            // Bind `open_state` (and its `FUSE_RELEASEDIR` drop guard) directly
-            // to `FuseOpenDirInode` so an `O_PATH` child or `/proc/self/fd` path
-            // walk retaining the inode can never issue `FUSE_READDIR` on an
-            // already-released or recycled directory handle.
-            let inode: Arc<dyn Inode> = Arc::try_new(FuseOpenDirInode {
-                inode: self,
-                open_state,
-                dir_cache: Mutex::new(FuseDirReadCache::new()),
-            })
-            .map_err(|_| FsError::NoMem)?;
-            return Ok(prepared.finalize(inode, flags, false));
-        }
+        let open_state =
+            FuseOpenFileState::new(Arc::downgrade(&fs.channel), self.nodeid, fh, flags.0, false);
         prepared.finalize_fuse_file(self, flags, true, open_state)
     }
 

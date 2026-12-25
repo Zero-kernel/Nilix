@@ -110,7 +110,17 @@ struct VirtioFsCore {
 impl VirtioFsCore {
     // lint-fallible-fn: BOUNDED(FUSE wire header + bounded request/response chunk <= 64 KiB)
     fn round_trip_fuse(&self, opcode: u32, nodeid: u64, body: &[u8]) -> Result<Vec<u8>, FsError> {
-        let (uid, gid, pid) = caller_fuse_creds();
+        self.round_trip_fuse_as(opcode, nodeid, caller_fuse_creds(), body)
+    }
+
+    // lint-fallible-fn: BOUNDED(FUSE wire header + bounded request/response chunk <= 64 KiB)
+    fn round_trip_fuse_as(
+        &self,
+        opcode: u32,
+        nodeid: u64,
+        (uid, gid, pid): (u32, u32, u32),
+        body: &[u8],
+    ) -> Result<Vec<u8>, FsError> {
         let (unique, req_frame) = {
             let mut sess = self.session.lock();
             sess.build_request(opcode, nodeid, uid, gid, pid, body)
@@ -320,12 +330,24 @@ impl VirtioFsCore {
         fh: u64,
         offset: usize,
     ) -> Result<Vec<CachedVirtioDirent>, FsError> {
+        self.fuse_readdir_batch_as(nodeid, fh, offset, caller_fuse_creds())
+    }
+
+    /// Issue one 4 KiB `FUSE_READDIR` at `offset` using the caller's exact
+    /// pre-captured `(uid, gid, pid)` tuple.
+    fn fuse_readdir_batch_as(
+        &self,
+        nodeid: u64,
+        fh: u64,
+        offset: usize,
+        creds: (u32, u32, u32),
+    ) -> Result<Vec<CachedVirtioDirent>, FsError> {
         const VIRTIOFS_READDIR_BATCH_BYTES: usize = 4096;
         let mut body = [0u8; 40];
         body[0..8].copy_from_slice(&fh.to_le_bytes());
         body[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
         body[16..20].copy_from_slice(&(VIRTIOFS_READDIR_BATCH_BYTES as u32).to_le_bytes());
-        let resp = self.round_trip_fuse(FUSE_READDIR, nodeid, &body)?;
+        let resp = self.round_trip_fuse_as(FUSE_READDIR, nodeid, creds, &body)?;
         if resp.len() > VIRTIOFS_READDIR_BATCH_BYTES {
             return Err(FsError::Io);
         }
@@ -352,6 +374,10 @@ struct VirtioFsDirReadCache {
     /// different caller sharing the open directory description cannot bypass
     /// daemon-side credential checks via cached entries.
     cached_caller: Option<(u32, u32, u32)>,
+    /// Monotonic invalidation generation bumped on every `reset` / rewind so an
+    /// in-flight `FUSE_READDIR` reply that raced with `on_dir_seek()` or an
+    /// unrelated `readdir(0)` never repopulates stale cache/EOF/cycle state.
+    generation: u64,
     /// Last batch's trailing `next_offset`; only sequential continuations
     /// (`start_offset == expected_next_offset` for the same caller) preserve
     /// Brent cycle state so out-of-sequence retries after failed copyout
@@ -374,6 +400,7 @@ impl VirtioFsDirReadCache {
             cursor: 0,
             eof_offset: None,
             cached_caller: None,
+            generation: 0,
             expected_next_offset: None,
             cycle_tortoise: None,
             cycle_power: 1,
@@ -383,6 +410,7 @@ impl VirtioFsDirReadCache {
     }
 
     fn reset_entries_preserve_cycle_error(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.entries.clear();
         self.cursor = 0;
         self.eof_offset = None;
@@ -1063,21 +1091,27 @@ impl Inode for VirtioFsOpenDirInode {
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         let caller = caller_fuse_creds();
-        if offset == 0 {
-            self.dir_cache.lock().reset_entries_preserve_cycle_error();
-        } else if let Some(hit) = self.dir_cache.lock().lookup(offset, caller) {
-            return hit;
-        }
-        let batch = self
-            .node
-            .core
-            .fuse_readdir_batch(self.node.nodeid, self.fh, offset)?;
+        let start_gen = {
+            let mut cache = self.dir_cache.lock();
+            if offset == 0 {
+                cache.reset_entries_preserve_cycle_error();
+            } else if let Some(hit) = cache.lookup(offset, caller) {
+                return hit;
+            }
+            cache.generation
+        };
+        let batch =
+            self.node
+                .core
+                .fuse_readdir_batch_as(self.node.nodeid, self.fh, offset, caller)?;
         if batch.is_empty() {
             let mut cache = self.dir_cache.lock();
-            cache.reset_entries_preserve_cycle_error();
-            if offset != 0 {
-                cache.eof_offset = Some(offset);
-                cache.cached_caller = Some(caller);
+            if cache.generation == start_gen {
+                cache.reset_entries_preserve_cycle_error();
+                if offset != 0 {
+                    cache.eof_offset = Some(offset);
+                    cache.cached_caller = Some(caller);
+                }
             }
             return Ok(None);
         }
@@ -1087,11 +1121,13 @@ impl Inode for VirtioFsOpenDirInode {
         let first_name = try_dirent_name(&batch[0].name)?;
         {
             let mut cache = self.dir_cache.lock();
-            cache.check_and_advance_cycle(offset, caller, &batch)?;
-            cache.entries = batch;
-            cache.cursor = 1;
-            cache.eof_offset = None;
-            cache.cached_caller = Some(caller);
+            if cache.generation == start_gen {
+                cache.check_and_advance_cycle(offset, caller, &batch)?;
+                cache.entries = batch;
+                cache.cursor = 1;
+                cache.eof_offset = None;
+                cache.cached_caller = Some(caller);
+            }
         }
         Ok(Some((
             first_next,
