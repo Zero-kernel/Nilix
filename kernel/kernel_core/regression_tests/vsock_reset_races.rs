@@ -449,7 +449,7 @@ fn inbound_accept_rejects_same_batch_stale_rw_and_deduplicates_queued_rst() {
     {
         let mut pending = VSOCK_PENDING_RSTS.lock();
         pending.enqueue_unreserved_locked(close_rst);
-        assert!(pending.has_queued_unsent_rst(listen_port, 2, peer_port));
+        assert!(pending.has_tuple_conflict(listen_port, 2, peer_port));
     }
     let rst_res = accepted.state.lock().pending_rst_reservation.take();
     send_host_rst_reserved_hdr(&close_rst, rst_res);
@@ -457,32 +457,25 @@ fn inbound_accept_rejects_same_batch_stale_rw_and_deduplicates_queued_rst() {
     assert!(
         !VSOCK_PENDING_RSTS
             .lock()
-            .has_queued_unsent_rst(listen_port, 2, peer_port),
+            .has_tuple_conflict(listen_port, 2, peer_port),
         "successful reserved close RST must remove any pre-queued duplicate from VSOCK_PENDING_RSTS"
     );
 
-    // While a previous RST is actively `draining`, `has_queued_unsent_rst` must
-    // be false (even though `has_tuple_conflict` is true) AND enqueuing a new
-    // rejection RST under TX backpressure must append an unsent copy behind the
-    // draining head so finishing the drain leaves the new rejection intact.
+    // Inline fallback entries must be drained ahead of heap-backed entries so
+    // scarce static fallback slots are never starved by sustained arrivals.
     {
         let mut pending = VSOCK_PENDING_RSTS.lock();
-        pending.enqueue_unreserved_locked(close_rst);
-        pending.draining = Some(close_rst);
+        pending.inline_unreserved[0] = Some(close_rst);
         assert!(pending.has_tuple_conflict(listen_port, 2, peer_port));
-        assert!(!pending.has_queued_unsent_rst(listen_port, 2, peer_port));
-        pending.enqueue_unreserved_locked(close_rst);
-        assert!(
-            pending.has_queued_unsent_rst(listen_port, 2, peer_port),
-            "re-enqueuing RST while identical head is draining must keep an unsent copy"
-        );
-        // Simulate drain completion removing index 0: the newly queued copy must survive.
-        let _ = pending.entries.remove_retaining_capacity(0);
-        pending.draining = None;
-        assert!(pending.has_queued_unsent_rst(listen_port, 2, peer_port));
-        let _ = pending.remove_queued_unsent_rst(&close_rst);
-        pending.release_if_idle();
     }
+    drain_pending_rsts(mock_tx.as_ref());
+    assert_eq!(mock_tx.rst_sent.load(Ordering::Acquire), 2);
+    assert!(
+        !VSOCK_PENDING_RSTS
+            .lock()
+            .has_tuple_conflict(listen_port, 2, peer_port),
+        "drain_pending_rsts must transmit and clear inline fallback entries"
+    );
 
     release_pinned_host_conn(&accepted);
     VSOCK_LISTENERS
