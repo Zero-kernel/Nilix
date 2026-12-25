@@ -2137,7 +2137,7 @@ fn vfs_readdir_legacy_fast_callback(
             let Some(file_handle) = handle.as_any().downcast_ref::<FileHandle>() else {
                 return Some(Err(SyscallError::ENOTDIR));
             };
-            if !file_handle.inode.supports_dirent64_batch() || !lsm::is_permissive_noop() {
+            if !file_handle.inode.supports_dirent64_leaf_fast() || !lsm::is_permissive_noop() {
                 return None;
             }
             if !file_handle.flags().allows_readdir() {
