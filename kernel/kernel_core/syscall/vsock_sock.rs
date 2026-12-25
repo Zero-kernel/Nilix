@@ -1266,16 +1266,20 @@ fn send_host_rst(src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32, expec
         if VSOCK_TRANSPORT_GEN.load(Ordering::Acquire) != expected_gen {
             return;
         }
-        // If a live host connection currently owns this tuple (or already holds
-        // a pinned teardown), never emit an unpinned rejection RST that could
-        // reset that connection.
+        // If a current-generation host connection currently owns this tuple
+        // (or already holds a pinned teardown), never emit an unpinned
+        // rejection RST that could reset that connection. Pre-reset pinned
+        // endpoints (`transport_gen != expected_gen`) have stale reservations
+        // and must not suppress post-reset rejection RSTs.
         let tuple_live = conns.iter().any(|(lp, pc, pp, w)| {
             *lp == src_port
                 && *pc == peer_cid_u32
                 && *pp == dst_port
                 && w.upgrade().is_some_and(|e| {
-                    let st = e.state.lock();
-                    st.remote_transport || st.connect_tx_in_flight
+                    e.transport_gen.load(Ordering::Acquire) == expected_gen && {
+                        let st = e.state.lock();
+                        st.remote_transport || st.connect_tx_in_flight
+                    }
                 })
         });
         if tuple_live {
@@ -3422,6 +3426,11 @@ pub(super) fn sys_vsock_connect(
         );
         connecting.state = VsockConnState::Connecting;
         st.conn = Some(connecting);
+        st.connect_attempt_gen = st.connect_attempt_gen.wrapping_add(1).max(1);
+        resolved
+            .endpoint
+            .connect_attempt_gen_atomic
+            .store(st.connect_attempt_gen, Ordering::Release);
         (st.local_port, auto_bound, live_local_cid)
     };
 
@@ -3571,11 +3580,6 @@ pub(super) fn sys_vsock_connect(
                 st.peer_shut_wr = false;
                 st.peer_shut_rd = false;
                 st.peer_closed = false;
-                st.connect_attempt_gen = st.connect_attempt_gen.wrapping_add(1).max(1);
-                resolved
-                    .endpoint
-                    .connect_attempt_gen_atomic
-                    .store(st.connect_attempt_gen, Ordering::Release);
                 resolved
                     .endpoint
                     .pending_control

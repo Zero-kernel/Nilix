@@ -4128,27 +4128,66 @@ impl VirtioVsockPciState {
         });
     }
 
+    fn clear_all_controls(&mut self, src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32) {
+        self.controls.retain(|c| {
+            !(c.src_cid == src_cid
+                && c.dst_cid == dst_cid
+                && c.src_port == src_port
+                && c.dst_port == dst_port)
+        });
+    }
+
+    fn has_queued_rst(&self, src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32) -> bool {
+        self.controls.iter().any(|c| {
+            c.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST
+                && c.src_cid == src_cid
+                && c.dst_cid == dst_cid
+                && c.src_port == src_port
+                && c.dst_port == dst_port
+        })
+    }
+
+    /// Snapshot the exact hardware RX descriptor sequence watermark: every RX
+    /// descriptor already drained OR already completed-but-undrained in the RX
+    /// used ring has sequence `< watermark`, while any host reply produced
+    /// after our next TX doorbell gets `>= watermark`.
+    unsafe fn current_rx_watermark(&self) -> u64 {
+        if self.poisoned {
+            self.rx_completed_seq
+        } else {
+            let used = self.rx_ring_va.add(2048) as *mut VringUsed;
+            let pending_used =
+                ptr::read_volatile(&(*used).idx).wrapping_sub(self.rx_last_used_idx) as u64;
+            self.rx_completed_seq.saturating_add(pending_used)
+        }
+    }
+
     /// Success means accepted into the queue. A full ring is transient.
+    /// Returns `(accepted, rx_watermark_at_post, evicted_control)`.
     unsafe fn send_tx_packet(
         &mut self,
         hdr: &drivers::virtio_vsock::VirtioVsockHdr,
         payload: &[u8],
-    ) -> Result<(bool, Option<drivers::virtio_vsock::VirtioVsockHdr>), bool> {
+    ) -> Result<(bool, u64, Option<drivers::virtio_vsock::VirtioVsockHdr>), bool> {
         if self.reset_tx_blocked {
-            return Ok((false, None));
+            return Ok((false, 0, None));
         }
         let total = 44usize.checked_add(payload.len()).ok_or(false)?;
         if total > VSOCK_PKT_BUF_BYTES {
             return Err(false);
         }
         self.reap_tx()?;
-        if matches!(
-            hdr.op,
-            drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST
-                | drivers::virtio_vsock::VIRTIO_VSOCK_OP_RESPONSE
-        ) {
-            // A fresh connection handshake supersedes any stale queued
-            // SHUTDOWN/CREDIT controls from an earlier connection on this tuple.
+        if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_RESPONSE {
+            // Peer already initiated a fresh REQUEST on this tuple, so any
+            // older queued RST/SHUTDOWN/CREDIT for this tuple is obsolete and
+            // must be purged so it cannot abort the replacement connection.
+            self.clear_all_controls(hdr.src_cid, hdr.dst_cid, hdr.src_port, hdr.dst_port);
+        } else if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST {
+            // Do not bypass an older queued RST for the same tuple; wait for
+            // `reap_tx()` to post that RST onto the TX ring first.
+            if self.has_queued_rst(hdr.src_cid, hdr.dst_cid, hdr.src_port, hdr.dst_port) {
+                return Ok((false, 0, None));
+            }
             self.clear_non_rst_controls(hdr.src_cid, hdr.dst_cid, hdr.src_port, hdr.dst_port);
         }
         // Reserve two heads for control packets even under data pressure.
@@ -4158,12 +4197,17 @@ impl VirtioVsockPciState {
             // Do not queue outgoing connect attempts past their caller's
             // lifetime. Their admission failure can be retried by userspace.
             if payload.is_empty() && hdr.op != drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST {
-                return Ok(self.enqueue_control(*hdr));
+                let (accepted, evicted) = self.enqueue_control(*hdr);
+                let watermark = self.current_rx_watermark();
+                return Ok((accepted, watermark, evicted));
             }
-            return Ok((false, None));
+            return Ok((false, 0, None));
         };
+        // Sample the hardware RX watermark immediately before posting the TX
+        // descriptor & doorbell so no earlier reap/claim delay can widen it.
+        let watermark = self.current_rx_watermark();
         self.post_tx(index, hdr, payload);
-        Ok((true, None))
+        Ok((true, watermark, None))
     }
 
     unsafe fn post_tx(
@@ -4405,30 +4449,17 @@ impl drivers::virtio_vsock::VsockHostTransport for VirtioVsockPciTransport {
         hdr: &drivers::virtio_vsock::VirtioVsockHdr,
         payload: &[u8],
     ) -> Result<Option<u64>, ()> {
-        let (rx_watermark, res) = {
+        let res = {
             let mut guard = VIRTIO_VSOCK_HW.lock();
             let Some(hw) = guard.as_mut() else {
                 return Err(());
             };
-            // Snapshot the exact hardware RX descriptor watermark BEFORE
-            // posting the outgoing packet to the TX ring: every RX descriptor
-            // already drained OR already completed-but-undrained in the RX
-            // used ring gets a sequence `< min_rx_seq`, while any host reply
-            // produced after our TX doorbell gets `>= min_rx_seq`.
-            let min_rx_seq = if hw.poisoned {
-                hw.rx_completed_seq
-            } else {
-                let used = unsafe { hw.rx_ring_va.add(2048) as *mut VringUsed };
-                let pending_used = unsafe { ptr::read_volatile(&(*used).idx) }
-                    .wrapping_sub(hw.rx_last_used_idx) as u64;
-                hw.rx_completed_seq.saturating_add(pending_used)
-            };
             let sent = unsafe { hw.send_tx_packet(hdr, payload) };
             hw.publish_writable();
-            (min_rx_seq, sent)
+            sent
         };
         match res {
-            Ok((accepted, evicted)) => {
+            Ok((accepted, rx_watermark, evicted)) => {
                 if let Some(evicted_hdr) = evicted {
                     kernel_core::syscall::vsock_sock::requeue_evicted_control(&evicted_hdr);
                 }
@@ -4567,22 +4598,81 @@ fn drain_virtio_vsock_rx_process_context() {
         // A single free head or a preallocated FIFO position is enough to
         // drain pending RSTs or retryable controls, even while data blocks.
         let control_ready = hw.tx.can_claim(0) || hw.controls.len() < VSOCK_CONTROL_CAP;
-        let (packets, preserved, preserved_len, dropped, dropped_len) = if let Some(cid) = reset_cid
-        {
-            let cid_changed = cid >= 3 && cid != drivers::virtio_vsock::local_cid();
-            let (p, p_len, d, d_len) = unsafe { hw.drain_rx_packets_on_reset(cid, cid_changed) };
-            (Vec::new(), p, p_len, d, d_len)
-        } else {
-            (
-                unsafe { hw.drain_rx_packets() },
-                [None; VSOCK_RX_SLOTS],
-                0,
-                [None; VSOCK_RX_SLOTS],
-                0,
-            )
-        };
+        let (effective_reset_cid, packets, preserved, preserved_len, dropped, dropped_len) =
+            if let Some(cid) = reset_cid {
+                let cid_changed = cid >= 3 && cid != drivers::virtio_vsock::local_cid();
+                let (p, p_len, d, d_len) =
+                    unsafe { hw.drain_rx_packets_on_reset(cid, cid_changed) };
+                (Some(cid), Vec::new(), p, p_len, d, d_len)
+            } else {
+                let drained = unsafe { hw.drain_rx_packets() };
+                // Re-check the event queue AFTER draining RX: if a CID-changing
+                // (or same-CID) transport reset arrived between the initial
+                // event check and `drain_rx_packets()`, reclassify this batch
+                // as a reset batch so a new-CID REQUEST is preserved rather
+                // than silently discarded under the obsolete CID.
+                if let Some(late_cid) = unsafe { hw.drain_event_queue() } {
+                    hw.reset_tx_blocked = true;
+                    hw.controls.clear();
+                    let cid_changed =
+                        late_cid >= 3 && late_cid != drivers::virtio_vsock::local_cid();
+                    let mut p = [None; VSOCK_RX_SLOTS];
+                    let mut p_len = 0usize;
+                    let mut d = [None; VSOCK_RX_SLOTS];
+                    let mut d_len = 0usize;
+                    for (hdr, payload, pkt_seq) in drained {
+                        if hdr.dst_cid == late_cid
+                            && hdr.sock_type == drivers::virtio_vsock::VIRTIO_VSOCK_TYPE_STREAM
+                        {
+                            if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST
+                                && hdr.len == 0
+                                && payload.is_empty()
+                            {
+                                if cid_changed && p_len < VSOCK_RX_SLOTS {
+                                    p[p_len] = Some((hdr, pkt_seq));
+                                    p_len += 1;
+                                } else if !cid_changed && d_len < VSOCK_RX_SLOTS {
+                                    d[d_len] = Some(hdr);
+                                    d_len += 1;
+                                }
+                            } else if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST {
+                                for slot in p.iter_mut().take(p_len) {
+                                    if let Some((h, _)) = *slot {
+                                        if h.src_cid == hdr.src_cid
+                                            && h.src_port == hdr.src_port
+                                            && h.dst_port == hdr.dst_port
+                                        {
+                                            *slot = None;
+                                        }
+                                    }
+                                }
+                                for slot in d.iter_mut().take(d_len) {
+                                    if let Some(h) = *slot {
+                                        if h.src_cid == hdr.src_cid
+                                            && h.src_port == hdr.src_port
+                                            && h.dst_port == hdr.dst_port
+                                        {
+                                            *slot = None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (Some(late_cid), Vec::new(), p, p_len, d, d_len)
+                } else {
+                    (
+                        None,
+                        drained,
+                        [None; VSOCK_RX_SLOTS],
+                        0,
+                        [None; VSOCK_RX_SLOTS],
+                        0,
+                    )
+                }
+            };
         (
-            reset_cid,
+            effective_reset_cid,
             packets,
             preserved,
             preserved_len,
