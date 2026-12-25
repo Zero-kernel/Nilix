@@ -1156,11 +1156,16 @@ def _configure_pam_common(rootfs: Path) -> None:
                 re.sub(r"=end\b", f"={total_primary - idx}", line)
                 for idx, line in enumerate(primary_rules)
             ]
-        else:
-            # Mirror pam-auth-update: when no Primary module is configured for a
-            # stack (e.g. `session`), jump past `requisite pam_deny.so` to
-            # `required pam_permit.so` so Additional session modules run cleanly.
+        elif stack == "session":
+            # Mirror pam-auth-update: when no Primary module is configured for
+            # `session` / `session-noninteractive`, jump past
+            # `requisite pam_deny.so` to `required pam_permit.so` so Additional
+            # session modules run cleanly.
             rendered_primary = [f"{stack}\t[default=1]\t\t\tpam_permit.so"]
+        else:
+            # Fail closed for auth/account/password stacks: fall directly into
+            # `requisite pam_deny.so` if no Primary module is available.
+            rendered_primary = []
 
         rendered_additional = additional_mid + additional_final
 

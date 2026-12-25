@@ -1373,6 +1373,18 @@ hostname = "pinned-host"
                 "# custom\n",
             )
 
+            # If auth has no available Primary module, common-auth must fail
+            # closed (no [default=1] pam_permit.so jump ahead of pam_deny.so).
+            (rootfs / "etc/pam.d/common-auth").unlink()
+            sec_dir = rootfs / "usr/lib/x86_64-linux-gnu/security"
+            sec_dir.mkdir(parents=True)
+            (sec_dir / "pam_deny.so").write_bytes(b"")
+            (sec_dir / "pam_permit.so").write_bytes(b"")
+            build_glibc_image._configure_pam_common(rootfs)
+            closed_auth = (rootfs / "etc/pam.d/common-auth").read_text(encoding="utf-8")
+            self.assertNotIn("[default=1]", closed_auth)
+            self.assertIn("auth\trequisite\t\t\tpam_deny.so", closed_auth)
+
 
 if __name__ == "__main__":
     unittest.main()
