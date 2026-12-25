@@ -100,6 +100,15 @@ pub struct VsockSocketState {
     /// cloned `Arc<VsockEndpoint>` fail closed with `EBADF` instead of
     /// publishing a ghost listener or stale registration (`#449`).
     pub closed: bool,
+    /// True while `sys_vsock_connect` is transmitting the initial host
+    /// `REQUEST` frame outside `state` lock. Final close and handshake timeout
+    /// defer `VSOCK_HOST_CONNS`/`VSOCK_BOUND_PORTS` unregistration and `RST`
+    /// emission to the connecting thread while true so the tuple cannot be
+    /// reused before the compensating `RST` is sent.
+    pub connect_tx_in_flight: bool,
+    /// Set by final close or timeout expiry while `connect_tx_in_flight` is true
+    /// so `sys_vsock_connect` tears down the tuple and emits `RST` after TX.
+    pub connect_tx_deferred_teardown: bool,
     pub backlog: usize,
     /// In-flight host handshakes that have reserved a backlog slot before `RESPONSE` completes.
     pub reserved_backlog: usize,
@@ -144,6 +153,8 @@ impl VsockSocketState {
             bound: false,
             listening: false,
             closed: false,
+            connect_tx_in_flight: false,
+            connect_tx_deferred_teardown: false,
             backlog: 0,
             reserved_backlog: 0,
             conn: None,
@@ -553,7 +564,7 @@ fn expire_endpoint_if_overdue(
     force_now: bool,
     clear_so_error: bool,
 ) -> ExpireOutcome {
-    let rst_tuple = {
+    let (rst_tuple, defer_teardown) = {
         let mut st = endpoint.state.lock();
         let Some(conn) = st.conn.as_ref() else {
             let err = if clear_so_error {
@@ -584,7 +595,6 @@ fn expire_endpoint_if_overdue(
             return ExpireOutcome::StillPending;
         }
         st.connect_deadline_ns = None;
-        st.remote_transport = false;
         st.peer_shut_rd = true;
         st.peer_shut_wr = true;
         st.peer_closed = true;
@@ -598,21 +608,32 @@ fn expire_endpoint_if_overdue(
         if let Some(conn) = st.conn.as_mut() {
             conn.state = VsockConnState::Closed;
         }
+        let defer = st.connect_tx_in_flight;
+        if defer {
+            st.connect_tx_deferred_teardown = true;
+        } else {
+            st.remote_transport = false;
+        }
         (
-            st.local_cid as u64,
-            st.peer_cid as u64,
-            st.local_port,
-            st.peer_port,
+            (
+                st.local_cid as u64,
+                st.peer_cid as u64,
+                st.local_port,
+                st.peer_port,
+            ),
+            defer,
         )
     };
     dec_vsock_connecting_count();
     unregister_pending_connect(endpoint.id);
-    let ep_ptr = endpoint as *const VsockEndpoint;
-    VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
-        w.upgrade()
-            .is_some_and(|e| !core::ptr::eq(Arc::as_ptr(&e), ep_ptr))
-    });
-    send_host_rst(rst_tuple.0, rst_tuple.1, rst_tuple.2, rst_tuple.3);
+    if !defer_teardown {
+        let ep_ptr = endpoint as *const VsockEndpoint;
+        VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
+            w.upgrade()
+                .is_some_and(|e| !core::ptr::eq(Arc::as_ptr(&e), ep_ptr))
+        });
+        send_host_rst(rst_tuple.0, rst_tuple.1, rst_tuple.2, rst_tuple.3);
+    }
     endpoint.notify_waiters();
     ExpireOutcome::Expired
 }
@@ -915,6 +936,8 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 bound: true,
                 listening: false,
                 closed: false,
+            connect_tx_in_flight: false,
+            connect_tx_deferred_teardown: false,
                 backlog: 0,
                 reserved_backlog: 0,
                 conn: Some(server_conn),
@@ -1275,13 +1298,17 @@ impl Drop for VsockSocketFile {
         // Final open FD handle closed: mark endpoint closed under `state`,
         // unregister any listener/bound port, signal peer EOF/RST, and close
         // our own wait queue so no blocked readers/accepters stall.
-        let (peer_strong, queued_accepts, remote_rst, was_pending_connect) = {
+        let (peer_strong, queued_accepts, remote_rst, was_pending_connect, defer_tuple_cleanup) = {
             let mut st = self.endpoint.state.lock();
             st.closed = true;
             st.bound = false;
             st.listening = false;
             let peer = st.peer.take().and_then(|w| w.upgrade());
-            let rst_hdr = if st.remote_transport {
+            let defer = st.connect_tx_in_flight;
+            let rst_hdr = if defer {
+                st.connect_tx_deferred_teardown = true;
+                None
+            } else if st.remote_transport {
                 st.remote_transport = false;
                 Some(VirtioVsockHdr {
                     src_cid: st.local_cid as u64,
@@ -1309,7 +1336,7 @@ impl Drop for VsockSocketFile {
                 &mut st.accept_queue,
                 AdmittedVec::new(HeapClass::SocketObject),
             );
-            (peer, queued, rst_hdr, was_pending)
+            (peer, queued, rst_hdr, was_pending, defer)
         };
         if was_pending_connect {
             unregister_pending_connect(self.endpoint.id);
@@ -1318,10 +1345,12 @@ impl Drop for VsockSocketFile {
             w.upgrade()
                 .is_some_and(|e| !Arc::ptr_eq(&e, &self.endpoint))
         });
-        VSOCK_BOUND_PORTS.lock().retain(|(_, _, _, w)| {
-            w.upgrade()
-                .is_some_and(|e| !Arc::ptr_eq(&e, &self.endpoint))
-        });
+        if !defer_tuple_cleanup {
+            VSOCK_BOUND_PORTS.lock().retain(|(_, _, _, w)| {
+                w.upgrade()
+                    .is_some_and(|e| !Arc::ptr_eq(&e, &self.endpoint))
+            });
+        }
         if let Some(rst) = remote_rst {
             VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
                 w.upgrade()
@@ -2063,6 +2092,8 @@ pub(super) fn sys_vsock_connect(
             st.peer_closed = false;
             st.so_error = 0;
             st.connect_deadline_ns = Some(deadline_ns);
+            st.connect_tx_in_flight = true;
+            st.connect_tx_deferred_teardown = false;
             // lint-fetch-add: allow (bounded by active connecting VSOCK sockets)
             VSOCK_CONNECTING_COUNT.fetch_add(1, Ordering::AcqRel);
             resolved
@@ -2086,23 +2117,44 @@ pub(super) fn sys_vsock_connect(
             (req_hdr, auto_bound, deadline_ns)
         };
         let epoch_before_send = resolved.endpoint.wait_q.wake_epoch();
-        if resolved.endpoint.state.lock().closed {
-            return Err(SyscallError::EBADF);
-        }
-        let sent = transport.try_send_packet(&req_hdr, &[]);
-        if sent != Ok(true) {
-            if auto_bound_port {
+        // Fast-path check before TX: if final close or timeout expiry already
+        // retired this handshake, release the deferred tuple without ever
+        // putting a stale `REQUEST` on the wire.
+        let pre_tx_abort: Option<SyscallError> = {
+            let mut st = resolved.endpoint.state.lock();
+            if st.closed || st.connect_tx_deferred_teardown {
+                st.connect_tx_in_flight = false;
+                st.connect_tx_deferred_teardown = false;
+                st.remote_transport = false;
+                if st.closed {
+                    Some(SyscallError::EBADF)
+                } else {
+                    Some(SyscallError::ETIMEDOUT)
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(err) = pre_tx_abort {
+            VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
+                w.upgrade()
+                    .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+            });
+            if err == SyscallError::EBADF || auto_bound_port {
                 VSOCK_BOUND_PORTS.lock().retain(|(_, _, _, w)| {
                     w.upgrade()
                         .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
                 });
             }
-            VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
-                w.upgrade()
-                    .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
-            });
-            let (was_pending, was_closed) = {
+            return Err(err);
+        }
+        let sent = transport.try_send_packet(&req_hdr, &[]);
+        if sent != Ok(true) {
+            let (was_pending, was_closed, was_expired) = {
                 let mut st = resolved.endpoint.state.lock();
+                st.connect_tx_in_flight = false;
+                let deferred = st.connect_tx_deferred_teardown;
+                st.connect_tx_deferred_teardown = false;
                 let pending = st.connect_deadline_ns.take().is_some();
                 if pending {
                     dec_vsock_connecting_count();
@@ -2114,13 +2166,26 @@ pub(super) fn sys_vsock_connect(
                     st.bound = false;
                     st.local_port = 0;
                 }
-                (pending, st.closed)
+                (pending, st.closed, deferred && !st.closed)
             };
             if was_pending {
                 unregister_pending_connect(resolved.endpoint.id);
             }
+            VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
+                w.upgrade()
+                    .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+            });
+            if was_closed || auto_bound_port {
+                VSOCK_BOUND_PORTS.lock().retain(|(_, _, _, w)| {
+                    w.upgrade()
+                        .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+                });
+            }
             if was_closed {
                 return Err(SyscallError::EBADF);
+            }
+            if was_expired {
+                return Err(SyscallError::ETIMEDOUT);
             }
             return Err(if sent.is_err() {
                 SyscallError::ENETUNREACH
@@ -2128,12 +2193,27 @@ pub(super) fn sys_vsock_connect(
                 SyscallError::EAGAIN
             });
         }
-        // If final close raced between registration and `REQUEST` TX, `Drop`
-        // already unregistered `VSOCK_HOST_CONNS` and may have emitted its
-        // `RST` before our `REQUEST` reached the host. Emit a follow-up `RST`
-        // on the same transport generation so the host never keeps an orphaned
-        // connection whose `RESPONSE` would be silently discarded.
-        if resolved.endpoint.state.lock().closed {
+        // Complete TX window: if final close or timeout expiry occurred while
+        // `REQUEST` was being transmitted, our tuple is STILL exclusively
+        // pinned in `VSOCK_HOST_CONNS`/`VSOCK_BOUND_PORTS`. Emit the single
+        // compensating `RST` BEFORE releasing the tuple so no replacement
+        // socket can reuse the same ports and receive our delayed `RST`.
+        let post_tx_abort: Option<SyscallError> = {
+            let mut st = resolved.endpoint.state.lock();
+            st.connect_tx_in_flight = false;
+            if st.closed || st.connect_tx_deferred_teardown {
+                st.connect_tx_deferred_teardown = false;
+                st.remote_transport = false;
+                if st.closed {
+                    Some(SyscallError::EBADF)
+                } else {
+                    Some(SyscallError::ETIMEDOUT)
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(err) = post_tx_abort {
             if resolved.endpoint.transport_gen.load(Ordering::Acquire)
                 == VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
             {
@@ -2153,7 +2233,17 @@ pub(super) fn sys_vsock_connect(
                     queue_pending_rst(rst);
                 }
             }
-            return Err(SyscallError::EBADF);
+            VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
+                w.upgrade()
+                    .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+            });
+            if err == SyscallError::EBADF || auto_bound_port {
+                VSOCK_BOUND_PORTS.lock().retain(|(_, _, _, w)| {
+                    w.upgrade()
+                        .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+                });
+            }
+            return Err(err);
         }
         if resolved.nonblock {
             return Err(SyscallError::EINPROGRESS);
@@ -2214,20 +2304,33 @@ pub(super) fn sys_vsock_connect(
                     epoch = resolved.endpoint.wait_q.wake_epoch();
                 }
                 net::WaitOutcome::TimedOut => {
+                    if resolved.endpoint.state.lock().closed {
+                        return Err(SyscallError::EBADF);
+                    }
                     return match expire_endpoint_if_overdue(&resolved.endpoint, true, true) {
                         ExpireOutcome::AlreadyConnected => Ok(0),
-                        ExpireOutcome::AlreadyClosed(err) => Err(if err == LINUX_ETIMEDOUT {
-                            SyscallError::ETIMEDOUT
-                        } else {
-                            SyscallError::ECONNREFUSED
-                        }),
+                        ExpireOutcome::AlreadyClosed(err) => {
+                            if resolved.endpoint.state.lock().closed {
+                                Err(SyscallError::EBADF)
+                            } else if err == LINUX_ETIMEDOUT {
+                                Err(SyscallError::ETIMEDOUT)
+                            } else {
+                                Err(SyscallError::ECONNREFUSED)
+                            }
+                        }
                         ExpireOutcome::Expired | ExpireOutcome::StillPending => {
                             Err(SyscallError::ETIMEDOUT)
                         }
                     };
                 }
                 net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
-                net::WaitOutcome::Closed => return Err(SyscallError::ECONNREFUSED),
+                net::WaitOutcome::Closed => {
+                    return Err(if resolved.endpoint.state.lock().closed {
+                        SyscallError::EBADF
+                    } else {
+                        SyscallError::ECONNREFUSED
+                    });
+                }
                 net::WaitOutcome::NoProcess => return Err(SyscallError::EINPROGRESS),
             }
         }
@@ -2370,6 +2473,8 @@ pub(super) fn sys_vsock_connect(
             bound: true,
             listening: false,
             closed: false,
+            connect_tx_in_flight: false,
+            connect_tx_deferred_teardown: false,
             backlog: 0,
             reserved_backlog: 0,
             conn: Some(server_conn),
@@ -2395,32 +2500,26 @@ pub(super) fn sys_vsock_connect(
     };
     let server_weak = Arc::downgrade(&server_ep);
 
-    // Install connected client state BEFORE publishing `server_ep` to the listener's
-    // accept queue so an immediate accept + write from the server never loses data.
-    let client_closed = {
-        let mut st = resolved.endpoint.state.lock();
-        if st.closed {
-            true
-        } else {
-            st.peer_cid = svm.cid;
-            st.peer_port = svm.port;
-            st.conn = Some(client_conn);
-            st.remote_transport = false;
-            st.peer = Some(server_weak);
-            st.peer_shut_wr = false;
-            st.peer_shut_rd = false;
-            st.peer_closed = false;
-            false
-        }
-    };
-    if client_closed {
+    // Atomically lock client and listener in canonical `endpoint.id` order so
+    // final close cannot slip between verifying `!client.closed` and publishing
+    // `server_ep` into `listener.accept_queue`.
+    if Arc::ptr_eq(&resolved.endpoint, &listener) {
         rollback_local_connect(&resolved.endpoint, auto_bound_port);
-        return Err(SyscallError::EBADF);
+        return Err(SyscallError::EINVAL);
     }
-
-    let queue_res: Result<(), SyscallError> = {
-        let mut lst = listener.state.lock();
-        if !lst.listening
+    let publish_res: Result<(), SyscallError> = {
+        let (mut st, mut lst) = if resolved.endpoint.id < listener.id {
+            let st = resolved.endpoint.state.lock();
+            let lst = listener.state.lock();
+            (st, lst)
+        } else {
+            let lst = listener.state.lock();
+            let st = resolved.endpoint.state.lock();
+            (st, lst)
+        };
+        if st.closed {
+            Err(SyscallError::EBADF)
+        } else if !lst.listening
             || lst.closed
             || lst.accept_queue.len().saturating_add(lst.reserved_backlog) >= lst.backlog.max(1)
         {
@@ -2433,12 +2532,20 @@ pub(super) fn sys_vsock_connect(
             if lst.accept_queue.capacity() < lst.accept_queue.len() + needed {
                 Err(SyscallError::ENOMEM)
             } else {
+                st.peer_cid = svm.cid;
+                st.peer_port = svm.port;
+                st.conn = Some(client_conn);
+                st.remote_transport = false;
+                st.peer = Some(server_weak);
+                st.peer_shut_wr = false;
+                st.peer_shut_rd = false;
+                st.peer_closed = false;
                 assert!(lst.accept_queue.push_reserved(server_ep).is_ok());
                 Ok(())
             }
         }
     };
-    if let Err(err) = queue_res {
+    if let Err(err) = publish_res {
         rollback_local_connect(&resolved.endpoint, auto_bound_port);
         return Err(err);
     }
@@ -2548,7 +2655,13 @@ pub(super) fn sys_vsock_accept_for_proc(
         match resolved.endpoint.wait_q.wait_since(epoch, None) {
             net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => continue,
             net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
-            net::WaitOutcome::Closed => return Err(SyscallError::EINVAL),
+            net::WaitOutcome::Closed => {
+                return Err(if resolved.endpoint.state.lock().closed {
+                    SyscallError::EBADF
+                } else {
+                    SyscallError::EINVAL
+                });
+            }
             net::WaitOutcome::NoProcess => return Err(SyscallError::EAGAIN),
         }
     };
