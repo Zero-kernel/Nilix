@@ -16,6 +16,140 @@ use kernel_core::process::{mutable_file_status_bits, FILE_STATUS_MUTABLE};
 use kernel_core::{FileDescriptor, FileOps, PreparedFileDescriptor, SyscallError, VfsStat};
 use mm::{allocation_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 
+const DIR_CYCLE_RECENT_WINDOW: usize = 16;
+
+/// O(1)-space `Copy` Brent + recent-window cycle detector snapshot committed
+/// atomically alongside a directory descriptor's file offset after copyout
+/// succeeds.
+///
+/// Because `getdents`/`getdents64` advance a working stack copy and commit it
+/// only alongside `*shared_offset`, failed copyouts (`EFAULT`), small-buffer
+/// probes, and EOF responses never corrupt or reset cross-call cycle detection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DirReadCycleState {
+    expected_next_offset: Option<usize>,
+    tortoise: Option<usize>,
+    power: usize,
+    steps: usize,
+    recent: [usize; DIR_CYCLE_RECENT_WINDOW],
+    recent_len: u8,
+    recent_head: u8,
+}
+
+impl Default for DirReadCycleState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirReadCycleState {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            expected_next_offset: None,
+            tortoise: None,
+            power: 1,
+            steps: 0,
+            recent: [0; DIR_CYCLE_RECENT_WINDOW],
+            recent_len: 0,
+            recent_head: 0,
+        }
+    }
+
+    /// Advance a working copy for one `start_offset -> next_offset` transition
+    /// on an open directory description. Returns `false` if `next_offset` makes
+    /// no progress or closes a cycle.
+    #[inline]
+    pub(crate) fn step(&mut self, start_offset: usize, next_offset: usize) -> bool {
+        if next_offset == 0 || next_offset == start_offset {
+            return false;
+        }
+        if start_offset == 0 || self.expected_next_offset != Some(start_offset) {
+            self.tortoise = None;
+            self.power = 1;
+            self.steps = 0;
+            self.recent_len = 0;
+            self.recent_head = 0;
+        }
+        if self.tortoise == Some(start_offset)
+            || self.tortoise == Some(next_offset)
+            || self.recent[..self.recent_len as usize].contains(&next_offset)
+        {
+            return false;
+        }
+        if self.tortoise.is_none() || self.steps >= self.power {
+            self.tortoise = Some(start_offset);
+            self.power = self.power.saturating_mul(2).max(1);
+            self.steps = 0;
+        }
+        self.recent[self.recent_head as usize] = start_offset;
+        self.recent_head = ((self.recent_head as usize + 1) % DIR_CYCLE_RECENT_WINDOW) as u8;
+        if (self.recent_len as usize) < DIR_CYCLE_RECENT_WINDOW {
+            self.recent_len += 1;
+        }
+        self.steps = self.steps.saturating_add(1);
+        self.expected_next_offset = Some(next_offset);
+        true
+    }
+}
+
+/// Capture the current caller's `(host_fsuid, host_fsgid, pid)` tuple for
+/// credential-aware directory cache lookup, FUSE/VirtIO-FS RPC headers, and
+/// cycle tracking. Never maps unmapped user-namespace IDs to root or nobody;
+/// uses Linux `FUSE_INVALID_UID` / `FUSE_INVALID_GID` (`u32::MAX`).
+#[inline]
+pub(crate) fn current_dir_caller_ids() -> (u32, u32, u32) {
+    let Some(pid) = kernel_core::process::current_pid() else {
+        return (0, 0, 0);
+    };
+    if let Some((uid, gid)) = crate::context::active_operation_creds(pid) {
+        return (uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX), pid as u32);
+    }
+    let (uid, gid) = kernel_core::process::current_host_fsuid_fsgid_mapped()
+        .map(|(u, g)| (u.unwrap_or(u32::MAX), g.unwrap_or(u32::MAX)))
+        .unwrap_or((u32::MAX, u32::MAX));
+    (uid, gid, pid as u32)
+}
+
+/// O(1)-space Brent cycle detector for opaque (possibly non-monotonic)
+/// `Inode::readdir()` directory cookies.
+pub(crate) struct OpaqueCookieCycleDetector {
+    tortoise: Option<usize>,
+    power: usize,
+    steps: usize,
+}
+
+impl OpaqueCookieCycleDetector {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            tortoise: None,
+            power: 1,
+            steps: 0,
+        }
+    }
+
+    /// Validate a `(current_offset, next_offset)` step and advance Brent state.
+    /// Returns `false` if `next_offset` makes no progress (`0` or `== current_offset`)
+    /// or closes a cycle with a previously visited cookie.
+    #[inline]
+    pub(crate) fn step(&mut self, current_offset: usize, next_offset: usize) -> bool {
+        if next_offset == 0 || next_offset == current_offset {
+            return false;
+        }
+        if self.tortoise == Some(next_offset) {
+            return false;
+        }
+        if self.tortoise.is_none() || self.steps >= self.power {
+            self.tortoise = Some(current_offset);
+            self.power = self.power.saturating_mul(2).max(1);
+            self.steps = 0;
+        }
+        self.steps = self.steps.saturating_add(1);
+        true
+    }
+}
+
 pub struct DirectoryParent {
     pub inode: Arc<dyn Inode>,
     pub name: alloc::string::String,
@@ -208,9 +342,13 @@ pub trait FileSystem: Send + Sync {
         if parent.fs_id() != self.fs_id() || parent.ino() == inode.ino() {
             return Err(FsError::Invalid);
         }
-        let mut offset = 0;
-        while let Some((next, entry)) = parent.readdir(offset)? {
-            if next <= offset {
+        let scan_dir = parent.open_dir_scan(&parent)?;
+        let mut offset = 0usize;
+        let mut cycle = OpaqueCookieCycleDetector::new();
+        let blocking = self.is_userspace_blocking();
+        let mut scanned = 0usize;
+        while let Some((next, entry)) = scan_dir.readdir(offset)? {
+            if !cycle.step(offset, next) {
                 return Err(FsError::Io);
             }
             offset = next;
@@ -220,6 +358,15 @@ pub trait FileSystem: Send + Sync {
                     name: entry.name,
                     attached: true,
                 }));
+            }
+            scanned = scanned.wrapping_add(1);
+            if blocking && (scanned & 63) == 0 {
+                if kernel_core::current_pid()
+                    .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+                {
+                    return Err(FsError::Interrupted);
+                }
+                kernel_core::reschedule_if_needed();
             }
         }
         Err(FsError::NotFound)
@@ -663,6 +810,62 @@ pub trait Inode: Send + Sync {
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         let _ = offset;
         Err(FsError::NotDir)
+    }
+
+    /// For per-open inode wrappers (e.g. FUSE / VirtIO-FS open directory
+    /// handles) that own a daemon handle and readdir cache, return the
+    /// underlying persistent inode so `fchdir()` / `fchroot()` / `openat()` /
+    /// `/proc/self/fd` path references never retain the open-description handle
+    /// or cache past closing the last directory descriptor.
+    fn persistent_inode(&self) -> Option<Arc<dyn Inode>> {
+        None
+    }
+
+    /// True if this open directory inode retains a per-open readdir cache that
+    /// must be invalidated on `lseek` / `rewinddir` / `seekdir`.
+    fn has_dir_read_cache(&self) -> bool {
+        false
+    }
+
+    /// Notify an open directory inode that its descriptor offset was sought
+    /// (`lseek` / `rewinddir` / `seekdir`), allowing per-open directory read
+    /// caches (e.g. FUSE / VirtIO-FS) to discard stale cached entries and reset
+    /// committed cross-call cycle state.
+    fn on_dir_seek(&self) {}
+
+    /// Read one directory entry using an already-captured caller credential
+    /// tuple `(uid, gid, pid)` so `getdents`/`getdents64` cycle tracking,
+    /// per-open cache lookups, and FUSE/VirtIO-FS RPCs observe identical
+    /// caller identity.
+    fn readdir_for_caller(
+        &self,
+        offset: usize,
+        _caller: (u32, u32, u32),
+    ) -> Result<Option<(usize, DirEntry)>, FsError> {
+        self.readdir(offset)
+    }
+
+    /// Snapshot the committed cross-call directory cycle detector state for
+    /// open directory handles with opaque backend cookies (`FUSE` / `VirtIO-FS`).
+    fn snapshot_dir_cycle(&self) -> Option<DirReadCycleState> {
+        None
+    }
+
+    /// Commit an updated directory cycle detector state atomically alongside
+    /// the descriptor's file offset after user copyout succeeds.
+    fn commit_dir_cycle(&self, _state: DirReadCycleState) {}
+
+    /// Called when a `getdents`/`getdents64` syscall finishes so open
+    /// directory handles without backend `FOPEN_CACHE_DIR` permission discard
+    /// any unread batch suffix while preserving committed `DirReadCycleState`.
+    fn on_readdir_syscall_done(&self) {}
+
+    /// Open a temporary single-handle directory view for multi-step internal
+    /// scans (`Vfs::readdir`, default `directory_parent`) so backends with
+    /// handle-scoped cookies never reuse a cookie across distinct `OPENDIR`
+    /// handles. Default returns `Ok(Arc::clone(pin))`.
+    fn open_dir_scan(&self, pin: &Arc<dyn Inode>) -> Result<Arc<dyn Inode>, FsError> {
+        Ok(Arc::clone(pin))
     }
 
     /// Optional single-pass O(N) lookup of a direct child entry's name by inode
@@ -1224,6 +1427,11 @@ struct SharedFileExtra {
     fuse_end: Option<kernel_core::fuse_channel::FuseDevEndpoint>,
     evdev_end: Option<kernel_core::evdev::EvdevEndpoint>,
     fuse_open: Option<kernel_core::fuse_channel::FuseOpenFileState>,
+    /// Pins the open FUSE inode strictly AFTER `fuse_open` (and BEFORE
+    /// `SharedFileOffsetInner::owner` `FileLifetime`) so closing the last
+    /// regular-file descriptor always enqueues `FUSE_RELEASE` before
+    /// `FuseInode::drop` can enqueue `FUSE_FORGET`.
+    fuse_inode_pin: Option<Arc<dyn Inode>>,
     loop_open: Option<crate::loopdev::LoopOpenGuard>,
     endpoint_peer: Option<SharedFileOffset>,
     parent_dir: Option<Arc<dyn Inode>>,
@@ -1256,6 +1464,7 @@ impl OwnedSharedFileExtra {
             fuse_end: None,
             evdev_end: None,
             fuse_open: None,
+            fuse_inode_pin: None,
             loop_open: None,
             endpoint_peer: None,
             parent_dir: None,
@@ -2643,7 +2852,9 @@ impl PreparedFileHandle {
         seekable: bool,
         fuse_open: kernel_core::fuse_channel::FuseOpenFileState,
     ) -> Result<FileDescriptor, FsError> {
-        self.ensure_extra()?.fuse_open = Some(fuse_open);
+        let extra = self.ensure_extra()?;
+        extra.fuse_open = Some(fuse_open);
+        extra.fuse_inode_pin = Some(Arc::clone(&inode));
         Ok(self.finalize_inner(inode, flags, seekable))
     }
 
@@ -2820,7 +3031,9 @@ pub(crate) fn make_fanotify_object(
     }
     let obj = Arc::try_new(FanotifyObjectRef {
         mount: Arc::clone(mount),
-        inode: Arc::clone(inode),
+        inode: inode
+            .persistent_inode()
+            .unwrap_or_else(|| Arc::clone(inode)),
     })
     .ok()?;
     Some(obj as Arc<dyn Any + Send + Sync>)
@@ -2990,7 +3203,10 @@ impl FileHandle {
         let mount = self.pinned_mount().ok_or(FsError::NotDir)?;
         view.canonical_same_mount(&crate::path::ResolvedPath {
             mount: mount.clone(),
-            inode: self.inode.clone(),
+            inode: self
+                .inode
+                .persistent_inode()
+                .unwrap_or_else(|| self.inode.clone()),
             epoch: view.epoch,
         })
     }
@@ -3100,15 +3316,22 @@ impl FileHandle {
         self.offset.fuse_open().map(|s| s.fh())
     }
 
-    /// Read at `offset` with transactional commit, passing any per-open FUSE `fh`.
+    /// Return `(fh, open_id)` for this open FUSE file description.
+    #[inline]
+    pub(crate) fn fuse_open_handle(&self) -> Option<(u64, u64)> {
+        self.offset.fuse_open().map(|s| (s.fh(), s.open_id()))
+    }
+
+    /// Read at `offset` with transactional commit, passing any per-open FUSE `(fh, open_id)`.
     pub fn read_at_with_commit_for_handle(
         &self,
         offset: u64,
         buf: &mut [u8],
         commit: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
     ) -> Result<usize, FsError> {
-        if let Some(fh) = self.fuse_open_fh() {
-            if let Some(res) = crate::fuse::fuse_inode_read_fh(self.inode.as_ref(), fh, offset, buf)
+        if let Some((fh, open_id)) = self.fuse_open_handle() {
+            if let Some(res) =
+                crate::fuse::fuse_inode_read_fh(self.inode.as_ref(), fh, open_id, offset, buf)
             {
                 let count = res?;
                 if count > 0 {
@@ -3196,9 +3419,15 @@ impl FileHandle {
         }
 
         // FUSE regular files: NEVER hold SharedFileOffset spinlock across blocking IPC.
-        if let Some(fh) = self.fuse_open_fh() {
+        if let Some((fh, open_id)) = self.fuse_open_handle() {
             let cur_off = *self.offset.lock();
-            let n = match crate::fuse::fuse_inode_read_fh(self.inode.as_ref(), fh, cur_off, buf) {
+            let n = match crate::fuse::fuse_inode_read_fh(
+                self.inode.as_ref(),
+                fh,
+                open_id,
+                cur_off,
+                buf,
+            ) {
                 Some(res) => res?,
                 None => self.inode.read_at(cur_off, buf)?,
             };
@@ -3313,10 +3542,15 @@ impl FileHandle {
 
         let sync = flags.is_sync();
         // FUSE regular files: NEVER hold SharedFileOffset spinlock across blocking IPC,
-        // and forward the per-open FUSE `fh` on both normal and `O_APPEND` writes.
-        if let Some(fh) = self.fuse_open_fh() {
+        // and forward the per-open FUSE `(fh, open_id)` on both normal and `O_APPEND` writes.
+        if let Some((fh, open_id)) = self.fuse_open_handle() {
             let (n, final_offset) = if flags.is_append() {
-                match crate::fuse::fuse_inode_append_write_fh(self.inode.as_ref(), fh, data) {
+                match crate::fuse::fuse_inode_append_write_fh(
+                    self.inode.as_ref(),
+                    fh,
+                    open_id,
+                    data,
+                ) {
                     Some(res) => res?,
                     None => self.inode.append_write(data)?,
                 }
@@ -3325,6 +3559,7 @@ impl FileHandle {
                 let written = match crate::fuse::fuse_inode_write_fh(
                     self.inode.as_ref(),
                     fh,
+                    open_id,
                     cur_off,
                     data,
                 ) {
@@ -3449,8 +3684,13 @@ impl FileHandle {
             None
         };
         let res = if flags.is_append() {
-            if let Some(fh) = self.fuse_open_fh() {
-                match crate::fuse::fuse_inode_append_write_fh(self.inode.as_ref(), fh, data) {
+            if let Some((fh, open_id)) = self.fuse_open_handle() {
+                match crate::fuse::fuse_inode_append_write_fh(
+                    self.inode.as_ref(),
+                    fh,
+                    open_id,
+                    data,
+                ) {
                     Some(r) => r.map(|(count, _)| count),
                     None => self.inode.append_write(data).map(|(count, _)| count),
                 }
@@ -3468,8 +3708,8 @@ impl FileHandle {
                     .append_write_buffered(data)
                     .map(|(count, _)| count)
             }
-        } else if let Some(fh) = self.fuse_open_fh() {
-            match crate::fuse::fuse_inode_write_fh(self.inode.as_ref(), fh, offset, data) {
+        } else if let Some((fh, open_id)) = self.fuse_open_handle() {
+            match crate::fuse::fuse_inode_write_fh(self.inode.as_ref(), fh, open_id, offset, data) {
                 Some(res) => res,
                 None if sync => self.inode.write_at(offset, data),
                 None => self.inode.write_buffered_at(offset, data),
@@ -3544,7 +3784,12 @@ impl FileHandle {
                 }
                 _ => unreachable!(),
             };
-            *self.offset.lock() = new_offset;
+            let mut offset = self.offset.lock();
+            *offset = new_offset;
+            if dir_seek {
+                self.inode.on_dir_seek();
+            }
+            drop(offset);
             return Ok(new_offset);
         }
 
@@ -3570,6 +3815,10 @@ impl FileHandle {
         };
 
         *offset = new_offset;
+        if dir_seek && !(matches!(whence, crate::types::SeekWhence::Cur) && off == 0) {
+            self.inode.on_dir_seek();
+        }
+        drop(offset);
         Ok(new_offset)
     }
 
@@ -3604,8 +3853,8 @@ fn sync_open_file_barrier(
             if let Some(res) = crate::virtiofs::virtiofs_inode_fsync(inode.as_ref()) {
                 return res;
             }
-            if let Some(fh) = offset.fuse_open().map(|s| s.fh()) {
-                if let Some(res) = crate::fuse::fuse_inode_fsync_fh(inode.as_ref(), fh) {
+            if let Some((fh, open_id)) = offset.fuse_open().map(|s| (s.fh(), s.open_id())) {
+                if let Some(res) = crate::fuse::fuse_inode_fsync_fh(inode.as_ref(), fh, open_id) {
                     res?;
                 } else {
                     inode.flush_buffered()?;
@@ -4419,6 +4668,12 @@ impl FileOps for FileHandle {
         if !self.seekable && !dir_seek {
             return Some(Err(SyscallError::EINVAL));
         }
+        // Directory descriptors with per-open readdir caches (FUSE / VirtIO-FS)
+        // must invalidate their cache outside the leaf FilesTable lock on any
+        // actual seek/rewind (keep `telldir` = `SEEK_CUR(0)` on the fast path).
+        if dir_seek && self.inode.has_dir_read_cache() && !(whence == 1 && offset == 0) {
+            return None;
+        }
         // SEEK_END(2), SEEK_DATA(3), SEEK_HOLE(4) on regular files require
         // `inode.stat()` outside Process lock; on directories Linux rejects them
         // with EINVAL.
@@ -4680,19 +4935,18 @@ impl FileOps for FileHandle {
         dev: u64,
         ino: u64,
     ) -> Result<(u64, Arc<dyn Any + Send + Sync>), SyscallError> {
-        // Use exactly the identity compared by walk_landlock_ancestors.
-        // The canonical inode keeps an unlinked ext2 number unavailable
-        // until both the ruleset and all restricted domains release it, while
-        // `landlock_generation()` distinguishes dynamic recycled inodes (or
-        // rejects unstable synthetic wrappers).
-        if self.inode.fs_id() != dev || self.inode.ino() != ino {
+        // Use exactly the identity compared by walk_landlock_ancestors,
+        // unwrapping per-open directory wrappers so Landlock rules never keep
+        // an open daemon handle or readdir cache alive after closing the fd.
+        let inode = self
+            .inode
+            .persistent_inode()
+            .unwrap_or_else(|| Arc::clone(&self.inode));
+        if inode.fs_id() != dev || inode.ino() != ino {
             return Err(SyscallError::EBADF);
         }
-        let generation = self
-            .inode
-            .landlock_generation()
-            .ok_or(SyscallError::EBADF)?;
-        let pin = Arc::try_new(Arc::clone(&self.inode)).map_err(|_| SyscallError::ENOMEM)?;
+        let generation = inode.landlock_generation().ok_or(SyscallError::EBADF)?;
+        let pin = Arc::try_new(inode).map_err(|_| SyscallError::ENOMEM)?;
         Ok((generation, pin))
     }
 

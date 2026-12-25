@@ -3166,7 +3166,7 @@ impl VirtioFsPciInner {
         if reply.unique != header.unique
             || reply.error != 0
             || !(min..=len).contains(&(reply.len as usize))
-            || (lookup && value <= 1)
+            || (lookup && value == 0)
         {
             if lookup {
                 self.pending_forgets.cancel();
