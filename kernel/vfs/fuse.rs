@@ -1148,18 +1148,19 @@ struct FuseDirReadCache {
     /// in-flight `FUSE_READDIR` reply that raced with `on_dir_seek()` or an
     /// unrelated `readdir(0)` never repopulates stale cache or cycle state.
     generation: u64,
-    /// Last batch's trailing `next_offset` and owning caller; only sequential
-    /// continuations by the same caller preserve Brent cycle state so
-    /// credential changes and out-of-sequence retries never false-trip.
+    /// Last batch's trailing `next_offset`; sequential continuations preserve
+    /// Brent cycle state even across caller changes on a shared directory
+    /// description, while credential-scoped cache reuse remains gated on
+    /// `cached_caller`.
     expected_next_offset: Option<usize>,
     /// When the previous reply could not be cached due to VFS heap admission
     /// pressure, remember `(start_offset, caller)` so a same-offset retry
     /// (e.g. after `EFAULT` copyout) preserves Brent cycle state instead of
     /// resetting it.
     last_uncached_start: Option<(usize, (u32, u32, u32))>,
-    cycle_caller: Option<(u32, u32, u32)>,
-    /// O(1)-space Brent cycle detector over cross-reply `FUSE_READDIR` offsets.
-    cycle_tortoise: Option<usize>,
+    /// O(1)-space Brent cycle detector over cross-reply `FUSE_READDIR`
+    /// `(offset, caller)` pairs.
+    cycle_tortoise: Option<(usize, (u32, u32, u32))>,
     cycle_power: usize,
     cycle_steps: usize,
     /// Latched `(offset, caller)` when a cycle is detected, preserved across
@@ -1179,7 +1180,6 @@ impl FuseDirReadCache {
             generation: 0,
             expected_next_offset: None,
             last_uncached_start: None,
-            cycle_caller: None,
             cycle_tortoise: None,
             cycle_power: 1,
             cycle_steps: 0,
@@ -1197,7 +1197,6 @@ impl FuseDirReadCache {
         self.cached_caller = None;
         self.expected_next_offset = None;
         self.last_uncached_start = None;
-        self.cycle_caller = None;
         self.cycle_tortoise = None;
         self.cycle_power = 1;
         self.cycle_steps = 0;
@@ -1220,8 +1219,8 @@ impl FuseDirReadCache {
         cached: bool,
     ) -> Result<(), (FsError, AdmittedVec<u8>)> {
         if self.last_uncached_start == Some((start_offset, caller)) {
-            if let Some(tortoise) = self.cycle_tortoise {
-                if next_offsets.contains(&tortoise) {
+            if let Some((tortoise_off, tortoise_caller)) = self.cycle_tortoise {
+                if tortoise_caller == caller && next_offsets.contains(&tortoise_off) {
                     let old = self.reset_entries_preserve_cycle_error();
                     self.cycle_error = Some((start_offset, caller));
                     return Err((FsError::Io, old));
@@ -1231,28 +1230,28 @@ impl FuseDirReadCache {
             self.last_uncached_start = (!cached).then_some((start_offset, caller));
             return Ok(());
         }
-        if self.expected_next_offset != Some(start_offset) || self.cycle_caller != Some(caller) {
+        if self.expected_next_offset != Some(start_offset) {
             self.cycle_tortoise = None;
             self.cycle_power = 1;
             self.cycle_steps = 0;
-            self.cycle_caller = Some(caller);
         }
-        if let Some(tortoise) = self.cycle_tortoise {
-            if start_offset == tortoise || next_offsets.contains(&tortoise) {
+        if let Some((tortoise_off, tortoise_caller)) = self.cycle_tortoise {
+            if tortoise_caller == caller
+                && (start_offset == tortoise_off || next_offsets.contains(&tortoise_off))
+            {
                 let old = self.reset_entries_preserve_cycle_error();
                 self.cycle_error = Some((start_offset, caller));
                 return Err((FsError::Io, old));
             }
         }
         if self.cycle_tortoise.is_none() || self.cycle_steps >= self.cycle_power {
-            self.cycle_tortoise = Some(start_offset);
+            self.cycle_tortoise = Some((start_offset, caller));
             self.cycle_power = self.cycle_power.saturating_mul(2).max(1);
             self.cycle_steps = 0;
         }
         self.cycle_steps = self.cycle_steps.saturating_add(1);
         self.expected_next_offset = Some(expected_next);
         self.last_uncached_start = (!cached).then_some((start_offset, caller));
-        self.cycle_caller = Some(caller);
         Ok(())
     }
 

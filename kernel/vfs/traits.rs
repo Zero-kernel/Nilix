@@ -249,7 +249,15 @@ pub trait FileSystem: Send + Sync {
         }
         let mut offset = 0usize;
         let mut cycle = OpaqueCookieCycleDetector::new();
-        while let Some((next, entry)) = parent.readdir(offset)? {
+        let max_entries = if self.is_userspace_blocking() {
+            4096usize
+        } else {
+            usize::MAX
+        };
+        for _ in 0..max_entries {
+            let Some((next, entry)) = parent.readdir(offset)? else {
+                return Err(FsError::NotFound);
+            };
             if !cycle.step(offset, next) {
                 return Err(FsError::Io);
             }
@@ -262,7 +270,7 @@ pub trait FileSystem: Send + Sync {
                 }));
             }
         }
-        Err(FsError::NotFound)
+        Err(FsError::Io)
     }
 
     /// Create a new file or directory
