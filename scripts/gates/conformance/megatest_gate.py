@@ -66,9 +66,27 @@ EXTRA_PKGS = [
 ]
 
 PANIC_RE = re.compile(
-    r"(KERNEL PANIC|!!! PANIC|\[DOUBLE FAULT\]|DEADLOCK DETECTED|BUG: |fatal runtime error|panicked at )",
-    re.IGNORECASE,
+    r"(KERNEL PANIC|!!! PANIC|\[DOUBLE FAULT\]|DEADLOCK DETECTED|\bBUG: |fatal runtime error|panicked at )",
+    re.IGNORECASE | re.ASCII,
 )
+
+
+def _is_ascii_word_byte(b: int) -> bool:
+    return (
+        (0x30 <= b <= 0x39)
+        or (0x41 <= b <= 0x5A)
+        or (0x61 <= b <= 0x7A)
+        or b == 0x5F
+    )
+
+
+def _panic_scan_window(buf: bytearray, chunk_len: int) -> bytes:
+    """Return a bounded tail slice preserving word-boundary context at its left edge."""
+    start = max(0, len(buf) - chunk_len - 64)
+    tail = bytes(buf[start:])
+    if start > 0 and _is_ascii_word_byte(buf[start - 1]):
+        return b"x" + tail
+    return tail
 
 
 def find_first(paths: list[str]) -> str | None:
@@ -258,8 +276,8 @@ def run_kvm_boot(
                     time.sleep(0.3)
                     break
                 if not saw_panic:
-                    window = buf[-(len(chunk) + 64):]
-                    if PANIC_RE.search(window.decode("utf-8", errors="ignore")):
+                    window = _panic_scan_window(buf, len(chunk))
+                    if PANIC_RE.search(window.decode("utf-8", errors="replace")):
                         saw_panic = True
                         deadline = min(deadline, time.monotonic() + 2.0)
             elif proc.poll() is not None:
