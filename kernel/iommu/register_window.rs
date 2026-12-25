@@ -1,5 +1,14 @@
 pub(crate) const PAGE_BYTES: usize = 4096;
 pub(crate) const MAX_WINDOW_BYTES: usize = 5 * PAGE_BYTES;
+const ECAP_QI_BIT: u64 = 1 << 1;
+// Intel VT-d 5.0 §11.4.3: Extended Interrupt Mode Enable Required (ECAP bit 61;
+// bit 51 is PMS / Performance Monitoring Support). Nilix currently programs
+// IRTA with EIME=0 (xAPIC mode); enabling IR with EIME=0 on an EIMER=1 unit
+// blocks all interrupts.
+const ECAP_EIMER_BIT: u64 = 1 << 61;
+// CAP.SAGAW bits 1 (39-bit) and 2 (48-bit), the legacy 3/4-level widths
+// supported by Nilix's Domain tables.
+const CAP_SAGAW_LEGACY_MASK: u64 = 0x06 << 8;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RegisterWindow {
@@ -10,7 +19,30 @@ pub(crate) struct RegisterWindow {
 }
 
 pub(crate) fn decode(version: u32, capability: u64, extended: u64) -> Option<RegisterWindow> {
-    if version & !0xff != 0 || version >> 4 != 1 || capability == 0 || capability == u64::MAX {
+    decode_bounded(version, capability, extended, None)
+}
+
+pub(crate) fn decode_bounded(
+    version: u32,
+    capability: u64,
+    extended: u64,
+    declared_size_bytes: Option<u64>,
+) -> Option<RegisterWindow> {
+    let major = (version >> 4) & 0xf;
+    if version & !0xff != 0 || major == 0 || capability == 0 || capability == u64::MAX {
+        return None;
+    }
+    // Reject units requiring Extended Interrupt Mode (ECAP.EIMER=1) because
+    // Nilix programs IRTA with EIME=0, which blocks all interrupts on EIMER=1.
+    if (extended & ECAP_EIMER_BIT) != 0 {
+        return None;
+    }
+    // Intel VT-d Architecture Spec (v4.0+ / VER_REG.MAJOR >= 6): register-based
+    // invalidation is no longer supported and Queued Invalidation (ECAP.QI) is
+    // mandatory. Units with ECAP.SSTS=0 / CAP.SAGAW lacking 39/48-bit legacy
+    // widths cannot host Nilix's second-level page tables; reject them up front
+    // before any interrupt-remapping state is enabled.
+    if major >= 6 && ((extended & ECAP_QI_BIT) == 0 || (capability & CAP_SAGAW_LEGACY_MASK) == 0) {
         return None;
     }
     let iotlb_offset = ((extended >> 8) & 0x3ff) as usize * 16;
@@ -33,22 +65,34 @@ pub(crate) fn decode(version: u32, capability: u64, extended: u64) -> Option<Reg
     if mapped_bytes > MAX_WINDOW_BYTES {
         return None;
     }
+    if let Some(declared) = declared_size_bytes {
+        if declared < PAGE_BYTES as u64
+            || declared & (PAGE_BYTES as u64 - 1) != 0
+            || (mapped_bytes as u64) > declared
+        {
+            return None;
+        }
+    }
     Some(RegisterWindow {
-        version: ((version >> 4) as u8, (version & 0xf) as u8),
+        version: (major as u8, (version & 0xf) as u8),
         iotlb_offset,
         fault_offset,
         mapped_bytes,
     })
 }
 
-pub(crate) fn ranges_overlap(first: u64, first_len: usize, second: u64, second_len: usize) -> bool {
-    let Some(first_end) = first.checked_add(first_len as u64) else {
+pub(crate) fn ranges_overlap_u64(first: u64, first_len: u64, second: u64, second_len: u64) -> bool {
+    let Some(first_end) = first.checked_add(first_len) else {
         return true;
     };
-    let Some(second_end) = second.checked_add(second_len as u64) else {
+    let Some(second_end) = second.checked_add(second_len) else {
         return true;
     };
     first < second_end && second < first_end
+}
+
+pub(crate) fn ranges_overlap(first: u64, first_len: usize, second: u64, second_len: usize) -> bool {
+    ranges_overlap_u64(first, first_len as u64, second, second_len as u64)
 }
 
 pub(crate) fn address_width_encoding(address_bits: u8) -> Option<u8> {
@@ -125,12 +169,66 @@ mod tests {
 
     #[test]
     fn rejects_absent_or_unsupported_registers() {
-        for version in [0, 0x20, 0x110, u32::MAX] {
+        for version in [0, 0x0f, 0x110, u32::MAX] {
             assert!(decode(version, capability(0x220, 1), extended(0xf0)).is_none());
         }
         assert!(decode(0x10, 0, extended(0xf0)).is_none());
         assert!(decode(0x10, u64::MAX, extended(0xf0)).is_none());
         assert!(decode(0x10, capability(0x220, 1), u64::MAX).is_none());
+    }
+
+    #[test]
+    fn accepts_higher_vtd_major_versions_with_valid_capabilities() {
+        let v4 = decode(0x40, capability(0x220, 1), extended(0xf0)).unwrap();
+        assert_eq!(v4.version, (4, 0));
+        assert_eq!(v4.mapped_bytes, PAGE_BYTES);
+
+        let sagaw_48 = CAP_SAGAW_LEGACY_MASK;
+        // VT-d major >= 6 requires Queued Invalidation (ECAP.QI) and a
+        // kernel-supported CAP.SAGAW width (39-bit or 48-bit); ECAP.EIMER=1
+        // is rejected because IRTA is programmed with EIME=0.
+        assert!(decode(0x60, capability(0x220, 4) | sagaw_48, extended(0xf0)).is_none());
+        assert!(decode(0x60, capability(0x220, 4), extended(0xf0) | ECAP_QI_BIT).is_none());
+        // ECAP.EIMER (bit 61) must be rejected, while ECAP.PMS (bit 51) is allowed.
+        assert!(decode(
+            0x60,
+            capability(0x220, 4) | sagaw_48,
+            extended(0xf0) | ECAP_QI_BIT | ECAP_EIMER_BIT
+        )
+        .is_none());
+        let v6 = decode(
+            0x60,
+            capability(0x220, 4) | sagaw_48,
+            extended(0xf0) | ECAP_QI_BIT | (1 << 51),
+        )
+        .unwrap();
+        assert_eq!(v6.version, (6, 0));
+        assert_eq!(v6.mapped_bytes, PAGE_BYTES);
+    }
+
+    #[test]
+    fn declared_drhd_register_size_bounds_register_window() {
+        let two_page_cap = capability(0xff0, 2);
+        let three_page_cap = capability(0x1ff0, 2);
+        let ext = extended(0x100);
+        let ext_qi = ext | ECAP_QI_BIT;
+
+        let bounded_ok =
+            decode_bounded(0x40, two_page_cap, ext, Some(2 * PAGE_BYTES as u64)).unwrap();
+        assert_eq!(bounded_ok.mapped_bytes, 2 * PAGE_BYTES);
+        // N=0 declares a 4 KiB register set and rejects multi-page fault windows.
+        assert!(decode_bounded(0x40, two_page_cap, ext, Some(PAGE_BYTES as u64)).is_none());
+        assert!(decode_bounded(0x40, three_page_cap, ext, Some(2 * PAGE_BYTES as u64)).is_none());
+        assert!(decode_bounded(0x40, two_page_cap, ext, Some(0)).is_none());
+        assert!(decode_bounded(0x40, two_page_cap, ext, Some(PAGE_BYTES as u64 + 1)).is_none());
+        let larger_ok = decode_bounded(
+            0x60,
+            three_page_cap | CAP_SAGAW_LEGACY_MASK,
+            ext_qi,
+            Some(16 * PAGE_BYTES as u64),
+        )
+        .unwrap();
+        assert_eq!(larger_ok.mapped_bytes, 3 * PAGE_BYTES);
     }
 
     #[test]

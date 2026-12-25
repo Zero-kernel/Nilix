@@ -836,23 +836,18 @@ pub(crate) fn broadcast_drained_vlans(ns_id: u64, drained: &net::vlan::DrainedVl
 }
 
 /// Global `NETLINK_AUDIT` subsystem status state.
+///
+/// Dynamic ring counters (`backlog_limit`, `backlog`, `lost`) are queried
+/// directly from `audit::netlink_status()` so `AUDIT_GET` always reflects the
+/// live audit ring rather than stale shadow copies.
 struct AuditNetlinkState {
+    /// `1` = enabled, `2` = immutable locked until reboot.
     enabled: u32,
-    failure: u32,
-    pid: u32,
-    rate_limit: u32,
-    backlog_limit: u32,
-    lost: u32,
     user_events_logged: u64,
 }
 
 static AUDIT_NETLINK_STATE: Mutex<AuditNetlinkState> = Mutex::new(AuditNetlinkState {
     enabled: 1,
-    failure: 1, // AUDIT_FAIL_PRINTK
-    pid: 0,
-    rate_limit: 0,
-    backlog_limit: 64,
-    lost: 0,
     user_events_logged: 0,
 });
 
@@ -3352,24 +3347,34 @@ fn handle_audit_request(
             if !caps.audit_control {
                 return Err(SyscallError::EPERM);
             }
-            let st = AUDIT_NETLINK_STATE.lock();
+            // Query live audit ring counters outside `AUDIT_NETLINK_STATE` lock.
+            let live_stats = audit::netlink_status().ok();
+            let st_enabled = AUDIT_NETLINK_STATE.lock().enabled;
+            let (enabled, backlog_limit, lost, backlog) = match live_stats {
+                Some(s) => (
+                    st_enabled,
+                    s.capacity.min(u64::from(u32::MAX)) as u32,
+                    s.dropped_events.min(u64::from(u32::MAX)) as u32,
+                    s.buffered_events.min(u64::from(u32::MAX)) as u32,
+                ),
+                None => (0u32, 0u32, 0u32, 0u32),
+            };
             let mut b = NlMsgBuilder::new();
             let start = b.begin_msg(AUDIT_GET, 0, hdr.nlmsg_seq, port_id)?;
             let mut status = [0u8; AUDIT_STATUS_LEN];
             status[0..4].copy_from_slice(&0u32.to_ne_bytes()); // mask
-            status[4..8].copy_from_slice(&st.enabled.to_ne_bytes());
-            status[8..12].copy_from_slice(&st.failure.to_ne_bytes());
-            status[12..16].copy_from_slice(&st.pid.to_ne_bytes());
-            status[16..20].copy_from_slice(&st.rate_limit.to_ne_bytes());
-            status[20..24].copy_from_slice(&st.backlog_limit.to_ne_bytes());
-            status[24..28].copy_from_slice(&st.lost.to_ne_bytes());
-            status[28..32].copy_from_slice(&0u32.to_ne_bytes()); // backlog
+            status[4..8].copy_from_slice(&enabled.to_ne_bytes());
+            status[8..12].copy_from_slice(&1u32.to_ne_bytes()); // AUDIT_FAIL_PRINTK
+            status[12..16].copy_from_slice(&0u32.to_ne_bytes()); // pid (unimplemented)
+            status[16..20].copy_from_slice(&0u32.to_ne_bytes()); // rate_limit (unimplemented)
+            status[20..24].copy_from_slice(&backlog_limit.to_ne_bytes());
+            status[24..28].copy_from_slice(&lost.to_ne_bytes());
+            status[28..32].copy_from_slice(&backlog.to_ne_bytes());
             status[32..36].copy_from_slice(&0u32.to_ne_bytes()); // feature_bitmap
             status[36..40].copy_from_slice(&0u32.to_ne_bytes()); // backlog_wait_time
             status[40..44].copy_from_slice(&0u32.to_ne_bytes()); // backlog_wait_time_actual
             b.push_bytes(&status)?;
             b.finish_msg(start)?;
-            drop(st);
             sock.enqueue_response(b.into_vec())?;
             Ok(())
         }
@@ -3383,39 +3388,45 @@ fn handle_audit_request(
             }
             let mask = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
             let enabled = u32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
-            let failure = u32::from_ne_bytes([body[8], body[9], body[10], body[11]]);
-            let pid = u32::from_ne_bytes([body[12], body[13], body[14], body[15]]);
-            let rate_limit = u32::from_ne_bytes([body[16], body[17], body[18], body[19]]);
             let backlog_limit = u32::from_ne_bytes([body[20], body[21], body[22], body[23]]);
 
+            const SUPPORTED_AUDIT_STATUS_MASK: u32 =
+                AUDIT_STATUS_ENABLED | AUDIT_STATUS_BACKLOG_LIMIT;
             const LOCKED_MUTATION_MASK: u32 = AUDIT_STATUS_ENABLED
                 | AUDIT_STATUS_FAILURE
                 | AUDIT_STATUS_PID
                 | AUDIT_STATUS_RATE_LIMIT
                 | AUDIT_STATUS_BACKLOG_LIMIT;
+
             // Validate all requested fields BEFORE allocating or mutating state
             // so a failed `AUDIT_SET` is completely atomic (e.g. cannot lock
-            // `enabled = 2` on EINVAL or ENOMEM).
+            // `enabled = 2` on EINVAL, EOPNOTSUPP, or ENOMEM).
             if (mask & AUDIT_STATUS_ENABLED) != 0 && enabled > 2 {
                 return Err(SyscallError::EINVAL);
             }
-            if (mask & AUDIT_STATUS_FAILURE) != 0 && failure > 2 {
-                return Err(SyscallError::EINVAL);
+            if AUDIT_NETLINK_STATE.lock().enabled == 2 && (mask & LOCKED_MUTATION_MASK) != 0 {
+                return Err(SyscallError::EPERM);
+            }
+            // Reject unimplemented fields (`failure`, `pid`, `rate_limit`, unknown
+            // status bits, or disabling audit with `enabled == 0`) honestly with
+            // `EOPNOTSUPP` instead of silently storing dead shadow values.
+            if (mask & !SUPPORTED_AUDIT_STATUS_MASK) != 0 {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            if (mask & AUDIT_STATUS_ENABLED) != 0 && enabled == 0 {
+                return Err(SyscallError::EOPNOTSUPP);
             }
 
             // Pre-allocate audit ring backlog buffer strictly OUTSIDE
             // `AUDIT_NETLINK_STATE` lock if `AUDIT_STATUS_BACKLOG_LIMIT` is requested.
             let prepared_backlog = if (mask & AUDIT_STATUS_BACKLOG_LIMIT) != 0 {
-                if AUDIT_NETLINK_STATE.lock().enabled == 2 {
-                    return Err(SyscallError::EPERM);
-                }
                 let max_cap = audit::DEFAULT_CAPACITY
                     .saturating_mul(mm::heap_admission::admission_scale())
                     .min(audit::MAX_CAPACITY);
-                let (buf, effective_cap) =
+                let (buf, _effective_cap) =
                     audit::prepare_backlog_buffer(backlog_limit as usize, max_cap)
                         .map_err(|_| SyscallError::ENOMEM)?;
-                Some((buf, effective_cap))
+                Some(buf)
             } else {
                 None
             };
@@ -3428,28 +3439,13 @@ fn handle_audit_request(
                     drop(prepared_backlog);
                     return Err(SyscallError::EPERM);
                 }
-                let displaced = if let Some((buf, effective_cap)) = prepared_backlog {
-                    let old = audit::install_backlog_buffer(buf);
-                    st.backlog_limit = if backlog_limit == 0 {
-                        0
-                    } else {
-                        effective_cap as u32
-                    };
-                    old
+                let displaced = if let Some(buf) = prepared_backlog {
+                    audit::install_backlog_buffer(buf)
                 } else {
                     None
                 };
                 if (mask & AUDIT_STATUS_ENABLED) != 0 {
                     st.enabled = enabled;
-                }
-                if (mask & AUDIT_STATUS_FAILURE) != 0 {
-                    st.failure = failure;
-                }
-                if (mask & AUDIT_STATUS_PID) != 0 {
-                    st.pid = pid;
-                }
-                if (mask & AUDIT_STATUS_RATE_LIMIT) != 0 {
-                    st.rate_limit = rate_limit;
                 }
                 displaced
             };
@@ -3476,6 +3472,21 @@ fn handle_audit_request(
             if !caps.audit_write {
                 return Err(SyscallError::EPERM);
             }
+            if body.len() > audit::MAX_USER_AUDIT_PAYLOAD {
+                return Err(SyscallError::EMSGSIZE);
+            }
+            let pid = crate::process::current_pid()
+                .and_then(|p| crate::process::get_process(p).map(|arc| arc.lock().tgid as u32))
+                .unwrap_or(port_id);
+            let (uid, gid) = crate::process::current_host_euid_egid().unwrap_or((0, 0));
+            let subject = audit::AuditSubject::new(pid, uid, gid, None);
+            audit::emit_user_message(t, subject, body, crate::time::get_ticks()).map_err(
+                |err| match err {
+                    audit::AuditError::Uninitialized => SyscallError::ECONNREFUSED,
+                    audit::AuditError::Disabled => SyscallError::EPERM,
+                    _ => SyscallError::EIO,
+                },
+            )?;
             let mut st = AUDIT_NETLINK_STATE.lock();
             st.user_events_logged = st.user_events_logged.saturating_add(1);
             drop(st);
@@ -5995,6 +6006,7 @@ mod tests {
 
     #[test]
     fn netlink_audit_accepts_user_msg2_range_and_enforces_cap() {
+        let _ = audit::init(audit::DEFAULT_CAPACITY);
         let ns = NetNamespace::new_child(Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE))
             .expect("ns");
         let sock = create_netlink_socket(Arc::clone(&ns), 3, NETLINK_AUDIT, 0).expect("audit sock");
@@ -6671,6 +6683,7 @@ mod tests {
         assert_eq!(pop_nlmsg_error(&priv_nf), 0);
 
         // 3. NETLINK_AUDIT: granular opener caps (audit_write without audit_control).
+        let _ = audit::init(audit::DEFAULT_CAPACITY);
         let mut audit_get = NlMsgBuilder::new();
         let ag = audit_get
             .begin_msg(AUDIT_GET, NLM_F_REQUEST | NLM_F_ACK, 3, 0)
@@ -6843,5 +6856,170 @@ mod tests {
         );
         assert_eq!(child_audit_caps, NetlinkCallerCaps::all(false));
         assert!(!child_audit_read2);
+    }
+
+    #[test]
+    fn netlink_audit_records_user_login_reports_live_stats_and_rejects_unimplemented_set() {
+        const AUDIT_USER_LOGIN: u16 = 1112;
+
+        mm::publish_heap_budgets();
+        let _ = audit::init(audit::DEFAULT_CAPACITY);
+        audit::register_snapshot_authorizer(|| Ok(()));
+
+        let ns = NetNamespace::new_child(Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE))
+            .expect("ns");
+        let sock = create_netlink_socket(Arc::clone(&ns), 3, NETLINK_AUDIT, 0).expect("audit sock");
+
+        let pop_err = |s: &NetlinkSocketState| -> i32 {
+            let rep = s
+                .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+                .expect("nlmsg error");
+            assert_eq!(parse_nl_hdr(&rep).unwrap().nlmsg_type, NLMSG_ERROR);
+            i32::from_ne_bytes([rep[16], rep[17], rep[18], rep[19]])
+        };
+
+        let send_audit_set =
+            |mask: u32, enabled: u32, failure: u32, pid: u32, rate: u32, bl: u32| {
+                let mut req = NlMsgBuilder::new();
+                let st = req
+                    .begin_msg(AUDIT_SET, NLM_F_REQUEST | NLM_F_ACK, 70, 0)
+                    .unwrap();
+                let mut status = [0u8; AUDIT_STATUS_LEN];
+                status[0..4].copy_from_slice(&mask.to_ne_bytes());
+                status[4..8].copy_from_slice(&enabled.to_ne_bytes());
+                status[8..12].copy_from_slice(&failure.to_ne_bytes());
+                status[12..16].copy_from_slice(&pid.to_ne_bytes());
+                status[16..20].copy_from_slice(&rate.to_ne_bytes());
+                status[20..24].copy_from_slice(&bl.to_ne_bytes());
+                req.push_bytes(&status).unwrap();
+                req.finish_msg(st).unwrap();
+                handle_netlink_send_with_caps(
+                    &sock,
+                    req.into_vec().as_slice(),
+                    700,
+                    NetlinkCallerCaps::all(true),
+                )
+                .expect("send AUDIT_SET");
+                pop_err(&sock)
+            };
+
+        let fetch_audit_get = || -> (u32, u32, u32, u32) {
+            let mut req = NlMsgBuilder::new();
+            let st = req.begin_msg(AUDIT_GET, NLM_F_REQUEST, 71, 0).unwrap();
+            req.finish_msg(st).unwrap();
+            handle_netlink_send_with_caps(
+                &sock,
+                req.into_vec().as_slice(),
+                700,
+                NetlinkCallerCaps::all(true),
+            )
+            .expect("send AUDIT_GET");
+            let rep = sock
+                .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+                .expect("AUDIT_GET reply");
+            assert_eq!(parse_nl_hdr(&rep).unwrap().nlmsg_type, AUDIT_GET);
+            let body = &rep[NLMSG_HDRLEN..];
+            assert!(body.len() >= AUDIT_STATUS_LEN);
+            let enabled = u32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
+            let backlog_limit = u32::from_ne_bytes([body[20], body[21], body[22], body[23]]);
+            let lost = u32::from_ne_bytes([body[24], body[25], body[26], body[27]]);
+            let backlog = u32::from_ne_bytes([body[28], body[29], body[30], body[31]]);
+            (enabled, backlog_limit, lost, backlog)
+        };
+
+        // 1. Send AUDIT_USER_LOGIN with NLM_F_ACK and assert the matching record
+        //    is committed into the audit ring and can be exported.
+        let payload = b"op=login acct=alice exe=/usr/sbin/sshd res=success\0";
+        let before_cursor = audit::export(0, 1000).expect("export before").next_cursor;
+        let mut login_req = NlMsgBuilder::new();
+        let ls = login_req
+            .begin_msg(AUDIT_USER_LOGIN, NLM_F_REQUEST | NLM_F_ACK, 72, 0)
+            .unwrap();
+        login_req.push_bytes(payload).unwrap();
+        login_req.finish_msg(ls).unwrap();
+        handle_netlink_send_with_caps(
+            &sock,
+            login_req.into_vec().as_slice(),
+            700,
+            NetlinkCallerCaps::all(true),
+        )
+        .expect("send AUDIT_USER_LOGIN");
+        assert_eq!(pop_err(&sock), 0);
+
+        let exported = audit::export(before_cursor, 100).expect("export after");
+        let login_ev = exported
+            .events
+            .iter()
+            .find(|ev| {
+                ev.kind == audit::AuditKind::Security
+                    && ev.outcome == audit::AuditOutcome::Info
+                    && ev.args[0] == audit::AuditSecurityClass::UserMessage as u64
+                    && ev.args[1] == u64::from(AUDIT_USER_LOGIN)
+                    && ev.args[2] == payload.len() as u64
+            })
+            .expect("AUDIT_USER_LOGIN record must be present in exported audit ring");
+        assert_ne!(login_ev.args[3], 0);
+
+        // 2. Resize backlog limit to 8, overflow with 12 user messages, and assert
+        //    AUDIT_GET reports live capacity, backlog == 8, and lost > 0.
+        assert_eq!(send_audit_set(AUDIT_STATUS_BACKLOG_LIMIT, 0, 0, 0, 0, 8), 0);
+        for i in 0..12u32 {
+            let mut m = NlMsgBuilder::new();
+            let s = m
+                .begin_msg(AUDIT_USER_LOGIN, NLM_F_REQUEST | NLM_F_ACK, 100 + i, 0)
+                .unwrap();
+            m.push_bytes(b"op=login overflow=1\0").unwrap();
+            m.finish_msg(s).unwrap();
+            handle_netlink_send_with_caps(
+                &sock,
+                m.into_vec().as_slice(),
+                700,
+                NetlinkCallerCaps::all(true),
+            )
+            .expect("send overflow msg");
+            assert_eq!(pop_err(&sock), 0);
+        }
+        let (enabled, backlog_limit, lost, backlog) = fetch_audit_get();
+        assert_eq!(enabled, 1);
+        assert_eq!(backlog_limit, 8);
+        assert_eq!(backlog, 8);
+        assert!(
+            lost >= 4,
+            "AUDIT_GET must report live lost events after overflow, got lost={lost}"
+        );
+
+        // 3. Reject unimplemented AUDIT_SET fields with -EOPNOTSUPP while
+        //    keeping AUDIT_STATUS_ENABLED=1 functional.
+        assert_eq!(
+            send_audit_set(AUDIT_STATUS_FAILURE, 0, 2, 0, 0, 0),
+            SyscallError::EOPNOTSUPP as i32
+        );
+        assert_eq!(
+            send_audit_set(AUDIT_STATUS_PID, 0, 0, 1234, 0, 0),
+            SyscallError::EOPNOTSUPP as i32
+        );
+        assert_eq!(
+            send_audit_set(AUDIT_STATUS_RATE_LIMIT, 0, 0, 0, 10, 0),
+            SyscallError::EOPNOTSUPP as i32
+        );
+        assert_eq!(
+            send_audit_set(AUDIT_STATUS_ENABLED, 0, 0, 0, 0, 0),
+            SyscallError::EOPNOTSUPP as i32
+        );
+        assert_eq!(send_audit_set(AUDIT_STATUS_ENABLED, 1, 0, 0, 0, 0), 0);
+
+        // Restore default backlog capacity so sibling tests see the standard ring size.
+        assert_eq!(
+            send_audit_set(
+                AUDIT_STATUS_BACKLOG_LIMIT,
+                0,
+                0,
+                0,
+                0,
+                audit::DEFAULT_CAPACITY as u32,
+            ),
+            0
+        );
+        close_netlink_socket(sock.id);
     }
 }
