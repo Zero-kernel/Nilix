@@ -2418,11 +2418,6 @@ const OWNER_SHRINK_SCAN_BUDGET: usize = 1024;
 /// Higher cgroup IDs spill into the fallible overflow table.
 const OWNER_LRU_INLINE_SLOTS: usize = 64;
 
-/// Fixed-size inline fallback cursor table used when an overflow owner
-/// (`cgroup_id >= 64`) could not allocate an overflow table entry under OOM.
-/// Requires zero heap allocation so cursor progress survives OOM.
-const OWNER_LRU_FALLBACK_CURSORS: usize = 16;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OwnerLruCursors {
     inactive: Option<u64>,
@@ -2451,14 +2446,17 @@ impl OwnerLruCursors {
 #[derive(Clone, Copy)]
 struct OwnerLruCursorEntry {
     cursors: OwnerLruCursors,
-    reset_gen: u64,
+    /// Monotonic version bumped on EVERY cursor commit and EVERY last-page
+    /// reset so neither a delayed concurrent scanner nor an eviction of the
+    /// owner's last page can overwrite newer cursor state.
+    cursor_gen: u64,
 }
 
 impl OwnerLruCursorEntry {
-    const fn new(reset_gen: u64) -> Self {
+    const fn new(cursor_gen: u64) -> Self {
         Self {
             cursors: OwnerLruCursors::reset(),
-            reset_gen,
+            cursor_gen,
         }
     }
 }
@@ -2485,80 +2483,22 @@ struct OwnerLruOverflowEntry {
 
 struct OwnerLruOverflowState {
     entries: Vec<(u64, OwnerLruOverflowEntry)>,
-    fallback_cursors: [(Option<u64>, OwnerLruCursorEntry); OWNER_LRU_FALLBACK_CURSORS],
-    fallback_next_evict: usize,
-    next_reset_gen: u64,
+    next_cursor_gen: u64,
 }
 
 impl OwnerLruOverflowState {
     const fn new() -> Self {
         Self {
             entries: Vec::new(),
-            fallback_cursors: [(None, OwnerLruCursorEntry::new(0)); OWNER_LRU_FALLBACK_CURSORS],
-            fallback_next_evict: 0,
-            next_reset_gen: 1,
+            next_cursor_gen: 1,
         }
     }
 
     #[inline]
-    fn alloc_reset_gen(&mut self) -> u64 {
-        let gen = self.next_reset_gen;
-        self.next_reset_gen = self.next_reset_gen.wrapping_add(1).max(1);
+    fn alloc_cursor_gen(&mut self) -> u64 {
+        let gen = self.next_cursor_gen;
+        self.next_cursor_gen = self.next_cursor_gen.wrapping_add(1).max(1);
         gen
-    }
-
-    #[inline]
-    fn take_fallback_cursor(&mut self, owner: u64) -> Option<OwnerLruCursorEntry> {
-        for slot in &mut self.fallback_cursors {
-            if slot.0 == Some(owner) {
-                let entry = slot.1;
-                slot.0 = None;
-                slot.1 = OwnerLruCursorEntry::new(0);
-                return Some(entry);
-            }
-        }
-        None
-    }
-
-    #[inline]
-    fn load_fallback_cursor(&self, owner: u64) -> Option<OwnerLruCursorEntry> {
-        for slot in &self.fallback_cursors {
-            if slot.0 == Some(owner) {
-                return Some(slot.1);
-            }
-        }
-        None
-    }
-
-    #[inline]
-    fn save_fallback_cursor(&mut self, owner: u64, expected_gen: u64, cursors: OwnerLruCursors) {
-        for slot in &mut self.fallback_cursors {
-            if slot.0 == Some(owner) {
-                if slot.1.reset_gen == expected_gen {
-                    slot.1.cursors = cursors;
-                }
-                return;
-            }
-        }
-        for slot in &mut self.fallback_cursors {
-            if slot.0.is_none() {
-                slot.0 = Some(owner);
-                slot.1 = OwnerLruCursorEntry {
-                    cursors,
-                    reset_gen: expected_gen,
-                };
-                return;
-            }
-        }
-        let idx = self.fallback_next_evict % OWNER_LRU_FALLBACK_CURSORS;
-        self.fallback_next_evict = self.fallback_next_evict.wrapping_add(1);
-        self.fallback_cursors[idx] = (
-            Some(owner),
-            OwnerLruCursorEntry {
-                cursors,
-                reset_gen: expected_gen,
-            },
-        );
     }
 }
 
@@ -2607,24 +2547,17 @@ impl OwnerLruTracker {
                     }
                     Err(idx) => {
                         if state.entries.len() < state.entries.capacity() {
-                            let cursor = state.take_fallback_cursor(owner).unwrap_or_else(|| {
-                                let gen = state.alloc_reset_gen();
-                                OwnerLruCursorEntry::new(gen)
-                            });
+                            let gen = state.alloc_cursor_gen();
                             let fresh = OwnerLruOverflowEntry {
                                 resident_pages: 1,
-                                cursor,
+                                cursor: OwnerLruCursorEntry::new(gen),
                             };
                             state.entries.insert(idx, (owner, fresh));
                             // lint-fetch-add: allow (bounded by page-cache resident pages)
                             self.overflow_resident_total.fetch_add(1, Ordering::AcqRel);
                             return;
                         }
-                        state
-                            .entries
-                            .len()
-                            .saturating_mul(2)
-                            .max(8)
+                        state.entries.len().saturating_mul(2).max(8)
                     }
                 }
             };
@@ -2664,7 +2597,7 @@ impl OwnerLruTracker {
             if prev <= 1 {
                 let mut guard = slot.cursor.lock();
                 guard.cursors = OwnerLruCursors::reset();
-                guard.reset_gen = guard.reset_gen.wrapping_add(1);
+                guard.cursor_gen = guard.cursor_gen.wrapping_add(1);
             }
             return;
         }
@@ -2698,13 +2631,14 @@ impl OwnerLruTracker {
         drop(empty_vec);
     }
 
+    /// Return `true` when `owner` has reliable per-owner tracking (all inline
+    /// owners, or overflow owners while `overflow_incomplete == false`). When
+    /// `false`, overflow reclaim fails open to an unbounded scan so OOM can
+    /// never starve untracked overflow owners or lose cursor progress.
     #[inline]
-    fn on_transfer(&self, from: u64, to: u64) {
-        if from == to {
-            return;
-        }
-        self.on_remove(from);
-        self.on_insert(to);
+    fn has_exact_tracking(&self, owner: u64) -> bool {
+        (owner as usize) < OWNER_LRU_INLINE_SLOTS
+            || !self.overflow_incomplete.load(Ordering::Acquire)
     }
 
     /// Return `Some(count)` when exact, or `None` if an overflow owner entry
@@ -2739,15 +2673,12 @@ impl OwnerLruTracker {
     fn load_cursors(&self, owner: u64) -> (OwnerLruCursors, u64) {
         if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
             let guard = self.inline[owner as usize].cursor.lock();
-            return (guard.cursors, guard.reset_gen);
+            return (guard.cursors, guard.cursor_gen);
         }
         let state = self.overflow.lock();
         if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
             let entry = state.entries[idx].1.cursor;
-            return (entry.cursors, entry.reset_gen);
-        }
-        if let Some(entry) = state.load_fallback_cursor(owner) {
-            return (entry.cursors, entry.reset_gen);
+            return (entry.cursors, entry.cursor_gen);
         }
         (OwnerLruCursors::reset(), 0)
     }
@@ -2757,23 +2688,22 @@ impl OwnerLruTracker {
         if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
             let slot = &self.inline[owner as usize];
             let mut guard = slot.cursor.lock();
-            if guard.reset_gen == expected_gen
+            if guard.cursor_gen == expected_gen
                 && slot.resident_pages.load(Ordering::Acquire) > 0
             {
                 guard.cursors = cursors;
+                guard.cursor_gen = guard.cursor_gen.wrapping_add(1);
             }
             return;
         }
         let mut state = self.overflow.lock();
         if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+            let next_gen = state.alloc_cursor_gen();
             let entry = &mut state.entries[idx].1;
-            if entry.cursor.reset_gen == expected_gen && entry.resident_pages > 0 {
+            if entry.cursor.cursor_gen == expected_gen && entry.resident_pages > 0 {
                 entry.cursor.cursors = cursors;
+                entry.cursor.cursor_gen = next_gen;
             }
-            return;
-        }
-        if self.overflow_incomplete.load(Ordering::Acquire) {
-            state.save_fallback_cursor(owner, expected_gen, cursors);
         }
     }
 }
@@ -3090,8 +3020,13 @@ impl GlobalPageCache {
                         }
                         for (&key, page) in guard.range(lo..=(u64::MAX, u64::MAX)) {
                             last_key = Some(key);
-                            if page.owner_cgroup_id() == from_cgroup_id
-                                && page
+                            if page.owner_cgroup_id() == from_cgroup_id {
+                                // Increment destination BEFORE the owner CAS and
+                                // decrement source AFTER so no concurrent reader
+                                // can ever observe a transient zero for `from`,
+                                // `to`, or `{from, to}`.
+                                self.owner_lru.on_insert(to_cgroup_id);
+                                if page
                                     .owner_cgroup_id
                                     .compare_exchange(
                                         from_cgroup_id,
@@ -3100,12 +3035,15 @@ impl GlobalPageCache {
                                         Ordering::Acquire,
                                     )
                                     .is_ok()
-                            {
-                                self.owner_lru.on_transfer(from_cgroup_id, to_cgroup_id);
-                                batch[batch_len] = Some(Arc::clone(page));
-                                batch_len += 1;
-                                if batch_len == REPARENT_BATCH {
-                                    break;
+                                {
+                                    self.owner_lru.on_remove(from_cgroup_id);
+                                    batch[batch_len] = Some(Arc::clone(page));
+                                    batch_len += 1;
+                                    if batch_len == REPARENT_BATCH {
+                                        break;
+                                    }
+                                } else {
+                                    self.owner_lru.on_remove(to_cgroup_id);
                                 }
                             }
                         }
@@ -4594,6 +4532,22 @@ impl GlobalPageCache {
             };
         }
         let ids = [owner_cgroup_id];
+        if !self.owner_lru.has_exact_tracking(owner_cgroup_id) {
+            // Overflow OOM latched: fail open to an unbounded owner scan so
+            // arbitrarily many untracked overflow owners can always reclaim
+            // buried pages without relying on evicted or lost cursor slots.
+            return self.shrink_matching_with_cursors(
+                nr_to_reclaim,
+                None,
+                Some(&ids),
+                false,
+                true,
+                false,
+                true,
+                None,
+                None,
+            );
+        }
         let (mut cursors, cursor_gen) = self.owner_lru.load_cursors(owner_cgroup_id);
         let outcome = self.shrink_matching_with_cursors(
             nr_to_reclaim,
