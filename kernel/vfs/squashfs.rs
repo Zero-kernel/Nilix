@@ -1460,7 +1460,11 @@ impl SquashFs {
 
     /// Evict strictly according to the admission refusal scope so an owner or
     /// UID at its own quota never flushes unrelated tenants' cached blocks.
-    fn evict_one_for_alloc_error(&self, err: mm::AdmittedAllocError) -> bool {
+    fn evict_one_for_alloc_error(
+        &self,
+        err: mm::AdmittedAllocError,
+        refusing_uid: Option<u32>,
+    ) -> bool {
         match err {
             mm::AdmittedAllocError::AllocationFailed
             | mm::AdmittedAllocError::Admission(
@@ -1474,7 +1478,7 @@ impl SquashFs {
             }
             mm::AdmittedAllocError::Admission(
                 mm::HeapAdmissionError::UidLimit | mm::HeapAdmissionError::UidClassLimit,
-            ) => match mm::heap_admission::current_owner_host_uid() {
+            ) => match refusing_uid {
                 Some(uid) => self.evict_one_matching(|buf| buf.charge_host_uid() == Some(uid)),
                 None => false,
             },
@@ -1488,10 +1492,12 @@ impl SquashFs {
             return Err(FsError::NoMem);
         }
         for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
-            match AdmittedVec::try_zeroed(HeapClass::Vfs, len) {
+            match AdmittedVec::try_zeroed_with_uid(HeapClass::Vfs, len) {
                 Ok(v) => return Ok(v),
-                Err(err) => {
-                    if attempt < Self::MAX_NOMEM_EVICTIONS && self.evict_one_for_alloc_error(err) {
+                Err((err, refusing_uid)) => {
+                    if attempt < Self::MAX_NOMEM_EVICTIONS
+                        && self.evict_one_for_alloc_error(err, refusing_uid)
+                    {
                         continue;
                     }
                     return Err(FsError::NoMem);
@@ -1508,11 +1514,13 @@ impl SquashFs {
         }
         for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
             let mut v = AdmittedVec::new(HeapClass::Vfs);
-            match v.try_reserve_exact(cap) {
+            match v.try_reserve_exact_with_uid(cap) {
                 Ok(()) => return Ok(v),
-                Err(err) => {
+                Err((err, refusing_uid)) => {
                     drop(v);
-                    if attempt < Self::MAX_NOMEM_EVICTIONS && self.evict_one_for_alloc_error(err) {
+                    if attempt < Self::MAX_NOMEM_EVICTIONS
+                        && self.evict_one_for_alloc_error(err, refusing_uid)
+                    {
                         continue;
                     }
                     return Err(FsError::NoMem);
