@@ -3047,10 +3047,13 @@ pub(crate) fn parent_still_contains_child(
     if let Some(found) = parent_dir.contains_child_ino(child_ino) {
         return found;
     }
+    let Ok(scan_dir) = parent_dir.open_dir_scan(parent_dir) else {
+        return false;
+    };
     let mut offset = 0usize;
     let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
     loop {
-        match parent_dir.readdir(offset) {
+        match scan_dir.readdir(offset) {
             Ok(Some((next_off, entry))) => {
                 if !cycle.step(offset, next_off) {
                     break;

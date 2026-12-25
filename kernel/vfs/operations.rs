@@ -921,11 +921,20 @@ impl Vfs {
                 return Ok(None);
             }
         }
+        let scan_dir = locks.with_released_if(blocking, || dir_inode.open_dir_scan(dir_inode))?;
+        let mut found_name: Option<String> = None;
+        let mut scan_err: Option<FsError> = None;
         let mut offset = 0usize;
         let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
         let max_entries = if blocking { 4096 } else { usize::MAX };
         for _ in 0..max_entries {
-            let step = locks.with_released_if(blocking, || dir_inode.readdir(offset))?;
+            let step = match locks.with_released_if(blocking, || scan_dir.readdir(offset)) {
+                Ok(s) => s,
+                Err(e) => {
+                    scan_err = Some(e);
+                    break;
+                }
+            };
             let Some((next_off, entry)) = step else {
                 break;
             };
@@ -941,12 +950,20 @@ impl Vfs {
                     locks.with_released_if(blocking, || mount.fs.lookup(dir_inode, &entry.name))
                 {
                     if resolved.fs_id() == target_fs_id && resolved.ino() == target_ino {
-                        return Ok(Some(entry.name));
+                        found_name = Some(entry.name);
+                        break;
                     }
                 }
             }
         }
-        Ok(None)
+        let _ = locks.with_released_if(blocking, || {
+            drop(scan_dir);
+            Ok(())
+        });
+        if let Some(e) = scan_err {
+            return Err(e);
+        }
+        Ok(found_name)
     }
 
     fn find_live_entry_on_mount(
@@ -993,10 +1010,13 @@ impl Vfs {
                     continue;
                 }
             }
+            let Ok(scan_dir) = dir.open_dir_scan(&dir) else {
+                continue;
+            };
             let mut offset = 0usize;
             let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
             for _ in 0..4096 {
-                let Ok(Some((next_off, entry))) = dir.readdir(offset) else {
+                let Ok(Some((next_off, entry))) = scan_dir.readdir(offset) else {
                     break;
                 };
                 if !cycle.step(offset, next_off) {

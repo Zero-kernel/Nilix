@@ -1022,17 +1022,20 @@ fn validate_fuse_dirent_batch(
         let next_off = u64::from_le_bytes(rec[8..16].try_into().unwrap());
         let namelen = u32::from_le_bytes(rec[16..20].try_into().unwrap()) as usize;
         let dtype = u32::from_le_bytes(rec[20..24].try_into().unwrap());
+        let padded = FUSE_DIRENT_HEADER_LEN
+            .checked_add(namelen)
+            .and_then(|end| end.checked_add(7))
+            .map(|end| end & !7);
         if namelen == 0
             || namelen > MAX_DIRENT_NAME_LEN
-            || FUSE_DIRENT_HEADER_LEN
-                .checked_add(namelen)
-                .is_none_or(|end| end > remaining)
+            || padded.is_none_or(|step| step > remaining)
         {
             if next_count == 0 {
                 return Err(FsError::Io);
             }
             break;
         }
+        let step = padded.unwrap();
         let name_bytes = &rec[FUSE_DIRENT_HEADER_LEN..FUSE_DIRENT_HEADER_LEN + namelen];
         if name_bytes.contains(&0) || name_bytes.contains(&b'/') {
             if next_count == 0 {
@@ -1059,8 +1062,6 @@ fn validate_fuse_dirent_batch(
             break;
         }
         next_offsets[next_count] = next;
-        let padded = (FUSE_DIRENT_HEADER_LEN + namelen + 7) & !7;
-        let step = padded.min(remaining);
         if next_count == 0 {
             first_end_pos = pos + step;
             first_next = next;

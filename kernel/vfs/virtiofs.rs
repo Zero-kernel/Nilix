@@ -402,17 +402,20 @@ fn validate_virtiofs_dirent_batch(
         let next_off_u64 = u64::from_le_bytes(rec[8..16].try_into().map_err(|_| FsError::Io)?);
         let namelen = u32::from_le_bytes(rec[16..20].try_into().map_err(|_| FsError::Io)?) as usize;
         let dtype = u32::from_le_bytes(rec[20..24].try_into().map_err(|_| FsError::Io)?);
+        let padded = FUSE_DIRENT_HDR
+            .checked_add(namelen)
+            .and_then(|end| end.checked_add(7))
+            .map(|end| end & !7);
         if namelen == 0
             || namelen > MAX_NAME_LEN
-            || FUSE_DIRENT_HDR
-                .checked_add(namelen)
-                .is_none_or(|end| end > remaining)
+            || padded.is_none_or(|step| step > remaining)
         {
             if next_count == 0 {
                 return Err(FsError::Io);
             }
             break;
         }
+        let step = padded.unwrap();
         let name_bytes = &rec[FUSE_DIRENT_HDR..FUSE_DIRENT_HDR + namelen];
         if name_bytes.contains(&0) || name_bytes.contains(&b'/') {
             if next_count == 0 {
@@ -438,8 +441,6 @@ fn validate_virtiofs_dirent_batch(
             break;
         }
         next_offsets[next_count] = next_off;
-        let padded = (FUSE_DIRENT_HDR + namelen + 7) & !7;
-        let step = padded.min(remaining);
         if next_count == 0 {
             first_end_pos = pos + step;
             first_next = next_off;
@@ -1690,41 +1691,41 @@ impl FileSystem for VirtioFs {
         const DT_UNKNOWN: u32 = 0;
         const DT_DIR: u32 = 4;
 
-        // Pass 1 uses `dirent.ino == target_ino` as a fast hint, always
-        // verifying the resolved FUSE node ID via `LOOKUP`. Pass 2 only runs
-        // if Pass 1 hits EOF without a match (e.g. when the host backend's
-        // `dirent.ino` differs from the FUSE `nodeid`), opening a fresh
-        // directory handle so `FOPEN_NONSEEKABLE` backends are never rewound.
+        // Single-handle batched scan (never rewinds `FOPEN_NONSEEKABLE`
+        // handles): for each validated batch, verify `dirent.ino == target_ino`
+        // hint entries first, then verify any remaining `DT_DIR`/`DT_UNKNOWN`
+        // entries in that same batch before fetching the next batch so an I/O
+        // error on a later batch can never hide a valid child already returned.
+        let (fh, _) =
+            self.core
+                .fuse_open_with_opcode(FUSE_OPENDIR, parent.ino(), OpenFlags::O_RDONLY)?;
+        let guard = TempDirGuard {
+            core: &self.core,
+            nodeid: parent.ino(),
+            fh,
+        };
         let mut first_lookup_err: Option<FsError> = None;
-        for require_ino_hint in [true, false] {
-            let (fh, _) =
-                self.core
-                    .fuse_open_with_opcode(FUSE_OPENDIR, parent.ino(), OpenFlags::O_RDONLY)?;
-            let guard = TempDirGuard {
-                core: &self.core,
-                nodeid: parent.ino(),
-                fh,
-            };
-            let mut offset = 0usize;
-            let mut cycle = OpaqueCookieCycleDetector::new();
-            loop {
-                if kernel_core::current_pid()
-                    .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
-                {
-                    return Err(FsError::Interrupted);
-                }
-                kernel_core::reschedule_if_needed();
+        let mut offset = 0usize;
+        let mut cycle = OpaqueCookieCycleDetector::new();
+        loop {
+            if kernel_core::current_pid()
+                .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+            {
+                return Err(FsError::Interrupted);
+            }
+            kernel_core::reschedule_if_needed();
 
-                let resp = self
-                    .core
-                    .fuse_readdir_raw_as(parent.ino(), guard.fh, offset, caller)?;
-                if resp.is_empty() {
-                    break;
-                }
-                let Some(validated) = validate_virtiofs_dirent_batch(offset, &resp)? else {
-                    break;
-                };
-                let buf = &resp[..validated.valid_bytes];
+            let resp = self
+                .core
+                .fuse_readdir_raw_as(parent.ino(), guard.fh, offset, caller)?;
+            if resp.is_empty() {
+                break;
+            }
+            let Some(validated) = validate_virtiofs_dirent_batch(offset, &resp)? else {
+                break;
+            };
+            let buf = &resp[..validated.valid_bytes];
+            for check_hint_matches in [true, false] {
                 let mut pos = 0usize;
                 while pos < buf.len() {
                     let remaining = buf.len() - pos;
@@ -1741,22 +1742,24 @@ impl FileSystem for VirtioFs {
                     let dtype =
                         u32::from_le_bytes(rec[20..24].try_into().map_err(|_| FsError::Io)?);
                     let name_end = FUSE_DIRENT_HDR + namelen;
-                    if name_end > remaining {
-                        return Err(FsError::Io);
-                    }
-                    let next_off = usize::try_from(next_off_u64).map_err(|_| FsError::Io)?;
-                    if !cycle.step(offset, next_off) {
-                        return Err(FsError::Io);
-                    }
-                    offset = next_off;
                     let padded = (FUSE_DIRENT_HDR + namelen + 7) & !7;
-                    pos += padded.min(remaining);
+                    if padded > remaining {
+                        return Err(FsError::Io);
+                    }
+                    if check_hint_matches {
+                        let next_off = usize::try_from(next_off_u64).map_err(|_| FsError::Io)?;
+                        if !cycle.step(offset, next_off) {
+                            return Err(FsError::Io);
+                        }
+                        offset = next_off;
+                    }
+                    pos += padded;
 
                     if dtype != DT_DIR && dtype != DT_UNKNOWN {
                         continue;
                     }
                     let hint_matches = ino == target_ino;
-                    if require_ino_hint && !hint_matches {
+                    if check_hint_matches != hint_matches {
                         continue;
                     }
                     let name_bytes = &rec[FUSE_DIRENT_HDR..name_end];
