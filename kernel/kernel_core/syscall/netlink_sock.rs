@@ -140,7 +140,7 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
     // during concurrent credential updates), snapshot opener capabilities for
     // CVE-2014-0181 enforcement, and run LSM `hook_net_socket`.
     let auth = credentials.begin_authorization();
-    let (opener_caps, opener_audit_read) = {
+    let (opener_caps, opener_audit_read, opener_host_uid) = {
         let creds = auth.read();
         let task_ctx =
             lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, creds.euid, creds.egid);
@@ -154,7 +154,10 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
             cap: None,
         };
         lsm::hook_net_socket(&task_ctx, &net_ctx).map_err(lsm_error_to_syscall)?;
-        NetlinkCallerCaps::from_opener(proto, &net_ns, &user_ns, &creds, has_cap_admin)
+        let (caps, audit_read) =
+            NetlinkCallerCaps::from_opener(proto, &net_ns, &user_ns, &creds, has_cap_admin);
+        let host_uid = user_ns.map_uid_from_ns(creds.euid);
+        (caps, audit_read, host_uid)
     };
 
     let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
@@ -164,7 +167,7 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
     } else {
         0
     };
-    let sock = netlink::create_netlink_socket_in_user_ns(
+    let sock = netlink::create_netlink_socket_for_host_uid(
         net_ns,
         user_ns,
         clean_ty,
@@ -172,6 +175,7 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
         status_flags,
         opener_caps,
         opener_audit_read,
+        opener_host_uid,
     )?;
 
     let rights = cap::CapRights::READ | cap::CapRights::WRITE | cap::CapRights::BIND;

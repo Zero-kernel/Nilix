@@ -264,6 +264,10 @@ const RT_AF_INET: u8 = 2;
 
 /// Maximum live Netlink sockets globally.
 const MAX_NETLINK_SOCKETS: usize = 2048;
+/// Maximum live Netlink sockets per unprivileged host UID (1/4 of global cap, #449).
+pub const MAX_NETLINK_SOCKETS_PER_UID: usize = MAX_NETLINK_SOCKETS / 4;
+/// Global Netlink socket slots reserved for host root (UID 0).
+pub const NETLINK_ROOT_RESERVE_SOCKETS: usize = 128;
 /// Maximum queued response datagrams per Netlink socket.
 const MAX_NETLINK_RX_MSGS: usize = 64;
 /// Maximum total queued bytes per Netlink socket (128 KiB).
@@ -408,6 +412,8 @@ pub struct NetlinkSocketState {
     /// time (required alongside the current caller for `NETLINK_AUDIT`
     /// multicast group subscriptions).
     pub opener_audit_read: bool,
+    /// Host UID charged in `NETLINK_TABLE.uid_counts` (`u32::MAX` for unmapped userns UIDs).
+    quota_host_uid: u32,
     pub sock_type: u32,
     pub protocol: u32,
     pub port_id: AtomicU32,
@@ -685,10 +691,92 @@ impl NetlinkSocketState {
     }
 }
 
+struct NetlinkSocketTable {
+    sockets: AdmittedMap<u64, Arc<NetlinkSocketState>>,
+    uid_counts: AdmittedMap<u32, usize>,
+}
+
+impl NetlinkSocketTable {
+    const fn new() -> Self {
+        Self {
+            sockets: AdmittedMap::new(HeapClass::SocketObject),
+            uid_counts: AdmittedMap::new(HeapClass::SocketObject),
+        }
+    }
+
+    fn check_socket_quota(
+        total_live: usize,
+        uid_live: usize,
+        host_uid: u32,
+    ) -> Result<(), SyscallError> {
+        if total_live >= MAX_NETLINK_SOCKETS {
+            return Err(SyscallError::ENFILE);
+        }
+        if host_uid != 0 {
+            if total_live >= MAX_NETLINK_SOCKETS - NETLINK_ROOT_RESERVE_SOCKETS {
+                return Err(SyscallError::ENFILE);
+            }
+            if uid_live >= MAX_NETLINK_SOCKETS_PER_UID {
+                return Err(SyscallError::ENFILE);
+            }
+        }
+        Ok(())
+    }
+
+    fn try_register(&mut self, id: u64, sock: Arc<NetlinkSocketState>) -> Result<(), SyscallError> {
+        let host_uid = sock.quota_host_uid;
+        let cur_uid = if host_uid != 0 {
+            self.uid_counts.get(&host_uid).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        Self::check_socket_quota(self.sockets.len(), cur_uid, host_uid)?;
+        if host_uid != 0 {
+            let next_uid = cur_uid.saturating_add(1);
+            if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
+                *slot = next_uid;
+            } else {
+                self.uid_counts
+                    .try_insert(host_uid, next_uid)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+        }
+        if self.sockets.try_insert(id, sock).is_err() {
+            self.uncharge_uid(host_uid);
+            return Err(SyscallError::ENOMEM);
+        }
+        Ok(())
+    }
+
+    fn uncharge_uid(&mut self, host_uid: u32) {
+        if host_uid == 0 {
+            return;
+        }
+        let remove_entry = match self.uid_counts.get_mut(&host_uid) {
+            Some(slot) => {
+                debug_assert!(*slot > 0, "per-UID netlink socket count underflow");
+                *slot = slot.saturating_sub(1);
+                *slot == 0
+            }
+            None => false,
+        };
+        if remove_entry {
+            let _ = self.uid_counts.remove(&host_uid);
+        }
+    }
+
+    fn unregister(&mut self, id: u64) -> Option<Arc<NetlinkSocketState>> {
+        let removed = self.sockets.remove(&id);
+        if let Some(ref s) = removed {
+            self.uncharge_uid(s.quota_host_uid);
+        }
+        removed
+    }
+}
+
 static NEXT_NETLINK_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_AUTO_VETH_SEQ: AtomicU64 = AtomicU64::new(0);
-static NETLINK_TABLE: RwLock<AdmittedMap<u64, Arc<NetlinkSocketState>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+static NETLINK_TABLE: RwLock<NetlinkSocketTable> = RwLock::new(NetlinkSocketTable::new());
 
 fn alloc_netlink_id() -> Result<u64, SyscallError> {
     NEXT_NETLINK_ID
@@ -736,7 +824,7 @@ pub fn broadcast_netlink_group(protocol: u32, net_ns_id: u64, group_bit: u32, pa
         let mut max_seen_id = after_id;
         {
             let table = NETLINK_TABLE.read();
-            for (&id, sock) in table.iter() {
+            for (&id, sock) in table.sockets.iter() {
                 if id <= after_id {
                     continue;
                 }
@@ -870,7 +958,7 @@ pub fn create_netlink_socket(
 }
 
 /// Create and register a new `AF_NETLINK` socket bound to `net_ns` and `user_ns`
-/// with the opener's captured capability snapshot.
+/// with the opener's captured capability snapshot (charged to host root UID 0).
 pub fn create_netlink_socket_in_user_ns(
     net_ns: Arc<NetNamespace>,
     user_ns: Arc<crate::user_namespace::UserNamespace>,
@@ -879,6 +967,31 @@ pub fn create_netlink_socket_in_user_ns(
     status_flags: u32,
     opener_caps: NetlinkCallerCaps,
     opener_audit_read: bool,
+) -> Result<Arc<NetlinkSocketState>, SyscallError> {
+    create_netlink_socket_for_host_uid(
+        net_ns,
+        user_ns,
+        sock_type,
+        protocol,
+        status_flags,
+        opener_caps,
+        opener_audit_read,
+        Some(0),
+    )
+}
+
+/// Create and register a new `AF_NETLINK` socket charged against the opener's
+/// host-mapped UID (`None` maps to non-root bucket `u32::MAX`) (#449).
+#[allow(clippy::too_many_arguments)]
+pub fn create_netlink_socket_for_host_uid(
+    net_ns: Arc<NetNamespace>,
+    user_ns: Arc<crate::user_namespace::UserNamespace>,
+    sock_type: u32,
+    protocol: u32,
+    status_flags: u32,
+    opener_caps: NetlinkCallerCaps,
+    opener_audit_read: bool,
+    opener_host_uid: Option<u32>,
 ) -> Result<Arc<NetlinkSocketState>, SyscallError> {
     if !is_supported_netlink_protocol(protocol) {
         return Err(SyscallError::EPROTONOSUPPORT);
@@ -899,6 +1012,7 @@ pub fn create_netlink_socket_in_user_ns(
         user_ns,
         opener_caps,
         opener_audit_read,
+        quota_host_uid: opener_host_uid.unwrap_or(u32::MAX),
         sock_type,
         protocol,
         port_id: AtomicU32::new(0),
@@ -915,24 +1029,18 @@ pub fn create_netlink_socket_in_user_ns(
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 
-    let mut table = NETLINK_TABLE.write();
-    if table.len() >= MAX_NETLINK_SOCKETS {
-        return Err(SyscallError::ENFILE);
-    }
-    table
-        .try_insert(id, Arc::clone(&sock))
-        .map_err(|_| SyscallError::ENOMEM)?;
+    NETLINK_TABLE.write().try_register(id, Arc::clone(&sock))?;
     Ok(sock)
 }
 
 /// Look up a live `NetlinkSocketState` by ID.
 pub fn get_netlink_socket(id: u64) -> Option<Arc<NetlinkSocketState>> {
-    NETLINK_TABLE.read().get(&id).cloned()
+    NETLINK_TABLE.read().sockets.get(&id).cloned()
 }
 
 /// Remove a Netlink socket from the global registry on final `close()`.
 pub fn close_netlink_socket(id: u64) {
-    let removed = NETLINK_TABLE.write().remove(&id);
+    let removed = NETLINK_TABLE.write().unregister(id);
     drop(removed);
     crate::epoll::detach_watches_for_wait_key(crate::wait_key::WaitKey::NetlinkSocket(id));
     crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::NetlinkSocket(id));
@@ -7021,5 +7129,95 @@ mod tests {
             0
         );
         close_netlink_socket(sock.id);
+    }
+
+    #[test]
+    fn netlink_per_uid_socket_quota_and_root_reserve() {
+        mm::publish_heap_budgets();
+
+        // 1) Boundary contract: non-root UID caps at MAX_NETLINK_SOCKETS_PER_UID
+        //    and cannot dip into NETLINK_ROOT_RESERVE_SOCKETS, while root UID 0 can.
+        assert_eq!(
+            NetlinkSocketTable::check_socket_quota(
+                MAX_NETLINK_SOCKETS_PER_UID,
+                MAX_NETLINK_SOCKETS_PER_UID,
+                1000
+            ),
+            Err(SyscallError::ENFILE)
+        );
+        assert_eq!(
+            NetlinkSocketTable::check_socket_quota(MAX_NETLINK_SOCKETS_PER_UID, 0, 1001),
+            Ok(())
+        );
+        assert_eq!(
+            NetlinkSocketTable::check_socket_quota(
+                MAX_NETLINK_SOCKETS - NETLINK_ROOT_RESERVE_SOCKETS,
+                0,
+                1001
+            ),
+            Err(SyscallError::ENFILE)
+        );
+        assert_eq!(
+            NetlinkSocketTable::check_socket_quota(
+                MAX_NETLINK_SOCKETS - NETLINK_ROOT_RESERVE_SOCKETS,
+                0,
+                0
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            NetlinkSocketTable::check_socket_quota(MAX_NETLINK_SOCKETS, 0, 0),
+            Err(SyscallError::ENFILE)
+        );
+
+        // 2) End-to-end accounting for mapped unprivileged UID and unmapped userns UID.
+        let ns = Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE);
+        let root_uns = Arc::clone(&crate::user_namespace::ROOT_USER_NAMESPACE);
+        let s1 = create_netlink_socket_for_host_uid(
+            Arc::clone(&ns),
+            Arc::clone(&root_uns),
+            3,
+            NETLINK_ROUTE,
+            0,
+            NetlinkCallerCaps::all(false),
+            false,
+            Some(2200),
+        )
+        .expect("uid 2200 sock 1");
+        let s2 = create_netlink_socket_for_host_uid(
+            Arc::clone(&ns),
+            Arc::clone(&root_uns),
+            3,
+            NETLINK_ROUTE,
+            0,
+            NetlinkCallerCaps::all(false),
+            false,
+            Some(2200),
+        )
+        .expect("uid 2200 sock 2");
+        let s_unmapped = create_netlink_socket_for_host_uid(
+            Arc::clone(&ns),
+            Arc::clone(&root_uns),
+            3,
+            NETLINK_ROUTE,
+            0,
+            NetlinkCallerCaps::all(false),
+            false,
+            None,
+        )
+        .expect("unmapped uid sock");
+
+        assert_eq!(NETLINK_TABLE.read().uid_counts.get(&2200).copied(), Some(2));
+        assert_eq!(
+            NETLINK_TABLE.read().uid_counts.get(&u32::MAX).copied(),
+            Some(1)
+        );
+
+        close_netlink_socket(s1.id);
+        assert_eq!(NETLINK_TABLE.read().uid_counts.get(&2200).copied(), Some(1));
+        close_netlink_socket(s2.id);
+        close_netlink_socket(s_unmapped.id);
+        assert!(NETLINK_TABLE.read().uid_counts.get(&2200).is_none());
+        assert!(NETLINK_TABLE.read().uid_counts.get(&u32::MAX).is_none());
     }
 }
