@@ -6,7 +6,7 @@
 //! timer-tick sampling on virtualized TCG targets without hardware PMU counters.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use spin::Once;
+use spin::{Mutex, Once};
 use x86_64::instructions::interrupts;
 use x86_64::registers::model_specific::Msr;
 
@@ -85,9 +85,36 @@ pub const fn encode_pmc0_reload(period: u64) -> u64 {
     (0u32.wrapping_sub(clamped as u32)) as u64
 }
 
+/// Active hardware configuration programmed into `IA32_PERFEVTSEL0` / `IA32_PMC0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PmuArmedConfig {
+    evtsel: u64,
+    reload_period: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PmuArmAction {
+    /// First active event on this CPU: caller must program `IA32_PMC0`/`IA32_PERFEVTSEL0`.
+    ProgramHardware,
+    /// Identical `(evtsel, reload_period)` already armed: shared reference added.
+    SharedExisting,
+    /// Conflicting event type, privilege filters, or reload period (or refcount overflow).
+    Conflict,
+}
+
+struct PmuSlotControl {
+    active_count: u32,
+    armed: Option<PmuArmedConfig>,
+}
+
 /// Per-CPU PMU arming state (each CPU owns its own `IA32_PMC0`, `IA32_PERFEVTSEL0`,
 /// `IA32_PERF_GLOBAL_CTRL`, and `LAPIC LVT_PERF`).
+///
+/// `control` serializes `arm`/`disarm` transitions (always taken with local IRQs
+/// disabled), while `active_count` and `reload_period` are mirrored lock-free so
+/// `acknowledge_pmu_overflow()` never acquires a lock in hard-IRQ context.
 struct PerCpuPmuState {
+    control: Mutex<PmuSlotControl>,
     active_count: AtomicU32,
     reload_period: AtomicU64,
 }
@@ -95,10 +122,73 @@ struct PerCpuPmuState {
 impl PerCpuPmuState {
     const fn new() -> Self {
         Self {
+            control: Mutex::new(PmuSlotControl {
+                active_count: 0,
+                armed: None,
+            }),
             active_count: AtomicU32::new(0),
             reload_period: AtomicU64::new(0),
         }
     }
+
+    fn try_arm(&self, evtsel: u64, reload_period: u64) -> PmuArmAction {
+        let mut ctrl = self.control.lock();
+        let requested = PmuArmedConfig {
+            evtsel,
+            reload_period,
+        };
+        if ctrl.active_count == 0 {
+            ctrl.active_count = 1;
+            ctrl.armed = Some(requested);
+            self.reload_period.store(reload_period, Ordering::Release);
+            self.active_count.store(1, Ordering::Release);
+            return PmuArmAction::ProgramHardware;
+        }
+        if ctrl.armed != Some(requested) {
+            return PmuArmAction::Conflict;
+        }
+        let Some(next) = ctrl.active_count.checked_add(1) else {
+            return PmuArmAction::Conflict;
+        };
+        ctrl.active_count = next;
+        self.active_count.store(next, Ordering::Release);
+        PmuArmAction::SharedExisting
+    }
+
+    /// Release one armed reference. Returns `true` iff this call dropped
+    /// `active_count` from `1` to `0`.
+    fn disarm(&self) -> bool {
+        let mut ctrl = self.control.lock();
+        let Some(next) = ctrl.active_count.checked_sub(1) else {
+            return false;
+        };
+        ctrl.active_count = next;
+        self.active_count.store(next, Ordering::Release);
+        if next == 0 {
+            ctrl.armed = None;
+            self.reload_period.store(0, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[inline]
+const fn encode_perfevtsel(
+    event_sel: u8,
+    umask: u8,
+    exclude_user: bool,
+    exclude_kernel: bool,
+) -> u64 {
+    let mut evtsel = (event_sel as u64) | ((umask as u64) << 8) | PERFEVTSEL_INT | PERFEVTSEL_EN;
+    if !exclude_user {
+        evtsel |= PERFEVTSEL_USR;
+    }
+    if !exclude_kernel {
+        evtsel |= PERFEVTSEL_OS;
+    }
+    evtsel
 }
 
 static PMU_CAPS: Once<PmuCapabilities> = Once::new();
@@ -164,33 +254,26 @@ pub fn arm_pmu_overflow_irq(
     }
     let clamped = period.clamp(PMC0_MIN_PERIOD, PMC0_MAX_PERIOD);
     let initial = encode_pmc0_reload(clamped);
+    let evtsel = encode_perfevtsel(event_sel, umask, exclude_user, exclude_kernel);
 
     interrupts::without_interrupts(|| {
         let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
         let slot = &PER_CPU_PMU[cpu];
-        let prev = slot
-            .active_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
-            .ok()?;
-        slot.reload_period.store(clamped, Ordering::Release);
-        if prev == 0 {
-            let mut evtsel =
-                (event_sel as u64) | ((umask as u64) << 8) | PERFEVTSEL_INT | PERFEVTSEL_EN;
-            if !exclude_user {
-                evtsel |= PERFEVTSEL_USR;
+        match slot.try_arm(evtsel, clamped) {
+            PmuArmAction::ProgramHardware => {
+                unsafe {
+                    apic::lapic_write(apic::lapic::LVT_PERF, PMU_OVERFLOW_VECTOR as u32);
+                    Msr::new(MSR_IA32_PERFEVTSEL0).write(0);
+                    Msr::new(MSR_IA32_PERF_GLOBAL_OVF_CTRL).write(1u64);
+                    Msr::new(MSR_IA32_PMC0).write(initial);
+                    Msr::new(MSR_IA32_PERFEVTSEL0).write(evtsel);
+                    Msr::new(MSR_IA32_PERF_GLOBAL_CTRL).write(1);
+                }
+                Some(cpu)
             }
-            if !exclude_kernel {
-                evtsel |= PERFEVTSEL_OS;
-            }
-            unsafe {
-                apic::lapic_write(apic::lapic::LVT_PERF, PMU_OVERFLOW_VECTOR as u32);
-                Msr::new(MSR_IA32_PERFEVTSEL0).write(0);
-                Msr::new(MSR_IA32_PMC0).write(initial);
-                Msr::new(MSR_IA32_PERFEVTSEL0).write(evtsel);
-                Msr::new(MSR_IA32_PERF_GLOBAL_CTRL).write(1);
-            }
+            PmuArmAction::SharedExisting => Some(cpu),
+            PmuArmAction::Conflict => None,
         }
-        Some(cpu)
     })
 }
 
@@ -206,13 +289,11 @@ pub fn disarm_pmu_overflow_irq(armed_cpu: usize) {
     interrupts::without_interrupts(|| {
         let current_cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
         let slot = &PER_CPU_PMU[armed_cpu];
-        let prev = slot
-            .active_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
-        if prev == Ok(1) && current_cpu == armed_cpu {
+        if slot.disarm() && current_cpu == armed_cpu {
             unsafe {
                 Msr::new(MSR_IA32_PERFEVTSEL0).write(0);
                 Msr::new(MSR_IA32_PERF_GLOBAL_CTRL).write(0);
+                Msr::new(MSR_IA32_PERF_GLOBAL_OVF_CTRL).write(1u64);
                 apic::lapic_write(apic::lapic::LVT_PERF, apic::lvt_bits::MASKED);
             }
         }
@@ -240,9 +321,10 @@ pub fn acknowledge_pmu_overflow() -> bool {
         }
         return false;
     }
-    unsafe {
+    let overflowed = unsafe {
         let status = Msr::new(MSR_IA32_PERF_GLOBAL_STATUS).read();
-        if (status & 1) != 0 {
+        let pmc0_overflowed = (status & 1) != 0;
+        if pmc0_overflowed {
             let period = slot
                 .reload_period
                 .load(Ordering::Acquire)
@@ -254,8 +336,9 @@ pub fn acknowledge_pmu_overflow() -> bool {
         }
         // Intel SDM: LAPIC automatically sets the mask bit on LVT_PERF upon delivery.
         apic::lapic_write(apic::lapic::LVT_PERF, PMU_OVERFLOW_VECTOR as u32);
-    }
-    true
+        pmc0_overflowed
+    };
+    overflowed
 }
 
 #[cfg(test)]
@@ -303,5 +386,78 @@ mod tests {
         let reload = encode_pmc0_reload(clamped_low);
         assert_eq!(reload >> 32, 0);
         assert_eq!(reload, (0u32.wrapping_sub(PMC0_MIN_PERIOD as u32)) as u64);
+    }
+
+    #[test]
+    fn pmu_rejects_conflicting_second_event_without_clobbering_period() {
+        let slot = PerCpuPmuState::new();
+        let (cyc_sel, cyc_umask, _) = hw_event_encoding(0).expect("cycles");
+        let (miss_sel, miss_umask, _) = hw_event_encoding(3).expect("cache misses");
+
+        let evtsel_cycles_both = encode_perfevtsel(cyc_sel, cyc_umask, false, false);
+        let evtsel_cycles_user_only = encode_perfevtsel(cyc_sel, cyc_umask, false, true);
+        let evtsel_misses_both = encode_perfevtsel(miss_sel, miss_umask, false, false);
+
+        // First event programs PMC0 with cycles + 100_000 period.
+        assert_eq!(
+            slot.try_arm(evtsel_cycles_both, 100_000),
+            PmuArmAction::ProgramHardware
+        );
+        assert_eq!(slot.active_count.load(Ordering::Acquire), 1);
+        assert_eq!(slot.reload_period.load(Ordering::Acquire), 100_000);
+
+        // Second event with different hardware config must fail and preserve period.
+        assert_eq!(
+            slot.try_arm(evtsel_misses_both, 50_000),
+            PmuArmAction::Conflict
+        );
+        assert_eq!(slot.active_count.load(Ordering::Acquire), 1);
+        assert_eq!(slot.reload_period.load(Ordering::Acquire), 100_000);
+
+        // Different privilege filter (exclude_kernel) must also fail without clobbering.
+        assert_eq!(
+            slot.try_arm(evtsel_cycles_user_only, 100_000),
+            PmuArmAction::Conflict
+        );
+        assert_eq!(slot.active_count.load(Ordering::Acquire), 1);
+        assert_eq!(slot.reload_period.load(Ordering::Acquire), 100_000);
+
+        // Different reload period for the same event must also fail without clobbering.
+        assert_eq!(
+            slot.try_arm(evtsel_cycles_both, 25_000),
+            PmuArmAction::Conflict
+        );
+        assert_eq!(slot.active_count.load(Ordering::Acquire), 1);
+        assert_eq!(slot.reload_period.load(Ordering::Acquire), 100_000);
+
+        // Identical config + filter + period can safely share PMC0.
+        assert_eq!(
+            slot.try_arm(evtsel_cycles_both, 100_000),
+            PmuArmAction::SharedExisting
+        );
+        assert_eq!(slot.active_count.load(Ordering::Acquire), 2);
+        assert_eq!(slot.reload_period.load(Ordering::Acquire), 100_000);
+
+        // Disarming one shared event keeps PMC0 armed and preserves its period.
+        assert!(!slot.disarm());
+        assert_eq!(slot.active_count.load(Ordering::Acquire), 1);
+        assert_eq!(slot.reload_period.load(Ordering::Acquire), 100_000);
+        assert_eq!(
+            slot.try_arm(evtsel_misses_both, 50_000),
+            PmuArmAction::Conflict
+        );
+
+        // Disarming the last active event frees PMC0 so the new config can program hardware.
+        assert!(slot.disarm());
+        assert_eq!(slot.active_count.load(Ordering::Acquire), 0);
+        assert_eq!(slot.reload_period.load(Ordering::Acquire), 0);
+        assert!(!slot.disarm());
+
+        assert_eq!(
+            slot.try_arm(evtsel_misses_both, 50_000),
+            PmuArmAction::ProgramHardware
+        );
+        assert_eq!(slot.active_count.load(Ordering::Acquire), 1);
+        assert_eq!(slot.reload_period.load(Ordering::Acquire), 50_000);
     }
 }
