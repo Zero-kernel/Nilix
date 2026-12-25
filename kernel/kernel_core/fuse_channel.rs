@@ -150,14 +150,19 @@ enum CancelCleanup {
     /// (`FUSE_LOOKUP`, `FUSE_MKDIR`, `FUSE_MKNOD`, `FUSE_SYMLINK`, `FUSE_LINK`).
     /// Owns one `st.reserved_forgets` slot until either returned to the caller
     /// on normal completion or consumed/released on cancellation/abort.
-    EntryForget,
+    EntryForget {
+        /// Whether a reply naming `FUSE_ROOT_ID` grants an extra lookup
+        /// reference that must be balanced (`true` for `FUSE_LOOKUP`, e.g.
+        /// parent `".."` lookups returning root).
+        allow_root: bool,
+    },
 }
 
 impl CancelCleanup {
     fn extract_target_nodeid(&self, reply: &[u8]) -> Option<u64> {
         match self {
             CancelCleanup::Release { nodeid: Some(id), .. } => (*id != 0).then_some(*id),
-            CancelCleanup::Release { nodeid: None, .. } | CancelCleanup::EntryForget => {
+            CancelCleanup::Release { nodeid: None, .. } | CancelCleanup::EntryForget { .. } => {
                 if reply.len() < 8 {
                     return None;
                 }
@@ -1242,13 +1247,17 @@ pub struct FuseForgetReservation<'a> {
 }
 
 impl FuseForgetReservation<'_> {
-    /// Consume this reservation and enqueue a compensating `FUSE_FORGET`.
-    pub fn commit_forget(mut self, nodeid: u64, nlookup: u64) {
+    fn commit_forget_inner(mut self, nodeid: u64, nlookup: u64, allow_root: bool) {
         self.active = false;
         let should_notify = {
             let mut st = self.channel.inner.lock();
             st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
-            if nodeid == FUSE_ROOT_ID || nlookup == 0 || st.aborted || !st.mounted {
+            if nodeid == 0
+                || (!allow_root && nodeid == FUSE_ROOT_ID)
+                || nlookup == 0
+                || st.aborted
+                || !st.mounted
+            {
                 false
             } else {
                 st.push_forget_coalesced(nodeid, nlookup, false, true)
@@ -1258,6 +1267,18 @@ impl FuseForgetReservation<'_> {
         if should_notify {
             wait_key::notify_wait_key(WaitKey::FuseDev(self.channel.conn_id));
         }
+    }
+
+    /// Consume this reservation and enqueue a compensating `FUSE_FORGET`.
+    pub fn commit_forget(self, nodeid: u64, nlookup: u64) {
+        self.commit_forget_inner(nodeid, nlookup, false);
+    }
+
+    /// Consume this reservation and enqueue a compensating `FUSE_FORGET` for a
+    /// `FUSE_LOOKUP` reply, including `FUSE_ROOT_ID` when a parent lookup
+    /// grants an additional lookup reference on the mount root.
+    pub fn commit_lookup_forget(self, nodeid: u64, nlookup: u64) {
+        self.commit_forget_inner(nodeid, nlookup, true);
     }
 }
 
@@ -1602,7 +1623,7 @@ impl FuseChannel {
                     if let Some(req) = st.pending_reqs.pop_front() {
                         if matches!(
                             req.cancel_release.lock().take(),
-                            Some(CancelCleanup::EntryForget)
+                            Some(CancelCleanup::EntryForget { .. })
                         ) {
                             st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                         }
@@ -1615,7 +1636,7 @@ impl FuseChannel {
                             if let Some(req) = st.in_flight.remove(&k) {
                                 if matches!(
                                     req.cancel_release.lock().take(),
-                                    Some(CancelCleanup::EntryForget)
+                                    Some(CancelCleanup::EntryForget { .. })
                                 ) {
                                     st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                                 }
@@ -2005,6 +2026,7 @@ impl FuseChannel {
         mut forget_res: FuseForgetReservation<'a>,
     ) -> Result<(Vec<u8>, FuseForgetReservation<'a>), i32> {
         forget_res.active = false;
+        let allow_root = opcode == FUSE_LOOKUP;
         let (reply, returned_cleanup) = self.call_inner(
             opcode,
             nodeid,
@@ -2013,9 +2035,9 @@ impl FuseChannel {
             pid,
             payload,
             None,
-            Some(CancelCleanup::EntryForget),
+            Some(CancelCleanup::EntryForget { allow_root }),
         )?;
-        if !matches!(returned_cleanup, Some(CancelCleanup::EntryForget)) {
+        if !matches!(returned_cleanup, Some(CancelCleanup::EntryForget { .. })) {
             return Err(-12);
         }
         Ok((
@@ -2127,7 +2149,7 @@ impl FuseChannel {
         mut cancel_release: Option<CancelCleanup>,
     ) -> Result<(Vec<u8>, Option<CancelCleanup>), i32> {
         let release_unsubmitted_entry_forget = |cleanup: &mut Option<CancelCleanup>| {
-            if matches!(cleanup.take(), Some(CancelCleanup::EntryForget)) {
+            if matches!(cleanup.take(), Some(CancelCleanup::EntryForget { .. })) {
                 let mut st = self.inner.lock();
                 st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
             }
@@ -2187,13 +2209,13 @@ impl FuseChannel {
         {
             let mut st = self.inner.lock();
             if st.aborted || !st.mounted {
-                if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget)) {
+                if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget { .. })) {
                     st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                 }
                 return Err(-107); // -ENOTCONN
             }
             if st.pending_reqs.len() >= MAX_PENDING_REQUESTS {
-                if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget)) {
+                if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget { .. })) {
                     st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                 }
                 return Err(-11); // -EAGAIN
@@ -2201,7 +2223,7 @@ impl FuseChannel {
             if st.pending_reqs.try_reserve(1).is_err()
                 || st.track_request_admission(open_id, nodeid).is_err()
             {
-                if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget)) {
+                if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget { .. })) {
                     st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                 }
                 return Err(-12);
@@ -2263,15 +2285,15 @@ impl FuseChannel {
                                     }
                                 }
                             }
-                            CancelCleanup::EntryForget => {
+                            CancelCleanup::EntryForget { allow_root } => {
                                 let res = FuseForgetReservation {
                                     channel: self,
                                     active: true,
                                 };
                                 if reply.len() >= 8 {
                                     let tid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                                    if tid != 0 && tid != FUSE_ROOT_ID {
-                                        res.commit_forget(tid, 1);
+                                    if tid != 0 && (allow_root || tid != FUSE_ROOT_ID) {
+                                        res.commit_forget_inner(tid, 1, allow_root);
                                     }
                                 }
                             }
@@ -2281,7 +2303,7 @@ impl FuseChannel {
                 RequestOutcome::Completed(Err(_)) | RequestOutcome::Aborted => {
                     if matches!(
                         req.cancel_release.lock().take(),
-                        Some(CancelCleanup::EntryForget)
+                        Some(CancelCleanup::EntryForget { .. })
                     ) {
                         let mut st = self.inner.lock();
                         st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
@@ -2302,7 +2324,7 @@ impl FuseChannel {
                     RequestOutcome::Completed(Err(e)) => {
                         if matches!(
                             req.cancel_release.lock().take(),
-                            Some(CancelCleanup::EntryForget)
+                            Some(CancelCleanup::EntryForget { .. })
                         ) {
                             let mut st = self.inner.lock();
                             st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
@@ -2312,7 +2334,7 @@ impl FuseChannel {
                     RequestOutcome::Aborted => {
                         if matches!(
                             req.cancel_release.lock().take(),
-                            Some(CancelCleanup::EntryForget)
+                            Some(CancelCleanup::EntryForget { .. })
                         ) {
                             let mut st = self.inner.lock();
                             st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
@@ -2358,7 +2380,7 @@ impl FuseChannel {
                 let removed = st.pending_reqs.remove(pos).unwrap();
                 if matches!(
                     removed.cancel_release.lock().take(),
-                    Some(CancelCleanup::EntryForget)
+                    Some(CancelCleanup::EntryForget { .. })
                 ) {
                     st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                 }
@@ -2749,7 +2771,7 @@ impl FuseChannel {
                                     // unblock any RELEASE/FORGET waiting on it.
                                     if matches!(
                                         restored.cancel_release.lock().take(),
-                                        Some(CancelCleanup::EntryForget)
+                                        Some(CancelCleanup::EntryForget { .. })
                                     ) {
                                         st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                                     }
@@ -2761,7 +2783,7 @@ impl FuseChannel {
                                 } else {
                                     if matches!(
                                         restored.cancel_release.lock().take(),
-                                        Some(CancelCleanup::EntryForget)
+                                        Some(CancelCleanup::EntryForget { .. })
                                     ) {
                                         st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                                     }
@@ -2891,14 +2913,19 @@ impl FuseChannel {
                     let mut wake_dev = false;
                     if let Some(spec) = req.cancel_release.lock().take() {
                         match spec {
-                            CancelCleanup::EntryForget => {
+                            CancelCleanup::EntryForget { allow_root } => {
                                 st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                                 if error == 0 {
                                     if let Some(target_nodeid) =
-                                        CancelCleanup::EntryForget.extract_target_nodeid(payload_slice)
+                                        spec.extract_target_nodeid(payload_slice)
                                     {
-                                        if target_nodeid != FUSE_ROOT_ID
-                                            && st.push_forget_coalesced(target_nodeid, 1, false, true)
+                                        if (allow_root || target_nodeid != FUSE_ROOT_ID)
+                                            && st.push_forget_coalesced(
+                                                target_nodeid,
+                                                1,
+                                                false,
+                                                true,
+                                            )
                                             && !st.has_pending_release_for_node(target_nodeid)
                                         {
                                             wake_dev = true;

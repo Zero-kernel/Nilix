@@ -700,8 +700,8 @@ impl FileSystem for FuseFs {
             Err(err) => {
                 if reply.len() >= 8 {
                     let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                    if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
-                        forget.commit_forget(raw_nodeid, 1);
+                    if raw_nodeid != 0 {
+                        forget.commit_lookup_forget(raw_nodeid, 1);
                     }
                 }
                 return Err(err);
@@ -2258,7 +2258,7 @@ impl Inode for FuseInode {
             flags.0,
             release_res,
         ) {
-            Ok((reply, release_res)) if reply.len() >= 8 => {
+            Ok((reply, release_res)) if reply.len() >= FUSE_OPEN_OUT_LEN => {
                 let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                 FuseOpenFileState::new_with_reservation(
                     Arc::downgrade(&fs.channel),
@@ -2269,7 +2269,20 @@ impl Inode for FuseInode {
                     release_res,
                 )
             }
-            Ok((_, _)) => return Err(FsError::Io),
+            Ok((reply, release_res)) => {
+                if reply.len() >= 8 {
+                    let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                    let _release = FuseOpenFileState::new_with_reservation(
+                        Arc::downgrade(&fs.channel),
+                        self.nodeid,
+                        fh,
+                        flags.0,
+                        false,
+                        release_res,
+                    );
+                }
+                return Err(FsError::Io);
+            }
             Err(FsError::NotSupported) => {
                 FuseOpenFileState::new_no_release(self.nodeid, 0, flags.0, false)
             }
