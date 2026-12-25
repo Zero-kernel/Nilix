@@ -805,10 +805,53 @@ fn read_raw_bytes(
     Ok(())
 }
 
+/// Heap-admitted decoded SquashFS block whose `Arc` wrapper allocation carries
+/// its own `HeapClass::Vfs` charge alongside the `AdmittedVec<u8>` payload.
+struct CachedSquashBlock {
+    data: AdmittedVec<u8>,
+    _arc_charge: HeapCharge,
+}
+
+impl CachedSquashBlock {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    fn admitted_bytes(&self) -> usize {
+        let vec_bytes = mm::vec_charge_bytes::<u8>(self.data.capacity()).unwrap_or(usize::MAX);
+        let arc_bytes = arc_charge_bytes::<Self>().unwrap_or(usize::MAX);
+        vec_bytes.saturating_add(arc_bytes)
+    }
+
+    #[inline]
+    fn charge_owner_key(&self) -> usize {
+        let key = self.data.charge_owner_key();
+        if key != 0 {
+            key
+        } else {
+            self._arc_charge.owner_key()
+        }
+    }
+
+    #[inline]
+    fn charge_host_uid(&self) -> Option<u32> {
+        self.data
+            .charge_host_uid()
+            .or_else(|| self._arc_charge.try_host_uid())
+    }
+}
+
 struct MetaCacheSlot {
     disk_off: u64,
     next_disk_off: u64,
-    data: Arc<AdmittedVec<u8>>,
+    data: Arc<CachedSquashBlock>,
     stamp: u64,
 }
 
@@ -825,7 +868,7 @@ impl MetaCache {
         }
     }
 
-    fn pop_lru(&mut self) -> Option<Arc<AdmittedVec<u8>>> {
+    fn pop_lru(&mut self) -> Option<Arc<CachedSquashBlock>> {
         let mut victim: Option<(usize, u64)> = None;
         for (idx, slot) in self.slots.iter().enumerate() {
             if let Some(entry) = slot {
@@ -837,9 +880,9 @@ impl MetaCache {
         victim.and_then(|(idx, _)| self.slots[idx].take().map(|s| s.data))
     }
 
-    fn pop_matching<F>(&mut self, mut predicate: F) -> Option<Arc<AdmittedVec<u8>>>
+    fn pop_matching<F>(&mut self, mut predicate: F) -> Option<Arc<CachedSquashBlock>>
     where
-        F: FnMut(&AdmittedVec<u8>) -> bool,
+        F: FnMut(&CachedSquashBlock) -> bool,
     {
         for slot in self.slots.iter_mut() {
             if slot.as_ref().is_some_and(|s| predicate(&s.data)) {
@@ -849,8 +892,8 @@ impl MetaCache {
         None
     }
 
-    fn pop_matching_owner(&mut self, owner_key: usize) -> Option<Arc<AdmittedVec<u8>>> {
-        self.pop_matching(|buf| buf.charge_owner_key() == owner_key)
+    fn pop_matching_owner(&mut self, owner_key: usize) -> Option<Arc<CachedSquashBlock>> {
+        self.pop_matching(|blk| blk.charge_owner_key() == owner_key)
     }
 }
 
@@ -962,7 +1005,7 @@ fn reclaim_squashfs_caches_scoped(
 
 fn reclaim_squashfs_caches_nonblocking<F>(mut predicate: F) -> usize
 where
-    F: FnMut(&AdmittedVec<u8>) -> bool,
+    F: FnMut(&CachedSquashBlock) -> bool,
 {
     let mut mounts: [Option<Arc<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS] =
         [const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS];
@@ -1128,7 +1171,7 @@ pub fn shrink_squashfs_caches(max_slots: usize) -> usize {
 struct DataCacheSlot {
     phys_off: u64,
     size_word: u32,
-    data: Arc<AdmittedVec<u8>>,
+    data: Arc<CachedSquashBlock>,
     stamp: u64,
 }
 
@@ -1156,12 +1199,13 @@ impl DataBlockCache {
     }
 
     fn cached_bytes(&self) -> usize {
-        self.slots.iter().flatten().fold(0usize, |acc, s| {
-            acc.saturating_add(Self::slot_admitted_bytes(&s.data))
-        })
+        self.slots
+            .iter()
+            .flatten()
+            .fold(0usize, |acc, s| acc.saturating_add(s.data.admitted_bytes()))
     }
 
-    fn pop_lru(&mut self) -> Option<Arc<AdmittedVec<u8>>> {
+    fn pop_lru(&mut self) -> Option<Arc<CachedSquashBlock>> {
         let mut victim: Option<(usize, u64)> = None;
         for (idx, slot) in self.slots.iter().enumerate() {
             if let Some(entry) = slot {
@@ -1173,9 +1217,9 @@ impl DataBlockCache {
         victim.and_then(|(idx, _)| self.slots[idx].take().map(|s| s.data))
     }
 
-    fn pop_matching<F>(&mut self, mut predicate: F) -> Option<Arc<AdmittedVec<u8>>>
+    fn pop_matching<F>(&mut self, mut predicate: F) -> Option<Arc<CachedSquashBlock>>
     where
-        F: FnMut(&AdmittedVec<u8>) -> bool,
+        F: FnMut(&CachedSquashBlock) -> bool,
     {
         for slot in self.slots.iter_mut() {
             if slot.as_ref().is_some_and(|s| predicate(&s.data)) {
@@ -1185,8 +1229,8 @@ impl DataBlockCache {
         None
     }
 
-    fn pop_matching_owner(&mut self, owner_key: usize) -> Option<Arc<AdmittedVec<u8>>> {
-        self.pop_matching(|buf| buf.charge_owner_key() == owner_key)
+    fn pop_matching_owner(&mut self, owner_key: usize) -> Option<Arc<CachedSquashBlock>> {
+        self.pop_matching(|blk| blk.charge_owner_key() == owner_key)
     }
 }
 
@@ -1413,7 +1457,7 @@ impl SquashFs {
     /// cross-mount SquashFS caches) strictly outside cache locks.
     fn evict_one_matching<F>(&self, mut predicate: F) -> bool
     where
-        F: FnMut(&AdmittedVec<u8>) -> bool,
+        F: FnMut(&CachedSquashBlock) -> bool,
     {
         let evicted = self.caches.data_cache.lock().pop_matching(&mut predicate);
         if let Some(buf) = evicted {
@@ -1484,6 +1528,36 @@ impl SquashFs {
             },
             _ => false,
         }
+    }
+
+    fn alloc_cached_block_with_reclaim(
+        &self,
+        data: AdmittedVec<u8>,
+    ) -> Result<Arc<CachedSquashBlock>, FsError> {
+        let arc_bytes = arc_charge_bytes::<CachedSquashBlock>().map_err(|_| FsError::NoMem)?;
+        let mut charge: Option<HeapCharge> = None;
+        for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
+            match mm::heap_admission::try_reserve_with_scope(HeapClass::Vfs, arc_bytes) {
+                Ok(res) => {
+                    charge = Some(res.commit().map_err(|_| FsError::NoMem)?);
+                    break;
+                }
+                Err((err, scope)) => {
+                    if attempt < Self::MAX_NOMEM_EVICTIONS
+                        && self.evict_one_for_alloc_error(mm::AdmittedAllocError::from(err), scope)
+                    {
+                        continue;
+                    }
+                    return Err(FsError::NoMem);
+                }
+            }
+        }
+        let arc_charge = charge.ok_or(FsError::NoMem)?;
+        Arc::try_new(CachedSquashBlock {
+            data,
+            _arc_charge: arc_charge,
+        })
+        .map_err(|_| FsError::NoMem)
     }
 
     fn alloc_vfs_zeroed_with_reclaim(&self, len: usize) -> Result<AdmittedVec<u8>, FsError> {
@@ -1593,7 +1667,7 @@ impl SquashFs {
 
     /// Read (and cache) one SquashFS metadata block starting at absolute disk offset `disk_off`.
     /// Returns `(next_disk_off, Arc<decompressed_bytes>)` so cache hits are O(1) without copying.
-    fn load_meta_block(&self, disk_off: u64) -> Result<(u64, Arc<AdmittedVec<u8>>), FsError> {
+    fn load_meta_block(&self, disk_off: u64) -> Result<(u64, Arc<CachedSquashBlock>), FsError> {
         {
             let mut cache = self.caches.meta_cache.lock();
             cache.clock = cache.clock.wrapping_add(1);
@@ -1634,7 +1708,7 @@ impl SquashFs {
             drop(raw);
             out
         };
-        let shared = Arc::try_new(decoded).map_err(|_| FsError::NoMem)?;
+        let shared = self.alloc_cached_block_with_reclaim(decoded)?;
 
         // Insert shared reference into the bounded LRU cache, dropping any
         // replaced slot strictly outside `self.meta_cache`. Deduplicate by
@@ -2060,7 +2134,7 @@ impl SquashFs {
         min_out_len: usize,
         max_out_len: usize,
         exact_out: bool,
-    ) -> Result<Arc<AdmittedVec<u8>>, FsError> {
+    ) -> Result<Arc<CachedSquashBlock>, FsError> {
         if min_out_len > max_out_len {
             return Err(FsError::Invalid);
         }
@@ -2126,15 +2200,15 @@ impl SquashFs {
             validate_decoded_len(out.len())?;
             out
         };
-        let shared = Arc::try_new(decoded).map_err(|_| FsError::NoMem)?;
+        let shared = self.alloc_cached_block_with_reclaim(decoded)?;
 
         // Only cache decompressed blocks whose exact admitted charge fits within
         // 1/8 of the shared `HeapClass::Vfs` budget, evicting LRU slots first so
         // cached data never starves subsequent reads or unrelated VFS allocations.
-        let entry_bytes = DataBlockCache::slot_admitted_bytes(&shared);
+        let entry_bytes = shared.admitted_bytes();
         let cache_budget = DataBlockCache::max_cached_bytes();
         if entry_bytes <= cache_budget {
-            let mut evicted: [Option<Arc<AdmittedVec<u8>>>; SQUASHFS_DATA_CACHE_SLOTS] =
+            let mut evicted: [Option<Arc<CachedSquashBlock>>; SQUASHFS_DATA_CACHE_SLOTS] =
                 [None, None, None, None, None, None, None, None];
             let mut evicted_len = 0usize;
             {
@@ -2199,7 +2273,7 @@ impl SquashFs {
         &self,
         fragment_idx: u32,
         min_out_len: usize,
-    ) -> Result<Arc<AdmittedVec<u8>>, FsError> {
+    ) -> Result<Arc<CachedSquashBlock>, FsError> {
         if fragment_idx >= self.sb.fragments || self.sb.fragment_table_start == SQUASHFS_INVALID_BLK
         {
             return Err(FsError::Invalid);
