@@ -4202,9 +4202,30 @@ impl VirtioVsockPciState {
             }
             return Ok((false, 0, None));
         }
-        // Reserve two heads for control packets even under data pressure.
-        let reserve = if payload.is_empty() { 0 } else { 2 };
-        let Some(index) = self.tx.claim(true, reserve) else {
+        let is_credit_control = payload.is_empty()
+            && matches!(
+                hdr.op,
+                drivers::virtio_vsock::VIRTIO_VSOCK_OP_CREDIT_UPDATE
+                    | drivers::virtio_vsock::VIRTIO_VSOCK_OP_CREDIT_REQUEST
+            );
+        // Reserve two heads for data, one head for credit controls (so direct
+        // credit traffic can never consume the last descriptor reserved for
+        // REQUEST/RESPONSE/RST/SHUTDOWN), and zero for urgent handshakes/RST/SHUTDOWN.
+        // Also keep credit controls ordered behind any already-queued entries in
+        // `self.controls` so a newer `fwd_cnt` never overtakes an older queued one.
+        let reserve = if !payload.is_empty() {
+            2
+        } else if is_credit_control {
+            1
+        } else {
+            0
+        };
+        let claimed = if is_credit_control && !self.controls.is_empty() {
+            None
+        } else {
+            self.tx.claim(true, reserve)
+        };
+        let Some(index) = claimed else {
             // Never stage REQUEST, RESPONSE, RST, or SHUTDOWN in the secondary
             // hardware control FIFO:
             // - REQUEST retries in userspace;
@@ -4215,15 +4236,7 @@ impl VirtioVsockPciState {
             // - SHUTDOWN retries via `VsockEndpoint::pending_control` under
             //   `(transport_gen, connect_attempt_gen)` validation so a stale
             //   SHUTDOWN can never leak across peer-RST teardown & tuple reuse.
-            if payload.is_empty()
-                && !matches!(
-                    hdr.op,
-                    drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST
-                        | drivers::virtio_vsock::VIRTIO_VSOCK_OP_RESPONSE
-                        | drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST
-                        | drivers::virtio_vsock::VIRTIO_VSOCK_OP_SHUTDOWN
-                )
-            {
+            if is_credit_control {
                 let (accepted, evicted) = self.enqueue_control(*hdr);
                 let watermark = self.current_rx_watermark();
                 return Ok((accepted, watermark, evicted));
