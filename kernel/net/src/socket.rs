@@ -15104,10 +15104,18 @@ impl SocketTable {
                     // waiter or `SO_ERROR` reader always sees the true errno.
                     let rst_errno = if old_state == TcpState::SynSent {
                         111 // ECONNREFUSED
-                    } else if old_state == TcpState::Established
-                        || (old_state == TcpState::SynReceived
-                            && (!tcp_state.control.passive_open
-                                || (was_early_tfo && was_detached_tfo)))
+                    } else if matches!(
+                        old_state,
+                        TcpState::Established
+                            | TcpState::CloseWait
+                            | TcpState::FinWait1
+                            | TcpState::FinWait2
+                            | TcpState::Closing
+                            | TcpState::LastAck
+                            | TcpState::TimeWait
+                    ) || (old_state == TcpState::SynReceived
+                        && (!tcp_state.control.passive_open
+                            || (was_early_tfo && was_detached_tfo)))
                     {
                         104 // ECONNRESET
                     } else {
