@@ -74,6 +74,12 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
         self.assertIn('executor', events)
         self.assertEqual([name for name in events if name.startswith('kani')], [])
 
+    def test_crypto_reference_failure_fails_tools_but_preserves_other_checks(self):
+        status, events = self.run_group('tools', FAIL_GATE='crypto-reference')
+        self.assertEqual(status, 1)
+        self.assertEqual(events[0], 'crypto-reference')
+        self.assertIn('executor', events)
+
     def test_failed_proof_fails_the_group_but_still_checks_planted_bugs(self):
         status, events = self.run_group('proofs', FAIL_GATE='kani-proofs')
         self.assertEqual(status, 1)

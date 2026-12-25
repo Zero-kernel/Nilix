@@ -39,10 +39,11 @@
       "campaign": true,
       "level": "production-component",
       "regressions": [
-        "stateful::tests::pipe_state_machine"
+        "stateful::tests::pipe_state_machine",
+        "stateful::tests::heap_owner_state_machine"
       ],
       "oracle": "real:pipe_sequence",
-      "scope": "PipeInner ring and read commit/abort; no blocking/wakeup"
+      "scope": "PipeInner ring and read commit/abort; no blocking/wakeup; production owned-heap reserve/resize/commit/absorb/abort/close conservation"
     },
     "fuzz_memory_ops": {
       "source": "fuzz/fuzz_targets/fuzz_memory_ops.rs",
