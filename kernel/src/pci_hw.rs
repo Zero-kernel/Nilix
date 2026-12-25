@@ -4399,13 +4399,14 @@ fn drain_virtio_vsock_rx_process_context() {
             return;
         };
         let reset_cid = unsafe { hw.drain_event_queue() };
-        if reset_cid.is_some() {
-            hw.controls.clear();
-        }
         if let Err(newly_poisoned) = unsafe { hw.reap_tx() } {
             drop(guard);
             if newly_poisoned {
-                kernel_core::syscall::vsock_sock::notify_host_transport_reset(None);
+                kernel_core::syscall::vsock_sock::notify_host_transport_reset_with(None, || {
+                    if let Some(hw) = VIRTIO_VSOCK_HW.lock().as_mut() {
+                        hw.controls.clear();
+                    }
+                });
             }
             return;
         }
@@ -4416,10 +4417,20 @@ fn drain_virtio_vsock_rx_process_context() {
         (reset_cid, unsafe { hw.drain_rx_packets() }, control_ready)
     };
     if let Some(cid) = reset_cid {
-        kernel_core::syscall::vsock_sock::notify_host_transport_reset(Some(cid));
-    }
-    for (hdr, payload) in packets {
-        kernel_core::syscall::vsock_sock::deliver_host_vsock_packet(&hdr, &payload);
+        // Quiesce all in-flight TX holders under `VSOCK_TRANSPORT_TX_GATE.write()`,
+        // advance `VSOCK_TRANSPORT_GEN`, and only then clear the PCI control FIFO
+        // so no pre-reset sender can enqueue a stale RST after the clear.
+        // Any RX packets drained alongside the reset event belong to pre-reset
+        // connections and must be discarded rather than stamped with the new gen.
+        kernel_core::syscall::vsock_sock::notify_host_transport_reset_with(Some(cid), || {
+            if let Some(hw) = VIRTIO_VSOCK_HW.lock().as_mut() {
+                hw.controls.clear();
+            }
+        });
+    } else {
+        for (hdr, payload) in packets {
+            kernel_core::syscall::vsock_sock::deliver_host_vsock_packet(&hdr, &payload);
+        }
     }
     drop(_deliver_guard);
     kernel_core::syscall::vsock_sock::service_host_tx(

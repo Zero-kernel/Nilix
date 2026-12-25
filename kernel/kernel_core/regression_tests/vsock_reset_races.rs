@@ -5,7 +5,7 @@ use super::*;
 use alloc::sync::Arc;
 use spin::Mutex;
 
-static VSOCK_RESET_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static VSOCK_RESET_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn pending_rst_reservation_drops_stale_epoch_and_reset_clears_entries() {
@@ -129,6 +129,125 @@ fn peer_rst_during_connect_tx_sets_skip_rst_and_blocks_delayed_response() {
             "delayed RESPONSE must not revive an endpoint undergoing deferred teardown"
         );
     }
+
+    release_pinned_host_conn(&ep);
+}
+
+#[test]
+fn malformed_response_preserves_deadline_and_local_bind_matches_wire_cid() {
+    let _test_guard = VSOCK_RESET_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    let ns = cap::NamespaceId::new(9101);
+    let cur_gen = VSOCK_TRANSPORT_GEN.load(Ordering::Acquire);
+    let local_cid = virtio_vsock::local_cid();
+
+    let mut conn = VsockConnection::new(local_cid, 44_020, 2, 55_020);
+    conn.state = VsockConnState::Connecting;
+
+    let mut st = VsockSocketState::new();
+    // Simulate a socket bound to VMADDR_CID_LOCAL (1) that connected to host (2).
+    st.local_cid = VMADDR_CID_LOCAL as u32;
+    st.local_port = 44_020;
+    st.peer_cid = 2;
+    st.peer_port = 55_020;
+    st.bound = true;
+    st.remote_transport = true;
+    st.connect_deadline_ns = Some(u64::MAX);
+    st.conn = Some(conn);
+
+    let ep = VsockEndpoint::try_new(ns, st).expect("create ep");
+    ep.transport_gen.store(cur_gen, Ordering::Release);
+    // lint-fetch-add: allow (test counter balance)
+    VSOCK_CONNECTING_COUNT.fetch_add(1, Ordering::AcqRel);
+    {
+        let mut conns = VSOCK_HOST_CONNS.lock();
+        conns
+            .try_reserve_for(1, &ep.object_charge)
+            .expect("reserve host conn");
+        assert!(conns
+            .push_reserved((44_020, 2, 55_020, Arc::downgrade(&ep)))
+            .is_ok());
+    }
+
+    // A malformed RESPONSE (non-zero declared length / unsupported type) must NOT
+    // clear connect_deadline_ns or strand the socket in Connecting without a timeout.
+    let bad_resp = VirtioVsockHdr {
+        src_cid: 2,
+        dst_cid: local_cid,
+        src_port: 55_020,
+        dst_port: 44_020,
+        len: 4,
+        sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+        op: VIRTIO_VSOCK_OP_RESPONSE,
+        flags: 0,
+        buf_alloc: VsockConnection::DEFAULT_BUF_ALLOC,
+        fwd_cnt: 0,
+    };
+    deliver_host_vsock_packet(&bad_resp, &[]);
+    {
+        let guard = ep.state.lock();
+        assert_eq!(
+            guard.conn.as_ref().map(|c| c.state),
+            Some(VsockConnState::Connecting)
+        );
+        assert!(
+            guard.connect_deadline_ns.is_some(),
+            "malformed RESPONSE must keep connect_deadline_ns intact"
+        );
+    }
+
+    // A valid RESPONSE targeting `conn.local_cid` (guest CID) must succeed even
+    // though `st.local_cid` was VMADDR_CID_LOCAL.
+    let good_resp = VirtioVsockHdr {
+        src_cid: 2,
+        dst_cid: local_cid,
+        src_port: 55_020,
+        dst_port: 44_020,
+        len: 0,
+        sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+        op: VIRTIO_VSOCK_OP_RESPONSE,
+        flags: 0,
+        buf_alloc: VsockConnection::DEFAULT_BUF_ALLOC,
+        fwd_cnt: 0,
+    };
+    deliver_host_vsock_packet(&good_resp, &[]);
+    {
+        let guard = ep.state.lock();
+        assert_eq!(
+            guard.conn.as_ref().map(|c| c.state),
+            Some(VsockConnState::Connected)
+        );
+        assert!(guard.connect_deadline_ns.is_none());
+    }
+
+    // Once detached (`remote_transport = false`), a late RW packet for the old
+    // endpoint must be ignored without queuing an unreserved RST against the tuple.
+    {
+        let mut guard = ep.state.lock();
+        guard.remote_transport = false;
+        if let Some(c) = guard.conn.as_mut() {
+            c.state = VsockConnState::Closed;
+        }
+    }
+    let stale_rw = VirtioVsockHdr {
+        src_cid: 2,
+        dst_cid: local_cid,
+        src_port: 55_020,
+        dst_port: 44_020,
+        len: 4,
+        sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+        op: VIRTIO_VSOCK_OP_RW,
+        flags: 0,
+        buf_alloc: VsockConnection::DEFAULT_BUF_ALLOC,
+        fwd_cnt: 0,
+    };
+    deliver_host_vsock_packet(&stale_rw, b"abcd");
+    assert!(
+        !VSOCK_PENDING_RSTS
+            .lock()
+            .has_tuple_conflict(44_020, 2, 55_020),
+        "detached endpoint must not emit an unreserved RST on late RW"
+    );
 
     release_pinned_host_conn(&ep);
 }
