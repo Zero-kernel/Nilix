@@ -291,8 +291,6 @@ pub use socket::{
 pub(crate) use socket::{wait_queue_killable_since, wait_queue_uninterruptible_since};
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
-#[cfg(feature = "host_harness")]
-pub use uring_security::LandlockLayer;
 pub(crate) use uring_security::{detach_xdp_for_ifindex, drain_xdp_for_netns};
 pub use uring_security::{
     has_active_landlock_fs_domains, perf_on_pmu_overflow_sample, perf_on_timer_tick_sample,
@@ -304,6 +302,8 @@ pub use uring_security::{
     LANDLOCK_ACCESS_FS_REMOVE_DIR, LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE,
     LANDLOCK_ACCESS_FS_WRITE_FILE,
 };
+#[cfg(feature = "host_harness")]
+pub use uring_security::{LandlockLayer, LandlockPathRule};
 
 /// Maximum number of mmap regions per process.
 ///
