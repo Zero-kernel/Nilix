@@ -10884,4 +10884,71 @@ mod tests {
         assert_eq!(active_futex_count(), 0);
         assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
     }
+
+    #[test]
+    fn futex_parity_waitv_take_moved_record_bounded_under_concurrent_requeue_churn() {
+        extern crate std;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before = mm::heap_class_snapshot(HeapClass::Futex);
+        const SPACE: usize = 0x5054;
+        const ORIG: FutexKey = (SPACE, 0x1000);
+        const DEST: FutexKey = (SPACE, 0x2000);
+        const PID: u32 = 4394;
+
+        let start_seq = FUTEX_REQUEUE_SEQ.load(Ordering::Acquire);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let churn = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _moving = FUTEX_REQUEUE_GATE.read();
+                // lint-fetch-add: allow (concurrent requeue churn regression test)
+                FUTEX_REQUEUE_SEQ.fetch_add(1, Ordering::Release);
+                std::thread::yield_now();
+            }
+        });
+
+        // Wait briefly until the churn thread has bumped FUTEX_REQUEUE_SEQ at least once.
+        while FUTEX_REQUEUE_SEQ.load(Ordering::Acquire) == start_seq {
+            std::thread::yield_now();
+        }
+
+        // Under continuous concurrent FUTEX_REQUEUE_SEQ churn, both miss and hit
+        // scans must complete promptly via the single write-locked fallback pass.
+        for _ in 0..64 {
+            assert!(take_moved_record_matching(SPACE, PID, Some((ORIG, 1))).is_none());
+        }
+
+        let dest_bucket = get_or_create_bucket(DEST).expect("dest bucket");
+        {
+            let mut b = dest_bucket.lock();
+            b.waiters.try_reserve_exact(1).expect("reserve moved");
+            b.waiters
+                .push_back_reserved(FutexWaiterRecord::waitv(ORIG, PID, 0))
+                .expect("push moved");
+        }
+        let (found_key, found_bucket, found_rec) =
+            take_moved_record_matching(SPACE, PID, Some((ORIG, 1)))
+                .expect("moved record must be found under concurrent requeue churn");
+        assert_eq!(found_key, DEST);
+        assert_eq!(found_rec.pid(), PID);
+        assert_eq!(found_rec.waitv_idx(), Some(0));
+        assert!(Arc::ptr_eq(&found_bucket, &dest_bucket));
+
+        stop.store(true, Ordering::Release);
+        churn.join().expect("churn thread join");
+        assert_ne!(
+            FUTEX_REQUEUE_SEQ.load(Ordering::Acquire),
+            start_seq,
+            "concurrent churn thread must have advanced FUTEX_REQUEUE_SEQ"
+        );
+
+        drain_test_bucket(&dest_bucket);
+        drop(found_bucket);
+        cleanup_empty_bucket(DEST, &dest_bucket);
+        drop(dest_bucket);
+        assert_eq!(active_futex_count(), 0);
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
+    }
 }
