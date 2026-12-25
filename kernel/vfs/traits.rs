@@ -16,6 +16,75 @@ use kernel_core::process::{mutable_file_status_bits, FILE_STATUS_MUTABLE};
 use kernel_core::{FileDescriptor, FileOps, PreparedFileDescriptor, SyscallError, VfsStat};
 use mm::{allocation_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 
+/// O(1)-space `Copy` Brent cycle detector snapshot committed atomically
+/// alongside a directory descriptor's file offset after copyout succeeds.
+///
+/// Because `getdents`/`getdents64` advance a working stack copy and commit it
+/// only alongside `*shared_offset`, failed copyouts (`EFAULT`), small-buffer
+/// probes, and EOF responses never corrupt or reset cross-call cycle detection.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DirReadCycleState {
+    expected_next_offset: Option<usize>,
+    tortoise: Option<(usize, (u32, u32, u32))>,
+    power: usize,
+    steps: usize,
+}
+
+impl DirReadCycleState {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            expected_next_offset: None,
+            tortoise: None,
+            power: 1,
+            steps: 0,
+        }
+    }
+
+    /// Advance a working copy for one `(start_offset, caller) -> next_offset`
+    /// transition. Returns `false` if `next_offset` makes no progress or
+    /// `(start_offset, caller)` closes a cycle.
+    #[inline]
+    pub(crate) fn step(
+        &mut self,
+        start_offset: usize,
+        caller: (u32, u32, u32),
+        next_offset: usize,
+    ) -> bool {
+        if next_offset == 0 || next_offset == start_offset {
+            return false;
+        }
+        if start_offset == 0 || self.expected_next_offset != Some(start_offset) {
+            self.tortoise = None;
+            self.power = 1;
+            self.steps = 0;
+        }
+        if self.tortoise == Some((start_offset, caller)) {
+            return false;
+        }
+        if self.tortoise.is_none() || self.steps >= self.power {
+            self.tortoise = Some((start_offset, caller));
+            self.power = self.power.saturating_mul(2).max(1);
+            self.steps = 0;
+        }
+        self.steps = self.steps.saturating_add(1);
+        self.expected_next_offset = Some(next_offset);
+        true
+    }
+}
+
+/// Capture the current caller's `(host_fsuid, host_fsgid, pid)` tuple for
+/// credential-aware directory cycle tracking.
+#[inline]
+pub(crate) fn current_dir_caller_ids() -> (u32, u32, u32) {
+    let Some(pid) = kernel_core::process::current_pid() else {
+        return (0, 0, 0);
+    };
+    let (uid, gid) =
+        kernel_core::process::current_host_fsuid_fsgid_mapped().unwrap_or((None, None));
+    (uid.unwrap_or(65534), gid.unwrap_or(65534), pid as u32)
+}
+
 /// O(1)-space Brent cycle detector for opaque (possibly non-monotonic)
 /// `Inode::readdir()` directory cookies.
 pub(crate) struct OpaqueCookieCycleDetector {
@@ -733,8 +802,19 @@ pub trait Inode: Send + Sync {
 
     /// Notify an open directory inode that its descriptor offset was sought
     /// (`lseek` / `rewinddir` / `seekdir`), allowing per-open directory read
-    /// caches (e.g. FUSE / VirtIO-FS) to discard stale cached entries.
+    /// caches (e.g. FUSE / VirtIO-FS) to discard stale cached entries and reset
+    /// committed cross-call cycle state.
     fn on_dir_seek(&self) {}
+
+    /// Snapshot the committed cross-call directory cycle detector state for
+    /// open directory handles with opaque backend cookies (`FUSE` / `VirtIO-FS`).
+    fn snapshot_dir_cycle(&self) -> Option<DirReadCycleState> {
+        None
+    }
+
+    /// Commit an updated directory cycle detector state atomically alongside
+    /// the descriptor's file offset after user copyout succeeds.
+    fn commit_dir_cycle(&self, _state: DirReadCycleState) {}
 
     /// Optional single-pass O(N) lookup of a direct child entry's name by inode
     /// number for in-memory filesystems (avoids repeated `readdir(offset)` scans

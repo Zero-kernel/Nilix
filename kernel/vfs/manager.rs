@@ -2023,10 +2023,25 @@ fn vfs_readdir_callback(
     let mut entries = Vec::new();
     let mut offset = start_offset;
     let mut estimated_bytes: usize = 0;
+    let mut pending_cycle = inode.snapshot_dir_cycle();
+    let dir_caller = if pending_cycle.is_some() {
+        crate::traits::current_dir_caller_ids()
+    } else {
+        (0, 0, 0)
+    };
 
     loop {
         match inode.readdir(offset) {
             Ok(Some((next, entry))) => {
+                let mut next_cycle = pending_cycle;
+                if let Some(ref mut c) = next_cycle {
+                    if !c.step(offset, dir_caller, next) {
+                        if entries.is_empty() {
+                            return Err(SyscallError::EIO);
+                        }
+                        break;
+                    }
+                }
                 let next_cookie = i64::try_from(next).map_err(|_| SyscallError::EOVERFLOW)?;
                 // Estimate the serialized record length for this entry
                 let reclen = (DIRENT64_HEADER_SIZE + entry.name.len() + 1 + 7) & !7;
@@ -2069,6 +2084,7 @@ fn vfs_readdir_callback(
                     next_cookie,
                 });
                 estimated_bytes += reclen;
+                pending_cycle = next_cycle;
                 offset = next;
             }
             Ok(None) => break,
@@ -2089,7 +2105,8 @@ fn vfs_readdir_callback(
     }
 
     // The helper publishes only after successful copyout and an
-    // exact byte-count proof. EFAULT/EIO retries retain the original cookie.
+    // exact byte-count proof. EFAULT/EIO retries retain the original cookie
+    // and the original committed cycle state.
     let written = commit_readdir_copy_result(
         &mut cookie,
         &entries,
@@ -2097,6 +2114,11 @@ fn vfs_readdir_callback(
         copyout(user_dst, max_bytes, &entries),
     )?;
     *shared_offset.lock() = cookie;
+    if written > 0 {
+        if let Some(c) = pending_cycle {
+            inode.commit_dir_cycle(c);
+        }
+    }
     Ok(written)
 }
 
@@ -2300,10 +2322,25 @@ fn vfs_readdir_legacy_callback(
     let mut wire = mm::AdmittedVec::new(mm::HeapClass::Vfs);
     let mut last_next = offset;
     let mut saw_entry = false;
+    let mut pending_cycle = inode.snapshot_dir_cycle();
+    let dir_caller = if pending_cycle.is_some() {
+        crate::traits::current_dir_caller_ids()
+    } else {
+        (0, 0, 0)
+    };
 
     loop {
         match inode.readdir(offset) {
             Ok(Some((next, entry))) => {
+                let mut next_cycle = pending_cycle;
+                if let Some(ref mut c) = next_cycle {
+                    if !c.step(offset, dir_caller, next) {
+                        if !saw_entry {
+                            return Err(SyscallError::EIO);
+                        }
+                        break;
+                    }
+                }
                 let next_cookie = i64::try_from(next).map_err(|_| SyscallError::EOVERFLOW)?;
                 let name_bytes = entry.name.as_bytes();
                 let raw_len = 18usize
@@ -2342,6 +2379,7 @@ fn vfs_readdir_legacy_callback(
                 rec[reclen - 1] = dt;
                 saw_entry = true;
                 last_next = next;
+                pending_cycle = next_cycle;
                 offset = next;
             }
             Ok(None) => break,
@@ -2360,6 +2398,9 @@ fn vfs_readdir_legacy_callback(
     kernel_core::usercopy::copy_to_user_safe(user_dst, wire.as_slice())
         .map_err(|_| SyscallError::EFAULT)?;
     *shared_offset.lock() = last_next as u64;
+    if let Some(c) = pending_cycle {
+        inode.commit_dir_cycle(c);
+    }
     Ok(wire.len())
 }
 
