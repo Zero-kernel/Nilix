@@ -7094,4 +7094,102 @@ mod tests {
         queue.clear();
         assert_eq!(queue.retransmit_pending_count(), 0);
     }
+
+    #[test]
+    fn fin_retry_failure_counting_bounds_attempts_and_tracks_retry_start() {
+        let mut tcb = TcpControlBlock::new_client(
+            Ipv4Addr([10, 0, 2, 15]),
+            44_000,
+            Ipv4Addr([10, 0, 2, 2]),
+            443,
+            1000,
+        );
+        tcb.state = TcpState::FinWait1;
+        tcb.fin_sent_time = 100;
+        tcb.fin_retries = 1;
+        tcb.fin_retransmit_in_flight = true;
+
+        assert_eq!(tcb.fin_attempts(), 1);
+        assert_eq!(tcb.fin_retry_start(), 100);
+
+        // Rejected FIN retransmits must increment fin_attempts and advance fin_retry_start
+        // so failing transmissions still make forward progress toward orphan teardown.
+        tcb.record_fin_failure(150);
+        assert_eq!(tcb.fin_attempts(), 2);
+        assert_eq!(tcb.fin_retry_start(), 150);
+
+        tcb.record_fin_failure(220);
+        assert_eq!(tcb.fin_attempts(), 3);
+        assert_eq!(tcb.fin_retry_start(), 220);
+
+        tcb.fin_sent_time = 300;
+        assert_eq!(tcb.fin_retry_start(), 300);
+
+        // Saturates cleanly at u8::MAX instead of wrapping back to zero.
+        tcb.fin_retry_failures = u8::MAX - 1;
+        tcb.record_fin_failure(350);
+        assert_eq!(tcb.fin_retry_failures, u8::MAX);
+        assert_eq!(tcb.fin_attempts(), u8::MAX);
+
+        // Reset clears both transmit retries and failed-send counters.
+        tcb.reset_fin_retries();
+        assert_eq!(tcb.fin_retries, 0);
+        assert_eq!(tcb.fin_retry_failures, 0);
+        assert_eq!(tcb.fin_attempts(), 0);
+        assert_eq!(tcb.fin_failed_at, 0);
+        assert!(!tcb.fin_retransmit_in_flight);
+    }
+
+    #[test]
+    fn syn_cookie_ipv6_binds_netns_listener_tuple_and_expiry() {
+        let local_ip6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let remote_ip6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let other_ip6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+        let now_ms = 40_000u64;
+        let client_isn = 0xfeed_beefu32;
+
+        let valid_ctx =
+            SynCookieV6::new(100, 7, (local_ip6, 443), (remote_ip6, 51_234), client_isn);
+        let cookie = valid_ctx.issue(now_ms);
+        let recovered = valid_ctx
+            .validate(now_ms + 1_000, cookie)
+            .expect("matching IPv6 namespace, listener, 4-tuple, and client ISN must validate");
+        assert_eq!(recovered.iss, cookie);
+        assert_eq!(recovered.mss, syn_cookie_select_mss(Some(1220)).1);
+
+        // Cross-namespace forgery fails.
+        let wrong_ns = SynCookieV6::new(101, 7, (local_ip6, 443), (remote_ip6, 51_234), client_isn);
+        assert!(wrong_ns.validate(now_ms + 1_000, cookie).is_none());
+
+        // Cross-listener forgery fails.
+        let wrong_listener =
+            SynCookieV6::new(100, 8, (local_ip6, 443), (remote_ip6, 51_234), client_isn);
+        assert!(wrong_listener.validate(now_ms + 1_000, cookie).is_none());
+
+        // Endpoint address / port / client ISN tampering fails.
+        let wrong_local =
+            SynCookieV6::new(100, 7, (other_ip6, 443), (remote_ip6, 51_234), client_isn);
+        let wrong_remote =
+            SynCookieV6::new(100, 7, (local_ip6, 443), (other_ip6, 51_234), client_isn);
+        let wrong_port =
+            SynCookieV6::new(100, 7, (local_ip6, 443), (remote_ip6, 51_235), client_isn);
+        let wrong_isn = SynCookieV6::new(
+            100,
+            7,
+            (local_ip6, 443),
+            (remote_ip6, 51_234),
+            client_isn.wrapping_add(1),
+        );
+        assert!(wrong_local.validate(now_ms + 1_000, cookie).is_none());
+        assert!(wrong_remote.validate(now_ms + 1_000, cookie).is_none());
+        assert!(wrong_port.validate(now_ms + 1_000, cookie).is_none());
+        assert!(wrong_isn.validate(now_ms + 1_000, cookie).is_none());
+
+        // Expired and wrapped time-slot cookies are rejected.
+        let expired_ms =
+            now_ms + (TCP_SYN_COOKIE_MAX_AGE_SLOTS as u64 + 2) * TCP_SYN_COOKIE_TIME_GRANULARITY_MS;
+        let wrapped_ms = now_ms + 40 * TCP_SYN_COOKIE_TIME_GRANULARITY_MS;
+        assert!(valid_ctx.validate(expired_ms, cookie).is_none());
+        assert!(valid_ctx.validate(wrapped_ms, cookie).is_none());
+    }
 }
