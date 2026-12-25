@@ -351,6 +351,7 @@ fn detect_susp_skip(dot_su: &[u8]) -> (usize, usize) {
 #[derive(Clone, Copy)]
 struct SuspCeBudget {
     remaining_bytes: usize,
+    exhausted: bool,
 }
 
 impl SuspCeBudget {
@@ -358,12 +359,14 @@ impl SuspCeBudget {
     const fn new() -> Self {
         Self {
             remaining_bytes: MAX_DIR_SCAN_CE_BYTES,
+            exhausted: false,
         }
     }
 
     #[inline]
     fn consume(&mut self, bytes: usize) -> Result<(), FsError> {
         if bytes > self.remaining_bytes {
+            self.exhausted = true;
             return Err(FsError::Invalid);
         }
         self.remaining_bytes -= bytes;
@@ -1932,12 +1935,47 @@ impl Inode for Iso9660Inode {
         self.meta.mode.file_type == FileType::Directory
     }
 
+    fn supports_dirent64_leaf_fast(&self) -> bool {
+        // ISO 9660 may perform synchronous block-device I/O on sector cache
+        // misses and must never execute while holding the `FilesTable` leaf lock.
+        false
+    }
+
     fn readdir_dirent64_batch(
         &self,
         start_offset: usize,
         dst: &mut [core::mem::MaybeUninit<u8>],
     ) -> Option<Result<(usize, usize), FsError>> {
-        const HEADER: usize = kernel_core::syscall::LINUX_DIRENT64_NAME_OFFSET;
+        self.readdir_wire_batch(start_offset, dst, false)
+    }
+
+    fn readdir_dirent_legacy_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        self.readdir_wire_batch(start_offset, dst, true)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl Iso9660Inode {
+    fn readdir_wire_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+        legacy: bool,
+    ) -> Option<Result<(usize, usize), FsError>> {
+        const HEADER_64: usize = kernel_core::syscall::LINUX_DIRENT64_NAME_OFFSET;
+        const HEADER_LEGACY: usize = 18;
+        const MIN_RECORD_LEN: usize = 24;
 
         if self.meta.mode.file_type != FileType::Directory {
             return Some(Err(FsError::NotDir));
@@ -1961,9 +1999,15 @@ impl Inode for Iso9660Inode {
         let mut loaded_sec: Option<usize> = None;
         let mut ce_budget = SuspCeBudget::new();
         let mut pos = start_offset;
+        let mut committed_pos = start_offset;
         let mut written = 0usize;
 
         while pos < len {
+            // Stop before parsing another entry (or burning CE budget) once
+            // the remaining output buffer cannot fit even the smallest record.
+            if written > 0 && dst.len().saturating_sub(written) < MIN_RECORD_LEN {
+                break;
+            }
             let sec_base = (pos / ISO_BLOCK_SIZE) * ISO_BLOCK_SIZE;
             let sec_bytes = (len - sec_base).min(ISO_BLOCK_SIZE);
             if loaded_sec != Some(sec_base) {
@@ -1979,7 +2023,6 @@ impl Inode for Iso9660Inode {
             if rec_len == 0 {
                 let next = sec_base + ISO_BLOCK_SIZE;
                 if next <= pos || next >= len {
-                    pos = len;
                     break;
                 }
                 pos = next;
@@ -2000,6 +2043,7 @@ impl Inode for Iso9660Inode {
             ) {
                 Ok(entry) => entry,
                 Err(FsError::NoMem) if written > 0 => break,
+                Err(FsError::Invalid) if written > 0 && ce_budget.exhausted => break,
                 Err(e) => return Some(Err(e)),
             };
             let next_pos = pos + rec_len;
@@ -2007,7 +2051,17 @@ impl Inode for Iso9660Inode {
                 return None;
             };
             let name_bytes = entry.name.as_bytes();
-            let reclen = (HEADER + name_bytes.len() + 1 + 7) & !7;
+            let reclen = if legacy {
+                let Some(raw) = HEADER_LEGACY
+                    .checked_add(name_bytes.len())
+                    .and_then(|v| v.checked_add(2))
+                else {
+                    return Some(Err(FsError::Invalid));
+                };
+                (raw + 7) & !7
+            } else {
+                (HEADER_64 + name_bytes.len() + 1 + 7) & !7
+            };
             if reclen > u16::MAX as usize {
                 return Some(Err(FsError::Invalid));
             }
@@ -2034,26 +2088,27 @@ impl Inode for Iso9660Inode {
                 core::ptr::write_unaligned(p.cast::<u64>(), entry.ino);
                 core::ptr::write_unaligned(p.add(8).cast::<i64>(), next_cookie);
                 core::ptr::write_unaligned(p.add(16).cast::<u16>(), reclen as u16);
-                p.add(18).write(d_type);
-                // lint-repr-c-copy: allow (raw filename bytes)
-                core::ptr::copy_nonoverlapping(
-                    name_bytes.as_ptr(),
-                    p.add(HEADER),
-                    name_bytes.len(),
-                );
+                if legacy {
+                    let dp = p.add(HEADER_LEGACY);
+                    // lint-repr-c-copy: allow (raw filename bytes)
+                    core::ptr::copy_nonoverlapping(name_bytes.as_ptr(), dp, name_bytes.len());
+                    dp.add(name_bytes.len()).write(0);
+                    p.add(reclen - 1).write(d_type);
+                } else {
+                    p.add(18).write(d_type);
+                    // lint-repr-c-copy: allow (raw filename bytes)
+                    core::ptr::copy_nonoverlapping(
+                        name_bytes.as_ptr(),
+                        p.add(HEADER_64),
+                        name_bytes.len(),
+                    );
+                }
             }
             written += reclen;
             pos = next_pos;
+            committed_pos = next_pos;
         }
-        Some(Ok((written, pos)))
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
+        Some(Ok((written, committed_pos)))
     }
 }
 

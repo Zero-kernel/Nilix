@@ -671,6 +671,15 @@ pub trait Inode: Send + Sync {
         false
     }
 
+    /// True if `readdir_dirent64_batch` / `readdir_dirent_legacy_batch` is
+    /// strictly non-blocking and leaf-lock-safe to invoke while holding the
+    /// `FilesTable` spinlock (e.g. pure in-memory `RamFs`). Block-backed
+    /// filesystems like ISO 9660 must return `false` so I/O runs only in the
+    /// ordinary VFS path outside `FilesTable` locks.
+    fn supports_dirent64_leaf_fast(&self) -> bool {
+        self.supports_dirent64_batch()
+    }
+
     /// Optional zero-allocation O(N) Linux `linux_dirent64` batch serializer.
     /// Writes complete 8-byte-aligned wire records into `dst` starting at
     /// `start_offset`, returning `Some(Ok((bytes_written, next_offset)))` on
@@ -4927,7 +4936,7 @@ impl FileOps for FileHandle {
         &self,
         dst: &mut [core::mem::MaybeUninit<u8>],
     ) -> Option<Result<(usize, u64), SyscallError>> {
-        if !self.inode.supports_dirent64_batch() || !lsm::is_permissive_noop() {
+        if !self.inode.supports_dirent64_leaf_fast() || !lsm::is_permissive_noop() {
             return None;
         }
         if !self.flags.allows_readdir() {
@@ -4961,7 +4970,7 @@ impl FileOps for FileHandle {
         &self,
         dst: &mut [core::mem::MaybeUninit<u8>],
     ) -> Option<Result<(usize, u64), SyscallError>> {
-        if !self.inode.supports_dirent64_batch() || !lsm::is_permissive_noop() {
+        if !self.inode.supports_dirent64_leaf_fast() || !lsm::is_permissive_noop() {
             return None;
         }
         if !self.flags.allows_readdir() {
