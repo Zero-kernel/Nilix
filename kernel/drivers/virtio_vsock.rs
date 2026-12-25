@@ -444,6 +444,13 @@ pub fn register_host_transport(transport: Arc<dyn VsockHostTransport>) {
     *VSOCK_HOST_TRANSPORT.lock() = Some(transport);
 }
 
+/// Swap the registered host transport, returning the previous one.
+pub fn swap_host_transport(
+    transport: Option<Arc<dyn VsockHostTransport>>,
+) -> Option<Arc<dyn VsockHostTransport>> {
+    core::mem::replace(&mut *VSOCK_HOST_TRANSPORT.lock(), transport)
+}
+
 /// Return whether a live VirtIO-vsock host transport is active.
 pub fn has_live_host_transport() -> bool {
     VSOCK_HOST_TRANSPORT.lock().is_some()

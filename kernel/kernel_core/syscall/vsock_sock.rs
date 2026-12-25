@@ -1103,8 +1103,19 @@ impl VsockEndpoint {
             } else {
                 PENDING_CREDIT
             };
-            self.pending_control.fetch_or(bit, Ordering::AcqRel);
-            RETRY_CONTROLS.store(true, Ordering::Release);
+            // Record retry bits strictly under `state.lock()` after verifying
+            // transport and attempt generation so an aborted attempt can never
+            // re-inject stale SHUTDOWN/CREDIT bits after a retry cleared them.
+            let st = self.state.lock();
+            if !st.closed
+                && st.remote_transport
+                && st.connect_attempt_gen == expected_attempt_gen
+                && self.transport_gen.load(Ordering::Acquire) == expected_gen
+                && VSOCK_TRANSPORT_GEN.load(Ordering::Acquire) == expected_gen
+            {
+                self.pending_control.fetch_or(bit, Ordering::AcqRel);
+                RETRY_CONTROLS.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1349,15 +1360,17 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
     let op = { hdr.op };
     let dst_cid = { hdr.dst_cid };
     let dst_port = { hdr.dst_port };
-    let src_cid = { hdr.src_cid } as u32;
+    let raw_src_cid = { hdr.src_cid };
     let src_port = { hdr.src_port };
     let sock_type = { hdr.sock_type };
 
     // Discard packets addressed to a superseded guest CID (e.g. buffered across a
-    // transport reset/migration) before looking up listeners or existing flows.
-    if dst_cid != virtio_vsock::local_cid() {
+    // transport reset/migration) or with a non-32-bit source CID that would
+    // alias an existing flow on truncation.
+    if dst_cid != virtio_vsock::local_cid() || raw_src_cid > u32::MAX as u64 {
         return;
     }
+    let src_cid = raw_src_cid as u32;
 
     // VirtIO-vsock §5.10.6.4: reject unsupported socket types before listener or
     // active-flow lookup or credit updates (avoiding RST replies to RST packets).
@@ -1656,7 +1669,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         if packet_gen != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
             || ep.transport_gen.load(Ordering::Acquire) != packet_gen
             || st.connect_attempt_gen != target_attempt_gen
-            || st.conn.as_ref().map(|c| c.local_cid) != Some(dst_cid)
+            || st.conn.as_ref().map(|c| (c.local_cid, c.peer_cid)) != Some((dst_cid, raw_src_cid))
             || dst_cid != virtio_vsock::local_cid()
         {
             return;
@@ -3628,10 +3641,20 @@ fn vsock_send_inner(
     if data.is_empty() {
         return Ok(0);
     }
+    let mut pinned_attempt: Option<(u64, u64)> = None;
     let (hdr, payload, peer_opt) = loop {
         let mut epoch = endpoint.wait_q.wake_epoch();
         let (attempt, credit_req) = {
             let mut st = endpoint.state.lock();
+            let cur_attempt = (
+                endpoint.transport_gen.load(Ordering::Acquire),
+                st.connect_attempt_gen,
+            );
+            match pinned_attempt {
+                None => pinned_attempt = Some(cur_attempt),
+                Some(expected) if expected != cur_attempt => return Err(SyscallError::EPIPE),
+                Some(_) => {}
+            }
             if st.shut_wr || st.peer_shut_rd || st.peer_closed {
                 return Err(SyscallError::EPIPE);
             }
@@ -3828,6 +3851,7 @@ fn vsock_recv_inner_with_commit(
     if max_len == 0 {
         return Ok(0);
     }
+    let mut pinned_attempt: Option<(u64, u64)> = None;
     loop {
         // Acquire `recv_in_flight` ONLY while inspecting and copying available data;
         // never hold it across an indefinite data wait, and park competing readers
@@ -3872,6 +3896,15 @@ fn vsock_recv_inner_with_commit(
         let epoch = endpoint.wait_q.wake_epoch();
         let peeked = {
             let mut st = endpoint.state.lock();
+            let cur_attempt = (
+                endpoint.transport_gen.load(Ordering::Acquire),
+                st.connect_attempt_gen,
+            );
+            match pinned_attempt {
+                None => pinned_attempt = Some(cur_attempt),
+                Some(expected) if expected != cur_attempt => return Ok(0),
+                Some(_) => {}
+            }
             if st.shut_rd {
                 return Ok(0);
             }

@@ -223,7 +223,42 @@ fn malformed_response_preserves_deadline_and_local_bind_matches_wire_cid() {
     }
 
     // Once detached (`remote_transport = false`), a late RW packet for the old
-    // endpoint must be ignored without queuing an unreserved RST against the tuple.
+    // endpoint must be ignored without transmitting or queuing an unreserved RST
+    // against the tuple, even when a live host transport is registered.
+    struct CountingHostTransport {
+        rst_attempts: AtomicUsize,
+    }
+    impl virtio_vsock::VsockHostTransport for CountingHostTransport {
+        fn send_packet(&self, hdr: &VirtioVsockHdr, _: &[u8]) -> Result<(), ()> {
+            if hdr.op == VIRTIO_VSOCK_OP_RST {
+                // lint-fetch-add: allow (test counter)
+                self.rst_attempts.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(())
+        }
+        fn try_send_packet(&self, hdr: &VirtioVsockHdr, _: &[u8]) -> Result<bool, ()> {
+            if hdr.op == VIRTIO_VSOCK_OP_RST {
+                // lint-fetch-add: allow (test counter)
+                self.rst_attempts.fetch_add(1, Ordering::AcqRel);
+            }
+            // Return Ok(false) so any attempted RST would also queue into VSOCK_PENDING_RSTS.
+            Ok(false)
+        }
+    }
+    struct RestoreHostTransport(Option<Arc<dyn virtio_vsock::VsockHostTransport>>);
+    impl Drop for RestoreHostTransport {
+        fn drop(&mut self) {
+            let _ = virtio_vsock::swap_host_transport(self.0.take());
+        }
+    }
+    let mock_tx = Arc::new(CountingHostTransport {
+        rst_attempts: AtomicUsize::new(0),
+    });
+    let _restore_tx = RestoreHostTransport(virtio_vsock::swap_host_transport(Some(Arc::clone(
+        &mock_tx,
+    )
+        as Arc<dyn virtio_vsock::VsockHostTransport>)));
+
     {
         let mut guard = ep.state.lock();
         guard.remote_transport = false;
@@ -244,12 +279,18 @@ fn malformed_response_preserves_deadline_and_local_bind_matches_wire_cid() {
         fwd_cnt: 0,
     };
     deliver_host_vsock_packet(&stale_rw, b"abcd");
+    assert_eq!(
+        mock_tx.rst_attempts.load(Ordering::Acquire),
+        0,
+        "detached endpoint must not attempt to transmit an RST on late RW"
+    );
     assert!(
         !VSOCK_PENDING_RSTS
             .lock()
             .has_tuple_conflict(44_020, 2, 55_020),
-        "detached endpoint must not emit an unreserved RST on late RW"
+        "detached endpoint must not queue an unreserved RST on late RW"
     );
 
+    drop(_restore_tx);
     release_pinned_host_conn(&ep);
 }
