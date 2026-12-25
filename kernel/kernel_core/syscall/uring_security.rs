@@ -11833,10 +11833,13 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
         let Some(ref st) = *g else {
             continue;
         };
+        // Load `hw_pmu_state` (Acquire) BEFORE `enabled` (Acquire), pairing
+        // with `disable()` clearing `enabled` before disarming `hw_pmu_state`,
+        // so a concurrent disable can never expose `hw_raw == 0` with `enabled == true`.
+        let hw_raw = st.hw_pmu_state.load(Ordering::Acquire);
         if !st.enabled.load(Ordering::Acquire) {
             continue;
         }
-        let hw_raw = st.hw_pmu_state.load(Ordering::Acquire);
         if matches!(
             st.ev_type,
             PERF_TYPE_TRACEPOINT | PERF_TYPE_KPROBE | PERF_TYPE_UPROBE
