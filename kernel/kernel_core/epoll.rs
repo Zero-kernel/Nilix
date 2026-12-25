@@ -1283,15 +1283,53 @@ impl EpollInstance {
 // Global Epoll Registry & Graph Validation
 // ============================================================================
 
+/// Resolve a process's host-mapped effective UID using canonical lock order
+/// (`begin_authorization()` -> `proc.lock()`) and `host_effective_ids(&user_ns)`
+/// so neither credential write contention nor `unshare(CLONE_NEWUSER)` before
+/// `uid_map` setup can divert a task into the unmapped `u32::MAX` quota bucket.
+fn resolve_process_host_euid(proc_arc: &crate::process::ProcessArc) -> u32 {
+    let mut creds_arc = {
+        let proc = proc_arc.lock();
+        proc.shared_credentials()
+    };
+    loop {
+        let auth = creds_arc.begin_authorization();
+        let verified = {
+            let proc = proc_arc.lock();
+            let live_creds = proc.shared_credentials();
+            if Arc::ptr_eq(&live_creds, &creds_arc) {
+                Ok(Arc::clone(&proc.user_ns))
+            } else {
+                Err(live_creds)
+            }
+        };
+        match verified {
+            Ok(user_ns) => {
+                let creds = auth.read();
+                let (host_uid, _) = creds.host_effective_ids(&user_ns);
+                return host_uid.unwrap_or(u32::MAX);
+            }
+            Err(next_creds) => {
+                drop(auth);
+                creds_arc = next_creds;
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
 /// Resolve the calling task's host-mapped effective UID for per-user epoll
 /// instance quota accounting (`None` in an unmapped userns maps to non-root
 /// bucket `u32::MAX`; kernel/test contexts with no current task charge UID 0).
 #[inline]
 fn current_caller_host_uid() -> u32 {
-    if crate::process::current_pid().is_none() {
+    let Some(pid) = crate::process::current_pid() else {
         return 0;
-    }
-    crate::process::current_host_euid().unwrap_or(u32::MAX)
+    };
+    let Some(proc_arc) = crate::process::get_process(pid) else {
+        return u32::MAX;
+    };
+    resolve_process_host_euid(&proc_arc)
 }
 
 #[inline]
@@ -2928,3 +2966,7 @@ mod tests {
         assert_eq!(EPOLL_TABLE.read().uid_count(uid_b), 0);
     }
 }
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/epoll_uid_quota.rs"]
+mod uid_quota_regression_tests;
