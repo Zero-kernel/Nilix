@@ -976,6 +976,11 @@ pub struct VsockEndpoint {
     pub recv_in_flight: AtomicBool,
     /// Transport generation stamped when registered in `VSOCK_HOST_CONNS`.
     pub transport_gen: AtomicU64,
+    /// Atomic mirror of `VsockSocketState::connect_attempt_gen` updated under
+    /// `VSOCK_HOST_CONNS` + `state` so `deliver_host_vsock_packet` can capture
+    /// the exact attempt generation before releasing `VSOCK_HOST_CONNS` and
+    /// ignore delayed peer RSTs after a retry increments `connect_attempt_gen`.
+    connect_attempt_gen_atomic: AtomicU64,
     /// Serializes initial handshake TX (`REQUEST`/`RESPONSE` pre-TX check +
     /// non-blocking `try_send_packet`) against concurrent `VIRTIO_VSOCK_OP_RST`
     /// delivery on the same endpoint (ordered `VSOCK_TRANSPORT_TX_GATE.read()`
@@ -1030,6 +1035,7 @@ impl VsockEndpoint {
             nonblock: AtomicBool::new(false),
             recv_in_flight: AtomicBool::new(false),
             transport_gen: AtomicU64::new(0),
+            connect_attempt_gen_atomic: AtomicU64::new(0),
             connect_tx_lock: Mutex::new(()),
             pending_control: AtomicUsize::new(0),
         })
@@ -1467,11 +1473,15 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         let resp_sent = {
             let _tx_gate = VSOCK_TRANSPORT_TX_GATE.read();
             let _connect_tx_guard = server_ep.connect_tx_lock.lock();
-            let aborted_before_tx = server_ep.transport_gen.load(Ordering::Acquire)
-                != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
-                || server_ep.state.lock().connect_tx_deferred_teardown;
-            if aborted_before_tx {
+            let was_reset = server_ep.transport_gen.load(Ordering::Acquire)
+                != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire);
+            if was_reset {
                 Err(true)
+            } else if server_ep.state.lock().connect_tx_deferred_teardown {
+                // Skip transmitting RESPONSE; preserve compensating RST for
+                // pre-TX RX errors while skipping reciprocal RST if peer RST
+                // already set `connect_tx_skip_rst`.
+                Err(false)
             } else {
                 transport.send_packet(&resp, &[]).map_err(|()| false)
             }
@@ -1574,8 +1584,12 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
             .iter()
             .find(|(lp, pc, pp, _)| *lp == dst_port && *pc == src_cid && *pp == src_port)
             .and_then(|(_, _, _, w)| w.upgrade())
+            .map(|ep| {
+                let attempt_gen = ep.connect_attempt_gen_atomic.load(Ordering::Acquire);
+                (ep, attempt_gen)
+            })
     };
-    let Some(ep) = target else {
+    let Some((ep, target_attempt_gen)) = target else {
         return;
     };
     let mut cleared_connecting_gen: Option<u64> = None;
@@ -1591,6 +1605,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         let mut st = ep.state.lock();
         if packet_gen != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
             || ep.transport_gen.load(Ordering::Acquire) != packet_gen
+            || st.connect_attempt_gen != target_attempt_gen
             || st.local_cid as u64 != dst_cid
             || dst_cid != virtio_vsock::local_cid()
         {
@@ -2687,6 +2702,10 @@ pub(super) fn sys_vsock_connect(
             st.connect_deadline_ns = Some(deadline_ns);
             st.connect_attempt_gen = st.connect_attempt_gen.wrapping_add(1).max(1);
             let attempt_gen = st.connect_attempt_gen;
+            resolved
+                .endpoint
+                .connect_attempt_gen_atomic
+                .store(attempt_gen, Ordering::Release);
             st.connect_tx_in_flight = true;
             st.connect_tx_deferred_teardown = false;
             st.connect_tx_skip_rst = false;
