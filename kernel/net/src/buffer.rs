@@ -205,11 +205,20 @@ enum NetBufBacking {
 
 impl NetBufBacking {
     #[inline]
-    fn virt_ptr(&self) -> *mut u8 {
+    fn virt_ptr(&self) -> *const u8 {
+        match self {
+            Self::Dma(dma) => dma.virt_ptr() as *const u8,
+            #[cfg(test)]
+            Self::Host { page, .. } => page.as_ptr(),
+        }
+    }
+
+    #[inline]
+    fn virt_ptr_mut(&mut self) -> *mut u8 {
         match self {
             Self::Dma(dma) => dma.virt_ptr(),
             #[cfg(test)]
-            Self::Host { page, .. } => page.as_ptr() as *mut u8,
+            Self::Host { page, .. } => page.as_mut_ptr(),
         }
     }
 
@@ -600,8 +609,9 @@ impl NetBuf {
         // Zero the ENTIRE backing DMA allocation (not just `total_len`), so
         // hardware writing up to its configured RX buffer size (e.g. e1000 2048B)
         // or trailers can never leave stale bytes across buffer reuse.
+        let size = self.dma.size();
         unsafe {
-            core::ptr::write_bytes(self.dma.virt_ptr(), 0, self.dma.size());
+            core::ptr::write_bytes(self.dma.virt_ptr_mut(), 0, size);
         }
 
         self.data_offset = self.headroom;
@@ -650,9 +660,10 @@ impl NetBuf {
 
     #[cfg(test)]
     pub(crate) fn dirty_all_dma_bytes(&mut self, byte: u8) {
-        // SAFETY: `self.dma` owns `self.dma.size()` contiguous mapped bytes.
+        let size = self.dma.size();
+        // SAFETY: `self.dma` owns `size` contiguous mapped bytes.
         unsafe {
-            core::ptr::write_bytes(self.dma.virt_ptr(), byte, self.dma.size());
+            core::ptr::write_bytes(self.dma.virt_ptr_mut(), byte, size);
         }
     }
 
@@ -711,7 +722,7 @@ impl NetBuf {
             self.total_len
         );
         // SAFETY: Bounds checked by assert above
-        unsafe { slice::from_raw_parts_mut(self.dma.virt_ptr().add(offset), len) }
+        unsafe { slice::from_raw_parts_mut(self.dma.virt_ptr_mut().add(offset), len) }
     }
 }
 
