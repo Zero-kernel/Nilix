@@ -169,8 +169,9 @@ fn malformed_response_preserves_deadline_and_local_bind_matches_wire_cid() {
             .is_ok());
     }
 
-    // A malformed RESPONSE (non-zero declared length / unsupported type) must NOT
-    // clear connect_deadline_ns or strand the socket in Connecting without a timeout.
+    // Both a truncated RESPONSE (`len: 4`, empty payload) AND a non-empty
+    // payload RESPONSE (`len: 4`, 4-byte payload) must be rejected without
+    // clearing connect_deadline_ns or stranding the socket in Connecting.
     let bad_resp = VirtioVsockHdr {
         src_cid: 2,
         dst_cid: local_cid,
@@ -184,6 +185,7 @@ fn malformed_response_preserves_deadline_and_local_bind_matches_wire_cid() {
         fwd_cnt: 0,
     };
     deliver_host_vsock_packet(&bad_resp, &[]);
+    deliver_host_vsock_packet(&bad_resp, b"junk");
     {
         let guard = ep.state.lock();
         assert_eq!(

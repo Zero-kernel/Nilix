@@ -4264,6 +4264,50 @@ impl VirtioVsockPciState {
         }
         out
     }
+    /// Drain all currently completed RX descriptors during a transport reset
+    /// without failing on OOM, so no pre-reset descriptor can remain unconsumed
+    /// for a later poll. When the guest CID changed (`cid_changed == true`),
+    /// preserve any zero-payload `VIRTIO_VSOCK_OP_REQUEST` addressed to
+    /// `new_cid` so legitimate post-reset inbound handshakes are not dropped.
+    unsafe fn drain_rx_packets_on_reset(
+        &mut self,
+        new_cid: u64,
+        cid_changed: bool,
+    ) -> Vec<(drivers::virtio_vsock::VirtioVsockHdr, Vec<u8>)> {
+        let mut preserved = Vec::new();
+        if self.poisoned {
+            return preserved;
+        }
+        let used = self.rx_ring_va.add(2048) as *mut VringUsed;
+        let max_drain = VSOCK_RX_SLOTS * 2;
+        let mut count = 0usize;
+        while ptr::read_volatile(&(*used).idx) != self.rx_last_used_idx && count < max_drain {
+            fence(Ordering::SeqCst);
+            let used_slot = (self.rx_last_used_idx as usize) % (VSOCK_QUEUE_SIZE as usize);
+            let elem = ptr::read_volatile(&(*used).ring[used_slot]);
+            let desc_idx = elem.id as usize;
+            let rx_len = (elem.len as usize).min(VSOCK_PKT_BUF_BYTES);
+            if cid_changed && desc_idx < VSOCK_RX_SLOTS && rx_len >= 44 {
+                let mut hdr_raw = [0u8; 44];
+                ptr::copy_nonoverlapping(self.rx_buf_va[desc_idx], hdr_raw.as_mut_ptr(), 44);
+                if let Some(hdr) = drivers::virtio_vsock::VirtioVsockHdr::decode(&hdr_raw) {
+                    if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST
+                        && hdr.len == 0
+                        && hdr.dst_cid == new_cid
+                        && preserved.try_reserve(1).is_ok()
+                    {
+                        preserved.push((hdr, Vec::new()));
+                    }
+                }
+            }
+            self.rx_last_used_idx = self.rx_last_used_idx.wrapping_add(1);
+            count += 1;
+            if desc_idx < VSOCK_RX_SLOTS {
+                self.post_rx_slot(desc_idx);
+            }
+        }
+        preserved
+    }
 }
 
 struct VirtioVsockPciTransport;
@@ -4399,6 +4443,13 @@ fn drain_virtio_vsock_rx_process_context() {
             return;
         };
         let reset_cid = unsafe { hw.drain_event_queue() };
+        if reset_cid.is_some() {
+            // Clear queued pre-reset controls BEFORE `reap_tx()` so reaping
+            // completed TX descriptors cannot post stale controls across reset.
+            // We clear again under `VSOCK_TRANSPORT_TX_GATE.write()` below once
+            // all concurrent senders have drained.
+            hw.controls.clear();
+        }
         if let Err(newly_poisoned) = unsafe { hw.reap_tx() } {
             drop(guard);
             if newly_poisoned {
@@ -4414,19 +4465,28 @@ fn drain_virtio_vsock_rx_process_context() {
         // A single free head or a preallocated FIFO position is enough to
         // drain pending RSTs or retryable controls, even while data blocks.
         let control_ready = hw.tx.can_claim(0) || hw.controls.len() < VSOCK_CONTROL_CAP;
-        (reset_cid, unsafe { hw.drain_rx_packets() }, control_ready)
+        let packets = if let Some(cid) = reset_cid {
+            let cid_changed = cid >= 3 && cid != drivers::virtio_vsock::local_cid();
+            unsafe { hw.drain_rx_packets_on_reset(cid, cid_changed) }
+        } else {
+            unsafe { hw.drain_rx_packets() }
+        };
+        (reset_cid, packets, control_ready)
     };
     if let Some(cid) = reset_cid {
         // Quiesce all in-flight TX holders under `VSOCK_TRANSPORT_TX_GATE.write()`,
         // advance `VSOCK_TRANSPORT_GEN`, and only then clear the PCI control FIFO
         // so no pre-reset sender can enqueue a stale RST after the clear.
-        // Any RX packets drained alongside the reset event belong to pre-reset
-        // connections and must be discarded rather than stamped with the new gen.
         kernel_core::syscall::vsock_sock::notify_host_transport_reset_with(Some(cid), || {
             if let Some(hw) = VIRTIO_VSOCK_HW.lock().as_mut() {
                 hw.controls.clear();
             }
         });
+        // Deliver any preserved post-reset inbound REQUESTs addressed to a newly
+        // migrated guest CID after `local_cid` and `VSOCK_TRANSPORT_GEN` updated.
+        for (hdr, payload) in packets {
+            kernel_core::syscall::vsock_sock::deliver_host_vsock_packet(&hdr, &payload);
+        }
     } else {
         for (hdr, payload) in packets {
             kernel_core::syscall::vsock_sock::deliver_host_vsock_packet(&hdr, &payload);
