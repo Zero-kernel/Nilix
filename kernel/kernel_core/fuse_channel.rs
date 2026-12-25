@@ -55,6 +55,7 @@ const MAX_PENDING_REQUESTS: usize = 256;
 const MAX_PENDING_FORGETS: usize = 512;
 const MAX_RESERVED_FORGETS: usize = MAX_PENDING_REQUESTS;
 const MAX_FORGET_QUEUE_CAPACITY: usize = MAX_PENDING_FORGETS + MAX_RESERVED_FORGETS;
+const MAX_RESERVED_RELEASES: usize = MAX_PENDING_REQUESTS;
 const MAX_ASYNC_IN_FLIGHT: usize = 512;
 
 // Linux FUSE opcodes (`/usr/include/linux/fuse.h`).
@@ -124,6 +125,7 @@ enum RequestOutcome {
 struct FusePendingRequest {
     unique: u64,
     opcode: u32,
+    nodeid: u64,
     /// Wire request frame; drained once successfully copied out to userspace
     /// so in-flight requests do not retain up to 256 KiB buffers until reply.
     bytes: Mutex<Vec<u8>>,
@@ -138,6 +140,14 @@ struct PendingForget {
     reserved: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PendingRelease {
+    opcode: u32,
+    nodeid: u64,
+    fh: u64,
+    flags: u32,
+}
+
 struct FuseChannelInner {
     mounted: bool,
     aborted: bool,
@@ -146,6 +156,11 @@ struct FuseChannelInner {
     pending_reqs: VecDeque<Arc<FusePendingRequest>>,
     in_flight: FallibleOrderedMap<u64, Arc<FusePendingRequest>>,
     async_in_flight: FallibleOrderedMap<u64, ()>,
+    releases: VecDeque<PendingRelease>,
+    in_flight_release_copyouts: VecDeque<u64>,
+    queued_releases: usize,
+    in_flight_releases: usize,
+    reserved_releases: usize,
     forgets: VecDeque<PendingForget>,
     queued_unreserved_forgets: usize,
     in_flight_unreserved_forgets: usize,
@@ -163,6 +178,32 @@ impl FuseChannelInner {
     #[inline]
     fn reserved_forget_slots(&self) -> usize {
         self.queued_reserved_forgets + self.in_flight_reserved_forgets + self.reserved_forgets
+    }
+
+    #[inline]
+    fn reserved_release_slots(&self) -> usize {
+        self.queued_releases + self.in_flight_releases + self.reserved_releases
+    }
+
+    #[inline]
+    fn has_pending_release_for_node(&self, nodeid: u64) -> bool {
+        self.releases.iter().any(|r| r.nodeid == nodeid)
+            || self.in_flight_release_copyouts.contains(&nodeid)
+            || self.pending_reqs.iter().any(|r| {
+                r.nodeid == nodeid && matches!(r.opcode, FUSE_RELEASE | FUSE_RELEASEDIR)
+            })
+    }
+
+    #[inline]
+    fn next_deliverable_forget_pos(&self) -> Option<usize> {
+        self.forgets
+            .iter()
+            .position(|f| !self.has_pending_release_for_node(f.nodeid))
+    }
+
+    #[inline]
+    fn has_deliverable_forget(&self) -> bool {
+        self.next_deliverable_forget_pos().is_some()
     }
 
     fn push_forget_coalesced(
@@ -242,6 +283,56 @@ impl Drop for FuseForgetReservation<'_> {
     }
 }
 
+/// RAII reservation guaranteeing space for one `FUSE_RELEASE` or
+/// `FUSE_RELEASEDIR` without heap allocation or queue-full drops when an open
+/// FUSE file or directory handle closes under memory or queue pressure.
+pub struct FuseReleaseReservation {
+    channel: Weak<FuseChannel>,
+    active: bool,
+}
+
+impl FuseReleaseReservation {
+    /// Consume this reservation and enqueue a guaranteed `FUSE_RELEASE` /
+    /// `FUSE_RELEASEDIR` prioritized ahead of any `FUSE_FORGET` for the node.
+    pub fn commit_release(mut self, opcode: u32, nodeid: u64, fh: u64, flags: u32) {
+        self.active = false;
+        let Some(ch) = self.channel.upgrade() else {
+            return;
+        };
+        let should_notify = {
+            let mut st = ch.inner.lock();
+            st.reserved_releases = st.reserved_releases.saturating_sub(1);
+            if st.aborted || !st.mounted {
+                false
+            } else {
+                // lint-fallible: PREALLOCATED(releases pre-reserved to MAX_RESERVED_RELEASES in FuseChannel::try_new)
+                st.releases.push_back(PendingRelease {
+                    opcode,
+                    nodeid,
+                    fh,
+                    flags,
+                });
+                st.queued_releases += 1;
+                true
+            }
+        };
+        if should_notify {
+            wait_key::notify_wait_key(WaitKey::FuseDev(ch.conn_id));
+        }
+    }
+}
+
+impl Drop for FuseReleaseReservation {
+    fn drop(&mut self) {
+        if self.active {
+            if let Some(ch) = self.channel.upgrade() {
+                let mut st = ch.inner.lock();
+                st.reserved_releases = st.reserved_releases.saturating_sub(1);
+            }
+        }
+    }
+}
+
 /// Core shared FUSE channel connecting one `/dev/fuse` open file description
 /// (and any `FUSE_DEV_IOC_CLONE` clones) to one mounted `FuseFs`.
 pub struct FuseChannel {
@@ -298,8 +389,14 @@ impl FuseChannel {
         let arc_bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
         let min_forgets_bytes = vec_charge_bytes::<PendingForget>(MAX_FORGET_QUEUE_CAPACITY)
             .map_err(|_| SyscallError::ENOMEM)?;
+        let min_releases_bytes = vec_charge_bytes::<PendingRelease>(MAX_RESERVED_RELEASES)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let min_release_copyouts_bytes = vec_charge_bytes::<u64>(MAX_RESERVED_RELEASES)
+            .map_err(|_| SyscallError::ENOMEM)?;
         let initial_charge = arc_bytes
             .checked_add(min_forgets_bytes)
+            .and_then(|v| v.checked_add(min_releases_bytes))
+            .and_then(|v| v.checked_add(min_release_copyouts_bytes))
             .ok_or(SyscallError::ENOMEM)?;
         let mut reservation = try_reserve_heap(HeapClass::Device, initial_charge)
             .map_err(|_| SyscallError::ENOMEM)?;
@@ -307,10 +404,25 @@ impl FuseChannel {
         forgets
             .try_reserve_exact(MAX_FORGET_QUEUE_CAPACITY)
             .map_err(|_| SyscallError::ENOMEM)?;
+        let mut releases = VecDeque::new();
+        releases
+            .try_reserve_exact(MAX_RESERVED_RELEASES)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut in_flight_release_copyouts = VecDeque::new();
+        in_flight_release_copyouts
+            .try_reserve_exact(MAX_RESERVED_RELEASES)
+            .map_err(|_| SyscallError::ENOMEM)?;
         let actual_forgets_bytes = vec_charge_bytes::<PendingForget>(forgets.capacity())
             .map_err(|_| SyscallError::ENOMEM)?;
+        let actual_releases_bytes = vec_charge_bytes::<PendingRelease>(releases.capacity())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let actual_copyouts_bytes =
+            vec_charge_bytes::<u64>(in_flight_release_copyouts.capacity())
+                .map_err(|_| SyscallError::ENOMEM)?;
         let actual_charge = arc_bytes
             .checked_add(actual_forgets_bytes)
+            .and_then(|v| v.checked_add(actual_releases_bytes))
+            .and_then(|v| v.checked_add(actual_copyouts_bytes))
             .ok_or(SyscallError::ENOMEM)?;
         reservation
             .resize(actual_charge)
@@ -328,6 +440,11 @@ impl FuseChannel {
                 pending_reqs: VecDeque::new(),
                 in_flight: FallibleOrderedMap::new(),
                 async_in_flight: FallibleOrderedMap::new(),
+                releases,
+                in_flight_release_copyouts,
+                queued_releases: 0,
+                in_flight_releases: 0,
+                reserved_releases: 0,
                 forgets,
                 queued_unreserved_forgets: 0,
                 in_flight_unreserved_forgets: 0,
@@ -384,6 +501,7 @@ impl FuseChannel {
         let req = Arc::try_new(FusePendingRequest {
             unique,
             opcode: FUSE_INIT,
+            nodeid: 0,
             bytes: Mutex::new(bytes),
             fire_and_forget: false,
             outcome: Mutex::new(RequestOutcome::Pending),
@@ -458,6 +576,8 @@ impl FuseChannel {
                     more = true;
                 } else {
                     st.async_in_flight.clear();
+                    st.releases.clear();
+                    st.queued_releases = 0;
                     st.forgets.clear();
                     st.queued_unreserved_forgets = 0;
                     st.queued_reserved_forgets = 0;
@@ -488,6 +608,25 @@ impl FuseChannel {
         st.reserved_forgets += 1;
         Ok(FuseForgetReservation {
             channel: self,
+            active: true,
+        })
+    }
+
+    /// Reserve preallocated queue capacity for one `FUSE_RELEASE` or
+    /// `FUSE_RELEASEDIR` before issuing `FUSE_OPEN` / `FUSE_OPENDIR`.
+    pub fn reserve_release_slot(
+        self: &Arc<Self>,
+    ) -> Result<FuseReleaseReservation, SyscallError> {
+        let mut st = self.inner.lock();
+        if st.aborted || !st.mounted {
+            return Err(SyscallError::ENOTCONN);
+        }
+        if st.reserved_release_slots() >= MAX_RESERVED_RELEASES {
+            return Err(SyscallError::EAGAIN);
+        }
+        st.reserved_releases += 1;
+        Ok(FuseReleaseReservation {
+            channel: Arc::downgrade(self),
             active: true,
         })
     }
@@ -540,6 +679,7 @@ impl FuseChannel {
         let Ok(req) = Arc::try_new(FusePendingRequest {
             unique,
             opcode,
+            nodeid,
             bytes: Mutex::new(bytes),
             fire_and_forget: true,
             outcome: Mutex::new(RequestOutcome::Pending),
@@ -636,6 +776,7 @@ impl FuseChannel {
         let req = Arc::try_new(FusePendingRequest {
             unique,
             opcode,
+            nodeid,
             bytes: Mutex::new(bytes),
             fire_and_forget: false,
             outcome: Mutex::new(RequestOutcome::Pending),
@@ -720,7 +861,9 @@ impl FuseChannel {
             };
         }
         PollStatus {
-            readable: !st.pending_reqs.is_empty() || !st.forgets.is_empty(),
+            readable: !st.releases.is_empty()
+                || !st.pending_reqs.is_empty()
+                || st.has_deliverable_forget(),
             writable: true,
             hup: false,
             err: false,
@@ -744,6 +887,7 @@ impl FuseChannel {
 
         loop {
             enum ClaimedItem {
+                Release(PendingRelease),
                 Forget(PendingForget),
                 Request {
                     req: Arc<FusePendingRequest>,
@@ -759,12 +903,24 @@ impl FuseChannel {
                 let mut st = self.inner.lock();
                 if st.aborted {
                     ClaimedItem::Aborted
-                } else if st.forgets.front().is_some() {
+                } else if st.releases.front().is_some() {
+                    let needed = FUSE_IN_HEADER_LEN + 24;
+                    if dst.len() < needed {
+                        ClaimedItem::BufferTooSmall
+                    } else {
+                        let rel = st.releases.pop_front().unwrap();
+                        st.queued_releases = st.queued_releases.saturating_sub(1);
+                        st.in_flight_releases = st.in_flight_releases.saturating_add(1);
+                        // lint-fallible: PREALLOCATED(in_flight_release_copyouts pre-reserved to MAX_RESERVED_RELEASES)
+                        st.in_flight_release_copyouts.push_back(rel.nodeid);
+                        ClaimedItem::Release(rel)
+                    }
+                } else if let Some(pos) = st.next_deliverable_forget_pos() {
                     let needed = FUSE_IN_HEADER_LEN + 8;
                     if dst.len() < needed {
                         ClaimedItem::BufferTooSmall
                     } else {
-                        let forget = st.forgets.pop_front().unwrap();
+                        let forget = st.forgets.remove(pos).unwrap();
                         if forget.reserved {
                             st.queued_reserved_forgets =
                                 st.queued_reserved_forgets.saturating_sub(1);
@@ -813,6 +969,93 @@ impl FuseChannel {
                 ClaimedItem::Aborted => return Err(SyscallError::ENODEV),
                 ClaimedItem::BufferTooSmall => return Err(SyscallError::EINVAL),
                 ClaimedItem::NoMem => return Err(SyscallError::ENOMEM),
+                ClaimedItem::Release(rel) => {
+                    let total_len = FUSE_IN_HEADER_LEN + 24;
+                    let unique = match self.alloc_unique() {
+                        Ok(u) => u,
+                        Err(e) => {
+                            let mut st = self.inner.lock();
+                            st.in_flight_releases = st.in_flight_releases.saturating_sub(1);
+                            if let Some(pos) = st
+                                .in_flight_release_copyouts
+                                .iter()
+                                .position(|&nid| nid == rel.nodeid)
+                            {
+                                st.in_flight_release_copyouts.remove(pos);
+                            }
+                            if !st.aborted {
+                                // lint-fallible: PREALLOCATED(releases pre-reserved to MAX_RESERVED_RELEASES)
+                                st.releases.push_front(rel);
+                                st.queued_releases = st.queued_releases.saturating_add(1);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let hdr = serialize_in_header(
+                        total_len as u32,
+                        rel.opcode,
+                        unique,
+                        rel.nodeid,
+                        0,
+                        0,
+                        0,
+                    );
+                    let mut payload = [0u8; 24];
+                    payload[0..8].copy_from_slice(&rel.fh.to_le_bytes());
+                    payload[8..12].copy_from_slice(&rel.flags.to_le_bytes());
+                    dst[..FUSE_IN_HEADER_LEN].copy_from_slice(&hdr);
+                    dst[FUSE_IN_HEADER_LEN..total_len].copy_from_slice(&payload);
+
+                    {
+                        let mut st = self.inner.lock();
+                        if !st.aborted && st.async_in_flight.len() < MAX_ASYNC_IN_FLIGHT {
+                            let _ = st.async_in_flight.try_insert(unique, ());
+                        }
+                    }
+
+                    if let Err(err) = commit(&dst[..total_len]) {
+                        let notify = {
+                            let mut st = self.inner.lock();
+                            st.in_flight_releases = st.in_flight_releases.saturating_sub(1);
+                            if let Some(pos) = st
+                                .in_flight_release_copyouts
+                                .iter()
+                                .position(|&nid| nid == rel.nodeid)
+                            {
+                                st.in_flight_release_copyouts.remove(pos);
+                            }
+                            st.async_in_flight.remove(&unique);
+                            if !st.aborted {
+                                // lint-fallible: PREALLOCATED(releases pre-reserved to MAX_RESERVED_RELEASES)
+                                st.releases.push_front(rel);
+                                st.queued_releases = st.queued_releases.saturating_add(1);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if notify {
+                            wait_key::notify_wait_key(dev_key);
+                        }
+                        return Err(err);
+                    }
+                    let wake_forgets = {
+                        let mut st = self.inner.lock();
+                        st.in_flight_releases = st.in_flight_releases.saturating_sub(1);
+                        if let Some(pos) = st
+                            .in_flight_release_copyouts
+                            .iter()
+                            .position(|&nid| nid == rel.nodeid)
+                        {
+                            st.in_flight_release_copyouts.remove(pos);
+                        }
+                        !st.aborted && st.has_deliverable_forget()
+                    };
+                    if wake_forgets {
+                        wait_key::notify_wait_key(dev_key);
+                    }
+                    return Ok(total_len);
+                }
                 ClaimedItem::Forget(forget) => {
                     let total_len = FUSE_IN_HEADER_LEN + 8;
                     let unique = match self.alloc_unique() {
@@ -948,7 +1191,11 @@ impl FuseChannel {
                         wait_guard.prepare_scan();
                         {
                             let st = self.inner.lock();
-                            if st.aborted || !st.pending_reqs.is_empty() || !st.forgets.is_empty() {
+                            if st.aborted
+                                || !st.releases.is_empty()
+                                || !st.pending_reqs.is_empty()
+                                || st.has_deliverable_forget()
+                            {
                                 continue;
                             }
                         }
@@ -1203,6 +1450,7 @@ pub struct FuseOpenFileState {
     fh: u64,
     flags: u32,
     is_dir: bool,
+    release_reservation: Option<FuseReleaseReservation>,
 }
 
 impl FuseOpenFileState {
@@ -1213,6 +1461,25 @@ impl FuseOpenFileState {
             fh,
             flags,
             is_dir,
+            release_reservation: None,
+        }
+    }
+
+    pub fn new_with_reservation(
+        channel: Weak<FuseChannel>,
+        nodeid: u64,
+        fh: u64,
+        flags: u32,
+        is_dir: bool,
+        release_reservation: FuseReleaseReservation,
+    ) -> Self {
+        Self {
+            channel,
+            nodeid,
+            fh,
+            flags,
+            is_dir,
+            release_reservation: Some(release_reservation),
         }
     }
 
@@ -1224,16 +1491,20 @@ impl FuseOpenFileState {
 
 impl Drop for FuseOpenFileState {
     fn drop(&mut self) {
+        let opcode = if self.is_dir {
+            FUSE_RELEASEDIR
+        } else {
+            FUSE_RELEASE
+        };
+        if let Some(reservation) = self.release_reservation.take() {
+            reservation.commit_release(opcode, self.nodeid, self.fh, self.flags);
+            return;
+        }
         if let Some(ch) = self.channel.upgrade() {
             // struct fuse_release_in: fh (8), flags (4), release_flags (4), lock_owner (8) = 24 bytes
             let mut payload = [0u8; 24];
             payload[0..8].copy_from_slice(&self.fh.to_le_bytes());
             payload[8..12].copy_from_slice(&self.flags.to_le_bytes());
-            let opcode = if self.is_dir {
-                FUSE_RELEASEDIR
-            } else {
-                FUSE_RELEASE
-            };
             ch.enqueue_async(opcode, self.nodeid, 0, 0, 0, &payload);
         }
     }
@@ -1316,15 +1587,48 @@ mod tests {
             3
         );
 
-        // Verify exact heap admission charge includes actual preallocated forgets capacity.
+        // Verify exact heap admission charge includes actual preallocated queues.
         let ch = primary.channel();
-        let actual_forgets_cap = ch.inner.lock().forgets.capacity();
+        let (actual_forgets_cap, actual_releases_cap, actual_copyouts_cap) = {
+            let st = ch.inner.lock();
+            (
+                st.forgets.capacity(),
+                st.releases.capacity(),
+                st.in_flight_release_copyouts.capacity(),
+            )
+        };
         assert!(actual_forgets_cap >= MAX_FORGET_QUEUE_CAPACITY);
+        assert!(actual_releases_cap >= MAX_RESERVED_RELEASES);
+        assert!(actual_copyouts_cap >= MAX_RESERVED_RELEASES);
         assert_eq!(
             ch._heap_charge.bytes(),
             arc_charge_bytes::<FuseChannel>().unwrap()
                 + vec_charge_bytes::<PendingForget>(actual_forgets_cap).unwrap()
+                + vec_charge_bytes::<PendingRelease>(actual_releases_cap).unwrap()
+                + vec_charge_bytes::<u64>(actual_copyouts_cap).unwrap()
         );
+
+        // Verify reserved FUSE_RELEASEDIR is always delivered BEFORE a queued
+        // FUSE_FORGET for the same nodeid.
+        {
+            let rel_res = ch.reserve_release_slot().expect("reserve release slot");
+            ch.queue_forget(555, 1);
+            rel_res.commit_release(FUSE_RELEASEDIR, 555, 0xCAFE, 0);
+            let n1 = cloned.read(&mut buf, true).expect("read release first");
+            assert_eq!(n1, FUSE_IN_HEADER_LEN + 24);
+            assert_eq!(
+                u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+                FUSE_RELEASEDIR
+            );
+            assert_eq!(u64::from_le_bytes(buf[16..24].try_into().unwrap()), 555);
+            let n2 = cloned.read(&mut buf, true).expect("read forget second");
+            assert_eq!(n2, FUSE_IN_HEADER_LEN + 8);
+            assert_eq!(
+                u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+                FUSE_FORGET
+            );
+            assert_eq!(u64::from_le_bytes(buf[16..24].try_into().unwrap()), 555);
+        }
 
         // Verify forget coalescing, unreserved 512th final inode drop preservation
         // even after a reserved forget is committed, reservation isolation up to

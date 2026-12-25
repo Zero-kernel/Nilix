@@ -1831,7 +1831,15 @@ impl FileSystem for VirtioFs {
         }
         let attr_valid = u64::from_le_bytes(body[24..32].try_into().map_err(|_| FsError::Io)?);
         let attr_valid_nsec = u32::from_le_bytes(body[36..40].try_into().map_err(|_| FsError::Io)?);
-        let attr = decode_fuse_attr_slice(&body[40..128], attr_valid, attr_valid_nsec)?;
+        let attr = match decode_fuse_attr_slice(&body[40..128], attr_valid, attr_valid_nsec) {
+            Ok(attr) => attr,
+            Err(e) => {
+                // Balance the host lookup reference (and transport forget
+                // reservation) whenever a nonzero nodeid reply fails decoding.
+                self.core.send_forget_raw(nodeid, 1);
+                return Err(e);
+            }
+        };
         // Permit `FUSE_ROOT_ID` specifically for `".."` lookups from a direct
         // child of the mount root when the reply confirms directory mode,
         // returning the existing root inode without overwriting its cached
