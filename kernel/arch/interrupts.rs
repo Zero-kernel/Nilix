@@ -4599,11 +4599,19 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
             kernel_core::time::current_timestamp_ms()
         };
 
-        // Observability: Per-CPU heartbeat + 1 Hz online-neighbour lockup check
-        // + globally rate-limited 1 Hz hung-task table scan using hardware-backed
-        // monotonic ms (advances independently on APs even if BSP wedges with IF=0).
+        // Observability: Refresh per-CPU heartbeat ONLY when interrupting user
+        // mode (non-preemptible kernel loops with IF=1 must NOT self-refresh so
+        // soft lockups are detected by the online neighbour CPU; `execute_switch`,
+        // `cond_resched`, and `wait_kick` idle/halt record Ring-0 progress).
+        // Run the 1 Hz online-neighbour lockup check and globally rate-limited
+        // 1 Hz hung-task scan using hardware-backed monotonic ms on all CPUs.
+        let in_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
         let mono_ms = kernel_core::time::monotonic_ns() / 1_000_000;
-        trace::watchdog::cpu_heartbeat(cpu_id, mono_ms);
+        if in_user_mode {
+            trace::watchdog::cpu_heartbeat(cpu_id, mono_ms);
+        } else {
+            trace::watchdog::cpu_exit_idle_on_tick(cpu_id, mono_ms);
+        }
         let _ = trace::watchdog::poll_neighbor_cpu_lockup(
             cpu_id,
             cpu_local::online_cpu_mask(),
@@ -4633,7 +4641,6 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
         // 通过钩子调用调度器的时钟 tick 处理
         // 调度器会更新时间片并设置 NEED_RESCHED 标志（如需要）
         // All CPUs need scheduler ticks for time slice management
-        let in_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
         on_scheduler_tick_with_mode_and_delta(in_user_mode, delta_ticks);
     }
 

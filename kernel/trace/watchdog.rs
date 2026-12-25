@@ -67,9 +67,14 @@ const MAX_HANG_LOGS_PER_POLL: usize = 8;
 
 /// Bit 63 of `CpuWatchdogSlot::state`: set atomically via CAS when the CPU is
 /// currently in the tripped (lockup-reported) state, cleared atomically by the
-/// target CPU's next `cpu_heartbeat` store.
+/// target CPU's next `cpu_heartbeat` or `cpu_enter_idle` store.
 const CPU_TRIPPED_BIT: u64 = 1u64 << 63;
-const CPU_TS_MASK: u64 = !CPU_TRIPPED_BIT;
+/// Bit 62 of `CpuWatchdogSlot::state`: set while the CPU is intentionally
+/// parked in `sti; hlt` (idle or blocked-wait halt) so tickless idle never
+/// false-trips, and cleared on wakeup or the first kernel timer tick after
+/// `hlt` so a wedged IRQ handler is still caught.
+const CPU_IDLE_BIT: u64 = 1u64 << 62;
+const CPU_TS_MASK: u64 = !(CPU_TRIPPED_BIT | CPU_IDLE_BIT);
 
 // ============================================================================
 // Built-in Tracepoint
@@ -170,6 +175,18 @@ struct WatchdogSlotInner {
     /// Generation that has tripped (one-shot, ABA-safe: a slot is tripped iff
     /// `tripped_gen == generation`).
     tripped_gen: u64,
+    /// Monotonic slot-local uninterruptible-wait epoch (never reset on slot
+    /// reuse) paired with `WatchdogSlot::cleared_epoch` for lock-free
+    /// non-blocking clears when `try_lock()` is contended.
+    unint_epoch: u64,
+    /// Active nesting depth of RAII scoped uninterruptible waits (`socket.rs`).
+    /// While `> 0`, temporary wakeups/spurious wakes clear
+    /// `uninterruptible_since_ms` (so a runnable task never false-trips in the
+    /// runqueue) without clearing `tripped_gen` or counting a false recovery;
+    /// recovery is counted once when the outermost scoped wait exits.
+    scoped_wait_depth: u32,
+    /// Original `since_ms + 1` of the outermost active scoped wait.
+    scoped_since_ms: u64,
     /// CPU where last heartbeat or state transition occurred.
     last_cpu: u32,
     /// Whether slot is actively monitoring a task.
@@ -185,6 +202,9 @@ impl WatchdogSlotInner {
             uninterruptible_since_ms: 0,
             generation: 0,
             tripped_gen: 0,
+            unint_epoch: 0,
+            scoped_wait_depth: 0,
+            scoped_since_ms: 0,
             last_cpu: 0,
             active: false,
         }
@@ -195,13 +215,22 @@ impl WatchdogSlotInner {
 ///
 /// Cache-line aligned (`#[repr(align(64))]`) so neighbouring tasks updating
 /// heartbeats on different CPUs never false-share a cache line.
-/// Hard-IRQ [`poll_watchdogs`] uses `inner.try_lock()` so it can never deadlock
-/// against an interrupted process-context caller holding the same slot lock.
+/// Hard-IRQ [`poll_watchdogs`], IRQ-disabled context switches
+/// ([`try_heartbeat`]), and wakeup paths ([`try_pause_uninterruptible`]) use
+/// `inner.try_lock()` with a monotonic `unint_epoch`/`cleared_epoch` lock-free
+/// fallback so they never block or deadlock against a remote or interrupted
+/// lock holder.
 #[repr(align(64))]
 #[derive(Debug)]
 struct WatchdogSlot {
     /// Lock-free pre-filter so inactive slots are skipped without locking.
     active_hint: AtomicBool,
+    /// Active handle generation (0 when inactive) for lock-free fallback checks.
+    active_gen: AtomicU64,
+    /// Latest slot-local uninterruptible-wait epoch published under `inner`.
+    unint_epoch: AtomicU64,
+    /// Highest `unint_epoch` cleared via lock-free fallback while `inner` was contended.
+    cleared_epoch: AtomicU64,
     /// Strict leaf lock guarding all fields of this slot.
     inner: Mutex<WatchdogSlotInner>,
 }
@@ -214,6 +243,9 @@ impl WatchdogSlot {
     const fn new() -> Self {
         Self {
             active_hint: AtomicBool::new(false),
+            active_gen: AtomicU64::new(0),
+            unint_epoch: AtomicU64::new(0),
+            cleared_epoch: AtomicU64::new(0),
             inner: Mutex::new(WatchdogSlotInner::new()),
         }
     }
@@ -229,8 +261,47 @@ impl WatchdogSlot {
         inner.uninterruptible_since_ms = 0;
         inner.last_cpu = 0;
         inner.tripped_gen = 0;
-        // Note: `inner.generation` is NOT cleared - it monotonically increases.
+        inner.scoped_wait_depth = 0;
+        inner.scoped_since_ms = 0;
+        // Note: `inner.generation` and `inner.unint_epoch` monotonically increase.
+        self.active_gen.store(0, Ordering::Release);
         self.active_hint.store(false, Ordering::Release);
+    }
+
+    /// Apply any lock-free `cleared_epoch` fallback recorded while `inner` was
+    /// contended. Returns `true` if a non-scoped tripped wait recovered.
+    #[inline]
+    fn reconcile_lockfree_clear(&self, inner: &mut WatchdogSlotInner) -> bool {
+        if inner.uninterruptible_since_ms != 0
+            && self.cleared_epoch.load(Ordering::Acquire) >= inner.unint_epoch
+        {
+            inner.uninterruptible_since_ms = 0;
+            if inner.scoped_wait_depth == 0
+                && inner.tripped_gen == inner.generation
+                && inner.generation != 0
+            {
+                inner.tripped_gen = 0;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Lock-free fallback used by non-blocking callers when `inner.try_lock()`
+    /// is contended: publishes `cleared_epoch >= unint_epoch` for `handle.generation`.
+    #[inline]
+    fn clear_uninterruptible_lockfree(&self, expected_gen: u64) -> Result<(), WatchdogError> {
+        if self.active_gen.load(Ordering::Acquire) != expected_gen {
+            return Err(WatchdogError::StaleHandle);
+        }
+        let ep = self.unint_epoch.load(Ordering::Acquire);
+        if self.active_gen.load(Ordering::Acquire) != expected_gen {
+            return Err(WatchdogError::StaleHandle);
+        }
+        if ep != 0 {
+            self.cleared_epoch.fetch_max(ep, Ordering::AcqRel);
+        }
+        Ok(())
     }
 }
 
@@ -401,8 +472,11 @@ pub fn register_watchdog(
                 inner.uninterruptible_since_ms = 0;
                 inner.last_cpu = cpu_local::current_cpu_id() as u32;
                 inner.tripped_gen = 0;
+                inner.scoped_wait_depth = 0;
+                inner.scoped_since_ms = 0;
                 inner.generation = gen;
                 inner.active = true;
+                slot.active_gen.store(gen, Ordering::Release);
                 slot.active_hint.store(true, Ordering::Release);
             }
             st.active_count.fetch_add(1, Ordering::Release);
@@ -454,6 +528,9 @@ pub fn unregister_watchdog(handle: &WatchdogHandle) -> Result<(), WatchdogError>
         inner.uninterruptible_since_ms = 0;
         inner.last_cpu = 0;
         inner.tripped_gen = 0;
+        inner.scoped_wait_depth = 0;
+        inner.scoped_since_ms = 0;
+        slot.active_gen.store(0, Ordering::Release);
         slot.active_hint.store(false, Ordering::Release);
     }
     st.active_count.fetch_sub(1, Ordering::Release);
@@ -498,16 +575,187 @@ pub fn mark_uninterruptible(handle: &WatchdogHandle, now_ms: u64) -> Result<(), 
         return Err(WatchdogError::StaleHandle);
     }
     let slot = &st.slots[handle.slot];
-    let mut inner = slot.inner.lock();
-    if !inner.active || inner.generation != handle.generation {
+    let recovered = {
+        let mut inner = slot.inner.lock();
+        if !inner.active || inner.generation != handle.generation {
+            return Err(WatchdogError::StaleHandle);
+        }
+        let rec = slot.reconcile_lockfree_clear(&mut inner);
+        // Preserve the first entry timestamp if already marked uninterruptible.
+        if inner.uninterruptible_since_ms == 0 {
+            let next_ep = inner.unint_epoch.saturating_add(1);
+            inner.unint_epoch = next_ep;
+            slot.unint_epoch.store(next_ep, Ordering::Release);
+            inner.uninterruptible_since_ms = now_ms.saturating_add(1);
+        }
+        inner.last_cpu = cpu_local::current_cpu_id() as u32;
+        rec
+    };
+    if recovered {
+        increment_counter(TraceCounter::WatchdogRecoveries, 1);
+    }
+    Ok(())
+}
+
+/// Begin an RAII-scoped uninterruptible (`D`) wait (used by blocking wait loops
+/// that may experience wakeup delays or spurious wake + reblock cycles).
+///
+/// While at least one scoped wait is active (`scoped_wait_depth > 0`):
+/// - Wakeups and context switches clear `uninterruptible_since_ms` so a runnable
+///   task waiting in the runqueue never false-trips as `state=D`.
+/// - Spurious wake + [`resume_uninterruptible_wait`] restores the original
+///   `since_ms` without clearing `tripped_gen` or recording a false recovery.
+/// - [`exit_uninterruptible_wait`] clears `tripped_gen` and counts a single
+///   recovery when the outermost wait actually resolves.
+#[inline]
+pub fn enter_uninterruptible_wait(
+    handle: &WatchdogHandle,
+    since_ms: u64,
+) -> Result<(), WatchdogError> {
+    let st = state();
+    if handle.slot >= st.slots.len() {
         return Err(WatchdogError::StaleHandle);
     }
-
-    // Preserve the first entry timestamp if already marked uninterruptible.
-    if inner.uninterruptible_since_ms == 0 {
-        inner.uninterruptible_since_ms = now_ms.saturating_add(1);
+    let slot = &st.slots[handle.slot];
+    let recovered = {
+        let mut inner = slot.inner.lock();
+        if !inner.active || inner.generation != handle.generation {
+            return Err(WatchdogError::StaleHandle);
+        }
+        let rec = slot.reconcile_lockfree_clear(&mut inner);
+        if inner.scoped_wait_depth == 0 {
+            inner.scoped_since_ms = if inner.uninterruptible_since_ms != 0 {
+                inner.uninterruptible_since_ms
+            } else {
+                since_ms.saturating_add(1)
+            };
+        }
+        inner.scoped_wait_depth = inner.scoped_wait_depth.saturating_add(1);
+        if inner.uninterruptible_since_ms == 0 {
+            let next_ep = inner.unint_epoch.saturating_add(1);
+            inner.unint_epoch = next_ep;
+            slot.unint_epoch.store(next_ep, Ordering::Release);
+            inner.uninterruptible_since_ms = inner.scoped_since_ms;
+        }
+        inner.last_cpu = cpu_local::current_cpu_id() as u32;
+        rec
+    };
+    if recovered {
+        increment_counter(TraceCounter::WatchdogRecoveries, 1);
     }
-    inner.last_cpu = cpu_local::current_cpu_id() as u32;
+    Ok(())
+}
+
+/// Re-arm uninterruptible (`D`) tracking after a spurious wake inside an active
+/// scoped wait, preserving the original `since_ms` and any prior one-shot trip.
+#[inline]
+pub fn resume_uninterruptible_wait(
+    handle: &WatchdogHandle,
+    since_ms: u64,
+) -> Result<(), WatchdogError> {
+    let st = state();
+    if handle.slot >= st.slots.len() {
+        return Err(WatchdogError::StaleHandle);
+    }
+    let slot = &st.slots[handle.slot];
+    let recovered = {
+        let mut inner = slot.inner.lock();
+        if !inner.active || inner.generation != handle.generation {
+            return Err(WatchdogError::StaleHandle);
+        }
+        let rec = slot.reconcile_lockfree_clear(&mut inner);
+        let target_since = if inner.scoped_since_ms != 0 {
+            inner.scoped_since_ms
+        } else {
+            since_ms.saturating_add(1)
+        };
+        if inner.uninterruptible_since_ms == 0 {
+            let next_ep = inner.unint_epoch.saturating_add(1);
+            inner.unint_epoch = next_ep;
+            slot.unint_epoch.store(next_ep, Ordering::Release);
+            inner.uninterruptible_since_ms = target_since;
+        }
+        inner.last_cpu = cpu_local::current_cpu_id() as u32;
+        rec
+    };
+    if recovered {
+        increment_counter(TraceCounter::WatchdogRecoveries, 1);
+    }
+    Ok(())
+}
+
+/// Complete an RAII-scoped uninterruptible (`D`) wait, clearing `tripped_gen`
+/// and counting a recovery once when the outermost scope exits.
+#[inline]
+pub fn exit_uninterruptible_wait(
+    handle: &WatchdogHandle,
+    now_ms: u64,
+) -> Result<(), WatchdogError> {
+    let st = state();
+    if handle.slot >= st.slots.len() {
+        return Err(WatchdogError::StaleHandle);
+    }
+    let slot = &st.slots[handle.slot];
+    let recovered = {
+        let mut inner = slot.inner.lock();
+        if !inner.active || inner.generation != handle.generation {
+            return Err(WatchdogError::StaleHandle);
+        }
+        let mut rec = slot.reconcile_lockfree_clear(&mut inner);
+        inner.last_seen_ms = now_ms;
+        inner.last_cpu = cpu_local::current_cpu_id() as u32;
+        inner.scoped_wait_depth = inner.scoped_wait_depth.saturating_sub(1);
+        if inner.scoped_wait_depth == 0 {
+            inner.scoped_since_ms = 0;
+            inner.uninterruptible_since_ms = 0;
+            if inner.tripped_gen == handle.generation {
+                inner.tripped_gen = 0;
+                rec = true;
+            }
+        }
+        rec
+    };
+    if recovered {
+        increment_counter(TraceCounter::WatchdogRecoveries, 1);
+    }
+    Ok(())
+}
+
+/// Non-blocking wakeup hook called when a blocked task is made `Ready` (while
+/// holding PCB/waitqueue locks or in hrtimer/IRQ context).
+///
+/// Clears `uninterruptible_since_ms` without blocking (using `try_lock()` with
+/// the lock-free `cleared_epoch` fallback) so a runnable task delayed by
+/// scheduler contention never false-trips as `state=D`, while preserving
+/// `tripped_gen` for scoped waits until the wait loop genuinely exits.
+#[inline]
+pub fn try_pause_uninterruptible(handle: &WatchdogHandle) -> Result<(), WatchdogError> {
+    let st = state();
+    if handle.slot >= st.slots.len() {
+        return Err(WatchdogError::StaleHandle);
+    }
+    let slot = &st.slots[handle.slot];
+    let recovered = match slot.inner.try_lock() {
+        Some(mut inner) => {
+            if !inner.active || inner.generation != handle.generation {
+                return Err(WatchdogError::StaleHandle);
+            }
+            let mut rec = slot.reconcile_lockfree_clear(&mut inner);
+            inner.uninterruptible_since_ms = 0;
+            if inner.scoped_wait_depth == 0 && inner.tripped_gen == handle.generation {
+                inner.tripped_gen = 0;
+                rec = true;
+            }
+            rec
+        }
+        None => {
+            slot.clear_uninterruptible_lockfree(handle.generation)?;
+            false
+        }
+    };
+    if recovered {
+        increment_counter(TraceCounter::WatchdogRecoveries, 1);
+    }
     Ok(())
 }
 
@@ -518,10 +766,12 @@ pub fn mark_runnable(handle: &WatchdogHandle, now_ms: u64) -> Result<(), Watchdo
     heartbeat(handle, now_ms)
 }
 
-/// Record a per-CPU scheduler/tick heartbeat for soft/hard lockup detection.
+/// Record a per-CPU scheduler/user-mode/wakeup progress heartbeat for soft and
+/// hard lockup detection.
 ///
-/// Stores the timestamp with `CPU_TRIPPED_BIT` cleared in a single atomic
-/// release store so an observer's stale CAS cannot overwrite a fresh heartbeat.
+/// Stores the timestamp with `CPU_TRIPPED_BIT` and `CPU_IDLE_BIT` cleared in a
+/// single atomic release store so an observer's stale CAS cannot overwrite a
+/// fresh heartbeat.
 #[inline]
 pub fn cpu_heartbeat(cpu_id: usize, now_ms: u64) {
     let st = state();
@@ -530,6 +780,41 @@ pub fn cpu_heartbeat(cpu_id: usize, now_ms: u64) {
     };
     let encoded = now_ms.min(CPU_TS_MASK - 1).saturating_add(1);
     slot.state.store(encoded, Ordering::Release);
+}
+
+/// Mark `cpu_id` as intentionally parked in `sti; hlt` (idle or blocked-wait
+/// halt) so tickless idle does not false-trip the neighbour lockup detector.
+#[inline]
+pub fn cpu_enter_idle(cpu_id: usize, now_ms: u64) {
+    let st = state();
+    let Some(slot) = st.cpu_slots.get(cpu_id) else {
+        return;
+    };
+    let encoded = now_ms.min(CPU_TS_MASK - 1).saturating_add(1);
+    slot.state.store(CPU_IDLE_BIT | encoded, Ordering::Release);
+}
+
+/// Clear `CPU_IDLE_BIT` once if a kernel-mode timer tick interrupts a CPU that
+/// was previously marked halted in `sti; hlt`.
+///
+/// If the CPU was genuinely executing `hlt`, it will either re-enter idle or
+/// heartbeat immediately after `iretq`. If an IRQ handler woke `hlt` and then
+/// wedged with `IF=1`, clearing `CPU_IDLE_BIT` on the first tick ensures
+/// subsequent kernel-mode ticks do NOT refresh the timestamp and the soft
+/// lockup is detected after `DEFAULT_CPU_LOCKUP_TIMEOUT_MS`.
+#[inline]
+pub fn cpu_exit_idle_on_tick(cpu_id: usize, now_ms: u64) {
+    let st = state();
+    let Some(slot) = st.cpu_slots.get(cpu_id) else {
+        return;
+    };
+    let raw = slot.state.load(Ordering::Acquire);
+    if (raw & CPU_IDLE_BIT) != 0 {
+        let encoded = now_ms.min(CPU_TS_MASK - 1).saturating_add(1);
+        let _ = slot
+            .state
+            .compare_exchange(raw, encoded, Ordering::AcqRel, Ordering::Relaxed);
+    }
 }
 
 /// Select the next online CPU strictly after `my_cpu` in `online_mask` ring
@@ -580,11 +865,19 @@ pub fn check_neighbor_cpu_lockup_with_mask(
     let target_cpu = next_online_neighbor(my_cpu, online_mask, st.cpu_slots.len())?;
     let slot = st.cpu_slots.get(target_cpu)?;
     let raw = slot.state.load(Ordering::Acquire);
-    if (raw & CPU_TRIPPED_BIT) != 0 {
+    if (raw & (CPU_TRIPPED_BIT | CPU_IDLE_BIT)) != 0 {
         return None;
     }
     let encoded = raw & CPU_TS_MASK;
     if encoded == 0 {
+        // Target CPU is online in `online_mask` but has never recorded a
+        // heartbeat yet. Seed its baseline timestamp once via CAS so an online
+        // CPU that wedges before its first heartbeat is still caught after
+        // `threshold_ms` instead of being skipped forever.
+        let seed = now_ms.min(CPU_TS_MASK - 1).saturating_add(1);
+        let _ = slot
+            .state
+            .compare_exchange(raw, seed, Ordering::AcqRel, Ordering::Relaxed);
         return None;
     }
     let last_ms = encoded - 1;
@@ -674,6 +967,49 @@ pub fn check_neighbor_cpu_lockup(
     check_neighbor_cpu_lockup_with_mask(my_cpu, mask, now_ms, threshold_ms)
 }
 
+/// Non-blocking heartbeat for IRQ-disabled scheduler context-switch paths.
+///
+/// Uses `inner.try_lock()` so a stalled remote lock holder can never freeze
+/// another CPU mid-switch. On contention, falls back to the lock-free
+/// `cleared_epoch` marker so any active uninterruptible-wait timestamp is still
+/// cleared without blocking.
+#[inline]
+pub fn try_heartbeat(handle: &WatchdogHandle, now_ms: u64) -> Result<bool, WatchdogError> {
+    let st = state();
+
+    if handle.slot >= st.slots.len() {
+        return Err(WatchdogError::StaleHandle);
+    }
+
+    let slot = &st.slots[handle.slot];
+    let (locked, recovered) = match slot.inner.try_lock() {
+        Some(mut inner) => {
+            if !inner.active || inner.generation != handle.generation {
+                return Err(WatchdogError::StaleHandle);
+            }
+            let mut rec = slot.reconcile_lockfree_clear(&mut inner);
+            inner.last_seen_ms = now_ms;
+            inner.uninterruptible_since_ms = 0;
+            inner.last_cpu = cpu_local::current_cpu_id() as u32;
+            if inner.scoped_wait_depth == 0 && inner.tripped_gen == handle.generation {
+                inner.tripped_gen = 0;
+                rec = true;
+            }
+            (true, rec)
+        }
+        None => {
+            slot.clear_uninterruptible_lockfree(handle.generation)?;
+            (false, false)
+        }
+    };
+
+    if recovered {
+        increment_counter(TraceCounter::WatchdogRecoveries, 1);
+    }
+
+    Ok(locked)
+}
+
 #[inline]
 pub fn heartbeat(handle: &WatchdogHandle, now_ms: u64) -> Result<(), WatchdogError> {
     let st = state();
@@ -688,15 +1024,15 @@ pub fn heartbeat(handle: &WatchdogHandle, now_ms: u64) -> Result<(), WatchdogErr
         if !inner.active || inner.generation != handle.generation {
             return Err(WatchdogError::StaleHandle);
         }
+        let mut rec = slot.reconcile_lockfree_clear(&mut inner);
         inner.last_seen_ms = now_ms;
         inner.uninterruptible_since_ms = 0;
         inner.last_cpu = cpu_local::current_cpu_id() as u32;
-        if inner.tripped_gen == handle.generation {
+        if inner.scoped_wait_depth == 0 && inner.tripped_gen == handle.generation {
             inner.tripped_gen = 0;
-            true
-        } else {
-            false
+            rec = true;
         }
+        rec
     };
 
     if recovered {
@@ -730,9 +1066,15 @@ pub fn poll_watchdogs(now_ms: u64) -> usize {
     }
 
     let mut tripped_count = 0;
-    let mut logged_count = 0;
 
     for slot in st.slots.iter() {
+        // Bound trips per 1 Hz poll to `MAX_HANG_LOGS_PER_POLL` BEFORE marking
+        // additional slots tripped so every hung task receives its klog
+        // diagnostic (remaining overdue tasks are reported on the next 1 Hz tick).
+        if tripped_count >= MAX_HANG_LOGS_PER_POLL {
+            break;
+        }
+
         #[cfg(test)]
         TEST_POLL_SLOT_VISITS.fetch_add(1, Ordering::Relaxed);
 
@@ -744,44 +1086,56 @@ pub fn poll_watchdogs(now_ms: u64) -> usize {
         // IRQ-safe non-blocking acquisition: if a process-context caller on this
         // or another CPU is mid-transition on this slot, skip it for this 1 Hz
         // tick rather than spinning in hard IRQ.
-        let trip_info = {
+        let (recovered, trip_info) = {
             let Some(mut inner) = slot.inner.try_lock() else {
                 continue;
             };
-            if !inner.active || inner.uninterruptible_since_ms == 0 || inner.timeout_ms == 0 {
+            if !inner.active {
                 continue;
             }
-            if inner.tripped_gen == inner.generation {
-                continue;
+            let rec = slot.reconcile_lockfree_clear(&mut inner);
+            if inner.uninterruptible_since_ms == 0 || inner.timeout_ms == 0 {
+                (rec, None)
+            } else if inner.tripped_gen == inner.generation {
+                (rec, None)
+            } else {
+                let since_ms = inner.uninterruptible_since_ms - 1;
+                let overdue = now_ms.saturating_sub(since_ms);
+                if overdue < inner.timeout_ms {
+                    (rec, None)
+                } else {
+                    inner.tripped_gen = inner.generation;
+                    (
+                        rec,
+                        Some((
+                            inner.task_id,
+                            overdue,
+                            inner.timeout_ms,
+                            inner.last_cpu as u64,
+                        )),
+                    )
+                }
             }
-            let since_ms = inner.uninterruptible_since_ms - 1;
-            let overdue = now_ms.saturating_sub(since_ms);
-            if overdue < inner.timeout_ms {
-                continue;
-            }
-            inner.tripped_gen = inner.generation;
-            (
-                inner.task_id,
-                overdue,
-                inner.timeout_ms,
-                inner.last_cpu as u64,
-            )
         };
 
-        let (task_id, overdue, timeout, last_cpu) = trip_info;
+        if recovered {
+            increment_counter(TraceCounter::WatchdogRecoveries, 1);
+        }
+
+        let Some((task_id, overdue, timeout, last_cpu)) = trip_info else {
+            continue;
+        };
+
         tripped_count += 1;
         increment_counter(TraceCounter::WatchdogTrips, 1);
 
         // Always record a bounded, IRQ-safe diagnostic in the klog ring
         // (never blocking on serial console backpressure in timer hard IRQ)
         // regardless of whether `watchdog.hung_task` tracepoint is enabled.
-        if logged_count < MAX_HANG_LOGS_PER_POLL {
-            logged_count += 1;
-            klog::ring_only_print(format_args!(
-                "[watchdog] hung task pid={} state=D overdue={}ms timeout={}ms cpu={}\n",
-                task_id, overdue, timeout, last_cpu
-            ));
-        }
+        klog::ring_only_print(format_args!(
+            "[watchdog] hung task pid={} state=D overdue={}ms timeout={}ms cpu={}\n",
+            task_id, overdue, timeout, last_cpu
+        ));
 
         // Fire the hung_task tracepoint (timestamp normalized to nanoseconds)
         let _ = TRACE_WATCHDOG_HANG.emit(
@@ -820,13 +1174,17 @@ pub fn snapshot_watchdogs(now_ms: u64) -> Result<Vec<WatchdogEvent>, TraceError>
             continue;
         }
 
-        let snap = {
-            let inner = slot.inner.lock();
+        let (recovered, snap) = {
+            let mut inner = slot.inner.lock();
             if !inner.active {
                 continue;
             }
-            *inner
+            let rec = slot.reconcile_lockfree_clear(&mut inner);
+            (rec, *inner)
         };
+        if recovered {
+            increment_counter(TraceCounter::WatchdogRecoveries, 1);
+        }
 
         let tripped = snap.tripped_gen == snap.generation && snap.generation != 0;
         let overdue = if snap.uninterruptible_since_ms != 0 {

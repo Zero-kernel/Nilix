@@ -49,7 +49,7 @@ use arch::{default_kernel_stack_top, set_kernel_stack};
 // Observability: Per-CPU counter integration
 use trace::counters::{increment_counter, TraceCounter};
 // Observability: Watchdog heartbeat for hung-task detection
-use trace::watchdog::{heartbeat, WatchdogHandle};
+use trace::watchdog::{cpu_heartbeat, try_heartbeat, WatchdogHandle};
 
 /// Security owns the mitigation implementation; the scheduler
 /// owns the switch point. Root wiring bridges them without a crate cycle.
@@ -5969,8 +5969,10 @@ impl Scheduler {
         }
 
         increment_counter(TraceCounter::ContextSwitches, 1);
+        let now_mono_ms = kernel_core::time::monotonic_ns() / 1_000_000;
+        cpu_heartbeat(local_cpu, now_mono_ms);
         if let Some(ref handle) = prepared.next_wd_handle {
-            let _ = heartbeat(handle, kernel_core::time::monotonic_ns() / 1_000_000);
+            let _ = try_heartbeat(handle, now_mono_ms);
         }
 
         process::activate_memory_space_exclusive(

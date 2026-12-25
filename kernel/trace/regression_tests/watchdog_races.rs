@@ -147,3 +147,180 @@ fn cpu_heartbeat_atomically_clears_tripped_bit_and_snapshot_matches_live_task() 
     unregister_watchdog(&h2).expect("unregister h2");
     reset_watchdog_state_for_test();
 }
+
+#[test]
+fn try_heartbeat_and_try_pause_never_block_and_reconcile_under_contention() {
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    reset_watchdog_state_for_test();
+
+    let h = register_watchdog(
+        WatchdogConfig {
+            task_id: 8001,
+            timeout_ms: 2_000,
+        },
+        1_000,
+    )
+    .expect("register");
+    mark_uninterruptible(&h, 1_000).expect("mark_uninterruptible");
+
+    // Simulate a remote CPU holding `slot.inner` (e.g. inside `snapshot_watchdogs`).
+    // Both `try_heartbeat` (scheduler switch) and `try_pause_uninterruptible`
+    // (wakeup path) must return immediately without spinning, and record the
+    // lock-free epoch clear so subsequent polls never false-trip.
+    {
+        let _held = state().slots[h.slot].inner.lock();
+        assert_eq!(try_heartbeat(&h, 1_500), Ok(false));
+        assert_eq!(try_pause_uninterruptible(&h), Ok(()));
+    }
+    assert_eq!(
+        poll_watchdogs(10_000),
+        0,
+        "lock-free clear recorded under contention must prevent false hung-task trip"
+    );
+
+    // Entering a fresh uninterruptible wait afterwards gets a strictly higher
+    // epoch and MUST still trip normally if it hangs.
+    mark_uninterruptible(&h, 11_000).expect("second wait");
+    assert_eq!(poll_watchdogs(14_000), 1);
+
+    unregister_watchdog(&h).expect("unregister");
+    reset_watchdog_state_for_test();
+}
+
+#[test]
+fn scoped_uninterruptible_wait_avoids_runqueue_false_trip_and_spurious_retrip() {
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    reset_watchdog_state_for_test();
+    let _ = crate::install_read_guard(|| true);
+    crate::counters::reset_counter(Some(TraceCounter::WatchdogTrips));
+    crate::counters::reset_counter(Some(TraceCounter::WatchdogRecoveries));
+    let read_counter = |counter: TraceCounter| -> u64 {
+        let name = crate::counters::counter_name(counter);
+        crate::counters::snapshot_counters()
+            .expect("counters")
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v)
+            .unwrap_or(0)
+    };
+
+    let h = register_watchdog(
+        WatchdogConfig {
+            task_id: 8002,
+            timeout_ms: 2_000,
+        },
+        1_000,
+    )
+    .expect("register");
+
+    // 1. Task enters scoped wait, is woken (`try_pause_uninterruptible`), and
+    //    waits on a congested runqueue past timeout -> must NOT false-trip.
+    enter_uninterruptible_wait(&h, 1_000).expect("enter");
+    try_pause_uninterruptible(&h).expect("wakeup pause");
+    assert_eq!(poll_watchdogs(5_000), 0);
+    exit_uninterruptible_wait(&h, 5_100).expect("exit");
+
+    // 2. Task enters a genuinely hung scoped wait -> trips once, experiences a
+    //    spurious wake (`try_heartbeat`) + reblock (`resume_uninterruptible_wait`)
+    //    -> must NOT count a false recovery or re-trip, and must count exactly
+    //    one recovery when the wait finally exits.
+    enter_uninterruptible_wait(&h, 10_000).expect("enter hung");
+    assert_eq!(poll_watchdogs(13_000), 1);
+    assert_eq!(read_counter(TraceCounter::WatchdogTrips), 1);
+    assert_eq!(read_counter(TraceCounter::WatchdogRecoveries), 0);
+
+    // Spurious wake + context switch + reblock on the same unresolved wait.
+    assert_eq!(try_heartbeat(&h, 13_500), Ok(true));
+    resume_uninterruptible_wait(&h, 10_000).expect("resume");
+    assert_eq!(
+        poll_watchdogs(15_000),
+        0,
+        "spurious wake + reblock must not re-trip an already-tripped wait"
+    );
+    assert_eq!(
+        read_counter(TraceCounter::WatchdogRecoveries),
+        0,
+        "spurious wake must not record a false recovery"
+    );
+
+    // Genuine exit resolves the wait and records exactly one recovery.
+    exit_uninterruptible_wait(&h, 16_000).expect("exit hung");
+    assert_eq!(read_counter(TraceCounter::WatchdogRecoveries), 1);
+
+    unregister_watchdog(&h).expect("unregister");
+    reset_watchdog_state_for_test();
+}
+
+#[test]
+fn online_cpu_wedged_before_first_heartbeat_and_idle_vs_soft_lockup() {
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    reset_watchdog_state_for_test();
+
+    let mask: u64 = 0b11;
+    cpu_heartbeat(0, 1_000);
+    // CPU 1 is online in `mask` but has NEVER recorded a heartbeat yet.
+    // First observation seeds its baseline at t = 1_000; remaining silent for
+    // `threshold_ms` must trip instead of skipping CPU 1 forever.
+    assert_eq!(
+        check_neighbor_cpu_lockup_with_mask(0, mask, 1_000, 10_000),
+        None
+    );
+    assert_eq!(
+        check_neighbor_cpu_lockup_with_mask(0, mask, 11_000, 10_000),
+        Some((1, 10_000)),
+        "online CPU wedged before its first heartbeat must still be caught"
+    );
+
+    // Idle CPU parked in `sti; hlt` (tickless idle) must NOT false-trip.
+    cpu_enter_idle(1, 12_000);
+    assert_eq!(
+        check_neighbor_cpu_lockup_with_mask(0, mask, 50_000, 10_000),
+        None
+    );
+
+    // Once a kernel timer tick sees CPU 1 woke from idle, `cpu_exit_idle_on_tick`
+    // clears CPU_IDLE_BIT once; subsequent kernel ticks without progress MUST
+    // NOT refresh the timestamp, so a soft lockup with IF=1 is detected.
+    cpu_exit_idle_on_tick(1, 50_000);
+    cpu_exit_idle_on_tick(1, 55_000);
+    cpu_exit_idle_on_tick(1, 60_000);
+    assert_eq!(
+        check_neighbor_cpu_lockup_with_mask(0, mask, 60_000, 10_000),
+        Some((1, 10_000)),
+        "repeated kernel ticks after leaving idle must not mask a soft lockup"
+    );
+
+    reset_watchdog_state_for_test();
+}
+
+#[test]
+fn poll_watchdogs_reports_mass_hang_in_batches_without_dropping_diagnostics() {
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    reset_watchdog_state_for_test();
+
+    let mut handles = alloc::vec::Vec::new();
+    for i in 0..12u64 {
+        let h = register_watchdog(
+            WatchdogConfig {
+                task_id: 9000 + i,
+                timeout_ms: 1_000,
+            },
+            1_000,
+        )
+        .expect("register");
+        mark_uninterruptible(&h, 1_000).expect("mark");
+        handles.push(h);
+    }
+
+    // First 1 Hz scan trips and logs up to MAX_HANG_LOGS_PER_POLL (8), leaving
+    // the remaining 4 untripped for the next 1 Hz scan instead of silently
+    // dropping their klog diagnostics.
+    assert_eq!(poll_watchdogs(3_000), 8);
+    assert_eq!(poll_watchdogs(4_000), 4);
+    assert_eq!(poll_watchdogs(5_000), 0);
+
+    for h in handles {
+        unregister_watchdog(&h).expect("unregister");
+    }
+    reset_watchdog_state_for_test();
+}

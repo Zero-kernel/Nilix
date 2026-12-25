@@ -101,11 +101,12 @@ pub use profiler::{
     ProfilerSample, ProfilerSnapshot, PROFILER_RING_CAPACITY,
 };
 pub use watchdog::{
-    check_neighbor_cpu_lockup, check_neighbor_cpu_lockup_with_mask, cpu_heartbeat, heartbeat,
-    mark_runnable, mark_uninterruptible, poll_neighbor_cpu_lockup, poll_watchdogs,
-    register_watchdog, snapshot_watchdogs, unregister_watchdog, WatchdogConfig, WatchdogError,
-    WatchdogEvent, WatchdogHandle, DEFAULT_CPU_LOCKUP_TIMEOUT_MS, TRACE_WATCHDOG_HANG,
-    WATCHDOG_POLL_INTERVAL_MS,
+    check_neighbor_cpu_lockup, check_neighbor_cpu_lockup_with_mask, cpu_enter_idle,
+    cpu_exit_idle_on_tick, cpu_heartbeat, enter_uninterruptible_wait, exit_uninterruptible_wait,
+    heartbeat, mark_runnable, mark_uninterruptible, poll_neighbor_cpu_lockup, poll_watchdogs,
+    register_watchdog, resume_uninterruptible_wait, snapshot_watchdogs, try_heartbeat,
+    try_pause_uninterruptible, unregister_watchdog, WatchdogConfig, WatchdogError, WatchdogEvent,
+    WatchdogHandle, DEFAULT_CPU_LOCKUP_TIMEOUT_MS, TRACE_WATCHDOG_HANG, WATCHDOG_POLL_INTERVAL_MS,
 };
 
 // ============================================================================
