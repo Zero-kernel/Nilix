@@ -1257,11 +1257,15 @@ impl WaitQueue {
     /// not taken; a wake that finds the CPU halted kicks it
     /// (`kernel_core::wait_kick`). The tick ends every halt, so the drains
     /// still run at least once per tick and a wake is never lost for longer.
-    fn block_until_resolved(pid: ProcessId, killable: bool) -> bool {
+    fn block_until_resolved(pid: ProcessId, killable: bool, waitq_addr: usize) -> (bool, bool) {
         if !interrupts::are_enabled() {
             kernel_core::force_reschedule();
-            return process::wait_should_abort(pid)
+            let aborted = process::wait_should_abort(pid)
                 || (!killable && kernel_core::signal::has_deliverable_signal(pid));
+            let still_queued =
+                process::with_process_ref(pid, |p| p.lock().waitq_addr == waitq_addr)
+                    .unwrap_or(false);
+            return (aborted, still_queued);
         }
         // Resolve the ProcessArc ONCE before the wait loop so each pass checks
         // `state == Blocked`, pending-kill, and deliverable signals under ONE
@@ -1279,23 +1283,29 @@ impl WaitQueue {
             // A reschedule with nothing else runnable leaves this task on the
             // CPU, so run the idle loop's drains it may be waiting for.
             process::run_blocked_wait_drains();
-            let (still_blocked, aborted) = match process.as_ref() {
+            let (still_blocked, aborted, still_queued) = match process.as_ref() {
                 Some(proc_arc) => {
                     let proc = proc_arc.lock();
                     let aborted = Self::arm_must_abort(&proc, killable);
-                    (proc.state == ProcessState::Blocked, aborted)
+                    (
+                        proc.state == ProcessState::Blocked,
+                        aborted,
+                        proc.waitq_addr == waitq_addr,
+                    )
                 }
-                None => (false, false),
+                None => (false, false, false),
             };
             if !still_blocked || aborted {
-                return aborted;
+                return (aborted, still_queued);
             }
             kernel_core::wait_kick::halt_blocked_wait_with_lazy_tlb(snapshot, &mut lazy_tlb);
         }
     }
 
     pub(crate) fn finish_prepared(&self, ticket: WaitTicket) -> WaitOutcome {
-        let aborted = Self::block_until_resolved(ticket.pid, ticket.killable);
+        let waitq_addr = self as *const Self as usize;
+        let (aborted, still_queued) =
+            Self::block_until_resolved(ticket.pid, ticket.killable, waitq_addr);
         self.disarm_ticket_timer(&ticket);
 
         let outcome = if aborted
@@ -1313,6 +1323,9 @@ impl WaitQueue {
             self.remove_waiter_exact(ticket.pid, ticket.generation);
             WaitOutcome::TimedOut
         } else {
+            if still_queued {
+                self.remove_waiter_exact(ticket.pid, ticket.generation);
+            }
             WaitOutcome::Woken
         };
         self.reclaim_empty_waiter_capacity();
@@ -1436,15 +1449,19 @@ impl WaitQueue {
             }
             if let Some(proc_arc) = process::get_process(pid) {
                 let mut proc = proc_arc.lock();
-                if proc.state != ProcessState::Blocked {
-                    continue;
-                }
                 if is_process_generation_stamp(entry_gen) {
                     let stamped = unstamp_process_generation(entry_gen);
                     if stamped != proc.generation {
                         // Stale recycled-PID entry — drop, do not ready.
                         continue;
                     }
+                }
+                let self_addr = self as *const Self as usize;
+                if proc.waitq_addr == self_addr {
+                    proc.waitq_addr = 0;
+                }
+                if proc.state != ProcessState::Blocked {
+                    continue;
                 }
                 let generation = proc.generation;
                 proc.enter_ready_at(kernel_core::get_ticks());
@@ -1498,14 +1515,18 @@ impl WaitQueue {
             // process-generation identity gate (same as wake_one).
             if let Some(proc_arc) = process::get_process(pid) {
                 let mut proc = proc_arc.lock();
-                if proc.state != ProcessState::Blocked {
-                    continue;
-                }
                 if is_process_generation_stamp(entry_gen) {
                     let stamped = unstamp_process_generation(entry_gen);
                     if stamped != proc.generation {
                         continue;
                     }
+                }
+                let self_addr = self as *const Self as usize;
+                if proc.waitq_addr == self_addr {
+                    proc.waitq_addr = 0;
+                }
+                if proc.state != ProcessState::Blocked {
+                    continue;
                 }
                 proc.enter_ready_at(kernel_core::get_ticks());
                 kernel_core::request_wake_preempt();
@@ -1543,14 +1564,18 @@ impl WaitQueue {
                 // process-generation identity gate.
                 if let Some(proc_arc) = process::get_process(pid) {
                     let mut proc = proc_arc.lock();
-                    if proc.state != ProcessState::Blocked {
-                        continue;
-                    }
                     if is_process_generation_stamp(entry_gen) {
                         let stamped = unstamp_process_generation(entry_gen);
                         if stamped != proc.generation {
                             continue;
                         }
+                    }
+                    let self_addr = self as *const Self as usize;
+                    if proc.waitq_addr == self_addr {
+                        proc.waitq_addr = 0;
+                    }
+                    if proc.state != ProcessState::Blocked {
+                        continue;
                     }
                     proc.enter_ready_at(kernel_core::get_ticks());
                     kernel_core::request_wake_preempt();
@@ -1774,6 +1799,7 @@ impl WaitQueue {
             .push_back_reserved((pid, generation))
             .unwrap_or_else(|_| panic!("RF180-42 queue capacity vanished under lock"));
         self.queued_len.store(waiters.len(), Ordering::Release);
+        proc.waitq_addr = self as *const Self as usize;
         proc.enter_blocked_at(kernel_core::get_ticks());
         PrepareToWaitCapacityOutcome::Prepared(true)
     }
@@ -1794,13 +1820,14 @@ impl WaitQueue {
     pub fn finish_wait(&self) {
         match process::current_pid() {
             Some(pid) => {
-                let aborted = Self::block_until_resolved(pid, false);
-                // Always ensure this task is no longer queued before returning:
-                // a caught signal readies a Blocked task without dequeuing it,
-                // and if another thread changes its disposition to `SIG_IGN`
-                // before `block_until_resolved` resumes, `aborted` is false
-                // even though our stale waiter entry still sits in `waiters`.
-                if aborted || self.queued_len.load(Ordering::Acquire) != 0 {
+                let (aborted, still_queued) =
+                    Self::block_until_resolved(pid, false, self as *const Self as usize);
+                // Normal wakeups clear `proc.waitq_addr` under the PCB lock on
+                // dequeue, keeping the common path O(1) without touching the
+                // waiters lock. Signal-readied wakeups (including when another
+                // thread later switches the signal to `SIG_IGN`) leave
+                // `waitq_addr` pointing to `self`, so we dequeue the stale entry.
+                if aborted || still_queued {
                     self.cancel_wait();
                 }
             }
@@ -1849,6 +1876,9 @@ impl WaitQueue {
                 // byte-identical.
                 if let Some(proc_arc) = proc_arc {
                     let mut proc = proc_arc.lock();
+                    if proc.waitq_addr == self as *const Self as usize {
+                        proc.waitq_addr = 0;
+                    }
                     if proc.state == ProcessState::Blocked {
                         proc.enter_ready_at(kernel_core::get_ticks());
                     }
@@ -1884,6 +1914,11 @@ impl WaitQueue {
     /// Hosted unit-test helper: enable virtual-waiter mode so `wake_one` /
     /// `wake_all` pop queued PIDs and record wakeups without requiring live
     /// bare-metal `PROCESS_TABLE` entries.
+    #[cfg(test)]
+    pub(crate) fn is_virtual_waiters_enabled_for_test(&self) -> bool {
+        self.test_virtual_waiters.load(Ordering::Acquire)
+    }
+
     #[cfg(test)]
     pub(crate) fn enable_virtual_waiters_for_test(&self) {
         self.test_virtual_waiters.store(true, Ordering::Release);
