@@ -43,6 +43,10 @@ use crate::wait_key::{self, WaitKey};
 
 /// Maximum simultaneously live `epoll` instances globally.
 pub const EPOLL_MAX_INSTANCES: usize = 4096;
+/// Maximum simultaneously live `epoll` instances per unprivileged host UID (1/4 share).
+pub const EPOLL_MAX_INSTANCES_PER_UID: usize = EPOLL_MAX_INSTANCES / 4;
+/// Global slots reserved for host root (UID 0) so colluding unprivileged UIDs cannot starve root.
+pub const EPOLL_ROOT_RESERVE_INSTANCES: usize = 256;
 /// Baseline maximum watched FDs per `epoll` instance on 1x (2 MiB) static heaps.
 pub const EPOLL_MAX_WATCHES: usize = 256;
 /// Scaled per-instance watch ceiling aligned with Linux `fs.epoll.max_user_watches`.
@@ -538,6 +542,7 @@ impl EpollInner {
 /// Core kernel object for one `epoll(7)` instance.
 pub struct EpollInstance {
     pub id: u64,
+    quota_host_uid: u32,
     refcount: AtomicUsize,
     /// Number of threads currently blocked inside `epoll_wait` on this instance
     /// (used by `EPOLLEXCLUSIVE` wake arbitration).
@@ -553,13 +558,14 @@ pub struct EpollInstance {
 }
 
 impl EpollInstance {
-    fn try_new_arc(id: u64) -> Result<Arc<Self>, SyscallError> {
+    fn try_new_arc(id: u64, quota_host_uid: u32) -> Result<Arc<Self>, SyscallError> {
         let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
         let reservation =
             try_reserve_heap(HeapClass::SocketObject, bytes).map_err(|_| SyscallError::ENOMEM)?;
         let charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
         Arc::try_new(Self {
             id,
+            quota_host_uid,
             refcount: AtomicUsize::new(1),
             waiters_count: AtomicUsize::new(0),
             notify_seq: AtomicU64::new(0),
@@ -1277,8 +1283,136 @@ impl EpollInstance {
 // Global Epoll Registry & Graph Validation
 // ============================================================================
 
-static EPOLL_TABLE: RwLock<AdmittedMap<u64, Arc<EpollInstance>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+/// Resolve a process's host-mapped effective UID using canonical lock order
+/// (`begin_authorization()` -> `proc.lock()`) and `host_effective_ids(&user_ns)`
+/// so neither credential write contention nor `unshare(CLONE_NEWUSER)` before
+/// `uid_map` setup can divert a task into the unmapped `u32::MAX` quota bucket.
+fn resolve_process_host_euid(proc_arc: &crate::process::ProcessArc) -> u32 {
+    let mut creds_arc = {
+        let proc = proc_arc.lock();
+        proc.shared_credentials()
+    };
+    loop {
+        let auth = creds_arc.begin_authorization();
+        let verified = {
+            let proc = proc_arc.lock();
+            let live_creds = proc.shared_credentials();
+            if Arc::ptr_eq(&live_creds, &creds_arc) {
+                Ok(Arc::clone(&proc.user_ns))
+            } else {
+                Err(live_creds)
+            }
+        };
+        match verified {
+            Ok(user_ns) => {
+                let creds = auth.read();
+                let (host_uid, _) = creds.host_effective_ids(&user_ns);
+                return host_uid.unwrap_or(u32::MAX);
+            }
+            Err(next_creds) => {
+                drop(auth);
+                creds_arc = next_creds;
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Resolve the calling task's host-mapped effective UID for per-user epoll
+/// instance quota accounting (`None` in an unmapped userns maps to non-root
+/// bucket `u32::MAX`; kernel/test contexts with no current task charge UID 0).
+#[inline]
+fn current_caller_host_uid() -> u32 {
+    let Some(pid) = crate::process::current_pid() else {
+        return 0;
+    };
+    let Some(proc_arc) = crate::process::get_process(pid) else {
+        return u32::MAX;
+    };
+    resolve_process_host_euid(&proc_arc)
+}
+
+#[inline]
+fn check_epoll_instance_quota(
+    total: usize,
+    uid_count: usize,
+    host_uid: u32,
+) -> Result<(), SyscallError> {
+    if total >= EPOLL_MAX_INSTANCES {
+        return Err(SyscallError::EMFILE);
+    }
+    if host_uid != 0 {
+        if uid_count >= EPOLL_MAX_INSTANCES_PER_UID {
+            return Err(SyscallError::EMFILE);
+        }
+        if total >= EPOLL_MAX_INSTANCES.saturating_sub(EPOLL_ROOT_RESERVE_INSTANCES) {
+            return Err(SyscallError::EMFILE);
+        }
+    }
+    Ok(())
+}
+
+struct EpollTable {
+    instances: AdmittedMap<u64, Arc<EpollInstance>>,
+    uid_counts: AdmittedMap<u32, usize>,
+}
+
+impl EpollTable {
+    const fn new() -> Self {
+        Self {
+            instances: AdmittedMap::new(HeapClass::SocketObject),
+            uid_counts: AdmittedMap::new(HeapClass::SocketObject),
+        }
+    }
+
+    #[cfg(test)]
+    fn uid_count(&self, host_uid: u32) -> usize {
+        self.uid_counts.get(&host_uid).copied().unwrap_or(0)
+    }
+
+    fn try_register(
+        &mut self,
+        id: u64,
+        ep: Arc<EpollInstance>,
+        host_uid: u32,
+    ) -> Result<(), SyscallError> {
+        let cur_uid = self.uid_counts.get(&host_uid).copied().unwrap_or(0);
+        check_epoll_instance_quota(self.instances.len(), cur_uid, host_uid)?;
+        if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
+            *slot = slot.checked_add(1).ok_or(SyscallError::EMFILE)?;
+        } else {
+            self.uid_counts
+                .try_insert(host_uid, 1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        if self.instances.try_insert(id, ep).is_err() {
+            if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
+                if *slot <= 1 {
+                    self.uid_counts.remove(&host_uid);
+                } else {
+                    *slot -= 1;
+                }
+            }
+            return Err(SyscallError::ENOMEM);
+        }
+        Ok(())
+    }
+
+    fn unregister(&mut self, id: u64) -> Option<Arc<EpollInstance>> {
+        let removed = self.instances.remove_retaining_capacity(&id)?;
+        let host_uid = removed.quota_host_uid;
+        if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
+            if *slot <= 1 {
+                self.uid_counts.remove(&host_uid);
+            } else {
+                *slot -= 1;
+            }
+        }
+        Some(removed)
+    }
+}
+
+static EPOLL_TABLE: RwLock<EpollTable> = RwLock::new(EpollTable::new());
 
 /// Lock token serializing nested-epoll `EPOLL_CTL_ADD` acyclicity + depth
 /// checks with watch insertion so concurrent adds cannot race into a cycle or
@@ -1340,7 +1474,7 @@ fn drain_recycled_epolls_for_owner(owner_key: usize) -> usize {
 }
 
 #[inline]
-fn try_pop_recycled_epoll(id: u64) -> Option<Arc<EpollInstance>> {
+fn try_pop_recycled_epoll(id: u64, host_uid: u32) -> Option<Arc<EpollInstance>> {
     let owner_key = mm::heap_admission::current_owner_key();
     if owner_key == 0 {
         return None;
@@ -1358,6 +1492,7 @@ fn try_pop_recycled_epoll(id: u64) -> Option<Arc<EpollInstance>> {
     };
     if let Some(inst) = Arc::get_mut(&mut ep) {
         inst.id = id;
+        inst.quota_host_uid = host_uid;
         *inst.refcount.get_mut() = 1;
         *inst.waiters_count.get_mut() = 0;
         *inst.notify_seq.get_mut() = 0;
@@ -1412,27 +1547,29 @@ fn alloc_epoll_id() -> Result<u64, SyscallError> {
 
 /// Look up a live `EpollInstance` by ID.
 pub fn get_epoll_instance(id: u64) -> Option<Arc<EpollInstance>> {
-    EPOLL_TABLE.read().get(&id).cloned()
+    EPOLL_TABLE.read().instances.get(&id).cloned()
 }
 
-/// Create and register a new `EpollInstance`.
+/// Create and register a new `EpollInstance`, charged against the caller's host UID.
 pub fn create_epoll_instance() -> Result<Arc<EpollInstance>, SyscallError> {
+    create_epoll_instance_for_host_uid(current_caller_host_uid())
+}
+
+/// Create and register a new `EpollInstance` charged against `host_uid`.
+pub(crate) fn create_epoll_instance_for_host_uid(
+    host_uid: u32,
+) -> Result<Arc<EpollInstance>, SyscallError> {
     let id = alloc_epoll_id()?;
-    let ep = match try_pop_recycled_epoll(id) {
+    let ep = match try_pop_recycled_epoll(id, host_uid) {
         Some(recycled) => recycled,
-        None => EpollInstance::try_new_arc(id)?,
+        None => EpollInstance::try_new_arc(id, host_uid)?,
     };
 
     let mut table = EPOLL_TABLE.write();
-    if table.len() >= EPOLL_MAX_INSTANCES {
+    if let Err(err) = table.try_register(id, ep.clone(), host_uid) {
         drop(table);
         drop(ep);
-        return Err(SyscallError::EMFILE);
-    }
-    if table.try_insert(id, ep.clone()).is_err() {
-        drop(table);
-        drop(ep);
-        return Err(SyscallError::ENOMEM);
+        return Err(err);
     }
     let _ = ACTIVE_EPOLL_INSTANCES
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
@@ -1443,7 +1580,7 @@ pub fn create_epoll_instance() -> Result<Arc<EpollInstance>, SyscallError> {
 pub fn close_epoll_instance(id: u64) {
     let Some(ep) = ({
         let mut table = EPOLL_TABLE.write();
-        let removed = table.remove_retaining_capacity(&id);
+        let removed = table.unregister(id);
         if removed.is_some() {
             let prev = ACTIVE_EPOLL_INSTANCES.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "ACTIVE_EPOLL_INSTANCES underflow");
@@ -1535,7 +1672,7 @@ pub fn notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
 /// their deferred wake flag instead of silently dropping the wakeup.
 pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> Option<bool> {
     let table = EPOLL_TABLE.try_read()?;
-    let Some(ep) = table.get(&epoll_id).cloned() else {
+    let Some(ep) = table.instances.get(&epoll_id).cloned() else {
         return Some(false);
     };
     drop(table);
@@ -1570,17 +1707,17 @@ fn check_nested_epoll_acyclic_and_depth(
     //    allocation locks (read table count, reserve outside lock, re-read).
     let mut ids: AdmittedVec<u64> = AdmittedVec::new(HeapClass::BlockingIo);
     loop {
-        let needed = EPOLL_TABLE.read().len();
+        let needed = EPOLL_TABLE.read().instances.len();
         if ids.capacity() < needed {
             ids.try_reserve_exact(needed - ids.len())
                 .map_err(|_| SyscallError::ENOMEM)?;
         }
         ids.clear_retaining_capacity();
         let table = EPOLL_TABLE.read();
-        if table.len() > ids.capacity() {
+        if table.instances.len() > ids.capacity() {
             continue;
         }
-        for &id in table.keys() {
+        for &id in table.instances.keys() {
             ids.push_reserved(id).map_err(|_| SyscallError::ENOMEM)?;
         }
         break;
@@ -2737,4 +2874,99 @@ mod tests {
         crate::event_fd::close_eventfd(efd_id);
         drop(efd);
     }
+
+    /// Regression test for #442 (`kc-events-tty-5`): per-host-UID epoll
+    /// instance quotas prevent one unprivileged UID (or unmapped userns UID)
+    /// from exhausting the global table, reserve headroom for host root, and
+    /// preserve accurate UID accounting across recycle-pool reuse and close.
+    #[test]
+    fn epoll_per_uid_instance_quota_and_root_reserve() {
+        // 1) Pure quota boundary checks (no mass SocketObject allocations).
+        assert_eq!(
+            check_epoll_instance_quota(
+                EPOLL_MAX_INSTANCES_PER_UID - 1,
+                EPOLL_MAX_INSTANCES_PER_UID - 1,
+                1000,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_epoll_instance_quota(
+                EPOLL_MAX_INSTANCES_PER_UID,
+                EPOLL_MAX_INSTANCES_PER_UID,
+                1000,
+            ),
+            Err(SyscallError::EMFILE)
+        );
+        // Unmapped userns sentinel UID (`u32::MAX`) is treated as non-root.
+        assert_eq!(
+            check_epoll_instance_quota(
+                EPOLL_MAX_INSTANCES_PER_UID,
+                EPOLL_MAX_INSTANCES_PER_UID,
+                u32::MAX,
+            ),
+            Err(SyscallError::EMFILE)
+        );
+        // Another unprivileged UID can still allocate when UID 1000 is at cap.
+        assert_eq!(
+            check_epoll_instance_quota(EPOLL_MAX_INSTANCES_PER_UID, 0, 1001),
+            Ok(())
+        );
+        // Root reserve blocks unprivileged UIDs once only root headroom remains,
+        // while host root (UID 0) can allocate up to EPOLL_MAX_INSTANCES - 1.
+        let unpriv_ceiling = EPOLL_MAX_INSTANCES - EPOLL_ROOT_RESERVE_INSTANCES;
+        assert_eq!(
+            check_epoll_instance_quota(unpriv_ceiling - 1, 0, 1002),
+            Ok(())
+        );
+        assert_eq!(
+            check_epoll_instance_quota(unpriv_ceiling, 0, 1002),
+            Err(SyscallError::EMFILE)
+        );
+        assert_eq!(check_epoll_instance_quota(unpriv_ceiling, 0, 0), Ok(()));
+        assert_eq!(
+            check_epoll_instance_quota(EPOLL_MAX_INSTANCES - 1, EPOLL_MAX_INSTANCES - 1, 0),
+            Ok(())
+        );
+        assert_eq!(
+            check_epoll_instance_quota(EPOLL_MAX_INSTANCES, EPOLL_MAX_INSTANCES, 0),
+            Err(SyscallError::EMFILE)
+        );
+
+        // 2) Live end-to-end accounting across distinct UIDs + recycle reuse.
+        let uid_a = 42_001;
+        let uid_b = 42_002;
+        let ep_a1 = create_epoll_instance_for_host_uid(uid_a).expect("create ep_a1");
+        let ep_a2 = create_epoll_instance_for_host_uid(uid_a).expect("create ep_a2");
+        let ep_b1 = create_epoll_instance_for_host_uid(uid_b).expect("create ep_b1");
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_a), 2);
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_b), 1);
+
+        // Close ep_a1 (may enter recycle pool) and create a new instance for uid_b.
+        let a1_id = ep_a1.id;
+        drop(ep_a1);
+        close_epoll_instance(a1_id);
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_a), 1);
+
+        let ep_b2 = create_epoll_instance_for_host_uid(uid_b).expect("create ep_b2");
+        assert_eq!(ep_b2.quota_host_uid, uid_b);
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_a), 1);
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_b), 2);
+
+        let a2_id = ep_a2.id;
+        let b1_id = ep_b1.id;
+        let b2_id = ep_b2.id;
+        drop(ep_a2);
+        drop(ep_b1);
+        drop(ep_b2);
+        close_epoll_instance(a2_id);
+        close_epoll_instance(b1_id);
+        close_epoll_instance(b2_id);
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_a), 0);
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_b), 0);
+    }
 }
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/epoll_uid_quota.rs"]
+mod uid_quota_regression_tests;
