@@ -4499,27 +4499,36 @@ impl GlobalPageCache {
                     return CgroupChargeOutcome::Existing(page);
                 }
             }
-            // If repeated concurrent cursor invalidations prevented the bounded
-            // passes from completing a full sweep, run a bounded sweep using a
-            // call-local cursor (immune to concurrent cursor invalidation) so
-            // every single scan stays within `OWNER_SHRINK_SCAN_BUDGET` (never
-            // running an uncapped sweep even on Bloom false positives).
-            if reclaimed == 0 && !last_exhausted && !saw_bloom_fallback {
-                let mut fallback_cursors = OwnerLruCursors::reset();
-                for _ in 0..max_scan_passes {
-                    let fallback = self.shrink_owner_with_local_cursors(
-                        owner_cgroup_id,
-                        1,
-                        &mut fallback_cursors,
-                    );
-                    reclaimed = fallback.reclaimed;
-                    if reclaimed > 0 || fallback.exhausted {
-                        break;
-                    }
-                    if let Some(page) = self.find_get_page(inode_id, index) {
-                        return CgroupChargeOutcome::Existing(page);
-                    }
-                }
+            // If repeated concurrent cursor invalidations (e.g. foreign page
+            // removals at the saved cursor slot) prevented the bounded passes
+            // from completing a full sweep for a provably resident, non-Bloom
+            // owner (`resident_pages(owner) == Some(n > 0)`), run one direct
+            // owner sweep before declaring Denial so a continuously reclaimable
+            // buried page is never falsely rejected. Bloom-positive owners
+            // (`resident_pages == None`) and zero-resident owners (`Some(0)`)
+            // never enter this path and stay strictly bounded to
+            // `OWNER_SHRINK_SCAN_BUDGET` per pass.
+            if reclaimed == 0
+                && !last_exhausted
+                && !saw_bloom_fallback
+                && self
+                    .owner_lru
+                    .resident_pages(owner_cgroup_id)
+                    .is_some_and(|n| n > 0)
+            {
+                let ids = [owner_cgroup_id];
+                let fallback = self.shrink_matching_with_cursors(
+                    1,
+                    None,
+                    Some(&ids),
+                    false,
+                    true,
+                    false,
+                    true,
+                    None,
+                    None,
+                );
+                reclaimed = fallback.reclaimed;
             }
             if reclaimed == 0 {
                 let (in_flight_after, epoch_after) = self.isolated_flight_snapshot();
