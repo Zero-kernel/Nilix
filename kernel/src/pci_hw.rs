@@ -3969,6 +3969,12 @@ impl VirtioVsockPciState {
             return Err(true);
         }
         while self.tx.can_claim(0) {
+            if self.reset_tx_blocked || self.has_pending_event() {
+                if self.has_pending_event() {
+                    VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
+                }
+                break;
+            }
             let Some(control) = self.controls.pop_front() else {
                 break;
             };
@@ -4320,15 +4326,30 @@ impl VirtioVsockPciState {
                     self.rx_completed_seq = self.rx_completed_seq.saturating_add(1);
                     self.rx_last_used_idx = self.rx_last_used_idx.wrapping_add(1);
                     count += 1;
-                    if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST {
-                        // Drop any queued non-RST controls for the reset flow so
-                        // a later reconnection on the same port cannot inherit them.
-                        self.clear_non_rst_controls(
-                            hdr.dst_cid,
-                            hdr.src_cid,
-                            hdr.dst_port,
-                            hdr.src_port,
-                        );
+                    if hdr.sock_type == drivers::virtio_vsock::VIRTIO_VSOCK_TYPE_STREAM {
+                        if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST {
+                            // Drop any queued non-RST controls for the reset flow so
+                            // a later reconnection on the same port cannot inherit them.
+                            self.clear_non_rst_controls(
+                                hdr.dst_cid,
+                                hdr.src_cid,
+                                hdr.dst_port,
+                                hdr.src_port,
+                            );
+                        } else if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST
+                            && hdr.len == 0
+                            && payload.is_empty()
+                        {
+                            // Peer initiated a fresh REQUEST on this tuple: purge
+                            // any stale queued RST/SHUTDOWN/CREDIT before `reap_tx()`
+                            // can flush it ahead of our replacement RESPONSE.
+                            self.clear_all_controls(
+                                hdr.dst_cid,
+                                hdr.src_cid,
+                                hdr.dst_port,
+                                hdr.src_port,
+                            );
+                        }
                     }
                     out.push((hdr, payload, pkt_seq));
                     self.post_rx_slot(desc_idx);
@@ -4355,13 +4376,13 @@ impl VirtioVsockPciState {
     ///   discarded zero-payload `VIRTIO_VSOCK_OP_REQUEST` packets addressed to
     ///   `new_cid` in the second fixed array (canceling on a matching `RST`) so
     ///   the caller can promptly reply with `RST` after reset notification.
-    unsafe fn drain_rx_packets_on_reset_into(
+    unsafe fn drain_rx_packets_on_reset_into<const CAP: usize>(
         &mut self,
         new_cid: u64,
         cid_changed: bool,
-        preserved: &mut [Option<(drivers::virtio_vsock::VirtioVsockHdr, u64)>; VSOCK_RX_SLOTS],
+        preserved: &mut [Option<(drivers::virtio_vsock::VirtioVsockHdr, u64)>; CAP],
         preserved_len: &mut usize,
-        dropped_requests: &mut [Option<drivers::virtio_vsock::VirtioVsockHdr>; VSOCK_RX_SLOTS],
+        dropped_requests: &mut [Option<drivers::virtio_vsock::VirtioVsockHdr>; CAP],
         dropped_len: &mut usize,
     ) {
         if self.poisoned {
@@ -4387,10 +4408,10 @@ impl VirtioVsockPciState {
                     {
                         if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST && hdr.len == 0
                         {
-                            if cid_changed && *preserved_len < VSOCK_RX_SLOTS {
+                            if cid_changed && *preserved_len < CAP {
                                 preserved[*preserved_len] = Some((hdr, pkt_seq));
                                 *preserved_len += 1;
-                            } else if !cid_changed && *dropped_len < VSOCK_RX_SLOTS {
+                            } else if !cid_changed && *dropped_len < CAP {
                                 dropped_requests[*dropped_len] = Some(hdr);
                                 *dropped_len += 1;
                             }
@@ -4429,19 +4450,19 @@ impl VirtioVsockPciState {
         }
     }
 
-    unsafe fn drain_rx_packets_on_reset(
+    unsafe fn drain_rx_packets_on_reset<const CAP: usize>(
         &mut self,
         new_cid: u64,
         cid_changed: bool,
     ) -> (
-        [Option<(drivers::virtio_vsock::VirtioVsockHdr, u64)>; VSOCK_RX_SLOTS],
+        [Option<(drivers::virtio_vsock::VirtioVsockHdr, u64)>; CAP],
         usize,
-        [Option<drivers::virtio_vsock::VirtioVsockHdr>; VSOCK_RX_SLOTS],
+        [Option<drivers::virtio_vsock::VirtioVsockHdr>; CAP],
         usize,
     ) {
-        let mut preserved = [None; VSOCK_RX_SLOTS];
+        let mut preserved = [None; CAP];
         let mut preserved_len = 0usize;
-        let mut dropped_requests = [None; VSOCK_RX_SLOTS];
+        let mut dropped_requests = [None; CAP];
         let mut dropped_len = 0usize;
         self.drain_rx_packets_on_reset_into(
             new_cid,
@@ -4587,6 +4608,7 @@ fn drain_virtio_vsock_rx_process_context() {
         kernel_core::request_soft_progress_from_irq();
         return;
     };
+    const RESET_BATCH_CAP: usize = VSOCK_RX_SLOTS * 2;
     let (
         reset_cid,
         packets,
@@ -4613,31 +4635,14 @@ fn drain_virtio_vsock_rx_process_context() {
             hw.reset_tx_blocked = true;
             hw.controls.clear();
         }
-        if let Err(newly_poisoned) = unsafe { hw.reap_tx() } {
-            drop(guard);
-            if newly_poisoned {
-                kernel_core::syscall::vsock_sock::notify_host_transport_reset_with(None, || {
-                    if let Some(hw) = VIRTIO_VSOCK_HW.lock().as_mut() {
-                        hw.controls.clear();
-                        hw.reset_tx_blocked = false;
-                    }
-                });
-            } else if reset_cid.is_some() {
-                if let Some(hw) = VIRTIO_VSOCK_HW.lock().as_mut() {
-                    hw.reset_tx_blocked = false;
-                }
-            }
-            return;
-        }
-        hw.publish_writable();
-        // A single free head or a preallocated FIFO position is enough to
-        // drain pending RSTs or retryable controls, even while data blocks.
-        let control_ready = hw.tx.can_claim(0) || hw.controls.len() < VSOCK_CONTROL_CAP;
+        // Drain RX BEFORE `reap_tx()` so any incoming STREAM `OP_REQUEST` purges
+        // obsolete queued RST/SHUTDOWN controls for that tuple before `reap_tx()`
+        // can flush queued controls onto the TX ring.
         let (effective_reset_cid, packets, preserved, preserved_len, dropped, dropped_len) =
             if let Some(cid) = reset_cid {
                 let cid_changed = cid >= 3 && cid != drivers::virtio_vsock::local_cid();
                 let (p, p_len, d, d_len) =
-                    unsafe { hw.drain_rx_packets_on_reset(cid, cid_changed) };
+                    unsafe { hw.drain_rx_packets_on_reset::<RESET_BATCH_CAP>(cid, cid_changed) };
                 (Some(cid), Vec::new(), p, p_len, d, d_len)
             } else {
                 let drained = unsafe { hw.drain_rx_packets() };
@@ -4651,9 +4656,9 @@ fn drain_virtio_vsock_rx_process_context() {
                     hw.controls.clear();
                     let cid_changed =
                         late_cid >= 3 && late_cid != drivers::virtio_vsock::local_cid();
-                    let mut p = [None; VSOCK_RX_SLOTS];
+                    let mut p = [None; RESET_BATCH_CAP];
                     let mut p_len = 0usize;
-                    let mut d = [None; VSOCK_RX_SLOTS];
+                    let mut d = [None; RESET_BATCH_CAP];
                     let mut d_len = 0usize;
                     for (hdr, payload, pkt_seq) in drained {
                         if hdr.dst_cid == late_cid
@@ -4663,10 +4668,10 @@ fn drain_virtio_vsock_rx_process_context() {
                                 && hdr.len == 0
                                 && payload.is_empty()
                             {
-                                if cid_changed && p_len < VSOCK_RX_SLOTS {
+                                if cid_changed && p_len < RESET_BATCH_CAP {
                                     p[p_len] = Some((hdr, pkt_seq));
                                     p_len += 1;
-                                } else if !cid_changed && d_len < VSOCK_RX_SLOTS {
+                                } else if !cid_changed && d_len < RESET_BATCH_CAP {
                                     d[d_len] = Some(hdr);
                                     d_len += 1;
                                 }
@@ -4696,8 +4701,9 @@ fn drain_virtio_vsock_rx_process_context() {
                     }
                     // If `drain_rx_packets()` stopped early (e.g. under OOM),
                     // also drain any remaining completed RX descriptors
-                    // allocation-free into the same arrays so matching RSTs
-                    // cancel earlier REQUESTs and no pre-reset descriptor survives.
+                    // allocation-free into the same `RESET_BATCH_CAP` arrays
+                    // so matching RSTs cancel earlier REQUESTs and no pre-reset
+                    // descriptor survives.
                     unsafe {
                         hw.drain_rx_packets_on_reset_into(
                             late_cid,
@@ -4713,13 +4719,33 @@ fn drain_virtio_vsock_rx_process_context() {
                     (
                         None,
                         drained,
-                        [None; VSOCK_RX_SLOTS],
+                        [None; RESET_BATCH_CAP],
                         0,
-                        [None; VSOCK_RX_SLOTS],
+                        [None; RESET_BATCH_CAP],
                         0,
                     )
                 }
             };
+        if let Err(newly_poisoned) = unsafe { hw.reap_tx() } {
+            drop(guard);
+            if newly_poisoned {
+                kernel_core::syscall::vsock_sock::notify_host_transport_reset_with(None, || {
+                    if let Some(hw) = VIRTIO_VSOCK_HW.lock().as_mut() {
+                        hw.controls.clear();
+                        hw.reset_tx_blocked = false;
+                    }
+                });
+            } else if effective_reset_cid.is_some() {
+                if let Some(hw) = VIRTIO_VSOCK_HW.lock().as_mut() {
+                    hw.reset_tx_blocked = false;
+                }
+            }
+            return;
+        }
+        hw.publish_writable();
+        // A single free head or a preallocated FIFO position is enough to
+        // drain pending RSTs or retryable controls, even while data blocks.
+        let control_ready = hw.tx.can_claim(0) || hw.controls.len() < VSOCK_CONTROL_CAP;
         (
             effective_reset_cid,
             packets,
