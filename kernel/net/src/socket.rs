@@ -4359,7 +4359,11 @@ impl SocketState {
             })
             .map(|prev| {
                 let n = prev.wrapping_add(1);
-                if n == 0 { 1 } else { n }
+                if n == 0 {
+                    1
+                } else {
+                    n
+                }
             })
             .unwrap_or(1);
         self.opt_pending_error
@@ -15102,8 +15106,7 @@ impl SocketTable {
                             | TcpState::LastAck
                             | TcpState::TimeWait
                     ) || (old_state == TcpState::SynReceived
-                        && (!tcp_state.control.passive_open
-                            || (was_early_tfo && was_detached_tfo)))
+                        && (!tcp_state.control.passive_open || (was_early_tfo && was_detached_tfo)))
                     {
                         104 // ECONNRESET
                     } else {
@@ -21200,11 +21203,7 @@ impl SocketTable {
             }
             let preserve_unread_recv =
                 cleanup_kind == TimerCleanupKind::KeepaliveTimeout && !sock.is_closed();
-            self.cleanup_tcp_connection_inner(
-                &sock,
-                preserve_unread_recv,
-                Some(&expected_waiters),
-            );
+            self.cleanup_tcp_connection_inner(&sock, preserve_unread_recv, Some(&expected_waiters));
             #[cfg(feature = "conntrack")]
             if let Some((key, token)) = ct_close {
                 let _ = crate::conntrack::conntrack_table().commit_tcp_close(&key, token);

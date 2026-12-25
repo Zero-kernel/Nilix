@@ -3892,7 +3892,10 @@ where
 {
     let attempt_gen = socket.connect_attempt_gen();
     let Some(attempt_waiters) = socket.tcp_waiters() else {
-        return match socket.take_pending_error_for_attempt(attempt_gen).unwrap_or(0) {
+        return match socket
+            .take_pending_error_for_attempt(attempt_gen)
+            .unwrap_or(0)
+        {
             110 => Err(SyscallError::ETIMEDOUT),
             104 => Err(SyscallError::ECONNRESET),
             101 => Err(SyscallError::ENETUNREACH),
