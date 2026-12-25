@@ -684,6 +684,10 @@ struct LruEntry {
     /// Original list (`true` = Active, `false` = Inactive) when quarantined on
     /// `Unevictable`, preserving exact `/proc/vmstat` file residency totals.
     unevictable_from_active: bool,
+    /// Per-slot generation bumped on every list relink and slot recycle (fits
+    /// inside existing struct padding so `size_of::<LruEntry>()` stays 32 B)
+    /// so saved owner LRU cursors detect slot reuse and head rotation.
+    slot_gen: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<LruEntry>() == 32);
@@ -972,8 +976,15 @@ impl LruList {
     }
 
     #[inline]
+    fn bump_slot_gen(&mut self, idx_usize: usize) {
+        let next = self.entries[idx_usize].slot_gen.wrapping_add(1);
+        self.entries[idx_usize].slot_gen = if next == u32::MAX { 0 } else { next };
+    }
+
+    #[inline]
     fn link_front(&mut self, idx: u64, to_active: bool) {
         let idx_usize = idx as usize;
+        self.bump_slot_gen(idx_usize);
         let (head, tail, count, kind) = if to_active {
             (
                 &mut self.active_head,
@@ -1006,6 +1017,7 @@ impl LruList {
     #[inline]
     fn link_back(&mut self, idx: u64, to_active: bool) {
         let idx_usize = idx as usize;
+        self.bump_slot_gen(idx_usize);
         let (head, tail, count, kind) = if to_active {
             (
                 &mut self.active_head,
@@ -1038,6 +1050,7 @@ impl LruList {
     #[inline]
     fn link_unevictable_front(&mut self, idx: u64, from_active: bool) {
         let idx_usize = idx as usize;
+        self.bump_slot_gen(idx_usize);
         let old_head = self.unevictable_head;
         self.entries[idx_usize].prev = u64::MAX;
         self.entries[idx_usize].next = old_head;
@@ -1060,6 +1073,7 @@ impl LruList {
     #[inline]
     fn link_unevictable_back(&mut self, idx: u64, from_active: bool) {
         let idx_usize = idx as usize;
+        self.bump_slot_gen(idx_usize);
         let old_tail = self.unevictable_tail;
         self.entries[idx_usize].prev = old_tail;
         self.entries[idx_usize].next = u64::MAX;
@@ -1232,6 +1246,7 @@ impl LruList {
                     list: LruListKind::Inactive,
                     referenced: false,
                     unevictable_from_active: false,
+                    slot_gen: 0,
                 },
                 self.max_entries,
             )?
@@ -1467,6 +1482,7 @@ impl LruList {
         let idx_usize = idx as usize;
         assert!(idx_usize < self.entries.len());
         assert!(self.entries[idx_usize].entry.is_none());
+        self.bump_slot_gen(idx_usize);
         self.entries[idx_usize].prev = u64::MAX;
         self.entries[idx_usize].next = self.free_head;
         self.entries[idx_usize].list = LruListKind::Inactive;
@@ -1655,8 +1671,10 @@ impl LruList {
         let mut scanned = 0usize;
         let mut cur = match *cursor {
             Some(u64::MAX) => return (None, 0, true),
-            Some(c) if self.is_cursor_valid(c, LruListKind::Unevictable) => c,
-            _ => self.unevictable_tail,
+            Some(c) => self
+                .decode_owner_cursor(c, LruListKind::Unevictable)
+                .unwrap_or(self.unevictable_tail),
+            None => self.unevictable_tail,
         };
         while cur != u64::MAX && scanned < scan_budget {
             let idx_usize = cur as usize;
@@ -1693,7 +1711,7 @@ impl LruList {
                 cur = prev_idx;
                 continue;
             }
-            *cursor = Some(prev_idx);
+            *cursor = Some(self.pack_owner_cursor(prev_idx));
             return (
                 self.detach_with_origin(cur)
                     .map(|(page, _)| (cur, page, false)),
@@ -1701,15 +1719,40 @@ impl LruList {
                 false,
             );
         }
-        *cursor = Some(cur);
+        *cursor = Some(self.pack_owner_cursor(cur));
         (None, scanned, cur == u64::MAX)
     }
 
     #[inline]
-    fn is_cursor_valid(&self, c: u64, expected_list: LruListKind) -> bool {
-        (c as usize) < self.entries.len()
-            && self.entries[c as usize].entry.is_some()
-            && self.entries[c as usize].list == expected_list
+    fn pack_owner_cursor(&self, idx: u64) -> u64 {
+        if idx == u64::MAX {
+            return u64::MAX;
+        }
+        let gen = self.entries[idx as usize].slot_gen as u64;
+        (gen << 32) | (idx & 0xFFFF_FFFF)
+    }
+
+    #[inline]
+    fn decode_owner_cursor(&self, packed: u64, expected_list: LruListKind) -> Option<u64> {
+        if packed == u64::MAX {
+            return None;
+        }
+        let idx = packed & 0xFFFF_FFFF;
+        let expected_gen = (packed >> 32) as u32;
+        if (idx as usize) < self.entries.len()
+            && self.entries[idx as usize].entry.is_some()
+            && self.entries[idx as usize].list == expected_list
+            && self.entries[idx as usize].slot_gen == expected_gen
+        {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn is_cursor_valid(&self, packed: u64, expected_list: LruListKind) -> bool {
+        self.decode_owner_cursor(packed, expected_list).is_some()
     }
 
     /// Owner-filtered candidate selector for cgroup-scoped reclaim (`shrink_owner*` /
@@ -1733,16 +1776,17 @@ impl LruList {
         } else {
             LruListKind::Inactive
         };
+        let fallback_tail = if from_active {
+            self.active_tail
+        } else {
+            self.inactive_tail
+        };
         let mut cur = match *cursor {
             Some(u64::MAX) => return (None, 0, true, false),
-            Some(c) if self.is_cursor_valid(c, expected_list) => c,
-            _ => {
-                if from_active {
-                    self.active_tail
-                } else {
-                    self.inactive_tail
-                }
-            }
+            Some(c) => self
+                .decode_owner_cursor(c, expected_list)
+                .unwrap_or(fallback_tail),
+            None => fallback_tail,
         };
         while cur != u64::MAX && scanned < scan_budget {
             let prev_idx = self.entries[cur as usize].prev;
@@ -1779,7 +1823,7 @@ impl LruList {
                 cur = prev_idx;
                 continue;
             }
-            *cursor = Some(prev_idx);
+            *cursor = Some(self.pack_owner_cursor(prev_idx));
             return (
                 self.detach_with_origin(cur)
                     .map(|(page, was_active)| (cur, page, was_active)),
@@ -1788,7 +1832,7 @@ impl LruList {
                 cleared_ref,
             );
         }
-        *cursor = Some(cur);
+        *cursor = Some(self.pack_owner_cursor(cur));
         (None, scanned, cur == u64::MAX, cleared_ref)
     }
 
@@ -3026,6 +3070,38 @@ impl OwnerLruTracker {
             && self.reparent_epoch.load(Ordering::Acquire) == epoch0
     }
 
+    /// Mark the start of a fresh admission reclaim attempt for `owner`: if a
+    /// saved mid-sweep cursor exists (e.g. from an earlier admission that
+    /// exited early on `Existing`), clear `OWNER_FLAG_FULL_SWEEP_NO_PROGRESS`
+    /// so this attempt is guaranteed to wrap once to a fresh full sweep before
+    /// declaring exhaustion.
+    #[inline]
+    fn prepare_new_admission_sweep(&self, owner: u64) {
+        let is_mid_sweep = |c: OwnerLruCursors| {
+            c.in_active_phase()
+                || c.in_unevictable_phase()
+                || c.cursor().is_some()
+                || c.rem().is_some()
+        };
+        if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
+            let mut guard = self.inline[owner as usize].cursor.lock();
+            if is_mid_sweep(guard.cursors) && guard.cursors.full_sweep_without_progress() {
+                guard.cursors.flags &= !OWNER_FLAG_FULL_SWEEP_NO_PROGRESS;
+                guard.cursor_gen = guard.cursor_gen.wrapping_add(1);
+            }
+            return;
+        }
+        let mut state = self.overflow.lock();
+        if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+            let next_gen = state.alloc_cursor_gen();
+            let entry = &mut state.entries[idx].1.cursor;
+            if is_mid_sweep(entry.cursors) && entry.cursors.full_sweep_without_progress() {
+                entry.cursors.flags &= !OWNER_FLAG_FULL_SWEEP_NO_PROGRESS;
+                entry.cursor_gen = next_gen;
+            }
+        }
+    }
+
     #[inline]
     fn load_cursors(&self, owner: u64) -> (OwnerLruCursors, u64) {
         if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
@@ -3922,6 +3998,7 @@ impl GlobalPageCache {
                 / OWNER_SHRINK_SCAN_BUDGET)
                 .max(16)
                 .saturating_add(8);
+            self.owner_lru.prepare_new_admission_sweep(owner_cgroup_id);
             let mut reclaimed = 0usize;
             for _ in 0..max_scan_passes {
                 let outcome = self.shrink_owner_with_outcome(owner_cgroup_id, 1);
@@ -12881,8 +12958,22 @@ mod tests {
         let pass1 = cache7.shrink_owner_with_outcome(OWNER_B, 1);
         assert_eq!(pass1.reclaimed, 0);
         assert!(!pass1.exhausted);
-        // Remove the exact foreign page at index 1024 (where OWNER_B's cursor landed).
+        // Remove the exact foreign page at index 1024 (where OWNER_B's cursor landed)
+        // AND immediately insert a new foreign page at the list head to reuse that
+        // exact LRU slot (`slot_gen` must invalidate the stale cursor).
         assert!(cache7.remove_from_cache(0xD601, 1024));
+        let reused = find_or_create_page_in(
+            &cache7,
+            0xD601,
+            2000,
+            OWNER_A,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0xB20_0001),
+        )
+        .expect("reuse freed LRU slot at head");
+        reused.set_state(PageState::Uptodate);
+        drop(reused);
         // Next two bounded passes must restart with full `rem` and reclaim OWNER_B's page.
         let mut reclaimed_after_invalidate = 0usize;
         for _ in 0..3 {
