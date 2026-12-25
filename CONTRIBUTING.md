@@ -79,7 +79,7 @@ See [README: Build and run](README.md#build-and-run) for the complete list.
 | `make lint`      | grep-based source gates (println, SMAP, fetch_add, repr(C) copies) |
 | `make boot-check`| boots the kernel under QEMU; asserts zero NX-violation page faults |
 | `make test`      | fail-closed in-kernel runtime test summary, panic, and NX gate |
-| `make test-hosted-subcrates` | count-pinned hosted tests and compile checks (set `HOSTED_TEST_PROFILE=release` for optimized tests) |
+| `make test-hosted-subcrates` | inventory-checked hosted tests and compile checks (set `HOSTED_TEST_PROFILE=release` for optimized tests, `HOSTED_TEST_BASE_REF=origin/main` for a local baseline comparison) |
 | `make musl-check`| static-musl libc conformance gate |
 
 The [CI map](https://github.com/Zero-kernel/Nilix-docs/blob/main/ci-testing.md) lists the required groups, local commands,
