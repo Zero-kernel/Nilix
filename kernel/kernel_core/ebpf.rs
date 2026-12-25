@@ -7754,13 +7754,39 @@ mod tests {
         drop(verified);
         assert_eq!(owner.snapshot().used_bytes, 0);
 
-        // Exhaust only this owner's non-exec budget using disjoint non-CoreProcess
-        // classes so parallel tests retain full CoreProcess headroom: verifier frame
-        // and state tables must fail closed with ENOMEM instead of bypassing admission.
+        // Directly verify that `VerifierState` frames are admitted under `owner`
+        // (and released cleanly on drop).
+        let entry_state = VerifierState::entry().expect("verifier entry state");
+        let single_frame_bytes = owner.snapshot().used_bytes;
+        assert!(
+            single_frame_bytes >= core::mem::size_of::<CallFrame>(),
+            "VerifierState::entry must charge CallFrame backing, got {single_frame_bytes} bytes"
+        );
+        let cloned_state = entry_state.try_clone().expect("clone verifier state");
+        assert!(
+            owner.snapshot().used_bytes >= single_frame_bytes.saturating_mul(2),
+            "VerifierState::try_clone must charge cloned CallFrame backing"
+        );
+        drop((cloned_state, entry_state));
+        assert_eq!(owner.snapshot().used_bytes, 0);
+
+        // Leave calibrated headroom on `owner` that is large enough for Pass 1
+        // decode (`insns` + `is_imm64_second` + `subprog_starts`) and a tiny
+        // 2-instruction program to verify cleanly, but strictly smaller than
+        // the Pass 2 `visits` + `CallFrame` snapshots needed for the 51-insn
+        // diamond program (`prog`).
+        let headroom = single_frame_bytes
+            .saturating_mul(6)
+            .saturating_add(prog.len().saturating_mul(64));
         let non_exec = mm::heap_admission::runtime_owner_non_exec_bytes();
-        let p_part = (non_exec / 2).min(256 * 1024);
-        let r_part = (non_exec - p_part) / 2;
-        let c_part = non_exec - p_part - r_part;
+        assert!(
+            non_exec > headroom,
+            "owner non-exec budget ({non_exec}) must exceed calibrated headroom ({headroom})"
+        );
+        let fill = non_exec - headroom;
+        let p_part = (fill / 2).min(256 * 1024);
+        let r_part = (fill - p_part) / 2;
+        let c_part = fill - p_part - r_part;
         let f_pipe = mm::heap_admission::try_reserve_owned(
             mm::HeapClass::Pipe,
             p_part,
@@ -7780,6 +7806,27 @@ mod tests {
         )
         .expect("coverage filler");
 
+        // 1) A tiny 2-instruction program still verifies cleanly inside `headroom`.
+        let tiny_prog = [
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 7),
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let tiny_verified = verify_ebpf_program(&tiny_prog, |_| Err(SyscallError::EBADF), None)
+            .expect("tiny program must succeed within calibrated headroom");
+        drop(tiny_verified);
+
+        // 2) A same-length program with an invalid register on its final slot
+        //    completes all Pass 1 allocations (`insns`/`is_imm64_second`/`subprog_starts`)
+        //    and fails with `EACCES` (not `ENOMEM`), proving Pass 1 fits in `headroom`.
+        let mut bad_reg_prog = prog.clone();
+        bad_reg_prog[prog.len() - 1] = insn(BPF_ALU64 | BPF_MOV | BPF_K, 15, 0, 0, 0);
+        assert_eq!(
+            verify_ebpf_program(&bad_reg_prog, |_| Err(SyscallError::EBADF), None).err(),
+            Some(SyscallError::EACCES)
+        );
+
+        // 3) The full 51-insn diamond program now fails with `ENOMEM` specifically
+        //    when Pass 2 allocates admitted verifier frames and `visits` state tables.
         assert_eq!(
             verify_ebpf_program(&prog, |_| Err(SyscallError::EBADF), None).err(),
             Some(SyscallError::ENOMEM)
