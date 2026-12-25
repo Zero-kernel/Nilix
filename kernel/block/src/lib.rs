@@ -2322,16 +2322,20 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
         let mapping = match unsafe { map_block_pci_mmio(&pci_addrs) } {
             Ok(mapping) => mapping,
             Err(e) => {
-                if !pci::disable_memory_and_bus_master(pci_id) {
-                    panic!("RF186-4: cannot fail closed after virtio-blk MMIO mapping failure");
-                }
-                if iommu_attached {
-                    let _ = iommu::detach_device(pci_id);
-                }
+                let outcome = pci::disable_memory_and_bus_master(pci_id);
+                let iommu_detached = iommu_attached && pci::detach_or_verify_iommu_isolated(pci_id);
                 klog!(
                     Error,
-                    "    Failed to map validated virtio-blk MMIO windows: {:?} (MSE/BME disabled)",
-                    e
+                    "    Failed to map validated virtio-blk MMIO windows: {:?} (MSE/BME teardown={:?}, iommu_detached={})",
+                    e,
+                    outcome,
+                    iommu_detached
+                );
+                pci::panic_if_uncontained_bme(
+                    pci_id,
+                    outcome,
+                    iommu_detached,
+                    "virtio-blk MMIO map failure",
                 );
                 return None;
             }
@@ -2339,7 +2343,9 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
         let virt_offset = mapping.virt_offset;
         klog_always!("[BLOCK-PROBE] pci windows mapped; device init begin");
 
-        match unsafe { virtio::VirtioBlkDevice::probe_pci(pci_id, pci_addrs, virt_offset, name) } {
+        match unsafe {
+            virtio::VirtioBlkDevice::probe_pci(pci_id, iommu_attached, pci_addrs, virt_offset, name)
+        } {
             Ok(device) => {
                 let capacity = device.capacity_sectors();
                 let sector_size = device.sector_size();
@@ -2361,20 +2367,24 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
                 return Some(ProbedBlockDevice::new_pci(device, name, mapping));
             }
             Err(e) => {
-                if !pci::disable_memory_and_bus_master(pci_id) {
-                    panic!("RF186-4: cannot fail closed after virtio-blk probe failure");
-                }
-                if iommu_attached {
-                    let _ = iommu::detach_device(pci_id);
-                }
+                let outcome = pci::disable_memory_and_bus_master(pci_id);
+                let iommu_detached = iommu_attached && pci::detach_or_verify_iommu_isolated(pci_id);
                 klog!(Warn,
-                    "    Failed to probe virtio-blk /dev/{} @ {:02x}:{:02x}.{} (pci caps @ {:#x}): {:?} (bus master disabled)",
+                    "    Failed to probe virtio-blk /dev/{} @ {:02x}:{:02x}.{} (pci caps @ {:#x}): {:?} (MSE/BME teardown={:?}, iommu_detached={})",
                     name,
                     pci_id.bus,
                     pci_id.device,
                     pci_id.function,
                     pci_addrs.common_cfg.phys(),
-                    e
+                    e,
+                    outcome,
+                    iommu_detached
+                );
+                pci::panic_if_uncontained_bme(
+                    pci_id,
+                    outcome,
+                    iommu_detached,
+                    "virtio-blk probe failure",
                 );
             }
         }
