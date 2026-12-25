@@ -264,7 +264,7 @@ fn parse_fuse_attr(fs_id: u64, fallback_ino: u64, raw: &[u8]) -> Result<Stat, Fs
     })
 }
 
-fn parse_fuse_entry_out(fs_id: u64, raw: &[u8]) -> Result<(u64, Stat), FsError> {
+fn parse_fuse_entry_out_raw(fs_id: u64, raw: &[u8]) -> Result<(u64, Stat), FsError> {
     if raw.len() < FUSE_ENTRY_OUT_COMPAT_LEN {
         return Err(FsError::Io);
     }
@@ -272,16 +272,21 @@ fn parse_fuse_entry_out(fs_id: u64, raw: &[u8]) -> Result<(u64, Stat), FsError> 
     if nodeid == 0 {
         return Err(FsError::NotFound);
     }
-    // Malicious daemon must never return FUSE_ROOT_ID for a child entry.
-    if nodeid == FUSE_ROOT_ID {
-        return Err(FsError::Io);
-    }
     let attr_slice = if raw.len() >= FUSE_ENTRY_OUT_LEN {
         &raw[40..FUSE_ENTRY_OUT_LEN]
     } else {
         &raw[40..FUSE_ENTRY_OUT_COMPAT_LEN]
     };
     let stat = parse_fuse_attr(fs_id, nodeid, attr_slice)?;
+    Ok((nodeid, stat))
+}
+
+fn parse_fuse_entry_out(fs_id: u64, raw: &[u8]) -> Result<(u64, Stat), FsError> {
+    let (nodeid, stat) = parse_fuse_entry_out_raw(fs_id, raw)?;
+    // Malicious daemon must never return FUSE_ROOT_ID for a child entry.
+    if nodeid == FUSE_ROOT_ID {
+        return Err(FsError::Io);
+    }
     Ok((nodeid, stat))
 }
 
@@ -695,7 +700,7 @@ impl FileSystem for FuseFs {
         let forget = self.reserve_forget_slot()?;
         let (reply, forget) =
             self.call_daemon_entry(FUSE_LOOKUP, parent_id, uid, gid, pid, &payload, forget)?;
-        let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
+        let (nodeid, stat) = match parse_fuse_entry_out_raw(self.fs_id, &reply) {
             Ok(parsed) => parsed,
             Err(err) => {
                 if reply.len() >= 8 {
@@ -707,6 +712,16 @@ impl FileSystem for FuseFs {
                 return Err(err);
             }
         };
+        // Permit `FUSE_ROOT_ID` specifically for `".."` lookups from a child of
+        // the mount root when the reply confirms directory mode, balancing the
+        // extra daemon lookup reference while keeping the permanent root ref.
+        if nodeid == FUSE_ROOT_ID {
+            forget.commit_lookup_forget(FUSE_ROOT_ID, 1);
+            if name == ".." && stat.mode.file_type == FileType::Directory {
+                return Ok(self.root_inode());
+            }
+            return Err(FsError::Io);
+        }
         let inode =
             self.get_or_create_inode_with_reservation(nodeid, stat.mode.file_type, forget)?;
         Ok(inode)
@@ -2911,3 +2926,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/fuse_lookup_open.rs"]
+mod fuse_regression_tests;
