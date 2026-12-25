@@ -7637,4 +7637,201 @@ mod tests {
             Some(SyscallError::EINVAL)
         );
     }
+
+    #[test]
+    fn cbpf_diamond_verifies_in_linear_time_and_memory() {
+        struct CurrentOwnerGuard;
+        impl Drop for CurrentOwnerGuard {
+            fn drop(&mut self) {
+                mm::heap_admission::set_current_owner(None);
+            }
+        }
+
+        fn cbpf(code: u16, jt: u8, jf: u8, k: u32) -> [u8; 8] {
+            let mut out = [0u8; 8];
+            out[0..2].copy_from_slice(&code.to_ne_bytes());
+            out[2] = jt;
+            out[3] = jf;
+            out[4..8].copy_from_slice(&k.to_ne_bytes());
+            out
+        }
+
+        mm::publish_heap_budgets();
+        let owner =
+            mm::heap_admission::HeapOwner::try_new_for_uid(44101).expect("cbpf test heap owner");
+        mm::heap_admission::set_current_owner(Some(Arc::clone(&owner)));
+        let _owner_guard = CurrentOwnerGuard;
+
+        // 64-stage classic BPF diamond: 2^64 control-flow paths under naive DFS,
+        // verified in O(n) time and O(n) admitted CoreProcess memory by `verify_socket_cbpf`.
+        const STAGES: usize = 64;
+        let mut diamond = Vec::with_capacity(1 + STAGES * 2 + 1);
+        diamond.push(cbpf(0x0020, 0, 0, 0)); // LD W [0]
+        for stage in 0..STAGES {
+            // If A == stage: fall through to ADD K 1; else skip ADD K 1.
+            diamond.push(cbpf(0x0015, 0, 1, stage as u32));
+            diamond.push(cbpf(0x0004, 0, 0, 1));
+        }
+        diamond.push(cbpf(0x0016, 0, 0, 0)); // RET A
+
+        let verified = verify_socket_cbpf(&diamond).expect("64-stage cBPF diamond verifies");
+        // Admitted memory for the verified program must be linear in instruction count.
+        let retained = owner.snapshot().used_bytes;
+        assert!(
+            retained > 0 && retained < 32 * 1024,
+            "expected linear CoreProcess footprint for 64-stage cBPF diamond, got {retained} bytes"
+        );
+
+        let mut env = BpfExecEnv::new(&[], 0, 1, 0);
+        let mut ctx_zero = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx_zero[0..4].copy_from_slice(&16u32.to_ne_bytes());
+        ctx_zero[16..20].copy_from_slice(&0u32.to_be_bytes());
+        // Starting at 0 matches every stage 0..64 in sequence -> returns 64.
+        assert_eq!(
+            interpret_ebpf(&verified, &ctx_zero, &mut env),
+            STAGES as u64
+        );
+
+        let mut ctx_miss = ctx_zero;
+        ctx_miss[16..20].copy_from_slice(&999u32.to_be_bytes());
+        // Starting at 999 misses every stage -> returns 999 unchanged.
+        assert_eq!(interpret_ebpf(&verified, &ctx_miss, &mut env), 999);
+
+        drop(verified);
+        assert_eq!(
+            owner.snapshot().used_bytes,
+            0,
+            "dropping verified cBPF program must return CoreProcess charge to zero"
+        );
+
+        // Scratch memory (`BPF_ST` 0x0002) and out-of-range jumps remain rejected fail-closed.
+        let scratch_store = [cbpf(0x0002, 0, 0, 0), cbpf(0x0006, 0, 0, 1)];
+        assert_eq!(
+            verify_socket_cbpf(&scratch_store).err(),
+            Some(SyscallError::EINVAL)
+        );
+        let oob_jump = [cbpf(0x0015, 5, 0, 0), cbpf(0x0006, 0, 0, 1)];
+        assert_eq!(
+            verify_socket_cbpf(&oob_jump).err(),
+            Some(SyscallError::EINVAL)
+        );
+    }
+
+    #[test]
+    fn ebpf_verifier_accounts_frames_and_bounds_diamond_states() {
+        struct CurrentOwnerGuard;
+        impl Drop for CurrentOwnerGuard {
+            fn drop(&mut self) {
+                mm::heap_admission::set_current_owner(None);
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let owner =
+            mm::heap_admission::HeapOwner::try_new_for_uid(44102).expect("ebpf test heap owner");
+        mm::heap_admission::set_current_owner(Some(Arc::clone(&owner)));
+        let _owner_guard = CurrentOwnerGuard;
+
+        // 24-stage eBPF diamond where both branches leave registers identical at
+        // reconvergence: PC-indexed `visits` must deduplicate linearly instead of
+        // exploring 2^24 states and hitting `BPF_MAX_VERIFIER_STATES`.
+        const STAGES: usize = 24;
+        let mut prog = Vec::with_capacity(2 + STAGES * 2 + 1);
+        prog.push(insn(BPF_LDX | BPF_MEM | BPF_W, 2, 1, 0, 0)); // r2 = *(u32*)(ctx + 0)
+        prog.push(insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 7)); // r0 = 7
+        for _ in 0..STAGES {
+            // If r2 == 0, skip the redundant `r0 = 7`; both paths reconverge with r0 = 7.
+            prog.push(insn(BPF_JMP | BPF_JEQ | BPF_K, 2, 0, 1, 0));
+            prog.push(insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 7));
+        }
+        prog.push(insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+
+        let verified = verify_ebpf_program(&prog, |_| Err(SyscallError::EBADF), None)
+            .expect("24-stage eBPF diamond must deduplicate linearly");
+        let mut env = BpfExecEnv::new(&[], 0, 1, 0);
+        let ctx = [0u8; BPF_STATIC_CTX_SIZE];
+        assert_eq!(interpret_ebpf(&verified, &ctx, &mut env), 7);
+        drop(verified);
+        assert_eq!(owner.snapshot().used_bytes, 0);
+
+        // Directly verify that `VerifierState` frames are admitted under `owner`
+        // (and released cleanly on drop).
+        let entry_state = VerifierState::entry().expect("verifier entry state");
+        let single_frame_bytes = owner.snapshot().used_bytes;
+        assert!(
+            single_frame_bytes >= core::mem::size_of::<CallFrame>(),
+            "VerifierState::entry must charge CallFrame backing, got {single_frame_bytes} bytes"
+        );
+        let cloned_state = entry_state.try_clone().expect("clone verifier state");
+        assert!(
+            owner.snapshot().used_bytes >= single_frame_bytes.saturating_mul(2),
+            "VerifierState::try_clone must charge cloned CallFrame backing"
+        );
+        drop((cloned_state, entry_state));
+        assert_eq!(owner.snapshot().used_bytes, 0);
+
+        // Leave calibrated headroom on `owner` that is large enough for Pass 1
+        // decode (`insns` + `is_imm64_second` + `subprog_starts`) and a tiny
+        // 2-instruction program to verify cleanly, but strictly smaller than
+        // the Pass 2 `visits` + `CallFrame` snapshots needed for the 51-insn
+        // diamond program (`prog`).
+        let headroom = single_frame_bytes
+            .saturating_mul(6)
+            .saturating_add(prog.len().saturating_mul(64));
+        let non_exec = mm::heap_admission::runtime_owner_non_exec_bytes();
+        assert!(
+            non_exec > headroom,
+            "owner non-exec budget ({non_exec}) must exceed calibrated headroom ({headroom})"
+        );
+        let fill = non_exec - headroom;
+        let p_part = (fill / 2).min(256 * 1024);
+        let r_part = (fill - p_part) / 2;
+        let c_part = fill - p_part - r_part;
+        let f_pipe = mm::heap_admission::try_reserve_owned(
+            mm::HeapClass::Pipe,
+            p_part,
+            Some(Arc::clone(&owner)),
+        )
+        .expect("pipe filler");
+        let f_ram = mm::heap_admission::try_reserve_owned(
+            mm::HeapClass::RamFs,
+            r_part,
+            Some(Arc::clone(&owner)),
+        )
+        .expect("ramfs filler");
+        let f_cov = mm::heap_admission::try_reserve_owned(
+            mm::HeapClass::Coverage,
+            c_part,
+            Some(Arc::clone(&owner)),
+        )
+        .expect("coverage filler");
+
+        // 1) A tiny 2-instruction program still verifies cleanly inside `headroom`.
+        let tiny_prog = [
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 7),
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let tiny_verified = verify_ebpf_program(&tiny_prog, |_| Err(SyscallError::EBADF), None)
+            .expect("tiny program must succeed within calibrated headroom");
+        drop(tiny_verified);
+
+        // 2) A same-length program with an invalid register on its final slot
+        //    completes all Pass 1 allocations (`insns`/`is_imm64_second`/`subprog_starts`)
+        //    and fails with `EACCES` (not `ENOMEM`), proving Pass 1 fits in `headroom`.
+        let mut bad_reg_prog = prog.clone();
+        bad_reg_prog[prog.len() - 1] = insn(BPF_ALU64 | BPF_MOV | BPF_K, 15, 0, 0, 0);
+        assert_eq!(
+            verify_ebpf_program(&bad_reg_prog, |_| Err(SyscallError::EBADF), None).err(),
+            Some(SyscallError::EACCES)
+        );
+
+        // 3) The full 51-insn diamond program now fails with `ENOMEM` specifically
+        //    when Pass 2 allocates admitted verifier frames and `visits` state tables.
+        assert_eq!(
+            verify_ebpf_program(&prog, |_| Err(SyscallError::EBADF), None).err(),
+            Some(SyscallError::ENOMEM)
+        );
+        drop((f_pipe, f_ram, f_cov));
+        assert_eq!(owner.snapshot().used_bytes, 0);
+    }
 }
