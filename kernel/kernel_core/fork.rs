@@ -4309,19 +4309,18 @@ pub fn reclaim_for_page_fault() -> bool {
     const MAX_PF_RECLAIM_ROUNDS: usize = 6;
 
     crate::kswapd::kick_kswapd_now();
+    let min_wm = mm::buddy_allocator::min_watermark_pages();
     let free_before = mm::buddy_allocator::free_and_total_pages_fast()
         .map(|(free, _)| free)
         .unwrap_or(0);
+    let user_resume_floor = free_before.max(min_wm);
 
     for _ in 0..MAX_PF_RECLAIM_ROUNDS {
         let out = mm::reclaim::direct_reclaim_with_status(64);
-        if out.reclaimed_pages > 0 {
-            return true;
-        }
         let free_now = mm::buddy_allocator::free_and_total_pages_fast()
             .map(|(free, _)| free)
             .unwrap_or(0);
-        if free_now > free_before {
+        if free_now > user_resume_floor || (out.reclaimed_pages > 0 && free_now > min_wm) {
             return true;
         }
         if out.contended || out.has_dirty_pages || crate::swap::has_active_swap() {
@@ -4334,6 +4333,9 @@ pub fn reclaim_for_page_fault() -> bool {
 
     // The allocator only posts a fatal exit. On this lock-free path we
     // can give it CPU time without burning additional fault retry slots.
+    // Request `min_wm + 1` free pages so OOM killer recognizes pressure when
+    // user faults are blocked at `free_pages <= min_wm` (and returns `Freed`
+    // without killing if global free memory already exceeds `min_wm`).
     let Some(pid) = current_pid() else {
         return false;
     };
@@ -4342,15 +4344,16 @@ pub fn reclaim_for_page_fault() -> bool {
     mm::oom_killer::wait_for_progress(
         tgid,
         || {
-            mm::oom_killer::on_allocation_failure(1);
+            mm::oom_killer::on_allocation_failure(min_wm.saturating_add(1));
             mm::oom_killer::poll_and_handle_oom()
         },
         || {
             mm::buddy_allocator::free_and_total_pages_fast()
-                .is_some_and(|(free, _)| free > free_before)
+                .is_some_and(|(free, _)| free > user_resume_floor)
         },
         || {
             crate::process::is_pending_irq_kill(pid)
+                || crate::process::is_emergency_alloc_pid(pid)
                 || crate::process::try_with_process_ref(pid, |arc| {
                     arc.try_lock()
                         .is_some_and(|p| p.needs_exit_progress() || p.thread_group.is_oom_killed())
@@ -4365,6 +4368,10 @@ pub fn reclaim_for_page_fault() -> bool {
 
 struct SharedFaultFrameAllocator<'a> {
     buddy: &'a mut mm::buddy_allocator::BuddyAllocator,
+    reserves: mm::buddy_allocator::ZoneReserves,
+    /// Set once the fault's first frame clears the `User` (`min_wm`) floor;
+    /// subsequent companion page-table frames draw against `Kernel` (`min_wm / 2`).
+    admitted_user_floor: bool,
     pt_frames: [Option<PhysFrame>; 3],
     pt_len: usize,
     pt_limit: usize,
@@ -4375,9 +4382,15 @@ const SHARED_FAULT_PT_PAGES: usize = 3;
 const SHARED_FAULT_PAGE_SIZE: u64 = 0x1000;
 
 impl<'a> SharedFaultFrameAllocator<'a> {
-    fn new(buddy: &'a mut mm::buddy_allocator::BuddyAllocator, pt_spare: usize) -> Self {
+    fn new(
+        buddy: &'a mut mm::buddy_allocator::BuddyAllocator,
+        pt_spare: usize,
+        reserves: mm::buddy_allocator::ZoneReserves,
+    ) -> Self {
         Self {
             buddy,
+            reserves,
+            admitted_user_floor: false,
             pt_frames: [None, None, None],
             pt_len: 0,
             pt_limit: pt_spare.min(SHARED_FAULT_PT_PAGES),
@@ -4386,7 +4399,9 @@ impl<'a> SharedFaultFrameAllocator<'a> {
     }
 
     fn allocate_data_frame(&mut self) -> Option<PhysFrame> {
-        self.buddy.alloc_pages(0)
+        let frame = self.buddy.alloc_pages_with_reserve(0, self.reserves.user)?;
+        self.admitted_user_floor = true;
+        Some(frame)
     }
 
     fn deallocate_frame(&mut self, frame: PhysFrame) {
@@ -4446,10 +4461,16 @@ unsafe impl x86_64::structures::paging::FrameAllocator<Size4KiB> for SharedFault
         if self.pt_len == self.pt_limit {
             return None;
         }
-        let Some(frame) = self.buddy.alloc_pages(0) else {
+        let reserve = if self.admitted_user_floor {
+            self.reserves.kernel
+        } else {
+            self.reserves.user
+        };
+        let Some(frame) = self.buddy.alloc_pages_with_reserve(0, reserve) else {
             self.exhausted_physical = true;
             return None;
         };
+        self.admitted_user_floor = true;
         self.pt_frames[self.pt_len] = Some(frame);
         self.pt_len += 1;
         Some(frame)
@@ -6099,115 +6120,119 @@ unsafe fn handle_shared_page_fault_locked(
         };
 
         let mapped = try_with_current_manager(VirtAddr::new(0), |manager| {
-            mm::buddy_allocator::try_with_allocator(|buddy| {
-                let spare = mm_state
-                    .shared_fault_pt_frames
-                    .capacity()
-                    .saturating_sub(mm_state.shared_fault_pt_frames.len());
-                let mut allocator = SharedFaultFrameAllocator::new(buddy, spare);
-                let (frame, owns_new_frame) = if let Some(shared) = existing {
-                    let frame =
-                        PhysFrame::containing_address(PhysAddr::new(shared.phys_addr as u64));
-                    if PAGE_REF_COUNT
-                        .acquire_shared_mapping(shared.phys_addr)
+            mm::buddy_allocator::try_with_allocator_with_reserves(
+                mm::buddy_allocator::AllocClass::User,
+                |buddy, reserves| {
+                    let spare = mm_state
+                        .shared_fault_pt_frames
+                        .capacity()
+                        .saturating_sub(mm_state.shared_fault_pt_frames.len());
+                    let mut allocator = SharedFaultFrameAllocator::new(buddy, spare, reserves);
+                    let (frame, owns_new_frame) = if let Some(shared) = existing {
+                        let frame =
+                            PhysFrame::containing_address(PhysAddr::new(shared.phys_addr as u64));
+                        if PAGE_REF_COUNT
+                            .acquire_shared_mapping(shared.phys_addr)
+                            .is_err()
+                        {
+                            return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+                        }
+                        (frame, false)
+                    } else {
+                        let Some(frame) = allocator.allocate_data_frame() else {
+                            return SharedFaultResult::NeedsReclaim;
+                        };
+                        let direct = mm::phys_to_virt(frame.start_address());
+                        core::ptr::write_bytes(direct.as_mut_ptr::<u8>(), 0, 0x1000);
+                        let phys_addr = frame.start_address().as_u64() as usize;
+                        if PAGE_REF_COUNT.track_shared_frame(phys_addr).is_err() {
+                            allocator.deallocate_frame(frame);
+                            return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+                        }
+                        if PAGE_REF_COUNT.acquire_shared_mapping(phys_addr).is_err() {
+                            let _ = PAGE_REF_COUNT.release(phys_addr);
+                            allocator.deallocate_frame(frame);
+                            return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+                        }
+                        (frame, true)
+                    };
+
+                    if manager.translate_addr(virt).is_some() {
+                        let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
+                        if owns_new_frame {
+                            let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
+                            allocator.deallocate_frame(frame);
+                        }
+                        return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
+                    }
+                    if manager
+                        .map_page_with_rmap_flags(
+                            Page::containing_address(virt),
+                            frame,
+                            flags,
+                            mm::RMAP_FLAG_ANON | mm::RMAP_FLAG_SHARED,
+                            &mut allocator,
+                        )
                         .is_err()
                     {
-                        return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+                        // `map_page` may have allocated and linked intermediate
+                        // tables before failing.  Detach only proven-empty tables;
+                        // the returned count is the retained PT charge.
+                        let retained_pt_pages = allocator.rollback_pt_tables(manager, virt);
+                        let retained_pt_bytes = (retained_pt_pages as u64) * SHARED_FAULT_PAGE_SIZE;
+                        let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
+                        if owns_new_frame {
+                            let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
+                            allocator.deallocate_frame(frame);
+                        }
+                        let refund = charge.charged_bytes().saturating_sub(retained_pt_bytes);
+                        if charge.refund(refund).is_err() {
+                            // Retain the full reservation on an accounting
+                            // invariant failure; this is conservative and leaves
+                            // no newly linked table uncharged.
+                        }
+                        let committed_pt_bytes = charge.charged_bytes();
+                        mm_state.record_shared_fault_pt_charge(
+                            allocator.tracked_pt_frames(),
+                            committed_pt_bytes,
+                        );
+                        charge.commit();
+                        if allocator.exhausted_physical {
+                            return SharedFaultResult::NeedsReclaim;
+                        }
+                        return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
                     }
-                    (frame, false)
-                } else {
-                    let Some(frame) = allocator.allocate_data_frame() else {
-                        return SharedFaultResult::NeedsReclaim;
-                    };
-                    let direct = mm::phys_to_virt(frame.start_address());
-                    core::ptr::write_bytes(direct.as_mut_ptr::<u8>(), 0, 0x1000);
-                    let phys_addr = frame.start_address().as_u64() as usize;
-                    if PAGE_REF_COUNT.track_shared_frame(phys_addr).is_err() {
-                        allocator.deallocate_frame(frame);
-                        return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
-                    }
-                    if PAGE_REF_COUNT.acquire_shared_mapping(phys_addr).is_err() {
-                        let _ = PAGE_REF_COUNT.release(phys_addr);
-                        allocator.deallocate_frame(frame);
-                        return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
-                    }
-                    (frame, true)
-                };
 
-                if manager.translate_addr(virt).is_some() {
-                    let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
-                    if owns_new_frame {
-                        let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
-                        allocator.deallocate_frame(frame);
-                    }
-                    return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
-                }
-                if manager
-                    .map_page_with_rmap_flags(
-                        Page::containing_address(virt),
-                        frame,
-                        flags,
-                        mm::RMAP_FLAG_ANON | mm::RMAP_FLAG_SHARED,
-                        &mut allocator,
-                    )
-                    .is_err()
-                {
-                    // `map_page` may have allocated and linked intermediate
-                    // tables before failing.  Detach only proven-empty tables;
-                    // the returned count is the retained PT charge.
-                    let retained_pt_pages = allocator.rollback_pt_tables(manager, virt);
-                    let retained_pt_bytes = (retained_pt_pages as u64) * SHARED_FAULT_PAGE_SIZE;
-                    let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
-                    if owns_new_frame {
-                        let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
-                        allocator.deallocate_frame(frame);
-                    }
-                    let refund = charge.charged_bytes().saturating_sub(retained_pt_bytes);
+                    let pt_bytes = allocator.pt_bytes();
+                    let mapped_data_bytes = if owns_new_frame {
+                        SHARED_FAULT_PAGE_SIZE
+                    } else {
+                        0
+                    };
+                    let actual_charge = mapped_data_bytes.saturating_add(pt_bytes);
+                    let refund = charge.charged_bytes().saturating_sub(actual_charge);
                     if charge.refund(refund).is_err() {
-                        // Retain the full reservation on an accounting
-                        // invariant failure; this is conservative and leaves
-                        // no newly linked table uncharged.
+                        // Keep the full pre-charge on an invariant failure.  The
+                        // retained accounting is deliberately conservative.
                     }
-                    let committed_pt_bytes = charge.charged_bytes();
+                    let committed_pt_bytes =
+                        charge.charged_bytes().saturating_sub(mapped_data_bytes);
                     mm_state.record_shared_fault_pt_charge(
                         allocator.tracked_pt_frames(),
                         committed_pt_bytes,
                     );
-                    charge.commit();
-                    if allocator.exhausted_physical {
-                        return SharedFaultResult::NeedsReclaim;
+                    if owns_new_frame {
+                        *slot = Some(SharedPage {
+                            phys_addr: frame.start_address().as_u64() as usize,
+                            owner: proc.cgroup_id,
+                            secret_aliases: 0,
+                            is_alias: false,
+                        });
                     }
-                    return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
-                }
-
-                let pt_bytes = allocator.pt_bytes();
-                let mapped_data_bytes = if owns_new_frame {
-                    SHARED_FAULT_PAGE_SIZE
-                } else {
-                    0
-                };
-                let actual_charge = mapped_data_bytes.saturating_add(pt_bytes);
-                let refund = charge.charged_bytes().saturating_sub(actual_charge);
-                if charge.refund(refund).is_err() {
-                    // Keep the full pre-charge on an invariant failure.  The
-                    // retained accounting is deliberately conservative.
-                }
-                let committed_pt_bytes = charge.charged_bytes().saturating_sub(mapped_data_bytes);
-                mm_state.record_shared_fault_pt_charge(
-                    allocator.tracked_pt_frames(),
-                    committed_pt_bytes,
-                );
-                if owns_new_frame {
-                    *slot = Some(SharedPage {
-                        phys_addr: frame.start_address().as_u64() as usize,
-                        owner: proc.cgroup_id,
-                        secret_aliases: 0,
-                        is_alias: false,
-                    });
-                }
-                charge.commit();
-                SharedFaultResult::Handled
-            })
+                    charge.commit();
+                    SharedFaultResult::Handled
+                },
+            )
         });
 
         match mapped {

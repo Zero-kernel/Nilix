@@ -21164,6 +21164,7 @@ pub(crate) fn request_process_exit_locked(
         proc.sleep_until_ns.store(0, Ordering::Release);
     }
     proc.pending_kill.store(true, Ordering::Release);
+    register_emergency_alloc_pid(proc.pid);
     bump_syscall_slow_event_seq();
 
     let transitioned = needs_ready || (proc.state == ProcessState::Ready && was_stopped);
@@ -27832,6 +27833,7 @@ fn claim_exit_locked(proc: &mut Process) -> bool {
         return false;
     }
     proc.pending_kill.store(false, Ordering::Release);
+    register_emergency_alloc_pid(proc.pid);
     clear_stopped_locked(proc);
     proc.ptrace_stopped = false;
     true
@@ -29018,6 +29020,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let claimed_exit = ClaimedGroupExit::from_leader_locked(&proc);
             debug_assert!(proc.state == ProcessState::Zombie);
             proc.teardown_done.store(true, Ordering::Release);
+            unregister_emergency_alloc_pid(pid);
             let self_exit_on_cpu =
                 current_pid() == Some(pid) && proc.on_cpu.load(Ordering::Acquire);
             break (
@@ -35081,12 +35084,80 @@ pub fn oom_timestamp() -> u64 {
     time::current_timestamp_ms()
 }
 
+/// Lock-free per-PID atomic bitmap covering the entire valid PID range
+/// (`1..=PID_MAX`) so [`current_task_is_emergency_alloc`] grants emergency
+/// reserve access to any number of simultaneous dying / OOM-killed tasks in
+/// O(1) without touching `PROCESS_TABLE` or `proc.lock()`.
+const EMERGENCY_ALLOC_BITMAP_WORDS: usize = (PID_MAX / 64) + 1;
+static EMERGENCY_ALLOC_PID_BITMAP: [AtomicU64; EMERGENCY_ALLOC_BITMAP_WORDS] =
+    [const { AtomicU64::new(0) }; EMERGENCY_ALLOC_BITMAP_WORDS];
+
+#[inline]
+pub(crate) fn register_emergency_alloc_pid(pid: ProcessId) {
+    if pid == 0 || pid > PID_MAX {
+        return;
+    }
+    let word = pid >> 6;
+    let bit = 1u64 << (pid & 63);
+    EMERGENCY_ALLOC_PID_BITMAP[word].fetch_or(bit, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn unregister_emergency_alloc_pid(pid: ProcessId) {
+    if pid == 0 || pid > PID_MAX {
+        return;
+    }
+    let word = pid >> 6;
+    let bit = 1u64 << (pid & 63);
+    EMERGENCY_ALLOC_PID_BITMAP[word].fetch_and(!bit, Ordering::Release);
+}
+
+/// Lock-free O(1) predicate returning `true` iff `pid` has a fatal exit or
+/// teardown in progress (safe to call while holding `PROCESS_TABLE`,
+/// `proc.lock()`, or any MM lock).
+#[inline]
+pub fn is_emergency_alloc_pid(pid: ProcessId) -> bool {
+    if pid == 0 || pid > PID_MAX {
+        return false;
+    }
+    let word = pid >> 6;
+    let bit = 1u64 << (pid & 63);
+    (EMERGENCY_ALLOC_PID_BITMAP[word].load(Ordering::Acquire) & bit) != 0
+}
+
+/// Lock-free predicate returning `true` iff the current task is an emergency
+/// memory-freeing context (`kswapd0`, `bdi-flush`, or a dying OOM victim with
+/// `pending_kill` / `teardown_claimed`) permitted to dip below `min_pages / 2`
+/// (`#455 mm-alloc-cache-3`).
+pub fn current_task_is_emergency_alloc() -> bool {
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    if crate::kswapd::is_kswapd_pid(pid)
+        || crate::bdi_flush::is_bdi_flush_pid(pid)
+        || is_pending_irq_kill(pid)
+        || is_emergency_alloc_pid(pid)
+    {
+        return true;
+    }
+    try_with_process_ref(pid, |arc| {
+        arc.try_lock().is_some_and(|p| {
+            p.pending_kill.load(Ordering::Acquire)
+                || p.teardown_claimed.load(Ordering::Acquire)
+                || p.thread_group.is_oom_killed()
+        })
+    })
+    .flatten()
+    .unwrap_or(false)
+}
+
 /// 注册 OOM killer 回调
 ///
 /// 在内核初始化时调用，将进程管理函数注册到 OOM killer
 pub fn register_oom_callbacks() {
     mm::register_oom_callbacks(oom_snapshot, oom_kill, oom_timestamp);
     mm::register_oom_cache_reclaim_callback(crate::kstack_flush::reclaim_cached_kstack_pages);
+    mm::register_emergency_alloc_hook(current_task_is_emergency_alloc);
     klog!(Info, "  OOM killer callbacks registered");
 }
 
@@ -36870,3 +36941,7 @@ mod cap_clone_reconcile_tests {
         drop(shared_cap_table);
     }
 }
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/oom_emergency_lockfree.rs"]
+mod oom_emergency_lockfree_regression_tests;
