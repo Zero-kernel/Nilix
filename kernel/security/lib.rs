@@ -88,8 +88,12 @@ pub use memory_hardening::{
 // and chacha20_xor_keystream() for keyed encryption.
 // Removed random_u32, random_u64 from public re-exports to match
 // FIPS boundary (INV-FIPS-01). External callers use fill_random() instead.
-pub use rng::{chacha20_xor_keystream, fill_random, rdrand_available, try_fill_random, RngError};
-pub use spectre::{MitigationStatus, SpectreError, VulnerabilityInfo};
+pub use rng::{
+    bump_reseed_generation, chacha20_poly1305_open, chacha20_poly1305_seal, chacha20_xor_keystream,
+    fill_random, is_ready as rng_is_ready, mix_boot_entropy, rdrand_available,
+    register_monotonic_ns_clock, reseed_generation, try_fill_random, RngError,
+};
+pub use spectre::{CpuVendor, MitigationStatus, SpectreError, SpectreV2Mode, VulnerabilityInfo};
 pub use tests::{run_security_tests, SecurityTest, TestContext, TestReport, TestResult};
 pub use wxorx::{PageLevel, ValidationSummary, Violation, ViolationKind, WxorxError};
 
@@ -349,6 +353,16 @@ impl SecurityReport {
             );
             klog!(
                 Info,
+                "  AutoIBRS: {} (supported: {})",
+                if spectre.auto_ibrs_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                spectre.auto_ibrs_supported
+            );
+            klog!(
+                Info,
                 "  STIBP: {} (supported: {})",
                 if spectre.stibp_enabled {
                     "enabled"
@@ -358,6 +372,7 @@ impl SecurityReport {
                 spectre.stibp_supported
             );
             klog!(Info, "  IBPB: supported: {}", spectre.ibpb_supported);
+            klog!(Info, "  Spectre v2 Mode: {:?}", spectre.spectre_v2_mode);
             klog!(Info, "  Status: {}", spectre.summary());
         }
 

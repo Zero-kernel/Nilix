@@ -1170,6 +1170,27 @@ pub fn detach_device(device: PciDeviceId) -> IommuResult<()> {
     detach_device_from_domain(device, KERNEL_DOMAIN_ID)
 }
 
+/// True iff `device` is covered by an active VT-d unit with DMA translation
+/// enabled, a complete attachment registry, and no attachment record in ANY
+/// domain (kernel or VM).
+///
+/// Fail-closed: returns `false` if IOMMU is disabled, no VT-d unit covers
+/// `device`, translation is disabled, registry completeness is degraded, or
+/// `device` is attached to any domain.
+pub fn is_device_isolated_unattached(device: PciDeviceId) -> bool {
+    if ensure_iommu_ready().is_err() {
+        return false;
+    }
+    let unit = {
+        let units = IOMMU_UNITS.read();
+        match find_unit_for_device(&units, &device) {
+            Some(u) => u,
+            None => return false,
+        }
+    };
+    unit.translation_enabled() && unit.is_device_unattached(&device)
+}
+
 /// Detach a PCI device from a specific domain.
 ///
 /// This disables bus mastering and tears down the device's context entry,
