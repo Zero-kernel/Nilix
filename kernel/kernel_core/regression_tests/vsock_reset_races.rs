@@ -3,9 +3,13 @@
 
 use super::*;
 use alloc::sync::Arc;
+use spin::Mutex;
+
+static VSOCK_RESET_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn pending_rst_reservation_drops_stale_epoch_and_reset_clears_entries() {
+    let _test_guard = VSOCK_RESET_TEST_LOCK.lock();
     mm::publish_heap_budgets();
     let charge = mm::try_reserve_heap(mm::HeapClass::SocketObject, 64)
         .expect("reserve charge")
@@ -46,6 +50,7 @@ fn pending_rst_reservation_drops_stale_epoch_and_reset_clears_entries() {
 
 #[test]
 fn peer_rst_during_connect_tx_sets_skip_rst_and_blocks_delayed_response() {
+    let _test_guard = VSOCK_RESET_TEST_LOCK.lock();
     mm::publish_heap_budgets();
     let ns = cap::NamespaceId::new(9100);
     let cur_gen = VSOCK_TRANSPORT_GEN.load(Ordering::Acquire);

@@ -695,7 +695,6 @@ fn notify_host_transport_reset_inner(new_cid: Option<u64>) {
         let mut batch_len = 0usize;
         {
             let mut conns = VSOCK_HOST_CONNS.lock();
-            let mut pending = VSOCK_PENDING_CONNECTS.lock();
             let mut i = 0usize;
             while i < conns.len() && batch_len < BATCH_CAP {
                 match conns[i].3.upgrade() {
@@ -749,8 +748,6 @@ fn notify_host_transport_reset_inner(new_cid: Option<u64>) {
                             let last = conns.len() - 1;
                             conns.swap(i, last);
                             conns.pop();
-                            let ep_id = ep.id;
-                            pending.retain(|(id, _, w)| *id != ep_id && w.strong_count() > 0);
                             batch[batch_len] = Some((ep, was_pending, dropped_rst_res));
                             batch_len += 1;
                         } else {
@@ -760,9 +757,11 @@ fn notify_host_transport_reset_inner(new_cid: Option<u64>) {
                 }
             }
             if batch_len == 0 {
-                // Prune any remaining stale pre-reset entries from `VSOCK_PENDING_CONNECTS`
-                // while keeping all post-reset (`transport_gen > reset_gen`) entries and
-                // active deferred-TX connect attempts intact.
+                // Single O(n) pass pruning all pre-reset entries from
+                // `VSOCK_PENDING_CONNECTS` while keeping post-reset
+                // (`transport_gen > reset_gen`) entries and active
+                // deferred-TX connect attempts intact.
+                let mut pending = VSOCK_PENDING_CONNECTS.lock();
                 pending.retain(|(_, _, w)| {
                     w.upgrade().is_some_and(|e| {
                         e.transport_gen.load(Ordering::Acquire) > reset_gen
@@ -1461,9 +1460,10 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         };
         let resp_sent = {
             let _tx_gate = VSOCK_TRANSPORT_TX_GATE.read();
-            if server_ep.transport_gen.load(Ordering::Acquire)
+            let aborted_before_tx = server_ep.transport_gen.load(Ordering::Acquire)
                 != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
-            {
+                || server_ep.state.lock().connect_tx_deferred_teardown;
+            if aborted_before_tx {
                 Err(true)
             } else {
                 transport.send_packet(&resp, &[]).map_err(|()| false)
@@ -1583,10 +1583,18 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         let mut st = ep.state.lock();
         if packet_gen != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
             || ep.transport_gen.load(Ordering::Acquire) != packet_gen
-            || st.connect_tx_deferred_teardown
             || st.local_cid as u64 != dst_cid
             || dst_cid != virtio_vsock::local_cid()
         {
+            return;
+        }
+        if st.connect_tx_deferred_teardown {
+            // Even when close or timeout already requested deferred teardown,
+            // record a same-generation peer RST so the owner skips emitting a
+            // reciprocal RST on post-TX abort.
+            if op == VIRTIO_VSOCK_OP_RST && st.connect_tx_in_flight {
+                st.connect_tx_skip_rst = true;
+            }
             return;
         }
         let flags = { hdr.flags };
@@ -2799,9 +2807,13 @@ pub(super) fn sys_vsock_connect(
         }
         let sent = {
             let _tx_gate = VSOCK_TRANSPORT_TX_GATE.read();
-            if resolved.endpoint.transport_gen.load(Ordering::Acquire)
+            let aborted_before_tx = resolved.endpoint.transport_gen.load(Ordering::Acquire)
                 != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
-            {
+                || {
+                    let st = resolved.endpoint.state.lock();
+                    st.closed || st.connect_tx_deferred_teardown
+                };
+            if aborted_before_tx {
                 Err(())
             } else {
                 transport.try_send_packet(&req_hdr, &[])
