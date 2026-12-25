@@ -1367,6 +1367,7 @@ impl SquashFs {
         raw: &AdmittedVec<u8>,
         max_out: usize,
         min_out_len: Option<usize>,
+        exact_out: bool,
     ) -> Result<AdmittedVec<u8>, FsError> {
         let raw_bytes = DataBlockCache::slot_admitted_bytes(raw);
         let ceiling = Self::effective_vfs_ceiling();
@@ -1376,37 +1377,36 @@ impl SquashFs {
                 return Err(FsError::NoMem);
             }
         }
-        let mut reserve_len = max_out;
-        let mut measured_exact = false;
-        if !mm::vec_charge_bytes::<u8>(max_out)
-            .is_ok_and(|full_bytes| raw_bytes.saturating_add(full_bytes) <= ceiling)
+        // For variable-length streams (fragments, metadata) or whenever `max_out`
+        // exceeds the effective ceiling, measure the exact decoded length in zero
+        // allocations before reserving so small fragments never temporarily pin a
+        // full `sb.block_size` Vfs budget against concurrent readers.
+        let reserve_len = if !exact_out
+            || !mm::vec_charge_bytes::<u8>(max_out)
+                .is_ok_and(|full_bytes| raw_bytes.saturating_add(full_bytes) <= ceiling)
         {
             let exact_len = zlib_measure_decompressed_len(raw.as_slice(), max_out)?;
+            if exact_out && exact_len != max_out {
+                return Err(FsError::Invalid);
+            }
+            if let Some(min_out) = min_out_len {
+                if exact_len < min_out {
+                    return Err(FsError::Invalid);
+                }
+            }
             let exact_bytes = mm::vec_charge_bytes::<u8>(exact_len).map_err(|_| FsError::NoMem)?;
             if raw_bytes.saturating_add(exact_bytes) > ceiling {
                 return Err(FsError::NoMem);
             }
-            reserve_len = exact_len;
-            measured_exact = true;
-        }
+            exact_len
+        } else {
+            max_out
+        };
         let mut evictions = 0usize;
         loop {
             match zlib_decompress_exact(raw.as_slice(), max_out, reserve_len) {
                 Ok(out) => return Ok(out),
                 Err(FsError::NoMem) => {
-                    if !measured_exact {
-                        let exact_len = zlib_measure_decompressed_len(raw.as_slice(), max_out)?;
-                        let exact_bytes =
-                            mm::vec_charge_bytes::<u8>(exact_len).map_err(|_| FsError::NoMem)?;
-                        if raw_bytes.saturating_add(exact_bytes) > ceiling {
-                            return Err(FsError::NoMem);
-                        }
-                        measured_exact = true;
-                        if exact_len < reserve_len {
-                            reserve_len = exact_len;
-                            continue;
-                        }
-                    }
                     if evictions < Self::MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
                         evictions += 1;
                         continue;
@@ -1473,7 +1473,7 @@ impl SquashFs {
         let decoded = if uncompressed {
             raw
         } else {
-            let out = self.decompress_with_reclaim(&raw, SQUASHFS_METADATA_SIZE, None)?;
+            let out = self.decompress_with_reclaim(&raw, SQUASHFS_METADATA_SIZE, None, false)?;
             drop(raw);
             out
         };
@@ -1900,15 +1900,28 @@ impl SquashFs {
         &self,
         phys_off: u64,
         size_word: u32,
-        expected_max: usize,
-        exact_out_len: Option<usize>,
+        min_out_len: usize,
+        max_out_len: usize,
+        exact_out: bool,
     ) -> Result<Arc<AdmittedVec<u8>>, FsError> {
+        let validate_decoded_len = |len: usize| -> Result<(), FsError> {
+            if exact_out {
+                if len != max_out_len {
+                    return Err(FsError::Invalid);
+                }
+            } else if len < min_out_len || len > max_out_len {
+                return Err(FsError::Invalid);
+            }
+            Ok(())
+        };
+
         {
             let mut cache = self.caches.data_cache.lock();
             cache.clock = cache.clock.wrapping_add(1);
             let now = cache.clock;
             for slot in cache.slots.iter_mut().flatten() {
                 if slot.phys_off == phys_off && slot.size_word == size_word {
+                    validate_decoded_len(slot.data.len())?;
                     slot.stamp = now;
                     return Ok(Arc::clone(&slot.data));
                 }
@@ -1917,24 +1930,28 @@ impl SquashFs {
 
         let uncompressed = (size_word & SQUASHFS_DATA_UNCOMPRESSED_BIT) != 0;
         let disk_len = (size_word & SQUASHFS_DATA_SIZE_MASK) as usize;
+        // Separate the on-disk compressed input bound (based on `sb.block_size`
+        // plus worst-case RFC 1950 stored-DEFLATE header/block framing overhead
+        // for up to 1 MiB blocks) from the logical decoded output bound.
         let max_disk = if uncompressed {
-            expected_max
+            max_out_len
         } else {
-            expected_max.saturating_add(64)
+            (self.sb.block_size as usize).saturating_add(128)
         };
         if disk_len == 0 || disk_len > max_disk {
             return Err(FsError::Invalid);
+        }
+        if uncompressed {
+            validate_decoded_len(disk_len)?;
         }
         if !uncompressed && self.sb.compression != SQUASHFS_COMP_GZIP {
             return Err(FsError::NotSupported);
         }
         if !uncompressed {
-            if let Some(exact) = exact_out_len {
-                let raw_est = mm::vec_charge_bytes::<u8>(disk_len).map_err(|_| FsError::NoMem)?;
-                let out_est = mm::vec_charge_bytes::<u8>(exact).map_err(|_| FsError::NoMem)?;
-                if raw_est.saturating_add(out_est) > Self::effective_vfs_ceiling() {
-                    return Err(FsError::NoMem);
-                }
+            let raw_est = mm::vec_charge_bytes::<u8>(disk_len).map_err(|_| FsError::NoMem)?;
+            let out_est = mm::vec_charge_bytes::<u8>(min_out_len).map_err(|_| FsError::NoMem)?;
+            if raw_est.saturating_add(out_est) > Self::effective_vfs_ceiling() {
+                return Err(FsError::NoMem);
             }
         }
         let mut raw = self.alloc_vfs_zeroed_with_reclaim(disk_len)?;
@@ -1942,9 +1959,11 @@ impl SquashFs {
         let decoded = if uncompressed {
             raw
         } else {
-            let out = self.decompress_with_reclaim(&raw, expected_max, exact_out_len)?;
+            let out =
+                self.decompress_with_reclaim(&raw, max_out_len, Some(min_out_len), exact_out)?;
             // Release compressed input before retaining/caching output.
             drop(raw);
+            validate_decoded_len(out.len())?;
             out
         };
         let shared = Arc::try_new(decoded).map_err(|_| FsError::NoMem)?;
@@ -2045,8 +2064,9 @@ impl SquashFs {
         self.read_data_block(
             start,
             size_word,
+            min_out_len,
             self.sb.block_size as usize,
-            Some(min_out_len),
+            false,
         )
     }
 
@@ -2129,10 +2149,7 @@ impl SquashFs {
                                 dst[total_copied..total_copied + want].fill(0);
                             } else {
                                 let blk_data = self.read_data_block(
-                                    cur_phys,
-                                    size_word,
-                                    blk_valid,
-                                    Some(blk_valid),
+                                    cur_phys, size_word, blk_valid, blk_valid, true,
                                 )?;
                                 if in_blk.checked_add(want).is_none_or(|e| e > blk_data.len()) {
                                     return Err(FsError::Invalid);
