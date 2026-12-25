@@ -295,3 +295,189 @@ fn malformed_response_preserves_deadline_and_local_bind_matches_wire_cid() {
     drop(_restore_tx);
     release_pinned_host_conn(&ep);
 }
+
+#[test]
+fn inbound_accept_rejects_same_batch_stale_rw_and_deduplicates_queued_rst() {
+    let _test_guard = VSOCK_RESET_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    let ns = cap::NamespaceId::new(9102);
+    let local_cid = virtio_vsock::local_cid();
+    let listen_port = 44_030;
+    let peer_port = 55_030;
+
+    struct WatermarkTransport {
+        watermark: u64,
+        rst_sent: AtomicUsize,
+    }
+    impl virtio_vsock::VsockHostTransport for WatermarkTransport {
+        fn send_packet(&self, hdr: &VirtioVsockHdr, _: &[u8]) -> Result<(), ()> {
+            if hdr.op == VIRTIO_VSOCK_OP_RST {
+                // lint-fetch-add: allow (test counter)
+                self.rst_sent.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(())
+        }
+        fn try_send_packet(&self, hdr: &VirtioVsockHdr, _: &[u8]) -> Result<bool, ()> {
+            if hdr.op == VIRTIO_VSOCK_OP_RST {
+                // lint-fetch-add: allow (test counter)
+                self.rst_sent.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(true)
+        }
+        fn try_send_packet_with_rx_epoch(
+            &self,
+            hdr: &VirtioVsockHdr,
+            payload: &[u8],
+        ) -> Result<Option<u64>, ()> {
+            let sent = self.try_send_packet(hdr, payload)?;
+            Ok(sent.then_some(self.watermark))
+        }
+    }
+    struct RestoreHostTransport(Option<Arc<dyn virtio_vsock::VsockHostTransport>>);
+    impl Drop for RestoreHostTransport {
+        fn drop(&mut self) {
+            let _ = virtio_vsock::swap_host_transport(self.0.take());
+        }
+    }
+    let mock_tx = Arc::new(WatermarkTransport {
+        watermark: 20,
+        rst_sent: AtomicUsize::new(0),
+    });
+    let _restore_tx = RestoreHostTransport(virtio_vsock::swap_host_transport(Some(Arc::clone(
+        &mock_tx,
+    )
+        as Arc<dyn virtio_vsock::VsockHostTransport>)));
+
+    let mut lst_state = VsockSocketState::new();
+    lst_state.local_cid = VMADDR_CID_ANY;
+    lst_state.bind_scope_cid = VMADDR_CID_ANY;
+    lst_state.local_port = listen_port;
+    lst_state.bound = true;
+    lst_state.listening = true;
+    lst_state.backlog = 4;
+    let listener = VsockEndpoint::try_new(ns, lst_state).expect("create listener");
+    {
+        let mut st = listener.state.lock();
+        st.accept_queue
+            .try_reserve_for(4, &listener.object_charge)
+            .expect("reserve backlog");
+    }
+    {
+        let mut listeners = VSOCK_LISTENERS.lock();
+        listeners
+            .try_reserve_for(1, &listener.object_charge)
+            .expect("reserve listener registry");
+        assert!(listeners
+            .push_reserved((ns, VMADDR_CID_ANY, listen_port, Arc::downgrade(&listener),))
+            .is_ok());
+    }
+
+    let req = VirtioVsockHdr {
+        src_cid: 2,
+        dst_cid: local_cid,
+        src_port: peer_port,
+        dst_port: listen_port,
+        len: 0,
+        sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+        op: VIRTIO_VSOCK_OP_REQUEST,
+        flags: 0,
+        buf_alloc: VsockConnection::DEFAULT_BUF_ALLOC,
+        fwd_cnt: 0,
+    };
+    deliver_host_vsock_packet_at_epoch(&req, &[], 10);
+
+    // Same-batch stale RW (epoch 11 < RESPONSE watermark 20) must be dropped.
+    let stale_rw = VirtioVsockHdr {
+        src_cid: 2,
+        dst_cid: local_cid,
+        src_port: peer_port,
+        dst_port: listen_port,
+        len: 4,
+        sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+        op: VIRTIO_VSOCK_OP_RW,
+        flags: 0,
+        buf_alloc: VsockConnection::DEFAULT_BUF_ALLOC,
+        fwd_cnt: 0,
+    };
+    deliver_host_vsock_packet_at_epoch(&stale_rw, b"OLD!", 11);
+
+    let accepted = listener
+        .state
+        .lock()
+        .accept_queue
+        .remove_retaining_capacity(0)
+        .expect("accepted endpoint queued");
+    assert_eq!(
+        accepted
+            .state
+            .lock()
+            .conn
+            .as_ref()
+            .map(|c| c.rx_available()),
+        Some(0),
+        "stale pre-RESPONSE RW in the same RX batch must not pollute accepted stream"
+    );
+
+    // Post-RESPONSE RW (epoch 20 >= watermark 20) must be delivered cleanly.
+    deliver_host_vsock_packet_at_epoch(&stale_rw, b"NEW!", 20);
+    assert_eq!(
+        accepted
+            .state
+            .lock()
+            .conn
+            .as_ref()
+            .map(|c| c.rx_available()),
+        Some(4),
+        "post-RESPONSE RW must be delivered into accepted stream"
+    );
+
+    // Simulate a racing unsent rejection RST already queued in `VSOCK_PENDING_RSTS`
+    // before final close calls `send_host_rst_reserved_hdr`; direct TX must absorb
+    // the queued duplicate so `VSOCK_PENDING_RSTS` is left clean.
+    let close_rst = VirtioVsockHdr {
+        src_cid: local_cid,
+        dst_cid: 2,
+        src_port: listen_port,
+        dst_port: peer_port,
+        len: 0,
+        sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+        op: VIRTIO_VSOCK_OP_RST,
+        flags: 0,
+        buf_alloc: 0,
+        fwd_cnt: 0,
+    };
+    {
+        let mut pending = VSOCK_PENDING_RSTS.lock();
+        pending.enqueue_unreserved_locked(close_rst);
+        assert!(pending.has_queued_unsent_rst(listen_port, 2, peer_port));
+    }
+    let rst_res = accepted.state.lock().pending_rst_reservation.take();
+    send_host_rst_reserved_hdr(&close_rst, rst_res);
+    assert_eq!(mock_tx.rst_sent.load(Ordering::Acquire), 1);
+    assert!(
+        !VSOCK_PENDING_RSTS
+            .lock()
+            .has_queued_unsent_rst(listen_port, 2, peer_port),
+        "successful reserved close RST must remove any pre-queued duplicate from VSOCK_PENDING_RSTS"
+    );
+
+    // While a previous RST is actively `draining`, `has_queued_unsent_rst` must
+    // be false (even though `has_tuple_conflict` is true) so an inbound retry
+    // receives a rejection RST instead of being silently dropped.
+    {
+        let mut pending = VSOCK_PENDING_RSTS.lock();
+        pending.enqueue_unreserved_locked(close_rst);
+        pending.draining = Some(close_rst);
+        assert!(pending.has_tuple_conflict(listen_port, 2, peer_port));
+        assert!(!pending.has_queued_unsent_rst(listen_port, 2, peer_port));
+        pending.draining = None;
+        let _ = pending.remove_queued_unsent_rst(&close_rst);
+        pending.release_if_idle();
+    }
+
+    release_pinned_host_conn(&accepted);
+    VSOCK_LISTENERS
+        .lock()
+        .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &listener)));
+    drop(_restore_tx);
+}

@@ -120,6 +120,13 @@ pub struct VsockSocketState {
     /// BEFORE this connection's handshake was submitted to hardware from being
     /// delivered into a replacement connection reusing the same tuple.
     pub connect_min_rx_epoch: u64,
+    /// Minimum host RX batch epoch allowed to deliver post-handshake non-RST
+    /// stream frames (`OP_RW`, `OP_SHUTDOWN`, `OP_CREDIT_*`) to an inbound
+    /// accepted connection. Initialized to `u64::MAX` before `OP_RESPONSE`
+    /// posts and lowered to `OP_RESPONSE`'s TX RX-watermark once sent so stale
+    /// frames from the same already-drained RX batch cannot pollute the new
+    /// connection while a same-batch cancelling `OP_RST` still works.
+    pub connect_min_rw_epoch: u64,
     /// Set by final close, timeout expiry, peer RST, or transport reset while
     /// `connect_tx_in_flight` is true so `sys_vsock_connect` tears down the
     /// tuple and emits `RST` after TX.
@@ -187,6 +194,7 @@ impl VsockSocketState {
             connect_req_sent: false,
             connect_established: false,
             connect_min_rx_epoch: 0,
+            connect_min_rw_epoch: 0,
             connect_tx_deferred_teardown: false,
             connect_tx_skip_rst: false,
             connect_deferred_errno: 0,
@@ -382,6 +390,38 @@ impl PendingRstQueue {
             reset_epoch: 0,
             draining: None,
             direct_tx: [None; 8],
+        }
+    }
+
+    /// True when an UNSENT RST for `(local_port, peer_cid, peer_port)` is still
+    /// sitting in `self.entries` waiting for future transmission (excluding the
+    /// head entry while `drain_pending_rsts` is actively transmitting it, since
+    /// that head may have already reached the host before a host retry).
+    #[inline]
+    fn has_queued_unsent_rst(&self, local_port: u32, peer_cid: u32, peer_port: u32) -> bool {
+        let peer_cid_u64 = peer_cid as u64;
+        let skip =
+            usize::from(self.draining.is_some() && self.entries.first().copied() == self.draining);
+        self.entries.iter().skip(skip).any(|h| {
+            h.src_port == local_port && h.dst_cid == peer_cid_u64 && h.dst_port == peer_port
+        })
+    }
+
+    /// Remove a matching UNSENT entry from `self.entries` (never the actively
+    /// draining head) while retaining backing capacity. Returns true if removed.
+    fn remove_queued_unsent_rst(&mut self, rst: &VirtioVsockHdr) -> bool {
+        let skip =
+            usize::from(self.draining.is_some() && self.entries.first().copied() == self.draining);
+        if let Some(rel) = self.entries.iter().skip(skip).position(|h| {
+            h.src_cid == rst.src_cid
+                && h.dst_cid == rst.dst_cid
+                && h.src_port == rst.src_port
+                && h.dst_port == rst.dst_port
+        }) {
+            let _ = self.entries.remove_retaining_capacity(skip + rel);
+            true
+        } else {
+            false
         }
     }
 
@@ -1297,10 +1337,12 @@ fn send_host_rst(src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32, expec
         if tuple_live {
             return;
         }
-        // If an RST for this exact tuple is already queued or actively
-        // transmitting, do not send a duplicate RST that would leave the
-        // queued copy behind to kill a subsequent host retry.
-        if pending.has_tuple_conflict(src_port, peer_cid_u32, dst_port) {
+        // If an UNSENT RST for this exact tuple is already queued in `entries`,
+        // do not send a duplicate RST that would leave the queued copy behind
+        // to kill a subsequent host retry. If only an actively transmitting RST
+        // in `draining`/`direct_tx` exists, that RST may already have reached
+        // the host before this retry arrived, so still emit a rejection RST.
+        if pending.has_queued_unsent_rst(src_port, peer_cid_u32, dst_port) {
             return;
         }
         let cur_epoch = pending.reset_epoch;
@@ -1350,19 +1392,34 @@ fn send_host_rst_reserved(
     send_host_rst_reserved_hdr(&rst, reservation);
 }
 
-fn send_host_rst_reserved_hdr(rst: &VirtioVsockHdr, reservation: Option<PendingRstReservation>) {
+fn send_host_rst_reserved_hdr(
+    rst: &VirtioVsockHdr,
+    mut reservation: Option<PendingRstReservation>,
+) {
     let Some(transport) = virtio_vsock::host_transport() else {
         return;
     };
     let _tx_gate = VSOCK_TRANSPORT_TX_GATE.read();
     let epoch_before = {
-        let pending = VSOCK_PENDING_RSTS.lock();
+        let mut pending = VSOCK_PENDING_RSTS.lock();
         if let Some(ref res) = reservation {
             if pending.reset_epoch != res.reset_epoch {
                 return;
             }
         }
-        pending.reset_epoch
+        let epoch = pending.reset_epoch;
+        // If a racing rejection path already queued an unsent identical RST in
+        // `pending.entries` while TX was full, absorb that queued copy before
+        // transmitting so a successful direct TX never leaves a stale duplicate
+        // behind in `pending.entries`.
+        if pending.remove_queued_unsent_rst(rst) && reservation.is_none() {
+            pending.reserved = pending.reserved.saturating_add(1);
+            reservation = Some(PendingRstReservation {
+                active: true,
+                reset_epoch: epoch,
+            });
+        }
+        epoch
     };
     if transport.try_send_packet(rst, &[]) != Ok(true) {
         if let Some(res) = reservation {
@@ -1525,6 +1582,7 @@ pub fn deliver_host_vsock_packet_at_epoch(
                 connect_req_sent: false,
                 connect_established: true,
                 connect_min_rx_epoch: rx_batch_epoch,
+                connect_min_rw_epoch: u64::MAX,
                 connect_tx_deferred_teardown: false,
                 connect_tx_skip_rst: false,
                 connect_deferred_errno: 0,
@@ -1586,13 +1644,19 @@ pub fn deliver_host_vsock_packet_at_epoch(
                                     .is_some_and(|c| c.local_cid == dst_cid)
                         })
                 });
+                let rst_queued_unsent =
+                    pending_rsts.has_queued_unsent_rst(dst_port, src_cid, src_port);
                 let rst_conflict = pending_rsts.has_tuple_conflict(dst_port, src_cid, src_port);
-                if rst_conflict {
-                    // An RST for this exact tuple is already queued or actively
-                    // transmitting; do not emit a second RST that could outlive
-                    // it and kill a subsequent host retry.
+                if rst_queued_unsent {
+                    // An unsent RST for this exact tuple is still queued in
+                    // `entries`; it will be transmitted next and reject this
+                    // request without emitting a duplicate RST.
                     InboundReserve::RejectRstPending
-                } else if dup {
+                } else if rst_conflict || dup {
+                    // Either a live/pinned connection still owns the tuple or
+                    // an RST is actively transmitting (which may have already
+                    // reached the host before this retry); refuse acceptance
+                    // and send a rejection RST so the host does not hang.
                     InboundReserve::RejectSendRst
                 } else {
                     let mut lst = listener.state.lock();
@@ -1662,7 +1726,13 @@ pub fn deliver_host_vsock_packet_at_epoch(
                 // already set `connect_tx_skip_rst`.
                 Err(false)
             } else {
-                transport.send_packet(&resp, &[]).map_err(|()| false)
+                match transport.try_send_packet_with_rx_epoch(&resp, &[]) {
+                    Ok(Some(min_rx_epoch)) => {
+                        server_ep.state.lock().connect_min_rw_epoch = min_rx_epoch;
+                        Ok(())
+                    }
+                    Ok(None) | Err(()) => Err(false),
+                }
             }
         };
         if let Err(was_reset) = resp_sent {
@@ -1789,6 +1859,7 @@ pub fn deliver_host_vsock_packet_at_epoch(
             || ep.transport_gen.load(Ordering::Acquire) != packet_gen
             || st.connect_attempt_gen != target_attempt_gen
             || rx_batch_epoch < st.connect_min_rx_epoch
+            || (op != VIRTIO_VSOCK_OP_RST && rx_batch_epoch < st.connect_min_rw_epoch)
             || st.conn.as_ref().map(|c| (c.local_cid, c.peer_cid)) != Some((dst_cid, raw_src_cid))
             || dst_cid != virtio_vsock::local_cid()
         {
@@ -2943,6 +3014,7 @@ pub(super) fn sys_vsock_connect(
             st.connect_req_sent = false;
             st.connect_established = false;
             st.connect_min_rx_epoch = 0;
+            st.connect_min_rw_epoch = 0;
             st.connect_tx_deferred_teardown = false;
             st.connect_tx_skip_rst = false;
             st.connect_deferred_errno = 0;
@@ -3533,6 +3605,7 @@ pub(super) fn sys_vsock_connect(
             connect_req_sent: false,
             connect_established: true,
             connect_min_rx_epoch: 0,
+            connect_min_rw_epoch: 0,
             connect_tx_deferred_teardown: false,
             connect_tx_skip_rst: false,
             connect_deferred_errno: 0,

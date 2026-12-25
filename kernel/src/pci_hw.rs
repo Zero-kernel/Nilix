@@ -3979,7 +3979,10 @@ impl VirtioVsockPciState {
                 break;
             };
             let index = self.tx.claim(true, 0).unwrap();
-            let _ = self.post_tx(index, &control, &[]);
+            if self.post_tx(index, &control, &[]).is_none() {
+                self.controls.push_front(control);
+                break;
+            }
         }
         Ok(())
     }
@@ -4224,7 +4227,9 @@ impl VirtioVsockPciState {
             }
             return Ok((false, 0, None));
         };
-        let watermark = self.post_tx(index, hdr, payload);
+        let Some(watermark) = self.post_tx(index, hdr, payload) else {
+            return Ok((false, 0, None));
+        };
         Ok((true, watermark, None))
     }
 
@@ -4233,7 +4238,7 @@ impl VirtioVsockPciState {
         index: usize,
         hdr: &drivers::virtio_vsock::VirtioVsockHdr,
         payload: &[u8],
-    ) -> u64 {
+    ) -> Option<u64> {
         let total = 44 + payload.len();
         let offset = index * VSOCK_PKT_BUF_BYTES;
         let buffer = self.tx_buf_va.add(offset);
@@ -4254,6 +4259,16 @@ impl VirtioVsockPciState {
         let slot = self.tx_avail_idx as usize % VSOCK_QUEUE_SIZE as usize;
         ptr::write_volatile(&mut (*avail).ring[slot], index as u16);
         fence(Ordering::SeqCst);
+        // Re-check for a transport-reset event after copying the payload and
+        // writing the descriptor so a reset arriving during the copy never
+        // publishes a pre-reset frame into `avail.idx`.
+        if self.reset_tx_blocked || self.has_pending_event() {
+            if self.has_pending_event() {
+                VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
+            }
+            self.tx.cancel(index);
+            return None;
+        }
         // Sample the hardware RX watermark immediately before publishing
         // `avail.idx` so buffer copies and descriptor writes cannot widen the
         // pre-doorbell window.
@@ -4265,7 +4280,7 @@ impl VirtioVsockPciState {
         let doorbell = (self.notify_va + (self.tx_notify_off as u64) * (self.notify_off_mul as u64))
             as *mut u16;
         ptr::write_volatile(doorbell, 1u16);
-        watermark
+        Some(watermark)
     }
 
     unsafe fn drain_rx_packets(
