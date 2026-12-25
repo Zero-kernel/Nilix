@@ -12175,8 +12175,14 @@ pub struct PerfEventState {
     /// Packed hardware PMU arm state (`0` = disarmed; otherwise
     /// `((cpu + 1) << 32) | clamped_period`), read atomically in hard-IRQ context.
     pub hw_pmu_state: AtomicU64,
-    /// Process-context lock serializing PMU arm/disarm, enable/disable, and
-    /// `IOC_PERIOD` transitions (never acquired from hard-IRQ context).
+    /// Process-context lock serializing counter accounting (`enable`, `disable`,
+    /// `reset`, `current_value`) with state transitions. Strictly ordered above
+    /// `Process` locks (for `sample_task_clock_ns`) and `pmu_ctl_lock`, and never
+    /// acquired from `Drop` or hard-IRQ context.
+    pub acct_lock: spin::Mutex<()>,
+    /// Leaf process-context lock serializing PMU arm/disarm, enable/disable, and
+    /// `IOC_PERIOD` transitions (never acquired from hard-IRQ context, and never
+    /// nested above a `Process` lock).
     pub pmu_ctl_lock: spin::Mutex<()>,
     /// Even/odd seqlock sequence bumped around `(enabled, sample_period, hw_pmu_state)`
     /// mutations under `pmu_ctl_lock` so IRQ readers observe a consistent tuple.
@@ -12296,6 +12302,7 @@ impl PerfEventState {
     }
 
     fn current_value(&self) -> (u64, u64) {
+        let _acct = self.acct_lock.lock();
         let now = crate::time::monotonic_ns();
         let enabled_ns = if self.enabled.load(Ordering::Acquire) {
             self.accumulated_ns
@@ -12416,25 +12423,34 @@ impl PerfEventState {
     }
 
     fn enable(&self) {
-        // Sample process-backed clocks BEFORE acquiring the leaf `pmu_ctl_lock`
-        // so `pmu_ctl_lock` never nests above a target `Process` lock.
-        let now_ns = crate::time::monotonic_ns();
-        let task_ns = self.sample_task_clock_ns();
-        let raw_ctr = self.sample_raw_counter();
-        let _ctl = self.pmu_ctl_lock.lock();
-        self.with_cfg_seq_locked(|| {
-            if !self.enabled.swap(true, Ordering::AcqRel) {
-                self.base_ns.store(now_ns, Ordering::Release);
-                self.base_task_ns.store(task_ns, Ordering::Release);
-                self.base_raw_counter.store(raw_ctr, Ordering::Release);
-            }
-            if self.ev_type == PERF_TYPE_HARDWARE {
+        let _acct = self.acct_lock.lock();
+        if !self.enabled.load(Ordering::Acquire) {
+            // Sample process-backed clocks BEFORE acquiring the leaf `pmu_ctl_lock`
+            // so `pmu_ctl_lock` never nests above a target `Process` lock, while
+            // holding `acct_lock` so concurrent enable/disable/reset/read cannot race.
+            let now_ns = crate::time::monotonic_ns();
+            let task_ns = self.sample_task_clock_ns();
+            let raw_ctr = self.sample_raw_counter();
+            self.base_ns.store(now_ns, Ordering::Release);
+            self.base_task_ns.store(task_ns, Ordering::Release);
+            self.base_raw_counter.store(raw_ctr, Ordering::Release);
+            let _ctl = self.pmu_ctl_lock.lock();
+            self.with_cfg_seq_locked(|| {
+                self.enabled.store(true, Ordering::Release);
+                if self.ev_type == PERF_TYPE_HARDWARE {
+                    self.arm_hw_pmu_if_needed_locked();
+                }
+            });
+        } else if self.ev_type == PERF_TYPE_HARDWARE {
+            let _ctl = self.pmu_ctl_lock.lock();
+            self.with_cfg_seq_locked(|| {
                 self.arm_hw_pmu_if_needed_locked();
-            }
-        });
+            });
+        }
     }
 
     fn disable(&self) {
+        let _acct = self.acct_lock.lock();
         let was_enabled = {
             let _ctl = self.pmu_ctl_lock.lock();
             self.with_cfg_seq_locked(|| {
@@ -12602,6 +12618,7 @@ impl PerfEventState {
     }
 
     fn reset(&self) {
+        let _acct = self.acct_lock.lock();
         self.accumulated_ns.store(0, Ordering::Release);
         self.base_ns
             .store(crate::time::monotonic_ns(), Ordering::Release);
@@ -13230,6 +13247,7 @@ pub(super) fn sys_perf_event_open(
         enabled: AtomicBool::new(!disabled),
         registered: AtomicBool::new(false),
         hw_pmu_state: AtomicU64::new(0),
+        acct_lock: spin::Mutex::new(()),
         pmu_ctl_lock: spin::Mutex::new(()),
         sample_cfg_seq: AtomicU64::new(0),
         base_ns: AtomicU64::new(crate::time::monotonic_ns()),
@@ -21496,6 +21514,7 @@ mod uring_wave4_tests {
                     enabled: AtomicBool::new(false),
                     registered: AtomicBool::new(false),
                     hw_pmu_state: AtomicU64::new(0),
+                    acct_lock: spin::Mutex::new(()),
                     pmu_ctl_lock: spin::Mutex::new(()),
                     sample_cfg_seq: AtomicU64::new(0),
                     base_ns: AtomicU64::new(0),
@@ -22246,6 +22265,7 @@ mod uring_wave4_tests {
             enabled: AtomicBool::new(true),
             registered: AtomicBool::new(false),
             hw_pmu_state: AtomicU64::new(0),
+            acct_lock: spin::Mutex::new(()),
             pmu_ctl_lock: spin::Mutex::new(()),
             sample_cfg_seq: AtomicU64::new(0),
             base_ns: AtomicU64::new(0),
@@ -22322,6 +22342,7 @@ mod uring_wave4_tests {
             enabled: AtomicBool::new(true),
             registered: AtomicBool::new(false),
             hw_pmu_state: AtomicU64::new(0),
+            acct_lock: spin::Mutex::new(()),
             pmu_ctl_lock: spin::Mutex::new(()),
             sample_cfg_seq: AtomicU64::new(0),
             base_ns: AtomicU64::new(0),
@@ -22387,6 +22408,7 @@ mod uring_wave4_tests {
             enabled: AtomicBool::new(true),
             registered: AtomicBool::new(false),
             hw_pmu_state: AtomicU64::new(0),
+            acct_lock: spin::Mutex::new(()),
             pmu_ctl_lock: spin::Mutex::new(()),
             sample_cfg_seq: AtomicU64::new(0),
             base_ns: AtomicU64::new(0),
