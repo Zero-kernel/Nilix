@@ -1051,9 +1051,15 @@ impl SquashFs {
         Ok(fs)
     }
 
+    /// Maximum evictions permitted per `NoMem` recovery pass: bounded by the
+    /// full global registry capacity so every live mount's data + metadata
+    /// slots can be reclaimed without stopping prematurely.
+    const MAX_NOMEM_EVICTIONS: usize =
+        SQUASHFS_MAX_REGISTERED_MOUNTS * (SQUASHFS_DATA_CACHE_SLOTS + SQUASHFS_META_CACHE_SLOTS);
+
     /// Release one LRU cached block (local data -> local metadata -> cross-mount
-    /// SquashFS data cache) strictly outside cache locks to recover `HeapClass::Vfs`
-    /// headroom after a `NoMem` refusal.
+    /// SquashFS data/metadata cache) strictly outside cache locks to recover
+    /// `HeapClass::Vfs` headroom after a `NoMem` refusal.
     fn evict_one_for_nomem(&self) -> bool {
         let evicted = self.data_cache.lock().pop_lru();
         if let Some(buf) = evicted {
@@ -1066,6 +1072,55 @@ impl SquashFs {
             return true;
         }
         shrink_squashfs_caches(1) > 0
+    }
+
+    fn alloc_vfs_zeroed_with_reclaim(&self, len: usize) -> Result<AdmittedVec<u8>, FsError> {
+        let needed = mm::vec_charge_bytes::<u8>(len).map_err(|_| FsError::NoMem)?;
+        let vfs_cap = mm::heap_class_snapshot(HeapClass::Vfs).capacity_bytes;
+        if needed > vfs_cap {
+            return Err(FsError::NoMem);
+        }
+        for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
+            match AdmittedVec::try_zeroed(HeapClass::Vfs, len) {
+                Ok(v) => return Ok(v),
+                Err(_) => {
+                    if attempt < Self::MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
+                        continue;
+                    }
+                    return Err(FsError::NoMem);
+                }
+            }
+        }
+        Err(FsError::NoMem)
+    }
+
+    fn decompress_with_reclaim(
+        &self,
+        raw: &AdmittedVec<u8>,
+        max_out: usize,
+        exact_out_len: Option<usize>,
+    ) -> Result<AdmittedVec<u8>, FsError> {
+        if let Some(exact) = exact_out_len {
+            let raw_bytes = DataBlockCache::slot_admitted_bytes(raw);
+            let out_bytes = mm::vec_charge_bytes::<u8>(exact).map_err(|_| FsError::NoMem)?;
+            let vfs_cap = mm::heap_class_snapshot(HeapClass::Vfs).capacity_bytes;
+            if raw_bytes.saturating_add(out_bytes) > vfs_cap {
+                return Err(FsError::NoMem);
+            }
+        }
+        for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
+            match zlib_decompress(raw.as_slice(), max_out) {
+                Ok(out) => return Ok(out),
+                Err(FsError::NoMem) => {
+                    if attempt < Self::MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
+                        continue;
+                    }
+                    return Err(FsError::NoMem);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(FsError::NoMem)
     }
 
     fn read_disk(&self, offset: u64, dst: &mut [u8]) -> Result<(), FsError> {
@@ -1115,44 +1170,18 @@ impl SquashFs {
             return Err(FsError::Invalid);
         }
 
-        const MAX_NOMEM_EVICTIONS: usize = 128;
-        let mut decoded = None;
-        for attempt in 0..=MAX_NOMEM_EVICTIONS {
-            let mut raw = match AdmittedVec::try_zeroed(HeapClass::Vfs, disk_len) {
-                Ok(v) => v,
-                Err(_) => {
-                    if attempt < MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
-                        continue;
-                    }
-                    return Err(FsError::NoMem);
-                }
-            };
-            self.read_disk(payload_off, raw.as_mut_slice())?;
-
-            if uncompressed {
-                decoded = Some(raw);
-                break;
-            }
-            if self.sb.compression != SQUASHFS_COMP_GZIP {
-                return Err(FsError::NotSupported);
-            }
-            match zlib_decompress(raw.as_slice(), SQUASHFS_METADATA_SIZE) {
-                Ok(out) => {
-                    drop(raw);
-                    decoded = Some(out);
-                    break;
-                }
-                Err(FsError::NoMem) => {
-                    drop(raw);
-                    if attempt < MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
-                        continue;
-                    }
-                    return Err(FsError::NoMem);
-                }
-                Err(err) => return Err(err),
-            }
+        if !uncompressed && self.sb.compression != SQUASHFS_COMP_GZIP {
+            return Err(FsError::NotSupported);
         }
-        let decoded = decoded.ok_or(FsError::NoMem)?;
+        let mut raw = self.alloc_vfs_zeroed_with_reclaim(disk_len)?;
+        self.read_disk(payload_off, raw.as_mut_slice())?;
+        let decoded = if uncompressed {
+            raw
+        } else {
+            let out = self.decompress_with_reclaim(&raw, SQUASHFS_METADATA_SIZE, None)?;
+            drop(raw);
+            out
+        };
         let shared = Arc::try_new(decoded).map_err(|_| FsError::NoMem)?;
 
         // Insert shared reference into the bounded LRU cache, dropping any
@@ -1577,6 +1606,7 @@ impl SquashFs {
         phys_off: u64,
         size_word: u32,
         expected_max: usize,
+        exact_out_len: Option<usize>,
     ) -> Result<Arc<AdmittedVec<u8>>, FsError> {
         {
             let mut cache = self.data_cache.lock();
@@ -1600,44 +1630,19 @@ impl SquashFs {
         if disk_len == 0 || disk_len > max_disk {
             return Err(FsError::Invalid);
         }
-        const MAX_NOMEM_EVICTIONS: usize = 128;
-        let mut decoded = None;
-        for attempt in 0..=MAX_NOMEM_EVICTIONS {
-            let mut raw = match AdmittedVec::try_zeroed(HeapClass::Vfs, disk_len) {
-                Ok(v) => v,
-                Err(_) => {
-                    if attempt < MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
-                        continue;
-                    }
-                    return Err(FsError::NoMem);
-                }
-            };
-            self.read_disk(phys_off, raw.as_mut_slice())?;
-            if uncompressed {
-                decoded = Some(raw);
-                break;
-            }
-            if self.sb.compression != SQUASHFS_COMP_GZIP {
-                return Err(FsError::NotSupported);
-            }
-            match zlib_decompress(raw.as_slice(), expected_max) {
-                Ok(out) => {
-                    // Release compressed input before retaining/caching output.
-                    drop(raw);
-                    decoded = Some(out);
-                    break;
-                }
-                Err(FsError::NoMem) => {
-                    drop(raw);
-                    if attempt < MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
-                        continue;
-                    }
-                    return Err(FsError::NoMem);
-                }
-                Err(err) => return Err(err),
-            }
+        if !uncompressed && self.sb.compression != SQUASHFS_COMP_GZIP {
+            return Err(FsError::NotSupported);
         }
-        let decoded = decoded.ok_or(FsError::NoMem)?;
+        let mut raw = self.alloc_vfs_zeroed_with_reclaim(disk_len)?;
+        self.read_disk(phys_off, raw.as_mut_slice())?;
+        let decoded = if uncompressed {
+            raw
+        } else {
+            let out = self.decompress_with_reclaim(&raw, expected_max, exact_out_len)?;
+            // Release compressed input before retaining/caching output.
+            drop(raw);
+            out
+        };
         let shared = Arc::try_new(decoded).map_err(|_| FsError::NoMem)?;
 
         // Only cache decompressed blocks whose exact admitted charge fits within
@@ -1726,7 +1731,7 @@ impl SquashFs {
         let (_, blk) = self.load_meta_block(meta_disk_off)?;
         let start = read_u64_le(blk.as_slice(), in_blk_off)?;
         let size_word = read_u32_le(blk.as_slice(), in_blk_off + 8)?;
-        self.read_data_block(start, size_word, self.sb.block_size as usize)
+        self.read_data_block(start, size_word, self.sb.block_size as usize, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1807,8 +1812,12 @@ impl SquashFs {
                                 // Sparse zero block.
                                 dst[total_copied..total_copied + want].fill(0);
                             } else {
-                                let blk_data =
-                                    self.read_data_block(cur_phys, size_word, blk_valid)?;
+                                let blk_data = self.read_data_block(
+                                    cur_phys,
+                                    size_word,
+                                    blk_valid,
+                                    Some(blk_valid),
+                                )?;
                                 if in_blk.checked_add(want).is_none_or(|e| e > blk_data.len()) {
                                     return Err(FsError::Invalid);
                                 }
