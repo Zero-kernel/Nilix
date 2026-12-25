@@ -44,6 +44,9 @@ static TRACE_PID_PROVIDER: AtomicUsize = AtomicUsize::new(0);
 /// guaranteeing non-zero non-decreasing nanosecond timestamps even when a clock
 /// provider is registered later or transiently returns `0`.
 static LAST_TRACE_TS: AtomicU64 = AtomicU64::new(0);
+/// Serializes `(ticket, timestamp_ns)` assignment inside `push_entry` with
+/// bounded IRQ-safe `try_lock` so ticket order and timestamp order never invert.
+static TRACE_TICKET_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 #[cfg(test)]
 pub(crate) static TRACE_RING_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
@@ -60,31 +63,41 @@ pub fn register_pid_provider(provider: fn() -> u64) {
     TRACE_PID_PROVIDER.store(provider as usize, Ordering::Release);
 }
 
-/// Return a non-zero monotonic timestamp (nanoseconds) for trace records.
 #[inline]
-pub fn current_trace_timestamp_ns() -> u64 {
+fn raw_provider_timestamp_ns() -> u64 {
     let raw = TRACE_CLOCK_PROVIDER.load(Ordering::Acquire);
     if raw != 0 {
         // SAFETY: Pointer was stored by `register_clock_provider(fn() -> u64)`.
         let provider: fn() -> u64 = unsafe { core::mem::transmute(raw) };
-        let ts = provider();
-        if ts != 0 {
-            let mut result = ts;
-            let _ = LAST_TRACE_TS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let next = ts.max(cur).max(1);
-                result = next;
-                Some(next)
-            });
-            return result;
-        }
+        return provider();
     }
-    let mut next_ts = 1u64;
+    0
+}
+
+#[inline]
+fn clamp_monotonic_trace_ts(candidate: u64) -> u64 {
+    let sample = if candidate != 0 {
+        candidate
+    } else {
+        raw_provider_timestamp_ns()
+    };
+    let mut out = 1u64;
     let _ = LAST_TRACE_TS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-        let next = cur.saturating_add(1).max(1);
-        next_ts = next;
+        let next = if sample != 0 {
+            sample.max(cur).max(1)
+        } else {
+            cur.saturating_add(1).max(1)
+        };
+        out = next;
         Some(next)
     });
-    next_ts
+    out
+}
+
+/// Return a non-zero monotonic timestamp (nanoseconds) for trace records.
+#[inline]
+pub fn current_trace_timestamp_ns() -> u64 {
+    clamp_monotonic_trace_ts(0)
 }
 
 /// Return the current task PID if a PID provider is registered, or `0` otherwise.
@@ -439,8 +452,26 @@ pub fn clear_trace_ring() {
 }
 
 fn push_entry(mut entry: TraceRingEntry) {
-    let ticket = TRACE_WRITE_TICKET.fetch_add(1, Ordering::AcqRel);
+    // Assign `(ticket, timestamp_ns)` atomically under masked local IRQs with
+    // bounded `try_lock` so ticket order always agrees with monotonic timestamp
+    // order, even when coarse-grained or concurrent writers race.
+    let ticket_and_ts = without_local_irqs(|| {
+        for _ in 0..MAX_SLOT_WRITE_RETRIES {
+            if let Some(_guard) = TRACE_TICKET_LOCK.try_lock() {
+                let ts = clamp_monotonic_trace_ts(entry.timestamp_ns);
+                let ticket = TRACE_WRITE_TICKET.fetch_add(1, Ordering::AcqRel);
+                return Some((ticket, ts));
+            }
+            core::hint::spin_loop();
+        }
+        None
+    });
+    let Some((ticket, ts)) = ticket_and_ts else {
+        increment_counter(TraceCounter::TracepointsDropped, 1);
+        return;
+    };
     entry.ticket = ticket;
+    entry.timestamp_ns = ts;
     let slot_idx = (ticket as usize) & TRACE_RING_MASK;
     if !TRACE_RING.slots[slot_idx].write(entry) {
         increment_counter(TraceCounter::TracepointsDropped, 1);
@@ -461,11 +492,7 @@ pub fn record_tracepoint_with_pid(name: &str, pid: u64, record: &TraceRecord) {
         return;
     }
     let mut entry = TraceRingEntry::empty();
-    entry.timestamp_ns = if record.timestamp != 0 {
-        record.timestamp
-    } else {
-        current_trace_timestamp_ns()
-    };
+    entry.timestamp_ns = record.timestamp;
     entry.cpu = record.cpu as u32;
     entry.pid = pid;
     entry.category = record.category;

@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::counters::{increment_counter, TraceCounter};
-use crate::ring::{current_trace_timestamp_ns, is_tracing_on, record_tracepoint_with_pid};
+use crate::ring::{is_tracing_on, record_tracepoint_with_pid};
 use crate::{TraceCategory, TraceId, TraceRecord};
 
 /// Maximum concurrently registered kprobes/kretprobes.
@@ -422,7 +422,7 @@ fn dispatch_kprobe_slow(
                     id: TraceId::new(0x2100),
                     category: TraceCategory::Custom,
                     name: "kprobe",
-                    timestamp: current_trace_timestamp_ns(),
+                    timestamp: 0,
                     cpu: cpu_local::current_cpu_id(),
                     args: [pid, entry.offset, arg0, arg1, entry.hits, 0],
                     arg_count: 5,
@@ -647,7 +647,7 @@ fn dispatch_uprobe_slow(
                     id: TraceId::new(0x2101),
                     category: TraceCategory::Custom,
                     name: "uprobe",
-                    timestamp: current_trace_timestamp_ns(),
+                    timestamp: 0,
                     cpu: cpu_local::current_cpu_id(),
                     args: [pid, offset, ip, entry.hits, 0, 0],
                     arg_count: 4,

@@ -394,9 +394,9 @@ impl TraceFsFileInode {
                 out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
             }
             TraceFileKind::AvailableTracers => {
-                // Report only wired, working tracers (exclude unwired function/function_graph).
-                out.try_push_str("nop kprobe uprobe\n")
-                    .map_err(|_| FsError::NoMem)?;
+                // Report only wired tracer plugins; kprobe/uprobe are event
+                // sources configured via `kprobe_events`/`uprobe_events`.
+                out.try_push_str("nop\n").map_err(|_| FsError::NoMem)?;
             }
             TraceFileKind::AvailableEvents => {
                 let tps = trace::tracepoints().map_err(|e| match e {
@@ -789,15 +789,14 @@ impl Inode for TraceFsFileInode {
                 let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
                 let kind = trace::ring::TracerKind::from_name(text).ok_or(FsError::Invalid)?;
                 match kind {
-                    trace::ring::TracerKind::Nop
-                    | trace::ring::TracerKind::Kprobe
-                    | trace::ring::TracerKind::Uprobe => {
+                    trace::ring::TracerKind::Nop => {
                         trace::ring::set_current_tracer(kind);
                         Ok(data.len())
                     }
-                    trace::ring::TracerKind::Function | trace::ring::TracerKind::FunctionGraph => {
-                        Err(FsError::NotSupported)
-                    }
+                    trace::ring::TracerKind::Function
+                    | trace::ring::TracerKind::FunctionGraph
+                    | trace::ring::TracerKind::Kprobe
+                    | trace::ring::TracerKind::Uprobe => Err(FsError::NotSupported),
                 }
             }
             TraceFileKind::SetEvent => {
@@ -1914,7 +1913,7 @@ mod tests {
         assert_eq!(read_str(&bsz).trim().parse::<u64>().unwrap(), expected_kb);
         assert_eq!(read_str(&btot).trim().parse::<u64>().unwrap(), expected_kb);
         assert_eq!(btot.write_at(0, b"128\n"), Err(FsError::PermDenied));
-        assert_eq!(read_str(&avail_tracers), "nop kprobe uprobe\n");
+        assert_eq!(read_str(&avail_tracers), "nop\n");
 
         // 2. `events/` -> `sched/` -> `sched_test_m6/` -> `{id, enable, format}`
         let events_dir = fs.lookup(&root, "events").expect("events dir");
