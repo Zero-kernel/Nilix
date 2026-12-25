@@ -3528,6 +3528,8 @@ pub(super) fn socket_error_to_syscall(err: net::SocketError) -> SyscallError {
         net::SocketError::NotBound => SyscallError::EDESTADDRREQ,
         net::SocketError::Closed | net::SocketError::NotFound => SyscallError::EBADF,
         net::SocketError::Timeout | net::SocketError::ConnectionTimedOut => SyscallError::ETIMEDOUT,
+        net::SocketError::ConnectionRefused => SyscallError::ECONNREFUSED,
+        net::SocketError::ConnectionReset => SyscallError::ECONNRESET,
         net::SocketError::MessageTooLarge => SyscallError::EMSGSIZE,
         net::SocketError::NoProcess => SyscallError::ESRCH,
         net::SocketError::AlreadyConnected => SyscallError::EISCONN,

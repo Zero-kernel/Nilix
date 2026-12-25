@@ -151,6 +151,30 @@ const LRU_STATE_UNEVICTABLE: u8 = 5;
 /// trimming activates (keeps small unit-test caches deterministic).
 const PROACTIVE_TRIM_MIN_MAX_PAGES: u64 = 2048;
 
+/// Tracking storage bucket recorded alongside `PageCacheEntry::owner_cgroup_id`
+/// in `owner_track_kind: AtomicU8` (preserving the full 64-bit cgroup ID without
+/// truncation while fitting inside existing struct padding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum OwnerTrackKind {
+    InlineOrNone = 0,
+    OverflowVec = 1,
+    UntrackedExact = 2,
+    UntrackedBloom = 3,
+}
+
+impl OwnerTrackKind {
+    #[inline]
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::OverflowVec,
+            2 => Self::UntrackedExact,
+            3 => Self::UntrackedBloom,
+            _ => Self::InlineOrNone,
+        }
+    }
+}
+
 /// A cached page entry
 ///
 /// Contains a physical page frame along with metadata for cache management.
@@ -193,9 +217,14 @@ pub struct PageCacheEntry {
     /// Lock-free mirror of 2-list LRU membership/reference bit (`LRU_STATE_*`).
     lru_state: AtomicU8,
 
-    /// Cgroup that currently owns this cache page's memory charge. Starts as
-    /// the allocating cgroup and may be reparented to an ancestor when a dying
-    /// empty child cgroup is deleted.
+    /// Storage bucket ([`OwnerTrackKind`]) tracking this entry in `OwnerLruTracker`.
+    /// Mutated only under `bucket.map.write()` (initial insert) or
+    /// `reparent_lock` + `bucket.map.read()` (`reparent_cgroup`).
+    owner_track_kind: AtomicU8,
+
+    /// Full 64-bit cgroup ID that currently owns this cache page's memory charge.
+    /// Starts as the allocating cgroup and may be reparented to an ancestor when
+    /// a dying empty child cgroup is deleted.
     owner_cgroup_id: AtomicU64,
 
     /// Exact amount paired with `uncharge_cgroup` in `Drop`.
@@ -235,6 +264,7 @@ impl PageCacheEntry {
             io_lock: Mutex::new(()),
             lru_index: AtomicU64::new(u64::MAX),
             lru_state: AtomicU8::new(LRU_STATE_NONE),
+            owner_track_kind: AtomicU8::new(OwnerTrackKind::InlineOrNone as u8),
             owner_cgroup_id: AtomicU64::new(owner_cgroup_id),
             cgroup_charge_bytes,
             uncharge_cgroup,
@@ -262,6 +292,7 @@ impl PageCacheEntry {
             io_lock: Mutex::new(()),
             lru_index: AtomicU64::new(u64::MAX),
             lru_state: AtomicU8::new(LRU_STATE_NONE),
+            owner_track_kind: AtomicU8::new(OwnerTrackKind::InlineOrNone as u8),
             owner_cgroup_id: AtomicU64::new(owner_cgroup_id),
             cgroup_charge_bytes,
             uncharge_cgroup,
@@ -279,6 +310,19 @@ impl PageCacheEntry {
     #[inline]
     pub fn owner_cgroup_id(&self) -> u64 {
         self.owner_cgroup_id.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn owner_and_track(&self) -> (u64, OwnerTrackKind) {
+        let owner = self.owner_cgroup_id.load(Ordering::Acquire);
+        let kind = OwnerTrackKind::from_u8(self.owner_track_kind.load(Ordering::Acquire));
+        (owner, kind)
+    }
+
+    #[inline]
+    fn set_owner_track_kind(&self, owner_id: u64, kind: OwnerTrackKind) {
+        self.owner_track_kind.store(kind as u8, Ordering::Release);
+        self.owner_cgroup_id.store(owner_id, Ordering::Release);
     }
 
     /// Get the physical frame number
@@ -474,10 +518,7 @@ impl Drop for PageCacheEntry {
         // Charge lifetime follows the object, not just map
         // residency. A reader may retain an Arc after eviction; uncharging at
         // map removal would let that detached physical page bypass memory.max.
-        (self.uncharge_cgroup)(
-            self.owner_cgroup_id.load(Ordering::Acquire),
-            self.cgroup_charge_bytes,
-        );
+        (self.uncharge_cgroup)(self.owner_cgroup_id(), self.cgroup_charge_bytes);
     }
 }
 
@@ -677,6 +718,10 @@ struct LruEntry {
     /// Original list (`true` = Active, `false` = Inactive) when quarantined on
     /// `Unevictable`, preserving exact `/proc/vmstat` file residency totals.
     unevictable_from_active: bool,
+    /// Per-slot generation bumped on every list relink and slot recycle (fits
+    /// inside existing struct padding so `size_of::<LruEntry>()` stays 32 B)
+    /// so saved owner LRU cursors detect slot reuse and head rotation.
+    slot_gen: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<LruEntry>() == 32);
@@ -965,8 +1010,15 @@ impl LruList {
     }
 
     #[inline]
+    fn bump_slot_gen(&mut self, idx_usize: usize) {
+        let next = self.entries[idx_usize].slot_gen.wrapping_add(1);
+        self.entries[idx_usize].slot_gen = if next == u32::MAX { 0 } else { next };
+    }
+
+    #[inline]
     fn link_front(&mut self, idx: u64, to_active: bool) {
         let idx_usize = idx as usize;
+        self.bump_slot_gen(idx_usize);
         let (head, tail, count, kind) = if to_active {
             (
                 &mut self.active_head,
@@ -999,6 +1051,7 @@ impl LruList {
     #[inline]
     fn link_back(&mut self, idx: u64, to_active: bool) {
         let idx_usize = idx as usize;
+        self.bump_slot_gen(idx_usize);
         let (head, tail, count, kind) = if to_active {
             (
                 &mut self.active_head,
@@ -1031,6 +1084,7 @@ impl LruList {
     #[inline]
     fn link_unevictable_front(&mut self, idx: u64, from_active: bool) {
         let idx_usize = idx as usize;
+        self.bump_slot_gen(idx_usize);
         let old_head = self.unevictable_head;
         self.entries[idx_usize].prev = u64::MAX;
         self.entries[idx_usize].next = old_head;
@@ -1053,6 +1107,7 @@ impl LruList {
     #[inline]
     fn link_unevictable_back(&mut self, idx: u64, from_active: bool) {
         let idx_usize = idx as usize;
+        self.bump_slot_gen(idx_usize);
         let old_tail = self.unevictable_tail;
         self.entries[idx_usize].prev = old_tail;
         self.entries[idx_usize].next = u64::MAX;
@@ -1225,6 +1280,7 @@ impl LruList {
                     list: LruListKind::Inactive,
                     referenced: false,
                     unevictable_from_active: false,
+                    slot_gen: 0,
                 },
                 self.max_entries,
             )?
@@ -1460,6 +1516,7 @@ impl LruList {
         let idx_usize = idx as usize;
         assert!(idx_usize < self.entries.len());
         assert!(self.entries[idx_usize].entry.is_none());
+        self.bump_slot_gen(idx_usize);
         self.entries[idx_usize].prev = u64::MAX;
         self.entries[idx_usize].next = self.free_head;
         self.entries[idx_usize].list = LruListKind::Inactive;
@@ -1630,6 +1687,108 @@ impl LruList {
         }
     }
 
+    /// Owner-filtered candidate selector for quarantined `Unevictable` entries:
+    /// walks from `cursor` (or `unevictable_tail` when `None`) toward
+    /// `unevictable_head` via `prev` WITHOUT rotating foreign or still-pinned
+    /// entries, so concurrent owner scans never interfere with each other's
+    /// progress or skip newly unpinned pages.
+    ///
+    /// Unpinned owner pages that are still dirty/writeback are rescued back to
+    /// normal LRU circulation; the first clean unpinned owner page is detached.
+    /// Returns `(detached_candidate, extra_scanned, reached_end)`.
+    fn detach_owner_unevictable_reclaim_candidate(
+        &mut self,
+        owner_cgroup_ids: &[u64],
+        scan_budget: usize,
+        cursor: &mut Option<u64>,
+    ) -> (Option<(u64, Arc<PageCacheEntry>, bool)>, usize, bool) {
+        let mut scanned = 0usize;
+        let mut cur = match *cursor {
+            Some(u64::MAX) => return (None, 0, true),
+            Some(c) => self
+                .decode_owner_cursor(c, LruListKind::Unevictable)
+                .unwrap_or(self.unevictable_tail),
+            None => self.unevictable_tail,
+        };
+        while cur != u64::MAX && scanned < scan_budget {
+            let idx_usize = cur as usize;
+            let prev_idx = self.entries[idx_usize].prev;
+            let still_pinned = self.entries[idx_usize]
+                .entry
+                .as_ref()
+                .is_some_and(PageCacheEntry::is_pinned_in_lru);
+            if still_pinned {
+                scanned += 1;
+                cur = prev_idx;
+                continue;
+            }
+            let owner_matches = self.entries[idx_usize]
+                .entry
+                .as_ref()
+                .is_some_and(|p| owner_cgroup_ids.contains(&p.owner_cgroup_id()));
+            if !owner_matches {
+                scanned += 1;
+                cur = prev_idx;
+                continue;
+            }
+            let from_active = self.entries[idx_usize].unevictable_from_active;
+            let unreclaimable = self.entries[idx_usize]
+                .entry
+                .as_ref()
+                .is_some_and(PageCacheEntry::is_definitely_unreclaimable_in_lru);
+            if unreclaimable {
+                scanned += 1;
+                self.unlink_node(cur);
+                self.entries[idx_usize].referenced = false;
+                self.link_front(cur, from_active);
+                self.sync_entry_lru_state(idx_usize);
+                cur = prev_idx;
+                continue;
+            }
+            *cursor = Some(self.pack_owner_cursor(prev_idx));
+            return (
+                self.detach_with_origin(cur)
+                    .map(|(page, _)| (cur, page, false)),
+                scanned,
+                false,
+            );
+        }
+        *cursor = Some(self.pack_owner_cursor(cur));
+        (None, scanned, cur == u64::MAX)
+    }
+
+    #[inline]
+    fn pack_owner_cursor(&self, idx: u64) -> u64 {
+        if idx == u64::MAX {
+            return u64::MAX;
+        }
+        let gen = self.entries[idx as usize].slot_gen as u64;
+        (gen << 32) | (idx & 0xFFFF_FFFF)
+    }
+
+    #[inline]
+    fn decode_owner_cursor(&self, packed: u64, expected_list: LruListKind) -> Option<u64> {
+        if packed == u64::MAX {
+            return None;
+        }
+        let idx = packed & 0xFFFF_FFFF;
+        let expected_gen = (packed >> 32) as u32;
+        if (idx as usize) < self.entries.len()
+            && self.entries[idx as usize].entry.is_some()
+            && self.entries[idx as usize].list == expected_list
+            && self.entries[idx as usize].slot_gen == expected_gen
+        {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn is_cursor_valid(&self, packed: u64, expected_list: LruListKind) -> bool {
+        self.decode_owner_cursor(packed, expected_list).is_some()
+    }
+
     /// Owner-filtered candidate selector for cgroup-scoped reclaim (`shrink_owner*` /
     /// `shrink_subtree`): walks `Inactive` or `Active` from `cursor` (or tail when `None`)
     /// toward head without unlinking, demoting, or clearing `referenced` on entries
@@ -1651,22 +1810,17 @@ impl LruList {
         } else {
             LruListKind::Inactive
         };
+        let fallback_tail = if from_active {
+            self.active_tail
+        } else {
+            self.inactive_tail
+        };
         let mut cur = match *cursor {
             Some(u64::MAX) => return (None, 0, true, false),
-            Some(c)
-                if (c as usize) < self.entries.len()
-                    && self.entries[c as usize].entry.is_some()
-                    && self.entries[c as usize].list == expected_list =>
-            {
-                c
-            }
-            _ => {
-                if from_active {
-                    self.active_tail
-                } else {
-                    self.inactive_tail
-                }
-            }
+            Some(c) => self
+                .decode_owner_cursor(c, expected_list)
+                .unwrap_or(fallback_tail),
+            None => fallback_tail,
         };
         while cur != u64::MAX && scanned < scan_budget {
             let prev_idx = self.entries[cur as usize].prev;
@@ -1703,7 +1857,7 @@ impl LruList {
                 cur = prev_idx;
                 continue;
             }
-            *cursor = Some(prev_idx);
+            *cursor = Some(self.pack_owner_cursor(prev_idx));
             return (
                 self.detach_with_origin(cur)
                     .map(|(page, was_active)| (cur, page, was_active)),
@@ -1712,7 +1866,7 @@ impl LruList {
                 cleared_ref,
             );
         }
-        *cursor = Some(cur);
+        *cursor = Some(self.pack_owner_cursor(cur));
         (None, scanned, cur == u64::MAX, cleared_ref)
     }
 
@@ -2409,6 +2563,1107 @@ impl DetachedPageIndex {
 // Global Page Cache
 // ============================================================================
 
+/// Fixed per-call scan budget for `shrink_owner` so a cgroup at `memory.max`
+/// never walks `3 * global_resident` foreign pages on a single cache miss
+/// (`#455 mm-alloc-cache-6`).
+const OWNER_SHRINK_SCAN_BUDGET: usize = 1024;
+
+/// Per-page metadata allowance reserved for `OwnerLruTracker` overflow entries
+/// inside [`PAGE_CACHE_METADATA_BYTES_PER_PAGE`], keeping the overflow table
+/// strictly within the cache's declared `PageCacheMeta` budget.
+const OWNER_LRU_OVERFLOW_BYTES_PER_PAGE: usize = 16;
+
+/// Number of direct-indexed lock-free cgroup owner slots (`cgroup_id < 64`).
+/// Higher cgroup IDs spill into the budget-bounded overflow table.
+const OWNER_LRU_INLINE_SLOTS: usize = 64;
+
+const OWNER_CURSOR_NONE_U64: u64 = u64::MAX;
+const OWNER_REM_NONE_U32: u32 = u32::MAX;
+const OWNER_FLAG_IN_ACTIVE: u8 = 1 << 0;
+const OWNER_FLAG_ACTIVE_CLEARED_REF: u8 = 1 << 1;
+const OWNER_FLAG_ACTIVE_SECOND_PASS: u8 = 1 << 2;
+const OWNER_FLAG_IN_UNEVICTABLE: u8 = 1 << 3;
+const OWNER_FLAG_FULL_SWEEP_NO_PROGRESS: u8 = 1 << 4;
+
+/// Compact persistent per-owner LRU scan state (16 bytes).
+///
+/// Only one scan phase (`Inactive`, `Active`, or `Unevictable`) is ever active
+/// at a time, so a single `(cursor_raw, rem_raw, flags)` tuple tracks all three
+/// phases with sentinel values instead of wide `Option<u64/usize>` tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnerLruCursors {
+    cursor_raw: u64,
+    rem_raw: u32,
+    flags: u8,
+}
+
+impl OwnerLruCursors {
+    const fn reset() -> Self {
+        Self {
+            cursor_raw: OWNER_CURSOR_NONE_U64,
+            rem_raw: OWNER_REM_NONE_U32,
+            flags: OWNER_FLAG_FULL_SWEEP_NO_PROGRESS,
+        }
+    }
+
+    #[inline]
+    fn from_state(
+        cursor: Option<u64>,
+        rem: Option<usize>,
+        in_active_phase: bool,
+        active_cleared_ref: bool,
+        active_second_pass: bool,
+        in_unevictable_phase: bool,
+        full_sweep_without_progress: bool,
+    ) -> Self {
+        let mut flags = 0u8;
+        if in_active_phase {
+            flags |= OWNER_FLAG_IN_ACTIVE;
+        }
+        if active_cleared_ref {
+            flags |= OWNER_FLAG_ACTIVE_CLEARED_REF;
+        }
+        if active_second_pass {
+            flags |= OWNER_FLAG_ACTIVE_SECOND_PASS;
+        }
+        if in_unevictable_phase {
+            flags |= OWNER_FLAG_IN_UNEVICTABLE;
+        }
+        if full_sweep_without_progress {
+            flags |= OWNER_FLAG_FULL_SWEEP_NO_PROGRESS;
+        }
+        Self {
+            cursor_raw: cursor.unwrap_or(OWNER_CURSOR_NONE_U64),
+            rem_raw: rem
+                .map(|r| r.min((OWNER_REM_NONE_U32 - 1) as usize) as u32)
+                .unwrap_or(OWNER_REM_NONE_U32),
+            flags,
+        }
+    }
+
+    #[inline]
+    fn cursor(self) -> Option<u64> {
+        (self.cursor_raw != OWNER_CURSOR_NONE_U64).then_some(self.cursor_raw)
+    }
+
+    #[inline]
+    fn rem(self) -> Option<usize> {
+        (self.rem_raw != OWNER_REM_NONE_U32).then_some(self.rem_raw as usize)
+    }
+
+    #[inline]
+    fn in_active_phase(self) -> bool {
+        (self.flags & OWNER_FLAG_IN_ACTIVE) != 0
+    }
+
+    #[inline]
+    fn active_cleared_ref(self) -> bool {
+        (self.flags & OWNER_FLAG_ACTIVE_CLEARED_REF) != 0
+    }
+
+    #[inline]
+    fn active_second_pass(self) -> bool {
+        (self.flags & OWNER_FLAG_ACTIVE_SECOND_PASS) != 0
+    }
+
+    #[inline]
+    fn in_unevictable_phase(self) -> bool {
+        (self.flags & OWNER_FLAG_IN_UNEVICTABLE) != 0
+    }
+
+    #[inline]
+    fn full_sweep_without_progress(self) -> bool {
+        (self.flags & OWNER_FLAG_FULL_SWEEP_NO_PROGRESS) != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OwnerLruCursorEntry {
+    cursors: OwnerLruCursors,
+    /// Monotonic version bumped on EVERY cursor commit and EVERY last-page
+    /// reset so neither a delayed concurrent scanner nor an eviction of the
+    /// owner's last page can overwrite newer cursor state.
+    cursor_gen: u64,
+}
+
+impl OwnerLruCursorEntry {
+    const fn new(cursor_gen: u64) -> Self {
+        Self {
+            cursors: OwnerLruCursors::reset(),
+            cursor_gen,
+        }
+    }
+}
+
+struct OwnerLruSlot {
+    resident_pages: AtomicUsize,
+    cursor: Mutex<OwnerLruCursorEntry>,
+}
+
+impl OwnerLruSlot {
+    const fn new() -> Self {
+        Self {
+            resident_pages: AtomicUsize::new(0),
+            cursor: Mutex::new(OwnerLruCursorEntry::new(0)),
+        }
+    }
+}
+
+const OWNER_LRU_EXACT_SPILL_SLOTS: usize = 64;
+const OWNER_LRU_BLOOM_WORDS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct OwnerLruOverflowEntry {
+    resident_pages: usize,
+    cursor: OwnerLruCursorEntry,
+}
+
+impl OwnerLruOverflowEntry {
+    const fn empty() -> Self {
+        Self {
+            resident_pages: 0,
+            cursor: OwnerLruCursorEntry::new(0),
+        }
+    }
+}
+
+struct OwnerLruOverflowState {
+    entries: Vec<(u64, OwnerLruOverflowEntry)>,
+    /// Static zero-allocation exact spill table for up to
+    /// [`OWNER_LRU_EXACT_SPILL_SLOTS`] overflow owners when `entries` hits its
+    /// per-page heap budget or host OOM, preserving exact zero-resident
+    /// short-circuiting and per-owner bounded cursors with zero Bloom collisions.
+    untracked_exact: [(u64, OwnerLruOverflowEntry); OWNER_LRU_EXACT_SPILL_SLOTS],
+    untracked_exact_slots_used: usize,
+    next_cursor_gen: u64,
+}
+
+impl OwnerLruOverflowState {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            untracked_exact: [(0, OwnerLruOverflowEntry::empty()); OWNER_LRU_EXACT_SPILL_SLOTS],
+            untracked_exact_slots_used: 0,
+            next_cursor_gen: 1,
+        }
+    }
+
+    #[inline]
+    fn alloc_cursor_gen(&mut self) -> u64 {
+        let gen = self.next_cursor_gen;
+        self.next_cursor_gen = self.next_cursor_gen.wrapping_add(1).max(1);
+        gen
+    }
+
+    #[inline]
+    fn find_exact_spill(&self, owner: u64) -> Option<usize> {
+        if self.untracked_exact_slots_used == 0 {
+            return None;
+        }
+        self.untracked_exact
+            .iter()
+            .position(|(k, e)| *k == owner && e.resident_pages > 0)
+    }
+
+    #[inline]
+    fn find_free_exact_spill(&self) -> Option<usize> {
+        if self.untracked_exact_slots_used >= OWNER_LRU_EXACT_SPILL_SLOTS {
+            return None;
+        }
+        self.untracked_exact
+            .iter()
+            .position(|(_, e)| e.resident_pages == 0)
+    }
+}
+
+/// Per-owner resident page counters and persistent LRU scan cursors
+/// (`#455 mm-alloc-cache-6`).
+///
+/// Lock order: strictly leaf locks below `PageCacheIndex` buckets and `LruList`.
+/// Neither `inline[i].cursor` nor `overflow` is EVER held across heap
+/// allocation or deallocation, preventing recursive reclaim deadlocks during
+/// slab refill / cgroup reparenting.
+struct OwnerLruTracker {
+    inline: [OwnerLruSlot; OWNER_LRU_INLINE_SLOTS],
+    overflow: Mutex<OwnerLruOverflowState>,
+    /// Hard cap on total simultaneously live overflow Vec capacity (active
+    /// backing Vec + any in-flight growth / pending drop Vecs) so peak heap
+    /// usage never exceeds `max_pages * OWNER_LRU_OVERFLOW_BYTES_PER_PAGE`.
+    max_total_overflow_entries: usize,
+    /// Per-Vec capacity ceiling (`max_total_overflow_entries / 2`) so growing
+    /// an existing table up to the ceiling still fits old + new allocations
+    /// simultaneously within `max_total_overflow_entries`.
+    max_single_overflow_entries: usize,
+    /// Atomic sum of capacities across `overflow.entries` and all in-flight
+    /// growth / pending-drop Vecs.
+    overflow_live_capacity: AtomicUsize,
+    /// Combined atomic count of resident pages across BOTH `overflow.entries`
+    /// and `overflow.untracked_exact` (updated under `overflow.lock()`), so the
+    /// lock-free single-owner zero-resident fast path can never observe a torn
+    /// `(vec == 0, spill == 0)` snapshot across concurrent vec/spill transitions.
+    overflow_exact_total: AtomicUsize,
+    /// Number of currently resident overflow-owned pages that spilled beyond
+    /// BOTH `overflow.entries` AND all 64 static `untracked_exact` slots.
+    /// Zero in all normal and budget-exhaustion workloads up to 64 spilled
+    /// owners; while `> 0`, owners matching all 4 probes of
+    /// `untracked_owner_bloom` use bounded fallback reclaim.
+    overflow_untracked_bloom_pages: AtomicUsize,
+    /// 1024-bit 4-probe lock-free bloom filter recording overflow owner IDs
+    /// that spilled beyond `untracked_exact` (mutated strictly under
+    /// `overflow` lock so clearing on `overflow_untracked_bloom_pages == 0`
+    /// never races a new fallback).
+    untracked_owner_bloom: [AtomicU64; OWNER_LRU_BLOOM_WORDS],
+    /// Active insert/reparent count + monotonic completion epoch so
+    /// multi-cgroup zero-resident short-circuits (`shrink_subtree*`) can never
+    /// observe a transient all-zero snapshot across either a concurrent
+    /// reparent OR a concurrent `insert(B)` + `remove(A)` interleaving.
+    mutation_active: AtomicUsize,
+    mutation_epoch: AtomicU64,
+    /// Seqlock counter (odd while `transfer_owner_no_alloc` atomically updates
+    /// destination count, page ownership, and source count during reparenting;
+    /// even otherwise) so `resident_pages()` readers never observe a double-
+    /// counted intermediate state where both `from` and `to` count the same page.
+    transfer_seq: AtomicU64,
+}
+
+struct OwnerMutationGuard<'a>(&'a OwnerLruTracker);
+
+impl Drop for OwnerMutationGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.end_mutation();
+    }
+}
+
+impl OwnerLruTracker {
+    fn new(max_pages: u64) -> Self {
+        let entry_bytes = core::mem::size_of::<(u64, OwnerLruOverflowEntry)>().max(1);
+        let budget_bytes = (max_pages as usize).saturating_mul(OWNER_LRU_OVERFLOW_BYTES_PER_PAGE);
+        let max_total_overflow_entries = budget_bytes / entry_bytes;
+        let max_single_overflow_entries = max_total_overflow_entries / 2;
+        Self {
+            inline: [const { OwnerLruSlot::new() }; OWNER_LRU_INLINE_SLOTS],
+            overflow: Mutex::new(OwnerLruOverflowState::new()),
+            max_total_overflow_entries,
+            max_single_overflow_entries,
+            overflow_live_capacity: AtomicUsize::new(0),
+            overflow_exact_total: AtomicUsize::new(0),
+            overflow_untracked_bloom_pages: AtomicUsize::new(0),
+            untracked_owner_bloom: [const { AtomicU64::new(0) }; OWNER_LRU_BLOOM_WORDS],
+            mutation_active: AtomicUsize::new(0),
+            mutation_epoch: AtomicU64::new(0),
+            transfer_seq: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn try_reserve_overflow_cap(&self, delta: usize) -> bool {
+        self.overflow_live_capacity
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next = cur.checked_add(delta)?;
+                (next <= self.max_total_overflow_entries).then_some(next)
+            })
+            .is_ok()
+    }
+
+    #[inline]
+    fn bloom_probes(owner: u64) -> [(usize, u64); 4] {
+        let mut h1 = owner.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h1 = (h1 ^ (h1 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h1 ^= h1 >> 27;
+        let mut h2 = owner
+            .wrapping_add(0xD1B5_4A32_D192_ED03)
+            .wrapping_mul(0x94D0_49BB_1331_11EB);
+        h2 = (h2 ^ (h2 >> 31)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h2 ^= h2 >> 29;
+        let p = |v: u64| -> (usize, u64) {
+            let idx = (v as usize) & (OWNER_LRU_BLOOM_WORDS * 64 - 1);
+            (idx >> 6, 1u64 << (idx & 63))
+        };
+        [p(h1), p(h1 >> 16), p(h2), p(h2 >> 16)]
+    }
+
+    #[inline]
+    fn bloom_may_contain(&self, owner: u64) -> bool {
+        if self.overflow_untracked_bloom_pages.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        Self::bloom_probes(owner)
+            .into_iter()
+            .all(|(w, b)| (self.untracked_owner_bloom[w].load(Ordering::Acquire) & b) != 0)
+    }
+
+    #[inline]
+    fn record_spilled_overflow_owner(&self, owner: u64) -> OwnerTrackKind {
+        let mut state = self.overflow.lock();
+        // If another thread already inserted `owner` into `state.entries` while
+        // our growth/reservation attempt ran, keep all of `owner`'s pages in
+        // `state.entries` so an owner never splits across `entries` and
+        // `untracked_exact`.
+        if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+            state.entries[idx].1.resident_pages =
+                state.entries[idx].1.resident_pages.saturating_add(1);
+            // lint-fetch-add: allow (bounded by page-cache resident pages)
+            self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
+            return OwnerTrackKind::OverflowVec;
+        }
+        if let Some(idx) = state.find_exact_spill(owner) {
+            state.untracked_exact[idx].1.resident_pages = state.untracked_exact[idx]
+                .1
+                .resident_pages
+                .saturating_add(1);
+            // lint-fetch-add: allow (bounded by page-cache resident pages)
+            self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
+            return OwnerTrackKind::UntrackedExact;
+        }
+        if !self.bloom_may_contain(owner) {
+            if let Some(free_idx) = state.find_free_exact_spill() {
+                let gen = state.alloc_cursor_gen();
+                state.untracked_exact[free_idx] = (
+                    owner,
+                    OwnerLruOverflowEntry {
+                        resident_pages: 1,
+                        cursor: OwnerLruCursorEntry::new(gen),
+                    },
+                );
+                state.untracked_exact_slots_used += 1;
+                // lint-fetch-add: allow (bounded by page-cache resident pages)
+                self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
+                return OwnerTrackKind::UntrackedExact;
+            }
+        }
+        for (w, b) in Self::bloom_probes(owner) {
+            self.untracked_owner_bloom[w].fetch_or(b, Ordering::Release);
+        }
+        let bloom_pages = &self.overflow_untracked_bloom_pages;
+        // lint-fetch-add: allow (bounded by page-cache resident pages)
+        bloom_pages.fetch_add(1, Ordering::AcqRel);
+        OwnerTrackKind::UntrackedBloom
+    }
+
+    #[inline]
+    fn remove_bloom_overflow_page_locked(&self) {
+        let prev = self
+            .overflow_untracked_bloom_pages
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                Some(c.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        if prev <= 1 && self.overflow_untracked_bloom_pages.load(Ordering::Acquire) == 0 {
+            for word in &self.untracked_owner_bloom {
+                word.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_exact_spill_locked(&self, state: &mut OwnerLruOverflowState, owner: u64) {
+        if let Some(idx) = state.find_exact_spill(owner) {
+            let entry = &mut state.untracked_exact[idx].1;
+            if entry.resident_pages > 0 {
+                entry.resident_pages -= 1;
+                let _ = self.overflow_exact_total.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |c| Some(c.saturating_sub(1)),
+                );
+            }
+            if entry.resident_pages == 0 {
+                state.untracked_exact[idx] = (0, OwnerLruOverflowEntry::empty());
+                state.untracked_exact_slots_used =
+                    state.untracked_exact_slots_used.saturating_sub(1);
+            }
+        }
+    }
+
+    #[inline]
+    fn begin_mutation(&self) -> OwnerMutationGuard<'_> {
+        // lint-fetch-add: allow (active insert/reparent nesting count)
+        self.mutation_active.fetch_add(1, Ordering::AcqRel);
+        OwnerMutationGuard(self)
+    }
+
+    #[inline]
+    fn end_mutation(&self) {
+        // Bump epoch BEFORE clearing `mutation_active` so observers checking
+        // `(active0 == 0 && active1 == 0 && epoch0 == epoch1)` can never miss
+        // an insert or reparent that overlapped their multi-owner scan.
+        // lint-fetch-add: allow (monotonic insert/reparent completion epoch)
+        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.mutation_active.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Pre-grow `self.overflow.entries` outside all bucket/tracker locks so a
+    /// subsequent [`Self::on_insert_no_alloc`] under `bucket.map.read()` can
+    /// commit a reparented destination owner without allocating and without
+    /// exposing any speculative resident count before validation succeeds.
+    #[inline]
+    fn prepare_overflow_capacity_unlocked(&self, owner: u64) {
+        if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
+            return;
+        }
+        loop {
+            let needed_cap = {
+                let state = self.overflow.lock();
+                if state
+                    .entries
+                    .binary_search_by_key(&owner, |(k, _)| *k)
+                    .is_ok()
+                    || state.find_exact_spill(owner).is_some()
+                    || state.entries.len() < state.entries.capacity()
+                    || state.entries.len() >= self.max_single_overflow_entries
+                {
+                    return;
+                }
+                state
+                    .entries
+                    .len()
+                    .saturating_mul(2)
+                    .max(8)
+                    .min(self.max_single_overflow_entries)
+            };
+            if !self.try_reserve_overflow_cap(needed_cap) {
+                return;
+            }
+            let mut grown: Vec<(u64, OwnerLruOverflowEntry)> = Vec::new();
+            if grown.try_reserve_exact(needed_cap).is_err() {
+                self.overflow_live_capacity
+                    .fetch_sub(needed_cap, Ordering::AcqRel);
+                return;
+            }
+            let actual_cap = grown.capacity();
+            if actual_cap > self.max_single_overflow_entries
+                || (actual_cap > needed_cap
+                    && !self.try_reserve_overflow_cap(actual_cap - needed_cap))
+            {
+                drop(grown);
+                self.overflow_live_capacity
+                    .fetch_sub(needed_cap, Ordering::AcqRel);
+                return;
+            }
+            let to_drop = {
+                let mut state = self.overflow.lock();
+                if grown.capacity() > state.entries.capacity()
+                    && grown.capacity() >= state.entries.len()
+                {
+                    grown.extend_from_slice(&state.entries);
+                    core::mem::replace(&mut state.entries, grown)
+                } else {
+                    grown
+                }
+            };
+            let to_drop_cap = to_drop.capacity();
+            drop(to_drop);
+            if to_drop_cap > 0 {
+                self.overflow_live_capacity
+                    .fetch_sub(to_drop_cap, Ordering::AcqRel);
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_overflow_no_alloc_locked(
+        &self,
+        state: &mut OwnerLruOverflowState,
+        owner: u64,
+    ) -> OwnerTrackKind {
+        match state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+            Ok(idx) => {
+                state.entries[idx].1.resident_pages =
+                    state.entries[idx].1.resident_pages.saturating_add(1);
+                // lint-fetch-add: allow (bounded by page-cache resident pages)
+                self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
+                OwnerTrackKind::OverflowVec
+            }
+            Err(idx) => {
+                if let Some(spill_idx) = state.find_exact_spill(owner) {
+                    state.untracked_exact[spill_idx].1.resident_pages = state.untracked_exact
+                        [spill_idx]
+                        .1
+                        .resident_pages
+                        .saturating_add(1);
+                    // lint-fetch-add: allow (bounded by page-cache resident pages)
+                    self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
+                    return OwnerTrackKind::UntrackedExact;
+                }
+                if state.entries.len() < state.entries.capacity() {
+                    let gen = state.alloc_cursor_gen();
+                    let fresh = OwnerLruOverflowEntry {
+                        resident_pages: 1,
+                        cursor: OwnerLruCursorEntry::new(gen),
+                    };
+                    state.entries.insert(idx, (owner, fresh));
+                    // lint-fetch-add: allow (bounded by page-cache resident pages)
+                    self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
+                    return OwnerTrackKind::OverflowVec;
+                }
+                if !self.bloom_may_contain(owner) {
+                    if let Some(free_idx) = state.find_free_exact_spill() {
+                        let gen = state.alloc_cursor_gen();
+                        state.untracked_exact[free_idx] = (
+                            owner,
+                            OwnerLruOverflowEntry {
+                                resident_pages: 1,
+                                cursor: OwnerLruCursorEntry::new(gen),
+                            },
+                        );
+                        state.untracked_exact_slots_used += 1;
+                        // lint-fetch-add: allow (bounded by page-cache resident pages)
+                        self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
+                        return OwnerTrackKind::UntrackedExact;
+                    }
+                }
+                for (w, b) in Self::bloom_probes(owner) {
+                    self.untracked_owner_bloom[w].fetch_or(b, Ordering::Release);
+                }
+                let bloom_pages = &self.overflow_untracked_bloom_pages;
+                // lint-fetch-add: allow (bounded by page-cache resident pages)
+                bloom_pages.fetch_add(1, Ordering::AcqRel);
+                OwnerTrackKind::UntrackedBloom
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_overflow_no_drop_locked(
+        &self,
+        state: &mut OwnerLruOverflowState,
+        owner: u64,
+        kind: OwnerTrackKind,
+    ) -> Option<Vec<(u64, OwnerLruOverflowEntry)>> {
+        match kind {
+            OwnerTrackKind::InlineOrNone => None,
+            OwnerTrackKind::UntrackedBloom => {
+                self.remove_bloom_overflow_page_locked();
+                None
+            }
+            OwnerTrackKind::UntrackedExact => {
+                self.remove_exact_spill_locked(state, owner);
+                None
+            }
+            OwnerTrackKind::OverflowVec => {
+                if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+                    let entry = &mut state.entries[idx].1;
+                    if entry.resident_pages > 0 {
+                        entry.resident_pages -= 1;
+                        let _ = self.overflow_exact_total.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |c| Some(c.saturating_sub(1)),
+                        );
+                    }
+                    if entry.resident_pages == 0 {
+                        state.entries.remove(idx);
+                        if state.entries.is_empty() && state.entries.capacity() > 0 {
+                            return Some(core::mem::take(&mut state.entries));
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn release_retired_overflow_vec(&self, retired: Option<Vec<(u64, OwnerLruOverflowEntry)>>) {
+        if let Some(v) = retired {
+            let freed_cap = v.capacity();
+            drop(v);
+            if freed_cap > 0 {
+                self.overflow_live_capacity
+                    .fetch_sub(freed_cap, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Atomically transfer one resident page count from `from` (`old_kind`) to
+    /// `to` while publishing page ownership via `publish_owner(new_kind)`, with
+    /// zero heap allocation or deallocation.
+    ///
+    /// Serialized by `GlobalPageCache::reparent_lock` and wrapped in
+    /// `self.transfer_seq` so concurrent `resident_pages()` readers never
+    /// observe a double-counted intermediate snapshot where both `from` and
+    /// `to` count the same page. Returns any emptied overflow Vec for the
+    /// caller to drop via [`Self::release_retired_overflow_vec`] strictly
+    /// outside all locks.
+    #[inline]
+    fn transfer_owner_no_alloc(
+        &self,
+        from: u64,
+        old_kind: OwnerTrackKind,
+        to: u64,
+        publish_owner: impl FnOnce(OwnerTrackKind),
+    ) -> Option<Vec<(u64, OwnerLruOverflowEntry)>> {
+        // lint-fetch-add: allow (seqlock begin, serialized by reparent_lock)
+        self.transfer_seq.fetch_add(1, Ordering::AcqRel);
+        let from_inline = from < OWNER_LRU_INLINE_SLOTS as u64;
+        let to_inline = to < OWNER_LRU_INLINE_SLOTS as u64;
+        let retired = if !from_inline && !to_inline {
+            let mut state = self.overflow.lock();
+            let new_kind = self.insert_overflow_no_alloc_locked(&mut state, to);
+            publish_owner(new_kind);
+            self.remove_overflow_no_drop_locked(&mut state, from, old_kind)
+        } else {
+            let new_kind = if to_inline {
+                self.inline[to as usize]
+                    .resident_pages
+                    .fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (bounded by page-cache resident pages)
+                OwnerTrackKind::InlineOrNone
+            } else {
+                let mut state = self.overflow.lock();
+                self.insert_overflow_no_alloc_locked(&mut state, to)
+            };
+            publish_owner(new_kind);
+            if from_inline {
+                let slot = &self.inline[from as usize];
+                let prev = slot
+                    .resident_pages
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                        Some(c.saturating_sub(1))
+                    })
+                    .unwrap_or(0);
+                if prev <= 1 {
+                    let mut guard = slot.cursor.lock();
+                    guard.cursors = OwnerLruCursors::reset();
+                    guard.cursor_gen = guard.cursor_gen.wrapping_add(1);
+                }
+                None
+            } else {
+                let mut state = self.overflow.lock();
+                self.remove_overflow_no_drop_locked(&mut state, from, old_kind)
+            }
+        };
+        // lint-fetch-add: allow (seqlock end, serialized by reparent_lock)
+        self.transfer_seq.fetch_add(1, Ordering::Release);
+        retired
+    }
+
+    /// Record one resident page for `owner` and return the exact storage
+    /// bucket (`OwnerTrackKind`) to pack into `PageCacheEntry::owner_cgroup_id`.
+    #[inline]
+    fn on_insert(&self, owner: u64) -> OwnerTrackKind {
+        let _mutation = self.begin_mutation();
+        if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
+            self.inline[owner as usize]
+                .resident_pages
+                .fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (bounded by page-cache resident pages)
+            return OwnerTrackKind::InlineOrNone;
+        }
+        loop {
+            let needed_cap = {
+                let mut state = self.overflow.lock();
+                match state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+                    Ok(idx) => {
+                        state.entries[idx].1.resident_pages =
+                            state.entries[idx].1.resident_pages.saturating_add(1);
+                        // lint-fetch-add: allow (bounded by page-cache resident pages)
+                        self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
+                        return OwnerTrackKind::OverflowVec;
+                    }
+                    Err(idx) => {
+                        // Never split one owner across both `entries` and
+                        // `untracked_exact` (which would leave two cursors).
+                        if let Some(spill_idx) = state.find_exact_spill(owner) {
+                            state.untracked_exact[spill_idx].1.resident_pages = state
+                                .untracked_exact[spill_idx]
+                                .1
+                                .resident_pages
+                                .saturating_add(1);
+                            // lint-fetch-add: allow (bounded by page-cache resident pages)
+                            self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
+                            return OwnerTrackKind::UntrackedExact;
+                        }
+                        if state.entries.len() < state.entries.capacity() {
+                            let gen = state.alloc_cursor_gen();
+                            let fresh = OwnerLruOverflowEntry {
+                                resident_pages: 1,
+                                cursor: OwnerLruCursorEntry::new(gen),
+                            };
+                            state.entries.insert(idx, (owner, fresh));
+                            // lint-fetch-add: allow (bounded by page-cache resident pages)
+                            self.overflow_exact_total.fetch_add(1, Ordering::AcqRel);
+                            return OwnerTrackKind::OverflowVec;
+                        }
+                        if state.entries.len() >= self.max_single_overflow_entries {
+                            drop(state);
+                            return self.record_spilled_overflow_owner(owner);
+                        }
+                        state
+                            .entries
+                            .len()
+                            .saturating_mul(2)
+                            .max(8)
+                            .min(self.max_single_overflow_entries)
+                    }
+                }
+            };
+            if !self.try_reserve_overflow_cap(needed_cap) {
+                return self.record_spilled_overflow_owner(owner);
+            }
+            // Grow backing storage strictly outside `self.overflow.lock()` so
+            // slab refill -> low-watermark reclaim -> `on_remove` can never
+            // recursively acquire `self.overflow.lock()` on the same CPU.
+            let mut grown: Vec<(u64, OwnerLruOverflowEntry)> = Vec::new();
+            if grown.try_reserve_exact(needed_cap).is_err() {
+                self.overflow_live_capacity
+                    .fetch_sub(needed_cap, Ordering::AcqRel);
+                return self.record_spilled_overflow_owner(owner);
+            }
+            let actual_cap = grown.capacity();
+            if actual_cap > self.max_single_overflow_entries
+                || (actual_cap > needed_cap
+                    && !self.try_reserve_overflow_cap(actual_cap - needed_cap))
+            {
+                drop(grown);
+                self.overflow_live_capacity
+                    .fetch_sub(needed_cap, Ordering::AcqRel);
+                return self.record_spilled_overflow_owner(owner);
+            }
+            let to_drop = {
+                let mut state = self.overflow.lock();
+                if grown.capacity() > state.entries.capacity()
+                    && grown.capacity() >= state.entries.len()
+                {
+                    grown.extend_from_slice(&state.entries);
+                    core::mem::replace(&mut state.entries, grown)
+                } else {
+                    grown
+                }
+            };
+            let to_drop_cap = to_drop.capacity();
+            drop(to_drop);
+            if to_drop_cap > 0 {
+                self.overflow_live_capacity
+                    .fetch_sub(to_drop_cap, Ordering::AcqRel);
+            }
+        }
+    }
+
+    #[inline]
+    fn on_remove(&self, owner: u64, kind: OwnerTrackKind) {
+        if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
+            let slot = &self.inline[owner as usize];
+            let prev = slot
+                .resident_pages
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                    Some(c.saturating_sub(1))
+                })
+                .unwrap_or(0);
+            if prev <= 1 {
+                let mut guard = slot.cursor.lock();
+                guard.cursors = OwnerLruCursors::reset();
+                guard.cursor_gen = guard.cursor_gen.wrapping_add(1);
+            }
+            return;
+        }
+        match kind {
+            OwnerTrackKind::InlineOrNone => return,
+            OwnerTrackKind::UntrackedBloom => {
+                let _state = self.overflow.lock();
+                self.remove_bloom_overflow_page_locked();
+                return;
+            }
+            OwnerTrackKind::UntrackedExact => {
+                let mut state = self.overflow.lock();
+                self.remove_exact_spill_locked(&mut state, owner);
+                return;
+            }
+            OwnerTrackKind::OverflowVec => {}
+        }
+        let empty_vec = {
+            let mut state = self.overflow.lock();
+            if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+                let entry = &mut state.entries[idx].1;
+                if entry.resident_pages > 0 {
+                    entry.resident_pages -= 1;
+                    let _ = self.overflow_exact_total.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |c| Some(c.saturating_sub(1)),
+                    );
+                }
+                if entry.resident_pages == 0 {
+                    state.entries.remove(idx);
+                    if state.entries.is_empty() && state.entries.capacity() > 0 {
+                        Some(core::mem::take(&mut state.entries))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        // Release empty Vec strictly outside `self.overflow.lock()` before
+        // returning its capacity to `overflow_live_capacity`.
+        if let Some(v) = empty_vec {
+            let freed_cap = v.capacity();
+            drop(v);
+            if freed_cap > 0 {
+                self.overflow_live_capacity
+                    .fetch_sub(freed_cap, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Nonblocking pre-acquisition of any tracker lock needed to commit a page
+    /// removal during `nonblocking` / OOM reclaim. Returns `None` on contention
+    /// BEFORE the caller mutates the index bucket or LRU.
+    #[inline]
+    fn try_lock_for_remove<'a>(
+        &'a self,
+        owner: u64,
+        kind: OwnerTrackKind,
+    ) -> Option<OwnerLruRemoveLock<'a>> {
+        if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
+            let slot = &self.inline[owner as usize];
+            let cursor = slot.cursor.try_lock()?;
+            Some(OwnerLruRemoveLock::Inline { slot, cursor })
+        } else {
+            let state = self.overflow.try_lock()?;
+            Some(OwnerLruRemoveLock::Overflow {
+                tracker: self,
+                state,
+                owner,
+                kind,
+            })
+        }
+    }
+
+    #[inline]
+    fn resident_pages_raw(&self, owner: u64) -> Option<usize> {
+        if owner < OWNER_LRU_INLINE_SLOTS as u64 {
+            return Some(
+                self.inline[owner as usize]
+                    .resident_pages
+                    .load(Ordering::Acquire),
+            );
+        }
+        if self.bloom_may_contain(owner) {
+            return None;
+        }
+        if self.overflow_exact_total.load(Ordering::Acquire) == 0 {
+            return if self.bloom_may_contain(owner) {
+                None
+            } else {
+                Some(0)
+            };
+        }
+        let state = self.overflow.lock();
+        if self.bloom_may_contain(owner) {
+            return None;
+        }
+        if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+            return Some(state.entries[idx].1.resident_pages);
+        }
+        if let Some(idx) = state.find_exact_spill(owner) {
+            return Some(state.untracked_exact[idx].1.resident_pages);
+        }
+        Some(0)
+    }
+
+    /// Return `Some(count)` when exact, or `None` if `owner` may have a page
+    /// that spilled past BOTH `overflow.entries` AND `untracked_exact` into
+    /// `untracked_owner_bloom`. Synchronized with [`Self::transfer_owner_no_alloc`]
+    /// via `self.transfer_seq` so readers never observe double-counted reparent
+    /// intermediate states.
+    #[inline]
+    fn resident_pages(&self, owner: u64) -> Option<usize> {
+        loop {
+            let seq0 = self.transfer_seq.load(Ordering::Acquire);
+            if (seq0 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let res = self.resident_pages_raw(owner);
+            core::sync::atomic::fence(Ordering::Acquire);
+            if self.transfer_seq.load(Ordering::Acquire) == seq0 {
+                return res;
+            }
+        }
+    }
+
+    /// Return `true` only when every cgroup in `cgroup_ids` is provably at
+    /// zero resident pages with no overlapping insert or reparent transition.
+    #[inline]
+    fn all_zero_without_concurrent_mutation(&self, cgroup_ids: &[u64]) -> bool {
+        let epoch0 = self.mutation_epoch.load(Ordering::Acquire);
+        if self.mutation_active.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let all_zero = cgroup_ids
+            .iter()
+            .all(|&id| self.resident_pages(id) == Some(0));
+        if !all_zero {
+            return false;
+        }
+        self.mutation_active.load(Ordering::Acquire) == 0
+            && self.mutation_epoch.load(Ordering::Acquire) == epoch0
+    }
+
+    /// Mark the start of a fresh admission reclaim attempt for `owner`:
+    /// unconditionally bumps `cursor_gen` (preventing any older delayed scanner
+    /// from later overwriting the cursor with a stale `FULL_SWEEP_NO_PROGRESS`
+    /// snapshot) and, when a saved mid-sweep cursor exists, clears
+    /// `OWNER_FLAG_FULL_SWEEP_NO_PROGRESS` so this attempt is guaranteed to
+    /// wrap once to a fresh full sweep before declaring exhaustion.
+    #[inline]
+    fn prepare_new_admission_sweep(&self, owner: u64) {
+        let is_mid_sweep = |c: OwnerLruCursors| {
+            c.in_active_phase()
+                || c.in_unevictable_phase()
+                || c.cursor().is_some()
+                || c.rem().is_some()
+        };
+        if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
+            let mut guard = self.inline[owner as usize].cursor.lock();
+            if is_mid_sweep(guard.cursors) {
+                guard.cursors.flags &= !OWNER_FLAG_FULL_SWEEP_NO_PROGRESS;
+            }
+            guard.cursor_gen = guard.cursor_gen.wrapping_add(1);
+            return;
+        }
+        let mut state = self.overflow.lock();
+        if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+            let next_gen = state.alloc_cursor_gen();
+            let entry = &mut state.entries[idx].1.cursor;
+            if is_mid_sweep(entry.cursors) {
+                entry.cursors.flags &= !OWNER_FLAG_FULL_SWEEP_NO_PROGRESS;
+            }
+            entry.cursor_gen = next_gen;
+        } else if let Some(idx) = state.find_exact_spill(owner) {
+            let next_gen = state.alloc_cursor_gen();
+            let entry = &mut state.untracked_exact[idx].1.cursor;
+            if is_mid_sweep(entry.cursors) {
+                entry.cursors.flags &= !OWNER_FLAG_FULL_SWEEP_NO_PROGRESS;
+            }
+            entry.cursor_gen = next_gen;
+        }
+    }
+
+    #[inline]
+    fn load_cursors(&self, owner: u64) -> (OwnerLruCursors, u64) {
+        if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
+            let guard = self.inline[owner as usize].cursor.lock();
+            return (guard.cursors, guard.cursor_gen);
+        }
+        let state = self.overflow.lock();
+        if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+            let entry = state.entries[idx].1.cursor;
+            return (entry.cursors, entry.cursor_gen);
+        }
+        if let Some(idx) = state.find_exact_spill(owner) {
+            let entry = state.untracked_exact[idx].1.cursor;
+            return (entry.cursors, entry.cursor_gen);
+        }
+        (OwnerLruCursors::reset(), 0)
+    }
+
+    #[inline]
+    fn save_cursors(&self, owner: u64, expected_gen: u64, cursors: OwnerLruCursors) {
+        if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
+            let slot = &self.inline[owner as usize];
+            let mut guard = slot.cursor.lock();
+            if guard.cursor_gen == expected_gen && slot.resident_pages.load(Ordering::Acquire) > 0 {
+                guard.cursors = cursors;
+                guard.cursor_gen = guard.cursor_gen.wrapping_add(1);
+            }
+            return;
+        }
+        let mut state = self.overflow.lock();
+        if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+            let next_gen = state.alloc_cursor_gen();
+            let entry = &mut state.entries[idx].1;
+            if entry.cursor.cursor_gen == expected_gen && entry.resident_pages > 0 {
+                entry.cursor.cursors = cursors;
+                entry.cursor.cursor_gen = next_gen;
+            }
+            return;
+        }
+        if let Some(idx) = state.find_exact_spill(owner) {
+            let next_gen = state.alloc_cursor_gen();
+            let entry = &mut state.untracked_exact[idx].1;
+            if entry.cursor.cursor_gen == expected_gen && entry.resident_pages > 0 {
+                entry.cursor.cursors = cursors;
+                entry.cursor.cursor_gen = next_gen;
+            }
+        }
+    }
+}
+
+/// Nonblocking pre-acquired lock guard for `OwnerLruTracker` removal.
+enum OwnerLruRemoveLock<'a> {
+    Inline {
+        slot: &'a OwnerLruSlot,
+        cursor: spin::MutexGuard<'a, OwnerLruCursorEntry>,
+    },
+    Overflow {
+        tracker: &'a OwnerLruTracker,
+        state: spin::MutexGuard<'a, OwnerLruOverflowState>,
+        owner: u64,
+        kind: OwnerTrackKind,
+    },
+}
+
+impl OwnerLruRemoveLock<'_> {
+    /// Commit the removal without blocking or invoking the heap allocator.
+    #[inline]
+    fn commit(self) {
+        match self {
+            OwnerLruRemoveLock::Inline { slot, mut cursor } => {
+                let prev = slot
+                    .resident_pages
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                        Some(c.saturating_sub(1))
+                    })
+                    .unwrap_or(0);
+                if prev <= 1 {
+                    cursor.cursors = OwnerLruCursors::reset();
+                    cursor.cursor_gen = cursor.cursor_gen.wrapping_add(1);
+                }
+            }
+            OwnerLruRemoveLock::Overflow {
+                tracker,
+                mut state,
+                owner,
+                kind,
+            } => {
+                match kind {
+                    OwnerTrackKind::InlineOrNone => return,
+                    OwnerTrackKind::UntrackedBloom => {
+                        tracker.remove_bloom_overflow_page_locked();
+                        return;
+                    }
+                    OwnerTrackKind::UntrackedExact => {
+                        tracker.remove_exact_spill_locked(&mut state, owner);
+                        return;
+                    }
+                    OwnerTrackKind::OverflowVec => {}
+                }
+                if let Ok(idx) = state.entries.binary_search_by_key(&owner, |(k, _)| *k) {
+                    let entry = &mut state.entries[idx].1;
+                    if entry.resident_pages > 0 {
+                        entry.resident_pages -= 1;
+                        let _ = tracker.overflow_exact_total.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |c| Some(c.saturating_sub(1)),
+                        );
+                    }
+                    if entry.resident_pages == 0 {
+                        state.entries.remove(idx);
+                        // Leave backing Vec capacity intact during nonblocking
+                        // reclaim to avoid heap deallocation under allocator /
+                        // OOM lock contexts; future blocking `on_remove` frees it.
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Global page cache
 pub struct GlobalPageCache {
     /// Per-bucket `RwLock`-sharded index with aggregate retained-capacity
@@ -2419,6 +3674,12 @@ pub struct GlobalPageCache {
     detached: DetachedPageIndex,
     /// LRU list for reclamation
     lru: Mutex<LruList>,
+    /// Per-owner resident counts and persistent LRU scan cursors (`#455 mm-alloc-cache-6`).
+    owner_lru: OwnerLruTracker,
+    /// Outermost serialization lock acquired solely by [`Self::reparent_cgroup`]
+    /// so concurrent `A -> B` and `B -> C` reparents never reorder charge
+    /// accounting callbacks across page ownership transitions.
+    reparent_lock: Mutex<()>,
     /// Workingset shadow table tracking recently evicted file pages for refault
     /// activation. Strictly a leaf lock ordered AFTER index buckets and `lru`
     /// so batched eviction can publish shadows while still serialized by the
@@ -2642,6 +3903,8 @@ impl GlobalPageCache {
             index: PageCacheIndex::new(),
             detached: DetachedPageIndex::new(),
             lru: Mutex::new(LruList::new(max_pages as usize)),
+            owner_lru: OwnerLruTracker::new(max_pages),
+            reparent_lock: Mutex::new(()),
             workingset: Mutex::new(WorkingsetShadows::new()),
             nr_pages: AtomicU64::new(0),
             nr_active: AtomicUsize::new(0),
@@ -2677,8 +3940,14 @@ impl GlobalPageCache {
 
     /// Reparent all indexed and detached `PageCacheEntry` objects currently owned
     /// by `from_cgroup_id` to `to_cgroup_id`, invoking `reparent_fn(from, to, bytes)`
-    /// strictly outside every bucket lock while holding an `Arc<PageCacheEntry>`
-    /// so `Drop` cannot race the charge transfer.
+    /// strictly outside every bucket and tracker lock while holding an
+    /// `Arc<PageCacheEntry>` so `Drop` cannot race the charge transfer.
+    ///
+    /// Serialized by `self.reparent_lock` so concurrent `A -> B` and `B -> C`
+    /// reparents cannot execute charge callbacks out of ownership order;
+    /// `reparent_fn` is a non-reentrant accounting callback (e.g.
+    /// `cgroup::reparent_memory_charge`) and must not recursively invoke
+    /// `reparent_cgroup` on the same cache.
     ///
     /// Returns the total reparented byte count.
     pub fn reparent_cgroup(
@@ -2701,14 +3970,19 @@ impl GlobalPageCache {
             }
         }
 
+        let _reparent_guard = self.reparent_lock.lock();
         let mut reparented_bytes = 0u64;
+        // Keep the mutation epoch active across the entire reparent pass (and
+        // all `reparent_fn` callbacks) so multi-owner zero-resident shortcuts
+        // never observe a transient all-zero snapshot mid-transfer.
+        let _reparent_epoch = self.owner_lru.begin_mutation();
 
         if self.index.len() > 0 {
             for bucket in &self.index.buckets {
                 let mut start_key = Some((0u64, 0u64));
                 while let Some(lo) = start_key {
-                    let mut batch: [Option<Arc<PageCacheEntry>>; REPARENT_BATCH] =
-                        [const { None }; REPARENT_BATCH];
+                    let mut batch: [Option<((InodeId, PageIndex), Arc<PageCacheEntry>)>;
+                        REPARENT_BATCH] = [const { None }; REPARENT_BATCH];
                     let mut batch_len = 0usize;
                     let mut last_key: Option<(InodeId, PageIndex)> = None;
                     {
@@ -2719,7 +3993,7 @@ impl GlobalPageCache {
                         for (&key, page) in guard.range(lo..=(u64::MAX, u64::MAX)) {
                             last_key = Some(key);
                             if page.owner_cgroup_id() == from_cgroup_id {
-                                batch[batch_len] = Some(Arc::clone(page));
+                                batch[batch_len] = Some((key, Arc::clone(page)));
                                 batch_len += 1;
                                 if batch_len == REPARENT_BATCH {
                                     break;
@@ -2727,24 +4001,52 @@ impl GlobalPageCache {
                             }
                         }
                     }
+                    // Pre-grow destination overflow capacity outside all bucket
+                    // locks, then validate membership and commit the destination
+                    // count + ownership atomically under `bucket.map.read()` so
+                    // no speculative resident count is ever exposed on mismatch.
                     for slot in &mut batch[..batch_len] {
-                        if let Some(page) = slot.as_ref() {
-                            if page
-                                .owner_cgroup_id
-                                .compare_exchange(
-                                    from_cgroup_id,
-                                    to_cgroup_id,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                )
-                                .is_ok()
-                            {
+                        if let Some((key, page)) = slot.take() {
+                            if page.owner_cgroup_id() != from_cgroup_id {
+                                continue;
+                            }
+                            self.owner_lru
+                                .prepare_overflow_capacity_unlocked(to_cgroup_id);
+                            let (transferred, retired_vec) = {
+                                let guard = bucket.map.read();
+                                if guard.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &page)) {
+                                    let (cur_owner, old_kind) = page.owner_and_track();
+                                    if cur_owner == from_cgroup_id {
+                                        // Holding `reparent_lock` + `bucket.map.read()`
+                                        // guarantees `page` remains indexed and owned
+                                        // by `from_cgroup_id`, so committing
+                                        // `to_cgroup_id` and removing `from_cgroup_id`
+                                        // inside the `transfer_seq` seqlock is atomic
+                                        // with respect to concurrent `resident_pages()`
+                                        // readers and never rolls back.
+                                        let retired = self.owner_lru.transfer_owner_no_alloc(
+                                            from_cgroup_id,
+                                            old_kind,
+                                            to_cgroup_id,
+                                            |new_kind| {
+                                                page.set_owner_track_kind(to_cgroup_id, new_kind);
+                                            },
+                                        );
+                                        (true, retired)
+                                    } else {
+                                        (false, None)
+                                    }
+                                } else {
+                                    (false, None)
+                                }
+                            };
+                            self.owner_lru.release_retired_overflow_vec(retired_vec);
+                            if transferred {
                                 reparent_fn(from_cgroup_id, to_cgroup_id, page.cgroup_charge_bytes);
                                 reparented_bytes =
                                     reparented_bytes.saturating_add(page.cgroup_charge_bytes);
                             }
                         }
-                        *slot = None;
                     }
                     if batch_len < REPARENT_BATCH {
                         break;
@@ -3154,7 +4456,69 @@ impl GlobalPageCache {
                 return CgroupChargeOutcome::Denied;
             }
             let (in_flight_before, epoch_before) = self.isolated_flight_snapshot();
-            if self.shrink_owner(owner_cgroup_id, 1) == 0 {
+            // Advance bounded `OWNER_SHRINK_SCAN_BUDGET` passes until either a
+            // page is reclaimed or the owner's full LRU sweep is exhausted,
+            // without polling `try_charge_cgroup` between incomplete passes (so
+            // we never record spurious `memory.events max` hits or raise false
+            // `NoMem` / `SIGBUS` when reclaimable owner pages sit behind >1,024
+            // foreign pages).
+            // Cover a resumed multi-phase sweep plus a wrapped fresh sweep
+            // (Inactive + Active 1st/2nd pass + Unevictable) in worst-case
+            // referenced/dirty caches before declaring Denial.
+            let max_scan_passes = ((self.max_pages() as usize).saturating_mul(6)
+                / OWNER_SHRINK_SCAN_BUDGET)
+                .max(16)
+                .saturating_add(8);
+            self.owner_lru.prepare_new_admission_sweep(owner_cgroup_id);
+            let mut bloom_cursors = OwnerLruCursors::reset();
+            let mut saw_bloom_fallback = false;
+            let mut reclaimed = 0usize;
+            let mut last_exhausted = false;
+            for _ in 0..max_scan_passes {
+                let (outcome, used_bloom) =
+                    self.shrink_owner_for_admission_pass(owner_cgroup_id, 1, &mut bloom_cursors);
+                saw_bloom_fallback |= used_bloom;
+                reclaimed = outcome.reclaimed;
+                last_exhausted = outcome.exhausted;
+                if reclaimed > 0 || last_exhausted {
+                    break;
+                }
+                if let Some(page) = self.find_get_page(inode_id, index) {
+                    return CgroupChargeOutcome::Existing(page);
+                }
+            }
+            // If repeated concurrent cursor invalidations (e.g. foreign page
+            // removals at the saved cursor slot) prevented the bounded passes
+            // from completing a full sweep for a provably resident, non-Bloom
+            // owner (`resident_pages(owner) == Some(n > 0)`), run one direct
+            // owner sweep before declaring Denial so a continuously reclaimable
+            // buried page is never falsely rejected. Bloom-positive owners
+            // (`resident_pages == None`) and zero-resident owners (`Some(0)`)
+            // never enter this path and stay strictly bounded to
+            // `OWNER_SHRINK_SCAN_BUDGET` per pass.
+            if reclaimed == 0
+                && !last_exhausted
+                && !saw_bloom_fallback
+                && self
+                    .owner_lru
+                    .resident_pages(owner_cgroup_id)
+                    .is_some_and(|n| n > 0)
+            {
+                let ids = [owner_cgroup_id];
+                let fallback = self.shrink_matching_with_cursors(
+                    1,
+                    None,
+                    Some(&ids),
+                    false,
+                    true,
+                    false,
+                    true,
+                    None,
+                    None,
+                );
+                reclaimed = fallback.reclaimed;
+            }
+            if reclaimed == 0 {
                 let (in_flight_after, epoch_after) = self.isolated_flight_snapshot();
                 if in_flight_before > 0 || in_flight_after > 0 || epoch_before != epoch_after {
                     // Poll ONLY atomic isolation state (never `try_charge_cgroup`,
@@ -3381,10 +4745,13 @@ impl GlobalPageCache {
                 };
 
             let pfn = page.pfn();
+            let inserted_owner = page.owner_cgroup_id();
             match bucket.try_insert(key, page.clone()) {
                 Ok(None) => {
                     self.index.total_len.fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (sharded index entry count)
                     self.index.pfn_insert_best_effort(pfn, key);
+                    let track_kind = self.owner_lru.on_insert(inserted_owner);
+                    page.set_owner_track_kind(inserted_owner, track_kind);
                     self.nr_pages.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
                     self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
                     self.oom_invalidation_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (OOM admission/clean epoch)
@@ -3452,6 +4819,8 @@ impl GlobalPageCache {
         };
         self.index.total_len.fetch_sub(1, Ordering::AcqRel);
         self.index.pfn_remove(page.pfn(), key);
+        let (removed_owner, removed_kind) = page.owner_and_track();
+        self.owner_lru.on_remove(removed_owner, removed_kind);
         let lru_page = lru.remove(lru_idx);
         self.workingset.lock().erase_page(inode_id, index);
         self.sync_lru_counts(&lru);
@@ -4072,8 +5441,32 @@ impl GlobalPageCache {
                         };
                         while bucket_evict_start < evict_len {
                             let key = evict_keys[bucket_evict_start];
+                            let owner_lock = if let Some(indexed_arc) = bucket.get(&key) {
+                                let (removed_owner, track_kind) = indexed_arc.owner_and_track();
+                                match self
+                                    .owner_lru
+                                    .try_lock_for_remove(removed_owner, track_kind)
+                                {
+                                    Some(lock) => Some(lock),
+                                    None => {
+                                        evict_len = bucket_evict_start;
+                                        contended = true;
+                                        hit_budget_or_want = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
                             if let Some(indexed_arc) = bucket.remove(&key) {
                                 self.index.total_len.fetch_sub(1, Ordering::AcqRel);
+                                let removed_owner = indexed_arc.owner_cgroup_id();
+                                // Commit and release the leaf `owner_lru` lock
+                                // strictly BEFORE `pfn_remove()` acquires its
+                                // PFN bucket write lock.
+                                if let Some(lock) = owner_lock {
+                                    lock.commit();
+                                }
                                 self.index.pfn_remove(indexed_arc.pfn(), key);
                                 let lru_idx = indexed_arc.lru_index.load(Ordering::Acquire);
                                 let lru_arc = lru.remove(lru_idx);
@@ -4081,7 +5474,7 @@ impl GlobalPageCache {
                                 ws.record_eviction(
                                     indexed_arc.inode_id,
                                     indexed_arc.index,
-                                    indexed_arc.owner_cgroup_id(),
+                                    removed_owner,
                                 );
                                 batch[batch_len] = Some((indexed_arc, lru_arc));
                                 batch_len += 1;
@@ -4187,22 +5580,92 @@ impl GlobalPageCache {
         )
     }
 
-    /// Reclaim only pages charged to one origin cgroup. Used after a memory.max
-    /// refusal so a tenant can replace its own clean working set without
-    /// evicting another tenant merely to retry the same charge.
-    fn shrink_owner(&self, owner_cgroup_id: u64, nr_to_reclaim: usize) -> usize {
+    /// Return the exact tracked resident page-cache count for `owner_cgroup_id`
+    /// (`None` only if an overflow owner entry failed to allocate under OOM).
+    #[inline]
+    pub fn owner_resident_pages(&self, owner_cgroup_id: u64) -> Option<usize> {
+        self.owner_lru.resident_pages(owner_cgroup_id)
+    }
+
+    /// Single-decision-point helper for `charge_owner_or_reclaim` returning
+    /// `(outcome, used_bloom_fallback)` so the sticky `saw_bloom_fallback` flag
+    /// can never diverge from whether the pass took the Bloom fallback path.
+    fn shrink_owner_for_admission_pass(
+        &self,
+        owner_cgroup_id: u64,
+        nr_to_reclaim: usize,
+        bloom_cursors: &mut OwnerLruCursors,
+    ) -> (ShrinkOutcome, bool) {
+        if nr_to_reclaim == 0 || self.owner_lru.resident_pages(owner_cgroup_id) == Some(0) {
+            return (
+                ShrinkOutcome {
+                    reclaimed: 0,
+                    scanned: 0,
+                    unevictable_scanned: 0,
+                    promoted: 0,
+                    contended: false,
+                    exhausted: true,
+                    low_protected_skipped: 0,
+                    isolated_epoch_bumps: 0,
+                },
+                false,
+            );
+        }
         let ids = [owner_cgroup_id];
-        self.shrink_matching(
+        if owner_cgroup_id >= OWNER_LRU_INLINE_SLOTS as u64
+            && self.owner_lru.bloom_may_contain(owner_cgroup_id)
+        {
+            let outcome = self.shrink_matching_with_cursors(
+                nr_to_reclaim,
+                Some(OWNER_SHRINK_SCAN_BUDGET),
+                Some(&ids),
+                false,
+                true,
+                false,
+                true,
+                None,
+                Some(bloom_cursors),
+            );
+            return (outcome, true);
+        }
+        let (mut cursors, cursor_gen) = self.owner_lru.load_cursors(owner_cgroup_id);
+        let outcome = self.shrink_matching_with_cursors(
             nr_to_reclaim,
-            None,
+            Some(OWNER_SHRINK_SCAN_BUDGET),
             Some(&ids),
             false,
             true,
             false,
             true,
             None,
-        )
-        .reclaimed
+            Some(&mut cursors),
+        );
+        self.owner_lru
+            .save_cursors(owner_cgroup_id, cursor_gen, cursors);
+        (outcome, false)
+    }
+
+    /// Reclaim only pages charged to one origin cgroup, returning full scan
+    /// telemetry. Short-circuits in O(1) without touching `self.lru` when the
+    /// owner has zero resident cached pages, resumes from the owner's persistent
+    /// LRU cursors, and bounds each call to [`OWNER_SHRINK_SCAN_BUDGET`] nodes
+    /// (`#455 mm-alloc-cache-6`).
+    fn shrink_owner_with_outcome(
+        &self,
+        owner_cgroup_id: u64,
+        nr_to_reclaim: usize,
+    ) -> ShrinkOutcome {
+        let mut local_cursors = OwnerLruCursors::reset();
+        self.shrink_owner_for_admission_pass(owner_cgroup_id, nr_to_reclaim, &mut local_cursors)
+            .0
+    }
+
+    /// Reclaim only pages charged to one origin cgroup. Used after a memory.max
+    /// refusal so a tenant can replace its own clean working set without
+    /// evicting another tenant merely to retry the same charge.
+    fn shrink_owner(&self, owner_cgroup_id: u64, nr_to_reclaim: usize) -> usize {
+        self.shrink_owner_with_outcome(owner_cgroup_id, nr_to_reclaim)
+            .reclaimed
     }
 
     /// Reclaim clean cached pages charged to any cgroup in `cgroup_ids`
@@ -4216,7 +5679,12 @@ impl GlobalPageCache {
         nr_to_reclaim: usize,
         ignore_low_protection: bool,
     ) -> (usize, usize) {
-        if cgroup_ids.is_empty() || nr_to_reclaim == 0 {
+        if cgroup_ids.is_empty()
+            || nr_to_reclaim == 0
+            || self
+                .owner_lru
+                .all_zero_without_concurrent_mutation(cgroup_ids)
+        {
             return (0, 0);
         }
         let outcome = self.shrink_matching(
@@ -4415,6 +5883,32 @@ impl GlobalPageCache {
         ignore_low_protection: bool,
         speculative_scan_cap_after_first: Option<usize>,
     ) -> ShrinkOutcome {
+        self.shrink_matching_with_cursors(
+            nr_to_reclaim,
+            max_scan_budget,
+            owner_cgroup_ids,
+            nonblocking,
+            allow_active_demote,
+            persist_sweep,
+            ignore_low_protection,
+            speculative_scan_cap_after_first,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shrink_matching_with_cursors(
+        &self,
+        nr_to_reclaim: usize,
+        max_scan_budget: Option<usize>,
+        owner_cgroup_ids: Option<&[u64]>,
+        nonblocking: bool,
+        allow_active_demote: bool,
+        persist_sweep: bool,
+        ignore_low_protection: bool,
+        speculative_scan_cap_after_first: Option<usize>,
+        mut persistent_owner_cursors: Option<&mut OwnerLruCursors>,
+    ) -> ShrinkOutcome {
         let mut reclaimed = 0usize;
         let mut contended = false;
         let mut exhausted = false;
@@ -4461,17 +5955,49 @@ impl GlobalPageCache {
             );
         }
 
-        // Non-persistent sweep state (used by blocking admission / kswapd).
-        let mut local_inactive_rem: Option<usize> = None;
-        let mut local_active_rem: Option<usize> = None;
-        let mut local_unevictable_rem: Option<usize> = None;
+        // Non-persistent sweep state (used by blocking admission / kswapd),
+        // seeded from persistent owner cursors when invoked via `shrink_owner*`.
+        let mut local_inactive_rem: Option<usize> = match persistent_owner_cursors.as_deref() {
+            Some(c) if c.in_active_phase() || c.in_unevictable_phase() => Some(0),
+            Some(c) => c.rem(),
+            None => None,
+        };
+        let mut local_active_rem: Option<usize> = match persistent_owner_cursors.as_deref() {
+            Some(c) if c.in_unevictable_phase() => Some(0),
+            Some(c) if c.in_active_phase() => c.rem(),
+            _ => None,
+        };
+        let mut local_unevictable_rem: Option<usize> = match persistent_owner_cursors.as_deref() {
+            Some(c) if c.in_unevictable_phase() => c.rem(),
+            _ => None,
+        };
         let mut local_unevictable_probed = false;
         let mut local_prefer_active = false;
-        let mut local_owner_inactive_cursor: Option<u64> = None;
-        let mut local_owner_active_cursor: Option<u64> = None;
-        let mut local_active_cleared_ref = false;
-        let mut local_active_second_pass = false;
+        let mut local_owner_inactive_cursor: Option<u64> = match persistent_owner_cursors.as_deref()
+        {
+            Some(c) if !c.in_active_phase() && !c.in_unevictable_phase() => c.cursor(),
+            _ => None,
+        };
+        let mut local_owner_active_cursor: Option<u64> = match persistent_owner_cursors.as_deref() {
+            Some(c) if c.in_active_phase() && !c.in_unevictable_phase() => c.cursor(),
+            _ => None,
+        };
+        let mut local_owner_unevictable_cursor: Option<u64> =
+            match persistent_owner_cursors.as_deref() {
+                Some(c) if c.in_unevictable_phase() => c.cursor(),
+                _ => None,
+            };
+        let mut local_active_cleared_ref = persistent_owner_cursors.as_deref().is_some_and(|c| {
+            c.in_active_phase() && !c.in_unevictable_phase() && c.active_cleared_ref()
+        });
+        let mut local_active_second_pass = persistent_owner_cursors.as_deref().is_some_and(|c| {
+            c.in_unevictable_phase() || (c.in_active_phase() && c.active_second_pass())
+        });
         let mut local_pending_active_rescan = false;
+        let mut local_full_sweep_without_progress = persistent_owner_cursors
+            .as_deref()
+            .map(|c| c.full_sweep_without_progress())
+            .unwrap_or(true);
         // For budgeted non-persistent sweeps (e.g. kswapd), reserve up to 25%
         // (capped at `UNEVICTABLE_RESCUE_PROBE`) at the tail of the scan budget
         // so repeated budgeted calls still walk `Unevictable` when `Inactive`
@@ -4555,6 +6081,7 @@ impl GlobalPageCache {
                         &mut local_prefer_active,
                         &mut local_owner_inactive_cursor,
                         &mut local_owner_active_cursor,
+                        &mut local_owner_unevictable_cursor,
                         &mut local_active_cleared_ref,
                         &mut local_active_second_pass,
                         &mut local_pending_active_rescan,
@@ -4664,6 +6191,7 @@ impl GlobalPageCache {
                             &mut local_prefer_active,
                             &mut local_owner_inactive_cursor,
                             &mut local_owner_active_cursor,
+                            &mut local_owner_unevictable_cursor,
                             &mut local_active_cleared_ref,
                             &mut local_active_second_pass,
                             &mut local_pending_active_rescan,
@@ -4686,6 +6214,32 @@ impl GlobalPageCache {
                         exhausted: hit_exhausted,
                     } => {
                         if hit_exhausted {
+                            if persistent_owner_cursors.is_some()
+                                && !local_full_sweep_without_progress
+                                && reclaimed == 0
+                            {
+                                // Resumed from a mid-sweep cursor after prior
+                                // reclaim progress and reached the end without
+                                // finding a victim (e.g. replacement clean pages
+                                // were inserted onto Inactive while the cursor
+                                // entered an empty Active phase). Wrap once to a
+                                // fresh Inactive sweep within the remaining budget.
+                                local_full_sweep_without_progress = true;
+                                local_inactive_rem = None;
+                                local_active_rem = None;
+                                local_unevictable_rem = None;
+                                local_prefer_active = false;
+                                local_owner_inactive_cursor = None;
+                                local_owner_active_cursor = None;
+                                local_owner_unevictable_cursor = None;
+                                local_active_cleared_ref = false;
+                                local_active_second_pass = false;
+                                local_pending_active_rescan = false;
+                                if scanned < max_scan {
+                                    continue;
+                                }
+                                break;
+                            }
                             exhausted = true;
                             break;
                         }
@@ -4752,10 +6306,10 @@ impl GlobalPageCache {
             let evict_cgroup = owner_cg;
             let evict_pfn = page.pfn();
 
-            // In nonblocking reclaim, acquire `workingset` nonblockingly BEFORE
-            // committing the bucket removal so we never spin while holding both
-            // `bucket` and `lru`.
-            let mut ws_guard = if nonblocking {
+            // In nonblocking reclaim, acquire `workingset` and any required
+            // `owner_lru` tracker lock nonblockingly BEFORE committing the
+            // bucket removal so we never spin while holding `bucket` and `lru`.
+            let (mut ws_guard, mut owner_remove_lock) = if nonblocking {
                 let Some(ws) = self.workingset.try_lock() else {
                     let mut lru = held_lru.take().unwrap_or_else(|| self.lru.lock());
                     if persist_sweep && lru.sweep_phase == SweepPhase::Unevictable {
@@ -4772,15 +6326,42 @@ impl GlobalPageCache {
                     contended = true;
                     break;
                 };
-                Some(ws)
+                let (remove_owner, track_kind) = page.owner_and_track();
+                let Some(owner_lock) = self.owner_lru.try_lock_for_remove(remove_owner, track_kind)
+                else {
+                    drop(ws);
+                    let mut lru = held_lru.take().unwrap_or_else(|| self.lru.lock());
+                    if persist_sweep && lru.sweep_phase == SweepPhase::Unevictable {
+                        lru.restore_detached_tail_to_unevictable(detached_idx, page);
+                    } else {
+                        lru.restore_detached_tail_to(detached_idx, page, was_active);
+                    }
+                    if persist_sweep {
+                        lru.sweep_remaining = lru.sweep_remaining.saturating_add(1);
+                    }
+                    self.sync_lru_counts(&lru);
+                    drop(lru);
+                    drop(bucket);
+                    contended = true;
+                    break;
+                };
+                (Some(ws), Some(owner_lock))
             } else {
-                None
+                (None, None)
             };
 
             let removed = bucket.remove(&(evict_inode, evict_index));
             debug_assert!(removed.is_some());
-            if removed.is_some() {
+            if let Some(ref removed_page) = removed {
                 self.index.total_len.fetch_sub(1, Ordering::AcqRel);
+                // Commit and release the leaf `owner_lru` lock strictly BEFORE
+                // `pfn_remove()` acquires its PFN bucket write lock.
+                if let Some(lock) = owner_remove_lock.take() {
+                    lock.commit();
+                } else {
+                    let (removed_owner, removed_kind) = removed_page.owner_and_track();
+                    self.owner_lru.on_remove(removed_owner, removed_kind);
+                }
                 self.index.pfn_remove(evict_pfn, (evict_inode, evict_index));
             }
             let mut lru = held_lru.take().unwrap_or_else(|| self.lru.lock());
@@ -4829,6 +6410,16 @@ impl GlobalPageCache {
                 local_active_cleared_ref = false;
                 local_active_second_pass = false;
                 local_pending_active_rescan = false;
+            } else if owner_cgroup_ids.is_some() {
+                // Keep per-owner cursors and remaining sweep counts advancing
+                // forward past the evicted node instead of resetting back to
+                // the full list length or jumping back to the global LRU tail.
+                if let Some(rem) = local_inactive_rem.as_mut() {
+                    *rem = (*rem).min(lru.inactive_count);
+                }
+                if let Some(rem) = local_active_rem.as_mut() {
+                    *rem = (*rem).min(lru.active_count);
+                }
             } else {
                 local_prefer_active = false;
                 local_inactive_rem = Some(lru.inactive_count);
@@ -4836,6 +6427,7 @@ impl GlobalPageCache {
                 local_unevictable_rem = None;
                 local_owner_inactive_cursor = None;
                 local_owner_active_cursor = None;
+                local_owner_unevictable_cursor = None;
                 local_active_cleared_ref = false;
                 local_active_second_pass = false;
                 local_pending_active_rescan = false;
@@ -4862,6 +6454,69 @@ impl GlobalPageCache {
             }
 
             // Physical frame is freed by Drop impl when Arc refcount reaches 0
+        }
+
+        if let Some(saved) = persistent_owner_cursors.as_deref_mut() {
+            let full_sweep_flag = if reclaimed > 0 {
+                false
+            } else {
+                local_full_sweep_without_progress
+            };
+            let inactive_done =
+                local_inactive_rem == Some(0) || local_owner_inactive_cursor == Some(u64::MAX);
+            let active_hit_end =
+                local_active_rem == Some(0) || local_owner_active_cursor == Some(u64::MAX);
+            let active_done =
+                active_hit_end && !(local_active_cleared_ref && !local_active_second_pass);
+            let unevictable_done = local_unevictable_rem == Some(0)
+                || local_owner_unevictable_cursor == Some(u64::MAX);
+            let unevictable_pending =
+                !exhausted && inactive_done && active_done && !unevictable_done;
+            if unevictable_pending {
+                *saved = OwnerLruCursors::from_state(
+                    local_owner_unevictable_cursor.filter(|&c| c != u64::MAX),
+                    local_unevictable_rem,
+                    true,
+                    false,
+                    true,
+                    true,
+                    full_sweep_flag,
+                );
+            } else if exhausted || (inactive_done && active_done) {
+                *saved = OwnerLruCursors::reset();
+            } else if inactive_done {
+                if active_hit_end && local_active_cleared_ref && !local_active_second_pass {
+                    *saved = OwnerLruCursors::from_state(
+                        None,
+                        None,
+                        true,
+                        false,
+                        true,
+                        false,
+                        full_sweep_flag,
+                    );
+                } else {
+                    *saved = OwnerLruCursors::from_state(
+                        local_owner_active_cursor.filter(|&c| c != u64::MAX),
+                        local_active_rem,
+                        true,
+                        local_active_cleared_ref,
+                        local_active_second_pass,
+                        false,
+                        full_sweep_flag,
+                    );
+                }
+            } else {
+                *saved = OwnerLruCursors::from_state(
+                    local_owner_inactive_cursor.filter(|&c| c != u64::MAX),
+                    local_inactive_rem,
+                    false,
+                    false,
+                    false,
+                    false,
+                    full_sweep_flag,
+                );
+            }
         }
 
         ShrinkOutcome {
@@ -4912,6 +6567,7 @@ impl GlobalPageCache {
         let mut local_prefer_active = false;
         let mut local_owner_inactive_cursor: Option<u64> = None;
         let mut local_owner_active_cursor: Option<u64> = None;
+        let mut local_owner_unevictable_cursor: Option<u64> = None;
         let mut local_active_cleared_ref = false;
         let mut local_active_second_pass = false;
         let mut local_pending_active_rescan = false;
@@ -5020,6 +6676,7 @@ impl GlobalPageCache {
                         &mut local_prefer_active,
                         &mut local_owner_inactive_cursor,
                         &mut local_owner_active_cursor,
+                        &mut local_owner_unevictable_cursor,
                         &mut local_active_cleared_ref,
                         &mut local_active_second_pass,
                         &mut local_pending_active_rescan,
@@ -5128,9 +6785,11 @@ impl GlobalPageCache {
                 let evict_pfn = page.pfn();
                 let removed = bucket.remove(&(evict_inode, evict_index));
                 debug_assert!(removed.is_some());
-                if removed.is_some() {
+                if let Some(ref removed_page) = removed {
                     self.index.total_len.fetch_sub(1, Ordering::AcqRel);
                     self.index.pfn_remove(evict_pfn, (evict_inode, evict_index));
+                    let (removed_owner, removed_kind) = removed_page.owner_and_track();
+                    self.owner_lru.on_remove(removed_owner, removed_kind);
                     // Publish the eviction shadow while the key is still
                     // serialized by its bucket write lock so concurrent
                     // refaults observe it and `retire_inode` cannot race ahead
@@ -5278,6 +6937,7 @@ impl GlobalPageCache {
         local_prefer_active: &mut bool,
         local_owner_inactive_cursor: &mut Option<u64>,
         local_owner_active_cursor: &mut Option<u64>,
+        local_owner_unevictable_cursor: &mut Option<u64>,
         local_active_cleared_ref: &mut bool,
         local_active_second_pass: &mut bool,
         local_pending_active_rescan: &mut bool,
@@ -5300,7 +6960,19 @@ impl GlobalPageCache {
                 return (selection, total_extra, total_promoted);
             }
 
-            let rem_inact = *local_inactive_rem.get_or_insert(lru.inactive_count);
+            if owner_cgroup_ids.is_some() {
+                if let Some(c) = *local_owner_inactive_cursor {
+                    if c != u64::MAX && !lru.is_cursor_valid(c, LruListKind::Inactive) {
+                        *local_owner_inactive_cursor = None;
+                        *local_inactive_rem = Some(lru.inactive_count);
+                    }
+                }
+            }
+            let rem_inact = if owner_cgroup_ids.is_some() {
+                (*local_inactive_rem.get_or_insert(lru.inactive_count)).min(lru.inactive_count)
+            } else {
+                *local_inactive_rem.get_or_insert(lru.inactive_count)
+            };
             let try_active_first = interleave_active && *local_prefer_active;
 
             if !try_active_first && rem_inact > 0 {
@@ -5361,7 +7033,19 @@ impl GlobalPageCache {
 
             let mut active_exhausted = !allow_active_demote;
             if allow_active_demote {
-                let rem_act = *local_active_rem.get_or_insert(lru.active_count);
+                if owner_cgroup_ids.is_some() {
+                    if let Some(c) = *local_owner_active_cursor {
+                        if c != u64::MAX && !lru.is_cursor_valid(c, LruListKind::Active) {
+                            *local_owner_active_cursor = None;
+                            *local_active_rem = Some(lru.active_count);
+                        }
+                    }
+                }
+                let rem_act = if owner_cgroup_ids.is_some() {
+                    (*local_active_rem.get_or_insert(lru.active_count)).min(lru.active_count)
+                } else {
+                    *local_active_rem.get_or_insert(lru.active_count)
+                };
                 if rem_act == 0 || lru.active_count == 0 {
                     if *local_active_cleared_ref
                         && !*local_active_second_pass
@@ -5468,7 +7152,20 @@ impl GlobalPageCache {
                 // non-matching ones to `Inactive` head and directly detaching
                 // the first clean matching candidate without re-scanning
                 // existing `Inactive` pages.
-                let rem_unev = *local_unevictable_rem.get_or_insert(lru.unevictable_count);
+                if owner_cgroup_ids.is_some() {
+                    if let Some(c) = *local_owner_unevictable_cursor {
+                        if c != u64::MAX && !lru.is_cursor_valid(c, LruListKind::Unevictable) {
+                            *local_owner_unevictable_cursor = None;
+                            *local_unevictable_rem = Some(lru.unevictable_count);
+                        }
+                    }
+                }
+                let rem_unev = if owner_cgroup_ids.is_some() {
+                    (*local_unevictable_rem.get_or_insert(lru.unevictable_count))
+                        .min(lru.unevictable_count)
+                } else {
+                    *local_unevictable_rem.get_or_insert(lru.unevictable_count)
+                };
                 let rescue_budget = lock_budget.saturating_sub(total_extra);
                 if rem_unev > 0 && lru.unevictable_count > 0 {
                     if rescue_budget == 0 {
@@ -5480,13 +7177,21 @@ impl GlobalPageCache {
                         return (selection, total_extra, total_promoted);
                     }
                     let step_budget = rescue_budget.min(rem_unev);
-                    let (cand, unev_extra) =
-                        lru.detach_unevictable_reclaim_candidate(step_budget, owner_cgroup_ids);
+                    let (cand, unev_extra, reached_end) = if let Some(owners) = owner_cgroup_ids {
+                        lru.detach_owner_unevictable_reclaim_candidate(
+                            owners,
+                            step_budget,
+                            local_owner_unevictable_cursor,
+                        )
+                    } else {
+                        let (c, e) = lru.detach_unevictable_reclaim_candidate(step_budget, None);
+                        (c, e, lru.unevictable_count == 0)
+                    };
                     total_extra = total_extra.saturating_add(unev_extra);
                     let consumed = unev_extra.saturating_add(usize::from(cand.is_some()));
                     *unevictable_scanned = unevictable_scanned.saturating_add(consumed);
                     let next_rem = rem_unev.saturating_sub(consumed);
-                    *local_unevictable_rem = Some(if lru.unevictable_count == 0 {
+                    *local_unevictable_rem = Some(if reached_end || lru.unevictable_count == 0 {
                         0
                     } else {
                         next_rem
@@ -7310,10 +9015,11 @@ pub fn run_page_cache_policy_self_test() {
         let structural_bytes = core::mem::size_of::<PageCacheEntry>()
             + 2 * core::mem::size_of::<usize>() // Arc strong/weak header
             + 2 * core::mem::size_of::<((InodeId, PageIndex), Arc<PageCacheEntry>)>()
-            + 2 * core::mem::size_of::<LruEntry>();
+            + 2 * core::mem::size_of::<LruEntry>()
+            + OWNER_LRU_OVERFLOW_BYTES_PER_PAGE;
         assert!(
             structural_bytes <= PAGE_CACHE_METADATA_BYTES_PER_PAGE,
-            "per-page metadata estimate must cover structures plus 2x Vec slack"
+            "per-page metadata estimate must cover structures, 2x Vec slack, and owner overflow budget"
         );
         assert_eq!(
             capped.lru.lock().entries.capacity(),
@@ -11320,4 +13026,545 @@ mod tests {
         assert_eq!(cache.shrink_nonblocking(1), (1, false));
         assert_eq!(cache.stats().nr_pages, 0);
     }
+
+    #[test]
+    fn page_cache_owner_miss_with_zero_cached_pages_is_o1_and_bounded_with_persistent_cursor() {
+        const OWNER_A: u64 = 1;
+        const OWNER_B: u64 = 2;
+        const OWNER_OVERFLOW: u64 = 128;
+        const OWNER_A_PAGES: u64 = 50_000;
+
+        // 1) Insert 50,000 resident pages for owner A and 0 for owner B (inline)
+        //    and owner 128 (overflow). Make B's cgroup charge fail and verify
+        //    reclaim scans O(1) (0 LRU nodes) instead of walking all 50,000 pages.
+        let cache = GlobalPageCache::new_with_explicit_cap(OWNER_A_PAGES + 1024);
+        for idx in 0..OWNER_A_PAGES {
+            let p = find_or_create_page_in(
+                &cache,
+                0xA100,
+                idx,
+                OWNER_A,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x200_0000 + idx),
+            )
+            .expect("insert owner A page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        assert_eq!(
+            cache.owner_resident_pages(OWNER_A),
+            Some(OWNER_A_PAGES as usize)
+        );
+        assert_eq!(cache.owner_resident_pages(OWNER_B), Some(0));
+        assert_eq!(cache.owner_resident_pages(OWNER_OVERFLOW), Some(0));
+
+        let out_b = cache.shrink_owner_with_outcome(OWNER_B, 1);
+        assert_eq!(out_b.reclaimed, 0);
+        assert_eq!(
+            out_b.scanned, 0,
+            "owner with zero cached pages must short-circuit in O(1) without scanning foreign LRU"
+        );
+        let out_overflow = cache.shrink_owner_with_outcome(OWNER_OVERFLOW, 1);
+        assert_eq!(out_overflow.reclaimed, 0);
+        assert_eq!(out_overflow.scanned, 0);
+
+        // Failed memory.max charge for owner B returns Denied in O(1) and leaves
+        // all 50,000 of owner A's pages untouched.
+        let denied = find_or_create_page_in(
+            &cache,
+            0xA200,
+            0,
+            OWNER_B,
+            |_, _| false,
+            noop_uncharge,
+            || Some(0x300_0000),
+        );
+        assert!(denied.is_none());
+        assert_eq!(
+            cache.owner_resident_pages(OWNER_A),
+            Some(OWNER_A_PAGES as usize)
+        );
+        assert_eq!(cache.stats().nr_pages, OWNER_A_PAGES);
+
+        // 2) When owner B owns pages buried behind > 2 * OWNER_SHRINK_SCAN_BUDGET
+        //    of owner A's pages from the Inactive tail, each shrink_owner call
+        //    is bounded to OWNER_SHRINK_SCAN_BUDGET and advances B's persistent
+        //    cursor until B's page is reclaimed (never restarting from tail).
+        let foreign_prefix = (OWNER_SHRINK_SCAN_BUDGET as u64) * 2 + 50;
+        let cache2 = GlobalPageCache::new_with_explicit_cap(foreign_prefix + 256);
+        for idx in 0..foreign_prefix {
+            let p = find_or_create_page_in(
+                &cache2,
+                0xB100,
+                idx,
+                OWNER_A,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x400_0000 + idx),
+            )
+            .expect("insert foreign prefix page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        // Push 2 pages for owner B at MRU head (furthest from Inactive tail).
+        for idx in 0..2u64 {
+            let p = find_or_create_page_in(
+                &cache2,
+                0xB200,
+                idx,
+                OWNER_B,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x500_0000 + idx),
+            )
+            .expect("insert owner B page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        assert_eq!(cache2.owner_resident_pages(OWNER_B), Some(2));
+
+        let pass1 = cache2.shrink_owner_with_outcome(OWNER_B, 1);
+        assert_eq!(pass1.reclaimed, 0);
+        assert!(
+            pass1.scanned <= OWNER_SHRINK_SCAN_BUDGET,
+            "pass 1 must honor OWNER_SHRINK_SCAN_BUDGET (scanned={})",
+            pass1.scanned
+        );
+
+        let pass2 = cache2.shrink_owner_with_outcome(OWNER_B, 1);
+        assert_eq!(pass2.reclaimed, 0);
+        assert!(pass2.scanned <= OWNER_SHRINK_SCAN_BUDGET);
+
+        let pass3 = cache2.shrink_owner_with_outcome(OWNER_B, 1);
+        assert_eq!(
+            pass3.reclaimed, 1,
+            "pass 3 must resume from persistent cursor and reclaim owner B's buried page"
+        );
+        assert!(
+            pass3.scanned <= 128,
+            "resuming from cursor should reach owner B's buried page in ~50 steps (scanned={})",
+            pass3.scanned
+        );
+        assert_eq!(cache2.owner_resident_pages(OWNER_B), Some(1));
+
+        // 3) Reparenting transfers per-owner resident counts cleanly (including to overflow IDs).
+        let reparented = cache2.reparent_cgroup(OWNER_B, OWNER_OVERFLOW, |_, _, _| {});
+        assert_eq!(reparented, PAGE_CACHE_CGROUP_CHARGE_BYTES);
+        assert_eq!(cache2.owner_resident_pages(OWNER_B), Some(0));
+        assert_eq!(cache2.owner_resident_pages(OWNER_OVERFLOW), Some(1));
+        assert_eq!(cache2.shrink_owner_with_outcome(OWNER_B, 1).scanned, 0);
+        // Overflow owner's reparented page sits behind the same 2,098 foreign
+        // pages, so it likewise advances across <= 3 bounded passes via its
+        // persistent overflow cursor.
+        let mut overflow_reclaimed = 0usize;
+        for _ in 0..3 {
+            let out = cache2.shrink_owner_with_outcome(OWNER_OVERFLOW, 1);
+            assert!(out.scanned <= OWNER_SHRINK_SCAN_BUDGET);
+            overflow_reclaimed += out.reclaimed;
+            if overflow_reclaimed == 1 {
+                break;
+            }
+        }
+        assert_eq!(overflow_reclaimed, 1);
+        assert_eq!(cache2.owner_resident_pages(OWNER_OVERFLOW), Some(0));
+
+        // 4) Persistent owner scan must reach Active even when the owner has
+        //    > OWNER_SHRINK_SCAN_BUDGET pinned Inactive pages rotating at head.
+        let pinned_count = (OWNER_SHRINK_SCAN_BUDGET as u64) + 1;
+        let cache3 = GlobalPageCache::new_with_explicit_cap(pinned_count + 64);
+        let active_page = find_or_create_page_in(
+            &cache3,
+            0xC100,
+            0,
+            OWNER_B,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x600_0000),
+        )
+        .expect("insert active page");
+        active_page.set_state(PageState::Uptodate);
+        drop(active_page);
+        // Move active_page into Active explicitly so it sits on Active.
+        {
+            let mut lru = cache3.lru.lock();
+            if let Some((idx, page, _)) = lru
+                .detach_owner_reclaim_candidate(false, &[OWNER_B], 4, &mut None)
+                .0
+            {
+                lru.restore_detached_to(idx, page, true);
+            }
+            cache3.sync_lru_counts(&lru);
+        }
+        assert_eq!(cache3.lru.lock().active_count, 1);
+
+        let mut pinned_guards = Vec::new();
+        for idx in 0..pinned_count {
+            let p = find_or_create_page_in(
+                &cache3,
+                0xC200,
+                idx,
+                OWNER_B,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x700_0000 + idx),
+            )
+            .expect("insert pinned inactive page");
+            p.set_state(PageState::Uptodate);
+            pinned_guards.push(p);
+        }
+        let s1 = cache3.shrink_owner_with_outcome(OWNER_B, 1);
+        assert_eq!(s1.reclaimed, 0);
+        assert!(s1.scanned <= OWNER_SHRINK_SCAN_BUDGET);
+        let s2 = cache3.shrink_owner_with_outcome(OWNER_B, 1);
+        assert_eq!(
+            s2.reclaimed, 1,
+            "second bounded pass must finish Inactive and reclaim the clean Active page"
+        );
+        drop(pinned_guards);
+
+        // 5) Evicting an inline owner's sole Inactive page while another owner
+        //    holds Active pages must NOT leave `in_active_phase = true` when
+        //    a replacement Inactive page is later inserted.
+        let cache4 = GlobalPageCache::new_with_explicit_cap(64);
+        let foreign_act = find_or_create_page_in(
+            &cache4,
+            0xD100,
+            0,
+            OWNER_A,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x800_0000),
+        )
+        .expect("insert foreign active");
+        foreign_act.set_state(PageState::Uptodate);
+        drop(foreign_act);
+        {
+            let mut lru = cache4.lru.lock();
+            if let Some((idx, page, _)) = lru
+                .detach_owner_reclaim_candidate(false, &[OWNER_A], 4, &mut None)
+                .0
+            {
+                lru.restore_detached_to(idx, page, true);
+            }
+            cache4.sync_lru_counts(&lru);
+        }
+        let sole = find_or_create_page_in(
+            &cache4,
+            0xD200,
+            0,
+            OWNER_B,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x800_0001),
+        )
+        .expect("insert sole inactive");
+        sole.set_state(PageState::Uptodate);
+        drop(sole);
+        assert_eq!(cache4.shrink_owner(OWNER_B, 1), 1);
+        assert_eq!(cache4.owner_resident_pages(OWNER_B), Some(0));
+
+        let replacement = find_or_create_page_in(
+            &cache4,
+            0xD200,
+            1,
+            OWNER_B,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x800_0002),
+        )
+        .expect("insert replacement inactive");
+        replacement.set_state(PageState::Uptodate);
+        drop(replacement);
+        assert_eq!(
+            cache4.shrink_owner(OWNER_B, 1),
+            1,
+            "replacement Inactive page must be reclaimed on the very next shrink_owner call"
+        );
+
+        // 6) While any OOM-untracked overflow page remains resident, the
+        //    affected overflow owner fails open (`None`), unrelated overflow
+        //    owners still short-circuit in O(1) (`Some(0)`), and exact tracking
+        //    automatically recovers once all untracked pages leave.
+        const UNRELATED_OVERFLOW: u64 = OWNER_OVERFLOW + 1;
+        let ov_p = find_or_create_page_in(
+            &cache4,
+            0xD300,
+            0,
+            OWNER_OVERFLOW,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x800_0003),
+        )
+        .expect("insert overflow page");
+        ov_p.set_state(PageState::Uptodate);
+        let spill_kind = cache4
+            .owner_lru
+            .record_spilled_overflow_owner(OWNER_OVERFLOW);
+        assert_eq!(spill_kind, OwnerTrackKind::OverflowVec);
+        assert_eq!(
+            cache4.owner_resident_pages(OWNER_OVERFLOW),
+            Some(2),
+            "existing overflow owner must stay unified in entries without splitting cursors"
+        );
+        // Previously colliding overflow owners (64 vs 135) must not trigger
+        // false positives when spilling into the static exact spill table.
+        let spill_64 = cache4.owner_lru.record_spilled_overflow_owner(64);
+        assert_eq!(spill_64, OwnerTrackKind::UntrackedExact);
+        assert_eq!(cache4.owner_resident_pages(64), Some(1));
+        assert_eq!(cache4.owner_resident_pages(135), Some(0));
+        assert_eq!(cache4.shrink_owner_with_outcome(135, 1).scanned, 0);
+        cache4.owner_lru.on_remove(64, spill_64);
+        assert_eq!(cache4.owner_resident_pages(64), Some(0));
+        assert_eq!(
+            cache4.owner_resident_pages(UNRELATED_OVERFLOW),
+            Some(0),
+            "unrelated overflow owner must retain O(1) zero-resident fast path"
+        );
+        assert_eq!(
+            cache4
+                .shrink_owner_with_outcome(UNRELATED_OVERFLOW, 1)
+                .scanned,
+            0
+        );
+        // Evict the tracked page, then simulate the spilled page leaving.
+        drop(ov_p);
+        assert_eq!(cache4.shrink_owner(OWNER_OVERFLOW, 1), 1);
+        cache4.owner_lru.on_remove(OWNER_OVERFLOW, spill_kind);
+        assert_eq!(
+            cache4.owner_resident_pages(OWNER_OVERFLOW),
+            Some(0),
+            "exact overflow tracking must recover once all spilled pages leave"
+        );
+
+        // 7) Two-page replacement regression: an owner limited to 2 clean
+        //    Inactive pages (0 Active) must never fail admission when
+        //    `inactive_rem` reaches 0 after evicting A and B and inserting
+        //    replacements C and D.
+        let cache5 = GlobalPageCache::new_with_explicit_cap(64);
+        let p_a = find_or_create_page_in(
+            &cache5,
+            0xD400,
+            0,
+            OWNER_B,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x900_0001),
+        )
+        .expect("insert A");
+        p_a.set_state(PageState::Uptodate);
+        drop(p_a);
+        let p_b = find_or_create_page_in(
+            &cache5,
+            0xD400,
+            1,
+            OWNER_B,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x900_0002),
+        )
+        .expect("insert B");
+        p_b.set_state(PageState::Uptodate);
+        drop(p_b);
+
+        assert_eq!(cache5.shrink_owner(OWNER_B, 1), 1); // evicts A
+        let p_c = find_or_create_page_in(
+            &cache5,
+            0xD400,
+            2,
+            OWNER_B,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x900_0003),
+        )
+        .expect("insert C");
+        p_c.set_state(PageState::Uptodate);
+        drop(p_c);
+
+        assert_eq!(cache5.shrink_owner(OWNER_B, 1), 1); // evicts B (inactive_rem -> 0)
+        let p_d = find_or_create_page_in(
+            &cache5,
+            0xD400,
+            3,
+            OWNER_B,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x900_0004),
+        )
+        .expect("insert D");
+        p_d.set_state(PageState::Uptodate);
+        drop(p_d);
+
+        assert_eq!(
+            cache5.shrink_owner(OWNER_B, 1),
+            1,
+            "third reclaim must wrap back to Inactive and evict replacement C instead of returning 0"
+        );
+
+        // 8) `charge_owner_or_reclaim` must advance across multiple bounded
+        //    1,024-node scans when an owner's reclaimable page sits behind
+        //    >2,048 foreign pages without spurious Denial or extra charge polls.
+        let cache6 = GlobalPageCache::new_with_explicit_cap(4096);
+        let mut owned_bytes = PAGE_CACHE_CGROUP_CHARGE_BYTES;
+        for i in 0..2100u64 {
+            let fp = find_or_create_page_in(
+                &cache6,
+                0xD501,
+                i,
+                OWNER_A,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xA10_0000 + i),
+            )
+            .expect("insert foreign page");
+            fp.set_state(PageState::Uptodate);
+            drop(fp);
+        }
+        let p_buried = find_or_create_page_in(
+            &cache6,
+            0xD500,
+            0,
+            OWNER_B,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0xA00_0001),
+        )
+        .expect("insert buried owner page");
+        p_buried.set_state(PageState::Uptodate);
+        drop(p_buried);
+        assert_eq!(cache6.owner_resident_pages(OWNER_B), Some(1));
+        let mut charge_attempts = 0usize;
+        let outcome = cache6.charge_owner_or_reclaim(0xD500, 1, OWNER_B, &mut |_, bytes| {
+            charge_attempts += 1;
+            // Simulate a 1-page memory.max limit that frees up once buried page
+            // is evicted (`owner_resident_pages == 0`).
+            if cache6.owner_resident_pages(OWNER_B) == Some(0) {
+                owned_bytes = bytes;
+                true
+            } else {
+                let _ = owned_bytes;
+                false
+            }
+        });
+        assert!(
+            matches!(outcome, CgroupChargeOutcome::Charged),
+            "charge_owner_or_reclaim must reclaim buried owner page across bounded passes"
+        );
+        assert_eq!(
+            charge_attempts, 2,
+            "must not spam try_charge_cgroup between incomplete 1,024-node passes"
+        );
+
+        // 9) Stale owner cursor invalidation must reset `rem` instead of
+        //    reporting false exhaustion when the saved cursor node is removed
+        //    between bounded 1,024-node passes.
+        let cache7 = GlobalPageCache::new_with_explicit_cap(2048);
+        for i in 0..1025u64 {
+            let fp = find_or_create_page_in(
+                &cache7,
+                0xD601,
+                i,
+                OWNER_A,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xB10_0000 + i),
+            )
+            .expect("insert foreign page");
+            fp.set_state(PageState::Uptodate);
+            drop(fp);
+        }
+        let p_tail = find_or_create_page_in(
+            &cache7,
+            0xD600,
+            0,
+            OWNER_B,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0xB00_0001),
+        )
+        .expect("insert owner page");
+        p_tail.set_state(PageState::Uptodate);
+        drop(p_tail);
+        let pass1 = cache7.shrink_owner_with_outcome(OWNER_B, 1);
+        assert_eq!(pass1.reclaimed, 0);
+        assert!(!pass1.exhausted);
+        // Remove the exact foreign page at index 1024 (where OWNER_B's cursor landed)
+        // AND immediately insert a new foreign page at the list head to reuse that
+        // exact LRU slot (`slot_gen` must invalidate the stale cursor).
+        assert!(cache7.remove_from_cache(0xD601, 1024));
+        let reused = find_or_create_page_in(
+            &cache7,
+            0xD601,
+            2000,
+            OWNER_A,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0xB20_0001),
+        )
+        .expect("reuse freed LRU slot at head");
+        reused.set_state(PageState::Uptodate);
+        drop(reused);
+        // Next two bounded passes must restart with full `rem` and reclaim OWNER_B's page.
+        let mut reclaimed_after_invalidate = 0usize;
+        for _ in 0..3 {
+            let out = cache7.shrink_owner_with_outcome(OWNER_B, 1);
+            reclaimed_after_invalidate += out.reclaimed;
+            if reclaimed_after_invalidate > 0 {
+                break;
+            }
+            assert!(
+                !out.exhausted,
+                "invalidated cursor must reset remaining count instead of falsely exhausting"
+            );
+        }
+        assert_eq!(reclaimed_after_invalidate, 1);
+
+        // 10) Peak simultaneous overflow growth must remain strictly within the
+        //     per-page overflow budget and return `overflow_live_capacity` to 0
+        //     once overflow entries drain.
+        let cache8 = GlobalPageCache::new_with_explicit_cap(256);
+        let budget_bytes = 256 * OWNER_LRU_OVERFLOW_BYTES_PER_PAGE;
+        let entry_bytes = core::mem::size_of::<(u64, OwnerLruOverflowEntry)>();
+        assert!(
+            cache8.owner_lru.max_total_overflow_entries * entry_bytes <= budget_bytes,
+            "total overflow cap must fit inside declared PageCacheMeta overflow allowance"
+        );
+        for i in 0..80u64 {
+            let owner = 1000 + i;
+            let p = find_or_create_page_in(
+                &cache8,
+                0xD700,
+                i,
+                owner,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xC00_0000 + i),
+            )
+            .expect("insert overflow owner page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+            assert!(
+                cache8
+                    .owner_lru
+                    .overflow_live_capacity
+                    .load(Ordering::Acquire)
+                    <= cache8.owner_lru.max_total_overflow_entries
+            );
+        }
+        for i in 0..80u64 {
+            assert!(cache8.remove_from_cache(0xD700, i));
+        }
+        assert_eq!(
+            cache8
+                .owner_lru
+                .overflow_live_capacity
+                .load(Ordering::Acquire),
+            0,
+            "overflow_live_capacity must return to 0 after draining all overflow owners"
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/page_cache_owner_lru.rs"]
+mod owner_lru_regression_tests;

@@ -74,13 +74,54 @@
 //! - RFC 5961: Improving TCP's Robustness to Blind In-Window Attacks
 
 #[cfg(test)]
+extern crate std;
+#[cfg(test)]
 use alloc::vec;
+use core::ops::{Index, IndexMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use spin::{Mutex, Once};
 
-use crate::admitted::{AdmittedByteQueue, AdmittedVec, WirePacket};
+use crate::admitted::{AdmittedAllocError, AdmittedByteQueue, AdmittedVec, WirePacket};
 use crate::ipv4::{calculate_checksum_with_pseudo, Ipv4Addr};
-use mm::HeapClass;
+use mm::{AdmittedDeque, HeapClass};
+
+#[cfg(test)]
+std::thread_local! {
+    static OOO_COPY_BYTES_TEST: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static RACK_SEGMENTS_VISITED_TEST: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static PENDING_SCAN_VISITED_TEST: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_ooo_copy_bytes_for_test() {
+    OOO_COPY_BYTES_TEST.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn record_ooo_copy_bytes_for_test(bytes: usize) {
+    OOO_COPY_BYTES_TEST.with(|c| c.set(c.get().saturating_add(bytes)));
+}
+
+#[cfg(test)]
+fn ooo_copy_bytes_for_test() -> usize {
+    OOO_COPY_BYTES_TEST.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reset_ack_visit_counters_for_test() {
+    RACK_SEGMENTS_VISITED_TEST.with(|c| c.set(0));
+    PENDING_SCAN_VISITED_TEST.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn rack_segments_visited_for_test() -> usize {
+    RACK_SEGMENTS_VISITED_TEST.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn pending_scan_visited_for_test() -> usize {
+    PENDING_SCAN_VISITED_TEST.with(|c| c.get())
+}
 
 // ============================================================================
 // TCP Constants
@@ -1334,8 +1375,8 @@ pub struct TcpControlBlock {
     pub(crate) zwp_unanswered_probes: u8,
 
     // === Buffers ===
-    /// Send buffer (unacknowledged segments)
-    pub(crate) send_buffer: AdmittedVec<TcpSegment>,
+    /// Send buffer (unacknowledged segments, O(1) FIFO ring queue)
+    pub(crate) send_buffer: TcpSendQueue,
     /// Total bytes currently buffered in `send_buffer`.
     /// Maintained by tcp_send() (increment) and handle_ack() (decrement).
     /// Bounded by `TCP_MAX_SEND_BUFFER_BYTES` to prevent OOM.
@@ -1467,7 +1508,10 @@ pub struct TcpSegment {
     /// Segment data
     pub(crate) data: AdmittedVec<u8>,
     /// Timestamp when segment was sent (for RTT)
-    pub sent_at: u64,
+    sent_at: u64,
+    /// True once `sent_at` was moved forward by a retransmission/probe, meaning
+    /// this segment's transmit timestamp may exceed subsequent original segments.
+    sent_at_reordered: bool,
     /// Number of times retransmitted
     pub retrans_count: u8,
     /// SACK scoreboard: this segment has been selectively acknowledged by the peer
@@ -1477,7 +1521,7 @@ pub struct TcpSegment {
     /// REVIEW FIX: a NewReno/SACK retransmission whose wire-owner
     /// preparation failed remains explicitly scheduled. Timer/ACK paths retry
     /// it without pretending a transmission occurred or waiting for its RTO.
-    pub retransmit_pending: bool,
+    retransmit_pending: bool,
     /// Exactly one prepared egress attempt owns this segment's retry commit.
     pub retransmit_in_flight: bool,
     /// The pending attempt originated at RTO and must apply loss recovery only
@@ -1490,6 +1534,38 @@ pub struct TcpSegment {
 }
 
 impl TcpSegment {
+    pub(crate) fn new(
+        seq: u32,
+        data: AdmittedVec<u8>,
+        sent_at: u64,
+        retransmit_pending: bool,
+    ) -> Self {
+        Self {
+            seq,
+            data,
+            sent_at,
+            sent_at_reordered: false,
+            retrans_count: 0,
+            sacked: false,
+            lost: false,
+            retransmit_pending,
+            retransmit_in_flight: false,
+            retransmit_requires_rto: false,
+            tx_reject_count: 0,
+            retry_not_before_ms: 0,
+        }
+    }
+
+    #[inline]
+    pub fn sent_at(&self) -> u64 {
+        self.sent_at
+    }
+
+    #[inline]
+    pub fn is_retransmit_pending(&self) -> bool {
+        self.retransmit_pending
+    }
+
     #[inline]
     pub(crate) fn retry_due(&self, now_ms: u64) -> bool {
         now_ms >= self.retry_not_before_ms
@@ -1507,6 +1583,261 @@ impl TcpSegment {
     pub(crate) fn clear_tx_rejection(&mut self) {
         self.tx_reject_count = 0;
         self.retry_not_before_ms = 0;
+    }
+}
+
+/// Aggregate-admitted O(1) FIFO retransmission queue for unacknowledged TCP segments.
+///
+/// Backed by [`mm::AdmittedDeque<TcpSegment>`] so ACK retirement is O(1) without
+/// `memmove`. Tracks `retransmit_pending_count` to skip pending-retransmit scans
+/// in O(1) when none are scheduled, and tracks transmit-time monotonicity so
+/// `rack_detect_loss` terminates as soon as it reaches the first non-reordered
+/// segment at or after `(rack_xmit_ms, rack_end_seq)`.
+#[derive(Debug)]
+pub(crate) struct TcpSendQueue {
+    segments: AdmittedDeque<TcpSegment>,
+    retransmit_pending_count: usize,
+    xmit_time_monotonic: bool,
+    max_initial_sent_at: u64,
+    last_pushed_end_seq: u32,
+    #[cfg(test)]
+    fail_next_growth: bool,
+}
+
+impl TcpSendQueue {
+    pub(crate) const fn new(class: HeapClass) -> Self {
+        Self {
+            segments: AdmittedDeque::new(class),
+            retransmit_pending_count: 0,
+            xmit_time_monotonic: true,
+            max_initial_sent_at: 0,
+            last_pushed_end_seq: 0,
+            #[cfg(test)]
+            fail_next_growth: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.segments.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn front(&self) -> Option<&TcpSegment> {
+        self.segments.front()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<&TcpSegment> {
+        self.segments.get(index)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut TcpSegment> {
+        self.segments.get_mut(index)
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> alloc::collections::vec_deque::Iter<'_, TcpSegment> {
+        self.segments.iter()
+    }
+
+    #[inline]
+    pub(crate) fn iter_mut(&mut self) -> alloc::collections::vec_deque::IterMut<'_, TcpSegment> {
+        self.segments.iter_mut()
+    }
+
+    #[inline]
+    pub(crate) fn retransmit_pending_count(&self) -> usize {
+        self.retransmit_pending_count
+    }
+
+    #[inline]
+    pub(crate) fn xmit_time_monotonic(&self) -> bool {
+        self.xmit_time_monotonic
+    }
+
+    pub(crate) fn ensure_capacity_for(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), AdmittedAllocError> {
+        #[cfg(test)]
+        if core::mem::take(&mut self.fail_next_growth) {
+            return Err(AdmittedAllocError::NoMemory);
+        }
+        self.segments
+            .try_reserve(additional)
+            .map_err(|err| match err {
+                mm::AdmittedAllocError::Admission(mm::HeapAdmissionError::ArithmeticOverflow) => {
+                    AdmittedAllocError::Arithmetic
+                }
+                mm::AdmittedAllocError::CapacityInvariant => AdmittedAllocError::CapacityInvariant,
+                _ => AdmittedAllocError::NoMemory,
+            })
+    }
+
+    pub(crate) fn push_reserved(&mut self, seg: TcpSegment) -> Result<(), TcpSegment> {
+        let was_empty = self.segments.is_empty();
+        let seg_pending = seg.retransmit_pending;
+        let seg_sent_at = seg.sent_at;
+        let seg_seq = seg.seq;
+        let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
+        let seg_reordered = seg.sent_at_reordered || seg.retrans_count > 0;
+        self.segments.push_back_reserved(seg)?;
+        if seg_pending {
+            self.retransmit_pending_count = self.retransmit_pending_count.saturating_add(1);
+        }
+        if was_empty {
+            self.xmit_time_monotonic = seg_sent_at != 0 && !seg_reordered;
+            self.max_initial_sent_at = seg_sent_at;
+            self.last_pushed_end_seq = seg_end;
+        } else if self.xmit_time_monotonic {
+            if seg_sent_at == 0
+                || seg_sent_at < self.max_initial_sent_at
+                || seq_lt(seg_seq, self.last_pushed_end_seq)
+                || seg_reordered
+            {
+                self.xmit_time_monotonic = false;
+            } else {
+                self.max_initial_sent_at = seg_sent_at;
+                self.last_pushed_end_seq = seg_end;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_front_reserved(&mut self, seg: TcpSegment) -> Result<(), TcpSegment> {
+        let was_empty = self.segments.is_empty();
+        let seg_pending = seg.retransmit_pending;
+        let seg_sent_at = seg.sent_at;
+        let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
+        let seg_reordered = seg.sent_at_reordered || seg.retrans_count > 0;
+        let breaks_front_order = self.segments.front().is_some_and(|front| {
+            seg_sent_at == 0
+                || front.sent_at == 0
+                || seg_sent_at > front.sent_at
+                || seq_gt(seg_end, front.seq)
+                || seg_reordered
+        });
+        self.segments.push_front_reserved(seg)?;
+        if seg_pending {
+            self.retransmit_pending_count = self.retransmit_pending_count.saturating_add(1);
+        }
+        if was_empty {
+            self.xmit_time_monotonic = seg_sent_at != 0 && !seg_reordered;
+            self.max_initial_sent_at = seg_sent_at;
+            self.last_pushed_end_seq = seg_end;
+        } else if breaks_front_order {
+            self.xmit_time_monotonic = false;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_push(
+        &mut self,
+        seg: TcpSegment,
+    ) -> Result<(), (AdmittedAllocError, TcpSegment)> {
+        if let Err(err) = self.ensure_capacity_for(1) {
+            return Err((err, seg));
+        }
+        self.push_reserved(seg)
+            .map_err(|seg| (AdmittedAllocError::CapacityInvariant, seg))
+    }
+
+    #[inline]
+    pub(crate) fn pop_front(&mut self) -> Option<TcpSegment> {
+        let seg = self.segments.pop_front_retaining_capacity()?;
+        if seg.retransmit_pending {
+            self.retransmit_pending_count = self.retransmit_pending_count.saturating_sub(1);
+        }
+        if self.segments.is_empty() {
+            self.retransmit_pending_count = 0;
+            self.xmit_time_monotonic = true;
+            self.max_initial_sent_at = 0;
+            self.last_pushed_end_seq = 0;
+        }
+        Some(seg)
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.segments.clear_retaining_capacity();
+        self.retransmit_pending_count = 0;
+        self.xmit_time_monotonic = true;
+        self.max_initial_sent_at = 0;
+        self.last_pushed_end_seq = 0;
+    }
+
+    #[inline]
+    pub(crate) fn set_retransmit_pending(&mut self, index: usize, pending: bool) {
+        if let Some(seg) = self.segments.get_mut(index) {
+            if seg.retransmit_pending != pending {
+                seg.retransmit_pending = pending;
+                if pending {
+                    self.retransmit_pending_count = self.retransmit_pending_count.saturating_add(1);
+                } else {
+                    self.retransmit_pending_count = self.retransmit_pending_count.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn update_sent_at(&mut self, index: usize, now_ms: u64) {
+        if let Some(seg) = self.segments.get_mut(index) {
+            let old = seg.sent_at;
+            seg.sent_at = now_ms;
+            if now_ms == 0 || now_ms < old {
+                self.xmit_time_monotonic = false;
+            } else if now_ms > old {
+                seg.sent_at_reordered = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn find_retransmit_pending_due(&self, now_ms: u64) -> Option<usize> {
+        if self.retransmit_pending_count == 0 {
+            return None;
+        }
+        self.segments.iter().position(|seg| {
+            #[cfg(test)]
+            PENDING_SCAN_VISITED_TEST.with(|c| c.set(c.get().saturating_add(1)));
+            seg.retransmit_pending && !seg.retransmit_in_flight && seg.retry_due(now_ms)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_growth_for_test(&mut self) {
+        self.fail_next_growth = true;
+    }
+}
+
+impl Index<usize> for TcpSendQueue {
+    type Output = TcpSegment;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.segments[index]
+    }
+}
+
+impl IndexMut<usize> for TcpSendQueue {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        &mut self.segments[index]
+    }
+}
+
+impl<'a> IntoIterator for &'a TcpSendQueue {
+    type Item = &'a TcpSegment;
+    type IntoIter = alloc::collections::vec_deque::Iter<'a, TcpSegment>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.segments.iter()
     }
 }
 
@@ -1628,7 +1959,7 @@ impl TcpControlBlock {
             tfo_syn_fallback_sent: false,
             tfo_syn_fallback_in_flight: false,
             zwp_unanswered_probes: 0,
-            send_buffer: AdmittedVec::new(HeapClass::SocketPayload),
+            send_buffer: TcpSendQueue::new(HeapClass::SocketPayload),
             send_buffer_bytes: 0,
             ns_charged_send_bytes: 0,
             ns_charged_recv_bytes: 0,
@@ -2189,20 +2520,12 @@ impl TcpControlBlock {
             (data, fin)
         };
 
-        // Copy the incoming payload privately first. Queue growth
-        // is prepared only after we know whether existing entries will be
-        // removed by the merge (a full queue can still absorb an overlap).
-        let seg_data = match AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, data) {
-            Ok(data) => data,
-            Err(_) => return 0,
-        };
-
         // Compute the complete transitive merge span without mutating the live
-        // queue. Repeated scans are intentional: an overlap discovered to the
-        // left can make an earlier, previously skipped range newly adjacent.
-        // TCP_OOO_MAX_SEGMENTS bounds this O(n²) preflight.
+        // queue or copying payload bytes up front. Repeated scans are intentional:
+        // an overlap discovered to the left can make an earlier, previously skipped
+        // range newly adjacent. TCP_OOO_MAX_SEGMENTS bounds this O(n²) preflight.
         let mut merged_start = seq;
-        let mut merged_data_end = seq.wrapping_add(seg_data.len() as u32);
+        let mut merged_data_end = seq.wrapping_add(data.len() as u32);
         let mut merged_fin_pos = fin.then_some(merged_data_end);
         loop {
             let mut changed = false;
@@ -2246,15 +2569,68 @@ impl TcpControlBlock {
 
         let merged_seq_end =
             merged_data_end.wrapping_add(if merged_fin_pos.is_some() { 1 } else { 0 });
-        let overlaps = self
-            .ooo_queue
-            .iter()
-            .filter(|existing| {
-                let ex_data_end = existing.seq.wrapping_add(existing.data.len() as u32);
-                let ex_seq_end = ex_data_end.wrapping_add(if existing.fin { 1 } else { 0 });
-                seq_le(merged_start, ex_seq_end) && seq_le(existing.seq, merged_seq_end)
-            })
-            .count();
+        let mut overlaps = 0usize;
+        let mut single_overlap_idx = 0usize;
+        for (idx, existing) in self.ooo_queue.iter().enumerate() {
+            let ex_data_end = existing.seq.wrapping_add(existing.data.len() as u32);
+            let ex_seq_end = ex_data_end.wrapping_add(if existing.fin { 1 } else { 0 });
+            if seq_le(merged_start, ex_seq_end) && seq_le(existing.seq, merged_seq_end) {
+                overlaps += 1;
+                single_overlap_idx = idx;
+            }
+        }
+
+        // Fast path (net-tcp-stack-4): when the incoming segment purely extends
+        // the tail of a single existing run without touching any other entry,
+        // append in place using AdmittedVec's amortized geometric growth instead
+        // of allocating and recopying the entire buffered run on every segment.
+        if overlaps == 1 {
+            let existing = &mut self.ooo_queue[single_overlap_idx];
+            let ex_data_end = existing.seq.wrapping_add(existing.data.len() as u32);
+            if !existing.fin && seq == ex_data_end {
+                let need_new_span = self.rx_ts_tracking
+                    && !data.is_empty()
+                    && !existing
+                        .ts_spans
+                        .as_slice()
+                        .last()
+                        .is_some_and(|last| last.1 == now_ns);
+                if need_new_span && existing.ts_spans.ensure_capacity_for(1).is_err() {
+                    return 0;
+                }
+                #[cfg(test)]
+                let (old_len, old_cap) = (existing.data.len(), existing.data.backing_capacity());
+                if !data.is_empty() && existing.data.try_extend_from_slice(data).is_err() {
+                    return 0;
+                }
+                #[cfg(test)]
+                if !data.is_empty() {
+                    let realloc_copy = if old_cap < old_len.saturating_add(data.len()) {
+                        old_len
+                    } else {
+                        0
+                    };
+                    record_ooo_copy_bytes_for_test(realloc_copy.saturating_add(data.len()));
+                }
+                let new_total = existing.data.len();
+                if self.rx_ts_tracking && !data.is_empty() {
+                    if let Some(last) = existing.ts_spans.as_mut_slice().last_mut() {
+                        if last.1 == now_ns {
+                            last.0 = new_total;
+                        } else {
+                            let _ = existing.ts_spans.push_reserved((new_total, now_ns));
+                        }
+                    } else {
+                        let _ = existing.ts_spans.push_reserved((new_total, now_ns));
+                    }
+                }
+                if fin {
+                    existing.fin = true;
+                }
+                self.ooo_bytes = self.ooo_bytes.saturating_add(data.len() as u32);
+                return new_total as u32;
+            }
+        }
 
         let final_entries = self
             .ooo_queue
@@ -2273,6 +2649,12 @@ impl TcpControlBlock {
         // bytes overwrite overlaps, preserving the prior merge semantics and
         // per-range arrival timestamps.
         let new_seg = if overlaps == 0 {
+            let seg_data = match AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, data) {
+                Ok(data) => data,
+                Err(_) => return 0,
+            };
+            #[cfg(test)]
+            record_ooo_copy_bytes_for_test(data.len());
             let mut ts_spans = AdmittedVec::new(HeapClass::SocketPayload);
             if self.rx_ts_tracking
                 && !seg_data.is_empty()
@@ -2294,7 +2676,7 @@ impl TcpControlBlock {
                     Err(_) => return 0,
                 };
             let new_offset = seq.wrapping_sub(merged_start) as usize;
-            let new_len = seg_data.len().min(merged_len.saturating_sub(new_offset));
+            let new_len = data.len().min(merged_len.saturating_sub(new_offset));
             let new_end = new_offset.saturating_add(new_len);
 
             let mut merged_spans = AdmittedVec::new(HeapClass::SocketPayload);
@@ -2327,6 +2709,8 @@ impl TcpControlBlock {
                     let len = existing.data.len().min(merged_len.saturating_sub(offset));
                     merged_data.as_mut_slice()[offset..offset + len]
                         .copy_from_slice(&existing.data.as_slice()[..len]);
+                    #[cfg(test)]
+                    record_ooo_copy_bytes_for_test(len);
 
                     if !self.rx_ts_tracking {
                         continue;
@@ -2377,12 +2761,10 @@ impl TcpControlBlock {
             }
             if new_offset < merged_len {
                 merged_data.as_mut_slice()[new_offset..new_offset + new_len]
-                    .copy_from_slice(&seg_data.as_slice()[..new_len]);
+                    .copy_from_slice(&data[..new_len]);
+                #[cfg(test)]
+                record_ooo_copy_bytes_for_test(new_len);
             }
-            // The complete replacement now owns the incoming bytes. Release
-            // the private preflight copy before live entries are removed so
-            // peak SocketPayload admission is bounded to the true transaction.
-            drop(seg_data);
             OooSegment {
                 seq: merged_start,
                 data: merged_data,
@@ -2894,17 +3276,30 @@ impl TcpControlBlock {
         let rack_rtt_ms = self.rack_rtt_us.div_ceil(1_000);
         let reo_wnd_ms = self.rack_reo_wnd_us.div_ceil(1_000);
 
+        let xmit_monotonic = self.send_buffer.xmit_time_monotonic();
         let mut newly_marked = 0usize;
         let mut next_deadline_ms = 0u64;
 
         for seg in self.send_buffer.iter_mut() {
-            if seg.sacked || seg.lost || seg.sent_at == 0 {
+            #[cfg(test)]
+            RACK_SEGMENTS_VISITED_TEST.with(|c| c.set(c.get().saturating_add(1)));
+            if seg.sent_at == 0 {
                 continue;
             }
             let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
             let sent_earlier = seg.sent_at < self.rack_xmit_ms
                 || (seg.sent_at == self.rack_xmit_ms && seq_lt(seg_end, self.rack_end_seq));
             if !sent_earlier {
+                // Non-reordered segments in a monotonic send queue are strictly
+                // non-decreasing in `(sent_at, seg_end)`, and any later
+                // retransmission only moves `sent_at` forward, so no subsequent
+                // segment can have been sent earlier than `(rack_xmit_ms, rack_end_seq)`.
+                if xmit_monotonic && !seg.sent_at_reordered {
+                    break;
+                }
+                continue;
+            }
+            if seg.sacked || seg.lost {
                 continue;
             }
             let loss_time_ms = seg
@@ -3353,6 +3748,7 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
         // whose wire send was capped to the negotiated MSS), trim the acknowledged
         // prefix in place without allocating so retries never resend acknowledged
         // bytes and forward progress continues.
+        let mut mark_front_pending = false;
         if let Some(front) = tcb.send_buffer.get_mut(0) {
             if seq_gt(ack_num, front.seq) {
                 let acked_prefix = (ack_num.wrapping_sub(front.seq) as usize).min(front.data.len());
@@ -3363,11 +3759,14 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
                     front.retransmit_requires_rto = false;
                     front.clear_tx_rejection();
                     if tcb.snd_wnd > 0 && tcb.pending_handshake.is_none() {
-                        front.retransmit_pending = true;
+                        mark_front_pending = true;
                     }
                     tcb.send_buffer_bytes = tcb.send_buffer_bytes.saturating_sub(acked_prefix);
                 }
             }
+        }
+        if mark_front_pending {
+            tcb.send_buffer.set_retransmit_pending(0, true);
         }
 
         // Update send unacknowledged pointer
@@ -6291,19 +6690,7 @@ mod tests {
         let make_seg = |seq: u32, sent_at: u64| {
             let mut data = AdmittedVec::new(HeapClass::SocketPayload);
             let _ = data.try_extend_from_slice(&[0x5au8; 1000]);
-            TcpSegment {
-                seq,
-                data,
-                sent_at,
-                retrans_count: 0,
-                sacked: false,
-                lost: false,
-                retransmit_pending: false,
-                retransmit_in_flight: false,
-                retransmit_requires_rto: false,
-                tx_reject_count: 0,
-                retry_not_before_ms: 0,
-            }
+            TcpSegment::new(seq, data, sent_at, false)
         };
         // Three segments in flight: seg0 at t=100, seg1 at t=108, seg2 at t=110.
         let _ = tcb.send_buffer.try_push(make_seg(1000, 100));
@@ -6378,19 +6765,7 @@ mod tests {
         let make_seg = |seq: u32, sent_at: u64| {
             let mut data = AdmittedVec::new(HeapClass::SocketPayload);
             let _ = data.try_extend_from_slice(&[0xa5u8; 1000]);
-            TcpSegment {
-                seq,
-                data,
-                sent_at,
-                retrans_count: 0,
-                sacked: false,
-                lost: false,
-                retransmit_pending: false,
-                retransmit_in_flight: false,
-                retransmit_requires_rto: false,
-                tx_reject_count: 0,
-                retry_not_before_ms: 0,
-            }
+            TcpSegment::new(seq, data, sent_at, false)
         };
         let _ = tcb.send_buffer.try_push(make_seg(5000, 100));
         tcb.send_buffer_bytes = 1000;
@@ -6501,5 +6876,222 @@ mod tests {
             client_isn.wrapping_add(1),
         )
         .is_none());
+    }
+
+    #[test]
+    fn ooo_contiguous_tail_append_copies_linearly_and_preserves_timestamps() {
+        mm::publish_heap_budgets();
+        let run_case = |count: usize, seg_len: usize| -> usize {
+            let mut tcb = TcpControlBlock::new_client(
+                Ipv4Addr([10, 0, 0, 1]),
+                40_000,
+                Ipv4Addr([10, 0, 0, 2]),
+                80,
+                1,
+            );
+            tcb.state = TcpState::Established;
+            tcb.rcv_nxt = 1000;
+            tcb.rcv_wnd = (count * seg_len + 4096) as u32;
+            tcb.rx_ts_tracking = true;
+
+            reset_ooo_copy_bytes_for_test();
+            // Leave a 1024-byte hole at [1000..2024), then insert `count` contiguous segments.
+            let base_seq = 1000u32 + seg_len as u32;
+            let mut payload = vec![0u8; seg_len];
+            for i in 0..count {
+                payload.fill((i & 0xff) as u8);
+                let seq = base_seq.wrapping_add((i * seg_len) as u32);
+                let ts_ns = 1_000_000u64 + (i as u64) * 1_000;
+                let merged_len = tcb.ooo_insert_at(seq, &payload, false, ts_ns);
+                assert_eq!(merged_len as usize, (i + 1) * seg_len);
+            }
+            let copied = ooo_copy_bytes_for_test();
+            assert_eq!(tcb.ooo_queue.len(), 1);
+            assert_eq!(tcb.ooo_bytes as usize, count * seg_len);
+
+            // Verify byte contents and per-segment timestamp boundaries stayed intact.
+            let front = tcb.ooo_queue.front().expect("single merged OOO run");
+            assert_eq!(front.data.len(), count * seg_len);
+            assert_eq!(front.ts_spans.len(), count);
+            for i in 0..count {
+                let start = i * seg_len;
+                let end = start + seg_len;
+                assert!(front.data.as_slice()[start..end]
+                    .iter()
+                    .all(|&b| b == (i & 0xff) as u8));
+                assert_eq!(front.ts_spans[i], (end, 1_000_000u64 + (i as u64) * 1_000));
+            }
+            copied
+        };
+
+        let seg_len = 1024usize;
+        let copied_64 = run_case(64, seg_len);
+        let copied_128 = run_case(128, seg_len);
+
+        // Amortized geometric growth copies < 4x total payload bytes (vs ~32x/64x quadratic).
+        assert!(
+            copied_64 <= 4 * 64 * seg_len,
+            "64 segments copied {} bytes (expected linear <= {})",
+            copied_64,
+            4 * 64 * seg_len
+        );
+        assert!(
+            copied_128 <= 4 * 128 * seg_len,
+            "128 segments copied {} bytes (expected linear <= {})",
+            copied_128,
+            4 * 128 * seg_len
+        );
+        assert!(
+            copied_128 * 10 <= copied_64 * 25,
+            "copy growth from 64 ({}) to 128 ({}) must be linear, not quadratic",
+            copied_64,
+            copied_128
+        );
+    }
+
+    #[test]
+    fn ack_and_rack_visit_constant_segments_regardless_of_send_buffer_depth() {
+        mm::publish_heap_budgets();
+        let measure = |queue_len: usize| -> (usize, usize) {
+            let mut tcb = TcpControlBlock::new_client(
+                Ipv4Addr([10, 0, 0, 1]),
+                40_100,
+                Ipv4Addr([10, 0, 0, 2]),
+                443,
+                2,
+            );
+            tcb.state = TcpState::Established;
+            tcb.snd_una = 1000;
+            tcb.snd_nxt = 1000u32.wrapping_add((queue_len * 1000) as u32);
+            update_rtt(&mut tcb, 20_000);
+
+            for i in 0..queue_len {
+                let mut data = AdmittedVec::new(HeapClass::SocketPayload);
+                data.try_extend_from_slice(&[0x33u8; 1000]).unwrap();
+                let seq = 1000u32.wrapping_add((i * 1000) as u32);
+                let sent_at = 100u64 + (i as u64 / 4);
+                tcb.send_buffer
+                    .try_push(TcpSegment::new(seq, data, sent_at, false))
+                    .map_err(|_| ())
+                    .unwrap();
+            }
+            tcb.send_buffer_bytes = queue_len * 1000;
+
+            reset_ack_visit_counters_for_test();
+            let ack_update = handle_ack(&mut tcb, 2000, 120);
+            assert_eq!(ack_update.newly_acked, 1000);
+            assert_eq!(tcb.send_buffer.len(), queue_len - 1);
+            let (marked, _) = tcb.rack_detect_loss(120);
+            assert_eq!(marked, 0);
+            assert_eq!(tcb.send_buffer.find_retransmit_pending_due(120), None);
+            (
+                rack_segments_visited_for_test(),
+                pending_scan_visited_for_test(),
+            )
+        };
+
+        let (rack_16, pending_16) = measure(16);
+        let (rack_512, pending_512) = measure(512);
+        assert_eq!(rack_16, 1, "in-order ACK should inspect only front segment");
+        assert_eq!(
+            rack_512, 1,
+            "RACK work on in-order ACK must stay O(1) at 512 segments"
+        );
+        assert_eq!(pending_16, 0);
+        assert_eq!(pending_512, 0);
+    }
+
+    #[test]
+    fn rack_detect_loss_handles_retransmitted_out_of_order_sent_at_and_stops_early() {
+        mm::publish_heap_budgets();
+        let mut tcb = TcpControlBlock::new_client(
+            Ipv4Addr([10, 0, 0, 1]),
+            40_101,
+            Ipv4Addr([10, 0, 0, 2]),
+            443,
+            3,
+        );
+        tcb.state = TcpState::Established;
+        tcb.snd_una = 1000;
+        tcb.snd_nxt = 1000 + 100 * 1000;
+        update_rtt(&mut tcb, 20_000); // 20 ms RTT -> 5 ms reo_wnd
+
+        for i in 0..100usize {
+            let mut data = AdmittedVec::new(HeapClass::SocketPayload);
+            data.try_extend_from_slice(&[0x44u8; 1000]).unwrap();
+            let seq = 1000u32 + (i as u32) * 1000;
+            let sent_at = 100u64 + (i as u64) * 5;
+            tcb.send_buffer
+                .try_push(TcpSegment::new(seq, data, sent_at, false))
+                .map_err(|_| ())
+                .unwrap();
+        }
+        tcb.send_buffer_bytes = 100 * 1000;
+
+        // Retransmit seg[0] at t=200 so seg[0].sent_at > seg[1].sent_at (105).
+        tcb.send_buffer[0].retrans_count = 1;
+        tcb.send_buffer.update_sent_at(0, 200);
+
+        // SACK seg[2] (sent at t=110) at t=135 so RACK reference becomes (110, 4000).
+        tcb.rack_update_on_delivery(110, 4000, false, 135);
+        tcb.send_buffer[2].sacked = true;
+
+        reset_ack_visit_counters_for_test();
+        let (marked, next_timer) = tcb.rack_detect_loss(135);
+        assert_eq!(
+            marked, 1,
+            "seg[1] behind retransmitted seg[0] must be detected"
+        );
+        assert!(!tcb.send_buffer[0].lost);
+        assert!(tcb.send_buffer[1].lost);
+        assert!(!tcb.send_buffer[2].lost);
+        assert_eq!(next_timer, 0);
+        // Must visit only seg[0] (reordered), seg[1] (lost), and seg[2] (early break).
+        assert_eq!(rack_segments_visited_for_test(), 3);
+    }
+
+    #[test]
+    fn send_queue_retransmit_pending_count_tracks_all_transitions() {
+        mm::publish_heap_budgets();
+        let mut queue = TcpSendQueue::new(HeapClass::SocketPayload);
+        let mk = |seq: u32, sent_at: u64, pending: bool| {
+            let mut data = AdmittedVec::new(HeapClass::SocketPayload);
+            data.try_extend_from_slice(b"abcd").unwrap();
+            TcpSegment::new(seq, data, sent_at, pending)
+        };
+
+        queue.ensure_capacity_for(4).unwrap();
+        queue.push_reserved(mk(100, 10, false)).unwrap();
+        queue.push_reserved(mk(104, 11, true)).unwrap();
+        assert_eq!(queue.retransmit_pending_count(), 1);
+        assert_eq!(queue.find_retransmit_pending_due(20), Some(1));
+
+        queue.push_front_reserved(mk(96, 9, true)).unwrap();
+        assert_eq!(queue.retransmit_pending_count(), 2);
+        assert_eq!(queue.find_retransmit_pending_due(20), Some(0));
+
+        // Idempotent true/false updates do not double-count.
+        queue.set_retransmit_pending(0, true);
+        assert_eq!(queue.retransmit_pending_count(), 2);
+        queue.set_retransmit_pending(0, false);
+        assert_eq!(queue.retransmit_pending_count(), 1);
+        queue.set_retransmit_pending(0, false);
+        assert_eq!(queue.retransmit_pending_count(), 1);
+
+        let _ = queue.pop_front(); // pops seq 96 (pending=false)
+        assert_eq!(queue.retransmit_pending_count(), 1);
+        let _ = queue.pop_front(); // pops seq 100 (pending=false)
+        assert_eq!(queue.retransmit_pending_count(), 1);
+        let _ = queue.pop_front(); // pops seq 104 (pending=true)
+        assert_eq!(queue.retransmit_pending_count(), 0);
+
+        reset_ack_visit_counters_for_test();
+        assert_eq!(queue.find_retransmit_pending_due(20), None);
+        assert_eq!(pending_scan_visited_for_test(), 0);
+
+        queue.try_push(mk(200, 20, true)).map_err(|_| ()).unwrap();
+        assert_eq!(queue.retransmit_pending_count(), 1);
+        queue.clear();
+        assert_eq!(queue.retransmit_pending_count(), 0);
     }
 }

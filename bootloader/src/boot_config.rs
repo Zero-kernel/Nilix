@@ -457,12 +457,14 @@ pub fn effective_tries_for(entry: &ParsedBootEntry, state: &BootTriesState) -> O
 
 /// Append (or replace by `key=`) a single ASCII token in a cmdline string while
 /// strictly respecting the `limit` byte cap.
+#[cfg(test)]
 pub fn is_selftest_opt_in_token(tok: &str) -> bool {
     tok.eq_ignore_ascii_case("selftest=1")
         || tok.eq_ignore_ascii_case("selftest=on")
         || tok.starts_with("selftest_disk=")
 }
 
+#[cfg(test)]
 pub fn strip_selftest_opt_in_tokens(cmdline: &str) -> String {
     let mut out = String::new();
     for tok in cmdline.split_ascii_whitespace() {
@@ -477,10 +479,170 @@ pub fn strip_selftest_opt_in_tokens(cmdline: &str) -> String {
     out
 }
 
+/// Normalize whitespace-separated tokens in `base` and fail closed if the
+/// resulting command line would exceed `limit` bytes (never silently drops
+/// trailing tokens such as `profile=secure`).
+pub fn clamp_cmdline_tokens_checked(base: &str, limit: usize) -> Result<String, &'static str> {
+    let mut out = String::new();
+    for tok in base.split_ascii_whitespace() {
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + tok.len() > limit {
+            return Err("command line exceeds byte limit");
+        }
+        if sep > 0 {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    Ok(out)
+}
+
+/// Append (or replace by `key=`) a single printable ASCII token without ever
+/// silently dropping existing tokens or the new token when `limit` is exceeded.
+pub fn try_append_cmdline_token(
+    base: &str,
+    token: &str,
+    limit: usize,
+) -> Result<String, &'static str> {
+    let key_prefix = token.find('=').map(|pos| &token[..=pos]);
+    let mut out = String::new();
+    for tok in base.split_ascii_whitespace() {
+        if let Some(prefix) = key_prefix {
+            if tok.starts_with(prefix) {
+                continue;
+            }
+        } else if tok == token {
+            continue;
+        }
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + tok.len() > limit {
+            return Err("command line exceeds byte limit");
+        }
+        if sep > 0 {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+
+    if !token.is_empty() {
+        if !token.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+            return Err("invalid non-ASCII command line token");
+        }
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + token.len() > limit {
+            return Err("command line exceeds byte limit");
+        }
+        if sep > 0 {
+            out.push(' ');
+        }
+        out.push_str(token);
+    }
+    Ok(out)
+}
+
+/// Remove any existing `nilix.rollback_from=` token from `cmdline` so omitting
+/// an optional rollback marker never retains a stale generation ID.
+pub fn strip_rollback_marker(cmdline: &str) -> String {
+    let mut out = String::new();
+    for tok in cmdline.split_ascii_whitespace() {
+        if tok.starts_with("nilix.rollback_from=") {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+/// Apply optional `nilix.pkgs=...` component selection to `base`, failing
+/// closed with `Err` if either `base` or the combined command line exceeds
+/// `limit` bytes (fixes `bootloader-3`).
+pub fn apply_components_to_cmdline_checked(
+    base: &str,
+    components: &[BootComponent],
+    enabled: &[bool],
+    force_append: bool,
+    limit: usize,
+) -> Result<String, &'static str> {
+    if components.is_empty() {
+        return clamp_cmdline_tokens_checked(base, limit);
+    }
+    let has_explicit_pkgs = base
+        .split_ascii_whitespace()
+        .any(|t| t.starts_with("nilix.pkgs="));
+    if !force_append && !has_explicit_pkgs {
+        return clamp_cmdline_tokens_checked(base, limit);
+    }
+
+    // Strip any existing `nilix.pkgs=` token BEFORE enforcing `limit` so
+    // deselecting components from an oversized cmdline can immediately fit.
+    let mut stripped = String::new();
+    for tok in base.split_ascii_whitespace() {
+        if tok.starts_with("nilix.pkgs=") {
+            continue;
+        }
+        if !tok.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+            return Err("invalid non-ASCII command line token");
+        }
+        let sep = usize::from(!stripped.is_empty());
+        if stripped.len() + sep + tok.len() > limit {
+            return Err("command line exceeds byte limit");
+        }
+        if sep > 0 {
+            stripped.push(' ');
+        }
+        stripped.push_str(tok);
+    }
+
+    let prefix = if stripped.is_empty() {
+        "nilix.pkgs="
+    } else {
+        " nilix.pkgs="
+    };
+    let any_enabled = components.iter().zip(enabled.iter()).any(|(_, &on)| on);
+    if !any_enabled {
+        if stripped.len() + prefix.len() + 4 > limit {
+            return Err("command line exceeds byte limit");
+        }
+        stripped.push_str(prefix);
+        stripped.push_str("none");
+        return Ok(stripped);
+    }
+
+    if stripped.len() + prefix.len() >= limit {
+        return Err("command line exceeds byte limit");
+    }
+
+    let mut token = String::from(prefix);
+    let mut count = 0usize;
+    for (comp, &on) in components.iter().zip(enabled.iter()) {
+        if !on {
+            continue;
+        }
+        let sep = usize::from(count > 0);
+        if stripped.len() + token.len() + sep + comp.id.len() > limit {
+            return Err("command line exceeds byte limit");
+        }
+        if sep > 0 {
+            token.push(',');
+        }
+        token.push_str(&comp.id);
+        count += 1;
+    }
+    if count > 0 {
+        stripped.push_str(&token);
+    }
+    Ok(stripped)
+}
+
+#[cfg(test)]
 pub fn append_cmdline_token(base: &str, token: &str, limit: usize) -> String {
     append_cmdline_token_checked(base, token, limit).0
 }
 
+#[cfg(test)]
 pub fn append_cmdline_token_checked(base: &str, token: &str, limit: usize) -> (String, bool) {
     let key_prefix = token.find('=').map(|pos| &token[..=pos]);
     let mut out = String::new();
@@ -529,9 +691,18 @@ pub fn append_cmdline_token_checked(base: &str, token: &str, limit: usize) -> (S
 /// appends `nilix.rollback_from=<failed_id>` to the fallback entry's cmdline,
 /// and records a user-visible warning banner. Returns `Some(failed_id)` when an
 /// automatic rollback occurred.
+#[cfg(test)]
 pub fn apply_boot_tries_policy(
     cfg: &mut ParsedBootConfig,
     state: &BootTriesState,
+) -> Option<String> {
+    apply_boot_tries_policy_with_limit(cfg, state, MAX_CMDLINE_BYTES)
+}
+
+pub fn apply_boot_tries_policy_with_limit(
+    cfg: &mut ParsedBootConfig,
+    state: &BootTriesState,
+    max_cmdline_bytes: usize,
 ) -> Option<String> {
     let def_idx = cfg.default_index;
     let def_entry = cfg.entries.get(def_idx)?;
@@ -556,11 +727,22 @@ pub fn apply_boot_tries_policy(
 
     cfg.default_index = kg_idx;
     let rollback_tok = format!("nilix.rollback_from={}", failed_id);
-    cfg.entries[kg_idx].cmdline = append_cmdline_token(
-        &cfg.entries[kg_idx].cmdline,
-        &rollback_tok,
-        MAX_CMDLINE_BYTES,
-    );
+    let base_without_stale_rb = strip_rollback_marker(&cfg.entries[kg_idx].cmdline);
+    let default_enabled: Vec<bool> = cfg.components.iter().map(|c| c.default_enabled).collect();
+    let updated_ok =
+        try_append_cmdline_token(&base_without_stale_rb, &rollback_tok, max_cmdline_bytes)
+            .ok()
+            .filter(|candidate| {
+                apply_components_to_cmdline_checked(
+                    candidate,
+                    &cfg.components,
+                    &default_enabled,
+                    false,
+                    max_cmdline_bytes,
+                )
+                .is_ok()
+            });
+    cfg.entries[kg_idx].cmdline = updated_ok.unwrap_or(base_without_stale_rb);
     cfg.warning = Some(format!(
         "AUTO-ROLLBACK: {} exhausted tries -> {}",
         failed_id, kg_label
@@ -804,5 +986,112 @@ entry Staged Self KG
         assert!(BootTriesState::parse_strict(b"g0042 notanumber\n").is_none());
         let ok = BootTriesState::parse_strict(b"# header\ng0042 2\n").unwrap();
         assert_eq!(ok.get("g0042"), Some(2));
+    }
+
+    #[test]
+    fn bootloader3_parse_boot_config_rejects_260_byte_cmdline_ending_in_profile_secure() {
+        let mut cmdline = String::from("console=ttyS0 ");
+        while cmdline.len() + "profile=secure".len() < 260 {
+            cmdline.push_str("pad=0123456789 ");
+        }
+        cmdline.push_str("profile=secure");
+        assert!(cmdline.len() >= 260);
+        assert!(cmdline.ends_with("profile=secure"));
+
+        let cfg_txt = format!(
+            "schema 2\ndefault g0001\nentry Secure\n    id g0001\n    kernel \\kernel.elf\n    cmdline {cmdline}\n"
+        );
+        assert!(
+            parse_boot_config(cfg_txt.as_bytes()).is_none(),
+            "260-byte cmdline ending in profile=secure must be rejected, never silently truncated"
+        );
+    }
+
+    #[test]
+    fn bootloader3_apply_components_and_clamp_reject_200_byte_cmdline_under_195_limit() {
+        let mut cmdline = String::from("console=ttyS0 ");
+        while cmdline.len() + "profile=secure".len() < 200 {
+            cmdline.push_str("arg=0123456789 ");
+        }
+        cmdline.push_str("profile=secure");
+        assert!(cmdline.len() >= 200);
+        assert!(cmdline.len() <= MAX_CMDLINE_BYTES);
+
+        // Under a 195-byte effective limit (e.g. 60 bytes of UEFI LoadOptions),
+        // both clamp_cmdline_tokens_checked and apply_components_to_cmdline_checked
+        // must return Err rather than silently dropping `profile=secure`.
+        assert!(clamp_cmdline_tokens_checked(&cmdline, 195).is_err());
+        assert!(apply_components_to_cmdline_checked(&cmdline, &[], &[], false, 195).is_err());
+
+        // When the limit accommodates the full line, `profile=secure` is preserved.
+        let ok = apply_components_to_cmdline_checked(&cmdline, &[], &[], false, MAX_CMDLINE_BYTES)
+            .expect("cmdline within 256-byte limit should succeed");
+        assert!(ok.contains("profile=secure"));
+
+        // Deselecting components from an oversized `nilix.pkgs=...` cmdline must
+        // strip the old `nilix.pkgs=` token before enforcing `limit` so it recovers.
+        let comps = vec![
+            BootComponent {
+                id: String::from("a"),
+                label: String::from("A"),
+                default_enabled: true,
+            },
+            BootComponent {
+                id: String::from("very_long_optional_component_name"),
+                label: String::from("Long"),
+                default_enabled: false,
+            },
+        ];
+        let oversized_pkgs = "console=ttyS0 nilix.pkgs=a,very_long_optional_component_name";
+        assert!(oversized_pkgs.len() > 35);
+        let recovered =
+            apply_components_to_cmdline_checked(oversized_pkgs, &comps, &[true, false], true, 35)
+                .expect("deselecting long component should fit within 35 bytes");
+        assert_eq!(recovered, "console=ttyS0 nilix.pkgs=a");
+    }
+
+    #[test]
+    fn bootloader3_try_append_rejects_overflow_without_dropping_profile_secure() {
+        let mut cmdline = String::from("console=ttyS0 ");
+        while cmdline.len() + "profile=secure".len() < 245 {
+            cmdline.push_str("opt=0123456789 ");
+        }
+        cmdline.push_str("profile=secure");
+        assert!(cmdline.len() <= MAX_CMDLINE_BYTES);
+
+        // Appending a token that would overflow 256 bytes returns Err instead of
+        // silently dropping trailing tokens.
+        assert!(
+            try_append_cmdline_token(&cmdline, "nilix.rollback_from=g0042", MAX_CMDLINE_BYTES)
+                .is_err()
+        );
+
+        // Auto-rollback respects the effective UEFI LoadOptions budget (`max_menu_bytes`)
+        // including subsequent default component expansion (`nilix.pkgs=...`),
+        // so appending optional `nilix.rollback_from=...` never disqualifies a
+        // bootable known-good entry.
+        let mut cfg = parse_boot_config(
+            b"schema 2\ndefault g0042\nknown_good g0001\ncomponent base Base\nentry New\n    id g0042\n    kernel \\k1.elf\n    tries 1\nentry Stable\n    id g0001\n    kernel \\k0.elf\n    cmdline console=ttyS0 nilix.pkgs=a\n",
+        )
+        .unwrap();
+        let tries = BootTriesState::parse_strict(b"g0042 0\n").unwrap();
+        // `console=ttyS0 nilix.pkgs=a` (26) + ` nilix.rollback_from=g0042` (26) = 52 bytes,
+        // which fits 52 bytes before component expansion, but expanding `nilix.pkgs=a` ->
+        // `nilix.pkgs=base` needs 55 bytes. Rollback must skip the optional marker.
+        let rolled = apply_boot_tries_policy_with_limit(&mut cfg, &tries, 52);
+        assert_eq!(rolled.as_deref(), Some("g0042"));
+        assert_eq!(cfg.default_index, 1);
+        assert_eq!(cfg.entries[1].cmdline, "console=ttyS0 nilix.pkgs=a");
+
+        // Replacing a shorter stale `nilix.rollback_from=x` with a longer ID that
+        // exceeds the budget must strip the stale marker rather than keeping it.
+        let mut cfg_stale = parse_boot_config(
+            b"schema 2\ndefault longer_gen\nknown_good g0001\nentry New\n    id longer_gen\n    kernel \\k1.elf\n    tries 1\nentry Stable\n    id g0001\n    kernel \\k0.elf\n    cmdline console=ttyS0 nilix.rollback_from=x\n",
+        )
+        .unwrap();
+        let tries_stale = BootTriesState::parse_strict(b"longer_gen 0\n").unwrap();
+        let rolled_stale = apply_boot_tries_policy_with_limit(&mut cfg_stale, &tries_stale, 40);
+        assert_eq!(rolled_stale.as_deref(), Some("longer_gen"));
+        assert_eq!(cfg_stale.entries[1].cmdline, "console=ttyS0");
     }
 }

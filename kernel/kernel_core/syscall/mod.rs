@@ -283,16 +283,14 @@ pub use signal::{
     try_deliver_signal_on_irq_return, try_has_deliverable_irq_signal, ExceptionSignalOutcome,
     IrqSignalRedirect,
 };
-pub(crate) use socket::wait_queue_uninterruptible_since;
 pub use socket::{
     check_socket_timeouts, drain_socket_waiter_cleanup, register_cgroup_port_hooks,
     register_netns_device_hooks, register_socket_hooks, run_socket_waiter_deferred_free_self_test,
     KernelSocketWaitHooks,
 };
+pub(crate) use socket::{wait_queue_killable_since, wait_queue_uninterruptible_since};
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
-#[cfg(feature = "host_harness")]
-pub use uring_security::LandlockLayer;
 pub(crate) use uring_security::{detach_xdp_for_ifindex, drain_xdp_for_netns};
 pub use uring_security::{
     has_active_landlock_fs_domains, perf_on_pmu_overflow_sample, perf_on_timer_tick_sample,
@@ -304,6 +302,8 @@ pub use uring_security::{
     LANDLOCK_ACCESS_FS_REMOVE_DIR, LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE,
     LANDLOCK_ACCESS_FS_WRITE_FILE,
 };
+#[cfg(feature = "host_harness")]
+pub use uring_security::{LandlockLayer, LandlockPathRule};
 
 /// Maximum number of mmap regions per process.
 ///

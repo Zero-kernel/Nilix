@@ -61,60 +61,74 @@ pub struct GuiCanvas {
 }
 
 impl GuiCanvas {
-    /// Discover the active UEFI GOP framebuffer and allocate a backbuffer.
-    /// Returns `None` if GOP is unavailable, unsupported, or too small.
+    /// Discover the first linear RGB/BGR UEFI GOP framebuffer and allocate a
+    /// backbuffer. Skips Blt-only GOP handles (e.g. OVMF virtio-gpu) without
+    /// panicking and returns `None` if no linear GOP is available or suitable.
     pub fn try_init(boot_services: &BootServices) -> Option<Self> {
-        let gop_handle = boot_services
-            .get_handle_for_protocol::<GraphicsOutput>()
-            .ok()?;
-        let mut gop = boot_services
-            .open_protocol_exclusive::<GraphicsOutput>(gop_handle)
-            .ok()?;
+        let handles = boot_services.find_handles::<GraphicsOutput>().ok()?;
+        for gop_handle in handles {
+            let Ok(mut gop) = boot_services.open_protocol_exclusive::<GraphicsOutput>(gop_handle)
+            else {
+                continue;
+            };
 
-        let mode_info = gop.current_mode_info();
-        let (width_u, height_u) = mode_info.resolution();
-        let stride_u = mode_info.stride();
+            let mode_info = gop.current_mode_info();
+            let (width_u, height_u) = mode_info.resolution();
+            let stride_u = mode_info.stride();
 
-        let is_bgr = match mode_info.pixel_format() {
-            GopPixelFormat::Bgr => true,
-            GopPixelFormat::Rgb => false,
-            _ => return None,
-        };
+            let is_bgr = match mode_info.pixel_format() {
+                GopPixelFormat::Bgr => true,
+                GopPixelFormat::Rgb => false,
+                GopPixelFormat::BltOnly | GopPixelFormat::Bitmask => continue,
+            };
 
-        if !(640..=4096).contains(&width_u)
-            || !(480..=2160).contains(&height_u)
-            || stride_u < width_u
-        {
-            return None;
+            if !(640..=4096).contains(&width_u)
+                || !(480..=2160).contains(&height_u)
+                || stride_u < width_u
+            {
+                continue;
+            }
+
+            let mut fb = gop.frame_buffer();
+            let fb_base = fb.as_mut_ptr();
+            let fb_size = fb.size();
+            if fb_base.is_null() {
+                continue;
+            }
+
+            let Some(required_bytes) = height_u
+                .checked_mul(stride_u)
+                .and_then(|v| v.checked_mul(4))
+            else {
+                continue;
+            };
+            if fb_size < required_bytes {
+                continue;
+            }
+
+            let Ok(stride_u32) = u32::try_from(stride_u) else {
+                continue;
+            };
+            let Some(pixel_count) = width_u.checked_mul(height_u) else {
+                continue;
+            };
+            let mut backbuf = Vec::new();
+            if backbuf.try_reserve_exact(pixel_count).is_err() {
+                return None;
+            }
+            backbuf.resize(pixel_count, 0);
+
+            return Some(Self {
+                fb_base,
+                fb_size,
+                width: width_u as u32,
+                height: height_u as u32,
+                stride: stride_u32,
+                is_bgr,
+                backbuf,
+            });
         }
-
-        let mut fb = gop.frame_buffer();
-        let fb_base = fb.as_mut_ptr();
-        let fb_size = fb.size();
-        if fb_base.is_null() {
-            return None;
-        }
-
-        let required_bytes = height_u.checked_mul(stride_u)?.checked_mul(4)?;
-        if fb_size < required_bytes {
-            return None;
-        }
-
-        let stride_u32 = u32::try_from(stride_u).ok()?;
-        let pixel_count = width_u.checked_mul(height_u)?;
-        let mut backbuf = Vec::new();
-        backbuf.try_reserve_exact(pixel_count).ok()?;
-        backbuf.resize(pixel_count, 0);
-
-        Some(Self {
-            fb_base,
-            fb_size,
-            width: width_u as u32,
-            height: height_u as u32,
-            stride: stride_u32,
-            is_bgr,
-            backbuf,
-        })
+        None
     }
 
     #[inline]
@@ -397,6 +411,7 @@ impl GuiCanvas {
         cfg: &BootConfig,
         selected: usize,
         cmdline: &str,
+        cmdline_truncated: bool,
         max_cmdline_bytes: usize,
         remaining_secs: Option<u32>,
         mode: MenuMode,
@@ -809,15 +824,21 @@ impl GuiCanvas {
                 // Cmdline row (or interactive edit box).
                 let cmd_y = det_y + 66;
                 if mode == MenuMode::EditCmdline {
+                    let over_limit = cmdline.len() > max_cmdline_bytes;
                     let hdr = format!(
                         "EDIT CMDLINE ({}/{} bytes):",
                         cmdline.len(),
                         max_cmdline_bytes
                     );
-                    self.draw_text(inner_x + 12, cmd_y, &hdr, COL_ACCENT_L, 1);
+                    let hdr_col = if over_limit {
+                        COL_AMBER_FG
+                    } else {
+                        COL_ACCENT_L
+                    };
+                    self.draw_text(inner_x + 12, cmd_y, &hdr, hdr_col, 1);
                     let input_y = cmd_y + 20;
                     self.fill_rect(inner_x + 12, input_y, inner_w - 24, 26, COL_BG_TOP);
-                    self.draw_rect_outline(inner_x + 12, input_y, inner_w - 24, 26, COL_ACCENT_L);
+                    self.draw_rect_outline(inner_x + 12, input_y, inner_w - 24, 26, hdr_col);
                     let max_vis = ((inner_w.saturating_sub(44)) / CHAR_W) as usize;
                     let vis_str = if cmdline.len() > max_vis.saturating_sub(1) {
                         let mut start = cmdline.len().saturating_sub(max_vis.saturating_sub(1));
@@ -830,7 +851,7 @@ impl GuiCanvas {
                     };
                     self.draw_text(inner_x + 18, input_y + 5, vis_str, COL_TEXT_BRIGHT, 1);
                     let cur_x = inner_x + 18 + (vis_str.chars().count() as u32) * CHAR_W;
-                    self.fill_rect(cur_x, input_y + 4, 8, 18, COL_ACCENT_L);
+                    self.fill_rect(cur_x, input_y + 4, 8, 18, hdr_col);
                 } else {
                     self.draw_text(inner_x + 12, cmd_y, "Cmdline:", COL_TEXT_DIM, 1);
                     self.draw_text_truncated(
@@ -838,7 +859,11 @@ impl GuiCanvas {
                         cmd_y + 20,
                         inner_w.saturating_sub(24),
                         cmdline,
-                        COL_TEXT_PRIMARY,
+                        if cmdline_truncated {
+                            COL_AMBER_FG
+                        } else {
+                            COL_TEXT_PRIMARY
+                        },
                     );
                 }
 
@@ -852,6 +877,12 @@ impl GuiCanvas {
                         COL_ACCENT_L,
                         1,
                     );
+                } else if cmdline_truncated {
+                    let msg = format!(
+                        "! ERROR: Cmdline exceeds {}B limit (press 'e' to shorten before booting)",
+                        max_cmdline_bytes
+                    );
+                    self.draw_text_truncated(inner_x, status_y + 4, inner_w, &msg, COL_AMBER_FG);
                 } else if let Some(secs) = remaining_secs {
                     let msg = format!("Auto-booting in {}s...", secs);
                     self.draw_text(inner_x, status_y + 4, &msg, COL_TEXT_MUTED, 1);

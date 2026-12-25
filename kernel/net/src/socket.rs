@@ -83,6 +83,24 @@ use crate::udp::{
 };
 use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 
+/// Outcome of an attempt-scoped TCP connect abort check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectAbortOutcome {
+    /// The matching in-progress connect (`SynSent`/`SynReceived`) was aborted
+    /// and cleaned up.
+    Aborted,
+    /// The matching connect attempt had already completed the 3-way handshake
+    /// (`Established`, `CloseWait`, or a subsequent post-established state) and
+    /// was left intact.
+    AlreadyEstablished,
+    /// The matching connect attempt was already `Closed` (cleaned up if still
+    /// attached) or had no live TCB.
+    AlreadyClosed,
+    /// The socket now owns a different TCB (`state_waiters` identity differs or
+    /// socket is listening); nothing was touched.
+    Replaced,
+}
+
 // ============================================================================
 // Charged Arc Allocator
 // ============================================================================
@@ -999,6 +1017,10 @@ pub struct WaitQueue {
     /// and decremented on wait exit; wakers bump `wakeup_count` (`SeqCst`) before
     /// reading `waiters` (`SeqCst`) so no wakeup can be lost.
     waiters: AtomicUsize,
+    /// Optional terminal errno captured when a TCP connect attempt's TCB tears
+    /// down, so a concurrent reconnect overwriting `SocketState::opt_pending_error`
+    /// cannot erase the original attempt's failure reason (`ECONNRESET`/`ETIMEDOUT`).
+    terminal_error: AtomicI32,
 }
 
 impl WaitQueue {
@@ -1010,6 +1032,7 @@ impl WaitQueue {
             consumed_epoch: AtomicU64::new(0),
             socket_id: AtomicU64::new(0),
             waiters: AtomicUsize::new(0),
+            terminal_error: AtomicI32::new(0),
         }
     }
 
@@ -1026,7 +1049,22 @@ impl WaitQueue {
             consumed_epoch: AtomicU64::new(0),
             socket_id: AtomicU64::new(socket_id),
             waiters: AtomicUsize::new(0),
+            terminal_error: AtomicI32::new(0),
         }
+    }
+
+    /// Record the terminal errno for the TCP attempt that owns this wait queue.
+    #[inline]
+    pub fn set_terminal_error(&self, errno: i32) {
+        if errno > 0 {
+            self.terminal_error.store(errno, Ordering::Release);
+        }
+    }
+
+    /// Atomically consume any recorded terminal errno for this wait queue.
+    #[inline]
+    pub fn take_terminal_error(&self) -> i32 {
+        self.terminal_error.swap(0, Ordering::AcqRel)
     }
 
     /// Increment active waiter count with `SeqCst` ordering (Dekker partner of
@@ -2325,7 +2363,6 @@ impl TcpListenState {
 }
 
 /// Result of initiating a TCP connect (SYN sent).
-#[derive(Debug)]
 pub struct TcpConnectResult {
     /// Serialized TCP segment (header + payload) ready for IPv4 encapsulation.
     pub segment: WirePacket,
@@ -2340,6 +2377,24 @@ pub struct TcpConnectResult {
     /// Exact socket operation that may publish SYN-SENT after device
     /// acceptance. This token is intentionally private to the network stack.
     pub(crate) egress_binding: TcpReplyBinding,
+    /// State wait queue belonging exclusively to this active-open attempt.
+    pub state_waiters: WaitQueueArc,
+    /// Monotonic per-socket active-open attempt generation paired with
+    /// `opt_pending_error` so a stale waiter can never consume a replacement
+    /// connection's pending error.
+    pub attempt_gen: u32,
+}
+
+impl core::fmt::Debug for TcpConnectResult {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TcpConnectResult")
+            .field("local_port", &self.local_port)
+            .field("src_ip", &self.src_ip)
+            .field("dst_ip", &self.dst_ip)
+            .field("dst_port", &self.dst_port)
+            .field("attempt_gen", &self.attempt_gen)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Exact socket identity and single pending egress operation bound to one
@@ -2466,28 +2521,34 @@ struct AckRetransmit {
 
 impl AckRetransmit {
     fn complete(&self, tcb: &mut TcpControlBlock, queued: bool) {
-        let Some(segment) = tcb
+        let Some(idx) = tcb
             .send_buffer
-            .iter_mut()
-            .find(|seg| seg.seq == self.seq && seg.retransmit_in_flight)
+            .iter()
+            .position(|seg| seg.seq == self.seq && seg.retransmit_in_flight)
         else {
             // A concurrent (possibly synchronous) ACK advanced past this work.
             return;
         };
-        segment.retransmit_in_flight = false;
+        if let Some(segment) = tcb.send_buffer.get_mut(idx) {
+            segment.retransmit_in_flight = false;
+        }
         if !queued {
             if !self.rack_triggered {
-                segment.retransmit_pending = true;
+                tcb.send_buffer.set_retransmit_pending(idx, true);
             }
-            segment.record_tx_rejection(self.now_ms);
+            if let Some(segment) = tcb.send_buffer.get_mut(idx) {
+                segment.record_tx_rejection(self.now_ms);
+            }
             return;
         }
-        segment.retransmit_pending = false;
-        segment.retransmit_requires_rto = false;
-        segment.lost = false;
-        segment.clear_tx_rejection();
-        segment.retrans_count = segment.retrans_count.saturating_add(1);
-        segment.sent_at = self.now_ms;
+        tcb.send_buffer.set_retransmit_pending(idx, false);
+        tcb.send_buffer.update_sent_at(idx, self.now_ms);
+        if let Some(segment) = tcb.send_buffer.get_mut(idx) {
+            segment.retransmit_requires_rto = false;
+            segment.lost = false;
+            segment.clear_tx_rejection();
+            segment.retrans_count = segment.retrans_count.saturating_add(1);
+        }
         tcb.last_activity = tcb.last_activity.max(self.now_ms);
 
         // Never roll back concurrent ACK progress or overwrite a newer loss
@@ -2968,8 +3029,12 @@ pub struct SocketState {
     opt_tcp_user_mss: AtomicU32,
     /// Canonical host UID of socket creator (`u32::MAX` = unmapped/unknown)
     owner_host_uid: AtomicU32,
-    /// Socket option: SO_ERROR (positive Linux errno, cleared on read)
-    opt_pending_error: AtomicI32,
+    /// Socket option: SO_ERROR packed as `(attempt_gen: u32) << 32 | (errno: u32)`
+    /// so active-open waiters can consume pending errors atomically for their
+    /// own connect attempt without racing a concurrent reconnect.
+    opt_pending_error: AtomicU64,
+    /// Monotonic active-open attempt counter (nonzero once any active open starts).
+    connect_attempt_gen: AtomicU32,
     /// Socket option: SO_RCVTIMEO in microseconds (0 = disabled)
     opt_rcvtimeo_us: AtomicU64,
     /// Socket option: SO_SNDTIMEO in microseconds (0 = disabled)
@@ -3113,7 +3178,8 @@ impl SocketState {
             opt_tcp_window_clamp: AtomicU32::new(0),
             opt_tcp_user_mss: AtomicU32::new(0),
             owner_host_uid: AtomicU32::new(u32::MAX),
-            opt_pending_error: AtomicI32::new(0),
+            opt_pending_error: AtomicU64::new(0),
+            connect_attempt_gen: AtomicU32::new(0),
             opt_rcvtimeo_us: AtomicU64::new(0),
             opt_sndtimeo_us: AtomicU64::new(0),
             opt_ipv6_v6only: AtomicBool::new(false),
@@ -4233,22 +4299,84 @@ impl SocketState {
     /// SO_ERROR: read and atomically clear pending socket error (positive Linux errno).
     #[inline]
     pub fn take_pending_error(&self) -> i32 {
-        self.opt_pending_error.swap(0, Ordering::AcqRel)
+        (self.opt_pending_error.swap(0, Ordering::AcqRel) & 0xffff_ffff) as i32
     }
 
     /// Atomically consume a specific pending errno without clearing other
     /// pending errors (e.g. preserve `ECONNRESET` for `getsockopt(SO_ERROR)`).
     #[inline]
     pub fn take_pending_error_if(&self, expected: i32) -> bool {
+        if expected <= 0 {
+            return false;
+        }
+        let expected_u32 = expected as u32;
         self.opt_pending_error
-            .compare_exchange(expected, 0, Ordering::AcqRel, Ordering::Acquire)
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if (cur & 0xffff_ffff) as u32 == expected_u32 {
+                    Some(0)
+                } else {
+                    None
+                }
+            })
             .is_ok()
+    }
+
+    /// Atomically consume `opt_pending_error` ONLY if it was recorded for
+    /// `expected_gen` (preventing a stale connect waiter from consuming a
+    /// replacement connection's pending error).
+    #[inline]
+    pub fn take_pending_error_for_attempt(&self, expected_gen: u32) -> Option<i32> {
+        if expected_gen == 0 {
+            return None;
+        }
+        self.opt_pending_error
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if ((cur >> 32) as u32) == expected_gen {
+                    Some(0)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .map(|prev| (prev & 0xffff_ffff) as i32)
+    }
+
+    /// Current active-open attempt generation (used by tests and diagnostics).
+    #[inline]
+    pub fn connect_attempt_gen(&self) -> u32 {
+        self.connect_attempt_gen.load(Ordering::Acquire)
+    }
+
+    /// Advance the per-socket active-open generation (never returning 0) and
+    /// clear any previous attempt's pending error.
+    #[inline]
+    fn begin_connect_attempt(&self) -> u32 {
+        let next = self
+            .connect_attempt_gen
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| {
+                let n = g.wrapping_add(1);
+                Some(if n == 0 { 1 } else { n })
+            })
+            .map(|prev| {
+                let n = prev.wrapping_add(1);
+                if n == 0 {
+                    1
+                } else {
+                    n
+                }
+            })
+            .unwrap_or(1);
+        self.opt_pending_error
+            .store((next as u64) << 32, Ordering::Release);
+        next
     }
 
     /// Record a pending asynchronous socket error for `getsockopt(SO_ERROR)`.
     #[inline]
     pub fn set_pending_error(&self, errno: i32) {
-        self.opt_pending_error.store(errno, Ordering::Release);
+        let gen = self.connect_attempt_gen.load(Ordering::Acquire);
+        let packed = ((gen as u64) << 32) | ((errno.max(0) as u32) as u64);
+        self.opt_pending_error.store(packed, Ordering::Release);
     }
 
     /// SO_RCVTIMEO in microseconds (0 = no timeout).
@@ -4615,7 +4743,9 @@ impl SocketState {
                             hup: state.is_closed(),
                             err: self.has_errqueue_pending()
                                 || (state.is_closed()
-                                    && self.opt_pending_error.load(Ordering::Acquire) != 0),
+                                    && (self.opt_pending_error.load(Ordering::Acquire)
+                                        & 0xffff_ffff)
+                                        != 0),
                             rdhup: cb.fin_received,
                         }
                     }
@@ -4658,11 +4788,32 @@ impl SocketState {
     }
 
     /// Get a clone of the TCP state waiters (for blocking connect/wakeups).
-    fn tcp_waiters(&self) -> Option<WaitQueueArc> {
+    pub fn tcp_waiters(&self) -> Option<WaitQueueArc> {
         self.tcp
             .lock()
             .as_ref()
             .map(|tcp| tcp.state_waiters.clone())
+    }
+
+    /// Return the current TCP state ONLY if the socket's live TCB still matches
+    /// `expected_waiters` (distinguishing the caller's connect attempt from a
+    /// concurrent replacement connection after RST cleanup).
+    pub fn tcp_state_for_waiters(&self, expected_waiters: &WaitQueueArc) -> Option<TcpState> {
+        let guard = self.tcp.lock();
+        let tcp = guard.as_ref()?;
+        if Arc::ptr_eq(&tcp.state_waiters, expected_waiters) {
+            Some(tcp.control.state)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(target_os = "none"))]
+    pub fn set_tcp_state_for_hosted_test(&self, state: TcpState) {
+        if let Some(tcp) = self.tcp.lock().as_mut() {
+            tcp.control.active_open_pending = false;
+            tcp.control.state = state;
+        }
     }
 
     /// Wake TCP state waiters (called when state transitions occur).
@@ -5215,6 +5366,10 @@ pub enum SocketError {
     /// Peer connection timed out (e.g., TCP keepalive expiry — always ETIMEDOUT,
     /// distinct from `SO_RCVTIMEO` expiry which maps to `EAGAIN`).
     ConnectionTimedOut,
+    /// Peer actively refused the connection attempt (ECONNREFUSED).
+    ConnectionRefused,
+    /// Connection reset by peer (ECONNRESET).
+    ConnectionReset,
     /// Payload exceeds TCP/UDP size limits
     MessageTooLarge,
     /// No current process context
@@ -6100,14 +6255,12 @@ impl TcpReplyOperation<'_> {
                     tcp_state.control.tfo_syn_data_len = 0;
                     if let Some(mut split_segs) = tcp_state.pending_tfo_segments.take() {
                         if !tcp_state.control.send_buffer.is_empty() && !split_segs.is_empty() {
-                            let old_front = tcp_state.control.send_buffer.remove(0);
+                            let old_front = tcp_state.control.send_buffer.pop_front();
                             let old_bytes = old_front.map_or(0, |s| s.data.len());
                             let mut new_bytes = 0usize;
-                            let mut idx = 0usize;
-                            while let Some(seg) = split_segs.pop_front() {
+                            while let Some(seg) = split_segs.pop() {
                                 new_bytes = new_bytes.saturating_add(seg.data.len());
-                                let _ = tcp_state.control.send_buffer.insert_reserved(idx, seg);
-                                idx += 1;
+                                let _ = tcp_state.control.send_buffer.push_front_reserved(seg);
                             }
                             tcp_state.control.send_buffer_bytes = tcp_state
                                 .control
@@ -6148,10 +6301,13 @@ impl TcpReplyOperation<'_> {
                                 .ns_charged_send_bytes
                                 .saturating_sub(acked_prefix);
                         }
-                        if pending.snd_wnd > 0
-                            && usize::from(pending.tfo_retransmitted_len) < front.data.len()
-                        {
-                            front.retransmit_pending = true;
+                        let mark_pending = pending.snd_wnd > 0
+                            && usize::from(pending.tfo_retransmitted_len) < front.data.len();
+                        if mark_pending {
+                            tcp_state
+                                .control
+                                .send_buffer
+                                .set_retransmit_pending(0, true);
                         }
                     }
                 }
@@ -11463,19 +11619,12 @@ impl SocketTable {
             }
         };
         if let Some(buf) = tfo_payload_buf {
-            let _ = prepared_tcb.send_buffer.push_reserved(TcpSegment {
-                seq: iss.wrapping_add(1),
-                data: buf,
-                sent_at: syn_now_ms,
-                retrans_count: 0,
-                sacked: false,
-                lost: false,
-                retransmit_pending: false,
-                retransmit_in_flight: false,
-                retransmit_requires_rto: false,
-                tx_reject_count: 0,
-                retry_not_before_ms: 0,
-            });
+            let _ = prepared_tcb.send_buffer.push_reserved(TcpSegment::new(
+                iss.wrapping_add(1),
+                buf,
+                syn_now_ms,
+                false,
+            ));
             prepared_tcb.send_buffer_bytes = tfo_syn_len;
             prepared_tcb.tfo_syn_data_len = tfo_syn_len as u16;
             prepared_tcb.snd_nxt = iss.wrapping_add(1).wrapping_add(tfo_syn_len as u32);
@@ -11714,6 +11863,8 @@ impl SocketTable {
         sock.bind_local(local_ip, local_port);
         sock.set_remote(dst_ip, dst_port);
 
+        let attempt_gen = sock.begin_connect_attempt();
+        let attempt_waiters = prepared_waiters.state_waiters.clone();
         prepared_waiters.state_waiters.bind_socket_id(sock.id);
         prepared_waiters.data_waiters.bind_socket_id(sock.id);
         self.replace_tcp_uncharged(
@@ -11736,6 +11887,8 @@ impl SocketTable {
             dst_ip,
             dst_port,
             egress_binding: self.bind_tcp_reply(sock, egress_token),
+            state_waiters: attempt_waiters,
+            attempt_gen,
         };
 
         // Non-blocking connect: return result immediately with InProgress
@@ -12168,19 +12321,7 @@ impl SocketTable {
             if tcp_state
                 .control
                 .send_buffer
-                .push_reserved(TcpSegment {
-                    seq,
-                    data: retrans_data,
-                    sent_at: now_ms,
-                    retrans_count: 0,
-                    sacked: false,
-                    lost: false,
-                    retransmit_pending: false,
-                    retransmit_in_flight: false,
-                    retransmit_requires_rto: false,
-                    tx_reject_count: 0,
-                    retry_not_before_ms: 0,
-                })
+                .push_reserved(TcpSegment::new(seq, retrans_data, now_ms, false))
                 .is_err()
             {
                 break;
@@ -14939,19 +15080,43 @@ impl SocketTable {
                         | TcpState::Closing
                         | TcpState::LastAck
                 ) {
+                    if tcp_state.cleanup_in_progress {
+                        drop(guard);
+                        return None;
+                    }
                     let was_early_tfo = tcp_state.control.tfo_accepted_early;
                     let was_detached_tfo = tcp_state.control.tfo_detached_from_listener;
+                    let expected_waiters = tcp_state.state_waiters.clone();
                     tcp_state.control.state = TcpState::Closed;
-                    drop(guard);
+                    tcp_state.cleanup_in_progress = true;
 
-                    // Record pending async error for getsockopt(SO_ERROR).
-                    if old_state == TcpState::SynSent {
-                        sock.set_pending_error(111); // ECONNREFUSED
-                    } else if old_state == TcpState::Established
-                        || (old_state == TcpState::SynReceived && was_early_tfo && was_detached_tfo)
+                    // Record pending async error atomically BEFORE releasing
+                    // `sock.tcp` (both `opt_pending_error` and this TCB's own
+                    // `state_waiters.terminal_error`) so a concurrent connect
+                    // waiter or `SO_ERROR` reader always sees the true errno.
+                    let rst_errno = if old_state == TcpState::SynSent {
+                        111 // ECONNREFUSED
+                    } else if matches!(
+                        old_state,
+                        TcpState::Established
+                            | TcpState::CloseWait
+                            | TcpState::FinWait1
+                            | TcpState::FinWait2
+                            | TcpState::Closing
+                            | TcpState::LastAck
+                            | TcpState::TimeWait
+                    ) || (old_state == TcpState::SynReceived
+                        && (!tcp_state.control.passive_open || (was_early_tfo && was_detached_tfo)))
                     {
-                        sock.set_pending_error(104); // ECONNRESET
+                        104 // ECONNRESET
+                    } else {
+                        0
+                    };
+                    if rst_errno != 0 {
+                        sock.set_pending_error(rst_errno);
+                        expected_waiters.set_terminal_error(rst_errno);
                     }
+                    drop(guard);
 
                     // When RST aborts an unaccepted early-published TFO child still
                     // queued in `accept_queue`, mark it closed so `poll_accept_ready`
@@ -14989,7 +15154,7 @@ impl SocketTable {
                         }
                     }
 
-                    self.cleanup_tcp_connection(&sock);
+                    self.cleanup_tcp_connection_if_matching(&sock, &expected_waiters);
                     sock.wake_tcp_waiters();
 
                     // The RST passed RFC 5961
@@ -16211,19 +16376,12 @@ impl SocketTable {
                             tfo_inline_resend,
                         ) {
                             Ok(buf) => {
-                                let seg = crate::tcp::TcpSegment {
-                                    seq: header.ack_num,
-                                    data: buf,
-                                    sent_at: ack_observed_at,
-                                    retrans_count: 0,
-                                    sacked: false,
-                                    lost: false,
-                                    retransmit_pending: false,
-                                    retransmit_in_flight: false,
-                                    retransmit_requires_rto: false,
-                                    tx_reject_count: 0,
-                                    retry_not_before_ms: 0,
-                                };
+                                let seg = crate::tcp::TcpSegment::new(
+                                    header.ack_num,
+                                    buf,
+                                    ack_observed_at,
+                                    false,
+                                );
                                 if segs.try_push(seg).is_err() {
                                     build_ok = false;
                                 }
@@ -16239,22 +16397,15 @@ impl SocketTable {
                             &tfo_unacked_slice[pos..end],
                         ) {
                             Ok(buf) => {
-                                let seg = crate::tcp::TcpSegment {
-                                    seq: header.ack_num.wrapping_add(pos as u32),
-                                    data: buf,
-                                    sent_at: ack_observed_at,
-                                    retrans_count: 0,
-                                    sacked: false,
-                                    lost: false,
-                                    // RFC 9293 §3.8.6.1: keep TFO tail behind a zero window
-                                    // out of active loss recovery until a window update opens
-                                    // `snd_wnd` or a persist probe runs.
-                                    retransmit_pending: peer_snd_wnd > 0,
-                                    retransmit_in_flight: false,
-                                    retransmit_requires_rto: false,
-                                    tx_reject_count: 0,
-                                    retry_not_before_ms: 0,
-                                };
+                                // RFC 9293 §3.8.6.1: keep TFO tail behind a zero window
+                                // out of active loss recovery until a window update opens
+                                // `snd_wnd` or a persist probe runs.
+                                let seg = crate::tcp::TcpSegment::new(
+                                    header.ack_num.wrapping_add(pos as u32),
+                                    buf,
+                                    ack_observed_at,
+                                    peer_snd_wnd > 0,
+                                );
                                 if segs.try_push(seg).is_err() {
                                     build_ok = false;
                                 }
@@ -17907,13 +18058,19 @@ impl SocketTable {
 
                 // Check if our FIN was ACKed
                 if seq_ge(header.ack_num, tcp_state.control.snd_nxt) {
+                    if tcp_state.cleanup_in_progress {
+                        drop(guard);
+                        return None;
+                    }
                     // LAST_ACK + ACK of FIN → CLOSED
-                    // FIN ACKed - clear retransmission timer
+                    // FIN ACKed - clear retransmission timer and claim exclusive cleanup.
                     tcp_state.control.fin_sent_time = 0;
                     tcp_state.control.reset_fin_retries();
                     tcp_state.control.state = TcpState::Closed;
+                    tcp_state.cleanup_in_progress = true;
+                    let expected_waiters = tcp_state.state_waiters.clone();
                     drop(guard);
-                    self.cleanup_tcp_connection(&sock);
+                    self.cleanup_tcp_connection_if_matching(&sock, &expected_waiters);
                     return None;
                 }
 
@@ -18101,14 +18258,20 @@ impl SocketTable {
                     || seq_in_window(header.seq_num, tcp_state.control.rcv_nxt, recv_wnd);
 
                 if !ack_valid || !seq_ok {
+                    if tcp_state.cleanup_in_progress {
+                        drop(guard);
+                        return None;
+                    }
                     // Invalid ACK - abort handshake, send RST
                     tcp_state.control.state = TcpState::Closed;
+                    tcp_state.cleanup_in_progress = true;
+                    let expected_waiters = tcp_state.state_waiters.clone();
                     drop(guard);
 
                     // Mark socket closed before cleanup to ensure
                     // it's removed from sockets map (cleanup checks is_closed())
                     sock.mark_closed();
-                    self.cleanup_tcp_connection(&sock);
+                    self.cleanup_tcp_connection_if_matching(&sock, &expected_waiters);
                     return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
                 }
 
@@ -18204,6 +18367,10 @@ impl SocketTable {
                             // Reserve allocator capacity before retain.
                             if tcp_state.control.try_enqueue_rx_bytes(payload).is_err() {
                                 self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
+                                // `Established` was already committed above; wake
+                                // connect waiters even when piggybacked RX buffering OOMs.
+                                drop(guard);
+                                sock.wake_tcp_waiters();
                                 return None;
                             }
                             tcp_state.control.rcv_nxt =
@@ -19042,10 +19209,12 @@ impl SocketTable {
         // Segments with data or window changes are NOT duplicate ACKs.
         let peer_adv_wnd = decode_window(peer_raw_window, tcb.effective_snd_wscale());
         let is_window_update = peer_adv_wnd != tcb.snd_wnd;
-        let has_eligible_segment = tcb
-            .send_buffer
-            .iter()
-            .any(|segment| !segment.retransmit_in_flight && segment.retry_due(now_ms));
+        let has_eligible_segment = ack_update.duplicate
+            && !retransmit_active
+            && tcb
+                .send_buffer
+                .iter()
+                .any(|segment| !segment.retransmit_in_flight && segment.retry_due(now_ms));
         if ack_update.duplicate && !has_eligible_segment && !retransmit_active {
             // A duplicate ACK cannot signal loss when no data is outstanding.
             // Clear stale evidence so later data cannot inherit a poisoned count.
@@ -19135,18 +19304,12 @@ impl SocketTable {
         let retransmit_idx = if tcb.snd_wnd == 0 {
             None
         } else {
-            action_idx.or_else(|| {
-                tcb.send_buffer.iter().position(|seg| {
-                    seg.retransmit_pending && !seg.retransmit_in_flight && seg.retry_due(now_ms)
-                })
-            })
+            action_idx.or_else(|| tcb.send_buffer.find_retransmit_pending_due(now_ms))
         };
 
         if let Some(idx) = retransmit_idx {
             if retransmit_active {
-                if let Some(seg) = tcb.send_buffer.get_mut(idx) {
-                    seg.retransmit_pending = true;
-                }
+                tcb.send_buffer.set_retransmit_pending(idx, true);
                 return (None, false);
             }
             let rcv_nxt = tcb.rcv_nxt;
@@ -19166,6 +19329,7 @@ impl SocketTable {
                 ts_val: tcb.current_ts_val(now_ms),
                 ts_ecr: tcb.ts_recent,
             });
+            let mut mark_pending_on_oom = false;
             if let Some(seg) = tcb.send_buffer.get_mut(idx) {
                 let wire_payload = &seg.data.as_slice()[..seg.data.len().min(max_seg_len)];
                 let flags = TCP_FLAG_ACK
@@ -19206,25 +19370,26 @@ impl SocketTable {
                         wire_payload,
                     ),
                 };
-                let Ok(packet) = packet else {
-                    if action == CongestionAction::RetransmitNext {
-                        seg.retransmit_pending = true;
-                    }
-                    return (None, false);
-                };
-                seg.retransmit_in_flight = true;
-                return (
-                    Some(AckRetransmit {
-                        seq: seg.seq,
-                        packet,
-                        now_ms,
-                        ack_generation: tcb.peer_ack_generation,
-                        fast_recovery: action == CongestionAction::FastRetransmit,
-                        rack_triggered,
-                    }),
-                    false,
-                );
+                if let Ok(packet) = packet {
+                    seg.retransmit_in_flight = true;
+                    return (
+                        Some(AckRetransmit {
+                            seq: seg.seq,
+                            packet,
+                            now_ms,
+                            ack_generation: tcb.peer_ack_generation,
+                            fast_recovery: action == CongestionAction::FastRetransmit,
+                            rack_triggered,
+                        }),
+                        false,
+                    );
+                }
+                mark_pending_on_oom = action == CongestionAction::RetransmitNext;
             }
+            if mark_pending_on_oom {
+                tcb.send_buffer.set_retransmit_pending(idx, true);
+            }
+            return (None, false);
         }
 
         if action == CongestionAction::RetransmitNext && tcb.send_buffer.is_empty() {
@@ -19289,13 +19454,20 @@ impl SocketTable {
             if was_zero && peer_adv_wnd > 0 {
                 let win_end = tcb.snd_una.wrapping_add(peer_adv_wnd);
                 let mut marked = 0usize;
-                for seg in tcb.send_buffer.iter_mut() {
-                    if seg.retransmit_in_flight {
+                let seg_count = tcb.send_buffer.len();
+                for idx in 0..seg_count {
+                    let (in_flight, seg_end) = {
+                        let seg = &tcb.send_buffer[idx];
+                        (
+                            seg.retransmit_in_flight,
+                            seg.seq.wrapping_add(seg.data.len() as u32),
+                        )
+                    };
+                    if in_flight {
                         continue;
                     }
-                    let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
                     if marked == 0 || seq_ge(win_end, seg_end) {
-                        seg.retransmit_pending = true;
+                        tcb.send_buffer.set_retransmit_pending(idx, true);
                         marked += 1;
                     } else {
                         break;
@@ -19359,18 +19531,20 @@ impl SocketTable {
             // probes (resetting `zwp_unanswered_probes` in `handle_ack`) is never
             // disconnected, while an unresponsive dead peer still times out after
             // `TCP_MAX_RETRIES` unanswered probes.
-            let segment = tcp_state
-                .control
-                .send_buffer
-                .get_mut(idx)
-                .expect("RF180-41 zero-window probe index vanished");
-            segment.retransmit_in_flight = false;
-            if !queued {
-                segment.record_tx_rejection(now_ms);
-                return false;
+            {
+                let segment = tcp_state
+                    .control
+                    .send_buffer
+                    .get_mut(idx)
+                    .expect("RF180-41 zero-window probe index vanished");
+                segment.retransmit_in_flight = false;
+                if !queued {
+                    segment.record_tx_rejection(now_ms);
+                    return false;
+                }
+                segment.clear_tx_rejection();
             }
-            segment.clear_tx_rejection();
-            segment.sent_at = now_ms;
+            tcp_state.control.send_buffer.update_sent_at(idx, now_ms);
             tcp_state.control.zwp_unanswered_probes =
                 tcp_state.control.zwp_unanswered_probes.saturating_add(1);
             tcp_state.control.rto_ms = tcp_state
@@ -19382,25 +19556,35 @@ impl SocketTable {
         }
 
         let ack_generation_unchanged = tcp_state.control.peer_ack_generation == work.ack_generation;
+        if let Some(segment) = tcp_state.control.send_buffer.get_mut(idx) {
+            segment.retransmit_in_flight = false;
+        }
+        if !queued {
+            tcp_state
+                .control
+                .send_buffer
+                .set_retransmit_pending(idx, true);
+            if let Some(segment) = tcp_state.control.send_buffer.get_mut(idx) {
+                segment.record_tx_rejection(now_ms);
+            }
+            return false;
+        }
+        tcp_state
+            .control
+            .send_buffer
+            .set_retransmit_pending(idx, false);
+        tcp_state.control.send_buffer.update_sent_at(idx, now_ms);
         let requires_rto = {
             let segment = tcp_state
                 .control
                 .send_buffer
                 .get_mut(idx)
                 .expect("RF180-41 retransmit completion index vanished");
-            segment.retransmit_in_flight = false;
-            if !queued {
-                segment.retransmit_pending = true;
-                segment.record_tx_rejection(now_ms);
-                return false;
-            }
             let requires_rto = segment.retransmit_requires_rto && ack_generation_unchanged;
-            segment.retransmit_pending = false;
             segment.retransmit_requires_rto = false;
             segment.lost = false;
             segment.clear_tx_rejection();
             segment.retrans_count = segment.retrans_count.saturating_add(1);
-            segment.sent_at = now_ms;
             requires_rto
         };
 
@@ -19699,6 +19883,12 @@ impl SocketTable {
             let mut need_fin_retransmit = false;
 
             if let Some(tcp_state) = tcp_guard.as_mut() {
+                // Skip any TCB already owned by an in-flight exclusive cleanup
+                // (e.g. RX RST or abort) or already closed so the timer sweep
+                // can never overwrite its terminal errno or enqueue duplicate cleanup.
+                if tcp_state.cleanup_in_progress || tcp_state.control.state == TcpState::Closed {
+                    continue;
+                }
                 // TIME_WAIT handling
                 // TIME_WAIT expiry check only runs on slow timer (1s cadence)
                 // to reduce iteration overhead. Timestamp init always runs.
@@ -19831,11 +20021,10 @@ impl SocketTable {
                         let pending_idx = if zero_window {
                             None
                         } else {
-                            tcp_state.control.send_buffer.iter().position(|seg| {
-                                seg.retransmit_pending
-                                    && !seg.retransmit_in_flight
-                                    && seg.retry_due(current_time_ms)
-                            })
+                            tcp_state
+                                .control
+                                .send_buffer
+                                .find_retransmit_pending_due(current_time_ms)
                         };
                         let rack_idx = if zero_window || pending_idx.is_some() {
                             None
@@ -19854,7 +20043,7 @@ impl SocketTable {
                                 !seg.retransmit_in_flight
                                     && seg.retry_due(current_time_ms)
                                     && (!zero_window || !seg.data.is_empty())
-                                    && current_time_ms.saturating_sub(seg.sent_at) >= rto
+                                    && current_time_ms.saturating_sub(seg.sent_at()) >= rto
                             })
                             .map(|_| 0);
                         let tlp_idx = if zero_window
@@ -19983,11 +20172,16 @@ impl SocketTable {
                                         is_zero_window_probe: zero_window,
                                     },
                                 );
+                                if !zero_window {
+                                    tcp_state
+                                        .control
+                                        .send_buffer
+                                        .set_retransmit_pending(retransmit_idx, true);
+                                }
                                 if let Some(segment) =
                                     tcp_state.control.send_buffer.get_mut(retransmit_idx)
                                 {
                                     if !zero_window {
-                                        segment.retransmit_pending = true;
                                         segment.retransmit_requires_rto |= !is_pending;
                                     }
                                     segment.retransmit_in_flight = true;
@@ -20221,7 +20415,7 @@ impl SocketTable {
         // Every deferred owner and serialized packet is admitted
         // before publication. Worklist backing uses SocketObject; wire bytes use
         // SocketPayload and retain that charge through transmit/drop.
-        let mut to_cleanup: AdmittedVec<(SocketArc, TimerCleanupKind)> =
+        let mut to_cleanup: AdmittedVec<(SocketArc, TimerCleanupKind, WaitQueueArc)> =
             AdmittedVec::new(HeapClass::SocketObject);
         let mut fin_retransmit: AdmittedVec<FinRetransmitWork> =
             AdmittedVec::new(HeapClass::SocketObject);
@@ -20288,6 +20482,12 @@ impl SocketTable {
             let mut cleanup_kind = TimerCleanupKind::Normal;
 
             if let Some(tcp_state) = tcp_guard.as_mut() {
+                // Skip any TCB already owned by an in-flight exclusive cleanup
+                // (e.g. RX RST or abort) or already closed so the timer sweep
+                // can never overwrite its terminal errno or enqueue duplicate cleanup.
+                if tcp_state.cleanup_in_progress || tcp_state.control.state == TcpState::Closed {
+                    continue;
+                }
                 // TIME_WAIT handling
                 if tcp_state.control.state == TcpState::TimeWait {
                     let start = tcp_state.control.time_wait_start;
@@ -20468,11 +20668,10 @@ impl SocketTable {
                             let pending_idx = if zero_window {
                                 None
                             } else {
-                                tcp_state.control.send_buffer.iter().position(|seg| {
-                                    seg.retransmit_pending
-                                        && !seg.retransmit_in_flight
-                                        && seg.retry_due(current_time_ms)
-                                })
+                                tcp_state
+                                    .control
+                                    .send_buffer
+                                    .find_retransmit_pending_due(current_time_ms)
                             };
                             let rack_idx = if zero_window || pending_idx.is_some() {
                                 None
@@ -20491,7 +20690,7 @@ impl SocketTable {
                                     !seg.retransmit_in_flight
                                         && seg.retry_due(current_time_ms)
                                         && (!zero_window || !seg.data.is_empty())
-                                        && current_time_ms.saturating_sub(seg.sent_at) >= rto
+                                        && current_time_ms.saturating_sub(seg.sent_at()) >= rto
                                 })
                                 .map(|_| 0);
                             let tlp_idx = if zero_window
@@ -20617,11 +20816,16 @@ impl SocketTable {
                                             is_zero_window_probe: zero_window,
                                         },
                                     );
+                                    if !zero_window {
+                                        tcp_state
+                                            .control
+                                            .send_buffer
+                                            .set_retransmit_pending(retransmit_idx, true);
+                                    }
                                     if let Some(segment) =
                                         tcp_state.control.send_buffer.get_mut(retransmit_idx)
                                     {
                                         if !zero_window {
-                                            segment.retransmit_pending = true;
                                             segment.retransmit_requires_rto |= !is_pending;
                                         }
                                         segment.retransmit_in_flight = true;
@@ -20821,13 +21025,23 @@ impl SocketTable {
                     if cleanup_slot_ready {
                         tcp_state.control.state = TcpState::Closed;
                         tcp_state.cleanup_in_progress = true;
-                        if cleanup_kind == TimerCleanupKind::KeepaliveTimeout {
+                        if matches!(
+                            cleanup_kind,
+                            TimerCleanupKind::KeepaliveTimeout | TimerCleanupKind::TimeoutClose
+                        ) {
                             sock.set_pending_error(110); // ETIMEDOUT
-                            if !sock.is_closed() && !tcp_state.control.recv_buffer.is_empty() {
+                            tcp_state.state_waiters.set_terminal_error(110);
+                            if cleanup_kind == TimerCleanupKind::KeepaliveTimeout
+                                && !sock.is_closed()
+                                && !tcp_state.control.recv_buffer.is_empty()
+                            {
                                 tcp_state.retained_for_unread_drain = true;
                             }
                         }
-                        Self::publish_timer_work(&mut to_cleanup, (sock.clone(), cleanup_kind));
+                        Self::publish_timer_work(
+                            &mut to_cleanup,
+                            (sock.clone(), cleanup_kind, tcp_state.state_waiters.clone()),
+                        );
                     } else {
                         collection_complete = false;
                     }
@@ -20945,7 +21159,7 @@ impl SocketTable {
         // Cleanup phase (outside sockets lock). Pop work directly; call
         // `mark_closed()` here (after `sockets_guard` is dropped) so waiter
         // wakeups (`PROCESS_TABLE` / `PCB`) can never invert against `sockets`.
-        while let Some((sock, cleanup_kind)) = to_cleanup.pop() {
+        while let Some((sock, cleanup_kind, expected_waiters)) = to_cleanup.pop() {
             #[cfg(feature = "conntrack")]
             let ct_close = if matches!(
                 cleanup_kind,
@@ -20958,17 +21172,15 @@ impl SocketTable {
 
             match cleanup_kind {
                 TimerCleanupKind::Normal => {}
-                TimerCleanupKind::TimeoutClose => {
-                    sock.mark_closed();
-                }
-                TimerCleanupKind::KeepaliveTimeout => {
+                TimerCleanupKind::KeepaliveTimeout | TimerCleanupKind::TimeoutClose => {
                     // `ETIMEDOUT` (110) was already published atomically under
                     // `sock.tcp.lock()` when transitioning to `Closed`.
                     // If this child is still unaccepted in its listener's
                     // `accept_queue`, retire it atomically under the listener
                     // lock so its socket entry and namespace quota do not leak.
-                    // Already-accepted descriptors keep `!sock.is_closed()` so
-                    // userspace can observe `ETIMEDOUT` via `getsockopt(SO_ERROR)`.
+                    // Open user descriptors keep `!sock.is_closed()` so
+                    // nonblocking callers can still query `getsockopt(SO_ERROR)`
+                    // and observe `ETIMEDOUT` instead of `EBADF`.
                     let lid = sock.accept_queue_listener_id();
                     if lid != 0 {
                         let listener_opt = self.sockets.read().get(&lid).cloned();
@@ -20991,12 +21203,15 @@ impl SocketTable {
             }
             let preserve_unread_recv =
                 cleanup_kind == TimerCleanupKind::KeepaliveTimeout && !sock.is_closed();
-            self.cleanup_tcp_connection_inner(&sock, preserve_unread_recv);
+            self.cleanup_tcp_connection_inner(&sock, preserve_unread_recv, Some(&expected_waiters));
             #[cfg(feature = "conntrack")]
             if let Some((key, token)) = ct_close {
                 let _ = crate::conntrack::conntrack_table().commit_tcp_close(&key, token);
             }
-            if cleanup_kind == TimerCleanupKind::KeepaliveTimeout {
+            if matches!(
+                cleanup_kind,
+                TimerCleanupKind::KeepaliveTimeout | TimerCleanupKind::TimeoutClose
+            ) {
                 sock.waiters.wake_all();
             }
             if sock.is_closed() {
@@ -21127,10 +21342,33 @@ impl SocketTable {
     }
 
     fn cleanup_tcp_connection(&self, sock: &SocketArc) {
-        self.cleanup_tcp_connection_inner(sock, false);
+        self.cleanup_tcp_connection_inner(sock, false, None);
     }
 
-    fn cleanup_tcp_connection_inner(&self, sock: &SocketArc, preserve_unread_recv: bool) {
+    fn cleanup_tcp_connection_if_matching(
+        &self,
+        sock: &SocketArc,
+        expected_waiters: &WaitQueueArc,
+    ) {
+        self.cleanup_tcp_connection_inner(sock, false, Some(expected_waiters));
+    }
+
+    fn cleanup_tcp_connection_inner(
+        &self,
+        sock: &SocketArc,
+        preserve_unread_recv: bool,
+        expected_waiters: Option<&WaitQueueArc>,
+    ) {
+        if let Some(expected) = expected_waiters {
+            let matches_tcb = sock
+                .tcp
+                .lock()
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(&t.state_waiters, expected));
+            if !matches_tcb {
+                return;
+            }
+        }
         let meta = sock.meta_snapshot();
 
         // Only remove local port binding if this socket owns it.
@@ -21265,10 +21503,22 @@ impl SocketTable {
         // metadata strictly AFTER detaching/retaining the TCB so a concurrent
         // connect/listen cannot reuse the fd and have its new TCB overwritten.
         let mut tcp_guard = sock.tcp.lock();
+        if let Some(expected) = expected_waiters {
+            let matches_tcb = tcp_guard
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(&t.state_waiters, expected));
+            if !matches_tcb {
+                return;
+            }
+        }
         let mut detached_tfo_to_release = None;
         let mut wake_waiters = None;
         let mut retain_unread_tcb = false;
         if let Some(tcp_state) = tcp_guard.as_mut() {
+            let pe = (sock.opt_pending_error.load(Ordering::Acquire) & 0xffff_ffff) as i32;
+            if pe != 0 {
+                tcp_state.state_waiters.set_terminal_error(pe);
+            }
             detached_tfo_to_release = tcp_state.detached_tfo_syn.take();
             tcp_state.state_waiters.close();
             tcp_state.data_waiters.close();
@@ -21366,6 +21616,62 @@ impl SocketTable {
     /// # Arguments
     ///
     /// * `sock` - The socket with a connection attempt to abort
+    /// Atomically inspect and abort a TCP active-open attempt ONLY if the
+    /// socket's TCB still matches `expected_waiters` and has not already
+    /// completed the 3-way handshake.
+    pub fn abort_tcp_connect_if_matching(
+        &self,
+        sock: &SocketArc,
+        expected_waiters: &WaitQueueArc,
+    ) -> ConnectAbortOutcome {
+        let _operation = self.lock_socket_operation(sock);
+        let (action, run_cleanup) = {
+            let mut guard = sock.tcp.lock();
+            match guard.as_mut() {
+                None => return ConnectAbortOutcome::AlreadyClosed,
+                Some(tcp) if !Arc::ptr_eq(&tcp.state_waiters, expected_waiters) => {
+                    return ConnectAbortOutcome::Replaced;
+                }
+                Some(tcp) if tcp.cleanup_in_progress => {
+                    // Exclusive cleanup ownership already belongs to RX RST or
+                    // the timer sweep; never race cleanup or permit premature
+                    // reconnect before that teardown completes.
+                    return ConnectAbortOutcome::AlreadyClosed;
+                }
+                Some(tcp) => match tcp.control.state {
+                    TcpState::SynSent | TcpState::SynReceived => {
+                        // Commit Closed + `cleanup_in_progress` atomically under
+                        // the SAME `sock.tcp` lock hold so a concurrent RX
+                        // simultaneous-open ACK cannot transition to Established
+                        // across a lock release gap.
+                        tcp.control.state = TcpState::Closed;
+                        tcp.control.active_open_pending = false;
+                        tcp.control.pending_handshake = None;
+                        tcp.control.pending_reply_token = None;
+                        tcp.cleanup_in_progress = true;
+                        (ConnectAbortOutcome::Aborted, true)
+                    }
+                    TcpState::Closed => {
+                        tcp.cleanup_in_progress = true;
+                        (ConnectAbortOutcome::AlreadyClosed, true)
+                    }
+                    TcpState::Established
+                    | TcpState::CloseWait
+                    | TcpState::FinWait1
+                    | TcpState::FinWait2
+                    | TcpState::Closing
+                    | TcpState::LastAck
+                    | TcpState::TimeWait => return ConnectAbortOutcome::AlreadyEstablished,
+                    TcpState::Listen => return ConnectAbortOutcome::Replaced,
+                },
+            }
+        };
+        if run_cleanup {
+            self.cleanup_tcp_connection_if_matching(sock, expected_waiters);
+        }
+        action
+    }
+
     pub fn abort_tcp_connect(&self, sock: &SocketArc) {
         // TX-failure rollback participates in the same per-socket
         // transaction protocol as bind/connect initiation.
@@ -22738,8 +23044,10 @@ impl SocketTable {
         tcb.snd_nxt = iss.wrapping_add(1);
         tcb.last_activity = self.time_wait_now().max(1);
         sock.apply_keepalive_to_tcb(&mut tcb);
+        let attempt_gen = sock.begin_connect_attempt();
         let _ = sock.take_pending_error_if(110);
         sock.attach_tcp(tcb)?;
+        let attempt_waiters = sock.tcp_waiters();
         sock.sync_keepalive_to_attached_tcp();
         {
             let mut meta = sock.meta.lock();
@@ -22793,16 +23101,78 @@ impl SocketTable {
             syn_seg.as_slice(),
         );
 
-        match sock.tcp_state() {
-            Some(TcpState::Established) => Ok(()),
-            _ => {
-                self.remove_v6_tcp_conn_exact_owner(ckey, sock);
-                *sock.tcp.lock() = None;
-                let mut meta = sock.meta.lock();
-                meta.local_ip6 = prev_local_ip6;
-                meta.remote_ip6 = None;
-                meta.remote_port = None;
-                Err(SocketError::InvalidState)
+        // Atomically inspect the post-loopback TCB identity and state under
+        // `sock.tcp.lock()` so a racing handshake completion (including an
+        // immediate peer FIN advancing to `CloseWait` or later post-handshake
+        // states) is recognized as success rather than rolled back, and a
+        // concurrent reconnect attempt can never be clobbered.
+        let outcome = {
+            let mut tcp_guard = sock.tcp.lock();
+            match tcp_guard.as_mut() {
+                Some(ts)
+                    if attempt_waiters
+                        .as_ref()
+                        .is_some_and(|w| Arc::ptr_eq(&ts.state_waiters, w)) =>
+                {
+                    if matches!(
+                        ts.control.state,
+                        TcpState::Established
+                            | TcpState::CloseWait
+                            | TcpState::FinWait1
+                            | TcpState::FinWait2
+                            | TcpState::Closing
+                            | TcpState::LastAck
+                            | TcpState::TimeWait
+                    ) {
+                        Ok(())
+                    } else if ts.cleanup_in_progress {
+                        Err(false)
+                    } else {
+                        ts.control.state = TcpState::Closed;
+                        ts.cleanup_in_progress = true;
+                        Err(true)
+                    }
+                }
+                _ => Err(false),
+            }
+        };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(owns_rollback) => {
+                if owns_rollback {
+                    self.remove_v6_tcp_conn_exact_owner(ckey, sock);
+                    let mut tcp_guard = sock.tcp.lock();
+                    if tcp_guard.as_ref().is_some_and(|ts| {
+                        attempt_waiters
+                            .as_ref()
+                            .is_some_and(|w| Arc::ptr_eq(&ts.state_waiters, w))
+                    }) {
+                        *tcp_guard = None;
+                    }
+                    drop(tcp_guard);
+                    let mut meta = sock.meta.lock();
+                    meta.local_ip6 = prev_local_ip6;
+                    meta.remote_ip6 = None;
+                    meta.remote_port = None;
+                }
+                let pe = match sock.take_pending_error_for_attempt(attempt_gen) {
+                    Some(errno) if errno != 0 => {
+                        if let Some(ref w) = attempt_waiters {
+                            let _ = w.take_terminal_error();
+                        }
+                        errno
+                    }
+                    _ => attempt_waiters
+                        .as_ref()
+                        .map(|w| w.take_terminal_error())
+                        .unwrap_or(0),
+                };
+                Err(match pe {
+                    111 => SocketError::ConnectionRefused,
+                    104 => SocketError::ConnectionReset,
+                    110 => SocketError::ConnectionTimedOut,
+                    _ => SocketError::InvalidState,
+                })
             }
         }
     }
@@ -23132,10 +23502,13 @@ impl SocketTable {
                     //   in-window non-exact RST emits a rate-limited challenge ACK;
                     //   out-of-window RST is silently dropped.
                     let mut challenge_ack: Option<(u32, u32, u8, u16)> = None;
-                    let mut accepted: Option<(TcpState, Option<u64>)> = None;
+                    let mut accepted: Option<(TcpState, Option<u64>, WaitQueueArc)> = None;
                     {
                         let mut tcp_guard = sock.tcp.lock();
                         if let Some(ref mut tcp_st) = *tcp_guard {
+                            if tcp_st.cleanup_in_progress {
+                                return None;
+                            }
                             let tcb = &mut tcp_st.control;
                             let old_state = tcb.state;
                             let rcv_wnd = TCP_MAX_RECV_BUFFER_BYTES
@@ -23166,8 +23539,20 @@ impl SocketTable {
                                 _ => (false, false),
                             };
                             if accept_rst {
+                                let rst_errno = if old_state == TcpState::SynSent {
+                                    111
+                                } else {
+                                    104
+                                };
                                 tcb.state = TcpState::Closed;
-                                accepted = Some((old_state, tcp_st.owning_listener_id));
+                                tcp_st.cleanup_in_progress = true;
+                                sock.set_pending_error(rst_errno);
+                                tcp_st.state_waiters.set_terminal_error(rst_errno);
+                                accepted = Some((
+                                    old_state,
+                                    tcp_st.owning_listener_id,
+                                    tcp_st.state_waiters.clone(),
+                                ));
                             } else if send_challenge
                                 && self.allow_challenge_ack(&sock, self.time_wait_now())
                             {
@@ -23176,16 +23561,11 @@ impl SocketTable {
                             }
                         }
                     }
-                    if let Some((old_state, owning_listener_id)) = accepted {
-                        sock.set_pending_error(if old_state == TcpState::SynSent {
-                            111
-                        } else {
-                            104
-                        }); // ECONNREFUSED / ECONNRESET
-                            // N-7: Detach half-open or unaccepted passive children from their
-                            // owning listener so a reset socket can never be returned by accept(),
-                            // then run full `cleanup_tcp_connection` (mirroring IPv4) to release
-                            // v6_tcp_conns accounting, TCB buffers, and per-ns byte quotas.
+                    if let Some((old_state, owning_listener_id, expected_waiters)) = accepted {
+                        // N-7: Detach half-open or unaccepted passive children from their
+                        // owning listener so a reset socket can never be returned by accept(),
+                        // then run full `cleanup_tcp_connection_if_matching` (mirroring IPv4)
+                        // to release v6_tcp_conns accounting, TCB buffers, and per-ns quotas.
                         if let Some(lid) = owning_listener_id {
                             let listener_opt = self.sockets.read().get(&lid).cloned();
                             let mut should_mark_closed = false;
@@ -23208,7 +23588,7 @@ impl SocketTable {
                                 sock.mark_closed();
                             }
                         }
-                        self.cleanup_tcp_connection(&sock);
+                        self.cleanup_tcp_connection_if_matching(&sock, &expected_waiters);
                         sock.wake_tcp_waiters();
                         return None;
                     }
@@ -25298,20 +25678,13 @@ mod tests {
         tcb.last_activity = 7;
         tcb.keepalive_probes_sent = 3;
         tcb.send_buffer
-            .try_push(TcpSegment {
-                seq: 100,
-                data: AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1, 2, 3, 4])
+            .try_push(TcpSegment::new(
+                100,
+                AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1, 2, 3, 4])
                     .expect("fast-retransmit payload admission"),
-                sent_at: 10,
-                retrans_count: 0,
-                sacked: false,
-                lost: false,
-                retransmit_pending: false,
-                retransmit_in_flight: false,
-                retransmit_requires_rto: false,
-                tx_reject_count: 0,
-                retry_not_before_ms: 0,
-            })
+                10,
+                false,
+            ))
             .map_err(|_| ())
             .expect("fast-retransmit queue admission");
         tcb.send_buffer_bytes = 4;
@@ -25356,8 +25729,8 @@ mod tests {
             .front()
             .expect("retransmit segment retained");
         assert_eq!(segment.retrans_count, 0);
-        assert_eq!(segment.sent_at, 10);
-        assert!(!segment.retransmit_pending);
+        assert_eq!(segment.sent_at(), 10);
+        assert!(!segment.is_retransmit_pending());
         assert_eq!(
             tcb.last_activity, 20,
             "the received ACK remains valid inbound activity"
@@ -25388,8 +25761,8 @@ mod tests {
             .front()
             .expect("retransmit segment retained");
         assert_eq!(segment.retrans_count, 1);
-        assert_eq!(segment.sent_at, 21);
-        assert!(!segment.retransmit_pending);
+        assert_eq!(segment.sent_at(), 21);
+        assert!(!segment.is_retransmit_pending());
     }
 
     #[test]
@@ -25449,19 +25822,12 @@ mod tests {
         tcb.rcv_nxt = 10;
         tcb.dup_ack_count = 2;
         tcb.send_buffer
-            .try_push(TcpSegment {
-                seq: 100,
-                data: AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, b"data").unwrap(),
-                sent_at: 1,
-                retrans_count: 0,
-                sacked: false,
-                lost: false,
-                retransmit_pending: false,
-                retransmit_in_flight: false,
-                retransmit_requires_rto: false,
-                tx_reject_count: 0,
-                retry_not_before_ms: 0,
-            })
+            .try_push(TcpSegment::new(
+                100,
+                AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, b"data").unwrap(),
+                1,
+                false,
+            ))
             .unwrap();
         tcb.send_buffer_bytes = 4;
         sock.attach_tcp(tcb).unwrap();
@@ -25544,21 +25910,16 @@ mod tests {
         tcb.snd_nxt = 104;
         tcb.snd_wnd = 4096;
         tcb.dup_ack_count = 2;
+        let mut seg = TcpSegment::new(
+            100,
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1, 2, 3, 4])
+                .expect("fast-retransmit payload admission"),
+            10,
+            false,
+        );
+        seg.retransmit_requires_rto = true;
         tcb.send_buffer
-            .try_push(TcpSegment {
-                seq: 100,
-                data: AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1, 2, 3, 4])
-                    .expect("fast-retransmit payload admission"),
-                sent_at: 10,
-                retrans_count: 0,
-                sacked: false,
-                lost: false,
-                retransmit_pending: false,
-                retransmit_in_flight: false,
-                retransmit_requires_rto: true,
-                tx_reject_count: 0,
-                retry_not_before_ms: 0,
-            })
+            .try_push(seg)
             .map_err(|_| ())
             .expect("fast-retransmit queue admission");
         tcb.send_buffer_bytes = 4;
@@ -25604,11 +25965,11 @@ mod tests {
             "QueueFull cannot publish Fast Recovery"
         );
         let segment = tcb.send_buffer.front().expect("segment retained");
-        assert!(segment.retransmit_pending);
+        assert!(segment.is_retransmit_pending());
         assert!(segment.retransmit_requires_rto);
         assert!(!segment.retransmit_in_flight);
         assert_eq!(segment.retrans_count, 0);
-        assert_eq!(segment.sent_at, 10);
+        assert_eq!(segment.sent_at(), 10);
     }
 
     #[test]
@@ -25627,20 +25988,13 @@ mod tests {
 
         for (seq, bytes) in [(100, &[1u8, 2, 3, 4][..]), (104, &[5u8, 6, 7, 8][..])] {
             tcb.send_buffer
-                .try_push(TcpSegment {
+                .try_push(TcpSegment::new(
                     seq,
-                    data: AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, bytes)
+                    AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, bytes)
                         .expect("NewReno payload admission"),
-                    sent_at: 10,
-                    retrans_count: 0,
-                    sacked: false,
-                    lost: false,
-                    retransmit_pending: false,
-                    retransmit_in_flight: false,
-                    retransmit_requires_rto: false,
-                    tx_reject_count: 0,
-                    retry_not_before_ms: 0,
-                })
+                    10,
+                    false,
+                ))
                 .map_err(|_| ())
                 .expect("NewReno queue admission");
         }
@@ -25667,9 +26021,9 @@ mod tests {
         assert_eq!(tcb.send_buffer.len(), 1);
         let pending = tcb.send_buffer.front().expect("remaining NewReno segment");
         assert_eq!(pending.seq, 104);
-        assert!(pending.retransmit_pending);
+        assert!(pending.is_retransmit_pending());
         assert_eq!(pending.retrans_count, 0);
-        assert_eq!(pending.sent_at, 10);
+        assert_eq!(pending.sent_at(), 10);
 
         let (queued, limited) = table.apply_ack_and_cc(
             &mut tcb,
@@ -25688,9 +26042,9 @@ mod tests {
         assert!(queued, "the next ACK must retry pending NewReno work");
         assert!(!limited);
         let retried = tcb.send_buffer.front().expect("retried NewReno segment");
-        assert!(!retried.retransmit_pending);
+        assert!(!retried.is_retransmit_pending());
         assert_eq!(retried.retrans_count, 1);
-        assert_eq!(retried.sent_at, 21);
+        assert_eq!(retried.sent_at(), 21);
     }
 
     #[test]
@@ -25708,20 +26062,13 @@ mod tests {
         tcb.snd_wnd = 4096;
         for (seq, bytes) in [(100, &[1u8, 2, 3, 4][..]), (104, &[5u8, 6, 7, 8][..])] {
             tcb.send_buffer
-                .try_push(TcpSegment {
+                .try_push(TcpSegment::new(
                     seq,
-                    data: AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, bytes)
+                    AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, bytes)
                         .expect("NewReno payload admission"),
-                    sent_at: 10,
-                    retrans_count: 0,
-                    sacked: false,
-                    lost: false,
-                    retransmit_pending: false,
-                    retransmit_in_flight: false,
-                    retransmit_requires_rto: false,
-                    tx_reject_count: 0,
-                    retry_not_before_ms: 0,
-                })
+                    10,
+                    false,
+                ))
                 .map_err(|_| ())
                 .expect("NewReno queue admission");
         }
@@ -25748,10 +26095,10 @@ mod tests {
         assert_eq!(tcb.send_buffer.len(), 1);
         let segment = tcb.send_buffer.front().expect("remaining segment retained");
         assert_eq!(segment.seq, 104);
-        assert!(segment.retransmit_pending);
+        assert!(segment.is_retransmit_pending());
         assert!(!segment.retransmit_in_flight);
         assert_eq!(segment.retrans_count, 0);
-        assert_eq!(segment.sent_at, 10);
+        assert_eq!(segment.sent_at(), 10);
     }
 
     #[test]
@@ -25768,22 +26115,18 @@ mod tests {
         data_tcb.retries = 2;
         data_tcb.rto_ms = 500;
         data_tcb.last_activity = 9;
+        let mut timer_seg = TcpSegment::new(
+            100,
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1, 2, 3, 4])
+                .expect("timer payload admission"),
+            10,
+            true,
+        );
+        timer_seg.retransmit_in_flight = true;
+        timer_seg.retransmit_requires_rto = true;
         data_tcb
             .send_buffer
-            .try_push(TcpSegment {
-                seq: 100,
-                data: AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1, 2, 3, 4])
-                    .expect("timer payload admission"),
-                sent_at: 10,
-                retrans_count: 0,
-                sacked: false,
-                lost: false,
-                retransmit_pending: true,
-                retransmit_in_flight: true,
-                retransmit_requires_rto: true,
-                tx_reject_count: 0,
-                retry_not_before_ms: 0,
-            })
+            .try_push(timer_seg)
             .map_err(|_| ())
             .expect("timer segment admission");
         data_tcb.send_buffer_bytes = 4;
@@ -25807,10 +26150,10 @@ mod tests {
             let guard = data_sock.tcp.lock();
             let control = &guard.as_ref().expect("data TCB retained").control;
             let segment = control.send_buffer.front().expect("data segment retained");
-            assert!(segment.retransmit_pending);
+            assert!(segment.is_retransmit_pending());
             assert!(!segment.retransmit_in_flight);
             assert!(segment.retransmit_requires_rto);
-            assert_eq!(segment.sent_at, 10);
+            assert_eq!(segment.sent_at(), 10);
             assert_eq!(segment.retrans_count, 0);
             assert_eq!(control.retries, 2);
             assert_eq!(control.rto_ms, 500);
@@ -25891,22 +26234,18 @@ mod tests {
         data_tcb.peer_ack_generation = 2;
         data_tcb.retries = 4;
         data_tcb.rto_ms = 600;
+        let mut ack_race_seg = TcpSegment::new(
+            200,
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[5, 6, 7, 8])
+                .expect("ACK-race payload admission"),
+            12,
+            true,
+        );
+        ack_race_seg.retransmit_in_flight = true;
+        ack_race_seg.retransmit_requires_rto = true;
         data_tcb
             .send_buffer
-            .try_push(TcpSegment {
-                seq: 200,
-                data: AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[5, 6, 7, 8])
-                    .expect("ACK-race payload admission"),
-                sent_at: 12,
-                retrans_count: 0,
-                sacked: false,
-                lost: false,
-                retransmit_pending: true,
-                retransmit_in_flight: true,
-                retransmit_requires_rto: true,
-                tx_reject_count: 0,
-                retry_not_before_ms: 0,
-            })
+            .try_push(ack_race_seg)
             .map_err(|_| ())
             .expect("ACK-race segment admission");
         data_tcb.send_buffer_bytes = 4;
@@ -25934,8 +26273,8 @@ mod tests {
                 .front()
                 .expect("ACK-race segment retained");
             assert_eq!(segment.retrans_count, 1);
-            assert_eq!(segment.sent_at, 30);
-            assert!(!segment.retransmit_pending);
+            assert_eq!(segment.sent_at(), 30);
+            assert!(!segment.is_retransmit_pending());
             assert!(!segment.retransmit_requires_rto);
             assert_eq!(control.retries, 4, "peer ACK suppresses false RTO retry");
             assert_eq!(control.rto_ms, 600, "peer ACK suppresses false backoff");
@@ -26317,19 +26656,7 @@ mod tests {
             .expect("admit 1460B seg");
             rtcb.send_buffer.ensure_capacity_for(1).expect("cap");
             rtcb.send_buffer
-                .push_reserved(TcpSegment {
-                    seq: 7001,
-                    data,
-                    sent_at: 10,
-                    retrans_count: 0,
-                    sacked: false,
-                    lost: false,
-                    retransmit_pending: true,
-                    retransmit_in_flight: false,
-                    retransmit_requires_rto: false,
-                    tx_reject_count: 0,
-                    retry_not_before_ms: 0,
-                })
+                .push_reserved(TcpSegment::new(7001, data, 10, true))
                 .expect("push seg");
             rtcb.send_buffer_bytes = 1460;
             let mut observed_len = None;
@@ -26501,20 +26828,13 @@ mod tests {
             1,
         );
         tcb.send_buffer
-            .try_push(TcpSegment {
-                seq: 1,
-                data: AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1, 2, 3])
+            .try_push(TcpSegment::new(
+                1,
+                AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1, 2, 3])
                     .expect("send payload admission"),
-                sent_at: 0,
-                retrans_count: 0,
-                sacked: false,
-                lost: false,
-                retransmit_pending: false,
-                retransmit_in_flight: false,
-                retransmit_requires_rto: false,
-                tx_reject_count: 0,
-                retry_not_before_ms: 0,
-            })
+                0,
+                false,
+            ))
             .map_err(|_| ())
             .expect("send queue admission");
         tcb.send_buffer_bytes = 3;

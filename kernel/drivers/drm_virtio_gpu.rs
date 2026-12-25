@@ -731,6 +731,97 @@ impl DrmKmsDevice {
         DrmBackingQuota::try_reserve(owner_id, self.master_owner_id, size)
     }
 
+    const HANDLE_ID_MIN: u32 = 1;
+    const FB_ID_MIN: u32 = 100;
+    const BLOB_ID_MIN: u32 = 200;
+
+    fn handle_in_use(&self, id: u32) -> bool {
+        self.buffers.iter().any(|s| s.handle == id)
+            || self.active_fb_handle == Some(id)
+            || self
+                .framebuffers
+                .iter()
+                .any(|f| f.handle == id || f.fb_id == id)
+            || self.active_fb_id == id
+    }
+
+    fn alloc_free_handle(&mut self) -> Result<u32, ()> {
+        let mut cand = self.next_handle.max(Self::HANDLE_ID_MIN);
+        // `handle_in_use` checks `buffers` (up to MAX_BUFFERS), both `f.handle`
+        // and `f.fb_id` on every framebuffer (up to 2 * MAX_FRAMEBUFFERS when
+        // dumb handles were closed after `add_fb`), plus `active_fb_handle` and
+        // `active_fb_id`.
+        let max_probes = Self::MAX_BUFFERS + 2 * Self::MAX_FRAMEBUFFERS + 4;
+        for _ in 0..max_probes {
+            if !self.handle_in_use(cand) {
+                self.next_handle = if cand == u32::MAX {
+                    Self::HANDLE_ID_MIN
+                } else {
+                    cand + 1
+                };
+                return Ok(cand);
+            }
+            cand = if cand == u32::MAX {
+                Self::HANDLE_ID_MIN
+            } else {
+                cand + 1
+            };
+        }
+        Err(())
+    }
+
+    fn fb_id_in_use(&self, id: u32) -> bool {
+        self.framebuffers.iter().any(|f| f.fb_id == id)
+            || self.active_fb_id == id
+            || self.buffers.iter().any(|s| s.handle == id)
+    }
+
+    fn alloc_free_fb_id(&mut self) -> Result<u32, ()> {
+        let mut cand = self.next_fb_id.max(Self::FB_ID_MIN);
+        let max_probes = Self::MAX_BUFFERS + 2 * Self::MAX_FRAMEBUFFERS + 4;
+        for _ in 0..max_probes {
+            if !self.fb_id_in_use(cand) {
+                self.next_fb_id = if cand == u32::MAX {
+                    Self::FB_ID_MIN
+                } else {
+                    cand + 1
+                };
+                return Ok(cand);
+            }
+            cand = if cand == u32::MAX {
+                Self::FB_ID_MIN
+            } else {
+                cand + 1
+            };
+        }
+        Err(())
+    }
+
+    fn blob_id_in_use(&self, id: u32) -> bool {
+        self.prop_blobs.iter().any(|b| b.blob_id == id) || self.active_mode_blob_id == id
+    }
+
+    fn alloc_free_blob_id(&mut self) -> Result<u32, ()> {
+        let mut cand = self.next_blob_id.max(Self::BLOB_ID_MIN);
+        let max_probes = Self::MAX_PROP_BLOBS + 4;
+        for _ in 0..max_probes {
+            if !self.blob_id_in_use(cand) {
+                self.next_blob_id = if cand == u32::MAX {
+                    Self::BLOB_ID_MIN
+                } else {
+                    cand + 1
+                };
+                return Ok(cand);
+            }
+            cand = if cand == u32::MAX {
+                Self::BLOB_ID_MIN
+            } else {
+                cand + 1
+            };
+        }
+        Err(())
+    }
+
     fn insert_preallocated_dumb(
         &mut self,
         owner_id: u64,
@@ -749,10 +840,10 @@ impl DrmKmsDevice {
         }
         self.buffers.try_reserve(1).map_err(|_| ())?;
 
-        let handle = self.next_handle;
-        let next_handle = self.next_handle.checked_add(1).ok_or(())?;
         let backing_id = self.next_backing_id;
         let next_backing_id = self.next_backing_id.checked_add(1).ok_or(())?;
+        let prev_next_handle = self.next_handle;
+        let handle = self.alloc_free_handle()?;
         let buf = DrmDumbBuffer {
             handle,
             resource_id: handle,
@@ -762,14 +853,18 @@ impl DrmKmsDevice {
             pitch,
             size,
         };
-        let backing = Arc::try_new(DrmDumbBacking {
+        let backing = match Arc::try_new(DrmDumbBacking {
             backing_id,
             meta: buf,
             _quota: quota,
             pixels: Mutex::new(pixels),
-        })
-        .map_err(|_| ())?;
-        self.next_handle = next_handle;
+        }) {
+            Ok(b) => b,
+            Err(_) => {
+                self.next_handle = prev_next_handle;
+                return Err(());
+            }
+        };
         self.next_backing_id = next_backing_id;
         self.buffers.push(DrmDumbSlot {
             owner_id,
@@ -830,12 +925,9 @@ impl DrmKmsDevice {
         self.buffers
             .try_reserve(1)
             .map_err(|_| DrmScanoutError::Invalid)?;
-        let handle = self.next_handle;
-        let next_handle = self
-            .next_handle
-            .checked_add(1)
-            .ok_or(DrmScanoutError::Invalid)?;
-        self.next_handle = next_handle;
+        let handle = self
+            .alloc_free_handle()
+            .map_err(|_| DrmScanoutError::Invalid)?;
         self.buffers.push(DrmDumbSlot {
             owner_id,
             handle,
@@ -923,8 +1015,7 @@ impl DrmKmsDevice {
         }
         let backing = Arc::clone(&slot.backing);
         self.framebuffers.try_reserve(1).map_err(|_| ())?;
-        let fb_id = self.next_fb_id;
-        self.next_fb_id = self.next_fb_id.checked_add(1).ok_or(())?;
+        let fb_id = self.alloc_free_fb_id()?;
         self.framebuffers.push(DrmFramebufferObj {
             owner_id,
             fb_id,
@@ -1005,9 +1096,7 @@ impl DrmKmsDevice {
         owned.try_reserve_exact(data.len()).map_err(|_| ())?;
         owned.extend_from_slice(data);
         self.prop_blobs.try_reserve(1).map_err(|_| ())?;
-        let blob_id = self.next_blob_id;
-        let next_blob_id = self.next_blob_id.checked_add(1).ok_or(())?;
-        self.next_blob_id = next_blob_id;
+        let blob_id = self.alloc_free_blob_id()?;
         self.prop_blobs.push(DrmPropBlob {
             owner_id,
             blob_id,
@@ -1126,6 +1215,20 @@ impl DrmKmsDevice {
     /// if the removed FB was the last reference to a previously closed dumb handle
     /// whose cached pages should now be invalidated.
     pub fn rm_fb_owned(&mut self, owner_id: u64, fb_id: u32) -> Result<Option<(u64, u64)>, ()> {
+        let (range, dropped) = self.rm_fb_owned_deferred(owner_id, fb_id)?;
+        if let Some(backing) = Arc::into_inner(dropped) {
+            drop(backing);
+            Ok(Some(range))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn rm_fb_owned_deferred(
+        &mut self,
+        owner_id: u64,
+        fb_id: u32,
+    ) -> Result<((u64, u64), Arc<DrmDumbBacking>), ()> {
         let pos = self
             .framebuffers
             .iter()
@@ -1147,13 +1250,10 @@ impl DrmKmsDevice {
                 .saturating_mul(DRM_DUMB_MMAP_STRIDE),
             removed.backing.meta.size,
         );
-        // Only evict page-cache pages when this framebuffer held the final
-        // reference across all clients, framebuffers, and exported dma-buf fds.
-        if Arc::strong_count(&removed.backing) == 1 {
-            Ok(Some(range))
-        } else {
-            Ok(None)
-        }
+        // Caller drops `removed.backing` via `Arc::into_inner` outside
+        // `GLOBAL_DRM_DEVICE` so concurrent handle/FB teardowns cannot both
+        // observe `strong_count > 1` and skip page-cache eviction.
+        Ok((range, removed.backing))
     }
 
     fn find_backing_by_backing_id_owned(
@@ -1253,6 +1353,24 @@ impl DrmKmsDevice {
         owner_id: u64,
         handle: u32,
     ) -> Result<Option<(u64, u64)>, ()> {
+        match self.destroy_dumb_owned_deferred(owner_id, handle)? {
+            Some((range, dropped)) => {
+                if let Some(backing) = Arc::into_inner(dropped) {
+                    drop(backing);
+                    Ok(Some(range))
+                } else {
+                    Ok(None)
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn destroy_dumb_owned_deferred(
+        &mut self,
+        owner_id: u64,
+        handle: u32,
+    ) -> Result<Option<((u64, u64), Arc<DrmDumbBacking>)>, ()> {
         let pos = self
             .buffers
             .iter()
@@ -1273,11 +1391,7 @@ impl DrmKmsDevice {
         if self.active_fb_id == 0 && self.active_fb_handle == Some(handle) {
             self.active_fb_handle = None;
         }
-        if Arc::strong_count(&removed.backing) == 1 {
-            Ok(Some(range))
-        } else {
-            Ok(None)
-        }
+        Ok(Some((range, removed.backing)))
     }
 
     /// Claim DRM master modesetting authority if no active master exists.
@@ -1347,8 +1461,27 @@ impl DrmKmsDevice {
         owner_id: u64,
         out: &mut [(u64, u64)],
     ) -> (usize, bool) {
+        const DEFERRED_CAP: usize = 32;
+        let mut deferred: [Option<((u64, u64), Arc<DrmDumbBacking>)>; DEFERRED_CAP] =
+            [const { None }; DEFERRED_CAP];
+        let max_items = if out.is_empty() {
+            DEFERRED_CAP
+        } else {
+            DEFERRED_CAP.min(out.len())
+        };
+        let (has_more, deferred_len) =
+            self.destroy_batch_for_owner_deferred(owner_id, &mut deferred[..max_items]);
+        let count = finalize_deferred_backings(&mut deferred[..deferred_len], out);
+        (count, has_more)
+    }
+
+    fn destroy_batch_for_owner_deferred(
+        &mut self,
+        owner_id: u64,
+        deferred: &mut [Option<((u64, u64), Arc<DrmDumbBacking>)>],
+    ) -> (bool, usize) {
         self.release_master(owner_id);
-        let mut count = 0usize;
+        let mut deferred_len = 0usize;
         let mut has_more = false;
         let mut active_cleared = false;
         self.prop_blobs.retain(|b| {
@@ -1364,6 +1497,10 @@ impl DrmKmsDevice {
         let mut i = 0;
         while i < self.buffers.len() {
             if self.buffers[i].owner_id == owner_id {
+                if deferred_len >= deferred.len() {
+                    has_more = true;
+                    break;
+                }
                 let r = (
                     self.buffers[i]
                         .backing
@@ -1371,21 +1508,12 @@ impl DrmKmsDevice {
                         .saturating_mul(DRM_DUMB_MMAP_STRIDE),
                     self.buffers[i].backing.meta.size,
                 );
-                let needs_slot =
-                    Arc::strong_count(&self.buffers[i].backing) == 1 && !out[..count].contains(&r);
-                if needs_slot && !out.is_empty() && count >= out.len() {
-                    has_more = true;
-                    break;
-                }
                 let removed = self.buffers.swap_remove(i);
                 if self.active_fb_handle == Some(removed.handle) {
                     active_cleared = true;
                 }
-                // Evict only if no other owner handle, FB, or exported dma-buf holds it.
-                if needs_slot && count < out.len() {
-                    out[count] = r;
-                    count += 1;
-                }
+                deferred[deferred_len] = Some((r, removed.backing));
+                deferred_len += 1;
             } else {
                 i += 1;
             }
@@ -1394,6 +1522,10 @@ impl DrmKmsDevice {
             let mut j = 0;
             while j < self.framebuffers.len() {
                 if self.framebuffers[j].owner_id == owner_id {
+                    if deferred_len >= deferred.len() {
+                        has_more = true;
+                        break;
+                    }
                     let r = (
                         self.framebuffers[j]
                             .backing
@@ -1401,20 +1533,12 @@ impl DrmKmsDevice {
                             .saturating_mul(DRM_DUMB_MMAP_STRIDE),
                         self.framebuffers[j].backing.meta.size,
                     );
-                    let needs_slot = Arc::strong_count(&self.framebuffers[j].backing) == 1
-                        && !out[..count].contains(&r);
-                    if needs_slot && !out.is_empty() && count >= out.len() {
-                        has_more = true;
-                        break;
-                    }
                     let removed = self.framebuffers.swap_remove(j);
                     if self.active_fb_id == removed.fb_id {
                         active_cleared = true;
                     }
-                    if needs_slot && count < out.len() {
-                        out[count] = r;
-                        count += 1;
-                    }
+                    deferred[deferred_len] = Some((r, removed.backing));
+                    deferred_len += 1;
                 } else {
                     j += 1;
                 }
@@ -1446,7 +1570,7 @@ impl DrmKmsDevice {
                 }
             }
         }
-        (count, has_more)
+        (has_more, deferred_len)
     }
 
     /// Reclaim every dumb buffer and framebuffer owned by `owner_id` in one call
@@ -1697,8 +1821,8 @@ impl DrmKmsDevice {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn present_viewport(
-        &mut self,
+    fn prepare_viewport_presentation(
+        &self,
         backing: Arc<DrmDumbBacking>,
         fb_id: u32,
         fb_width: u32,
@@ -1708,8 +1832,7 @@ impl DrmKmsDevice {
         x: u32,
         y: u32,
         requested_mode: Option<(u32, u32, u32)>,
-    ) -> Result<([u8; 48], [u8; 48]), ()> {
-        let buf = backing.meta;
+    ) -> Result<PreparedPresentation, ()> {
         let (mode_w, mode_h, refresh_hz) = match requested_mode {
             Some((w, h, hz)) => {
                 // Only the advertised 60 Hz refresh rate (or 0 = keep default 60 Hz)
@@ -1745,9 +1868,27 @@ impl DrmKmsDevice {
             .and_then(|o| o.checked_add(row_bytes))
             .ok_or(())?;
         let end_off = start_off.checked_add(last_row_off).ok_or(())?;
-        let pixels = backing.pixels.lock();
+        if pitch < min_pitch || end_off > (backing.meta.size as usize) {
+            return Err(());
+        }
+        Ok(PreparedPresentation {
+            backing,
+            fb_id,
+            mode_w,
+            mode_h,
+            refresh_hz,
+            pitch,
+            x,
+            y,
+            start_off,
+            end_off,
+        })
+    }
+
+    fn execute_presentation_unlocked(prep: &PreparedPresentation) -> Result<bool, ()> {
+        let pixels = prep.backing.pixels.lock();
         let total_len = pixels.len();
-        if pitch < min_pitch || end_off > total_len {
+        if prep.end_off > total_len {
             return Err(());
         }
         let mut has_backend = false;
@@ -1761,17 +1902,24 @@ impl DrmKmsDevice {
         };
         if let Some(reader_hook) = reader_hook_opt {
             has_backend = true;
+            let start_off = prep.start_off;
             let mut reader = |rel: usize, dst: &mut [u8]| -> usize {
                 pixels.read_at(start_off.saturating_add(rel), dst)
             };
-            if reader_hook(mode_w, mode_h, pitch, total_len - start_off, &mut reader) {
+            if reader_hook(
+                prep.mode_w,
+                prep.mode_h,
+                prep.pitch,
+                total_len - prep.start_off,
+                &mut reader,
+            ) {
                 presented = true;
                 virtio_presented = true;
             }
         } else if let Some(hook) = scanout_hook_opt {
             has_backend = true;
             if let DrmPixelBuffer::Heap(ref raw) = *pixels {
-                if hook(mode_w, mode_h, pitch, &raw[start_off..]) {
+                if hook(prep.mode_w, prep.mode_h, prep.pitch, &raw[prep.start_off..]) {
                     presented = true;
                     virtio_presented = true;
                 }
@@ -1781,10 +1929,10 @@ impl DrmKmsDevice {
             has_backend = true;
             crate::framebuffer::set_drm_scanout_active(true);
             if crate::framebuffer::blit_bgra32_reader(
-                mode_w,
-                mode_h,
-                pitch,
-                start_off,
+                prep.mode_w,
+                prep.mode_h,
+                prep.pitch,
+                prep.start_off,
                 total_len,
                 |off, dst| pixels.read_at(off, dst),
             ) {
@@ -1801,26 +1949,63 @@ impl DrmKmsDevice {
         if has_backend && !presented {
             return Err(());
         }
+        Ok(virtio_presented)
+    }
+
+    fn commit_viewport_presentation(
+        &mut self,
+        prep: &PreparedPresentation,
+        virtio_presented: bool,
+    ) -> ([u8; 48], [u8; 48]) {
+        let buf = prep.backing.meta;
         self.active_fb_handle = Some(buf.handle);
-        if fb_id != 0 {
-            self.active_fb_id = fb_id;
+        if prep.fb_id != 0 {
+            self.active_fb_id = prep.fb_id;
         }
-        self.active_x = x;
-        self.active_y = y;
+        self.active_x = prep.x;
+        self.active_y = prep.y;
         self.crtc_enabled = true;
         // Clear pending VirtIO disable only once VirtIO itself confirms a replacement scanout.
         if virtio_presented {
             self.pending_hw_disable = false;
         }
         self.active_mode = DrmModeInfo {
-            width: mode_w,
-            height: mode_h,
-            refresh_hz,
+            width: prep.mode_w,
+            height: prep.mode_h,
+            refresh_hz: prep.refresh_hz,
         };
         self.flips = self.flips.saturating_add(1);
-        let scanout = encode_gpu_set_scanout(0, buf.resource_id, mode_w, mode_h);
-        let flush = encode_gpu_resource_flush(buf.resource_id, mode_w, mode_h);
-        Ok((scanout, flush))
+        let scanout = encode_gpu_set_scanout(0, buf.resource_id, prep.mode_w, prep.mode_h);
+        let flush = encode_gpu_resource_flush(buf.resource_id, prep.mode_w, prep.mode_h);
+        (scanout, flush)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_viewport(
+        &mut self,
+        backing: Arc<DrmDumbBacking>,
+        fb_id: u32,
+        fb_width: u32,
+        fb_height: u32,
+        pitch: u32,
+        bpp: u32,
+        x: u32,
+        y: u32,
+        requested_mode: Option<(u32, u32, u32)>,
+    ) -> Result<([u8; 48], [u8; 48]), ()> {
+        let prep = self.prepare_viewport_presentation(
+            backing,
+            fb_id,
+            fb_width,
+            fb_height,
+            pitch,
+            bpp,
+            x,
+            y,
+            requested_mode,
+        )?;
+        let virtio_presented = Self::execute_presentation_unlocked(&prep)?;
+        Ok(self.commit_viewport_presentation(&prep, virtio_presented))
     }
 
     pub fn active_viewport_origin(&self) -> (u32, u32) {
@@ -2095,6 +2280,27 @@ pub fn with_drm_device<R, F: FnOnce(&mut DrmKmsDevice) -> R>(f: F) -> R {
     f(guard.as_mut().expect("drm initialized"))
 }
 
+/// Snapshot of a validated viewport presentation so the pixel scanout copy,
+/// VirtIO-GPU transfer, and GOP framebuffer blit execute completely outside
+/// [`GLOBAL_DRM_DEVICE`].
+struct PreparedPresentation {
+    backing: Arc<DrmDumbBacking>,
+    fb_id: u32,
+    mode_w: u32,
+    mode_h: u32,
+    refresh_hz: u32,
+    pitch: u32,
+    x: u32,
+    y: u32,
+    start_off: usize,
+    end_off: usize,
+}
+
+/// Serializes unlocked scanout presentation (`prepare -> copy/blit -> commit`)
+/// strictly outside [`GLOBAL_DRM_DEVICE`].
+/// Lock order: `DRM_MODESET_LOCK` (in VFS) -> `DRM_PRESENT_LOCK` -> `GLOBAL_DRM_DEVICE`.
+static DRM_PRESENT_LOCK: Mutex<()> = Mutex::new(());
+
 /// Allocate and register a DRM dumb buffer on `GLOBAL_DRM_DEVICE` without holding
 /// `GLOBAL_DRM_DEVICE` across page allocation and multi-megabyte buffer zeroing.
 pub fn create_dumb_owned_global(
@@ -2109,6 +2315,319 @@ pub fn create_dumb_owned_global(
     with_drm_device(|drm| {
         drm.insert_preallocated_dumb(owner_id, width, height, bpp, pitch, size, pixels, quota)
     })
+}
+
+/// Drop each deferred backing outside `GLOBAL_DRM_DEVICE` via `Arc::into_inner`,
+/// recording the mmap eviction range strictly for backings whose final strong
+/// reference was released here (immune to concurrent `Arc::strong_count` races).
+fn finalize_deferred_backings(
+    deferred: &mut [Option<((u64, u64), Arc<DrmDumbBacking>)>],
+    out: &mut [(u64, u64)],
+) -> usize {
+    let mut count = 0usize;
+    for slot in deferred.iter_mut() {
+        if let Some((range, arc)) = slot.take() {
+            if let Some(backing) = Arc::into_inner(arc) {
+                drop(backing);
+                if count < out.len() && !out[..count].contains(&range) {
+                    out[count] = range;
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Close dumb/GEM `handle` for `owner_id` on `GLOBAL_DRM_DEVICE`, dropping any
+/// final `Arc<DrmDumbBacking>` (and freeing all physical pages) strictly outside
+/// the global device spin lock.
+pub fn destroy_dumb_owned_global(owner_id: u64, handle: u32) -> Result<Option<(u64, u64)>, ()> {
+    let dropped = with_drm_device(|drm| drm.destroy_dumb_owned_deferred(owner_id, handle))?;
+    match dropped {
+        Some((range, arc)) => {
+            if let Some(backing) = Arc::into_inner(arc) {
+                drop(backing);
+                Ok(Some(range))
+            } else {
+                Ok(None)
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+/// Remove registered framebuffer `fb_id` for `owner_id` on `GLOBAL_DRM_DEVICE`,
+/// dropping any final `Arc<DrmDumbBacking>` strictly outside the global device spin lock.
+pub fn rm_fb_owned_global(owner_id: u64, fb_id: u32) -> Result<Option<(u64, u64)>, ()> {
+    let (range, dropped) = {
+        let _present = DRM_PRESENT_LOCK.lock();
+        with_drm_device(|drm| drm.rm_fb_owned_deferred(owner_id, fb_id))?
+    };
+    if let Ok(backing) = Arc::try_unwrap(dropped) {
+        drop(backing);
+        Ok(Some(range))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Reclaim a bounded batch of buffers and framebuffers owned by `owner_id` on
+/// `GLOBAL_DRM_DEVICE`, dropping every reclaimed `Arc<DrmDumbBacking>` strictly
+/// outside the global device spin lock.
+pub fn destroy_batch_for_owner_global(owner_id: u64, out: &mut [(u64, u64)]) -> (usize, bool) {
+    const DEFERRED_CAP: usize = 32;
+    let mut deferred: [Option<((u64, u64), Arc<DrmDumbBacking>)>; DEFERRED_CAP] =
+        [const { None }; DEFERRED_CAP];
+    let max_items = if out.is_empty() {
+        DEFERRED_CAP
+    } else {
+        DEFERRED_CAP.min(out.len())
+    };
+    let (has_more, deferred_len) = {
+        let _present = DRM_PRESENT_LOCK.lock();
+        with_drm_device(|drm| {
+            drm.destroy_batch_for_owner_deferred(owner_id, &mut deferred[..max_items])
+        })
+    };
+    let count = finalize_deferred_backings(&mut deferred[..deferred_len], out);
+    (count, has_more)
+}
+
+/// Retry a deferred VirtIO hardware scanout disable without racing an in-flight
+/// unlocked scanout presentation. If a presentation currently owns
+/// `DRM_PRESENT_LOCK`, it will replace the scanout (clearing `pending_hw_disable`)
+/// or leave the retry to a subsequent caller.
+pub fn retry_pending_hw_disable_global() -> bool {
+    let Some(_present) = DRM_PRESENT_LOCK.try_lock() else {
+        return false;
+    };
+    with_drm_device(|drm| drm.retry_pending_hw_disable())
+}
+
+/// Disable CRTC 0 on `GLOBAL_DRM_DEVICE` serialized against unlocked scanout
+/// presentations, optionally updating `active_mode_blob_id` only if the blob is
+/// still live for `owner_id`.
+pub fn disable_crtc_master_owned_global(
+    owner_id: u64,
+    mode_blob_id: Option<u32>,
+) -> Result<(), DrmScanoutError> {
+    let _present = DRM_PRESENT_LOCK.lock();
+    with_drm_device(|drm| {
+        drm.disable_crtc_master_owned(owner_id)?;
+        if let Some(bid) = mode_blob_id {
+            if bid == 0
+                || drm
+                    .prop_blobs
+                    .iter()
+                    .any(|b| b.blob_id == bid && b.owner_id == owner_id)
+            {
+                drm.active_mode_blob_id = bid;
+            } else {
+                drm.active_mode_blob_id = 0;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Configure CRTC 0 on `GLOBAL_DRM_DEVICE`, executing the scanout pixel copy /
+/// VirtIO-GPU transfer / GOP blit strictly outside `GLOBAL_DRM_DEVICE`.
+pub fn set_crtc_master_owned_global(
+    owner_id: u64,
+    fb_id: u32,
+    x: u32,
+    y: u32,
+    requested_mode: Option<(u32, u32, u32)>,
+) -> Result<([u8; 48], [u8; 48]), DrmScanoutError> {
+    set_crtc_master_owned_global_with_mode_blob(owner_id, fb_id, x, y, requested_mode, None)
+}
+
+/// Configure CRTC 0 on `GLOBAL_DRM_DEVICE` and optionally publish `mode_blob_id`
+/// atomically on commit, keeping scanout copy work outside `GLOBAL_DRM_DEVICE`.
+pub fn set_crtc_master_owned_global_with_mode_blob(
+    owner_id: u64,
+    fb_id: u32,
+    x: u32,
+    y: u32,
+    requested_mode: Option<(u32, u32, u32)>,
+    mode_blob_id: Option<u32>,
+) -> Result<([u8; 48], [u8; 48]), DrmScanoutError> {
+    let _present = DRM_PRESENT_LOCK.lock();
+    let prep = with_drm_device(|drm| {
+        if !drm.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        let Some((backing, resolved_id, fb_width, fb_height, pitch, bpp)) =
+            drm.resolve_framebuffer_only(owner_id, fb_id)
+        else {
+            return Err(DrmScanoutError::NotFound);
+        };
+        drm.prepare_viewport_presentation(
+            backing,
+            resolved_id,
+            fb_width,
+            fb_height,
+            pitch,
+            bpp,
+            x,
+            y,
+            requested_mode,
+        )
+        .map_err(|()| DrmScanoutError::Invalid)
+    })?;
+    let virtio_presented = DrmKmsDevice::execute_presentation_unlocked(&prep)
+        .map_err(|()| DrmScanoutError::Invalid)?;
+    let cmds = with_drm_device(|drm| {
+        let res = drm.commit_viewport_presentation(&prep, virtio_presented);
+        drm.dpms_mode = 0;
+        if let Some(bid) = mode_blob_id {
+            // Re-verify `bid` still exists under `GLOBAL_DRM_DEVICE` so a
+            // concurrent `DESTROYPROPBLOB` during unlocked presentation cannot
+            // be resurrected as `active_mode_blob_id`.
+            if bid == 0
+                || drm
+                    .prop_blobs
+                    .iter()
+                    .any(|b| b.blob_id == bid && b.owner_id == owner_id)
+            {
+                drm.active_mode_blob_id = bid;
+            } else {
+                drm.active_mode_blob_id = 0;
+            }
+        }
+        res
+    });
+    drop(prep);
+    Ok(cmds)
+}
+
+/// Perform an atomic CRTC page flip on `GLOBAL_DRM_DEVICE`, executing the
+/// scanout copy/blit outside `GLOBAL_DRM_DEVICE`.
+pub fn page_flip_master_owned_global(
+    owner_id: u64,
+    fb_id: u32,
+) -> Result<([u8; 48], [u8; 48]), DrmScanoutError> {
+    let _present = DRM_PRESENT_LOCK.lock();
+    let prep = with_drm_device(|drm| {
+        if !drm.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        if !drm.crtc_enabled || drm.dpms_mode != 0 || drm.active_fb_id_for_owner(owner_id) == 0 {
+            return Err(DrmScanoutError::Invalid);
+        }
+        let Some((backing, resolved_id, fb_width, fb_height, pitch, bpp)) =
+            drm.resolve_framebuffer_only(owner_id, fb_id)
+        else {
+            return Err(DrmScanoutError::NotFound);
+        };
+        let (ax, ay) = (drm.active_x, drm.active_y);
+        drm.prepare_viewport_presentation(
+            backing,
+            resolved_id,
+            fb_width,
+            fb_height,
+            pitch,
+            bpp,
+            ax,
+            ay,
+            None,
+        )
+        .map_err(|()| DrmScanoutError::Invalid)
+    })?;
+    let virtio_presented = DrmKmsDevice::execute_presentation_unlocked(&prep)
+        .map_err(|()| DrmScanoutError::Invalid)?;
+    let cmds = with_drm_device(|drm| drm.commit_viewport_presentation(&prep, virtio_presented));
+    drop(prep);
+    Ok(cmds)
+}
+
+/// Flush dirty damage on an owned framebuffer on `GLOBAL_DRM_DEVICE`, executing
+/// any scanout copy/blit outside `GLOBAL_DRM_DEVICE`.
+pub fn dirty_fb_master_owned_global(owner_id: u64, fb_id: u32) -> Result<(), DrmScanoutError> {
+    let _present = DRM_PRESENT_LOCK.lock();
+    let prep_opt = with_drm_device(|drm| {
+        if !drm.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        let Some((backing, resolved_id, fb_width, fb_height, pitch, bpp)) =
+            drm.resolve_framebuffer_only(owner_id, fb_id)
+        else {
+            return Err(DrmScanoutError::NotFound);
+        };
+        if !drm.crtc_enabled || drm.active_fb_id != resolved_id || drm.dpms_mode != 0 {
+            return Ok(None);
+        }
+        let (ax, ay) = (drm.active_x, drm.active_y);
+        drm.prepare_viewport_presentation(
+            backing,
+            resolved_id,
+            fb_width,
+            fb_height,
+            pitch,
+            bpp,
+            ax,
+            ay,
+            None,
+        )
+        .map(Some)
+        .map_err(|()| DrmScanoutError::Invalid)
+    })?;
+    let Some(prep) = prep_opt else {
+        return Ok(());
+    };
+    let virtio_presented = DrmKmsDevice::execute_presentation_unlocked(&prep)
+        .map_err(|()| DrmScanoutError::Invalid)?;
+    with_drm_device(|drm| {
+        let _ = drm.commit_viewport_presentation(&prep, virtio_presented);
+    });
+    drop(prep);
+    Ok(())
+}
+
+/// Update connector DPMS state on `GLOBAL_DRM_DEVICE`, executing any wake-up
+/// scanout re-presentation outside `GLOBAL_DRM_DEVICE`.
+pub fn set_dpms_master_owned_global(owner_id: u64, mode: u32) -> Result<(), DrmScanoutError> {
+    let _present = DRM_PRESENT_LOCK.lock();
+    if mode != 0 {
+        return with_drm_device(|drm| drm.set_dpms_master_owned(owner_id, mode));
+    }
+    let prep_opt = with_drm_device(|drm| {
+        if !drm.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        if !drm.crtc_enabled || drm.active_fb_id == 0 {
+            drm.dpms_mode = 0;
+            return Ok(None);
+        }
+        let Some(fb) = drm
+            .framebuffers
+            .iter()
+            .find(|f| f.fb_id == drm.active_fb_id)
+        else {
+            drm.dpms_mode = 0;
+            return Ok(None);
+        };
+        let backing = Arc::clone(&fb.backing);
+        let (fb_id, fb_width, fb_height, pitch, bpp) =
+            (fb.fb_id, fb.width, fb.height, fb.pitch, fb.bpp);
+        let (ax, ay) = (drm.active_x, drm.active_y);
+        drm.prepare_viewport_presentation(
+            backing, fb_id, fb_width, fb_height, pitch, bpp, ax, ay, None,
+        )
+        .map(Some)
+        .map_err(|()| DrmScanoutError::Invalid)
+    })?;
+    if let Some(prep) = prep_opt {
+        let virtio_presented = DrmKmsDevice::execute_presentation_unlocked(&prep)
+            .map_err(|()| DrmScanoutError::Invalid)?;
+        with_drm_device(|drm| {
+            let _ = drm.commit_viewport_presentation(&prep, virtio_presented);
+            drm.dpms_mode = 0;
+        });
+        drop(prep);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2526,5 +3045,180 @@ mod tests {
         set_runtime_max_live_dumb_bytes(64 * 1024 * 1024);
         assert_eq!(runtime_max_live_dumb_bytes(), 64 * 1024 * 1024);
         set_runtime_max_live_dumb_bytes(prev);
+    }
+
+    #[test]
+    fn drivers_virtio4_free_page_and_scanout_run_outside_global_drm_lock() {
+        use core::sync::atomic::{AtomicU64, AtomicUsize};
+
+        let _serial = DRM_TEST_SERIAL.lock();
+
+        static FREES_SEEN: AtomicUsize = AtomicUsize::new(0);
+        static SCANOUTS_SEEN: AtomicUsize = AtomicUsize::new(0);
+        static NEXT_PAGE_ADDR: AtomicU64 = AtomicU64::new(0x1000);
+        static TEST_PAGE: Mutex<[u8; 4096]> = Mutex::new([0u8; 4096]);
+
+        struct Restore {
+            prev_alloc: Option<DrmPageAllocatorHooks>,
+            prev_reader: Option<VirtioGpuScanoutReaderHook>,
+            prev_disable: Option<VirtioGpuDisableScanoutHook>,
+            prev_dev: Option<DrmKmsDevice>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *DRM_PAGE_ALLOCATOR.lock() = self.prev_alloc;
+                *VIRTIO_GPU_SCANOUT_READER_HOOK.lock() = self.prev_reader;
+                *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock() = self.prev_disable;
+                let old = core::mem::replace(&mut *GLOBAL_DRM_DEVICE.lock(), self.prev_dev.take());
+                drop(old);
+            }
+        }
+        let _restore = Restore {
+            prev_alloc: *DRM_PAGE_ALLOCATOR.lock(),
+            prev_reader: *VIRTIO_GPU_SCANOUT_READER_HOOK.lock(),
+            prev_disable: *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock(),
+            prev_dev: GLOBAL_DRM_DEVICE.lock().take(),
+        };
+
+        FREES_SEEN.store(0, Ordering::SeqCst);
+        SCANOUTS_SEEN.store(0, Ordering::SeqCst);
+        NEXT_PAGE_ADDR.store(0x1000, Ordering::SeqCst);
+
+        *GLOBAL_DRM_DEVICE.lock() = Some(DrmKmsDevice::new(32, 32));
+        register_page_allocator(DrmPageAllocatorHooks {
+            try_charge: |_| DrmMemoryCharge::try_new(()),
+            alloc_zeroed_page: || Some(NEXT_PAGE_ADDR.fetch_add(4096, Ordering::SeqCst)),
+            free_page: |_| {
+                assert!(
+                    GLOBAL_DRM_DEVICE.try_lock().is_some(),
+                    "GLOBAL_DRM_DEVICE must be unlocked when freeing backing pages"
+                );
+                FREES_SEEN.fetch_add(1, Ordering::SeqCst);
+            },
+            phys_to_virt: |_| TEST_PAGE.lock().as_mut_ptr(),
+        });
+        register_virtio_gpu_scanout_reader_hook(|_w, _h, _pitch, _avail, _reader| {
+            assert!(
+                GLOBAL_DRM_DEVICE.try_lock().is_some(),
+                "GLOBAL_DRM_DEVICE must be unlocked during scanout pixel copy"
+            );
+            SCANOUTS_SEEN.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        register_virtio_gpu_disable_scanout_hook(|| true);
+
+        let owner = 9001u64;
+        assert!(with_drm_device(|drm| drm.claim_master_if_none(owner)));
+
+        // 1) destroy_dumb_owned_global frees pages outside GLOBAL_DRM_DEVICE.
+        let b1 = create_dumb_owned_global(owner, 16, 16, 32).expect("create b1");
+        assert!(destroy_dumb_owned_global(owner, b1.handle)
+            .expect("destroy b1")
+            .is_some());
+        assert_eq!(FREES_SEEN.load(Ordering::SeqCst), 1);
+
+        // 2) set_crtc / page_flip / dirty_fb / dpms present outside GLOBAL_DRM_DEVICE,
+        //    and rm_fb_owned_global frees final backing outside GLOBAL_DRM_DEVICE.
+        let b2 = create_dumb_owned_global(owner, 32, 32, 32).expect("create b2");
+        let fb2 = with_drm_device(|drm| {
+            drm.add_fb_owned(owner, b2.handle, b2.width, b2.height, b2.pitch, 32)
+        })
+        .expect("add fb2");
+        set_crtc_master_owned_global(owner, fb2, 0, 0, Some((32, 32, 60))).expect("set_crtc");
+        page_flip_master_owned_global(owner, fb2).expect("page_flip");
+        dirty_fb_master_owned_global(owner, fb2).expect("dirty_fb");
+        assert_eq!(SCANOUTS_SEEN.load(Ordering::SeqCst), 3);
+
+        assert_eq!(
+            destroy_dumb_owned_global(owner, b2.handle).expect("close b2 handle"),
+            None
+        );
+        assert_eq!(FREES_SEEN.load(Ordering::SeqCst), 1);
+        assert!(rm_fb_owned_global(owner, fb2).expect("rm_fb fb2").is_some());
+        assert_eq!(FREES_SEEN.load(Ordering::SeqCst), 2);
+
+        // 3) Batched close (destroy_batch_for_owner_global) frees both dumb and
+        //    FB-only backings outside GLOBAL_DRM_DEVICE and reports exact eviction ranges.
+        let b3 = create_dumb_owned_global(owner, 16, 16, 32).expect("create b3");
+        let b4 = create_dumb_owned_global(owner, 16, 16, 32).expect("create b4");
+        let _fb4 = with_drm_device(|drm| {
+            drm.add_fb_owned(owner, b4.handle, b4.width, b4.height, b4.pitch, 32)
+        })
+        .expect("add fb4");
+        let mut ranges = [(0u64, 0u64); 8];
+        let (written, has_more) = destroy_batch_for_owner_global(owner, &mut ranges);
+        assert!(!has_more);
+        assert_eq!(written, 2);
+        let _ = b3;
+        assert_eq!(FREES_SEEN.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn drivers_virtio7_ids_wrap_and_reuse_freed_values_past_u32_max() {
+        let _serial = DRM_TEST_SERIAL.lock();
+        let mut drm = DrmKmsDevice::new(64, 64);
+
+        // Anchor live objects at the wrap floor IDs (handle=1, fb_id=100, blob_id=200)
+        // so wrap-around must skip them rather than colliding.
+        let pinned_buf = drm.create_dumb_owned(1, 16, 16, 32).expect("pinned buf");
+        assert_eq!(pinned_buf.handle, 1);
+        let pinned_fb = drm
+            .add_fb_owned(
+                1,
+                pinned_buf.handle,
+                pinned_buf.width,
+                pinned_buf.height,
+                pinned_buf.pitch,
+                32,
+            )
+            .expect("pinned fb");
+        assert_eq!(pinned_fb, 100);
+        let pinned_blob = drm
+            .create_prop_blob_owned(1, &[1, 2, 3, 4])
+            .expect("pinned blob");
+        assert_eq!(pinned_blob, 200);
+
+        // Fast-forward all three 32-bit cursors to u32::MAX - 1 and run multiple
+        // create/destroy cycles past the 32-bit boundary.
+        drm.next_handle = u32::MAX - 1;
+        drm.next_fb_id = u32::MAX - 1;
+        drm.next_blob_id = u32::MAX - 1;
+
+        let mut seen_handles = Vec::new();
+        let mut seen_fbs = Vec::new();
+        let mut seen_blobs = Vec::new();
+        for _ in 0..5 {
+            let b = drm.create_dumb_owned(2, 16, 16, 32).expect("wrap handle");
+            assert_ne!(b.handle, pinned_buf.handle);
+            assert_ne!(b.handle, pinned_fb);
+            let fb = drm
+                .add_fb_owned(2, b.handle, b.width, b.height, b.pitch, 32)
+                .expect("wrap fb_id");
+            assert_ne!(fb, pinned_fb);
+            assert_ne!(fb, pinned_buf.handle);
+            let blob = drm
+                .create_prop_blob_owned(2, &[9, 8, 7, 6])
+                .expect("wrap blob_id");
+            assert_ne!(blob, pinned_blob);
+
+            seen_handles.push(b.handle);
+            seen_fbs.push(fb);
+            seen_blobs.push(blob);
+
+            drm.rm_fb_owned(2, fb).expect("rm wrapped fb");
+            drm.destroy_dumb_owned(2, b.handle)
+                .expect("destroy wrapped buf");
+            drm.destroy_prop_blob_owned(2, blob)
+                .expect("destroy wrapped blob");
+        }
+
+        assert_eq!(seen_handles, alloc::vec![u32::MAX - 1, u32::MAX, 2, 3, 4]);
+        // Iteration 0 allocates handle == u32::MAX - 1 first, so fb_id skips it
+        // to remain disjoint from live handles and wraps from u32::MAX to 101.
+        assert_eq!(seen_fbs, alloc::vec![u32::MAX, 101, 102, 103, 104]);
+        assert_eq!(
+            seen_blobs,
+            alloc::vec![u32::MAX - 1, u32::MAX, 201, 202, 203]
+        );
     }
 }

@@ -458,15 +458,26 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
 
     // 初始化 framebuffer 控制台（现代 GOP 方式，必须在第一个 println! 之前）
     if let Some(info) = boot_info {
-        // C3 (#90): a firmware that hands over a GOP framebuffer has left the
-        // display adapter in a graphics mode. The legacy VGA text buffer is
-        // then not the display, whether or not the framebuffer is accepted
-        // below, so console output must not be mirrored into it.
+        // C3 (#90): a firmware that hands over a GOP framebuffer — or leaves
+        // the display adapter in a Blt-only GOP graphics mode (width/height > 0
+        // with base == 0) — has left the display in graphics mode. The legacy
+        // VGA text buffer is then not the display, so console output must not
+        // be mirrored into 0xB8000.
         let framebuffer_offered = info.framebuffer.base != 0 && info.framebuffer.size != 0;
-        if framebuffer_offered {
+        let gop_graphics_mode =
+            framebuffer_offered || info.framebuffer.width != 0 || info.framebuffer.height != 0;
+        if gop_graphics_mode {
             drivers::vga_buffer::disable_text_display();
         }
-        if !mm::validate_framebuffer_region(&info.framebuffer, &info.memory_map) {
+        if !framebuffer_offered {
+            if gop_graphics_mode {
+                unsafe {
+                    serial_write_str(
+                        "Framebuffer unavailable: Blt-only GOP graphics mode; keeping serial console\n",
+                    );
+                }
+            }
+        } else if !mm::validate_framebuffer_region(&info.framebuffer, &info.memory_map) {
             // Do not trust a GOP pointer solely because its
             // dimensions fit.  The physical range must also be covered by an
             // allowed firmware memory descriptor before any pixel write.
@@ -489,18 +500,24 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
             };
             drivers::framebuffer::init(&fb_info);
             // The driver checks what the memory map cannot: that the geometry
-            // fits the region. It refuses a framebuffer whose geometry does not.
+            // fits the region and whether the range is reachable through the
+            // boot page tables. Above-4-GiB framebuffers stay deferred until
+            // `relocate_framebuffer()` maps them into the high half.
             unsafe {
                 if drivers::framebuffer::is_initialized() {
                     serial_write_str("Framebuffer console initialized\n");
+                } else if drivers::framebuffer::is_deferred() {
+                    serial_write_str(
+                        "Framebuffer console deferred: above 4 GiB identity map; keeping serial until relocation\n",
+                    );
                 } else {
                     serial_write_str("Framebuffer rejected: geometry does not fit its region\n");
                 }
             }
         }
         // C3 (#90): whichever check refused the framebuffer, this boot has no
-        // display. Say so once.
-        if !drivers::vga_buffer::has_display() {
+        // display. Say so once (deferred framebuffers activate in relocate_framebuffer).
+        if !drivers::vga_buffer::has_display() && !drivers::framebuffer::is_deferred() {
             unsafe {
                 serial_write_str("No display: console output goes to the serial port only\n");
             }
@@ -530,6 +547,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
     } else {
         klog::set_profile(klog::KlogProfile::Balanced);
     }
+    klog::register_monotonic_ms(kernel_core::time::current_timestamp_ms);
 
     klog_always!("==============================");
     klog_always!("  Nilix OS Kernel v1.6.0");
@@ -668,22 +686,23 @@ fn relocate_framebuffer() {
     let Some((phys, drawn)) = drivers::framebuffer::get_drawn_region() else {
         return;
     };
-    if phys
-        .checked_add(drawn as u64)
-        .is_some_and(|end| end <= 0x4000_0000)
-    {
+    if !drivers::framebuffer::needs_relocation() {
         return; // drawn through the high-half direct map already
     }
     let mapped = drawn <= FRAMEBUFFER_VIRT_SIZE
-        && unsafe {
-            mm::map_mmio(
-                x86_64::VirtAddr::new(FRAMEBUFFER_VIRT_BASE),
-                x86_64::PhysAddr::new(phys),
-                drawn,
-                &mut mm::FrameAllocator::new(),
-            )
-        }
-        .is_ok();
+        && x86_64::PhysAddr::try_new(phys)
+            .ok()
+            .is_some_and(|phys_addr| {
+                unsafe {
+                    mm::map_mmio(
+                        x86_64::VirtAddr::new(FRAMEBUFFER_VIRT_BASE),
+                        phys_addr,
+                        drawn,
+                        &mut mm::FrameAllocator::new(),
+                    )
+                }
+                .is_ok()
+            });
     if mapped {
         drivers::framebuffer::relocate(FRAMEBUFFER_VIRT_BASE, drawn);
         klog_always!("      ✓ Framebuffer mapped in the high half");
@@ -2190,6 +2209,18 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Phase G.1: Observability subsystem (tracepoints, counters, watchdog)
     klog_always!("[7.7/8] Initializing observability subsystem...");
     trace::init();
+    // Pre-derive ephemeral X25519 + HKDF-SHA256 kdump AEAD key at boot (not
+    // during panic) whenever a recipient public key is provisioned via
+    // `kdump_pubkey=<64-hex>` or build-time `NILIX_KDUMP_RECIPIENT_PUBKEY`.
+    let kdump_cmdline = boot_info.and_then(|bi| {
+        let len = bi.cmdline_len.min(bi.cmdline.len());
+        core::str::from_utf8(&bi.cmdline[..len]).ok()
+    });
+    if trace::kdump::init_from_cmdline_or_build(kdump_cmdline) {
+        klog_always!("      ✓ Encrypted kdump armed (ephemeral X25519 + ChaCha20-Poly1305)");
+    } else {
+        klog_always!("      - Encrypted kdump disabled (no recipient key provisioned)");
+    }
     // Force-initialize per-CPU counter storage and mark counters as ready.
     // This ensures the CpuLocal<PerCpuCounters> lazy init happens during boot
     // (when heap is available), not in alloc_error_handler where it could recurse.
@@ -2571,7 +2602,9 @@ fn panic(info: &PanicInfo) -> ! {
         // Check PolicySurface for panic output redaction.
         // In Secure profile, suppress detailed panic output to avoid leaking
         // kernel pointers, file paths, and other sensitive information over serial.
-        // The encrypted kdump still captures full details for offline analysis.
+        // Offline crash details are emitted only when an encrypted kdump recipient
+        // public key was provisioned at build time or boot (`kdump_pubkey=...`);
+        // otherwise kdump prints a disabled notice instead of unreadable output.
         // Uses is_policy_initialized() to handle panics during very early boot
         // before PolicySurface exists (fail-open: show details to aid debugging).
         let suppress_details = if compliance::is_policy_initialized() {
