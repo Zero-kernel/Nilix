@@ -108,6 +108,11 @@ pub const MAX_DEMAND_ELF_TOTAL_PAGES: usize = MAX_DEMAND_ELF_SEGMENT_PAGES * 2;
 /// Maximum `PT_LOAD` segments permitted in one ELF binary.
 pub const MAX_ELF_LOAD_SEGMENTS: usize = 32;
 
+/// Maximum byte size of an ELF64 program-header table (`e_phnum * 56`).
+/// Matches Linux's 64 KiB ceiling (~1,170 entries at 56 bytes each), rejecting
+/// 65,535-phdr DoS binaries with `ENOEXEC` before reading the table (#443).
+pub const MAX_ELF_PHDR_TABLE_BYTES: usize = 64 * 1024;
+
 /// Default load base for `ET_DYN` PIE main executables (1 GiB).
 ///
 /// Placed well above `USER_BASE` (4 MiB) and well below `DEFAULT_MMAP_BASE`
@@ -1057,6 +1062,9 @@ fn parse_and_validate_elf64_header<S: ElfImageSource + ?Sized>(
         let table_bytes = (phnum as u64)
             .checked_mul(ELF64_PHDR_SIZE as u64)
             .ok_or(ElfLoadError::OutOfBounds)?;
+        if table_bytes > MAX_ELF_PHDR_TABLE_BYTES as u64 {
+            return Err(ElfLoadError::TooManySegments);
+        }
         let table_end = phoff
             .checked_add(table_bytes)
             .ok_or(ElfLoadError::OutOfBounds)?;
@@ -1087,9 +1095,9 @@ fn parse_elf_interp_source<S: ElfImageSource + ?Sized>(
     source: &S,
 ) -> Result<Option<alloc::string::String>, ElfLoadError> {
     let hdr = parse_and_validate_elf64_header(source)?;
+    let phdrs = Elf64PhdrTable::read_from_source(source, &hdr)?;
     let mut found: Option<Elf64Phdr> = None;
-    for idx in 0..hdr.phnum {
-        let ph = read_elf64_phdr(source, &hdr, idx)?;
+    for ph in phdrs.iter() {
         if ph.p_type == ELF64_PT_INTERP {
             if found.is_some() {
                 return Err(ElfLoadError::InvalidSegment);
@@ -1124,33 +1132,66 @@ fn parse_elf_interp_source<S: ElfImageSource + ?Sized>(
     Ok(Some(out))
 }
 
-fn read_elf64_phdr<S: ElfImageSource + ?Sized>(
-    source: &S,
-    hdr: &Elf64Header,
-    index: u16,
-) -> Result<Elf64Phdr, ElfLoadError> {
-    let off = hdr
-        .phoff
-        .checked_add((index as u64) * (ELF64_PHDR_SIZE as u64))
-        .ok_or(ElfLoadError::OutOfBounds)? as usize;
-    let mut raw = [0u8; ELF64_PHDR_SIZE];
-    source.read_at(off, &mut raw)?;
-    Ok(Elf64Phdr {
-        p_type: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-        p_flags: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
-        p_offset: u64::from_le_bytes([
-            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-        ]),
-        p_vaddr: u64::from_le_bytes([
-            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
-        ]),
-        p_filesz: u64::from_le_bytes([
-            raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
-        ]),
-        p_memsz: u64::from_le_bytes([
-            raw[40], raw[41], raw[42], raw[43], raw[44], raw[45], raw[46], raw[47],
-        ]),
-    })
+/// Fallibly admitted, single-read copy of an ELF64 program-header table
+/// (bounded to `<= MAX_ELF_PHDR_TABLE_BYTES` = 64 KiB) so validation,
+/// `PT_INTERP` extraction, `AT_PHDR` resolution, and segment loading never
+/// re-read individual 56-byte entries from the backing file (#443).
+struct Elf64PhdrTable {
+    raw: mm::AdmittedVec<u8>,
+    count: usize,
+}
+
+impl Elf64PhdrTable {
+    fn read_from_source<S: ElfImageSource + ?Sized>(
+        source: &S,
+        hdr: &Elf64Header,
+    ) -> Result<Self, ElfLoadError> {
+        let count = hdr.phnum as usize;
+        if count == 0 {
+            return Ok(Self {
+                raw: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                count: 0,
+            });
+        }
+        let table_bytes = count
+            .checked_mul(ELF64_PHDR_SIZE)
+            .ok_or(ElfLoadError::OutOfBounds)?;
+        if table_bytes > MAX_ELF_PHDR_TABLE_BYTES {
+            return Err(ElfLoadError::TooManySegments);
+        }
+        let phoff = usize::try_from(hdr.phoff).map_err(|_| ElfLoadError::OutOfBounds)?;
+        let mut raw = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, table_bytes)
+            .map_err(|_| ElfLoadError::OutOfMemory)?;
+        source.read_at(phoff, raw.as_mut_slice())?;
+        Ok(Self { raw, count })
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Elf64Phdr {
+        let off = index * ELF64_PHDR_SIZE;
+        let raw = &self.raw.as_slice()[off..off + ELF64_PHDR_SIZE];
+        Elf64Phdr {
+            p_type: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            p_flags: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            p_offset: u64::from_le_bytes([
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+            ]),
+            p_vaddr: u64::from_le_bytes([
+                raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+            ]),
+            p_filesz: u64::from_le_bytes([
+                raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
+            ]),
+            p_memsz: u64::from_le_bytes([
+                raw[40], raw[41], raw[42], raw[43], raw[44], raw[45], raw[46], raw[47],
+            ]),
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = Elf64Phdr> + '_ {
+        (0..self.count).map(|idx| self.get(idx))
+    }
 }
 
 /// Pure segment-budget policy helper for eagerly-loaded segments
@@ -1338,20 +1379,24 @@ fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
     demand_segments: &mut Vec<DemandElfSegment>,
     pt_frames_acc: &mut Vec<PhysFrame<Size4KiB>>,
     cgroup_id: cgroup::CgroupId,
-) -> Result<(Elf64Header, usize, usize, u64, u64), ElfLoadError> {
+) -> Result<(Elf64Header, usize, usize, u64, u64, u64), ElfLoadError> {
     let hdr = parse_and_validate_elf64_header(source)?;
+    let phdrs = Elf64PhdrTable::read_from_source(source, &hdr)?;
+    // Security: interpreter must not itself declare PT_INTERP (Linux fs/binfmt_elf.c).
+    if is_interp && phdrs.iter().any(|ph| ph.p_type == ELF64_PT_INTERP) {
+        return Err(ElfLoadError::InvalidSegment);
+    }
     let load_bias = compute_randomized_load_bias(hdr.e_type, is_interp);
     let mut highest_segment_end: usize = 0;
     let mut charged_bytes: u64 = 0;
     let mut load_segment_count: usize = 0;
     let seg_range_start = loaded_ranges.len();
 
-    for idx in 0..hdr.phnum {
-        let ph = read_elf64_phdr(source, &hdr, idx)?;
+    for ph in phdrs.iter() {
         if ph.p_type == ELF64_PT_LOAD {
             load_segment_count += 1;
             if load_segment_count > MAX_ELF_LOAD_SEGMENTS {
-                klog!(
+                klog_ratelimited!(
                     Error,
                     "ELF loader: too many PT_LOAD segments ({} > {})",
                     load_segment_count,
@@ -1461,7 +1506,20 @@ fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
         return Err(ElfLoadError::SegmentOutOfRange);
     }
 
-    Ok((hdr, load_bias, highest_segment_end, charged_bytes, entry))
+    let phdr_va = if is_interp {
+        0
+    } else {
+        compute_phdr_va_from_phdrs(&phdrs, &hdr, load_bias as u64)
+    };
+
+    Ok((
+        hdr,
+        load_bias,
+        highest_segment_end,
+        charged_bytes,
+        entry,
+        phdr_va,
+    ))
 }
 
 fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource + ?Sized>(
@@ -1478,7 +1536,7 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
     let mut demand_segment_pages: usize = 0;
     let mut loaded_ranges: Vec<(usize, usize)> = Vec::new();
 
-    let (main_hdr, main_bias, main_highest_end, main_charged, main_entry) =
+    let (main_hdr, _main_bias, main_highest_end, main_charged, main_entry, main_phdr_va) =
         match load_single_elf_segments(
             source,
             false,
@@ -1499,19 +1557,7 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
     charged_bytes = charged_bytes.saturating_add(main_charged);
 
     let (interp_entry, interp_base) = if let Some(interp_src) = interp {
-        // Security: interpreter must not itself declare PT_INTERP (Linux fs/binfmt_elf.c).
-        match parse_elf_interp_source(interp_src) {
-            Ok(None) => {}
-            Ok(Some(_)) => {
-                rollback_all_mappings(&mut all_mappings, cgroup_id);
-                return Err(ElfLoadError::InvalidSegment);
-            }
-            Err(e) => {
-                rollback_all_mappings(&mut all_mappings, cgroup_id);
-                return Err(e);
-            }
-        }
-        let (_interp_hdr, interp_bias, _interp_hi, interp_charged, ie) =
+        let (_interp_hdr, interp_bias, _interp_hi, interp_charged, ie, _interp_phdr_va) =
             match load_single_elf_segments(
                 interp_src,
                 true,
@@ -1614,7 +1660,7 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
         brk_start
     );
 
-    let phdr = compute_phdr_va_from_source(source, &main_hdr, main_bias as u64);
+    let phdr = main_phdr_va;
     let phent = main_hdr.phentsize;
     let phnum = main_hdr.phnum;
 
@@ -1663,11 +1709,7 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
 /// `ET_DYN` is rejected by [`validate_elf_header`], so the load bias is always `0` for
 /// accepted images; if PIE support is added, this is the single site that needs
 /// `+ load_bias`.
-fn compute_phdr_va_from_source<S: ElfImageSource + ?Sized>(
-    source: &S,
-    hdr: &Elf64Header,
-    load_bias: u64,
-) -> u64 {
+fn compute_phdr_va_from_phdrs(phdrs: &Elf64PhdrTable, hdr: &Elf64Header, load_bias: u64) -> u64 {
     let e_phoff = hdr.phoff;
     let table_bytes = match (hdr.phentsize as u64).checked_mul(hdr.phnum as u64) {
         Some(b) if b != 0 => b,
@@ -1675,10 +1717,7 @@ fn compute_phdr_va_from_source<S: ElfImageSource + ?Sized>(
     };
 
     let mut candidate: u64 = 0;
-    for idx in 0..hdr.phnum {
-        let Ok(ph) = read_elf64_phdr(source, hdr, idx) else {
-            return 0;
-        };
+    for ph in phdrs.iter() {
         if ph.p_type == ELF64_PT_PHDR {
             candidate = match ph.p_vaddr.checked_add(load_bias) {
                 Some(va) => va,
@@ -1689,10 +1728,7 @@ fn compute_phdr_va_from_source<S: ElfImageSource + ?Sized>(
     }
     if candidate == 0 {
         if let Some(table_end) = e_phoff.checked_add(table_bytes) {
-            for idx in 0..hdr.phnum {
-                let Ok(ph) = read_elf64_phdr(source, hdr, idx) else {
-                    return 0;
-                };
+            for ph in phdrs.iter() {
                 if ph.p_type != ELF64_PT_LOAD {
                     continue;
                 }
@@ -1725,10 +1761,7 @@ fn compute_phdr_va_from_source<S: ElfImageSource + ?Sized>(
     if candidate < user_floor || cand_end > user_ceiling {
         return 0;
     }
-    for idx in 0..hdr.phnum {
-        let Ok(ph) = read_elf64_phdr(source, hdr, idx) else {
-            return 0;
-        };
+    for ph in phdrs.iter() {
         if ph.p_type != ELF64_PT_LOAD {
             continue;
         }
@@ -1749,11 +1782,9 @@ fn compute_phdr_va_from_source<S: ElfImageSource + ?Sized>(
 
 fn validate_elf_source<S: ElfImageSource + ?Sized>(source: &S) -> Result<(), ElfLoadError> {
     let hdr = parse_and_validate_elf64_header(source)?;
-    for idx in 0..hdr.phnum {
-        let _ = read_elf64_phdr(source, &hdr, idx)?;
-    }
+    let phdrs = Elf64PhdrTable::read_from_source(source, &hdr)?;
     let load_bias = compute_load_bias(hdr.e_type, false) as u64;
-    let _ = compute_phdr_va_from_source(source, &hdr, load_bias);
+    let _ = compute_phdr_va_from_phdrs(&phdrs, &hdr, load_bias);
     Ok(())
 }
 
@@ -1996,7 +2027,7 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
 
     let charge_bytes = (page_count * PAGE_SIZE) as u64;
     if cgroup::try_charge_memory(cgroup_id, charge_bytes).is_err() {
-        klog!(
+        klog_ratelimited!(
             Error,
             "ELF loader: cgroup memory limit exceeded for segment (need {} bytes)",
             charge_bytes
@@ -2424,7 +2455,7 @@ fn allocate_user_stack_tracked(
 
     let charge_bytes = (eager_page_count * PAGE_SIZE) as u64;
     if cgroup::try_charge_memory(cgroup_id, charge_bytes).is_err() {
-        klog!(
+        klog_ratelimited!(
             Error,
             "ELF loader: cgroup memory limit exceeded for stack (need {} bytes)",
             charge_bytes
@@ -2522,7 +2553,7 @@ fn rollback_all_mappings(tracked: &mut Vec<MappedRange>, cgroup_id: cgroup::Cgro
     }
 
     let page_count: usize = tracked.iter().map(|r| r.page_count).sum();
-    klog!(Warn, "ELF loader: rolling back {} mapped pages", page_count);
+    klog_ratelimited!(Warn, "ELF loader: rolling back {} mapped pages", page_count);
 
     let uncharge_bytes = (page_count * PAGE_SIZE) as u64;
     cgroup::uncharge_memory(cgroup_id, uncharge_bytes);
@@ -2596,8 +2627,8 @@ pub fn print_elf_info(image: &[u8]) {
         klog!(Debug, "Entry point: 0x{:x}", hdr.entry);
         klog!(Debug, "Program headers: {}", hdr.phnum);
 
-        for idx in 0..hdr.phnum {
-            if let Ok(ph) = read_elf64_phdr(image, &hdr, idx) {
+        if let Ok(phdrs) = Elf64PhdrTable::read_from_source(image, &hdr) {
+            for (idx, ph) in phdrs.iter().enumerate() {
                 if ph.p_type == ELF64_PT_LOAD {
                     klog!(
                         Debug,
@@ -2728,7 +2759,8 @@ mod tests {
         validate_exec_image(&img).expect("300 KiB ELF with 2 MiB PT_LOAD must validate");
 
         let hdr = parse_and_validate_elf64_header(&img).expect("header parses");
-        let phdr_va = compute_phdr_va_from_source(&img, &hdr, 0);
+        let phdrs = Elf64PhdrTable::read_from_source(&img, &hdr).expect("phdrs parse");
+        let phdr_va = compute_phdr_va_from_phdrs(&phdrs, &hdr, 0);
         assert_eq!(phdr_va, USER_BASE as u64 + 64);
 
         // Bad e_phentsize and unaligned e_phoff still fail closed.
@@ -2798,8 +2830,9 @@ mod tests {
         assert_eq!(pie_bias, PIE_LOAD_BASE);
         assert_eq!(interp_bias, INTERP_LOAD_BASE);
         assert_eq!(compute_load_bias(ELF64_ET_EXEC, false), 0);
+        let phdrs = Elf64PhdrTable::read_from_source(&img, &hdr).unwrap();
         assert_eq!(
-            compute_phdr_va_from_source(&img, &hdr, pie_bias as u64),
+            compute_phdr_va_from_phdrs(&phdrs, &hdr, pie_bias as u64),
             PIE_LOAD_BASE as u64 + 64
         );
 
@@ -3033,5 +3066,142 @@ mod tests {
             check_segment_page_budget(pages_300m, 0),
             Err(ElfLoadError::SegmentOutOfRange)
         ));
+    }
+
+    #[test]
+    fn phdr_table_above_64kib_rejected_and_valid_table_read_once() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        mm::publish_heap_budgets();
+
+        struct CountingBacking {
+            data: Vec<u8>,
+            reads: AtomicUsize,
+        }
+        impl crate::process::MmapFileBacking for CountingBacking {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+                // lint-fetch-add: allow (test read counter)
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                let off = offset as usize;
+                if off >= self.data.len() {
+                    return Ok(0);
+                }
+                let avail = core::cmp::min(buf.len(), self.data.len() - off);
+                buf[..avail].copy_from_slice(&self.data[off..off + avail]);
+                Ok(avail)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(self.data.len() as u64)
+            }
+            fn dev_ino(&self) -> (u64, u64) {
+                (7, 77)
+            }
+            fn is_writable(&self) -> bool {
+                false
+            }
+            fn allows_exec(&self) -> bool {
+                true
+            }
+        }
+
+        fn build_elf_with_phdrs(phoff: usize, phnum: u16) -> Vec<u8> {
+            let table_bytes = (phnum as usize) * ELF64_PHDR_SIZE;
+            let total_len = (phoff + table_bytes + PAGE_SIZE).max(8192);
+            let mut raw = alloc::vec![0u8; total_len];
+            raw[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+            raw[4] = ELF64_CLASS_64;
+            raw[5] = ELF64_DATA_LSB;
+            raw[6] = 1;
+            raw[16..18].copy_from_slice(&ELF64_ET_EXEC.to_le_bytes());
+            raw[18..20].copy_from_slice(&ELF64_EM_X86_64.to_le_bytes());
+            raw[24..32].copy_from_slice(&(USER_BASE as u64 + 0x1000).to_le_bytes());
+            raw[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
+            raw[54..56].copy_from_slice(&(ELF64_PHDR_SIZE as u16).to_le_bytes());
+            raw[56..58].copy_from_slice(&phnum.to_le_bytes());
+            if phnum > 0 {
+                // Place one valid PT_LOAD covering [0, total_len) in slot 0;
+                // remaining slots stay PT_NULL (0).
+                let p = &mut raw[phoff..phoff + ELF64_PHDR_SIZE];
+                p[0..4].copy_from_slice(&ELF64_PT_LOAD.to_le_bytes());
+                p[4..8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+                p[8..16].copy_from_slice(&0u64.to_le_bytes());
+                p[16..24].copy_from_slice(&(USER_BASE as u64).to_le_bytes());
+                p[32..40].copy_from_slice(&(total_len as u64).to_le_bytes());
+                p[40..48].copy_from_slice(&(total_len as u64).to_le_bytes());
+            }
+            raw
+        }
+
+        // 1) A phdr table exceeding 64 KiB (1,171 * 56 = 65,576 B) must be
+        //    rejected with TooManySegments before performing any backing reads.
+        let over_phnum = ((MAX_ELF_PHDR_TABLE_BYTES / ELF64_PHDR_SIZE) + 1) as u16;
+        let over_raw = build_elf_with_phdrs(PAGE_SIZE, over_phnum);
+        let over_prefix = over_raw[..PAGE_SIZE].to_vec();
+        let over_len = over_raw.len();
+        let over_backing = Arc::new(CountingBacking {
+            data: over_raw,
+            reads: AtomicUsize::new(0),
+        });
+        let over_img = ExecImage::from_file_backing(
+            Arc::clone(&over_backing) as Arc<dyn crate::process::MmapFileBacking>,
+            over_len,
+            over_prefix,
+            ExecSetid::default(),
+        )
+        .expect("from_file_backing over_img");
+        assert!(matches!(
+            validate_exec_image(&over_img),
+            Err(ElfLoadError::TooManySegments)
+        ));
+        assert!(matches!(
+            parse_elf_interp(&over_img),
+            Err(ElfLoadError::TooManySegments)
+        ));
+        assert_eq!(
+            over_backing.reads.load(Ordering::Relaxed),
+            0,
+            "oversized phdr table must be rejected from header before any backing read"
+        );
+
+        // 2) A valid ELF with 1,000 phdrs (56,000 B <= 64 KiB) placed past the
+        //    4 KiB prefix validates cleanly and reads the phdr table in ONE
+        //    backing read (instead of 4 * 1,000 = 4,000 56-byte reads).
+        let valid_raw = build_elf_with_phdrs(PAGE_SIZE, 1000);
+        let valid_prefix = valid_raw[..PAGE_SIZE].to_vec();
+        let valid_len = valid_raw.len();
+        let valid_backing = Arc::new(CountingBacking {
+            data: valid_raw,
+            reads: AtomicUsize::new(0),
+        });
+        let valid_img = ExecImage::from_file_backing(
+            Arc::clone(&valid_backing) as Arc<dyn crate::process::MmapFileBacking>,
+            valid_len,
+            valid_prefix,
+            ExecSetid::default(),
+        )
+        .expect("from_file_backing valid_img");
+        validate_exec_image(&valid_img).expect("1000-phdr ELF must validate");
+        assert_eq!(
+            valid_backing.reads.load(Ordering::Relaxed),
+            1,
+            "validate_exec_image must read the entire phdr table in a single backing read"
+        );
+        assert_eq!(
+            parse_elf_interp(&valid_img).expect("parse_elf_interp"),
+            None
+        );
+        assert_eq!(
+            valid_backing.reads.load(Ordering::Relaxed),
+            2,
+            "parse_elf_interp must also read the entire phdr table in a single backing read"
+        );
+
+        // Verify AT_PHDR computation matches expected VA (USER_BASE + PAGE_SIZE).
+        let hdr = parse_and_validate_elf64_header(&valid_img).expect("hdr");
+        let phdrs = Elf64PhdrTable::read_from_source(&valid_img, &hdr).expect("phdrs");
+        assert_eq!(
+            compute_phdr_va_from_phdrs(&phdrs, &hdr, 0),
+            USER_BASE as u64 + PAGE_SIZE as u64
+        );
     }
 }

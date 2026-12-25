@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use block::{BlockDevice, BlockError};
 use kernel_core::process::FileDescriptor;
-use mm::{AdmittedMap, AdmittedVec, HeapClass};
+use mm::{arc_charge_bytes, try_reserve_heap, AdmittedMap, AdmittedVec, HeapCharge, HeapClass};
 use spin::Mutex;
 
 use crate::ext2::BlockMountLease;
@@ -478,8 +478,133 @@ fn inflate_huffman_block(
     }
 }
 
+fn measure_huffman_block_len(
+    br: &mut BitReader<'_>,
+    lit_table: &HuffmanTable<DEFLATE_MAX_LITLEN>,
+    dist_table: &HuffmanTable<DEFLATE_MAX_DIST>,
+    out_len: &mut usize,
+    max_out: usize,
+) -> Result<(), FsError> {
+    loop {
+        let sym = lit_table.decode(br)?;
+        if sym < 256 {
+            if *out_len >= max_out {
+                return Err(FsError::Invalid);
+            }
+            *out_len += 1;
+        } else if sym == 256 {
+            return Ok(());
+        } else {
+            let len_idx = (sym as usize).checked_sub(257).ok_or(FsError::Invalid)?;
+            if len_idx >= LEN_BASE.len() {
+                return Err(FsError::Invalid);
+            }
+            let match_len =
+                usize::from(LEN_BASE[len_idx]) + (br.read_bits(LEN_EXTRA[len_idx])? as usize);
+            let dist_sym = dist_table.decode(br)? as usize;
+            if dist_sym >= DIST_BASE.len() {
+                return Err(FsError::Invalid);
+            }
+            let dist =
+                usize::from(DIST_BASE[dist_sym]) + (br.read_bits(DIST_EXTRA[dist_sym])? as usize);
+            if dist == 0 || dist > *out_len {
+                return Err(FsError::Invalid);
+            }
+            let new_len = out_len.checked_add(match_len).ok_or(FsError::Invalid)?;
+            if new_len > max_out {
+                return Err(FsError::Invalid);
+            }
+            *out_len = new_len;
+        }
+    }
+}
+
+/// Zero-allocation pass over an RFC 1950 ZLIB stream that determines its exact
+/// decompressed length (bounded by `max_out`) so callers under tight `HeapClass::Vfs`
+/// ceilings can reserve the exact output size once without `AdmittedVec` growth
+/// double-charging.
+fn zlib_measure_decompressed_len(src: &[u8], max_out: usize) -> Result<usize, FsError> {
+    if src.len() < 6 {
+        return Err(FsError::Invalid);
+    }
+    let cmf = src[0];
+    let flg = src[1];
+    if (cmf & 0x0f) != 8
+        || (cmf >> 4) > 7
+        || ((u16::from(cmf) * 256 + u16::from(flg)) % 31) != 0
+        || (flg & 0x20) != 0
+    {
+        return Err(FsError::Invalid);
+    }
+
+    let mut br = BitReader::new(&src[2..]);
+    let mut out_len = 0usize;
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        match btype {
+            0 => {
+                br.align_byte();
+                let len = br.read_aligned_u16_le()? as usize;
+                let nlen = br.read_aligned_u16_le()?;
+                if (len as u16) != !nlen {
+                    return Err(FsError::Invalid);
+                }
+                let new_len = out_len.checked_add(len).ok_or(FsError::Invalid)?;
+                if new_len > max_out {
+                    return Err(FsError::Invalid);
+                }
+                for _ in 0..len {
+                    let _ = br.read_aligned_u8()?;
+                }
+                out_len = new_len;
+            }
+            1 => {
+                let (lit_tbl, dist_tbl) = build_fixed_tables()?;
+                measure_huffman_block_len(&mut br, &lit_tbl, &dist_tbl, &mut out_len, max_out)?;
+            }
+            2 => {
+                let (lit_tbl, dist_tbl) = build_dynamic_tables(&mut br)?;
+                measure_huffman_block_len(&mut br, &lit_tbl, &dist_tbl, &mut out_len, max_out)?;
+            }
+            _ => return Err(FsError::Invalid),
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+    br.align_byte();
+    let _ = br.read_aligned_u32_be()?;
+    Ok(out_len)
+}
+
 /// Decompress an RFC 1950 ZLIB stream into a heap-admitted buffer bounded by `max_out`.
+///
+/// Always measures the exact decoded length in zero allocations before reserving
+/// so a small valid stream with a large `max_out` upper bound neither over-pins
+/// the VFS heap budget nor triggers unnecessary cache eviction.
 pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<u8>, FsError> {
+    let exact_len = zlib_measure_decompressed_len(src, max_out)?;
+    zlib_decompress_exact(src, max_out, exact_len)
+}
+
+fn zlib_decompress_exact(
+    src: &[u8],
+    max_out: usize,
+    reserve_len: usize,
+) -> Result<AdmittedVec<u8>, FsError> {
+    let mut out: AdmittedVec<u8> = AdmittedVec::new(HeapClass::Vfs);
+    out.try_reserve_exact(reserve_len.min(max_out))
+        .map_err(|_| FsError::NoMem)?;
+    zlib_decompress_into(src, max_out, &mut out)?;
+    Ok(out)
+}
+
+fn zlib_decompress_into(
+    src: &[u8],
+    max_out: usize,
+    out: &mut AdmittedVec<u8>,
+) -> Result<(), FsError> {
     if src.len() < 6 {
         return Err(FsError::Invalid);
     }
@@ -495,9 +620,6 @@ pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<
     }
 
     let mut br = BitReader::new(&src[2..]);
-    let mut out: AdmittedVec<u8> = AdmittedVec::new(HeapClass::Vfs);
-    let init_cap = max_out.min(4096);
-    out.try_reserve(init_cap).map_err(|_| FsError::NoMem)?;
 
     loop {
         let bfinal = br.read_bits(1)?;
@@ -522,11 +644,11 @@ pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<
             }
             1 => {
                 let (lit_tbl, dist_tbl) = build_fixed_tables()?;
-                inflate_huffman_block(&mut br, &lit_tbl, &dist_tbl, &mut out, max_out)?;
+                inflate_huffman_block(&mut br, &lit_tbl, &dist_tbl, out, max_out)?;
             }
             2 => {
                 let (lit_tbl, dist_tbl) = build_dynamic_tables(&mut br)?;
-                inflate_huffman_block(&mut br, &lit_tbl, &dist_tbl, &mut out, max_out)?;
+                inflate_huffman_block(&mut br, &lit_tbl, &dist_tbl, out, max_out)?;
             }
             _ => return Err(FsError::Invalid),
         }
@@ -540,7 +662,7 @@ pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<
     if adler32(out.as_slice()) != expected_adler {
         return Err(FsError::Invalid);
     }
-    Ok(out)
+    Ok(())
 }
 
 // ============================================================================
@@ -683,10 +805,53 @@ fn read_raw_bytes(
     Ok(())
 }
 
+/// Heap-admitted decoded SquashFS block whose `Arc` wrapper allocation carries
+/// its own `HeapClass::Vfs` charge alongside the `AdmittedVec<u8>` payload.
+struct CachedSquashBlock {
+    data: AdmittedVec<u8>,
+    _arc_charge: HeapCharge,
+}
+
+impl CachedSquashBlock {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    fn admitted_bytes(&self) -> usize {
+        let vec_bytes = mm::vec_charge_bytes::<u8>(self.data.capacity()).unwrap_or(usize::MAX);
+        let arc_bytes = arc_charge_bytes::<Self>().unwrap_or(usize::MAX);
+        vec_bytes.saturating_add(arc_bytes)
+    }
+
+    #[inline]
+    fn charge_owner_key(&self) -> usize {
+        let key = self.data.charge_owner_key();
+        if key != 0 {
+            key
+        } else {
+            self._arc_charge.owner_key()
+        }
+    }
+
+    #[inline]
+    fn charge_host_uid(&self) -> Option<u32> {
+        self.data
+            .charge_host_uid()
+            .or_else(|| self._arc_charge.try_host_uid())
+    }
+}
+
 struct MetaCacheSlot {
     disk_off: u64,
     next_disk_off: u64,
-    data: Arc<AdmittedVec<u8>>,
+    data: Arc<CachedSquashBlock>,
     stamp: u64,
 }
 
@@ -702,14 +867,311 @@ impl MetaCache {
             clock: 0,
         }
     }
+
+    fn pop_lru(&mut self) -> Option<Arc<CachedSquashBlock>> {
+        let mut victim: Option<(usize, u64)> = None;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(entry) = slot {
+                if victim.is_none_or(|(_, stamp)| entry.stamp < stamp) {
+                    victim = Some((idx, entry.stamp));
+                }
+            }
+        }
+        victim.and_then(|(idx, _)| self.slots[idx].take().map(|s| s.data))
+    }
+
+    fn pop_matching<F>(&mut self, mut predicate: F) -> Option<Arc<CachedSquashBlock>>
+    where
+        F: FnMut(&CachedSquashBlock) -> bool,
+    {
+        for slot in self.slots.iter_mut() {
+            if slot.as_ref().is_some_and(|s| predicate(&s.data)) {
+                return slot.take().map(|s| s.data);
+            }
+        }
+        None
+    }
+
+    fn pop_matching_owner(&mut self, owner_key: usize) -> Option<Arc<CachedSquashBlock>> {
+        self.pop_matching(|blk| blk.charge_owner_key() == owner_key)
+    }
+}
+
+/// Detached per-mount block caches registered in [`SQUASHFS_MOUNT_REGISTRY`].
+///
+/// Storing `Weak<SquashFsCaches>` instead of `Weak<SquashFs>` ensures heap
+/// admission reclaim callbacks never become the final owner of a `SquashFs`
+/// mount (whose `Drop` acquires registry/page-cache locks).
+struct SquashFsCaches {
+    meta_cache: Mutex<MetaCache>,
+    data_cache: Mutex<DataBlockCache>,
+    _heap_charge: HeapCharge,
 }
 
 const SQUASHFS_DATA_CACHE_SLOTS: usize = 8;
+/// Cap a single SquashFS mount's decompressed data-block cache at 1/8 of the
+/// shared `HeapClass::Vfs` runtime budget (`#466 vfs-otherfs-15`).
+const SQUASHFS_DATA_CACHE_BUDGET_DIVISOR: usize = 8;
+/// Maximum live SquashFS mounts tracked by the global shrinker registry
+/// (matches `ext2.rs`'s 64 block-mount ceiling).
+const SQUASHFS_MAX_REGISTERED_MOUNTS: usize = 64;
+
+static SQUASHFS_MOUNT_REGISTRY: Mutex<
+    [Option<Weak<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS],
+> = Mutex::new([const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS]);
+static SQUASHFS_RECLAIM_REG: spin::Once<()> = spin::Once::new();
+
+fn register_squashfs_mount(caches: &Arc<SquashFsCaches>) {
+    SQUASHFS_RECLAIM_REG.call_once(|| {
+        mm::heap_admission::register_scoped_cache_reclaim_callback(reclaim_squashfs_caches_scoped);
+        mm::heap_admission::register_owner_cache_drain_callback(drain_squashfs_caches_for_owner);
+    });
+    let mut reg = SQUASHFS_MOUNT_REGISTRY.lock();
+    let mut free_idx: Option<usize> = None;
+    for (idx, slot) in reg.iter_mut().enumerate() {
+        let dead = slot.as_ref().is_none_or(|w| w.strong_count() == 0);
+        if dead {
+            *slot = None;
+            if free_idx.is_none() {
+                free_idx = Some(idx);
+            }
+        }
+    }
+    if let Some(idx) = free_idx {
+        reg[idx] = Some(Arc::downgrade(caches));
+    }
+}
+
+fn unregister_squashfs_mount(caches_ptr: *const SquashFsCaches) {
+    let mut reg = SQUASHFS_MOUNT_REGISTRY.lock();
+    for slot in reg.iter_mut() {
+        let remove = slot
+            .as_ref()
+            .is_some_and(|w| w.strong_count() == 0 || core::ptr::eq(w.as_ptr(), caches_ptr));
+        if remove {
+            *slot = None;
+        }
+    }
+}
+
+/// Non-blocking scoped heap-admission reclaim callback (`try_lock()` only):
+/// - Global or `HeapClass::Vfs` class pressure reclaims all uncontended
+///   SquashFS data and metadata buffers across live mounts;
+/// - Owner-local (`OwnerLimit` / `OwnerClassLimit(Vfs)`) pressure reclaims
+///   ONLY buffers charged to `owner_key`;
+/// - UID-local (`UidLimit` / `UidClassLimit(Vfs)`) pressure reclaims ONLY
+///   buffers charged to `host_uid`;
+/// - Non-VFS class pressure (e.g. `Pipe`) leaves SquashFS caches untouched.
+fn reclaim_squashfs_caches_scoped(
+    err: mm::HeapAdmissionError,
+    class: HeapClass,
+    owner_key: usize,
+    host_uid: Option<u32>,
+) -> usize {
+    match err {
+        mm::HeapAdmissionError::GlobalLimit => reclaim_squashfs_caches_nonblocking(|_| true),
+        mm::HeapAdmissionError::ClassLimit if class == HeapClass::Vfs => {
+            reclaim_squashfs_caches_nonblocking(|_| true)
+        }
+        mm::HeapAdmissionError::OwnerLimit => {
+            if owner_key == 0 {
+                0
+            } else {
+                reclaim_squashfs_caches_nonblocking(|buf| buf.charge_owner_key() == owner_key)
+            }
+        }
+        mm::HeapAdmissionError::OwnerClassLimit if class == HeapClass::Vfs => {
+            if owner_key == 0 {
+                0
+            } else {
+                reclaim_squashfs_caches_nonblocking(|buf| buf.charge_owner_key() == owner_key)
+            }
+        }
+        mm::HeapAdmissionError::UidLimit => match host_uid {
+            Some(uid) => {
+                reclaim_squashfs_caches_nonblocking(|buf| buf.charge_host_uid() == Some(uid))
+            }
+            None => 0,
+        },
+        mm::HeapAdmissionError::UidClassLimit if class == HeapClass::Vfs => match host_uid {
+            Some(uid) => {
+                reclaim_squashfs_caches_nonblocking(|buf| buf.charge_host_uid() == Some(uid))
+            }
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn reclaim_squashfs_caches_nonblocking<F>(mut predicate: F) -> usize
+where
+    F: FnMut(&CachedSquashBlock) -> bool,
+{
+    let mut mounts: [Option<Arc<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS] =
+        [const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS];
+    let mut mount_cnt = 0usize;
+    {
+        let Some(mut reg) = SQUASHFS_MOUNT_REGISTRY.try_lock() else {
+            return 0;
+        };
+        for slot in reg.iter_mut() {
+            if let Some(weak) = slot.as_ref() {
+                if let Some(caches) = weak.upgrade() {
+                    mounts[mount_cnt] = Some(caches);
+                    mount_cnt += 1;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    let mut evicted = 0usize;
+    for caches in mounts[..mount_cnt].iter().flatten() {
+        for _ in 0..SQUASHFS_DATA_CACHE_SLOTS {
+            let popped = match caches.data_cache.try_lock() {
+                Some(mut cache) => cache.pop_matching(&mut predicate),
+                None => break,
+            };
+            if let Some(buf) = popped {
+                drop(buf);
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+        for _ in 0..SQUASHFS_META_CACHE_SLOTS {
+            let popped = match caches.meta_cache.try_lock() {
+                Some(mut cache) => cache.pop_matching(&mut predicate),
+                None => break,
+            };
+            if let Some(buf) = popped {
+                drop(buf);
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    evicted
+}
+
+/// Per-owner heap-admission cache drain callback invoked on process reap so
+/// cached SquashFS blocks charged to an exiting `HeapOwner` release their
+/// retained charges and owner references immediately.
+fn drain_squashfs_caches_for_owner(owner_key: usize) -> usize {
+    if owner_key == 0 {
+        return 0;
+    }
+    let mut mounts: [Option<Arc<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS] =
+        [const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS];
+    let mut mount_cnt = 0usize;
+    {
+        let mut reg = SQUASHFS_MOUNT_REGISTRY.lock();
+        for slot in reg.iter_mut() {
+            if let Some(weak) = slot.as_ref() {
+                if let Some(caches) = weak.upgrade() {
+                    mounts[mount_cnt] = Some(caches);
+                    mount_cnt += 1;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    let mut evicted = 0usize;
+    for caches in mounts[..mount_cnt].iter().flatten() {
+        for _ in 0..SQUASHFS_DATA_CACHE_SLOTS {
+            let popped = caches.data_cache.lock().pop_matching_owner(owner_key);
+            if let Some(buf) = popped {
+                drop(buf);
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+        for _ in 0..SQUASHFS_META_CACHE_SLOTS {
+            let popped = caches.meta_cache.lock().pop_matching_owner(owner_key);
+            if let Some(buf) = popped {
+                drop(buf);
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    evicted
+}
+
+/// Evict up to `max_slots` LRU decompressed data-cache blocks across all live
+/// SquashFS mounts, dropping freed `AdmittedVec` buffers strictly outside
+/// registry and cache locks (`#466 vfs-otherfs-15`).
+pub fn shrink_squashfs_caches(max_slots: usize) -> usize {
+    if max_slots == 0 {
+        return 0;
+    }
+    let mut mounts: [Option<Arc<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS] =
+        [const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS];
+    let mut mount_cnt = 0usize;
+    {
+        let mut reg = SQUASHFS_MOUNT_REGISTRY.lock();
+        for slot in reg.iter_mut() {
+            if let Some(weak) = slot.as_ref() {
+                if let Some(caches) = weak.upgrade() {
+                    mounts[mount_cnt] = Some(caches);
+                    mount_cnt += 1;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    // Cap total evictions to the snapshot slot capacity across live mounts so
+    // `shrink_squashfs_caches(usize::MAX)` (e.g. `drop_caches`) always
+    // terminates even if concurrent readers continuously refill evicted slots.
+    // Reclaim data caches first, then metadata caches when data caches are empty.
+    let target = max_slots
+        .min(mount_cnt.saturating_mul(SQUASHFS_DATA_CACHE_SLOTS + SQUASHFS_META_CACHE_SLOTS));
+    let mut evicted = 0usize;
+    while evicted < target {
+        let mut made_progress = false;
+        for mount in mounts[..mount_cnt].iter().flatten() {
+            if evicted >= target {
+                break;
+            }
+            let popped = mount.data_cache.lock().pop_lru();
+            if let Some(buf) = popped {
+                drop(buf);
+                evicted += 1;
+                made_progress = true;
+            }
+        }
+        if !made_progress {
+            for mount in mounts[..mount_cnt].iter().flatten() {
+                if evicted >= target {
+                    break;
+                }
+                let popped = mount.meta_cache.lock().pop_lru();
+                if let Some(buf) = popped {
+                    drop(buf);
+                    evicted += 1;
+                    made_progress = true;
+                }
+            }
+        }
+        if !made_progress {
+            break;
+        }
+    }
+    evicted
+}
 
 struct DataCacheSlot {
     phys_off: u64,
     size_word: u32,
-    data: Arc<AdmittedVec<u8>>,
+    data: Arc<CachedSquashBlock>,
     stamp: u64,
 }
 
@@ -724,6 +1186,51 @@ impl DataBlockCache {
             slots: [None, None, None, None, None, None, None, None],
             clock: 0,
         }
+    }
+
+    #[inline]
+    fn max_cached_bytes() -> usize {
+        mm::heap_class_snapshot(HeapClass::Vfs).capacity_bytes / SQUASHFS_DATA_CACHE_BUDGET_DIVISOR
+    }
+
+    #[inline]
+    fn slot_admitted_bytes(data: &AdmittedVec<u8>) -> usize {
+        mm::vec_charge_bytes::<u8>(data.capacity()).unwrap_or(usize::MAX)
+    }
+
+    fn cached_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .flatten()
+            .fold(0usize, |acc, s| acc.saturating_add(s.data.admitted_bytes()))
+    }
+
+    fn pop_lru(&mut self) -> Option<Arc<CachedSquashBlock>> {
+        let mut victim: Option<(usize, u64)> = None;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(entry) = slot {
+                if victim.is_none_or(|(_, stamp)| entry.stamp < stamp) {
+                    victim = Some((idx, entry.stamp));
+                }
+            }
+        }
+        victim.and_then(|(idx, _)| self.slots[idx].take().map(|s| s.data))
+    }
+
+    fn pop_matching<F>(&mut self, mut predicate: F) -> Option<Arc<CachedSquashBlock>>
+    where
+        F: FnMut(&CachedSquashBlock) -> bool,
+    {
+        for slot in self.slots.iter_mut() {
+            if slot.as_ref().is_some_and(|s| predicate(&s.data)) {
+                return slot.take().map(|s| s.data);
+            }
+        }
+        None
+    }
+
+    fn pop_matching_owner(&mut self, owner_key: usize) -> Option<Arc<CachedSquashBlock>> {
+        self.pop_matching(|blk| blk.charge_owner_key() == owner_key)
     }
 }
 
@@ -802,8 +1309,7 @@ pub struct SquashFs {
     sector_size: u64,
     dev_capacity: u64,
     sb: SquashFsSuper,
-    meta_cache: Mutex<MetaCache>,
-    data_cache: Mutex<DataBlockCache>,
+    caches: Arc<SquashFsCaches>,
     dir_parents: Mutex<AdmittedMap<u64, (u64, u64)>>,
     cached_inodes: Mutex<AdmittedMap<u64, ()>>,
     self_ref: Mutex<Option<Weak<SquashFs>>>,
@@ -813,6 +1319,7 @@ pub struct SquashFs {
 
 impl Drop for SquashFs {
     fn drop(&mut self) {
+        unregister_squashfs_mount(Arc::as_ptr(&self.caches));
         let mut guard = self.cached_inodes.lock();
         for (&cache_id, ()) in guard.iter() {
             mm::PAGE_CACHE.retire_inode(cache_id);
@@ -861,6 +1368,16 @@ impl SquashFs {
 
         let fs_id = crate::identity::allocate_fs_id()?;
         let cache_mount_id = alloc_squashfs_cache_mount_id()?;
+        let caches_bytes = arc_charge_bytes::<SquashFsCaches>().map_err(|_| FsError::NoMem)?;
+        let caches_res =
+            try_reserve_heap(HeapClass::Vfs, caches_bytes).map_err(|_| FsError::NoMem)?;
+        let caches_charge = caches_res.commit().map_err(|_| FsError::NoMem)?;
+        let caches = Arc::try_new(SquashFsCaches {
+            meta_cache: Mutex::new(MetaCache::new()),
+            data_cache: Mutex::new(DataBlockCache::new()),
+            _heap_charge: caches_charge,
+        })
+        .map_err(|_| FsError::NoMem)?;
         let fs = Arc::try_new(Self {
             fs_id,
             cache_mount_id,
@@ -868,8 +1385,7 @@ impl SquashFs {
             sector_size,
             dev_capacity,
             sb,
-            meta_cache: Mutex::new(MetaCache::new()),
-            data_cache: Mutex::new(DataBlockCache::new()),
+            caches,
             dir_parents: Mutex::new(AdmittedMap::new(HeapClass::Vfs)),
             cached_inodes: Mutex::new(AdmittedMap::new(HeapClass::Vfs)),
             self_ref: Mutex::new(None),
@@ -879,6 +1395,7 @@ impl SquashFs {
         .map_err(|_| FsError::NoMem)?;
 
         *fs.self_ref.lock() = Some(Arc::downgrade(&fs));
+        register_squashfs_mount(&fs.caches);
 
         // Parse and verify root inode (must be a directory).
         let root_meta = fs.parse_inode_ref(sb.root_inode_ref)?;
@@ -900,6 +1417,238 @@ impl SquashFs {
         Ok(fs)
     }
 
+    /// Maximum evictions permitted per `NoMem` recovery pass: bounded by the
+    /// full global registry capacity so every live mount's data + metadata
+    /// slots can be reclaimed without stopping prematurely.
+    const MAX_NOMEM_EVICTIONS: usize =
+        SQUASHFS_MAX_REGISTERED_MOUNTS * (SQUASHFS_DATA_CACHE_SLOTS + SQUASHFS_META_CACHE_SLOTS);
+
+    /// Release one LRU cached block (local data -> local metadata -> cross-mount
+    /// SquashFS data/metadata cache) strictly outside cache locks to recover
+    /// `HeapClass::Vfs` headroom after a `NoMem` refusal.
+    fn evict_one_for_nomem(&self) -> bool {
+        let evicted = self.caches.data_cache.lock().pop_lru();
+        if let Some(buf) = evicted {
+            drop(buf);
+            return true;
+        }
+        let evicted = self.caches.meta_cache.lock().pop_lru();
+        if let Some(buf) = evicted {
+            drop(buf);
+            return true;
+        }
+        shrink_squashfs_caches(1) > 0
+    }
+
+    /// Effective `HeapClass::Vfs` allocation ceiling for the current caller:
+    /// respects the per-owner 3/4 class limit when an owner is active so
+    /// impossible allocations fail immediately without evicting unrelated caches.
+    #[inline]
+    fn effective_vfs_ceiling() -> usize {
+        let vfs_cap = mm::heap_class_snapshot(HeapClass::Vfs).capacity_bytes;
+        if mm::heap_admission::current_owner_key() != 0 {
+            vfs_cap / 4 * 3
+        } else {
+            vfs_cap
+        }
+    }
+
+    /// Evict one cached block matching `predicate` (local data -> local meta ->
+    /// cross-mount SquashFS caches) strictly outside cache locks.
+    fn evict_one_matching<F>(&self, mut predicate: F) -> bool
+    where
+        F: FnMut(&CachedSquashBlock) -> bool,
+    {
+        let evicted = self.caches.data_cache.lock().pop_matching(&mut predicate);
+        if let Some(buf) = evicted {
+            drop(buf);
+            return true;
+        }
+        let evicted = self.caches.meta_cache.lock().pop_matching(&mut predicate);
+        if let Some(buf) = evicted {
+            drop(buf);
+            return true;
+        }
+        let mut mounts: [Option<Arc<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS] =
+            [const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS];
+        let mut mount_cnt = 0usize;
+        {
+            let mut reg = SQUASHFS_MOUNT_REGISTRY.lock();
+            for slot in reg.iter_mut() {
+                if let Some(weak) = slot.as_ref() {
+                    if let Some(caches) = weak.upgrade() {
+                        mounts[mount_cnt] = Some(caches);
+                        mount_cnt += 1;
+                    } else {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        for caches in mounts[..mount_cnt].iter().flatten() {
+            let popped = caches.data_cache.lock().pop_matching(&mut predicate);
+            if let Some(buf) = popped {
+                drop(buf);
+                return true;
+            }
+        }
+        for caches in mounts[..mount_cnt].iter().flatten() {
+            let popped = caches.meta_cache.lock().pop_matching(&mut predicate);
+            if let Some(buf) = popped {
+                drop(buf);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evict strictly according to the admission refusal scope so an owner or
+    /// UID at its own quota never flushes unrelated tenants' cached blocks.
+    fn evict_one_for_alloc_error(
+        &self,
+        err: mm::AdmittedAllocError,
+        scope: mm::heap_admission::HeapRefusalScope,
+    ) -> bool {
+        match err {
+            mm::AdmittedAllocError::AllocationFailed
+            | mm::AdmittedAllocError::Admission(
+                mm::HeapAdmissionError::GlobalLimit | mm::HeapAdmissionError::ClassLimit,
+            ) => self.evict_one_for_nomem(),
+            mm::AdmittedAllocError::Admission(
+                mm::HeapAdmissionError::OwnerLimit | mm::HeapAdmissionError::OwnerClassLimit,
+            ) => {
+                scope.owner_key != 0
+                    && self.evict_one_matching(|buf| buf.charge_owner_key() == scope.owner_key)
+            }
+            mm::AdmittedAllocError::Admission(
+                mm::HeapAdmissionError::UidLimit | mm::HeapAdmissionError::UidClassLimit,
+            ) => match scope.host_uid {
+                Some(uid) => self.evict_one_matching(|buf| buf.charge_host_uid() == Some(uid)),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn alloc_cached_block_with_reclaim(
+        &self,
+        data: AdmittedVec<u8>,
+    ) -> Result<Arc<CachedSquashBlock>, FsError> {
+        let arc_bytes = arc_charge_bytes::<CachedSquashBlock>().map_err(|_| FsError::NoMem)?;
+        let mut charge: Option<HeapCharge> = None;
+        for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
+            match mm::heap_admission::try_reserve_with_scope(HeapClass::Vfs, arc_bytes) {
+                Ok(res) => {
+                    charge = Some(res.commit().map_err(|_| FsError::NoMem)?);
+                    break;
+                }
+                Err((err, scope)) => {
+                    if attempt < Self::MAX_NOMEM_EVICTIONS
+                        && self.evict_one_for_alloc_error(mm::AdmittedAllocError::from(err), scope)
+                    {
+                        continue;
+                    }
+                    return Err(FsError::NoMem);
+                }
+            }
+        }
+        let arc_charge = charge.ok_or(FsError::NoMem)?;
+        Arc::try_new(CachedSquashBlock {
+            data,
+            _arc_charge: arc_charge,
+        })
+        .map_err(|_| FsError::NoMem)
+    }
+
+    fn alloc_vfs_zeroed_with_reclaim(&self, len: usize) -> Result<AdmittedVec<u8>, FsError> {
+        let needed = mm::vec_charge_bytes::<u8>(len).map_err(|_| FsError::NoMem)?;
+        if needed > Self::effective_vfs_ceiling() {
+            return Err(FsError::NoMem);
+        }
+        for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
+            match AdmittedVec::try_zeroed_with_scope(HeapClass::Vfs, len) {
+                Ok(v) => return Ok(v),
+                Err((err, scope)) => {
+                    if attempt < Self::MAX_NOMEM_EVICTIONS
+                        && self.evict_one_for_alloc_error(err, scope)
+                    {
+                        continue;
+                    }
+                    return Err(FsError::NoMem);
+                }
+            }
+        }
+        Err(FsError::NoMem)
+    }
+
+    fn alloc_vfs_capacity_with_reclaim(&self, cap: usize) -> Result<AdmittedVec<u8>, FsError> {
+        let needed = mm::vec_charge_bytes::<u8>(cap).map_err(|_| FsError::NoMem)?;
+        if needed > Self::effective_vfs_ceiling() {
+            return Err(FsError::NoMem);
+        }
+        for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
+            let mut v = AdmittedVec::new(HeapClass::Vfs);
+            match v.try_reserve_exact_with_scope(cap) {
+                Ok(()) => return Ok(v),
+                Err((err, scope)) => {
+                    drop(v);
+                    if attempt < Self::MAX_NOMEM_EVICTIONS
+                        && self.evict_one_for_alloc_error(err, scope)
+                    {
+                        continue;
+                    }
+                    return Err(FsError::NoMem);
+                }
+            }
+        }
+        Err(FsError::NoMem)
+    }
+
+    fn decompress_with_reclaim(
+        &self,
+        raw: &AdmittedVec<u8>,
+        max_out: usize,
+        min_out_len: Option<usize>,
+        exact_out: bool,
+    ) -> Result<AdmittedVec<u8>, FsError> {
+        let raw_bytes = DataBlockCache::slot_admitted_bytes(raw);
+        let ceiling = Self::effective_vfs_ceiling();
+        if let Some(min_out) = min_out_len {
+            let min_bytes = mm::vec_charge_bytes::<u8>(min_out).map_err(|_| FsError::NoMem)?;
+            if raw_bytes.saturating_add(min_bytes) > ceiling {
+                return Err(FsError::NoMem);
+            }
+        }
+        // For variable-length streams (fragments, metadata) or whenever `max_out`
+        // exceeds the effective ceiling, measure the exact decoded length in zero
+        // allocations before reserving so small fragments never temporarily pin a
+        // full `sb.block_size` Vfs budget against concurrent readers.
+        let reserve_len = if !exact_out
+            || !mm::vec_charge_bytes::<u8>(max_out)
+                .is_ok_and(|full_bytes| raw_bytes.saturating_add(full_bytes) <= ceiling)
+        {
+            let exact_len = zlib_measure_decompressed_len(raw.as_slice(), max_out)?;
+            if exact_out && exact_len != max_out {
+                return Err(FsError::Invalid);
+            }
+            if let Some(min_out) = min_out_len {
+                if exact_len < min_out {
+                    return Err(FsError::Invalid);
+                }
+            }
+            let exact_bytes = mm::vec_charge_bytes::<u8>(exact_len).map_err(|_| FsError::NoMem)?;
+            if raw_bytes.saturating_add(exact_bytes) > ceiling {
+                return Err(FsError::NoMem);
+            }
+            exact_len
+        } else {
+            max_out
+        };
+        let mut out = self.alloc_vfs_capacity_with_reclaim(reserve_len.min(max_out))?;
+        zlib_decompress_into(raw.as_slice(), max_out, &mut out)?;
+        Ok(out)
+    }
+
     fn read_disk(&self, offset: u64, dst: &mut [u8]) -> Result<(), FsError> {
         let end = offset
             .checked_add(dst.len() as u64)
@@ -918,9 +1667,9 @@ impl SquashFs {
 
     /// Read (and cache) one SquashFS metadata block starting at absolute disk offset `disk_off`.
     /// Returns `(next_disk_off, Arc<decompressed_bytes>)` so cache hits are O(1) without copying.
-    fn load_meta_block(&self, disk_off: u64) -> Result<(u64, Arc<AdmittedVec<u8>>), FsError> {
+    fn load_meta_block(&self, disk_off: u64) -> Result<(u64, Arc<CachedSquashBlock>), FsError> {
         {
-            let mut cache = self.meta_cache.lock();
+            let mut cache = self.caches.meta_cache.lock();
             cache.clock = cache.clock.wrapping_add(1);
             let now = cache.clock;
             for slot in cache.slots.iter_mut().flatten() {
@@ -947,51 +1696,61 @@ impl SquashFs {
             return Err(FsError::Invalid);
         }
 
-        let mut raw =
-            AdmittedVec::try_zeroed(HeapClass::Vfs, disk_len).map_err(|_| FsError::NoMem)?;
+        if !uncompressed && self.sb.compression != SQUASHFS_COMP_GZIP {
+            return Err(FsError::NotSupported);
+        }
+        let mut raw = self.alloc_vfs_zeroed_with_reclaim(disk_len)?;
         self.read_disk(payload_off, raw.as_mut_slice())?;
-
         let decoded = if uncompressed {
             raw
         } else {
-            if self.sb.compression != SQUASHFS_COMP_GZIP {
-                return Err(FsError::NotSupported);
-            }
-            zlib_decompress(raw.as_slice(), SQUASHFS_METADATA_SIZE)?
+            let out = self.decompress_with_reclaim(&raw, SQUASHFS_METADATA_SIZE, None, false)?;
+            drop(raw);
+            out
         };
-        let shared = Arc::try_new(decoded).map_err(|_| FsError::NoMem)?;
+        let shared = self.alloc_cached_block_with_reclaim(decoded)?;
 
-        // Insert shared reference into the bounded LRU cache.
-        {
-            let mut cache = self.meta_cache.lock();
+        // Insert shared reference into the bounded LRU cache, dropping any
+        // replaced slot strictly outside `self.meta_cache`. Deduplicate by
+        // `disk_off` across all slots BEFORE picking an empty slot so holes
+        // created by `pop_lru()` cannot retain duplicate decoded blocks.
+        let replaced = {
+            let mut cache = self.caches.meta_cache.lock();
             cache.clock = cache.clock.wrapping_add(1);
             let now = cache.clock;
-            let mut victim = 0usize;
-            let mut oldest = u64::MAX;
-            for (i, slot) in cache.slots.iter().enumerate() {
-                match slot {
-                    None => {
-                        victim = i;
-                        break;
+            if let Some(existing) = cache
+                .slots
+                .iter_mut()
+                .flatten()
+                .find(|s| s.disk_off == disk_off)
+            {
+                existing.stamp = now;
+                None
+            } else {
+                let mut victim = 0usize;
+                let mut oldest = u64::MAX;
+                for (i, slot) in cache.slots.iter().enumerate() {
+                    match slot {
+                        None => {
+                            victim = i;
+                            break;
+                        }
+                        Some(s) if s.stamp < oldest => {
+                            oldest = s.stamp;
+                            victim = i;
+                        }
+                        _ => {}
                     }
-                    Some(s) if s.disk_off == disk_off => {
-                        victim = i;
-                        break;
-                    }
-                    Some(s) if s.stamp < oldest => {
-                        oldest = s.stamp;
-                        victim = i;
-                    }
-                    _ => {}
                 }
+                cache.slots[victim].replace(MetaCacheSlot {
+                    disk_off,
+                    next_disk_off,
+                    data: Arc::clone(&shared),
+                    stamp: now,
+                })
             }
-            cache.slots[victim] = Some(MetaCacheSlot {
-                disk_off,
-                next_disk_off,
-                data: Arc::clone(&shared),
-                stamp: now,
-            });
-        }
+        };
+        drop(replaced);
 
         Ok((next_disk_off, shared))
     }
@@ -1372,14 +2131,31 @@ impl SquashFs {
         &self,
         phys_off: u64,
         size_word: u32,
-        expected_max: usize,
-    ) -> Result<Arc<AdmittedVec<u8>>, FsError> {
+        min_out_len: usize,
+        max_out_len: usize,
+        exact_out: bool,
+    ) -> Result<Arc<CachedSquashBlock>, FsError> {
+        if min_out_len > max_out_len {
+            return Err(FsError::Invalid);
+        }
+        let validate_decoded_len = |len: usize| -> Result<(), FsError> {
+            if exact_out {
+                if len != max_out_len {
+                    return Err(FsError::Invalid);
+                }
+            } else if len < min_out_len || len > max_out_len {
+                return Err(FsError::Invalid);
+            }
+            Ok(())
+        };
+
         {
-            let mut cache = self.data_cache.lock();
+            let mut cache = self.caches.data_cache.lock();
             cache.clock = cache.clock.wrapping_add(1);
             let now = cache.clock;
             for slot in cache.slots.iter_mut().flatten() {
                 if slot.phys_off == phys_off && slot.size_word == size_word {
+                    validate_decoded_len(slot.data.len())?;
                     slot.stamp = now;
                     return Ok(Arc::clone(&slot.data));
                 }
@@ -1388,63 +2164,116 @@ impl SquashFs {
 
         let uncompressed = (size_word & SQUASHFS_DATA_UNCOMPRESSED_BIT) != 0;
         let disk_len = (size_word & SQUASHFS_DATA_SIZE_MASK) as usize;
+        // Separate the on-disk compressed input bound (based on `sb.block_size`
+        // plus worst-case RFC 1950 stored-DEFLATE header/block framing overhead
+        // for up to 1 MiB blocks) from the logical decoded output bound.
         let max_disk = if uncompressed {
-            expected_max
+            max_out_len
         } else {
-            expected_max.saturating_add(64)
+            (self.sb.block_size as usize).saturating_add(128)
         };
         if disk_len == 0 || disk_len > max_disk {
             return Err(FsError::Invalid);
         }
-        let mut raw =
-            AdmittedVec::try_zeroed(HeapClass::Vfs, disk_len).map_err(|_| FsError::NoMem)?;
+        if uncompressed {
+            validate_decoded_len(disk_len)?;
+        }
+        if !uncompressed && self.sb.compression != SQUASHFS_COMP_GZIP {
+            return Err(FsError::NotSupported);
+        }
+        if !uncompressed {
+            let raw_est = mm::vec_charge_bytes::<u8>(disk_len).map_err(|_| FsError::NoMem)?;
+            let out_est = mm::vec_charge_bytes::<u8>(min_out_len).map_err(|_| FsError::NoMem)?;
+            if raw_est.saturating_add(out_est) > Self::effective_vfs_ceiling() {
+                return Err(FsError::NoMem);
+            }
+        }
+        let mut raw = self.alloc_vfs_zeroed_with_reclaim(disk_len)?;
         self.read_disk(phys_off, raw.as_mut_slice())?;
         let decoded = if uncompressed {
             raw
         } else {
-            if self.sb.compression != SQUASHFS_COMP_GZIP {
-                return Err(FsError::NotSupported);
-            }
-            zlib_decompress(raw.as_slice(), expected_max)?
+            let out =
+                self.decompress_with_reclaim(&raw, max_out_len, Some(min_out_len), exact_out)?;
+            // Release compressed input before retaining/caching output.
+            drop(raw);
+            validate_decoded_len(out.len())?;
+            out
         };
-        let shared = Arc::try_new(decoded).map_err(|_| FsError::NoMem)?;
+        let shared = self.alloc_cached_block_with_reclaim(decoded)?;
 
-        {
-            let mut cache = self.data_cache.lock();
-            cache.clock = cache.clock.wrapping_add(1);
-            let now = cache.clock;
-            let mut victim_idx = 0usize;
-            let mut oldest_stamp = u64::MAX;
-            for (idx, slot) in cache.slots.iter().enumerate() {
-                match slot {
-                    None => {
-                        victim_idx = idx;
-                        break;
+        // Only cache decompressed blocks whose exact admitted charge fits within
+        // 1/8 of the shared `HeapClass::Vfs` budget, evicting LRU slots first so
+        // cached data never starves subsequent reads or unrelated VFS allocations.
+        let entry_bytes = shared.admitted_bytes();
+        let cache_budget = DataBlockCache::max_cached_bytes();
+        if entry_bytes <= cache_budget {
+            let mut evicted: [Option<Arc<CachedSquashBlock>>; SQUASHFS_DATA_CACHE_SLOTS] =
+                [None, None, None, None, None, None, None, None];
+            let mut evicted_len = 0usize;
+            {
+                let mut cache = self.caches.data_cache.lock();
+                cache.clock = cache.clock.wrapping_add(1);
+                let now = cache.clock;
+                // Deduplicate if another reader inserted the same block concurrently.
+                if let Some(existing) = cache
+                    .slots
+                    .iter_mut()
+                    .flatten()
+                    .find(|s| s.phys_off == phys_off && s.size_word == size_word)
+                {
+                    existing.stamp = now;
+                } else {
+                    while cache.cached_bytes().saturating_add(entry_bytes) > cache_budget {
+                        let Some(old) = cache.pop_lru() else {
+                            break;
+                        };
+                        if evicted_len < evicted.len() {
+                            evicted[evicted_len] = Some(old);
+                            evicted_len += 1;
+                        }
                     }
-                    Some(existing)
-                        if existing.phys_off == phys_off && existing.size_word == size_word =>
-                    {
-                        victim_idx = idx;
-                        break;
+                    let mut victim_idx = 0usize;
+                    let mut oldest_stamp = u64::MAX;
+                    for (idx, slot) in cache.slots.iter().enumerate() {
+                        match slot {
+                            None => {
+                                victim_idx = idx;
+                                break;
+                            }
+                            Some(existing) if existing.stamp < oldest_stamp => {
+                                oldest_stamp = existing.stamp;
+                                victim_idx = idx;
+                            }
+                            Some(_) => {}
+                        }
                     }
-                    Some(existing) if existing.stamp < oldest_stamp => {
-                        oldest_stamp = existing.stamp;
-                        victim_idx = idx;
+                    if let Some(prev) = cache.slots[victim_idx].replace(DataCacheSlot {
+                        phys_off,
+                        size_word,
+                        data: Arc::clone(&shared),
+                        stamp: now,
+                    }) {
+                        if evicted_len < evicted.len() {
+                            evicted[evicted_len] = Some(prev.data);
+                            evicted_len += 1;
+                        }
                     }
-                    Some(_) => {}
                 }
             }
-            cache.slots[victim_idx] = Some(DataCacheSlot {
-                phys_off,
-                size_word,
-                data: Arc::clone(&shared),
-                stamp: now,
-            });
+            // Drop evicted buffers strictly outside `self.data_cache`.
+            for slot in &mut evicted[..evicted_len] {
+                drop(slot.take());
+            }
         }
         Ok(shared)
     }
 
-    fn read_fragment_block(&self, fragment_idx: u32) -> Result<Arc<AdmittedVec<u8>>, FsError> {
+    fn read_fragment_block(
+        &self,
+        fragment_idx: u32,
+        min_out_len: usize,
+    ) -> Result<Arc<CachedSquashBlock>, FsError> {
         if fragment_idx >= self.sb.fragments || self.sb.fragment_table_start == SQUASHFS_INVALID_BLK
         {
             return Err(FsError::Invalid);
@@ -1463,7 +2292,16 @@ impl SquashFs {
         let (_, blk) = self.load_meta_block(meta_disk_off)?;
         let start = read_u64_le(blk.as_slice(), in_blk_off)?;
         let size_word = read_u32_le(blk.as_slice(), in_blk_off + 8)?;
-        self.read_data_block(start, size_word, self.sb.block_size as usize)
+        // Drop the metadata Arc before allocating/decompressing the fragment so
+        // its Vfs reservation cannot pin headroom during tight-budget reads.
+        drop(blk);
+        self.read_data_block(
+            start,
+            size_word,
+            min_out_len,
+            self.sb.block_size as usize,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1544,8 +2382,9 @@ impl SquashFs {
                                 // Sparse zero block.
                                 dst[total_copied..total_copied + want].fill(0);
                             } else {
-                                let blk_data =
-                                    self.read_data_block(cur_phys, size_word, blk_sz as usize)?;
+                                let blk_data = self.read_data_block(
+                                    cur_phys, size_word, blk_valid, blk_valid, true,
+                                )?;
                                 if in_blk.checked_add(want).is_none_or(|e| e > blk_data.len()) {
                                     return Err(FsError::Invalid);
                                 }
@@ -1571,15 +2410,20 @@ impl SquashFs {
             if !has_fragment {
                 return Err(FsError::Invalid);
             }
+            let tail_len =
+                usize::try_from(file_size - full_bytes_end).map_err(|_| FsError::Invalid)?;
             let tail_start = (offset + (total_copied as u64))
                 .checked_sub(full_bytes_end)
                 .ok_or(FsError::Invalid)? as usize;
             let want = max_read - total_copied;
-            let frag_data = self.read_fragment_block(fragment_idx)?;
+            let frag_min_len = (fragment_off as usize)
+                .checked_add(tail_len)
+                .ok_or(FsError::Invalid)?;
             let src_start = (fragment_off as usize)
                 .checked_add(tail_start)
                 .ok_or(FsError::Invalid)?;
             let src_end = src_start.checked_add(want).ok_or(FsError::Invalid)?;
+            let frag_data = self.read_fragment_block(fragment_idx, frag_min_len)?;
             if src_end > frag_data.len() {
                 return Err(FsError::Invalid);
             }
@@ -2826,5 +3670,178 @@ mod tests {
         drop(sub);
         drop(root);
         drop(fs);
+    }
+
+    #[cfg(feature = "host_harness")]
+    struct ScaleRestore(usize);
+    #[cfg(feature = "host_harness")]
+    impl Drop for ScaleRestore {
+        fn drop(&mut self) {
+            mm::heap_admission::set_scale_for_host_test(self.0);
+        }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test for #466 vfs-otherfs-15)
+    fn squashfs_large_block_reads_succeed_under_1mib_vfs_class_budget() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let prev_scale = mm::admission_scale();
+        let _restore = ScaleRestore(prev_scale);
+        // Scale 2 => HeapClass::Vfs capacity = 2 * 512 KiB = 1 MiB.
+        mm::heap_admission::set_scale_for_host_test(2);
+        assert_eq!(
+            mm::heap_class_snapshot(HeapClass::Vfs).capacity_bytes,
+            1024 * 1024
+        );
+
+        // Build a valid SquashFS v4.0 image with 256 KiB blocks and 20 distinct
+        // ZLIB-compressed blocks (5 MiB total), plus a small 16 KiB-block image
+        // to test cache budget cap and shrinker reclamation.
+        const BLOCK_SIZE: usize = 256 * 1024;
+        const BLOCK_LOG: u16 = 18;
+        const NUM_BLOCKS: usize = 20;
+
+        let mut img = vec![0u8; SQUASHFS_SUPER_LEN];
+        let blocks_start = img.len() as u64;
+        let mut block_sizes = Vec::with_capacity(NUM_BLOCKS);
+        for blk_idx in 0..NUM_BLOCKS {
+            let pat = (blk_idx as u8).wrapping_mul(11).wrapping_add(0x21);
+            let mut plain = vec![pat; BLOCK_SIZE];
+            plain[0] = blk_idx as u8;
+            plain[BLOCK_SIZE - 1] = !(blk_idx as u8);
+            let compressed = zlib_compress_stored(&plain);
+            block_sizes.push(compressed.len() as u32);
+            img.extend_from_slice(&compressed);
+        }
+
+        let mut inode_stream = Vec::new();
+        let push_hdr = |v: &mut Vec<u8>, ty: u16, perm: u16, ino: u32| {
+            v.extend_from_slice(&ty.to_le_bytes());
+            v.extend_from_slice(&perm.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+            v.extend_from_slice(&ino.to_le_bytes());
+        };
+
+        // Inode 2: `/big.bin` (ExtendedFile, 20 * 256 KiB = 5 MiB, no fragment).
+        let ino2_off = inode_stream.len() as u16;
+        push_hdr(&mut inode_stream, SQUASHFS_LREG_TYPE, 0o444, 2);
+        inode_stream.extend_from_slice(&blocks_start.to_le_bytes());
+        inode_stream.extend_from_slice(&((NUM_BLOCKS * BLOCK_SIZE) as u64).to_le_bytes());
+        inode_stream.extend_from_slice(&0u64.to_le_bytes()); // sparse
+        inode_stream.extend_from_slice(&1u32.to_le_bytes()); // nlink
+        inode_stream.extend_from_slice(&u32::MAX.to_le_bytes()); // fragment_idx (none)
+        inode_stream.extend_from_slice(&0u32.to_le_bytes()); // fragment_off
+        inode_stream.extend_from_slice(&u32::MAX.to_le_bytes()); // xattr_idx (none)
+        for sz in &block_sizes {
+            inode_stream.extend_from_slice(&sz.to_le_bytes());
+        }
+
+        // Root directory containing `/big.bin`.
+        let mut dir_stream = Vec::new();
+        let root_dir_off = dir_stream.len() as u16;
+        dir_stream.extend_from_slice(&0u32.to_le_bytes()); // count - 1 = 0 (1 entry)
+        dir_stream.extend_from_slice(&0u32.to_le_bytes()); // start_block = 0
+        dir_stream.extend_from_slice(&2u32.to_le_bytes()); // ino_base = 2
+        dir_stream.extend_from_slice(&ino2_off.to_le_bytes());
+        dir_stream.extend_from_slice(&0i16.to_le_bytes());
+        dir_stream.extend_from_slice(&SQUASHFS_LREG_TYPE.to_le_bytes());
+        dir_stream.extend_from_slice(&6u16.to_le_bytes()); // "big.bin".len() - 1
+        dir_stream.extend_from_slice(b"big.bin");
+        let root_dir_bytes = (dir_stream.len() - usize::from(root_dir_off)) as u16;
+
+        let root_ino_off = inode_stream.len() as u16;
+        push_hdr(&mut inode_stream, SQUASHFS_DIR_TYPE, 0o755, 1);
+        inode_stream.extend_from_slice(&0u32.to_le_bytes());
+        inode_stream.extend_from_slice(&2u32.to_le_bytes());
+        inode_stream.extend_from_slice(&(root_dir_bytes + 3).to_le_bytes());
+        inode_stream.extend_from_slice(&root_dir_off.to_le_bytes());
+        inode_stream.extend_from_slice(&1u32.to_le_bytes());
+
+        let inode_table_start = emit_meta_block(&mut img, &inode_stream, false);
+        let dir_table_start = emit_meta_block(&mut img, &dir_stream, false);
+        let id_block_start = emit_meta_block(&mut img, &0u32.to_le_bytes(), false);
+        let id_table_start = img.len() as u64;
+        img.extend_from_slice(&id_block_start.to_le_bytes());
+        let bytes_used = img.len() as u64;
+        let padded_len = ((bytes_used as usize + 4095) / 4096) * 4096;
+        img.resize(padded_len, 0);
+
+        let sb = &mut img[..SQUASHFS_SUPER_LEN];
+        sb[0..4].copy_from_slice(&SQUASHFS_MAGIC.to_le_bytes());
+        sb[4..8].copy_from_slice(&2u32.to_le_bytes());
+        sb[8..12].copy_from_slice(&1_700_000_000u32.to_le_bytes());
+        sb[12..16].copy_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
+        sb[16..20].copy_from_slice(&0u32.to_le_bytes());
+        sb[20..22].copy_from_slice(&SQUASHFS_COMP_GZIP.to_le_bytes());
+        sb[22..24].copy_from_slice(&BLOCK_LOG.to_le_bytes());
+        sb[24..26].copy_from_slice(&0u16.to_le_bytes());
+        sb[26..28].copy_from_slice(&1u16.to_le_bytes());
+        sb[28..30].copy_from_slice(&SQUASHFS_MAJOR.to_le_bytes());
+        sb[30..32].copy_from_slice(&SQUASHFS_MINOR.to_le_bytes());
+        sb[32..40].copy_from_slice(&u64::from(root_ino_off).to_le_bytes());
+        sb[40..48].copy_from_slice(&bytes_used.to_le_bytes());
+        sb[48..56].copy_from_slice(&id_table_start.to_le_bytes());
+        sb[56..64].copy_from_slice(&SQUASHFS_INVALID_BLK.to_le_bytes());
+        sb[64..72].copy_from_slice(&inode_table_start.to_le_bytes());
+        sb[72..80].copy_from_slice(&dir_table_start.to_le_bytes());
+        sb[80..88].copy_from_slice(&SQUASHFS_INVALID_BLK.to_le_bytes());
+        sb[88..96].copy_from_slice(&SQUASHFS_INVALID_BLK.to_le_bytes());
+
+        let fs = SquashFs::mount(MemBlockDev::new("sqbig256k", img)).expect("mount 256K squashfs");
+        let root = fs.root_inode();
+        let big = fs.lookup(&root, "big.bin").expect("lookup big.bin");
+
+        // Read all 20 distinct 256 KiB blocks under a 1 MiB HeapClass::Vfs budget:
+        // every read must succeed and verify exact contents without exhausting Vfs!
+        let mut buf = vec![0u8; 64];
+        for blk_idx in 0..NUM_BLOCKS {
+            let pat = (blk_idx as u8).wrapping_mul(11).wrapping_add(0x21);
+            let base = (blk_idx * BLOCK_SIZE) as u64;
+            let n1 = big
+                .read_at(base, &mut buf)
+                .expect("256 KiB block head read must succeed under 1 MiB Vfs budget");
+            assert_eq!(n1, buf.len());
+            assert_eq!(buf[0], blk_idx as u8);
+            assert_eq!(buf[1], pat);
+            let n2 = big
+                .read_at(base + (BLOCK_SIZE as u64) - 1, &mut buf[..1])
+                .expect("256 KiB block tail read must succeed");
+            assert_eq!(n2, 1);
+            assert_eq!(buf[0], !(blk_idx as u8));
+        }
+
+        // Blocks larger than 1/8 of Vfs (128 KiB) must not remain pinned in data_cache.
+        assert_eq!(fs.caches.data_cache.lock().cached_bytes(), 0);
+        drop(big);
+        drop(root);
+        drop(fs);
+
+        // Also verify small-block caching respects the 1/8 budget AND global shrinker
+        // reclaims cached blocks cleanly.
+        let small_fs = SquashFs::mount(MemBlockDev::new(
+            "sqsmall_shrink",
+            build_test_squashfs_image(),
+        ))
+        .expect("mount small squashfs");
+        let sroot = small_fs.root_inode();
+        let hello = small_fs.lookup(&sroot, "hello.txt").expect("lookup hello");
+        let mut tmp = [0u8; 16];
+        assert_eq!(hello.read_at(0, &mut tmp).expect("read hello"), 16);
+        assert!(
+            small_fs.caches.data_cache.lock().cached_bytes() > 0,
+            "4 KiB block fits inside 1/8 Vfs budget and should be cached"
+        );
+        assert!(
+            small_fs.caches.data_cache.lock().cached_bytes() <= DataBlockCache::max_cached_bytes(),
+            "cached bytes must never exceed 1/8 of HeapClass::Vfs"
+        );
+        assert!(shrink_squashfs_caches(usize::MAX) >= 1);
+        assert_eq!(small_fs.caches.data_cache.lock().cached_bytes(), 0);
+        drop(hello);
+        drop(sroot);
+        drop(small_fs);
     }
 }

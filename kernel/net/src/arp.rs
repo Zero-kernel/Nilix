@@ -109,6 +109,11 @@ pub const DEFAULT_TX_RATE_PPS: u64 = 20;
 /// Default ARP TX burst capacity
 pub const DEFAULT_TX_BURST: u64 = 40;
 
+/// Multiplier applied to global ARP backstop buckets relative to per-interface
+/// limits so a single noisy link/namespace saturating its own bucket cannot
+/// exhaust the shared global budget and starve other interfaces (#457).
+pub const ARP_GLOBAL_LIMITER_MULTIPLIER: u64 = 16;
+
 /// D3 ARP-PROBE: probe-throttle ring size — how many distinct unresolved
 /// on-link IPs one cache tracks for per-IP probe suppression. Heap-free by
 /// design (inline array); working sets beyond this let a hot IP re-claim
@@ -243,8 +248,33 @@ pub struct ArpEntry {
     pub mac: EthAddr,
     /// Entry type
     pub kind: ArpEntryKind,
+    /// Whether this entry is currently verified (false while a conflicting
+    /// reply has triggered a unicast re-verification probe to `mac`).
+    /// Fits in existing padding so `size_of::<ArpEntry>()` stays 24 bytes.
+    pub verified: bool,
     /// Last update timestamp (milliseconds)
     pub updated_at: u64,
+}
+
+/// Window (ms) after an outbound ARP probe during which a matching reply
+/// is considered solicited and eligible to create a new cache entry.
+const ARP_SOLICITED_WINDOW_MS: u64 = 30_000;
+
+/// Maximum concurrent in-flight conflict-verification probes per cache.
+const ARP_CONFLICT_VERIFY_SLOTS: usize = 8;
+
+/// Time (ms) to wait for the existing owner MAC to answer a unicast
+/// verification probe before allowing a conflicting MAC to replace it.
+const ARP_CONFLICT_VERIFY_TIMEOUT_MS: u64 = 2_000;
+
+/// Pending unicast verification state when a conflicting ARP reply arrives
+/// for an existing dynamic entry (#457 net-filter-l2l3-9).
+#[derive(Debug, Clone, Copy)]
+struct ConflictVerifySlot {
+    ip: Ipv4Addr,
+    old_mac: EthAddr,
+    candidate_mac: EthAddr,
+    deadline_ms: u64,
 }
 
 // ============================================================================
@@ -479,10 +509,14 @@ pub struct ArpCache {
     ttl_ms: u64,
     /// Maximum number of entries
     max_entries: usize,
-    /// Per-interface RX rate limiter.
+    /// Per-interface RX rate limiter for relevant requests / gratuitous traffic.
     /// Prevents a single malicious host on one interface from exhausting the
     /// global token bucket and starving ARP processing on all other interfaces.
     pub rx_rate_limiter: TokenBucket,
+    /// Per-interface RX rate limiter dedicated to expected ARP replies
+    /// (solicited replies and refreshes/conflicts for known entries) so a flood
+    /// of ARP requests cannot starve neighbor resolution replies.
+    pub reply_rx_rate_limiter: TokenBucket,
     /// Per-interface TX rate limiter.
     pub tx_rate_limiter: TokenBucket,
     /// D3 PENDING-FRAME v2: data frames parked on an on-link miss, awaiting
@@ -499,6 +533,13 @@ pub struct ArpCache {
     /// Claimed under this cache's own mutex by the TX resolver's on-link
     /// miss arm — see [`Self::admit_probe`].
     probe_ring: [Option<ProbeSlot>; ARP_PROBE_RING_SIZE],
+    /// Inline solicited-request tracking ring (heap-free, independent of the
+    /// monotonic TX probe throttle bucket) recording targets for which an ARP
+    /// request was explicitly emitted so matching replies are authorized.
+    solicited_ring: [Option<ProbeSlot>; ARP_PROBE_RING_SIZE],
+    /// Inline conflict-verification table tracking in-flight unicast probes
+    /// sent to existing dynamic owners when a conflicting reply arrives.
+    conflict_verify: [Option<ConflictVerifySlot>; ARP_CONFLICT_VERIFY_SLOTS],
     /// D3 ARP-PROBE: per-cache probe rate limiter — per-namespace isolation
     /// (Codex round-26 D3: a global-only bucket would let one namespace's
     /// unresolved fan-out starve every other namespace's probes). The
@@ -540,13 +581,17 @@ impl ArpCache {
             entries: AdmittedVec::new(class),
             ttl_ms,
             max_entries,
-            // Per-interface rate limiters with same defaults as global.
+            // Per-interface rate limiters (global backstops are scaled by
+            // `ARP_GLOBAL_LIMITER_MULTIPLIER` so one interface cannot starve others).
             rx_rate_limiter: TokenBucket::new(DEFAULT_RX_RATE_PPS, DEFAULT_RX_BURST),
+            reply_rx_rate_limiter: TokenBucket::new(DEFAULT_RX_RATE_PPS, DEFAULT_RX_BURST),
             tx_rate_limiter: TokenBucket::new(DEFAULT_TX_RATE_PPS, DEFAULT_TX_BURST),
             parked: core::array::from_fn(|_| None),
             next_park_seq: 0,
             pending_counters: PendingFrameCounters::default(),
             probe_ring: [None; ARP_PROBE_RING_SIZE],
+            solicited_ring: [None; ARP_PROBE_RING_SIZE],
+            conflict_verify: [None; ARP_CONFLICT_VERIFY_SLOTS],
             probe_rate_limiter: TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST),
             active_identity_policy: ActiveIdentityPolicy::Unset,
             gw_policy: StaticGatewayPolicy::Unset,
@@ -581,11 +626,14 @@ impl ArpCache {
             ttl_ms: DEFAULT_CACHE_TTL_MS,
             max_entries: runtime_cache_max_entries(),
             rx_rate_limiter: TokenBucket::new(DEFAULT_RX_RATE_PPS, DEFAULT_RX_BURST),
+            reply_rx_rate_limiter: TokenBucket::new(DEFAULT_RX_RATE_PPS, DEFAULT_RX_BURST),
             tx_rate_limiter: TokenBucket::new(DEFAULT_TX_RATE_PPS, DEFAULT_TX_BURST),
             parked: core::array::from_fn(|_| None),
             next_park_seq: 0,
             pending_counters: PendingFrameCounters::default(),
             probe_ring: [None; ARP_PROBE_RING_SIZE],
+            solicited_ring: [None; ARP_PROBE_RING_SIZE],
+            conflict_verify: [None; ARP_CONFLICT_VERIFY_SLOTS],
             probe_rate_limiter: TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST),
             active_identity_policy: ActiveIdentityPolicy::Unset,
             gw_policy: StaticGatewayPolicy::Unset,
@@ -660,28 +708,35 @@ impl ArpCache {
                 .remove(pos)
                 .expect("RF180-41 ARP refresh position vanished");
             debug_assert_eq!(refreshed.ip, ip);
+            self.clear_conflict_verify(ip);
             return self
                 .entries
                 .push_reserved(ArpEntry {
                     ip,
                     mac,
                     kind,
+                    verified: true,
                     updated_at: now_ms,
                 })
                 .map_err(|_| ArpError::NoMemory);
         }
 
-        // Evict oldest *dynamic* entry if at capacity; never evict static.
-        // Static entries represent trusted bindings (e.g., gateway) and must be protected
-        // from cache-filling attacks that could enable ARP poisoning.
+        // Evict oldest *unverified* dynamic entry first, then oldest dynamic
+        // entry if at capacity; never evict static entries (#457 net-filter-l2l3-9).
         if self.entries.len() >= self.max_entries {
-            // Find first dynamic entry to evict (oldest dynamic)
-            if let Some(pos) = self
+            let evict_pos = self
                 .entries
                 .iter()
-                .position(|e| e.kind == ArpEntryKind::Dynamic)
-            {
-                self.entries.remove(pos);
+                .position(|e| e.kind == ArpEntryKind::Dynamic && !e.verified)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .position(|e| e.kind == ArpEntryKind::Dynamic)
+                });
+            if let Some(pos) = evict_pos {
+                if let Some(removed) = self.entries.remove(pos) {
+                    self.clear_conflict_verify(removed.ip);
+                }
             } else {
                 // Cache is full of static entries; refuse new insertion
                 // This prevents attackers from forcing eviction of static entries
@@ -696,16 +751,212 @@ impl ArpCache {
         }
 
         // Add new entry at end (most recently used)
+        self.clear_conflict_verify(ip);
         self.entries
             .push_reserved(ArpEntry {
                 ip,
                 mac,
                 kind,
+                verified: true,
                 updated_at: now_ms,
             })
             .map_err(|_| ArpError::NoMemory)?;
 
         Ok(())
+    }
+
+    /// Return `true` if this cache has an active outbound resolution intent
+    /// for `ip`: either a live parked frame awaiting `ip` or a recent probe
+    /// claim in `probe_ring` within [`ARP_SOLICITED_WINDOW_MS`].
+    /// Record that an ARP request was emitted for `ip` at `now_ms`, authorizing
+    /// a matching dynamic reply within `ARP_SOLICITED_WINDOW_MS` without
+    /// perturbing the monotonic TX `probe_rate_limiter` or `probe_ring`.
+    pub fn record_solicited_request(&mut self, ip: Ipv4Addr, now_ms: u64) {
+        if let Some(slot) = self
+            .solicited_ring
+            .iter_mut()
+            .flatten()
+            .find(|slot| slot.ip == ip)
+        {
+            slot.last_probe_ms = now_ms;
+            return;
+        }
+        let target = match self.solicited_ring.iter().position(Option::is_none) {
+            Some(vacant) => vacant,
+            None => {
+                let mut oldest = 0usize;
+                let mut oldest_ms = u64::MAX;
+                for (index, slot) in self.solicited_ring.iter().enumerate() {
+                    if let Some(slot) = slot {
+                        if slot.last_probe_ms < oldest_ms {
+                            oldest_ms = slot.last_probe_ms;
+                            oldest = index;
+                        }
+                    }
+                }
+                oldest
+            }
+        };
+        self.solicited_ring[target] = Some(ProbeSlot {
+            ip,
+            last_probe_ms: now_ms,
+        });
+    }
+
+    pub fn has_solicited_claim(&self, ip: Ipv4Addr, now_ms: u64) -> bool {
+        if self
+            .parked
+            .iter()
+            .flatten()
+            .any(|f| f.target_ip == ip && now_ms < f.expires_at)
+        {
+            return true;
+        }
+        let in_window = |slot: &ProbeSlot| {
+            slot.ip == ip
+                && now_ms >= slot.last_probe_ms
+                && now_ms.saturating_sub(slot.last_probe_ms) <= ARP_SOLICITED_WINDOW_MS
+        };
+        // Only check `solicited_ring` (cleared on `clear_all()`), never
+        // `probe_ring` which intentionally survives reconfiguration to keep
+        // TX probe throttling monotonic.
+        self.solicited_ring.iter().flatten().any(in_window)
+    }
+
+    /// Clear any pending conflict-verification slot for `ip`.
+    fn clear_conflict_verify(&mut self, ip: Ipv4Addr) {
+        for slot in &mut self.conflict_verify {
+            if slot.is_some_and(|s| s.ip == ip) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Handle a conflicting dynamic reply `(ip, new_mac)` against an existing
+    /// dynamic cache entry (#457 net-filter-l2l3-9).
+    ///
+    /// Returns:
+    /// - `Ok(None)` if an earlier verification probe to `old_mac` for the same
+    ///   `new_mac` timed out without a response and the entry was replaced.
+    /// - `Ok(Some(probe))` if policy + TX admission allowed a unicast probe to
+    ///   `old_mac`, the entry was marked unverified, and a new verification
+    ///   window was armed for `new_mac`.
+    /// - `Err(ArpError::CacheConflict)` if a static entry exists, a
+    ///   verification probe is still in flight, or probe emission was denied
+    ///   by policy/rate-limiting/allocation (leaving the entry untouched).
+    fn handle_dynamic_conflict(
+        &mut self,
+        ip: Ipv4Addr,
+        new_mac: EthAddr,
+        our_mac: EthAddr,
+        our_ip: Ipv4Addr,
+        now_ms: u64,
+    ) -> Result<Option<WirePacket>, ArpError> {
+        self.purge_expired(now_ms);
+        let Some(pos) = self.entries.iter().position(|e| e.ip == ip) else {
+            return Err(ArpError::CacheConflict);
+        };
+        if self.entries[pos].kind == ArpEntryKind::Static {
+            return Err(ArpError::CacheConflict);
+        }
+        let old_mac = self.entries[pos].mac;
+        if old_mac == new_mac {
+            self.entries[pos].verified = true;
+            self.entries[pos].updated_at = now_ms;
+            self.clear_conflict_verify(ip);
+            return Ok(None);
+        }
+
+        // Check if a verification probe for this `(ip, old_mac)` already ran.
+        let mut replace_slot: Option<usize> = None;
+        if let Some(slot_idx) = self
+            .conflict_verify
+            .iter()
+            .position(|s| s.is_some_and(|c| c.ip == ip && c.old_mac == old_mac))
+        {
+            let slot = self.conflict_verify[slot_idx].unwrap();
+            if now_ms >= slot.deadline_ms {
+                if slot.candidate_mac == new_mac {
+                    // Old owner did not answer our unicast verification probe
+                    // within `ARP_CONFLICT_VERIFY_TIMEOUT_MS` for this exact
+                    // candidate: accept the MAC transition.
+                    self.conflict_verify[slot_idx] = None;
+                    let _ = self.entries.remove(pos);
+                    self.entries
+                        .push_reserved(ArpEntry {
+                            ip,
+                            mac: new_mac,
+                            kind: ArpEntryKind::Dynamic,
+                            verified: true,
+                            updated_at: now_ms,
+                        })
+                        .map_err(|_| ArpError::NoMemory)?;
+                    return Ok(None);
+                }
+                // Different candidate arrived after an earlier probe expired:
+                // keep the completed slot intact until a replacement probe for
+                // `new_mac` passes policy + TX admission below.
+                replace_slot = Some(slot_idx);
+            } else {
+                // Verification still in flight: preserve original `candidate_mac`
+                // and keep `old_mac`.
+                return Err(ArpError::CacheConflict);
+            }
+        }
+
+        // Gate verification arming strictly on LSM policy, non-empty probe
+        // construction, and per-cache/global TX rate limits so a suppressed
+        // probe never marks the live entry unverified, drops an already
+        // completed verification slot, or starts a timeout.
+        if !arp_control_allowed(
+            lsm::NetControlOp::ArpReply,
+            our_ip,
+            ip,
+            arp_opcode(ArpOp::Request),
+        ) {
+            return Err(ArpError::CacheConflict);
+        }
+        let probe = build_unicast_arp_request(our_mac, our_ip, old_mac, ip);
+        if probe.is_empty() {
+            return Err(ArpError::CacheConflict);
+        }
+        if !self.tx_rate_limiter.allow(now_ms) || !ARP_TX_RATE_LIMITER.allow(now_ms) {
+            return Err(ArpError::CacheConflict);
+        }
+
+        // Mark the entry unverified (evicted ahead of verified entries) and
+        // arm the verification window now that the probe will be emitted.
+        self.entries[pos].verified = false;
+        let target_slot = replace_slot.unwrap_or_else(|| {
+            self.conflict_verify
+                .iter()
+                .position(Option::is_none)
+                .or_else(|| {
+                    self.conflict_verify
+                        .iter()
+                        .position(|s| s.is_some_and(|c| now_ms >= c.deadline_ms))
+                })
+                .unwrap_or_else(|| {
+                    let mut oldest = 0usize;
+                    let mut oldest_deadline = u64::MAX;
+                    for (idx, s) in self.conflict_verify.iter().enumerate() {
+                        if let Some(c) = s {
+                            if c.deadline_ms < oldest_deadline {
+                                oldest_deadline = c.deadline_ms;
+                                oldest = idx;
+                            }
+                        }
+                    }
+                    oldest
+                })
+        });
+        self.conflict_verify[target_slot] = Some(ConflictVerifySlot {
+            ip,
+            old_mac,
+            candidate_mac: new_mac,
+            deadline_ms: now_ms.saturating_add(ARP_CONFLICT_VERIFY_TIMEOUT_MS),
+        });
+        Ok(Some(probe))
     }
 
     /// Add a static entry that never expires and cannot be overwritten.
@@ -1084,12 +1335,14 @@ impl ArpCache {
         if !self.probe_rate_limiter.allow(now_ms) {
             return ProbeAdmission::RateLimited;
         }
+        self.record_solicited_request(ip, now_ms);
         ProbeAdmission::Admitted
     }
 
     /// Clear all dynamic entries.
     pub fn clear_dynamic(&mut self) {
         self.entries.retain(|e| e.kind == ArpEntryKind::Static);
+        self.conflict_verify = [None; ARP_CONFLICT_VERIFY_SLOTS];
     }
 
     /// D3 NETNS-CONFIG: Drop every entry — static AND dynamic.
@@ -1109,6 +1362,8 @@ impl ArpCache {
     /// deliberately survive: reconfiguration must not grant a rate reset.
     pub fn clear_all(&mut self) -> PendingFrameBatch {
         self.entries.retain(|_| false);
+        self.solicited_ring = [None; ARP_PROBE_RING_SIZE];
+        self.conflict_verify = [None; ARP_CONFLICT_VERIFY_SLOTS];
         let mut flushed = PendingFrameBatch::new();
         for slot in &mut self.parked {
             if let Some(frame) = slot.take() {
@@ -1524,6 +1779,27 @@ pub fn build_arp_request(our_mac: EthAddr, our_ip: Ipv4Addr, target_ip: Ipv4Addr
     build_ethernet_frame(EthAddr::BROADCAST, our_mac, ETHERTYPE_ARP, &arp_payload)
 }
 
+/// Build a unicast ARP verification probe addressed directly to `target_mac`
+/// (RFC 5227 / Linux NUD_PROBE) to confirm whether the current cached owner
+/// still holds `target_ip` after a conflicting ARP reply arrived.
+pub fn build_unicast_arp_request(
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    target_mac: EthAddr,
+    target_ip: Ipv4Addr,
+) -> WirePacket {
+    let arp_pkt = ArpPacket {
+        sender_hw: our_mac,
+        sender_ip: our_ip,
+        target_hw: target_mac,
+        target_ip,
+        op: ArpOp::Request,
+    };
+
+    let arp_payload = serialize_arp_bytes(&arp_pkt);
+    build_ethernet_frame(target_mac, our_mac, ETHERTYPE_ARP, &arp_payload)
+}
+
 /// Build a gratuitous ARP packet (announce our presence).
 ///
 /// Gratuitous ARP has sender IP == target IP, used for:
@@ -1556,25 +1832,39 @@ pub fn build_gratuitous_arp(our_mac: EthAddr, our_ip: Ipv4Addr) -> WirePacket {
 // ARP Rate Limiter
 // ============================================================================
 
-/// Global ARP rate limiter for RX processing.
-pub static ARP_RX_RATE_LIMITER: TokenBucket =
-    TokenBucket::new(DEFAULT_RX_RATE_PPS, DEFAULT_RX_BURST);
+/// Global ARP backstop rate limiter for relevant RX requests / gratuitous frames.
+/// Scaled by [`ARP_GLOBAL_LIMITER_MULTIPLIER`] above a single interface's limit
+/// so one noisy interface cannot exhaust the shared budget.
+pub static ARP_RX_RATE_LIMITER: TokenBucket = TokenBucket::new(
+    DEFAULT_RX_RATE_PPS * ARP_GLOBAL_LIMITER_MULTIPLIER,
+    DEFAULT_RX_BURST * ARP_GLOBAL_LIMITER_MULTIPLIER,
+);
 
-/// Global ARP rate limiter for TX replies.
-pub static ARP_TX_RATE_LIMITER: TokenBucket =
-    TokenBucket::new(DEFAULT_TX_RATE_PPS, DEFAULT_TX_BURST);
+/// Global ARP backstop rate limiter dedicated to expected ARP replies so
+/// incoming request storms on any interface cannot starve reply learning.
+pub static ARP_EXPECTED_REPLY_RX_RATE_LIMITER: TokenBucket = TokenBucket::new(
+    DEFAULT_RX_RATE_PPS * ARP_GLOBAL_LIMITER_MULTIPLIER,
+    DEFAULT_RX_BURST * ARP_GLOBAL_LIMITER_MULTIPLIER,
+);
+
+/// Global ARP backstop rate limiter for TX replies.
+pub static ARP_TX_RATE_LIMITER: TokenBucket = TokenBucket::new(
+    DEFAULT_TX_RATE_PPS * ARP_GLOBAL_LIMITER_MULTIPLIER,
+    DEFAULT_TX_BURST * ARP_GLOBAL_LIMITER_MULTIPLIER,
+);
 
 /// D3 ARP-PROBE: global AGGREGATE probe backstop across every cache —
 /// bounds total ARP-request wire load as namespace counts grow (round-20:
 /// the separate probe bucket is the aggregate hard bound). Sits BEHIND
 /// each cache's own `probe_rate_limiter` and is drawn ONLY at EMISSION,
-/// after the motivating data frame passed the ownership-gated TX queue
-/// (Codex round-27 F3: an admission-time draw would let one gated-out
-/// namespace pin the shared bucket at empty — per-cache rate equals the
-/// global refill rate). Real-clock only — see `ArpCache::admit_probe`
-/// clock-domain note.
-pub static ARP_PROBE_RATE_LIMITER: TokenBucket =
-    TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST);
+/// after the motivating data frame passed the ownership-gated TX queue.
+/// Scaled by [`ARP_GLOBAL_LIMITER_MULTIPLIER`] so one namespace at its own
+/// per-cache limit cannot starve all other namespaces' probes. Real-clock
+/// only — see `ArpCache::admit_probe` clock-domain note.
+pub static ARP_PROBE_RATE_LIMITER: TokenBucket = TokenBucket::new(
+    DEFAULT_PROBE_RATE_PPS * ARP_GLOBAL_LIMITER_MULTIPLIER,
+    DEFAULT_PROBE_BURST * ARP_GLOBAL_LIMITER_MULTIPLIER,
+);
 
 // ============================================================================
 // ARP Processing Result
@@ -1664,14 +1954,9 @@ pub fn process_arp(
 ) -> ArpResult {
     stats.inc_rx_packets();
 
-    // Check per-interface rate limiter first, then global as backstop.
-    // This prevents a single malicious host on one interface from starving all others.
-    if !cache.rx_rate_limiter.allow(now_ms) || !ARP_RX_RATE_LIMITER.allow(now_ms) {
-        stats.inc_rx_rate_limited();
-        return ArpResult::Dropped(ArpError::RateLimited);
-    }
-
-    // Parse ARP packet
+    // Parse ARP packet first (fixed 28-byte slice check) so irrelevant broadcast
+    // requests and unsolicited replies are filtered out before charging any
+    // rate-limiter bucket (#457 net-filter-l2l3-8).
     let pkt = match parse_arp(payload) {
         Ok(p) => p,
         Err(e) => {
@@ -1689,6 +1974,29 @@ pub fn process_arp(
     // Determine if packet involves us or is gratuitous
     let is_gratuitous = pkt.sender_ip == pkt.target_ip;
     let for_us = pkt.target_ip == our_ip;
+
+    // Security: Detect reflection attack attempt
+    // If sender claims our IP but has different MAC, ignore completely
+    if pkt.sender_ip == our_ip && pkt.sender_hw != our_mac {
+        stats.inc_cache_conflicts();
+        return ArpResult::Dropped(ArpError::CacheConflict);
+    }
+
+    // Fast-path reject irrelevant non-gratuitous ARP requests (e.g., L2 broadcast
+    // traffic for unrelated hosts) before touching cache state or token buckets.
+    if pkt.op == ArpOp::Request && !for_us && !is_gratuitous {
+        return ArpResult::Handled;
+    }
+
+    // Validate reply target hardware address early before cache lookup or bucket charge.
+    if pkt.op == ArpOp::Reply
+        && (pkt.target_hw.is_broadcast()
+            || pkt.target_hw.is_multicast()
+            || pkt.target_hw == EthAddr::ZERO)
+    {
+        stats.inc_rx_errors();
+        return ArpResult::Dropped(ArpError::InvalidSender);
+    }
 
     // Strengthened gratuitous ARP anti-spoofing.
     //
@@ -1715,29 +2023,39 @@ pub fn process_arp(
             // Same-MAC refresh only (dynamic entries)
         );
 
-    // Security: Detect reflection attack attempt
-    // If sender claims our IP but has different MAC, ignore completely
-    if pkt.sender_ip == our_ip && pkt.sender_hw != our_mac {
-        stats.inc_cache_conflicts();
-        return ArpResult::Dropped(ArpError::CacheConflict);
-    }
-
-    // Drop ARP replies not directed at us to reduce poisoning surface
-    // Only accept replies that are:
-    // 1. Targeted at our IP and MAC, or
-    // 2. Gratuitous announcements that pass the R48-2 check
-    if pkt.op == ArpOp::Reply {
-        // Reject replies with invalid target MAC (broadcast/multicast/zero)
-        if pkt.target_hw.is_broadcast()
-            || pkt.target_hw.is_multicast()
-            || pkt.target_hw == EthAddr::ZERO
-        {
-            stats.inc_rx_errors();
-            return ArpResult::Dropped(ArpError::InvalidSender);
+    // Filter out irrelevant/unsolicited frames and charge the appropriate
+    // per-interface + global backstop rate limiter only for relevant traffic:
+    // - Expected replies (matching an existing entry or outstanding solicited claim)
+    //   use their own dedicated bucket so request floods cannot starve resolution.
+    // - Relevant requests (`for_us` or allowed gratuitous refreshes) use the
+    //   request RX bucket.
+    match pkt.op {
+        ArpOp::Reply => {
+            // Drop replies not directed at us (check allow_gratuitous instead of is_gratuitous)
+            if !allow_gratuitous && (!for_us || pkt.target_hw != our_mac) {
+                return ArpResult::Handled;
+            }
+            let is_expected_reply =
+                existing_mac.is_some() || cache.has_solicited_claim(pkt.sender_ip, now_ms);
+            if !is_expected_reply {
+                // Unsolicited reply for an unknown IP: ignore before charging any bucket.
+                return ArpResult::Handled;
+            }
+            if !cache.reply_rx_rate_limiter.allow(now_ms)
+                || !ARP_EXPECTED_REPLY_RX_RATE_LIMITER.allow(now_ms)
+            {
+                stats.inc_rx_rate_limited();
+                return ArpResult::Dropped(ArpError::RateLimited);
+            }
         }
-        // Drop replies not for us (check allow_gratuitous instead of is_gratuitous)
-        if !allow_gratuitous && (!for_us || pkt.target_hw != our_mac) {
-            return ArpResult::Handled;
+        ArpOp::Request => {
+            if !for_us && !allow_gratuitous {
+                return ArpResult::Handled;
+            }
+            if !cache.rx_rate_limiter.allow(now_ms) || !ARP_RX_RATE_LIMITER.allow(now_ms) {
+                stats.inc_rx_rate_limited();
+                return ArpResult::Dropped(ArpError::RateLimited);
+            }
         }
     }
 
@@ -1747,22 +2065,88 @@ pub fn process_arp(
     // allowing an attacker to send a request claiming sender_ip = gateway_ip to hijack traffic.
     match pkt.op {
         ArpOp::Reply => {
-            // Learn from replies addressed to us or allowed gratuitous
+            // Learn from replies addressed to us or allowed gratuitous (#457 net-filter-l2l3-9):
+            // - Creating a NEW cache entry requires an active solicited claim
+            //   (probe_ring entry or live parked frame), blocking unsolicited
+            //   ARP cache poisoning and cache-churn eviction attacks.
+            // - Same-MAC replies refresh an existing dynamic entry and clear
+            //   any pending conflict verification.
+            // - Conflicting MAC replies for a dynamic entry keep the current
+            //   owner, mark it unverified, and emit a unicast verification
+            //   probe to the old MAC; if the old owner fails to answer within
+            //   ARP_CONFLICT_VERIFY_TIMEOUT_MS, a subsequent reply converges
+            //   to the new MAC.
             if for_us || allow_gratuitous {
-                if !arp_control_allowed(
-                    lsm::NetControlOp::ArpLearn,
-                    pkt.sender_ip,
-                    pkt.target_ip,
-                    arp_opcode(pkt.op),
-                ) {
-                    return ArpResult::Dropped(ArpError::PolicyDenied);
+                if let Some(cur_mac) = existing_mac {
+                    if cur_mac == pkt.sender_hw {
+                        if !arp_control_allowed(
+                            lsm::NetControlOp::ArpLearn,
+                            pkt.sender_ip,
+                            pkt.target_ip,
+                            arp_opcode(pkt.op),
+                        ) {
+                            return ArpResult::Dropped(ArpError::PolicyDenied);
+                        }
+                        if let Err(e) = cache.insert(
+                            pkt.sender_ip,
+                            pkt.sender_hw,
+                            ArpEntryKind::Dynamic,
+                            now_ms,
+                        ) {
+                            stats.inc_cache_conflicts();
+                            return ArpResult::Dropped(e);
+                        }
+                    } else if has_static_entry {
+                        stats.inc_cache_conflicts();
+                        return ArpResult::Dropped(ArpError::CacheConflict);
+                    } else {
+                        if !arp_control_allowed(
+                            lsm::NetControlOp::ArpLearn,
+                            pkt.sender_ip,
+                            pkt.target_ip,
+                            arp_opcode(pkt.op),
+                        ) {
+                            return ArpResult::Dropped(ArpError::PolicyDenied);
+                        }
+                        match cache.handle_dynamic_conflict(
+                            pkt.sender_ip,
+                            pkt.sender_hw,
+                            our_mac,
+                            our_ip,
+                            now_ms,
+                        ) {
+                            Ok(None) => {
+                                // Verification timed out without old owner reply:
+                                // cache already converged to `pkt.sender_hw`.
+                            }
+                            Ok(Some(probe)) => {
+                                stats.inc_cache_conflicts();
+                                return ArpResult::Reply(probe);
+                            }
+                            Err(e) => {
+                                stats.inc_cache_conflicts();
+                                return ArpResult::Dropped(e);
+                            }
+                        }
+                    }
+                } else if cache.has_solicited_claim(pkt.sender_ip, now_ms) {
+                    if !arp_control_allowed(
+                        lsm::NetControlOp::ArpLearn,
+                        pkt.sender_ip,
+                        pkt.target_ip,
+                        arp_opcode(pkt.op),
+                    ) {
+                        return ArpResult::Dropped(ArpError::PolicyDenied);
+                    }
+                    if let Err(e) =
+                        cache.insert(pkt.sender_ip, pkt.sender_hw, ArpEntryKind::Dynamic, now_ms)
+                    {
+                        stats.inc_cache_conflicts();
+                        return ArpResult::Dropped(e);
+                    }
                 }
-                if let Err(e) =
-                    cache.insert(pkt.sender_ip, pkt.sender_hw, ArpEntryKind::Dynamic, now_ms)
-                {
-                    stats.inc_cache_conflicts();
-                    return ArpResult::Dropped(e);
-                }
+                // Otherwise: unsolicited reply for an unknown IP — ignore without
+                // caching or evicting existing entries.
             }
         }
         ArpOp::Request => {
@@ -1957,5 +2341,517 @@ mod tests {
         assert_eq!(parsed.target_hw, pkt.target_hw);
         assert_eq!(parsed.target_ip, pkt.target_ip);
         assert_eq!(parsed.op, pkt.op);
+    }
+
+    static ARP_PROCESS_TEST_CLOCK: spin::Mutex<u64> = spin::Mutex::new(10_000_000);
+
+    fn with_arp_test_clock<R>(f: impl FnOnce(u64) -> R) -> R {
+        let mut clock = ARP_PROCESS_TEST_CLOCK.lock();
+        let base = *clock;
+        *clock = base.saturating_add(100_000);
+        f(base)
+    }
+
+    #[test]
+    fn test_unsolicited_arp_reply_ignored_until_probed() {
+        with_arp_test_clock(|now_ms| {
+            let mut cache = ArpCache::new(60_000, 10);
+            let stats = ArpStats::new();
+            let our_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x01);
+            let our_ip = Ipv4Addr::new(10, 20, 0, 1);
+            let peer_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x22);
+            let peer_ip = Ipv4Addr::new(10, 20, 0, 2);
+
+            let reply = serialize_arp(&ArpPacket {
+                sender_hw: peer_mac,
+                sender_ip: peer_ip,
+                target_hw: our_mac,
+                target_ip: our_ip,
+                op: ArpOp::Reply,
+            });
+
+            // 1) Unsolicited reply for unknown IP must NOT create a cache entry.
+            assert!(matches!(
+                process_arp(
+                    reply.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    now_ms
+                ),
+                ArpResult::Handled
+            ));
+            assert_eq!(cache.lookup(peer_ip, now_ms), None);
+            assert_eq!(cache.len(), 0);
+
+            // 2) After probing `peer_ip`, the matching reply IS learned.
+            assert_eq!(cache.admit_probe(peer_ip, now_ms), ProbeAdmission::Admitted);
+            assert!(matches!(
+                process_arp(
+                    reply.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    now_ms + 50
+                ),
+                ArpResult::Handled
+            ));
+            assert_eq!(cache.lookup(peer_ip, now_ms + 50), Some(peer_mac));
+        });
+    }
+
+    #[test]
+    fn test_arp_conflict_verification_probe_and_failover_convergence() {
+        with_arp_test_clock(|base| {
+            let mut cache = ArpCache::new(60_000, 10);
+            let stats = ArpStats::new();
+            let our_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x01);
+            let our_ip = Ipv4Addr::new(10, 21, 0, 1);
+            let peer_ip = Ipv4Addr::new(10, 21, 0, 2);
+            let old_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0xaa);
+            let new_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0xbb);
+
+            let reply_old = serialize_arp(&ArpPacket {
+                sender_hw: old_mac,
+                sender_ip: peer_ip,
+                target_hw: our_mac,
+                target_ip: our_ip,
+                op: ArpOp::Reply,
+            });
+            let reply_new = serialize_arp(&ArpPacket {
+                sender_hw: new_mac,
+                sender_ip: peer_ip,
+                target_hw: our_mac,
+                target_ip: our_ip,
+                op: ArpOp::Reply,
+            });
+
+            // Probe and learn initial `old_mac`.
+            assert_eq!(
+                cache.admit_probe(peer_ip, base + 1_000),
+                ProbeAdmission::Admitted
+            );
+            assert!(matches!(
+                process_arp(
+                    reply_old.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 1_010
+                ),
+                ArpResult::Handled
+            ));
+            assert_eq!(cache.lookup(peer_ip, base + 1_010), Some(old_mac));
+
+            // Scenario A: Conflicting reply triggers unicast verification probe to `old_mac`.
+            // When `old_mac` answers before the deadline, `old_mac` is preserved.
+            match process_arp(
+                reply_new.as_slice(),
+                our_mac,
+                our_ip,
+                &mut cache,
+                &stats,
+                base + 2_000,
+            ) {
+                ArpResult::Reply(frame) => {
+                    // Ethernet dst MAC must be `old_mac` (unicast verification probe).
+                    assert_eq!(&frame.as_slice()[0..6], &old_mac.0);
+                    let parsed = parse_arp(&frame.as_slice()[14..]).expect("valid probe ARP");
+                    assert_eq!(parsed.op, ArpOp::Request);
+                    assert_eq!(parsed.target_ip, peer_ip);
+                    assert_eq!(parsed.target_hw, old_mac);
+                }
+                other => panic!("expected unicast verification probe Reply, got {:?}", other),
+            }
+            assert_eq!(cache.lookup(peer_ip, base + 2_000), Some(old_mac));
+
+            // Real owner answers -> cancels verification and preserves `old_mac`.
+            assert!(matches!(
+                process_arp(
+                    reply_old.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 2_500
+                ),
+                ArpResult::Handled
+            ));
+            assert_eq!(cache.lookup(peer_ip, base + 2_500), Some(old_mac));
+
+            // Scenario B: Real owner goes away (failover). Conflicting reply arms a new
+            // verification probe; replies before deadline are rejected, and once the
+            // verification window expires without `old_mac` answering, `new_mac` takes over.
+            assert!(matches!(
+                process_arp(
+                    reply_new.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 5_000
+                ),
+                ArpResult::Reply(_)
+            ));
+            assert!(matches!(
+                process_arp(
+                    reply_new.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 5_500
+                ),
+                ArpResult::Dropped(ArpError::CacheConflict)
+            ));
+            assert_eq!(cache.lookup(peer_ip, base + 5_500), Some(old_mac));
+
+            // After `ARP_CONFLICT_VERIFY_TIMEOUT_MS` (2000ms), `new_mac` converges.
+            assert!(matches!(
+                process_arp(
+                    reply_new.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 7_100
+                ),
+                ArpResult::Handled
+            ));
+            assert_eq!(cache.lookup(peer_ip, base + 7_100), Some(new_mac));
+        });
+    }
+
+    #[test]
+    fn test_unverified_entries_evicted_before_verified_entries() {
+        with_arp_test_clock(|base| {
+            let mut cache = ArpCache::new(60_000, 2);
+            let stats = ArpStats::new();
+            let our_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x01);
+            let our_ip = Ipv4Addr::new(10, 22, 0, 1);
+            let ip1 = Ipv4Addr::new(10, 22, 0, 11);
+            let ip2 = Ipv4Addr::new(10, 22, 0, 12);
+            let ip3 = Ipv4Addr::new(10, 22, 0, 13);
+            let mac1 = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x11);
+            let mac2 = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x12);
+            let mac2_alt = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x22);
+            let mac3 = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x13);
+
+            // Insert ip1 (older, verified) then ip2 (newer, verified).
+            cache
+                .insert(ip1, mac1, ArpEntryKind::Dynamic, base + 1_000)
+                .unwrap();
+            cache
+                .insert(ip2, mac2, ArpEntryKind::Dynamic, base + 2_000)
+                .unwrap();
+
+            // Conflicting reply marks newer ip2 as unverified while ip1 stays verified.
+            let conflict_ip2 = serialize_arp(&ArpPacket {
+                sender_hw: mac2_alt,
+                sender_ip: ip2,
+                target_hw: our_mac,
+                target_ip: our_ip,
+                op: ArpOp::Reply,
+            });
+            let _ = process_arp(
+                conflict_ip2.as_slice(),
+                our_mac,
+                our_ip,
+                &mut cache,
+                &stats,
+                base + 3_000,
+            );
+
+            // Inserting ip3 into full 2-slot cache must evict unverified ip2 rather
+            // than older verified ip1.
+            cache
+                .insert(ip3, mac3, ArpEntryKind::Dynamic, base + 4_000)
+                .unwrap();
+            assert_eq!(cache.lookup(ip1, base + 4_000), Some(mac1));
+            assert_eq!(cache.lookup(ip2, base + 4_000), None);
+            assert_eq!(cache.lookup(ip3, base + 4_000), Some(mac3));
+            assert_eq!(core::mem::size_of::<ArpEntry>(), 24);
+        });
+    }
+
+    #[test]
+    fn test_arp_conflict_candidate_match_rate_limit_and_clear_all() {
+        with_arp_test_clock(|base| {
+            let mut cache = ArpCache::new(60_000, 10);
+            let stats = ArpStats::new();
+            let our_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x01);
+            let our_ip = Ipv4Addr::new(10, 23, 0, 1);
+            let peer_ip = Ipv4Addr::new(10, 23, 0, 2);
+            let old_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0xaa);
+            let cand_a = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0xbb);
+            let cand_b = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0xcc);
+
+            // 1) clear_all() must invalidate prior admit_probe() solicited claims even
+            //    though probe_ring survives reconfiguration for TX rate limiting.
+            assert_eq!(
+                cache.admit_probe(peer_ip, base + 100),
+                ProbeAdmission::Admitted
+            );
+            assert!(cache.has_solicited_claim(peer_ip, base + 100));
+            let _ = cache.clear_all();
+            assert!(!cache.has_solicited_claim(peer_ip, base + 150));
+
+            // 2) Timeout convergence requires matching candidate MAC and in-flight
+            //    conflicting candidates must not overwrite candidate_mac.
+            cache
+                .insert(peer_ip, old_mac, ArpEntryKind::Dynamic, base + 1_000)
+                .unwrap();
+            let reply_a = serialize_arp(&ArpPacket {
+                sender_hw: cand_a,
+                sender_ip: peer_ip,
+                target_hw: our_mac,
+                target_ip: our_ip,
+                op: ArpOp::Reply,
+            });
+            let reply_b = serialize_arp(&ArpPacket {
+                sender_hw: cand_b,
+                sender_ip: peer_ip,
+                target_hw: our_mac,
+                target_ip: our_ip,
+                op: ArpOp::Reply,
+            });
+            assert!(matches!(
+                process_arp(
+                    reply_a.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 2_000
+                ),
+                ArpResult::Reply(_)
+            ));
+            // In-flight reply from cand_b must not hijack cand_a's pending slot.
+            assert!(matches!(
+                process_arp(
+                    reply_b.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 2_500
+                ),
+                ArpResult::Dropped(ArpError::CacheConflict)
+            ));
+            // After timeout, cand_b does NOT match cand_a -> re-arms probe instead of converging.
+            assert!(matches!(
+                process_arp(
+                    reply_b.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 4_500
+                ),
+                ArpResult::Reply(_)
+            ));
+            assert_eq!(cache.lookup(peer_ip, base + 4_500), Some(old_mac));
+            // Once cand_b's own verification window expires, cand_b converges.
+            assert!(matches!(
+                process_arp(
+                    reply_b.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 7_000
+                ),
+                ArpResult::Handled
+            ));
+            assert_eq!(cache.lookup(peer_ip, base + 7_000), Some(cand_b));
+
+            // 3) Exhausted TX rate limiter must reject without unverifying or arming timeout.
+            while cache.tx_rate_limiter.allow(base + 8_000) {}
+            assert!(matches!(
+                process_arp(
+                    reply_a.as_slice(),
+                    our_mac,
+                    our_ip,
+                    &mut cache,
+                    &stats,
+                    base + 8_000
+                ),
+                ArpResult::Dropped(ArpError::CacheConflict)
+            ));
+            assert!(
+                cache
+                    .entries
+                    .iter()
+                    .find(|e| e.ip == peer_ip)
+                    .unwrap()
+                    .verified
+            );
+            assert!(cache.conflict_verify.iter().all(Option::is_none));
+        });
+    }
+
+    #[test]
+    fn test_irrelevant_arp_and_noisy_interface_do_not_starve_other_cache() {
+        with_arp_test_clock(|base| {
+            let mut noisy_cache = ArpCache::new(60_000, 16);
+            let mut victim_cache = ArpCache::new(60_000, 16);
+            let noisy_stats = ArpStats::new();
+            let victim_stats = ArpStats::new();
+
+            let noisy_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x01, 0x01);
+            let noisy_ip = Ipv4Addr::new(10, 30, 0, 1);
+            let victim_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x02, 0x01);
+            let victim_ip = Ipv4Addr::new(10, 31, 0, 1);
+            let peer_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x03, 0x02);
+            let peer_ip = Ipv4Addr::new(10, 31, 0, 2);
+
+            // 1) Feed 200 irrelevant broadcast ARP requests (targeting unrelated IPs)
+            //    and 200 unsolicited ARP replies to `noisy_cache` at one timestamp.
+            //    None should be rate-limited or consume tokens from any bucket.
+            let irrelevant_req = serialize_arp(&ArpPacket {
+                sender_hw: peer_mac,
+                sender_ip: Ipv4Addr::new(10, 30, 0, 99),
+                target_hw: EthAddr::ZERO,
+                target_ip: Ipv4Addr::new(10, 30, 0, 200),
+                op: ArpOp::Request,
+            });
+            let unsolicited_reply = serialize_arp(&ArpPacket {
+                sender_hw: peer_mac,
+                sender_ip: Ipv4Addr::new(10, 30, 0, 150),
+                target_hw: noisy_mac,
+                target_ip: noisy_ip,
+                op: ArpOp::Reply,
+            });
+            for _ in 0..200 {
+                assert!(matches!(
+                    process_arp(
+                        irrelevant_req.as_slice(),
+                        noisy_mac,
+                        noisy_ip,
+                        &mut noisy_cache,
+                        &noisy_stats,
+                        base
+                    ),
+                    ArpResult::Handled
+                ));
+                assert!(matches!(
+                    process_arp(
+                        unsolicited_reply.as_slice(),
+                        noisy_mac,
+                        noisy_ip,
+                        &mut noisy_cache,
+                        &noisy_stats,
+                        base
+                    ),
+                    ArpResult::Handled
+                ));
+            }
+            assert_eq!(
+                noisy_stats.rx_rate_limited.load(Ordering::Relaxed),
+                0,
+                "irrelevant requests and unsolicited replies must not trip rate limiters"
+            );
+
+            // 2) Saturate `noisy_cache`'s own RX and TX buckets with 150 `for_us`
+            //    requests at the same timestamp.
+            let flood_for_noisy = serialize_arp(&ArpPacket {
+                sender_hw: peer_mac,
+                sender_ip: Ipv4Addr::new(10, 30, 0, 50),
+                target_hw: EthAddr::ZERO,
+                target_ip: noisy_ip,
+                op: ArpOp::Request,
+            });
+            let mut noisy_replied = 0usize;
+            let mut noisy_limited = 0usize;
+            for _ in 0..150 {
+                match process_arp(
+                    flood_for_noisy.as_slice(),
+                    noisy_mac,
+                    noisy_ip,
+                    &mut noisy_cache,
+                    &noisy_stats,
+                    base,
+                ) {
+                    ArpResult::Reply(_) => noisy_replied += 1,
+                    ArpResult::Dropped(ArpError::RateLimited) => noisy_limited += 1,
+                    other => panic!("unexpected flood result: {:?}", other),
+                }
+            }
+            assert_eq!(noisy_replied, DEFAULT_TX_BURST as usize);
+            assert!(noisy_limited > 0);
+
+            // 3) Even with `noisy_cache`'s request RX/TX buckets completely empty,
+            //    an expected solicited reply on `noisy_cache` still succeeds via its
+            //    dedicated expected-reply bucket.
+            let gw_ip = Ipv4Addr::new(10, 30, 0, 254);
+            let gw_mac = EthAddr::new(0x02, 0x00, 0x00, 0x00, 0x01, 0xfe);
+            noisy_cache.record_solicited_request(gw_ip, base);
+            let gw_reply = serialize_arp(&ArpPacket {
+                sender_hw: gw_mac,
+                sender_ip: gw_ip,
+                target_hw: noisy_mac,
+                target_ip: noisy_ip,
+                op: ArpOp::Reply,
+            });
+            assert!(matches!(
+                process_arp(
+                    gw_reply.as_slice(),
+                    noisy_mac,
+                    noisy_ip,
+                    &mut noisy_cache,
+                    &noisy_stats,
+                    base
+                ),
+                ArpResult::Handled
+            ));
+            assert_eq!(noisy_cache.lookup(gw_ip, base), Some(gw_mac));
+
+            // 4) `victim_cache` on another interface/namespace is completely unaffected
+            //    at the exact same timestamp: it still replies to `for_us` requests and
+            //    learns expected replies without being starved by `noisy_cache`.
+            let victim_req = serialize_arp(&ArpPacket {
+                sender_hw: peer_mac,
+                sender_ip: peer_ip,
+                target_hw: EthAddr::ZERO,
+                target_ip: victim_ip,
+                op: ArpOp::Request,
+            });
+            assert!(matches!(
+                process_arp(
+                    victim_req.as_slice(),
+                    victim_mac,
+                    victim_ip,
+                    &mut victim_cache,
+                    &victim_stats,
+                    base
+                ),
+                ArpResult::Reply(_)
+            ));
+
+            victim_cache.record_solicited_request(peer_ip, base);
+            let victim_reply = serialize_arp(&ArpPacket {
+                sender_hw: peer_mac,
+                sender_ip: peer_ip,
+                target_hw: victim_mac,
+                target_ip: victim_ip,
+                op: ArpOp::Reply,
+            });
+            assert!(matches!(
+                process_arp(
+                    victim_reply.as_slice(),
+                    victim_mac,
+                    victim_ip,
+                    &mut victim_cache,
+                    &victim_stats,
+                    base
+                ),
+                ArpResult::Handled
+            ));
+            assert_eq!(victim_cache.lookup(peer_ip, base), Some(peer_mac));
+            assert_eq!(victim_stats.rx_rate_limited.load(Ordering::Relaxed), 0);
+        });
     }
 }

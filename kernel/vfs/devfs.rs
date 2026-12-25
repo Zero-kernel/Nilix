@@ -2587,10 +2587,8 @@ fn complete_pending_flip_locked() {
     }) {
         flush_drm_dumb_pages(flip.owner_id, off, size);
     }
-    let presented = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-        drm.page_flip_master_owned(flip.owner_id, flip.fb_id)
-    })
-    .is_ok();
+    let presented =
+        drivers::drm_virtio_gpu::page_flip_master_owned_global(flip.owner_id, flip.fb_id).is_ok();
     if let Some(reservation) = flip.reservation {
         if presented {
             let (cur_seq, _) = drm_vblank_seq_and_ts(kernel_core::time::monotonic_ns());
@@ -2767,7 +2765,7 @@ fn destroy_drm_client_serialized_batch(owner_id: u64, out: &mut [(u64, u64)]) ->
         }
     };
     drop(cancelled);
-    drivers::drm_virtio_gpu::with_drm_device(|drm| drm.destroy_batch_for_owner(owner_id, out))
+    drivers::drm_virtio_gpu::destroy_batch_for_owner_global(owner_id, out)
 }
 
 /// Transactional `read`/`readv` for `/dev/dri/card0` DRM event queues:
