@@ -1056,7 +1056,7 @@ impl FuseDirReadCache {
         caller: (u32, u32, u32),
         batch: &[CachedFuseDirent],
     ) -> Result<(), FsError> {
-        if self.expected_next_offset != Some(start_offset) || self.cached_caller != Some(caller) {
+        if self.expected_next_offset != Some(start_offset) {
             self.cycle_tortoise = None;
             self.cycle_power = 1;
             self.cycle_steps = 0;
@@ -1343,6 +1343,10 @@ impl Inode for FuseOpenDirInode {
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         self.readdir_cached(offset)
+    }
+
+    fn persistent_inode(&self) -> Option<Arc<dyn Inode>> {
+        Some(Arc::clone(&self.inode) as Arc<dyn Inode>)
     }
 
     fn has_dir_read_cache(&self) -> bool {

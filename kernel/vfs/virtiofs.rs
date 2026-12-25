@@ -432,7 +432,7 @@ impl VirtioFsDirReadCache {
         caller: (u32, u32, u32),
         batch: &[CachedVirtioDirent],
     ) -> Result<(), FsError> {
-        if self.expected_next_offset != Some(start_offset) || self.cached_caller != Some(caller) {
+        if self.expected_next_offset != Some(start_offset) {
             self.cycle_tortoise = None;
             self.cycle_power = 1;
             self.cycle_steps = 0;
@@ -907,6 +907,10 @@ fn open_virtiofs_node(
     // FUSE_SETATTR(FATTR_SIZE) only after all permission/lease checks pass.
     let wire_flags = flags.0 & !OpenFlags::O_TRUNC;
     if mode.is_dir() {
+        let persistent = Arc::try_new(VirtioFsInode {
+            node: Arc::clone(node),
+        })
+        .map_err(|_| FsError::NoMem)?;
         let (fh, resp_open_flags) =
             node.core
                 .fuse_open_with_opcode(FUSE_OPENDIR, node.nodeid, wire_flags)?;
@@ -915,6 +919,7 @@ fn open_virtiofs_node(
         // emits the single matching `FUSE_RELEASEDIR`.
         let opened = Arc::try_new(VirtioFsOpenDirInode {
             node: Arc::clone(node),
+            persistent,
             fh,
             open_flags: wire_flags,
             dir_cache: Mutex::new(VirtioFsDirReadCache::new()),
@@ -1022,6 +1027,7 @@ impl Inode for VirtioFsOpenInode {
 /// (released on `Drop`) plus a 4 KiB decoded `FUSE_READDIR` batch cache.
 struct VirtioFsOpenDirInode {
     node: Arc<VirtioFsNodeState>,
+    persistent: Arc<VirtioFsInode>,
     fh: u64,
     open_flags: u32,
     dir_cache: Mutex<VirtioFsDirReadCache>,
@@ -1069,7 +1075,7 @@ impl Inode for VirtioFsOpenDirInode {
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
         if flags.is_path() {
-            let inode: Arc<dyn Inode> = self;
+            let inode: Arc<dyn Inode> = Arc::clone(&self.persistent) as Arc<dyn Inode>;
             return Ok(prepared.finalize(inode, flags, false));
         }
         open_virtiofs_node(&self.node, flags, prepared)
@@ -1079,6 +1085,10 @@ impl Inode for VirtioFsOpenDirInode {
         self.node
             .core
             .fuse_fsync_with_opcode(FUSE_FSYNCDIR, self.node.nodeid, self.fh)
+    }
+
+    fn persistent_inode(&self) -> Option<Arc<dyn Inode>> {
+        Some(Arc::clone(&self.persistent) as Arc<dyn Inode>)
     }
 
     fn has_dir_read_cache(&self) -> bool {

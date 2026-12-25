@@ -16,6 +16,45 @@ use kernel_core::process::{mutable_file_status_bits, FILE_STATUS_MUTABLE};
 use kernel_core::{FileDescriptor, FileOps, PreparedFileDescriptor, SyscallError, VfsStat};
 use mm::{allocation_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 
+/// O(1)-space Brent cycle detector for opaque (possibly non-monotonic)
+/// `Inode::readdir()` directory cookies.
+pub(crate) struct OpaqueCookieCycleDetector {
+    tortoise: Option<usize>,
+    power: usize,
+    steps: usize,
+}
+
+impl OpaqueCookieCycleDetector {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            tortoise: None,
+            power: 1,
+            steps: 0,
+        }
+    }
+
+    /// Validate a `(current_offset, next_offset)` step and advance Brent state.
+    /// Returns `false` if `next_offset` makes no progress (`0` or `== current_offset`)
+    /// or closes a cycle with a previously visited cookie.
+    #[inline]
+    pub(crate) fn step(&mut self, current_offset: usize, next_offset: usize) -> bool {
+        if next_offset == 0 || next_offset == current_offset {
+            return false;
+        }
+        if self.tortoise == Some(next_offset) {
+            return false;
+        }
+        if self.tortoise.is_none() || self.steps >= self.power {
+            self.tortoise = Some(current_offset);
+            self.power = self.power.saturating_mul(2).max(1);
+            self.steps = 0;
+        }
+        self.steps = self.steps.saturating_add(1);
+        true
+    }
+}
+
 pub struct DirectoryParent {
     pub inode: Arc<dyn Inode>,
     pub name: alloc::string::String,
@@ -208,9 +247,10 @@ pub trait FileSystem: Send + Sync {
         if parent.fs_id() != self.fs_id() || parent.ino() == inode.ino() {
             return Err(FsError::Invalid);
         }
-        let mut offset = 0;
+        let mut offset = 0usize;
+        let mut cycle = OpaqueCookieCycleDetector::new();
         while let Some((next, entry)) = parent.readdir(offset)? {
-            if next <= offset {
+            if !cycle.step(offset, next) {
                 return Err(FsError::Io);
             }
             offset = next;
@@ -663,6 +703,15 @@ pub trait Inode: Send + Sync {
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         let _ = offset;
         Err(FsError::NotDir)
+    }
+
+    /// For per-open inode wrappers (e.g. FUSE / VirtIO-FS open directory
+    /// handles) that own a daemon handle and readdir cache, return the
+    /// underlying persistent inode so `fchdir()` / `fchroot()` / `openat()` /
+    /// `/proc/self/fd` path references never retain the open-description handle
+    /// or cache past closing the last directory descriptor.
+    fn persistent_inode(&self) -> Option<Arc<dyn Inode>> {
+        None
     }
 
     /// True if this open directory inode retains a per-open readdir cache that
@@ -3001,7 +3050,10 @@ impl FileHandle {
         let mount = self.pinned_mount().ok_or(FsError::NotDir)?;
         view.canonical_same_mount(&crate::path::ResolvedPath {
             mount: mount.clone(),
-            inode: self.inode.clone(),
+            inode: self
+                .inode
+                .persistent_inode()
+                .unwrap_or_else(|| self.inode.clone()),
             epoch: view.epoch,
         })
     }

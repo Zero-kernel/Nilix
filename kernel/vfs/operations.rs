@@ -922,13 +922,14 @@ impl Vfs {
             }
         }
         let mut offset = 0usize;
+        let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
         let max_entries = if blocking { 4096 } else { usize::MAX };
         for _ in 0..max_entries {
             let step = locks.with_released_if(blocking, || dir_inode.readdir(offset))?;
             let Some((next_off, entry)) = step else {
                 break;
             };
-            if next_off <= offset {
+            if !cycle.step(offset, next_off) {
                 break;
             }
             offset = next_off;
@@ -993,11 +994,12 @@ impl Vfs {
                 }
             }
             let mut offset = 0usize;
+            let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
             for _ in 0..4096 {
                 let Ok(Some((next_off, entry))) = dir.readdir(offset) else {
                     break;
                 };
-                if next_off <= offset {
+                if !cycle.step(offset, next_off) {
                     break;
                 }
                 offset = next_off;
@@ -9085,9 +9087,13 @@ impl Vfs {
         lsm::hook_file_permission(&context.subject, stat.ino, 5)
             .map_err(|_| FsError::PermDenied)?;
         let mut result = Vec::new();
-        let mut offset = 0;
+        let mut offset = 0usize;
+        let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
         while let Some((next, entry)) = path.inode.readdir(offset)? {
-            if next <= offset || result.len() >= 4096 {
+            if !cycle.step(offset, next) {
+                return Err(FsError::Io);
+            }
+            if result.len() >= 4096 {
                 return Err(FsError::NoMem);
             }
             result.try_reserve(1).map_err(|_| FsError::NoMem)?;
