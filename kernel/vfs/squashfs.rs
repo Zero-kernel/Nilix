@@ -480,6 +480,14 @@ fn inflate_huffman_block(
 
 /// Decompress an RFC 1950 ZLIB stream into a heap-admitted buffer bounded by `max_out`.
 pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<u8>, FsError> {
+    zlib_decompress_with_hint(src, max_out, true)
+}
+
+fn zlib_decompress_with_hint(
+    src: &[u8],
+    max_out: usize,
+    try_full_reserve: bool,
+) -> Result<AdmittedVec<u8>, FsError> {
     if src.len() < 6 {
         return Err(FsError::Invalid);
     }
@@ -496,13 +504,11 @@ pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<
 
     let mut br = BitReader::new(&src[2..]);
     let mut out: AdmittedVec<u8> = AdmittedVec::new(HeapClass::Vfs);
-    // Try reserving the bounded output once up front so full data blocks avoid
-    // doubling from 4 KiB (charging old + new buffers simultaneously). If
-    // `max_out` itself exceeds current headroom (e.g. a small fragment or tail
-    // on a 1 MiB-block image under a 1 MiB VFS budget), fall back to the
-    // bounded 4 KiB initial reservation before incremental growth so valid
-    // 4 KiB payloads never pay doubling overhead from zero.
-    if out.try_reserve_exact(max_out).is_err() {
+    // Reserve the full bounded output once up front only when callers confirm
+    // it can fit under the effective Vfs ceiling; otherwise jump straight to
+    // the bounded 4 KiB initial reservation so guaranteed-to-fail speculative
+    // reservations never trigger global heap-cache reclamation.
+    if !try_full_reserve || out.try_reserve_exact(max_out).is_err() {
         let _ = out.try_reserve_exact(max_out.min(4096));
     }
 
@@ -1110,17 +1116,20 @@ impl SquashFs {
         &self,
         raw: &AdmittedVec<u8>,
         max_out: usize,
-        exact_out_len: Option<usize>,
+        min_out_len: Option<usize>,
     ) -> Result<AdmittedVec<u8>, FsError> {
-        if let Some(exact) = exact_out_len {
-            let raw_bytes = DataBlockCache::slot_admitted_bytes(raw);
-            let out_bytes = mm::vec_charge_bytes::<u8>(exact).map_err(|_| FsError::NoMem)?;
-            if raw_bytes.saturating_add(out_bytes) > Self::effective_vfs_ceiling() {
+        let raw_bytes = DataBlockCache::slot_admitted_bytes(raw);
+        let ceiling = Self::effective_vfs_ceiling();
+        if let Some(min_out) = min_out_len {
+            let min_bytes = mm::vec_charge_bytes::<u8>(min_out).map_err(|_| FsError::NoMem)?;
+            if raw_bytes.saturating_add(min_bytes) > ceiling {
                 return Err(FsError::NoMem);
             }
         }
+        let try_full_reserve = mm::vec_charge_bytes::<u8>(max_out)
+            .is_ok_and(|full_bytes| raw_bytes.saturating_add(full_bytes) <= ceiling);
         for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
-            match zlib_decompress(raw.as_slice(), max_out) {
+            match zlib_decompress_with_hint(raw.as_slice(), max_out, try_full_reserve) {
                 Ok(out) => return Ok(out),
                 Err(FsError::NoMem) => {
                     if attempt < Self::MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
@@ -1732,7 +1741,11 @@ impl SquashFs {
         Ok(shared)
     }
 
-    fn read_fragment_block(&self, fragment_idx: u32) -> Result<Arc<AdmittedVec<u8>>, FsError> {
+    fn read_fragment_block(
+        &self,
+        fragment_idx: u32,
+        min_out_len: usize,
+    ) -> Result<Arc<AdmittedVec<u8>>, FsError> {
         if fragment_idx >= self.sb.fragments || self.sb.fragment_table_start == SQUASHFS_INVALID_BLK
         {
             return Err(FsError::Invalid);
@@ -1751,7 +1764,12 @@ impl SquashFs {
         let (_, blk) = self.load_meta_block(meta_disk_off)?;
         let start = read_u64_le(blk.as_slice(), in_blk_off)?;
         let size_word = read_u32_le(blk.as_slice(), in_blk_off + 8)?;
-        self.read_data_block(start, size_word, self.sb.block_size as usize, None)
+        self.read_data_block(
+            start,
+            size_word,
+            self.sb.block_size as usize,
+            Some(min_out_len),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1867,11 +1885,11 @@ impl SquashFs {
                 .checked_sub(full_bytes_end)
                 .ok_or(FsError::Invalid)? as usize;
             let want = max_read - total_copied;
-            let frag_data = self.read_fragment_block(fragment_idx)?;
             let src_start = (fragment_off as usize)
                 .checked_add(tail_start)
                 .ok_or(FsError::Invalid)?;
             let src_end = src_start.checked_add(want).ok_or(FsError::Invalid)?;
+            let frag_data = self.read_fragment_block(fragment_idx, src_end)?;
             if src_end > frag_data.len() {
                 return Err(FsError::Invalid);
             }
