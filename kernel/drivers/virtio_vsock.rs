@@ -433,6 +433,20 @@ pub trait VsockHostTransport: Send + Sync {
         self.send_packet(hdr, payload).map(|_| true)
     }
 
+    /// Same as [`try_send_packet`], returning the transport's current RX batch
+    /// epoch sampled atomically under the hardware lock on acceptance (`Ok(Some(epoch))`),
+    /// `Ok(None)` when transiently full, or `Err(())` on a permanent error.
+    fn try_send_packet_with_rx_epoch(
+        &self,
+        hdr: &VirtioVsockHdr,
+        payload: &[u8],
+    ) -> Result<Option<u64>, ()> {
+        match self.try_send_packet(hdr, payload)? {
+            true => Ok(Some(0)),
+            false => Ok(None),
+        }
+    }
+
     /// Optionally drain pending completed RX packets in safe process context.
     fn poll_rx(&self) {}
 }

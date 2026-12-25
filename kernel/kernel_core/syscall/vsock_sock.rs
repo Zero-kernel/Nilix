@@ -115,6 +115,11 @@ pub struct VsockSocketState {
     /// entered `Connected`, even if a clean `SHUTDOWN` arrived in the same RX
     /// poll batch before blocking `connect()` woke up.
     pub connect_established: bool,
+    /// Minimum host RX batch epoch allowed to deliver packets to this
+    /// connection attempt. Prevents packets already staged from the RX ring
+    /// BEFORE this connection's handshake was submitted to hardware from being
+    /// delivered into a replacement connection reusing the same tuple.
+    pub connect_min_rx_epoch: u64,
     /// Set by final close, timeout expiry, peer RST, or transport reset while
     /// `connect_tx_in_flight` is true so `sys_vsock_connect` tears down the
     /// tuple and emits `RST` after TX.
@@ -181,6 +186,7 @@ impl VsockSocketState {
             connect_tx_in_flight: false,
             connect_req_sent: false,
             connect_established: false,
+            connect_min_rx_epoch: 0,
             connect_tx_deferred_teardown: false,
             connect_tx_skip_rst: false,
             connect_deferred_errno: 0,
@@ -306,6 +312,29 @@ fn vsock_so_error_to_syscall(err: i32) -> SyscallError {
 /// reset so pre-reset endpoints can be retired cleanly without dropping newly
 /// created post-reset handshakes from `VSOCK_PENDING_CONNECTS`.
 static VSOCK_TRANSPORT_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic host RX batch epoch advanced under `VIRTIO_VSOCK_HW` right after
+/// draining each RX batch. Any handshake submitted later under `VIRTIO_VSOCK_HW`
+/// records the post-drain epoch as `connect_min_rx_epoch` so earlier staged RX
+/// packets can never bleed into a replacement connection on the same tuple.
+static VSOCK_RX_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Return the current host RX batch epoch (sampled under `VIRTIO_VSOCK_HW`).
+#[inline]
+pub fn current_host_rx_epoch() -> u64 {
+    VSOCK_RX_EPOCH.load(Ordering::Acquire)
+}
+
+/// Advance the host RX batch epoch after draining an RX batch under
+/// `VIRTIO_VSOCK_HW`, returning the epoch tag assigned to the just-drained batch.
+#[inline]
+pub fn advance_host_rx_epoch() -> u64 {
+    VSOCK_RX_EPOCH
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |e| {
+            Some(e.saturating_add(1))
+        })
+        .unwrap_or(1)
+}
 
 /// Outermost TX/reset serialization gate (`VSOCK_TRANSPORT_TX_GATE` ->
 /// `VSOCK_BOUND_PORTS` -> `VSOCK_LISTENERS` -> `VSOCK_HOST_CONNS` ->
@@ -1385,7 +1414,11 @@ pub fn reject_dropped_reset_request(hdr: &VirtioVsockHdr) {
     let claimed = {
         let conns = VSOCK_HOST_CONNS.lock();
         conns.iter().any(|(lp, pc, pp, w)| {
-            *lp == dst_port && *pc == src_cid && *pp == src_port && w.strong_count() > 0
+            *lp == dst_port
+                && *pc == src_cid
+                && *pp == src_port
+                && w.upgrade()
+                    .is_some_and(|e| e.transport_gen.load(Ordering::Acquire) == cur_gen)
         })
     };
     if !claimed {
@@ -1397,6 +1430,16 @@ pub fn reject_dropped_reset_request(hdr: &VirtioVsockHdr) {
 /// `RW`, `CREDIT_UPDATE`, `SHUTDOWN`, `RST`) to the matching local listener or
 /// endpoint and wake waiters.
 pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
+    deliver_host_vsock_packet_at_epoch(hdr, payload, current_host_rx_epoch());
+}
+
+/// Deliver an incoming VirtIO-vsock host transport packet tagged with the
+/// hardware RX batch epoch at which it was drained from the RX virtqueue.
+pub fn deliver_host_vsock_packet_at_epoch(
+    hdr: &VirtioVsockHdr,
+    payload: &[u8],
+    rx_batch_epoch: u64,
+) {
     // Capture the transport generation before inspecting CID/listeners so a
     // pre-reset packet delayed across a same-CID reset fails generation checks
     // both during acceptance and before emitting rejection RSTs.
@@ -1477,6 +1520,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 connect_tx_in_flight: true,
                 connect_req_sent: false,
                 connect_established: true,
+                connect_min_rx_epoch: rx_batch_epoch,
                 connect_tx_deferred_teardown: false,
                 connect_tx_skip_rst: false,
                 connect_deferred_errno: 0,
@@ -1716,6 +1760,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         if packet_gen != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
             || ep.transport_gen.load(Ordering::Acquire) != packet_gen
             || st.connect_attempt_gen != target_attempt_gen
+            || rx_batch_epoch < st.connect_min_rx_epoch
             || st.conn.as_ref().map(|c| (c.local_cid, c.peer_cid)) != Some((dst_cid, raw_src_cid))
             || dst_cid != virtio_vsock::local_cid()
         {
@@ -2866,6 +2911,7 @@ pub(super) fn sys_vsock_connect(
             st.connect_tx_in_flight = true;
             st.connect_req_sent = false;
             st.connect_established = false;
+            st.connect_min_rx_epoch = current_host_rx_epoch();
             st.connect_tx_deferred_teardown = false;
             st.connect_tx_skip_rst = false;
             st.connect_deferred_errno = 0;
@@ -2910,24 +2956,25 @@ pub(super) fn sys_vsock_connect(
             let aborted_before_tx = resolved.endpoint.transport_gen.load(Ordering::Acquire)
                 != VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
                 || {
-                    let mut st = resolved.endpoint.state.lock();
-                    let abort = st.closed
+                    let st = resolved.endpoint.state.lock();
+                    st.closed
                         || st.connect_tx_deferred_teardown
                         || !st
                             .conn
                             .as_ref()
-                            .is_some_and(|c| c.state == VsockConnState::Connecting);
-                    if !abort {
-                        st.connect_req_sent = true;
-                    }
-                    abort
+                            .is_some_and(|c| c.state == VsockConnState::Connecting)
                 };
             if aborted_before_tx {
                 PreTxSendResult::Aborted
             } else {
-                match transport.try_send_packet(&req_hdr, &[]) {
-                    Ok(true) => PreTxSendResult::Sent,
-                    Ok(false) => PreTxSendResult::WouldBlock,
+                match transport.try_send_packet_with_rx_epoch(&req_hdr, &[]) {
+                    Ok(Some(min_rx_epoch)) => {
+                        let mut st = resolved.endpoint.state.lock();
+                        st.connect_req_sent = true;
+                        st.connect_min_rx_epoch = min_rx_epoch;
+                        PreTxSendResult::Sent
+                    }
+                    Ok(None) => PreTxSendResult::WouldBlock,
                     Err(()) => PreTxSendResult::TransportErr,
                 }
             }
@@ -3308,12 +3355,16 @@ pub(super) fn sys_vsock_connect(
     // Atomically validate the client is unconnected and reserve a `Connecting`
     // state + ephemeral port so concurrent `connect()` calls on the same FD
     // receive `EALREADY`/`EISCONN` instead of clobbering a live peer.
-    let (client_port, auto_bound_port) = {
+    let (client_port, auto_bound_port, live_local_cid) = {
         let mut bound_ports = VSOCK_BOUND_PORTS.lock();
         bound_ports.retain(|(_, _, _, w)| w.strong_count() > 0);
         // Re-sample guest CID under `VSOCK_BOUND_PORTS` so a concurrent
-        // CID-changing transport reset cannot leave a stale local CID key.
+        // CID-changing transport reset cannot leave a stale local CID key
+        // or establish a local loopback connection against an obsolete CID.
         let live_local_cid = virtio_vsock::local_cid() as u32;
+        if svm.cid != VMADDR_CID_LOCAL as u32 && svm.cid != live_local_cid {
+            return Err(SyscallError::EAGAIN);
+        }
         let mut st = resolved.endpoint.state.lock();
         if st.closed {
             return Err(SyscallError::EBADF);
@@ -3368,7 +3419,7 @@ pub(super) fn sys_vsock_connect(
         );
         connecting.state = VsockConnState::Connecting;
         st.conn = Some(connecting);
-        (st.local_port, auto_bound)
+        (st.local_port, auto_bound, live_local_cid)
     };
 
     let rollback_local_connect = |ep: &Arc<VsockEndpoint>, unbind: bool| {
@@ -3391,14 +3442,14 @@ pub(super) fn sys_vsock_connect(
 
     // Establish credit-tracked bidirectional VsockConnection handshake using VirtioVsockHdr.
     let mut client_conn =
-        VsockConnection::new(local_cid as u64, client_port, svm.cid as u64, svm.port);
+        VsockConnection::new(live_local_cid as u64, client_port, svm.cid as u64, svm.port);
     let _req_hdr = client_conn.build_connect_request();
 
     let mut server_conn =
-        VsockConnection::new(svm.cid as u64, svm.port, local_cid as u64, client_port);
+        VsockConnection::new(svm.cid as u64, svm.port, live_local_cid as u64, client_port);
     let server_resp = VirtioVsockHdr {
         src_cid: svm.cid as u64,
-        dst_cid: local_cid as u64,
+        dst_cid: live_local_cid as u64,
         src_port: svm.port,
         dst_port: client_port,
         len: 0,
@@ -3409,7 +3460,7 @@ pub(super) fn sys_vsock_connect(
         fwd_cnt: 0,
     };
     let client_ack = VirtioVsockHdr {
-        src_cid: local_cid as u64,
+        src_cid: live_local_cid as u64,
         dst_cid: svm.cid as u64,
         src_port: client_port,
         dst_port: svm.port,
@@ -3434,14 +3485,15 @@ pub(super) fn sys_vsock_connect(
             local_cid: svm.cid,
             bind_scope_cid: svm.cid,
             local_port: svm.port,
-            peer_cid: local_cid,
+            peer_cid: live_local_cid,
             peer_port: client_port,
             bound: true,
             listening: false,
             closed: false,
             connect_tx_in_flight: false,
             connect_req_sent: false,
-            connect_established: false,
+            connect_established: true,
+            connect_min_rx_epoch: 0,
             connect_tx_deferred_teardown: false,
             connect_tx_skip_rst: false,
             connect_deferred_errno: 0,
