@@ -11235,7 +11235,7 @@ impl Vfs {
         value: &[u8],
         flags: u32,
     ) -> Result<(), kernel_core::syscall::SyscallError> {
-        use crate::xattr::{classify_xattr_name, store_setxattr, XattrNamespace};
+        use crate::xattr::{classify_xattr_name, store_setxattr_for_uid, XattrNamespace};
         use kernel_core::syscall::SyscallError;
 
         let ns = classify_xattr_name(name)?;
@@ -11289,7 +11289,7 @@ impl Vfs {
                         }
                     }
                 }
-                return store_setxattr(fs_id, ino, name, value, flags);
+                return store_setxattr_for_uid(fs_id, ino, name, value, flags, euid);
             }
         }
 
@@ -11332,7 +11332,7 @@ impl Vfs {
         value: &[u8],
         flags: u32,
     ) -> Result<(), kernel_core::syscall::SyscallError> {
-        use crate::xattr::{store_setxattr, XattrNamespace};
+        use crate::xattr::{store_setxattr_for_uid, XattrNamespace};
         use kernel_core::syscall::SyscallError;
 
         if !resolved.mount.fs.supports_in_memory_xattr() {
@@ -11361,7 +11361,16 @@ impl Vfs {
             lsm::hook_file_permission(&context.subject, stat.ino, 2)
                 .map_err(|_| SyscallError::EACCES)?;
         }
-        store_setxattr(resolved.inode.fs_id(), stat.ino, name, value, flags)?;
+        const OVERFLOW_UID: u32 = 65534;
+        let owner_uid = context.fsuid.unwrap_or(OVERFLOW_UID);
+        store_setxattr_for_uid(
+            resolved.inode.fs_id(),
+            stat.ino,
+            name,
+            value,
+            flags,
+            owner_uid,
+        )?;
         if kernel_core::fs_notify::has_active_watches() {
             let obj = crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode);
             kernel_core::fs_notify::emit_vfs_event_with_object(
