@@ -384,6 +384,9 @@ struct PendingRstQueue {
     /// Alternates draining priority between `inline_unreserved` and `entries`
     /// so neither class can starve the other under sustained 1-slot TX pressure.
     prefer_inline: bool,
+    /// Round-robin cursor across `inline_unreserved` slots so higher indices
+    /// cannot be starved under 1-descriptor-per-poll churn.
+    inline_cursor: usize,
 }
 
 impl PendingRstQueue {
@@ -394,6 +397,7 @@ impl PendingRstQueue {
             reserved: 0,
             reset_epoch: 0,
             prefer_inline: false,
+            inline_cursor: 0,
         }
     }
 
@@ -569,11 +573,12 @@ fn drain_pending_rsts(transport: &dyn virtio_vsock::VsockHostTransport) {
     loop {
         let _tx_gate = VSOCK_TRANSPORT_TX_GATE.read();
         let mut pending = VSOCK_PENDING_RSTS.lock();
-        let first_inline = pending
-            .inline_unreserved
-            .iter()
-            .enumerate()
-            .find_map(|(i, s)| s.map(|h| (h, Some(i))));
+        let inline_len = pending.inline_unreserved.len();
+        let start = pending.inline_cursor % inline_len;
+        let first_inline = (0..inline_len).find_map(|off| {
+            let idx = (start + off) % inline_len;
+            pending.inline_unreserved[idx].map(|h| (h, Some(idx)))
+        });
         let first_entry = pending.entries.first().copied().map(|h| (h, None));
         let (next, inline_idx) = if pending.prefer_inline {
             match first_inline.or(first_entry) {
@@ -589,7 +594,10 @@ fn drain_pending_rsts(transport: &dyn virtio_vsock::VsockHostTransport) {
         let res = transport.try_send_packet(&next, &[]);
         if res == Ok(true) {
             match inline_idx {
-                Some(idx) => pending.inline_unreserved[idx] = None,
+                Some(idx) => {
+                    pending.inline_unreserved[idx] = None;
+                    pending.inline_cursor = (idx + 1) % inline_len;
+                }
                 None => {
                     let _ = pending.entries.remove_retaining_capacity(0);
                 }
