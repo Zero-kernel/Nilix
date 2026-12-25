@@ -719,21 +719,11 @@ impl VirtioNetDevice {
     /// from being drained under adversarial conditions (packet floods, malformed
     /// packets, etc.).
     ///
-    /// If a pool is available, return the buffer to it. Otherwise, stash it in
-    /// `rx_recycle` so `replenish_rx()` can repost it later.
-    ///
-    /// The buffer is reset before recycling to ensure clean state for reuse.
-    fn recycle_rx_buffer(&mut self, pool: Option<&BufPool>, mut buf: NetBuf) {
-        buf.reset();
-        if let Some(pool) = pool {
-            pool.free(buf);
-        } else {
-            // Bound the recycle queue to prevent unbounded growth
-            if self.rx_recycle.len() < MAX_RX_READY_QUEUE {
-                self.rx_recycle.push(buf);
-            }
-            // If recycle queue is full, buffer is dropped (NetBuf::Drop frees the page)
-        }
+    /// If a pool is available, delegate directly to `pool.free(buf)`, which
+    /// performs the single authoritative full-page reset. Otherwise, reset and
+    /// stash in `rx_recycle` so `replenish_rx()` can repost it later.
+    fn recycle_rx_buffer(&mut self, pool: Option<&BufPool>, buf: NetBuf) {
+        recycle_rx_buffer_into(&mut self.rx_recycle, pool, buf);
     }
 
     /// Process one used RX entry.
@@ -1225,12 +1215,13 @@ impl NetDevice for VirtioNetDevice {
             return true;
         }
         let recycle_one = |this: &mut Self, mut buf: NetBuf| {
-            buf.reset();
             if let Some(pool) = pool {
+                // `BufPool::try_free` -> `free()` performs the single full-page reset.
                 if let Err(foreign) = pool.try_free(buf) {
                     drop(foreign);
                 }
             } else if this.rx_recycle.len() < MAX_RX_READY_QUEUE {
+                buf.reset();
                 this.rx_recycle.push(buf);
             }
         };
@@ -1239,8 +1230,7 @@ impl NetDevice for VirtioNetDevice {
                 recycle_one(self, buf);
             }
             if let Some(pool) = pool {
-                for mut buf in self.rx_recycle.drain(..) {
-                    buf.reset();
+                for buf in self.rx_recycle.drain(..) {
                     if let Err(foreign) = pool.try_free(buf) {
                         drop(foreign);
                     }
@@ -1287,8 +1277,7 @@ impl NetDevice for VirtioNetDevice {
             recycle_one(self, buf);
         }
         if let Some(pool) = pool {
-            for mut buf in self.rx_recycle.drain(..) {
-                buf.reset();
+            for buf in self.rx_recycle.drain(..) {
                 if let Err(foreign) = pool.try_free(buf) {
                     drop(foreign);
                 }
@@ -1780,5 +1769,55 @@ mod completion_tests {
             assert_eq!(rx_ready.pop_front(), Some(expected));
         }
         assert!(rx_ready.is_empty());
+    }
+
+    #[test]
+    fn recycle_rx_buffer_zeros_dma_page_and_resets_exactly_once() {
+        let pool = BufPool::new_host_for_test(4);
+        let mut rx_recycle = Vec::new();
+
+        // 1) Returning to an active BufPool must perform exactly ONE reset
+        //    (inside `BufPool::free`) and leave the entire 4 KiB DMA page zeroed.
+        let mut buf = pool.alloc().expect("pool buffer");
+        let before_pool = buf.reset_count();
+        buf.dirty_all_dma_bytes(0xA5);
+        recycle_rx_buffer_into(&mut rx_recycle, Some(&pool), buf);
+        assert!(rx_recycle.is_empty());
+
+        let recycled = pool.alloc().expect("recycled buffer from pool");
+        assert_eq!(
+            recycled.reset_count(),
+            before_pool + 1,
+            "pool-backed recycle must reset NetBuf exactly once (not twice)"
+        );
+        assert!(
+            recycled.raw_dma_bytes().iter().all(|&b| b == 0),
+            "recycled pool buffer DMA page must be completely zeroed"
+        );
+
+        // 2) Stashing into `rx_recycle` when no pool is provided must also
+        //    reset exactly once and leave the DMA page zeroed.
+        let mut buf2 = recycled;
+        let before_local = buf2.reset_count();
+        buf2.dirty_all_dma_bytes(0x5A);
+        recycle_rx_buffer_into(&mut rx_recycle, None, buf2);
+        assert_eq!(rx_recycle.len(), 1);
+        let stashed = rx_recycle.pop().unwrap();
+        assert_eq!(stashed.reset_count(), before_local + 1);
+        assert!(stashed.raw_dma_bytes().iter().all(|&b| b == 0));
+
+        pool.free(stashed);
+    }
+}
+
+/// Core RX buffer recycling helper shared by [`VirtioNetDevice::recycle_rx_buffer`]
+/// and hosted tests. Avoids double-zeroing when returning a buffer to `BufPool`,
+/// which already calls [`NetBuf::reset`].
+fn recycle_rx_buffer_into(rx_recycle: &mut Vec<NetBuf>, pool: Option<&BufPool>, mut buf: NetBuf) {
+    if let Some(pool) = pool {
+        pool.free(buf);
+    } else if rx_recycle.len() < MAX_RX_READY_QUEUE {
+        buf.reset();
+        rx_recycle.push(buf);
     }
 }

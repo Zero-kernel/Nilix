@@ -49,6 +49,33 @@ extern crate alloc;
 #[cfg(test)]
 pub(crate) static HOSTED_CPU_CONTEXT_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
+// The IMA mode is global. The test that changes it and the tests that resolve
+// an exec chain, which `Enforce` refuses, take turns.
+#[cfg(test)]
+pub(crate) static HOSTED_IMA_MODE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+/// Repeats `attempt` until it returns a value. Hosted tests share the global
+/// tables, and code that must not wait gives up when another test holds a lock.
+/// A preflight check cannot rule that out, because a writer may come in between.
+///
+/// Retry only explicit deferrals and attempts that another test has disturbed,
+/// never an unexpected result. A defect must still fail every attempt.
+#[cfg(test)]
+pub(crate) fn retry_hosted_contention<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+    extern crate std;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(result) = attempt() {
+            return result;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "persistent lock contention in hosted test"
+        );
+        std::thread::yield_now();
+    }
+}
+
 // Hosted tests in `wait_key` and `epoll` share global `EPOLL_TABLE`,
 // `EPOLL_SUBSCRIBERS`, `POLL_SLOTS_META`, and `NESTED_EPOLL_USED` state,
 // including non-blocking `try_read`/`try_lock` contention assertions.

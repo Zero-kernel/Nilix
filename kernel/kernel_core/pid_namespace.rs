@@ -1369,6 +1369,22 @@ impl PidNamespace {
         self.pid_by_global.lock().get(&global_pid).copied()
     }
 
+    /// Return the next `(ns_pid, global_pid)` entry with `ns_pid >= start_ns_pid`
+    /// in ascending namespace-local PID order without allocating.
+    ///
+    /// Returns `None` for the root PID namespace (which indexes `PROCESS_TABLE`
+    /// directly by global PID).
+    pub fn next_member_from(&self, start_ns_pid: ProcessId) -> Option<(ProcessId, ProcessId)> {
+        if self.is_root() {
+            return None;
+        }
+        self.pid_by_ns
+            .lock()
+            .range(start_ns_pid..)
+            .next()
+            .map(|(&ns_pid, &global_pid)| (ns_pid, global_pid))
+    }
+
     /// Set the init process for this namespace.
     ///
     /// The first process (PID 1) in a namespace becomes its init.

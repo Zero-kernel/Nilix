@@ -935,26 +935,20 @@ impl Inode for ProcRootInode {
             )));
         }
 
-        // List PIDs filtered by access control (self/root/same owner/gid)
-        // G8: only thread-group leaders are listed; other task ids stay
-        // reachable by lookup and are listed under /proc/<pid>/task.
-        let pids = list_pids_in(self.pid_ns.as_ref())?;
-        let pid_offset = offset - static_entries.len();
-
-        if let Some(global_pid) = pids
-            .iter()
-            .copied()
-            .filter(|&pid| can_access_pid(pid))
-            .nth(pid_offset)
-        {
-            // Display namespace-local PID in directory names.
-            // When this procfs mount pins a PID namespace, render PIDs in the
-            // mount's PID namespace; otherwise use the caller's namespace.
-            let display_pid =
-                ns_local_pid_in(self.pid_ns.as_ref(), global_pid).unwrap_or(global_pid);
-
+        // List PIDs filtered by access control (self/root/same owner) using the
+        // namespace-local PID as the directory cookie so a full `/proc` listing
+        // performs one linear pass with zero snapshot allocation, never skips
+        // live processes when an earlier PID exits, and never leaks global PIDs
+        // through `d_off` in non-root PID namespaces.
+        let start_pid = offset.saturating_sub(static_entries.len()).max(1);
+        if let Some(display_pid) = next_visible_proc_leader_in(self.pid_ns.as_ref(), start_pid) {
+            let next_offset = static_entries
+                .len()
+                .checked_add(display_pid as usize)
+                .and_then(|v| v.checked_add(1))
+                .ok_or(FsError::Invalid)?;
             return Ok(Some((
-                offset + 1,
+                next_offset,
                 DirEntry {
                     // Fallible decimal rendering (was infallible format!).
                     name: crate::types::try_dirent_name_from_u64(display_pid as u64)?,
@@ -3082,13 +3076,18 @@ impl Inode for ProcPidFdDirInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        // Capture the FD snapshot atomically inside `authorize_proc_ptrace_read`
-        // under the same target PCB lock as the PTRACE_MODE_READ_FSCREDS check.
-        let fds = authorize_proc_ptrace_read(&self.identity, list_process_fds_locked)??;
-        if offset < fds.len() {
-            let fd = fds[offset];
+        let Ok(min_fd) = i32::try_from(offset) else {
+            return Ok(None);
+        };
+        // Resume directly at `min_fd` in the target's sorted `BTreeMap` under
+        // the same PCB lock as the PTRACE_MODE_READ_FSCREDS check (O(log F),
+        // zero snapshot allocation, never skips later FDs when earlier ones close).
+        let next_fd = authorize_proc_ptrace_read(&self.identity, |target| {
+            next_process_fd_from_locked(target, min_fd)
+        })?;
+        if let Some(fd) = next_fd {
             return Ok(Some((
-                offset + 1,
+                (fd as usize).saturating_add(1),
                 DirEntry {
                     // Fallible decimal rendering (was infallible format!).
                     name: crate::types::try_dirent_name_from_u64(fd as u64)?,
@@ -3504,23 +3503,15 @@ impl Inode for ProcPidFdInfoDirInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        let fds = authorize_proc_ptrace_read(&self.identity, |target| {
-            let files = target.files.lock();
-            let mut snapshot = AdmittedVec::new(HeapClass::Procfs);
-            snapshot
-                .try_reserve_exact(files.fd_table.len())
-                .map_err(|_| FsError::NoMem)?;
-            for fd in files.fd_table.keys().copied() {
-                snapshot
-                    .push_reserved(fd as u32)
-                    .map_err(|_| FsError::NoMem)?;
-            }
-            Ok::<_, FsError>(snapshot)
-        })??;
-        if offset < fds.len() {
-            let fd = fds[offset];
+        let Ok(min_fd) = i32::try_from(offset) else {
+            return Ok(None);
+        };
+        let next_fd = authorize_proc_ptrace_read(&self.identity, |target| {
+            next_process_fd_from_locked(target, min_fd)
+        })?;
+        if let Some(fd) = next_fd {
             return Ok(Some((
-                offset + 1,
+                (fd as usize).saturating_add(1),
                 DirEntry {
                     name: crate::types::try_dirent_name_from_u64(fd as u64)?,
                     ino: FDINFO_ENTRY_INO_BASE
@@ -4034,24 +4025,20 @@ impl Inode for ProcPidTaskDirInode {
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        // Snapshot per call, as the /proc root listing does: the cookie is
-        // an index into the leader-first member order.
-        let mut members = AdmittedVec::new(HeapClass::Procfs);
-        scan_thread_group(
-            &process,
-            self.identity.viewer_ns.as_ref(),
-            Some(&mut members),
-        )?;
+        // Cookie 0 emits the thread-group leader first (if visible) and advances
+        // to cookie 1; cookies >= 1 resume scanning non-leader group members at
+        // global TID `offset`, so a full `/proc/<pid>/task` listing is a single
+        // linear pass with zero snapshot allocation and no skipped TIDs on exit.
+        let next = next_thread_group_member(&process, self.identity.viewer_ns.as_ref(), offset);
         drop(process);
-        order_task_members(members.as_mut_slice());
-        let Some(member) = members.get(offset).copied() else {
+        let Some((next_offset, display_tid)) = next else {
             return Ok(None);
         };
         Ok(Some((
-            offset + 1,
+            next_offset,
             DirEntry {
-                name: crate::types::try_dirent_name_from_u64(member.display_tid as u64)?,
-                ino: task_tid_dir_ino(self.identity.display_pid, member.display_tid),
+                name: crate::types::try_dirent_name_from_u64(display_tid as u64)?,
+                ino: task_tid_dir_ino(self.identity.display_pid, display_tid),
                 file_type: FileType::Directory,
             },
         )))
@@ -9909,57 +9896,6 @@ fn get_current_pid() -> u32 {
 /// Translate a global PID to the namespace-local PID as seen by
 /// the current caller. Returns `None` if the caller has no PID namespace
 /// (kernel context) or the target is not visible.
-///
-/// Codex review: Drop PROCESS_TABLE lock before calling PID namespace methods
-/// to avoid holding it across their internal Mutex acquisitions.
-fn ns_local_pid_in(
-    pinned_ns: Option<&kernel_core::PidNamespaceArc>,
-    global_pid: u32,
-) -> Option<u32> {
-    if let Some(ns) = pinned_ns {
-        return kernel_core::pid_in_namespace(ns, global_pid as usize).map(|p| p as u32);
-    }
-    let caller_ns = {
-        let table = PROCESS_TABLE.read();
-        process::current_pid()
-            .and_then(|pid| table.get(pid))
-            .and_then(|slot| slot.as_ref())
-            .and_then(|proc_arc| {
-                let p = proc_arc.lock();
-                kernel_core::owning_namespace(&p.pid_ns_chain)
-            })
-    }?; // PROCESS_TABLE lock dropped here
-
-    kernel_core::pid_in_namespace(&caller_ns, global_pid as usize).map(|p| p as u32)
-}
-
-/// Access control for /proc/[pid] entries.
-///
-/// Allow access if any of the following conditions are met:
-/// - Accessing own process (self)
-/// - Caller is host root (host euid 0)
-/// - Caller has same owner UID as target process (host-mapped)
-///
-/// Removed same-GID check. Allowing same-GID access is a security
-/// vulnerability that lets group members snoop on each other's process info.
-/// Linux /proc only allows same-UID or root access for sensitive data.
-fn can_access_pid(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let target = {
-        let table = PROCESS_TABLE.read();
-        table
-            .get(pid as usize)
-            .and_then(|slot| slot.as_ref())
-            .cloned()
-    };
-    target
-        .as_ref()
-        .map(|target| can_access_process(pid, target))
-        .unwrap_or(false)
-}
-
 /// Authorize the exact process object captured by procfs, not
 /// whichever process happens to occupy the numeric PID slot during a later
 /// credentials lookup.
@@ -10337,36 +10273,123 @@ fn current_id_map_writer_snapshot(
     Ok((caller_user_ns, caller_id, caller_is_host_root))
 }
 
-/// List all PIDs
+#[cfg(test)]
+static PROC_READDIR_SLOTS_VISITED: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn record_proc_readdir_slot_visit() {
+    #[cfg(test)]
+    // lint-fetch-add: allow
+    PROC_READDIR_SLOTS_VISITED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Resume `/proc` root directory listing at `start_pid` (`>= 1`) and return
+/// the first visible, accessible thread-group leader `(global_pid, display_pid)`.
 ///
-/// Now returns actual PIDs from the process table
-/// Filter by calling process's PID namespace for container isolation.
-/// A process only sees PIDs that are visible from its owning PID namespace.
-fn list_pids_in(
+/// Snapshots the caller's namespace, privilege, thread-group, and host UID once
+/// before acquiring `PROCESS_TABLE.read()`, so an entire `/proc` listing performs
+/// a single linear scan across `PROCESS_TABLE` with zero snapshot heap allocation.
+fn next_visible_proc_leader_in(
     pinned_ns: Option<&kernel_core::PidNamespaceArc>,
-) -> Result<AdmittedVec<u32>, FsError> {
-    let table = PROCESS_TABLE.read();
+    start_pid: usize,
+) -> Option<u32> {
+    let cur_pid = process::current_pid();
+    let caller_privileged =
+        kernel_core::process::current_has_root_cap_or_admin(kernel_core::process::CAP_SYS_PTRACE)
+            || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_DAC_OVERRIDE);
 
-    // Filter by the procfs mount's pinned PID namespace when set,
-    // otherwise fall back to the calling process's owning PID namespace.
-    let view_ns = if let Some(ns) = pinned_ns {
-        Some(Arc::clone(ns))
+    let (caller_ns, caller_group, caller_ns_uid, caller_user_ns) = if let Some(cp) = cur_pid {
+        let caller_arc = {
+            let table = PROCESS_TABLE.read();
+            table.get(cp).and_then(|slot| slot.as_ref()).cloned()
+        };
+        if let Some(caller) = caller_arc {
+            let guard = caller.lock();
+            let owning_ns = if pinned_ns.is_none() {
+                kernel_core::owning_namespace(&guard.pid_ns_chain)
+            } else {
+                None
+            };
+            let group = Arc::clone(&guard.thread_group);
+            let ns_uid = guard.try_credentials_read().map(|c| c.uid);
+            let user_ns = Arc::clone(&guard.user_ns);
+            (owning_ns, Some(group), ns_uid, Some(user_ns))
+        } else {
+            (None, None, None, None)
+        }
     } else {
-        process::current_pid()
-            .and_then(|pid| table.get(pid))
-            .and_then(|slot| slot.as_ref())
-            .and_then(|proc_arc| {
-                let p = proc_arc.lock();
-                kernel_core::owning_namespace(&p.pid_ns_chain)
-            })
+        (None, None, None, None)
     };
+    let caller_host_uid = if caller_privileged {
+        None
+    } else {
+        caller_ns_uid.and_then(|u| caller_user_ns.as_ref()?.map_uid_from_ns(u))
+    };
+    let view_ns = pinned_ns.cloned().or(caller_ns);
+    let start = start_pid.max(1);
 
-    let live = table.iter().filter(|slot| slot.is_some()).count();
-    let mut snapshot = AdmittedVec::new(HeapClass::Procfs);
-    snapshot
-        .try_reserve_exact(live)
-        .map_err(|_| FsError::NoMem)?;
-    for (pid, slot) in table.iter().enumerate().skip(1) {
+    // Non-root PID namespace: iterate `ns.next_member_from(cursor)` in ascending
+    // namespace-local PID order without holding `PROCESS_TABLE` across the
+    // namespace lock, so `d_off` cookies remain strictly namespace-local.
+    if let Some(ns) = view_ns.as_ref().filter(|ns| !ns.is_root()) {
+        let mut cursor = start;
+        while let Some((ns_pid, global_pid)) = ns.next_member_from(cursor) {
+            record_proc_readdir_slot_visit();
+            let allowed = {
+                let table = PROCESS_TABLE.read();
+                match table.get(global_pid).and_then(|slot| slot.as_ref()) {
+                    Some(proc_arc) => {
+                        let p = proc_arc.lock();
+                        if !proc_task_visible(&p)
+                            || !is_thread_group_leader(p.pid, p.tgid)
+                            || !p
+                                .pid_ns_chain
+                                .iter()
+                                .any(|m| Arc::ptr_eq(&m.ns, ns) && m.pid == ns_pid)
+                        {
+                            false
+                        } else {
+                            let same_group = cur_pid == Some(global_pid)
+                                || caller_group
+                                    .as_ref()
+                                    .is_some_and(|cg| Arc::ptr_eq(cg, &p.thread_group));
+                            if caller_privileged || same_group {
+                                drop(p);
+                                true
+                            } else {
+                                let target_ns_uid = p.try_credentials_read().map(|c| c.uid);
+                                let target_user_ns = Arc::clone(&p.user_ns);
+                                drop(p);
+                                match (
+                                    caller_host_uid,
+                                    target_ns_uid.and_then(|u| target_user_ns.map_uid_from_ns(u)),
+                                ) {
+                                    (Some(cur), Some(target)) => cur == target,
+                                    _ => false,
+                                }
+                            }
+                        }
+                    }
+                    None => false,
+                }
+            };
+            if allowed {
+                if let Ok(display_pid) = u32::try_from(ns_pid) {
+                    return Some(display_pid);
+                }
+            }
+            let Some(next) = ns_pid.checked_add(1) else {
+                break;
+            };
+            cursor = next;
+        }
+        return None;
+    }
+
+    let table = PROCESS_TABLE.read();
+    for (pid, slot) in table.iter().enumerate().skip(start) {
+        record_proc_readdir_slot_visit();
         let Some(proc_arc) = slot.as_ref() else {
             continue;
         };
@@ -10374,22 +10397,134 @@ fn list_pids_in(
         if !proc_task_visible(&p) {
             continue;
         }
-        // G8: as on Linux, readdir of /proc lists thread-group leaders
-        // only; a non-leader task id stays reachable by lookup.
+        // G8: as on Linux, readdir of /proc lists thread-group leaders only.
         if !is_thread_group_leader(p.pid, p.tgid) {
             continue;
         }
-        if view_ns
-            .as_ref()
-            .is_some_and(|ns| !kernel_core::is_visible_in_namespace(ns, &p.pid_ns_chain))
-        {
+        let Ok(display_pid) = u32::try_from(pid) else {
+            continue;
+        };
+        let same_group = cur_pid == Some(pid)
+            || caller_group
+                .as_ref()
+                .is_some_and(|cg| Arc::ptr_eq(cg, &p.thread_group));
+        let allowed = if caller_privileged || same_group {
+            drop(p);
+            true
+        } else {
+            let target_ns_uid = p.try_credentials_read().map(|c| c.uid);
+            let target_user_ns = Arc::clone(&p.user_ns);
+            drop(p);
+            match (
+                caller_host_uid,
+                target_ns_uid.and_then(|u| target_user_ns.map_uid_from_ns(u)),
+            ) {
+                (Some(cur), Some(target)) => cur == target,
+                _ => false,
+            }
+        };
+        if allowed {
+            return Some(display_pid);
+        }
+    }
+    None
+}
+
+/// Resume `/proc/<pid>/task` directory listing at cookie `offset`.
+///
+/// Cookie `0` checks the thread-group leader first and returns `(1, leader_tid)`
+/// when visible; if the leader is absent/hidden or `offset >= 1`, resumes a linear
+/// scan of non-leader members starting at namespace-local `tid = offset.max(1)`
+/// and returns `(display_tid + 1, display_tid)`.
+fn next_thread_group_member(
+    bound: &BoundProcess,
+    viewer_ns: Option<&kernel_core::PidNamespaceArc>,
+    offset: usize,
+) -> Option<(usize, u32)> {
+    let (group, leader_tgid) = {
+        let guard = bound.lock();
+        (Arc::clone(&guard.thread_group), guard.tgid)
+    };
+
+    if offset == 0 {
+        let table = PROCESS_TABLE.read();
+        if let Some(Some(leader_arc)) = table.get(leader_tgid) {
+            record_proc_readdir_slot_visit();
+            let leader = leader_arc.lock();
+            if Arc::ptr_eq(&leader.thread_group, &group)
+                && is_thread_group_leader(leader.pid, leader.tgid)
+                && proc_task_visible(&leader)
+            {
+                let display = match viewer_ns {
+                    Some(ns) => leader
+                        .pid_ns_chain
+                        .iter()
+                        .find(|m| Arc::ptr_eq(&m.ns, ns))
+                        .and_then(|m| u32::try_from(m.pid).ok()),
+                    None => u32::try_from(leader_tgid).ok(),
+                };
+                if let Some(display_tid) = display {
+                    return Some((1, display_tid));
+                }
+            }
+        }
+    }
+
+    let start_tid = offset.max(1);
+    if let Some(ns) = viewer_ns.filter(|ns| !ns.is_root()) {
+        let mut cursor = start_tid;
+        while let Some((ns_tid, global_tid)) = ns.next_member_from(cursor) {
+            record_proc_readdir_slot_visit();
+            let matched = {
+                let table = PROCESS_TABLE.read();
+                table
+                    .get(global_tid)
+                    .and_then(|slot| slot.as_ref())
+                    .is_some_and(|task_arc| {
+                        let task = task_arc.lock();
+                        Arc::ptr_eq(&task.thread_group, &group)
+                            && !is_thread_group_leader(task.pid, task.tgid)
+                            && proc_task_visible(&task)
+                            && task
+                                .pid_ns_chain
+                                .iter()
+                                .any(|m| Arc::ptr_eq(&m.ns, ns) && m.pid == ns_tid)
+                    })
+            };
+            if matched {
+                if let Ok(display_tid) = u32::try_from(ns_tid) {
+                    return Some((ns_tid.saturating_add(1), display_tid));
+                }
+            }
+            let Some(next) = ns_tid.checked_add(1) else {
+                break;
+            };
+            cursor = next;
+        }
+        return None;
+    }
+
+    let table = PROCESS_TABLE.read();
+    for (pid, slot) in table.iter().enumerate().skip(start_tid) {
+        record_proc_readdir_slot_visit();
+        let Some(task_arc) = slot.as_ref() else {
+            continue;
+        };
+        let task = task_arc.lock();
+        if !Arc::ptr_eq(&task.thread_group, &group) {
             continue;
         }
-        snapshot
-            .push_reserved(pid as u32)
-            .map_err(|_| FsError::NoMem)?;
+        if is_thread_group_leader(task.pid, task.tgid) {
+            continue;
+        }
+        if !proc_task_visible(&task) {
+            continue;
+        }
+        if let Ok(display_tid) = u32::try_from(pid) {
+            return Some((pid.saturating_add(1), display_tid));
+        }
     }
-    Ok(snapshot)
+    None
 }
 
 // ============================================================================
@@ -10520,6 +10655,7 @@ fn scan_thread_group(
 
 /// Order a task listing as Linux does: the leader first, then the other
 /// members in their existing (table) order.
+#[cfg(test)]
 fn order_task_members(members: &mut [TaskMember]) {
     if let Some(leader) = members.iter().position(|member| member.leader) {
         members[..=leader].rotate_right(1);
@@ -10779,23 +10915,18 @@ fn try_format_content(args: core::fmt::Arguments<'_>) -> Result<AdmittedString, 
     Ok(content)
 }
 
-/// List file descriptors for a process
-///
-/// Now returns actual FD list from process
-fn list_process_fds_locked(
+/// Return the smallest open file descriptor `>= min_fd` in `process`.
+fn next_process_fd_from_locked(
     process: &kernel_core::process::Process,
-) -> Result<AdmittedVec<u32>, FsError> {
+    min_fd: i32,
+) -> Option<u32> {
     let files = process.files.lock();
-    let mut snapshot = AdmittedVec::new(HeapClass::Procfs);
-    snapshot
-        .try_reserve_exact(files.fd_table.len())
-        .map_err(|_| FsError::NoMem)?;
-    for fd in files.fd_table.keys().copied() {
-        snapshot
-            .push_reserved(fd as u32)
-            .map_err(|_| FsError::NoMem)?;
-    }
-    Ok(snapshot)
+    let next = files
+        .fd_table
+        .range(min_fd..)
+        .next()
+        .map(|(&fd, _)| fd as u32);
+    next
 }
 
 /// Resolve a file descriptor target for /proc/[pid]/fd/<n>
@@ -14307,5 +14438,221 @@ mod thread_listing_tests {
         let _ = set_max_namespaces_per_user(NamespaceKind::User, orig);
         process::set_current_pid(prev_pid);
         PROCESS_TABLE.lock()[root_pid] = None;
+    }
+
+    #[test]
+    fn procfs_readdir_linear_cookie_scan_and_no_skip_on_removal() {
+        let _serial = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let prev_pid = process::current_pid();
+        // Spread 16 live leader processes across a ~4000-slot PROCESS_TABLE
+        // (stride 128). An O(N^2) rescan would visit >16 * 3900 = 62,400 slots,
+        // whereas our PID-cookie linear scan visits <= 1x table_len slots while
+        // staying well within the hosted Process heap budget.
+        let base_pid = 2000usize;
+        let stride = 128usize;
+        let count = 16usize;
+        let leader_pids: alloc::vec::Vec<usize> =
+            (0..count).map(|i| base_pid + i * stride).collect();
+        let last_pid = *leader_pids.last().unwrap();
+        let thread_tid_1 = last_pid + 1;
+        let thread_tid_2 = last_pid + 2;
+        let total_slots = thread_tid_2 + 1;
+
+        let mut installed = alloc::vec::Vec::with_capacity(count + 2);
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() < total_slots {
+                let extra = total_slots - table.len();
+                table.try_reserve(extra).unwrap();
+                while table.len() < total_slots {
+                    let _ = table.try_push(None);
+                }
+            }
+            for &pid in &leader_pids {
+                if table[pid].is_none() {
+                    let pcb = kernel_core::process::Process::try_new_pcb(
+                        pid,
+                        1,
+                        kernel_core::process::ProcessNameSnapshot::from_parts("p", ""),
+                        120,
+                    )
+                    .expect("alloc pcb");
+                    {
+                        let mut g = pcb.lock();
+                        g.state = ProcessState::Ready;
+                        g.tgid = pid;
+                    }
+                    table[pid] = Some(pcb);
+                    installed.push(pid);
+                }
+            }
+            let leader_group = Arc::clone(&table[base_pid].as_ref().unwrap().lock().thread_group);
+            for tid in [thread_tid_1, thread_tid_2] {
+                if table[tid].is_none() {
+                    let pcb = kernel_core::process::Process::try_new_pcb(
+                        tid,
+                        1,
+                        kernel_core::process::ProcessNameSnapshot::from_parts("t", ""),
+                        120,
+                    )
+                    .expect("alloc thread pcb");
+                    {
+                        let mut g = pcb.lock();
+                        g.state = ProcessState::Ready;
+                        g.tgid = base_pid;
+                        g.thread_group = Arc::clone(&leader_group);
+                    }
+                    table[tid] = Some(pcb);
+                    installed.push(tid);
+                }
+            }
+        }
+        process::set_current_pid(Some(base_pid));
+
+        let fs = ProcFs::try_new().expect("procfs");
+        let root = fs.root_inode();
+
+        // 1. Full `/proc` listing over all 64 processes across 4000+ slots must visit O(table_len) slots.
+        PROC_READDIR_SLOTS_VISITED.store(0, core::sync::atomic::Ordering::Relaxed);
+        let mut seen_leaders = 0usize;
+        let mut off = 0usize;
+        while let Some((next, entry)) = root.readdir(off).expect("proc root readdir") {
+            if let Ok(pid) = entry.name.parse::<usize>() {
+                if leader_pids.binary_search(&pid).is_ok() {
+                    seen_leaders += 1;
+                }
+            }
+            off = next;
+        }
+        let visited = PROC_READDIR_SLOTS_VISITED.load(core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(seen_leaders, count, "all leader PIDs must be listed");
+        assert!(
+            visited <= total_slots + 64,
+            "expected linear /proc scan (<= {} slots), visited {}",
+            total_slots + 64,
+            visited
+        );
+
+        // 2. Removing an already-returned process between two readdir calls must not skip any PID.
+        let pid1 = leader_pids[1];
+        let pid2 = leader_pids[2];
+        let mut off = 0usize;
+        let mut resume_off = 0usize;
+        let mut removed_pid = None;
+        while let Some((next, entry)) = root.readdir(off).expect("readdir step 1") {
+            off = next;
+            if entry.name.parse::<usize>() == Ok(pid1) {
+                removed_pid = Some(pid1);
+                resume_off = next;
+                break;
+            }
+        }
+        assert_eq!(removed_pid, Some(pid1));
+        PROCESS_TABLE.lock()[pid1] = None;
+        let mut saw_next_after_removed = false;
+        let mut remaining = 0usize;
+        let mut off = resume_off;
+        while let Some((next, entry)) = root.readdir(off).expect("readdir step 2") {
+            if let Ok(pid) = entry.name.parse::<usize>() {
+                if pid == pid2 {
+                    saw_next_after_removed = true;
+                }
+                if pid >= pid2 && leader_pids.binary_search(&pid).is_ok() {
+                    remaining += 1;
+                }
+            }
+            off = next;
+        }
+        assert!(
+            saw_next_after_removed,
+            "PID {} must not be skipped after removing {}",
+            pid2, pid1
+        );
+        assert_eq!(remaining, count - 2);
+
+        // 3. `/proc/<pid>/task` lists leader first, visits O(table_len) slots, and does not skip
+        //    remaining threads when an already-returned thread exits.
+        let leader_dir = fs
+            .lookup(&root, &alloc::format!("{base_pid}"))
+            .expect("lookup leader dir");
+        let task_dir = fs.lookup(&leader_dir, "task").expect("lookup task dir");
+        PROC_READDIR_SLOTS_VISITED.store(0, core::sync::atomic::Ordering::Relaxed);
+        let (off1, e0) = task_dir.readdir(0).expect("task 0").expect("leader entry");
+        assert_eq!(e0.name, alloc::format!("{base_pid}"));
+        let (off2, e1) = task_dir
+            .readdir(off1)
+            .expect("task 1")
+            .expect("thread 1 entry");
+        assert_eq!(e1.name, alloc::format!("{thread_tid_1}"));
+        // Remove already-returned thread_tid_1 before resuming readdir.
+        PROCESS_TABLE.lock()[thread_tid_1] = None;
+        let (off3, e2) = task_dir
+            .readdir(off2)
+            .expect("task 2")
+            .expect("thread 2 entry");
+        assert_eq!(e2.name, alloc::format!("{thread_tid_2}"));
+        assert!(task_dir.readdir(off3).expect("task eof").is_none());
+        let task_visited = PROC_READDIR_SLOTS_VISITED.load(core::sync::atomic::Ordering::Relaxed);
+        assert!(
+            task_visited <= total_slots + 64,
+            "expected linear task scan (<= {} slots), visited {}",
+            total_slots + 64,
+            task_visited
+        );
+
+        // 4. `/proc/<pid>/fd` and `/proc/<pid>/fdinfo` resume at next fd >= cookie without skipping.
+        let dummy_fs = crate::RamFs::try_new().expect("ramfs");
+        let dummy_root = dummy_fs.root_inode();
+        {
+            let table = PROCESS_TABLE.read();
+            let leader = table[base_pid].as_ref().unwrap();
+            let proc_g = leader.lock();
+            let mut files = proc_g.files.lock();
+            for fd in [0i32, 5, 12] {
+                let prepared = PreparedFileHandle::try_new()
+                    .expect("prep")
+                    .bind_filesystem(dummy_fs.clone());
+                let desc = Arc::clone(&dummy_root)
+                    .open(OpenFlags::new(OpenFlags::O_RDONLY), prepared)
+                    .expect("open dummy");
+                let _ = files.fd_table.try_insert(fd, desc);
+            }
+        }
+        let fd_dir = fs.lookup(&leader_dir, "fd").expect("lookup fd");
+        let fdinfo_dir = fs.lookup(&leader_dir, "fdinfo").expect("lookup fdinfo");
+        let (f_next1, f0) = fd_dir.readdir(0).expect("fd 0").expect("entry 0");
+        assert_eq!(f0.name, "0");
+        // Close fd 0 before resuming; fd 5 and fd 12 must NOT be skipped.
+        {
+            let table = PROCESS_TABLE.read();
+            let leader = table[base_pid].as_ref().unwrap();
+            let proc_g = leader.lock();
+            let _ = proc_g.files.lock().fd_table.remove(&0);
+        }
+        let (f_next2, f5) = fd_dir.readdir(f_next1).expect("fd 5").expect("entry 5");
+        assert_eq!(f5.name, "5");
+        let (f_next3, f12) = fd_dir.readdir(f_next2).expect("fd 12").expect("entry 12");
+        assert_eq!(f12.name, "12");
+        assert!(fd_dir.readdir(f_next3).expect("fd eof").is_none());
+
+        let (fi_next1, fi5) = fdinfo_dir.readdir(0).expect("fdinfo 5").expect("entry 5");
+        assert_eq!(fi5.name, "5");
+        let (fi_next2, fi12) = fdinfo_dir
+            .readdir(fi_next1)
+            .expect("fdinfo 12")
+            .expect("entry 12");
+        assert_eq!(fi12.name, "12");
+        assert!(fdinfo_dir.readdir(fi_next2).expect("fdinfo eof").is_none());
+
+        // Cleanup all installed slots & restore current_pid.
+        process::set_current_pid(prev_pid);
+        let mut table = PROCESS_TABLE.lock();
+        for pid in installed {
+            if pid < table.len() {
+                table[pid] = None;
+            }
+        }
     }
 }

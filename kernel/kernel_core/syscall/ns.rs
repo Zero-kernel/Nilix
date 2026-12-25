@@ -273,7 +273,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             creator_host_uid,
         )
         .map_err(|e| {
-            klog!(
+            klog_ratelimited!(
                 Error,
                 "[sys_unshare] Failed to prepare PID namespace: {:?}",
                 e
@@ -307,7 +307,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 creator_host_uid,
             )
             .map_err(|e| {
-                klog!(
+                klog_ratelimited!(
                     Error,
                     "[sys_unshare] Failed to prepare mount namespace: {:?}",
                     e
