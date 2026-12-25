@@ -2015,6 +2015,7 @@ pub(super) fn sys_vsock_connect(
                 return Err(SyscallError::EAGAIN);
             }
             let mut st = resolved.endpoint.state.lock();
+            let pending_rsts = VSOCK_PENDING_RSTS.lock();
             if st.closed {
                 return Err(SyscallError::EBADF);
             }
@@ -2051,7 +2052,10 @@ pub(super) fn sys_vsock_connect(
                         && w.upgrade()
                             .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
                 });
-                if dup {
+                let rst_conflict = pending_rsts.iter().any(|h| {
+                    h.src_port == p && h.dst_cid == svm.cid as u64 && h.dst_port == svm.port
+                });
+                if dup || rst_conflict {
                     return Err(SyscallError::EADDRINUSE);
                 }
                 (p, false)
@@ -2065,7 +2069,10 @@ pub(super) fn sys_vsock_connect(
                     let host_conflict = conns
                         .iter()
                         .any(|(lp, pc, pp, _)| *lp == cand && *pc == svm.cid && *pp == svm.port);
-                    if !bound_conflict && !host_conflict {
+                    let rst_conflict = pending_rsts.iter().any(|h| {
+                        h.src_port == cand && h.dst_cid == svm.cid as u64 && h.dst_port == svm.port
+                    });
+                    if !bound_conflict && !host_conflict && !rst_conflict {
                         picked = Some(cand);
                         break;
                     }
@@ -2118,15 +2125,26 @@ pub(super) fn sys_vsock_connect(
         };
         let epoch_before_send = resolved.endpoint.wait_q.wake_epoch();
         // Fast-path check before TX: if final close or timeout expiry already
-        // retired this handshake, release the deferred tuple without ever
-        // putting a stale `REQUEST` on the wire.
+        // retired this handshake, release the deferred tuple atomically under
+        // the canonical registry lock order without ever sending a stale REQUEST.
         let pre_tx_abort: Option<SyscallError> = {
+            let mut bound_ports = VSOCK_BOUND_PORTS.lock();
+            let mut conns = VSOCK_HOST_CONNS.lock();
             let mut st = resolved.endpoint.state.lock();
             if st.closed || st.connect_tx_deferred_teardown {
+                let was_closed = st.closed;
                 st.connect_tx_in_flight = false;
                 st.connect_tx_deferred_teardown = false;
                 st.remote_transport = false;
-                if st.closed {
+                conns.retain(|(_, _, _, w)| {
+                    w.upgrade()
+                        .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+                });
+                if was_closed {
+                    bound_ports.retain(|(_, _, _, w)| {
+                        w.upgrade()
+                            .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+                    });
                     Some(SyscallError::EBADF)
                 } else {
                     Some(SyscallError::ETIMEDOUT)
@@ -2136,51 +2154,49 @@ pub(super) fn sys_vsock_connect(
             }
         };
         if let Some(err) = pre_tx_abort {
-            VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
-                w.upgrade()
-                    .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
-            });
-            if err == SyscallError::EBADF || auto_bound_port {
-                VSOCK_BOUND_PORTS.lock().retain(|(_, _, _, w)| {
-                    w.upgrade()
-                        .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
-                });
-            }
             return Err(err);
         }
         let sent = transport.try_send_packet(&req_hdr, &[]);
         if sent != Ok(true) {
-            let (was_pending, was_closed, was_expired) = {
+            // Clean up registries and endpoint state atomically under canonical
+            // lock order (`VSOCK_BOUND_PORTS` -> `VSOCK_HOST_CONNS` ->
+            // `VSOCK_PENDING_CONNECTS` -> `endpoint.state`) so a concurrent
+            // bind/connect can never slip in and get unregistered.
+            let (was_closed, was_expired) = {
+                let mut bound_ports = VSOCK_BOUND_PORTS.lock();
+                let mut conns = VSOCK_HOST_CONNS.lock();
+                let mut pending_connects = VSOCK_PENDING_CONNECTS.lock();
                 let mut st = resolved.endpoint.state.lock();
                 st.connect_tx_in_flight = false;
                 let deferred = st.connect_tx_deferred_teardown;
                 st.connect_tx_deferred_teardown = false;
+                let was_closed = st.closed;
+                let was_expired = deferred && !was_closed;
                 let pending = st.connect_deadline_ns.take().is_some();
                 if pending {
                     dec_vsock_connecting_count();
                 }
-                st.conn = None;
-                st.rx_charge = None;
-                st.remote_transport = false;
-                if auto_bound_port {
-                    st.bound = false;
-                    st.local_port = 0;
-                }
-                (pending, st.closed, deferred && !st.closed)
-            };
-            if was_pending {
-                unregister_pending_connect(resolved.endpoint.id);
-            }
-            VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
-                w.upgrade()
-                    .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
-            });
-            if was_closed || auto_bound_port {
-                VSOCK_BOUND_PORTS.lock().retain(|(_, _, _, w)| {
+                pending_connects
+                    .retain(|(id, w)| *id != resolved.endpoint.id && w.strong_count() > 0);
+                conns.retain(|(_, _, _, w)| {
                     w.upgrade()
                         .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
                 });
-            }
+                st.conn = None;
+                st.rx_charge = None;
+                st.remote_transport = false;
+                if was_closed || (!was_expired && auto_bound_port) {
+                    bound_ports.retain(|(_, _, _, w)| {
+                        w.upgrade()
+                            .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+                    });
+                    if !was_closed {
+                        st.bound = false;
+                        st.local_port = 0;
+                    }
+                }
+                (was_closed, was_expired)
+            };
             if was_closed {
                 return Err(SyscallError::EBADF);
             }
@@ -2195,9 +2211,10 @@ pub(super) fn sys_vsock_connect(
         }
         // Complete TX window: if final close or timeout expiry occurred while
         // `REQUEST` was being transmitted, our tuple is STILL exclusively
-        // pinned in `VSOCK_HOST_CONNS`/`VSOCK_BOUND_PORTS`. Emit the single
+        // pinned in `VSOCK_HOST_CONNS`/`VSOCK_BOUND_PORTS`. Transmit (or queue
+        // in `VSOCK_PENDING_RSTS`, which blocks tuple reuse) the single
         // compensating `RST` BEFORE releasing the tuple so no replacement
-        // socket can reuse the same ports and receive our delayed `RST`.
+        // socket can reuse the same ports before our RST is sent.
         let post_tx_abort: Option<SyscallError> = {
             let mut st = resolved.endpoint.state.lock();
             st.connect_tx_in_flight = false;
@@ -2233,15 +2250,20 @@ pub(super) fn sys_vsock_connect(
                     queue_pending_rst(rst);
                 }
             }
-            VSOCK_HOST_CONNS.lock().retain(|(_, _, _, w)| {
-                w.upgrade()
-                    .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
-            });
-            if err == SyscallError::EBADF || auto_bound_port {
-                VSOCK_BOUND_PORTS.lock().retain(|(_, _, _, w)| {
+            {
+                let mut bound_ports = VSOCK_BOUND_PORTS.lock();
+                let mut conns = VSOCK_HOST_CONNS.lock();
+                let st = resolved.endpoint.state.lock();
+                conns.retain(|(_, _, _, w)| {
                     w.upgrade()
                         .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
                 });
+                if st.closed {
+                    bound_ports.retain(|(_, _, _, w)| {
+                        w.upgrade()
+                            .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
+                    });
+                }
             }
             return Err(err);
         }
