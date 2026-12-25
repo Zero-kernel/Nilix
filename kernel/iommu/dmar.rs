@@ -474,6 +474,16 @@ impl RmrrEntry {
     pub fn device_scopes(&self) -> &[DeviceScope] {
         &self.device_scopes
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(segment: u16, base_address: u64, limit_address: u64) -> Self {
+        Self {
+            segment,
+            base_address,
+            limit_address,
+            device_scopes: AdmittedVec::new(HeapClass::Device),
+        }
+    }
 }
 
 impl DeviceScope {
