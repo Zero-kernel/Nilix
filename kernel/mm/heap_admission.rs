@@ -1153,14 +1153,6 @@ fn current_owner() -> Option<Arc<HeapOwner>> {
     })
 }
 
-fn reserve_owned_pair(
-    class: HeapClass,
-    bytes: usize,
-    owner: &Option<Arc<HeapOwner>>,
-) -> Result<(), HeapAdmissionError> {
-    reserve_owned_pair_with_uid(class, bytes, owner).map_err(|(err, _)| err)
-}
-
 fn reserve_owned_pair_with_uid(
     class: HeapClass,
     bytes: usize,
