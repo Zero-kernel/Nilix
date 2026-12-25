@@ -12497,6 +12497,9 @@ fn arm_hw_pmu_if_needed(state: &Arc<PerfEventState>) {
     if state.ev_type != PERF_TYPE_HARDWARE {
         return;
     }
+    if state.target_cpu >= 0 && state.target_cpu as usize != cpu_local::current_cpu_id() {
+        return;
+    }
     let period = state.sample_period.load(Ordering::Acquire);
     if period > 0
         && state
@@ -12513,7 +12516,18 @@ fn arm_hw_pmu_if_needed(state: &Arc<PerfEventState>) {
             )
         });
         match armed_cpu {
-            Some(cpu) => state.hw_pmu_cpu.store(cpu as i32, Ordering::Release),
+            Some(cpu) => {
+                let target_mismatch = state.target_cpu >= 0 && state.target_cpu != cpu as i32;
+                let period_changed = state.sample_period.load(Ordering::Acquire) != period;
+                if target_mismatch || period_changed {
+                    if let Some(cb) = PMU_HW_CALLBACKS.get() {
+                        (cb.disarm)(cpu);
+                    }
+                    state.hw_pmu_cpu.store(-1, Ordering::Release);
+                } else {
+                    state.hw_pmu_cpu.store(cpu as i32, Ordering::Release);
+                }
+            }
             None => state.hw_pmu_cpu.store(-1, Ordering::Release),
         }
     }
@@ -13249,7 +13263,23 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                     if new_period == 0 {
                         return Some(Err(SyscallError::EINVAL));
                     }
-                    st.sample_period.store(new_period, Ordering::Release);
+                    let old_period = st.sample_period.swap(new_period, Ordering::AcqRel);
+                    if st.ev_type == PERF_TYPE_HARDWARE && old_period != new_period {
+                        let prev_cpu = st
+                            .hw_pmu_cpu
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                                (c >= 0).then_some(-1)
+                            })
+                            .ok();
+                        if let Some(cpu) = prev_cpu {
+                            if let Some(cb) = PMU_HW_CALLBACKS.get() {
+                                (cb.disarm)(cpu as usize);
+                            }
+                            if st.registered.load(Ordering::Acquire) {
+                                arm_hw_pmu_if_needed(st);
+                            }
+                        }
+                    }
                     Ok(0)
                 }
                 PERF_EVENT_IOC_SET_BPF => {

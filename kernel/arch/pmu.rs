@@ -321,9 +321,10 @@ pub fn acknowledge_pmu_overflow() -> bool {
         }
         return false;
     }
-    unsafe {
+    let overflowed = unsafe {
         let status = Msr::new(MSR_IA32_PERF_GLOBAL_STATUS).read();
-        if (status & 1) != 0 {
+        let pmc0_overflowed = (status & 1) != 0;
+        if pmc0_overflowed {
             let period = slot
                 .reload_period
                 .load(Ordering::Acquire)
@@ -335,8 +336,9 @@ pub fn acknowledge_pmu_overflow() -> bool {
         }
         // Intel SDM: LAPIC automatically sets the mask bit on LVT_PERF upon delivery.
         apic::lapic_write(apic::lapic::LVT_PERF, PMU_OVERFLOW_VECTOR as u32);
-    }
-    true
+        pmc0_overflowed
+    };
+    overflowed
 }
 
 #[cfg(test)]
