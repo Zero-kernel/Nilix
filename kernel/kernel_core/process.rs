@@ -9803,6 +9803,12 @@ pub struct Process {
     /// 避免 SIGSTOP 覆盖 Blocked 状态导致丢失唤醒（H-34）。
     pub stopped: bool,
 
+    /// Address of the `ipc::WaitQueue` currently holding this task's queued
+    /// entry (`0` when not queued). Set on enqueue and cleared on dequeue under
+    /// the PCB lock so `finish_wait()` skips O(N) `cancel_wait()` scans on normal
+    /// wakeups while still detecting signal-readied stale entries in O(1).
+    pub waitq_addr: usize,
+
     /// 挂起的信号位图（1-64）
     pub pending_signals: PendingSignals,
 
@@ -11258,6 +11264,7 @@ impl Process {
                 exe_path: _,
                 state: _,
                 stopped: _,
+                waitq_addr: _,
                 pending_signals: _,
                 blocked: _,
                 sigactions: _,
@@ -11455,6 +11462,7 @@ impl Process {
         addr_of_mut!((*dst).exe_path).write(None);
         addr_of_mut!((*dst).state).write(ProcessState::Ready);
         addr_of_mut!((*dst).stopped).write(false); // Job-control stop flag starts cleared
+        addr_of_mut!((*dst).waitq_addr).write(0);
         addr_of_mut!((*dst).pending_signals).write(PendingSignals::new());
         // M0 item 5: signal-handler state born clean (no handlers, empty mask,
         // no live handler frame).
@@ -15077,6 +15085,7 @@ fn try_pop_recycled_pcb_for_fork(
                 exe_path: _,
                 state: _,
                 stopped: _,
+                waitq_addr: _,
                 pending_signals: _,
                 blocked: _,
                 sigactions: _,
@@ -15275,6 +15284,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.exe_path = None;
         proc.state = ProcessState::Ready;
         proc.stopped = false;
+        proc.waitq_addr = 0;
         proc.pending_signals = PendingSignals::new();
         proc.blocked = 0;
         // sigactions already reset on park
@@ -21331,6 +21341,7 @@ fn ptrace_barrier_state(proc: &Process, pid: ProcessId, generation: u64) -> Stop
 pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<i32> {
     use x86_64::instructions::interrupts;
 
+    notify_job_stopped(pid);
     let entered_with_interrupts = interrupts::are_enabled();
     let mut attempted_schedule = false;
     loop {
@@ -21455,6 +21466,7 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
 pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, defer_fatal: bool) {
     use x86_64::instructions::interrupts;
 
+    notify_job_stopped(pid);
     let entered_with_interrupts = interrupts::are_enabled();
     let mut attempted_schedule = false;
     loop {
@@ -29998,6 +30010,9 @@ pub(crate) fn notify_job_parent_if_current(
     stopped: bool,
     event_sig: u8,
 ) {
+    if stopped {
+        notify_job_stopped(child_pid);
+    }
     let expected_group = expected.map(|orig| {
         let p = orig.lock();
         (p.tgid, p.thread_group.id())
@@ -30849,6 +30864,27 @@ pub(crate) fn propagate_group_job_control(
 /// Carry the already authorized transition to siblings even if the
 /// selected PID no longer names the same process. `expected_seq` aborts
 /// the walk if a newer stop/continue transition has already superseded it.
+static JOB_STOP_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Register a process-context hook invoked strictly outside PCB / `PROCESS_TABLE`
+/// locks whenever a task enters a job-control stop, allowing `ipc::Pipe` to
+/// hand off any in-flight `wake_one` write baton to the next runnable writer.
+pub fn register_job_stop_hook(hook: fn(ProcessId)) {
+    JOB_STOP_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// Notify the registered job-stop hook (if any) for `pid`. Must be called
+/// strictly outside PCB and `PROCESS_TABLE` locks.
+#[inline]
+pub fn notify_job_stopped(pid: ProcessId) {
+    let raw = JOB_STOP_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: `raw` was stored from a valid `fn(ProcessId)` function pointer.
+        let f: fn(ProcessId) = unsafe { core::mem::transmute(raw) };
+        f(pid);
+    }
+}
+
 pub(crate) fn propagate_pinned_job_control(
     selected: &ProcessArc,
     group: &Arc<ThreadGroup>,
@@ -30857,33 +30893,59 @@ pub(crate) fn propagate_pinned_job_control(
 ) -> bool {
     // Check membership only while the selected PCB is still locked at
     // the call site. A sole survivor here can be a different member.
-    let table = PROCESS_TABLE.read();
+    // Flush stopped-sibling notifications in stack batches outside
+    // `PROCESS_TABLE` so groups with >32 threads never drop a notification.
+    let mut stopped_siblings = [0usize; 32];
+    let mut cursor = 0usize;
     let mut kick = false;
-    for (member, slot) in table.iter().enumerate() {
-        let Some(arc) = slot else {
-            continue;
-        };
-        if Arc::ptr_eq(arc, selected) {
-            continue;
-        }
-        let mut proc = arc.lock();
-        if !Arc::ptr_eq(&proc.thread_group, group)
-            || matches!(
-                proc.state,
-                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
-            )
+    loop {
+        let mut stopped_count = 0usize;
+        let mut done = true;
         {
-            continue;
+            let table = PROCESS_TABLE.read();
+            for (member, slot) in table.iter().enumerate().skip(cursor) {
+                let Some(arc) = slot else {
+                    continue;
+                };
+                if Arc::ptr_eq(arc, selected) {
+                    continue;
+                }
+                let mut proc = arc.lock();
+                if !Arc::ptr_eq(&proc.thread_group, group)
+                    || matches!(
+                        proc.state,
+                        ProcessState::Provisioning
+                            | ProcessState::Zombie
+                            | ProcessState::Terminated
+                    )
+                {
+                    continue;
+                }
+                if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
+                    break;
+                }
+                if resume {
+                    let generation = proc.generation;
+                    kick |= resume_job_control_locked(&mut proc, member, generation);
+                } else {
+                    // A posted fatal exit wins over the stop (RF178-35 precedence).
+                    if try_mark_job_control_stopped_locked(&mut proc) {
+                        stopped_siblings[stopped_count] = member;
+                        stopped_count += 1;
+                        if stopped_count == stopped_siblings.len() {
+                            cursor = member + 1;
+                            done = false;
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
+        for &member in &stopped_siblings[..stopped_count] {
+            notify_job_stopped(member);
+        }
+        if done {
             break;
-        }
-        if resume {
-            let generation = proc.generation;
-            kick |= resume_job_control_locked(&mut proc, member, generation);
-        } else {
-            // A posted fatal exit wins over the stop (RF178-35 precedence).
-            let _ = try_mark_job_control_stopped_locked(&mut proc);
         }
     }
     kick
