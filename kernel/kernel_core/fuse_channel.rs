@@ -496,8 +496,10 @@ struct FuseChannelInner {
     init_state: FuseInitState,
     pending_reqs: VecDeque<Arc<FusePendingRequest>>,
     in_flight: FallibleOrderedMap<u64, Arc<FusePendingRequest>>,
-    /// Fire-and-forget / canceled-without-open-id requests awaiting reply.
-    async_in_flight: FallibleOrderedMap<u64, Option<u64>>,
+    /// Fire-and-forget / canceled requests awaiting reply, retaining
+    /// `(open_id, release_nodeid)` when the request operated on an open
+    /// description or is a legacy `enqueue_async` release.
+    async_in_flight: FallibleOrderedMap<u64, (Option<u64>, Option<u64>)>,
     /// Immediately deliverable `FUSE_RELEASE` / `FUSE_RELEASEDIR` nodes
     /// (O(1) readiness & pop in `poll_status` / `read_request_with_commit`).
     ready_releases: PendingReleaseQueue,
@@ -557,7 +559,7 @@ impl FuseChannelInner {
             || self
                 .async_in_flight
                 .values()
-                .any(|opt| *opt == Some(open_id))
+                .any(|(oid, _)| *oid == Some(open_id))
     }
 
     #[inline]
@@ -573,11 +575,14 @@ impl FuseChannelInner {
             || self.pending_reqs.iter().any(|r| {
                 r.nodeid == nodeid && matches!(r.opcode, FUSE_RELEASE | FUSE_RELEASEDIR)
             })
-            || self.in_flight.values().any(|r| {
-                r.has_cancel_release
-                    && r.nodeid == nodeid
-                    && r.canceled.load(Ordering::Acquire)
-            })
+            || self
+                .async_in_flight
+                .values()
+                .any(|(_, rel_nid)| *rel_nid == Some(nodeid))
+            || self
+                .in_flight
+                .values()
+                .any(|r| r.nodeid == nodeid && r.canceled.load(Ordering::Acquire))
     }
 
     #[inline]
@@ -1644,21 +1649,21 @@ impl FuseChannel {
                 let is_open = req.has_cancel_release;
                 let nodeid = req.nodeid;
                 let has_open_id = req.open_id.is_some();
-                if is_open || has_open_id {
-                    // Keep canceled in-flight OPEN/OPENDIR/CREATE (for
-                    // compensating release + FORGET barrier) and in-flight
-                    // open-bound ops like READDIR/READ/WRITE (so RELEASE /
-                    // RELEASEDIR cannot race a daemon worker still using this
-                    // open description) inside `in_flight` with zero allocation.
+                if is_open || has_open_id || nodeid != 0 {
+                    // Keep canceled in-flight OPEN/OPENDIR/CREATE, open-bound
+                    // ops, and ANY node-targeted request (including `no_open`
+                    // READ/WRITE/READDIR/FSYNC) inside `in_flight` with zero
+                    // allocation until the daemon replies, holding a node-level
+                    // FORGET barrier so final FORGET never overtakes in-flight I/O.
                     req.canceled.store(true, Ordering::Release);
-                    if is_open {
+                    if nodeid != 0 {
                         st.block_forgets_for_node(nodeid);
                     }
                     false
                 } else {
                     dropped_req = st.in_flight.remove(&unique);
                     if dropped_req.is_some() && st.async_in_flight.len() < MAX_ASYNC_IN_FLIGHT {
-                        let _ = st.async_in_flight.try_insert(unique, None);
+                        let _ = st.async_in_flight.try_insert(unique, (None, None));
                     }
                     false
                 }
@@ -1801,12 +1806,18 @@ impl FuseChannel {
                         ClaimedItem::BufferTooSmall
                     } else {
                         let req = st.pending_reqs.pop_front().unwrap();
+                        let is_async_release = req.fire_and_forget
+                            && matches!(req.opcode, FUSE_RELEASE | FUSE_RELEASEDIR);
                         let track_res = if req.fire_and_forget {
+                            let rel_nid = is_async_release.then_some(req.nodeid);
                             if st.async_in_flight.len() < MAX_ASYNC_IN_FLIGHT {
                                 st.async_in_flight
-                                    .try_insert(req.unique, req.open_id)
+                                    .try_insert(req.unique, (req.open_id, rel_nid))
                                     .map(|_| ())
                             } else {
+                                if let Some(nid) = rel_nid {
+                                    let _ = st.maybe_unblock_forgets_for_node(nid);
+                                }
                                 Ok(())
                             }
                         } else {
@@ -2009,17 +2020,26 @@ impl FuseChannel {
                             if st.aborted {
                                 (false, None)
                             } else if req.fire_and_forget {
-                                st.async_in_flight.remove(&req.unique);
+                                let removed_async = st.async_in_flight.remove(&req.unique);
                                 if st.pending_reqs.try_reserve(1).is_ok() {
                                     st.pending_reqs.push_front(req);
                                     (true, None)
                                 } else {
+                                    let mut wake_dev = false;
+                                    if let Some((oid, rel_nid)) = removed_async {
+                                        if let Some(o) = oid {
+                                            wake_dev |= st.maybe_unblock_releases_for_open(o);
+                                        }
+                                        if let Some(nid) = rel_nid {
+                                            wake_dev |= st.maybe_unblock_forgets_for_node(nid);
+                                        }
+                                    }
                                     if matches!(st.init_state, FuseInitState::InFlight(u) if u == req.unique)
                                     {
                                         st.init_state = FuseInitState::Failed(-107);
-                                        (false, Some(req.unique))
+                                        (wake_dev, Some(req.unique))
                                     } else {
-                                        (false, None)
+                                        (wake_dev, None)
                                     }
                                 }
                             } else if let Some(restored) = st.in_flight.remove(&req.unique) {
@@ -2031,7 +2051,7 @@ impl FuseChannel {
                                     if let Some(oid) = restored.open_id {
                                         wake |= st.maybe_unblock_releases_for_open(oid);
                                     }
-                                    if restored.has_cancel_release {
+                                    if restored.nodeid != 0 {
                                         wake |= st.maybe_unblock_forgets_for_node(restored.nodeid);
                                     }
                                     (wake, None)
@@ -2155,9 +2175,16 @@ impl FuseChannel {
                 completed_release_node = Some(rel_node);
                 let wake_dev = st.maybe_unblock_forgets_for_node(released_nodeid);
                 ReplyHandled::ReleaseOrCanceled { wake_dev }
-            } else if let Some(async_open_id) = st.async_in_flight.remove(&unique) {
-                let wake_dev = async_open_id
-                    .is_some_and(|oid| st.maybe_unblock_releases_for_open(oid));
+            } else if let Some((async_open_id, async_rel_nodeid)) =
+                st.async_in_flight.remove(&unique)
+            {
+                let mut wake_dev = false;
+                if let Some(oid) = async_open_id {
+                    wake_dev |= st.maybe_unblock_releases_for_open(oid);
+                }
+                if let Some(nid) = async_rel_nodeid {
+                    wake_dev |= st.maybe_unblock_forgets_for_node(nid);
+                }
                 ReplyHandled::ReleaseOrCanceled { wake_dev }
             } else {
                 let Some(req) = st.in_flight.remove(&unique) else {
@@ -2206,7 +2233,7 @@ impl FuseChannel {
                             }
                         }
                     }
-                    if req.has_cancel_release && !queued_release_for_req_node {
+                    if req.nodeid != 0 && !queued_release_for_req_node {
                         wake_dev |= st.maybe_unblock_forgets_for_node(req.nodeid);
                     }
                     dropped_canceled_req = Some(req);

@@ -736,15 +736,61 @@ impl FileSystem for FuseFs {
                     cancel_forget,
                 ) {
                     Ok((reply, release_res, cancel_forget)) => {
+                        let pid = current_pid().unwrap_or(0) as u32;
                         if reply.len() < FUSE_ENTRY_OUT_LEN + FUSE_OPEN_OUT_LEN {
+                            // Even on a truncated successful FUSE_CREATE reply,
+                            // release any recoverable `fh` and forget any
+                            // recoverable `nodeid` so daemon resources never leak.
+                            if reply.len() >= 8 {
+                                let raw_nodeid =
+                                    u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                                if reply.len() >= FUSE_ENTRY_OUT_LEN + 8 {
+                                    let fh = u64::from_le_bytes(
+                                        reply[FUSE_ENTRY_OUT_LEN..FUSE_ENTRY_OUT_LEN + 8]
+                                            .try_into()
+                                            .unwrap(),
+                                    );
+                                    release_res.commit_release_with_creds(
+                                        FUSE_RELEASE,
+                                        raw_nodeid,
+                                        fh,
+                                        0,
+                                        context.uid,
+                                        context.gid,
+                                        pid,
+                                    );
+                                }
+                                if raw_nodeid != FUSE_ROOT_ID {
+                                    cancel_forget.commit_forget(raw_nodeid, 1);
+                                }
+                            }
                             return Err(FsError::Io);
                         }
-                        let (nodeid, stat) = parse_fuse_entry_out(self.fs_id, &reply)?;
                         let fh = u64::from_le_bytes(
                             reply[FUSE_ENTRY_OUT_LEN..FUSE_ENTRY_OUT_LEN + 8]
                                 .try_into()
                                 .unwrap(),
                         );
+                        let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
+                            Ok(parsed) => parsed,
+                            Err(err) => {
+                                let raw_nodeid =
+                                    u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                                release_res.commit_release_with_creds(
+                                    FUSE_RELEASE,
+                                    raw_nodeid,
+                                    fh,
+                                    0,
+                                    context.uid,
+                                    context.gid,
+                                    pid,
+                                );
+                                if raw_nodeid != FUSE_ROOT_ID {
+                                    cancel_forget.commit_forget(raw_nodeid, 1);
+                                }
+                                return Err(err);
+                            }
+                        };
                         // Route the temporary FUSE_CREATE handle through the
                         // guaranteed release-node queue + daemon reply barrier
                         // (preserving the initiating caller's uid/gid/pid) so
@@ -757,7 +803,7 @@ impl FileSystem for FuseFs {
                             0,
                             context.uid,
                             context.gid,
-                            current_pid().unwrap_or(0) as u32,
+                            pid,
                         );
                         Ok(self.get_or_create_inode_with_reservation_and_node(
                             nodeid,
