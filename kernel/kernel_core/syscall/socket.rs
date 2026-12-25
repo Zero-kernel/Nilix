@@ -3856,19 +3856,15 @@ fn classify_tcp_connect_failure_for_attempt(
     attempt_gen: u32,
 ) -> SyscallError {
     let pe = match socket.take_pending_error_for_attempt(attempt_gen) {
-        Some(errno) => {
+        Some(errno) if errno != 0 => {
             let _ = attempt_waiters.take_terminal_error();
             errno
         }
-        None => {
-            // If a replacement connect attempt already advanced
-            // `connect_attempt_gen` and overwrote `opt_pending_error`, recover
-            // this attempt's preserved terminal errno from its own wait queue.
-            if socket.connect_attempt_gen() != attempt_gen {
-                attempt_waiters.take_terminal_error()
-            } else {
-                0
-            }
+        _ => {
+            // Fall back to this attempt's own WaitQueue terminal errno whenever
+            // `opt_pending_error` was already consumed (e.g. concurrent
+            // `getsockopt(SO_ERROR)`) or overwritten by a newer reconnect.
+            attempt_waiters.take_terminal_error()
         }
     };
     match pe {

@@ -15084,19 +15084,34 @@ impl SocketTable {
                         | TcpState::Closing
                         | TcpState::LastAck
                 ) {
+                    if tcp_state.cleanup_in_progress {
+                        drop(guard);
+                        return None;
+                    }
                     let was_early_tfo = tcp_state.control.tfo_accepted_early;
                     let was_detached_tfo = tcp_state.control.tfo_detached_from_listener;
+                    let expected_waiters = tcp_state.state_waiters.clone();
                     tcp_state.control.state = TcpState::Closed;
-                    drop(guard);
+                    tcp_state.cleanup_in_progress = true;
 
-                    // Record pending async error for getsockopt(SO_ERROR).
-                    if old_state == TcpState::SynSent {
-                        sock.set_pending_error(111); // ECONNREFUSED
+                    // Record pending async error atomically BEFORE releasing
+                    // `sock.tcp` (both `opt_pending_error` and this TCB's own
+                    // `state_waiters.terminal_error`) so a concurrent connect
+                    // waiter or `SO_ERROR` reader always sees the true errno.
+                    let rst_errno = if old_state == TcpState::SynSent {
+                        111 // ECONNREFUSED
                     } else if old_state == TcpState::Established
                         || (old_state == TcpState::SynReceived && was_early_tfo && was_detached_tfo)
                     {
-                        sock.set_pending_error(104); // ECONNRESET
+                        104 // ECONNRESET
+                    } else {
+                        0
+                    };
+                    if rst_errno != 0 {
+                        sock.set_pending_error(rst_errno);
+                        expected_waiters.set_terminal_error(rst_errno);
                     }
+                    drop(guard);
 
                     // When RST aborts an unaccepted early-published TFO child still
                     // queued in `accept_queue`, mark it closed so `poll_accept_ready`
@@ -15134,7 +15149,7 @@ impl SocketTable {
                         }
                     }
 
-                    self.cleanup_tcp_connection(&sock);
+                    self.cleanup_tcp_connection_if_matching(&sock, &expected_waiters);
                     sock.wake_tcp_waiters();
 
                     // The RST passed RFC 5961
@@ -18349,6 +18364,10 @@ impl SocketTable {
                             // Reserve allocator capacity before retain.
                             if tcp_state.control.try_enqueue_rx_bytes(payload).is_err() {
                                 self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
+                                // `Established` was already committed above; wake
+                                // connect waiters even when piggybacked RX buffering OOMs.
+                                drop(guard);
+                                sock.wake_tcp_waiters();
                                 return None;
                             }
                             tcp_state.control.rcv_nxt =
@@ -20966,9 +20985,16 @@ impl SocketTable {
                     if cleanup_slot_ready {
                         tcp_state.control.state = TcpState::Closed;
                         tcp_state.cleanup_in_progress = true;
-                        if cleanup_kind == TimerCleanupKind::KeepaliveTimeout {
+                        if matches!(
+                            cleanup_kind,
+                            TimerCleanupKind::KeepaliveTimeout | TimerCleanupKind::TimeoutClose
+                        ) {
                             sock.set_pending_error(110); // ETIMEDOUT
-                            if !sock.is_closed() && !tcp_state.control.recv_buffer.is_empty() {
+                            tcp_state.state_waiters.set_terminal_error(110);
+                            if cleanup_kind == TimerCleanupKind::KeepaliveTimeout
+                                && !sock.is_closed()
+                                && !tcp_state.control.recv_buffer.is_empty()
+                            {
                                 tcp_state.retained_for_unread_drain = true;
                             }
                         }
@@ -21136,7 +21162,7 @@ impl SocketTable {
             }
             let preserve_unread_recv =
                 cleanup_kind == TimerCleanupKind::KeepaliveTimeout && !sock.is_closed();
-            self.cleanup_tcp_connection_inner(&sock, preserve_unread_recv);
+            self.cleanup_tcp_connection_inner(&sock, preserve_unread_recv, None);
             #[cfg(feature = "conntrack")]
             if let Some((key, token)) = ct_close {
                 let _ = crate::conntrack::conntrack_table().commit_tcp_close(&key, token);
@@ -21272,10 +21298,33 @@ impl SocketTable {
     }
 
     fn cleanup_tcp_connection(&self, sock: &SocketArc) {
-        self.cleanup_tcp_connection_inner(sock, false);
+        self.cleanup_tcp_connection_inner(sock, false, None);
     }
 
-    fn cleanup_tcp_connection_inner(&self, sock: &SocketArc, preserve_unread_recv: bool) {
+    fn cleanup_tcp_connection_if_matching(
+        &self,
+        sock: &SocketArc,
+        expected_waiters: &WaitQueueArc,
+    ) {
+        self.cleanup_tcp_connection_inner(sock, false, Some(expected_waiters));
+    }
+
+    fn cleanup_tcp_connection_inner(
+        &self,
+        sock: &SocketArc,
+        preserve_unread_recv: bool,
+        expected_waiters: Option<&WaitQueueArc>,
+    ) {
+        if let Some(expected) = expected_waiters {
+            let matches_tcb = sock
+                .tcp
+                .lock()
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(&t.state_waiters, expected));
+            if !matches_tcb {
+                return;
+            }
+        }
         let meta = sock.meta_snapshot();
 
         // Only remove local port binding if this socket owns it.
@@ -21410,6 +21459,14 @@ impl SocketTable {
         // metadata strictly AFTER detaching/retaining the TCB so a concurrent
         // connect/listen cannot reuse the fd and have its new TCB overwritten.
         let mut tcp_guard = sock.tcp.lock();
+        if let Some(expected) = expected_waiters {
+            let matches_tcb = tcp_guard
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(&t.state_waiters, expected));
+            if !matches_tcb {
+                return;
+            }
+        }
         let mut detached_tfo_to_release = None;
         let mut wake_waiters = None;
         let mut retain_unread_tcb = false;
@@ -21524,16 +21581,36 @@ impl SocketTable {
         expected_waiters: &WaitQueueArc,
     ) -> ConnectAbortOutcome {
         let _operation = self.lock_socket_operation(sock);
-        let action = {
-            let guard = sock.tcp.lock();
-            match guard.as_ref() {
+        let (action, run_cleanup) = {
+            let mut guard = sock.tcp.lock();
+            match guard.as_mut() {
                 None => return ConnectAbortOutcome::AlreadyClosed,
                 Some(tcp) if !Arc::ptr_eq(&tcp.state_waiters, expected_waiters) => {
                     return ConnectAbortOutcome::Replaced;
                 }
+                Some(tcp) if tcp.cleanup_in_progress => {
+                    // Exclusive cleanup ownership already belongs to RX RST or
+                    // the timer sweep; never race cleanup or permit premature
+                    // reconnect before that teardown completes.
+                    return ConnectAbortOutcome::AlreadyClosed;
+                }
                 Some(tcp) => match tcp.control.state {
-                    TcpState::SynSent | TcpState::SynReceived => ConnectAbortOutcome::Aborted,
-                    TcpState::Closed => ConnectAbortOutcome::AlreadyClosed,
+                    TcpState::SynSent | TcpState::SynReceived => {
+                        // Commit Closed + `cleanup_in_progress` atomically under
+                        // the SAME `sock.tcp` lock hold so a concurrent RX
+                        // simultaneous-open ACK cannot transition to Established
+                        // across a lock release gap.
+                        tcp.control.state = TcpState::Closed;
+                        tcp.control.active_open_pending = false;
+                        tcp.control.pending_handshake = None;
+                        tcp.control.pending_reply_token = None;
+                        tcp.cleanup_in_progress = true;
+                        (ConnectAbortOutcome::Aborted, true)
+                    }
+                    TcpState::Closed => {
+                        tcp.cleanup_in_progress = true;
+                        (ConnectAbortOutcome::AlreadyClosed, true)
+                    }
                     TcpState::Established
                     | TcpState::CloseWait
                     | TcpState::FinWait1
@@ -21545,7 +21622,9 @@ impl SocketTable {
                 },
             }
         };
-        self.abort_tcp_connect_locked(sock);
+        if run_cleanup {
+            self.cleanup_tcp_connection_if_matching(sock, expected_waiters);
+        }
         action
     }
 
@@ -22921,6 +23000,7 @@ impl SocketTable {
         tcb.snd_nxt = iss.wrapping_add(1);
         tcb.last_activity = self.time_wait_now().max(1);
         sock.apply_keepalive_to_tcb(&mut tcb);
+        let _ = sock.begin_connect_attempt();
         let _ = sock.take_pending_error_if(110);
         sock.attach_tcp(tcb)?;
         sock.sync_keepalive_to_attached_tcp();
@@ -23315,10 +23395,13 @@ impl SocketTable {
                     //   in-window non-exact RST emits a rate-limited challenge ACK;
                     //   out-of-window RST is silently dropped.
                     let mut challenge_ack: Option<(u32, u32, u8, u16)> = None;
-                    let mut accepted: Option<(TcpState, Option<u64>)> = None;
+                    let mut accepted: Option<(TcpState, Option<u64>, WaitQueueArc)> = None;
                     {
                         let mut tcp_guard = sock.tcp.lock();
                         if let Some(ref mut tcp_st) = *tcp_guard {
+                            if tcp_st.cleanup_in_progress {
+                                return None;
+                            }
                             let tcb = &mut tcp_st.control;
                             let old_state = tcb.state;
                             let rcv_wnd = TCP_MAX_RECV_BUFFER_BYTES
@@ -23349,8 +23432,20 @@ impl SocketTable {
                                 _ => (false, false),
                             };
                             if accept_rst {
+                                let rst_errno = if old_state == TcpState::SynSent {
+                                    111
+                                } else {
+                                    104
+                                };
                                 tcb.state = TcpState::Closed;
-                                accepted = Some((old_state, tcp_st.owning_listener_id));
+                                tcp_st.cleanup_in_progress = true;
+                                sock.set_pending_error(rst_errno);
+                                tcp_st.state_waiters.set_terminal_error(rst_errno);
+                                accepted = Some((
+                                    old_state,
+                                    tcp_st.owning_listener_id,
+                                    tcp_st.state_waiters.clone(),
+                                ));
                             } else if send_challenge
                                 && self.allow_challenge_ack(&sock, self.time_wait_now())
                             {
@@ -23359,16 +23454,11 @@ impl SocketTable {
                             }
                         }
                     }
-                    if let Some((old_state, owning_listener_id)) = accepted {
-                        sock.set_pending_error(if old_state == TcpState::SynSent {
-                            111
-                        } else {
-                            104
-                        }); // ECONNREFUSED / ECONNRESET
-                            // N-7: Detach half-open or unaccepted passive children from their
-                            // owning listener so a reset socket can never be returned by accept(),
-                            // then run full `cleanup_tcp_connection` (mirroring IPv4) to release
-                            // v6_tcp_conns accounting, TCB buffers, and per-ns byte quotas.
+                    if let Some((old_state, owning_listener_id, expected_waiters)) = accepted {
+                        // N-7: Detach half-open or unaccepted passive children from their
+                        // owning listener so a reset socket can never be returned by accept(),
+                        // then run full `cleanup_tcp_connection_if_matching` (mirroring IPv4)
+                        // to release v6_tcp_conns accounting, TCB buffers, and per-ns quotas.
                         if let Some(lid) = owning_listener_id {
                             let listener_opt = self.sockets.read().get(&lid).cloned();
                             let mut should_mark_closed = false;
@@ -23391,7 +23481,7 @@ impl SocketTable {
                                 sock.mark_closed();
                             }
                         }
-                        self.cleanup_tcp_connection(&sock);
+                        self.cleanup_tcp_connection_if_matching(&sock, &expected_waiters);
                         sock.wake_tcp_waiters();
                         return None;
                     }
