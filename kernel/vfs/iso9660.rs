@@ -121,12 +121,19 @@ fn read_device_bytes(dev: &dyn BlockDevice, offset: u64, out: &mut [u8]) -> Resu
 
         if in_sec == 0 && rem >= sector_size {
             let chunk = (rem.min(max_bio_bytes) / sector_size) * sector_size;
-            dev.read_sync(sector, &mut out[done..done + chunk])
+            let got = dev
+                .read_sync(sector, &mut out[done..done + chunk])
                 .map_err(map_block_err)?;
+            if got < chunk {
+                return Err(FsError::Io);
+            }
             done += chunk;
             cur_off += chunk as u64;
         } else {
-            dev.read_sync(sector, &mut scratch).map_err(map_block_err)?;
+            let got = dev.read_sync(sector, &mut scratch).map_err(map_block_err)?;
+            if got < sector_size {
+                return Err(FsError::Io);
+            }
             let take = (sector_size - in_sec).min(rem);
             out[done..done + take].copy_from_slice(&scratch[in_sec..in_sec + take]);
             done += take;
@@ -665,7 +672,15 @@ where
             return Err(FsError::Invalid);
         }
         if let Some(budget) = ce_budget.as_deref_mut() {
-            budget.consume(ce_len)?;
+            // Charge whole 2 KiB ISO logical blocks spanned by this CE read so
+            // small (e.g. 4-byte) continuations across distinct sectors cannot
+            // bypass the I/O budget.
+            let first_blk = ce_off / (ISO_BLOCK_SIZE as u64);
+            let last_blk = (ce_off + (ce_len as u64).saturating_sub(1)) / (ISO_BLOCK_SIZE as u64);
+            let spanned_blocks = usize::try_from(last_blk.saturating_sub(first_blk))
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            budget.consume(spanned_blocks.saturating_mul(ISO_BLOCK_SIZE))?;
         }
         continuations += 1;
         let mut buf = alloc_zero_vec(ce_len)?;
@@ -1395,12 +1410,16 @@ impl Iso9660Fs {
                     continue;
                 }
                 let rec = &sec_buf[in_sec..in_sec + rec_len];
+                let budget_before_record = ce_budget;
                 if self.parse_dir_record_name_matches(
                     dir_extent_lba,
                     rec,
                     target_name,
                     &mut ce_budget,
                 )? {
+                    // Restore pre-record budget before full parse so the
+                    // matching record's CE chain is charged once rather than twice.
+                    ce_budget = budget_before_record;
                     let entry = self.parse_dir_record(
                         dir_extent_lba,
                         sec_base + in_sec,
@@ -1907,6 +1926,126 @@ impl Inode for Iso9660Inode {
                 file_type: entry.mode.file_type,
             },
         )))
+    }
+
+    fn supports_dirent64_batch(&self) -> bool {
+        self.meta.mode.file_type == FileType::Directory
+    }
+
+    fn readdir_dirent64_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        const HEADER: usize = kernel_core::syscall::LINUX_DIRENT64_NAME_OFFSET;
+
+        if self.meta.mode.file_type != FileType::Directory {
+            return Some(Err(FsError::NotDir));
+        }
+        let fs = match self.fs.upgrade() {
+            Some(fs) => fs,
+            None => return Some(Err(FsError::Io)),
+        };
+        let (dir_off, len) = match fs.validate_dir_extent(self.meta.extent_lba, self.meta.data_len)
+        {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if start_offset >= len {
+            return Some(Ok((0, start_offset)));
+        }
+        let mut sec_buf = match alloc_zero_vec(ISO_BLOCK_SIZE) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut loaded_sec: Option<usize> = None;
+        let mut ce_budget = SuspCeBudget::new();
+        let mut pos = start_offset;
+        let mut written = 0usize;
+
+        while pos < len {
+            let sec_base = (pos / ISO_BLOCK_SIZE) * ISO_BLOCK_SIZE;
+            let sec_bytes = (len - sec_base).min(ISO_BLOCK_SIZE);
+            if loaded_sec != Some(sec_base) {
+                match fs.read_cached_bytes(dir_off + sec_base as u64, &mut sec_buf[..sec_bytes]) {
+                    Ok(()) => {}
+                    Err(FsError::NoMem) if written > 0 => break,
+                    Err(e) => return Some(Err(e)),
+                }
+                loaded_sec = Some(sec_base);
+            }
+            let in_sec = pos - sec_base;
+            let rec_len = sec_buf[in_sec] as usize;
+            if rec_len == 0 {
+                let next = sec_base + ISO_BLOCK_SIZE;
+                if next <= pos || next >= len {
+                    pos = len;
+                    break;
+                }
+                pos = next;
+                continue;
+            }
+            if rec_len < 33 || in_sec + rec_len > sec_bytes {
+                return Some(Err(FsError::Invalid));
+            }
+            if (sec_buf[in_sec + 25] & ISO_FLAG_ASSOCIATED) != 0 {
+                pos += rec_len;
+                continue;
+            }
+            let entry = match fs.parse_dir_record(
+                self.meta.extent_lba,
+                pos,
+                &sec_buf[in_sec..in_sec + rec_len],
+                Some(&mut ce_budget),
+            ) {
+                Ok(entry) => entry,
+                Err(FsError::NoMem) if written > 0 => break,
+                Err(e) => return Some(Err(e)),
+            };
+            let next_pos = pos + rec_len;
+            let Ok(next_cookie) = i64::try_from(next_pos) else {
+                return None;
+            };
+            let name_bytes = entry.name.as_bytes();
+            let reclen = (HEADER + name_bytes.len() + 1 + 7) & !7;
+            if reclen > u16::MAX as usize {
+                return Some(Err(FsError::Invalid));
+            }
+            if written == 0 && reclen > dst.len() {
+                return Some(Err(FsError::Invalid));
+            }
+            if written + reclen > dst.len() {
+                break;
+            }
+            let d_type: u8 = match entry.mode.file_type {
+                FileType::Regular => 8,
+                FileType::Directory => 4,
+                FileType::CharDevice => 2,
+                FileType::BlockDevice => 6,
+                FileType::Symlink => 10,
+                FileType::Fifo => 1,
+                FileType::Socket => 12,
+            };
+            // SAFETY: `written + reclen <= dst.len()` and every byte in
+            // `[0..reclen)` is initialized before returning `written`.
+            unsafe {
+                let p = dst.as_mut_ptr().add(written).cast::<u8>();
+                core::ptr::write_unaligned(p.add(reclen - 8).cast::<u64>(), 0u64);
+                core::ptr::write_unaligned(p.cast::<u64>(), entry.ino);
+                core::ptr::write_unaligned(p.add(8).cast::<i64>(), next_cookie);
+                core::ptr::write_unaligned(p.add(16).cast::<u16>(), reclen as u16);
+                p.add(18).write(d_type);
+                // lint-repr-c-copy: allow (raw filename bytes)
+                core::ptr::copy_nonoverlapping(
+                    name_bytes.as_ptr(),
+                    p.add(HEADER),
+                    name_bytes.len(),
+                );
+            }
+            written += reclen;
+            pos = next_pos;
+        }
+        Some(Ok((written, pos)))
     }
 
     fn as_any(&self) -> &dyn Any {
