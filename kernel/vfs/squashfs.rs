@@ -496,9 +496,12 @@ pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<
 
     let mut br = BitReader::new(&src[2..]);
     let mut out: AdmittedVec<u8> = AdmittedVec::new(HeapClass::Vfs);
-    // Reserve the bounded output once up front so decompression never doubles
-    // from 4 KiB and charges old + new buffers simultaneously (#466 vfs-otherfs-15).
-    out.try_reserve_exact(max_out).map_err(|_| FsError::NoMem)?;
+    // Try reserving the bounded output once up front so full data blocks avoid
+    // doubling from 4 KiB (charging old + new buffers simultaneously). If
+    // `max_out` itself exceeds current headroom (e.g. a small fragment or tail
+    // on a 1 MiB-block image under a 1 MiB VFS budget), fall back cleanly to
+    // incremental `try_reserve` so valid small payloads still decompress.
+    let _ = out.try_reserve_exact(max_out);
 
     loop {
         let bfinal = br.read_bits(1)?;
@@ -721,8 +724,9 @@ const SQUASHFS_DATA_CACHE_SLOTS: usize = 8;
 /// Cap a single SquashFS mount's decompressed data-block cache at 1/8 of the
 /// shared `HeapClass::Vfs` runtime budget (`#466 vfs-otherfs-15`).
 const SQUASHFS_DATA_CACHE_BUDGET_DIVISOR: usize = 8;
-/// Maximum live SquashFS mounts tracked by the global shrinker registry.
-const SQUASHFS_MAX_REGISTERED_MOUNTS: usize = 32;
+/// Maximum live SquashFS mounts tracked by the global shrinker registry
+/// (matches `ext2.rs`'s 64 block-mount ceiling).
+const SQUASHFS_MAX_REGISTERED_MOUNTS: usize = 64;
 
 static SQUASHFS_MOUNT_REGISTRY: Mutex<[Option<Weak<SquashFs>>; SQUASHFS_MAX_REGISTERED_MOUNTS]> =
     Mutex::new([const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS]);
@@ -780,11 +784,15 @@ pub fn shrink_squashfs_caches(max_slots: usize) -> usize {
         }
     }
 
+    // Cap total evictions to the snapshot slot capacity across live mounts so
+    // `shrink_squashfs_caches(usize::MAX)` (e.g. `drop_caches`) always
+    // terminates even if concurrent readers continuously refill evicted slots.
+    let target = max_slots.min(mount_cnt.saturating_mul(SQUASHFS_DATA_CACHE_SLOTS));
     let mut evicted = 0usize;
-    while evicted < max_slots {
+    while evicted < target {
         let mut made_progress = false;
         for mount in mounts[..mount_cnt].iter().flatten() {
-            if evicted >= max_slots {
+            if evicted >= target {
                 break;
             }
             let popped = mount.data_cache.lock().pop_lru();
@@ -826,8 +834,15 @@ impl DataBlockCache {
         mm::heap_class_snapshot(HeapClass::Vfs).capacity_bytes / SQUASHFS_DATA_CACHE_BUDGET_DIVISOR
     }
 
+    #[inline]
+    fn slot_admitted_bytes(data: &AdmittedVec<u8>) -> usize {
+        mm::vec_charge_bytes::<u8>(data.capacity()).unwrap_or(usize::MAX)
+    }
+
     fn cached_bytes(&self) -> usize {
-        self.slots.iter().flatten().map(|s| s.data.capacity()).sum()
+        self.slots.iter().flatten().fold(0usize, |acc, s| {
+            acc.saturating_add(Self::slot_admitted_bytes(&s.data))
+        })
     }
 
     fn pop_lru(&mut self) -> Option<Arc<AdmittedVec<u8>>> {
@@ -1022,11 +1037,13 @@ impl SquashFs {
     /// SquashFS data cache) strictly outside cache locks to recover `HeapClass::Vfs`
     /// headroom after a `NoMem` refusal.
     fn evict_one_for_nomem(&self) -> bool {
-        if let Some(buf) = self.data_cache.lock().pop_lru() {
+        let evicted = self.data_cache.lock().pop_lru();
+        if let Some(buf) = evicted {
             drop(buf);
             return true;
         }
-        if let Some(buf) = self.meta_cache.lock().pop_lru() {
+        let evicted = self.meta_cache.lock().pop_lru();
+        if let Some(buf) = evicted {
             drop(buf);
             return true;
         }
@@ -1080,12 +1097,13 @@ impl SquashFs {
             return Err(FsError::Invalid);
         }
 
+        const MAX_NOMEM_EVICTIONS: usize = SQUASHFS_DATA_CACHE_SLOTS * 2 + 8;
         let mut decoded = None;
-        for _ in 0..=(SQUASHFS_DATA_CACHE_SLOTS * 2 + 8) {
+        for attempt in 0..=MAX_NOMEM_EVICTIONS {
             let mut raw = match AdmittedVec::try_zeroed(HeapClass::Vfs, disk_len) {
                 Ok(v) => v,
                 Err(_) => {
-                    if self.evict_one_for_nomem() {
+                    if attempt < MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
                         continue;
                     }
                     return Err(FsError::NoMem);
@@ -1108,7 +1126,7 @@ impl SquashFs {
                 }
                 Err(FsError::NoMem) => {
                     drop(raw);
-                    if self.evict_one_for_nomem() {
+                    if attempt < MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
                         continue;
                     }
                     return Err(FsError::NoMem);
@@ -1556,12 +1574,13 @@ impl SquashFs {
         if disk_len == 0 || disk_len > max_disk {
             return Err(FsError::Invalid);
         }
+        const MAX_NOMEM_EVICTIONS: usize = SQUASHFS_DATA_CACHE_SLOTS * 2 + 8;
         let mut decoded = None;
-        for _ in 0..=(SQUASHFS_DATA_CACHE_SLOTS * 2 + 8) {
+        for attempt in 0..=MAX_NOMEM_EVICTIONS {
             let mut raw = match AdmittedVec::try_zeroed(HeapClass::Vfs, disk_len) {
                 Ok(v) => v,
                 Err(_) => {
-                    if self.evict_one_for_nomem() {
+                    if attempt < MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
                         continue;
                     }
                     return Err(FsError::NoMem);
@@ -1584,7 +1603,7 @@ impl SquashFs {
                 }
                 Err(FsError::NoMem) => {
                     drop(raw);
-                    if self.evict_one_for_nomem() {
+                    if attempt < MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
                         continue;
                     }
                     return Err(FsError::NoMem);
@@ -1595,10 +1614,10 @@ impl SquashFs {
         let decoded = decoded.ok_or(FsError::NoMem)?;
         let shared = Arc::try_new(decoded).map_err(|_| FsError::NoMem)?;
 
-        // Only cache decompressed blocks that fit within 1/8 of the shared
-        // `HeapClass::Vfs` budget, evicting LRU slots first so cached data
-        // never starves subsequent reads or unrelated VFS allocations.
-        let entry_bytes = shared.capacity();
+        // Only cache decompressed blocks whose exact admitted charge fits within
+        // 1/8 of the shared `HeapClass::Vfs` budget, evicting LRU slots first so
+        // cached data never starves subsequent reads or unrelated VFS allocations.
+        let entry_bytes = DataBlockCache::slot_admitted_bytes(&shared);
         let cache_budget = DataBlockCache::max_cached_bytes();
         if entry_bytes <= cache_budget {
             let mut evicted: [Option<Arc<AdmittedVec<u8>>>; SQUASHFS_DATA_CACHE_SLOTS] =
@@ -1763,7 +1782,7 @@ impl SquashFs {
                                 dst[total_copied..total_copied + want].fill(0);
                             } else {
                                 let blk_data =
-                                    self.read_data_block(cur_phys, size_word, blk_sz as usize)?;
+                                    self.read_data_block(cur_phys, size_word, blk_valid)?;
                                 if in_blk.checked_add(want).is_none_or(|e| e > blk_data.len()) {
                                     return Err(FsError::Invalid);
                                 }
@@ -3046,13 +3065,16 @@ mod tests {
         drop(fs);
     }
 
+    #[cfg(feature = "host_harness")]
     struct ScaleRestore(usize);
+    #[cfg(feature = "host_harness")]
     impl Drop for ScaleRestore {
         fn drop(&mut self) {
             mm::heap_admission::set_scale_for_host_test(self.0);
         }
     }
 
+    #[cfg(feature = "host_harness")]
     #[test]
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test for #466 vfs-otherfs-15)
     fn squashfs_large_block_reads_succeed_under_1mib_vfs_class_budget() {
