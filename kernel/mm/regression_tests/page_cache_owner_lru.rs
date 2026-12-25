@@ -184,6 +184,31 @@ fn bloom_positive_zero_resident_owner_respects_per_call_scan_budget() {
         out.scanned
     );
 
+    // Directly exercise the admission helper (`shrink_owner_with_local_cursors`)
+    // across bounded passes until exhaustion and assert EVERY pass obeys the
+    // 1,024-node scan budget.
+    let mut local_cursors = OwnerLruCursors::reset();
+    let mut passes = 0usize;
+    loop {
+        let pass_out = cache.shrink_owner_with_local_cursors(bloom_owner, 1, &mut local_cursors);
+        assert_eq!(pass_out.reclaimed, 0);
+        assert!(
+            pass_out.scanned <= OWNER_SHRINK_SCAN_BUDGET,
+            "admission Bloom pass {passes} exceeded OWNER_SHRINK_SCAN_BUDGET ({}), scanned {}",
+            OWNER_SHRINK_SCAN_BUDGET,
+            pass_out.scanned
+        );
+        passes += 1;
+        if pass_out.exhausted {
+            break;
+        }
+        assert!(passes < 16, "local-cursor Bloom sweep must converge");
+    }
+    assert!(
+        passes >= 2,
+        "2,000-page cache must take >= 2 bounded passes of {OWNER_SHRINK_SCAN_BUDGET}, saw {passes}"
+    );
+
     // Admission reclaim (`charge_owner_or_reclaim`) on a Bloom-positive owner
     // with zero resident pages must terminate cleanly via bounded passes without
     // evicting any foreign page.
