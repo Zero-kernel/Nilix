@@ -320,11 +320,15 @@ impl VirtioFsCore {
         fh: u64,
         offset: usize,
     ) -> Result<Vec<CachedVirtioDirent>, FsError> {
+        const VIRTIOFS_READDIR_BATCH_BYTES: usize = 4096;
         let mut body = [0u8; 40];
         body[0..8].copy_from_slice(&fh.to_le_bytes());
         body[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
-        body[16..20].copy_from_slice(&4096u32.to_le_bytes());
+        body[16..20].copy_from_slice(&(VIRTIOFS_READDIR_BATCH_BYTES as u32).to_le_bytes());
         let resp = self.round_trip_fuse(FUSE_READDIR, nodeid, &body)?;
+        if resp.len() > VIRTIOFS_READDIR_BATCH_BYTES {
+            return Err(FsError::Io);
+        }
         if resp.is_empty() {
             return Ok(Vec::new());
         }
@@ -416,7 +420,7 @@ fn parse_virtiofs_dirent_batch(
     const FUSE_DIRENT_HDR: usize = 24;
     const MAX_NAME_LEN: usize = 255;
 
-    let mut entries = Vec::new();
+    let mut entries: Vec<CachedVirtioDirent> = Vec::new();
     let mut pos = 0usize;
     let mut cur_offset = start_offset;
     while pos < resp.len() {
@@ -449,9 +453,13 @@ fn parse_virtiofs_dirent_batch(
         let name_str = core::str::from_utf8(name_bytes).map_err(|_| FsError::Io)?;
         let name = try_dirent_name(name_str)?;
         // Linux FUSE readdir cookies are opaque and may decrease between entries;
-        // preserve any valid nonzero cookie verbatim and reject 0 or non-progressing replies.
+        // preserve any valid nonzero cookie verbatim and reject 0 or cyclic replies.
         let next_off = usize::try_from(next_off_u64).map_err(|_| FsError::Io)?;
-        if next_off == 0 || next_off == cur_offset {
+        if next_off == 0
+            || next_off == start_offset
+            || next_off == cur_offset
+            || entries.iter().any(|e| e.next_offset == next_off)
+        {
             return Err(FsError::Io);
         }
 
@@ -968,8 +976,20 @@ impl Inode for VirtioFsOpenDirInode {
             .fuse_fsync_with_opcode(FUSE_FSYNCDIR, self.node.nodeid, self.fh)
     }
 
+    fn on_dir_seek(&self) {
+        let mut cache = self.dir_cache.lock();
+        cache.entries.clear();
+        cache.cursor = 0;
+        cache.eof_offset = None;
+    }
+
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        if let Some(hit) = self.dir_cache.lock().lookup(offset) {
+        if offset == 0 {
+            let mut cache = self.dir_cache.lock();
+            cache.entries.clear();
+            cache.cursor = 0;
+            cache.eof_offset = None;
+        } else if let Some(hit) = self.dir_cache.lock().lookup(offset) {
             return hit;
         }
         let batch = self
@@ -980,7 +1000,7 @@ impl Inode for VirtioFsOpenDirInode {
             let mut cache = self.dir_cache.lock();
             cache.entries.clear();
             cache.cursor = 0;
-            cache.eof_offset = Some(offset);
+            cache.eof_offset = (offset != 0).then_some(offset);
             return Ok(None);
         }
         let first_next = batch[0].next_offset;

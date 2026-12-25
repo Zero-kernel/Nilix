@@ -665,6 +665,11 @@ pub trait Inode: Send + Sync {
         Err(FsError::NotDir)
     }
 
+    /// Notify an open directory inode that its descriptor offset was sought
+    /// (`lseek` / `rewinddir` / `seekdir`), allowing per-open directory read
+    /// caches (e.g. FUSE / VirtIO-FS) to discard stale cached entries.
+    fn on_dir_seek(&self) {}
+
     /// True if `readdir_dirent64_batch` is implemented for this inode so
     /// `vfs_readdir_callback` avoids zeroing a 4 KiB stack buffer on fallback FSs.
     fn supports_dirent64_batch(&self) -> bool {
@@ -3509,6 +3514,9 @@ impl FileHandle {
                 _ => unreachable!(),
             };
             *self.offset.lock() = new_offset;
+            if dir_seek {
+                self.inode.on_dir_seek();
+            }
             return Ok(new_offset);
         }
 
@@ -3534,6 +3542,10 @@ impl FileHandle {
         };
 
         *offset = new_offset;
+        drop(offset);
+        if dir_seek {
+            self.inode.on_dir_seek();
+        }
         Ok(new_offset)
     }
 
