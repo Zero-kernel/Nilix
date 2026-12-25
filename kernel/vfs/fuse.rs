@@ -28,7 +28,7 @@ use kernel_core::process::{current_host_fsuid_fsgid_mapped, current_pid, FileDes
 use kernel_core::syscall::{SyscallError, SyscallResult};
 use kernel_core::usercopy::copy_from_user_safe;
 use mm::fallible_map::FallibleOrderedMap;
-use mm::{AdmittedVec, HeapClass};
+use mm::{arc_charge_bytes, try_reserve_heap, AdmittedVec, HeapCharge, HeapClass};
 use spin::Mutex;
 
 use crate::topology::MutationContext;
@@ -1221,7 +1221,7 @@ impl FuseDirReadCache {
     ) -> Result<(), (FsError, AdmittedVec<u8>)> {
         if self.last_uncached_start == Some((start_offset, caller)) {
             if let Some(tortoise) = self.cycle_tortoise {
-                if start_offset == tortoise || next_offsets.contains(&tortoise) {
+                if next_offsets.contains(&tortoise) {
                     let old = self.reset_entries_preserve_cycle_error();
                     self.cycle_error = Some((start_offset, caller));
                     return Err((FsError::Io, old));
@@ -1320,6 +1320,7 @@ struct FuseOpenDirInode {
     inode: Arc<FuseInode>,
     open_state: Mutex<Option<FuseOpenFileState>>,
     dir_cache: Mutex<FuseDirReadCache>,
+    _heap_charge: HeapCharge,
 }
 
 impl FuseOpenDirInode {
@@ -1432,6 +1433,7 @@ impl FuseOpenDirInode {
                     will_cache,
                 ) {
                     Ok(()) => {
+                        cache.generation = cache.generation.wrapping_add(1);
                         let replacement = admitted_reply
                             .take()
                             .unwrap_or_else(|| AdmittedVec::new(HeapClass::Vfs));
@@ -1806,32 +1808,40 @@ impl Inode for FuseInode {
         let mut open_in = [0u8; 8];
         open_in[0..4].copy_from_slice(&wire_flags.to_le_bytes());
         if is_dir {
-            // Pre-allocate the directory wrapper BEFORE issuing `FUSE_OPENDIR`
-            // so OOM can never occur after the daemon has granted a live handle
-            // (avoiding any lossy post-OOM `FUSE_RELEASEDIR` enqueue path).
+            // Reserve VFS heap admission and pre-allocate the directory wrapper
+            // BEFORE issuing `FUSE_OPENDIR` so OOM can never occur after the
+            // daemon has granted a live handle (avoiding any lossy post-OOM
+            // `FUSE_RELEASEDIR` enqueue path).
+            let open_dir_bytes =
+                arc_charge_bytes::<FuseOpenDirInode>().map_err(|_| FsError::NoMem)?;
+            let open_dir_res =
+                try_reserve_heap(HeapClass::Vfs, open_dir_bytes).map_err(|_| FsError::NoMem)?;
+            let open_dir_charge = open_dir_res.commit().map_err(|_| FsError::NoMem)?;
             let open_dir = Arc::try_new(FuseOpenDirInode {
                 inode: self,
                 open_state: Mutex::new(None),
                 dir_cache: Mutex::new(FuseDirReadCache::new()),
+                _heap_charge: open_dir_charge,
             })
             .map_err(|_| FsError::NoMem)?;
 
-            let fh = match fs.call_daemon(FUSE_OPENDIR, open_dir.inode.nodeid, &open_in) {
+            let open_state = match fs.call_daemon(FUSE_OPENDIR, open_dir.inode.nodeid, &open_in) {
                 Ok(reply) if reply.len() >= 8 => {
-                    u64::from_le_bytes(reply[0..8].try_into().unwrap())
+                    let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                    Some(FuseOpenFileState::new(
+                        Arc::downgrade(&fs.channel),
+                        open_dir.inode.nodeid,
+                        fh,
+                        flags.0,
+                        true,
+                    ))
                 }
-                Ok(_) | Err(FsError::NotSupported) => 0,
+                Ok(_) => return Err(FsError::Io),
+                Err(FsError::NotSupported) => None,
                 Err(e) => return Err(e),
             };
 
-            let open_state = FuseOpenFileState::new(
-                Arc::downgrade(&fs.channel),
-                open_dir.inode.nodeid,
-                fh,
-                flags.0,
-                true,
-            );
-            *open_dir.open_state.lock() = Some(open_state);
+            *open_dir.open_state.lock() = open_state;
             let inode: Arc<dyn Inode> = open_dir;
             return Ok(prepared.finalize(inode, flags, false));
         }

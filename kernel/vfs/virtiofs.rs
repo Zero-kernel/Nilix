@@ -10,7 +10,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use mm::{AdmittedVec, HeapClass};
+use mm::{arc_charge_bytes, try_reserve_heap, AdmittedVec, HeapCharge, HeapClass};
 use spin::Mutex;
 
 use drivers::virtio_fs::{
@@ -589,7 +589,7 @@ impl VirtioFsDirReadCache {
     ) -> Result<(), (FsError, AdmittedVec<u8>)> {
         if self.last_uncached_start == Some((start_offset, caller)) {
             if let Some(tortoise) = self.cycle_tortoise {
-                if start_offset == tortoise || next_offsets.contains(&tortoise) {
+                if next_offsets.contains(&tortoise) {
                     let old = self.reset_entries_preserve_cycle_error();
                     self.cycle_error = Some((start_offset, caller));
                     return Err((FsError::Io, old));
@@ -873,8 +873,16 @@ pub struct VirtioFs {
     root: Arc<VirtioFsInode>,
 }
 
+fn alloc_virtiofs_arc_vfs<T>(build: impl FnOnce(HeapCharge) -> T) -> Result<Arc<T>, FsError> {
+    let bytes = arc_charge_bytes::<T>().map_err(|_| FsError::NoMem)?;
+    let res = try_reserve_heap(HeapClass::Vfs, bytes).map_err(|_| FsError::NoMem)?;
+    let charge = res.commit().map_err(|_| FsError::NoMem)?;
+    Arc::try_new(build(charge)).map_err(|_| FsError::NoMem)
+}
+
 struct VirtioFsInode {
     node: Arc<VirtioFsNodeState>,
+    _heap_charge: HeapCharge,
 }
 
 impl Inode for VirtioFsInode {
@@ -884,6 +892,18 @@ impl Inode for VirtioFsInode {
 
     fn fs_id(&self) -> u64 {
         self.node.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        self.node.file_mode().is_dir()
+    }
+
+    fn is_file(&self) -> bool {
+        self.node.file_mode().is_file()
+    }
+
+    fn is_symlink(&self) -> bool {
+        self.node.file_mode().is_symlink()
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -903,7 +923,8 @@ impl Inode for VirtioFsInode {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
-        open_virtiofs_node(&self.node, flags, prepared)
+        let node = Arc::clone(&self.node);
+        open_virtiofs_node(&node, Some(self), flags, prepared)
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
@@ -991,6 +1012,7 @@ impl Inode for VirtioFsInode {
 /// so reopened descriptions get an independent FUSE handle and accurate seekability.
 fn open_virtiofs_node(
     node: &Arc<VirtioFsNodeState>,
+    existing_persistent: Option<Arc<VirtioFsInode>>,
     flags: OpenFlags,
     prepared: PreparedFileHandle,
 ) -> Result<FileDescriptor, FsError> {
@@ -999,24 +1021,28 @@ fn open_virtiofs_node(
     // FUSE_SETATTR(FATTR_SIZE) only after all permission/lease checks pass.
     let wire_flags = flags.0 & !OpenFlags::O_TRUNC;
     if mode.is_dir() {
-        let persistent = Arc::try_new(VirtioFsInode {
+        let persistent = match existing_persistent {
+            Some(p) => p,
+            None => alloc_virtiofs_arc_vfs(|charge| VirtioFsInode {
+                node: Arc::clone(node),
+                _heap_charge: charge,
+            })?,
+        };
+        // Reserve VFS heap admission and pre-allocate the directory wrapper
+        // BEFORE issuing `FUSE_OPENDIR` so OOM cannot happen after the host
+        // has granted a live directory handle.
+        let opened = alloc_virtiofs_arc_vfs(|charge| VirtioFsOpenDirInode {
             node: Arc::clone(node),
-        })
-        .map_err(|_| FsError::NoMem)?;
+            persistent,
+            open_state: Mutex::new(None),
+            dir_cache: Mutex::new(VirtioFsDirReadCache::new()),
+            _heap_charge: charge,
+        })?;
         let (fh, resp_open_flags) =
             node.core
                 .fuse_open_with_opcode(FUSE_OPENDIR, node.nodeid, wire_flags)?;
+        *opened.open_state.lock() = Some((fh, wire_flags));
         let seekable = (resp_open_flags & FOPEN_NONSEEKABLE) == 0;
-        // On OOM, `Arc::try_new` drops `VirtioFsOpenDirInode`, whose `Drop`
-        // emits the single matching `FUSE_RELEASEDIR`.
-        let opened = Arc::try_new(VirtioFsOpenDirInode {
-            node: Arc::clone(node),
-            persistent,
-            fh,
-            open_flags: wire_flags,
-            dir_cache: Mutex::new(VirtioFsDirReadCache::new()),
-        })
-        .map_err(|_| FsError::NoMem)?;
         let inode: Arc<dyn Inode> = opened;
         return Ok(prepared.finalize(inode, flags, seekable));
     }
@@ -1064,6 +1090,18 @@ impl Inode for VirtioFsOpenInode {
         self.node.fs_id
     }
 
+    fn is_dir(&self) -> bool {
+        self.node.file_mode().is_dir()
+    }
+
+    fn is_file(&self) -> bool {
+        self.node.file_mode().is_file()
+    }
+
+    fn is_symlink(&self) -> bool {
+        self.node.file_mode().is_symlink()
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         self.node.stat_with_fh(Some(self.fh))
     }
@@ -1081,7 +1119,7 @@ impl Inode for VirtioFsOpenInode {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
-        open_virtiofs_node(&self.node, flags, prepared)
+        open_virtiofs_node(&self.node, None, flags, prepared)
     }
 
     fn flush_buffered(&self) -> Result<(), FsError> {
@@ -1116,23 +1154,33 @@ impl Inode for VirtioFsOpenInode {
 }
 
 /// Per-open VirtIO-FS directory handle holding a live FUSE directory `fh`
-/// (released on `Drop`) plus a 4 KiB decoded `FUSE_READDIR` batch cache.
+/// (released on `Drop`) plus a 4 KiB `HeapClass::Vfs`-admitted `FUSE_READDIR`
+/// batch cache.
 struct VirtioFsOpenDirInode {
     node: Arc<VirtioFsNodeState>,
     persistent: Arc<VirtioFsInode>,
-    fh: u64,
-    open_flags: u32,
+    open_state: Mutex<Option<(u64, u32)>>,
     dir_cache: Mutex<VirtioFsDirReadCache>,
+    _heap_charge: HeapCharge,
+}
+
+impl VirtioFsOpenDirInode {
+    #[inline]
+    fn fh(&self) -> u64 {
+        self.open_state.lock().map_or(0, |(fh, _)| fh)
+    }
 }
 
 impl Drop for VirtioFsOpenDirInode {
     fn drop(&mut self) {
-        self.node.core.fuse_release_with_opcode(
-            FUSE_RELEASEDIR,
-            self.node.nodeid,
-            self.fh,
-            self.open_flags,
-        );
+        if let Some((fh, open_flags)) = self.open_state.lock().take() {
+            self.node.core.fuse_release_with_opcode(
+                FUSE_RELEASEDIR,
+                self.node.nodeid,
+                fh,
+                open_flags,
+            );
+        }
     }
 }
 
@@ -1158,7 +1206,7 @@ impl Inode for VirtioFsOpenDirInode {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
-        self.node.stat_with_fh(Some(self.fh))
+        self.node.stat_with_fh(Some(self.fh()))
     }
 
     fn open(
@@ -1170,13 +1218,18 @@ impl Inode for VirtioFsOpenDirInode {
             let inode: Arc<dyn Inode> = Arc::clone(&self.persistent) as Arc<dyn Inode>;
             return Ok(prepared.finalize(inode, flags, false));
         }
-        open_virtiofs_node(&self.node, flags, prepared)
+        open_virtiofs_node(
+            &self.node,
+            Some(Arc::clone(&self.persistent)),
+            flags,
+            prepared,
+        )
     }
 
     fn flush_buffered(&self) -> Result<(), FsError> {
         self.node
             .core
-            .fuse_fsync_with_opcode(FUSE_FSYNCDIR, self.node.nodeid, self.fh)
+            .fuse_fsync_with_opcode(FUSE_FSYNCDIR, self.node.nodeid, self.fh())
     }
 
     fn persistent_inode(&self) -> Option<Arc<dyn Inode>> {
@@ -1207,10 +1260,10 @@ impl Inode for VirtioFsOpenDirInode {
         };
         drop(displaced);
 
-        let resp = self
-            .node
-            .core
-            .fuse_readdir_raw_as(self.node.nodeid, self.fh, offset, caller)?;
+        let resp =
+            self.node
+                .core
+                .fuse_readdir_raw_as(self.node.nodeid, self.fh(), offset, caller)?;
         let Some(validated) = (!resp.is_empty())
             .then(|| validate_virtiofs_dirent_batch(offset, &resp))
             .transpose()?
@@ -1275,6 +1328,7 @@ impl Inode for VirtioFsOpenDirInode {
                     will_cache,
                 ) {
                     Ok(()) => {
+                        cache.generation = cache.generation.wrapping_add(1);
                         let replacement = admitted_reply
                             .take()
                             .unwrap_or_else(|| AdmittedVec::new(HeapClass::Vfs));
@@ -1471,7 +1525,10 @@ impl VirtioFs {
         })
         .map_err(|_| FsError::NoMem)?;
 
-        let root = Arc::try_new(VirtioFsInode { node: root_node }).map_err(|_| FsError::NoMem)?;
+        let root = alloc_virtiofs_arc_vfs(|charge| VirtioFsInode {
+            node: root_node,
+            _heap_charge: charge,
+        })?;
 
         Arc::try_new(Self { fs_id, core, root }).map_err(|_| FsError::NoMem)
     }
@@ -1629,7 +1686,10 @@ impl FileSystem for VirtioFs {
         let attr_valid_nsec = u32::from_le_bytes(body[36..40].try_into().map_err(|_| FsError::Io)?);
         let attr = decode_fuse_attr_slice(&body[40..128], attr_valid, attr_valid_nsec)?;
         let node = self.get_or_insert_node(nodeid, attr)?;
-        let inode = Arc::try_new(VirtioFsInode { node }).map_err(|_| FsError::NoMem)?;
+        let inode = alloc_virtiofs_arc_vfs(|charge| VirtioFsInode {
+            node,
+            _heap_charge: charge,
+        })?;
         Ok(inode)
     }
 
