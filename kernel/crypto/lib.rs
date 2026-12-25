@@ -1319,7 +1319,10 @@ pub mod sha256 {
                 out: &mut [u8; 32],
                 scratch: &mut core::mem::MaybeUninit<ShaNiScratch>,
             ) -> bool {
-                if padded_blocks.is_empty() || padded_blocks.len() % 64 != 0 {
+                if SHA_NI_STATE.load(Ordering::Acquire) == 1
+                    || padded_blocks.is_empty()
+                    || padded_blocks.len() % 64 != 0
+                {
                     return false;
                 }
                 // SAFETY: Same invariants as `try_hmac_from_midstates_padded`.
@@ -1349,7 +1352,10 @@ pub mod sha256 {
                 padded_blocks: &[u8],
                 scratch: &mut core::mem::MaybeUninit<ShaNiScratch>,
             ) -> Option<[u8; 32]> {
-                if padded_blocks.is_empty() || padded_blocks.len() % 64 != 0 {
+                if SHA_NI_STATE.load(Ordering::Acquire) == 1
+                    || padded_blocks.is_empty()
+                    || padded_blocks.len() % 64 != 0
+                {
                     return None;
                 }
                 // SAFETY:
