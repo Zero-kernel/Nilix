@@ -4306,7 +4306,7 @@ impl drivers::virtio_vsock::VsockHostTransport for VirtioVsockPciTransport {
                 if newly_poisoned {
                     // Propagate malformed TX completions outside the lock so
                     // every sleeping host reader/writer wakes with ECONNRESET.
-                    kernel_core::syscall::vsock_sock::notify_host_transport_reset(None);
+                    kernel_core::syscall::vsock_sock::notify_host_transport_poisoned();
                 }
                 Err(())
             }
