@@ -4571,7 +4571,8 @@ impl drivers::virtio_vsock::VsockHostTransport for VirtioVsockPciTransport {
 /// IRQ-safe timer tick hint: schedules deferred process-context VirtIO-vsock RX
 /// draining without acquiring spinlocks or allocating inside interrupt context.
 pub fn signal_virtio_vsock_rx_irq_tick() {
-    let hw_active = VSOCK_HW_ACTIVE.load(Ordering::Acquire);
+    let hw_active = VSOCK_HW_ACTIVE.load(Ordering::Acquire)
+        || VSOCK_POISON_NOTIFY_PENDING.load(Ordering::Acquire);
     if !hw_active
         && !GPU_PENDING.load(Ordering::Acquire)
         && !FS_HW_ACTIVE.load(Ordering::Acquire)
@@ -4627,7 +4628,9 @@ pub fn poll_virtio_vsock_rx_deferred() {
     if !VSOCK_RX_POLL_PENDING.swap(false, Ordering::AcqRel) {
         return;
     }
-    if VSOCK_HW_ACTIVE.load(Ordering::Acquire) {
+    if VSOCK_HW_ACTIVE.load(Ordering::Acquire)
+        || VSOCK_POISON_NOTIFY_PENDING.load(Ordering::Acquire)
+    {
         drain_virtio_vsock_rx_process_context();
     }
     kernel_core::syscall::vsock_sock::expire_overdue_host_connects();

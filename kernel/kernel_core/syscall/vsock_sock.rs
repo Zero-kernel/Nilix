@@ -1140,6 +1140,7 @@ impl VsockEndpoint {
         {
             return Err(());
         }
+        let mut fresh_hdr = *hdr;
         {
             let st = self.state.lock();
             if st.closed
@@ -1150,8 +1151,15 @@ impl VsockEndpoint {
             {
                 return Err(());
             }
+            // Refresh advertised RX credit counters while holding `connect_tx_lock`
+            // so concurrent RX consumption never causes an older header to
+            // transmit a regressed `fwd_cnt` on the wire.
+            if let Some(conn) = st.conn.as_ref() {
+                fresh_hdr.buf_alloc = conn.rx_buf_alloc;
+                fresh_hdr.fwd_cnt = conn.rx_fwd_cnt;
+            }
         }
-        transport.try_send_packet(hdr, payload)
+        transport.try_send_packet(&fresh_hdr, payload)
     }
 
     fn send_control(
@@ -1392,14 +1400,19 @@ fn send_host_rst_reserved_hdr(
     // `VSOCK_PENDING_RSTS.lock()` before transmitting so a successful direct TX
     // never leaves a stale duplicate behind and a concurrent rejection cannot
     // interleave between deduplication and TX.
-    if pending.remove_queued_unsent_rst(rst) && reservation.is_none() {
+    let removed_dup = pending.remove_queued_unsent_rst(rst);
+    if removed_dup && reservation.is_none() {
         pending.reserved = pending.reserved.saturating_add(1);
         reservation = Some(PendingRstReservation {
             active: true,
             reset_epoch: epoch,
         });
     }
-    if transport.try_send_packet(rst, &[]) == Ok(true) {
+    // Keep FIFO fairness with already-queued RSTs and SHUTDOWN retries so
+    // failed inbound RESPONSE teardowns cannot starve earlier pending retries.
+    let defer_for_fairness =
+        pending.has_any_queued() || (!removed_dup && RETRY_CONTROLS.load(Ordering::Acquire));
+    if !defer_for_fairness && transport.try_send_packet(rst, &[]) == Ok(true) {
         if let Some(res) = reservation.take() {
             res.cancel_locked(&mut pending);
         }
@@ -1445,21 +1458,8 @@ pub fn reject_dropped_reset_request(hdr: &VirtioVsockHdr) {
     if raw_src_cid > u32::MAX as u64 || dst_cid != virtio_vsock::local_cid() {
         return;
     }
-    let src_cid = raw_src_cid as u32;
     let cur_gen = VSOCK_TRANSPORT_GEN.load(Ordering::Acquire);
-    let claimed = {
-        let conns = VSOCK_HOST_CONNS.lock();
-        conns.iter().any(|(lp, pc, pp, w)| {
-            *lp == dst_port
-                && *pc == src_cid
-                && *pp == src_port
-                && w.upgrade()
-                    .is_some_and(|e| e.transport_gen.load(Ordering::Acquire) == cur_gen)
-        })
-    };
-    if !claimed {
-        send_host_rst(dst_cid, raw_src_cid, dst_port, src_port, cur_gen);
-    }
+    send_host_rst(dst_cid, raw_src_cid, dst_port, src_port, cur_gen);
 }
 
 /// Deliver an incoming VirtIO-vsock host transport packet (`REQUEST`, `RESPONSE`,

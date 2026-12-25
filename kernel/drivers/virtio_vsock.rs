@@ -227,7 +227,10 @@ impl VsockConnection {
     pub fn update_peer_credit(&mut self, hdr: &VirtioVsockHdr) {
         if hdr.fwd_cnt.wrapping_sub(self.peer_fwd_cnt) <= (u32::MAX / 2) {
             self.peer_fwd_cnt = hdr.fwd_cnt;
-            self.peer_buf_alloc = hdr.buf_alloc;
+            // Clamp peer window to `u32::MAX / 2` so legitimate in-flight
+            // credit replenishments never reach or exceed the half-range
+            // wraparound threshold.
+            self.peer_buf_alloc = hdr.buf_alloc.min(u32::MAX / 2);
         }
     }
 
@@ -262,7 +265,7 @@ impl VsockConnection {
                 if self.state != VsockConnState::Connecting {
                     return Err(VsockRxError::InvalidState);
                 }
-                self.peer_buf_alloc = hdr.buf_alloc;
+                self.peer_buf_alloc = hdr.buf_alloc.min(u32::MAX / 2);
                 self.peer_fwd_cnt = hdr.fwd_cnt;
                 self.state = VsockConnState::Connected;
                 Ok(())
