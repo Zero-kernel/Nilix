@@ -665,6 +665,22 @@ pub trait Inode: Send + Sync {
         Err(FsError::NotDir)
     }
 
+    /// Optional single-pass O(N) lookup of a direct child entry's name by inode
+    /// number for in-memory filesystems (avoids repeated `readdir(offset)` scans
+    /// under the global topology lock). Returns `None` to fall back to `readdir`.
+    fn find_child_name_by_ino(
+        &self,
+        _target_ino: u64,
+    ) -> Option<Result<Option<alloc::string::String>, FsError>> {
+        None
+    }
+
+    /// Optional allocation-free single-pass O(N) membership check for a direct
+    /// child inode number. Returns `None` to fall back to `readdir`.
+    fn contains_child_ino(&self, _target_ino: u64) -> Option<bool> {
+        None
+    }
+
     /// True if `readdir_dirent64_batch` is implemented for this inode so
     /// `vfs_readdir_callback` avoids zeroing a 4 KiB stack buffer on fallback FSs.
     fn supports_dirent64_batch(&self) -> bool {

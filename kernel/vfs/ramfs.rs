@@ -3863,6 +3863,9 @@ impl RamFsInode {
                         continue;
                     }
 
+                    if next_cookie.load(Ordering::Relaxed) == u32::MAX {
+                        return Err(FsError::NoSpace);
+                    }
                     let transfer = DirectoryOwnerTransfer::prepare(self, &state, owner)?;
                     transfer.commit(self, &mut state);
                     commit_directory_insert(
@@ -4558,9 +4561,9 @@ impl Inode for RamFsInode {
                 // so deleting earlier entries never shifts or skips later entries.
                 let min_cookie = offset as u64;
                 let entry = if cookies_sorted_with_names.load(Ordering::Relaxed) {
-                    entries
-                        .iter()
-                        .find(|(_, e)| (e.cookie as u64) >= min_cookie)
+                    let slice = entries.as_slice();
+                    let idx = slice.partition_point(|(_, e)| (e.cookie as u64) < min_cookie);
+                    slice.get(idx).map(|(k, v)| (k, v))
                 } else {
                     entries
                         .iter()
@@ -4603,6 +4606,33 @@ impl Inode for RamFsInode {
             | NodeKind::Socket { .. }
             | NodeKind::CharDevice { .. } => Err(FsError::NotDir),
         }
+    }
+
+    fn find_child_name_by_ino(&self, target_ino: u64) -> Option<Result<Option<String>, FsError>> {
+        let NodeKind::Dir { state, .. } = &self.kind else {
+            return Some(Err(FsError::NotDir));
+        };
+        let guard = state.read();
+        for (name, dir_entry) in guard.entries.as_slice() {
+            if dir_entry.child.target().ino == target_ino {
+                return Some(crate::types::try_dirent_name(name).map(Some));
+            }
+        }
+        Some(Ok(None))
+    }
+
+    fn contains_child_ino(&self, target_ino: u64) -> Option<bool> {
+        let NodeKind::Dir { state, .. } = &self.kind else {
+            return Some(false);
+        };
+        let guard = state.read();
+        Some(
+            guard
+                .entries
+                .as_slice()
+                .iter()
+                .any(|(_, dir_entry)| dir_entry.child.target().ino == target_ino),
+        )
     }
 
     fn supports_dirent64_batch(&self) -> bool {
@@ -4716,10 +4746,9 @@ impl Inode for RamFsInode {
         };
         if cookies_sorted_with_names.load(Ordering::Relaxed) {
             let min_cookie = offset as u64;
-            for (name, dir_entry) in state.entries.iter() {
-                if (dir_entry.cookie as u64) < min_cookie {
-                    continue;
-                }
+            let slice = state.entries.as_slice();
+            let start_idx = slice.partition_point(|(_, e)| (e.cookie as u64) < min_cookie);
+            for (name, dir_entry) in &slice[start_idx..] {
                 let next = match (dir_entry.cookie as u64)
                     .checked_add(1)
                     .and_then(|v| usize::try_from(v).ok())
@@ -4890,10 +4919,9 @@ impl Inode for RamFsInode {
         };
         if cookies_sorted_with_names.load(Ordering::Relaxed) {
             let min_cookie = offset as u64;
-            for (name, dir_entry) in state.entries.iter() {
-                if (dir_entry.cookie as u64) < min_cookie {
-                    continue;
-                }
+            let slice = state.entries.as_slice();
+            let start_idx = slice.partition_point(|(_, e)| (e.cookie as u64) < min_cookie);
+            for (name, dir_entry) in &slice[start_idx..] {
                 let next = match (dir_entry.cookie as u64)
                     .checked_add(1)
                     .and_then(|v| usize::try_from(v).ok())
@@ -6964,6 +6992,9 @@ impl FileSystem for RamFs {
                 old_parent.dir_cookie_meta().ok_or(FsError::NotDir)?;
             let mut state = old_entries.write();
             if is_move {
+                if dir_next_cookie.load(Ordering::Relaxed) == u32::MAX {
+                    return Err(FsError::NoSpace);
+                }
                 let transfer = DirectoryOwnerTransfer::prepare(new_parent, &state, new_owner)?;
                 transfer.commit(new_parent, &mut state);
             }
@@ -7003,6 +7034,9 @@ impl FileSystem for RamFs {
                 let old = old_entries.write();
                 (old, new)
             };
+            if is_move && new_next_cookie.load(Ordering::Relaxed) == u32::MAX {
+                return Err(FsError::NoSpace);
+            }
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut new_state));
             let source =
                 commit_directory_remove(old_cookies_sorted, &mut old_state, old_name, old_compact);
@@ -7266,6 +7300,9 @@ impl FileSystem for RamFs {
             let (dir_next_cookie, dir_cookies_sorted) =
                 old_parent.dir_cookie_meta().ok_or(FsError::NotDir)?;
             let mut state = old_entries.write();
+            if is_move && dir_next_cookie.load(Ordering::Relaxed) == u32::MAX {
+                return Err(FsError::NoSpace);
+            }
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut state));
             let source = core::mem::replace(
                 &mut state
@@ -7308,6 +7345,9 @@ impl FileSystem for RamFs {
                 let old = old_entries.write();
                 (old, new)
             };
+            if is_move && new_next_cookie.load(Ordering::Relaxed) == u32::MAX {
+                return Err(FsError::NoSpace);
+            }
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut new_state));
             let source = core::mem::replace(
                 &mut old_state
