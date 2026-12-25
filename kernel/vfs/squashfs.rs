@@ -1156,36 +1156,44 @@ impl SquashFs {
         let shared = Arc::try_new(decoded).map_err(|_| FsError::NoMem)?;
 
         // Insert shared reference into the bounded LRU cache, dropping any
-        // replaced slot strictly outside `self.meta_cache`.
+        // replaced slot strictly outside `self.meta_cache`. Deduplicate by
+        // `disk_off` across all slots BEFORE picking an empty slot so holes
+        // created by `pop_lru()` cannot retain duplicate decoded blocks.
         let replaced = {
             let mut cache = self.meta_cache.lock();
             cache.clock = cache.clock.wrapping_add(1);
             let now = cache.clock;
-            let mut victim = 0usize;
-            let mut oldest = u64::MAX;
-            for (i, slot) in cache.slots.iter().enumerate() {
-                match slot {
-                    None => {
-                        victim = i;
-                        break;
+            if let Some(existing) = cache
+                .slots
+                .iter_mut()
+                .flatten()
+                .find(|s| s.disk_off == disk_off)
+            {
+                existing.stamp = now;
+                None
+            } else {
+                let mut victim = 0usize;
+                let mut oldest = u64::MAX;
+                for (i, slot) in cache.slots.iter().enumerate() {
+                    match slot {
+                        None => {
+                            victim = i;
+                            break;
+                        }
+                        Some(s) if s.stamp < oldest => {
+                            oldest = s.stamp;
+                            victim = i;
+                        }
+                        _ => {}
                     }
-                    Some(s) if s.disk_off == disk_off => {
-                        victim = i;
-                        break;
-                    }
-                    Some(s) if s.stamp < oldest => {
-                        oldest = s.stamp;
-                        victim = i;
-                    }
-                    _ => {}
                 }
+                cache.slots[victim].replace(MetaCacheSlot {
+                    disk_off,
+                    next_disk_off,
+                    data: Arc::clone(&shared),
+                    stamp: now,
+                })
             }
-            cache.slots[victim].replace(MetaCacheSlot {
-                disk_off,
-                next_disk_off,
-                data: Arc::clone(&shared),
-                stamp: now,
-            })
         };
         drop(replaced);
 
