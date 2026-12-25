@@ -12362,8 +12362,10 @@ impl PerfEventState {
 
     #[inline]
     fn with_cfg_seq_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        // lint-fetch-add: allow (wrapping seqlock sequence counter)
         self.sample_cfg_seq.fetch_add(1, Ordering::AcqRel);
         let res = f();
+        // lint-fetch-add: allow (wrapping seqlock sequence counter)
         self.sample_cfg_seq.fetch_add(1, Ordering::AcqRel);
         res
     }
