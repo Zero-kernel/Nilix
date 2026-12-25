@@ -65,6 +65,12 @@ pub const DEFAULT_CPU_LOCKUP_TIMEOUT_MS: u64 = 10_000;
 /// so a mass hang cannot flood the dmesg ring in one timer IRQ.
 const MAX_HANG_LOGS_PER_POLL: usize = 8;
 
+/// Packing constants for `WatchdogSlot::pending_hb_packed`:
+/// `(encoded_ts << 10) | (cpu & 0x3FF)` where `encoded_ts = now_ms + 1` (0 = none).
+const PENDING_HB_CPU_SHIFT: u32 = 10;
+const PENDING_HB_CPU_MASK: u64 = (1u64 << PENDING_HB_CPU_SHIFT) - 1;
+const PENDING_HB_TS_MAX: u64 = (u64::MAX >> PENDING_HB_CPU_SHIFT) - 1;
+
 /// Bit 63 of `CpuWatchdogSlot::state`: set atomically via CAS when the CPU is
 /// currently in the tripped (lockup-reported) state, cleared atomically by the
 /// target CPU's next `cpu_heartbeat` or `cpu_enter_idle` store.
@@ -192,6 +198,9 @@ struct WatchdogSlotInner {
     scoped_wait_depth: u32,
     /// Original `since_ms + 1` of the outermost active scoped wait.
     scoped_since_ms: u64,
+    /// Original `uninterruptible_until_ms` of the outermost active scoped wait
+    /// so exiting a nested bounded scope restores the outer wait's deadline.
+    outer_until_ms: u64,
     /// CPU where last heartbeat or state transition occurred.
     last_cpu: u32,
     /// Whether slot is actively monitoring a task.
@@ -211,6 +220,7 @@ impl WatchdogSlotInner {
             unint_epoch: 0,
             scoped_wait_depth: 0,
             scoped_since_ms: 0,
+            outer_until_ms: 0,
             last_cpu: 0,
             active: false,
         }
@@ -239,13 +249,13 @@ struct WatchdogSlot {
     unint_epoch: AtomicU64,
     /// Highest `unint_epoch` cleared via lock-free fallback while `inner` was contended.
     cleared_epoch: AtomicU64,
-    /// Lock-free pending heartbeat timestamp (`ts + 1`, 0 = none) recorded when
-    /// `heartbeat`/`try_heartbeat` hit `inner.try_lock()` contention.
-    pending_hb_ms: AtomicU64,
-    /// Lock-free pending heartbeat CPU paired with `pending_hb_gen`.
-    pending_hb_cpu: core::sync::atomic::AtomicU32,
-    /// Generation owning `pending_hb_ms`/`pending_hb_cpu` (0 = none).
-    pending_hb_gen: AtomicU64,
+    /// Single-atomic packed lock-free heartbeat `( (now_ms + 1) << 10 ) | (cpu & 0x3FF)`
+    /// updated monotonically via `fetch_max` when `try_heartbeat` hits `inner`
+    /// contention. Never cleared during reconciliation (only reset on slot
+    /// lifecycle transitions), so a concurrent newer heartbeat is never lost and
+    /// strict `ts > inner.last_seen_ms` prevents a stalled stale heartbeat from
+    /// overwriting a newly registered task's metadata across slot reuse.
+    pending_hb_packed: AtomicU64,
     /// Strict leaf lock guarding all fields of this slot.
     inner: Mutex<WatchdogSlotInner>,
 }
@@ -262,9 +272,7 @@ impl WatchdogSlot {
             active_gen: AtomicU64::new(0),
             unint_epoch: AtomicU64::new(0),
             cleared_epoch: AtomicU64::new(0),
-            pending_hb_ms: AtomicU64::new(0),
-            pending_hb_cpu: core::sync::atomic::AtomicU32::new(0),
-            pending_hb_gen: AtomicU64::new(0),
+            pending_hb_packed: AtomicU64::new(0),
             inner: Mutex::new(WatchdogSlotInner::new()),
         }
     }
@@ -283,36 +291,27 @@ impl WatchdogSlot {
         inner.tripped_gen = 0;
         inner.scoped_wait_depth = 0;
         inner.scoped_since_ms = 0;
+        inner.outer_until_ms = 0;
         // Note: `inner.generation` and `inner.unint_epoch` monotonically increase.
-        self.pending_hb_gen.store(0, Ordering::Release);
-        self.pending_hb_ms.store(0, Ordering::Release);
+        self.pending_hb_packed.store(0, Ordering::Release);
         self.unint_active.store(false, Ordering::Release);
         self.active_gen.store(0, Ordering::Release);
         self.active_hint.store(false, Ordering::Release);
     }
 
-    /// Apply any lock-free `cleared_epoch` or `pending_hb_*` fallback recorded
-    /// while `inner` was contended. Returns `true` if a non-scoped tripped wait
-    /// recovered.
+    /// Apply any lock-free `cleared_epoch` or `pending_hb_packed` fallback
+    /// recorded while `inner` was contended. Returns `true` if a non-scoped
+    /// tripped wait recovered.
     #[inline]
     fn reconcile_lockfree_clear(&self, inner: &mut WatchdogSlotInner) -> bool {
-        if self.pending_hb_gen.load(Ordering::Acquire) == inner.generation && inner.generation != 0
-        {
-            let encoded_ms = self.pending_hb_ms.load(Ordering::Acquire);
-            let cpu = self.pending_hb_cpu.load(Ordering::Acquire);
-            if encoded_ms != 0 {
-                let ts = encoded_ms - 1;
-                if ts >= inner.last_seen_ms {
-                    inner.last_seen_ms = ts;
-                    inner.last_cpu = cpu;
-                }
+        let packed = self.pending_hb_packed.load(Ordering::Acquire);
+        if packed != 0 {
+            let ts = (packed >> PENDING_HB_CPU_SHIFT) - 1;
+            let cpu = (packed & PENDING_HB_CPU_MASK) as u32;
+            if ts > inner.last_seen_ms {
+                inner.last_seen_ms = ts;
+                inner.last_cpu = cpu;
             }
-            let _ = self.pending_hb_gen.compare_exchange(
-                inner.generation,
-                0,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            );
         }
         if inner.uninterruptible_since_ms != 0
             && self.cleared_epoch.load(Ordering::Acquire) >= inner.unint_epoch
@@ -333,7 +332,7 @@ impl WatchdogSlot {
 
     /// Lock-free fallback used by non-blocking callers when `inner.try_lock()`
     /// is contended: publishes `cleared_epoch >= unint_epoch` for `handle.generation`,
-    /// and optionally records fresh `last_seen_ms`/`last_cpu` for snapshot fidelity.
+    /// and optionally records fresh `(now_ms, cpu)` monotonically in one atomic.
     #[inline]
     fn clear_uninterruptible_lockfree(
         &self,
@@ -351,11 +350,11 @@ impl WatchdogSlot {
             self.cleared_epoch.fetch_max(ep, Ordering::AcqRel);
         }
         if let Some((now_ms, cpu)) = heartbeat_meta {
-            let encoded = now_ms.saturating_add(1);
-            self.pending_hb_ms.fetch_max(encoded, Ordering::AcqRel);
-            self.pending_hb_cpu.store(cpu, Ordering::Release);
+            let encoded_ts = now_ms.min(PENDING_HB_TS_MAX).saturating_add(1);
+            let packed =
+                (encoded_ts << PENDING_HB_CPU_SHIFT) | (u64::from(cpu) & PENDING_HB_CPU_MASK);
             if self.active_gen.load(Ordering::Acquire) == expected_gen {
-                self.pending_hb_gen.store(expected_gen, Ordering::Release);
+                self.pending_hb_packed.fetch_max(packed, Ordering::AcqRel);
             }
         }
         Ok(())
@@ -550,10 +549,10 @@ pub fn register_watchdog(
                 inner.tripped_gen = 0;
                 inner.scoped_wait_depth = 0;
                 inner.scoped_since_ms = 0;
+                inner.outer_until_ms = 0;
                 inner.generation = gen;
                 inner.active = true;
-                slot.pending_hb_gen.store(0, Ordering::Release);
-                slot.pending_hb_ms.store(0, Ordering::Release);
+                slot.pending_hb_packed.store(0, Ordering::Release);
                 slot.unint_active.store(false, Ordering::Release);
                 slot.active_gen.store(gen, Ordering::Release);
                 slot.active_hint.store(true, Ordering::Release);
@@ -610,8 +609,8 @@ pub fn unregister_watchdog(handle: &WatchdogHandle) -> Result<(), WatchdogError>
         inner.tripped_gen = 0;
         inner.scoped_wait_depth = 0;
         inner.scoped_since_ms = 0;
-        slot.pending_hb_gen.store(0, Ordering::Release);
-        slot.pending_hb_ms.store(0, Ordering::Release);
+        inner.outer_until_ms = 0;
+        slot.pending_hb_packed.store(0, Ordering::Release);
         slot.unint_active.store(false, Ordering::Release);
         slot.active_gen.store(0, Ordering::Release);
         slot.active_hint.store(false, Ordering::Release);
@@ -730,12 +729,14 @@ fn enter_uninterruptible_wait_inner(
             return Err(WatchdogError::StaleHandle);
         }
         let rec = slot.reconcile_lockfree_clear(&mut inner);
+        let encoded_until = until_ms.map_or(0, |u| u.saturating_add(1));
         if inner.scoped_wait_depth == 0 {
             inner.scoped_since_ms = if inner.uninterruptible_since_ms != 0 {
                 inner.uninterruptible_since_ms
             } else {
                 since_ms.saturating_add(1)
             };
+            inner.outer_until_ms = encoded_until;
         }
         inner.scoped_wait_depth = inner.scoped_wait_depth.saturating_add(1);
         if inner.uninterruptible_since_ms == 0 {
@@ -745,7 +746,7 @@ fn enter_uninterruptible_wait_inner(
             inner.uninterruptible_since_ms = inner.scoped_since_ms;
             slot.unint_active.store(true, Ordering::Release);
         }
-        inner.uninterruptible_until_ms = until_ms.map_or(0, |u| u.saturating_add(1));
+        inner.uninterruptible_until_ms = encoded_until;
         inner.last_cpu = cpu_local::current_cpu_id() as u32;
         rec
     };
@@ -840,11 +841,15 @@ pub fn exit_uninterruptible_wait(
             inner.scoped_since_ms = 0;
             inner.uninterruptible_since_ms = 0;
             inner.uninterruptible_until_ms = 0;
+            inner.outer_until_ms = 0;
             slot.unint_active.store(false, Ordering::Release);
             if inner.tripped_gen == handle.generation {
                 inner.tripped_gen = 0;
                 rec = true;
             }
+        } else if inner.scoped_wait_depth == 1 {
+            // Restore the outer scope's deadline when an inner bounded scope exits.
+            inner.uninterruptible_until_ms = inner.outer_until_ms;
         }
         rec
     };

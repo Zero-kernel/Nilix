@@ -196,10 +196,17 @@ fn try_heartbeat_and_try_pause_never_block_and_reconcile_under_contention() {
     );
     exit_uninterruptible_wait(&h, 15_100).expect("bounded exit");
 
-    // Entering a fresh unbounded uninterruptible wait afterwards gets a strictly
-    // higher epoch and MUST still trip normally if it hangs.
-    mark_uninterruptible(&h, 16_000).expect("second wait");
-    assert_eq!(poll_watchdogs(19_000), 1);
+    // Nested bounded inner scope inside an unbounded outer scope must restore
+    // the outer unbounded deadline upon inner exit so the outer wait still trips.
+    enter_uninterruptible_wait(&h, 16_000).expect("outer unbounded enter");
+    enter_uninterruptible_wait_bounded(&h, 16_000, 16_002).expect("inner bounded enter");
+    exit_uninterruptible_wait(&h, 16_005).expect("inner bounded exit");
+    assert_eq!(
+        poll_watchdogs(19_000),
+        1,
+        "exiting nested bounded scope must restore outer unbounded wait monitoring"
+    );
+    exit_uninterruptible_wait(&h, 19_100).expect("outer exit");
 
     unregister_watchdog(&h).expect("unregister");
     reset_watchdog_state_for_test();
