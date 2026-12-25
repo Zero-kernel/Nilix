@@ -7221,3 +7221,7 @@ mod tests {
         assert!(NETLINK_TABLE.read().uid_counts.get(&u32::MAX).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/netlink_uid_quota.rs"]
+mod uid_quota_regression_tests;

@@ -156,7 +156,7 @@ pub(super) fn sys_netlink_socket(type_: i32, protocol: i32) -> SyscallResult {
         lsm::hook_net_socket(&task_ctx, &net_ctx).map_err(lsm_error_to_syscall)?;
         let (caps, audit_read) =
             NetlinkCallerCaps::from_opener(proto, &net_ns, &user_ns, &creds, has_cap_admin);
-        let host_uid = user_ns.map_uid_from_ns(creds.euid);
+        let (host_uid, _) = creds.host_effective_ids(&user_ns);
         (caps, audit_read, host_uid)
     };
 
