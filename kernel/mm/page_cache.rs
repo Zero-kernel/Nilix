@@ -198,6 +198,11 @@ pub struct PageCacheEntry {
     /// empty child cgroup is deleted.
     owner_cgroup_id: AtomicU64,
 
+    /// Whether this page's current `owner_cgroup_id` is accounted in
+    /// `OwnerLruTracker`'s exact counters (`true`) or fell into
+    /// `overflow_untracked_pages` under OOM (`false`).
+    owner_lru_tracked: AtomicBool,
+
     /// Exact amount paired with `uncharge_cgroup` in `Drop`.
     cgroup_charge_bytes: u64,
 
@@ -236,6 +241,7 @@ impl PageCacheEntry {
             lru_index: AtomicU64::new(u64::MAX),
             lru_state: AtomicU8::new(LRU_STATE_NONE),
             owner_cgroup_id: AtomicU64::new(owner_cgroup_id),
+            owner_lru_tracked: AtomicBool::new(true),
             cgroup_charge_bytes,
             uncharge_cgroup,
             detached: false,
@@ -263,6 +269,7 @@ impl PageCacheEntry {
             lru_index: AtomicU64::new(u64::MAX),
             lru_state: AtomicU8::new(LRU_STATE_NONE),
             owner_cgroup_id: AtomicU64::new(owner_cgroup_id),
+            owner_lru_tracked: AtomicBool::new(true),
             cgroup_charge_bytes,
             uncharge_cgroup,
             detached: true,
@@ -2513,7 +2520,16 @@ struct OwnerLruTracker {
     inline: [OwnerLruSlot; OWNER_LRU_INLINE_SLOTS],
     overflow: Mutex<OwnerLruOverflowState>,
     overflow_resident_total: AtomicUsize,
-    overflow_incomplete: AtomicBool,
+    /// Number of currently resident overflow-owned pages whose overflow entry
+    /// could not be allocated under OOM. While `> 0`, overflow queries and
+    /// reclaim fail open; once all untracked pages leave the cache (`== 0`),
+    /// exact O(1) short-circuiting and bounded cursor scans automatically resume.
+    overflow_untracked_pages: AtomicUsize,
+    /// Active reparent count + completion epoch so multi-cgroup short-circuits
+    /// (`shrink_cgroups`) can never observe a transient all-zero snapshot across
+    /// a concurrent `[destination, source]` reparent.
+    reparent_active: AtomicUsize,
+    reparent_epoch: AtomicU64,
 }
 
 impl OwnerLruTracker {
@@ -2522,17 +2538,43 @@ impl OwnerLruTracker {
             inline: [const { OwnerLruSlot::new() }; OWNER_LRU_INLINE_SLOTS],
             overflow: Mutex::new(OwnerLruOverflowState::new()),
             overflow_resident_total: AtomicUsize::new(0),
-            overflow_incomplete: AtomicBool::new(false),
+            overflow_untracked_pages: AtomicUsize::new(0),
+            reparent_active: AtomicUsize::new(0),
+            reparent_epoch: AtomicU64::new(0),
         }
     }
 
     #[inline]
-    fn on_insert(&self, owner: u64) {
+    fn begin_reparent(&self) {
+        // lint-fetch-add: allow (active reparent nesting count)
+        self.reparent_active.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn end_reparent(&self) {
+        // Bump epoch BEFORE clearing `reparent_active` so observers checking
+        // `(active0 == 0 && active1 == 0 && epoch0 == epoch1)` can never miss
+        // a reparent that overlapped their scan.
+        // lint-fetch-add: allow (monotonic reparent completion epoch)
+        self.reparent_epoch.fetch_add(1, Ordering::AcqRel);
+        self.reparent_active.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn is_overflow_incomplete(&self) -> bool {
+        self.overflow_untracked_pages.load(Ordering::Acquire) > 0
+    }
+
+    /// Record one resident page for `owner`. Returns `true` if accounted in the
+    /// exact per-owner tracker, or `false` if an overflow allocation failed
+    /// under OOM and the page was accounted in `overflow_untracked_pages`.
+    #[inline]
+    fn on_insert(&self, owner: u64) -> bool {
         if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
             self.inline[owner as usize]
                 .resident_pages
                 .fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (bounded by page-cache resident pages)
-            return;
+            return true;
         }
         loop {
             let needed_cap = {
@@ -2543,7 +2585,7 @@ impl OwnerLruTracker {
                             state.entries[idx].1.resident_pages.saturating_add(1);
                         // lint-fetch-add: allow (bounded by page-cache resident pages)
                         self.overflow_resident_total.fetch_add(1, Ordering::AcqRel);
-                        return;
+                        return true;
                     }
                     Err(idx) => {
                         if state.entries.len() < state.entries.capacity() {
@@ -2555,7 +2597,7 @@ impl OwnerLruTracker {
                             state.entries.insert(idx, (owner, fresh));
                             // lint-fetch-add: allow (bounded by page-cache resident pages)
                             self.overflow_resident_total.fetch_add(1, Ordering::AcqRel);
-                            return;
+                            return true;
                         }
                         state.entries.len().saturating_mul(2).max(8)
                     }
@@ -2566,8 +2608,9 @@ impl OwnerLruTracker {
             // recursively acquire `self.overflow.lock()` on the same CPU.
             let mut grown: Vec<(u64, OwnerLruOverflowEntry)> = Vec::new();
             if grown.try_reserve_exact(needed_cap).is_err() {
-                self.overflow_incomplete.store(true, Ordering::Release);
-                return;
+                // lint-fetch-add: allow (bounded by page-cache resident pages)
+                self.overflow_untracked_pages.fetch_add(1, Ordering::AcqRel);
+                return false;
             }
             let to_drop = {
                 let mut state = self.overflow.lock();
@@ -2585,7 +2628,7 @@ impl OwnerLruTracker {
     }
 
     #[inline]
-    fn on_remove(&self, owner: u64) {
+    fn on_remove(&self, owner: u64, tracked: bool) {
         if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
             let slot = &self.inline[owner as usize];
             let prev = slot
@@ -2599,6 +2642,14 @@ impl OwnerLruTracker {
                 guard.cursors = OwnerLruCursors::reset();
                 guard.cursor_gen = guard.cursor_gen.wrapping_add(1);
             }
+            return;
+        }
+        if !tracked {
+            let _ = self.overflow_untracked_pages.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |c| Some(c.saturating_sub(1)),
+            );
             return;
         }
         let empty_vec = {
@@ -2632,18 +2683,17 @@ impl OwnerLruTracker {
     }
 
     /// Return `true` when `owner` has reliable per-owner tracking (all inline
-    /// owners, or overflow owners while `overflow_incomplete == false`). When
+    /// owners, or overflow owners while `overflow_untracked_pages == 0`). When
     /// `false`, overflow reclaim fails open to an unbounded scan so OOM can
     /// never starve untracked overflow owners or lose cursor progress.
     #[inline]
     fn has_exact_tracking(&self, owner: u64) -> bool {
-        (owner as usize) < OWNER_LRU_INLINE_SLOTS
-            || !self.overflow_incomplete.load(Ordering::Acquire)
+        (owner as usize) < OWNER_LRU_INLINE_SLOTS || !self.is_overflow_incomplete()
     }
 
-    /// Return `Some(count)` when exact, or `None` if an overflow owner entry
-    /// ever failed to allocate under OOM (fail-open so reclaim still runs and
-    /// never reports a partial count as exact).
+    /// Return `Some(count)` when exact, or `None` while any overflow owner
+    /// entry failed to allocate under OOM and remains resident (fail-open so
+    /// reclaim still runs and never reports a partial count as exact).
     #[inline]
     fn resident_pages(&self, owner: u64) -> Option<usize> {
         if (owner as usize) < OWNER_LRU_INLINE_SLOTS {
@@ -2653,7 +2703,7 @@ impl OwnerLruTracker {
                     .load(Ordering::Acquire),
             );
         }
-        if self.overflow_incomplete.load(Ordering::Acquire) {
+        if self.is_overflow_incomplete() {
             return None;
         }
         if self.overflow_resident_total.load(Ordering::Acquire) == 0 {
@@ -2667,6 +2717,24 @@ impl OwnerLruTracker {
                 .map(|idx| state.entries[idx].1.resident_pages)
                 .unwrap_or(0),
         )
+    }
+
+    /// Return `true` only when every cgroup in `cgroup_ids` is provably at
+    /// zero resident pages with no overlapping reparent transition.
+    #[inline]
+    fn all_zero_without_reparent(&self, cgroup_ids: &[u64]) -> bool {
+        let epoch0 = self.reparent_epoch.load(Ordering::Acquire);
+        if self.reparent_active.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let all_zero = cgroup_ids
+            .iter()
+            .all(|&id| self.resident_pages(id) == Some(0));
+        if !all_zero {
+            return false;
+        }
+        self.reparent_active.load(Ordering::Acquire) == 0
+            && self.reparent_epoch.load(Ordering::Acquire) == epoch0
     }
 
     #[inline]
@@ -2720,6 +2788,9 @@ pub struct GlobalPageCache {
     lru: Mutex<LruList>,
     /// Per-owner resident counts and persistent LRU scan cursors (`#455 mm-alloc-cache-6`).
     owner_lru: OwnerLruTracker,
+    /// Serializes concurrent `reparent_cgroup` index passes so `(owner_cgroup_id, owner_lru_tracked)`
+    /// transitions never race between two reparent threads. Never acquired by insert/evict/reclaim.
+    reparent_lock: Mutex<()>,
     /// Workingset shadow table tracking recently evicted file pages for refault
     /// activation. Strictly a leaf lock ordered AFTER index buckets and `lru`
     /// so batched eviction can publish shadows while still serialized by the
@@ -2944,6 +3015,7 @@ impl GlobalPageCache {
             detached: DetachedPageIndex::new(),
             lru: Mutex::new(LruList::new(max_pages as usize)),
             owner_lru: OwnerLruTracker::new(),
+            reparent_lock: Mutex::new(()),
             workingset: Mutex::new(WorkingsetShadows::new()),
             nr_pages: AtomicU64::new(0),
             nr_active: AtomicUsize::new(0),
@@ -3014,18 +3086,22 @@ impl GlobalPageCache {
                     let mut batch_len = 0usize;
                     let mut last_key: Option<(InodeId, PageIndex)> = None;
                     {
+                        let _reparent_guard = self.reparent_lock.lock();
                         let guard = bucket.map.read();
                         if guard.is_empty() {
                             break;
                         }
+                        self.owner_lru.begin_reparent();
                         for (&key, page) in guard.range(lo..=(u64::MAX, u64::MAX)) {
                             last_key = Some(key);
                             if page.owner_cgroup_id() == from_cgroup_id {
                                 // Increment destination BEFORE the owner CAS and
-                                // decrement source AFTER so no concurrent reader
-                                // can ever observe a transient zero for `from`,
-                                // `to`, or `{from, to}`.
-                                self.owner_lru.on_insert(to_cgroup_id);
+                                // decrement source AFTER while `reparent_active`
+                                // is nonzero so no concurrent reader can ever
+                                // observe a transient zero for `from`, `to`, or
+                                // `[to, from]`.
+                                let old_tracked = page.owner_lru_tracked.load(Ordering::Acquire);
+                                let new_tracked = self.owner_lru.on_insert(to_cgroup_id);
                                 if page
                                     .owner_cgroup_id
                                     .compare_exchange(
@@ -3036,17 +3112,19 @@ impl GlobalPageCache {
                                     )
                                     .is_ok()
                                 {
-                                    self.owner_lru.on_remove(from_cgroup_id);
+                                    page.owner_lru_tracked.store(new_tracked, Ordering::Release);
+                                    self.owner_lru.on_remove(from_cgroup_id, old_tracked);
                                     batch[batch_len] = Some(Arc::clone(page));
                                     batch_len += 1;
                                     if batch_len == REPARENT_BATCH {
                                         break;
                                     }
                                 } else {
-                                    self.owner_lru.on_remove(to_cgroup_id);
+                                    self.owner_lru.on_remove(to_cgroup_id, new_tracked);
                                 }
                             }
                         }
+                        self.owner_lru.end_reparent();
                     }
                     for slot in &mut batch[..batch_len] {
                         if let Some(page) = slot.as_ref() {
@@ -3696,7 +3774,8 @@ impl GlobalPageCache {
                 Ok(None) => {
                     self.index.total_len.fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (sharded index entry count)
                     self.index.pfn_insert_best_effort(pfn, key);
-                    self.owner_lru.on_insert(inserted_owner);
+                    let tracked = self.owner_lru.on_insert(inserted_owner);
+                    page.owner_lru_tracked.store(tracked, Ordering::Release);
                     self.nr_pages.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
                     self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
                     self.oom_invalidation_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (OOM admission/clean epoch)
@@ -3764,7 +3843,10 @@ impl GlobalPageCache {
         };
         self.index.total_len.fetch_sub(1, Ordering::AcqRel);
         self.index.pfn_remove(page.pfn(), key);
-        self.owner_lru.on_remove(page.owner_cgroup_id());
+        self.owner_lru.on_remove(
+            page.owner_cgroup_id(),
+            page.owner_lru_tracked.load(Ordering::Acquire),
+        );
         let lru_page = lru.remove(lru_idx);
         self.workingset.lock().erase_page(inode_id, index);
         self.sync_lru_counts(&lru);
@@ -4389,7 +4471,10 @@ impl GlobalPageCache {
                                 self.index.total_len.fetch_sub(1, Ordering::AcqRel);
                                 self.index.pfn_remove(indexed_arc.pfn(), key);
                                 let removed_owner = indexed_arc.owner_cgroup_id();
-                                self.owner_lru.on_remove(removed_owner);
+                                self.owner_lru.on_remove(
+                                    removed_owner,
+                                    indexed_arc.owner_lru_tracked.load(Ordering::Acquire),
+                                );
                                 let lru_idx = indexed_arc.lru_index.load(Ordering::Acquire);
                                 let lru_arc = lru.remove(lru_idx);
                                 debug_assert!(lru_arc.is_some());
@@ -4586,9 +4671,7 @@ impl GlobalPageCache {
     ) -> (usize, usize) {
         if cgroup_ids.is_empty()
             || nr_to_reclaim == 0
-            || cgroup_ids
-                .iter()
-                .all(|&id| self.owner_lru.resident_pages(id) == Some(0))
+            || self.owner_lru.all_zero_without_reparent(cgroup_ids)
         {
             return (0, 0);
         }
@@ -5195,7 +5278,10 @@ impl GlobalPageCache {
             if let Some(ref removed_page) = removed {
                 self.index.total_len.fetch_sub(1, Ordering::AcqRel);
                 self.index.pfn_remove(evict_pfn, (evict_inode, evict_index));
-                self.owner_lru.on_remove(removed_page.owner_cgroup_id());
+                self.owner_lru.on_remove(
+                    removed_page.owner_cgroup_id(),
+                    removed_page.owner_lru_tracked.load(Ordering::Acquire),
+                );
             }
             let mut lru = held_lru.take().unwrap_or_else(|| self.lru.lock());
             lru.recycle_detached(detached_idx);
@@ -5601,7 +5687,10 @@ impl GlobalPageCache {
                 if let Some(ref removed_page) = removed {
                     self.index.total_len.fetch_sub(1, Ordering::AcqRel);
                     self.index.pfn_remove(evict_pfn, (evict_inode, evict_index));
-                    self.owner_lru.on_remove(removed_page.owner_cgroup_id());
+                    self.owner_lru.on_remove(
+                        removed_page.owner_cgroup_id(),
+                        removed_page.owner_lru_tracked.load(Ordering::Acquire),
+                    );
                     // Publish the eviction shadow while the key is still
                     // serialized by its bucket write lock so concurrent
                     // refaults observe it and `retire_inode` cannot race ahead
@@ -12059,13 +12148,9 @@ mod tests {
             "replacement Inactive page must be reclaimed on the very next shrink_owner call"
         );
 
-        // 6) Once `overflow_incomplete` is latched by an OOM failure, overflow
+        // 6) While any OOM-untracked overflow page remains resident, overflow
         //    resident_pages() must fail-open (`None`) even after later inserts,
-        //    and fallback cursors must preserve bounded forward progress.
-        cache4
-            .owner_lru
-            .overflow_incomplete
-            .store(true, Ordering::Release);
+        //    and automatically self-heal to exact counts once untracked pages leave.
         let ov_p = find_or_create_page_in(
             &cache4,
             0xD300,
@@ -12075,13 +12160,29 @@ mod tests {
             noop_uncharge,
             || Some(0x800_0003),
         )
-        .expect("insert overflow after incomplete");
+        .expect("insert overflow page");
         ov_p.set_state(PageState::Uptodate);
-        drop(ov_p);
+        // Simulate an OOM-untracked overflow page leaving and recovering.
+        cache4
+            .owner_lru
+            .overflow_untracked_pages
+            .fetch_add(1, Ordering::AcqRel);
         assert_eq!(
             cache4.owner_resident_pages(OWNER_OVERFLOW),
             None,
-            "overflow_incomplete must prevent reporting partial overflow counts as exact"
+            "untracked overflow pages must prevent reporting partial overflow counts as exact"
+        );
+        // Evict the tracked page, then simulate the untracked page leaving.
+        drop(ov_p);
+        assert_eq!(cache4.shrink_owner(OWNER_OVERFLOW, 1), 1);
+        cache4
+            .owner_lru
+            .overflow_untracked_pages
+            .fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(
+            cache4.owner_resident_pages(OWNER_OVERFLOW),
+            Some(0),
+            "exact overflow tracking must recover once all untracked pages leave"
         );
     }
 }
