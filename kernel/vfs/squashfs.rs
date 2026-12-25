@@ -599,6 +599,18 @@ fn zlib_decompress_exact(
     max_out: usize,
     reserve_len: usize,
 ) -> Result<AdmittedVec<u8>, FsError> {
+    let mut out: AdmittedVec<u8> = AdmittedVec::new(HeapClass::Vfs);
+    out.try_reserve_exact(reserve_len.min(max_out))
+        .map_err(|_| FsError::NoMem)?;
+    zlib_decompress_into(src, max_out, &mut out)?;
+    Ok(out)
+}
+
+fn zlib_decompress_into(
+    src: &[u8],
+    max_out: usize,
+    out: &mut AdmittedVec<u8>,
+) -> Result<(), FsError> {
     if src.len() < 6 {
         return Err(FsError::Invalid);
     }
@@ -614,9 +626,6 @@ fn zlib_decompress_exact(
     }
 
     let mut br = BitReader::new(&src[2..]);
-    let mut out: AdmittedVec<u8> = AdmittedVec::new(HeapClass::Vfs);
-    out.try_reserve_exact(reserve_len.min(max_out))
-        .map_err(|_| FsError::NoMem)?;
 
     loop {
         let bfinal = br.read_bits(1)?;
@@ -641,11 +650,11 @@ fn zlib_decompress_exact(
             }
             1 => {
                 let (lit_tbl, dist_tbl) = build_fixed_tables()?;
-                inflate_huffman_block(&mut br, &lit_tbl, &dist_tbl, &mut out, max_out)?;
+                inflate_huffman_block(&mut br, &lit_tbl, &dist_tbl, out, max_out)?;
             }
             2 => {
                 let (lit_tbl, dist_tbl) = build_dynamic_tables(&mut br)?;
-                inflate_huffman_block(&mut br, &lit_tbl, &dist_tbl, &mut out, max_out)?;
+                inflate_huffman_block(&mut br, &lit_tbl, &dist_tbl, out, max_out)?;
             }
             _ => return Err(FsError::Invalid),
         }
@@ -659,7 +668,7 @@ fn zlib_decompress_exact(
     if adler32(out.as_slice()) != expected_adler {
         return Err(FsError::Invalid);
     }
-    Ok(out)
+    Ok(())
 }
 
 // ============================================================================
@@ -1400,6 +1409,79 @@ impl SquashFs {
         }
     }
 
+    /// Evict one cached block matching `predicate` (local data -> local meta ->
+    /// cross-mount SquashFS caches) strictly outside cache locks.
+    fn evict_one_matching<F>(&self, mut predicate: F) -> bool
+    where
+        F: FnMut(&AdmittedVec<u8>) -> bool,
+    {
+        let evicted = self.caches.data_cache.lock().pop_matching(&mut predicate);
+        if let Some(buf) = evicted {
+            drop(buf);
+            return true;
+        }
+        let evicted = self.caches.meta_cache.lock().pop_matching(&mut predicate);
+        if let Some(buf) = evicted {
+            drop(buf);
+            return true;
+        }
+        let mut mounts: [Option<Arc<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS] =
+            [const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS];
+        let mut mount_cnt = 0usize;
+        {
+            let mut reg = SQUASHFS_MOUNT_REGISTRY.lock();
+            for slot in reg.iter_mut() {
+                if let Some(weak) = slot.as_ref() {
+                    if let Some(caches) = weak.upgrade() {
+                        mounts[mount_cnt] = Some(caches);
+                        mount_cnt += 1;
+                    } else {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        for caches in mounts[..mount_cnt].iter().flatten() {
+            let popped = caches.data_cache.lock().pop_matching(&mut predicate);
+            if let Some(buf) = popped {
+                drop(buf);
+                return true;
+            }
+        }
+        for caches in mounts[..mount_cnt].iter().flatten() {
+            let popped = caches.meta_cache.lock().pop_matching(&mut predicate);
+            if let Some(buf) = popped {
+                drop(buf);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evict strictly according to the admission refusal scope so an owner or
+    /// UID at its own quota never flushes unrelated tenants' cached blocks.
+    fn evict_one_for_alloc_error(&self, err: mm::AdmittedAllocError) -> bool {
+        match err {
+            mm::AdmittedAllocError::AllocationFailed
+            | mm::AdmittedAllocError::Admission(
+                mm::HeapAdmissionError::GlobalLimit | mm::HeapAdmissionError::ClassLimit,
+            ) => self.evict_one_for_nomem(),
+            mm::AdmittedAllocError::Admission(
+                mm::HeapAdmissionError::OwnerLimit | mm::HeapAdmissionError::OwnerClassLimit,
+            ) => {
+                let owner_key = mm::heap_admission::current_owner_key();
+                owner_key != 0 && self.evict_one_matching(|buf| buf.charge_owner_key() == owner_key)
+            }
+            mm::AdmittedAllocError::Admission(
+                mm::HeapAdmissionError::UidLimit | mm::HeapAdmissionError::UidClassLimit,
+            ) => match mm::heap_admission::current_owner_host_uid() {
+                Some(uid) => self.evict_one_matching(|buf| buf.charge_host_uid() == Some(uid)),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
     fn alloc_vfs_zeroed_with_reclaim(&self, len: usize) -> Result<AdmittedVec<u8>, FsError> {
         let needed = mm::vec_charge_bytes::<u8>(len).map_err(|_| FsError::NoMem)?;
         if needed > Self::effective_vfs_ceiling() {
@@ -1408,8 +1490,29 @@ impl SquashFs {
         for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
             match AdmittedVec::try_zeroed(HeapClass::Vfs, len) {
                 Ok(v) => return Ok(v),
-                Err(_) => {
-                    if attempt < Self::MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
+                Err(err) => {
+                    if attempt < Self::MAX_NOMEM_EVICTIONS && self.evict_one_for_alloc_error(err) {
+                        continue;
+                    }
+                    return Err(FsError::NoMem);
+                }
+            }
+        }
+        Err(FsError::NoMem)
+    }
+
+    fn alloc_vfs_capacity_with_reclaim(&self, cap: usize) -> Result<AdmittedVec<u8>, FsError> {
+        let needed = mm::vec_charge_bytes::<u8>(cap).map_err(|_| FsError::NoMem)?;
+        if needed > Self::effective_vfs_ceiling() {
+            return Err(FsError::NoMem);
+        }
+        for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
+            let mut v = AdmittedVec::new(HeapClass::Vfs);
+            match v.try_reserve_exact(cap) {
+                Ok(()) => return Ok(v),
+                Err(err) => {
+                    drop(v);
+                    if attempt < Self::MAX_NOMEM_EVICTIONS && self.evict_one_for_alloc_error(err) {
                         continue;
                     }
                     return Err(FsError::NoMem);
@@ -1459,20 +1562,9 @@ impl SquashFs {
         } else {
             max_out
         };
-        let mut evictions = 0usize;
-        loop {
-            match zlib_decompress_exact(raw.as_slice(), max_out, reserve_len) {
-                Ok(out) => return Ok(out),
-                Err(FsError::NoMem) => {
-                    if evictions < Self::MAX_NOMEM_EVICTIONS && self.evict_one_for_nomem() {
-                        evictions += 1;
-                        continue;
-                    }
-                    return Err(FsError::NoMem);
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        let mut out = self.alloc_vfs_capacity_with_reclaim(reserve_len.min(max_out))?;
+        zlib_decompress_into(raw.as_slice(), max_out, &mut out)?;
+        Ok(out)
     }
 
     fn read_disk(&self, offset: u64, dst: &mut [u8]) -> Result<(), FsError> {
