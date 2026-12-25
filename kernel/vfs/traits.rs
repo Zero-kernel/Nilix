@@ -3784,11 +3784,6 @@ impl FileHandle {
                 }
                 _ => unreachable!(),
             };
-            let _dir_pos = if dir_seek {
-                Some(self.offset.lock_pos())
-            } else {
-                None
-            };
             let mut offset = self.offset.lock();
             *offset = new_offset;
             if dir_seek {
@@ -3798,11 +3793,6 @@ impl FileHandle {
             return Ok(new_offset);
         }
 
-        let _dir_pos = if dir_seek {
-            Some(self.offset.lock_pos())
-        } else {
-            None
-        };
         let mut offset = self.offset.lock();
         let new_offset = match whence {
             crate::types::SeekWhence::Set => {
