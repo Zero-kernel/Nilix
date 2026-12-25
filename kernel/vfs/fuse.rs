@@ -1263,7 +1263,12 @@ impl FuseOpenDirInode {
                 let old = cache.clear_reply();
                 (cache.generation, None, Some(old))
             } else if let Some(res) = cache.lookup(offset, caller) {
-                (cache.generation, Some(res), None)
+                let old = if res.is_err() {
+                    Some(cache.clear_reply())
+                } else {
+                    None
+                };
+                (cache.generation, Some(res), old)
             } else {
                 (cache.generation, None, None)
             }
@@ -1569,7 +1574,19 @@ impl FuseInode {
                 dir_fh = u64::from_le_bytes(rep[0..8].try_into().unwrap());
                 opened = true;
             }
-            Ok(_) => return Err(FsError::Io),
+            Ok(rep) => {
+                if rep.len() >= 8 {
+                    let fh = u64::from_le_bytes(rep[0..8].try_into().unwrap());
+                    let _release = FuseOpenFileState::new(
+                        Arc::downgrade(&fs.channel),
+                        self.nodeid,
+                        fh,
+                        0,
+                        true,
+                    );
+                }
+                return Err(FsError::Io);
+            }
             Err(FsError::NotSupported) => {}
             Err(e) => return Err(e),
         }
@@ -1741,7 +1758,19 @@ impl Inode for FuseInode {
                         true,
                     ))
                 }
-                Ok(_) => return Err(FsError::Io),
+                Ok(reply) => {
+                    if reply.len() >= 8 {
+                        let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                        let _release = FuseOpenFileState::new(
+                            Arc::downgrade(&fs.channel),
+                            open_dir.inode.nodeid,
+                            fh,
+                            flags.0,
+                            true,
+                        );
+                    }
+                    return Err(FsError::Io);
+                }
                 Err(FsError::NotSupported) => None,
                 Err(e) => return Err(e),
             };

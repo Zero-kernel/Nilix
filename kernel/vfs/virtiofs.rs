@@ -1097,7 +1097,12 @@ impl VirtioFsOpenDirInode {
                 let old = cache.clear_reply();
                 (cache.generation, None, Some(old))
             } else if let Some(res) = cache.lookup(offset, caller) {
-                (cache.generation, Some(res), None)
+                let old = if res.is_err() {
+                    Some(cache.clear_reply())
+                } else {
+                    None
+                };
+                (cache.generation, Some(res), old)
             } else {
                 (cache.generation, None, None)
             }
@@ -1637,6 +1642,7 @@ impl FileSystem for VirtioFs {
         // if Pass 1 hits EOF without a match (e.g. when the host backend's
         // `dirent.ino` differs from the FUSE `nodeid`), verifying remaining
         // `DT_DIR`/`DT_UNKNOWN` entries via `LOOKUP`.
+        let mut first_lookup_err: Option<FsError> = None;
         for require_ino_hint in [true, false] {
             let mut offset = 0usize;
             let mut cycle = OpaqueCookieCycleDetector::new();
@@ -1721,12 +1727,17 @@ impl FileSystem for VirtioFs {
                         Err(FsError::Interrupted) => return Err(FsError::Interrupted),
                         Err(FsError::Io) => return Err(FsError::Io),
                         Err(FsError::NoMem) => return Err(FsError::NoMem),
-                        Err(_) => {}
+                        Err(FsError::NotFound) => {}
+                        Err(e) => {
+                            if first_lookup_err.is_none() {
+                                first_lookup_err = Some(e);
+                            }
+                        }
                     }
                 }
             }
         }
-        Err(FsError::NotFound)
+        Err(first_lookup_err.unwrap_or(FsError::NotFound))
     }
 
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
