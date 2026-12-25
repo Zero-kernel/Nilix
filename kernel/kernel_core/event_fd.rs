@@ -74,15 +74,53 @@ pub const EVENT_FD_ROOT_RESERVE: usize = 256;
 const NS_PER_SEC: u64 = 1_000_000_000;
 const O_NONBLOCK_FLAG: u32 = 0o4000;
 
+/// Resolve a process's host-mapped effective UID using canonical lock order
+/// (`begin_authorization()` -> `proc.lock()`) and `host_effective_ids(&user_ns)`
+/// so neither credential write contention nor `unshare(CLONE_NEWUSER)` before
+/// `uid_map` setup can divert a task into the unmapped `u32::MAX` quota bucket.
+fn resolve_process_host_euid(proc_arc: &crate::process::ProcessArc) -> u32 {
+    let mut creds_arc = {
+        let proc = proc_arc.lock();
+        proc.shared_credentials()
+    };
+    loop {
+        let auth = creds_arc.begin_authorization();
+        let verified = {
+            let proc = proc_arc.lock();
+            let live_creds = proc.shared_credentials();
+            if Arc::ptr_eq(&live_creds, &creds_arc) {
+                Ok(Arc::clone(&proc.user_ns))
+            } else {
+                Err(live_creds)
+            }
+        };
+        match verified {
+            Ok(user_ns) => {
+                let creds = auth.read();
+                let (host_uid, _) = creds.host_effective_ids(&user_ns);
+                return host_uid.unwrap_or(u32::MAX);
+            }
+            Err(next_creds) => {
+                drop(auth);
+                creds_arc = next_creds;
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
 /// Resolve the calling task's host-mapped effective UID for per-user quota
 /// accounting (`None` in an unmapped userns maps to non-root bucket `u32::MAX`;
 /// kernel/test contexts with no current task charge UID 0).
 #[inline]
 fn current_caller_host_uid() -> u32 {
-    if current_pid().is_none() {
+    let Some(pid) = current_pid() else {
         return 0;
-    }
-    crate::process::current_host_euid().unwrap_or(u32::MAX)
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        return u32::MAX;
+    };
+    resolve_process_host_euid(&proc_arc)
 }
 
 /// Generic registry table enforcing a global cap, a per-unprivileged-host-UID
@@ -1362,6 +1400,15 @@ pub fn close_timerfd(id: u64) {
 struct TimerFdDeadlineIndex {
     by_deadline: AdmittedMap<(u64, u64), ()>,
     by_id: AdmittedMap<u64, u64>,
+    /// Set when an index allocation failed under OOM so `drain_deferred_timerfds`
+    /// runs a zero-allocation stack-chunked recovery scan over `TIMERFD_TABLE`
+    /// until all armed timerfds are re-indexed.
+    unindexed_fallback: bool,
+    /// Earliest deadline among timers that failed index insertion.
+    unindexed_earliest_ns: u64,
+    /// Incremented on every external `update()` OOM so a concurrent fallback
+    /// scan cannot clear `unindexed_fallback` if a newer OOM raced with it.
+    unindexed_gen: u64,
 }
 
 impl TimerFdDeadlineIndex {
@@ -1369,19 +1416,33 @@ impl TimerFdDeadlineIndex {
         Self {
             by_deadline: AdmittedMap::new(HeapClass::SocketObject),
             by_id: AdmittedMap::new(HeapClass::SocketObject),
+            unindexed_fallback: false,
+            unindexed_earliest_ns: u64::MAX,
+            unindexed_gen: 0,
         }
     }
 
     #[inline]
     fn earliest(&self) -> u64 {
-        self.by_deadline
+        let indexed = self
+            .by_deadline
             .keys()
             .next()
             .map(|&(exp, _)| exp)
-            .unwrap_or(u64::MAX)
+            .unwrap_or(u64::MAX);
+        if self.unindexed_fallback {
+            indexed.min(self.unindexed_earliest_ns)
+        } else {
+            indexed
+        }
     }
 
-    fn update(&mut self, id: u64, new_expiry: Option<u64>) {
+    fn update_inner(
+        &mut self,
+        id: u64,
+        new_expiry: Option<u64>,
+        record_external_oom: bool,
+    ) -> bool {
         if let Some(old_exp) = self.by_id.remove(&id) {
             let _ = self.by_deadline.remove(&(old_exp, id));
         }
@@ -1389,22 +1450,37 @@ impl TimerFdDeadlineIndex {
             if self.by_deadline.try_insert((exp, id), ()).is_ok() {
                 if self.by_id.try_insert(id, exp).is_err() {
                     let _ = self.by_deadline.remove(&(exp, id));
-                    // Conservative fallback on OOM: ensure tick IRQ still wakes by `exp`.
-                    let cur = NEXT_TIMERFD_EXPIRY_NS.load(Ordering::Acquire);
-                    if exp < cur {
-                        NEXT_TIMERFD_EXPIRY_NS.store(exp, Ordering::Release);
-                    }
-                    return;
+                    self.record_unindexed_oom(exp, record_external_oom);
+                    return false;
                 }
             } else {
-                let cur = NEXT_TIMERFD_EXPIRY_NS.load(Ordering::Acquire);
-                if exp < cur {
-                    NEXT_TIMERFD_EXPIRY_NS.store(exp, Ordering::Release);
-                }
-                return;
+                self.record_unindexed_oom(exp, record_external_oom);
+                return false;
             }
         }
         NEXT_TIMERFD_EXPIRY_NS.store(self.earliest(), Ordering::Release);
+        true
+    }
+
+    #[inline]
+    fn record_unindexed_oom(&mut self, exp: u64, record_external_oom: bool) {
+        self.unindexed_fallback = true;
+        self.unindexed_earliest_ns = self.unindexed_earliest_ns.min(exp);
+        if record_external_oom {
+            self.unindexed_gen = self.unindexed_gen.wrapping_add(1);
+        }
+        NEXT_TIMERFD_EXPIRY_NS.store(self.earliest(), Ordering::Release);
+    }
+
+    fn update(&mut self, id: u64, new_expiry: Option<u64>) {
+        let _ = self.update_inner(id, new_expiry, true);
+    }
+
+    fn try_ensure_indexed_during_recovery(&mut self, id: u64, exp: u64) -> bool {
+        if self.by_id.get(&id).copied() == Some(exp) {
+            return true;
+        }
+        self.update_inner(id, Some(exp), false)
     }
 
     fn pop_due_batch(&mut self, now_mono: u64, out: &mut [u64]) -> (usize, bool) {
@@ -1423,8 +1499,121 @@ impl TimerFdDeadlineIndex {
         }
         let earliest = self.earliest();
         NEXT_TIMERFD_EXPIRY_NS.store(earliest, Ordering::Release);
-        (n, earliest <= now_mono)
+        let indexed_more_due = self
+            .by_deadline
+            .keys()
+            .next()
+            .is_some_and(|&(exp, _)| exp <= now_mono);
+        (n, indexed_more_due)
     }
+}
+
+/// Serializes `drain_unindexed_timerfds_fallback` so two concurrent fallback
+/// scans cannot race on `unindexed_gen` / `unindexed_fallback` teardown.
+/// Lock order: `TIMERFD_FALLBACK_DRAIN_LOCK` -> `TIMERFD_TABLE` /
+/// `TimerFdInstance::inner` -> `TIMERFD_DEADLINES`.
+static TIMERFD_FALLBACK_DRAIN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Zero-allocation fallback drain invoked ONLY when `TIMERFD_DEADLINES`
+/// previously experienced an allocation failure while indexing an armed timerfd.
+/// Scans a bounded snapshot of `TIMERFD_TABLE` in 64-ID stack chunks, fires any
+/// due timers, attempts to re-index armed timers, and clears `unindexed_fallback`
+/// once all armed timerfds are back in the O(log N) deadline index.
+fn drain_unindexed_timerfds_fallback(now_mono: u64) {
+    let _fallback_guard = TIMERFD_FALLBACK_DRAIN_LOCK.lock();
+
+    let start_gen = {
+        let idx = TIMERFD_DEADLINES.lock();
+        if !idx.unindexed_fallback {
+            return;
+        }
+        idx.unindexed_gen
+    };
+
+    const CHUNK: usize = 64;
+    const MAX_BATCHES: usize = (TIMERFD_MAX_INSTANCES / CHUNK) + 2;
+    let max_id = TIMERFD_TABLE.read().instances.keys().next_back().copied();
+    let mut cursor = 0u64;
+    let mut batches = 0usize;
+    let mut any_still_unindexed = false;
+    let mut fallback_min = u64::MAX;
+
+    if let Some(max_id) = max_id {
+        loop {
+            let mut ids = [0u64; CHUNK];
+            let mut count = 0usize;
+            {
+                let table = TIMERFD_TABLE.read();
+                for (&id, _) in table.instances.range(cursor..=max_id) {
+                    ids[count] = id;
+                    count += 1;
+                    if count == CHUNK {
+                        break;
+                    }
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            let last_id = ids[count - 1];
+            for &id in &ids[..count] {
+                let Some(tfd) = get_timerfd(id) else {
+                    continue;
+                };
+                let fired = {
+                    let mut g = tfd.inner.lock();
+                    if g.closed {
+                        false
+                    } else {
+                        let fired = g.advance(now_mono);
+                        if let Some(exp) = g.expiry_mono_ns {
+                            if !TIMERFD_DEADLINES
+                                .lock()
+                                .try_ensure_indexed_during_recovery(id, exp)
+                            {
+                                any_still_unindexed = true;
+                                fallback_min = fallback_min.min(exp);
+                            }
+                        }
+                        fired
+                    }
+                };
+                if fired {
+                    tfd.bump_notify_seq();
+                    tfd.wait_q.wake_all();
+                    wait_key::notify_wait_key(WaitKey::TimerFd(id));
+                }
+            }
+            batches += 1;
+            if count < CHUNK || last_id >= max_id {
+                break;
+            }
+            if batches >= MAX_BATCHES {
+                any_still_unindexed = true;
+                fallback_min = fallback_min.min(now_mono);
+                break;
+            }
+            let Some(next_cursor) = last_id.checked_add(1) else {
+                break;
+            };
+            cursor = next_cursor;
+        }
+    }
+
+    let mut idx = TIMERFD_DEADLINES.lock();
+    if idx.unindexed_gen == start_gen {
+        if any_still_unindexed {
+            idx.unindexed_fallback = true;
+            idx.unindexed_earliest_ns = fallback_min;
+        } else {
+            idx.unindexed_fallback = false;
+            idx.unindexed_earliest_ns = u64::MAX;
+        }
+    } else {
+        idx.unindexed_fallback = true;
+        idx.unindexed_earliest_ns = idx.unindexed_earliest_ns.min(fallback_min);
+    }
+    NEXT_TIMERFD_EXPIRY_NS.store(idx.earliest(), Ordering::Release);
 }
 
 static TIMERFD_DEADLINES: Mutex<TimerFdDeadlineIndex> = Mutex::new(TimerFdDeadlineIndex::new());
@@ -1511,6 +1700,10 @@ pub fn drain_deferred_timerfds() {
         if !more_due {
             break;
         }
+    }
+
+    if TIMERFD_DEADLINES.lock().unindexed_fallback {
+        drain_unindexed_timerfds_fallback(now_mono);
     }
 }
 
@@ -2625,9 +2818,15 @@ mod tests {
         close_signalfd(sfd.id);
     }
 
+    /// Serializes host tests that mutate `TIMERFD_DEADLINES.unindexed_fallback`
+    /// or hold an unrelated `TimerFdInstance::inner` lock across
+    /// `drain_deferred_timerfds()`.
+    pub(super) static TIMERFD_DRAIN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn timerfd_deadline_index_skips_unrelated_timers_and_clamps_tiny_interval() {
         mm::publish_heap_budgets();
+        let _drain_test_guard = TIMERFD_DRAIN_TEST_LOCK.lock();
 
         let unrelated = create_timerfd(CLOCK_MONOTONIC, true).expect("unrelated timerfd");
         let near = create_timerfd(CLOCK_MONOTONIC, true).expect("near timerfd");
@@ -2708,3 +2907,7 @@ mod tests {
         assert!(PIDFD_TABLE.read().uid_counts.get(&3100).is_none());
     }
 }
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/event_fd_timer_uid.rs"]
+mod event_fd_timer_uid_regression_tests;
