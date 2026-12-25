@@ -190,6 +190,11 @@ struct FusePendingRequest {
     unique: u64,
     opcode: u32,
     nodeid: u64,
+    /// Secondary nodeid referenced in the request payload (e.g. `oldnodeid` for
+    /// `FUSE_LINK` or `newdir` for `FUSE_RENAME`/`FUSE_RENAME2`), when nonzero
+    /// and distinct from `nodeid`, so cancellation also holds a `FORGET`
+    /// barrier for the payload-referenced node.
+    secondary_nodeid: Option<u64>,
     /// Per-open-file-description identity (`open_id`) bound to this request,
     /// if any, so `RELEASE`/`RELEASEDIR` waits only for operations on the
     /// exact same open description (preventing cross-open deadlocks when a
@@ -923,8 +928,10 @@ impl FuseChannelInner {
         &mut self,
         open_id: Option<u64>,
         nodeid: u64,
+        secondary_nodeid: Option<u64>,
     ) -> Result<(), i32> {
         let mut incremented_open = false;
+        let mut incremented_primary = false;
         if let Some(oid) = open_id {
             if let Some(cnt) = self.active_open_counts.get_mut(&oid) {
                 *cnt = cnt.saturating_add(1);
@@ -935,28 +942,83 @@ impl FuseChannelInner {
             }
             incremented_open = true;
         }
+        let rollback_open = |counts: &mut FallibleOrderedMap<u64, usize>, oid: Option<u64>| {
+            if let Some(oid) = oid {
+                let remove_open = match counts.get_mut(&oid) {
+                    Some(cnt) => {
+                        *cnt = cnt.saturating_sub(1);
+                        *cnt == 0
+                    }
+                    None => false,
+                };
+                if remove_open {
+                    let _ = counts.remove(&oid);
+                }
+            }
+        };
         if nodeid != 0 {
             if let Some(pair) = self.node_inflight_barriers.get_mut(&nodeid) {
                 pair.0 = pair.0.saturating_add(1);
             } else if self.node_inflight_barriers.try_insert(nodeid, (1, 0)).is_err() {
                 if incremented_open {
-                    if let Some(oid) = open_id {
-                        let remove_open = match self.active_open_counts.get_mut(&oid) {
-                            Some(cnt) => {
-                                *cnt = cnt.saturating_sub(1);
-                                *cnt == 0
-                            }
-                            None => false,
-                        };
-                        if remove_open {
-                            let _ = self.active_open_counts.remove(&oid);
-                        }
-                    }
+                    rollback_open(&mut self.active_open_counts, open_id);
                 }
                 return Err(-12);
             }
+            incremented_primary = true;
+        }
+        if let Some(sec_id) = secondary_nodeid {
+            if sec_id != 0 && sec_id != nodeid {
+                if let Some(pair) = self.node_inflight_barriers.get_mut(&sec_id) {
+                    pair.0 = pair.0.saturating_add(1);
+                } else if self.node_inflight_barriers.try_insert(sec_id, (1, 0)).is_err() {
+                    if incremented_primary {
+                        let remove_primary = match self.node_inflight_barriers.get_mut(&nodeid) {
+                            Some(pair) => {
+                                pair.0 = pair.0.saturating_sub(1);
+                                pair.0 == 0
+                            }
+                            None => false,
+                        };
+                        if remove_primary {
+                            let _ = self.node_inflight_barriers.remove(&nodeid);
+                        }
+                    }
+                    if incremented_open {
+                        rollback_open(&mut self.active_open_counts, open_id);
+                    }
+                    return Err(-12);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn untrack_node_barrier(&mut self, nid: u64, dec_canceled_barrier: bool) -> bool {
+        if nid == 0 {
+            return false;
+        }
+        let (remove_entry, canceled_cleared) = match self.node_inflight_barriers.get_mut(&nid) {
+            Some(pair) => {
+                pair.0 = pair.0.saturating_sub(1);
+                let cleared = if dec_canceled_barrier {
+                    pair.1 = pair.1.saturating_sub(1);
+                    pair.1 == 0
+                } else {
+                    false
+                };
+                (pair.0 == 0, cleared)
+            }
+            None => (false, false),
+        };
+        if remove_entry {
+            let _ = self.node_inflight_barriers.remove(&nid);
+        }
+        if canceled_cleared {
+            self.maybe_unblock_forgets_for_node(nid)
+        } else {
+            false
+        }
     }
 
     fn untrack_request(&mut self, req: &FusePendingRequest, dec_canceled_barrier: bool) -> bool {
@@ -974,27 +1036,9 @@ impl FuseChannelInner {
                 wake |= self.maybe_unblock_releases_for_open(oid);
             }
         }
-        if req.nodeid != 0 {
-            let (remove_entry, canceled_cleared) =
-                match self.node_inflight_barriers.get_mut(&req.nodeid) {
-                    Some(pair) => {
-                        pair.0 = pair.0.saturating_sub(1);
-                        let cleared = if dec_canceled_barrier {
-                            pair.1 = pair.1.saturating_sub(1);
-                            pair.1 == 0
-                        } else {
-                            false
-                        };
-                        (pair.0 == 0, cleared)
-                    }
-                    None => (false, false),
-                };
-            if remove_entry {
-                let _ = self.node_inflight_barriers.remove(&req.nodeid);
-            }
-            if canceled_cleared {
-                wake |= self.maybe_unblock_forgets_for_node(req.nodeid);
-            }
+        wake |= self.untrack_node_barrier(req.nodeid, dec_canceled_barrier);
+        if let Some(sec_id) = req.secondary_nodeid {
+            wake |= self.untrack_node_barrier(sec_id, dec_canceled_barrier);
         }
         wake
     }
@@ -1561,6 +1605,7 @@ impl FuseChannel {
             unique,
             opcode: FUSE_INIT,
             nodeid: 0,
+            secondary_nodeid: None,
             open_id: None,
             has_cancel_release: false,
             bytes: Mutex::new(bytes),
@@ -1895,6 +1940,7 @@ impl FuseChannel {
             unique,
             opcode,
             nodeid,
+            secondary_nodeid: None,
             open_id: None,
             has_cancel_release: false,
             bytes: Mutex::new(bytes),
@@ -2186,11 +2232,20 @@ impl FuseChannel {
         bytes.extend_from_slice(&hdr);
         bytes.extend_from_slice(payload);
 
+        let secondary_nodeid = if matches!(opcode, FUSE_LINK | FUSE_RENAME | FUSE_RENAME2)
+            && payload.len() >= 8
+        {
+            let id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+            (id != 0 && id != nodeid).then_some(id)
+        } else {
+            None
+        };
         let has_cancel_release = cancel_release.is_some();
         let req = match Arc::try_new(FusePendingRequest {
             unique,
             opcode,
             nodeid,
+            secondary_nodeid,
             open_id,
             has_cancel_release,
             bytes: Mutex::new(bytes),
@@ -2221,7 +2276,9 @@ impl FuseChannel {
                 return Err(-11); // -EAGAIN
             }
             if st.pending_reqs.try_reserve(1).is_err()
-                || st.track_request_admission(open_id, nodeid).is_err()
+                || st
+                    .track_request_admission(open_id, nodeid, secondary_nodeid)
+                    .is_err()
             {
                 if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget { .. })) {
                     st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
@@ -2390,18 +2447,29 @@ impl FuseChannel {
             } else if let Some(req) = st.in_flight.get(&unique) {
                 let is_open = req.has_cancel_release;
                 let nodeid = req.nodeid;
+                let secondary_nodeid = req.secondary_nodeid;
                 let has_open_id = req.open_id.is_some();
-                if is_open || has_open_id || nodeid != 0 {
+                if is_open || has_open_id || nodeid != 0 || secondary_nodeid.is_some() {
                     // Keep canceled in-flight OPEN/OPENDIR/CREATE, open-bound
                     // ops, and ANY node-targeted request (including `no_open`
-                    // READ/WRITE/READDIR/FSYNC) inside `in_flight` with zero
-                    // allocation until the daemon replies, holding a node-level
-                    // FORGET barrier so final FORGET never overtakes in-flight I/O.
-                    if !req.canceled.swap(true, Ordering::AcqRel) && nodeid != 0 {
-                        if let Some(pair) = st.node_inflight_barriers.get_mut(&nodeid) {
-                            pair.1 = pair.1.saturating_add(1);
+                    // READ/WRITE/READDIR/FSYNC and payload-referenced nodes
+                    // like `FUSE_LINK`'s `oldnodeid` / `FUSE_RENAME`'s `newdir`)
+                    // inside `in_flight` with zero allocation until the daemon
+                    // replies, holding node-level FORGET barriers so final
+                    // FORGET never overtakes in-flight I/O.
+                    if !req.canceled.swap(true, Ordering::AcqRel) {
+                        if nodeid != 0 {
+                            if let Some(pair) = st.node_inflight_barriers.get_mut(&nodeid) {
+                                pair.1 = pair.1.saturating_add(1);
+                            }
+                            st.block_forgets_for_node(nodeid);
                         }
-                        st.block_forgets_for_node(nodeid);
+                        if let Some(sec_id) = secondary_nodeid {
+                            if let Some(pair) = st.node_inflight_barriers.get_mut(&sec_id) {
+                                pair.1 = pair.1.saturating_add(1);
+                            }
+                            st.block_forgets_for_node(sec_id);
+                        }
                     }
                     false
                 } else {
