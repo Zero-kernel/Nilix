@@ -238,6 +238,9 @@ pub struct FramebufferWriter {
     ansi_private: bool,
     /// Bold/bright SGR attribute
     ansi_bold: bool,
+    /// Host-test counter incremented on every actual VRAM flush inside `flush_dirty_vram`.
+    #[cfg(test)]
+    flush_count: usize,
 }
 
 impl Default for FramebufferWriter {
@@ -280,6 +283,8 @@ impl FramebufferWriter {
             ansi_has_digit: false,
             ansi_private: false,
             ansi_bold: false,
+            #[cfg(test)]
+            flush_count: 0,
         }
     }
 
@@ -584,6 +589,10 @@ impl FramebufferWriter {
     fn flush_dirty_vram(&mut self, now_tsc: u64) {
         if !self.initialized || !self.redraw_pending {
             return;
+        }
+        #[cfg(test)]
+        {
+            self.flush_count += 1;
         }
         let clear = self.clear_style.take();
         if let Some(style) = clear {
@@ -898,6 +907,24 @@ impl FramebufferWriter {
     pub fn write_string(&mut self, s: &str) {
         for byte in s.bytes() {
             self.write_byte(byte);
+        }
+    }
+
+    /// Render formatted text and flush deferred scroll/erase redraws only once
+    /// the rate-limit interval (`SCROLL_FLUSH_MIN_TSC`) has elapsed.
+    fn write_fmt_rate_limited(
+        &mut self,
+        args: fmt::Arguments,
+        mut sample_tsc: impl FnMut() -> u64,
+    ) {
+        use core::fmt::Write;
+        // A formatting error must not panic while the display is held.
+        let _ = self.write_fmt(args);
+        if self.redraw_pending {
+            let now_tsc = sample_tsc();
+            if flush_interval_elapsed(now_tsc, self.last_flush_tsc) {
+                self.flush_dirty_vram(now_tsc);
+            }
         }
     }
 }
@@ -1415,14 +1442,21 @@ pub(crate) fn write_args(args: fmt::Arguments) {
     if GRAPHICS_MODE.load(Ordering::Acquire) || DRM_SCANOUT_ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    use core::fmt::Write;
     let mut writer = WRITER.lock();
-    // A formatting error must not panic while the display is held.
-    let _ = writer.write_fmt(args);
-    if writer.redraw_pending {
-        let now = read_tsc();
-        if writer.scroll_flush_due(now) {
-            writer.flush_dirty_vram(now);
+    #[cfg(target_os = "none")]
+    {
+        writer.write_fmt_rate_limited(args, read_tsc);
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use core::fmt::Write;
+        // A formatting error must not panic while the display is held.
+        let _ = writer.write_fmt(args);
+        if writer.redraw_pending {
+            let now = read_tsc();
+            if writer.scroll_flush_due(now) {
+                writer.flush_dirty_vram(now);
+            }
         }
     }
 }
@@ -2191,5 +2225,76 @@ mod tests {
 
         writer.write_string("OK");
         assert!(vram.contains(&ANSI_PALETTE[FG_INDEX as usize]));
+    }
+
+    #[test]
+    fn ansi_clear_burst_coalesces_128_resets_to_single_vram_flush() {
+        // 8 columns x 4 rows => 64 x 64 pixels (RGB).
+        let width = 64u32;
+        let height = 64u32;
+        let stride = width;
+        let mut vram = vec![0u32; (stride * height) as usize];
+
+        let mut writer = Box::new(FramebufferWriter::new());
+        writer.fb_base = vram.as_mut_ptr() as u64;
+        writer.width = width;
+        writer.height = height;
+        writer.stride = stride * 4;
+        writer.pixel_format = PixelFormat::Rgb;
+        writer.max_col = (width as usize) / CHAR_WIDTH;
+        writer.max_row = (height as usize) / CHAR_HEIGHT;
+        writer.fb_size = vram.len() * 4;
+        writer.initialized = true;
+        writer.last_flush_tsc = 1_000;
+
+        // Seed initial visible content across a scroll and flush it to VRAM.
+        writer.write_fmt_rate_limited(format_args!("INIT\nLINE2\nLINE3\nLINE4\nLINE5"), || {
+            1_000 + SCROLL_FLUSH_MIN_TSC
+        });
+        assert!(!writer.redraw_pending);
+        assert_eq!(writer.flush_count, 1);
+        let snapshot_before_burst = vram.clone();
+
+        // Feed 128 `ESC c` full-reset sequences via `write_fmt_rate_limited`
+        // while staying inside a single rate-limit window: every clear must
+        // coalesce in RAM with zero internal `flush_dirty_vram` calls and zero
+        // intermediate VRAM writes.
+        let base_tsc = writer.last_flush_tsc;
+        for step in 0..128usize {
+            let now = base_tsc + (step as u64);
+            writer.write_fmt_rate_limited(format_args!("\x1bc"), || now);
+            assert_eq!(
+                writer.flush_count, 1,
+                "ESC c burst step {step} must not trigger an internal VRAM flush"
+            );
+            assert_eq!(
+                vram, snapshot_before_burst,
+                "ESC c burst step {step} must not repaint VRAM before flush interval elapses"
+            );
+        }
+        assert!(writer.redraw_pending);
+
+        // Apply deferred SGR colors while still inside the window (still no
+        // internal flush), then cross the rate-limit interval to trigger
+        // exactly one coalesced VRAM flush inside `write_fmt_rate_limited`.
+        writer.write_fmt_rate_limited(format_args!("\x1b[44m\x1b[2J\x1b[33mZ\x1b[0m"), || {
+            base_tsc + SCROLL_FLUSH_MIN_TSC - 1
+        });
+        assert_eq!(writer.flush_count, 1);
+        assert_eq!(vram, snapshot_before_burst);
+
+        writer.write_fmt_rate_limited(format_args!("!"), || base_tsc + SCROLL_FLUSH_MIN_TSC);
+
+        assert_eq!(
+            writer.flush_count, 2,
+            "128 ESC c sequences must coalesce into exactly one additional internal VRAM flush"
+        );
+        assert!(!writer.redraw_pending);
+        assert_eq!(writer.blank_rows & ((1u128 << writer.max_row) - 1), 0);
+        assert_eq!(&writer.presented[0][..3], b"Z! ");
+        assert_eq!(writer.presented_styles[0][0], (4 << 4) | 3);
+        assert_eq!(writer.presented_styles[0][1], DEFAULT_STYLE);
+        assert!(vram.contains(&ANSI_PALETTE[3]));
+        assert!(vram.contains(&ANSI_PALETTE[4]));
     }
 }
