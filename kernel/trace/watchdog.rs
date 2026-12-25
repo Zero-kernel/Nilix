@@ -66,10 +66,24 @@ pub const DEFAULT_CPU_LOCKUP_TIMEOUT_MS: u64 = 10_000;
 const MAX_HANG_LOGS_PER_POLL: usize = 8;
 
 /// Packing constants for `WatchdogSlot::pending_hb_packed`:
-/// `(encoded_ts << 10) | (cpu & 0x3FF)` where `encoded_ts = now_ms + 1` (0 = none).
-const PENDING_HB_CPU_SHIFT: u32 = 10;
-const PENDING_HB_CPU_MASK: u64 = (1u64 << PENDING_HB_CPU_SHIFT) - 1;
-const PENDING_HB_TS_MAX: u64 = (u64::MAX >> PENDING_HB_CPU_SHIFT) - 1;
+/// `[63:48] gen_tag (16 bits) | [47:8] encoded_ts (40 bits, ~34.8 years in ms) | [7:0] cpu (8 bits)`.
+/// Initialized to `gen_tag << 48` on register and `0` on unregister; lock-free
+/// heartbeats update `(encoded_ts, cpu)` strictly via CAS matching `gen_tag`,
+/// making stale writes across slot reuse impossible in a single atomic instruction.
+const PENDING_HB_GEN_SHIFT: u32 = 48;
+const PENDING_HB_GEN_MASK: u64 = 0xFFFFu64 << PENDING_HB_GEN_SHIFT;
+const PENDING_HB_TS_SHIFT: u32 = 8;
+const PENDING_HB_TS_MASK: u64 = (1u64 << 40) - 1;
+const PENDING_HB_TS_MAX: u64 = PENDING_HB_TS_MASK - 1;
+const PENDING_HB_CPU_MASK: u64 = 0xFF;
+const MAX_SCOPED_WAIT_STACK: usize = 8;
+
+#[inline]
+const fn pending_hb_gen_tag(gen: u64) -> u64 {
+    // Ensure non-zero 16-bit tag (1..=0xFFFF) so `0` unambiguously means inactive.
+    let low = (gen % 0xFFFF) + 1;
+    low << PENDING_HB_GEN_SHIFT
+}
 
 /// Bit 63 of `CpuWatchdogSlot::state`: set atomically via CAS when the CPU is
 /// currently in the tripped (lockup-reported) state, cleared atomically by the
@@ -198,9 +212,9 @@ struct WatchdogSlotInner {
     scoped_wait_depth: u32,
     /// Original `since_ms + 1` of the outermost active scoped wait.
     scoped_since_ms: u64,
-    /// Original `uninterruptible_until_ms` of the outermost active scoped wait
-    /// so exiting a nested bounded scope restores the outer wait's deadline.
-    outer_until_ms: u64,
+    /// Per-level `uninterruptible_until_ms` stack for nested scoped waits so
+    /// exiting any inner scope restores the enclosing scope's exact deadline.
+    scoped_until_stack: [u64; MAX_SCOPED_WAIT_STACK],
     /// CPU where last heartbeat or state transition occurred.
     last_cpu: u32,
     /// Whether slot is actively monitoring a task.
@@ -220,7 +234,7 @@ impl WatchdogSlotInner {
             unint_epoch: 0,
             scoped_wait_depth: 0,
             scoped_since_ms: 0,
-            outer_until_ms: 0,
+            scoped_until_stack: [0; MAX_SCOPED_WAIT_STACK],
             last_cpu: 0,
             active: false,
         }
@@ -291,7 +305,7 @@ impl WatchdogSlot {
         inner.tripped_gen = 0;
         inner.scoped_wait_depth = 0;
         inner.scoped_since_ms = 0;
-        inner.outer_until_ms = 0;
+        inner.scoped_until_stack = [0; MAX_SCOPED_WAIT_STACK];
         // Note: `inner.generation` and `inner.unint_epoch` monotonically increase.
         self.pending_hb_packed.store(0, Ordering::Release);
         self.unint_active.store(false, Ordering::Release);
@@ -304,13 +318,19 @@ impl WatchdogSlot {
     /// tripped wait recovered.
     #[inline]
     fn reconcile_lockfree_clear(&self, inner: &mut WatchdogSlotInner) -> bool {
-        let packed = self.pending_hb_packed.load(Ordering::Acquire);
-        if packed != 0 {
-            let ts = (packed >> PENDING_HB_CPU_SHIFT) - 1;
-            let cpu = (packed & PENDING_HB_CPU_MASK) as u32;
-            if ts > inner.last_seen_ms {
-                inner.last_seen_ms = ts;
-                inner.last_cpu = cpu;
+        if inner.generation != 0 {
+            let expected_tag = pending_hb_gen_tag(inner.generation);
+            let packed = self.pending_hb_packed.load(Ordering::Acquire);
+            if (packed & PENDING_HB_GEN_MASK) == expected_tag {
+                let encoded_ts = (packed >> PENDING_HB_TS_SHIFT) & PENDING_HB_TS_MASK;
+                if encoded_ts != 0 {
+                    let ts = encoded_ts - 1;
+                    let cpu = (packed & PENDING_HB_CPU_MASK) as u32;
+                    if ts > inner.last_seen_ms {
+                        inner.last_seen_ms = ts;
+                        inner.last_cpu = cpu;
+                    }
+                }
             }
         }
         if inner.uninterruptible_since_ms != 0
@@ -332,7 +352,7 @@ impl WatchdogSlot {
 
     /// Lock-free fallback used by non-blocking callers when `inner.try_lock()`
     /// is contended: publishes `cleared_epoch >= unint_epoch` for `handle.generation`,
-    /// and optionally records fresh `(now_ms, cpu)` monotonically in one atomic.
+    /// and optionally updates `(now_ms, cpu)` via a single generation-tagged CAS.
     #[inline]
     fn clear_uninterruptible_lockfree(
         &self,
@@ -350,11 +370,32 @@ impl WatchdogSlot {
             self.cleared_epoch.fetch_max(ep, Ordering::AcqRel);
         }
         if let Some((now_ms, cpu)) = heartbeat_meta {
+            let expected_tag = pending_hb_gen_tag(expected_gen);
             let encoded_ts = now_ms.min(PENDING_HB_TS_MAX).saturating_add(1);
-            let packed =
-                (encoded_ts << PENDING_HB_CPU_SHIFT) | (u64::from(cpu) & PENDING_HB_CPU_MASK);
-            if self.active_gen.load(Ordering::Acquire) == expected_gen {
-                self.pending_hb_packed.fetch_max(packed, Ordering::AcqRel);
+            let desired = expected_tag
+                | (encoded_ts << PENDING_HB_TS_SHIFT)
+                | (u64::from(cpu) & PENDING_HB_CPU_MASK);
+            let mut cur = self.pending_hb_packed.load(Ordering::Acquire);
+            loop {
+                // Single-instruction generation check + monotonic update: if the
+                // slot was unregistered or reused, `cur`'s tag no longer matches
+                // and we abort without touching the replacement task's metadata.
+                if (cur & PENDING_HB_GEN_MASK) != expected_tag {
+                    break;
+                }
+                let cur_ts = (cur >> PENDING_HB_TS_SHIFT) & PENDING_HB_TS_MASK;
+                if encoded_ts <= cur_ts {
+                    break;
+                }
+                match self.pending_hb_packed.compare_exchange_weak(
+                    cur,
+                    desired,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => cur = observed,
+                }
             }
         }
         Ok(())
@@ -549,10 +590,11 @@ pub fn register_watchdog(
                 inner.tripped_gen = 0;
                 inner.scoped_wait_depth = 0;
                 inner.scoped_since_ms = 0;
-                inner.outer_until_ms = 0;
+                inner.scoped_until_stack = [0; MAX_SCOPED_WAIT_STACK];
                 inner.generation = gen;
                 inner.active = true;
-                slot.pending_hb_packed.store(0, Ordering::Release);
+                slot.pending_hb_packed
+                    .store(pending_hb_gen_tag(gen), Ordering::Release);
                 slot.unint_active.store(false, Ordering::Release);
                 slot.active_gen.store(gen, Ordering::Release);
                 slot.active_hint.store(true, Ordering::Release);
@@ -609,7 +651,7 @@ pub fn unregister_watchdog(handle: &WatchdogHandle) -> Result<(), WatchdogError>
         inner.tripped_gen = 0;
         inner.scoped_wait_depth = 0;
         inner.scoped_since_ms = 0;
-        inner.outer_until_ms = 0;
+        inner.scoped_until_stack = [0; MAX_SCOPED_WAIT_STACK];
         slot.pending_hb_packed.store(0, Ordering::Release);
         slot.unint_active.store(false, Ordering::Release);
         slot.active_gen.store(0, Ordering::Release);
@@ -730,13 +772,16 @@ fn enter_uninterruptible_wait_inner(
         }
         let rec = slot.reconcile_lockfree_clear(&mut inner);
         let encoded_until = until_ms.map_or(0, |u| u.saturating_add(1));
-        if inner.scoped_wait_depth == 0 {
+        let depth = inner.scoped_wait_depth as usize;
+        if depth == 0 {
             inner.scoped_since_ms = if inner.uninterruptible_since_ms != 0 {
                 inner.uninterruptible_since_ms
             } else {
                 since_ms.saturating_add(1)
             };
-            inner.outer_until_ms = encoded_until;
+        }
+        if depth < MAX_SCOPED_WAIT_STACK {
+            inner.scoped_until_stack[depth] = encoded_until;
         }
         inner.scoped_wait_depth = inner.scoped_wait_depth.saturating_add(1);
         if inner.uninterruptible_since_ms == 0 {
@@ -806,7 +851,14 @@ fn resume_uninterruptible_wait_inner(
             inner.uninterruptible_since_ms = target_since;
             slot.unint_active.store(true, Ordering::Release);
         }
-        inner.uninterruptible_until_ms = until_ms.map_or(0, |u| u.saturating_add(1));
+        let encoded_until = until_ms.map_or(0, |u| u.saturating_add(1));
+        if inner.scoped_wait_depth > 0 {
+            let top = (inner.scoped_wait_depth - 1) as usize;
+            if top < MAX_SCOPED_WAIT_STACK {
+                inner.scoped_until_stack[top] = encoded_until;
+            }
+        }
+        inner.uninterruptible_until_ms = encoded_until;
         inner.last_cpu = cpu_local::current_cpu_id() as u32;
         rec
     };
@@ -841,15 +893,21 @@ pub fn exit_uninterruptible_wait(
             inner.scoped_since_ms = 0;
             inner.uninterruptible_since_ms = 0;
             inner.uninterruptible_until_ms = 0;
-            inner.outer_until_ms = 0;
+            inner.scoped_until_stack = [0; MAX_SCOPED_WAIT_STACK];
             slot.unint_active.store(false, Ordering::Release);
             if inner.tripped_gen == handle.generation {
                 inner.tripped_gen = 0;
                 rec = true;
             }
-        } else if inner.scoped_wait_depth == 1 {
-            // Restore the outer scope's deadline when an inner bounded scope exits.
-            inner.uninterruptible_until_ms = inner.outer_until_ms;
+        } else {
+            let top = (inner.scoped_wait_depth - 1) as usize;
+            // Restore the enclosing scope's deadline (conservatively unbounded
+            // `0` if nesting ever exceeds `MAX_SCOPED_WAIT_STACK`).
+            inner.uninterruptible_until_ms = if top < MAX_SCOPED_WAIT_STACK {
+                inner.scoped_until_stack[top]
+            } else {
+                0
+            };
         }
         rec
     };

@@ -6142,10 +6142,13 @@ impl Scheduler {
                 Self::balance_queues();
             }
             let local_cpu = current_cpu_id();
-            // Refresh CPU watchdog on IF-on process/yield scheduling passes so a
-            // sole runnable kernel task calling `yield_cpu()` without switching
-            // never false-trips soft-lockup detection.
-            cpu_heartbeat(local_cpu, kernel_core::time::monotonic_ns() / 1_000_000);
+            // Refresh CPU watchdog only when the CPU is genuinely preemptible
+            // (a non-preemptible kernel loop repeatedly calling reschedule must
+            // NOT conceal a soft lockup, while a sole runnable preemptible task
+            // calling `yield_cpu()` makes legitimate progress).
+            if current_cpu().preemptible() {
+                cpu_heartbeat(local_cpu, kernel_core::time::monotonic_ns() / 1_000_000);
+            }
             let need_resched = current_cpu().need_resched.load(Ordering::Acquire);
             let cpu_is_idle = Self::cpu_is_idle(local_cpu);
             if is_voluntary_yield {
