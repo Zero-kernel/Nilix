@@ -2343,7 +2343,6 @@ impl TcpListenState {
 }
 
 /// Result of initiating a TCP connect (SYN sent).
-#[derive(Debug)]
 pub struct TcpConnectResult {
     /// Serialized TCP segment (header + payload) ready for IPv4 encapsulation.
     pub segment: WirePacket,
@@ -2358,6 +2357,24 @@ pub struct TcpConnectResult {
     /// Exact socket operation that may publish SYN-SENT after device
     /// acceptance. This token is intentionally private to the network stack.
     pub(crate) egress_binding: TcpReplyBinding,
+    /// State wait queue belonging exclusively to this active-open attempt.
+    pub state_waiters: WaitQueueArc,
+    /// Monotonic per-socket active-open attempt generation paired with
+    /// `opt_pending_error` so a stale waiter can never consume a replacement
+    /// connection's pending error.
+    pub attempt_gen: u32,
+}
+
+impl core::fmt::Debug for TcpConnectResult {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TcpConnectResult")
+            .field("local_port", &self.local_port)
+            .field("src_ip", &self.src_ip)
+            .field("dst_ip", &self.dst_ip)
+            .field("dst_port", &self.dst_port)
+            .field("attempt_gen", &self.attempt_gen)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Exact socket identity and single pending egress operation bound to one
@@ -2986,8 +3003,12 @@ pub struct SocketState {
     opt_tcp_user_mss: AtomicU32,
     /// Canonical host UID of socket creator (`u32::MAX` = unmapped/unknown)
     owner_host_uid: AtomicU32,
-    /// Socket option: SO_ERROR (positive Linux errno, cleared on read)
-    opt_pending_error: AtomicI32,
+    /// Socket option: SO_ERROR packed as `(attempt_gen: u32) << 32 | (errno: u32)`
+    /// so active-open waiters can consume pending errors atomically for their
+    /// own connect attempt without racing a concurrent reconnect.
+    opt_pending_error: AtomicU64,
+    /// Monotonic active-open attempt counter (nonzero once any active open starts).
+    connect_attempt_gen: AtomicU32,
     /// Socket option: SO_RCVTIMEO in microseconds (0 = disabled)
     opt_rcvtimeo_us: AtomicU64,
     /// Socket option: SO_SNDTIMEO in microseconds (0 = disabled)
@@ -3131,7 +3152,8 @@ impl SocketState {
             opt_tcp_window_clamp: AtomicU32::new(0),
             opt_tcp_user_mss: AtomicU32::new(0),
             owner_host_uid: AtomicU32::new(u32::MAX),
-            opt_pending_error: AtomicI32::new(0),
+            opt_pending_error: AtomicU64::new(0),
+            connect_attempt_gen: AtomicU32::new(0),
             opt_rcvtimeo_us: AtomicU64::new(0),
             opt_sndtimeo_us: AtomicU64::new(0),
             opt_ipv6_v6only: AtomicBool::new(false),
@@ -4251,22 +4273,82 @@ impl SocketState {
     /// SO_ERROR: read and atomically clear pending socket error (positive Linux errno).
     #[inline]
     pub fn take_pending_error(&self) -> i32 {
-        self.opt_pending_error.swap(0, Ordering::AcqRel)
+        (self.opt_pending_error.swap(0, Ordering::AcqRel) & 0xffff_ffff) as i32
     }
 
     /// Atomically consume a specific pending errno without clearing other
     /// pending errors (e.g. preserve `ECONNRESET` for `getsockopt(SO_ERROR)`).
     #[inline]
     pub fn take_pending_error_if(&self, expected: i32) -> bool {
+        if expected <= 0 {
+            return false;
+        }
+        let expected_u32 = expected as u32;
         self.opt_pending_error
-            .compare_exchange(expected, 0, Ordering::AcqRel, Ordering::Acquire)
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if (cur & 0xffff_ffff) as u32 == expected_u32 {
+                    Some(0)
+                } else {
+                    None
+                }
+            })
             .is_ok()
+    }
+
+    /// Atomically consume `opt_pending_error` ONLY if it was recorded for
+    /// `expected_gen` (preventing a stale connect waiter from consuming a
+    /// replacement connection's pending error).
+    #[inline]
+    pub fn take_pending_error_for_attempt(&self, expected_gen: u32) -> Option<i32> {
+        if expected_gen == 0 {
+            return None;
+        }
+        let mut consumed = None;
+        let _ = self
+            .opt_pending_error
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if ((cur >> 32) as u32) == expected_gen {
+                    consumed = Some((cur & 0xffff_ffff) as i32);
+                    Some(0)
+                } else {
+                    None
+                }
+            });
+        consumed
+    }
+
+    /// Current active-open attempt generation (used by tests and diagnostics).
+    #[inline]
+    pub fn connect_attempt_gen(&self) -> u32 {
+        self.connect_attempt_gen.load(Ordering::Acquire)
+    }
+
+    /// Advance the per-socket active-open generation (never returning 0) and
+    /// clear any previous attempt's pending error.
+    #[inline]
+    fn begin_connect_attempt(&self) -> u32 {
+        let next = self
+            .connect_attempt_gen
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| {
+                let n = g.wrapping_add(1);
+                Some(if n == 0 { 1 } else { n })
+            })
+            .map(|prev| {
+                let n = prev.wrapping_add(1);
+                if n == 0 { 1 } else { n }
+            })
+            .unwrap_or(1);
+        self.opt_pending_error
+            .store((next as u64) << 32, Ordering::Release);
+        next
     }
 
     /// Record a pending asynchronous socket error for `getsockopt(SO_ERROR)`.
     #[inline]
     pub fn set_pending_error(&self, errno: i32) {
-        self.opt_pending_error.store(errno, Ordering::Release);
+        let gen = self.connect_attempt_gen.load(Ordering::Acquire);
+        let packed = ((gen as u64) << 32) | ((errno.max(0) as u32) as u64);
+        self.opt_pending_error.store(packed, Ordering::Release);
     }
 
     /// SO_RCVTIMEO in microseconds (0 = no timeout).
@@ -4633,7 +4715,9 @@ impl SocketState {
                             hup: state.is_closed(),
                             err: self.has_errqueue_pending()
                                 || (state.is_closed()
-                                    && self.opt_pending_error.load(Ordering::Acquire) != 0),
+                                    && (self.opt_pending_error.load(Ordering::Acquire)
+                                        & 0xffff_ffff)
+                                        != 0),
                             rdhup: cb.fin_received,
                         }
                     }
@@ -4694,15 +4778,6 @@ impl SocketState {
         } else {
             None
         }
-    }
-
-    /// Return whether the socket currently holds a TCB belonging to a different
-    /// connect attempt than `expected_waiters`.
-    pub fn tcp_waiters_replaced(&self, expected_waiters: &WaitQueueArc) -> bool {
-        self.tcp
-            .lock()
-            .as_ref()
-            .is_some_and(|tcp| !Arc::ptr_eq(&tcp.state_waiters, expected_waiters))
     }
 
     #[cfg(not(target_os = "none"))]
@@ -11762,6 +11837,8 @@ impl SocketTable {
         sock.bind_local(local_ip, local_port);
         sock.set_remote(dst_ip, dst_port);
 
+        let attempt_gen = sock.begin_connect_attempt();
+        let attempt_waiters = prepared_waiters.state_waiters.clone();
         prepared_waiters.state_waiters.bind_socket_id(sock.id);
         prepared_waiters.data_waiters.bind_socket_id(sock.id);
         self.replace_tcp_uncharged(
@@ -11784,6 +11861,8 @@ impl SocketTable {
             dst_ip,
             dst_port,
             egress_binding: self.bind_tcp_reply(sock, egress_token),
+            state_waiters: attempt_waiters,
+            attempt_gen,
         };
 
         // Non-blocking connect: return result immediately with InProgress

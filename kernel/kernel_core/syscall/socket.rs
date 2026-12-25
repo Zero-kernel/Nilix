@@ -3785,20 +3785,17 @@ fn finish_tcp_v4_connect_tx_and_wait(
     // conntrack together with device queue acceptance. Pre-seeding here would
     // leave a ghost SYN on QueueFull and double-account successful sends.
 
-    // Snapshot the TCB's wait-queue identity BEFORE transmitting SYN so even a
-    // synchronous loopback RST + concurrent reconnect cannot confuse this
-    // connect attempt with a replacement connection.
-    let attempt_waiters = socket.tcp_waiters();
+    // Capture the exact TCB wait-queue identity and attempt generation returned
+    // atomically during connection initiation so a concurrent abort + reconnect
+    // can never be confused with this attempt.
+    let attempt_waiters = syn_result.state_waiters.clone();
+    let attempt_gen = syn_result.attempt_gen;
 
     // Phase 2: Transmit the SYN segment via network device (or loopback `lo`)
-    // Abort connection if TX fails to prevent TCB/binding leak
+    // Abort only our matching connect attempt if TX fails.
     if let Err(e) = net::transmit_tcp_connect_opts(syn_result, socket.net_ns_id.0, socket.ip_ttl())
     {
-        if let Some(ref w) = attempt_waiters {
-            let _ = net::socket_table().abort_tcp_connect_if_matching(socket, w);
-        } else {
-            net::socket_table().abort_tcp_connect(socket);
-        }
+        let _ = net::socket_table().abort_tcp_connect_if_matching(socket, &attempt_waiters);
         return Err(tx_error_to_syscall(e));
     }
 
@@ -3814,9 +3811,8 @@ fn finish_tcp_v4_connect_tx_and_wait(
     // the 3-way handshake synchronously, POSIX permits returning 0 immediately;
     // otherwise return EINPROGRESS.
     if nonblock {
-        let established = attempt_waiters
-            .as_ref()
-            .and_then(|w| socket.tcp_state_for_waiters(w))
+        let established = socket
+            .tcp_state_for_waiters(&attempt_waiters)
             .is_some_and(is_tcp_connect_established);
         if established {
             return Ok(tfo_sent);
@@ -3832,6 +3828,7 @@ fn finish_tcp_v4_connect_tx_and_wait(
         net::socket_table(),
         socket,
         attempt_waiters,
+        attempt_gen,
         tfo_sent,
         TCP_CONNECT_TIMEOUT_NS,
         |waiters, epoch, remaining_ns| waiters.wait_since(epoch, Some(remaining_ns)),
@@ -3853,8 +3850,11 @@ fn is_tcp_connect_established(state: net::TcpState) -> bool {
 }
 
 #[inline]
-fn classify_tcp_connect_failure(socket: &net::SocketArc) -> SyscallError {
-    match socket.take_pending_error() {
+fn classify_tcp_connect_failure_for_attempt(
+    socket: &net::SocketArc,
+    attempt_gen: u32,
+) -> SyscallError {
+    match socket.take_pending_error_for_attempt(attempt_gen).unwrap_or(0) {
         110 => SyscallError::ETIMEDOUT,
         104 => SyscallError::ECONNRESET,
         101 => SyscallError::ENETUNREACH,
@@ -3874,11 +3874,18 @@ fn wait_tcp_connect_complete<F>(
 where
     F: FnMut(&net::WaitQueueArc, u64, u64) -> net::WaitOutcome,
 {
-    let attempt_waiters = socket.tcp_waiters();
+    let attempt_gen = socket.connect_attempt_gen();
+    let Some(attempt_waiters) = socket.tcp_waiters() else {
+        return Err(classify_tcp_connect_failure_for_attempt(
+            socket,
+            attempt_gen,
+        ));
+    };
     wait_tcp_connect_complete_for_attempt(
         table,
         socket,
         attempt_waiters,
+        attempt_gen,
         tfo_sent,
         timeout_ns,
         wait_fn,
@@ -3888,7 +3895,8 @@ where
 fn wait_tcp_connect_complete_for_attempt<F>(
     table: &net::SocketTable,
     socket: &net::SocketArc,
-    attempt_waiters: Option<net::WaitQueueArc>,
+    attempt_waiters: net::WaitQueueArc,
+    attempt_gen: u32,
     tfo_sent: usize,
     timeout_ns: u64,
     mut wait_fn: F,
@@ -3896,9 +3904,6 @@ fn wait_tcp_connect_complete_for_attempt<F>(
 where
     F: FnMut(&net::WaitQueueArc, u64, u64) -> net::WaitOutcome,
 {
-    let Some(attempt_waiters) = attempt_waiters else {
-        return Err(classify_tcp_connect_failure(socket));
-    };
     let start_ns = crate::time::monotonic_ns();
     let deadline_ns = start_ns.saturating_add(timeout_ns);
 
@@ -3916,18 +3921,21 @@ where
                     net::ConnectAbortOutcome::Replaced => Err(SyscallError::ECONNREFUSED),
                     net::ConnectAbortOutcome::Aborted
                     | net::ConnectAbortOutcome::AlreadyClosed => {
-                        Err(classify_tcp_connect_failure(socket))
+                        Err(classify_tcp_connect_failure_for_attempt(
+                            socket,
+                            attempt_gen,
+                        ))
                     }
                 };
             }
             None => {
                 // Either our TCB was already cleaned up (`None`) or another
-                // thread installed a replacement connect attempt. Never consume
-                // a replacement connection's pending error.
-                if socket.tcp_waiters_replaced(&attempt_waiters) {
-                    return Err(SyscallError::ECONNREFUSED);
-                }
-                return Err(classify_tcp_connect_failure(socket));
+                // thread installed a replacement connect attempt. Attempt-bound
+                // consumption never touches a replacement's pending error.
+                return Err(classify_tcp_connect_failure_for_attempt(
+                    socket,
+                    attempt_gen,
+                ));
             }
             _ => {} // Still connecting (`SynSent` / `SynReceived`)
         }
@@ -3939,7 +3947,10 @@ where
                 net::ConnectAbortOutcome::AlreadyEstablished => Ok(tfo_sent),
                 net::ConnectAbortOutcome::Aborted => Err(SyscallError::ETIMEDOUT),
                 net::ConnectAbortOutcome::AlreadyClosed => {
-                    Err(classify_tcp_connect_failure(socket))
+                    Err(classify_tcp_connect_failure_for_attempt(
+                        socket,
+                        attempt_gen,
+                    ))
                 }
                 net::ConnectAbortOutcome::Replaced => Err(SyscallError::ECONNREFUSED),
             };
@@ -3951,7 +3962,10 @@ where
                     net::ConnectAbortOutcome::AlreadyEstablished => Ok(tfo_sent),
                     net::ConnectAbortOutcome::Aborted => Err(SyscallError::EINTR),
                     net::ConnectAbortOutcome::AlreadyClosed => {
-                        Err(classify_tcp_connect_failure(socket))
+                        Err(classify_tcp_connect_failure_for_attempt(
+                            socket,
+                            attempt_gen,
+                        ))
                     }
                     net::ConnectAbortOutcome::Replaced => Err(SyscallError::ECONNREFUSED),
                 };
@@ -3965,7 +3979,10 @@ where
                     net::ConnectAbortOutcome::AlreadyEstablished => Ok(tfo_sent),
                     net::ConnectAbortOutcome::Aborted => Err(SyscallError::ETIMEDOUT),
                     net::ConnectAbortOutcome::AlreadyClosed => {
-                        Err(classify_tcp_connect_failure(socket))
+                        Err(classify_tcp_connect_failure_for_attempt(
+                            socket,
+                            attempt_gen,
+                        ))
                     }
                     net::ConnectAbortOutcome::Replaced => Err(SyscallError::ECONNREFUSED),
                 };
@@ -3975,7 +3992,10 @@ where
                     net::ConnectAbortOutcome::AlreadyEstablished => Ok(tfo_sent),
                     net::ConnectAbortOutcome::Aborted => Err(SyscallError::EINTR),
                     net::ConnectAbortOutcome::AlreadyClosed => {
-                        Err(classify_tcp_connect_failure(socket))
+                        Err(classify_tcp_connect_failure_for_attempt(
+                            socket,
+                            attempt_gen,
+                        ))
                     }
                     net::ConnectAbortOutcome::Replaced => Err(SyscallError::ECONNREFUSED),
                 };
@@ -3986,7 +4006,10 @@ where
                     net::ConnectAbortOutcome::Replaced => Err(SyscallError::ECONNREFUSED),
                     net::ConnectAbortOutcome::Aborted
                     | net::ConnectAbortOutcome::AlreadyClosed => {
-                        Err(classify_tcp_connect_failure(socket))
+                        Err(classify_tcp_connect_failure_for_attempt(
+                            socket,
+                            attempt_gen,
+                        ))
                     }
                 };
             }
