@@ -7,9 +7,7 @@
 //! - 正确的关闭语义（EOF/EPIPE）
 
 use alloc::alloc::{AllocError, Allocator, Global};
-use alloc::sync::Arc;
-#[cfg(test)]
-use alloc::sync::Weak;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::any::Any;
@@ -197,7 +195,6 @@ unsafe impl Allocator for PipeArcAllocator {
 }
 
 type PipeArc = Arc<Pipe, PipeArcAllocator>;
-#[cfg(test)]
 type PipeWeak = Weak<Pipe, PipeArcAllocator>;
 
 /// 管道错误类型
@@ -597,20 +594,19 @@ fn ensure_job_stop_hook_registered() {
     });
 }
 
-fn register_inflight_write_baton(
+/// Register an in-flight write baton without dropping any `PipeWeak` while
+/// holding `INFLIGHT_WRITE_BATONS` (or caller's `WaitQueue`/`Process` locks).
+/// Returns `Ok(displaced_weak)` on success or `Err(unused_weak)` if the table is full.
+fn register_inflight_write_baton_no_drop(
     pid: kernel_core::ProcessId,
     generation: u64,
     pipe: PipeWeak,
-) -> bool {
+) -> Result<Option<PipeWeak>, PipeWeak> {
     let mut table = INFLIGHT_WRITE_BATONS.lock();
-    let mut replaced_weak: Option<PipeWeak> = None;
     for slot in table.iter_mut() {
         if slot.pipe.is_some() && slot.pid == pid {
             slot.generation = generation;
-            replaced_weak = slot.pipe.replace(pipe);
-            drop(table);
-            drop(replaced_weak);
-            return true;
+            return Ok(slot.pipe.replace(pipe));
         }
     }
     for slot in table.iter_mut() {
@@ -619,32 +615,19 @@ fn register_inflight_write_baton(
             slot.generation = generation;
             slot.pipe = Some(pipe);
             INFLIGHT_WRITE_BATON_COUNT.fetch_add(1, Ordering::Release);
-            return true;
+            return Ok(None);
         }
     }
-    drop(table);
-    drop(pipe);
-    false
+    Err(pipe)
 }
 
-fn clear_inflight_write_baton(pid: kernel_core::ProcessId, generation: u64) {
-    if INFLIGHT_WRITE_BATON_COUNT.load(Ordering::Acquire) == 0 {
-        return;
+struct InflightBatonGuard;
+
+impl Drop for InflightBatonGuard {
+    #[inline]
+    fn drop(&mut self) {
+        clear_inflight_write_baton_for_current();
     }
-    let mut removed: Option<PipeWeak> = None;
-    {
-        let mut table = INFLIGHT_WRITE_BATONS.lock();
-        for slot in table.iter_mut() {
-            if slot.pipe.is_some() && slot.pid == pid && slot.generation == generation {
-                removed = slot.pipe.take();
-                slot.pid = 0;
-                slot.generation = 0;
-                INFLIGHT_WRITE_BATON_COUNT.fetch_sub(1, Ordering::Release);
-                break;
-            }
-        }
-    }
-    drop(removed);
 }
 
 fn clear_inflight_write_baton_for_current() {
@@ -1763,39 +1746,37 @@ impl Pipe {
         Arc::downgrade(&arc)
     }
 
-    /// Wake one runnable writer, registering an in-flight baton handoff when
-    /// additional writers remain queued so a concurrent `SIGSTOP` before the
-    /// selected writer executes immediately passes the baton on.
+    /// Wake one runnable writer, atomically registering an in-flight baton
+    /// handoff under the waiter's PCB lock BEFORE marking it `Ready` when
+    /// additional writers remain queued, so neither SMP resume nor concurrent
+    /// `SIGSTOP`/ptrace stop can race registration.
     fn wake_one_write_waiter_impl(&self, after_seqcst: bool) -> bool {
-        let mut use_seqcst = after_seqcst;
-        loop {
-            let woken = if use_seqcst {
-                self.write_wait.wake_one_after_seqcst_with_gen()
-            } else {
-                self.write_wait.wake_one_with_gen()
-            };
-            use_seqcst = false;
-            let Some((pid, generation)) = woken else {
-                return false;
-            };
-            #[cfg(test)]
-            if self.write_wait.is_virtual_waiters_enabled_for_test() {
-                return true;
-            }
-            if !self.write_wait.has_waiters() {
-                return true;
-            }
-            let weak = self.downgrade_weak();
-            if !register_inflight_write_baton(pid, generation, weak) {
-                let _ = self.write_wait.wake_all();
-                return true;
-            }
-            if kernel_core::process::is_process_sched_stopped(pid) {
-                clear_inflight_write_baton(pid, generation);
-                continue;
-            }
-            return true;
+        let mut weak_to_register: Option<PipeWeak> = Some(self.downgrade_weak());
+        let mut displaced_weak: Option<PipeWeak> = None;
+        let mut baton_overflow = false;
+        let woken = self.write_wait.wake_one_with_before_ready(
+            after_seqcst,
+            |pid, generation, has_more_waiters| {
+                if has_more_waiters {
+                    if let Some(weak) = weak_to_register.take() {
+                        match register_inflight_write_baton_no_drop(pid, generation, weak) {
+                            Ok(prev) => displaced_weak = prev,
+                            Err(unused) => {
+                                weak_to_register = Some(unused);
+                                baton_overflow = true;
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        // Drop any unused or displaced `PipeWeak` strictly outside WaitQueue/PCB locks.
+        drop(weak_to_register);
+        drop(displaced_weak);
+        if baton_overflow {
+            let _ = self.write_wait.wake_all();
         }
+        woken.is_some()
     }
 
     #[inline]
@@ -1810,8 +1791,10 @@ impl Pipe {
 
     #[inline]
     fn finish_write_wait(&self) {
+        // Keep any in-flight write baton registered across the caller's
+        // subsequent `should_interrupt_blocking_wait()` call, which may park
+        // this writer in a ptrace stop or tracer-approved job-control stop.
         self.write_wait.finish_wait();
-        clear_inflight_write_baton_for_current();
     }
 
     /// Returns `true` when the backing ring is smaller than the pipe's logical
@@ -2430,6 +2413,7 @@ impl Pipe {
         if src.is_empty() {
             return Ok(0);
         }
+        let _baton_guard = InflightBatonGuard;
         let mut waited = false;
         let mut last_grow_oom_epoch = 0u64;
         let mut last_passed_epoch = 0u64;
@@ -2437,10 +2421,14 @@ impl Pipe {
             if let Some(pid) = current_pid() {
                 if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                     if waited {
+                        clear_inflight_write_baton_for_current();
                         self.pass_on_write_wake();
                     }
                     return Err(PipeError::Interrupted);
                 }
+            }
+            if waited {
+                clear_inflight_write_baton_for_current();
             }
             {
                 let mut inner = self.inner.lock();
@@ -2590,6 +2578,7 @@ impl Pipe {
             return self.write_atomic(src, flags);
         }
 
+        let _baton_guard = InflightBatonGuard;
         let mut total_written = 0usize;
         let mut waited = false;
         let mut last_grow_oom_epoch = 0u64;
@@ -2598,6 +2587,7 @@ impl Pipe {
             if let Some(pid) = current_pid() {
                 if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                     if waited {
+                        clear_inflight_write_baton_for_current();
                         self.pass_on_write_wake();
                     }
                     return if total_written > 0 {
@@ -2606,6 +2596,9 @@ impl Pipe {
                         Err(PipeError::Interrupted)
                     };
                 }
+            }
+            if waited {
+                clear_inflight_write_baton_for_current();
             }
 
             {
@@ -2794,6 +2787,7 @@ impl Pipe {
     fn write_atomic(&self, src: &[u8], flags: PipeFlags) -> Result<usize, PipeError> {
         debug_assert!(src.len() <= PIPE_BUF);
 
+        let _baton_guard = InflightBatonGuard;
         let mut waited = false;
         let mut last_grow_oom_epoch = 0u64;
         let mut last_passed_epoch = 0u64;
@@ -2801,10 +2795,12 @@ impl Pipe {
             if waited {
                 if let Some(pid) = current_pid() {
                     if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
+                        clear_inflight_write_baton_for_current();
                         self.pass_on_write_wake();
                         return Err(PipeError::Interrupted);
                     }
                 }
+                clear_inflight_write_baton_for_current();
             }
 
             {

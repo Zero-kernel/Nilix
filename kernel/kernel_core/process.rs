@@ -11462,6 +11462,7 @@ impl Process {
         addr_of_mut!((*dst).exe_path).write(None);
         addr_of_mut!((*dst).state).write(ProcessState::Ready);
         addr_of_mut!((*dst).stopped).write(false); // Job-control stop flag starts cleared
+        addr_of_mut!((*dst).waitq_addr).write(0);
         addr_of_mut!((*dst).pending_signals).write(PendingSignals::new());
         // M0 item 5: signal-handler state born clean (no handlers, empty mask,
         // no live handler frame).
@@ -15283,6 +15284,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.exe_path = None;
         proc.state = ProcessState::Ready;
         proc.stopped = false;
+        proc.waitq_addr = 0;
         proc.pending_signals = PendingSignals::new();
         proc.blocked = 0;
         // sigactions already reset on park
@@ -21328,6 +21330,7 @@ fn ptrace_barrier_state(proc: &Process, pid: ProcessId, generation: u64) -> Stop
 pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<i32> {
     use x86_64::instructions::interrupts;
 
+    notify_job_stopped(pid);
     let entered_with_interrupts = interrupts::are_enabled();
     let mut attempted_schedule = false;
     loop {
@@ -21452,6 +21455,7 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
 pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, defer_fatal: bool) {
     use x86_64::instructions::interrupts;
 
+    notify_job_stopped(pid);
     let entered_with_interrupts = interrupts::are_enabled();
     let mut attempted_schedule = false;
     loop {
@@ -30715,12 +30719,6 @@ pub fn notify_job_stopped(pid: ProcessId) {
     }
 }
 
-/// Returns `true` if `pid` currently exists and is job-control or ptrace stopped.
-#[inline]
-pub fn is_process_sched_stopped(pid: ProcessId) -> bool {
-    with_process_ref(pid, |p| p.lock().is_sched_stopped()).unwrap_or(false)
-}
-
 pub(crate) fn propagate_pinned_job_control(
     selected: &ProcessArc,
     group: &Arc<ThreadGroup>,
@@ -30729,47 +30727,60 @@ pub(crate) fn propagate_pinned_job_control(
 ) -> bool {
     // Check membership only while the selected PCB is still locked at
     // the call site. A sole survivor here can be a different member.
+    // Flush stopped-sibling notifications in stack batches outside
+    // `PROCESS_TABLE` so groups with >32 threads never drop a notification.
     let mut stopped_siblings = [0usize; 32];
-    let mut stopped_count = 0usize;
-    let kick = {
-        let table = PROCESS_TABLE.read();
-        let mut kick = false;
-        for (member, slot) in table.iter().enumerate() {
-            let Some(arc) = slot else {
-                continue;
-            };
-            if Arc::ptr_eq(arc, selected) {
-                continue;
-            }
-            let mut proc = arc.lock();
-            if !Arc::ptr_eq(&proc.thread_group, group)
-                || matches!(
-                    proc.state,
-                    ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
-                )
-            {
-                continue;
-            }
-            if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
-                break;
-            }
-            if resume {
-                let generation = proc.generation;
-                kick |= resume_job_control_locked(&mut proc, member, generation);
-            } else {
-                // A posted fatal exit wins over the stop (RF178-35 precedence).
-                if try_mark_job_control_stopped_locked(&mut proc)
-                    && stopped_count < stopped_siblings.len()
+    let mut cursor = 0usize;
+    let mut kick = false;
+    loop {
+        let mut stopped_count = 0usize;
+        let mut done = true;
+        {
+            let table = PROCESS_TABLE.read();
+            for (member, slot) in table.iter().enumerate().skip(cursor) {
+                let Some(arc) = slot else {
+                    continue;
+                };
+                if Arc::ptr_eq(arc, selected) {
+                    continue;
+                }
+                let mut proc = arc.lock();
+                if !Arc::ptr_eq(&proc.thread_group, group)
+                    || matches!(
+                        proc.state,
+                        ProcessState::Provisioning
+                            | ProcessState::Zombie
+                            | ProcessState::Terminated
+                    )
                 {
-                    stopped_siblings[stopped_count] = member;
-                    stopped_count += 1;
+                    continue;
+                }
+                if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
+                    break;
+                }
+                if resume {
+                    let generation = proc.generation;
+                    kick |= resume_job_control_locked(&mut proc, member, generation);
+                } else {
+                    // A posted fatal exit wins over the stop (RF178-35 precedence).
+                    if try_mark_job_control_stopped_locked(&mut proc) {
+                        stopped_siblings[stopped_count] = member;
+                        stopped_count += 1;
+                        if stopped_count == stopped_siblings.len() {
+                            cursor = member + 1;
+                            done = false;
+                            break;
+                        }
+                    }
                 }
             }
         }
-        kick
-    };
-    for &member in &stopped_siblings[..stopped_count] {
-        notify_job_stopped(member);
+        for &member in &stopped_siblings[..stopped_count] {
+            notify_job_stopped(member);
+        }
+        if done {
+            break;
+        }
     }
     kick
 }

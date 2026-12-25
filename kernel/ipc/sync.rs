@@ -1160,6 +1160,7 @@ impl WaitQueue {
                     }
                     proc.wq_timeout_marker.store(0, Ordering::Relaxed);
                     proc.active_wait_seq.store(seq, Ordering::Relaxed);
+                    proc.waitq_addr = self as *const Self as usize;
                     proc.enter_blocked_at(kernel_core::get_ticks());
 
                     ArmAttempt::Complete(Ok(PrepareWait::Armed(WaitTicket {
@@ -1187,6 +1188,7 @@ impl WaitQueue {
                         self.queued_len.store(queue.len(), Ordering::Release);
                     }
                     proc.wq_timeout_marker.store(0, Ordering::Relaxed);
+                    proc.waitq_addr = self as *const Self as usize;
                     proc.enter_blocked_at(kernel_core::get_ticks());
                     ArmAttempt::Complete(Ok(PrepareWait::Armed(WaitTicket {
                         pid,
@@ -1214,6 +1216,12 @@ impl WaitQueue {
             queued_pid != pid || queued_gen != generation
         });
         self.queued_len.store(waiters.len(), Ordering::Release);
+        if let Some(proc_arc) = process::get_process(pid) {
+            let mut proc = proc_arc.lock();
+            if proc.waitq_addr == self as *const Self as usize {
+                proc.waitq_addr = 0;
+            }
+        }
     }
 
     fn disarm_ticket_timer(&self, ticket: &WaitTicket) {
@@ -1434,14 +1442,44 @@ impl WaitQueue {
         {
             return None;
         }
-        self.wake_one_locked()
+        self.wake_one_locked_with(|_, _, _| {})
+    }
+
+    /// Wake one runnable waiter, invoking `before_ready(pid, generation, has_more_waiters)`
+    /// while holding the waiter's PCB lock strictly BEFORE transitioning the task
+    /// from `Blocked` to `Ready`. Because the task cannot execute or enter a
+    /// concurrent job-control/ptrace stop while its PCB lock is held, callers
+    /// can atomically register in-flight handoff state with zero SMP race.
+    /// `before_ready` must only touch leaf locks and must not allocate/deallocate
+    /// or re-enter `WaitQueue` / `Process` locks.
+    #[inline]
+    pub fn wake_one_with_before_ready<F>(
+        &self,
+        after_seqcst: bool,
+        before_ready: F,
+    ) -> Option<(ProcessId, u64)>
+    where
+        F: FnMut(ProcessId, u64, bool),
+    {
+        if !after_seqcst {
+            core::sync::atomic::fence(Ordering::SeqCst);
+        }
+        if self.queued_len.load(Ordering::Acquire) == 0 && self.arming.load(Ordering::Acquire) == 0
+        {
+            return None;
+        }
+        self.wake_one_locked_with(before_ready)
     }
 
     #[inline(never)]
-    fn wake_one_locked(&self) -> Option<(ProcessId, u64)> {
+    fn wake_one_locked_with<F>(&self, mut before_ready: F) -> Option<(ProcessId, u64)>
+    where
+        F: FnMut(ProcessId, u64, bool),
+    {
         let mut waiters = self.waiters.lock();
         while let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
-            self.queued_len.store(waiters.len(), Ordering::Release);
+            let remaining = waiters.len();
+            self.queued_len.store(remaining, Ordering::Release);
             #[cfg(test)]
             if self.test_virtual_waiters.load(Ordering::Acquire) {
                 self.test_woken_pids.lock().push(pid);
@@ -1464,15 +1502,17 @@ impl WaitQueue {
                     continue;
                 }
                 let generation = proc.generation;
-                proc.enter_ready_at(kernel_core::get_ticks());
                 if proc.is_sched_stopped() {
                     // A job-control / ptrace-stopped task cannot execute until
                     // resumed (`SIGCONT` / `PTRACE_CONT`). Marking it `Ready`
                     // preserves the H-34 resume invariant, while continuing the
                     // loop prevents a stopped waiter from consuming the sole
                     // `wake_one` baton and stranding runnable waiters.
+                    proc.enter_ready_at(kernel_core::get_ticks());
                     continue;
                 }
+                before_ready(pid, generation, remaining > 0);
+                proc.enter_ready_at(kernel_core::get_ticks());
                 kernel_core::request_wake_preempt();
                 return Some((pid, generation));
             }
