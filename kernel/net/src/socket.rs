@@ -5356,6 +5356,10 @@ pub enum SocketError {
     /// Peer connection timed out (e.g., TCP keepalive expiry — always ETIMEDOUT,
     /// distinct from `SO_RCVTIMEO` expiry which maps to `EAGAIN`).
     ConnectionTimedOut,
+    /// Peer actively refused the connection attempt (ECONNREFUSED).
+    ConnectionRefused,
+    /// Connection reset by peer (ECONNRESET).
+    ConnectionReset,
     /// Payload exceeds TCP/UDP size limits
     MessageTooLarge,
     /// No current process context
@@ -15101,7 +15105,9 @@ impl SocketTable {
                     let rst_errno = if old_state == TcpState::SynSent {
                         111 // ECONNREFUSED
                     } else if old_state == TcpState::Established
-                        || (old_state == TcpState::SynReceived && was_early_tfo && was_detached_tfo)
+                        || (old_state == TcpState::SynReceived
+                            && (tcp_state.control.active_open_pending
+                                || (was_early_tfo && was_detached_tfo)))
                     {
                         104 // ECONNRESET
                     } else {
@@ -19863,6 +19869,12 @@ impl SocketTable {
             let mut need_fin_retransmit = false;
 
             if let Some(tcp_state) = tcp_guard.as_mut() {
+                // Skip any TCB already owned by an in-flight exclusive cleanup
+                // (e.g. RX RST or abort) or already closed so the timer sweep
+                // can never overwrite its terminal errno or enqueue duplicate cleanup.
+                if tcp_state.cleanup_in_progress || tcp_state.control.state == TcpState::Closed {
+                    continue;
+                }
                 // TIME_WAIT handling
                 // TIME_WAIT expiry check only runs on slow timer (1s cadence)
                 // to reduce iteration overhead. Timestamp init always runs.
@@ -20385,7 +20397,7 @@ impl SocketTable {
         // Every deferred owner and serialized packet is admitted
         // before publication. Worklist backing uses SocketObject; wire bytes use
         // SocketPayload and retain that charge through transmit/drop.
-        let mut to_cleanup: AdmittedVec<(SocketArc, TimerCleanupKind)> =
+        let mut to_cleanup: AdmittedVec<(SocketArc, TimerCleanupKind, WaitQueueArc)> =
             AdmittedVec::new(HeapClass::SocketObject);
         let mut fin_retransmit: AdmittedVec<FinRetransmitWork> =
             AdmittedVec::new(HeapClass::SocketObject);
@@ -20452,6 +20464,12 @@ impl SocketTable {
             let mut cleanup_kind = TimerCleanupKind::Normal;
 
             if let Some(tcp_state) = tcp_guard.as_mut() {
+                // Skip any TCB already owned by an in-flight exclusive cleanup
+                // (e.g. RX RST or abort) or already closed so the timer sweep
+                // can never overwrite its terminal errno or enqueue duplicate cleanup.
+                if tcp_state.cleanup_in_progress || tcp_state.control.state == TcpState::Closed {
+                    continue;
+                }
                 // TIME_WAIT handling
                 if tcp_state.control.state == TcpState::TimeWait {
                     let start = tcp_state.control.time_wait_start;
@@ -20998,7 +21016,10 @@ impl SocketTable {
                                 tcp_state.retained_for_unread_drain = true;
                             }
                         }
-                        Self::publish_timer_work(&mut to_cleanup, (sock.clone(), cleanup_kind));
+                        Self::publish_timer_work(
+                            &mut to_cleanup,
+                            (sock.clone(), cleanup_kind, tcp_state.state_waiters.clone()),
+                        );
                     } else {
                         collection_complete = false;
                     }
@@ -21116,7 +21137,7 @@ impl SocketTable {
         // Cleanup phase (outside sockets lock). Pop work directly; call
         // `mark_closed()` here (after `sockets_guard` is dropped) so waiter
         // wakeups (`PROCESS_TABLE` / `PCB`) can never invert against `sockets`.
-        while let Some((sock, cleanup_kind)) = to_cleanup.pop() {
+        while let Some((sock, cleanup_kind, expected_waiters)) = to_cleanup.pop() {
             #[cfg(feature = "conntrack")]
             let ct_close = if matches!(
                 cleanup_kind,
@@ -21129,17 +21150,15 @@ impl SocketTable {
 
             match cleanup_kind {
                 TimerCleanupKind::Normal => {}
-                TimerCleanupKind::TimeoutClose => {
-                    sock.mark_closed();
-                }
-                TimerCleanupKind::KeepaliveTimeout => {
+                TimerCleanupKind::KeepaliveTimeout | TimerCleanupKind::TimeoutClose => {
                     // `ETIMEDOUT` (110) was already published atomically under
                     // `sock.tcp.lock()` when transitioning to `Closed`.
                     // If this child is still unaccepted in its listener's
                     // `accept_queue`, retire it atomically under the listener
                     // lock so its socket entry and namespace quota do not leak.
-                    // Already-accepted descriptors keep `!sock.is_closed()` so
-                    // userspace can observe `ETIMEDOUT` via `getsockopt(SO_ERROR)`.
+                    // Open user descriptors keep `!sock.is_closed()` so
+                    // nonblocking callers can still query `getsockopt(SO_ERROR)`
+                    // and observe `ETIMEDOUT` instead of `EBADF`.
                     let lid = sock.accept_queue_listener_id();
                     if lid != 0 {
                         let listener_opt = self.sockets.read().get(&lid).cloned();
@@ -21162,12 +21181,19 @@ impl SocketTable {
             }
             let preserve_unread_recv =
                 cleanup_kind == TimerCleanupKind::KeepaliveTimeout && !sock.is_closed();
-            self.cleanup_tcp_connection_inner(&sock, preserve_unread_recv, None);
+            self.cleanup_tcp_connection_inner(
+                &sock,
+                preserve_unread_recv,
+                Some(&expected_waiters),
+            );
             #[cfg(feature = "conntrack")]
             if let Some((key, token)) = ct_close {
                 let _ = crate::conntrack::conntrack_table().commit_tcp_close(&key, token);
             }
-            if cleanup_kind == TimerCleanupKind::KeepaliveTimeout {
+            if matches!(
+                cleanup_kind,
+                TimerCleanupKind::KeepaliveTimeout | TimerCleanupKind::TimeoutClose
+            ) {
                 sock.waiters.wake_all();
             }
             if sock.is_closed() {
@@ -23000,9 +23026,10 @@ impl SocketTable {
         tcb.snd_nxt = iss.wrapping_add(1);
         tcb.last_activity = self.time_wait_now().max(1);
         sock.apply_keepalive_to_tcb(&mut tcb);
-        let _ = sock.begin_connect_attempt();
+        let attempt_gen = sock.begin_connect_attempt();
         let _ = sock.take_pending_error_if(110);
         sock.attach_tcp(tcb)?;
+        let attempt_waiters = sock.tcp_waiters();
         sock.sync_keepalive_to_attached_tcp();
         {
             let mut meta = sock.meta.lock();
@@ -23061,11 +23088,30 @@ impl SocketTable {
             _ => {
                 self.remove_v6_tcp_conn_exact_owner(ckey, sock);
                 *sock.tcp.lock() = None;
-                let mut meta = sock.meta.lock();
-                meta.local_ip6 = prev_local_ip6;
-                meta.remote_ip6 = None;
-                meta.remote_port = None;
-                Err(SocketError::InvalidState)
+                {
+                    let mut meta = sock.meta.lock();
+                    meta.local_ip6 = prev_local_ip6;
+                    meta.remote_ip6 = None;
+                    meta.remote_port = None;
+                }
+                let pe = match sock.take_pending_error_for_attempt(attempt_gen) {
+                    Some(errno) if errno != 0 => {
+                        if let Some(ref w) = attempt_waiters {
+                            let _ = w.take_terminal_error();
+                        }
+                        errno
+                    }
+                    _ => attempt_waiters
+                        .as_ref()
+                        .map(|w| w.take_terminal_error())
+                        .unwrap_or(0),
+                };
+                Err(match pe {
+                    111 => SocketError::ConnectionRefused,
+                    104 => SocketError::ConnectionReset,
+                    110 => SocketError::ConnectionTimedOut,
+                    _ => SocketError::InvalidState,
+                })
             }
         }
     }

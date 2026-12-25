@@ -3674,11 +3674,14 @@ fn sys_connect_inet_resolved(
             {
                 Ok(()) => return Ok(0),
                 Err(e) => {
-                    let pe = socket.take_pending_error();
-                    if pe == 111 {
-                        return Err(SyscallError::ECONNREFUSED);
-                    }
-                    if !dst_ip6.is_loopback() {
+                    if !dst_ip6.is_loopback()
+                        && !matches!(
+                            e,
+                            net::SocketError::ConnectionRefused
+                                | net::SocketError::ConnectionReset
+                                | net::SocketError::ConnectionTimedOut
+                        )
+                    {
                         return Err(SyscallError::ENETUNREACH);
                     }
                     return Err(socket_error_to_syscall(e));
