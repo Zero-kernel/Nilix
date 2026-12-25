@@ -44,7 +44,8 @@ case "${HOSTED_TEST_PROFILE:-debug}" in
     release) profile_flags=(--release) ;;
     *) echo "Unknown HOSTED_TEST_PROFILE" >&2; exit 2 ;;
 esac
-rm -f -- "$log_root/hosted-baseline.json" "$log_root/hosted-inventory.json"
+rm -f -- "$log_root/hosted-baseline.json" "$log_root/hosted-baseline-status.json" \
+    "$log_root/hosted-inventory.json"
 : > "$log_root/hosted-summary.tsv"
 
 mkdir -p "${target_root}"
@@ -57,7 +58,14 @@ inventory() {
         --profile "${HOSTED_TEST_PROFILE:-debug}" "${@:2}"
 }
 
-inventory baseline
+# A broken target revision must not prevent gathering candidate evidence.
+# Never convert a discovery failure into a passing gate, even if finish
+# unexpectedly returns success (e.g. the status artifact could not be written).
+baseline_rc=0
+inventory baseline || baseline_rc=$?
+if (( baseline_rc != 0 )); then
+    echo "ERROR: baseline discovery failed; continuing candidate validation (strict gate remains blocked)." >&2
+fi
 run_suite() {
     local name="$1"
     shift
@@ -277,6 +285,10 @@ run_check kernel-tests \
     --tests --locked
 
 inventory finish
+if (( baseline_rc != 0 )); then
+    echo "ERROR: candidate validation completed, but baseline discovery failed (exit ${baseline_rc}); review required." >&2
+    exit "$baseline_rc"
+fi
 passed_unit_tests="$(awk -F '\t' '{ total += $2 } END { print total + 0 }' "$log_root/hosted-summary.tsv")"
 
 echo "OK: hosted kernel sub-crate CI gate passed (${passed_unit_tests} unit tests; CpuLocal doctests; 3 test-code compile checks; default parallelism)."

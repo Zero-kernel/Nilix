@@ -7322,6 +7322,92 @@ impl FdState {
         self.fd_table.get(&fd)
     }
 
+    #[inline]
+    fn map_cap_increment_error(err: cap::CapError) -> SyscallError {
+        match err {
+            cap::CapError::OutOfMemory => SyscallError::EMFILE,
+            _ => SyscallError::EBADF,
+        }
+    }
+
+    /// Atomically clone `oldfd`, acquire its capability refcount (if any), and
+    /// publish the new FD at the lowest available slot `>= min_fd` under a
+    /// single `FilesTable` lock guard.
+    ///
+    /// Acquiring the capability refcount BEFORE inserting into `fd_table`
+    /// prevents sibling `close()` from observing an unreferenced FD or revoking
+    /// the capability between clone and publish; any allocation/EMFILE failure
+    /// rolls the refcount back before returning.
+    pub(crate) fn dup_from_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        min_fd: i32,
+        cloexec: bool,
+        limit: i32,
+        cap_table: &CapTable,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<i32, SyscallError> {
+        let src = self.get_fd_direct(oldfd).ok_or(SyscallError::EBADF)?;
+        let cloned = src.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
+        let cid = cloned.cap_id();
+        if let Some(cid) = cid {
+            if let Err(err) = cap_table.increment_refcount(cid) {
+                *rejected_out = Some(cloned);
+                return Err(Self::map_cap_increment_error(err));
+            }
+        }
+        match self.allocate_fd_from_with_cloexec(cloned, min_fd, cloexec, limit) {
+            Ok(fd) => Ok(fd),
+            Err(rejected) => {
+                if let Some(cid) = cid {
+                    let _ = cap_table.decrement_refcount_or_revoke(cid);
+                }
+                *rejected_out = Some(rejected);
+                Err(SyscallError::EMFILE)
+            }
+        }
+    }
+
+    /// Atomically clone `oldfd`, acquire its capability refcount (if any), and
+    /// install/replace `newfd` under a single `FilesTable` lock guard.
+    ///
+    /// Incrementing the source capability refcount BEFORE `replace_fd_charged_with_cloexec`
+    /// ensures both that sibling `close()` cannot observe an unreferenced FD and
+    /// that replacing an FD sharing the same `CapId` never transiently drops the
+    /// refcount to zero.
+    pub(crate) fn dup_replace_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        newfd: i32,
+        cloexec: bool,
+        limit: i32,
+        cap_table: &CapTable,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<Option<FileDescriptor>, SyscallError> {
+        if newfd >= limit {
+            return Err(SyscallError::EBADF);
+        }
+        let src = self.get_fd_direct(oldfd).ok_or(SyscallError::EBADF)?;
+        let cloned = src.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
+        let cid = cloned.cap_id();
+        if let Some(cid) = cid {
+            if let Err(err) = cap_table.increment_refcount(cid) {
+                *rejected_out = Some(cloned);
+                return Err(Self::map_cap_increment_error(err));
+            }
+        }
+        match self.replace_fd_charged_with_cloexec(newfd, cloned, cloexec, limit, cap_table) {
+            Ok(displaced) => Ok(displaced),
+            Err(rejected) => {
+                if let Some(cid) = cid {
+                    let _ = cap_table.decrement_refcount_or_revoke(cid);
+                }
+                *rejected_out = Some(rejected);
+                Err(SyscallError::EMFILE)
+            }
+        }
+    }
+
     /// Single-lock fast `dup(oldfd)` for both cap-free and cap-bearing descriptors
     /// under `FilesTable -> CapTable` lock order (no `Process.lock()`).
     #[inline]
@@ -7353,6 +7439,9 @@ impl FdState {
         cap_table: &CapTable,
         rejected_out: &mut Option<FileDescriptor>,
     ) -> Result<i32, SyscallError> {
+        if self.charge_cgroup != 0 {
+            return self.dup_from_with_cloexec(oldfd, 0, cloexec, limit, cap_table, rejected_out);
+        }
         let src = match self.get_fd_direct(oldfd) {
             Some(d) => d,
             None => return Err(SyscallError::EBADF),
@@ -7362,20 +7451,6 @@ impl FdState {
             Err(()) => return Err(SyscallError::ENOMEM),
         };
         let cid = cloned.cap_id();
-        if self.charge_cgroup != 0 {
-            return match self.allocate_fd_from_with_cloexec(cloned, 0, cloexec, limit) {
-                Ok(fd) => {
-                    if let Some(cid) = cid {
-                        let _ = cap_table.increment_refcount(cid);
-                    }
-                    Ok(fd)
-                }
-                Err(rejected) => {
-                    *rejected_out = Some(rejected);
-                    Err(SyscallError::EMFILE)
-                }
-            };
-        }
         let upper = limit.min(MAX_FD);
         let chosen = if self.fd_reservations_charged_count == 0 {
             let mut cand = 0i32;
@@ -7414,18 +7489,31 @@ impl FdState {
             *rejected_out = Some(cloned);
             return Err(SyscallError::ENOMEM);
         }
+        if cloexec && self.cloexec_fds.ensure_capacity_for_fd(fd).is_err() {
+            *rejected_out = Some(cloned);
+            return Err(SyscallError::ENOMEM);
+        }
         let Some(next_charged) = self.fds_charged_count.checked_add(1) else {
             *rejected_out = Some(cloned);
             return Err(SyscallError::ENOMEM);
         };
+        if let Some(cid) = cid {
+            if let Err(err) = cap_table.increment_refcount(cid) {
+                *rejected_out = Some(cloned);
+                return Err(Self::map_cap_increment_error(err));
+            }
+        }
         if let Err((_fd, rejected)) = self.fd_table.insert_unique_reserved(fd, cloned) {
+            if let Some(cid) = cid {
+                let _ = cap_table.decrement_refcount_or_revoke(cid);
+            }
             *rejected_out = Some(rejected);
             return Err(SyscallError::EMFILE);
         }
-        self.fds_charged_count = next_charged;
-        if let Some(cid) = cid {
-            let _ = cap_table.increment_refcount(cid);
+        if cloexec {
+            let _ = self.cloexec_fds.insert_reserved(fd);
         }
+        self.fds_charged_count = next_charged;
         Ok(fd)
     }
 
@@ -7638,9 +7726,19 @@ impl FdState {
             *rejected_out = Some(cloned);
             return Some(Err(SyscallError::ENOMEM));
         };
+        if let Some(cid) = cid {
+            if let Err(err) = cap_table.increment_refcount(cid) {
+                *rejected_out = Some(cloned);
+                return Some(Err(Self::map_cap_increment_error(err)));
+            }
+        }
         // Single-pass non-displacing insert: O(1) tail push when `newfd > last_k`;
-        // on duplicate key (`newfd` already occupied) fall back to slow displacing path.
+        // on duplicate key (`newfd` already occupied) roll back the refcount and
+        // fall back to slow displacing path.
         if let Err((_fd, rejected)) = self.fd_table.insert_unique_reserved(newfd, cloned) {
+            if let Some(cid) = cid {
+                let _ = cap_table.decrement_refcount_or_revoke(cid);
+            }
             *rejected_out = Some(rejected);
             return None;
         }
@@ -7648,9 +7746,6 @@ impl FdState {
             let _ = self.cloexec_fds.insert_reserved(newfd);
         }
         self.fds_charged_count = next_charged;
-        if let Some(cid) = cid {
-            let _ = cap_table.increment_refcount(cid);
-        }
         Some(Ok(newfd))
     }
 
@@ -11743,6 +11838,46 @@ impl Process {
             .allocate_fd_from_with_cloexec(desc, min_fd, cloexec, limit)
     }
 
+    /// Atomically clone `oldfd`, acquire its capability refcount, and publish
+    /// the new descriptor at the lowest slot `>= min_fd` under one `files.lock()`.
+    pub fn dup_fd_from_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        min_fd: i32,
+        cloexec: bool,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<i32, SyscallError> {
+        let limit = self.effective_fd_limit();
+        self.files.lock().dup_from_with_cloexec(
+            oldfd,
+            min_fd,
+            cloexec,
+            limit,
+            &self.cap_table,
+            rejected_out,
+        )
+    }
+
+    /// Atomically clone `oldfd`, acquire its capability refcount, and install or
+    /// replace `newfd` under one `files.lock()`.
+    pub fn dup_fd_replace_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        newfd: i32,
+        cloexec: bool,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<Option<FileDescriptor>, SyscallError> {
+        let limit = self.effective_fd_limit();
+        self.files.lock().dup_replace_with_cloexec(
+            oldfd,
+            newfd,
+            cloexec,
+            limit,
+            &self.cap_table,
+            rejected_out,
+        )
+    }
+
     /// 获取指定 fd 对应的描述符引用
     ///
     /// The returned `FdRef` holds the fd-table lock. Use it and
@@ -12925,8 +13060,24 @@ impl Process {
     }
 
     #[inline]
-    pub(crate) fn capability_increment_refcount(&self, cap_id: cap::CapId) {
-        let _ = self.cap_table.increment_refcount(cap_id);
+    #[must_use = "capability refcount increment can fail if the slot was concurrently revoked"]
+    pub(crate) fn capability_increment_refcount(
+        &self,
+        cap_id: cap::CapId,
+    ) -> Result<(), cap::CapError> {
+        self.cap_table.increment_refcount(cap_id)
+    }
+
+    #[inline]
+    #[must_use = "pipe capability increment fails if the CapId is foreign, mismatched, or revoked"]
+    pub(crate) fn capability_increment_pipe_refcount(
+        &self,
+        cap_id: cap::CapId,
+        pipe_id: u64,
+        end_type: cap::PipeEndType,
+    ) -> Result<(), cap::CapError> {
+        self.cap_table
+            .increment_pipe_refcount(cap_id, pipe_id, end_type)
     }
 
     #[inline]
@@ -22654,6 +22805,13 @@ pub struct CapabilityTableAuthority {
 
 pub(crate) struct CapabilityTableInheritance {
     table: Arc<CapTable>,
+}
+
+impl CapabilityTableInheritance {
+    #[inline]
+    pub(crate) fn clone_table(&self) -> Arc<CapTable> {
+        Arc::clone(&self.table)
+    }
 }
 
 impl CredentialAuthorization {
@@ -36002,6 +36160,163 @@ mod process_hotpath_tests {
             core::mem::size_of::<SharedCredentials>() <= 160,
             "SharedCredentials size must stay within the 160-byte 1x boot CoreProcess budget"
         );
+    }
+
+    #[test]
+    fn dup_fd_atomic_refcount_fails_closed_on_revoked_cap_and_rolls_back_on_emfile() {
+        struct CapTestFd {
+            cap: cap::CapId,
+        }
+        impl FileOps for CapTestFd {
+            fn cap_id(&self) -> Option<cap::CapId> {
+                Some(self.cap)
+            }
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(CapTestFd { cap: self.cap }, HeapClass::CoreProcess)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "CapTestFd"
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let cap_table = CapTable::new();
+        let cap_id = cap_table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::Pipe(cap::Pipe {
+                    pipe_id: 9001,
+                    end_type: cap::PipeEndType::Read,
+                }),
+                cap::CapRights::READ,
+            ))
+            .expect("allocate capability");
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 1);
+
+        let mut files = FdState::new();
+        let desc = FileDescriptor::try_new(CapTestFd { cap: cap_id }, HeapClass::CoreProcess)
+            .expect("box fd");
+        let fd0 = files
+            .allocate_fd_from_with_cloexec(desc, 0, false, 4)
+            .expect("install fd 0");
+        assert_eq!(fd0, 0);
+
+        // 1. Atomic dup increments capability refcount before publication.
+        let mut rejected = None;
+        let fd1 = files
+            .dup_from_with_cloexec(fd0, 1, true, 4, &cap_table, &mut rejected)
+            .expect("atomic F_DUPFD_CLOEXEC");
+        assert_eq!(fd1, 1);
+        assert!(files.cloexec_fds.contains(&fd1));
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 2);
+
+        // 2. EMFILE on dup must roll back the pre-acquired capability refcount.
+        let err = files
+            .dup_from_with_cloexec(fd0, 2, false, 2, &cap_table, &mut rejected)
+            .expect_err("limit=2 with min_fd=2 must return EMFILE");
+        assert_eq!(err, SyscallError::EMFILE);
+        assert!(rejected.take().is_some());
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 2);
+
+        // 3. Revoking the capability causes all dup paths to fail closed with
+        // EBADF without publishing a dead FD in fd_table.
+        cap_table.revoke(cap_id).expect("revoke capability");
+        let prev_len = files.fd_table.len();
+        assert_eq!(
+            files.dup_from_with_cloexec(fd0, 0, false, 4, &cap_table, &mut rejected),
+            Err(SyscallError::EBADF)
+        );
+        assert!(rejected.take().is_some());
+        assert_eq!(
+            files.dup_fast(fd0, 4, &cap_table, &mut rejected),
+            Err(SyscallError::EBADF)
+        );
+        assert!(rejected.take().is_some());
+        assert!(matches!(
+            files.dup_replace_with_cloexec(fd0, 2, false, 4, &cap_table, &mut rejected),
+            Err(SyscallError::EBADF)
+        ));
+        assert!(rejected.take().is_some());
+        assert_eq!(
+            files.dup_target_fast(fd0, 2, false, 4, &cap_table, &mut rejected),
+            Some(Err(SyscallError::EBADF))
+        );
+        assert!(rejected.take().is_some());
+        assert_eq!(files.fd_table.len(), prev_len);
+    }
+
+    #[test]
+    fn dup_fd_replace_same_cap_and_close_immediately_after_cap_install() {
+        struct CapTestFd {
+            cap: cap::CapId,
+        }
+        impl FileOps for CapTestFd {
+            fn cap_id(&self) -> Option<cap::CapId> {
+                Some(self.cap)
+            }
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(CapTestFd { cap: self.cap }, HeapClass::CoreProcess)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "CapTestFd"
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let cap_table = CapTable::new();
+        let initial_len = cap_table.len();
+
+        // Install reserved capability BEFORE publishing FD; immediate close
+        // returns CapTable::len() to its exact earlier value with zero leak.
+        let cap_id = cap_table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::RegularFile(cap::RegularFile {
+                    inode_id: 77,
+                    fs_id: 1,
+                }),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+            ))
+            .expect("allocate file cap");
+        assert_eq!(cap_table.len(), initial_len + 1);
+
+        let mut files = FdState::new();
+        let desc = FileDescriptor::try_new(CapTestFd { cap: cap_id }, HeapClass::CoreProcess)
+            .expect("box fd");
+        let fd0 = files
+            .allocate_fd_from_with_cloexec(desc, 0, false, 8)
+            .expect("publish fd 0");
+
+        // Dup fd 0 -> fd 1 (refcount 2), then dup2(0, 1) replacing a descriptor
+        // backed by the SAME CapId: refcount goes 2 -> 3 -> 2 (never hits 0).
+        let mut rejected = None;
+        let fd1 = files
+            .dup_fast(fd0, 8, &cap_table, &mut rejected)
+            .expect("dup_fast fd 0 -> fd 1");
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 2);
+
+        let displaced = files
+            .dup_replace_with_cloexec(fd0, fd1, true, 8, &cap_table, &mut rejected)
+            .expect("dup_replace same cap");
+        assert!(displaced.is_some());
+        assert!(files.cloexec_fds.contains(&fd1));
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 2);
+
+        // Close both FDs -> CapTable::len() returns to initial_len.
+        let _ = files.remove_fd_fast(fd1, &cap_table).expect("close fd 1");
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 1);
+        let _ = files.remove_fd_fast(fd0, &cap_table).expect("close fd 0");
+        assert_eq!(cap_table.len(), initial_len);
     }
 }
 
