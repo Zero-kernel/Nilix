@@ -415,6 +415,32 @@ impl FuseFs {
         })
     }
 
+    fn call_daemon_open(
+        &self,
+        opcode: u32,
+        nodeid: u64,
+        payload: &[u8],
+        release_opcode: u32,
+        release_flags: u32,
+        release_res: FuseReleaseReservation,
+    ) -> Result<(Vec<u8>, FuseReleaseReservation), FsError> {
+        let (uid, gid, pid) = current_caller_ids();
+        self.check_caller_access(uid)?;
+        self.channel
+            .call_open(
+                opcode,
+                nodeid,
+                uid,
+                gid,
+                pid,
+                payload,
+                release_opcode,
+                release_flags,
+                release_res,
+            )
+            .map_err(map_fuse_errno)
+    }
+
     #[cfg(test)]
     fn get_or_create_inode(&self, nodeid: u64, ftype: FileType) -> Result<Arc<FuseInode>, FsError> {
         let forget = self.reserve_forget_slot()?;
@@ -1698,8 +1724,15 @@ impl FuseInode {
         let mut release_guard: Option<FuseOpenFileState> = None;
         let open_in = [0u8; 8];
         let release_res = fs.reserve_release_slot()?;
-        match fs.call_daemon(FUSE_OPENDIR, self.nodeid, &open_in) {
-            Ok(rep) if rep.len() >= 16 => {
+        match fs.call_daemon_open(
+            FUSE_OPENDIR,
+            self.nodeid,
+            &open_in,
+            FUSE_RELEASEDIR,
+            0,
+            release_res,
+        ) {
+            Ok((rep, release_res)) if rep.len() >= 16 => {
                 dir_fh = u64::from_le_bytes(rep[0..8].try_into().unwrap());
                 release_guard = Some(FuseOpenFileState::new_with_reservation(
                     Arc::downgrade(&fs.channel),
@@ -1710,7 +1743,7 @@ impl FuseInode {
                     release_res,
                 ));
             }
-            Ok(rep) => {
+            Ok((rep, release_res)) => {
                 if rep.len() >= 8 {
                     let fh = u64::from_le_bytes(rep[0..8].try_into().unwrap());
                     let _release = FuseOpenFileState::new_with_reservation(
@@ -1724,7 +1757,7 @@ impl FuseInode {
                 }
                 return Err(FsError::Io);
             }
-            Err(FsError::NotSupported) => drop(release_res),
+            Err(FsError::NotSupported) => {}
             Err(e) => return Err(e),
         }
 
@@ -1881,43 +1914,46 @@ impl Inode for FuseInode {
             .map_err(|_| FsError::NoMem)?;
 
             let release_res = fs.reserve_release_slot()?;
-            let (open_state, cache_dir) =
-                match fs.call_daemon(FUSE_OPENDIR, open_dir.inode.nodeid, &open_in) {
-                    Ok(reply) if reply.len() >= 16 => {
+            let (open_state, cache_dir) = match fs.call_daemon_open(
+                FUSE_OPENDIR,
+                open_dir.inode.nodeid,
+                &open_in,
+                FUSE_RELEASEDIR,
+                flags.0,
+                release_res,
+            ) {
+                Ok((reply, release_res)) if reply.len() >= 16 => {
+                    let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                    let resp_open_flags = u32::from_le_bytes(reply[8..12].try_into().unwrap());
+                    (
+                        Some(FuseOpenFileState::new_with_reservation(
+                            Arc::downgrade(&fs.channel),
+                            open_dir.inode.nodeid,
+                            fh,
+                            flags.0,
+                            true,
+                            release_res,
+                        )),
+                        (resp_open_flags & FOPEN_CACHE_DIR) != 0,
+                    )
+                }
+                Ok((reply, release_res)) => {
+                    if reply.len() >= 8 {
                         let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                        let resp_open_flags = u32::from_le_bytes(reply[8..12].try_into().unwrap());
-                        (
-                            Some(FuseOpenFileState::new_with_reservation(
-                                Arc::downgrade(&fs.channel),
-                                open_dir.inode.nodeid,
-                                fh,
-                                flags.0,
-                                true,
-                                release_res,
-                            )),
-                            (resp_open_flags & FOPEN_CACHE_DIR) != 0,
-                        )
+                        let _release = FuseOpenFileState::new_with_reservation(
+                            Arc::downgrade(&fs.channel),
+                            open_dir.inode.nodeid,
+                            fh,
+                            flags.0,
+                            true,
+                            release_res,
+                        );
                     }
-                    Ok(reply) => {
-                        if reply.len() >= 8 {
-                            let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                            let _release = FuseOpenFileState::new_with_reservation(
-                                Arc::downgrade(&fs.channel),
-                                open_dir.inode.nodeid,
-                                fh,
-                                flags.0,
-                                true,
-                                release_res,
-                            );
-                        }
-                        return Err(FsError::Io);
-                    }
-                    Err(FsError::NotSupported) => {
-                        drop(release_res);
-                        (None, false)
-                    }
-                    Err(e) => return Err(e),
-                };
+                    return Err(FsError::Io);
+                }
+                Err(FsError::NotSupported) => (None, false),
+                Err(e) => return Err(e),
+            };
 
             open_dir.cache_dir.store(cache_dir, Ordering::Release);
             *open_dir.open_state.lock() = open_state;
@@ -1926,20 +1962,42 @@ impl Inode for FuseInode {
         }
 
         let release_res = fs.reserve_release_slot()?;
-        let fh = match fs.call_daemon(FUSE_OPEN, self.nodeid, &open_in) {
-            Ok(reply) if reply.len() >= 8 => u64::from_le_bytes(reply[0..8].try_into().unwrap()),
-            Ok(_) | Err(FsError::NotSupported) => 0,
+        let open_state = match fs.call_daemon_open(
+            FUSE_OPEN,
+            self.nodeid,
+            &open_in,
+            FUSE_RELEASE,
+            flags.0,
+            release_res,
+        ) {
+            Ok((reply, release_res)) if reply.len() >= 8 => {
+                let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                FuseOpenFileState::new_with_reservation(
+                    Arc::downgrade(&fs.channel),
+                    self.nodeid,
+                    fh,
+                    flags.0,
+                    false,
+                    release_res,
+                )
+            }
+            Ok((_, release_res)) => FuseOpenFileState::new_with_reservation(
+                Arc::downgrade(&fs.channel),
+                self.nodeid,
+                0,
+                flags.0,
+                false,
+                release_res,
+            ),
+            Err(FsError::NotSupported) => FuseOpenFileState::new(
+                Arc::downgrade(&fs.channel),
+                self.nodeid,
+                0,
+                flags.0,
+                false,
+            ),
             Err(e) => return Err(e),
         };
-
-        let open_state = FuseOpenFileState::new_with_reservation(
-            Arc::downgrade(&fs.channel),
-            self.nodeid,
-            fh,
-            flags.0,
-            false,
-            release_res,
-        );
         prepared.finalize_fuse_file(self, flags, true, open_state)
     }
 
@@ -1969,8 +2027,15 @@ impl Inode for FuseInode {
         let mut open_in = [0u8; 8];
         open_in[0..4].copy_from_slice(&OpenFlags::O_RDONLY.to_le_bytes());
         let release_res = fs.reserve_release_slot()?;
-        let open_state = match fs.call_daemon(FUSE_OPENDIR, self.nodeid, &open_in) {
-            Ok(reply) if reply.len() >= 16 => {
+        let open_state = match fs.call_daemon_open(
+            FUSE_OPENDIR,
+            self.nodeid,
+            &open_in,
+            FUSE_RELEASEDIR,
+            OpenFlags::O_RDONLY,
+            release_res,
+        ) {
+            Ok((reply, release_res)) if reply.len() >= 16 => {
                 let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                 Some(FuseOpenFileState::new_with_reservation(
                     Arc::downgrade(&fs.channel),
@@ -1981,7 +2046,7 @@ impl Inode for FuseInode {
                     release_res,
                 ))
             }
-            Ok(reply) => {
+            Ok((reply, release_res)) => {
                 if reply.len() >= 8 {
                     let fh = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                     let _release = FuseOpenFileState::new_with_reservation(
@@ -1995,10 +2060,7 @@ impl Inode for FuseInode {
                 }
                 return Err(FsError::Io);
             }
-            Err(FsError::NotSupported) => {
-                drop(release_res);
-                None
-            }
+            Err(FsError::NotSupported) => None,
             Err(e) => return Err(e),
         };
         *scan.open_state.lock() = open_state;
@@ -2487,6 +2549,8 @@ mod tests {
                             FUSE_RELEASEDIR => {
                                 // lint-fetch-add: allow (test releasedir counter)
                                 d_rel.fetch_add(1, Ordering::SeqCst);
+                                let reply = make_test_reply(unique, 0, &[]);
+                                let _ = dev.write(&reply);
                             }
                             _ => {
                                 let reply = make_test_reply(unique, 0, &[]);

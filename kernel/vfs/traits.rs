@@ -1427,6 +1427,11 @@ struct SharedFileExtra {
     fuse_end: Option<kernel_core::fuse_channel::FuseDevEndpoint>,
     evdev_end: Option<kernel_core::evdev::EvdevEndpoint>,
     fuse_open: Option<kernel_core::fuse_channel::FuseOpenFileState>,
+    /// Pins the open FUSE inode strictly AFTER `fuse_open` (and BEFORE
+    /// `SharedFileOffsetInner::owner` `FileLifetime`) so closing the last
+    /// regular-file descriptor always enqueues `FUSE_RELEASE` before
+    /// `FuseInode::drop` can enqueue `FUSE_FORGET`.
+    fuse_inode_pin: Option<Arc<dyn Inode>>,
     loop_open: Option<crate::loopdev::LoopOpenGuard>,
     endpoint_peer: Option<SharedFileOffset>,
     parent_dir: Option<Arc<dyn Inode>>,
@@ -1459,6 +1464,7 @@ impl OwnedSharedFileExtra {
             fuse_end: None,
             evdev_end: None,
             fuse_open: None,
+            fuse_inode_pin: None,
             loop_open: None,
             endpoint_peer: None,
             parent_dir: None,
@@ -2846,7 +2852,9 @@ impl PreparedFileHandle {
         seekable: bool,
         fuse_open: kernel_core::fuse_channel::FuseOpenFileState,
     ) -> Result<FileDescriptor, FsError> {
-        self.ensure_extra()?.fuse_open = Some(fuse_open);
+        let extra = self.ensure_extra()?;
+        extra.fuse_open = Some(fuse_open);
+        extra.fuse_inode_pin = Some(Arc::clone(&inode));
         Ok(self.finalize_inner(inode, flags, seekable))
     }
 
