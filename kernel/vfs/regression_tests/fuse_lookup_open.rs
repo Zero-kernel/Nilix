@@ -120,6 +120,7 @@ fn fuse_lookup_dotdot_root_balances_forget_and_truncated_open_releases_fh() {
                         let fh = u64::from_le_bytes(payload[0..8].try_into().unwrap());
                         released_fh_d.store(fh, Ordering::Release);
                     }
+                    // lint-fetch-add: allow (test counter)
                     release_count_d.fetch_add(1, Ordering::AcqRel);
                     send_test_reply(&dev, unique, 0, &[]);
                 }

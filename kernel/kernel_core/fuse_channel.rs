@@ -161,7 +161,9 @@ enum CancelCleanup {
 impl CancelCleanup {
     fn extract_target_nodeid(&self, reply: &[u8]) -> Option<u64> {
         match self {
-            CancelCleanup::Release { nodeid: Some(id), .. } => (*id != 0).then_some(*id),
+            CancelCleanup::Release {
+                nodeid: Some(id), ..
+            } => (*id != 0).then_some(*id),
             CancelCleanup::Release { nodeid: None, .. } | CancelCleanup::EntryForget { .. } => {
                 if reply.len() < 8 {
                     return None;
@@ -411,7 +413,9 @@ impl<T, A: AvlAdapter<T>> IntrusiveAvl<T, A> {
     }
 
     unsafe fn rotate_left(&mut self, x: NonNull<T>) -> NonNull<T> {
-        let y = (*A::links(x)).right.expect("rotate_left requires right child");
+        let y = (*A::links(x))
+            .right
+            .expect("rotate_left requires right child");
         let y_left = (*A::links(y)).left;
         let x_parent = (*A::links(x)).parent;
 
@@ -429,7 +433,9 @@ impl<T, A: AvlAdapter<T>> IntrusiveAvl<T, A> {
     }
 
     unsafe fn rotate_right(&mut self, y: NonNull<T>) -> NonNull<T> {
-        let x = (*A::links(y)).left.expect("rotate_right requires left child");
+        let x = (*A::links(y))
+            .left
+            .expect("rotate_right requires left child");
         let x_right = (*A::links(x)).right;
         let y_parent = (*A::links(y)).parent;
 
@@ -699,7 +705,11 @@ impl PendingForgetQueue {
 
     /// Move every node with `node.nodeid == target_nodeid` into `dst` in
     /// O(k log N) without allocating. Returns `true` if at least one node moved.
-    fn move_matching_nodeid_to(&mut self, target_nodeid: u64, dst: &mut PendingForgetQueue) -> bool {
+    fn move_matching_nodeid_to(
+        &mut self,
+        target_nodeid: u64,
+        dst: &mut PendingForgetQueue,
+    ) -> bool {
         let mut moved = false;
         unsafe {
             while let Some(ptr) = self.by_nodeid.find_first_primary(target_nodeid) {
@@ -959,7 +969,11 @@ impl FuseChannelInner {
         if nodeid != 0 {
             if let Some(pair) = self.node_inflight_barriers.get_mut(&nodeid) {
                 pair.0 = pair.0.saturating_add(1);
-            } else if self.node_inflight_barriers.try_insert(nodeid, (1, 0)).is_err() {
+            } else if self
+                .node_inflight_barriers
+                .try_insert(nodeid, (1, 0))
+                .is_err()
+            {
                 if incremented_open {
                     rollback_open(&mut self.active_open_counts, open_id);
                 }
@@ -971,7 +985,11 @@ impl FuseChannelInner {
             if sec_id != 0 && sec_id != nodeid {
                 if let Some(pair) = self.node_inflight_barriers.get_mut(&sec_id) {
                     pair.0 = pair.0.saturating_add(1);
-                } else if self.node_inflight_barriers.try_insert(sec_id, (1, 0)).is_err() {
+                } else if self
+                    .node_inflight_barriers
+                    .try_insert(sec_id, (1, 0))
+                    .is_err()
+                {
                     if incremented_primary {
                         let remove_primary = match self.node_inflight_barriers.get_mut(&nodeid) {
                             Some(pair) => {
@@ -1166,7 +1184,10 @@ impl FuseChannelInner {
 
     /// Pop the next deliverable `PendingReleaseNode` in O(1) and index it in
     /// `in_flight_releases` by `(unique, seq)` in O(log N) with zero allocation.
-    fn claim_ready_release_in_flight(&mut self, unique: u64) -> Option<NonNull<PendingReleaseNode>> {
+    fn claim_ready_release_in_flight(
+        &mut self,
+        unique: u64,
+    ) -> Option<NonNull<PendingReleaseNode>> {
         unsafe {
             let ptr = self.ready_releases.pop_front()?;
             (*ptr.as_ptr()).unique = unique;
@@ -1742,9 +1763,7 @@ impl FuseChannel {
 
     /// Pre-allocate a heap-admitted release node for one `FUSE_RELEASE` or
     /// `FUSE_RELEASEDIR` before issuing `FUSE_OPEN` / `FUSE_OPENDIR`.
-    pub fn reserve_release_slot(
-        self: &Arc<Self>,
-    ) -> Result<FuseReleaseReservation, SyscallError> {
+    pub fn reserve_release_slot(self: &Arc<Self>) -> Result<FuseReleaseReservation, SyscallError> {
         {
             let st = self.inner.lock();
             if st.aborted || !st.mounted {
@@ -2232,14 +2251,13 @@ impl FuseChannel {
         bytes.extend_from_slice(&hdr);
         bytes.extend_from_slice(payload);
 
-        let secondary_nodeid = if matches!(opcode, FUSE_LINK | FUSE_RENAME | FUSE_RENAME2)
-            && payload.len() >= 8
-        {
-            let id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-            (id != 0 && id != nodeid).then_some(id)
-        } else {
-            None
-        };
+        let secondary_nodeid =
+            if matches!(opcode, FUSE_LINK | FUSE_RENAME | FUSE_RENAME2) && payload.len() >= 8 {
+                let id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                (id != 0 && id != nodeid).then_some(id)
+            } else {
+                None
+            };
         let has_cancel_release = cancel_release.is_some();
         let req = match Arc::try_new(FusePendingRequest {
             unique,
@@ -2264,13 +2282,19 @@ impl FuseChannel {
         {
             let mut st = self.inner.lock();
             if st.aborted || !st.mounted {
-                if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget { .. })) {
+                if matches!(
+                    cancel_release.take(),
+                    Some(CancelCleanup::EntryForget { .. })
+                ) {
                     st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                 }
                 return Err(-107); // -ENOTCONN
             }
             if st.pending_reqs.len() >= MAX_PENDING_REQUESTS {
-                if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget { .. })) {
+                if matches!(
+                    cancel_release.take(),
+                    Some(CancelCleanup::EntryForget { .. })
+                ) {
                     st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                 }
                 return Err(-11); // -EAGAIN
@@ -2280,7 +2304,10 @@ impl FuseChannel {
                     .track_request_admission(open_id, nodeid, secondary_nodeid)
                     .is_err()
             {
-                if matches!(cancel_release.take(), Some(CancelCleanup::EntryForget { .. })) {
+                if matches!(
+                    cancel_release.take(),
+                    Some(CancelCleanup::EntryForget { .. })
+                ) {
                     st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                 }
                 return Err(-12);
@@ -2315,7 +2342,8 @@ impl FuseChannel {
                                 let target_nodeid = match spec_nodeid {
                                     Some(id) => (id != 0).then_some(id),
                                     None if reply.len() >= 8 => {
-                                        let id = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                                        let id =
+                                            u64::from_le_bytes(reply[0..8].try_into().unwrap());
                                         (id != 0).then_some(id)
                                     }
                                     None => None,
@@ -2696,7 +2724,8 @@ impl FuseChannel {
                                 if !st.aborted {
                                     let nodeid = node.nodeid;
                                     let nlookup = node.nlookup;
-                                    st.push_owned_forget_coalesced(node, nodeid, nlookup, true).1
+                                    st.push_owned_forget_coalesced(node, nodeid, nlookup, true)
+                                        .1
                                 } else {
                                     Some(node)
                                 }
@@ -2715,8 +2744,7 @@ impl FuseChannel {
                         0,
                     );
                     dst[..FUSE_IN_HEADER_LEN].copy_from_slice(&hdr);
-                    dst[FUSE_IN_HEADER_LEN..total_len]
-                        .copy_from_slice(&node.nlookup.to_le_bytes());
+                    dst[FUSE_IN_HEADER_LEN..total_len].copy_from_slice(&node.nlookup.to_le_bytes());
 
                     if let Err(err) = commit(&dst[..total_len]) {
                         let (notify, discarded) = {
@@ -3042,15 +3070,16 @@ impl FuseChannel {
                                                     node.gid = gid;
                                                     node.pid = pid;
                                                     node.unique = 0;
-                                                    wake_dev |= st.enqueue_release_node(node, false);
+                                                    wake_dev |=
+                                                        st.enqueue_release_node(node, false);
                                                 }
                                             }
                                         }
                                         if let Some(forget_res) = forget_node {
                                             if tid != FUSE_ROOT_ID {
                                                 if let Some(fnode) = forget_res.into_node() {
-                                                    let (ready, spare) =
-                                                        st.push_owned_forget_coalesced(
+                                                    let (ready, spare) = st
+                                                        .push_owned_forget_coalesced(
                                                             fnode, tid, 1, false,
                                                         );
                                                     wake_dev |= ready;
@@ -3435,7 +3464,10 @@ mod tests {
             let mut many_res = Vec::new();
             many_res.try_reserve_exact(300).unwrap();
             for _ in 0..300 {
-                many_res.push(ch.reserve_release_slot().expect("reserve >256 release slots"));
+                many_res.push(
+                    ch.reserve_release_slot()
+                        .expect("reserve >256 release slots"),
+                );
             }
             drop(many_res);
 
@@ -3453,10 +3485,7 @@ mod tests {
             // FORGET(555) must remain held back until daemon completes RELEASEDIR(555)
             // (draining any pending FUSE_INIT does not release FORGET(555) early).
             let n_init = cloned.read(&mut buf, true).expect("read queued FUSE_INIT");
-            assert_eq!(
-                u32::from_le_bytes(buf[4..8].try_into().unwrap()),
-                FUSE_INIT
-            );
+            assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), FUSE_INIT);
             assert_eq!(n_init, FUSE_IN_HEADER_LEN + 64);
             assert_eq!(cloned.read(&mut buf, true), Err(SyscallError::EAGAIN));
             let mut rel_reply = [0u8; 16];
@@ -3465,7 +3494,9 @@ mod tests {
             rel_reply[8..16].copy_from_slice(&rel_unique.to_le_bytes());
             assert_eq!(cloned.write(&rel_reply), Ok(16));
             // Once RELEASEDIR reply arrives, FORGET(555) becomes immediately readable.
-            let n2 = cloned.read(&mut buf, true).expect("read forget after release reply");
+            let n2 = cloned
+                .read(&mut buf, true)
+                .expect("read forget after release reply");
             assert_eq!(n2, FUSE_IN_HEADER_LEN + 8);
             assert_eq!(
                 u32::from_le_bytes(buf[4..8].try_into().unwrap()),
@@ -3588,7 +3619,9 @@ mod tests {
 
         // Read all 129 releases before any forget becomes deliverable.
         let mut release_uniques = Vec::new();
-        release_uniques.try_reserve_exact(COUNT as usize + 1).unwrap();
+        release_uniques
+            .try_reserve_exact(COUNT as usize + 1)
+            .unwrap();
         for _ in 0..(COUNT as usize + 1) {
             let n = ep.read(&mut buf, true).expect("read release");
             assert_eq!(n, FUSE_IN_HEADER_LEN + 24);

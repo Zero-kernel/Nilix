@@ -406,10 +406,7 @@ fn validate_virtiofs_dirent_batch(
             .checked_add(namelen)
             .and_then(|end| end.checked_add(7))
             .map(|end| end & !7);
-        if namelen == 0
-            || namelen > MAX_NAME_LEN
-            || padded.is_none_or(|step| step > remaining)
-        {
+        if namelen == 0 || namelen > MAX_NAME_LEN || padded.is_none_or(|step| step > remaining) {
             if next_count == 0 {
                 return Err(FsError::Io);
             }

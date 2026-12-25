@@ -2906,9 +2906,7 @@ mod tests {
         drop(fd);
         // Allow async FUSE_RELEASEDIR to be read by daemon thread.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while releasedir_cnt.load(Ordering::SeqCst) < 1
-            && std::time::Instant::now() < deadline
-        {
+        while releasedir_cnt.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         stop.store(true, Ordering::Release);
