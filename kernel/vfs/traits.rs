@@ -3316,15 +3316,22 @@ impl FileHandle {
         self.offset.fuse_open().map(|s| s.fh())
     }
 
-    /// Read at `offset` with transactional commit, passing any per-open FUSE `fh`.
+    /// Return `(fh, open_id)` for this open FUSE file description.
+    #[inline]
+    pub(crate) fn fuse_open_handle(&self) -> Option<(u64, u64)> {
+        self.offset.fuse_open().map(|s| (s.fh(), s.open_id()))
+    }
+
+    /// Read at `offset` with transactional commit, passing any per-open FUSE `(fh, open_id)`.
     pub fn read_at_with_commit_for_handle(
         &self,
         offset: u64,
         buf: &mut [u8],
         commit: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
     ) -> Result<usize, FsError> {
-        if let Some(fh) = self.fuse_open_fh() {
-            if let Some(res) = crate::fuse::fuse_inode_read_fh(self.inode.as_ref(), fh, offset, buf)
+        if let Some((fh, open_id)) = self.fuse_open_handle() {
+            if let Some(res) =
+                crate::fuse::fuse_inode_read_fh(self.inode.as_ref(), fh, open_id, offset, buf)
             {
                 let count = res?;
                 if count > 0 {
@@ -3412,9 +3419,15 @@ impl FileHandle {
         }
 
         // FUSE regular files: NEVER hold SharedFileOffset spinlock across blocking IPC.
-        if let Some(fh) = self.fuse_open_fh() {
+        if let Some((fh, open_id)) = self.fuse_open_handle() {
             let cur_off = *self.offset.lock();
-            let n = match crate::fuse::fuse_inode_read_fh(self.inode.as_ref(), fh, cur_off, buf) {
+            let n = match crate::fuse::fuse_inode_read_fh(
+                self.inode.as_ref(),
+                fh,
+                open_id,
+                cur_off,
+                buf,
+            ) {
                 Some(res) => res?,
                 None => self.inode.read_at(cur_off, buf)?,
             };
@@ -3529,10 +3542,15 @@ impl FileHandle {
 
         let sync = flags.is_sync();
         // FUSE regular files: NEVER hold SharedFileOffset spinlock across blocking IPC,
-        // and forward the per-open FUSE `fh` on both normal and `O_APPEND` writes.
-        if let Some(fh) = self.fuse_open_fh() {
+        // and forward the per-open FUSE `(fh, open_id)` on both normal and `O_APPEND` writes.
+        if let Some((fh, open_id)) = self.fuse_open_handle() {
             let (n, final_offset) = if flags.is_append() {
-                match crate::fuse::fuse_inode_append_write_fh(self.inode.as_ref(), fh, data) {
+                match crate::fuse::fuse_inode_append_write_fh(
+                    self.inode.as_ref(),
+                    fh,
+                    open_id,
+                    data,
+                ) {
                     Some(res) => res?,
                     None => self.inode.append_write(data)?,
                 }
@@ -3541,6 +3559,7 @@ impl FileHandle {
                 let written = match crate::fuse::fuse_inode_write_fh(
                     self.inode.as_ref(),
                     fh,
+                    open_id,
                     cur_off,
                     data,
                 ) {
@@ -3665,8 +3684,13 @@ impl FileHandle {
             None
         };
         let res = if flags.is_append() {
-            if let Some(fh) = self.fuse_open_fh() {
-                match crate::fuse::fuse_inode_append_write_fh(self.inode.as_ref(), fh, data) {
+            if let Some((fh, open_id)) = self.fuse_open_handle() {
+                match crate::fuse::fuse_inode_append_write_fh(
+                    self.inode.as_ref(),
+                    fh,
+                    open_id,
+                    data,
+                ) {
                     Some(r) => r.map(|(count, _)| count),
                     None => self.inode.append_write(data).map(|(count, _)| count),
                 }
@@ -3684,8 +3708,8 @@ impl FileHandle {
                     .append_write_buffered(data)
                     .map(|(count, _)| count)
             }
-        } else if let Some(fh) = self.fuse_open_fh() {
-            match crate::fuse::fuse_inode_write_fh(self.inode.as_ref(), fh, offset, data) {
+        } else if let Some((fh, open_id)) = self.fuse_open_handle() {
+            match crate::fuse::fuse_inode_write_fh(self.inode.as_ref(), fh, open_id, offset, data) {
                 Some(res) => res,
                 None if sync => self.inode.write_at(offset, data),
                 None => self.inode.write_buffered_at(offset, data),
@@ -3827,8 +3851,8 @@ fn sync_open_file_barrier(
             if let Some(res) = crate::virtiofs::virtiofs_inode_fsync(inode.as_ref()) {
                 return res;
             }
-            if let Some(fh) = offset.fuse_open().map(|s| s.fh()) {
-                if let Some(res) = crate::fuse::fuse_inode_fsync_fh(inode.as_ref(), fh) {
+            if let Some((fh, open_id)) = offset.fuse_open().map(|s| (s.fh(), s.open_id())) {
+                if let Some(res) = crate::fuse::fuse_inode_fsync_fh(inode.as_ref(), fh, open_id) {
                     res?;
                 } else {
                     inode.flush_buffered()?;

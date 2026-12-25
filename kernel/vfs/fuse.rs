@@ -389,6 +389,34 @@ impl FuseFs {
             .map_err(map_fuse_errno)
     }
 
+    fn call_daemon_for_open(
+        &self,
+        opcode: u32,
+        nodeid: u64,
+        payload: &[u8],
+        open_id: u64,
+    ) -> Result<Vec<u8>, FsError> {
+        let (uid, gid, pid) = current_caller_ids();
+        self.check_caller_access(uid)?;
+        self.channel
+            .call_for_open(opcode, nodeid, uid, gid, pid, payload, open_id)
+            .map_err(map_fuse_errno)
+    }
+
+    fn call_daemon_as_for_open(
+        &self,
+        opcode: u32,
+        nodeid: u64,
+        (uid, gid, pid): (u32, u32, u32),
+        payload: &[u8],
+        open_id: u64,
+    ) -> Result<Vec<u8>, FsError> {
+        self.check_caller_access(uid)?;
+        self.channel
+            .call_for_open(opcode, nodeid, uid, gid, pid, payload, open_id)
+            .map_err(map_fuse_errno)
+    }
+
     fn call_daemon_with_creds(
         &self,
         opcode: u32,
@@ -719,9 +747,18 @@ impl FileSystem for FuseFs {
                         );
                         // Route the temporary FUSE_CREATE handle through the
                         // guaranteed release-node queue + daemon reply barrier
-                        // so FUSE_FORGET for `nodeid` can never overtake
+                        // (preserving the initiating caller's uid/gid/pid) so
+                        // FUSE_FORGET for `nodeid` can never overtake
                         // FUSE_RELEASE and queue saturation never drops it.
-                        release_res.commit_release(FUSE_RELEASE, nodeid, fh, 0);
+                        release_res.commit_release_with_creds(
+                            FUSE_RELEASE,
+                            nodeid,
+                            fh,
+                            0,
+                            context.uid,
+                            context.gid,
+                            current_pid().unwrap_or(0) as u32,
+                        );
                         Ok(self.get_or_create_inode_with_reservation_and_node(
                             nodeid,
                             stat.mode.file_type,
@@ -1370,6 +1407,7 @@ fn fuse_readdir_cached_as(
     fs: &FuseFs,
     nodeid: u64,
     fh: u64,
+    open_id: u64,
     dir_cache: &Mutex<FuseDirReadCache>,
     offset: usize,
     caller: (u32, u32, u32),
@@ -1408,7 +1446,7 @@ fn fuse_readdir_cached_as(
     req[0..8].copy_from_slice(&fh.to_le_bytes());
     req[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
     req[16..20].copy_from_slice(&(FUSE_READDIR_BATCH_BYTES as u32).to_le_bytes());
-    let reply = fs.call_daemon_as(FUSE_READDIR, nodeid, caller, &req)?;
+    let reply = fs.call_daemon_as_for_open(FUSE_READDIR, nodeid, caller, &req, open_id)?;
     if reply.len() > FUSE_READDIR_BATCH_BYTES {
         return Err(FsError::Io);
     }
@@ -1541,13 +1579,21 @@ impl Inode for FuseDirScanInode {
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
-        let fh = self
+        let (fh, open_id) = self
             .open_state
             .lock()
             .as_ref()
-            .map(FuseOpenFileState::fh)
-            .unwrap_or(0);
-        fuse_readdir_cached_as(&fs, self.nodeid, fh, &self.dir_cache, offset, current_caller_ids())
+            .map(|s| (s.fh(), s.open_id()))
+            .unwrap_or((0, 0));
+        fuse_readdir_cached_as(
+            &fs,
+            self.nodeid,
+            fh,
+            open_id,
+            &self.dir_cache,
+            offset,
+            current_caller_ids(),
+        )
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
@@ -1569,12 +1615,12 @@ impl Inode for FuseDirScanInode {
 
 impl FuseOpenDirInode {
     #[inline]
-    fn fh(&self) -> u64 {
+    fn fh_and_open_id(&self) -> (u64, u64) {
         self.open_state
             .lock()
             .as_ref()
-            .map(FuseOpenFileState::fh)
-            .unwrap_or(0)
+            .map(|s| (s.fh(), s.open_id()))
+            .unwrap_or((0, 0))
     }
 
     fn readdir_cached_as(
@@ -1583,10 +1629,12 @@ impl FuseOpenDirInode {
         caller: (u32, u32, u32),
     ) -> Result<Option<(usize, DirEntry)>, FsError> {
         let fs = self.inode.fs.upgrade().ok_or(FsError::Io)?;
+        let (fh, open_id) = self.fh_and_open_id();
         fuse_readdir_cached_as(
             &fs,
             self.inode.nodeid,
-            self.fh(),
+            fh,
+            open_id,
             &self.dir_cache,
             offset,
             caller,
@@ -1684,7 +1732,8 @@ impl Inode for FuseOpenDirInode {
     }
 
     fn flush_buffered(&self) -> Result<(), FsError> {
-        self.inode.fsync_with_fh(self.fh())
+        let (fh, open_id) = self.fh_and_open_id();
+        self.inode.fsync_with_fh(fh, open_id)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1697,7 +1746,13 @@ impl Inode for FuseOpenDirInode {
 }
 
 impl FuseInode {
-    fn read_at_with_fh(&self, fh: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+    fn read_at_with_fh(
+        &self,
+        fh: u64,
+        open_id: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, FsError> {
         if self.is_dir() {
             return Err(FsError::IsDir);
         }
@@ -1715,7 +1770,7 @@ impl FuseInode {
             req[8..16].copy_from_slice(&cur_off.to_le_bytes());
             req[16..20].copy_from_slice(&(want as u32).to_le_bytes());
 
-            let reply = fs.call_daemon(FUSE_READ, self.nodeid, &req)?;
+            let reply = fs.call_daemon_for_open(FUSE_READ, self.nodeid, &req, open_id)?;
             if reply.is_empty() {
                 break;
             }
@@ -1729,7 +1784,13 @@ impl FuseInode {
         Ok(total)
     }
 
-    fn write_at_with_fh(&self, fh: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+    fn write_at_with_fh(
+        &self,
+        fh: u64,
+        open_id: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, FsError> {
         if self.is_dir() {
             return Err(FsError::IsDir);
         }
@@ -1755,7 +1816,7 @@ impl FuseInode {
             req.extend_from_slice(&hdr);
             req.extend_from_slice(&data[total..total + chunk]);
 
-            let reply = fs.call_daemon(FUSE_WRITE, self.nodeid, &req)?;
+            let reply = fs.call_daemon_for_open(FUSE_WRITE, self.nodeid, &req, open_id)?;
             if reply.len() < 4 {
                 return Err(FsError::Io);
             }
@@ -1769,17 +1830,22 @@ impl FuseInode {
         Ok(total)
     }
 
-    fn append_write_with_fh(&self, fh: u64, data: &[u8]) -> Result<(usize, u64), FsError> {
+    fn append_write_with_fh(
+        &self,
+        fh: u64,
+        open_id: u64,
+        data: &[u8],
+    ) -> Result<(usize, u64), FsError> {
         if self.is_dir() {
             return Err(FsError::IsDir);
         }
         let st = self.stat()?;
-        let n = self.write_at_with_fh(fh, st.size, data)?;
+        let n = self.write_at_with_fh(fh, open_id, st.size, data)?;
         let new_end = st.size.checked_add(n as u64).ok_or(FsError::Invalid)?;
         Ok((n, new_end))
     }
 
-    fn fsync_with_fh(&self, fh: u64) -> Result<(), FsError> {
+    fn fsync_with_fh(&self, fh: u64, open_id: u64) -> Result<(), FsError> {
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
         let mut req = [0u8; 16];
         req[0..8].copy_from_slice(&fh.to_le_bytes());
@@ -1788,7 +1854,7 @@ impl FuseInode {
         } else {
             FUSE_FSYNC
         };
-        match fs.call_daemon(opcode, self.nodeid, &req) {
+        match fs.call_daemon_for_open(opcode, self.nodeid, &req, open_id) {
             Ok(_) | Err(FsError::NotSupported) => Ok(()),
             Err(e) => Err(e),
         }
@@ -1841,11 +1907,12 @@ impl FuseInode {
             Err(e) => return Err(e),
         }
 
+        let open_id = release_guard.as_ref().map_or(0, FuseOpenFileState::open_id);
         let mut req = [0u8; 40];
         req[0..8].copy_from_slice(&dir_fh.to_le_bytes());
         req[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
         req[16..20].copy_from_slice(&(4096u32).to_le_bytes());
-        let reply = fs.call_daemon(FUSE_READDIR, self.nodeid, &req);
+        let reply = fs.call_daemon_for_open(FUSE_READDIR, self.nodeid, &req, open_id);
 
         drop(release_guard);
 
@@ -2069,13 +2136,9 @@ impl Inode for FuseInode {
                 false,
                 release_res,
             ),
-            Err(FsError::NotSupported) => FuseOpenFileState::new(
-                Arc::downgrade(&fs.channel),
-                self.nodeid,
-                0,
-                flags.0,
-                false,
-            ),
+            Err(FsError::NotSupported) => {
+                FuseOpenFileState::new_no_release(self.nodeid, 0, flags.0, false)
+            }
             Err(e) => return Err(e),
         };
         prepared.finalize_fuse_file(self, flags, true, open_state)
@@ -2165,18 +2228,18 @@ impl Inode for FuseInode {
             buf[..take].copy_from_slice(&reply[off..off + take]);
             return Ok(take);
         }
-        self.read_at_with_fh(0, offset, buf)
+        self.read_at_with_fh(0, 0, offset, buf)
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         if self.is_dir() {
             return Err(FsError::IsDir);
         }
-        self.write_at_with_fh(0, offset, data)
+        self.write_at_with_fh(0, 0, offset, data)
     }
 
     fn append_write(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
-        self.append_write_with_fh(0, data)
+        self.append_write_with_fh(0, 0, data)
     }
 
     fn truncate(&self, len: u64) -> Result<(), FsError> {
@@ -2231,7 +2294,7 @@ impl Inode for FuseInode {
     }
 
     fn flush_buffered(&self) -> Result<(), FsError> {
-        self.fsync_with_fh(0)
+        self.fsync_with_fh(0, 0)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -2243,53 +2306,60 @@ impl Inode for FuseInode {
     }
 }
 
-/// Dispatch `read_at` with an explicit FUSE `fh` from a [`FileHandle`].
+/// Dispatch `read_at` with an explicit FUSE `(fh, open_id)` from a [`FileHandle`].
 pub(crate) fn fuse_inode_read_fh(
     inode: &dyn Inode,
     fh: u64,
+    open_id: u64,
     offset: u64,
     buf: &mut [u8],
 ) -> Option<Result<usize, FsError>> {
     inode
         .as_any()
         .downcast_ref::<FuseInode>()
-        .map(|fi| fi.read_at_with_fh(fh, offset, buf))
+        .map(|fi| fi.read_at_with_fh(fh, open_id, offset, buf))
 }
 
-/// Dispatch `write_at` with an explicit FUSE `fh` from a [`FileHandle`].
+/// Dispatch `write_at` with an explicit FUSE `(fh, open_id)` from a [`FileHandle`].
 pub(crate) fn fuse_inode_write_fh(
     inode: &dyn Inode,
     fh: u64,
+    open_id: u64,
     offset: u64,
     data: &[u8],
 ) -> Option<Result<usize, FsError>> {
     inode
         .as_any()
         .downcast_ref::<FuseInode>()
-        .map(|fi| fi.write_at_with_fh(fh, offset, data))
+        .map(|fi| fi.write_at_with_fh(fh, open_id, offset, data))
 }
 
-/// Dispatch `append_write` with an explicit FUSE `fh` from a [`FileHandle`].
+/// Dispatch `append_write` with an explicit FUSE `(fh, open_id)` from a [`FileHandle`].
 pub(crate) fn fuse_inode_append_write_fh(
     inode: &dyn Inode,
     fh: u64,
+    open_id: u64,
     data: &[u8],
 ) -> Option<Result<(usize, u64), FsError>> {
     inode
         .as_any()
         .downcast_ref::<FuseInode>()
-        .map(|fi| fi.append_write_with_fh(fh, data))
+        .map(|fi| fi.append_write_with_fh(fh, open_id, data))
 }
 
-/// Dispatch `fsync` with an explicit FUSE `fh` from a [`FileHandle`].
-pub(crate) fn fuse_inode_fsync_fh(inode: &dyn Inode, fh: u64) -> Option<Result<(), FsError>> {
+/// Dispatch `fsync` with an explicit FUSE `(fh, open_id)` from a [`FileHandle`].
+pub(crate) fn fuse_inode_fsync_fh(
+    inode: &dyn Inode,
+    fh: u64,
+    open_id: u64,
+) -> Option<Result<(), FsError>> {
     if let Some(fi) = inode.as_any().downcast_ref::<FuseInode>() {
-        return Some(fi.fsync_with_fh(fh));
+        return Some(fi.fsync_with_fh(fh, open_id));
     }
     inode
         .as_any()
         .downcast_ref::<FuseOpenDirInode>()
-        .map(|od| od.inode.fsync_with_fh(fh))
+        .map(|od| od.inode.fsync_with_fh(fh, open_id))
 }
 
 /// True if `inode` belongs to a userspace-blocking [`FuseFs`].

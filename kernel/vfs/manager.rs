@@ -3831,8 +3831,8 @@ fn vfs_pread_callback(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, Sys
     .ok_or(SyscallError::ESRCH)??;
     // Process lock released before positioned read
 
-    let count = if let Some(fh) = file.fuse_open_fh() {
-        match crate::fuse::fuse_inode_read_fh(file.inode.as_ref(), fh, offset, buf) {
+    let count = if let Some((fh, open_id)) = file.fuse_open_handle() {
+        match crate::fuse::fuse_inode_read_fh(file.inode.as_ref(), fh, open_id, offset, buf) {
             Some(res) => res.map_err(fs_error_to_syscall)?,
             None => file
                 .inode
