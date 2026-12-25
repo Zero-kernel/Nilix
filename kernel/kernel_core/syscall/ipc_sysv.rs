@@ -59,7 +59,9 @@ struct CallerIpcAuth {
     ipc_ns_id: u64,
     // Keep the namespace live through publication, including user copies.
     ipc_ns: Arc<crate::ipc_namespace::IpcNamespace>,
-    /// Host-mapped effective UID/GID (common identity space across user_ns).
+    /// Host-mapped real UID (for `RLIMIT_MSGQUEUE` per-user accounting) and
+    /// effective UID/GID (for IPC object ownership and DAC checks).
+    ruid: u32,
     euid: u32,
     egid: u32,
     umask: u32,
@@ -80,21 +82,16 @@ fn current_ipc_auth() -> Result<CallerIpcAuth, SyscallError> {
         let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
         let lsm_ctx = lsm_process_ctx_from_credentials(&proc, &creds);
         let root_ns = proc.user_ns.is_root();
-        let host_euid = proc
-            .user_ns
-            .map_uid_from_ns(creds.euid)
-            .unwrap_or(OVERFLOW_ID);
-        let host_egid = proc
-            .user_ns
-            .map_gid_from_ns(creds.egid)
-            .unwrap_or(OVERFLOW_ID);
+        let (host_ruid, _) = creds.host_real_ids(&proc.user_ns);
+        let (host_euid, host_egid) = creds.host_effective_ids(&proc.user_ns);
         Ok(CallerIpcAuth {
             pid,
             tgid: proc.tgid,
             ipc_ns_id: proc.ipc_ns.id().raw(),
             ipc_ns: Arc::clone(&proc.ipc_ns),
-            euid: host_euid,
-            egid: host_egid,
+            ruid: host_ruid.unwrap_or_else(|| proc.user_ns.network_owner_uid()),
+            euid: host_euid.unwrap_or(OVERFLOW_ID),
+            egid: host_egid.unwrap_or(OVERFLOW_ID),
             umask: proc.fs.umask() as u32,
             has_cap_dac_override: root_ns && creds.has_cap(CAP_DAC_OVERRIDE_IPC),
             has_cap_ipc_owner: root_ns && creds.has_cap(CAP_IPC_OWNER),
@@ -772,6 +769,7 @@ pub(super) fn sys_mq_open(
             mode,
             auth.umask,
             parsed_attr,
+            auth.ruid,
             auth.euid,
             auth.egid,
             auth.has_cap_dac_override,

@@ -87,6 +87,9 @@ pub const MSG_MAX_SIZE: usize = 8192;
 pub const MSG_DEFAULT_QBYTES: usize = 16384;
 pub const MSG_HARD_QBYTES: usize = 16 * 1024 * 1024;
 pub const MQ_MAX_QUEUES: usize = 256;
+/// Hard ceiling for POSIX message queues per IPC namespace when the caller holds
+/// `CAP_SYS_RESOURCE` (matches Linux `HARD_QUEUESMAX = 1024`).
+pub const MQ_HARD_MAX_QUEUES: usize = 1024;
 pub const MQ_DEFAULT_MAXMSG: usize = 10;
 pub const MQ_DEFAULT_MSGSIZE: usize = 8192;
 pub const MQ_HARD_MAXMSG: usize = 65_536;
@@ -508,14 +511,22 @@ impl MqUserBytesTable {
     }
 }
 
-/// Compute the Linux-aligned `RLIMIT_MSGQUEUE` byte charge for one POSIX MQ.
+/// Compute the Linux-aligned `RLIMIT_MSGQUEUE` byte charge for one POSIX MQ,
+/// including per-message payload overhead and per-priority bucket/node overhead
+/// (`min(maxmsg, MQ_PRIO_MAX) * sizeof(AdmittedDeque<SmallIpcPayload>)`).
 #[inline]
 fn mq_queue_charge_bytes(maxmsg: usize, msgsize: usize) -> Result<u64, SyscallError> {
     let per_msg = (msgsize as u64)
         .checked_add(core::mem::size_of::<SmallIpcPayload>() as u64)
         .ok_or(SyscallError::ENOMEM)?;
-    (maxmsg as u64)
+    let msg_bytes = (maxmsg as u64)
         .checked_mul(per_msg)
+        .ok_or(SyscallError::ENOMEM)?;
+    let prio_nodes = (maxmsg.min(MQ_PRIO_MAX as usize) as u64)
+        .checked_mul(core::mem::size_of::<AdmittedDeque<SmallIpcPayload>>() as u64)
+        .ok_or(SyscallError::ENOMEM)?;
+    msg_bytes
+        .checked_add(prio_nodes)
         .ok_or(SyscallError::ENOMEM)
 }
 
@@ -642,13 +653,9 @@ pub fn shm_get(
             }
         }
     }
-    if SHM_NS_COUNTS
+    SHM_NS_COUNTS
         .lock()
-        .try_charge(ipc_ns_id, SHM_MAX_SEGMENTS)
-        .is_err()
-    {
-        return Err(SyscallError::ENOSPC);
-    }
+        .try_charge(ipc_ns_id, SHM_MAX_SEGMENTS)?;
     let id = match alloc_sysv_id(&NEXT_SHM_ID, &table) {
         Ok(id) => id,
         Err(err) => {
@@ -3505,6 +3512,7 @@ pub fn mq_open_arc(
         umask,
         attr,
         euid,
+        euid,
         egid,
         has_cap_dac_override,
         euid == 0,
@@ -3520,6 +3528,7 @@ pub fn mq_open_arc_with_limits(
     mode: u32,
     umask: u32,
     attr: Option<MqAttr>,
+    ruid: u32,
     euid: u32,
     egid: u32,
     has_cap_dac_override: bool,
@@ -3604,7 +3613,7 @@ pub fn mq_open_arc_with_limits(
             inner.mode = effective_mode;
             inner.maxmsg = maxmsg;
             inner.msgsize = msgsize;
-            inner.charged_uid = euid;
+            inner.charged_uid = ruid;
             inner.charged_bytes = charge_bytes;
             inner.msgs.clear();
             inner.notify = None;
@@ -3630,7 +3639,7 @@ pub fn mq_open_arc_with_limits(
                     mode: effective_mode,
                     maxmsg,
                     msgsize,
-                    charged_uid: euid,
+                    charged_uid: ruid,
                     charged_bytes: charge_bytes,
                     msgs: PosixMqQueue::new(),
                     notify: None,
@@ -3660,7 +3669,7 @@ pub fn mq_open_arc_with_limits(
                 mode: effective_mode,
                 maxmsg,
                 msgsize,
-                charged_uid: euid,
+                charged_uid: ruid,
                 charged_bytes: charge_bytes,
                 msgs: PosixMqQueue::new(),
                 notify: None,
@@ -3691,7 +3700,12 @@ pub fn mq_open_arc_with_limits(
         recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
         return res;
     }
-    if let Err(err) = MQ_NS_COUNTS.lock().try_charge(ipc_ns_id, MQ_MAX_QUEUES) {
+    let queue_cap = if has_cap_sys_resource {
+        MQ_HARD_MAX_QUEUES
+    } else {
+        MQ_MAX_QUEUES
+    };
+    if let Err(err) = MQ_NS_COUNTS.lock().try_charge(ipc_ns_id, queue_cap) {
         drop(names);
         drop(table);
         recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
@@ -3699,7 +3713,7 @@ pub fn mq_open_arc_with_limits(
     }
     if let Err(err) = MQ_USER_BYTES
         .lock()
-        .try_charge(euid, charge_bytes, rlimit_msgqueue)
+        .try_charge(ruid, charge_bytes, rlimit_msgqueue)
     {
         MQ_NS_COUNTS.lock().uncharge(ipc_ns_id);
         drop(names);
@@ -3709,7 +3723,7 @@ pub fn mq_open_arc_with_limits(
     }
     let ret_mq = Arc::clone(&mq);
     if table.try_insert(id, mq).is_err() {
-        MQ_USER_BYTES.lock().uncharge(euid, charge_bytes);
+        MQ_USER_BYTES.lock().uncharge(ruid, charge_bytes);
         MQ_NS_COUNTS.lock().uncharge(ipc_ns_id);
         drop(names);
         drop(table);
@@ -4995,6 +5009,7 @@ mod tests {
                 Some(oversized_attr),
                 uid,
                 uid,
+                uid,
                 false,
                 false,
                 crate::process::DEFAULT_RLIMIT_MSGQUEUE_BYTES,
@@ -5021,6 +5036,7 @@ mod tests {
             Some(small_attr),
             uid,
             uid,
+            uid,
             false,
             false,
             single_charge,
@@ -5036,6 +5052,7 @@ mod tests {
                 0o600,
                 0,
                 Some(small_attr),
+                uid,
                 uid,
                 uid,
                 false,
@@ -5061,6 +5078,7 @@ mod tests {
             0o600,
             0,
             Some(priv_attr),
+            uid + 1,
             uid + 1,
             uid + 1,
             false,
@@ -5099,3 +5117,7 @@ mod tests {
         assert_eq!(MQ_NS_COUNTS.lock().count(ns_b), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/ipc_mq_rlimit_uid.rs"]
+mod mq_rlimit_uid_regression_tests;
