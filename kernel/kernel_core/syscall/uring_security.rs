@@ -10605,51 +10605,50 @@ impl<'a> LandlockFsEvaluator<'a> {
 fn landlock_merged_sorted_table_bounds_comparisons_to_depth_times_log_rules() {
     mm::publish_heap_budgets();
     let pin: Arc<dyn core::any::Any + Send + Sync> = Arc::new(0u8);
-    let mut domain: Option<Arc<LandlockDomain>> = None;
     let target_ino = 9_999_999u64;
+    // Stack all 16 layers with 64 rules/layer (1,024 merged rules total) so peak
+    // CoreProcess heap usage stays ~83 KiB (well below the 512 KiB shared hosted
+    // budget under parallel test execution) while still giving a ~100x gap between
+    // O(depth * log(rules)) binary search and O(depth * layers * rules) scans.
+    const RULES_PER_LAYER: usize = 64;
 
-    // Stack 16 layers x 256 rules = 4,096 rules (worst-case domain capacity),
-    // with one shared ancestor rule at `target_ino` in every layer and 255
-    // distinct rules per layer.
-    for layer_idx in 0..LANDLOCK_MAX_LAYERS {
-        let mut path_rules = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        path_rules
-            .try_reserve(LANDLOCK_MAX_RULES_PER_SET)
-            .expect("reserve path_rules");
-        path_rules
-            .try_push(LandlockPathRule::new(
-                1,
-                target_ino,
-                1,
-                LANDLOCK_ACCESS_FS_READ_FILE,
-                Arc::clone(&pin),
-            ))
-            .expect("push target rule");
-        for rule_idx in 1..LANDLOCK_MAX_RULES_PER_SET {
-            let ino = ((layer_idx as u64) << 16) + (rule_idx as u64);
+    let dom = crate::retry_hosted_contention(|| {
+        let mut domain: Option<Arc<LandlockDomain>> = None;
+        for layer_idx in 0..LANDLOCK_MAX_LAYERS {
+            let mut path_rules = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            path_rules.try_reserve(RULES_PER_LAYER).ok()?;
             path_rules
                 .try_push(LandlockPathRule::new(
                     1,
-                    ino,
+                    target_ino,
                     1,
                     LANDLOCK_ACCESS_FS_READ_FILE,
                     Arc::clone(&pin),
                 ))
-                .expect("push rule");
+                .ok()?;
+            for rule_idx in 1..RULES_PER_LAYER {
+                let ino = ((layer_idx as u64) << 16) + (rule_idx as u64);
+                path_rules
+                    .try_push(LandlockPathRule::new(
+                        1,
+                        ino,
+                        1,
+                        LANDLOCK_ACCESS_FS_READ_FILE,
+                        Arc::clone(&pin),
+                    ))
+                    .ok()?;
+            }
+            let layer = LandlockLayer {
+                handled_access_fs: LANDLOCK_ACCESS_FS_READ_FILE,
+                handled_access_net: 0,
+                path_rules,
+                net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            };
+            domain = Some(LandlockDomain::try_new(domain, (layer_idx + 1) as u8, layer).ok()?);
         }
-        let layer = LandlockLayer {
-            handled_access_fs: LANDLOCK_ACCESS_FS_READ_FILE,
-            handled_access_net: 0,
-            path_rules,
-            net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-        };
-        domain = Some(
-            LandlockDomain::try_new(domain, (layer_idx + 1) as u8, layer)
-                .expect("build stacked landlock domain"),
-        );
-    }
+        domain
+    });
 
-    let dom = domain.expect("16-layer domain");
     let mut eval = dom.fs_evaluator();
     // Depth-512 walk: 511 non-matching descendants, then the matching ancestor.
     for d in 0..511u64 {
@@ -10658,10 +10657,10 @@ fn landlock_merged_sorted_table_bounds_comparisons_to_depth_times_log_rules() {
     }
     eval.visit_ancestor(1, target_ino, 1);
     assert!(eval.permits(LANDLOCK_ACCESS_FS_READ_FILE));
-    // Binary search over ~4081 merged rules takes <= 13 comparisons per ancestor
-    // (<= 6,656 total vs 2,097,152 for an O(layers * rules) linear scan).
+    // Binary search over 1,024 merged rules takes <= 11 comparisons per ancestor
+    // (<= 6,144 total vs 524,288 for an O(layers * rules) linear scan).
     assert!(
-        eval.rule_comparisons() <= 512 * 14,
+        eval.rule_comparisons() <= 512 * 12,
         "expected O(depth * log(rules)) comparisons, got {}",
         eval.rule_comparisons()
     );
