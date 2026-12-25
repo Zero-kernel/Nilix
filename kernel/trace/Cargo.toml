@@ -11,6 +11,7 @@ path = "lib.rs"
 [dependencies]
 spin = "0.9"
 cpu_local = { path = "../cpu_local" }
+crypto = { path = "../crypto" }
 drivers = { path = "../drivers" }
 security = { path = "../security" }
 compliance = { path = "../compliance" }

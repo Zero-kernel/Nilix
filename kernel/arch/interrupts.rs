@@ -2034,12 +2034,11 @@ extern "C" fn divide_error_handler(
             crate::syscall::assert_kernel_gs_base();
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
             const FPE_INTDIV: i32 = 1;
             const X86_TRAP_DE: u64 = 0;
             let fault_rip = stack_frame.instruction_pointer.as_u64();
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
                 pid as u64,
                 kernel_core::signal::Signal::SIGFPE,
@@ -2317,9 +2316,8 @@ fn deliver_approved_handler_on_exception_return(
     if let Some(pid) = kernel_core::process::current_pid() {
         let mut fpu_state = AlignedFpuBuf::zeroed();
         unsafe {
-            capture_irq_sigframe_fpu(pid, &mut fpu_state);
+            capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
         }
-        x86_64::instructions::interrupts::enable();
         let outcome = kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
             pid as u64,
             stack_frame.instruction_pointer.as_u64(),
@@ -2523,9 +2521,8 @@ extern "C" fn breakpoint_handler(
             let outcome = if let Some(pid) = kernel_core::process::current_pid() {
                 let mut fpu_state = AlignedFpuBuf::zeroed();
                 unsafe {
-                    capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                    capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
                 }
-                x86_64::instructions::interrupts::enable();
                 let res = kernel_core::syscall::deliver_forced_sigtrap_on_exception_return(
                     pid as u64,
                     stack_frame.instruction_pointer.as_u64(),
@@ -2658,12 +2655,11 @@ extern "C" fn invalid_opcode_handler(
             crate::syscall::assert_kernel_gs_base();
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
             const ILL_ILLOPC: i32 = 1;
             const X86_TRAP_UD: u64 = 6;
             let fault_rip = stack_frame.instruction_pointer.as_u64();
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
                 pid as u64,
                 kernel_core::signal::Signal::SIGILL,
@@ -2980,11 +2976,10 @@ extern "C" fn general_protection_fault_handler(
             crate::syscall::assert_kernel_gs_base();
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
             const SI_KERNEL: i32 = 0x80;
             const X86_TRAP_GP: u64 = 13;
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
                 pid as u64,
                 kernel_core::signal::Signal::SIGSEGV,
@@ -3288,7 +3283,7 @@ extern "C" fn page_fault_handler(
                         if reclaimed {
                             return;
                         }
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
                             fault_addr,
                             pid
@@ -3296,7 +3291,7 @@ extern "C" fn page_fault_handler(
                     } else if usercopy::is_in_usercopy() {
                         usercopy::mark_usercopy_needs_reclaim();
                     } else {
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory",
                             fault_addr,
                             pid
@@ -3308,7 +3303,7 @@ extern "C" fn page_fault_handler(
                     // correct, but the reason must be recorded: the previous
                     // code reported allocator exhaustion and refcount
                     // corruption as "not a COW page", making both invisible.
-                    klog_force!(
+                    klog_force_ratelimited!(
                         "R186-10: COW resolution failed at {:#x} (pid {}): {:?}",
                         fault_addr,
                         pid,
@@ -3360,7 +3355,7 @@ extern "C" fn page_fault_handler(
                         match res {
                             Ok(()) | Err(kernel_core::swap::SwapInError::Retry) => return,
                             Err(kernel_core::swap::SwapInError::Fatal) => {
-                                klog_force!(
+                                klog_force_ratelimited!(
                                     "MM: swap-in fault failed at {:#x} (pid {})",
                                     fault_addr,
                                     pid
@@ -3416,7 +3411,7 @@ extern "C" fn page_fault_handler(
                                 demand_file_sigbus = true;
                             }
                             Err(kernel_core::fork::ElfDemandFaultError::Fatal) => {
-                                klog_force!(
+                                klog_force_ratelimited!(
                                     "MM: demand ELF fault failed at {:#x} (pid {})",
                                     fault_addr,
                                     pid
@@ -3475,7 +3470,7 @@ extern "C" fn page_fault_handler(
                         if reclaimed {
                             return;
                         }
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
                             fault_addr,
                             pid
@@ -3483,7 +3478,7 @@ extern "C" fn page_fault_handler(
                     } else if usercopy::is_in_usercopy() {
                         usercopy::mark_usercopy_needs_reclaim();
                     } else {
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory",
                             fault_addr,
                             pid
@@ -3491,7 +3486,7 @@ extern "C" fn page_fault_handler(
                     }
                 }
                 kernel_core::fork::SharedFaultResult::Fatal(reason) => {
-                    klog_force!(
+                    klog_force_ratelimited!(
                         "MM: demand fault resolution failed at {:#x} (pid {}): {:?}",
                         fault_addr,
                         pid,
@@ -3702,9 +3697,8 @@ extern "C" fn page_fault_handler(
             }
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_page_fault_on_exception_return(
                 pid as u64,
                 user_file_sigbus,
@@ -3905,14 +3899,13 @@ extern "C" fn x87_floating_point_handler(
             crate::syscall::assert_kernel_gs_base();
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
             const X86_TRAP_MF: u64 = 16;
             let fcw = u16::from_le_bytes([fpu_state.0[0], fpu_state.0[1]]) as u32;
             let fsw = u16::from_le_bytes([fpu_state.0[2], fpu_state.0[3]]) as u32;
             let si_code = decode_fp_si_code(fsw & 0x3f, fcw & 0x3f);
             let fault_rip = stack_frame.instruction_pointer.as_u64();
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
                 pid as u64,
                 kernel_core::signal::Signal::SIGFPE,
@@ -3982,12 +3975,11 @@ extern "C" fn alignment_check_handler(
             crate::syscall::assert_kernel_gs_base();
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
             const BUS_ADRALN: i32 = 1;
             const X86_TRAP_AC: u64 = 17;
             let fault_rip = stack_frame.instruction_pointer.as_u64();
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
                 pid as u64,
                 kernel_core::signal::Signal::SIGBUS,
@@ -4065,7 +4057,7 @@ extern "C" fn simd_floating_point_handler(
             crate::syscall::assert_kernel_gs_base();
             let mut fpu_state = AlignedFpuBuf::zeroed();
             unsafe {
-                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
             }
             const X86_TRAP_XF: u64 = 19;
             let mxcsr = u32::from_le_bytes([
@@ -4076,7 +4068,6 @@ extern "C" fn simd_floating_point_handler(
             ]);
             let si_code = decode_fp_si_code(mxcsr & 0x3f, (mxcsr >> 7) & 0x3f);
             let fault_rip = stack_frame.instruction_pointer.as_u64();
-            x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
                 pid as u64,
                 kernel_core::signal::Signal::SIGFPE,
@@ -4453,36 +4444,103 @@ fn extract_irq_user_context(
     ))
 }
 
-/// Capture the FPU/XSAVE state for a signal frame directly into `out`.
+/// Outcome of non-blocking signal-frame FPU capture (`arch-3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SigframeFpuCaptureOutcome {
+    /// Captured live hardware FPU state owned by `pid` on this CPU.
+    CapturedLive,
+    /// Captured saved FPU state from `proc.context.fx` without contention.
+    CapturedFromPcb,
+    /// FPU state is not live on this CPU and `PROCESS_TABLE` or PCB lock
+    /// contended. Caller MUST NOT fabricate a default FPU image.
+    Contended,
+}
+
+#[inline]
+fn capture_irq_sigframe_fpu_core<FLive, FPcb>(
+    ts_was_set: bool,
+    fpu_owner: usize,
+    pid: usize,
+    out: &mut [u8; kernel_core::fpu::FPU_STATE_SIZE],
+    save_live: FLive,
+    try_load_pcb: FPcb,
+) -> SigframeFpuCaptureOutcome
+where
+    FLive: FnOnce(&mut [u8; kernel_core::fpu::FPU_STATE_SIZE]),
+    FPcb: FnOnce(&mut [u8; kernel_core::fpu::FPU_STATE_SIZE]) -> bool,
+{
+    if !ts_was_set && fpu_owner == pid {
+        save_live(out);
+        kernel_core::syscall::sanitize_fxsave_for_export(out);
+        SigframeFpuCaptureOutcome::CapturedLive
+    } else if try_load_pcb(out) {
+        kernel_core::syscall::sanitize_fxsave_for_export(out);
+        SigframeFpuCaptureOutcome::CapturedFromPcb
+    } else {
+        SigframeFpuCaptureOutcome::Contended
+    }
+}
+
+/// Non-blocking capture of FPU/XSAVE state for a signal frame directly into `out`.
 ///
-/// Must be called with interrupts disabled (`IF == 0`). When `CR0.TS == 0` and
-/// this CPU's live hardware FPU belongs to `pid`, saves live state directly into
-/// `out` via `save_fpu_state_syscall` (zero intermediate copies, no `CR0.TS`
-/// toggle). Otherwise loads `proc.context.fx` with a single `try_lock`, falling
-/// back to architectural defaults on contention, and sanitizes reserved bytes.
-unsafe fn capture_irq_sigframe_fpu(pid: usize, out: &mut AlignedFpuBuf) {
+/// Must be called with interrupts disabled (`IF == 0`). Returns `true` if the
+/// task's real FPU state was captured (either live from hardware when
+/// `CR0.TS == 0 && fpu_owner == pid`, or from `proc.context.fx` via `try_lock`).
+/// Returns `false` on lock contention without fabricating a default FPU image
+/// (fixes `arch-3` so `rt_sigreturn` never silently wipes user FP/SIMD registers).
+unsafe fn try_capture_irq_sigframe_fpu(pid: usize, out: &mut AlignedFpuBuf) -> bool {
     let ts_was_set = Cr0::read().contains(Cr0Flags::TASK_SWITCHED);
     let fpu_owner = current_cpu().get_fpu_owner();
 
-    if !ts_was_set && fpu_owner == pid {
-        // Live hardware FPU belongs to `pid` and `CR0.TS == 0`, so `xsave64`/
-        // `fxsave64` cannot `#NM` and captures the exact live user state directly
-        // into the caller's 64-byte-aligned buffer.
-        kernel_core::fpu::save_fpu_state_syscall(out.0.as_mut_ptr());
-    } else {
-        let mut loaded = false;
-        if let Some(Some(arc)) = kernel_core::process::try_get_process(pid) {
-            if let Some(proc) = arc.try_lock() {
-                out.0.copy_from_slice(&proc.context.fx.data);
-                loaded = true;
-            }
-        }
-        if !loaded {
-            out.0
-                .copy_from_slice(&kernel_core::syscall::default_fxsave_area());
-        }
+    !matches!(
+        capture_irq_sigframe_fpu_core(
+            ts_was_set,
+            fpu_owner,
+            pid,
+            &mut out.0,
+            |buf| {
+                // Live hardware FPU belongs to `pid` and `CR0.TS == 0`, so `xsave64`/
+                // `fxsave64` cannot `#NM` and captures exact live user state directly.
+                kernel_core::fpu::save_fpu_state_syscall(buf.as_mut_ptr());
+            },
+            |buf| {
+                if let Some(Some(arc)) = kernel_core::process::try_get_process(pid) {
+                    if let Some(proc) = arc.try_lock() {
+                        buf.copy_from_slice(&proc.context.fx.data);
+                        return true;
+                    }
+                }
+                false
+            },
+        ),
+        SigframeFpuCaptureOutcome::Contended
+    )
+}
+
+/// Capture FPU/XSAVE state for synchronous Ring-3 exception / ptrace-resume
+/// delivery and leave interrupts enabled (`IF == 1`) on return.
+///
+/// First attempts non-blocking capture with `IF == 0` so live hardware FPU state
+/// is saved atomically before enabling interrupts. If FPU state is parked in the
+/// PCB and `PROCESS_TABLE`/PCB try-locks contend, enables interrupts first and
+/// reads `proc.context.fx` using blocking locks so user FP/SIMD state is never
+/// silently replaced with architectural defaults (`arch-3`).
+unsafe fn capture_exception_sigframe_fpu_and_enable_irqs(pid: usize, out: &mut AlignedFpuBuf) {
+    if try_capture_irq_sigframe_fpu(pid, out) {
+        x86_64::instructions::interrupts::enable();
+        return;
     }
 
+    // FPU state is parked in the PCB (not live on this CPU) and try-lock
+    // contended. Enable interrupts before taking blocking locks.
+    x86_64::instructions::interrupts::enable();
+    if let Some(arc) = kernel_core::process::get_process(pid) {
+        let proc = arc.lock();
+        out.0.copy_from_slice(&proc.context.fx.data);
+    } else {
+        out.0
+            .copy_from_slice(&kernel_core::syscall::default_fxsave_area());
+    }
     kernel_core::syscall::sanitize_fxsave_for_export(&mut out.0);
 }
 
@@ -4695,69 +4753,95 @@ extern "C" fn timer_irq_exit_user(
                     r15,
                 )) = extract_irq_user_context(gpr, stack_frame)
                 {
-                    // FIX C: Capture FPU directly into an aligned buffer only when needed.
-                    let mut fpu_state = AlignedFpuBuf::zeroed();
-                    unsafe {
-                        capture_irq_sigframe_fpu(pid, &mut fpu_state);
-                    }
-
-                    // Try to deliver (all-try_lock call graph, FIX A).
-                    let delivery = kernel_core::syscall::try_deliver_signal_on_irq_return(
-                        pid as u64,
-                        rip,
-                        rsp,
-                        rflags,
-                        rax,
-                        rbx,
-                        rcx,
-                        rdx,
-                        rsi,
-                        rdi,
-                        rbp,
-                        r8,
-                        r9,
-                        r10,
-                        r11,
-                        r12,
-                        r13,
-                        r14,
-                        r15,
-                        &fpu_state.0,
-                    );
-                    if let Ok(Some(redir)) = delivery {
-                        // Delivery succeeded — redirect the interrupted context and
-                        // install x86-64 signal-handler ABI args (rdi/rsi/rdx).
-                        gpr.rax = 0;
-                        gpr.rbx = rbx;
-                        gpr.rcx = rcx;
-                        gpr.rdx = redir.rdx;
-                        gpr.rsi = redir.rsi;
-                        gpr.rdi = redir.rdi;
-                        gpr.rbp = rbp;
-                        gpr.r8 = r8;
-                        gpr.r9 = r9;
-                        gpr.r10 = r10;
-                        gpr.r11 = r11;
-                        gpr.r12 = r12;
-                        gpr.r13 = r13;
-                        gpr.r14 = r14;
-                        gpr.r15 = r15;
-                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(redir.handler_rip);
-                        stack_frame.stack_pointer = x86_64::VirtAddr::new(redir.handler_rsp);
-                        stack_frame.cpu_flags =
-                            x86_64::registers::rflags::RFlags::from_bits_truncate(redir.new_rflags);
-                        if redir.retarget_shared || redir.promote_frame.is_some() {
-                            irq_signal_post =
-                                Some((pid, redir.retarget_shared, redir.promote_frame));
+                    // arch-3: Check whether this task actually has a deliverable
+                    // signal before capturing FPU state (avoids an XSAVE on every
+                    // user-mode tick), and if FPU capture contends on a parked
+                    // PCB, defer delivery + request resched instead of writing a
+                    // default FPU image into the signal frame.
+                    match kernel_core::syscall::try_has_deliverable_irq_signal(pid as u64) {
+                        Some(false) | None => {
+                            // Even when no catchable IRQ-return signal is deliverable
+                            // (normal tick, pending_kill, SIGKILL/SIGSTOP, or traced
+                            // task), we must still request reschedule so preemptive
+                            // scheduling and deferred fatal/stop/ptrace handling run.
+                            rseq_update = kernel_core::syscall::try_rseq_on_irq_return(pid, rip);
+                            kernel_core::request_resched_from_irq();
                         }
-                        // Do NOT call request_resched_from_irq — we just redirected the return.
-                        // Fall through to irq_restore_fpu and IRETQ.
-                    } else {
-                        // Only deferred delivery needs a migration check. A
-                        // failed signal-time fixup already owes one SIGSEGV.
-                        rseq_update = delivery
-                            .and_then(|_| kernel_core::syscall::try_rseq_on_irq_return(pid, rip));
-                        kernel_core::request_resched_from_irq();
+                        Some(true) => {
+                            let mut fpu_state = AlignedFpuBuf::zeroed();
+                            if unsafe { try_capture_irq_sigframe_fpu(pid, &mut fpu_state) } {
+                                // Try to deliver (all-try_lock call graph, FIX A).
+                                let delivery =
+                                    kernel_core::syscall::try_deliver_signal_on_irq_return(
+                                        pid as u64,
+                                        rip,
+                                        rsp,
+                                        rflags,
+                                        rax,
+                                        rbx,
+                                        rcx,
+                                        rdx,
+                                        rsi,
+                                        rdi,
+                                        rbp,
+                                        r8,
+                                        r9,
+                                        r10,
+                                        r11,
+                                        r12,
+                                        r13,
+                                        r14,
+                                        r15,
+                                        &fpu_state.0,
+                                    );
+                                if let Ok(Some(redir)) = delivery {
+                                    // Delivery succeeded — redirect the interrupted context and
+                                    // install x86-64 signal-handler ABI args (rdi/rsi/rdx).
+                                    gpr.rax = 0;
+                                    gpr.rbx = rbx;
+                                    gpr.rcx = rcx;
+                                    gpr.rdx = redir.rdx;
+                                    gpr.rsi = redir.rsi;
+                                    gpr.rdi = redir.rdi;
+                                    gpr.rbp = rbp;
+                                    gpr.r8 = r8;
+                                    gpr.r9 = r9;
+                                    gpr.r10 = r10;
+                                    gpr.r11 = r11;
+                                    gpr.r12 = r12;
+                                    gpr.r13 = r13;
+                                    gpr.r14 = r14;
+                                    gpr.r15 = r15;
+                                    stack_frame.instruction_pointer =
+                                        x86_64::VirtAddr::new(redir.handler_rip);
+                                    stack_frame.stack_pointer =
+                                        x86_64::VirtAddr::new(redir.handler_rsp);
+                                    stack_frame.cpu_flags =
+                                        x86_64::registers::rflags::RFlags::from_bits_truncate(
+                                            redir.new_rflags,
+                                        );
+                                    if redir.retarget_shared || redir.promote_frame.is_some() {
+                                        irq_signal_post =
+                                            Some((pid, redir.retarget_shared, redir.promote_frame));
+                                    }
+                                    // Do NOT call request_resched_from_irq — we just redirected the return.
+                                    // Fall through to irq_restore_fpu and IRETQ.
+                                } else {
+                                    // Only deferred delivery needs a migration check. A
+                                    // failed signal-time fixup already owes one SIGSEGV.
+                                    rseq_update = delivery.and_then(|_| {
+                                        kernel_core::syscall::try_rseq_on_irq_return(pid, rip)
+                                    });
+                                    kernel_core::request_resched_from_irq();
+                                }
+                            } else {
+                                // FPU state parked in PCB and lock contended — defer
+                                // delivery rather than corrupting user FP/SIMD state.
+                                rseq_update =
+                                    kernel_core::syscall::try_rseq_on_irq_return(pid, rip);
+                                kernel_core::request_resched_from_irq();
+                            }
+                        }
                     }
                 } else {
                     // Kernel-mode interrupt — original path.
@@ -4908,9 +4992,8 @@ extern "C" fn timer_irq_exit_user(
                 {
                     let mut fpu_state = AlignedFpuBuf::zeroed();
                     unsafe {
-                        capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                        capture_exception_sigframe_fpu_and_enable_irqs(pid, &mut fpu_state);
                     }
-                    x86_interrupts::enable();
                     let outcome = kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
                         pid as u64,
                         rip,
@@ -5711,6 +5794,82 @@ extern "C" fn pmu_overflow_handler(stack_frame: &mut InterruptStackFrameValue) {
         apic::lapic_eoi();
     }
     current_cpu().irq_exit();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arch3_sigframe_fpu_capture_never_fabricates_default_on_contention() {
+        let mut sentinel_xmm = [0u8; kernel_core::fpu::FPU_STATE_SIZE];
+        sentinel_xmm[24..28].copy_from_slice(&0x1fa0u32.to_le_bytes()); // non-default MXCSR
+        sentinel_xmm[160..176].copy_from_slice(&[0x5Au8; 16]); // XMM0 payload
+
+        // 1. Live hardware FPU owned by `pid` with CR0.TS == 0 captures live
+        //    state without touching the PCB path.
+        let mut out = AlignedFpuBuf::zeroed();
+        let mut pcb_called = false;
+        let outcome = capture_irq_sigframe_fpu_core(
+            false,
+            42,
+            42,
+            &mut out.0,
+            |buf| buf.copy_from_slice(&sentinel_xmm),
+            |_| {
+                pcb_called = true;
+                true
+            },
+        );
+        assert_eq!(outcome, SigframeFpuCaptureOutcome::CapturedLive);
+        assert!(!pcb_called);
+        assert_eq!(&out.0[160..176], &[0x5Au8; 16]);
+
+        // 2. When FPU is not live (CR0.TS == 1) and PCB try-lock contends,
+        //    capture MUST report Contended and MUST NOT overwrite `out` with
+        //    architectural default MXCSR (0x1F80).
+        let mut contended_out = AlignedFpuBuf::zeroed();
+        let outcome = capture_irq_sigframe_fpu_core(
+            true,
+            42,
+            42,
+            &mut contended_out.0,
+            |_| panic!("live save must not run when CR0.TS is set"),
+            |_| false,
+        );
+        assert_eq!(outcome, SigframeFpuCaptureOutcome::Contended);
+        assert_eq!(
+            u32::from_le_bytes([
+                contended_out.0[24],
+                contended_out.0[25],
+                contended_out.0[26],
+                contended_out.0[27],
+            ]),
+            0,
+            "contended capture must not fabricate default MXCSR"
+        );
+
+        // 3. When FPU is owned by another task and PCB load succeeds, exact
+        //    saved XMM/MXCSR state is exported.
+        let mut pcb_out = AlignedFpuBuf::zeroed();
+        let outcome = capture_irq_sigframe_fpu_core(
+            false,
+            99,
+            42,
+            &mut pcb_out.0,
+            |_| panic!("live save must not run when another task owns FPU"),
+            |buf| {
+                buf.copy_from_slice(&sentinel_xmm);
+                true
+            },
+        );
+        assert_eq!(outcome, SigframeFpuCaptureOutcome::CapturedFromPcb);
+        assert_eq!(&pcb_out.0[160..176], &[0x5Au8; 16]);
+        assert_eq!(
+            u32::from_le_bytes([pcb_out.0[24], pcb_out.0[25], pcb_out.0[26], pcb_out.0[27]]),
+            0x1fa0
+        );
+    }
 }
 
 #[cfg(test)]

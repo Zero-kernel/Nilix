@@ -2086,6 +2086,9 @@ pub(super) fn sys_vsock_connect(
             (req_hdr, auto_bound, deadline_ns)
         };
         let epoch_before_send = resolved.endpoint.wait_q.wake_epoch();
+        if resolved.endpoint.state.lock().closed {
+            return Err(SyscallError::EBADF);
+        }
         let sent = transport.try_send_packet(&req_hdr, &[]);
         if sent != Ok(true) {
             if auto_bound_port {
@@ -2098,7 +2101,7 @@ pub(super) fn sys_vsock_connect(
                 w.upgrade()
                     .is_some_and(|e| !Arc::ptr_eq(&e, &resolved.endpoint))
             });
-            let was_pending = {
+            let (was_pending, was_closed) = {
                 let mut st = resolved.endpoint.state.lock();
                 let pending = st.connect_deadline_ns.take().is_some();
                 if pending {
@@ -2111,16 +2114,46 @@ pub(super) fn sys_vsock_connect(
                     st.bound = false;
                     st.local_port = 0;
                 }
-                pending
+                (pending, st.closed)
             };
             if was_pending {
                 unregister_pending_connect(resolved.endpoint.id);
+            }
+            if was_closed {
+                return Err(SyscallError::EBADF);
             }
             return Err(if sent.is_err() {
                 SyscallError::ENETUNREACH
             } else {
                 SyscallError::EAGAIN
             });
+        }
+        // If final close raced between registration and `REQUEST` TX, `Drop`
+        // already unregistered `VSOCK_HOST_CONNS` and may have emitted its
+        // `RST` before our `REQUEST` reached the host. Emit a follow-up `RST`
+        // on the same transport generation so the host never keeps an orphaned
+        // connection whose `RESPONSE` would be silently discarded.
+        if resolved.endpoint.state.lock().closed {
+            if resolved.endpoint.transport_gen.load(Ordering::Acquire)
+                == VSOCK_TRANSPORT_GEN.load(Ordering::Acquire)
+            {
+                let rst = VirtioVsockHdr {
+                    src_cid: req_hdr.src_cid,
+                    dst_cid: req_hdr.dst_cid,
+                    src_port: req_hdr.src_port,
+                    dst_port: req_hdr.dst_port,
+                    len: 0,
+                    sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+                    op: VIRTIO_VSOCK_OP_RST,
+                    flags: 0,
+                    buf_alloc: 0,
+                    fwd_cnt: 0,
+                };
+                if transport.try_send_packet(&rst, &[]) == Ok(false) {
+                    queue_pending_rst(rst);
+                }
+            }
+            return Err(SyscallError::EBADF);
         }
         if resolved.nonblock {
             return Err(SyscallError::EINPROGRESS);
@@ -2131,6 +2164,9 @@ pub(super) fn sys_vsock_connect(
             transport.poll_rx();
             {
                 let mut st = resolved.endpoint.state.lock();
+                if st.closed {
+                    return Err(SyscallError::EBADF);
+                }
                 if let Some(conn) = st.conn.as_ref() {
                     if conn.state == VsockConnState::Connected {
                         st.so_error = 0;
