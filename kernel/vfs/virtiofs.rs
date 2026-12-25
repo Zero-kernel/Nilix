@@ -523,11 +523,14 @@ struct VirtioFsDirReadCache {
     /// changes and partial-batch switches on a shared directory description,
     /// while credential-scoped cache reuse remains gated on `cached_caller`.
     expected_next_offset: Option<usize>,
-    /// Most recently delivered `(start_offset, caller, next_offset)` so a
-    /// same-offset retry by the same caller (e.g. after `EFAULT` or a
-    /// too-small `getdents` buffer) preserves Brent state without advancing it
-    /// twice or false-tripping.
-    last_step: Option<(usize, (u32, u32, u32), usize)>,
+    /// Most recently requested `start_offset` so any same-offset retry
+    /// (including across callers sharing one directory description after a
+    /// too-small `getdents` buffer or copyout failure) preserves Brent state
+    /// instead of resetting or double-advancing it.
+    last_step_offset: Option<usize>,
+    /// True only while `cycle_tortoise` was installed by the current
+    /// `last_step_offset` retry group (never by an earlier lap of a cycle).
+    tortoise_is_current_step: bool,
     /// O(1)-space Brent cycle detector over actual consumed `(offset, caller)`
     /// transitions (never prefetched unused cookies).
     cycle_tortoise: Option<(usize, (u32, u32, u32))>,
@@ -549,7 +552,8 @@ impl VirtioFsDirReadCache {
             cached_caller: None,
             generation: 0,
             expected_next_offset: None,
-            last_step: None,
+            last_step_offset: None,
+            tortoise_is_current_step: false,
             cycle_tortoise: None,
             cycle_power: 1,
             cycle_steps: 0,
@@ -566,7 +570,8 @@ impl VirtioFsDirReadCache {
         self.cursor_offset = 0;
         self.cached_caller = None;
         self.expected_next_offset = None;
-        self.last_step = None;
+        self.last_step_offset = None;
+        self.tortoise_is_current_step = false;
         self.cycle_tortoise = None;
         self.cycle_power = 1;
         self.cycle_steps = 0;
@@ -588,13 +593,17 @@ impl VirtioFsDirReadCache {
         caller: (u32, u32, u32),
         next_offset: usize,
     ) -> Result<(), (FsError, AdmittedVec<u8>)> {
-        if self.last_step.is_some_and(|(prev_off, prev_caller, _)| {
-            prev_off == start_offset && prev_caller == caller
-        }) {
+        if self.last_step_offset == Some(start_offset) {
+            if !self.tortoise_is_current_step && self.cycle_tortoise == Some((start_offset, caller))
+            {
+                let old = self.reset_entries_preserve_cycle_error();
+                self.cycle_error = Some((start_offset, caller));
+                return Err((FsError::Io, old));
+            }
             self.expected_next_offset = Some(next_offset);
-            self.last_step = Some((start_offset, caller, next_offset));
             return Ok(());
         }
+        self.tortoise_is_current_step = false;
         if self.expected_next_offset != Some(start_offset) {
             self.cycle_tortoise = None;
             self.cycle_power = 1;
@@ -609,10 +618,11 @@ impl VirtioFsDirReadCache {
             self.cycle_tortoise = Some((start_offset, caller));
             self.cycle_power = self.cycle_power.saturating_mul(2).max(1);
             self.cycle_steps = 0;
+            self.tortoise_is_current_step = true;
         }
         self.cycle_steps = self.cycle_steps.saturating_add(1);
         self.expected_next_offset = Some(next_offset);
-        self.last_step = Some((start_offset, caller, next_offset));
+        self.last_step_offset = Some(start_offset);
         Ok(())
     }
 
@@ -1679,57 +1689,94 @@ impl FileSystem for VirtioFs {
         };
         let caller = caller_fuse_creds();
         let target_ino = inode.ino();
-        let mut offset = 0usize;
-        let mut cycle = OpaqueCookieCycleDetector::new();
-        const MAX_PARENT_SCAN_BATCHES: usize = 4096;
-        for _ in 0..MAX_PARENT_SCAN_BATCHES {
-            let resp = self
-                .core
-                .fuse_readdir_raw_as(parent.ino(), guard.fh, offset, caller)?;
-            if resp.is_empty() {
-                return Err(FsError::NotFound);
-            }
-            let Some(validated) = validate_virtiofs_dirent_batch(offset, &resp)? else {
-                return Err(FsError::NotFound);
-            };
-            const FUSE_DIRENT_HDR: usize = 24;
-            let buf = &resp[..validated.valid_bytes];
-            let mut pos = 0usize;
-            while pos < buf.len() {
-                let remaining = buf.len() - pos;
-                if remaining < FUSE_DIRENT_HDR {
+        const FUSE_DIRENT_HDR: usize = 24;
+        const DT_UNKNOWN: u32 = 0;
+        const DT_DIR: u32 = 4;
+
+        // Pass 1 uses `dirent.ino == target_ino` as a fast hint, always
+        // verifying the resolved FUSE node ID via `LOOKUP`. Pass 2 only runs
+        // if Pass 1 hits EOF without a match (e.g. when the host backend's
+        // `dirent.ino` differs from the FUSE `nodeid`), verifying remaining
+        // `DT_DIR`/`DT_UNKNOWN` entries via `LOOKUP`.
+        for require_ino_hint in [true, false] {
+            let mut offset = 0usize;
+            let mut cycle = OpaqueCookieCycleDetector::new();
+            loop {
+                if kernel_core::current_pid()
+                    .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+                {
+                    return Err(FsError::Interrupted);
+                }
+                kernel_core::reschedule_if_needed();
+
+                let resp = self
+                    .core
+                    .fuse_readdir_raw_as(parent.ino(), guard.fh, offset, caller)?;
+                if resp.is_empty() {
                     break;
                 }
-                let rec = &buf[pos..];
-                let ino = u64::from_le_bytes(rec[0..8].try_into().map_err(|_| FsError::Io)?);
-                let next_off_u64 =
-                    u64::from_le_bytes(rec[8..16].try_into().map_err(|_| FsError::Io)?);
-                let namelen =
-                    u32::from_le_bytes(rec[16..20].try_into().map_err(|_| FsError::Io)?) as usize;
-                let name_end = FUSE_DIRENT_HDR + namelen;
-                if name_end > remaining {
-                    return Err(FsError::Io);
-                }
-                let next_off = usize::try_from(next_off_u64).map_err(|_| FsError::Io)?;
-                if !cycle.step(offset, next_off) {
-                    return Err(FsError::Io);
-                }
-                offset = next_off;
-                let padded = (FUSE_DIRENT_HDR + namelen + 7) & !7;
-                pos += padded.min(remaining);
-                let name_bytes = &rec[FUSE_DIRENT_HDR..name_end];
-                if ino == target_ino && name_bytes != b"." && name_bytes != b".." {
+                let Some(validated) = validate_virtiofs_dirent_batch(offset, &resp)? else {
+                    break;
+                };
+                let buf = &resp[..validated.valid_bytes];
+                let mut pos = 0usize;
+                while pos < buf.len() {
+                    let remaining = buf.len() - pos;
+                    if remaining < FUSE_DIRENT_HDR {
+                        break;
+                    }
+                    let rec = &buf[pos..];
+                    let ino = u64::from_le_bytes(rec[0..8].try_into().map_err(|_| FsError::Io)?);
+                    let next_off_u64 =
+                        u64::from_le_bytes(rec[8..16].try_into().map_err(|_| FsError::Io)?);
+                    let namelen =
+                        u32::from_le_bytes(rec[16..20].try_into().map_err(|_| FsError::Io)?)
+                            as usize;
+                    let dtype =
+                        u32::from_le_bytes(rec[20..24].try_into().map_err(|_| FsError::Io)?);
+                    let name_end = FUSE_DIRENT_HDR + namelen;
+                    if name_end > remaining {
+                        return Err(FsError::Io);
+                    }
+                    let next_off = usize::try_from(next_off_u64).map_err(|_| FsError::Io)?;
+                    if !cycle.step(offset, next_off) {
+                        return Err(FsError::Io);
+                    }
+                    offset = next_off;
+                    let padded = (FUSE_DIRENT_HDR + namelen + 7) & !7;
+                    pos += padded.min(remaining);
+
+                    if dtype != DT_DIR && dtype != DT_UNKNOWN {
+                        continue;
+                    }
+                    let hint_matches = ino == target_ino;
+                    if require_ino_hint != hint_matches {
+                        continue;
+                    }
+                    let name_bytes = &rec[FUSE_DIRENT_HDR..name_end];
+                    if name_bytes == b"." || name_bytes == b".." {
+                        continue;
+                    }
+                    if kernel_core::current_pid()
+                        .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+                    {
+                        return Err(FsError::Interrupted);
+                    }
                     let name_str = core::str::from_utf8(name_bytes).map_err(|_| FsError::Io)?;
-                    let name = try_dirent_name(name_str)?;
-                    return Ok(Some(DirectoryParent {
-                        inode: parent,
-                        name,
-                        attached: true,
-                    }));
+                    if let Ok(resolved) = self.lookup(&parent, name_str) {
+                        if resolved.fs_id() == self.fs_id() && resolved.ino() == target_ino {
+                            let name = try_dirent_name(name_str)?;
+                            return Ok(Some(DirectoryParent {
+                                inode: parent,
+                                name,
+                                attached: true,
+                            }));
+                        }
+                    }
                 }
             }
         }
-        Err(FsError::Io)
+        Err(FsError::NotFound)
     }
 
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
@@ -1758,9 +1805,14 @@ impl FileSystem for VirtioFs {
         if nodeid == 0 {
             return Err(FsError::NotFound);
         }
-        // Reject the reserved root node ID in child LOOKUP replies so a malformed
-        // FUSE daemon cannot overwrite the mount root's cached attributes.
+        // Permit `FUSE_ROOT_ID` specifically for `".."` lookups from a direct
+        // child of the mount root, returning the existing root inode without
+        // overwriting its cached attributes; reject root aliasing on any other
+        // child name.
         if nodeid == FUSE_ROOT_ID {
+            if name == ".." {
+                return Ok(self.root.clone());
+            }
             return Err(FsError::Io);
         }
         let attr_valid = u64::from_le_bytes(body[24..32].try_into().map_err(|_| FsError::Io)?);

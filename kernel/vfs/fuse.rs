@@ -1153,11 +1153,14 @@ struct FuseDirReadCache {
     /// changes and partial-batch switches on a shared directory description,
     /// while credential-scoped cache reuse remains gated on `cached_caller`.
     expected_next_offset: Option<usize>,
-    /// Most recently delivered `(start_offset, caller, next_offset)` so a
-    /// same-offset retry by the same caller (e.g. after `EFAULT` or a
-    /// too-small `getdents` buffer) preserves Brent state without advancing it
-    /// twice or false-tripping.
-    last_step: Option<(usize, (u32, u32, u32), usize)>,
+    /// Most recently requested `start_offset` so any same-offset retry
+    /// (including across callers sharing one directory description after a
+    /// too-small `getdents` buffer or copyout failure) preserves Brent state
+    /// instead of resetting or double-advancing it.
+    last_step_offset: Option<usize>,
+    /// True only while `cycle_tortoise` was installed by the current
+    /// `last_step_offset` retry group (never by an earlier lap of a cycle).
+    tortoise_is_current_step: bool,
     /// O(1)-space Brent cycle detector over actual consumed `(offset, caller)`
     /// transitions (never prefetched unused cookies).
     cycle_tortoise: Option<(usize, (u32, u32, u32))>,
@@ -1179,7 +1182,8 @@ impl FuseDirReadCache {
             cached_caller: None,
             generation: 0,
             expected_next_offset: None,
-            last_step: None,
+            last_step_offset: None,
+            tortoise_is_current_step: false,
             cycle_tortoise: None,
             cycle_power: 1,
             cycle_steps: 0,
@@ -1196,7 +1200,8 @@ impl FuseDirReadCache {
         self.cursor_offset = 0;
         self.cached_caller = None;
         self.expected_next_offset = None;
-        self.last_step = None;
+        self.last_step_offset = None;
+        self.tortoise_is_current_step = false;
         self.cycle_tortoise = None;
         self.cycle_power = 1;
         self.cycle_steps = 0;
@@ -1218,13 +1223,17 @@ impl FuseDirReadCache {
         caller: (u32, u32, u32),
         next_offset: usize,
     ) -> Result<(), (FsError, AdmittedVec<u8>)> {
-        if self.last_step.is_some_and(|(prev_off, prev_caller, _)| {
-            prev_off == start_offset && prev_caller == caller
-        }) {
+        if self.last_step_offset == Some(start_offset) {
+            if !self.tortoise_is_current_step && self.cycle_tortoise == Some((start_offset, caller))
+            {
+                let old = self.reset_entries_preserve_cycle_error();
+                self.cycle_error = Some((start_offset, caller));
+                return Err((FsError::Io, old));
+            }
             self.expected_next_offset = Some(next_offset);
-            self.last_step = Some((start_offset, caller, next_offset));
             return Ok(());
         }
+        self.tortoise_is_current_step = false;
         if self.expected_next_offset != Some(start_offset) {
             self.cycle_tortoise = None;
             self.cycle_power = 1;
@@ -1239,10 +1248,11 @@ impl FuseDirReadCache {
             self.cycle_tortoise = Some((start_offset, caller));
             self.cycle_power = self.cycle_power.saturating_mul(2).max(1);
             self.cycle_steps = 0;
+            self.tortoise_is_current_step = true;
         }
         self.cycle_steps = self.cycle_steps.saturating_add(1);
         self.expected_next_offset = Some(next_offset);
-        self.last_step = Some((start_offset, caller, next_offset));
+        self.last_step_offset = Some(start_offset);
         Ok(())
     }
 

@@ -4908,6 +4908,30 @@ fn resolve_at_inner(
             // directory traversal, releasable target `stat`, and reopening regular/
             // FIFO/device targets) or a non-symlink special/anonymous inode (e.g.
             // `memfd_create` for `runc` `execve("/proc/self/fd/N")`, pipes, PTYs).
+            // Unwrap any per-open directory wrapper (e.g. FUSE/VirtIO-FS)
+            // strictly INSIDE the lock-free `with_released_if` closure so
+            // dropping the last strong reference to the wrapper can never
+            // issue a blocking `FUSE_RELEASEDIR` while topology or mount-view
+            // locks are held.
+            let unwrap_magic_target = |target: crate::devfs::DevFdMagicTarget| match target {
+                crate::devfs::DevFdMagicTarget::VfsPath {
+                    mount,
+                    inode,
+                    parent_dir,
+                } => {
+                    let inode = inode.persistent_inode().unwrap_or(inode);
+                    let parent_dir = parent_dir.map(|p| p.persistent_inode().unwrap_or(p));
+                    crate::devfs::DevFdMagicTarget::VfsPath {
+                        mount,
+                        inode,
+                        parent_dir,
+                    }
+                }
+                crate::devfs::DevFdMagicTarget::Special(special) => {
+                    let special = special.persistent_inode().unwrap_or(special);
+                    crate::devfs::DevFdMagicTarget::Special(special)
+                }
+            };
             let magic_fd_target = if let Some(dev_fd) =
                 next.inode
                     .as_any()
@@ -4916,7 +4940,9 @@ fn resolve_at_inner(
                 if flags.beneath() || flags.in_root() {
                     return Err(FsError::CrossDev);
                 }
-                Some(locks.with_released_if(true, || dev_fd.resolve_magic_target())?)
+                Some(locks.with_released_if(true, || {
+                    dev_fd.resolve_magic_target().map(unwrap_magic_target)
+                })?)
             } else if let Some(proc_fd) = next
                 .inode
                 .as_any()
@@ -4925,7 +4951,9 @@ fn resolve_at_inner(
                 if flags.beneath() || flags.in_root() {
                     return Err(FsError::CrossDev);
                 }
-                Some(locks.with_released_if(true, || proc_fd.resolve_magic_target())?)
+                Some(locks.with_released_if(true, || {
+                    proc_fd.resolve_magic_target().map(unwrap_magic_target)
+                })?)
             } else {
                 None
             };
@@ -4939,7 +4967,6 @@ fn resolve_at_inner(
                         if flags.no_xdev() && mount.id != next.mount.id {
                             return Err(FsError::CrossDev);
                         }
-                        let target_inode = target_inode.persistent_inode().unwrap_or(target_inode);
                         let target = ResolvedPath {
                             mount,
                             inode: target_inode,
@@ -4953,7 +4980,6 @@ fn resolve_at_inner(
                         last_step = None;
                         last_parent_dir = if track_parent {
                             parent_dir.and_then(|p| {
-                                let p = p.persistent_inode().unwrap_or(p);
                                 if parent_still_contains_child(&current.mount, &p, &current.inode) {
                                     Some(ResolvedPath {
                                         mount: current.mount.clone(),
