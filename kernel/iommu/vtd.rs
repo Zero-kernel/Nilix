@@ -568,7 +568,11 @@ const VTD_MMIO_VIRT_BASE: u64 = 0xffff_ffff_6000_0000;
 // LEAD-KSTACK-WINDOW-1: fixed windows stay above the kernel-stack region.
 const _: () = assert!(VTD_MMIO_VIRT_BASE >= mm::KSTACK_REGION_END);
 const VTD_MMIO_SLOT_BYTES: u64 = 0x1_0000;
-static VTD_MMIO_SLOTS: Mutex<[Option<(u64, usize)>; crate::MAX_IOMMU_UNITS]> =
+const _: () = assert!(
+    VTD_MMIO_VIRT_BASE + (crate::MAX_IOMMU_UNITS as u64) * VTD_MMIO_SLOT_BYTES
+        <= 0xffff_ffff_6200_0000
+);
+static VTD_MMIO_SLOTS: Mutex<[Option<(u64, u64)>; crate::MAX_IOMMU_UNITS]> =
     Mutex::new([None; crate::MAX_IOMMU_UNITS]);
 
 struct VtdRegisterMapping {
@@ -576,24 +580,30 @@ struct VtdRegisterMapping {
     phys_base: u64,
     virt_base: u64,
     mapped_bytes: usize,
+    reserved_bytes: u64,
 }
 
 impl VtdRegisterMapping {
+    #[cfg_attr(not(any(test, feature = "init_probe")), allow(dead_code))]
     fn new(phys_base: u64) -> Result<Self, VtdError> {
-        if phys_base == 0 || phys_base & (register_window::PAGE_BYTES as u64 - 1) != 0 {
+        Self::new_with_reserved_bytes(phys_base, register_window::PAGE_BYTES as u64)
+    }
+
+    fn new_with_reserved_bytes(phys_base: u64, reserved_bytes: u64) -> Result<Self, VtdError> {
+        let min_bytes = register_window::PAGE_BYTES as u64;
+        if phys_base == 0
+            || phys_base & (min_bytes - 1) != 0
+            || reserved_bytes < min_bytes
+            || reserved_bytes & (min_bytes - 1) != 0
+        {
             return Err(VtdError::InvalidRegisterWindow);
         }
-        mm::checked_physical_range(phys_base, register_window::PAGE_BYTES as u64)
+        mm::checked_physical_range(phys_base, reserved_bytes)
             .ok_or(VtdError::InvalidRegisterWindow)?;
         let slot = {
             let mut slots = VTD_MMIO_SLOTS.lock();
             if slots.iter().flatten().any(|&(base, length)| {
-                register_window::ranges_overlap(
-                    phys_base,
-                    register_window::PAGE_BYTES,
-                    base,
-                    length,
-                )
+                register_window::ranges_overlap_u64(phys_base, reserved_bytes, base, length)
             }) {
                 return Err(VtdError::InvalidRegisterWindow);
             }
@@ -601,7 +611,7 @@ impl VtdRegisterMapping {
                 .iter()
                 .position(Option::is_none)
                 .ok_or(VtdError::RegisterMappingFailed)?;
-            slots[slot] = Some((phys_base, register_window::PAGE_BYTES));
+            slots[slot] = Some((phys_base, reserved_bytes));
             slot
         };
         let mut mapping = Self {
@@ -609,6 +619,7 @@ impl VtdRegisterMapping {
             phys_base,
             virt_base: VTD_MMIO_VIRT_BASE + slot as u64 * VTD_MMIO_SLOT_BYTES,
             mapped_bytes: 0,
+            reserved_bytes,
         };
         mapping.extend(register_window::PAGE_BYTES)?;
         Ok(mapping)
@@ -621,19 +632,26 @@ impl VtdRegisterMapping {
         {
             return Err(VtdError::InvalidRegisterWindow);
         }
-        mm::checked_physical_range(self.phys_base, mapped_bytes as u64)
+        let next_reserved = self.reserved_bytes.max(mapped_bytes as u64);
+        mm::checked_physical_range(self.phys_base, next_reserved)
             .ok_or(VtdError::InvalidRegisterWindow)?;
         {
             let mut slots = VTD_MMIO_SLOTS.lock();
             if slots.iter().enumerate().any(|(index, entry)| {
                 index != self.slot
                     && entry.is_some_and(|(base, length)| {
-                        register_window::ranges_overlap(self.phys_base, mapped_bytes, base, length)
+                        register_window::ranges_overlap_u64(
+                            self.phys_base,
+                            next_reserved,
+                            base,
+                            length,
+                        )
                     })
             }) {
                 return Err(VtdError::InvalidRegisterWindow);
             }
-            slots[self.slot] = Some((self.phys_base, mapped_bytes));
+            slots[self.slot] = Some((self.phys_base, next_reserved));
+            self.reserved_bytes = next_reserved;
         }
         if mapped_bytes == self.mapped_bytes {
             return Ok(());
@@ -1386,7 +1404,10 @@ impl VtdUnit {
     ///
     /// Initialized VT-d unit or error
     pub fn new(drhd: &DrhdEntry) -> Result<Self, VtdError> {
-        let mut register_mapping = VtdRegisterMapping::new(drhd.register_base())?;
+        let mut register_mapping = VtdRegisterMapping::new_with_reserved_bytes(
+            drhd.register_base(),
+            drhd.register_size_bytes(),
+        )?;
         let reg_base = register_mapping.virt_base;
 
         // Read version register
@@ -1401,8 +1422,16 @@ impl VtdUnit {
             return Err(VtdError::InvalidRegisterWindow);
         }
 
+        // Always enforce the firmware-declared DRHD register-set size
+        // (`4096 << N`, Intel VT-d §8.3) so hardware never maps beyond the
+        // declared MMIO window regardless of `VER_REG.MAJOR`.
         let window =
-            register_window::decode(ver, cap, ecap).ok_or(VtdError::InvalidRegisterWindow)?;
+            register_window::decode_bounded(ver, cap, ecap, Some(drhd.register_size_bytes()))
+                .ok_or(VtdError::InvalidRegisterWindow)?;
+        let supported_agaw = ((cap >> 8) & 0x1f) as u8;
+        if register_window::common_kernel_address_width([supported_agaw]).is_none() {
+            return Err(VtdError::InvalidRegisterWindow);
+        }
         register_mapping.extend(window.mapped_bytes)?;
         let version = window.version;
 
@@ -1584,6 +1613,11 @@ impl VtdUnit {
         self.ir_table.lock().is_some() || self.qi_queue.lock().is_some()
     }
 
+    #[inline]
+    fn requires_queued_invalidation(&self) -> bool {
+        self.version.0 >= 6
+    }
+
     fn setup_queued_invalidation(&self) -> Result<(), VtdError> {
         let mut slot = self.qi_queue.lock();
         if self.qi_poisoned.load(Ordering::Acquire) {
@@ -1726,6 +1760,14 @@ impl VtdUnit {
         if !self.translation_enabled.load(Ordering::Acquire) {
             return Err(IommuError::NotInitialized);
         }
+        self.invalidate_cache_raw_inner(request, nonblocking)
+    }
+
+    fn invalidate_cache_raw_inner(
+        &self,
+        request: CacheInvalidation,
+        nonblocking: bool,
+    ) -> IommuResult<()> {
         // The mode cannot change between selection and completion. Try callers
         // acquire every lock with try_lock before any hardware mutation.
         let mut slot = if nonblocking {
@@ -1744,7 +1786,7 @@ impl VtdUnit {
         let enabled = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) } & GSTS_QIES != 0;
         match (enabled, slot.as_mut()) {
             (true, Some(queue)) => return self.submit_qi_locked(queue, request.descriptor()),
-            (false, None) => {}
+            (false, None) if !self.requires_queued_invalidation() => {}
             _ => {
                 self.qi_poisoned.store(true, Ordering::Release);
                 return Err(IommuError::HardwareInitFailed);
@@ -1905,6 +1947,47 @@ impl VtdUnit {
     /// 3. Program IRTA register with table address
     /// 4. Set SIRTP and await IRTPS before enabling IRE
     /// 5. Poll GSTS.IRES until set (hardware acknowledgment)
+    /// Validate IR/QI/TES preconditions before mutating hardware on any unit,
+    /// so an incompatible later unit cannot leave earlier units with active
+    /// empty interrupt-remapping tables on initialization failure.
+    pub(crate) fn preflight_interrupt_remapping(&self, required: bool) -> Result<(), VtdError> {
+        if self.ir_poisoned.load(Ordering::Acquire) || self.qi_poisoned.load(Ordering::Acquire) {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        let (gsts, fsts) = {
+            let _cmd_guard = self.cmd_lock.lock();
+            unsafe {
+                (
+                    Self::read_reg32(self.reg_base, VTD_REG_GSTS),
+                    Self::read_reg32(self.reg_base, VTD_REG_FSTS),
+                )
+            }
+        };
+        // Reject firmware-active translation or queued invalidation on EVERY
+        // unit before Phase 2 mutates any unit's IRTA/GCMD.IRE, and reject any
+        // pending QI fault bits that would poison the first global invalidation.
+        if gsts & (GSTS_TES | GSTS_QIES) != 0 {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        if (self.ecap & ECAP_QI) != 0 && (fsts & QI_ERROR_MASK) != 0 {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        if !self.supports_interrupt_remapping() {
+            return if required {
+                Err(VtdError::MissingCapability)
+            } else {
+                Ok(())
+            };
+        }
+        if self.ecap & ECAP_QI == 0 {
+            return Err(VtdError::MissingCapability);
+        }
+        if gsts & GSTS_IRES != 0 {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        Ok(())
+    }
+
     pub fn setup_interrupt_remapping(&self, required: bool) -> Result<bool, VtdError> {
         // Serialize setup to avoid double-programming IRTA/GCMD
         // and dropping a live table while hardware is racing.
@@ -3163,6 +3246,12 @@ impl VtdUnit {
             }
         }
 
+        // VT-d major >= 6 hardware drops register-based invalidation; Queued
+        // Invalidation must be active before DMA translation is enabled.
+        if self.requires_queued_invalidation() {
+            self.setup_queued_invalidation()?;
+        }
+
         // Flush write buffer if required
         if self.cap & CAP_RWBF != 0 {
             if let Err(error) =
@@ -3171,6 +3260,21 @@ impl VtdUnit {
                 self.cache_poisoned.store(true, Ordering::Release);
                 return Err(error);
             }
+        }
+
+        // Intel VT-d Architecture Spec §6.6: after updating the root-table
+        // pointer (SRTP) and before enabling translation (GCMD.TE), globally
+        // invalidate the context cache and then the IOTLB so stale cached
+        // translations cannot survive the root-table switch.
+        if self
+            .invalidate_cache_raw_inner(CacheInvalidation::ContextGlobal, false)
+            .is_err()
+            || self
+                .invalidate_cache_raw_inner(CacheInvalidation::IotlbGlobal, false)
+                .is_err()
+        {
+            self.cache_poisoned.store(true, Ordering::Release);
+            return Err(VtdError::HardwareInitFailed);
         }
 
         // Enable translation while preserving IRE, serialized through TES.
