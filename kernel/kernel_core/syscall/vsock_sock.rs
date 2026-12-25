@@ -654,25 +654,26 @@ fn drain_pending_rsts(transport: &dyn virtio_vsock::VsockHostTransport) {
                 RETRY_CONTROLS.store(true, Ordering::Release);
                 return;
             }
-            if let Some(hdr) = pending.entries.first().copied() {
+            if let Some((idx, hdr)) = pending
+                .inline_unreserved
+                .iter()
+                .enumerate()
+                .find_map(|(i, s)| s.map(|h| (i, h)))
+            {
+                // Drain scarce static inline fallback slots first so sustained
+                // heap-backed RST arrivals can never starve an inline rejection,
+                // keeping `inline_unreserved[idx]` occupied in-place until TX
+                // succeeds so a concurrent rejection cannot steal the slot.
+                pending.draining = Some(hdr);
+                pending.draining_inline = Some(idx);
+                (hdr, Some(idx), pending.reset_epoch)
+            } else if let Some(hdr) = pending.entries.first().copied() {
                 // Pin `draining` BEFORE releasing `VSOCK_PENDING_RSTS.lock()` so a
                 // concurrent same-CID transport reset + replacement connect cannot
                 // reuse this tuple while `try_send_packet` is still in progress.
                 pending.draining = Some(hdr);
                 pending.draining_inline = None;
                 (hdr, None, pending.reset_epoch)
-            } else if let Some((idx, hdr)) = pending
-                .inline_unreserved
-                .iter()
-                .enumerate()
-                .find_map(|(i, s)| s.map(|h| (i, h)))
-            {
-                // Keep `inline_unreserved[idx]` occupied in-place until TX
-                // succeeds so a concurrent rejection cannot steal the slot
-                // before a TX failure.
-                pending.draining = Some(hdr);
-                pending.draining_inline = Some(idx);
-                (hdr, Some(idx), pending.reset_epoch)
             } else {
                 return;
             }
@@ -3621,7 +3622,7 @@ pub(super) fn sys_vsock_connect(
     // Atomically validate the client is unconnected and reserve a `Connecting`
     // state + ephemeral port so concurrent `connect()` calls on the same FD
     // receive `EALREADY`/`EISCONN` instead of clobbering a live peer.
-    let (client_port, auto_bound_port, live_local_cid) = {
+    let (client_port, auto_bound_port, live_local_cid, orig_local_cid) = {
         let mut bound_ports = VSOCK_BOUND_PORTS.lock();
         bound_ports.retain(|(_, _, _, w)| w.strong_count() > 0);
         // Re-sample guest CID under `VSOCK_BOUND_PORTS` so a concurrent
@@ -3695,7 +3696,7 @@ pub(super) fn sys_vsock_connect(
             .endpoint
             .connect_attempt_gen_atomic
             .store(st.connect_attempt_gen, Ordering::Release);
-        (st.local_port, auto_bound, live_local_cid)
+        (st.local_port, auto_bound, live_local_cid, st.local_cid)
     };
 
     let rollback_local_connect = |ep: &Arc<VsockEndpoint>, unbind: bool| {
@@ -3825,7 +3826,7 @@ pub(super) fn sys_vsock_connect(
             Err(SyscallError::EBADF)
         } else if (svm.cid != VMADDR_CID_LOCAL as u32
             && svm.cid != virtio_vsock::local_cid() as u32)
-            || st.local_cid != live_local_cid
+            || st.local_cid != orig_local_cid
         {
             Err(SyscallError::EAGAIN)
         } else if !lst.listening

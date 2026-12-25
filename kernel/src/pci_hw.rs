@@ -4208,17 +4208,24 @@ impl VirtioVsockPciState {
                 drivers::virtio_vsock::VIRTIO_VSOCK_OP_CREDIT_UPDATE
                     | drivers::virtio_vsock::VIRTIO_VSOCK_OP_CREDIT_REQUEST
             );
-        // Reserve two heads for data, one head for credit controls (so direct
-        // credit traffic can never consume the last descriptor reserved for
-        // REQUEST/RESPONSE/RST/SHUTDOWN), and zero for urgent handshakes/RST/SHUTDOWN.
+        let is_urgent_teardown = payload.is_empty()
+            && matches!(
+                hdr.op,
+                drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST
+                    | drivers::virtio_vsock::VIRTIO_VSOCK_OP_SHUTDOWN
+            );
+        // Reserve two heads for data, one head for handshakes/credit controls
+        // (so neither incoming REQUEST/RESPONSE bursts nor sustained credit
+        // traffic can consume the last descriptor reserved for RST/SHUTDOWN),
+        // and zero for terminal RST/SHUTDOWN retries.
         // Also keep credit controls ordered behind any already-queued entries in
         // `self.controls` so a newer `fwd_cnt` never overtakes an older queued one.
         let reserve = if !payload.is_empty() {
             2
-        } else if is_credit_control {
-            1
-        } else {
+        } else if is_urgent_teardown {
             0
+        } else {
+            1
         };
         let claimed = if is_credit_control && !self.controls.is_empty() {
             None
@@ -4658,10 +4665,7 @@ fn drain_virtio_vsock_rx_process_context() {
         // obsolete queued RST/SHUTDOWN controls for that tuple before `reap_tx()`
         // can flush queued controls onto the TX ring.
         let (effective_reset_cid, packets, preserved, preserved_len, dropped, dropped_len) =
-            if let Some(mut cid) = reset_cid {
-                while let Some(newer_cid) = unsafe { hw.drain_event_queue() } {
-                    cid = newer_cid;
-                }
+            if let Some(cid) = reset_cid {
                 let cid_changed = cid >= 3 && cid != drivers::virtio_vsock::local_cid();
                 let (p, p_len, d, d_len) =
                     unsafe { hw.drain_rx_packets_on_reset::<RESET_BATCH_CAP>(cid, cid_changed) };
@@ -4812,13 +4816,6 @@ fn drain_virtio_vsock_rx_process_context() {
             );
         }
     } else {
-        // Drain pending RSTs and SHUTDOWN retries BEFORE processing new
-        // inbound REQUEST packets so sustained incoming requests can never
-        // starve previously queued teardown/control retries.
-        kernel_core::syscall::vsock_sock::service_host_tx(
-            VSOCK_TX_WAKE_PENDING.swap(false, Ordering::AcqRel),
-            control_ready,
-        );
         for (hdr, payload, pkt_seq) in packets {
             kernel_core::syscall::vsock_sock::deliver_host_vsock_packet_at_epoch(
                 &hdr, &payload, pkt_seq,
