@@ -1017,6 +1017,10 @@ pub struct WaitQueue {
     /// and decremented on wait exit; wakers bump `wakeup_count` (`SeqCst`) before
     /// reading `waiters` (`SeqCst`) so no wakeup can be lost.
     waiters: AtomicUsize,
+    /// Optional terminal errno captured when a TCP connect attempt's TCB tears
+    /// down, so a concurrent reconnect overwriting `SocketState::opt_pending_error`
+    /// cannot erase the original attempt's failure reason (`ECONNRESET`/`ETIMEDOUT`).
+    terminal_error: AtomicI32,
 }
 
 impl WaitQueue {
@@ -1028,6 +1032,7 @@ impl WaitQueue {
             consumed_epoch: AtomicU64::new(0),
             socket_id: AtomicU64::new(0),
             waiters: AtomicUsize::new(0),
+            terminal_error: AtomicI32::new(0),
         }
     }
 
@@ -1044,7 +1049,22 @@ impl WaitQueue {
             consumed_epoch: AtomicU64::new(0),
             socket_id: AtomicU64::new(socket_id),
             waiters: AtomicUsize::new(0),
+            terminal_error: AtomicI32::new(0),
         }
+    }
+
+    /// Record the terminal errno for the TCP attempt that owns this wait queue.
+    #[inline]
+    pub fn set_terminal_error(&self, errno: i32) {
+        if errno > 0 {
+            self.terminal_error.store(errno, Ordering::Release);
+        }
+    }
+
+    /// Atomically consume any recorded terminal errno for this wait queue.
+    #[inline]
+    pub fn take_terminal_error(&self) -> i32 {
+        self.terminal_error.swap(0, Ordering::AcqRel)
     }
 
     /// Increment active waiter count with `SeqCst` ordering (Dekker partner of
@@ -4303,18 +4323,16 @@ impl SocketState {
         if expected_gen == 0 {
             return None;
         }
-        let mut consumed = None;
-        let _ = self
-            .opt_pending_error
+        self.opt_pending_error
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 if ((cur >> 32) as u32) == expected_gen {
-                    consumed = Some((cur & 0xffff_ffff) as i32);
                     Some(0)
                 } else {
                     None
                 }
-            });
-        consumed
+            })
+            .ok()
+            .map(|prev| (prev & 0xffff_ffff) as i32)
     }
 
     /// Current active-open attempt generation (used by tests and diagnostics).
@@ -21396,6 +21414,10 @@ impl SocketTable {
         let mut wake_waiters = None;
         let mut retain_unread_tcb = false;
         if let Some(tcp_state) = tcp_guard.as_mut() {
+            let pe = (sock.opt_pending_error.load(Ordering::Acquire) & 0xffff_ffff) as i32;
+            if pe != 0 {
+                tcp_state.state_waiters.set_terminal_error(pe);
+            }
             detached_tfo_to_release = tcp_state.detached_tfo_syn.take();
             tcp_state.state_waiters.close();
             tcp_state.data_waiters.close();

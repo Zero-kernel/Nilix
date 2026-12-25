@@ -3852,9 +3852,26 @@ fn is_tcp_connect_established(state: net::TcpState) -> bool {
 #[inline]
 fn classify_tcp_connect_failure_for_attempt(
     socket: &net::SocketArc,
+    attempt_waiters: &net::WaitQueueArc,
     attempt_gen: u32,
 ) -> SyscallError {
-    match socket.take_pending_error_for_attempt(attempt_gen).unwrap_or(0) {
+    let pe = match socket.take_pending_error_for_attempt(attempt_gen) {
+        Some(errno) => {
+            let _ = attempt_waiters.take_terminal_error();
+            errno
+        }
+        None => {
+            // If a replacement connect attempt already advanced
+            // `connect_attempt_gen` and overwrote `opt_pending_error`, recover
+            // this attempt's preserved terminal errno from its own wait queue.
+            if socket.connect_attempt_gen() != attempt_gen {
+                attempt_waiters.take_terminal_error()
+            } else {
+                0
+            }
+        }
+    };
+    match pe {
         110 => SyscallError::ETIMEDOUT,
         104 => SyscallError::ECONNRESET,
         101 => SyscallError::ENETUNREACH,
@@ -3876,10 +3893,13 @@ where
 {
     let attempt_gen = socket.connect_attempt_gen();
     let Some(attempt_waiters) = socket.tcp_waiters() else {
-        return Err(classify_tcp_connect_failure_for_attempt(
-            socket,
-            attempt_gen,
-        ));
+        return match socket.take_pending_error_for_attempt(attempt_gen).unwrap_or(0) {
+            110 => Err(SyscallError::ETIMEDOUT),
+            104 => Err(SyscallError::ECONNRESET),
+            101 => Err(SyscallError::ENETUNREACH),
+            113 => Err(SyscallError::EHOSTUNREACH),
+            _ => Err(SyscallError::ECONNREFUSED),
+        };
     };
     wait_tcp_connect_complete_for_attempt(
         table,
@@ -3918,11 +3938,12 @@ where
             Some(net::TcpState::Closed) => {
                 return match table.abort_tcp_connect_if_matching(socket, &attempt_waiters) {
                     net::ConnectAbortOutcome::AlreadyEstablished => Ok(tfo_sent),
-                    net::ConnectAbortOutcome::Replaced => Err(SyscallError::ECONNREFUSED),
-                    net::ConnectAbortOutcome::Aborted
+                    net::ConnectAbortOutcome::Replaced
+                    | net::ConnectAbortOutcome::Aborted
                     | net::ConnectAbortOutcome::AlreadyClosed => {
                         Err(classify_tcp_connect_failure_for_attempt(
                             socket,
+                            &attempt_waiters,
                             attempt_gen,
                         ))
                     }
@@ -3934,6 +3955,7 @@ where
                 // consumption never touches a replacement's pending error.
                 return Err(classify_tcp_connect_failure_for_attempt(
                     socket,
+                    &attempt_waiters,
                     attempt_gen,
                 ));
             }
@@ -3946,13 +3968,13 @@ where
             return match table.abort_tcp_connect_if_matching(socket, &attempt_waiters) {
                 net::ConnectAbortOutcome::AlreadyEstablished => Ok(tfo_sent),
                 net::ConnectAbortOutcome::Aborted => Err(SyscallError::ETIMEDOUT),
-                net::ConnectAbortOutcome::AlreadyClosed => {
+                net::ConnectAbortOutcome::AlreadyClosed | net::ConnectAbortOutcome::Replaced => {
                     Err(classify_tcp_connect_failure_for_attempt(
                         socket,
+                        &attempt_waiters,
                         attempt_gen,
                     ))
                 }
-                net::ConnectAbortOutcome::Replaced => Err(SyscallError::ECONNREFUSED),
             };
         }
 
@@ -3961,13 +3983,14 @@ where
                 return match table.abort_tcp_connect_if_matching(socket, &attempt_waiters) {
                     net::ConnectAbortOutcome::AlreadyEstablished => Ok(tfo_sent),
                     net::ConnectAbortOutcome::Aborted => Err(SyscallError::EINTR),
-                    net::ConnectAbortOutcome::AlreadyClosed => {
+                    net::ConnectAbortOutcome::AlreadyClosed
+                    | net::ConnectAbortOutcome::Replaced => {
                         Err(classify_tcp_connect_failure_for_attempt(
                             socket,
+                            &attempt_waiters,
                             attempt_gen,
                         ))
                     }
-                    net::ConnectAbortOutcome::Replaced => Err(SyscallError::ECONNREFUSED),
                 };
             }
         }
@@ -3978,36 +4001,39 @@ where
                 return match table.abort_tcp_connect_if_matching(socket, &attempt_waiters) {
                     net::ConnectAbortOutcome::AlreadyEstablished => Ok(tfo_sent),
                     net::ConnectAbortOutcome::Aborted => Err(SyscallError::ETIMEDOUT),
-                    net::ConnectAbortOutcome::AlreadyClosed => {
+                    net::ConnectAbortOutcome::AlreadyClosed
+                    | net::ConnectAbortOutcome::Replaced => {
                         Err(classify_tcp_connect_failure_for_attempt(
                             socket,
+                            &attempt_waiters,
                             attempt_gen,
                         ))
                     }
-                    net::ConnectAbortOutcome::Replaced => Err(SyscallError::ECONNREFUSED),
                 };
             }
             net::WaitOutcome::Interrupted => {
                 return match table.abort_tcp_connect_if_matching(socket, &attempt_waiters) {
                     net::ConnectAbortOutcome::AlreadyEstablished => Ok(tfo_sent),
                     net::ConnectAbortOutcome::Aborted => Err(SyscallError::EINTR),
-                    net::ConnectAbortOutcome::AlreadyClosed => {
+                    net::ConnectAbortOutcome::AlreadyClosed
+                    | net::ConnectAbortOutcome::Replaced => {
                         Err(classify_tcp_connect_failure_for_attempt(
                             socket,
+                            &attempt_waiters,
                             attempt_gen,
                         ))
                     }
-                    net::ConnectAbortOutcome::Replaced => Err(SyscallError::ECONNREFUSED),
                 };
             }
             net::WaitOutcome::Closed => {
                 return match table.abort_tcp_connect_if_matching(socket, &attempt_waiters) {
                     net::ConnectAbortOutcome::AlreadyEstablished => Ok(tfo_sent),
-                    net::ConnectAbortOutcome::Replaced => Err(SyscallError::ECONNREFUSED),
-                    net::ConnectAbortOutcome::Aborted
+                    net::ConnectAbortOutcome::Replaced
+                    | net::ConnectAbortOutcome::Aborted
                     | net::ConnectAbortOutcome::AlreadyClosed => {
                         Err(classify_tcp_connect_failure_for_attempt(
                             socket,
+                            &attempt_waiters,
                             attempt_gen,
                         ))
                     }
