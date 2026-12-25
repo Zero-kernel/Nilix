@@ -462,15 +462,24 @@ fn inbound_accept_rejects_same_batch_stale_rw_and_deduplicates_queued_rst() {
     );
 
     // While a previous RST is actively `draining`, `has_queued_unsent_rst` must
-    // be false (even though `has_tuple_conflict` is true) so an inbound retry
-    // receives a rejection RST instead of being silently dropped.
+    // be false (even though `has_tuple_conflict` is true) AND enqueuing a new
+    // rejection RST under TX backpressure must append an unsent copy behind the
+    // draining head so finishing the drain leaves the new rejection intact.
     {
         let mut pending = VSOCK_PENDING_RSTS.lock();
         pending.enqueue_unreserved_locked(close_rst);
         pending.draining = Some(close_rst);
         assert!(pending.has_tuple_conflict(listen_port, 2, peer_port));
         assert!(!pending.has_queued_unsent_rst(listen_port, 2, peer_port));
+        pending.enqueue_unreserved_locked(close_rst);
+        assert!(
+            pending.has_queued_unsent_rst(listen_port, 2, peer_port),
+            "re-enqueuing RST while identical head is draining must keep an unsent copy"
+        );
+        // Simulate drain completion removing index 0: the newly queued copy must survive.
+        let _ = pending.entries.remove_retaining_capacity(0);
         pending.draining = None;
+        assert!(pending.has_queued_unsent_rst(listen_port, 2, peer_port));
         let _ = pending.remove_queued_unsent_rst(&close_rst);
         pending.release_if_idle();
     }

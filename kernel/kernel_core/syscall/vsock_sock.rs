@@ -443,14 +443,24 @@ impl PendingRstQueue {
         })
     }
 
-    fn enqueue_unreserved_locked(&mut self, rst: VirtioVsockHdr) {
-        let exists = self.entries.iter().any(|h| {
+    /// True when an identical UNSENT RST header is already queued in
+    /// `self.entries`, excluding the actively draining head at index 0 (which
+    /// may already have reached the host before a new retry's rejection failed
+    /// on TX backpressure).
+    #[inline]
+    fn has_exact_unsent_rst(&self, rst: &VirtioVsockHdr) -> bool {
+        let skip =
+            usize::from(self.draining.is_some() && self.entries.first().copied() == self.draining);
+        self.entries.iter().skip(skip).any(|h| {
             h.src_cid == rst.src_cid
                 && h.dst_cid == rst.dst_cid
                 && h.src_port == rst.src_port
                 && h.dst_port == rst.dst_port
-        });
-        if !exists {
+        })
+    }
+
+    fn enqueue_unreserved_locked(&mut self, rst: VirtioVsockHdr) {
+        if !self.has_exact_unsent_rst(&rst) {
             if let Some(needed) = self.reserved.checked_add(1) {
                 if self.entries.try_reserve(needed).is_ok() {
                     let _ = self.entries.push_reserved(rst);
@@ -516,13 +526,7 @@ impl PendingRstReservation {
             pending.release_if_idle();
             return;
         }
-        let exists = pending.entries.iter().any(|h| {
-            h.src_cid == rst.src_cid
-                && h.dst_cid == rst.dst_cid
-                && h.src_port == rst.src_port
-                && h.dst_port == rst.dst_port
-        });
-        if !exists {
+        if !pending.has_exact_unsent_rst(&rst) {
             assert!(pending.entries.push_reserved(rst).is_ok());
         }
         RETRY_CONTROLS.store(true, Ordering::Release);
@@ -546,13 +550,7 @@ fn queue_pending_rst_if_epoch(rst: VirtioVsockHdr, expected_epoch: u64) {
     if pending.reset_epoch != expected_epoch {
         return;
     }
-    let exists = pending.entries.iter().any(|h| {
-        h.src_cid == rst.src_cid
-            && h.dst_cid == rst.dst_cid
-            && h.src_port == rst.src_port
-            && h.dst_port == rst.dst_port
-    });
-    if !exists {
+    if !pending.has_exact_unsent_rst(&rst) {
         if let Some(needed) = pending.reserved.checked_add(1) {
             if pending.entries.try_reserve(needed).is_ok() {
                 let _ = pending.entries.push_reserved(rst);
@@ -595,11 +593,13 @@ fn drain_pending_rsts(transport: &dyn virtio_vsock::VsockHostTransport) {
         let res = transport.try_send_packet(&next, &[]);
         {
             let mut pending = VSOCK_PENDING_RSTS.lock();
-            if res == Ok(true)
-                && pending.reset_epoch == epoch_before
-                && pending.entries.first().copied() == Some(next)
+            if pending.reset_epoch == epoch_before && pending.entries.first().copied() == Some(next)
             {
-                let _ = pending.entries.remove_retaining_capacity(0);
+                if res == Ok(true) || pending.has_exact_unsent_rst(&next) {
+                    // Remove the drained head on success, or drop the duplicate
+                    // failed head if an identical unsent copy was queued behind it.
+                    let _ = pending.entries.remove_retaining_capacity(0);
+                }
             }
             pending.draining = None;
             pending.release_if_idle();
@@ -3521,6 +3521,11 @@ pub(super) fn sys_vsock_connect(
             svm.port,
         );
         connecting.state = VsockConnState::Connecting;
+        // Publish target peer metadata alongside the new attempt generation so
+        // concurrent `lsm_ctx_with_attempt` callers never pair old peer metadata
+        // with the new generation.
+        st.peer_cid = svm.cid;
+        st.peer_port = svm.port;
         st.conn = Some(connecting);
         st.connect_attempt_gen = st.connect_attempt_gen.wrapping_add(1).max(1);
         resolved
@@ -4307,7 +4312,10 @@ fn vsock_recv_inner_with_commit(
                     peer.notify_waiters();
                 }
             }
-            return Ok(consumed);
+            // Return the exact byte count already copied to userspace (`n`),
+            // even if a concurrent `shutdown(SHUT_RD)` cleared `rx_queue`
+            // between `commit` and `consume_rx`.
+            return Ok(n);
         }
         // Drop `recv_guard` BEFORE sleeping so other readers/pollers never contend
         // on `recv_in_flight` while this reader blocks waiting for incoming data.
@@ -4613,11 +4621,20 @@ pub(super) fn sys_vsock_shutdown(resolved: &ResolvedVsockFd, how: i32) -> Syscal
     if (how == 1 || how == 2) && !resolved.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
     }
-    let lsm_ctx = resolved.endpoint.lsm_ctx(Some(resolved.cap_id));
-    lsm::hook_net_shutdown(&resolved.ctx, &lsm_ctx, how).map_err(lsm_error_to_syscall)?;
+    let (was_connected, peer, remote_shut_hdr, clean_shutdown_rst) = loop {
+        let (lsm_ctx, (auth_transport_gen, auth_attempt_gen)) = resolved
+            .endpoint
+            .lsm_ctx_with_attempt(Some(resolved.cap_id));
+        lsm::hook_net_shutdown(&resolved.ctx, &lsm_ctx, how).map_err(lsm_error_to_syscall)?;
 
-    let (was_connected, peer, remote_shut_hdr, clean_shutdown_rst) = {
         let mut st = resolved.endpoint.state.lock();
+        if resolved.endpoint.transport_gen.load(Ordering::Acquire) != auth_transport_gen
+            || st.connect_attempt_gen != auth_attempt_gen
+        {
+            // Connection attempt rotated while LSM authorization ran; re-authorize
+            // against the current connection before applying shutdown.
+            continue;
+        }
         let connected = st.is_connected();
         let wire_local_cid = st
             .conn
@@ -4654,7 +4671,7 @@ pub(super) fn sys_vsock_shutdown(resolved: &ResolvedVsockFd, how: i32) -> Syscal
             } else {
                 None
             };
-            (false, None, None, rst)
+            break (false, None, None, rst);
         } else {
             if how == 0 || how == 2 {
                 st.shut_rd = true;
@@ -4716,12 +4733,12 @@ pub(super) fn sys_vsock_shutdown(resolved: &ResolvedVsockFd, how: i32) -> Syscal
             } else {
                 None
             };
-            (
+            break (
                 true,
                 st.peer.as_ref().and_then(|w| w.upgrade()),
                 remote_hdr,
                 rst,
-            )
+            );
         }
     };
     if let Some((lcid, pcid, lport, pport, rst_res)) = clean_shutdown_rst {
