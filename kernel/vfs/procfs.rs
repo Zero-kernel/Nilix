@@ -468,6 +468,17 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
+        if inode.as_any().is::<ProcSysUserDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("user")?,
+                attached: true,
+            }));
+        }
         if inode.as_any().is::<ProcSysKernelRandomDirInode>() {
             let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysKernelDirInode {
                 fs_id: self.fs_id,
@@ -655,6 +666,9 @@ impl FileSystem for ProcFs {
         }
         if let Some(core_sys) = parent.as_any().downcast_ref::<ProcSysNetCoreDirInode>() {
             return core_sys.lookup_child(name);
+        }
+        if let Some(user_sys) = parent.as_any().downcast_ref::<ProcSysUserDirInode>() {
+            return user_sys.lookup_child(name);
         }
         if let Some(attr_dir) = parent.as_any().downcast_ref::<ProcPidAttrDirInode>() {
             return attr_dir.lookup_child(name);
@@ -6839,6 +6853,10 @@ impl ProcSysDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "user" => Ok(try_new_procfs_arc(|charge| ProcSysUserDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             _ => Err(FsError::NotFound),
         }
     }
@@ -6921,8 +6939,232 @@ impl Inode for ProcSysDirInode {
                     file_type: FileType::Directory,
                 },
             ))),
+            4 => Ok(Some((
+                5,
+                DirEntry {
+                    name: crate::types::try_dirent_name("user")?,
+                    ino: 84,
+                    file_type: FileType::Directory,
+                },
+            ))),
             _ => Ok(None),
         }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/user` directory inode (inode 84) exposing Linux-compatible
+/// per-host-UID namespace quotas (`max_*_namespaces`).
+struct ProcSysUserDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+const PROC_SYS_USER_NS_ENTRIES: [(&str, u64, kernel_core::namespace_accounting::NamespaceKind);
+    kernel_core::namespace_accounting::NAMESPACE_KIND_COUNT] = [
+    (
+        "max_user_namespaces",
+        85,
+        kernel_core::namespace_accounting::NamespaceKind::User,
+    ),
+    (
+        "max_pid_namespaces",
+        86,
+        kernel_core::namespace_accounting::NamespaceKind::Pid,
+    ),
+    (
+        "max_mnt_namespaces",
+        87,
+        kernel_core::namespace_accounting::NamespaceKind::Mount,
+    ),
+    (
+        "max_ipc_namespaces",
+        88,
+        kernel_core::namespace_accounting::NamespaceKind::Ipc,
+    ),
+    (
+        "max_uts_namespaces",
+        89,
+        kernel_core::namespace_accounting::NamespaceKind::Uts,
+    ),
+    (
+        "max_cgroup_namespaces",
+        90,
+        kernel_core::namespace_accounting::NamespaceKind::Cgroup,
+    ),
+    (
+        "max_time_namespaces",
+        91,
+        kernel_core::namespace_accounting::NamespaceKind::Time,
+    ),
+    (
+        "max_net_namespaces",
+        92,
+        kernel_core::namespace_accounting::NamespaceKind::Net,
+    ),
+];
+
+impl ProcSysUserDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        for &(entry_name, ino, kind) in &PROC_SYS_USER_NS_ENTRIES {
+            if entry_name == name {
+                return Ok(try_new_procfs_arc(|charge| ProcSysUserNsLimitInode {
+                    fs_id: self.fs_id,
+                    ino,
+                    kind,
+                    _heap_charge: Some(charge),
+                })?);
+            }
+        }
+        Err(FsError::NotFound)
+    }
+}
+
+impl Inode for ProcSysUserDirInode {
+    fn ino(&self) -> u64 {
+        84
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 84,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        let Some(&(name, ino, _)) = PROC_SYS_USER_NS_ENTRIES.get(offset) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            offset + 1,
+            DirEntry {
+                name: crate::types::try_dirent_name(name)?,
+                ino,
+                file_type: FileType::Regular,
+            },
+        )))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Live root-writable `/proc/sys/user/max_*_namespaces` sysctl inode wired
+/// directly to `kernel_core::namespace_accounting`.
+struct ProcSysUserNsLimitInode {
+    fs_id: u64,
+    ino: u64,
+    kind: kernel_core::namespace_accounting::NamespaceKind,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSysUserNsLimitInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() && !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        if !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        Ok(())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let val = kernel_core::namespace_accounting::max_namespaces_per_user(self.kind);
+        let content = try_format_content(format_args!("{}\n", val))?;
+        read_from_content(&content, offset, buf)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let text = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
+        let val: u32 = text.parse().map_err(|_| FsError::Invalid)?;
+        kernel_core::namespace_accounting::set_max_namespaces_per_user(self.kind, val)
+            .map_err(|_| FsError::Invalid)?;
+        Ok(data.len())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -14089,6 +14331,113 @@ mod thread_listing_tests {
         // Cleanup table slot & restore current_pid.
         process::set_current_pid(prev_pid);
         PROCESS_TABLE.lock()[self_pid] = None;
+    }
+
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    #[test]
+    fn proc_sys_user_namespace_limits_roundtrip_and_bounds() {
+        use kernel_core::namespace_accounting::{
+            max_namespaces_per_user, set_max_namespaces_per_user, NamespaceKind,
+            MAX_SYSCTL_NS_PER_USER,
+        };
+
+        let _serial = TEST_LOCK.lock();
+
+        let root_pid = {
+            let table = PROCESS_TABLE.read();
+            let mut found = None;
+            for pid in 256..512 {
+                if table.get(pid).is_none_or(Option::is_none) {
+                    found = Some(pid);
+                    break;
+                }
+            }
+            found.expect("free pid slot")
+        };
+
+        let proc_arc = Process::try_new_pcb(
+            root_pid,
+            1,
+            ProcessNameSnapshot::from_parts("sysctl-root", ""),
+            120,
+        )
+        .expect("root pcb");
+        {
+            let p = proc_arc.lock();
+            p.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 0;
+                c.euid = 0;
+                c.cap_effective = 1u64 << kernel_core::process::CAP_SYS_ADMIN;
+                c.cap_permitted = 1u64 << kernel_core::process::CAP_SYS_ADMIN;
+            });
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= root_pid {
+                let missing = root_pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= root_pid {
+                    table.push_reserved(None).expect("push slot");
+                }
+            }
+            table[root_pid] = Some(proc_arc.clone());
+        }
+
+        let prev_pid = process::current_pid();
+        process::set_current_pid(None);
+
+        let fs = ProcFs::try_new().expect("procfs");
+        let root = fs.root_inode();
+        let sys_dir = fs.lookup(&root, "sys").expect("lookup /proc/sys");
+        let user_dir = fs.lookup(&sys_dir, "user").expect("lookup /proc/sys/user");
+
+        let mut names = alloc::vec::Vec::new();
+        let mut off = 0usize;
+        while let Some((next, entry)) = user_dir.readdir(off).expect("readdir /proc/sys/user") {
+            names.push(entry.name);
+            off = next;
+        }
+        assert_eq!(names.len(), 8);
+        assert!(names.iter().any(|n| n == "max_user_namespaces"));
+        assert!(names.iter().any(|n| n == "max_net_namespaces"));
+
+        let max_user = fs
+            .lookup(&user_dir, "max_user_namespaces")
+            .expect("lookup max_user_namespaces");
+        let orig = max_namespaces_per_user(NamespaceKind::User);
+
+        // Unprivileged / missing caller cannot write sysctl.
+        assert_eq!(max_user.write_at(0, b"128\n"), Err(FsError::PermDenied));
+
+        // Root in initial user namespace with CAP_SYS_ADMIN can read and tune the limit.
+        process::set_current_pid(Some(root_pid));
+
+        let mut buf = [0u8; 32];
+        let n = max_user.read_at(0, &mut buf).expect("read default");
+        let expected_default = alloc::format!("{}\n", orig);
+        assert_eq!(&buf[..n], expected_default.as_bytes());
+
+        assert_eq!(max_user.write_at(0, b"128\n"), Ok(4));
+        assert_eq!(max_namespaces_per_user(NamespaceKind::User), 128);
+        let n2 = max_user.read_at(0, &mut buf).expect("read updated");
+        assert_eq!(&buf[..n2], b"128\n");
+
+        // Reject out-of-range and non-numeric writes without changing value.
+        let too_large = alloc::format!("{}\n", MAX_SYSCTL_NS_PER_USER + 1);
+        assert_eq!(
+            max_user.write_at(0, too_large.as_bytes()),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(
+            max_user.write_at(0, b"not-a-number\n"),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(max_namespaces_per_user(NamespaceKind::User), 128);
+
+        // Restore original limit, current_pid, and PROCESS_TABLE slot.
+        let _ = set_max_namespaces_per_user(NamespaceKind::User, orig);
+        process::set_current_pid(prev_pid);
+        PROCESS_TABLE.lock()[root_pid] = None;
     }
 
     #[test]

@@ -283,12 +283,12 @@ pub use signal::{
     try_deliver_signal_on_irq_return, try_has_deliverable_irq_signal, ExceptionSignalOutcome,
     IrqSignalRedirect,
 };
-pub(crate) use socket::wait_queue_uninterruptible_since;
 pub use socket::{
     check_socket_timeouts, drain_socket_waiter_cleanup, register_cgroup_port_hooks,
     register_netns_device_hooks, register_socket_hooks, run_socket_waiter_deferred_free_self_test,
     KernelSocketWaitHooks,
 };
+pub(crate) use socket::{wait_queue_killable_since, wait_queue_uninterruptible_since};
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
 #[cfg(feature = "host_harness")]

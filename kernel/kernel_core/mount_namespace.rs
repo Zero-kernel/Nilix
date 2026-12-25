@@ -33,9 +33,10 @@ use spin::RwLock;
 use crate::process::{FileDescriptor, FileOps};
 
 #[path = "namespace_accounting.rs"]
-pub(crate) mod namespace_accounting;
+pub mod namespace_accounting;
 use namespace_accounting::{
-    NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError, NamespaceCreateStage,
+    NamespaceChargeSet, NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError,
+    NamespaceCreateStage, NamespaceKind,
 };
 
 // ============================================================================
@@ -193,10 +194,28 @@ impl MountNamespace {
         parent: Arc<MountNamespace>,
         owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
     ) -> Result<Arc<Self>, MountNsError> {
+        let creator_host_uid = namespace_accounting::current_effective_host_uid();
+        Self::new_child_with_owner_and_creator(parent, owner_user_ns, creator_host_uid)
+    }
+
+    /// Create a new child namespace owned by `owner_user_ns`, charging a
+    /// pre-snapshotted `creator_host_uid` and all non-root ancestor creators.
+    pub fn new_child_with_owner_and_creator(
+        parent: Arc<MountNamespace>,
+        owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+        creator_host_uid: u32,
+    ) -> Result<Arc<Self>, MountNsError> {
+        let charge_set = NamespaceChargeSet::from_user_ns(&owner_user_ns, creator_host_uid);
         Self::new_child_with_owner_and_context(
             parent,
             owner_user_ns,
-            &NamespaceCreateContext::new(&MNT_NS_COUNT, &NEXT_MNT_NS_ID, MAX_MNT_NS_COUNT),
+            &NamespaceCreateContext::with_quota(
+                &MNT_NS_COUNT,
+                &NEXT_MNT_NS_ID,
+                MAX_MNT_NS_COUNT,
+                NamespaceKind::Mount,
+                charge_set,
+            ),
         )
     }
 
@@ -219,7 +238,9 @@ impl MountNamespace {
 
         let (count_permit, id) = context.reserve_id().map_err(|error| match error {
             NamespaceCreateError::MaxCount => MountNsError::MaxCountExceeded,
-            NamespaceCreateError::IdOverflow => MountNsError::NoMemory,
+            NamespaceCreateError::IdOverflow | NamespaceCreateError::OutOfMemory => {
+                MountNsError::NoMemory
+            }
         })?;
 
         // clone the path through admitted storage and reserve
@@ -371,6 +392,16 @@ pub fn clone_namespace_with_owner(
     owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
 ) -> Result<Arc<MountNamespace>, MountNsError> {
     MountNamespace::new_child_with_owner(parent, owner_user_ns)
+}
+
+/// Create a new child namespace owned by `owner_user_ns` using a pre-snapshotted
+/// `creator_host_uid`.
+pub fn clone_namespace_with_owner_and_creator(
+    parent: Arc<MountNamespace>,
+    owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+    creator_host_uid: u32,
+) -> Result<Arc<MountNamespace>, MountNsError> {
+    MountNamespace::new_child_with_owner_and_creator(parent, owner_user_ns, creator_host_uid)
 }
 
 /// Print namespace information for debugging.
