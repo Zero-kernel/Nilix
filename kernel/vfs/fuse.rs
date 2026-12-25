@@ -1167,6 +1167,10 @@ impl FuseOpenDirInode {
         // bypass access control.
         let (uid, _, _) = current_caller_ids();
         fs.check_caller_access(uid)?;
+        if fs.channel.is_aborted() {
+            self.dir_cache.lock().reset();
+            return Err(FsError::Io);
+        }
 
         if offset == 0 {
             self.dir_cache.lock().reset();
@@ -1184,16 +1188,14 @@ impl FuseOpenDirInode {
         }
         if reply.is_empty() {
             let mut cache = self.dir_cache.lock();
-            cache.entries.clear();
-            cache.cursor = 0;
+            cache.reset();
             cache.eof_offset = (offset != 0).then_some(offset);
             return Ok(None);
         }
         let batch = parse_fuse_dirent_batch(offset, &reply)?;
         if batch.is_empty() {
             let mut cache = self.dir_cache.lock();
-            cache.entries.clear();
-            cache.cursor = 0;
+            cache.reset();
             cache.eof_offset = (offset != 0).then_some(offset);
             return Ok(None);
         }

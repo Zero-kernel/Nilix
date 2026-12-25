@@ -1034,8 +1034,7 @@ impl Inode for VirtioFsOpenDirInode {
             .fuse_readdir_batch(self.node.nodeid, self.fh, offset)?;
         if batch.is_empty() {
             let mut cache = self.dir_cache.lock();
-            cache.entries.clear();
-            cache.cursor = 0;
+            cache.reset();
             cache.eof_offset = (offset != 0).then_some(offset);
             return Ok(None);
         }
