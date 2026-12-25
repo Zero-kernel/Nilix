@@ -681,6 +681,17 @@ pub trait Inode: Send + Sync {
         None
     }
 
+    /// Optional single-pass O(N) discovery of direct child subdirectories (up to
+    /// `max_dirs`) for in-memory filesystems, avoiding repeated `readdir(offset)`
+    /// scans during BFS parent search on misses. Returns `None` to fall back.
+    fn collect_child_dirs(
+        &self,
+        _max_dirs: usize,
+        _out: &mut alloc::collections::VecDeque<alloc::sync::Arc<dyn Inode>>,
+    ) -> Option<Result<(), FsError>> {
+        None
+    }
+
     /// True if `readdir_dirent64_batch` is implemented for this inode so
     /// `vfs_readdir_callback` avoids zeroing a 4 KiB stack buffer on fallback FSs.
     fn supports_dirent64_batch(&self) -> bool {

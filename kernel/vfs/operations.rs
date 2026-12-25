@@ -973,16 +973,23 @@ impl Vfs {
             if visited > MAX_DIRS {
                 break;
             }
-            if let Some(Ok(Some(name))) = dir.find_child_name_by_ino(target_ino) {
-                if let Ok(resolved) = mount.fs.lookup(&dir, &name) {
-                    if resolved.fs_id() == target_fs_id && resolved.ino() == target_ino {
-                        let parent_rp = ResolvedPath {
-                            mount: Arc::clone(mount),
-                            inode: dir,
-                            epoch: locks.view().epoch,
-                        };
-                        return Ok(Some((parent_rp, name)));
+            if let Some(fast) = dir.find_child_name_by_ino(target_ino) {
+                if let Ok(Some(name)) = fast {
+                    if let Ok(resolved) = mount.fs.lookup(&dir, &name) {
+                        if resolved.fs_id() == target_fs_id && resolved.ino() == target_ino {
+                            let parent_rp = ResolvedPath {
+                                mount: Arc::clone(mount),
+                                inode: dir,
+                                epoch: locks.view().epoch,
+                            };
+                            return Ok(Some((parent_rp, name)));
+                        }
                     }
+                }
+                let room = MAX_DIRS.saturating_sub(visited + queue.len());
+                if let Some(res) = dir.collect_child_dirs(room, &mut queue) {
+                    res?;
+                    continue;
                 }
             }
             let mut offset = 0usize;

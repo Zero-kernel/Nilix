@@ -4635,6 +4635,36 @@ impl Inode for RamFsInode {
         )
     }
 
+    fn collect_child_dirs(
+        &self,
+        max_dirs: usize,
+        out: &mut alloc::collections::VecDeque<Arc<dyn Inode>>,
+    ) -> Option<Result<(), FsError>> {
+        let NodeKind::Dir { state, .. } = &self.kind else {
+            return Some(Ok(()));
+        };
+        if max_dirs == 0 {
+            return Some(Ok(()));
+        }
+        let guard = state.read();
+        let mut pushed = 0usize;
+        for (_, dir_entry) in guard.entries.as_slice() {
+            if pushed >= max_dirs {
+                break;
+            }
+            let child = dir_entry.child.target();
+            if matches!(child.kind, NodeKind::Dir { .. }) {
+                if out.try_reserve(1).is_err() {
+                    return Some(Err(FsError::NoMem));
+                }
+                // lint-fallible: PREALLOCATED(out.try_reserve(1) immediately above)
+                out.push_back(Arc::clone(child) as Arc<dyn Inode>);
+                pushed += 1;
+            }
+        }
+        Some(Ok(()))
+    }
+
     fn supports_dirent64_batch(&self) -> bool {
         matches!(self.kind, NodeKind::Dir { .. })
     }
