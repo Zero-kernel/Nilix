@@ -87,6 +87,9 @@ pub const MSG_MAX_SIZE: usize = 8192;
 pub const MSG_DEFAULT_QBYTES: usize = 16384;
 pub const MSG_HARD_QBYTES: usize = 16 * 1024 * 1024;
 pub const MQ_MAX_QUEUES: usize = 256;
+/// Hard ceiling for POSIX message queues per IPC namespace when the caller holds
+/// `CAP_SYS_RESOURCE` (matches Linux `HARD_QUEUESMAX = 1024`).
+pub const MQ_HARD_MAX_QUEUES: usize = 1024;
 pub const MQ_DEFAULT_MAXMSG: usize = 10;
 pub const MQ_DEFAULT_MSGSIZE: usize = 8192;
 pub const MQ_HARD_MAXMSG: usize = 65_536;
@@ -406,9 +409,131 @@ impl Drop for ShmSegment {
     }
 }
 
+/// Leaf-lock per-IPC-namespace object counter enforcing Linux per-namespace
+/// `shmmni` / `semmni` / `msgmni` / `queues_max` limits so one container cannot
+/// exhaust another namespace's IPC slots (#439 `ipc-7`).
+///
+/// Always acquired strictly while holding the corresponding registry `*_TABLE.write()`.
+struct NsCountMap {
+    counts: AdmittedMap<u64, usize>,
+}
+
+impl NsCountMap {
+    const fn new() -> Self {
+        Self {
+            counts: AdmittedMap::new(HeapClass::CoreProcess),
+        }
+    }
+
+    #[inline]
+    fn count(&self, ipc_ns_id: u64) -> usize {
+        self.counts.get(&ipc_ns_id).copied().unwrap_or(0)
+    }
+
+    fn try_charge(&mut self, ipc_ns_id: u64, limit: usize) -> Result<(), SyscallError> {
+        let cur = self.count(ipc_ns_id);
+        if cur >= limit {
+            return Err(SyscallError::ENOSPC);
+        }
+        if let Some(slot) = self.counts.get_mut(&ipc_ns_id) {
+            *slot = slot.checked_add(1).ok_or(SyscallError::ENOSPC)?;
+        } else {
+            self.counts
+                .try_insert(ipc_ns_id, 1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        Ok(())
+    }
+
+    fn uncharge(&mut self, ipc_ns_id: u64) {
+        if let Some(slot) = self.counts.get_mut(&ipc_ns_id) {
+            if *slot <= 1 {
+                self.counts.remove(&ipc_ns_id);
+            } else {
+                *slot -= 1;
+            }
+        }
+    }
+}
+
+/// Leaf-lock per-host-UID POSIX message queue byte ledger enforcing
+/// `RLIMIT_MSGQUEUE` across all live queues owned by a user (#439 `ipc-7`).
+///
+/// Always acquired strictly while holding `MQ_TABLE.write()`.
+struct MqUserBytesTable {
+    bytes: AdmittedMap<u32, u64>,
+}
+
+impl MqUserBytesTable {
+    const fn new() -> Self {
+        Self {
+            bytes: AdmittedMap::new(HeapClass::CoreProcess),
+        }
+    }
+
+    #[cfg(test)]
+    fn used_bytes(&self, host_uid: u32) -> u64 {
+        self.bytes.get(&host_uid).copied().unwrap_or(0)
+    }
+
+    fn try_charge(
+        &mut self,
+        host_uid: u32,
+        add_bytes: u64,
+        rlimit: u64,
+    ) -> Result<(), SyscallError> {
+        let cur = self.bytes.get(&host_uid).copied().unwrap_or(0);
+        let next = cur.checked_add(add_bytes).ok_or(SyscallError::EMFILE)?;
+        if next > rlimit {
+            return Err(SyscallError::EMFILE);
+        }
+        if let Some(slot) = self.bytes.get_mut(&host_uid) {
+            *slot = next;
+        } else {
+            self.bytes
+                .try_insert(host_uid, next)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        Ok(())
+    }
+
+    fn uncharge(&mut self, host_uid: u32, sub_bytes: u64) {
+        if sub_bytes == 0 {
+            return;
+        }
+        if let Some(slot) = self.bytes.get_mut(&host_uid) {
+            if *slot <= sub_bytes {
+                self.bytes.remove(&host_uid);
+            } else {
+                *slot -= sub_bytes;
+            }
+        }
+    }
+}
+
+/// Compute the Linux-aligned `RLIMIT_MSGQUEUE` byte charge for one POSIX MQ,
+/// including per-message payload overhead and per-priority bucket/node overhead
+/// (`min(maxmsg, MQ_PRIO_MAX) * sizeof(AdmittedDeque<SmallIpcPayload>)`).
+#[inline]
+fn mq_queue_charge_bytes(maxmsg: usize, msgsize: usize) -> Result<u64, SyscallError> {
+    let per_msg = (msgsize as u64)
+        .checked_add(core::mem::size_of::<SmallIpcPayload>() as u64)
+        .ok_or(SyscallError::ENOMEM)?;
+    let msg_bytes = (maxmsg as u64)
+        .checked_mul(per_msg)
+        .ok_or(SyscallError::ENOMEM)?;
+    let prio_nodes = (maxmsg.min(MQ_PRIO_MAX as usize) as u64)
+        .checked_mul(core::mem::size_of::<AdmittedDeque<SmallIpcPayload>>() as u64)
+        .ok_or(SyscallError::ENOMEM)?;
+    msg_bytes
+        .checked_add(prio_nodes)
+        .ok_or(SyscallError::ENOMEM)
+}
+
 static NEXT_SHM_ID: AtomicU64 = AtomicU64::new(1);
 static SHM_TABLE: RwLock<AdmittedMap<i32, Arc<ShmSegment>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static SHM_NS_COUNTS: Mutex<NsCountMap> = Mutex::new(NsCountMap::new());
 static SHM_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
@@ -528,21 +653,29 @@ pub fn shm_get(
             }
         }
     }
-    if table.len() >= SHM_MAX_SEGMENTS {
-        return Err(SyscallError::ENOSPC);
-    }
-    let id = alloc_sysv_id(&NEXT_SHM_ID, &table)?;
+    SHM_NS_COUNTS
+        .lock()
+        .try_charge(ipc_ns_id, SHM_MAX_SEGMENTS)?;
+    let id = match alloc_sysv_id(&NEXT_SHM_ID, &table) {
+        Ok(id) => id,
+        Err(err) => {
+            SHM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+            return Err(err);
+        }
+    };
     if let Some(inst) = Arc::get_mut(&mut seg) {
         inst.id = id;
         inst.inner.get_mut().perm.seq = id as u16;
     }
     if table.ensure_capacity_for(1).is_err() {
+        SHM_NS_COUNTS.lock().uncharge(ipc_ns_id);
         drop(keys);
         drop(table);
         drop(seg);
         return Err(SyscallError::ENOMEM);
     }
     if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
+        SHM_NS_COUNTS.lock().uncharge(ipc_ns_id);
         drop(keys);
         drop(table);
         drop(seg);
@@ -636,7 +769,11 @@ pub fn shm_on_detach(shmid: i32) {
                 inner.marked_rmid && inner.nattch == 0
             });
             if reap {
-                table.remove(&shmid)
+                let removed = table.remove(&shmid);
+                if let Some(ref seg) = removed {
+                    SHM_NS_COUNTS.lock().uncharge(seg.ipc_ns_id);
+                }
+                removed
             } else {
                 None
             }
@@ -734,7 +871,15 @@ pub fn shm_rmid(
         inner.perm.mode |= 0o1000; // SHM_DEST
         let reap_now = inner.nattch == 0;
         drop(inner);
-        let removed = if reap_now { table.remove(&shmid) } else { None };
+        let removed = if reap_now {
+            let rem = table.remove(&shmid);
+            if let Some(ref s) = rem {
+                SHM_NS_COUNTS.lock().uncharge(s.ipc_ns_id);
+            }
+            rem
+        } else {
+            None
+        };
         (seg, removed)
     };
     // Drop both Arc handles strictly AFTER releasing `SHM_KEYS.write()` and
@@ -813,6 +958,7 @@ static NEXT_SEM_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SEM_GEN: AtomicU64 = AtomicU64::new(1);
 static SEM_TABLE: RwLock<AdmittedMap<i32, Arc<SemArray>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static SEM_NS_COUNTS: Mutex<NsCountMap> = Mutex::new(NsCountMap::new());
 static SEM_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
@@ -1109,22 +1255,34 @@ pub fn sem_get(
 
     if key == IPC_PRIVATE {
         let mut table = SEM_TABLE.write();
-        if table.len() >= SEM_MAX_ARRAYS {
-            return Err(SyscallError::ENOSPC);
-        }
-        let id = alloc_sysv_id(&NEXT_SEM_ID, &table)?;
-        let generation = NEXT_SEM_GEN
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .map_err(|_| SyscallError::ENOSPC)?;
+        SEM_NS_COUNTS.lock().try_charge(ipc_ns_id, SEM_MAX_ARRAYS)?;
+        let id = match alloc_sysv_id(&NEXT_SEM_ID, &table) {
+            Ok(id) => id,
+            Err(err) => {
+                SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+                return Err(err);
+            }
+        };
+        let generation =
+            match NEXT_SEM_GEN
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            {
+                Ok(g) => g,
+                Err(_) => {
+                    SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+                    return Err(SyscallError::ENOSPC);
+                }
+            };
         if let Some(inst) = Arc::get_mut(&mut arr) {
             inst.id = id;
             let inner = inst.inner.get_mut();
             inner.generation = generation;
             inner.perm.seq = id as u16;
         }
-        table
-            .try_insert(id, arr)
-            .map_err(|_| SyscallError::ENOMEM)?;
+        if table.try_insert(id, arr).is_err() {
+            SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+            return Err(SyscallError::ENOMEM);
+        }
         return Ok(id);
     }
 
@@ -1155,27 +1313,38 @@ pub fn sem_get(
             }
         }
     }
-    if table.len() >= SEM_MAX_ARRAYS {
-        return Err(SyscallError::ENOSPC);
-    }
-    let id = alloc_sysv_id(&NEXT_SEM_ID, &table)?;
-    let generation = NEXT_SEM_GEN
+    SEM_NS_COUNTS.lock().try_charge(ipc_ns_id, SEM_MAX_ARRAYS)?;
+    let id = match alloc_sysv_id(&NEXT_SEM_ID, &table) {
+        Ok(id) => id,
+        Err(err) => {
+            SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+            return Err(err);
+        }
+    };
+    let generation = match NEXT_SEM_GEN
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-        .map_err(|_| SyscallError::ENOSPC)?;
+    {
+        Ok(g) => g,
+        Err(_) => {
+            SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+            return Err(SyscallError::ENOSPC);
+        }
+    };
     if let Some(inst) = Arc::get_mut(&mut arr) {
         inst.id = id;
         let inner = inst.inner.get_mut();
         inner.generation = generation;
         inner.perm.seq = id as u16;
     }
-    if key != IPC_PRIVATE {
-        keys.try_insert((ipc_ns_id, key), id)
-            .map_err(|_| SyscallError::ENOMEM)?;
+    if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
+        SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+        return Err(SyscallError::ENOMEM);
     }
     if table.try_insert(id, arr).is_err() {
         if key != IPC_PRIVATE {
             keys.remove(&(ipc_ns_id, key));
         }
+        SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
         return Err(SyscallError::ENOMEM);
     }
     Ok(id)
@@ -1802,6 +1971,7 @@ pub fn sem_ctl_rmid(
         let arr = table
             .remove_retaining_capacity(&semid)
             .ok_or(SyscallError::EINVAL)?;
+        SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
         (arr, arr_gen, cap_ok)
     };
     if Arc::strong_count(&arr) > 1 {
@@ -2144,6 +2314,7 @@ pub struct SysvMsgQueue {
 static NEXT_MSG_ID: AtomicU64 = AtomicU64::new(1);
 static MSG_TABLE: RwLock<AdmittedMap<i32, Arc<SysvMsgQueue>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static MSG_NS_COUNTS: Mutex<NsCountMap> = Mutex::new(NsCountMap::new());
 static MSG_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
@@ -2248,15 +2419,22 @@ pub fn msg_get(
 
     if key == IPC_PRIVATE {
         let mut table = MSG_TABLE.write();
-        if table.len() >= MSG_MAX_QUEUES {
-            return Err(SyscallError::ENOSPC);
-        }
-        let id = alloc_sysv_id(&NEXT_MSG_ID, &table)?;
+        MSG_NS_COUNTS.lock().try_charge(ipc_ns_id, MSG_MAX_QUEUES)?;
+        let id = match alloc_sysv_id(&NEXT_MSG_ID, &table) {
+            Ok(id) => id,
+            Err(err) => {
+                MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
+                return Err(err);
+            }
+        };
         if let Some(inst) = Arc::get_mut(&mut q) {
             inst.id = id;
             inst.inner.get_mut().perm.seq = id as u16;
         }
-        table.try_insert(id, q).map_err(|_| SyscallError::ENOMEM)?;
+        if table.try_insert(id, q).is_err() {
+            MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
+            return Err(SyscallError::ENOMEM);
+        }
         return Ok(id);
     }
 
@@ -2284,22 +2462,27 @@ pub fn msg_get(
             }
         }
     }
-    if table.len() >= MSG_MAX_QUEUES {
-        return Err(SyscallError::ENOSPC);
-    }
-    let id = alloc_sysv_id(&NEXT_MSG_ID, &table)?;
+    MSG_NS_COUNTS.lock().try_charge(ipc_ns_id, MSG_MAX_QUEUES)?;
+    let id = match alloc_sysv_id(&NEXT_MSG_ID, &table) {
+        Ok(id) => id,
+        Err(err) => {
+            MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
+            return Err(err);
+        }
+    };
     if let Some(inst) = Arc::get_mut(&mut q) {
         inst.id = id;
         inst.inner.get_mut().perm.seq = id as u16;
     }
-    if key != IPC_PRIVATE {
-        keys.try_insert((ipc_ns_id, key), id)
-            .map_err(|_| SyscallError::ENOMEM)?;
+    if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
+        MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
+        return Err(SyscallError::ENOMEM);
     }
     if table.try_insert(id, q).is_err() {
         if key != IPC_PRIVATE {
             keys.remove(&(ipc_ns_id, key));
         }
+        MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
         return Err(SyscallError::ENOMEM);
     }
     Ok(id)
@@ -2893,6 +3076,7 @@ pub fn msg_ctl_rmid(
         let q = table
             .remove_retaining_capacity(&msqid)
             .ok_or(SyscallError::EINVAL)?;
+        MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
         (q, empty_ok)
     };
     if Arc::strong_count(&q) > 1 {
@@ -2963,9 +3147,86 @@ impl Ord for MqNameKey {
     }
 }
 
-struct PosixMqMsg {
-    prio: u32,
-    data: SmallIpcPayload,
+/// Per-priority FIFO message storage for POSIX message queues (#439 `ipc-7`).
+///
+/// Maps each active priority `0..MQ_PRIO_MAX` to an `AdmittedDeque` FIFO list so
+/// sends and receives run in O(log P) where P is the number of distinct active
+/// priorities instead of O(N) `Vec` search + `rotate_right` / `remove(0)`.
+struct PosixMqQueue {
+    buckets: AdmittedMap<u32, AdmittedDeque<SmallIpcPayload>>,
+    len: usize,
+}
+
+impl PosixMqQueue {
+    fn new() -> Self {
+        Self {
+            buckets: AdmittedMap::new(HeapClass::CoreProcess),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.len = 0;
+    }
+
+    fn clear_retaining_capacity(&mut self) {
+        self.buckets.clear_retaining_capacity();
+        self.len = 0;
+    }
+
+    #[inline]
+    fn charge_owner_key(&self) -> usize {
+        self.buckets.charge_owner_key()
+    }
+
+    fn push(&mut self, prio: u32, data: SmallIpcPayload) -> Result<(), SyscallError> {
+        if let Some(deque) = self.buckets.get_mut(&prio) {
+            deque
+                .try_push_back(data)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        } else {
+            let mut deque = AdmittedDeque::new(HeapClass::CoreProcess);
+            deque
+                .try_push_back(data)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            self.buckets
+                .try_insert(prio, deque)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        self.len += 1;
+        Ok(())
+    }
+
+    fn peek_highest(&self) -> Option<(u32, &SmallIpcPayload)> {
+        let (&prio, deque) = self.buckets.iter().next_back()?;
+        let front = deque.front()?;
+        Some((prio, front))
+    }
+
+    fn pop_highest(&mut self) -> Option<(u32, SmallIpcPayload)> {
+        let prio = *self.buckets.keys().next_back()?;
+        let (payload, became_empty) = {
+            let deque = self.buckets.get_mut(&prio)?;
+            let payload = deque.pop_front_retaining_capacity()?;
+            (payload, deque.is_empty())
+        };
+        if became_empty {
+            self.buckets.remove(&prio);
+        }
+        self.len -= 1;
+        Some((prio, payload))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3035,7 +3296,9 @@ struct PosixMqInner {
     mode: u32,
     maxmsg: usize,
     msgsize: usize,
-    msgs: AdmittedVec<PosixMqMsg>,
+    charged_uid: u32,
+    charged_bytes: u64,
+    msgs: PosixMqQueue,
     notify: Option<MqNotifyReg>,
     waiting_receivers: usize,
     unlinked: bool,
@@ -3073,6 +3336,26 @@ static NEXT_MQ_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_MQ_NOTIFICATIONS: AtomicUsize = AtomicUsize::new(0);
 static MQ_TABLE: RwLock<AdmittedMap<u64, Arc<PosixMq>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static MQ_NS_COUNTS: Mutex<NsCountMap> = Mutex::new(NsCountMap::new());
+static MQ_USER_BYTES: Mutex<MqUserBytesTable> = Mutex::new(MqUserBytesTable::new());
+
+/// Remove an unlinked, handle-less `PosixMq` from `MQ_TABLE` and atomically
+/// uncharge its per-namespace queue slot and per-user `RLIMIT_MSGQUEUE` bytes.
+fn reap_mq_entry_locked(
+    table: &mut AdmittedMap<u64, Arc<PosixMq>>,
+    id: u64,
+) -> Option<Arc<PosixMq>> {
+    let mq = table.remove_retaining_capacity(&id)?;
+    let (ns_id, charged_uid, charged_bytes) = {
+        let mut inner = mq.inner.lock();
+        let bytes = inner.charged_bytes;
+        inner.charged_bytes = 0;
+        (inner.ipc_ns_id, inner.charged_uid, bytes)
+    };
+    MQ_NS_COUNTS.lock().uncharge(ns_id);
+    MQ_USER_BYTES.lock().uncharge(charged_uid, charged_bytes);
+    Some(mq)
+}
 
 /// Disarm any POSIX `mq_notify` registrations owned by `(tgid, group_id)`.
 ///
@@ -3221,6 +3504,37 @@ pub fn mq_open_arc(
     egid: u32,
     has_cap_dac_override: bool,
 ) -> Result<(u64, Arc<PosixMq>), SyscallError> {
+    mq_open_arc_with_limits(
+        ipc_ns_id,
+        name,
+        oflag,
+        mode,
+        umask,
+        attr,
+        euid,
+        euid,
+        egid,
+        has_cap_dac_override,
+        euid == 0,
+        crate::process::DEFAULT_RLIMIT_MSGQUEUE_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mq_open_arc_with_limits(
+    ipc_ns_id: u64,
+    name: &str,
+    oflag: u32,
+    mode: u32,
+    umask: u32,
+    attr: Option<MqAttr>,
+    ruid: u32,
+    euid: u32,
+    egid: u32,
+    has_cap_dac_override: bool,
+    has_cap_sys_resource: bool,
+    rlimit_msgqueue: u64,
+) -> Result<(u64, Arc<PosixMq>), SyscallError> {
     let clean = validate_mq_name(name)?;
     let accmode = oflag & O_ACCMODE_MQ;
     if accmode > O_RDWR_MQ {
@@ -3262,10 +3576,20 @@ pub fn mq_open_arc(
     }
 
     let (maxmsg, msgsize) = if let Some(a) = attr {
+        let max_allowed_msg = if has_cap_sys_resource {
+            MQ_HARD_MAXMSG
+        } else {
+            MQ_DEFAULT_MAXMSG
+        };
+        let max_allowed_size = if has_cap_sys_resource {
+            MQ_HARD_MSGSIZE
+        } else {
+            MQ_DEFAULT_MSGSIZE
+        };
         if a.mq_maxmsg <= 0
             || a.mq_msgsize <= 0
-            || (a.mq_maxmsg as usize) > MQ_HARD_MAXMSG
-            || (a.mq_msgsize as usize) > MQ_HARD_MSGSIZE
+            || (a.mq_maxmsg as usize) > max_allowed_msg
+            || (a.mq_msgsize as usize) > max_allowed_size
         {
             return Err(SyscallError::EINVAL);
         }
@@ -3273,6 +3597,7 @@ pub fn mq_open_arc(
     } else {
         (MQ_DEFAULT_MAXMSG, MQ_DEFAULT_MSGSIZE)
     };
+    let charge_bytes = mq_queue_charge_bytes(maxmsg, msgsize)?;
 
     let id = next_u64_id(&NEXT_MQ_ID)?;
     let effective_mode = (mode & !umask) & 0o777;
@@ -3288,7 +3613,9 @@ pub fn mq_open_arc(
             inner.mode = effective_mode;
             inner.maxmsg = maxmsg;
             inner.msgsize = msgsize;
-            inner.msgs.clear_retaining_capacity();
+            inner.charged_uid = ruid;
+            inner.charged_bytes = charge_bytes;
+            inner.msgs.clear();
             inner.notify = None;
             inner.waiting_receivers = 0;
             inner.unlinked = false;
@@ -3312,7 +3639,9 @@ pub fn mq_open_arc(
                     mode: effective_mode,
                     maxmsg,
                     msgsize,
-                    msgs: AdmittedVec::new(HeapClass::CoreProcess),
+                    charged_uid: ruid,
+                    charged_bytes: charge_bytes,
+                    msgs: PosixMqQueue::new(),
                     notify: None,
                     waiting_receivers: 0,
                     unlinked: false,
@@ -3340,7 +3669,9 @@ pub fn mq_open_arc(
                 mode: effective_mode,
                 maxmsg,
                 msgsize,
-                msgs: AdmittedVec::new(HeapClass::CoreProcess),
+                charged_uid: ruid,
+                charged_bytes: charge_bytes,
+                msgs: PosixMqQueue::new(),
                 notify: None,
                 waiting_receivers: 0,
                 unlinked: false,
@@ -3369,20 +3700,37 @@ pub fn mq_open_arc(
         recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
         return res;
     }
-    if table.len() >= MQ_MAX_QUEUES {
+    let queue_cap = if has_cap_sys_resource {
+        MQ_HARD_MAX_QUEUES
+    } else {
+        MQ_MAX_QUEUES
+    };
+    if let Err(err) = MQ_NS_COUNTS.lock().try_charge(ipc_ns_id, queue_cap) {
         drop(names);
         drop(table);
         recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
-        return Err(SyscallError::ENOSPC);
+        return Err(err);
+    }
+    if let Err(err) = MQ_USER_BYTES
+        .lock()
+        .try_charge(ruid, charge_bytes, rlimit_msgqueue)
+    {
+        MQ_NS_COUNTS.lock().uncharge(ipc_ns_id);
+        drop(names);
+        drop(table);
+        recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
+        return Err(err);
     }
     let ret_mq = Arc::clone(&mq);
     if table.try_insert(id, mq).is_err() {
+        MQ_USER_BYTES.lock().uncharge(ruid, charge_bytes);
+        MQ_NS_COUNTS.lock().uncharge(ipc_ns_id);
         drop(names);
         drop(table);
         return Err(SyscallError::ENOMEM);
     }
     if names.try_insert(lookup_key, id).is_err() {
-        let removed = table.remove_retaining_capacity(&id);
+        let removed = reap_mq_entry_locked(&mut table, id);
         drop(names);
         drop(table);
         drop(ret_mq);
@@ -3431,7 +3779,7 @@ pub fn mq_unlink(
             let reap_now = mq.open_handles.load(Ordering::Acquire) == 0;
             drop(inner);
             if reap_now {
-                reaped_mq = table.remove_retaining_capacity(&id);
+                reaped_mq = reap_mq_entry_locked(&mut table, id);
                 if crate::epoll::has_active_watches() {
                     detach_id = Some(id);
                 }
@@ -3484,7 +3832,7 @@ pub fn mq_release_handle_arc(id: u64, mq_opt: Option<Arc<PosixMq>>) {
                 mq.open_handles.load(Ordering::Acquire) == 0 && mq.inner.lock().unlinked
             });
             if can_reap {
-                reaped = table.remove_retaining_capacity(&id);
+                reaped = reap_mq_entry_locked(&mut table, id);
                 detach = crate::epoll::has_active_watches();
             }
         }
@@ -3563,21 +3911,8 @@ impl PosixMq {
             Ok(d) => d,
             Err(e) => return Some(Err(e)),
         };
-        let insert_pos = if inner.msgs.is_empty() {
-            0
-        } else {
-            inner
-                .msgs
-                .as_slice()
-                .iter()
-                .position(|m| m.prio < prio)
-                .unwrap_or(inner.msgs.len())
-        };
-        if inner.msgs.try_push(PosixMqMsg { prio, data }).is_err() {
-            return Some(Err(SyscallError::ENOMEM));
-        }
-        if insert_pos + 1 < inner.msgs.len() {
-            inner.msgs.as_mut_slice()[insert_pos..].rotate_right(1);
+        if let Err(err) = inner.msgs.push(prio, data) {
+            return Some(Err(err));
         }
         drop(inner);
         // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
@@ -3597,31 +3932,25 @@ impl PosixMq {
         if buf_len < inner.msgsize {
             return Some(Err(SyscallError::EMSGSIZE));
         }
-        if inner.msgs.is_empty() {
+        let Some((prio, msg_data)) = inner.msgs.peek_highest() else {
             return if nonblock {
                 Some(Err(SyscallError::EAGAIN))
             } else {
                 None
             };
-        }
-        let msg_ref = &inner.msgs.as_slice()[0];
-        let n = msg_ref.data.len();
+        };
+        let n = msg_data.len();
         if n > dst.len() || !Self::can_commit_inline(&self.tx_wait) {
             return None;
         }
-        let prio = msg_ref.prio;
         if n > 0 {
-            let src = msg_ref.data.as_slice();
+            let src = msg_data.as_slice();
             // SAFETY: `n <= dst.len()` and `n <= src.len()`.
             unsafe {
                 core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), n);
             }
         }
-        if inner.msgs.len() == 1 {
-            inner.msgs.clear_retaining_capacity();
-        } else {
-            let _ = inner.msgs.remove_retaining_capacity(0);
-        }
+        let _ = inner.msgs.pop_highest();
         drop(inner);
         // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
         self.rx_seq.fetch_add(1, Ordering::Release);
@@ -3657,17 +3986,8 @@ impl PosixMq {
                 Err(e) => return Some(Err(e)),
             };
             let was_empty = inner.msgs.is_empty();
-            let insert_pos = inner
-                .msgs
-                .as_slice()
-                .iter()
-                .position(|m| m.prio < prio)
-                .unwrap_or(inner.msgs.len());
-            if inner.msgs.try_push(PosixMqMsg { prio, data }).is_err() {
-                return Some(Err(SyscallError::ENOMEM));
-            }
-            if insert_pos + 1 < inner.msgs.len() {
-                inner.msgs.as_mut_slice()[insert_pos..].rotate_right(1);
+            if let Err(err) = inner.msgs.push(prio, data) {
+                return Some(Err(err));
             }
             if was_empty && inner.waiting_receivers == 0 {
                 if let Some(reg) = inner.notify.take() {
@@ -3705,7 +4025,7 @@ impl PosixMq {
             return Err(SyscallError::EINVAL);
         }
         let data = SmallIpcPayload::try_from_slice(payload)?;
-        let mut pending = Some(PosixMqMsg { prio, data });
+        let mut pending = Some(data);
 
         loop {
             let wait_epoch = self.tx_wait.wake_epoch();
@@ -3717,18 +4037,8 @@ impl PosixMq {
                 }
                 if inner.msgs.len() < inner.maxmsg {
                     let was_empty = inner.msgs.is_empty();
-                    let msg = pending.take().ok_or(SyscallError::EINVAL)?;
-                    // Insert in descending priority order (FIFO within equal priority).
-                    let insert_pos = inner
-                        .msgs
-                        .as_slice()
-                        .iter()
-                        .position(|m| m.prio < msg.prio)
-                        .unwrap_or(inner.msgs.len());
-                    inner.msgs.try_push(msg).map_err(|_| SyscallError::ENOMEM)?;
-                    if insert_pos + 1 < inner.msgs.len() {
-                        inner.msgs.as_mut_slice()[insert_pos..].rotate_right(1);
-                    }
+                    let data = pending.take().ok_or(SyscallError::EINVAL)?;
+                    inner.msgs.push(prio, data)?;
                     if was_empty && inner.waiting_receivers == 0 {
                         if let Some(reg) = inner.notify.take() {
                             let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(
@@ -3788,7 +4098,7 @@ impl PosixMq {
         if buf_len < inner.msgsize {
             return Some(Err(SyscallError::EMSGSIZE));
         }
-        if let Some(msg) = inner.msgs.remove_retaining_capacity(0) {
+        if let Some((prio, data)) = inner.msgs.pop_highest() {
             drop(inner);
             // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
             self.rx_seq.fetch_add(1, Ordering::Release);
@@ -3796,7 +4106,7 @@ impl PosixMq {
             if wait_key::has_active_waiters() {
                 wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
             }
-            return Some(Ok((msg.prio, msg.data)));
+            return Some(Ok((prio, data)));
         }
         if nonblock {
             Some(Err(SyscallError::EAGAIN))
@@ -3818,7 +4128,7 @@ impl PosixMq {
                 if buf_len < inner.msgsize {
                     return Err(SyscallError::EMSGSIZE);
                 }
-                if let Some(msg) = inner.msgs.remove_retaining_capacity(0) {
+                if let Some((prio, data)) = inner.msgs.pop_highest() {
                     drop(inner);
                     // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
                     self.rx_seq.fetch_add(1, Ordering::Release);
@@ -3826,7 +4136,7 @@ impl PosixMq {
                     if wait_key::has_active_waiters() {
                         wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
                     }
-                    return Ok((msg.prio, msg.data));
+                    return Ok((prio, data));
                 }
                 if nonblock {
                     return Err(SyscallError::EAGAIN);
@@ -4063,7 +4373,7 @@ fn unlink_namespace_mqs(ns: u64) -> bool {
                 let reap = mq.open_handles.load(Ordering::Acquire) == 0;
                 drop(inner);
                 if reap {
-                    retired[count] = table.remove(&id);
+                    retired[count] = reap_mq_entry_locked(&mut table, id);
                 }
             }
             count += 1;
@@ -4637,4 +4947,177 @@ mod tests {
         region.with_slot_mut(2, |slot| *slot = None);
         assert_eq!(region.resident_pages(), 0);
     }
+
+    /// Regression test for #439 (`ipc-7`): SysV and POSIX MQ object limits are
+    /// scoped per IPC namespace, `mq_open` enforces `CAP_SYS_RESOURCE` above
+    /// default limits and per-user `RLIMIT_MSGQUEUE`, and `PosixMqQueue`
+    /// delivers highest-priority FIFO messages in O(log P).
+    #[test]
+    fn ipc_7_per_ns_limits_rlimit_msgqueue_cap_sys_resource_and_prio_fifo() {
+        // 1) Per-namespace counter isolation: filling ns_a does not block ns_b.
+        let mut ns_counts = NsCountMap::new();
+        for _ in 0..MQ_MAX_QUEUES {
+            ns_counts
+                .try_charge(101, MQ_MAX_QUEUES)
+                .expect("charge ns_a");
+        }
+        assert_eq!(
+            ns_counts.try_charge(101, MQ_MAX_QUEUES),
+            Err(SyscallError::ENOSPC)
+        );
+        ns_counts
+            .try_charge(102, MQ_MAX_QUEUES)
+            .expect("sibling namespace must remain unaffected");
+        assert_eq!(ns_counts.count(101), MQ_MAX_QUEUES);
+        assert_eq!(ns_counts.count(102), 1);
+
+        // Same isolation for SHM_MAX_SEGMENTS without allocating 4096 live segments.
+        let mut shm_counts = NsCountMap::new();
+        for _ in 0..SHM_MAX_SEGMENTS {
+            shm_counts
+                .try_charge(201, SHM_MAX_SEGMENTS)
+                .expect("charge shm ns_a");
+        }
+        assert_eq!(
+            shm_counts.try_charge(201, SHM_MAX_SEGMENTS),
+            Err(SyscallError::ENOSPC)
+        );
+        shm_counts
+            .try_charge(202, SHM_MAX_SEGMENTS)
+            .expect("sibling shm namespace must succeed");
+
+        // 2) Live mq_open: unprivileged caller cannot exceed MQ_DEFAULT_MAXMSG
+        //    or MQ_DEFAULT_MSGSIZE without CAP_SYS_RESOURCE, and RLIMIT_MSGQUEUE
+        //    blocks over-budget creation with EMFILE and uncharges on unlink/close.
+        let ns_a = 0x7101u64;
+        let ns_b = 0x7102u64;
+        let uid = 61_007u32;
+        let oversized_attr = MqAttr {
+            mq_flags: 0,
+            mq_maxmsg: (MQ_DEFAULT_MAXMSG + 1) as i64,
+            mq_msgsize: 64,
+            mq_curmsgs: 0,
+            _pad: [0; 4],
+        };
+        assert_eq!(
+            mq_open_arc_with_limits(
+                ns_a,
+                "ipc7_unpriv_oversized",
+                O_CREAT_MQ | O_EXCL_MQ | O_RDWR_MQ,
+                0o600,
+                0,
+                Some(oversized_attr),
+                uid,
+                uid,
+                uid,
+                false,
+                false,
+                crate::process::DEFAULT_RLIMIT_MSGQUEUE_BYTES,
+            )
+            .err(),
+            Some(SyscallError::EINVAL)
+        );
+
+        let small_attr = MqAttr {
+            mq_flags: 0,
+            mq_maxmsg: 4,
+            mq_msgsize: 64,
+            mq_curmsgs: 0,
+            _pad: [0; 4],
+        };
+        let single_charge = mq_queue_charge_bytes(4, 64).expect("charge bytes");
+        // Budget fits exactly one queue; second must fail with EMFILE.
+        let (id1, mq1) = mq_open_arc_with_limits(
+            ns_a,
+            "ipc7_rlim_1",
+            O_CREAT_MQ | O_EXCL_MQ | O_RDWR_MQ,
+            0o600,
+            0,
+            Some(small_attr),
+            uid,
+            uid,
+            uid,
+            false,
+            false,
+            single_charge,
+        )
+        .expect("first mq within RLIMIT_MSGQUEUE");
+        assert_eq!(MQ_USER_BYTES.lock().used_bytes(uid), single_charge);
+        assert_eq!(MQ_NS_COUNTS.lock().count(ns_a), 1);
+        assert_eq!(
+            mq_open_arc_with_limits(
+                ns_b,
+                "ipc7_rlim_2",
+                O_CREAT_MQ | O_EXCL_MQ | O_RDWR_MQ,
+                0o600,
+                0,
+                Some(small_attr),
+                uid,
+                uid,
+                uid,
+                false,
+                false,
+                single_charge,
+            )
+            .err(),
+            Some(SyscallError::EMFILE)
+        );
+
+        // Privileged CAP_SYS_RESOURCE succeeds with maxmsg > MQ_DEFAULT_MAXMSG.
+        let priv_attr = MqAttr {
+            mq_flags: 0,
+            mq_maxmsg: 16,
+            mq_msgsize: 64,
+            mq_curmsgs: 0,
+            _pad: [0; 4],
+        };
+        let (id_priv, mq_priv) = mq_open_arc_with_limits(
+            ns_b,
+            "ipc7_priv_queue",
+            O_CREAT_MQ | O_EXCL_MQ | O_RDWR_MQ,
+            0o600,
+            0,
+            Some(priv_attr),
+            uid + 1,
+            uid + 1,
+            uid + 1,
+            false,
+            true,
+            crate::process::DEFAULT_RLIMIT_MSGQUEUE_BYTES,
+        )
+        .expect("CAP_SYS_RESOURCE allows > MQ_DEFAULT_MAXMSG");
+
+        // 3) Per-priority FIFO ordering across mixed priorities on PosixMqQueue.
+        mq_priv.timedsend(b"p1_a", 1, true, None).unwrap();
+        mq_priv.timedsend(b"p5_a", 5, true, None).unwrap();
+        mq_priv.timedsend(b"p5_b", 5, true, None).unwrap();
+        mq_priv.timedsend(b"p9_a", 9, true, None).unwrap();
+        mq_priv.timedsend(b"p1_b", 1, true, None).unwrap();
+        let expected: &[(u32, &[u8])] = &[
+            (9, b"p9_a"),
+            (5, b"p5_a"),
+            (5, b"p5_b"),
+            (1, b"p1_a"),
+            (1, b"p1_b"),
+        ];
+        for &(exp_prio, exp_bytes) in expected {
+            let (prio, data) = mq_priv.timedreceive(64, true, None).unwrap();
+            assert_eq!((prio, data.as_slice()), (exp_prio, exp_bytes));
+        }
+        assert!(mq_priv.inner.lock().msgs.is_empty());
+
+        // Cleanup uncharges both MQ_NS_COUNTS and MQ_USER_BYTES to 0.
+        mq_unlink(ns_a, "ipc7_rlim_1", uid, false).unwrap();
+        mq_release_handle_arc(id1, Some(mq1));
+        mq_unlink(ns_b, "ipc7_priv_queue", uid + 1, false).unwrap();
+        mq_release_handle_arc(id_priv, Some(mq_priv));
+        assert_eq!(MQ_USER_BYTES.lock().used_bytes(uid), 0);
+        assert_eq!(MQ_USER_BYTES.lock().used_bytes(uid + 1), 0);
+        assert_eq!(MQ_NS_COUNTS.lock().count(ns_a), 0);
+        assert_eq!(MQ_NS_COUNTS.lock().count(ns_b), 0);
+    }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/ipc_mq_rlimit_uid.rs"]
+mod mq_rlimit_uid_regression_tests;
