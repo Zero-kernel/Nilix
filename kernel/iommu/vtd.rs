@@ -2248,11 +2248,35 @@ impl VtdUnit {
     /// - Validates domain page table root is within direct map
     /// - Uses proper memory ordering for context entry publication
     pub fn attach_device(&self, device: &PciDeviceId, domain: &Arc<Domain>) -> IommuResult<()> {
+        self.attach_device_internal(device, domain, false)
+    }
+
+    /// Install a device context entry strictly BEFORE `enable_translation()`
+    /// turns on `GCMD.TE` (used to map firmware RMRR devices before DMA
+    /// remapping goes live). `enable_translation()` performs the global
+    /// context-cache and IOTLB invalidations immediately before setting TE.
+    pub(crate) fn attach_device_pre_translation(
+        &self,
+        device: &PciDeviceId,
+        domain: &Arc<Domain>,
+    ) -> IommuResult<()> {
+        self.attach_device_internal(device, domain, true)
+    }
+
+    fn attach_device_internal(
+        &self,
+        device: &PciDeviceId,
+        domain: &Arc<Domain>,
+        pre_translation: bool,
+    ) -> IommuResult<()> {
         let source_id = device.source_id();
 
-        // Fail-closed: require root table, translation, and cache state to be
-        // healthy before admitting new hardware ownership.
-        if self.root_table_phys.load(Ordering::Acquire) == 0 || !self.translation_enabled() {
+        // Fail-closed: require cache health and the expected translation phase.
+        if pre_translation {
+            if self.translation_enabled() {
+                return Err(IommuError::HardwareInitFailed);
+            }
+        } else if self.root_table_phys.load(Ordering::Acquire) == 0 || !self.translation_enabled() {
             return Err(IommuError::NotInitialized);
         }
         if !self.cache_healthy() {
@@ -2261,7 +2285,16 @@ impl VtdUnit {
 
         // Serialize context publication with detach and translation lifecycle.
         let _table_guard = self.table_lock.lock();
-        if !self.translation_enabled() || !self.cache_healthy() {
+        if !self.cache_healthy() {
+            return Err(IommuError::HardwareInitFailed);
+        }
+        if pre_translation {
+            if self.translation_enabled() {
+                return Err(IommuError::HardwareInitFailed);
+            }
+            self.init_root_table()
+                .map_err(|_| IommuError::HardwareInitFailed)?;
+        } else if !self.translation_enabled() {
             return Err(IommuError::HardwareInitFailed);
         }
 
@@ -2442,7 +2475,11 @@ impl VtdUnit {
                     AttachmentRecord {
                         domain_id: domain.id(),
                         domain: Some(Arc::clone(domain)),
-                        state: AttachmentState::Preparing,
+                        state: if pre_translation {
+                            AttachmentState::Live
+                        } else {
+                            AttachmentState::Preparing
+                        },
                     },
                 )
                 .is_err()
@@ -2465,6 +2502,13 @@ impl VtdUnit {
             size_of::<ContextEntry>(),
         );
 
+        if pre_translation {
+            // Translation is still disabled (`GCMD.TE == 0`) and `Live` ownership
+            // was recorded before publishing the context entry; `enable_translation()`
+            // issues global context-cache and IOTLB invalidations before enabling TE.
+            return Ok(());
+        }
+
         // Run both invalidations even if the first one fails. They use distinct
         // hardware command registers; attempting the second can still reduce
         // exposure, while any missing acknowledgement poisons the attachment.
@@ -2479,6 +2523,63 @@ impl VtdUnit {
         self.set_attachment_state(source_id, domain.id(), completion)?;
 
         Ok(())
+    }
+
+    /// Clear a device context entry strictly BEFORE `enable_translation()` turns
+    /// on `GCMD.TE` (used to roll back a partially configured firmware RMRR
+    /// device before DMA remapping goes live). `enable_translation()` performs
+    /// global context-cache and IOTLB invalidations immediately before setting TE.
+    pub(crate) fn detach_device_pre_translation(
+        &self,
+        device: &PciDeviceId,
+        domain_id: DomainId,
+    ) -> IommuResult<()> {
+        let source_id = device.source_id();
+        let _table_guard = self.table_lock.lock();
+        if self.translation_enabled() {
+            return Err(IommuError::HardwareInitFailed);
+        }
+
+        let root_phys = self.root_table_phys.load(Ordering::Acquire);
+        if root_phys == 0 || root_phys >= max_direct_map_phys() {
+            return Err(IommuError::HardwareInitFailed);
+        }
+        let root_virt = phys_to_virt(PhysAddr::new(root_phys));
+        let root_table = unsafe { &mut *root_virt.as_mut_ptr::<RootTable>() };
+        let root_entry = &root_table.entries[device.bus as usize];
+        if root_entry.is_present() {
+            let ctx_phys = root_entry.context_table_addr();
+            if !valid_context_table_phys(ctx_phys) {
+                return Err(IommuError::HardwareInitFailed);
+            }
+            let ctx_virt = phys_to_virt(PhysAddr::new(ctx_phys));
+            let context_table = unsafe { &mut *ctx_virt.as_mut_ptr::<ContextTable>() };
+            let ctx_index = ((device.device as usize) << 3) | (device.function as usize);
+            let entry = &mut context_table.entries[ctx_index];
+            if entry.is_present() {
+                if entry.domain_id() != domain_id {
+                    return Err(IommuError::HardwareInitFailed);
+                }
+                unsafe {
+                    write_volatile(&mut entry.lo, ContextEntry::empty().lo);
+                    core::sync::atomic::fence(Ordering::Release);
+                    write_volatile(&mut entry.hi, 0);
+                }
+                self.flush_cache_if_needed(
+                    entry as *const ContextEntry as *const u8,
+                    size_of::<ContextEntry>(),
+                );
+            }
+        }
+
+        let mut devices = self.attached_devices.lock();
+        match devices.records.get(&source_id) {
+            Some(record) if record.domain_id == domain_id => {
+                let _ = devices.records.remove(&source_id);
+                Ok(())
+            }
+            _ => Err(IommuError::DeviceNotAttached),
+        }
     }
 
     /// Detach a device from a domain.

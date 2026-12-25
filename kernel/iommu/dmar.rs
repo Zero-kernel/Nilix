@@ -490,6 +490,21 @@ impl RmrrEntry {
             .checked_sub(self.base_address)
             .and_then(|span| span.checked_add(1))
     }
+
+    /// Get PCI device scopes covered by this RMRR entry.
+    pub fn device_scopes(&self) -> &[DeviceScope] {
+        &self.device_scopes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(segment: u16, base_address: u64, limit_address: u64) -> Self {
+        Self {
+            segment,
+            base_address,
+            limit_address,
+            device_scopes: AdmittedVec::new(HeapClass::Device),
+        }
+    }
 }
 
 impl DeviceScope {
@@ -927,7 +942,7 @@ fn find_dmar_table(rsdp_phys: u64) -> Result<ValidatedDmarWindow, DmarError> {
 ///
 /// The caller must ensure that `[table_ptr, table_ptr + validated_len)` is a
 /// readable extent whose size was independently validated by the ACPI walker.
-unsafe fn parse_dmar_at(
+pub(crate) unsafe fn parse_dmar_at(
     table_ptr: *const u8,
     validated_len: usize,
 ) -> Result<DmarTable, DmarError> {
