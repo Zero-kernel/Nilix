@@ -11836,11 +11836,12 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
         if !st.enabled.load(Ordering::Acquire) {
             continue;
         }
+        let hw_raw = st.hw_pmu_state.load(Ordering::Acquire);
         if matches!(
             st.ev_type,
             PERF_TYPE_TRACEPOINT | PERF_TYPE_KPROBE | PERF_TYPE_UPROBE
-        ) || decode_hw_pmu_state(st.hw_pmu_state.load(Ordering::Acquire))
-            .is_some_and(|(armed_cpu, _)| armed_cpu == cpu)
+        ) || hw_raw == HW_PMU_STATE_TRANSITIONING
+            || decode_hw_pmu_state(hw_raw).is_some_and(|(armed_cpu, _)| armed_cpu == cpu)
         {
             continue;
         }
@@ -12120,6 +12121,9 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
 /// programmed into `IA32_PMC0`.
 const HW_PMU_MIN_PERIOD: u64 = 10_000;
 const HW_PMU_MAX_PERIOD: u64 = 0x7FFF_FFFF;
+/// Sentinel stored in `hw_pmu_state` while `PERF_EVENT_IOC_PERIOD` disarms and
+/// re-arms PMC0 so neither timer IRQs nor overflow IRQs emit a torn sample.
+const HW_PMU_STATE_TRANSITIONING: u64 = u64::MAX;
 
 #[inline]
 fn encode_hw_pmu_state(cpu: usize, period: u64) -> u64 {
@@ -12129,7 +12133,7 @@ fn encode_hw_pmu_state(cpu: usize, period: u64) -> u64 {
 
 #[inline]
 fn decode_hw_pmu_state(raw: u64) -> Option<(u32, u64)> {
-    if raw == 0 {
+    if raw == 0 || raw == HW_PMU_STATE_TRANSITIONING {
         return None;
     }
     let cpu = ((raw >> 32) - 1) as u32;
@@ -12337,18 +12341,28 @@ impl PerfEventState {
     }
 
     fn arm_hw_pmu_if_needed_locked(&self) {
+        let cur = self.hw_pmu_state.load(Ordering::Acquire);
         if self.ev_type != PERF_TYPE_HARDWARE
             || !self.registered.load(Ordering::Acquire)
             || !self.enabled.load(Ordering::Acquire)
-            || self.hw_pmu_state.load(Ordering::Acquire) != 0
+            || decode_hw_pmu_state(cur).is_some()
         {
+            if cur == HW_PMU_STATE_TRANSITIONING {
+                self.hw_pmu_state.store(0, Ordering::Release);
+            }
             return;
         }
         if self.target_cpu >= 0 && self.target_cpu as usize != cpu_local::current_cpu_id() {
+            if cur == HW_PMU_STATE_TRANSITIONING {
+                self.hw_pmu_state.store(0, Ordering::Release);
+            }
             return;
         }
         let period = self.sample_period.load(Ordering::Acquire);
         if period == 0 {
+            if cur == HW_PMU_STATE_TRANSITIONING {
+                self.hw_pmu_state.store(0, Ordering::Release);
+            }
             return;
         }
         let armed_cpu = PMU_HW_CALLBACKS
@@ -12359,19 +12373,19 @@ impl PerfEventState {
                 if let Some(cb) = PMU_HW_CALLBACKS.get() {
                     (cb.disarm)(cpu);
                 }
+                if cur == HW_PMU_STATE_TRANSITIONING {
+                    self.hw_pmu_state.store(0, Ordering::Release);
+                }
                 return;
             }
             self.hw_pmu_state
                 .store(encode_hw_pmu_state(cpu, period), Ordering::Release);
+        } else if cur == HW_PMU_STATE_TRANSITIONING {
+            self.hw_pmu_state.store(0, Ordering::Release);
         }
     }
 
     fn enable(&self) {
-        let _ctl = if self.ev_type == PERF_TYPE_HARDWARE {
-            Some(self.pmu_ctl_lock.lock())
-        } else {
-            None
-        };
         if !self.enabled.swap(true, Ordering::AcqRel) {
             self.base_ns
                 .store(crate::time::monotonic_ns(), Ordering::Release);
@@ -12380,17 +12394,15 @@ impl PerfEventState {
             self.base_raw_counter
                 .store(self.sample_raw_counter(), Ordering::Release);
         }
-        if _ctl.is_some() {
+        // Keep `pmu_ctl_lock` strictly a leaf lock (never held across
+        // `sample_task_clock_ns()`, which acquires the target process lock).
+        if self.ev_type == PERF_TYPE_HARDWARE {
+            let _ctl = self.pmu_ctl_lock.lock();
             self.arm_hw_pmu_if_needed_locked();
         }
     }
 
     fn disable(&self) {
-        let _ctl = if self.ev_type == PERF_TYPE_HARDWARE {
-            Some(self.pmu_ctl_lock.lock())
-        } else {
-            None
-        };
         if self.enabled.swap(false, Ordering::AcqRel) {
             let delta =
                 crate::time::monotonic_ns().saturating_sub(self.base_ns.load(Ordering::Acquire));
@@ -12405,8 +12417,13 @@ impl PerfEventState {
             self.accumulated_raw_counter
                 .fetch_add(rdelta, Ordering::AcqRel);
         }
-        if _ctl.is_some() {
-            self.disarm_hw_pmu_locked();
+        // Keep `pmu_ctl_lock` strictly a leaf lock; re-check `enabled` under it
+        // so a concurrent `enable()` does not get disarmed out of order.
+        if self.ev_type == PERF_TYPE_HARDWARE {
+            let _ctl = self.pmu_ctl_lock.lock();
+            if !self.enabled.load(Ordering::Acquire) {
+                self.disarm_hw_pmu_locked();
+            }
         }
     }
 
@@ -13320,9 +13337,28 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                     }
                     if st.ev_type == PERF_TYPE_HARDWARE {
                         let _ctl = st.pmu_ctl_lock.lock();
-                        st.disarm_hw_pmu_locked();
-                        st.sample_period.store(new_period, Ordering::Release);
-                        st.arm_hw_pmu_if_needed_locked();
+                        let new_clamped = new_period.clamp(HW_PMU_MIN_PERIOD, HW_PMU_MAX_PERIOD);
+                        let cur_armed =
+                            decode_hw_pmu_state(st.hw_pmu_state.load(Ordering::Acquire));
+                        if cur_armed.is_some_and(|(_, armed_period)| armed_period == new_clamped) {
+                            // Effective hardware reload period is unchanged: keep the
+                            // existing PMC0 arming intact (even if invoked on another CPU).
+                            st.sample_period.store(new_period, Ordering::Release);
+                        } else {
+                            // Hold `HW_PMU_STATE_TRANSITIONING` across disarm -> period
+                            // store -> re-arm so timer IRQs cannot emit a spurious fallback
+                            // sample in the middle of a hardware period update.
+                            let prev = st
+                                .hw_pmu_state
+                                .swap(HW_PMU_STATE_TRANSITIONING, Ordering::AcqRel);
+                            if let Some((armed_cpu, _)) = decode_hw_pmu_state(prev) {
+                                if let Some(cb) = PMU_HW_CALLBACKS.get() {
+                                    (cb.disarm)(armed_cpu as usize);
+                                }
+                            }
+                            st.sample_period.store(new_period, Ordering::Release);
+                            st.arm_hw_pmu_if_needed_locked();
+                        }
                     } else {
                         st.sample_period.store(new_period, Ordering::Release);
                     }
