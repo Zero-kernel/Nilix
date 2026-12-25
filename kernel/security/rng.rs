@@ -2683,4 +2683,9 @@ mod tests {
         large_b.fill_bytes_with_fresh_word(&mut lb_b, Some(0xEEEE_FFFF_0000_1111));
         assert_ne!(lb_a, lb_b);
     }
+
+    #[test]
+    fn test_fips_drain_timeout_returns_failed() {
+        crate::fips::assert_non_fips_guard_drain_timeout_returns_failed();
+    }
 }

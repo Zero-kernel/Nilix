@@ -591,15 +591,35 @@ pub mod crypto {
 
     /// Compute HMAC-SHA256(key, msg) over raw byte slices.
     ///
-    /// Delegates to the internal `hmac_sha256()` function to ensure FIPS KATs
-    /// exercise the exact same code path used for audit log integrity chains.
-    /// Implements RFC 2104 / FIPS 198-1.
+    /// Implements RFC 2104 / FIPS 198-1 via the streaming `hmac_sha256()` path.
+    /// Note: live audit log chains compute HMACs from precomputed ipad/opad
+    /// midstates via `ShaNiBatchToken::try_hmac_from_midstates_padded_into` and
+    /// `Sha256::hmac_from_midstates_padded_with_session_sw_batch`, which are
+    /// exercised separately by `compliance`'s FIPS KAT suite.
     #[inline]
     pub fn hmac_sha256_digest(key: &[u8], msg: &[u8]) -> [u8; 32] {
         super::hmac_sha256(key, |w| {
             w.write_bytes(msg);
         })
     }
+
+    // Re-export canonical `crypto` SHA-256 / SHA-NI / midstate HMAC and FIPS
+    // policy primitives so `compliance` and `lsm` can exercise and enforce the
+    // exact production paths without introducing extra crate edges.
+    pub use kernel_crypto::fips::{
+        is_ecdsa_p256_permitted, is_fips_failed, is_hmac_sha256_permitted, is_sha256_permitted,
+    };
+    #[cfg(feature = "test_fault_hooks")]
+    pub use kernel_crypto::fips::{reset_fips_state_for_test, set_fips_state_for_test};
+    pub use kernel_crypto::sha256::{
+        disable_sha_ni, sha_ni_active, with_sha_ni_batch_irqs_disabled, Sha256 as RawSha256,
+        ShaNiBatchToken, ShaNiScratch, SwHmacBatchScratch,
+    };
+    #[cfg(feature = "test_fault_hooks")]
+    pub use kernel_crypto::sha256::{
+        reset_sha_ni_state_for_test, set_sha_ni_compress_fault_for_test,
+        set_sha_ni_hmac_fault_for_test,
+    };
 }
 
 /// Maximum serialized size of domain separator + prev_hash + AuditEvent:

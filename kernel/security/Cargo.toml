@@ -13,6 +13,9 @@ path = "lib.rs"
 # `--cfg nilix_retpoline` codegen (fail-closed compile_error! otherwise).
 retpoline = []
 host_harness = ["mm/host_harness", "cpu_local/host_harness"]
+# Hosted test-only hooks for deterministic FIPS transition drain-timeout testing.
+# Forbidden on bare metal via compile_error!.
+test_hooks = ["kernel_crypto/test_fault_hooks"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nilix_retpoline)'] }
@@ -25,4 +28,8 @@ mm = { path = "../mm" }
 drivers = { path = "../drivers" }
 klog = { path = "../klog" }
 cpu_local = { path = "../cpu_local" }
+kernel_crypto = { package = "crypto", path = "../crypto" }
 raw-cpuid = "11.0"
+
+[dev-dependencies]
+kernel_crypto = { package = "crypto", path = "../crypto", features = ["test_fault_hooks"] }
