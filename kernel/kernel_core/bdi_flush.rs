@@ -371,10 +371,12 @@ pub fn stop_bdi_flush() -> Result<i32, KthreadError> {
     let Some(handle) = handle else {
         return Err(KthreadError::NotFound);
     };
-    BDI_FLUSH_PID.store(0, Ordering::Release);
+    let pid = handle.pid();
     BDI_FLUSH_STOP_REQUESTED.store(true, Ordering::Release);
     wakeup_bdi_flush();
-    kthread_stop(handle)
+    let res = kthread_stop(handle);
+    let _ = BDI_FLUSH_PID.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+    res
 }
 
 #[cfg(test)]
