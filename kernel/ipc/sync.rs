@@ -1464,11 +1464,18 @@ impl WaitQueue {
         if !after_seqcst {
             core::sync::atomic::fence(Ordering::SeqCst);
         }
-        if self.queued_len.load(Ordering::Acquire) == 0 && self.arming.load(Ordering::Acquire) == 0
-        {
+        if !self.has_waiters_or_arming() {
             return None;
         }
         self.wake_one_locked_with(before_ready)
+    }
+
+    /// Fast Dekker check: returns `true` if at least one waiter is queued or
+    /// currently arming on this queue. Callers MUST have executed a `SeqCst`
+    /// fence/RMW after publishing the wake condition before relying on `false`.
+    #[inline]
+    pub fn has_waiters_or_arming(&self) -> bool {
+        self.queued_len.load(Ordering::Acquire) != 0 || self.arming.load(Ordering::Acquire) != 0
     }
 
     #[inline(never)]
@@ -1668,14 +1675,17 @@ impl WaitQueue {
             // process-generation identity gate.
             if let Some(proc_arc) = process::get_process(pid) {
                 let mut proc = proc_arc.lock();
-                if proc.state != ProcessState::Blocked {
-                    return false;
-                }
                 if is_process_generation_stamp(entry_gen) {
                     let stamped = unstamp_process_generation(entry_gen);
                     if stamped != proc.generation {
                         return false;
                     }
+                }
+                if proc.waitq_addr == self as *const Self as usize {
+                    proc.waitq_addr = 0;
+                }
+                if proc.state != ProcessState::Blocked {
+                    return false;
                 }
                 proc.enter_ready_at(kernel_core::get_ticks());
                 kernel_core::request_wake_preempt();
@@ -1705,14 +1715,17 @@ impl WaitQueue {
         self.queued_len.store(waiters.len(), Ordering::Release);
         let proc_arc = process::get_process(pid)?;
         let mut proc = proc_arc.lock();
-        if proc.state != ProcessState::Blocked {
-            return None;
-        }
         if is_process_generation_stamp(entry_gen) {
             let stamped = unstamp_process_generation(entry_gen);
             if stamped != proc.generation {
                 return None;
             }
+        }
+        if proc.waitq_addr == self as *const Self as usize {
+            proc.waitq_addr = 0;
+        }
+        if proc.state != ProcessState::Blocked {
+            return None;
         }
         let generation = proc.generation;
         proc.enter_ready_at(kernel_core::get_ticks());
@@ -1954,11 +1967,6 @@ impl WaitQueue {
     /// Hosted unit-test helper: enable virtual-waiter mode so `wake_one` /
     /// `wake_all` pop queued PIDs and record wakeups without requiring live
     /// bare-metal `PROCESS_TABLE` entries.
-    #[cfg(test)]
-    pub(crate) fn is_virtual_waiters_enabled_for_test(&self) -> bool {
-        self.test_virtual_waiters.load(Ordering::Acquire)
-    }
-
     #[cfg(test)]
     pub(crate) fn enable_virtual_waiters_for_test(&self) {
         self.test_virtual_waiters.store(true, Ordering::Release);

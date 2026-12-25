@@ -197,6 +197,21 @@ unsafe impl Allocator for PipeArcAllocator {
 type PipeArc = Arc<Pipe, PipeArcAllocator>;
 type PipeWeak = Weak<Pipe, PipeArcAllocator>;
 
+/// Zero-cost borrowed handle to a genuine `PipeArc` so write-waiter wake paths
+/// can safely call `Arc::downgrade(self.0)` without reconstructing an `Arc`
+/// from `&Pipe` or requiring `arbitrary_self_types`.
+#[derive(Clone, Copy)]
+struct OwnedPipe<'a>(&'a PipeArc);
+
+impl core::ops::Deref for OwnedPipe<'_> {
+    type Target = Pipe;
+
+    #[inline]
+    fn deref(&self) -> &Pipe {
+        self.0
+    }
+}
+
 /// 管道错误类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipeError {
@@ -682,7 +697,7 @@ fn on_process_job_stopped(pid: kernel_core::ProcessId) {
     }
     for weak in matched.into_iter().take(count).flatten() {
         if let Some(pipe) = weak.upgrade() {
-            pipe.pass_on_write_wake();
+            OwnedPipe(&pipe).pass_on_write_wake();
         }
     }
 }
@@ -1131,7 +1146,9 @@ impl Pipe {
             self.grow_oom_capped.store(false, Ordering::Release);
         }
     }
+}
 
+impl OwnedPipe<'_> {
     /// Demand-grow the backing ring buffer up to `target` (typically
     /// `self.capacity()`, e.g. 16 KiB -> 64 KiB on first large write, mirroring
     /// Linux's on-demand pipe page allocation). Returns `true` iff the backing
@@ -1307,7 +1324,9 @@ impl Pipe {
         }
         Ok(rounded)
     }
+}
 
+impl Pipe {
     #[inline]
     fn record_writer_cpu(&self) {
         #[cfg(target_os = "none")]
@@ -1466,7 +1485,9 @@ impl Pipe {
     pub fn id(&self) -> PipeId {
         self.id
     }
+}
 
+impl OwnedPipe<'_> {
     /// 从管道读取数据
     ///
     /// # Arguments
@@ -1610,7 +1631,9 @@ impl Pipe {
             }
         }
     }
+}
 
+impl Pipe {
     /// Non-consuming prefix copy from the pipe ring buffer (`tee(2)`).
     ///
     /// Copies up to `dst.len()` buffered bytes without advancing `read_pos` or
@@ -1733,29 +1756,27 @@ impl Pipe {
         self.write_wake_epoch
             .store(if next == 0 { 1 } else { next }, Ordering::Release);
     }
+}
 
-    /// Reconstruct a `PipeWeak` from `&self` without heap allocation.
-    ///
-    /// SAFETY: Every `Pipe` is exclusively constructed inside `PipeArc`
-    /// (`Arc<Pipe, PipeArcAllocator>`) and `&self` guarantees strong count >= 1.
-    #[inline]
-    fn downgrade_weak(&self) -> PipeWeak {
-        let arc = core::mem::ManuallyDrop::new(unsafe {
-            Arc::from_raw_in(self as *const Pipe, self.arc_allocator)
-        });
-        Arc::downgrade(&arc)
-    }
-
+impl OwnedPipe<'_> {
     /// Wake one runnable writer, atomically registering an in-flight baton
     /// handoff under the waiter's PCB lock BEFORE marking it `Ready` when
     /// additional writers remain queued, so neither SMP resume nor concurrent
     /// `SIGSTOP`/ptrace stop can race registration.
     fn wake_one_write_waiter_impl(&self, after_seqcst: bool) -> bool {
-        let mut weak_to_register: Option<PipeWeak> = Some(self.downgrade_weak());
+        if !after_seqcst {
+            core::sync::atomic::fence(Ordering::SeqCst);
+        }
+        // Fast path: skip `Arc::downgrade` weak-count traffic entirely when no
+        // writer is queued or arming on `write_wait`.
+        if !self.write_wait.has_waiters_or_arming() {
+            return false;
+        }
+        let mut weak_to_register: Option<PipeWeak> = Some(Arc::downgrade(self.0));
         let mut displaced_weak: Option<PipeWeak> = None;
         let mut baton_overflow = false;
         let woken = self.write_wait.wake_one_with_before_ready(
-            after_seqcst,
+            true,
             |pid, generation, has_more_waiters| {
                 if has_more_waiters {
                     if let Some(weak) = weak_to_register.take() {
@@ -2174,7 +2195,9 @@ impl Pipe {
             }
         }
     }
+}
 
+impl Pipe {
     /// Snapshot of currently buffered unread bytes in the pipe ring buffer.
     #[inline]
     pub fn available_read_bytes(&self) -> usize {
@@ -2187,7 +2210,9 @@ impl Pipe {
         self.effective_poll_write_capacity()
             .saturating_sub(self.readable_len.load(Ordering::Acquire))
     }
+}
 
+impl OwnedPipe<'_> {
     /// Transactional pipe read supporting partial commit (`splice(2)`, `vmsplice(2)`).
     ///
     /// Peeks up to `dst.len()` bytes under `read_inflight` serialization, drops
@@ -2958,7 +2983,9 @@ impl Pipe {
             }
         }
     }
+}
 
+impl Pipe {
     /// 关闭读端
     fn close_read(&self) {
         // Lock-free fast path when multiple read ends remain open (`n > 1 -> n - 1 >= 1`):
@@ -3152,14 +3179,17 @@ unsafe fn pipe_direct_read_commit(
     if is_write_end {
         return Err(SyscallError::EBADF);
     }
-    let pipe = unsafe { &*raw.cast::<Pipe>() };
+    let allocator = unsafe { (*raw.cast::<Pipe>()).arc_allocator };
+    let pipe =
+        core::mem::ManuallyDrop::new(unsafe { Arc::from_raw_in(raw.cast::<Pipe>(), allocator) });
     pipe.add_reader();
-    let _guard = ScopedPipeReader(pipe);
+    let _guard = ScopedPipeReader(&pipe);
     let flags = PipeFlags {
         nonblock: (pipe.read_status.load(Ordering::Relaxed) & FILE_STATUS_NONBLOCK) != 0,
         cloexec: false,
     };
-    pipe.read_with_commit(buf, flags, copyout)
+    OwnedPipe(&pipe)
+        .read_with_commit(buf, flags, copyout)
         .map_err(|err| match err {
             PipeReadTransactionError::Pipe(pipe_err) => crate::pipe_error_to_syscall(pipe_err),
             PipeReadTransactionError::Commit(sys_err) => sys_err,
@@ -3174,14 +3204,18 @@ unsafe fn pipe_direct_write(
     if !is_write_end {
         return Err(SyscallError::EBADF);
     }
-    let pipe = unsafe { &*raw.cast::<Pipe>() };
+    let allocator = unsafe { (*raw.cast::<Pipe>()).arc_allocator };
+    let pipe =
+        core::mem::ManuallyDrop::new(unsafe { Arc::from_raw_in(raw.cast::<Pipe>(), allocator) });
     pipe.add_writer();
-    let _guard = ScopedPipeWriter(pipe);
+    let _guard = ScopedPipeWriter(&pipe);
     let flags = PipeFlags {
         nonblock: (pipe.write_status.load(Ordering::Relaxed) & FILE_STATUS_NONBLOCK) != 0,
         cloexec: false,
     };
-    pipe.write(buf, flags).map_err(crate::pipe_error_to_syscall)
+    OwnedPipe(&pipe)
+        .write(buf, flags)
+        .map_err(crate::pipe_error_to_syscall)
 }
 
 unsafe fn pipe_direct_read_nonblock_commit(
@@ -3193,8 +3227,10 @@ unsafe fn pipe_direct_read_nonblock_commit(
     if is_write_end {
         return Some(Err(SyscallError::EBADF));
     }
-    let pipe = unsafe { &*raw.cast::<Pipe>() };
-    match pipe.read_nonblock_uninit_with_commit(buf, copyout) {
+    let allocator = unsafe { (*raw.cast::<Pipe>()).arc_allocator };
+    let pipe =
+        core::mem::ManuallyDrop::new(unsafe { Arc::from_raw_in(raw.cast::<Pipe>(), allocator) });
+    match OwnedPipe(&pipe).read_nonblock_uninit_with_commit(buf, copyout) {
         Ok(n) => Some(Ok(n)),
         Err(PipeReadTransactionError::Pipe(PipeError::WouldBlock)) => {
             if (pipe.read_status.load(Ordering::Relaxed) & FILE_STATUS_NONBLOCK) != 0 {
@@ -3218,12 +3254,14 @@ unsafe fn pipe_direct_write_nonblock(
     if !is_write_end {
         return Some(Err(SyscallError::EBADF));
     }
-    let pipe = unsafe { &*raw.cast::<Pipe>() };
+    let allocator = unsafe { (*raw.cast::<Pipe>()).arc_allocator };
+    let pipe =
+        core::mem::ManuallyDrop::new(unsafe { Arc::from_raw_in(raw.cast::<Pipe>(), allocator) });
     let force_nb = PipeFlags {
         nonblock: true,
         cloexec: false,
     };
-    match pipe.write(buf, force_nb) {
+    match OwnedPipe(&pipe).write(buf, force_nb) {
         Ok(n) => Some(Ok(n)),
         Err(PipeError::WouldBlock) => {
             if (pipe.write_status.load(Ordering::Relaxed) & FILE_STATUS_NONBLOCK) != 0 {
@@ -3368,7 +3406,7 @@ impl PipeHandle {
         if self.end_type != PipeEndType::Read {
             return Err(PipeError::InvalidOperation);
         }
-        self.pipe.read(dst, self.io_flags())
+        OwnedPipe(&self.pipe).read(dst, self.io_flags())
     }
 
     /// Read with an optional per-call `SPLICE_F_NONBLOCK` override.
@@ -3382,7 +3420,7 @@ impl PipeHandle {
         }
         let mut flags = self.io_flags();
         flags.nonblock |= force_nonblock;
-        self.pipe.read(dst, flags)
+        OwnedPipe(&self.pipe).read(dst, flags)
     }
 
     /// Non-consuming peek from the pipe read end (`tee(2)`).
@@ -3410,7 +3448,7 @@ impl PipeHandle {
         if self.end_type != PipeEndType::Read {
             return Err(PipeReadTransactionError::Pipe(PipeError::InvalidOperation));
         }
-        self.pipe.read_with_commit(dst, self.io_flags(), commit)
+        OwnedPipe(&self.pipe).read_with_commit(dst, self.io_flags(), commit)
     }
 
     /// 写入数据（仅写端有效）
@@ -3418,7 +3456,7 @@ impl PipeHandle {
         if self.end_type != PipeEndType::Write {
             return Err(PipeError::InvalidOperation);
         }
-        self.pipe.write(src, self.io_flags())
+        OwnedPipe(&self.pipe).write(src, self.io_flags())
     }
 
     /// Write with an optional per-call `SPLICE_F_NONBLOCK` override.
@@ -3432,7 +3470,7 @@ impl PipeHandle {
         }
         let mut flags = self.io_flags();
         flags.nonblock |= force_nonblock;
-        self.pipe.write(src, flags)
+        OwnedPipe(&self.pipe).write(src, flags)
     }
 
     /// Non-atomic partial write with an optional per-call `SPLICE_F_NONBLOCK` override.
@@ -3446,7 +3484,7 @@ impl PipeHandle {
         }
         let mut flags = self.io_flags();
         flags.nonblock |= force_nonblock;
-        self.pipe.write_partial(src, flags)
+        OwnedPipe(&self.pipe).write_partial(src, flags)
     }
 
     /// Transactional partial-commit read with an optional per-call `SPLICE_F_NONBLOCK` override.
@@ -3464,7 +3502,7 @@ impl PipeHandle {
         }
         let mut flags = self.io_flags();
         flags.nonblock |= force_nonblock;
-        self.pipe.read_with_partial_commit(dst, flags, consume)
+        OwnedPipe(&self.pipe).read_with_partial_commit(dst, flags, consume)
     }
 
     /// 设置非阻塞模式
@@ -3666,7 +3704,7 @@ impl FileOps for PipeHandle {
     }
 
     fn set_pipe_size(&self, new_size: usize) -> Result<usize, SyscallError> {
-        self.pipe
+        OwnedPipe(&self.pipe)
             .set_capacity(new_size)
             .map_err(crate::pipe_error_to_syscall)
     }
@@ -4582,7 +4620,7 @@ mod tests {
             cloexec: false,
         })
         .expect("create nonblock pipe");
-        let pipe = &read_end.pipe;
+        let pipe = OwnedPipe(&read_end.pipe);
         pipe.write_wait.enable_virtual_waiters_for_test();
 
         // Fill pipe to exact backing capacity (4096 via set_pipe_size for crisp math).
