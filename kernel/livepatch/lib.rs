@@ -1535,6 +1535,12 @@ fn verify_patch_authenticity_with_keys(
     img: &PatchImage<'_>,
     trusted_keys: &[[u8; 65]],
 ) -> Result<(), Errno> {
+    // SECURITY (FIPS fail-closed): Refuse livepatch verification whenever
+    // FIPS policy disallows SHA-256 or ECDSA P-256 (e.g. FipsState::Failed).
+    if !crypto::fips::is_sha256_permitted() || !crypto::fips::is_ecdsa_p256_permitted() {
+        return Err(Errno::ENOSYS);
+    }
+
     // SECURITY: Fail-closed if all trusted public keys are all-zero placeholders.
     if trusted_keys.iter().all(|k| k.iter().all(|&b| b == 0)) {
         return Err(Errno::ENOSYS);
@@ -1569,6 +1575,9 @@ fn verify_patch_authenticity_with_keys(
 /// Insecure development-only verifier. Never enable in production.
 #[cfg(feature = "insecure-ecdsa-stub")]
 fn verify_patch_authenticity(img: &PatchImage<'_>) -> Result<(), Errno> {
+    if !crypto::fips::is_sha256_permitted() || !crypto::fips::is_ecdsa_p256_permitted() {
+        return Err(Errno::ENOSYS);
+    }
     // Refuse to run with an unconfigured (all-zero) public key.
     if TRUSTED_P256_PUBKEYS_UNCOMPRESSED
         .iter()
@@ -3175,6 +3184,85 @@ mod tests {
         assert_eq!(
             validate_build_and_epoch(&bound_hdr, &kernel_bid, 4),
             Err(Errno::EACCES)
+        );
+    }
+
+    #[cfg(not(feature = "insecure-ecdsa-stub"))]
+    #[test]
+    fn verify_patch_authenticity_refuses_valid_image_when_fips_failed() {
+        use p256::elliptic_curve::ops::Reduce;
+        use p256::elliptic_curve::point::AffineCoordinates;
+        use p256::elliptic_curve::scalar::IsHigh;
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        use p256::{FieldBytes, ProjectivePoint, Scalar, U256};
+
+        struct FipsResetGuard;
+        impl Drop for FipsResetGuard {
+            fn drop(&mut self) {
+                crypto::fips::reset_fips_state_for_test();
+            }
+        }
+        let _reset = FipsResetGuard;
+        crypto::fips::reset_fips_state_for_test();
+
+        // Deterministic test-only P-256 keypair + deterministic test nonce k.
+        let d = Scalar::from(0x1357_9BDF_2468_ACE1u64);
+        let pub_affine = (ProjectivePoint::GENERATOR * d).to_affine();
+        let pub_point = pub_affine.to_encoded_point(false);
+        let pub_key: [u8; 65] = pub_point
+            .as_bytes()
+            .try_into()
+            .expect("uncompressed P-256 SEC1 key is 65 bytes");
+
+        // Construct a valid ZLP3 patch image and compute SHA-256(header || payload).
+        let payload = [0x90u8, 0xc3u8];
+        let payload_sha = sha256::sha256(&payload);
+        let build_id = [0x7Au8; 32];
+        let mut raw = vec![0u8; PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN + payload.len()];
+        raw[0..4].copy_from_slice(&PATCH_MAGIC_V3);
+        raw[4..6].copy_from_slice(&PATCH_VERSION.to_le_bytes());
+        raw[6..8].copy_from_slice(&(PATCH_HEADER_LEN_V3 as u16).to_le_bytes());
+        raw[8..12].copy_from_slice(&PATCH_FLAG_REL_TARGET.to_le_bytes());
+        raw[16..24].copy_from_slice(&0x120u64.to_le_bytes());
+        raw[32..36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw[40..72].copy_from_slice(&payload_sha);
+        raw[72..104].copy_from_slice(&build_id);
+        raw[104..112].copy_from_slice(&1u64.to_le_bytes());
+        raw[PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN..].copy_from_slice(&payload);
+
+        let mut h = sha256::Sha256::new();
+        h.update(&raw[..PATCH_HEADER_LEN_V3]);
+        h.update(&payload);
+        let digest = h.finalize();
+
+        let k = Scalar::from(0x2468_ACE1_1357_9BDFu64);
+        let r_point = (ProjectivePoint::GENERATOR * k).to_affine();
+        let r = <Scalar as Reduce<U256>>::reduce_bytes(&r_point.x());
+        let z = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(digest));
+        let k_inv = k.invert().expect("non-zero nonce is invertible");
+        let mut s = k_inv * (z + r * d);
+        if bool::from(s.is_high()) {
+            s = -s;
+        }
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&r.to_bytes());
+        sig[32..].copy_from_slice(&s.to_bytes());
+        raw[PATCH_HEADER_LEN_V3..PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN].copy_from_slice(&sig);
+
+        let parsed = PatchImage::parse(&raw).expect("valid signed ZLP3 image");
+        let keys = [pub_key];
+
+        // Validly signed image passes while FIPS is Disabled (0) or Enabled (1).
+        assert_eq!(verify_patch_authenticity_with_keys(&parsed, &keys), Ok(()));
+        crypto::fips::set_fips_state_for_test(1);
+        assert_eq!(verify_patch_authenticity_with_keys(&parsed, &keys), Ok(()));
+
+        // Once FipsState::Failed (2) is forced, the exact same validly signed
+        // image MUST be refused fail-closed.
+        crypto::fips::set_fips_state_for_test(2);
+        assert_eq!(
+            verify_patch_authenticity_with_keys(&parsed, &keys),
+            Err(Errno::ENOSYS)
         );
     }
 }

@@ -41,6 +41,7 @@
 // method-name-compatible (get/contains_key/remove/iter/values/len/range), so only the
 // inserts change. (Sibling devfs/initramfs/manager/mount_namespace children maps are the
 // SAME class — tracked as R172-22-FOLLOWON, out of this ramfs-scoped fix.)
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -711,8 +712,14 @@ impl Meta {
     }
 }
 
-type DirectoryMap = FallibleOrderedMap<String, Edge<RamFsInode>>;
-type DirectoryBacking = PreparedOrderedMapBacking<String, Edge<RamFsInode>>;
+struct DirectoryEntry {
+    child: Edge<RamFsInode>,
+    /// Monotonic Linux `simple_offset` cookie (`>= 2`), never reused after unlink.
+    cookie: u32,
+}
+
+type DirectoryMap = FallibleOrderedMap<String, DirectoryEntry>;
+type DirectoryBacking = PreparedOrderedMapBacking<String, DirectoryEntry>;
 
 /// Page chunk size for `RamFs` regular-file backing (mirrors Linux `mm/shmem.c`
 /// 4 KiB page granularity).
@@ -1907,8 +1914,47 @@ impl FileState {
 /// by `allocation_owner` so Weak parent links preserve its exact lifetime.
 struct DirectoryState {
     entries: DirectoryMap,
+    /// Persistent cookie-ordered index `(cookie, entries_slice_idx)`, kept
+    /// strictly ascending by monotonic `cookie` and sized/charged in lockstep
+    /// with `entries` via `PreparedDirectoryCapacity`. Boxed (`Option<Box<_>>` =
+    /// 8 bytes) so `DirectoryState` stays within `size_of::<FileState>()` and
+    /// empty directories allocate zero bytes.
+    cookie_order: Option<Box<Vec<(u32, u32)>>>,
     heap_charge: HeapCharge,
 }
+
+impl DirectoryState {
+    #[inline]
+    fn cookie_order_capacity(&self) -> usize {
+        self.cookie_order.as_ref().map_or(0, |v| v.capacity())
+    }
+
+    #[inline]
+    fn inserts_at_end(&self, new_name: &str) -> bool {
+        self.entries
+            .as_slice()
+            .last()
+            .is_none_or(|(last_k, _)| new_name > last_k.as_str())
+    }
+
+    #[inline]
+    fn inserts_at_end_excluding(&self, new_name: &str, excluded_name: &str) -> bool {
+        let slice = self.entries.as_slice();
+        let last = match slice.last() {
+            Some((k, _)) if k.as_str() == excluded_name => {
+                if slice.len() >= 2 {
+                    Some(&slice[slice.len() - 2])
+                } else {
+                    None
+                }
+            }
+            other => other,
+        };
+        last.is_none_or(|(last_k, _)| new_name > last_k.as_str())
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<DirectoryState>() <= core::mem::size_of::<FileState>());
 
 /// Symlink target storage and the lifetime charge covering the inode Arc plus
 /// the target String's actual allocator capacity.
@@ -2341,9 +2387,12 @@ enum NodeKind {
         state: RwLock<FileState>,
     },
     Dir {
-        // Keep this beside directory state so registry indices do not
-        // enlarge every inode. Detached directories cannot be parents.
+        // Keep these beside directory state so registry indices do not enlarge
+        // every inode. `next_cookie` (4B) fits in the alignment padding after
+        // `detached` (1B), so `size_of::<NodeKind>()` and `size_of::<RamFsInode>()`
+        // do not grow.
         detached: AtomicBool,
+        next_cookie: AtomicU32,
         state: RwLock<DirectoryState>,
     },
     Symlink {
@@ -2381,7 +2430,17 @@ fn string_buffer_charge(capacity: usize) -> Result<usize, FsError> {
 
 #[inline]
 fn directory_backing_charge(capacity: usize) -> Result<usize, FsError> {
-    heap_no_space(vec_charge_bytes::<(String, Edge<RamFsInode>)>(capacity))
+    heap_no_space(vec_charge_bytes::<(String, DirectoryEntry)>(capacity))
+}
+
+#[inline]
+fn cookie_order_charge(capacity: usize) -> Result<usize, FsError> {
+    if capacity == 0 {
+        return Ok(0);
+    }
+    let box_bytes = heap_no_space(vec_charge_bytes::<Vec<(u32, u32)>>(1))?;
+    let vec_bytes = heap_no_space(vec_charge_bytes::<(u32, u32)>(capacity))?;
+    box_bytes.checked_add(vec_bytes).ok_or(FsError::NoSpace)
 }
 
 /// A detached, admitted directory key. The reservation remains rollback-armed
@@ -2421,31 +2480,76 @@ impl PreparedDirectoryKey {
 /// reserved (rather than only the delta) because old and new backing vectors
 /// coexist during preparation.
 struct PreparedDirectoryCapacity {
-    backing: DirectoryBacking,
+    backing: Option<DirectoryBacking>,
+    cookie_order: Option<Box<Vec<(u32, u32)>>>,
+    clear_cookie_order: bool,
     reservation: HeapReservation,
 }
 
 struct AdmittedDirectoryCapacity {
-    backing: DirectoryBacking,
+    backing: Option<DirectoryBacking>,
+    cookie_order: Option<Box<Vec<(u32, u32)>>>,
+    clear_cookie_order: bool,
 }
 
 impl PreparedDirectoryCapacity {
-    fn try_new(
-        required_capacity: usize,
+    #[inline]
+    fn cookie_capacity(&self) -> usize {
+        self.cookie_order.as_ref().map_or(0, |v| v.capacity())
+    }
+
+    fn try_new_parts(
+        entries_capacity: Option<usize>,
+        cookie_capacity: Option<usize>,
+        clear_cookie_order: bool,
         owner: Option<Arc<mm::heap_admission::HeapOwner>>,
     ) -> Result<Self, FsError> {
-        let estimated = directory_backing_charge(required_capacity)?;
+        let est_entries = match entries_capacity {
+            Some(cap) => directory_backing_charge(cap)?,
+            None => 0,
+        };
+        let est_cookie = match cookie_capacity {
+            Some(cap) => cookie_order_charge(cap)?,
+            None => 0,
+        };
+        let estimated = est_entries
+            .checked_add(est_cookie)
+            .ok_or(FsError::NoSpace)?;
         let mut reservation = heap_no_space(mm::heap_admission::try_reserve_owned(
             HeapClass::RamFs,
             estimated,
             owner,
         ))?;
-        let backing = DirectoryMap::try_prepare_backing_exact(required_capacity)
-            .map_err(|_| FsError::NoSpace)?;
-        let actual = directory_backing_charge(backing.capacity())?;
+        let backing = match entries_capacity {
+            Some(cap) => {
+                Some(DirectoryMap::try_prepare_backing_exact(cap).map_err(|_| FsError::NoSpace)?)
+            }
+            None => None,
+        };
+        let cookie_order = match cookie_capacity {
+            Some(cap) if cap > 0 => {
+                let mut order = Vec::<(u32, u32)>::new();
+                order.try_reserve_exact(cap).map_err(|_| FsError::NoSpace)?;
+                Some(Box::try_new(order).map_err(|_| FsError::NoSpace)?)
+            }
+            _ => None,
+        };
+        let actual_entries = match backing.as_ref() {
+            Some(b) => directory_backing_charge(b.capacity())?,
+            None => 0,
+        };
+        let actual_cookie = match cookie_order.as_ref() {
+            Some(v) => cookie_order_charge(v.capacity())?,
+            None => 0,
+        };
+        let actual = actual_entries
+            .checked_add(actual_cookie)
+            .ok_or(FsError::NoSpace)?;
         heap_no_space(reservation.resize(actual))?;
         Ok(Self {
             backing,
+            cookie_order,
+            clear_cookie_order,
             reservation,
         })
     }
@@ -2477,19 +2581,55 @@ fn admit_directory_backing(
     absorb_prepared(&mut state.heap_charge, prepared.reservation);
     AdmittedDirectoryCapacity {
         backing: prepared.backing,
+        cookie_order: prepared.cookie_order,
+        clear_cookie_order: prepared.clear_cookie_order,
     }
 }
 
 fn install_admitted_backing(state: &mut DirectoryState, admitted: AdmittedDirectoryCapacity) {
-    let expected_old_capacity = state.entries.capacity();
-    let old_capacity = state
-        .entries
-        .replace_backing(admitted.backing)
-        .unwrap_or_else(|_| panic!("R180 RAMFS prepared backing too small"));
-    debug_assert_eq!(old_capacity, expected_old_capacity);
-    let old_charge =
-        directory_backing_charge(old_capacity).expect("R180 RAMFS old backing charge overflow");
-    release_deallocated(&mut state.heap_charge, old_charge);
+    if let Some(new_backing) = admitted.backing {
+        let expected_old_capacity = state.entries.capacity();
+        let old_capacity = state
+            .entries
+            .replace_backing(new_backing)
+            .unwrap_or_else(|_| panic!("R180 RAMFS prepared backing too small"));
+        debug_assert_eq!(old_capacity, expected_old_capacity);
+        let old_charge =
+            directory_backing_charge(old_capacity).expect("R180 RAMFS old backing charge overflow");
+        release_deallocated(&mut state.heap_charge, old_charge);
+    }
+    if let Some(mut new_order) = admitted.cookie_order {
+        let old_cookie_capacity = state.cookie_order_capacity();
+        if let Some(old_order) = state.cookie_order.as_ref() {
+            debug_assert!(new_order.capacity() >= old_order.len());
+            // lint-fallible: PREALLOCATED(PreparedDirectoryCapacity reserved at least entries.len() slots)
+            new_order.extend_from_slice(old_order.as_slice());
+        } else {
+            let slice = state.entries.as_slice();
+            debug_assert!(new_order.capacity() >= slice.len());
+            for (idx, (_, entry)) in slice.iter().enumerate() {
+                // lint-fallible: PREALLOCATED(PreparedDirectoryCapacity reserved at least entries.len() slots)
+                new_order.push((entry.cookie, idx as u32));
+            }
+        }
+        let old_order = state.cookie_order.replace(new_order);
+        drop(old_order);
+        if old_cookie_capacity > 0 {
+            let old_cookie_charge = cookie_order_charge(old_cookie_capacity)
+                .expect("R180 RAMFS old cookie_order charge overflow");
+            release_deallocated(&mut state.heap_charge, old_cookie_charge);
+        }
+    } else if admitted.clear_cookie_order {
+        debug_assert!(state.entries.is_empty());
+        let old_cookie_capacity = state.cookie_order_capacity();
+        let old_order = state.cookie_order.take();
+        drop(old_order);
+        if old_cookie_capacity > 0 {
+            let old_cookie_charge = cookie_order_charge(old_cookie_capacity)
+                .expect("R180 RAMFS old cookie_order charge overflow");
+            release_deallocated(&mut state.heap_charge, old_cookie_charge);
+        }
+    }
 }
 
 fn directory_growth_capacity(capacity: usize, required: usize) -> usize {
@@ -2519,18 +2659,64 @@ fn prepare_directory_growth(
     directory: &RamFsInode,
     owner: Option<Arc<mm::heap_admission::HeapOwner>>,
 ) -> Result<PreparedDirectoryGrowth, FsError> {
-    let (required, capacity, transfer) = {
+    prepare_directory_growth_for_name(directory, None, None, owner)
+}
+
+fn prepare_directory_growth_for_name(
+    directory: &RamFsInode,
+    new_name: Option<&str>,
+    excluded_name: Option<&str>,
+    owner: Option<Arc<mm::heap_admission::HeapOwner>>,
+) -> Result<PreparedDirectoryGrowth, FsError> {
+    let (required, entries_cap, cookie_cap, need_cookie_index, transfer) = {
         let state = directory.dir_entries().ok_or(FsError::NotDir)?.read();
-        let required = state.entries.len().checked_add(1).ok_or(FsError::NoSpace)?;
+        let required = if excluded_name.is_some() {
+            state.entries.len()
+        } else {
+            state.entries.len().checked_add(1).ok_or(FsError::NoSpace)?
+        };
+        let need_cookie_index = state.cookie_order.is_some()
+            || match new_name {
+                Some(name) => match excluded_name {
+                    Some(excl) => !state.inserts_at_end_excluding(name, excl),
+                    None => !state.inserts_at_end(name),
+                },
+                None => false,
+            };
         let transfer = DirectoryOwnerTransfer::prepare(directory, &state, owner.clone())?;
-        (required, state.entries.capacity(), transfer)
+        (
+            required,
+            state.entries.capacity(),
+            state.cookie_order_capacity(),
+            need_cookie_index,
+            transfer,
+        )
     };
-    let backing = if capacity < required {
-        let preferred = directory_growth_capacity(capacity, required);
+    let need_entries = entries_cap < required;
+    let need_cookie = need_cookie_index && cookie_cap < required;
+    let backing = if need_entries || need_cookie {
+        let pref_entries = need_entries.then(|| directory_growth_capacity(entries_cap, required));
+        let pref_cookie = need_cookie.then(|| {
+            directory_growth_capacity(cookie_cap, required).max(pref_entries.unwrap_or(entries_cap))
+        });
+        let exact_entries = need_entries.then_some(required);
+        let exact_cookie = need_cookie.then_some(required);
         Some(
-            match PreparedDirectoryCapacity::try_new(preferred, owner.clone()) {
-                Err(FsError::NoSpace) if preferred > required => {
-                    PreparedDirectoryCapacity::try_new(required, owner)?
+            match PreparedDirectoryCapacity::try_new_parts(
+                pref_entries,
+                pref_cookie,
+                false,
+                owner.clone(),
+            ) {
+                Err(FsError::NoSpace)
+                    if pref_entries != exact_entries || pref_cookie != exact_cookie =>
+                {
+                    PreparedDirectoryCapacity::try_new_parts(
+                        exact_entries,
+                        exact_cookie,
+                        false,
+                        owner,
+                    )?
                 }
                 result => result?,
             },
@@ -2543,11 +2729,20 @@ fn prepare_directory_growth(
 
 /// Publish a fully prepared directory insertion. No allocation occurs here.
 fn commit_directory_insert(
+    dir_next_cookie: &AtomicU32,
     state: &mut DirectoryState,
     prepared_key: PreparedDirectoryKey,
     prepared_backing: Option<PreparedDirectoryCapacity>,
     child: Edge<RamFsInode>,
 ) -> Result<(), FsError> {
+    let cookie = dir_next_cookie.load(Ordering::Relaxed);
+    let next_cookie = cookie.checked_add(1).ok_or(FsError::NoSpace)?;
+    let insert_pos = state
+        .entries
+        .as_slice()
+        .partition_point(|(k, _)| k.as_str() < prepared_key.key.as_str());
+    let insert_pos_u32 = u32::try_from(insert_pos).map_err(|_| FsError::NoSpace)?;
+
     if let Some(prepared) = prepared_backing {
         let admitted = admit_directory_backing(state, prepared);
         install_admitted_backing(state, admitted);
@@ -2559,12 +2754,34 @@ fn commit_directory_insert(
         charge_bytes,
     } = prepared_key;
     absorb_prepared(&mut state.heap_charge, reservation);
-    if let Err((key, child)) = state.entries.insert_unique_reserved(key, child) {
+    if let Err((key, entry)) = state
+        .entries
+        .insert_unique_reserved(key, DirectoryEntry { child, cookie })
+    {
         drop(key);
-        drop(child);
+        drop(entry);
         release_deallocated(&mut state.heap_charge, charge_bytes);
         return Err(FsError::NoSpace);
     }
+    if let Some(order) = state.cookie_order.as_mut() {
+        debug_assert!(order.len() < order.capacity());
+        if insert_pos < order.len() {
+            for (_, idx) in order.iter_mut() {
+                if *idx >= insert_pos_u32 {
+                    *idx += 1;
+                }
+            }
+        }
+        // lint-fallible: PREALLOCATED(PreparedDirectoryCapacity reserves matching cookie_order capacity)
+        order.push((cookie, insert_pos_u32));
+    } else {
+        debug_assert_eq!(
+            insert_pos + 1,
+            state.entries.len(),
+            "R180 RAMFS out-of-order insert without cookie_order index"
+        );
+    }
+    dir_next_cookie.store(next_cookie, Ordering::Relaxed);
     Ok(())
 }
 
@@ -2582,10 +2799,30 @@ fn commit_directory_remove(
     prepared: Option<PreparedDirectoryCapacity>,
 ) -> Edge<RamFsInode> {
     let admitted = prepared.map(|prepared| admit_directory_backing(state, prepared));
-    let (key, child) = state
+    let remove_pos_u32 = if state.cookie_order.is_some() {
+        state
+            .entries
+            .as_slice()
+            .binary_search_by(|(k, _)| k.as_str().cmp(name))
+            .expect("R180 RAMFS remove precondition changed under write lock") as u32
+    } else {
+        0
+    };
+    let (key, entry) = state
         .entries
         .remove_entry(name)
         .expect("R180 RAMFS remove precondition changed under write lock");
+    if let Some(order) = state.cookie_order.as_mut() {
+        let order_pos = order
+            .binary_search_by_key(&entry.cookie, |&(c, _)| c)
+            .expect("R180 RAMFS cookie_order out of sync on remove");
+        order.remove(order_pos);
+        for (_, idx) in order.iter_mut() {
+            if *idx > remove_pos_u32 {
+                *idx -= 1;
+            }
+        }
+    }
     let key_charge =
         string_buffer_charge(key.capacity()).expect("R180 RAMFS key charge overflow during remove");
     drop(key);
@@ -2593,7 +2830,7 @@ fn commit_directory_remove(
         install_admitted_backing(state, admitted);
     }
     release_deallocated(&mut state.heap_charge, key_charge);
-    child
+    entry.child
 }
 
 /// Prepare compaction without turning a resource-releasing mutation into an
@@ -2601,9 +2838,20 @@ fn commit_directory_remove(
 /// and must always be available once heap admission is published.
 fn prepare_directory_compaction(
     target_len: usize,
+    has_cookie_order: bool,
     owner: Option<Arc<mm::heap_admission::HeapOwner>>,
 ) -> Option<PreparedDirectoryCapacity> {
-    match PreparedDirectoryCapacity::try_new(target_len, owner) {
+    let result = if target_len == 0 {
+        PreparedDirectoryCapacity::try_new_parts(Some(0), None, true, owner)
+    } else {
+        PreparedDirectoryCapacity::try_new_parts(
+            Some(target_len),
+            has_cookie_order.then_some(target_len),
+            false,
+            owner,
+        )
+    };
+    match result {
         Ok(prepared) => Some(prepared),
         Err(_) if target_len == 0 => {
             panic!("R180 RAMFS zero-capacity compaction unexpectedly failed")
@@ -2982,8 +3230,10 @@ impl RamFsInode {
             allocated_pages: AtomicU64::new(0),
             kind: NodeKind::Dir {
                 detached: AtomicBool::new(false),
+                next_cookie: AtomicU32::new(2),
                 state: RwLock::new(DirectoryState {
                     entries: FallibleOrderedMap::new(),
+                    cookie_order: None,
                     heap_charge: charge,
                 }),
             },
@@ -3695,7 +3945,7 @@ impl RamFsInode {
                 .read()
                 .entries
                 .get(name)
-                .map(|edge| edge.target().clone())
+                .map(|entry| entry.child.target().clone())
                 .ok_or(FsError::NotFound),
             NodeKind::File { .. }
             | NodeKind::Symlink { .. }
@@ -3725,28 +3975,35 @@ impl RamFsInode {
         )?;
 
         match &self.kind {
-            NodeKind::Dir { state, .. } => {
+            NodeKind::Dir {
+                next_cookie, state, ..
+            } => {
                 // Key bytes and any new map backing are reserved
                 // and allocated while detached and without a directory spin
                 // lock held. Revalidate under the write lock before the
                 // allocation-free publication step; retry if a nonstandard
                 // direct caller changed capacity outside the topology mutex.
                 loop {
-                    let (full, owner) = {
+                    let (needs_growth, owner) = {
                         let state = state.read();
                         if state.entries.contains_key(name) {
                             return Err(FsError::Exists);
                         }
+                        let need_entries = state.entries.len() == state.entries.capacity();
+                        let need_cookie = (state.cookie_order.is_some()
+                            || !state.inserts_at_end(name))
+                            && state.cookie_order_capacity() <= state.entries.len();
                         (
-                            state.entries.len() == state.entries.capacity(),
+                            need_entries || need_cookie,
                             state.heap_charge.growth_owner(),
                         )
                     };
                     let prepared_key = PreparedDirectoryKey::try_new(name, owner.clone())?;
-                    let prepared_backing = if full {
+                    let prepared_backing = if needs_growth {
                         // A direct add revalidates the live owner under the write
                         // lock, so only keep the detached backing here.
-                        prepare_directory_growth(self, owner.clone())?.backing
+                        prepare_directory_growth_for_name(self, Some(name), None, owner.clone())?
+                            .backing
                     } else {
                         None
                     };
@@ -3757,20 +4014,39 @@ impl RamFsInode {
                     }
                     let current_target =
                         state.entries.len().checked_add(1).ok_or(FsError::NoSpace)?;
-                    let prepared_is_sufficient = match prepared_backing.as_ref() {
-                        Some(backing) => backing.backing.capacity() >= current_target,
-                        None => state.entries.capacity() >= current_target,
-                    };
-                    if !prepared_is_sufficient {
+                    let needs_cookie = state.cookie_order.is_some() || !state.inserts_at_end(name);
+                    let entries_ok =
+                        match prepared_backing.as_ref().and_then(|p| p.backing.as_ref()) {
+                            Some(backing) => backing.capacity() >= current_target,
+                            None => state.entries.capacity() >= current_target,
+                        };
+                    let cookie_ok = !needs_cookie
+                        || match prepared_backing
+                            .as_ref()
+                            .filter(|p| p.cookie_order.is_some())
+                        {
+                            Some(p) => p.cookie_capacity() >= current_target,
+                            None => state.cookie_order_capacity() >= current_target,
+                        };
+                    if !entries_ok || !cookie_ok {
                         drop(state);
                         drop(prepared_key);
                         drop(prepared_backing);
                         continue;
                     }
 
+                    if next_cookie.load(Ordering::Relaxed) == u32::MAX {
+                        return Err(FsError::NoSpace);
+                    }
                     let transfer = DirectoryOwnerTransfer::prepare(self, &state, owner)?;
                     transfer.commit(self, &mut state);
-                    commit_directory_insert(&mut state, prepared_key, prepared_backing, edge)?;
+                    commit_directory_insert(
+                        next_cookie,
+                        &mut state,
+                        prepared_key,
+                        prepared_backing,
+                        edge,
+                    )?;
                     *child.parent.write() = prepared_parent;
                     break;
                 }
@@ -3841,6 +4117,17 @@ impl RamFsInode {
     fn dir_entries(&self) -> Option<&RwLock<DirectoryState>> {
         match &self.kind {
             NodeKind::Dir { state, .. } => Some(state),
+            NodeKind::File { .. }
+            | NodeKind::Symlink { .. }
+            | NodeKind::Fifo { .. }
+            | NodeKind::Socket { .. }
+            | NodeKind::CharDevice { .. } => None,
+        }
+    }
+
+    fn dir_next_cookie(&self) -> Option<&AtomicU32> {
+        match &self.kind {
+            NodeKind::Dir { next_cookie, .. } => Some(next_cookie),
             NodeKind::File { .. }
             | NodeKind::Symlink { .. }
             | NodeKind::Fifo { .. }
@@ -4433,12 +4720,30 @@ impl Inode for RamFsInode {
                     )));
                 }
 
-                // Real entries start at offset 2
-                let real_offset = offset - 2;
-                let entry = entries.iter().nth(real_offset);
+                // Real entries carry stable monotonic cookies >= 2 (Linux `simple_offset`).
+                // When `cookie_order` is `None`, `entries` is already sorted ascending by
+                // cookie; otherwise `cookie_order` provides the O(log N) sorted index.
+                let min_cookie = offset as u64;
+                let slice = entries.as_slice();
+                let entry = if let Some(order) = state.cookie_order.as_deref() {
+                    let idx = order.partition_point(|&(cookie, _)| (cookie as u64) < min_cookie);
+                    order.get(idx).map(|&(cookie, entry_idx)| {
+                        let (name, dir_entry) = &slice[entry_idx as usize];
+                        debug_assert_eq!(dir_entry.cookie, cookie);
+                        (name, dir_entry)
+                    })
+                } else {
+                    let idx = slice.partition_point(|(_, e)| (e.cookie as u64) < min_cookie);
+                    slice.get(idx).map(|(name, dir_entry)| (name, dir_entry))
+                };
 
                 match entry {
-                    Some((name, inode)) => {
+                    Some((name, dir_entry)) => {
+                        let inode = dir_entry.child.target();
+                        let next_cookie = (dir_entry.cookie as u64)
+                            .checked_add(1)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .ok_or(FsError::Invalid)?;
                         let file_type = match &inode.kind {
                             NodeKind::Dir { .. } => FileType::Directory,
                             NodeKind::Symlink { .. } => FileType::Symlink,
@@ -4448,7 +4753,7 @@ impl Inode for RamFsInode {
                             NodeKind::File { .. } => FileType::Regular,
                         };
                         Ok(Some((
-                            offset + 1,
+                            next_cookie,
                             DirEntry {
                                 // attacker-influenced length — the old
                                 // String::clone aborted the kernel on OOM.
@@ -4467,6 +4772,63 @@ impl Inode for RamFsInode {
             | NodeKind::Socket { .. }
             | NodeKind::CharDevice { .. } => Err(FsError::NotDir),
         }
+    }
+
+    fn find_child_name_by_ino(&self, target_ino: u64) -> Option<Result<Option<String>, FsError>> {
+        let NodeKind::Dir { state, .. } = &self.kind else {
+            return Some(Err(FsError::NotDir));
+        };
+        let guard = state.read();
+        for (name, dir_entry) in guard.entries.as_slice() {
+            if dir_entry.child.target().ino == target_ino {
+                return Some(crate::types::try_dirent_name(name).map(Some));
+            }
+        }
+        Some(Ok(None))
+    }
+
+    fn contains_child_ino(&self, target_ino: u64) -> Option<bool> {
+        let NodeKind::Dir { state, .. } = &self.kind else {
+            return Some(false);
+        };
+        let guard = state.read();
+        Some(
+            guard
+                .entries
+                .as_slice()
+                .iter()
+                .any(|(_, dir_entry)| dir_entry.child.target().ino == target_ino),
+        )
+    }
+
+    fn collect_child_dirs(
+        &self,
+        max_dirs: usize,
+        out: &mut alloc::collections::VecDeque<Arc<dyn Inode>>,
+    ) -> Option<Result<(), FsError>> {
+        let NodeKind::Dir { state, .. } = &self.kind else {
+            return Some(Ok(()));
+        };
+        if max_dirs == 0 {
+            return Some(Ok(()));
+        }
+        let guard = state.read();
+        let mut pushed = 0usize;
+        for (_, dir_entry) in guard.entries.as_slice() {
+            if pushed >= max_dirs {
+                break;
+            }
+            let child = dir_entry.child.target();
+            if matches!(child.kind, NodeKind::Dir { .. }) {
+                if out.try_reserve(1).is_err() {
+                    return Some(Err(FsError::NoMem));
+                }
+                // lint-fallible: PREALLOCATED(out.try_reserve(1) immediately above)
+                out.push_back(Arc::clone(child) as Arc<dyn Inode>);
+                pushed += 1;
+            }
+        }
+        Some(Ok(()))
     }
 
     fn supports_dirent64_batch(&self) -> bool {
@@ -4563,27 +4925,67 @@ impl Inode for RamFsInode {
                 Err(e) => return Some(Err(e)),
             }
         }
-        let real_offset = offset - 2;
-        for (name, inode) in state.entries.iter().skip(real_offset) {
-            let d_type = match &inode.kind {
+        let inode_d_type = |inode: &RamFsInode| -> u8 {
+            match &inode.kind {
                 NodeKind::Dir { .. } => DT_DIR,
                 NodeKind::Symlink { .. } => DT_LNK,
                 NodeKind::Fifo { .. } => DT_FIFO,
                 NodeKind::Socket { .. } => DT_SOCK,
                 NodeKind::CharDevice { .. } => 2, // DT_CHR
                 NodeKind::File { .. } => DT_REG,
-            };
-            match write_rec(
-                dst,
-                &mut pos,
-                inode.ino,
-                offset + 1,
-                d_type,
-                name.as_bytes(),
-            ) {
-                Ok(true) => offset += 1,
-                Ok(false) => break,
-                Err(e) => return Some(Err(e)),
+            }
+        };
+        let min_cookie = offset as u64;
+        let slice = state.entries.as_slice();
+        if let Some(order) = state.cookie_order.as_deref() {
+            let start_idx = order.partition_point(|&(cookie, _)| (cookie as u64) < min_cookie);
+            for &(cookie, entry_idx) in &order[start_idx..] {
+                let (name, dir_entry) = &slice[entry_idx as usize];
+                debug_assert_eq!(dir_entry.cookie, cookie);
+                let next = match (cookie as u64)
+                    .checked_add(1)
+                    .and_then(|v| usize::try_from(v).ok())
+                {
+                    Some(n) => n,
+                    None => return Some(Err(FsError::Invalid)),
+                };
+                let inode = dir_entry.child.target();
+                match write_rec(
+                    dst,
+                    &mut pos,
+                    inode.ino,
+                    next,
+                    inode_d_type(inode),
+                    name.as_bytes(),
+                ) {
+                    Ok(true) => offset = next,
+                    Ok(false) => break,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        } else {
+            let start_idx = slice.partition_point(|(_, e)| (e.cookie as u64) < min_cookie);
+            for (name, dir_entry) in &slice[start_idx..] {
+                let next = match (dir_entry.cookie as u64)
+                    .checked_add(1)
+                    .and_then(|v| usize::try_from(v).ok())
+                {
+                    Some(n) => n,
+                    None => return Some(Err(FsError::Invalid)),
+                };
+                let inode = dir_entry.child.target();
+                match write_rec(
+                    dst,
+                    &mut pos,
+                    inode.ino,
+                    next,
+                    inode_d_type(inode),
+                    name.as_bytes(),
+                ) {
+                    Ok(true) => offset = next,
+                    Ok(false) => break,
+                    Err(e) => return Some(Err(e)),
+                }
             }
         }
         Some(Ok((pos, offset)))
@@ -4682,27 +5084,67 @@ impl Inode for RamFsInode {
                 Err(e) => return Some(Err(e)),
             }
         }
-        let real_offset = offset - 2;
-        for (name, inode) in state.entries.iter().skip(real_offset) {
-            let d_type = match &inode.kind {
+        let inode_d_type = |inode: &RamFsInode| -> u8 {
+            match &inode.kind {
                 NodeKind::Dir { .. } => DT_DIR,
                 NodeKind::Symlink { .. } => DT_LNK,
                 NodeKind::Fifo { .. } => DT_FIFO,
                 NodeKind::Socket { .. } => DT_SOCK,
                 NodeKind::CharDevice { .. } => 2, // DT_CHR
                 NodeKind::File { .. } => DT_REG,
-            };
-            match write_rec(
-                dst,
-                &mut pos,
-                inode.ino,
-                offset + 1,
-                d_type,
-                name.as_bytes(),
-            ) {
-                Ok(true) => offset += 1,
-                Ok(false) => break,
-                Err(e) => return Some(Err(e)),
+            }
+        };
+        let min_cookie = offset as u64;
+        let slice = state.entries.as_slice();
+        if let Some(order) = state.cookie_order.as_deref() {
+            let start_idx = order.partition_point(|&(cookie, _)| (cookie as u64) < min_cookie);
+            for &(cookie, entry_idx) in &order[start_idx..] {
+                let (name, dir_entry) = &slice[entry_idx as usize];
+                debug_assert_eq!(dir_entry.cookie, cookie);
+                let next = match (cookie as u64)
+                    .checked_add(1)
+                    .and_then(|v| usize::try_from(v).ok())
+                {
+                    Some(n) => n,
+                    None => return Some(Err(FsError::Invalid)),
+                };
+                let inode = dir_entry.child.target();
+                match write_rec(
+                    dst,
+                    &mut pos,
+                    inode.ino,
+                    next,
+                    inode_d_type(inode),
+                    name.as_bytes(),
+                ) {
+                    Ok(true) => offset = next,
+                    Ok(false) => break,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        } else {
+            let start_idx = slice.partition_point(|(_, e)| (e.cookie as u64) < min_cookie);
+            for (name, dir_entry) in &slice[start_idx..] {
+                let next = match (dir_entry.cookie as u64)
+                    .checked_add(1)
+                    .and_then(|v| usize::try_from(v).ok())
+                {
+                    Some(n) => n,
+                    None => return Some(Err(FsError::Invalid)),
+                };
+                let inode = dir_entry.child.target();
+                match write_rec(
+                    dst,
+                    &mut pos,
+                    inode.ino,
+                    next,
+                    inode_d_type(inode),
+                    name.as_bytes(),
+                ) {
+                    Ok(true) => offset = next,
+                    Ok(false) => break,
+                    Err(e) => return Some(Err(e)),
+                }
             }
         }
         Some(Ok((pos, offset)))
@@ -6543,7 +6985,7 @@ impl FileSystem for RamFs {
             .read()
             .entries
             .get(name)
-            .map(|edge| edge.target().clone())
+            .map(|entry| entry.child.target().clone())
             .ok_or(FsError::NotFound)?;
 
         // Bind the manager's authorization and POSIX type decision to this inode.
@@ -6568,24 +7010,24 @@ impl FileSystem for RamFs {
         // Try to compact only when empty or when capacity exceeds 2x target_len
         // (min 16) so oscillating link/unlink loops do not reallocate & copy the
         // entire directory map on every single unlink.
-        let (needs_compact, target_len, owner) = {
+        let (needs_compact, target_len, has_cookie_order, owner) = {
             let state = entries.read();
             let target_len = state
                 .entries
                 .len()
                 .checked_sub(1)
                 .ok_or(FsError::NotFound)?;
-            let cap = state.entries.capacity();
+            let cap = state.entries.capacity().max(state.cookie_order_capacity());
             let needs = target_len == 0 || cap > target_len.saturating_mul(2).max(16);
             let owner = if needs {
                 state.heap_charge.owner()
             } else {
                 None
             };
-            (needs, target_len, owner)
+            (needs, target_len, state.cookie_order.is_some(), owner)
         };
         let prepared = if needs_compact {
-            prepare_directory_compaction(target_len, owner)
+            prepare_directory_compaction(target_len, has_cookie_order, owner)
         } else {
             None
         };
@@ -6681,57 +7123,80 @@ impl FileSystem for RamFs {
         } else {
             None
         };
-        let growth = if is_move && !same_parent {
-            Some(prepare_directory_growth(new_parent, new_owner.clone())?)
+        let growth = if is_move {
+            if same_parent {
+                Some(prepare_directory_growth_for_name(
+                    new_parent,
+                    Some(new_name),
+                    Some(old_name),
+                    new_owner.clone(),
+                )?)
+            } else {
+                Some(prepare_directory_growth_for_name(
+                    new_parent,
+                    Some(new_name),
+                    None,
+                    new_owner.clone(),
+                )?)
+            }
         } else {
             None
         };
         let old_compact = if same_parent && is_move {
             None
         } else {
-            let (needs_compact, target, owner) = {
+            let (needs_compact, target, has_cookie_order, owner) = {
                 let state = old_entries.read();
                 let target = state
                     .entries
                     .len()
                     .checked_sub(1)
                     .ok_or(FsError::NotFound)?;
-                let cap = state.entries.capacity();
+                let cap = state.entries.capacity().max(state.cookie_order_capacity());
                 let needs = target == 0 || cap > target.saturating_mul(2).max(16);
                 let owner = if needs {
                     state.heap_charge.owner()
                 } else {
                     None
                 };
-                (needs, target, owner)
+                (needs, target, state.cookie_order.is_some(), owner)
             };
             if needs_compact {
-                prepare_directory_compaction(target, owner)
+                prepare_directory_compaction(target, has_cookie_order, owner)
             } else {
                 None
             }
         };
         let victim = if same_parent {
+            let dir_next_cookie = old_parent.dir_next_cookie().ok_or(FsError::NotDir)?;
             let mut state = old_entries.write();
-            if is_move {
-                let transfer = DirectoryOwnerTransfer::prepare(new_parent, &state, new_owner)?;
-                transfer.commit(new_parent, &mut state);
+            if is_move && dir_next_cookie.load(Ordering::Relaxed) == u32::MAX {
+                return Err(FsError::NoSpace);
             }
+            let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut state));
             let source = commit_directory_remove(&mut state, old_name, old_compact);
             if is_move {
-                commit_directory_insert(&mut state, prepared_key.unwrap(), None, source)
-                    .expect("prepared RAMFS same-parent rename publication failed");
+                commit_directory_insert(
+                    dir_next_cookie,
+                    &mut state,
+                    prepared_key.unwrap(),
+                    new_backing,
+                    source,
+                )
+                .expect("prepared RAMFS same-parent rename publication failed");
                 None
             } else {
                 Some(core::mem::replace(
-                    state
+                    &mut state
                         .entries
                         .get_mut(new_name)
-                        .expect("validated RAMFS victim disappeared"),
+                        .expect("validated RAMFS victim disappeared")
+                        .child,
                     source,
                 ))
             }
         } else {
+            let new_next_cookie = new_parent.dir_next_cookie().ok_or(FsError::NotDir)?;
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
                 let old = old_entries.write();
                 let new = new_entries.write();
@@ -6741,18 +7206,28 @@ impl FileSystem for RamFs {
                 let old = old_entries.write();
                 (old, new)
             };
+            if is_move && new_next_cookie.load(Ordering::Relaxed) == u32::MAX {
+                return Err(FsError::NoSpace);
+            }
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut new_state));
             let source = commit_directory_remove(&mut old_state, old_name, old_compact);
             if is_move {
-                commit_directory_insert(&mut new_state, prepared_key.unwrap(), new_backing, source)
-                    .expect("prepared RAMFS cross-parent rename publication failed");
+                commit_directory_insert(
+                    new_next_cookie,
+                    &mut new_state,
+                    prepared_key.unwrap(),
+                    new_backing,
+                    source,
+                )
+                .expect("prepared RAMFS cross-parent rename publication failed");
                 None
             } else {
                 Some(core::mem::replace(
-                    new_state
+                    &mut new_state
                         .entries
                         .get_mut(new_name)
-                        .expect("validated RAMFS victim disappeared"),
+                        .expect("validated RAMFS victim disappeared")
+                        .child,
                     source,
                 ))
             }
@@ -6833,11 +7308,13 @@ impl FileSystem for RamFs {
                 .entries
                 .get_mut(old_name)
                 .expect("validated RAMFS exchange entry A disappeared")
+                .child
                 .replace_target(Arc::clone(&inode_b));
             let _prev_b = state
                 .entries
                 .get_mut(new_name)
                 .expect("validated RAMFS exchange entry B disappeared")
+                .child
                 .replace_target(prev_a);
         } else {
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
@@ -6857,7 +7334,7 @@ impl FileSystem for RamFs {
                 .entries
                 .get_mut(new_name)
                 .expect("validated RAMFS exchange entry B disappeared");
-            core::mem::swap(slot_a, slot_b);
+            core::mem::swap(&mut slot_a.child, &mut slot_b.child);
         }
         if a_is_dir {
             *inode_a.parent.write() = parent_record_a;
@@ -6984,35 +7461,53 @@ impl FileSystem for RamFs {
         // `old_name` occupied by the whiteout while inserting `new_name`, so
         // directory entry count increases by +1 even when `same_parent == true`.
         let growth = if is_move {
-            Some(prepare_directory_growth(new_parent, new_owner)?)
+            Some(prepare_directory_growth_for_name(
+                new_parent,
+                Some(new_name),
+                None,
+                new_owner,
+            )?)
         } else {
             None
         };
 
         let victim = if same_parent {
+            let dir_next_cookie = old_parent.dir_next_cookie().ok_or(FsError::NotDir)?;
             let mut state = old_entries.write();
+            if is_move && dir_next_cookie.load(Ordering::Relaxed) == u32::MAX {
+                return Err(FsError::NoSpace);
+            }
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut state));
             let source = core::mem::replace(
-                state
+                &mut state
                     .entries
                     .get_mut(old_name)
-                    .expect("validated RAMFS source disappeared"),
+                    .expect("validated RAMFS source disappeared")
+                    .child,
                 whiteout_edge,
             );
             if is_move {
-                commit_directory_insert(&mut state, prepared_key.unwrap(), new_backing, source)
-                    .expect("prepared RAMFS same-parent rename_whiteout publication failed");
+                commit_directory_insert(
+                    dir_next_cookie,
+                    &mut state,
+                    prepared_key.unwrap(),
+                    new_backing,
+                    source,
+                )
+                .expect("prepared RAMFS same-parent rename_whiteout publication failed");
                 None
             } else {
                 Some(core::mem::replace(
-                    state
+                    &mut state
                         .entries
                         .get_mut(new_name)
-                        .expect("validated RAMFS victim disappeared"),
+                        .expect("validated RAMFS victim disappeared")
+                        .child,
                     source,
                 ))
             }
         } else {
+            let new_next_cookie = new_parent.dir_next_cookie().ok_or(FsError::NotDir)?;
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
                 let old = old_entries.write();
                 let new = new_entries.write();
@@ -7022,24 +7517,35 @@ impl FileSystem for RamFs {
                 let old = old_entries.write();
                 (old, new)
             };
+            if is_move && new_next_cookie.load(Ordering::Relaxed) == u32::MAX {
+                return Err(FsError::NoSpace);
+            }
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut new_state));
             let source = core::mem::replace(
-                old_state
+                &mut old_state
                     .entries
                     .get_mut(old_name)
-                    .expect("validated RAMFS source disappeared"),
+                    .expect("validated RAMFS source disappeared")
+                    .child,
                 whiteout_edge,
             );
             if is_move {
-                commit_directory_insert(&mut new_state, prepared_key.unwrap(), new_backing, source)
-                    .expect("prepared RAMFS cross-parent rename_whiteout publication failed");
+                commit_directory_insert(
+                    new_next_cookie,
+                    &mut new_state,
+                    prepared_key.unwrap(),
+                    new_backing,
+                    source,
+                )
+                .expect("prepared RAMFS cross-parent rename_whiteout publication failed");
                 None
             } else {
                 Some(core::mem::replace(
-                    new_state
+                    &mut new_state
                         .entries
                         .get_mut(new_name)
-                        .expect("validated RAMFS victim disappeared"),
+                        .expect("validated RAMFS victim disappeared")
+                        .child,
                     source,
                 ))
             }
@@ -7714,7 +8220,7 @@ mod tests {
             .unwrap()
             .backing
             .unwrap();
-        assert_eq!(prepared.backing.capacity(), 9);
+        assert_eq!(prepared.backing.as_ref().unwrap().capacity(), 9);
         assert!(matches!(
             prepare_directory_growth(dir, None),
             Err(FsError::NoSpace)
@@ -8912,6 +9418,182 @@ mod tests {
         assert_eq!(fs.statfs().unwrap().f_bfree, 3);
 
         drop((sp, f2, root, fs));
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying stable getdents cookies during unlink)
+    fn tmpfs_getdents_delete_while_iterating_1000_files_allows_rmdir() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let before = mm::heap_class_snapshot(HeapClass::RamFs);
+
+        // 1. Non-monotonic creation names ("entry-0", "entry-1", "entry-10", "entry-2", ...)
+        //    exercise the general `simple_offset` cookie path across 1,000 entries
+        //    with a 4 KiB `getdents64` buffer while unlinking every returned entry.
+        //    Hard-linking one backing file creates 1,000 directory entries well
+        //    within the default 1x hosted `HeapClass::RamFs` budget.
+        const COUNT: usize = 1000;
+        let fs = RamFs::try_new_tmpfs_with_options(0o1777, 0, 0, None, Some(2048)).unwrap();
+        let root = fs.root_inode();
+        let (dir, seed) = {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            let dir = fs
+                .create(&root, "work", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let seed = fs
+                .create(&root, "seed", FileMode::regular(0o644), &ctx)
+                .unwrap();
+            for i in 0..COUNT {
+                let name = std::format!("entry-{i}");
+                fs.link(&dir, &name, &seed, &ctx).unwrap();
+            }
+            (dir, seed)
+        };
+        let dir_ino = dir.ino();
+
+        let mut removed = std::collections::BTreeSet::new();
+        let mut offset = 0usize;
+        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+        let mut batches = 0usize;
+        loop {
+            let (written, next_off) = dir
+                .readdir_dirent64_batch(offset, &mut buf)
+                .unwrap()
+                .unwrap();
+            if written == 0 {
+                break;
+            }
+            batches += 1;
+            assert!(next_off > offset);
+            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), written) };
+            let mut cursor = 0usize;
+            let mut to_unlink = Vec::new();
+            while cursor < written {
+                let ino = u64::from_ne_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+                let reclen = u16::from_ne_bytes(bytes[cursor + 16..cursor + 18].try_into().unwrap())
+                    as usize;
+                let name_area = &bytes[cursor + 19..cursor + reclen];
+                let nul_pos = name_area.iter().position(|&b| b == 0).unwrap();
+                let name = core::str::from_utf8(&name_area[..nul_pos]).unwrap();
+                if name != "." && name != ".." {
+                    assert!(
+                        removed.insert(String::from(name)),
+                        "duplicate entry returned during delete-while-iterating: {}",
+                        name
+                    );
+                    to_unlink.push((String::from(name), ino));
+                }
+                cursor += reclen;
+            }
+            {
+                let guard = crate::topology::write();
+                let ctx = guard.setup(0, 0);
+                for (name, ino) in to_unlink {
+                    fs.unlink(&dir, &name, ino, Some(false), &ctx).unwrap();
+                }
+            }
+            offset = next_off;
+        }
+        assert!(
+            batches > 1,
+            "1,000 entries must span multiple 4 KiB batches"
+        );
+        assert_eq!(
+            removed.len(),
+            COUNT,
+            "delete-while-iterating skipped entries: removed {} of {}",
+            removed.len(),
+            COUNT
+        );
+
+        // Directory is now completely empty so rmdir MUST succeed.
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            fs.unlink(&root, "work", dir_ino, Some(true), &ctx)
+                .expect("rmdir after delete-while-iterating must succeed");
+        }
+        drop((seed, dir, root, fs));
+
+        // 2. Monotonic creation names ("f-0000".."f-0199") exercise the
+        //    `cookies_sorted_with_names` fast path across both `readdir` and
+        //    `readdir_dirent_legacy_batch` while unlinking each entry.
+        let fs2 = RamFs::try_new_tmpfs_with_options(0o1777, 0, 0, None, Some(512)).unwrap();
+        let root2 = fs2.root_inode();
+        let dir2 = {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            let d = fs2
+                .create(&root2, "mono", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            for i in 0..200usize {
+                let name = std::format!("f-{i:04}");
+                fs2.create(&d, &name, FileMode::regular(0o644), &ctx)
+                    .unwrap();
+            }
+            d
+        };
+        let dir2_ino = dir2.ino();
+
+        // First half via single-entry `readdir`, second half via `readdir_dirent_legacy_batch`.
+        let mut seen2 = 0usize;
+        let mut off2 = 0usize;
+        while seen2 < 100 {
+            let Some((next, ent)) = dir2.readdir(off2).unwrap() else {
+                break;
+            };
+            off2 = next;
+            if ent.name != "." && ent.name != ".." {
+                let guard = crate::topology::write();
+                let ctx = guard.setup(0, 0);
+                fs2.unlink(&dir2, &ent.name, ent.ino, Some(false), &ctx)
+                    .unwrap();
+                seen2 += 1;
+            }
+        }
+        let mut leg_buf = [core::mem::MaybeUninit::<u8>::uninit(); 512];
+        loop {
+            let (written, next_off) = dir2
+                .readdir_dirent_legacy_batch(off2, &mut leg_buf)
+                .unwrap()
+                .unwrap();
+            if written == 0 {
+                break;
+            }
+            let bytes =
+                unsafe { core::slice::from_raw_parts(leg_buf.as_ptr().cast::<u8>(), written) };
+            let mut cursor = 0usize;
+            let mut to_unlink = Vec::new();
+            while cursor < written {
+                let ino = u64::from_ne_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+                let reclen = u16::from_ne_bytes(bytes[cursor + 16..cursor + 18].try_into().unwrap())
+                    as usize;
+                let name_area = &bytes[cursor + 18..cursor + reclen - 1];
+                let nul_pos = name_area.iter().position(|&b| b == 0).unwrap();
+                let name = core::str::from_utf8(&name_area[..nul_pos]).unwrap();
+                to_unlink.push((String::from(name), ino));
+                cursor += reclen;
+            }
+            {
+                let guard = crate::topology::write();
+                let ctx = guard.setup(0, 0);
+                for (name, ino) in to_unlink {
+                    fs2.unlink(&dir2, &name, ino, Some(false), &ctx).unwrap();
+                    seen2 += 1;
+                }
+            }
+            off2 = next_off;
+        }
+        assert_eq!(seen2, 200);
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            fs2.unlink(&root2, "mono", dir2_ino, Some(true), &ctx)
+                .expect("rmdir after mixed readdir+legacy delete must succeed");
+        }
+        drop((dir2, root2, fs2));
+        assert_eq!(mm::heap_class_snapshot(HeapClass::RamFs), before);
     }
 }
 

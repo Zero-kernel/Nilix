@@ -87,6 +87,12 @@ pub(crate) fn configure_for_scale(scale: usize) {
     ADMISSION_SCALE.store(clamped, Ordering::Release);
 }
 
+#[cfg(feature = "host_harness")]
+pub fn set_scale_for_host_test(scale: usize) {
+    configure_for_scale(scale);
+    publish();
+}
+
 /// Ownership classes for runtime heap reservations.
 ///
 /// Per-class ceilings prevent one object family from consuming the complete
@@ -632,6 +638,13 @@ impl HeapOwner {
         uid::without_interrupts(|| self.uid.read().as_ref().map(uid::UidLease::uid))
     }
 
+    #[inline]
+    pub fn try_host_uid(&self) -> Option<u32> {
+        self.uid
+            .try_read()
+            .and_then(|guard| guard.as_ref().map(uid::UidLease::uid))
+    }
+
     pub fn uid_snapshot(&self) -> Option<NsBudgetSnapshot> {
         uid::without_interrupts(|| self.uid.read().as_ref().map(uid::UidLease::snapshot))
     }
@@ -733,9 +746,20 @@ impl HeapOwner {
 
     #[inline]
     fn reserve(&self, class: HeapClass, bytes: usize) -> Result<(), HeapAdmissionError> {
+        self.reserve_with_uid(class, bytes).map_err(|(err, _)| err)
+    }
+
+    #[inline]
+    fn reserve_with_uid(
+        &self,
+        class: HeapClass,
+        bytes: usize,
+    ) -> Result<(), (HeapAdmissionError, Option<u32>)> {
         uid::without_interrupts(|| {
             let domain = self.uid.read();
+            let host_uid = domain.as_ref().map(uid::UidLease::uid);
             self.reserve_in_domain(class, bytes, domain.as_ref())
+                .map_err(|err| (err, host_uid))
         })
     }
 
@@ -928,12 +952,14 @@ pub fn current_owner_non_exec_remaining() -> Option<usize> {
 pub fn current_owner_key() -> usize {
     #[cfg(not(feature = "host_harness"))]
     {
-        let cpu = cpu_local::current_cpu();
-        if cpu.in_irq() || cpu.in_soft_progress() {
-            return 0;
-        }
-        let cpu_id = cpu.cpu_id.load(Ordering::Relaxed);
-        CURRENT_OWNER_KEYS[cpu_id].0.load(Ordering::Relaxed)
+        uid::without_interrupts(|| {
+            let cpu = cpu_local::current_cpu();
+            if cpu.in_irq() || cpu.in_soft_progress() {
+                return 0;
+            }
+            let cpu_id = cpu.cpu_id.load(Ordering::Relaxed);
+            CURRENT_OWNER_KEYS[cpu_id].0.load(Ordering::Relaxed)
+        })
     }
     #[cfg(feature = "host_harness")]
     {
@@ -955,11 +981,46 @@ pub fn current_owner_key() -> usize {
 /// global, class, owner, or UID limit so bounded kernel caches (e.g. recycled
 /// PCB pools and recycled pipe buffer pools) can release retained charges before
 /// an allocation fails with `ENOMEM`.
-const MAX_HEAP_CACHE_RECLAIM_CBS: usize = 8;
+const MAX_HEAP_CACHE_RECLAIM_CBS: usize = 16;
 static HEAP_CACHE_RECLAIM_CBS: [AtomicUsize; MAX_HEAP_CACHE_RECLAIM_CBS] =
+    [const { AtomicUsize::new(0) }; MAX_HEAP_CACHE_RECLAIM_CBS];
+static HEAP_SCOPED_CACHE_RECLAIM_CBS: [AtomicUsize; MAX_HEAP_CACHE_RECLAIM_CBS] =
     [const { AtomicUsize::new(0) }; MAX_HEAP_CACHE_RECLAIM_CBS];
 static HEAP_OWNER_CACHE_DRAIN_CBS: [AtomicUsize; MAX_HEAP_CACHE_RECLAIM_CBS] =
     [const { AtomicUsize::new(0) }; MAX_HEAP_CACHE_RECLAIM_CBS];
+
+/// Signature for a non-blocking heap-cache reclaim callback that receives the
+/// refusal reason, requested class, owner key, and optional host UID so caches
+/// can avoid evicting unrelated tenants on owner/UID/non-matching-class limits.
+pub type ScopedCacheReclaimFn = fn(HeapAdmissionError, HeapClass, usize, Option<u32>) -> usize;
+
+/// Register a non-blocking scoped heap-cache reclaim callback (idempotent by pointer).
+///
+/// The callback MUST use `try_lock()` on its internal pools and MUST NOT acquire
+/// subsystem locks that could already be held across `try_reserve_heap`.
+pub fn register_scoped_cache_reclaim_callback(reclaim: ScopedCacheReclaimFn) {
+    let addr = reclaim as usize;
+    if addr == 0 {
+        return;
+    }
+    for slot in &HEAP_SCOPED_CACHE_RECLAIM_CBS {
+        let cur = slot.load(Ordering::Acquire);
+        if cur == addr {
+            return;
+        }
+        if cur == 0
+            && slot
+                .compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+        if slot.load(Ordering::Acquire) == addr {
+            return;
+        }
+    }
+    debug_assert!(false, "scoped heap cache reclaim callback table full");
+}
 
 /// Register a non-blocking heap-cache reclaim callback (idempotent by pointer).
 ///
@@ -1037,7 +1098,12 @@ pub fn drain_owner_caches(owner_key: usize) -> usize {
 }
 
 #[inline]
-fn try_reclaim_heap_caches() -> usize {
+fn try_reclaim_heap_caches(
+    err: HeapAdmissionError,
+    class: HeapClass,
+    owner_key: usize,
+    host_uid: Option<u32>,
+) -> usize {
     #[cfg(not(feature = "host_harness"))]
     {
         if !x86_64::instructions::interrupts::are_enabled() {
@@ -1059,6 +1125,16 @@ fn try_reclaim_heap_caches() -> usize {
         let reclaim: fn() -> usize = unsafe { core::mem::transmute(addr) };
         reclaimed = reclaimed.saturating_add(reclaim());
     }
+    for slot in &HEAP_SCOPED_CACHE_RECLAIM_CBS {
+        let addr = slot.load(Ordering::Acquire);
+        if addr == 0 {
+            continue;
+        }
+        // SAFETY: `addr` was stored from a valid `ScopedCacheReclaimFn` in
+        // `register_scoped_cache_reclaim_callback`.
+        let reclaim: ScopedCacheReclaimFn = unsafe { core::mem::transmute(addr) };
+        reclaimed = reclaimed.saturating_add(reclaim(err, class, owner_key, host_uid));
+    }
     reclaimed
 }
 
@@ -1079,26 +1155,44 @@ fn current_owner() -> Option<Arc<HeapOwner>> {
     })
 }
 
-fn reserve_owned_pair(
+fn reserve_owned_pair_with_uid(
     class: HeapClass,
     bytes: usize,
     owner: &Option<Arc<HeapOwner>>,
-) -> Result<(), HeapAdmissionError> {
+) -> Result<(), (HeapAdmissionError, Option<u32>)> {
     if let Some(owner) = owner {
-        owner.reserve(class, bytes)?;
+        owner.reserve_with_uid(class, bytes)?;
     }
     if let Err(error) = reserve_pair(class, bytes) {
         if let Some(owner) = owner {
             owner.release(class, bytes);
         }
-        return Err(error);
+        return Err((error, None));
     }
     Ok(())
+}
+
+/// Refusal scope captured atomically during heap admission so fallback cache
+/// reclaim targets the exact owner or host UID that was refused without
+/// re-reading task/CPU state after a potential migration or credential change.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HeapRefusalScope {
+    pub owner_key: usize,
+    pub host_uid: Option<u32>,
 }
 
 /// Reserve bytes before a fallible allocation or side effect.
 pub fn try_reserve(class: HeapClass, bytes: usize) -> Result<HeapReservation, HeapAdmissionError> {
     try_reserve_owned(class, bytes, current_owner())
+}
+
+/// Reserve bytes and propagate the exact owner key and host UID captured
+/// during admission if a scoped refusal occurred.
+pub fn try_reserve_with_scope(
+    class: HeapClass,
+    bytes: usize,
+) -> Result<HeapReservation, (HeapAdmissionError, HeapRefusalScope)> {
+    try_reserve_owned_with_scope(class, bytes, current_owner())
 }
 
 /// Preserve the allocation's owner when growing a retained aggregate. Passing
@@ -1108,6 +1202,14 @@ pub fn try_reserve_owned(
     bytes: usize,
     owner: Option<Arc<HeapOwner>>,
 ) -> Result<HeapReservation, HeapAdmissionError> {
+    try_reserve_owned_with_scope(class, bytes, owner).map_err(|(err, _)| err)
+}
+
+pub fn try_reserve_owned_with_scope(
+    class: HeapClass,
+    bytes: usize,
+    owner: Option<Arc<HeapOwner>>,
+) -> Result<HeapReservation, (HeapAdmissionError, HeapRefusalScope)> {
     // Hosted sub-crate tests link `mm` as a dependency, so the
     // kernel's normal boot publication hook is not executed before an admitted
     // container is exercised. Keep the production contract strict (the feature
@@ -1118,23 +1220,72 @@ pub fn try_reserve_owned(
     if !is_published() {
         publish();
     }
+    let owner_key = owner.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
     if !is_published() {
-        return Err(HeapAdmissionError::NotPublished);
+        return Err((
+            HeapAdmissionError::NotPublished,
+            HeapRefusalScope {
+                owner_key,
+                host_uid: None,
+            },
+        ));
     }
-    if let Err(err) = reserve_owned_pair(class, bytes, &owner) {
-        if matches!(
-            err,
-            HeapAdmissionError::GlobalLimit
-                | HeapAdmissionError::ClassLimit
-                | HeapAdmissionError::OwnerLimit
-                | HeapAdmissionError::OwnerClassLimit
-                | HeapAdmissionError::UidLimit
-                | HeapAdmissionError::UidClassLimit
-        ) && try_reclaim_heap_caches() > 0
-        {
-            reserve_owned_pair(class, bytes, &owner)?;
-        } else {
-            return Err(err);
+    const MAX_RECLAIM_ROUNDS: usize = 8;
+    let mut tried_non_uid = 0u8;
+    let mut tried_uid_scopes: [Option<(u8, Option<u32>)>; MAX_RECLAIM_ROUNDS] =
+        [None; MAX_RECLAIM_ROUNDS];
+    let mut tried_uid_len = 0usize;
+    let mut rounds = 0usize;
+    loop {
+        match reserve_owned_pair_with_uid(class, bytes, &owner) {
+            Ok(()) => break,
+            Err((err, host_uid)) => {
+                let scope = HeapRefusalScope {
+                    owner_key,
+                    host_uid,
+                };
+                if rounds >= MAX_RECLAIM_ROUNDS {
+                    return Err((err, scope));
+                }
+                match err {
+                    HeapAdmissionError::GlobalLimit
+                    | HeapAdmissionError::ClassLimit
+                    | HeapAdmissionError::OwnerLimit
+                    | HeapAdmissionError::OwnerClassLimit => {
+                        let bit = match err {
+                            HeapAdmissionError::GlobalLimit => 1u8 << 0,
+                            HeapAdmissionError::ClassLimit => 1u8 << 1,
+                            HeapAdmissionError::OwnerLimit => 1u8 << 2,
+                            HeapAdmissionError::OwnerClassLimit => 1u8 << 3,
+                            _ => unreachable!(),
+                        };
+                        if (tried_non_uid & bit) != 0 {
+                            return Err((err, scope));
+                        }
+                        tried_non_uid |= bit;
+                    }
+                    HeapAdmissionError::UidLimit | HeapAdmissionError::UidClassLimit => {
+                        let tag = if err == HeapAdmissionError::UidLimit {
+                            0u8
+                        } else {
+                            1u8
+                        };
+                        let key = (tag, host_uid);
+                        if tried_uid_scopes[..tried_uid_len].contains(&Some(key))
+                            || tried_uid_len >= MAX_RECLAIM_ROUNDS
+                        {
+                            return Err((err, scope));
+                        }
+                        tried_uid_scopes[tried_uid_len] = Some(key);
+                        tried_uid_len += 1;
+                    }
+                    _ => return Err((err, scope)),
+                }
+                rounds += 1;
+                if try_reclaim_heap_caches(err, class, owner_key, host_uid) == 0 {
+                    return Err((err, scope));
+                }
+            }
         }
     }
     Ok(HeapReservation {
@@ -1167,16 +1318,38 @@ impl HeapReservation {
     /// Reconcile an estimate with the allocator's actual resulting capacity.
     /// Increasing remains fallible; decreasing releases the excess immediately.
     pub fn resize(&mut self, new_bytes: usize) -> Result<(), HeapAdmissionError> {
+        self.resize_with_scope(new_bytes).map_err(|(err, _)| err)
+    }
+
+    pub fn resize_with_scope(
+        &mut self,
+        new_bytes: usize,
+    ) -> Result<(), (HeapAdmissionError, HeapRefusalScope)> {
+        let owner_key = self.owner.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
+        let empty_scope = HeapRefusalScope {
+            owner_key,
+            host_uid: None,
+        };
         if !self.armed {
-            return Err(HeapAdmissionError::CorruptState);
+            return Err((HeapAdmissionError::CorruptState, empty_scope));
         }
         match new_bytes.cmp(&self.bytes) {
             core::cmp::Ordering::Equal => Ok(()),
             core::cmp::Ordering::Greater => {
                 let additional = new_bytes
                     .checked_sub(self.bytes)
-                    .ok_or(HeapAdmissionError::ArithmeticOverflow)?;
-                reserve_owned_pair(self.class, additional, &self.owner)?;
+                    .ok_or((HeapAdmissionError::ArithmeticOverflow, empty_scope))?;
+                reserve_owned_pair_with_uid(self.class, additional, &self.owner).map_err(
+                    |(err, host_uid)| {
+                        (
+                            err,
+                            HeapRefusalScope {
+                                owner_key,
+                                host_uid,
+                            },
+                        )
+                    },
+                )?;
                 self.bytes = new_bytes;
                 Ok(())
             }
@@ -1184,8 +1357,8 @@ impl HeapReservation {
                 let excess = self
                     .bytes
                     .checked_sub(new_bytes)
-                    .ok_or(HeapAdmissionError::ArithmeticOverflow)?;
-                release_reserved_pair(self.class, excess)?;
+                    .ok_or((HeapAdmissionError::ArithmeticOverflow, empty_scope))?;
+                release_reserved_pair(self.class, excess).map_err(|err| (err, empty_scope))?;
                 if let Some(owner) = &self.owner {
                     owner.release(self.class, excess);
                 }
@@ -1271,6 +1444,11 @@ impl HeapCharge {
         self.owner
             .as_ref()
             .map_or(0, |owner| Arc::as_ptr(owner) as usize)
+    }
+
+    #[inline]
+    pub fn try_host_uid(&self) -> Option<u32> {
+        self.owner.as_deref().and_then(HeapOwner::try_host_uid)
     }
 
     /// Prepare transfer of ALL live capacity, including boot-created capacity.
