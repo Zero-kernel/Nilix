@@ -1084,6 +1084,7 @@ def _configure_pam_common(rootfs: Path) -> None:
 
     # Parse enabled (`Default: yes`) profiles from `/usr/share/pam-configs/*`.
     profiles: list[tuple[int, str, dict[str, list[str]]]] = []
+    saw_profile_file = False
     configs_dir = _safe_dest_path(rootfs, "usr/share/pam-configs")
     if configs_dir.is_dir() and not configs_dir.is_symlink():
         for entry in sorted(configs_dir.iterdir(), key=lambda p: p.name):
@@ -1094,6 +1095,7 @@ def _configure_pam_common(rootfs: Path) -> None:
                 or not entry.is_file()
             ):
                 continue
+            saw_profile_file = True
             parsed = _parse_pam_config_profile(entry)
             default_vals = parsed.get("default", [])
             if not default_vals or default_vals[0].lower() != "yes":
@@ -1106,7 +1108,7 @@ def _configure_pam_common(rootfs: Path) -> None:
     profiles.sort(key=lambda item: (item[0], item[1]))
 
     enabled_profiles = [p[2] for p in profiles]
-    if not enabled_profiles:
+    if not saw_profile_file:
         enabled_profiles = [_DEFAULT_UNIX_PAM_PROFILE]
 
     _ensure_dir(rootfs, "etc/pam.d", 0o755)

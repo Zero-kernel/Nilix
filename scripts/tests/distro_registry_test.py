@@ -1385,6 +1385,23 @@ hostname = "pinned-host"
             self.assertNotIn("[default=1]", closed_auth)
             self.assertIn("auth\trequisite\t\t\tpam_deny.so", closed_auth)
 
+            # If profiles exist under `/usr/share/pam-configs` but all have
+            # `Default: no`, do NOT silently reinstate `_DEFAULT_UNIX_PAM_PROFILE`.
+            (sec_dir / "pam_unix.so").write_bytes(b"")
+            for p in (rootfs / "usr/share/pam-configs").iterdir():
+                p.write_text(
+                    p.read_text(encoding="utf-8").replace("Default: yes", "Default: no"),
+                    encoding="utf-8",
+                )
+            for name in ("common-auth", "common-account", "common-password"):
+                (rootfs / "etc/pam.d" / name).unlink()
+            build_glibc_image._configure_pam_common(rootfs)
+            for name in ("common-auth", "common-account", "common-password"):
+                body = (rootfs / "etc/pam.d" / name).read_text(encoding="utf-8")
+                self.assertNotIn("pam_unix.so", body, name)
+                self.assertNotIn("[default=1]", body, name)
+                self.assertIn("pam_deny.so", body, name)
+
 
 if __name__ == "__main__":
     unittest.main()
