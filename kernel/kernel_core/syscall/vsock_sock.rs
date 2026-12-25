@@ -397,7 +397,10 @@ impl PendingRstQueue {
             .try_reserve_for(needed, charge)
             .map_err(|_| SyscallError::ENOMEM)?;
         self.reserved = needed;
-        Ok(PendingRstReservation { active: true })
+        Ok(PendingRstReservation {
+            active: true,
+            reset_epoch: self.reset_epoch,
+        })
     }
 
     /// Clear queued pre-reset RST headers without releasing backing capacity
@@ -427,6 +430,7 @@ impl PendingRstQueue {
 /// `VSOCK_PENDING_RSTS` even under simultaneous TX saturation and OOM.
 struct PendingRstReservation {
     active: bool,
+    reset_epoch: u64,
 }
 
 impl PendingRstReservation {
@@ -434,6 +438,10 @@ impl PendingRstReservation {
         self.active = false;
         let mut pending = VSOCK_PENDING_RSTS.lock();
         pending.reserved = pending.reserved.saturating_sub(1);
+        if pending.reset_epoch != self.reset_epoch {
+            pending.release_if_idle();
+            return;
+        }
         let exists = pending.entries.iter().any(|h| {
             h.src_cid == rst.src_cid
                 && h.dst_cid == rst.dst_cid
@@ -459,8 +467,11 @@ impl Drop for PendingRstReservation {
 
 static VSOCK_PENDING_RSTS: Mutex<PendingRstQueue> = Mutex::new(PendingRstQueue::new());
 
-fn queue_pending_rst(rst: VirtioVsockHdr) {
+fn queue_pending_rst_if_epoch(rst: VirtioVsockHdr, expected_epoch: u64) {
     let mut pending = VSOCK_PENDING_RSTS.lock();
+    if pending.reset_epoch != expected_epoch {
+        return;
+    }
     let exists = pending.entries.iter().any(|h| {
         h.src_cid == rst.src_cid
             && h.dst_cid == rst.dst_cid
@@ -489,7 +500,7 @@ impl Drop for PendingRstDrainGuard {
 
 fn drain_pending_rsts(transport: &dyn virtio_vsock::VsockHostTransport) {
     loop {
-        let next = {
+        let (next, epoch_before) = {
             let mut pending = VSOCK_PENDING_RSTS.lock();
             if pending.draining.is_some() {
                 // Another drainer is already transmitting an RST; leave it to finish.
@@ -503,13 +514,16 @@ fn drain_pending_rsts(transport: &dyn virtio_vsock::VsockHostTransport) {
             // concurrent same-CID transport reset + replacement connect cannot
             // reuse this tuple while `try_send_packet` is still in progress.
             pending.draining = Some(hdr);
-            hdr
+            (hdr, pending.reset_epoch)
         };
         let drain_guard = PendingRstDrainGuard;
         let res = transport.try_send_packet(&next, &[]);
         {
             let mut pending = VSOCK_PENDING_RSTS.lock();
-            if res == Ok(true) && pending.entries.first().copied() == Some(next) {
+            if res == Ok(true)
+                && pending.reset_epoch == epoch_before
+                && pending.entries.first().copied() == Some(next)
+            {
                 let _ = pending.entries.remove_retaining_capacity(0);
             }
             pending.draining = None;
@@ -1182,13 +1196,23 @@ fn send_host_rst_reserved(
 }
 
 fn send_host_rst_reserved_hdr(rst: &VirtioVsockHdr, reservation: Option<PendingRstReservation>) {
-    if let Some(transport) = virtio_vsock::host_transport() {
-        if transport.try_send_packet(rst, &[]) != Ok(true) {
-            if let Some(res) = reservation {
-                res.commit(*rst);
-            } else {
-                queue_pending_rst(*rst);
+    let Some(transport) = virtio_vsock::host_transport() else {
+        return;
+    };
+    let epoch_before = {
+        let pending = VSOCK_PENDING_RSTS.lock();
+        if let Some(ref res) = reservation {
+            if pending.reset_epoch != res.reset_epoch {
+                return;
             }
+        }
+        pending.reset_epoch
+    };
+    if transport.try_send_packet(rst, &[]) != Ok(true) {
+        if let Some(res) = reservation {
+            res.commit(*rst);
+        } else {
+            queue_pending_rst_if_epoch(*rst, epoch_before);
         }
     }
 }
@@ -1494,7 +1518,10 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
     let mut credit_reply: Option<VirtioVsockHdr> = None;
     {
         let mut st = ep.state.lock();
-        if st.local_cid as u64 != dst_cid || dst_cid != virtio_vsock::local_cid() {
+        if ep.transport_gen.load(Ordering::Acquire) != packet_gen
+            || st.local_cid as u64 != dst_cid
+            || dst_cid != virtio_vsock::local_cid()
+        {
             return;
         }
         let flags = { hdr.flags };
