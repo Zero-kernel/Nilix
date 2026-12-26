@@ -153,6 +153,7 @@ case "$group" in
         check hosted -- make test-hosted-subcrates
         ;;
     tools)
+        check crypto-reference -- python3 scripts/tools/crypto_validation.py --output "$out/crypto-reference.json"
         check fuzzer-tests -- cargo test --locked --manifest-path userspace/fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu
         check fuzzer-clippy -- cargo clippy --locked --manifest-path userspace/fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
         check concurrency-models -- python3 scripts/tools/fuzz_coverage.py --models --output "$out/concurrency-models.json"

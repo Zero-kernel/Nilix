@@ -160,3 +160,20 @@ Weakening a rule can turn a real failure green. Review changes to `proofs.rs`,
 add a mutation to `rules.json` that breaks the kernel logic it protects. A rule
 can pass because its programs or tables are too small to show the bug; only the
 mutation reveals that.
+
+## Evidence controls
+
+The runner requires a complete terminal result and rejects duplicate harness
+records, inconsistent success/failure output, timeouts and vacuous proofs.
+Mutation mode first proves the selected unchanged harnesses; a planted bug counts
+only with a counterexample, the expected nonzero exit, and exactly the selected
+harness. `scripts/tests/kani_runner_test.py` tests this fail-closed parser and
+control flow; real Kani proofs and mutations remain mandatory in CI.
+
+JSON reports include hashes of the production inputs, harnesses, model, build
+transformations, rules and runner. These identify the assumptions behind a run;
+they are not an approval of changed assumptions or a proof of runtime stack,
+allocator, interrupt or SMP behavior. The hosted `heap_owner_state_machine`
+regression complements the allocation-failure proofs with production ledger
+reserve/resize/refusal/commit/absorb/abort/close transitions, including teardown
+conservation. It remains a component test, not a guest syscall test.

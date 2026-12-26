@@ -478,6 +478,27 @@ impl RuntimeTest for UsercopyBootRootGuardTest {
     }
 }
 
+#[path = "../mm/heap_workflow_test_support.rs"]
+mod heap_workflow;
+
+struct HeapOwnerWorkflowTest;
+
+impl RuntimeTest for HeapOwnerWorkflowTest {
+    fn name(&self) -> &'static str {
+        "heap_owner_workflow"
+    }
+    fn description(&self) -> &'static str {
+        "Replay reserve/refuse/commit/abort/absorb/release with exact owner accounting"
+    }
+    fn run(&self) -> TestResult {
+        if !mm::heap_budgets_published() {
+            return TestResult::Fail(String::from("heap budget publication is required"));
+        }
+        heap_workflow::run_regressions();
+        TestResult::Pass
+    }
+}
+
 /// Test R186-4 P0-A: VMA/MM metadata heap admission with CoreProcess coexistence
 fn assert_admission_lanes_at_least(
     baseline: mm::HeapAdmissionSnapshot,
@@ -3904,6 +3925,7 @@ impl RuntimeTest for SchedulerSmpGateTest {
 fn runtime_test_registry() -> Vec<&'static dyn RuntimeTest> {
     let mut all_tests: Vec<&'static dyn RuntimeTest> = alloc::vec![
         &HeapAllocationTest,
+        &HeapOwnerWorkflowTest,
         &BuddyAllocatorTest,
         &PcpFrameCacheZeroingAndConservationTest,
         &UsercopyBootRootGuardTest,

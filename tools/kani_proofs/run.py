@@ -8,6 +8,7 @@
     run.py --watch              rerun when a proven source file changes
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -39,37 +40,58 @@ def path_of(name):
 
 
 def parse(output):
-    """Map each harness to (verdict, seconds) from terse, possibly threaded, output."""
-    results, current, thread = {}, {}, "0"
-    for line in output.splitlines():
-        prefix = re.match(r"^Thread (\d+):", line)
+    """Require one terminal verdict; incomplete/duplicate output fails closed."""
+    results, current = {}, {}
+    thread = "0"
+    for raw in output.splitlines():
+        prefix = re.match(r"^Thread (\d+): ?(.*)$", raw)
         if prefix:
-            thread = prefix.group(1)
-        started = RESULT.match(line)
+            thread, line = prefix.groups()
+        else:
+            line = raw
+        started = re.match(r"^Checking harness (\S+?)\.\.\.$", line)
         if started:
-            current[thread] = started.group(1).replace("::proofs::", "::", 1)
-            results[current[thread]] = ["no result", None, False]
+            name = started.group(1).replace("::proofs::", "::", 1)
+            current[thread] = name
+            if name in results:
+                results[name]["invalid"] = True
+            else:
+                results[name] = dict(terminal=None, failed=False, empty=False,
+                                     invalid=False, timeout=False, seconds=None)
+            continue
         name = current.get(thread)
         if name is None:
             continue
+        row = results[name]
         if line.startswith("VERIFICATION:- "):
-            # Without a failed check there is no counterexample: Kani gave up.
-            if line.endswith("SUCCESSFUL"):
-                results[name][0] = "proven"
-            elif results[name][0] != "failed":
-                results[name][0] = "tool error"
+            if row["terminal"] is not None:
+                row["invalid"] = True
+            row["terminal"] = line.removeprefix("VERIFICATION:- ").strip()
         elif line.startswith("Failed Checks:"):
-            results[name][0] = "failed"
+            row["failed"] = True
         elif covers := re.match(r"^ \*\* (\d+) of (\d+) cover properties satisfied", line):
-            # A proof that never reaches its checks holds, but says nothing.
-            if covers.group(1) != covers.group(2):
-                results[name][2] = True
+            row["empty"] |= covers.group(1) != covers.group(2)
         elif line.startswith("CBMC timed out"):
-            results[name][0] = "timed out"
+            row["timeout"] = True
         elif line.startswith("Verification Time: "):
-            results[name][1] = round(float(line.split()[2].rstrip("s")), 1)
-    return {name: ("vacuous" if empty and verdict == "proven" else verdict, seconds)
-            for name, (verdict, seconds, empty) in results.items()}
+            try:
+                row["seconds"] = round(float(line.split()[2].rstrip("s")), 1)
+            except (ValueError, IndexError):
+                row["invalid"] = True
+    verdicts = {}
+    for name, row in results.items():
+        verdict = "tool error"
+        if not row["invalid"]:
+            if row["timeout"]:
+                verdict = "timed out"
+            elif row["terminal"] == "SUCCESSFUL" and not row["failed"]:
+                verdict = "vacuous" if row["empty"] else "proven"
+            elif row["terminal"] == "FAILED" and row["failed"]:
+                verdict = "failed"
+            elif row["terminal"] is None:
+                verdict = "no result"
+        verdicts[name] = (verdict, row["seconds"])
+    return verdicts
 
 
 def filters(contract, names):
@@ -151,18 +173,31 @@ def undeclared(contract):
 
 
 def mutate(contract, args):
+    # A mutation is meaningful only when the unchanged contract passes first.
+    chosen = [(i, bug) for i, bug in enumerate(contract["mutations"])
+              if not args.rule or any(text in bug["caught_by"] for text in args.rule)]
+    baseline_args = argparse.Namespace(**vars(args))
+    baseline_args.rule = [bug["caught_by"] for _, bug in chosen]
+    baseline_args.slow = True  # every selected mutation needs its positive control
+    if not chosen:
+        return False, {}
+    baseline_ok, baseline = prove(contract, baseline_args)
+    if not baseline_ok:
+        return False, {"baseline": baseline}
+
     def one(item):
         index, bug = item
         env = {f"KANI_MUTATION_{k.upper()}": bug[k] for k in ("file", "from", "to")}
-        _, output = kani([bug["caught_by"]], args, args.target_dir / f"mutation-{index}", env)
-        verdict = parse(output).get(bug["caught_by"], ("missing",))[0]
+        code, output = kani([bug["caught_by"]], args, args.target_dir / f"mutation-{index}", env)
+        parsed = parse(output)
+        verdict = parsed.get(bug["caught_by"], ("missing",))[0]
+        if code != 1 or set(parsed) != {bug["caught_by"]}:
+            verdict = "tool error"
         # "failed" means a counterexample. A timeout or build error is not a catch.
         if verdict != "failed":
             print(output[-3000:], file=sys.stderr)
         return bug["bug"], "caught" if verdict == "failed" else f"missed ({verdict})"
     with ThreadPoolExecutor(args.jobs) as pool:
-        chosen = [(i, bug) for i, bug in enumerate(contract["mutations"])
-                  if not args.rule or any(text in bug["caught_by"] for text in args.rule)]
         results = dict(pool.map(one, chosen))
     for bug, verdict in results.items():
         print(f"{verdict:>10}  {bug}")
@@ -209,6 +244,10 @@ def main():
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps({"status": "passed" if ok else "failed",
                                            "mode": "mutations" if args.mutations else "proofs",
+                                           "evidence_sha256": {
+                                               str(p.relative_to(HERE.parents[1])): hashlib.sha256(p.read_bytes()).hexdigest()
+                                               for p in [*SOURCES, HERE / "rules.json", HERE / "build.rs", Path(__file__)]
+                                           },
                                            "results": results}, indent=2) + "\n")
     return 0 if ok else 1
 

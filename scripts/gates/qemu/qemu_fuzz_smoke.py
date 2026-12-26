@@ -2,6 +2,8 @@
 """Require real process/guest evidence from the cargo-fuzz QEMU adapter."""
 
 import argparse
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -88,27 +90,49 @@ def linux_reference():
     if first <= 0 or first != second:
         raise RuntimeError("Linux getpid reference failed")
     os.sched_yield()  # raises on failure
-    return {"getpid": [1, 1], "uname": [0], "sched_yield": [0]}
+    # libc getcwd wraps the host syscall; record ERANGE and returned byte length.
+    # Host and guest CWD differ, so compare errno, successful bounds and stability.
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.getcwd.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.getcwd.restype = ctypes.c_void_p
+    values = []
+    for capacity in (1, 4096, 1, 4096):
+        buf = ctypes.create_string_buffer(capacity)
+        ctypes.set_errno(0)
+        result = libc.getcwd(buf, capacity)
+        values.append(len(buf.value) + 1 if result else -ctypes.get_errno())
+    recovery = normalize_getcwd(values)
+    return {"getpid": [1, 1], "uname": [0], "getcwd_recovery": recovery, "sched_yield": [0]}
+
+
+def normalize_getcwd(values):
+    if (len(values) != 4 or values[0] != -errno.ERANGE or values[2] != -errno.ERANGE
+            or not 2 <= values[1] <= 4096 or values[1] != values[3]):
+        raise RuntimeError("getcwd must recover twice after ERANGE with stable bounded length")
+    return [-errno.ERANGE, 1, -errno.ERANGE, 1]
 
 
 def check_guest_evidence(artifact_root, output, reference=None):
     reference = linux_reference() if reference is None else reference
     runs = sorted(artifact_root.glob("nilix-syz-v2-*"))
     launched = re.findall(r"^NILIX_SYZ_QEMU_STARTED pid=([1-9][0-9]*) artifacts=(.+)$", output, re.M)
-    if len(runs) != 3 or len(launched) != 3:
-        raise RuntimeError("expected exactly three real QEMU launches and retained runs")
+    if len(runs) != 4 or len(launched) != 4:
+        raise RuntimeError("expected exactly four real QEMU launches and retained runs")
     if {Path(path).resolve() for _, path in launched} != {run.resolve() for run in runs}:
         raise RuntimeError("process launch records do not match the retained runs")
-    if output.count("QEMU-FUZZ-SMOKE PASS seeds=3") != 1:
+    if output.count("QEMU-FUZZ-SMOKE PASS seeds=4") != 1:
         raise RuntimeError("missing or ambiguous adapter completion")
     for seed in ("getpid", "uname"):
         if len(re.findall(rf"^QEMU-FUZZ-SEED PASS name={seed} occupied=[1-9][0-9]*$", output, re.M)) != 1:
             raise RuntimeError(f"missing nonempty authenticated coverage for {seed}")
     if len(re.findall(r"^QEMU-FUZZ-ZERO-SMOKE PASS name=sched_yield occupied=0$", output, re.M)) != 1:
         raise RuntimeError("missing zero authenticated coverage for sched_yield")
+    workflow = re.findall(r"^QEMU-FUZZ-WORKFLOW PASS name=getcwd_recovery occupied=([0-9]+)$", output, re.M)
+    if len(workflow) != 1:
+        raise RuntimeError("missing or duplicate authenticated getcwd workflow completion")
     zero_slot_runs = 0
     nonzero_slot_runs = 0
-    # The adapter launches getpid, uname, then sched_yield in this order.
+    # The adapter launches getpid, uname, getcwd_recovery, then sched_yield.
     # Do not associate semantic expectations with lexicographic tempdir order.
     for index, (_, run_path) in enumerate(launched):
         run = Path(run_path)
@@ -127,13 +151,20 @@ def check_guest_evidence(artifact_root, output, reference=None):
         if index == 0:
             if len(values) != 2 or not 0 < values[0] <= 0x7fffffff or values[0] != values[1]:
                 raise RuntimeError("getpid must return the same positive PID twice")
+        elif index == 2:
+            normalize_getcwd(values)
         elif values != [0]:
             raise RuntimeError("uname/sched_yield returned an error despite valid coverage")
-        name = ("getpid", "uname", "sched_yield")[index]
+        name = ("getpid", "uname", "getcwd_recovery", "sched_yield")[index]
         normalized = [1, 1] if index == 0 else values
+        if index == 2:
+            normalized = normalize_getcwd(values)
         if normalized != reference[name]:
             raise RuntimeError(f"Nilix/Linux semantic mismatch: {name}")
-        if int(passes[0][1]) == 0:
+        if index == 2:
+            if int(passes[0][1]) != int(workflow[0]):
+                raise RuntimeError("getcwd workflow coverage disagrees with authenticated result")
+        elif int(passes[0][1]) == 0:
             zero_slot_runs += 1
         else:
             nonzero_slot_runs += 1
@@ -192,7 +223,7 @@ def main():
             if sha256(run / "esp/EFI/BOOT/BOOTX64.EFI") != identity["bootloader_sha256"]:
                 raise RuntimeError("executed bootloader identity changed")
         status = 0
-        print("QEMU-FUZZ-GATE PASS: 3 process launches, 3 authenticated guest completions")
+        print("QEMU-FUZZ-GATE PASS: 4 process launches, 4 authenticated guest completions")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"QEMU-FUZZ-GATE FAIL: {error}")
     finally:

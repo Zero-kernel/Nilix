@@ -233,6 +233,15 @@ pub fn pipe_sequence(capacity: u8, data: &[u8]) {
     }
 }
 
+/// Production reservation lifecycle with an independent byte-count oracle.
+/// This is a hosted component workflow, not guest allocation or syscall E2E.
+#[path = "../../kernel/mm/heap_workflow_test_support.rs"]
+mod heap_workflow;
+
+pub fn heap_owner_sequence(data: &[u8]) {
+    heap_workflow::heap_owner_sequence(data);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +259,15 @@ mod tests {
                 test(&data);
             }
         }
+    }
+    #[test]
+    fn heap_owner_state_machine() {
+        heap_workflow::run_regressions();
+        // reserve -> refused growth -> publish -> reserve -> absorb -> close.
+        heap_owner_sequence(&[0, 64, 1, 255, 2, 0, 0, 32, 5, 0, 4, 0]);
+        // private construction abort and shrink-to-zero.
+        heap_owner_sequence(&[0, 128, 1, 0, 3, 0, 0, 16, 3, 0]);
+        inputs(heap_owner_sequence);
     }
     #[test]
     fn signal_state_machine() {
