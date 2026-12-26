@@ -114,12 +114,23 @@ def check_guest_evidence(artifact_root, output, reference=None):
         run = Path(run_path)
         serial = (run / "serial.log").read_text(errors="replace")
         begins = re.findall(r"^NILIX_SYZ_V2_BEGIN (seq=\w+ run=\w+ program=\w+)\r?$", serial, re.M)
-        passes = re.findall(r"^NILIX_SYZ_V2_PASS (seq=\w+ run=\w+ program=\w+) slots=([0-9]+) tag=[0-9a-f]{64}\r?$", serial, re.M)
+        pass_matches = list(re.finditer(
+            r"^NILIX_SYZ_V2_PASS (seq=\w+ run=\w+ program=\w+) slots=([0-9]+) tag=[0-9a-f]{64}\r?\n",
+            serial,
+            re.M,
+        ))
+        passes = [match.groups() for match in pass_matches]
         if len(begins) != 1 or len(passes) != 1 or passes[0][0] != begins[0]:
             raise RuntimeError(f"missing/mismatched guest completion: {run}")
-        ci_exits = re.findall(r"^CI-EXIT pid=1 code=0 stage=teardown-complete\r?$", serial, re.M)
-        if len(ci_exits) != 1:
-            raise RuntimeError(f"missing or duplicate clean PID 1 CI-EXIT teardown: {run}")
+        clean_ci_exits = list(re.finditer(
+            r"^CI-EXIT pid=1 code=0 stage=teardown-complete\r?\n",
+            serial,
+            re.M,
+        ))
+        if serial.count("CI-EXIT") != 1 or len(clean_ci_exits) != 1:
+            raise RuntimeError(f"missing, conflicting, or truncated PID 1 CI-EXIT teardown: {run}")
+        if clean_ci_exits[0].start() < pass_matches[0].end():
+            raise RuntimeError(f"PID 1 CI-EXIT teardown preceded PASS: {run}")
         receipt = json.loads((run / "authenticated-returns.json").read_text())
         identity = f"seq={receipt.get('sequence')} run={receipt.get('run')} program={receipt.get('program')}"
         if identity != begins[0]:

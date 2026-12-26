@@ -100,11 +100,24 @@ class GuestEvidenceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             check_guest_evidence(self.root, self.output)
 
-    def test_missing_ci_exit_cannot_pass(self):
+    def test_missing_or_conflicting_ci_exit_cannot_pass(self):
         path = self.root / "nilix-syz-v2-1/serial.log"
-        path.write_text(path.read_text().replace("CI-EXIT pid=1 code=0 stage=teardown-complete\n", ""))
-        with self.assertRaises(RuntimeError):
-            check_guest_evidence(self.root, self.output)
+        original = path.read_text()
+        clean = "CI-EXIT pid=1 code=0 stage=teardown-complete\n"
+        for label, mutated in [
+            ("missing", original.replace(clean, "")),
+            ("unterminated", original.replace(clean, clean.rstrip("\n"))),
+            ("conflicting_unterminated_nonzero", original + "CI-EXIT pid=1 code=7 stage=teardown-complete"),
+            ("conflicting_truncated", original + "CI-EXIT"),
+            ("duplicate_clean", original + clean),
+            ("precedes_pass", clean + original.replace(clean, "")),
+        ]:
+            path.write_text(mutated)
+            try:
+                with self.subTest(case=label), self.assertRaises(RuntimeError):
+                    check_guest_evidence(self.root, self.output)
+            finally:
+                path.write_text(original)
 
     def test_missing_result_cannot_pass(self):
         (self.root / "nilix-syz-v2-1/syz-result.host.bin").unlink()
