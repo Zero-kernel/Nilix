@@ -803,6 +803,25 @@ impl ConsoleDevInode {
     }
 }
 
+/// Shared console write helper for `/dev/console`, `/dev/tty`, and ramfs `(5,0)/(5,1)`
+/// character device nodes. Uses the interruptible/nonblocking `ConsoleWrite` path
+/// and reports exact accepted input bytes without over-reporting buffered data.
+pub(crate) fn write_console_inode_bytes(data: &[u8], nonblock: bool) -> Result<usize, FsError> {
+    if kernel_core::tty::has_tostop() {
+        kernel_core::pty::check_console_write_job_control()
+            .map_err(crate::devpts::syscall_to_fs_error)?;
+    }
+    let mut session = drivers::vga_buffer::ConsoleWrite::begin_opt_nonblock(
+        kernel_core::current_pid().unwrap_or(0),
+        nonblock,
+    );
+    session.write_latin1_or_utf8_bytes(data);
+    session.finish_checked().map_err(|stop| match stop {
+        drivers::vga_buffer::ConsoleStop::Interrupted => FsError::Interrupted,
+        drivers::vga_buffer::ConsoleStop::WouldBlock => FsError::Again,
+    })
+}
+
 impl Inode for ConsoleDevInode {
     fn ino(&self) -> u64 {
         self.ino
@@ -865,44 +884,16 @@ impl Inode for ConsoleDevInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        if kernel_core::tty::has_tostop() {
-            kernel_core::pty::check_console_write_job_control()
-                .map_err(crate::devpts::syscall_to_fs_error)?;
-        }
-        // Write to the console. R190-13: user console data is TTY output and
-        // reaches the serial console byte-exact (kernel diagnostics are
-        // sanitized by `print!`). TD-SERIAL-1: one console write session.
-        let mut session =
-            drivers::vga_buffer::ConsoleWrite::begin(kernel_core::current_pid().unwrap_or(0));
-        let accepted = if let Ok(s) = core::str::from_utf8(data) {
-            session
-                .write_str_checked(s)
-                .map_err(|()| FsError::Interrupted)?
-        } else {
-            // Write raw bytes
-            let mut utf8 = [0u8; 4];
-            let mut count = 0usize;
-            for &b in data {
-                match session.write_str_checked((b as char).encode_utf8(&mut utf8)) {
-                    Ok(_) => count += 1,
-                    Err(()) => {
-                        return if count > 0 {
-                            Ok(count)
-                        } else {
-                            Err(FsError::Interrupted)
-                        };
-                    }
-                }
-                if session.is_interrupted() {
-                    return Ok(count);
-                }
-            }
-            count
-        };
-        match session.finish_checked() {
-            Ok(_) => Ok(accepted),
-            Err(()) => Err(FsError::Interrupted),
-        }
+        write_console_inode_bytes(data, false)
+    }
+
+    fn write_at_nonblock(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        write_console_inode_bytes(data, true)
+    }
+
+    #[inline]
+    fn is_console_device(&self) -> bool {
+        true
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1012,40 +1003,16 @@ impl Inode for TtyDevInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        if kernel_core::tty::has_tostop() {
-            kernel_core::pty::check_console_write_job_control()
-                .map_err(crate::devpts::syscall_to_fs_error)?;
-        }
-        let mut session =
-            drivers::vga_buffer::ConsoleWrite::begin(kernel_core::current_pid().unwrap_or(0));
-        let accepted = if let Ok(s) = core::str::from_utf8(data) {
-            session
-                .write_str_checked(s)
-                .map_err(|()| FsError::Interrupted)?
-        } else {
-            let mut utf8 = [0u8; 4];
-            let mut count = 0usize;
-            for &b in data {
-                match session.write_str_checked((b as char).encode_utf8(&mut utf8)) {
-                    Ok(_) => count += 1,
-                    Err(()) => {
-                        return if count > 0 {
-                            Ok(count)
-                        } else {
-                            Err(FsError::Interrupted)
-                        };
-                    }
-                }
-                if session.is_interrupted() {
-                    return Ok(count);
-                }
-            }
-            count
-        };
-        match session.finish_checked() {
-            Ok(_) => Ok(accepted),
-            Err(()) => Err(FsError::Interrupted),
-        }
+        write_console_inode_bytes(data, false)
+    }
+
+    fn write_at_nonblock(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        write_console_inode_bytes(data, true)
+    }
+
+    #[inline]
+    fn is_console_device(&self) -> bool {
+        true
     }
 
     fn as_any(&self) -> &dyn Any {

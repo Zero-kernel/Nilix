@@ -23,29 +23,34 @@ use spin::Mutex;
 
 /// Wait queue for user console writes blocked on `SERIAL_TX_RING` backpressure.
 static CONSOLE_TX_WAIT_QUEUE: net::WaitQueue = net::WaitQueue::new_const();
-/// Lock-free IRQ4 latch indicating UART TX space became available.
+/// Lock-free IRQ4/backstop latch indicating UART TX space became available.
 static CONSOLE_TX_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 /// Bounded wait-queue sleep slice (5 ms) as a backstop while UART drains.
 const CONSOLE_TX_WAIT_SLICE_NS: u64 = 5_000_000;
 
-/// IRQ4-safe callback registered with `drivers::vga_buffer` and invoked by
-/// `serial_tx_irq_drain()` after releasing serial locks when bytes drain.
+/// IRQ-safe callback registered with `drivers::vga_buffer` and invoked after
+/// releasing serial locks whenever bytes drain or backpressure completes.
 pub fn on_serial_tx_space_irq() {
     CONSOLE_TX_WAKE_PENDING.store(true, Ordering::Release);
-    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_SOFT_PROGRESS);
+    // Must use `request_soft_progress_from_irq()` (sets BOTH
+    // `IRQ_SOFT_PROGRESS_PENDING` and `DEFERRED_BIT_SOFT_PROGRESS`) so TX-only
+    // IRQs actually dispatch `drain_pending_tty_signals()`.
+    crate::scheduler_hook::request_soft_progress_from_irq();
 }
 
 /// Process-context blocking wait invoked by `ConsoleWrite` when the user
 /// budget of `SERIAL_TX_RING` is full. Sleeps on `CONSOLE_TX_WAIT_QUEUE`
 /// (allowing unrelated tasks to run on this CPU) and returns `false` promptly
-/// when a fatal signal (`SIGKILL` / `wait_should_abort`) is pending.
+/// when a fatal or deliverable interrupting signal is pending.
 pub fn wait_console_tx_space(observed_drain_seq: u64) -> bool {
-    let fatal_pending = || {
+    let signal_pending = || {
         crate::process::current_pid().is_some_and(|pid| {
-            crate::process::wait_should_abort(pid) || crate::signal::has_pending_sigkill(pid)
+            crate::process::wait_should_abort(pid)
+                || crate::signal::has_pending_sigkill(pid)
+                || crate::signal::has_deliverable_signal(pid)
         })
     };
-    if fatal_pending() {
+    if signal_pending() {
         return false;
     }
     let epoch = CONSOLE_TX_WAIT_QUEUE.wake_epoch();
@@ -54,9 +59,19 @@ pub fn wait_console_tx_space(observed_drain_seq: u64) -> bool {
     {
         return true;
     }
+    if crate::process::current_pid().is_none() {
+        crate::scheduler_hook::cond_resched();
+        core::hint::spin_loop();
+        return true;
+    }
     match CONSOLE_TX_WAIT_QUEUE.wait_since(epoch, Some(CONSOLE_TX_WAIT_SLICE_NS)) {
         net::WaitOutcome::Interrupted => false,
-        _ => !fatal_pending(),
+        net::WaitOutcome::NoProcess => {
+            crate::scheduler_hook::cond_resched();
+            core::hint::spin_loop();
+            true
+        }
+        _ => !signal_pending(),
     }
 }
 
@@ -447,6 +462,11 @@ pub(crate) fn deliver_latched_signals_after_hangup(fg: JobGroup, bits: u64) {
 pub fn drain_pending_tty_signals() {
     if CONSOLE_TX_WAKE_PENDING.swap(false, Ordering::AcqRel) {
         CONSOLE_TX_WAIT_QUEUE.wake_all();
+        // Notify only `ConsoleOut` so TX drains never advance `ConsoleStdin`'s
+        // epoch (preventing duplicate `EPOLLIN | EPOLLET` events on read-only
+        // console watches); `O_RDWR` console epoll watches subscribe to both
+        // `ConsoleStdin` and `ConsoleOut` directly.
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::ConsoleOut);
     }
     if PENDING_TTY_SIGNALS.load(Ordering::Acquire) == 0 {
         return;
@@ -805,3 +825,7 @@ mod tests {
         set_termios_bytes(&saved, true);
     }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/serial_console_tty.rs"]
+mod serial_console_tty_regression_tests;

@@ -1637,16 +1637,10 @@ fn write_slow_buffered(
         }
         // One console write session for the whole call.
         let mut session = console_write_session();
-        let written = match write_console_lossy(&mut session, tmp.as_slice()) {
-            Ok(n) => match session.finish_checked() {
-                Ok(flushed) => flushed.min(n).max(if n > 0 { n.min(tmp.len()) } else { 0 }),
-                Err(()) => return Err(SyscallError::EINTR),
-            },
-            Err(err) => {
-                drop(session);
-                return Err(err);
-            }
-        };
+        session.write_lossy_bytes(tmp.as_slice());
+        let written = session
+            .finish_checked()
+            .map_err(console_stop_to_syscall_err)?;
         // F11 diagnostic: console output is the stress runner's progress.
         #[cfg(feature = "stall_dump")]
         crate::process::LAST_CONSOLE_WRITE_TICK
@@ -2765,9 +2759,26 @@ fn sys_writev_with_flags(
     Ok(total_written)
 }
 
-/// A console write session for the calling task.
+/// A console write session for the calling task (blocking).
 pub(super) fn console_write_session() -> drivers::vga_buffer::ConsoleWrite {
-    drivers::vga_buffer::ConsoleWrite::begin(current_pid().unwrap_or(0))
+    console_write_session_opt_nonblock(false)
+}
+
+/// A console write session for the calling task with explicit non-blocking
+/// control (`O_NONBLOCK` / `SPLICE_F_NONBLOCK`).
+#[inline]
+pub(super) fn console_write_session_opt_nonblock(
+    nonblock: bool,
+) -> drivers::vga_buffer::ConsoleWrite {
+    drivers::vga_buffer::ConsoleWrite::begin_opt_nonblock(current_pid().unwrap_or(0), nonblock)
+}
+
+#[inline]
+pub(super) fn console_stop_to_syscall_err(stop: drivers::vga_buffer::ConsoleStop) -> SyscallError {
+    match stop {
+        drivers::vga_buffer::ConsoleStop::Interrupted => SyscallError::EINTR,
+        drivers::vga_buffer::ConsoleStop::WouldBlock => SyscallError::EAGAIN,
+    }
 }
 
 /// Write user console bytes to `session`.
@@ -2778,66 +2789,8 @@ pub(super) fn console_write_session() -> drivers::vga_buffer::ConsoleWrite {
 /// size on all-invalid bytes: write valid spans and one replacement character
 /// per invalid sequence. R190-13: user stdout is TTY data, written byte-exact
 /// to the serial console (kernel diagnostics use the sanitizing `print!`).
-pub(super) fn write_console_lossy(
-    session: &mut drivers::vga_buffer::ConsoleWrite,
-    bytes: &[u8],
-) -> Result<usize, SyscallError> {
-    let mut rest = bytes;
-    let mut accepted_in = 0usize;
-    while !rest.is_empty() {
-        match core::str::from_utf8(rest) {
-            Ok(valid) => match session.write_str_checked(valid) {
-                Ok(n) => {
-                    accepted_in += n;
-                    break;
-                }
-                Err(()) => {
-                    return if accepted_in > 0 {
-                        Ok(accepted_in)
-                    } else {
-                        Err(SyscallError::EINTR)
-                    };
-                }
-            },
-            Err(error) => {
-                let (valid, invalid) = rest.split_at(error.valid_up_to());
-                if !valid.is_empty() {
-                    if let Ok(valid) = core::str::from_utf8(valid) {
-                        match session.write_str_checked(valid) {
-                            Ok(n) => {
-                                accepted_in += n;
-                                if n < valid.len() {
-                                    return Ok(accepted_in);
-                                }
-                            }
-                            Err(()) => {
-                                return if accepted_in > 0 {
-                                    Ok(accepted_in)
-                                } else {
-                                    Err(SyscallError::EINTR)
-                                };
-                            }
-                        }
-                    }
-                }
-                let bad_len = error.error_len().unwrap_or(1).min(invalid.len());
-                match session.write_str_checked("\u{FFFD}") {
-                    Ok(_) => {
-                        accepted_in += bad_len;
-                    }
-                    Err(()) => {
-                        return if accepted_in > 0 {
-                            Ok(accepted_in)
-                        } else {
-                            Err(SyscallError::EINTR)
-                        };
-                    }
-                }
-                rest = &invalid[bad_len..];
-            }
-        }
-    }
-    Ok(accepted_in)
+pub(super) fn write_console_lossy(session: &mut drivers::vga_buffer::ConsoleWrite, bytes: &[u8]) {
+    session.write_lossy_bytes(bytes);
 }
 
 #[inline(never)]
@@ -2869,23 +2822,28 @@ fn writev_direct_stream(
 ) -> SyscallResult {
     // Large multi-segment direct write: lazily allocate ONE reusable admitted
     // chunk buffer on the first valid non-empty iovec and stream via `UserIovIter`.
+    // For VFS console devices (`/dev/console`, `/dev/tty`, ramfs `(5,0)/(5,1)`),
+    // preserve incomplete trailing UTF-8 sequences across chunk and iovec
+    // boundaries so split multibyte scalars never trigger Latin-1 expansion.
     const WRITEV_CHUNK_BYTES: usize = 32 * 1024;
     let buf_cap = total_req.min(WRITEV_CHUNK_BYTES);
+    let is_console = direct.is_console_device();
     let mut chunk_buf = None;
     let mut total_written: usize = 0;
+    let mut utf8_carry = [0u8; 4];
+    let mut carry_len = 0usize;
 
-    'iovs: for entry in iovs.iter() {
-        if entry.iov_len == 0 {
-            continue;
-        }
+    let mut non_empty = iovs.iter().filter(|entry| entry.iov_len != 0).peekable();
+    'iovs: while let Some(entry) = non_empty.next() {
+        let has_more_iovecs = non_empty.peek().is_some();
         if entry.iov_len > MAX_RW_SIZE {
-            if total_written > 0 {
+            if total_written > 0 || carry_len > 0 {
                 break 'iovs;
             }
             return Err(SyscallError::E2BIG);
         }
         if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
-            if total_written > 0 {
+            if total_written > 0 || carry_len > 0 {
                 break 'iovs;
             }
             return Err(e);
@@ -2896,33 +2854,76 @@ fn writev_direct_stream(
         };
         let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
         while !iter.is_empty() {
-            let chunk = iter.remaining().min(buf_cap);
-            let copied = match iter.copy_from_iter(&mut buf.as_mut_slice()[..chunk]) {
-                Ok(n) => n,
-                Err(e) => {
-                    if total_written > 0 {
-                        break 'iovs;
+            if carry_len > 0 {
+                buf.as_mut_slice()[..carry_len].copy_from_slice(&utf8_carry[..carry_len]);
+            }
+            let chunk = iter.remaining().min(buf_cap - carry_len);
+            let copied =
+                match iter.copy_from_iter(&mut buf.as_mut_slice()[carry_len..carry_len + chunk]) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if total_written > 0 || carry_len > 0 {
+                            break 'iovs;
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
+                };
+            let active_len = carry_len + copied;
+            let mut flush_len = active_len;
+            carry_len = 0;
+            if is_console && (!iter.is_empty() || has_more_iovecs) {
+                let active = &buf.as_slice()[..active_len];
+                let tail_start = active_len.saturating_sub(3);
+                let mut probe = tail_start;
+                while probe < active_len {
+                    match core::str::from_utf8(&active[probe..]) {
+                        Ok(_) => break,
+                        Err(err) if err.error_len().is_none() && err.valid_up_to() == 0 => {
+                            let rem = active_len - probe;
+                            utf8_carry[..rem].copy_from_slice(&active[probe..]);
+                            carry_len = rem;
+                            flush_len = probe;
+                            break;
+                        }
+                        Err(_) => probe += 1,
+                    }
                 }
-            };
-            match write_direct_flags_checked(direct, &buf.as_slice()[..copied], rwf_flags) {
-                Ok(w) => {
-                    let w = w.min(copied);
-                    total_written = total_written
-                        .checked_add(w)
-                        .ok_or(SyscallError::EOVERFLOW)?;
-                    if w < copied {
-                        break 'iovs;
+            }
+            if flush_len > 0 {
+                match write_direct_flags_checked(direct, &buf.as_slice()[..flush_len], rwf_flags) {
+                    Ok(w) => {
+                        let w = w.min(flush_len);
+                        total_written = total_written
+                            .checked_add(w)
+                            .ok_or(SyscallError::EOVERFLOW)?;
+                        if w < flush_len {
+                            carry_len = 0;
+                            break 'iovs;
+                        }
+                        if total_written >= 65536 {
+                            crate::scheduler_hook::cond_resched();
+                        }
                     }
-                    if total_written >= 65536 {
-                        crate::scheduler_hook::cond_resched();
+                    Err(e) => {
+                        carry_len = 0;
+                        if total_written > 0 {
+                            break 'iovs;
+                        }
+                        return Err(e);
                     }
                 }
-                Err(e) => {
-                    if total_written > 0 {
-                        break 'iovs;
-                    }
+            }
+        }
+    }
+    if carry_len > 0 {
+        match write_direct_flags_checked(direct, &utf8_carry[..carry_len], rwf_flags) {
+            Ok(w) => {
+                total_written = total_written
+                    .checked_add(w.min(carry_len))
+                    .ok_or(SyscallError::EOVERFLOW)?;
+            }
+            Err(e) => {
+                if total_written == 0 {
                     return Err(e);
                 }
             }
@@ -2935,13 +2936,22 @@ fn writev_direct_stream(
 }
 
 /// Stream a single `Iovec` to the console via `UserIovIter` in 512 B uninitialized
-/// chunks (zero heap allocation, preserves UTF-8 sequences split across chunks).
+/// chunks (zero heap allocation, preserves UTF-8 sequences split across chunks
+/// AND across consecutive iovecs via `utf8_carry`/`carry_len`).
+/// Returns `Ok(true)` if the entire iovec was fed into `session`, `Ok(false)` if
+/// feeding stopped early (mid-iovec fault or console interruption) so the caller
+/// must not advance to later iovecs, or `Err(err)` when this iovec failed before
+/// feeding any byte. Exact emitted byte accounting is always owned by
+/// `session.finish_checked()`.
 #[inline(never)]
 fn stream_iovec_to_console(
     session: &mut drivers::vga_buffer::ConsoleWrite,
     console_readable: bool,
     entry: &Iovec,
-) -> Result<usize, SyscallError> {
+    utf8_carry: &mut [u8; 4],
+    carry_len: &mut usize,
+    has_more_iovecs: bool,
+) -> Result<bool, SyscallError> {
     if entry.iov_len > MAX_RW_SIZE {
         return Err(SyscallError::E2BIG);
     }
@@ -2949,39 +2959,42 @@ fn stream_iovec_to_console(
 
     const CONSOLE_CHUNK_BYTES: usize = 512;
     let mut chunk_buf = [core::mem::MaybeUninit::<u8>::uninit(); CONSOLE_CHUNK_BYTES];
-    let mut utf8_carry = [0u8; 4];
-    let mut carry_len = 0usize;
     let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
-    let mut seg_written = 0usize;
+    let mut seg_copied = 0usize;
+    let mut hit_fault_after_progress = false;
 
     while !iter.is_empty() {
-        for (i, &b) in utf8_carry[..carry_len].iter().enumerate() {
+        let cur_carry = *carry_len;
+        for (i, &b) in utf8_carry[..cur_carry].iter().enumerate() {
             chunk_buf[i].write(b);
         }
-        let copied_len = match iter.copy_from_iter_uninit(&mut chunk_buf[carry_len..]) {
+        let copied_len = match iter.copy_from_iter_uninit(&mut chunk_buf[cur_carry..]) {
             Ok(slice) => slice.len(),
-            Err(_) if seg_written > 0 => break,
+            Err(_) if seg_copied > 0 => {
+                hit_fault_after_progress = true;
+                break;
+            }
             Err(err) => return Err(err),
         };
         if console_readable {
             return Err(SyscallError::EBADF);
         }
         #[cfg(feature = "kcov")]
-        if seg_written == 0 {
+        if seg_copied == 0 {
             coverage::trace_pc(1011); // sys_write stdout/stderr path
         }
-        let active_len = carry_len + copied_len;
-        // SAFETY: `chunk_buf[..carry_len]` was written above and `chunk_buf[carry_len..active_len]`
+        let active_len = cur_carry + copied_len;
+        // SAFETY: `chunk_buf[..cur_carry]` was written above and `chunk_buf[cur_carry..active_len]`
         // was initialized by `copy_from_iter_uninit`.
         // lint-repr-c-copy: allow (initialized u8 byte slice, zero padding)
         let active =
             unsafe { core::slice::from_raw_parts(chunk_buf.as_ptr().cast::<u8>(), active_len) };
 
-        // Hold back an incomplete trailing UTF-8 sequence across chunks (<= 3 bytes)
-        // when more bytes remain in this iovec.
+        // Hold back an incomplete trailing UTF-8 sequence across chunks AND
+        // across consecutive non-empty iovecs (<= 3 bytes) when more bytes remain.
         let mut flush_len = active_len;
-        carry_len = 0;
-        if !iter.is_empty() {
+        *carry_len = 0;
+        if !iter.is_empty() || has_more_iovecs {
             let tail_start = active_len.saturating_sub(3);
             let mut probe = tail_start;
             while probe < active_len {
@@ -2990,7 +3003,7 @@ fn stream_iovec_to_console(
                     Err(err) if err.error_len().is_none() && err.valid_up_to() == 0 => {
                         let rem = active_len - probe;
                         utf8_carry[..rem].copy_from_slice(&active[probe..]);
-                        carry_len = rem;
+                        *carry_len = rem;
                         flush_len = probe;
                         break;
                     }
@@ -2999,44 +3012,23 @@ fn stream_iovec_to_console(
             }
         }
         if flush_len > 0 {
-            match write_console_lossy(session, &active[..flush_len]) {
-                Ok(n) => {
-                    if n < flush_len || session.is_interrupted() {
-                        let partial = n.saturating_sub(carry_len).min(copied_len);
-                        seg_written = seg_written
-                            .checked_add(partial)
-                            .ok_or(SyscallError::EOVERFLOW)?;
-                        return if seg_written > 0 {
-                            Ok(seg_written)
-                        } else {
-                            Err(SyscallError::EINTR)
-                        };
-                    }
-                }
-                Err(err) => {
-                    return if seg_written > 0 {
-                        Ok(seg_written)
-                    } else {
-                        Err(err)
-                    };
-                }
+            write_console_lossy(session, &active[..flush_len]);
+            if session.is_stopped() {
+                return Ok(false);
             }
         }
-        seg_written = seg_written
+        seg_copied = seg_copied
             .checked_add(copied_len)
             .ok_or(SyscallError::EOVERFLOW)?;
     }
 
-    if carry_len > 0 {
-        let _ = write_console_lossy(session, &utf8_carry[..carry_len]);
-    }
-    Ok(seg_written)
+    Ok(!hit_fault_after_progress)
 }
 
 /// `writev` on a console descriptor, as one console write
 /// session. Per iovec this keeps `sys_write`'s console contract (size cap,
 /// pointer validation, streaming usercopy, then EBADF for a readable console); an
-/// error after some bytes returns the count written so far.
+/// error after some bytes returns the exact count emitted so far.
 pub(super) fn sys_writev_console(
     console: crate::process::ConsoleFile,
     iovs: &[Iovec],
@@ -3045,28 +3037,47 @@ pub(super) fn sys_writev_console(
         crate::pty::check_console_write_job_control()?;
     }
     let mut session = console_write_session();
-    let mut total_written: usize = 0;
-    for entry in iovs.iter().filter(|entry| entry.iov_len != 0) {
+    let mut deferred_err: Option<SyscallError> = None;
+    let mut utf8_carry = [0u8; 4];
+    let mut carry_len = 0usize;
+    let mut non_empty = iovs.iter().filter(|entry| entry.iov_len != 0).peekable();
+    while let Some(entry) = non_empty.next() {
+        let has_more = non_empty.peek().is_some();
         #[cfg(feature = "kcov")]
         {
             coverage::trace_pc(1010); // sys_write entry
         }
-        match stream_iovec_to_console(&mut session, console.readable, entry) {
-            Ok(seg_written) => {
-                total_written = total_written
-                    .checked_add(seg_written)
-                    .ok_or(SyscallError::EOVERFLOW)?;
-                // Stop immediately on a short segment write (e.g. mid-iovec
-                // EFAULT) so later iovecs are never concatenated past a hole.
-                if seg_written < entry.iov_len {
+        match stream_iovec_to_console(
+            &mut session,
+            console.readable,
+            entry,
+            &mut utf8_carry,
+            &mut carry_len,
+            has_more,
+        ) {
+            Ok(true) => {}
+            // Stop immediately on a short segment write (mid-iovec EFAULT or
+            // signal interruption) so later iovecs are never concatenated past a hole.
+            Ok(false) => break,
+            Err(error) => {
+                if session.has_pending_or_emitted() || carry_len > 0 {
                     break;
                 }
+                deferred_err = Some(error);
+                break;
             }
-            Err(_) if total_written > 0 => break,
-            Err(error) => return Err(error),
         }
     }
-    drop(session);
+    if let Some(error) = deferred_err {
+        drop(session);
+        return Err(error);
+    }
+    if carry_len > 0 && !session.is_stopped() {
+        write_console_lossy(&mut session, &utf8_carry[..carry_len]);
+    }
+    let total_written = session
+        .finish_checked()
+        .map_err(console_stop_to_syscall_err)?;
     // F11 diagnostic: console output is the stress runner's progress.
     #[cfg(feature = "stall_dump")]
     crate::process::LAST_CONSOLE_WRITE_TICK
@@ -5975,12 +5986,11 @@ impl PinnedIoTarget {
                 if console.readable {
                     return Err(SyscallError::EBADF);
                 }
-                let mut session = console_write_session();
-                let n = write_console_lossy(&mut session, data)?;
-                match session.finish_checked() {
-                    Ok(_) => Ok(n),
-                    Err(()) => Err(SyscallError::EINTR),
-                }
+                let mut session = console_write_session_opt_nonblock(nonblock_override);
+                write_console_lossy(&mut session, data);
+                session
+                    .finish_checked()
+                    .map_err(console_stop_to_syscall_err)
             }
             Self::Socket(sock) => sock.send_kernel_slice(data, nonblock_override),
             Self::Direct(direct) => direct.write(data).inspect_err(|&e| {
@@ -6498,6 +6508,9 @@ fn sys_splice_resolved(
             // across a blocking destination wait; SIGPIPE delivered outside).
             let mut commit_err: Option<SyscallError> = None;
             let mut needs_console_job_control = false;
+            let out_fd_nonblock =
+                out_pipe.is_none() && (out_desc.status_flags().unwrap_or(0) & 0o4000) != 0;
+            let mut console_drain_seq = 0u64;
             let transferred = in_desc.pipe_read_with_partial_commit_opt_nonblock(
                 &mut buf[..chunk],
                 nonblock_now,
@@ -6517,14 +6530,17 @@ fn sys_splice_resolved(
                             needs_console_job_control = true;
                             Err(SyscallError::EAGAIN)
                         } else {
-                            let mut session = console_write_session();
-                            match write_console_lossy(&mut session, data) {
-                                Ok(n) => match session.finish_checked() {
-                                    Ok(_) => Ok(n),
-                                    Err(()) => Err(SyscallError::EINTR),
-                                },
-                                Err(e) => Err(e),
-                            }
+                            // Sample drain sequence immediately before attempting
+                            // non-blocking console admission so a blocking pipe read
+                            // above cannot leave a stale sequence for the waiter.
+                            console_drain_seq = drivers::vga_buffer::serial_tx_drain_seq();
+                            // Strictly non-blocking inside the pipe read transaction:
+                            // never sleep while `in_pipe.read_inflight` is active.
+                            let mut session = console_write_session_opt_nonblock(true);
+                            write_console_lossy(&mut session, data);
+                            session
+                                .finish_checked()
+                                .map_err(console_stop_to_syscall_err)
                         }
                     } else if let Some(off) = user_off_out {
                         match out_target.as_ref() {
@@ -6577,10 +6593,15 @@ fn sys_splice_resolved(
                     if matches!(real_err, SyscallError::EAGAIN)
                         && commit_err.is_some()
                         && !nonblock_now
+                        && !out_fd_nonblock
                     {
                         // Destination is full on a blocking splice (total == 0):
                         // wait outside all locks/transactions, then retry.
-                        if let Some(ref guard) = dst_wait_guard {
+                        if out_is_console {
+                            if !crate::tty::wait_console_tx_space(console_drain_seq) {
+                                return Err(SyscallError::EINTR);
+                            }
+                        } else if let Some(ref guard) = dst_wait_guard {
                             let _ = guard.wait_with_timeout(None);
                         } else {
                             crate::scheduler_hook::drain_and_force_reschedule();
@@ -6665,6 +6686,62 @@ fn sys_splice_resolved(
                     }
                 }
                 PinnedIoTarget::Direct(in_direct) => {
+                    if in_direct.is_console_device() && user_off_in.is_none() {
+                        // Transactional console input -> pipe splice: never consume
+                        // keyboard bytes unless the pipe accepts them atomically,
+                        // and still surface `EPIPE` if all pipe readers closed.
+                        let out_pipe_nonblock =
+                            (out_desc.status_flags().unwrap_or(0) & 0o4000) != 0;
+                        let avail = out_desc.pipe_available_write_space();
+                        let read_cap = if avail > 0 { chunk.min(avail) } else { 1 };
+                        let mut commit_err: Option<SyscallError> = None;
+                        let read_res =
+                            in_direct.read_with_commit(&mut buf[..read_cap], &mut |data| {
+                                match out_desc.pipe_write_opt_nonblock(data, true) {
+                                    Ok(w) if w == data.len() => Ok(()),
+                                    Ok(_) => {
+                                        commit_err = Some(SyscallError::EAGAIN);
+                                        Err(SyscallError::EAGAIN)
+                                    }
+                                    Err(e) => {
+                                        commit_err = Some(e);
+                                        Err(e)
+                                    }
+                                }
+                            });
+                        match read_res {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let written_chunk = n.min(read_cap);
+                                total += written_chunk;
+                                remaining -= written_chunk;
+                                since_yield += written_chunk;
+                            }
+                            Err(e) => {
+                                let real_err = commit_err.unwrap_or(e);
+                                if matches!(real_err, SyscallError::EPIPE) {
+                                    deliver_sigpipe_if_epipe(real_err);
+                                }
+                                if matches!(real_err, SyscallError::EAGAIN)
+                                    && commit_err.is_some()
+                                    && !nonblock_now
+                                    && !out_pipe_nonblock
+                                {
+                                    if let Some(ref guard) = dst_wait_guard {
+                                        let _ = guard.wait_with_timeout(None);
+                                    } else {
+                                        crate::scheduler_hook::drain_and_force_reschedule();
+                                    }
+                                    continue;
+                                }
+                                if total > 0 {
+                                    break;
+                                }
+                                return Err(real_err);
+                            }
+                        }
+                        continue;
+                    }
                     let read_res = match user_off_in {
                         Some(off) => in_direct.pread(off, &mut buf[..chunk]),
                         None => in_direct.read_with_commit(&mut buf[..chunk], &mut |_| Ok(())),
