@@ -981,6 +981,12 @@ pub trait BlockDevice: Send + Sync {
         DEFAULT_SECTOR_SIZE
     }
 
+    /// Physical block size in bytes. Devices without separate topology
+    /// information report their logical sector size.
+    fn physical_block_size(&self) -> u32 {
+        self.sector_size()
+    }
+
     /// Get the maximum sectors per BIO for this device.
     fn max_sectors_per_bio(&self) -> u32 {
         MAX_BIO_SECTORS

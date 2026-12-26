@@ -232,24 +232,7 @@ impl KeyboardBuffer {
             return;
         }
 
-        // Convert scancode to ASCII
-        if let Some(ch) = self.scancode_to_ascii(scancode) {
-            // Handle Ctrl+C (SIGINT placeholder - push ETX)
-            if self.ctrl_pressed && (ch == b'c' || ch == b'C') {
-                if !self.push(0x03) {
-                    self.dropped = self.dropped.saturating_add(1);
-                }
-                return;
-            }
-
-            // Handle Ctrl+D (EOF placeholder - push EOT)
-            if self.ctrl_pressed && (ch == b'd' || ch == b'D') {
-                if !self.push(0x04) {
-                    self.dropped = self.dropped.saturating_add(1);
-                }
-                return;
-            }
-
+        if let Some(ch) = self.scancode_to_ascii(scancode, self.shift_pressed, self.ctrl_pressed) {
             if !self.push(ch) {
                 // Retain explicit loss telemetry for every input
                 // path, including control characters, instead of silently
@@ -262,7 +245,7 @@ impl KeyboardBuffer {
     /// Convert PS/2 Set 1 scancode to ASCII character
     ///
     /// Returns None for non-printable keys (function keys, arrows, etc.)
-    fn scancode_to_ascii(&self, scancode: u8) -> Option<u8> {
+    fn scancode_to_ascii(&self, scancode: u8, shift: bool, ctrl: bool) -> Option<u8> {
         // PS/2 Set 1 scancode to ASCII mapping
         // Layout: US QWERTY
         static SCANCODE_ASCII: [u8; 128] = [
@@ -327,9 +310,9 @@ impl KeyboardBuffer {
 
         // Determine effective shift state (XOR with Caps Lock for letters)
         let use_shift = if self.is_letter_scancode(scancode) {
-            self.shift_pressed ^ self.caps_lock
+            shift ^ self.caps_lock
         } else {
-            self.shift_pressed
+            shift
         };
 
         let ch = if use_shift {
@@ -338,10 +321,11 @@ impl KeyboardBuffer {
             SCANCODE_ASCII[scancode as usize]
         };
 
-        if ch == 0 {
-            None
-        } else {
-            Some(ch)
+        match ch {
+            0 => None,
+            b'c' | b'C' if ctrl => Some(0x03), // ETX
+            b'd' | b'D' if ctrl => Some(0x04), // EOT
+            _ => Some(ch),
         }
     }
 
@@ -517,14 +501,17 @@ pub fn push_scancode(scancode: u8) {
     });
 }
 
-/// Console character decoded from a keyboard report. Serialize translation
-/// with mode changes, leaving serial input and evdev forwarding independent.
+/// Apply the console layout to a USB key press without changing PS/2 held
+/// modifiers. Serialize translation with mode changes, independently of evdev.
 #[inline]
-pub(crate) fn push_key_char(ch: u8) {
+pub(crate) fn push_usb_key(scancode: u8, shift: bool, ctrl: bool) {
     let overflow = with_buffer(|buffer| {
         if is_console_translation_off() {
             return false;
         }
+        let Some(ch) = buffer.scancode_to_ascii(scancode, shift, ctrl) else {
+            return false;
+        };
         !buffer.push(ch)
     });
     if overflow {

@@ -529,6 +529,15 @@ pub fn boottime_ns() -> u64 {
     monotonic_ns()
 }
 
+/// Boot clock visible to the current task, including its time namespace offset.
+pub fn current_boottime_ns() -> u64 {
+    let host = boottime_ns();
+    if !crate::time_namespace::any_nonzero_timens_offsets() {
+        return host;
+    }
+    crate::process::current_time_ns().map_or(host, |ns| ns.apply_boottime_ns(host))
+}
+
 /// Coarse tick-granularity monotonic uptime in nanoseconds (`CLOCK_MONOTONIC_COARSE` /
 /// `bpf_ktime_get_coarse_ns`), updated on timer ticks at 1 ms resolution without TSC/HPET reads.
 #[inline]

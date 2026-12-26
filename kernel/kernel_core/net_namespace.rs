@@ -2705,90 +2705,141 @@ fn try_copy_string(s: &str) -> Result<alloc::string::String, ()> {
     Ok(out)
 }
 
-/// List all network interfaces visible inside `ns`
-/// (`lo`, `eth0` if present, plus `veth`, `bridge`, and `tuntap` devices).
+impl SysfsNetIfaceSnapshot {
+    fn loopback(ns: &NetNamespace) -> Result<Self, ()> {
+        Ok(Self {
+            name: try_copy_string("lo")?,
+            ifindex: net::IFINDEX_LO,
+            mtu: ns.lo_mtu(),
+            flags: net::IFF_UP | net::IFF_LOOPBACK | net::IFF_RUNNING,
+            mac: [0u8; 6],
+            arphrd: net::packet_sock::ARPHRD_LOOPBACK,
+            up: true,
+        })
+    }
+
+    fn ethernet(name: String, ifindex: u32, mtu: u32, flags: u16, mac: [u8; 6]) -> Self {
+        Self {
+            name,
+            ifindex,
+            mtu,
+            flags,
+            mac,
+            arphrd: net::packet_sock::ARPHRD_ETHER,
+            up: (flags & net::IFF_UP) != 0,
+        }
+    }
+
+    fn tuntap(t: net::tuntap::TunTapLinkSnapshot) -> Self {
+        let mut iface = Self::ethernet(t.name, t.ifindex, t.mtu, t.flags, t.mac.0);
+        if t.mode == net::tuntap::TunTapMode::Tun {
+            iface.arphrd = net::packet_sock::ARPHRD_NONE;
+            iface.mac = [0u8; 6];
+        }
+        iface
+    }
+
+    fn vlan(v: &net::vlan::VlanSnapshot) -> Result<Self, ()> {
+        Ok(Self::ethernet(
+            try_copy_string(v.name_str())?,
+            v.ifindex,
+            v.mtu,
+            v.flags,
+            v.mac.0,
+        ))
+    }
+}
+
+/// The namespace's eth0 can be any registry slot. Discard a snapshot if the
+/// NIC moved or changed primary status while we waited for the driver lock.
+fn netns_eth0_link(ns: &NetNamespace) -> Option<([u8; 6], net::DeviceStats)> {
+    if net::device_count() == 0 {
+        return ns
+            .has_physical_eth0()
+            .then(|| (ns.physical_eth0_mac(), net::DeviceStats::default()));
+    }
+    let idx = ns.owned_physical_device_index()?;
+    let (owner, generation) = device_ownership_snapshot(idx)?;
+    if owner != ns.id().0 {
+        return None;
+    }
+    let (mut mac, stats) = net::device_link_by_index(idx as usize)?;
+    if mac == [0; 6] {
+        mac = ns.physical_eth0_mac();
+    }
+    (ns.owned_physical_device_index() == Some(idx)
+        && device_ownership_matches(idx, owner, generation))
+    .then_some((mac, stats))
+}
+
+fn packet_stats(
+    rx_bytes: u64,
+    rx_packets: u64,
+    tx_bytes: u64,
+    tx_packets: u64,
+) -> net::DeviceStats {
+    net::DeviceStats {
+        rx_bytes,
+        rx_packets,
+        tx_bytes,
+        tx_packets,
+        ..net::DeviceStats::default()
+    }
+}
+
+/// Render each interface from one namespace-filtered snapshot. Keep names and
+/// counters together even if the link is moved or deleted during the read.
+fn visit_netns_ifaces(
+    ns: &NetNamespace,
+    mut visit: impl FnMut(SysfsNetIfaceSnapshot, net::DeviceStats) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let ns_id = ns.id().0;
+    visit(
+        SysfsNetIfaceSnapshot::loopback(ns)?,
+        net::DeviceStats::default(),
+    )?;
+    if let Some((mac, stats)) = netns_eth0_link(ns) {
+        let iface = SysfsNetIfaceSnapshot::ethernet(
+            try_copy_string("eth0")?,
+            net::IFINDEX_ETH0,
+            ns.eth0_mtu(),
+            ns.eth0_flags(),
+            mac,
+        );
+        visit(iface, stats)?;
+    }
+    for v in net::veth::list_veth_links(ns_id).map_err(|_| ())? {
+        let stats = packet_stats(v.rx_bytes, v.rx_packets, v.tx_bytes, v.tx_packets);
+        let iface = SysfsNetIfaceSnapshot::ethernet(v.name, v.ifindex, v.mtu, v.flags, v.mac.0);
+        visit(iface, stats)?;
+    }
+    for b in net::bridge::list_bridges(ns_id).map_err(|_| ())? {
+        let stats = packet_stats(b.rx_bytes, b.rx_packets, b.tx_bytes, b.tx_packets);
+        let iface = SysfsNetIfaceSnapshot::ethernet(b.name, b.ifindex, b.mtu, b.flags, b.mac.0);
+        visit(iface, stats)?;
+    }
+    for t in net::tuntap::list_tuntap_links(ns_id).map_err(|_| ())? {
+        let stats = packet_stats(t.rx_bytes, t.rx_packets, t.tx_bytes, t.tx_packets);
+        visit(SysfsNetIfaceSnapshot::tuntap(t), stats)?;
+    }
+    let vlans = net::vlan::list_vlans_in_ns(ns_id).map_err(|_| ())?;
+    for v in vlans.iter() {
+        let stats = packet_stats(v.rx_bytes, v.rx_packets, v.tx_bytes, v.tx_packets);
+        visit(SysfsNetIfaceSnapshot::vlan(v)?, stats)?;
+    }
+    Ok(())
+}
+
+/// List all network interfaces visible inside `ns`.
 pub fn list_netns_sysfs_ifaces(
     ns: &Arc<NetNamespace>,
 ) -> Result<alloc::vec::Vec<SysfsNetIfaceSnapshot>, ()> {
-    let ns_id = ns.id().0;
-    let veths = net::veth::list_veth_links(ns_id).map_err(|_| ())?;
-    let bridges = net::bridge::list_bridges(ns_id).map_err(|_| ())?;
-    let tuntaps = net::tuntap::list_tuntap_links(ns_id).map_err(|_| ())?;
-
-    let has_eth0 = ns.has_physical_eth0();
-    let total = 1usize
-        .saturating_add(usize::from(has_eth0))
-        .saturating_add(veths.len())
-        .saturating_add(bridges.len())
-        .saturating_add(tuntaps.len());
-
-    let mut out = alloc::vec::Vec::new();
-    out.try_reserve_exact(total).map_err(|_| ())?;
-
-    // Loopback (`lo`, ifindex 1)
-    out.push(SysfsNetIfaceSnapshot {
-        name: try_copy_string("lo")?,
-        ifindex: net::IFINDEX_LO,
-        mtu: ns.lo_mtu(),
-        flags: net::IFF_UP | net::IFF_LOOPBACK | net::IFF_RUNNING,
-        mac: [0u8; 6],
-        arphrd: net::packet_sock::ARPHRD_LOOPBACK,
-        up: true,
-    });
-
-    if has_eth0 {
-        let flags = ns.eth0_flags();
-        out.push(SysfsNetIfaceSnapshot {
-            name: try_copy_string("eth0")?,
-            ifindex: net::IFINDEX_ETH0,
-            mtu: ns.eth0_mtu(),
-            flags,
-            mac: ns.physical_eth0_mac(),
-            arphrd: net::packet_sock::ARPHRD_ETHER,
-            up: (flags & net::IFF_UP) != 0,
-        });
-    }
-
-    for v in veths {
-        out.push(SysfsNetIfaceSnapshot {
-            name: v.name,
-            ifindex: v.ifindex,
-            mtu: v.mtu,
-            flags: v.flags,
-            mac: v.mac.0,
-            arphrd: net::packet_sock::ARPHRD_ETHER,
-            up: (v.flags & net::IFF_UP) != 0,
-        });
-    }
-
-    for b in bridges {
-        out.push(SysfsNetIfaceSnapshot {
-            name: b.name,
-            ifindex: b.ifindex,
-            mtu: b.mtu,
-            flags: b.flags,
-            mac: b.mac.0,
-            arphrd: net::packet_sock::ARPHRD_ETHER,
-            up: (b.flags & net::IFF_UP) != 0,
-        });
-    }
-
-    for t in tuntaps {
-        let (arphrd, mac) = match t.mode {
-            net::tuntap::TunTapMode::Tap => (net::packet_sock::ARPHRD_ETHER, t.mac.0),
-            net::tuntap::TunTapMode::Tun => (net::packet_sock::ARPHRD_NONE, [0u8; 6]),
-        };
-        out.push(SysfsNetIfaceSnapshot {
-            name: t.name,
-            ifindex: t.ifindex,
-            mtu: t.mtu,
-            flags: t.flags,
-            mac,
-            arphrd,
-            up: (t.flags & net::IFF_UP) != 0,
-        });
-    }
-
+    let mut out = Vec::new();
+    visit_netns_ifaces(ns, |iface, _| {
+        out.try_reserve(1).map_err(|_| ())?;
+        out.push(iface);
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -2814,22 +2865,27 @@ pub fn set_current_ip_forward(enabled: bool) -> Result<(), net::FirewallControlE
 
 /// Format `/proc/net/dev` for the caller's network namespace.
 pub fn format_current_net_dev() -> Result<mm::AdmittedString, ()> {
+    format_net_dev(&current_or_root_net_ns())
+}
+
+fn format_net_dev(ns: &NetNamespace) -> Result<mm::AdmittedString, ()> {
     use core::fmt::Write;
-    let ifaces = list_current_netns_sysfs_ifaces()?;
     let mut out = mm::AdmittedString::new(mm::HeapClass::Procfs);
     out.try_push_str(
         "Inter-|   Receive                                                |  Transmit\n\
          face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
     )
     .map_err(|_| ())?;
-    for iface in ifaces.iter() {
-        write!(
+    visit_netns_ifaces(ns, |iface, stats| {
+        writeln!(
             &mut out,
-            "{:>6}: {:>7} {:>7} {:>4} {:>4} {:>4} {:>5} {:>10} {:>9} {:>8} {:>7} {:>4} {:>4} {:>4} {:>5} {:>7} {:>10}\n",
-            iface.name, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            "{:>6}: {:>7} {:>7} {:>4} {:>4} {:>4} {:>5} {:>10} {:>9} {:>8} {:>7} {:>4} {:>4} {:>4} {:>5} {:>7} {:>10}",
+            iface.name,
+            stats.rx_bytes, stats.rx_packets, stats.rx_errors, stats.rx_dropped, 0, 0, 0, 0,
+            stats.tx_bytes, stats.tx_packets, stats.tx_errors, 0, 0, 0, 0, 0
         )
-        .map_err(|_| ())?;
-    }
+        .map_err(|_| ())
+    })?;
     Ok(out)
 }
 
@@ -2838,7 +2894,6 @@ pub fn format_current_net_route() -> Result<mm::AdmittedString, ()> {
     use core::fmt::Write;
     let ns = current_or_root_net_ns();
     let ifaces = list_netns_sysfs_ifaces(&ns)?;
-    let vlans = net::vlan::list_vlans_in_ns(ns.id().0).map_err(|_| ())?;
     let routes = ns.list_v4_routes().map_err(|_| ())?;
     let mut out = mm::AdmittedString::new(mm::HeapClass::Procfs);
     out.try_push_str(
@@ -2849,13 +2904,7 @@ pub fn format_current_net_route() -> Result<mm::AdmittedString, ()> {
         let ifname = ifaces
             .iter()
             .find(|i| i.ifindex == r.ifindex)
-            .map(|i| i.name.as_str())
-            .or_else(|| {
-                vlans
-                    .iter()
-                    .find(|v| v.ifindex == r.ifindex)
-                    .map(|v| v.name_str())
-            });
+            .map(|i| i.name.as_str());
         let Some(ifname) = ifname else {
             continue;
         };
@@ -2884,78 +2933,48 @@ pub fn lookup_netns_sysfs_iface(
 ) -> Result<Option<SysfsNetIfaceSnapshot>, ()> {
     let ns_id = ns.id().0;
     if name == "lo" {
-        return Ok(Some(SysfsNetIfaceSnapshot {
-            name: try_copy_string("lo")?,
-            ifindex: net::IFINDEX_LO,
-            mtu: ns.lo_mtu(),
-            flags: net::IFF_UP | net::IFF_LOOPBACK | net::IFF_RUNNING,
-            mac: [0u8; 6],
-            arphrd: net::packet_sock::ARPHRD_LOOPBACK,
-            up: true,
-        }));
+        return SysfsNetIfaceSnapshot::loopback(ns).map(Some);
     }
-    if name == "eth0" && ns.has_physical_eth0() {
-        let flags = ns.eth0_flags();
-        return Ok(Some(SysfsNetIfaceSnapshot {
-            name: try_copy_string("eth0")?,
-            ifindex: net::IFINDEX_ETH0,
-            mtu: ns.eth0_mtu(),
-            flags,
-            mac: ns.physical_eth0_mac(),
-            arphrd: net::packet_sock::ARPHRD_ETHER,
-            up: (flags & net::IFF_UP) != 0,
-        }));
+    if name == "eth0" {
+        let Some((mac, _)) = netns_eth0_link(ns) else {
+            return Ok(None);
+        };
+        return Ok(Some(SysfsNetIfaceSnapshot::ethernet(
+            try_copy_string("eth0")?,
+            net::IFINDEX_ETH0,
+            ns.eth0_mtu(),
+            ns.eth0_flags(),
+            mac,
+        )));
     }
     match net::veth::lookup_veth_by_name(ns_id, name) {
         Ok(v) => {
-            return Ok(Some(SysfsNetIfaceSnapshot {
-                name: v.name,
-                ifindex: v.ifindex,
-                mtu: v.mtu,
-                flags: v.flags,
-                mac: v.mac.0,
-                arphrd: net::packet_sock::ARPHRD_ETHER,
-                up: (v.flags & net::IFF_UP) != 0,
-            }));
+            return Ok(Some(SysfsNetIfaceSnapshot::ethernet(
+                v.name, v.ifindex, v.mtu, v.flags, v.mac.0,
+            )));
         }
         Err(net::veth::VethError::NoMemory) => return Err(()),
         Err(_) => {}
     }
     match net::bridge::lookup_bridge_by_name(ns_id, name) {
         Ok(b) => {
-            return Ok(Some(SysfsNetIfaceSnapshot {
-                name: b.name,
-                ifindex: b.ifindex,
-                mtu: b.mtu,
-                flags: b.flags,
-                mac: b.mac.0,
-                arphrd: net::packet_sock::ARPHRD_ETHER,
-                up: (b.flags & net::IFF_UP) != 0,
-            }));
+            return Ok(Some(SysfsNetIfaceSnapshot::ethernet(
+                b.name, b.ifindex, b.mtu, b.flags, b.mac.0,
+            )));
         }
         Err(net::bridge::BridgeError::NoMemory) => return Err(()),
         Err(_) => {}
     }
     match net::tuntap::lookup_tuntap_by_name(ns_id, name) {
-        Ok(t) => {
-            let (arphrd, mac) = match t.mode {
-                net::tuntap::TunTapMode::Tap => (net::packet_sock::ARPHRD_ETHER, t.mac.0),
-                net::tuntap::TunTapMode::Tun => (net::packet_sock::ARPHRD_NONE, [0u8; 6]),
-            };
-            return Ok(Some(SysfsNetIfaceSnapshot {
-                name: t.name,
-                ifindex: t.ifindex,
-                mtu: t.mtu,
-                flags: t.flags,
-                mac,
-                arphrd,
-                up: (t.flags & net::IFF_UP) != 0,
-            }));
-        }
+        Ok(t) => return Ok(Some(SysfsNetIfaceSnapshot::tuntap(t))),
         Err(net::tuntap::TunTapError::NoMemory) => return Err(()),
         Err(_) => {}
     }
-    Ok(None)
+    match net::vlan::lookup_vlan_by_name(ns_id, name) {
+        Ok(v) => SysfsNetIfaceSnapshot::vlan(&v).map(Some),
+        Err(net::vlan::VlanError::NotFound) => Ok(None),
+        Err(_) => Err(()),
+    }
 }
 
 /// Look up a single network interface by name in the current task's network namespace.
@@ -3144,6 +3163,94 @@ mod tests {
         assert!(!namespace_share_full(&registry, 7124));
         registry.remove(&1);
         assert!(!namespace_share_full(&registry, 7123));
+    }
+
+    fn assert_net_dev_row(dev: &str, name: &str, rx: (u64, u64), tx: (u64, u64)) {
+        let mut rows = dev
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(iface, _)| iface.trim() == name);
+        let (_, counters) = rows.next().expect("missing /proc/net/dev row");
+        assert!(rows.next().is_none(), "duplicate row for {name}");
+        let fields: Vec<u64> = counters
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(
+            fields,
+            [rx.0, rx.1, 0, 0, 0, 0, 0, 0, tx.0, tx.1, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn net_dev_reports_scoped_interface_counters() {
+        use net::{bridge, tuntap, veth};
+
+        let ns = clone_net_namespace(ROOT_NET_NAMESPACE.clone()).unwrap();
+        let other = clone_net_namespace(ROOT_NET_NAMESPACE.clone()).unwrap();
+        let id = ns.id().0;
+        let (a, b) = veth::create_veth_pair(id, "qa0", id, "qa1").unwrap();
+        for idx in [a, b] {
+            veth::set_veth_flags(id, idx, net::IFF_UP, net::IFF_UP).unwrap();
+        }
+        veth::record_veth_transfer(a, b, 96);
+        let br = bridge::create_bridge(id, "br0").unwrap();
+        bridge::record_bridge_tx(id, br, 120);
+        let tun = tuntap::attach_or_create_tuntap(id, "tun0", tuntap::IFF_TUN).unwrap();
+        tuntap::record_tuntap_rx_accepted(id, tun.ifindex, 80);
+
+        let dev = format_net_dev(&ns).unwrap();
+        assert_net_dev_row(&dev, "qa0", (0, 0), (96, 1));
+        assert_net_dev_row(&dev, "qa1", (96, 1), (0, 0));
+        assert_net_dev_row(&dev, "br0", (0, 0), (120, 1));
+        assert_net_dev_row(&dev, "tun0", (80, 1), (0, 0));
+
+        veth::record_veth_transfer(b, a, 64);
+        veth::record_veth_transfer(a, b, 100);
+        let updated = format_net_dev(&ns).unwrap();
+        assert_net_dev_row(&updated, "qa0", (64, 1), (196, 2));
+        assert_net_dev_row(&updated, "qa1", (196, 2), (64, 1));
+        assert_eq!(format_net_dev(&other).unwrap().lines().count(), 3);
+    }
+
+    #[test]
+    fn vlan_visible_in_net_dev_and_sysfs_until_parent_removed() {
+        use net::{veth, vlan};
+
+        let ns = clone_net_namespace(ROOT_NET_NAMESPACE.clone()).unwrap();
+        let other = clone_net_namespace(ROOT_NET_NAMESPACE.clone()).unwrap();
+        let id = ns.id().0;
+        let (a, _) = veth::create_veth_pair(id, "qa0", id, "qa1").unwrap();
+        let parent = veth::lookup_veth_by_index(id, a).unwrap();
+        let idx = vlan::create_vlan(id, "qa0.42", a, 42, parent.mac, parent.mtu).unwrap();
+        vlan::set_vlan_flags(id, idx, net::IFF_UP, net::IFF_UP).unwrap();
+        vlan::set_vlan_mtu(id, idx, 1400).unwrap();
+        vlan::record_vlan_rx(id, idx, 104);
+        vlan::record_vlan_tx(id, idx, 88);
+
+        let listed = list_netns_sysfs_ifaces(&ns).unwrap();
+        let by_name = lookup_netns_sysfs_iface(&ns, "qa0.42").unwrap().unwrap();
+        let by_list = listed.iter().find(|i| i.name == "qa0.42").unwrap();
+        for iface in [by_list, &by_name] {
+            assert_eq!(iface.ifindex, idx);
+            assert_eq!(iface.mac, parent.mac.0);
+            assert_eq!(iface.mtu, 1400);
+            assert_eq!(iface.arphrd, net::packet_sock::ARPHRD_ETHER);
+            assert!(iface.up && iface.flags & net::IFF_UP != 0);
+        }
+        assert_net_dev_row(&format_net_dev(&ns).unwrap(), "qa0.42", (104, 1), (88, 1));
+
+        let assert_absent = |ns: &Arc<NetNamespace>| {
+            assert!(lookup_netns_sysfs_iface(ns, "qa0.42").unwrap().is_none());
+            assert!(list_netns_sysfs_ifaces(ns)
+                .unwrap()
+                .iter()
+                .all(|i| i.name != "qa0.42"));
+            assert!(!format_net_dev(ns).unwrap().contains("qa0.42:"));
+        };
+        assert_absent(&other);
+        veth::delete_veth_link(id, a).unwrap();
+        assert_absent(&ns);
     }
 
     #[test]

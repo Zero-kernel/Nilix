@@ -66,6 +66,9 @@ impl block::BlockDevice for ReadOnlyBlockDevice {
     fn sector_size(&self) -> u32 {
         self.inner.sector_size()
     }
+    fn physical_block_size(&self) -> u32 {
+        self.inner.physical_block_size()
+    }
     fn max_sectors_per_bio(&self) -> u32 {
         self.inner.max_sectors_per_bio()
     }
@@ -8428,8 +8431,37 @@ impl Vfs {
         }
         lsm::hook_file_permission(&context.subject, path.inode.ino(), 0)
             .map_err(|_| FsError::PermDenied)?;
+        self.readlink_target(&context, &path.inode)
+    }
+
+    /// Use the same authorized directory handle as magiclink traversal. Take
+    /// the reader's mount view only after the target PCB has been released.
+    pub(crate) fn render_proc_dir_link(
+        &self,
+        context: &OperationContext,
+        link: &crate::procfs::ProcPidPathLinkInode,
+    ) -> Result<String, FsError> {
+        let handle = link.resolve_magic_dir()?;
+        self.observe_locks(context, |locks| {
+            let root = path::handle_path(&context.fs.root, locks.view())?;
+            let target = path::handle_path(&handle, locks.view())?;
+            path::render_directory_locks(&target, &root, locks)
+        })
+    }
+
+    fn readlink_target(
+        &self,
+        context: &OperationContext,
+        inode: &Arc<dyn Inode>,
+    ) -> Result<String, FsError> {
+        if let Some(link) = inode
+            .as_any()
+            .downcast_ref::<crate::procfs::ProcPidPathLinkInode>()
+        {
+            return self.render_proc_dir_link(context, link);
+        }
         let mut bytes = try_zeroed_buf(4097)?;
-        let size = path.inode.read_at(0, &mut bytes)?;
+        let size = inode.read_at(0, &mut bytes)?;
         if size > 4096 {
             return Err(FsError::NameTooLong);
         }
@@ -13364,12 +13396,7 @@ impl Vfs {
         };
         lsm::hook_file_permission(&context.subject, inode.ino(), 0)
             .map_err(|_| FsError::PermDenied)?;
-        let mut bytes = try_zeroed_buf(4097)?;
-        let size = inode.read_at(0, &mut bytes)?;
-        if size > 4096 {
-            return Err(FsError::NameTooLong);
-        }
-        try_string_from_utf8_slice(&bytes[..size])
+        self.readlink_target(&context, &inode)
     }
 
     /// Zero-heap fast path for `readlink(2)` / `readlinkat(2)`: reads symlink
@@ -13426,6 +13453,20 @@ impl Vfs {
                 .map_err(|_| FsError::PermDenied)?;
         }
         let mut small = [0u8; 256];
+        // A directory can move between a probe and a second read. Render
+        // one authorized snapshot even for paths longer than the stack buffer.
+        if let Some(link) = inode
+            .as_any()
+            .downcast_ref::<crate::procfs::ProcPidPathLinkInode>()
+        {
+            let target = self.render_proc_dir_link(&context, link)?;
+            if target.len() >= small.len() {
+                return Ok(Err(target));
+            }
+            let copy_len = target.len().min(dst.len());
+            dst[..copy_len].copy_from_slice(&target.as_bytes()[..copy_len]);
+            return Ok(Ok(copy_len));
+        }
         let size = inode.read_at(0, &mut small)?;
         if size < small.len() {
             core::str::from_utf8(&small[..size]).map_err(|_| FsError::Invalid)?;
@@ -19112,6 +19153,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(followed.inode.ino(), handle.target.inode.ino());
+
+        // Read a different process's cwd through each entry point while the
+        // reader remains at /. Following the link must reach the same mount.
+        let cwd_path = alloc::format!("/proc/{target_pid}/cwd");
+        let root_path = alloc::format!("/proc/{target_pid}/root");
+        let target_fs = context_at(&vfs, "/", "/proc", 1000).fs;
+        let old_target = target_arc.lock().fs.replace(target_fs);
+        let old_caller = caller_arc.lock().fs.replace(root_ctx.fs.clone());
+        assert_eq!(vfs.readlink(&cwd_path).unwrap(), "/proc");
+        assert_eq!(vfs.readlink_at(-100, &cwd_path).unwrap(), "/proc");
+        let mut prefix = [0u8; 3];
+        assert_eq!(
+            vfs.readlink_at_into(-100, &cwd_path, &mut prefix),
+            Ok(Ok(3))
+        );
+        assert_eq!(&prefix, b"/pr");
+        let actual = vfs.stat(&cwd_path).unwrap();
+        let expected = vfs.stat("/proc").unwrap();
+        assert_eq!((actual.dev, actual.ino), (expected.dev, expected.ino));
+        target_arc.lock().mm.lock().dumpable = false;
+        assert_eq!(vfs.readlink(&cwd_path), Err(FsError::PermDenied));
+        assert_eq!(vfs.readlink(&root_path), Err(FsError::PermDenied));
+        target_arc.lock().mm.lock().dumpable = true;
+
+        // The target's root and cwd are both relative to the reader's root.
+        // A rename changes the rendered text without rebinding either handle.
+        vfs.create_trusted("/bin/work", FileMode::directory(0o755))
+            .unwrap();
+        let target_fs = context_at(&vfs, "/bin", "/bin/work", 1000).fs;
+        let _ = target_arc.lock().fs.replace(target_fs);
+        assert_eq!(vfs.readlink(&root_path).unwrap(), "/bin");
+        assert_eq!(vfs.readlink(&cwd_path).unwrap(), "/bin/work");
+        vfs.rename_trusted("/bin/work", "/bin/moved", false)
+            .unwrap();
+        assert_eq!(vfs.readlink(&cwd_path).unwrap(), "/bin/moved");
+        let _ = target_arc.lock().fs.replace(old_target);
+        let _ = caller_arc.lock().fs.replace(old_caller);
 
         // (A.5) A clone starts Ready before scheduler reservation, then
         // Provisioning while credentials and the executable are installed.

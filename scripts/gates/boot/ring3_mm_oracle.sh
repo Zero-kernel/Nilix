@@ -150,7 +150,7 @@ syscall_active isolation: interleaved blocking syscalls on one CPU never leak EB
 FPU IRQ isolation: concurrent SSE XMM0-XMM7 state stays bit-exact across timer preemptions
 N2.8 loopback UDP/TCP echo, getsockname/getpeername, and RST/SO_ERROR
 N2.8 setsockopt/getsockopt round-trip, bounds, and negative checks
-N2.8 sendmsg/recvmsg scatter-gather, MSG_TRUNC, EOPNOTSUPP control, and multi-iovec readv
+N2.8 sendmsg/recvmsg scatter-gather, MSG_TRUNC, UDP control errors, and multi-iovec readv
 N2.5 pgid/sid, controlling terminal ioctls, kill(-pgid), wait4/waitid stop & continue
 N2.1 >256 KiB exec image, >1 MiB PT_LOAD segment, and 1024 fd ceiling
 N2.4 set*id, supplementary groups, capget/capset, and privilege drop

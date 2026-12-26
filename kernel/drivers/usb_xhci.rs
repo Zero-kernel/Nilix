@@ -592,6 +592,31 @@ fn aggregate_keyboard_state(
     (mods, keys, len)
 }
 
+/// Map US keyboard usages to Set 1 positions for the console's shared layout.
+/// Evdev receives the original usage even when there is no console character.
+fn hid_console_scancode(usage: u8) -> Option<u8> {
+    const LETTERS: [u8; 26] = [
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, // A-I
+        0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13, // J-R
+        0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C, // S-Z
+    ];
+    Some(match usage {
+        0x04..=0x1D => LETTERS[(usage - 0x04) as usize],
+        0x1E..=0x27 => 0x02 + (usage - 0x1E), // 1..0
+        0x28 => 0x1C,                         // Enter
+        0x29 => 0x01,                         // Escape
+        0x2A => 0x0E,                         // Backspace
+        0x2B => 0x0F,                         // Tab
+        0x2C => 0x39,                         // Space
+        0x2D..=0x2E => 0x0C + (usage - 0x2D), // Minus, equals
+        0x2F..=0x30 => 0x1A + (usage - 0x2F), // Brackets
+        0x31 => 0x2B,                         // Backslash
+        0x33..=0x35 => 0x27 + (usage - 0x33), // Semicolon, quote, grave
+        0x36..=0x38 => 0x33 + (usage - 0x36), // Comma, period, slash
+        _ => return None,
+    })
+}
+
 /// Diff a USB HID Boot Keyboard report for a specific `(slot_id, dci)` endpoint
 /// against its previous state while preserving aggregate pressed keys across
 /// multiple concurrently attached USB keyboards. Runs with zero heap allocation
@@ -662,26 +687,13 @@ pub fn dispatch_hid_keyboard_report_for(
 
     // Emit key-down (and console ASCII) for newly pressed usages on this endpoint.
     let shift = (new_agg_mods & 0x22) != 0;
+    let ctrl = (new_agg_mods & 0x11) != 0;
     for &usage in &parsed.keycodes {
         if usage == 0 || prev_ep_keys.contains(&usage) {
             continue;
         }
-        let ch = match usage {
-            0x04..=0x1D => {
-                let base = if shift { b'A' } else { b'a' };
-                Some(base + (usage - 0x04))
-            }
-            0x1E..=0x26 => Some(b'1' + (usage - 0x1E)),
-            0x27 => Some(b'0'),
-            0x28 => Some(b'\n'),
-            0x29 => Some(0x1B),
-            0x2A => Some(0x08),
-            0x2B => Some(b'\t'),
-            0x2C => Some(b' '),
-            _ => None,
-        };
-        if let Some(c) = ch {
-            crate::keyboard::push_key_char(c);
+        if let Some(scancode) = hid_console_scancode(usage) {
+            crate::keyboard::push_usb_key(scancode, shift, ctrl);
         }
         if !prev_agg_keys[..prev_agg_len].contains(&usage) {
             if let Some(fwd) = key_fwd {
@@ -843,14 +855,65 @@ mod tests {
     }
 
     #[test]
+    fn xhci_us_console_matches_ps2_shift_and_ctrl() {
+        use crate::keyboard;
+        let _console = keyboard::CONSOLE_TEST_LOCK.lock();
+        let saved = keyboard::console_kb_mode();
+        keyboard::set_console_kb_mode(keyboard::KB_MODE_XLATE);
+        keyboard::clear();
+
+        // Shift+1, Ctrl+D, Ctrl+Shift+C with a release between chords.
+        for scancode in [
+            0x2A, 0x02, 0x82, 0xAA, 0x1D, 0x20, 0xA0, 0x9D, 0x1D, 0x36, 0x2E, 0xAE, 0xB6, 0x9D,
+        ] {
+            keyboard::push_scancode(scancode);
+        }
+        let mut ps2 = [0; 3];
+        assert_eq!(keyboard::read_buf(&mut ps2), 3);
+        assert_eq!(ps2, [b'!', 0x04, 0x03]);
+
+        let tap = |modifiers, usage| {
+            let press = [modifiers, 0, usage, 0, 0, 0, 0, 0];
+            dispatch_hid_keyboard_report_for(0x0803, &press).unwrap();
+            dispatch_hid_keyboard_report_for(0x0803, &[0; 8]).unwrap();
+        };
+        tap(0x02, 0x1E);
+        tap(0x01, 0x07);
+        tap(0x30, 0x06);
+        let mut usb = [0; 3];
+        assert_eq!(keyboard::read_buf(&mut usb), 3);
+        assert_eq!(usb, ps2);
+
+        // US keyboard usages in order, skipping the non-US key at 0x32.
+        let plain = b"abcdefghijklmnopqrstuvwxyz1234567890\n\x1b\x08\t -=[]\\;'\x60,./";
+        let shifted = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\n\x1b\x08\t _+{}|:\"~<>?";
+        for (mods, expected) in [(0, plain), (0x20, shifted)] {
+            for usage in (0x04..=0x38).filter(|&u| u != 0x32) {
+                tap(mods, usage);
+            }
+            let mut output = [0; 52];
+            assert_eq!(keyboard::read_buf(&mut output), expected.len());
+            assert_eq!(&output, expected);
+            assert_eq!(keyboard::read_char(), None);
+        }
+
+        disconnect_hid_keyboard_slot(8);
+        keyboard::set_console_kb_mode(saved);
+    }
+
+    #[test]
     fn xhci_lockfree_hid_forwarders_and_keyboard_disconnect() {
         use core::sync::atomic::AtomicU64;
         static KEY_EVENTS: AtomicU64 = AtomicU64::new(0);
+        static LAST_PRESS: AtomicUsize = AtomicUsize::new(0);
         static MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
         static TABLET_EVENTS: AtomicU64 = AtomicU64::new(0);
 
-        fn on_key(_usage: u8, _pressed: bool) {
+        fn on_key(usage: u8, pressed: bool) {
             KEY_EVENTS.fetch_add(1, Ordering::Relaxed);
+            if pressed {
+                LAST_PRESS.store(usage as usize, Ordering::Relaxed);
+            }
         }
         fn on_mouse(_ep: u16, _dx: i8, _dy: i8, _w: i8, _b: u8) {
             MOUSE_EVENTS.fetch_add(1, Ordering::Relaxed);
@@ -859,7 +922,6 @@ mod tests {
             TABLET_EVENTS.fetch_add(1, Ordering::Relaxed);
         }
 
-        register_hid_evdev_forwarders(on_key, on_mouse);
         register_hid_tablet_forwarder(on_tablet);
 
         // K_OFF suppresses console translation only. Serial and evdev stay
@@ -867,6 +929,7 @@ mod tests {
         {
             use crate::keyboard;
             let _console = keyboard::CONSOLE_TEST_LOCK.lock();
+            register_hid_evdev_forwarders(on_key, on_mouse);
             let saved = keyboard::console_kb_mode();
             keyboard::clear();
             let drops = keyboard::dropped_count();
@@ -887,6 +950,15 @@ mod tests {
             assert_eq!(keyboard::read_char(), Some(b'a'));
             disconnect_hid_keyboard_slot(7);
             assert_eq!(KEY_EVENTS.load(Ordering::Relaxed), 4);
+
+            // Shift+1 yields a character only in the console. The input
+            // forwarder still receives the modifier and raw digit usage.
+            dispatch_hid_keyboard_report_for(ep, &[2, 0, 0x1E, 0, 0, 0, 0, 0]).unwrap();
+            assert_eq!(LAST_PRESS.load(Ordering::Relaxed), 0x1E);
+            assert_eq!(keyboard::read_char(), Some(b'!'));
+            disconnect_hid_keyboard_slot(7);
+            assert_eq!(KEY_EVENTS.load(Ordering::Relaxed), 8);
+            XHCI_HID_KEY_FWD.store(0, Ordering::Release);
             keyboard::set_console_kb_mode(saved);
         }
 

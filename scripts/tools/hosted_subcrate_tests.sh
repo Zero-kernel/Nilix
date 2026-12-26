@@ -150,6 +150,11 @@ run_suite compliance \
     --target x86_64-unknown-linux-gnu \
     --lib --locked
 
+run_suite trace \
+    --manifest-path kernel/trace/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
+    --lib --locked
+
 run_suite seccomp \
     --manifest-path kernel/seccomp/Cargo.toml \
     --target x86_64-unknown-linux-gnu \

@@ -337,7 +337,8 @@ struct Fat32InodeMeta {
     unlinked: bool,
     /// Last resolved cluster + Floyd cycle-detection state for O(1) sequential access.
     cluster_cursor: Option<ClusterCursor>,
-    /// Last known end-of-chain `(tail_cluster_index, tail_disk_cluster)` for O(1) extends.
+    /// Cached `(tail_cluster_index, tail_disk_cluster)` for extends and block counts.
+    /// Invalidate before a change can leave the length uncertain.
     tail_cluster: Option<(usize, u32)>,
     /// Cached disk cluster containing `short_slot` in `parent_cluster`.
     parent_slot_cluster: Option<u32>,
@@ -444,6 +445,13 @@ struct ParsedDirEntry {
     atime: TimeSpec,
     mtime: TimeSpec,
     ctime: TimeSpec,
+}
+
+impl ParsedDirEntry {
+    fn matches_name(&self, name: &str) -> bool {
+        fat_name_eq(&self.name, name)
+            || (self.first_slot != self.short_slot && short_name_eq(&self.short_name, name))
+    }
 }
 
 #[inline]
@@ -854,6 +862,20 @@ fn try_encode_pure_short_name(name: &str) -> Option<([u8; 11], u8)> {
     Some((short, nt_res))
 }
 
+/// Both names of a live entry reserve the same case-insensitive namespace.
+/// An existing mixed-case LFN can itself look like a generated 8.3 alias.
+fn short_name_in_use(
+    short: &[u8; 11],
+    existing: &[ParsedDirEntry],
+    ignore_short_slots: &[usize],
+) -> bool {
+    existing.iter().any(|e| {
+        !ignore_short_slots.contains(&e.short_slot)
+            && (e.short_name.eq_ignore_ascii_case(short)
+                || (e.first_slot != e.short_slot && short_name_eq(short, &e.name)))
+    })
+}
+
 /// Generate a collision-free 8.3 short name (`BASENA~N.EXT`) for an LFN entry.
 fn generate_unique_short_name(
     name: &str,
@@ -913,18 +935,15 @@ fn generate_unique_short_name(
         }
         candidate[8..8 + ext_len].copy_from_slice(&ext_chars[..ext_len]);
 
-        if !existing
-            .iter()
-            .any(|e| !ignore_short_slots.contains(&e.short_slot) && e.short_name == candidate)
-        {
+        if !short_name_in_use(&candidate, existing, ignore_short_slots) {
             return Ok(candidate);
         }
     }
     Err(FsError::NoSpace)
 }
 
-/// Decode an 8.3 short directory entry into a UTF-8 [`String`].
-fn decode_short_name(short: &[u8; 11], nt_res: u8) -> Result<String, FsError> {
+/// Share the on-disk spelling rules with lookup without allocating per alias.
+fn short_name_chars(short: &[u8; 11], nt_res: u8) -> impl Iterator<Item = char> + '_ {
     let base_end = short[..8]
         .iter()
         .rposition(|&b| b != b' ')
@@ -937,28 +956,33 @@ fn decode_short_name(short: &[u8; 11], nt_res: u8) -> Result<String, FsError> {
     let lower_base = (nt_res & NT_RES_LOWER_BASE) != 0;
     let lower_ext = (nt_res & NT_RES_LOWER_EXT) != 0;
 
-    let total = base_end + if ext_end > 0 { 1 + ext_end } else { 0 };
-    let mut out = String::new();
-    // High-bit OEM bytes (including 0x05 -> 0xE5) encode as 2-byte UTF-8 chars.
-    out.try_reserve_exact(total * 2)
-        .map_err(|_| FsError::NoMem)?;
-
-    for (i, &raw) in short[..base_end].iter().enumerate() {
+    let base = short[..base_end].iter().enumerate().map(move |(i, &raw)| {
         let b = if i == 0 && raw == 0x05 { 0xE5 } else { raw };
-        let ch = if lower_base {
+        char::from(if lower_base {
             b.to_ascii_lowercase()
         } else {
             b
-        };
-        out.push(ch as char);
-    }
-    if ext_end > 0 {
-        out.push('.');
-        for &b in &short[8..8 + ext_end] {
-            let ch = if lower_ext { b.to_ascii_lowercase() } else { b };
-            out.push(ch as char);
-        }
-    }
+        })
+    });
+    let ext = short[8..8 + ext_end]
+        .iter()
+        .map(move |&b| char::from(if lower_ext { b.to_ascii_lowercase() } else { b }));
+    base.chain((ext_end != 0).then_some('.')).chain(ext)
+}
+
+fn short_name_eq(short: &[u8; 11], name: &str) -> bool {
+    // NT lowercase flags only affect ASCII case, which lookup folds anyway.
+    short_name_chars(short, 0)
+        .map(|c| c.to_ascii_uppercase())
+        .eq(name.chars().map(|c| c.to_ascii_uppercase()))
+}
+
+fn decode_short_name(short: &[u8; 11], nt_res: u8) -> Result<String, FsError> {
+    let mut out = String::new();
+    // Up to eleven two-byte OEM characters and one ASCII dot.
+    out.try_reserve_exact(11 * 2 + 1)
+        .map_err(|_| FsError::NoMem)?;
+    out.extend(short_name_chars(short, nt_res));
     Ok(out)
 }
 
@@ -1062,10 +1086,7 @@ fn build_dir_entry_slots(
     ignore_short_slots: &[usize],
 ) -> Result<Vec<[u8; 32]>, FsError> {
     if let Some((short, nt_res)) = try_encode_pure_short_name(name) {
-        let collides = existing
-            .iter()
-            .any(|e| !ignore_short_slots.contains(&e.short_slot) && e.short_name == short);
-        if !collides {
+        if !short_name_in_use(&short, existing, ignore_short_slots) {
             let mut slots = Vec::new();
             slots.try_reserve_exact(1).map_err(|_| FsError::NoMem)?;
             slots.push(encode_short_slot(
@@ -2142,16 +2163,18 @@ impl Fat32Fs {
         Ok(entries)
     }
 
-    /// Find or allocate `needed` contiguous free slots in `dir_cluster`, extending
+    /// Find or allocate contiguous free slots in `dir_ino`, extending
     /// the directory cluster chain if necessary, and write `slots` there.
     /// Returns `(first_slot, short_slot)`.
     fn insert_dir_slots(
         &self,
         st: &mut Fat32State,
-        dir_cluster: u32,
+        dir_ino: u64,
         slots: &[[u8; 32]],
     ) -> Result<(usize, usize), FsError> {
         st.dir_cache = None;
+        let dir = st.metas.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
+        let dir_cluster = dir.first_cluster;
         if !self.geom.is_valid_cluster(dir_cluster) || slots.is_empty() {
             return Err(FsError::Io);
         }
@@ -2213,6 +2236,7 @@ impl Fat32Fs {
                 .try_reserve(extra_clusters)
                 .map_err(|_| FsError::NoMem)?;
 
+            dir.tail_cluster = None;
             for _ in 0..extra_clusters {
                 let new_cluster = match self.alloc_cluster(st, true) {
                     Ok(c) => c,
@@ -2650,6 +2674,10 @@ impl Fat32Fs {
         };
         let last_new = *new_clusters.last().expect("non-empty new_clusters");
         if let Some((tail_idx, tail_c)) = old_tail {
+            // A failed link and rollback can still change the chain on disk.
+            if let Some(meta) = st.metas.get_mut(&ino) {
+                meta.tail_cluster = None;
+            }
             let (_fat0_linked, res) = self.write_fat_entry_report_fat0(tail_c, first_new);
             if let Err(e) = res {
                 // Even if `fat0_linked` is false, a short sector write may have
@@ -3453,7 +3481,7 @@ impl FileSystem for Fat32Fs {
         let entries = self.scan_directory(dir_cluster)?;
         let entry = entries
             .iter()
-            .find(|e| fat_name_eq(&e.name, name))
+            .find(|e| e.matches_name(name))
             .ok_or(FsError::NotFound)?;
         let inode = self.get_or_insert_inode_locked(&mut st, dir_cluster, entry)?;
         Ok(inode)
@@ -3520,7 +3548,7 @@ impl FileSystem for Fat32Fs {
         let mut st = self.state.lock();
         let dir_cluster = self.require_dir_cluster_locked(&st, parent)?;
         let existing = self.scan_directory(dir_cluster)?;
-        if existing.iter().any(|e| fat_name_eq(&e.name, name)) {
+        if existing.iter().any(|e| e.matches_name(name)) {
             return Err(FsError::Exists);
         }
 
@@ -3585,7 +3613,7 @@ impl FileSystem for Fat32Fs {
             }
         };
 
-        let (first_slot, short_slot) = match self.insert_dir_slots(&mut st, dir_cluster, &slots) {
+        let (first_slot, short_slot) = match self.insert_dir_slots(&mut st, parent.ino(), &slots) {
             Ok(pos) => pos,
             Err(e) => {
                 if first_cluster != 0 {
@@ -3635,7 +3663,7 @@ impl FileSystem for Fat32Fs {
         let entries = self.scan_directory(dir_cluster)?;
         let entry = entries
             .iter()
-            .find(|e| fat_name_eq(&e.name, name))
+            .find(|e| e.matches_name(name))
             .ok_or(FsError::NotFound)?;
 
         let loc = DirEntryLoc {
@@ -3722,7 +3750,7 @@ impl FileSystem for Fat32Fs {
         let old_entries = self.scan_directory(old_dir_cluster)?;
         let src_idx = old_entries
             .iter()
-            .position(|e| fat_name_eq(&e.name, old_name))
+            .position(|e| e.matches_name(old_name))
             .ok_or(FsError::NotFound)?;
         let src_first_slot = old_entries[src_idx].first_slot;
         let src_short_slot = old_entries[src_idx].short_slot;
@@ -3732,7 +3760,6 @@ impl FileSystem for Fat32Fs {
         let src_atime = old_entries[src_idx].atime;
         let src_mtime = old_entries[src_idx].mtime;
         let src_ctime = old_entries[src_idx].ctime;
-        let src_exact_same_name = old_entries[src_idx].name == new_name;
 
         let src_loc = DirEntryLoc {
             parent_cluster: old_dir_cluster,
@@ -3758,7 +3785,7 @@ impl FileSystem for Fat32Fs {
             .unwrap_or(old_entries.as_slice());
         let dst_info = new_entries
             .iter()
-            .find(|e| fat_name_eq(&e.name, new_name))
+            .find(|e| e.matches_name(new_name))
             .map(|e| (e.first_slot, e.short_slot, e.attr, e.first_cluster));
 
         // Revalidate expected destination inode.
@@ -3784,18 +3811,17 @@ impl FileSystem for Fat32Fs {
             (None, None) => {}
         }
 
-        // Case-only or identical rename in the same directory.
-        if same_dir && fat_name_eq(old_name, new_name) {
-            if noreplace {
-                return Err(FsError::Exists);
-            }
-            if src_exact_same_name {
-                return Ok(());
-            }
-        }
-
         if dst_info.is_some() && noreplace {
             return Err(FsError::Exists);
+        }
+
+        // Renaming onto the same entry via its alias must preserve the LFN.
+        // Only a change of case in the display name needs new directory slots.
+        if same_dir && dst_info.is_some_and(|(_, slot, _, _)| slot == src_short_slot) {
+            let display_name = &old_entries[src_idx].name;
+            if display_name == new_name || !fat_name_eq(display_name, new_name) {
+                return Ok(());
+            }
         }
 
         let src_is_dir = (src_attr & ATTR_DIRECTORY) != 0;
@@ -3892,7 +3918,7 @@ impl FileSystem for Fat32Fs {
             &ignore_slots[..ignore_len],
         )?;
         let (new_first_slot, new_short_slot) =
-            self.insert_dir_slots(&mut st, new_dir_cluster, &slots)?;
+            self.insert_dir_slots(&mut st, new_parent.ino(), &slots)?;
 
         // Delete the old source directory entry now that the destination exists.
         // On I/O failure, roll back the newly inserted destination slots.
@@ -4095,8 +4121,8 @@ impl Inode for Fat32Inode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
-        let st = fs.state.lock();
-        let meta = st.metas.get(&self.ino).ok_or(FsError::NotFound)?;
+        let mut st = fs.state.lock();
+        let meta = st.metas.get_mut(&self.ino).ok_or(FsError::NotFound)?;
 
         let mode = if meta.is_dir {
             FileMode::directory(0o777 & !fs.opts.dmask)
@@ -4108,12 +4134,24 @@ impl Inode for Fat32Inode {
             FileMode::regular(perm)
         };
 
+        // Directories have no size on disk and files can own clusters past EOF.
+        // The zero-based tail index gives the allocation without building a Vec.
+        let clusters = match (meta.first_cluster, meta.tail_cluster) {
+            (0, _) => 0,
+            (_, Some((idx, _))) => idx + 1,
+            (first, None) => {
+                let tail = fs.find_chain_tail(first, None)?;
+                meta.tail_cluster = Some(tail);
+                tail.0 + 1
+            }
+        };
+        let allocated = clusters as u64 * fs.geom.cluster_size as u64;
         let size = if meta.is_dir {
-            fs.geom.cluster_size as u64
+            allocated
         } else {
             u64::from(meta.size)
         };
-        let blocks = size.div_ceil(512);
+        let blocks = allocated / 512;
 
         Ok(Stat {
             dev: self.fs_id,
@@ -4527,7 +4565,11 @@ mod tests {
             let short_file = fs
                 .create(&root, "README.TXT", FileMode::regular(0o644), &ctx)
                 .expect("create 8.3");
-            assert_eq!(short_file.write_at(0, b"hello fat32").expect("write"), 11);
+            assert_eq!(short_file.stat().unwrap().blocks, 0);
+            assert_eq!(short_file.write_at(0, b"h").unwrap(), 1);
+            assert_eq!(short_file.stat().unwrap().blocks, 2);
+            assert_eq!(stfs.f_bfree - fs.statfs().unwrap().f_bfree, 1);
+            assert_eq!(short_file.write_at(1, b"ello fat32").expect("write"), 10);
             let (app_n, new_end) = short_file.append_write(b"!").expect("append");
             assert_eq!(app_n, 1);
             assert_eq!(new_end, 12);
@@ -4540,13 +4582,39 @@ mod tests {
                 payload.len()
             );
             lfn_file.truncate(2500).expect("truncate down");
-            assert_eq!(lfn_file.stat().expect("stat").size, 2500);
+            let stat = lfn_file.stat().expect("stat");
+            assert_eq!((stat.size, stat.blocks), (2500, 6));
 
             // Case-insensitive lookup works on both 8.3 and LFN.
             let found_ci = fs
                 .lookup(&root, "readme.txt")
                 .expect("case-insensitive lookup");
             assert_eq!(found_ci.ino(), short_file.ino());
+            let alias = fs.lookup(&root, "VeryLo~1.TxT").expect("lookup LFN alias");
+            assert_eq!(alias.ino(), lfn_file.ino());
+            assert!(matches!(
+                fs.create(&root, "verylo~1.txt", FileMode::regular(0o644), &ctx),
+                Err(FsError::Exists)
+            ));
+
+            // A mixed-case LFN can reserve ~2 even though its own alias is ~1.
+            fs.create(&root, "LongFi~2.txt", FileMode::regular(0o644), &ctx)
+                .expect("create mixed-case LFN");
+            let next = fs
+                .create(&root, "Long File Name.txt", FileMode::regular(0o644), &ctx)
+                .expect("create with conflicting alias");
+            assert_eq!(fs.lookup(&root, "LONGFI~3.TXT").unwrap().ino(), next.ino());
+
+            // Simulate a volume with an extra cluster allocated beyond EOF.
+            {
+                let mut st = fs.state.lock();
+                let ino = short_file.ino();
+                let tail = st.metas.get(&ino).unwrap().tail_cluster.expect("file tail");
+                let extra = fs.alloc_cluster(&mut st, true).expect("preallocate");
+                fs.attach_detached_chain_locked(&mut st, ino, Some(tail), &[extra])
+                    .expect("attach extra cluster");
+            }
+            assert_eq!(short_file.stat().unwrap().blocks, 4);
 
             // Sync persists FSInfo and flushes block device.
             fs.sync().expect("sync");
@@ -4557,15 +4625,27 @@ mod tests {
         let root2 = fs2.root_inode();
 
         let short2 = fs2.lookup(&root2, "README.TXT").expect("lookup short");
+        let stat = short2.stat().unwrap();
+        assert_eq!((stat.size, stat.blocks), (12, 4));
+        let lookups = fs2.fat_entry_lookups.load(Ordering::SeqCst);
+        assert_eq!(short2.stat().unwrap().blocks, 4);
+        assert_eq!(fs2.fat_entry_lookups.load(Ordering::SeqCst), lookups);
         let mut buf = [0u8; 32];
         let n = short2.read_at(0, &mut buf).expect("read short");
         assert_eq!(&buf[..n], b"hello fat32!");
 
         let lfn2 = fs2.lookup(&root2, long_name).expect("lookup lfn");
+        let alias2 = fs2.lookup(&root2, "VERYLO~1.TXT").expect("remounted alias");
+        assert_eq!(alias2.ino(), lfn2.ino());
+        assert_eq!(alias2.stat().unwrap().blocks, 6);
         let mut lfn_buf = vec![0u8; 3000];
         let ln = lfn2.read_at(0, &mut lfn_buf).expect("read lfn");
         assert_eq!(ln, 2500);
         assert!(lfn_buf[..2500].iter().all(|&b| b == 0x5A));
+        lfn2.truncate(1025).unwrap();
+        assert_eq!(alias2.stat().unwrap().blocks, 4);
+        lfn2.truncate(0).unwrap();
+        assert_eq!(alias2.stat().unwrap().blocks, 0);
     }
 
     #[test]
@@ -4607,10 +4687,27 @@ mod tests {
             assert_eq!(st.inodes.get(&orig_ino).unwrap().strong_count(), 1);
         }
 
-        // Cross-directory rename preserves inode identity and content.
+        // Renaming to the same file's alias leaves its long name intact.
         fs.rename(
             &dir_a,
             "moving_file.dat",
+            &dir_a,
+            "MOVING~1.DAT",
+            false,
+            orig_ino,
+            Some(orig_ino),
+            &ctx,
+        )
+        .expect("rename to own alias");
+        assert_eq!(
+            fs.lookup(&dir_a, "moving_file.dat").unwrap().ino(),
+            orig_ino
+        );
+
+        // Cross-directory rename preserves inode identity and content.
+        fs.rename(
+            &dir_a,
+            "moving~1.dat",
             &dir_b,
             "renamed_file.dat",
             true,
@@ -4635,7 +4732,7 @@ mod tests {
 
         // Open-then-unlink keeps data readable until last Arc drops, then reclaims clusters.
         let free_before = fs.statfs().expect("statfs").f_bfree;
-        fs.unlink(&dir_b, "renamed_file.dat", orig_ino, Some(false), &ctx)
+        fs.unlink(&dir_b, "RENAME~1.DAT", orig_ino, Some(false), &ctx)
             .expect("unlink");
         assert!(matches!(
             fs.lookup(&dir_b, "renamed_file.dat"),
@@ -4690,6 +4787,7 @@ mod tests {
         let fs = Fat32Fs::mount(dev).expect("mount");
         let root = fs.root_inode();
         assert!(matches!(fs.lookup(&root, "anything"), Err(FsError::Io)));
+        assert!(matches!(root.stat(), Err(FsError::Io)));
     }
 
     #[test]
@@ -4702,7 +4800,8 @@ mod tests {
         let (guard, _) = test_mutation_ctx();
         let ctx = guard.setup(0, 0);
 
-        // Create 20 long-named files to force multi-cluster directory growth.
+        assert_eq!(root.stat().unwrap().blocks, 1);
+        // Twenty entries with three LFN slots and one 8.3 slot each need five clusters.
         for i in 0..20u32 {
             let name = alloc::format!("long_filename_entry_{:02}.data", i);
             let f = fs
@@ -4710,6 +4809,9 @@ mod tests {
                 .expect("create in growing dir");
             assert_eq!(f.write_at(0, name.as_bytes()).expect("write"), name.len());
         }
+
+        let stat = root.stat().unwrap();
+        assert_eq!((stat.size, stat.blocks), (5 * 512, 5));
 
         // Enumerate via readdir and verify '.' + '..' + all 20 entries.
         let mut names = Vec::new();

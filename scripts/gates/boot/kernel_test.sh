@@ -113,6 +113,7 @@ trap 'exit 131' QUIT
 trap 'exit 143' TERM
 
 disk_args=()
+disk_checks=()
 selftest=runtime
 if [[ -n "${KERNEL_TEST_DISK:-}" ]]; then
     logical_block_size="${KERNEL_TEST_BLOCK_SIZE:-512}"
@@ -129,6 +130,13 @@ if [[ -n "${KERNEL_TEST_DISK:-}" ]]; then
     selftest=vda
     disk_args=(-drive "if=none,file=$KERNEL_TEST_DISK,format=raw,id=vdisk0,cache=writeback,discard=unmap"
                -device "virtio-blk-pci,drive=vdisk0,logical_block_size=$logical_block_size,physical_block_size=$logical_block_size")
+    # The legacy machine has no IOMMU. A real disk then emits a DMA warning,
+    # which the strict suite must reject. Use the tested Q35 topology and
+    # require the guest's activation evidence in addition to the disk probes.
+    if [[ "${ZERO_OS_STRICT_TESTS:-0}" == 1 ]]; then
+        disk_args+=(-machine q35 -device intel-iommu,intremap=on)
+        disk_checks+=(--require-iommu)
+    fi
 fi
 
 python3 "$ROOT/scripts/ci/gate_inputs.py" prepare --selftest "$selftest" --source "$ESP" --output "$ser.inputs" \
@@ -149,7 +157,7 @@ printf '%s\n' "$qemu_status" > "$ser.qemu.status"
 
 python3 "$ROOT/scripts/ci/gate_log.py" --serial "$ser" --intlog "$intlog" \
     --qemu-stderr "$qemuerr" --timeout-stderr "$timeoutlog" --qemu-status "$qemu_status" --termination-mode "${QEMU_GATE_MODE:-completion}" --termination-receipt "$ser.run.json" --json-output "$ser.counts.json" \
-    --trace-policy "$QEMU_TRACE_POLICY" --trace-default full --trace-receipt "$ser.trace.json"
+    --trace-policy "$QEMU_TRACE_POLICY" --trace-default full --trace-receipt "$ser.trace.json" "${disk_checks[@]}"
 rc=$?
 python3 "$ROOT/scripts/ci/gate_inputs.py" verify --output "$ser.inputs" || rc=1
 if [[ "${KERNEL_TEST_CPU_MODEL:-}" == x86-64-v3 ]] &&

@@ -12,7 +12,7 @@
 //! Defaults cleanly to a single online node (node 0) on single-socket / QEMU
 //! machines without ACPI SRAT/SLIT tables.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use spin::RwLock;
 
 /// Maximum NUMA proximity domains tracked in bitmasks.
@@ -484,6 +484,10 @@ pub fn node_stats_snapshot(node: u16) -> NumaNodeStats {
 }
 
 static ONLINE_NODES_MASK_FAST: AtomicU64 = AtomicU64::new(1);
+// rseq also samples node IDs on IRQ return. Publish the boot SRAT mapping
+// before the node mask so readers never acquire the topology lock there.
+static NODE_BY_LAPIC: [AtomicU16; cpu_local::LAPIC_ID_REVERSE_MAP_SIZE] =
+    [const { AtomicU16::new(0) }; cpu_local::LAPIC_ID_REVERSE_MAP_SIZE];
 static NUMA_TOPOLOGY: RwLock<NumaTopology> = RwLock::new(NumaTopology::single_node_default());
 
 /// Fast lock-free bitmask of online NUMA nodes (bit 0 always set at minimum).
@@ -544,11 +548,18 @@ pub fn current_cpu_numa_node() -> u16 {
     if online_nodes_mask() == 1 {
         return 0;
     }
-    let cpu = cpu_local::current_cpu_id();
+    node_for_cpu(cpu_local::current_cpu_id())
+}
+
+/// Resolve a sampled CPU without sampling the current CPU again after migration.
+pub fn node_for_cpu(cpu: usize) -> u16 {
+    if online_nodes_mask() == 1 {
+        return 0;
+    }
     let Some(apic_id) = cpu_local::lapic_id_for_cpu(cpu) else {
         return 0;
     };
-    node_for_apic(apic_id)
+    NODE_BY_LAPIC[apic_id as usize].load(Ordering::Relaxed)
 }
 
 /// Collect physical address affinity ranges `[base, end)` for `node`.
@@ -776,6 +787,9 @@ pub fn parse_acpi_slit_into(table: &[u8], topo: &mut NumaTopology) -> Result<usi
 /// Install a parsed [`NumaTopology`] as the active system NUMA topology.
 pub fn install_numa_topology(topo: NumaTopology) {
     let mask = topo.online_nodes_mask.max(1);
+    for (apic, node) in NODE_BY_LAPIC.iter().enumerate() {
+        node.store(topo.node_for_apic(apic as u32), Ordering::Relaxed);
+    }
     *NUMA_TOPOLOGY.write() = topo;
     ONLINE_NODES_MASK_FAST.store(mask, Ordering::Release);
 }
