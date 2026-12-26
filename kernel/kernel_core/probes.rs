@@ -1908,6 +1908,12 @@ pub fn run_kprobe_text_poke_selftest() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Hosted compile-check stub for [`run_kprobe_text_poke_selftest`].
+#[cfg(not(target_os = "none"))]
+pub fn run_kprobe_text_poke_selftest() -> Result<(), &'static str> {
+    Ok(())
+}
+
 // ============================================================================
 // Uprobe `int3` Slots (Address-Space Keyed) & Per-TID Single-Step State
 // ============================================================================
