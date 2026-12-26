@@ -110,6 +110,8 @@ pub mod exception_table;
 // `crate::fallible_map::…` and `kernel_core::fallible_map::…` references keep
 // resolving unchanged.
 pub use mm::fallible_map;
+/// S7: Shared resource accounting ledger (re-exported from `mm`).
+pub use mm::resource_ledger;
 pub mod bdi_flush;
 pub mod epoll;
 pub mod evdev;
@@ -132,6 +134,7 @@ pub mod livepatch_ops;
 #[cfg(feature = "mitigation_probe")]
 mod mitigation_probe;
 pub mod mount_namespace;
+pub mod resource_owner;
 pub use mount_namespace::namespace_accounting;
 #[cfg(feature = "namespace_probe")]
 pub mod namespace_probe;

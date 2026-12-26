@@ -22265,6 +22265,29 @@ impl DacOrigins {
     }
 }
 
+/// Copyable snapshot of a task's effective UID/GID and their user-namespace
+/// origins, enabling origin-aware host ID translation outside `Process::lock()`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EffectiveHostIdSnapshot {
+    pub(crate) euid: u32,
+    pub(crate) egid: u32,
+    dac_origins: DacOrigins,
+}
+
+impl EffectiveHostIdSnapshot {
+    #[inline]
+    pub(crate) fn host_effective_ids(
+        self,
+        ns: &crate::UserNamespace,
+    ) -> (Option<u32>, Option<u32>) {
+        let (uid, gid, _) = self.dac_origins.unpack();
+        (
+            id_source(ns, uid.effective).and_then(|s| s.map_uid_from_ns(self.euid)),
+            id_source(ns, gid.effective).and_then(|s| s.map_gid_from_ns(self.egid)),
+        )
+    }
+}
+
 /// 进程凭证结构
 #[derive(Debug)]
 pub struct Credentials {
@@ -22361,11 +22384,19 @@ impl Credentials {
     }
 
     pub fn host_effective_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
-        let (uid, gid, _) = self.dac_origins.unpack();
-        (
-            id_source(ns, uid.effective).and_then(|s| s.map_uid_from_ns(self.euid)),
-            id_source(ns, gid.effective).and_then(|s| s.map_gid_from_ns(self.egid)),
-        )
+        self.effective_host_id_snapshot().host_effective_ids(ns)
+    }
+
+    /// Capture a small `Copy` snapshot of effective UID/GID and their
+    /// user-namespace origins so host ID mapping can execute outside
+    /// `Process::lock()` without losing inherited-origin semantics.
+    #[inline]
+    pub(crate) fn effective_host_id_snapshot(&self) -> EffectiveHostIdSnapshot {
+        EffectiveHostIdSnapshot {
+            euid: self.euid,
+            egid: self.egid,
+            dac_origins: self.dac_origins,
+        }
     }
 
     pub fn host_fs_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
