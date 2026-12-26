@@ -56,11 +56,13 @@ pub use admitted::{
     RetiredAdmittedVecCapacity,
 };
 pub use buddy_allocator::{
-    alloc_2m_huge_frame_as_order0, compute_low_watermark_pages, low_watermark_pages,
-    low_watermark_reclaim_stats, register_low_watermark_reclaim_hook,
-    try_alloc_2m_huge_frame_as_order0_nonblocking, LowWatermarkReclaimHook,
-    LowWatermarkReclaimOutcome, LowWatermarkReclaimStats, HUGE_PAGE_2M_ORDER, HUGE_PAGE_2M_PAGES,
-    HUGE_PAGE_2M_SIZE,
+    alloc_2m_huge_frame_as_order0, compute_low_watermark_pages, compute_min_watermark_pages,
+    low_watermark_pages, low_watermark_reclaim_stats, min_watermark_pages,
+    register_emergency_alloc_hook, register_low_watermark_reclaim_hook,
+    try_alloc_2m_huge_frame_as_order0_nonblocking, try_alloc_physical_pages_with_class,
+    try_alloc_zeroed_order0_nonblocking_with_class, AllocClass, EmergencyAllocHook,
+    LowWatermarkReclaimHook, LowWatermarkReclaimOutcome, LowWatermarkReclaimStats,
+    HUGE_PAGE_2M_ORDER, HUGE_PAGE_2M_PAGES, HUGE_PAGE_2M_SIZE,
 };
 pub use capabilities::{
     run_memory_capability_self_test, NumaAllocation, NumaAllocator, NumaError, SlabCache,

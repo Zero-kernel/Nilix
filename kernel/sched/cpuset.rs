@@ -44,7 +44,7 @@
 use crate::lock_ordering::{LockClassKey, LockLevel, LockdepMutex, LockdepRwLock};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Unique identifier for a cpuset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -172,6 +172,95 @@ static CPUSET_REGISTRY: LockdepRwLock<Option<CpusetRegistry>> = LockdepRwLock::n
 static ROOT_CPUSET: LockdepMutex<Option<Arc<CpusetNode>>> =
     LockdepMutex::new(None, LockClassKey::new("ROOT_CPUSET"), LockLevel::Process);
 
+/// Lock-free mirror of the root cpuset's allowed CPU mask (`u64::MAX` before
+/// `cpuset::init()`, updated atomically by `init()` and `cpuset_set_cpus()`).
+static ROOT_CPUSET_MASK: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// True once `cpuset::init()` has populated `CPUSET_REGISTRY` and the fast
+/// mask cache.
+static CPUSET_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+const CPUSET_FAST_CACHE_SLOTS: usize = 64;
+
+/// Lock-free per-cpuset effective CPU mask cache (`cpuset_id < 64`), updated
+/// synchronously under `CPUSET_REGISTRY.write()` on `init`, `cpuset_create`,
+/// `cpuset_destroy`, and `cpuset_set_cpus`.
+static CPUSET_FAST_MASK_CACHE: [AtomicU64; CPUSET_FAST_CACHE_SLOTS] =
+    [const { AtomicU64::new(0) }; CPUSET_FAST_CACHE_SLOTS];
+
+/// Seqlock guarding multi-slot updates across `ROOT_CPUSET_MASK` and
+/// `CPUSET_FAST_MASK_CACHE` (odd = write in progress, even = consistent
+/// hierarchy snapshot). Prevents any concurrent lock-free reader from observing
+/// a torn parent/child mask during simultaneous CPU add+remove mutations.
+static CPUSET_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic generation bumped on every cpuset topology/mask mutation.
+static CPUSET_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+static CPUSET_REGISTRY_READS_TEST: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn try_read_fast_cpuset_mask(cpuset_id: CpusetId) -> Option<u64> {
+    let seq1 = CPUSET_CACHE_SEQ.load(Ordering::Acquire);
+    if (seq1 & 1) != 0 {
+        return None;
+    }
+    let mask = if cpuset_id == CpusetId::ROOT {
+        ROOT_CPUSET_MASK.load(Ordering::Acquire)
+    } else if (cpuset_id.0 as usize) < CPUSET_FAST_CACHE_SLOTS
+        && CPUSET_INITIALIZED.load(Ordering::Acquire)
+    {
+        CPUSET_FAST_MASK_CACHE[cpuset_id.0 as usize].load(Ordering::Acquire)
+    } else {
+        return None;
+    };
+    core::sync::atomic::fence(Ordering::Acquire);
+    let seq2 = CPUSET_CACHE_SEQ.load(Ordering::Acquire);
+    if seq1 == seq2 {
+        Some(mask)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub fn root_cpuset_mask() -> u64 {
+    ROOT_CPUSET_MASK.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn cpuset_generation() -> u64 {
+    CPUSET_GENERATION.load(Ordering::Acquire)
+}
+
+#[inline]
+fn bump_cpuset_generation() {
+    // lint-fetch-add: allow (monotonic cpuset cache generation)
+    CPUSET_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Synchronize `ROOT_CPUSET_MASK` and `CPUSET_FAST_MASK_CACHE` atomically under
+/// `CPUSET_REGISTRY.write()` using `CPUSET_CACHE_SEQ` seqlock bracketing so
+/// lock-free readers never observe a torn parent/child effective mask.
+fn sync_fast_mask_cache_locked(registry: &CpusetRegistry, new_root_mask: Option<u64>) {
+    // lint-fetch-add: allow (seqlock writer enter: odd)
+    CPUSET_CACHE_SEQ.fetch_add(1, Ordering::AcqRel);
+    if let Some(root_mask) = new_root_mask {
+        ROOT_CPUSET_MASK.store(root_mask, Ordering::Release);
+    }
+    for (idx, slot) in CPUSET_FAST_MASK_CACHE.iter().enumerate() {
+        let mask = registry
+            .sets
+            .get(&CpusetId(idx as u32))
+            .map(|node| node.effective_cpus())
+            .unwrap_or(0);
+        slot.store(mask, Ordering::Release);
+    }
+    // lint-fetch-add: allow (seqlock writer exit: even)
+    CPUSET_CACHE_SEQ.fetch_add(1, Ordering::Release);
+}
+
 /// Initialize the cpuset subsystem.
 ///
 /// Creates the root cpuset containing all online CPUs.
@@ -188,7 +277,10 @@ pub fn init() {
     // Initialize registry with root
     let mut registry = CpusetRegistry::new();
     registry.sets.insert(CpusetId::ROOT, root);
+    sync_fast_mask_cache_locked(&registry, Some(online_mask));
     *CPUSET_REGISTRY.write() = Some(registry);
+    CPUSET_INITIALIZED.store(true, Ordering::Release);
+    bump_cpuset_generation();
 
     // Register cpuset callbacks with kernel_core for fork/exit notifications and cgroup cpuset kicks
     kernel_core::register_cpuset_task_joined(cpuset_task_joined_callback);
@@ -335,7 +427,12 @@ pub fn cpuset_create(
         Some(Arc::downgrade(parent)),
         depth,
     ));
+    let eff = node.effective_cpus();
     registry.sets.insert(id, node);
+    if (id.0 as usize) < CPUSET_FAST_CACHE_SLOTS {
+        CPUSET_FAST_MASK_CACHE[id.0 as usize].store(eff, Ordering::Release);
+    }
+    bump_cpuset_generation();
 
     Ok(id)
 }
@@ -374,6 +471,10 @@ pub fn cpuset_destroy(admin: &CpusetAdmin, id: CpusetId) -> Result<(), CpusetErr
     }
 
     registry.sets.remove(&id);
+    if (id.0 as usize) < CPUSET_FAST_CACHE_SLOTS {
+        CPUSET_FAST_MASK_CACHE[id.0 as usize].store(0, Ordering::Release);
+    }
+    bump_cpuset_generation();
     Ok(())
 }
 
@@ -459,6 +560,8 @@ pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(
         }
 
         cpuset.set_cpus(cpus);
+        sync_fast_mask_cache_locked(registry, (id == CpusetId::ROOT).then_some(cpus));
+        bump_cpuset_generation();
         removed
     };
 
@@ -475,6 +578,30 @@ pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(
     Ok(())
 }
 
+/// Nonblocking lookup of the raw effective cpuset mask (before intersecting
+/// with `online_cpu_mask()` and `task_affinity`).
+///
+/// For `CpusetId::ROOT` and initialized cpusets with `id < 64`, reads lock-free
+/// atomic mirrors directly with ZERO `CPUSET_REGISTRY` locks.
+#[inline]
+pub fn try_cpuset_effective_mask(cpuset_id: CpusetId) -> Option<u64> {
+    if let Some(mask) = try_read_fast_cpuset_mask(cpuset_id) {
+        return Some(mask);
+    }
+    #[cfg(test)]
+    // lint-fetch-add: allow (hosted test lock acquisition counter)
+    CPUSET_REGISTRY_READS_TEST.fetch_add(1, Ordering::Relaxed);
+    let registry = CPUSET_REGISTRY.try_read()?;
+    Some(match registry.as_ref() {
+        None => online_cpu_mask(),
+        Some(registry) => registry
+            .sets
+            .get(&cpuset_id)
+            .map(|cpuset| cpuset.effective_cpus())
+            .unwrap_or(0),
+    })
+}
+
 /// Get the effective CPU mask for a task.
 ///
 /// This computes: `online_mask ∩ cpuset_mask ∩ task_affinity`
@@ -486,7 +613,12 @@ pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(
 pub fn effective_cpus(cpuset_id: CpusetId, task_affinity: u64) -> u64 {
     let online = online_cpu_mask();
 
-    let cpuset_mask = {
+    let cpuset_mask = if let Some(mask) = try_read_fast_cpuset_mask(cpuset_id) {
+        mask
+    } else {
+        #[cfg(test)]
+        // lint-fetch-add: allow (hosted test lock acquisition counter)
+        CPUSET_REGISTRY_READS_TEST.fetch_add(1, Ordering::Relaxed);
         let registry_guard = CPUSET_REGISTRY.read();
         match registry_guard.as_ref() {
             // Early boot before `cpuset::init()`: no cpuset isolation active yet.
@@ -519,16 +651,7 @@ pub fn effective_cpus(cpuset_id: CpusetId, task_affinity: u64) -> u64 {
 #[inline]
 pub fn try_effective_cpus(cpuset_id: CpusetId, task_affinity: u64) -> Option<u64> {
     let online = online_cpu_mask();
-    let registry = CPUSET_REGISTRY.try_read()?;
-    let cpuset_mask = match registry.as_ref() {
-        None => online,
-        Some(registry) => registry
-            .sets
-            .get(&cpuset_id)
-            .map(|cpuset| cpuset.effective_cpus())
-            .unwrap_or(0),
-    };
-    drop(registry);
+    let cpuset_mask = try_cpuset_effective_mask(cpuset_id)?;
 
     let affinity = if task_affinity == 0 {
         online
@@ -660,5 +783,19 @@ mod tests {
 
     fn is_bit_set(mask: u64, bit: usize) -> bool {
         bit < 64 && (mask & (1u64 << bit)) != 0
+    }
+
+    #[test]
+    fn root_cpuset_effective_cpus_takes_zero_registry_locks() {
+        let reads_before = CPUSET_REGISTRY_READS_TEST.load(Ordering::Acquire);
+        for _ in 0..16 {
+            let _ = try_effective_cpus(CpusetId::ROOT, 0);
+            let _ = effective_cpus(CpusetId::ROOT, 0b1);
+        }
+        assert_eq!(
+            CPUSET_REGISTRY_READS_TEST.load(Ordering::Acquire),
+            reads_before,
+            "root cpuset affinity checks must not acquire CPUSET_REGISTRY"
+        );
     }
 }

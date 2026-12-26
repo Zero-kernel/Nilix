@@ -10,6 +10,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use mm::{arc_charge_bytes, try_reserve_heap, AdmittedVec, HeapCharge, HeapClass};
 use spin::Mutex;
 
 use drivers::virtio_fs::{
@@ -22,7 +23,10 @@ use drivers::virtio_fs::{
 use kernel_core::FileDescriptor;
 
 use crate::topology::MutationContext;
-use crate::traits::{FileSystem, Inode, PreparedFileHandle};
+use crate::traits::{
+    DirReadCycleState, DirectoryParent, FileSystem, Inode, OpaqueCookieCycleDetector,
+    PreparedFileHandle,
+};
 use crate::types::{
     try_dirent_name, DirEntry, FileMode, FileType, FsError, OpenFlags, Stat, TimeSpec,
 };
@@ -32,6 +36,9 @@ pub const VIRTIOFS_SUPER_MAGIC: u64 = 0x6573_5546;
 
 const FUSE_ROOT_ID: u64 = 1;
 const FOPEN_NONSEEKABLE: u32 = 1 << 2;
+/// Linux `<linux/fuse.h>`: `FOPEN_CACHE_DIR = (1 << 3)` permits retaining
+/// unread directory batch entries across separate `getdents` syscalls.
+const FOPEN_CACHE_DIR: u32 = 1 << 3;
 const FUSE_GETATTR_FH: u32 = 1 << 0;
 const FATTR_SIZE: u32 = 1 << 3;
 /// Linux `<linux/fuse.h>`: `FATTR_FH = (1 << 6)` (bit 7 is `FATTR_ATIME_NOW`).
@@ -45,19 +52,7 @@ const VIRTIOFS_MAX_WRITE_CHUNK: usize = VIRTIOFS_MAX_FRAME_BYTES - 80;
 
 #[inline]
 fn caller_fuse_creds() -> (u32, u32, u32) {
-    let Some(pid) = kernel_core::current_pid() else {
-        // Kernel context (no active user process).
-        return (0, 0, 0);
-    };
-    // Never impersonate host root `(0, 0)` or `nobody` `(65534, 65534)` for
-    // unmapped child user namespaces; send Linux `FUSE_INVALID_UID` (`u32::MAX`).
-    if let Some((uid, gid)) = crate::context::active_operation_creds(pid) {
-        return (uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX), pid as u32);
-    }
-    let (uid, gid) = kernel_core::process::current_host_fsuid_fsgid_mapped()
-        .map(|(u, g)| (u.unwrap_or(u32::MAX), g.unwrap_or(u32::MAX)))
-        .unwrap_or((u32::MAX, u32::MAX));
-    (uid, gid, pid as u32)
+    crate::traits::current_dir_caller_ids()
 }
 
 #[inline]
@@ -110,7 +105,17 @@ struct VirtioFsCore {
 impl VirtioFsCore {
     // lint-fallible-fn: BOUNDED(FUSE wire header + bounded request/response chunk <= 64 KiB)
     fn round_trip_fuse(&self, opcode: u32, nodeid: u64, body: &[u8]) -> Result<Vec<u8>, FsError> {
-        let (uid, gid, pid) = caller_fuse_creds();
+        self.round_trip_fuse_as(opcode, nodeid, caller_fuse_creds(), body)
+    }
+
+    // lint-fallible-fn: BOUNDED(FUSE wire header + bounded request/response chunk <= 64 KiB)
+    fn round_trip_fuse_as(
+        &self,
+        opcode: u32,
+        nodeid: u64,
+        (uid, gid, pid): (u32, u32, u32),
+        body: &[u8],
+    ) -> Result<Vec<u8>, FsError> {
         let (unique, req_frame) = {
             let mut sess = self.session.lock();
             sess.build_request(opcode, nodeid, uid, gid, pid, body)
@@ -141,8 +146,8 @@ impl VirtioFsCore {
         Ok(resp_frame)
     }
 
-    fn send_forget(&self, nodeid: u64, nlookup: u64) {
-        if nodeid == FUSE_ROOT_ID || nlookup == 0 {
+    fn send_forget_raw(&self, nodeid: u64, nlookup: u64) {
+        if nodeid == 0 || nlookup == 0 {
             return;
         }
         let creds = caller_fuse_creds();
@@ -154,6 +159,13 @@ impl VirtioFsCore {
         frame[..40].copy_from_slice(&header.encode());
         frame[40..].copy_from_slice(&nlookup.to_le_bytes());
         let _ = self.transport.submit_fuse_forget(&frame);
+    }
+
+    fn send_forget(&self, nodeid: u64, nlookup: u64) {
+        if nodeid == FUSE_ROOT_ID {
+            return;
+        }
+        self.send_forget_raw(nodeid, nlookup);
     }
 
     fn fuse_open_with_opcode(
@@ -298,43 +310,308 @@ impl VirtioFsCore {
         fh: u64,
         offset: usize,
     ) -> Result<Option<(usize, DirEntry)>, FsError> {
+        let resp = self.fuse_readdir_raw_as(nodeid, fh, offset, caller_fuse_creds())?;
+        let Some(validated) = (!resp.is_empty())
+            .then(|| validate_virtiofs_dirent_batch(offset, &resp))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let name_str =
+            core::str::from_utf8(&resp[validated.first_name_start..validated.first_name_end])
+                .map_err(|_| FsError::Io)?;
+        let name = try_dirent_name(name_str)?;
+        Ok(Some((
+            validated.first_next,
+            DirEntry {
+                name,
+                ino: validated.first_ino,
+                file_type: validated.first_type,
+            },
+        )))
+    }
+
+    /// Issue one 4 KiB `FUSE_READDIR` at `offset` using the caller's exact
+    /// pre-captured `(uid, gid, pid)` tuple and return the raw reply payload.
+    fn fuse_readdir_raw_as(
+        &self,
+        nodeid: u64,
+        fh: u64,
+        offset: usize,
+        creds: (u32, u32, u32),
+    ) -> Result<Vec<u8>, FsError> {
         let mut body = [0u8; 40];
         body[0..8].copy_from_slice(&fh.to_le_bytes());
         body[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
-        body[16..20].copy_from_slice(&4096u32.to_le_bytes());
-        let resp = self.round_trip_fuse(FUSE_READDIR, nodeid, &body)?;
-        if resp.is_empty() {
-            return Ok(None);
-        }
-        // struct fuse_dirent (24-byte header + name[namelen], padded to 8 bytes):
-        //   0..8: ino (u64), 8..16: off (u64), 16..20: namelen (u32), 20..24: type (u32)
-        if resp.len() < 24 {
+        body[16..20].copy_from_slice(&(VIRTIOFS_READDIR_BATCH_BYTES as u32).to_le_bytes());
+        let resp = self.round_trip_fuse_as(FUSE_READDIR, nodeid, creds, &body)?;
+        if resp.len() > VIRTIOFS_READDIR_BATCH_BYTES {
             return Err(FsError::Io);
         }
-        let ino = u64::from_le_bytes(resp[0..8].try_into().map_err(|_| FsError::Io)?);
-        let next_off_u64 = u64::from_le_bytes(resp[8..16].try_into().map_err(|_| FsError::Io)?);
-        let namelen =
-            u32::from_le_bytes(resp[16..20].try_into().map_err(|_| FsError::Io)?) as usize;
-        let dtype = u32::from_le_bytes(resp[20..24].try_into().map_err(|_| FsError::Io)?);
-        if namelen == 0 || 24usize.saturating_add(namelen) > resp.len() {
-            return Err(FsError::Io);
+        Ok(resp)
+    }
+}
+
+const VIRTIOFS_READDIR_BATCH_BYTES: usize = 4096;
+const VIRTIOFS_READDIR_MAX_BATCH_ENTRIES: usize = VIRTIOFS_READDIR_BATCH_BYTES / 32;
+
+struct ValidatedVirtioBatch {
+    valid_bytes: usize,
+    first_end_pos: usize,
+    first_next: usize,
+    first_ino: u64,
+    first_type: FileType,
+    first_name_start: usize,
+    first_name_end: usize,
+}
+
+/// Validate every `struct fuse_dirent` record structurally in a VirtIO-FS
+/// `FUSE_READDIR` reply with zero heap allocations, rejecting names containing
+/// `'/'`, NUL, or > 255 bytes and preserving any non-zero non-repeating opaque
+/// FUSE cookie. UTF-8 decoding is deferred to per-record consumption so a
+/// later unrepresentable sibling never invalidates an earlier valid prefix.
+fn validate_virtiofs_dirent_batch(
+    start_offset: usize,
+    resp: &[u8],
+) -> Result<Option<ValidatedVirtioBatch>, FsError> {
+    const FUSE_DIRENT_HDR: usize = 24;
+    const MAX_NAME_LEN: usize = 255;
+
+    let mut pos = 0usize;
+    let mut cur_offset = start_offset;
+    let mut next_offsets = [0usize; VIRTIOFS_READDIR_MAX_BATCH_ENTRIES];
+    let mut next_count = 0usize;
+    let mut first_end_pos = 0usize;
+    let mut first_next = 0usize;
+    let mut first_ino = 0u64;
+    let mut first_type = FileType::Regular;
+    let mut first_name_start = 0usize;
+    let mut first_name_end = 0usize;
+
+    while pos < resp.len() {
+        let remaining = resp.len() - pos;
+        if remaining < FUSE_DIRENT_HDR {
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
         }
-        let name_str = core::str::from_utf8(&resp[24..24 + namelen]).map_err(|_| FsError::Io)?;
-        let name = try_dirent_name(name_str)?;
-        // Linux FUSE readdir cookies are opaque and may decrease between entries;
-        // preserve any valid nonzero cookie verbatim and reject 0 or non-progressing replies.
-        let next_off = usize::try_from(next_off_u64).map_err(|_| FsError::Io)?;
-        if next_off == 0 || next_off == offset {
-            return Err(FsError::Io);
+        let rec = &resp[pos..];
+        let ino = u64::from_le_bytes(rec[0..8].try_into().map_err(|_| FsError::Io)?);
+        let next_off_u64 = u64::from_le_bytes(rec[8..16].try_into().map_err(|_| FsError::Io)?);
+        let namelen = u32::from_le_bytes(rec[16..20].try_into().map_err(|_| FsError::Io)?) as usize;
+        let dtype = u32::from_le_bytes(rec[20..24].try_into().map_err(|_| FsError::Io)?);
+        let padded = FUSE_DIRENT_HDR
+            .checked_add(namelen)
+            .and_then(|end| end.checked_add(7))
+            .map(|end| end & !7);
+        if namelen == 0 || namelen > MAX_NAME_LEN || padded.is_none_or(|step| step > remaining) {
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
         }
-        Ok(Some((
-            next_off,
-            DirEntry {
-                name,
-                ino,
-                file_type: fuse_dtype_to_file_type(dtype),
-            },
-        )))
+        let step = padded.unwrap();
+        let name_bytes = &rec[FUSE_DIRENT_HDR..FUSE_DIRENT_HDR + namelen];
+        if name_bytes.contains(&0) || name_bytes.contains(&b'/') {
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
+        }
+        let Ok(next_off) = usize::try_from(next_off_u64) else {
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
+        };
+        if next_off == 0
+            || next_off == start_offset
+            || next_off == cur_offset
+            || next_offsets[..next_count].contains(&next_off)
+            || next_count >= VIRTIOFS_READDIR_MAX_BATCH_ENTRIES
+        {
+            if next_count == 0 {
+                return Err(FsError::Io);
+            }
+            break;
+        }
+        next_offsets[next_count] = next_off;
+        if next_count == 0 {
+            first_end_pos = pos + step;
+            first_next = next_off;
+            first_ino = ino;
+            first_type = fuse_dtype_to_file_type(dtype);
+            first_name_start = pos + FUSE_DIRENT_HDR;
+            first_name_end = first_name_start + namelen;
+        }
+        next_count += 1;
+        pos += step;
+        cur_offset = next_off;
+    }
+
+    if next_count == 0 {
+        return Ok(None);
+    }
+    Ok(Some(ValidatedVirtioBatch {
+        valid_bytes: pos,
+        first_end_pos,
+        first_next,
+        first_ino,
+        first_type,
+        first_name_start,
+        first_name_end,
+    }))
+}
+
+fn decode_validated_virtiofs_dirent_at(
+    buf: &[u8],
+    pos: usize,
+) -> Result<Option<(usize, usize, DirEntry)>, FsError> {
+    const FUSE_DIRENT_HDR: usize = 24;
+    if pos >= buf.len() {
+        return Ok(None);
+    }
+    let remaining = buf.len() - pos;
+    if remaining < FUSE_DIRENT_HDR {
+        return Ok(None);
+    }
+    let rec = &buf[pos..];
+    let ino = u64::from_le_bytes(rec[0..8].try_into().map_err(|_| FsError::Io)?);
+    let next_off_u64 = u64::from_le_bytes(rec[8..16].try_into().map_err(|_| FsError::Io)?);
+    let namelen = u32::from_le_bytes(rec[16..20].try_into().map_err(|_| FsError::Io)?) as usize;
+    let dtype = u32::from_le_bytes(rec[20..24].try_into().map_err(|_| FsError::Io)?);
+    let name_end = FUSE_DIRENT_HDR + namelen;
+    if name_end > remaining {
+        return Err(FsError::Io);
+    }
+    let name_str =
+        core::str::from_utf8(&rec[FUSE_DIRENT_HDR..name_end]).map_err(|_| FsError::Io)?;
+    let name = try_dirent_name(name_str)?;
+    let next_off = usize::try_from(next_off_u64).map_err(|_| FsError::Io)?;
+    let padded = (FUSE_DIRENT_HDR + namelen + 7) & !7;
+    let next_pos = pos + padded.min(remaining);
+    Ok(Some((
+        next_pos,
+        next_off,
+        DirEntry {
+            name,
+            ino,
+            file_type: fuse_dtype_to_file_type(dtype),
+        },
+    )))
+}
+
+struct VirtioFsDirReadCache {
+    /// Heap-admitted (`HeapClass::Vfs`) raw validated `FUSE_READDIR` reply
+    /// buffer (<= 4 KiB). Replaced with an empty `AdmittedVec` on seek,
+    /// `offset == 0`, or EOF so retained capacity drops to 0 immediately.
+    raw_reply: AdmittedVec<u8>,
+    batch_start_offset: usize,
+    cursor_pos: usize,
+    cursor_offset: usize,
+    /// Caller `(uid, gid, pid)` that populated `raw_reply` so a different
+    /// caller sharing the open directory description cannot bypass daemon-side
+    /// credential checks via cached entries.
+    cached_caller: Option<(u32, u32, u32)>,
+    /// Monotonic invalidation generation bumped on every cache mutation or
+    /// reset so an in-flight `FUSE_READDIR` reply never repopulates stale cache
+    /// state after a concurrent seek, rewind, or newer batch publication.
+    generation: u64,
+    /// Committed cross-call Brent cycle detector state updated atomically with
+    /// the descriptor's file offset by `getdents`/`getdents64` and reset only
+    /// on explicit seek/rewind (`on_dir_seek`).
+    cycle_state: DirReadCycleState,
+}
+
+impl VirtioFsDirReadCache {
+    const fn new() -> Self {
+        Self {
+            raw_reply: AdmittedVec::new(HeapClass::Vfs),
+            batch_start_offset: 0,
+            cursor_pos: 0,
+            cursor_offset: 0,
+            cached_caller: None,
+            generation: 0,
+            cycle_state: DirReadCycleState::new(),
+        }
+    }
+
+    /// Release only the cached raw reply (e.g. on EOF or `offset == 0`) while
+    /// preserving committed cross-call cycle history until an explicit seek.
+    #[must_use]
+    fn clear_reply(&mut self) -> AdmittedVec<u8> {
+        self.generation = self.generation.wrapping_add(1);
+        let old = core::mem::replace(&mut self.raw_reply, AdmittedVec::new(HeapClass::Vfs));
+        self.batch_start_offset = 0;
+        self.cursor_pos = 0;
+        self.cursor_offset = 0;
+        self.cached_caller = None;
+        old
+    }
+
+    #[must_use]
+    fn reset(&mut self) -> AdmittedVec<u8> {
+        let old = self.clear_reply();
+        self.cycle_state = DirReadCycleState::new();
+        old
+    }
+
+    fn lookup(
+        &mut self,
+        offset: usize,
+        caller: (u32, u32, u32),
+    ) -> Option<Result<Option<(usize, DirEntry)>, FsError>> {
+        if self.cached_caller != Some(caller) || self.raw_reply.is_empty() {
+            return None;
+        }
+        let decoded = {
+            let buf = self.raw_reply.as_slice();
+            if self.cursor_pos < buf.len() && self.cursor_offset == offset {
+                decode_validated_virtiofs_dirent_at(buf, self.cursor_pos)
+            } else {
+                const FUSE_DIRENT_HDR: usize = 24;
+                let mut pos = 0usize;
+                let mut cur_off = self.batch_start_offset;
+                let mut found = Ok(None);
+                while pos < buf.len() {
+                    let remaining = buf.len() - pos;
+                    if remaining < FUSE_DIRENT_HDR {
+                        break;
+                    }
+                    if cur_off == offset {
+                        found = decode_validated_virtiofs_dirent_at(buf, pos);
+                        break;
+                    }
+                    let rec = &buf[pos..];
+                    let Ok(next_raw) = rec[8..16].try_into() else {
+                        break;
+                    };
+                    let Ok(next_off) = usize::try_from(u64::from_le_bytes(next_raw)) else {
+                        break;
+                    };
+                    let Ok(name_raw) = rec[16..20].try_into() else {
+                        break;
+                    };
+                    let namelen = u32::from_le_bytes(name_raw) as usize;
+                    let padded = (FUSE_DIRENT_HDR + namelen + 7) & !7;
+                    pos += padded.min(remaining);
+                    cur_off = next_off;
+                }
+                found
+            }
+        };
+        match decoded {
+            Ok(Some((next_pos, next_off, entry))) => {
+                self.generation = self.generation.wrapping_add(1);
+                self.cursor_pos = next_pos;
+                self.cursor_offset = next_off;
+                Some(Ok(Some((next_off, entry))))
+            }
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
     }
 }
 
@@ -534,8 +811,16 @@ pub struct VirtioFs {
     root: Arc<VirtioFsInode>,
 }
 
+fn alloc_virtiofs_arc_vfs<T>(build: impl FnOnce(HeapCharge) -> T) -> Result<Arc<T>, FsError> {
+    let bytes = arc_charge_bytes::<T>().map_err(|_| FsError::NoMem)?;
+    let res = try_reserve_heap(HeapClass::Vfs, bytes).map_err(|_| FsError::NoMem)?;
+    let charge = res.commit().map_err(|_| FsError::NoMem)?;
+    Arc::try_new(build(charge)).map_err(|_| FsError::NoMem)
+}
+
 struct VirtioFsInode {
     node: Arc<VirtioFsNodeState>,
+    _heap_charge: HeapCharge,
 }
 
 impl Inode for VirtioFsInode {
@@ -545,6 +830,18 @@ impl Inode for VirtioFsInode {
 
     fn fs_id(&self) -> u64 {
         self.node.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        self.node.file_mode().is_dir()
+    }
+
+    fn is_file(&self) -> bool {
+        self.node.file_mode().is_file()
+    }
+
+    fn is_symlink(&self) -> bool {
+        self.node.file_mode().is_symlink()
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -564,7 +861,33 @@ impl Inode for VirtioFsInode {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
-        open_virtiofs_node(&self.node, flags, prepared)
+        let node = Arc::clone(&self.node);
+        let persistent: Arc<dyn Inode> = self;
+        open_virtiofs_node(&node, Some(persistent), flags, prepared)
+    }
+
+    fn open_dir_scan(&self, pin: &Arc<dyn Inode>) -> Result<Arc<dyn Inode>, FsError> {
+        if !self.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        let opened = alloc_virtiofs_arc_vfs(|charge| VirtioFsOpenDirInode {
+            node: Arc::clone(&self.node),
+            persistent: Arc::clone(pin),
+            open_state: Mutex::new(None),
+            dir_cache: Mutex::new(VirtioFsDirReadCache::new()),
+            cache_dir: AtomicBool::new(false),
+            _heap_charge: charge,
+        })?;
+        let (fh, resp_open_flags) = self.node.core.fuse_open_with_opcode(
+            FUSE_OPENDIR,
+            self.node.nodeid,
+            OpenFlags::O_RDONLY,
+        )?;
+        opened
+            .cache_dir
+            .store((resp_open_flags & FOPEN_CACHE_DIR) != 0, Ordering::Release);
+        *opened.open_state.lock() = Some((fh, OpenFlags::O_RDONLY));
+        Ok(opened)
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
@@ -652,6 +975,7 @@ impl Inode for VirtioFsInode {
 /// so reopened descriptions get an independent FUSE handle and accurate seekability.
 fn open_virtiofs_node(
     node: &Arc<VirtioFsNodeState>,
+    existing_persistent: Option<Arc<dyn Inode>>,
     flags: OpenFlags,
     prepared: PreparedFileHandle,
 ) -> Result<FileDescriptor, FsError> {
@@ -660,18 +984,32 @@ fn open_virtiofs_node(
     // FUSE_SETATTR(FATTR_SIZE) only after all permission/lease checks pass.
     let wire_flags = flags.0 & !OpenFlags::O_TRUNC;
     if mode.is_dir() {
+        let persistent: Arc<dyn Inode> = match existing_persistent {
+            Some(p) => p,
+            None => alloc_virtiofs_arc_vfs(|charge| VirtioFsInode {
+                node: Arc::clone(node),
+                _heap_charge: charge,
+            })?,
+        };
+        // Reserve VFS heap admission and pre-allocate the directory wrapper
+        // BEFORE issuing `FUSE_OPENDIR` so OOM cannot happen after the host
+        // has granted a live directory handle.
+        let opened = alloc_virtiofs_arc_vfs(|charge| VirtioFsOpenDirInode {
+            node: Arc::clone(node),
+            persistent,
+            open_state: Mutex::new(None),
+            dir_cache: Mutex::new(VirtioFsDirReadCache::new()),
+            cache_dir: AtomicBool::new(false),
+            _heap_charge: charge,
+        })?;
         let (fh, resp_open_flags) =
             node.core
                 .fuse_open_with_opcode(FUSE_OPENDIR, node.nodeid, wire_flags)?;
+        opened
+            .cache_dir
+            .store((resp_open_flags & FOPEN_CACHE_DIR) != 0, Ordering::Release);
+        *opened.open_state.lock() = Some((fh, wire_flags));
         let seekable = (resp_open_flags & FOPEN_NONSEEKABLE) == 0;
-        // On OOM, `Arc::try_new` drops `VirtioFsOpenDirInode`, whose `Drop`
-        // emits the single matching `FUSE_RELEASEDIR`.
-        let opened = Arc::try_new(VirtioFsOpenDirInode {
-            node: Arc::clone(node),
-            fh,
-            open_flags: wire_flags,
-        })
-        .map_err(|_| FsError::NoMem)?;
         let inode: Arc<dyn Inode> = opened;
         return Ok(prepared.finalize(inode, flags, seekable));
     }
@@ -719,6 +1057,18 @@ impl Inode for VirtioFsOpenInode {
         self.node.fs_id
     }
 
+    fn is_dir(&self) -> bool {
+        self.node.file_mode().is_dir()
+    }
+
+    fn is_file(&self) -> bool {
+        self.node.file_mode().is_file()
+    }
+
+    fn is_symlink(&self) -> bool {
+        self.node.file_mode().is_symlink()
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         self.node.stat_with_fh(Some(self.fh))
     }
@@ -736,7 +1086,7 @@ impl Inode for VirtioFsOpenInode {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
-        open_virtiofs_node(&self.node, flags, prepared)
+        open_virtiofs_node(&self.node, None, flags, prepared)
     }
 
     fn flush_buffered(&self) -> Result<(), FsError> {
@@ -770,21 +1120,143 @@ impl Inode for VirtioFsOpenInode {
     }
 }
 
-/// Per-open VirtIO-FS directory handle holding a live FUSE directory `fh` released on `Drop`.
+/// Per-open VirtIO-FS directory handle holding a live FUSE directory `fh`
+/// (released on `Drop`) plus a 4 KiB `HeapClass::Vfs`-admitted `FUSE_READDIR`
+/// batch cache.
 struct VirtioFsOpenDirInode {
     node: Arc<VirtioFsNodeState>,
-    fh: u64,
-    open_flags: u32,
+    persistent: Arc<dyn Inode>,
+    open_state: Mutex<Option<(u64, u32)>>,
+    dir_cache: Mutex<VirtioFsDirReadCache>,
+    cache_dir: AtomicBool,
+    _heap_charge: HeapCharge,
+}
+
+impl VirtioFsOpenDirInode {
+    #[inline]
+    fn fh(&self) -> u64 {
+        self.open_state.lock().map_or(0, |(fh, _)| fh)
+    }
+
+    fn readdir_as(
+        &self,
+        offset: usize,
+        caller: (u32, u32, u32),
+    ) -> Result<Option<(usize, DirEntry)>, FsError> {
+        let (start_gen, hit, displaced) = {
+            let mut cache = self.dir_cache.lock();
+            if offset == 0 {
+                let old = cache.clear_reply();
+                (cache.generation, None, Some(old))
+            } else if let Some(res) = cache.lookup(offset, caller) {
+                let old = if res.is_err() {
+                    Some(cache.clear_reply())
+                } else {
+                    None
+                };
+                (cache.generation, Some(res), old)
+            } else {
+                (cache.generation, None, None)
+            }
+        };
+        drop(displaced);
+        if let Some(res) = hit {
+            return res;
+        }
+
+        let resp =
+            self.node
+                .core
+                .fuse_readdir_raw_as(self.node.nodeid, self.fh(), offset, caller)?;
+        let Some(validated) = (!resp.is_empty())
+            .then(|| validate_virtiofs_dirent_batch(offset, &resp))
+            .transpose()?
+            .flatten()
+        else {
+            // Do not cache nonzero EOF indefinitely: release cached capacity
+            // while preserving committed cycle history so alternating callers
+            // cannot reset cycle detection by hitting EOF between steps.
+            let old = {
+                let mut cache = self.dir_cache.lock();
+                if cache.generation == start_gen {
+                    Some(cache.clear_reply())
+                } else {
+                    None
+                }
+            };
+            drop(old);
+            return Ok(None);
+        };
+        let first_name_str =
+            core::str::from_utf8(&resp[validated.first_name_start..validated.first_name_end])
+                .map_err(|_| FsError::Io)?;
+        let first_name = try_dirent_name(first_name_str)?;
+
+        let mut admitted_reply: Option<AdmittedVec<u8>> = None;
+        if validated.valid_bytes > 0 {
+            let mut buf = AdmittedVec::new(HeapClass::Vfs);
+            if buf.try_reserve_exact(validated.valid_bytes).is_ok() {
+                let mut ok = true;
+                for &b in &resp[..validated.valid_bytes] {
+                    if buf.push_reserved(b).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    admitted_reply = Some(buf);
+                }
+            }
+        }
+        drop(resp);
+
+        let mut old_buf: Option<AdmittedVec<u8>> = None;
+        {
+            let mut cache = self.dir_cache.lock();
+            if cache.generation == start_gen {
+                cache.generation = cache.generation.wrapping_add(1);
+                let replacement = admitted_reply
+                    .take()
+                    .unwrap_or_else(|| AdmittedVec::new(HeapClass::Vfs));
+                let has_cached = !replacement.is_empty();
+                old_buf = Some(core::mem::replace(&mut cache.raw_reply, replacement));
+                if has_cached {
+                    cache.batch_start_offset = offset;
+                    cache.cursor_pos = validated.first_end_pos;
+                    cache.cursor_offset = validated.first_next;
+                    cache.cached_caller = Some(caller);
+                } else {
+                    cache.batch_start_offset = 0;
+                    cache.cursor_pos = 0;
+                    cache.cursor_offset = 0;
+                    cache.cached_caller = None;
+                }
+            }
+        }
+        drop(old_buf);
+        drop(admitted_reply);
+        Ok(Some((
+            validated.first_next,
+            DirEntry {
+                name: first_name,
+                ino: validated.first_ino,
+                file_type: validated.first_type,
+            },
+        )))
+    }
 }
 
 impl Drop for VirtioFsOpenDirInode {
     fn drop(&mut self) {
-        self.node.core.fuse_release_with_opcode(
-            FUSE_RELEASEDIR,
-            self.node.nodeid,
-            self.fh,
-            self.open_flags,
-        );
+        let open_state = self.open_state.lock().take();
+        if let Some((fh, open_flags)) = open_state {
+            self.node.core.fuse_release_with_opcode(
+                FUSE_RELEASEDIR,
+                self.node.nodeid,
+                fh,
+                open_flags,
+            );
+        }
     }
 }
 
@@ -797,8 +1269,20 @@ impl Inode for VirtioFsOpenDirInode {
         self.node.fs_id
     }
 
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn is_file(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        false
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
-        self.node.stat_with_fh(Some(self.fh))
+        self.node.stat_with_fh(Some(self.fh()))
     }
 
     fn open(
@@ -807,22 +1291,61 @@ impl Inode for VirtioFsOpenDirInode {
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
         if flags.is_path() {
-            let inode: Arc<dyn Inode> = self;
+            let inode: Arc<dyn Inode> = Arc::clone(&self.persistent) as Arc<dyn Inode>;
             return Ok(prepared.finalize(inode, flags, false));
         }
-        open_virtiofs_node(&self.node, flags, prepared)
+        open_virtiofs_node(
+            &self.node,
+            Some(Arc::clone(&self.persistent)),
+            flags,
+            prepared,
+        )
     }
 
     fn flush_buffered(&self) -> Result<(), FsError> {
         self.node
             .core
-            .fuse_fsync_with_opcode(FUSE_FSYNCDIR, self.node.nodeid, self.fh)
+            .fuse_fsync_with_opcode(FUSE_FSYNCDIR, self.node.nodeid, self.fh())
+    }
+
+    fn persistent_inode(&self) -> Option<Arc<dyn Inode>> {
+        Some(Arc::clone(&self.persistent))
+    }
+
+    fn has_dir_read_cache(&self) -> bool {
+        true
+    }
+
+    fn on_dir_seek(&self) {
+        let old = self.dir_cache.lock().reset();
+        drop(old);
+    }
+
+    fn on_readdir_syscall_done(&self) {
+        if !self.cache_dir.load(Ordering::Acquire) {
+            let old = self.dir_cache.lock().clear_reply();
+            drop(old);
+        }
+    }
+
+    fn snapshot_dir_cycle(&self) -> Option<DirReadCycleState> {
+        Some(self.dir_cache.lock().cycle_state)
+    }
+
+    fn commit_dir_cycle(&self, state: DirReadCycleState) {
+        self.dir_cache.lock().cycle_state = state;
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        self.node
-            .core
-            .fuse_readdir_one(self.node.nodeid, self.fh, offset)
+        self.readdir_as(offset, caller_fuse_creds())
+    }
+
+    fn readdir_for_caller(
+        &self,
+        offset: usize,
+        caller: (u32, u32, u32),
+    ) -> Result<Option<(usize, DirEntry)>, FsError> {
+        self.readdir_as(offset, caller)
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
@@ -982,7 +1505,10 @@ impl VirtioFs {
         })
         .map_err(|_| FsError::NoMem)?;
 
-        let root = Arc::try_new(VirtioFsInode { node: root_node }).map_err(|_| FsError::NoMem)?;
+        let root = alloc_virtiofs_arc_vfs(|charge| VirtioFsInode {
+            node: root_node,
+            _heap_charge: charge,
+        })?;
 
         Arc::try_new(Self { fs_id, core, root }).map_err(|_| FsError::NoMem)
     }
@@ -1007,15 +1533,26 @@ impl VirtioFs {
         attr: FuseAttrDecoded,
     ) -> Result<Arc<VirtioFsNodeState>, FsError> {
         if nodeid == FUSE_ROOT_ID {
+            if !fuse_raw_mode_to_file_mode(attr.raw_mode).is_dir() {
+                return Err(FsError::Io);
+            }
             self.root.node.apply_attrs(attr);
             return Ok(self.root.node.clone());
         }
-        // Fast path: reuse an already-cached live node.
+        // Fast path: reuse an already-cached live node, verifying its
+        // established file type matches before updating cached attributes.
         {
             let mut nodes = self.core.nodes.lock();
             nodes.retain(|(_, w)| w.strong_count() > 0);
             if let Some((_, existing)) = nodes.iter().find(|(id, _)| *id == nodeid) {
                 if let Some(node) = existing.upgrade() {
+                    if (node.mode_raw.load(Ordering::Acquire) & 0o170000)
+                        != (attr.raw_mode & 0o170000)
+                    {
+                        drop(nodes);
+                        self.core.send_forget(nodeid, 1);
+                        return Err(FsError::Io);
+                    }
                     node.apply_attrs(attr);
                     let _ = node
                         .nlookup
@@ -1059,6 +1596,13 @@ impl VirtioFs {
         nodes.retain(|(_, w)| w.strong_count() > 0);
         if let Some((_, existing)) = nodes.iter().find(|(id, _)| *id == nodeid) {
             if let Some(node) = existing.upgrade() {
+                if (node.mode_raw.load(Ordering::Acquire) & 0o170000) != (attr.raw_mode & 0o170000)
+                {
+                    drop(nodes);
+                    drop(candidate); // in_cache == false && nlookup == 0 -> clean no-op drop
+                    self.core.send_forget(nodeid, 1);
+                    return Err(FsError::Io);
+                }
                 node.apply_attrs(attr);
                 let _ = node
                     .nlookup
@@ -1105,6 +1649,158 @@ impl FileSystem for VirtioFs {
         self.root.clone()
     }
 
+    fn directory_parent(&self, inode: &Arc<dyn Inode>) -> Result<Option<DirectoryParent>, FsError> {
+        if inode.fs_id() != self.fs_id() {
+            return Err(FsError::CrossDev);
+        }
+        if !inode.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        if inode.ino() == self.root.ino() {
+            return Ok(None);
+        }
+        let parent = self.lookup(inode, "..")?;
+        if parent.fs_id() != self.fs_id() || parent.ino() == inode.ino() {
+            return Err(FsError::Invalid);
+        }
+        if !parent.is_dir() {
+            return Err(FsError::NotDir);
+        }
+
+        struct TempDirGuard<'a> {
+            core: &'a VirtioFsCore,
+            nodeid: u64,
+            fh: u64,
+        }
+        impl Drop for TempDirGuard<'_> {
+            fn drop(&mut self) {
+                self.core.fuse_release_with_opcode(
+                    FUSE_RELEASEDIR,
+                    self.nodeid,
+                    self.fh,
+                    OpenFlags::O_RDONLY,
+                );
+            }
+        }
+
+        let caller = caller_fuse_creds();
+        let target_ino = inode.ino();
+        const FUSE_DIRENT_HDR: usize = 24;
+        const DT_UNKNOWN: u32 = 0;
+        const DT_DIR: u32 = 4;
+
+        // Single-handle batched scan (never rewinds `FOPEN_NONSEEKABLE`
+        // handles): for each validated batch, verify `dirent.ino == target_ino`
+        // hint entries first, then verify any remaining `DT_DIR`/`DT_UNKNOWN`
+        // entries in that same batch before fetching the next batch so an I/O
+        // error on a later batch can never hide a valid child already returned.
+        let (fh, _) =
+            self.core
+                .fuse_open_with_opcode(FUSE_OPENDIR, parent.ino(), OpenFlags::O_RDONLY)?;
+        let guard = TempDirGuard {
+            core: &self.core,
+            nodeid: parent.ino(),
+            fh,
+        };
+        let mut first_lookup_err: Option<FsError> = None;
+        let mut offset = 0usize;
+        let mut cycle = OpaqueCookieCycleDetector::new();
+        loop {
+            if kernel_core::current_pid()
+                .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+            {
+                return Err(FsError::Interrupted);
+            }
+            kernel_core::reschedule_if_needed();
+
+            let resp = self
+                .core
+                .fuse_readdir_raw_as(parent.ino(), guard.fh, offset, caller)?;
+            if resp.is_empty() {
+                break;
+            }
+            let Some(validated) = validate_virtiofs_dirent_batch(offset, &resp)? else {
+                break;
+            };
+            let buf = &resp[..validated.valid_bytes];
+            for check_hint_matches in [true, false] {
+                let mut pos = 0usize;
+                while pos < buf.len() {
+                    let remaining = buf.len() - pos;
+                    if remaining < FUSE_DIRENT_HDR {
+                        break;
+                    }
+                    let rec = &buf[pos..];
+                    let ino = u64::from_le_bytes(rec[0..8].try_into().map_err(|_| FsError::Io)?);
+                    let next_off_u64 =
+                        u64::from_le_bytes(rec[8..16].try_into().map_err(|_| FsError::Io)?);
+                    let namelen =
+                        u32::from_le_bytes(rec[16..20].try_into().map_err(|_| FsError::Io)?)
+                            as usize;
+                    let dtype =
+                        u32::from_le_bytes(rec[20..24].try_into().map_err(|_| FsError::Io)?);
+                    let name_end = FUSE_DIRENT_HDR + namelen;
+                    let padded = (FUSE_DIRENT_HDR + namelen + 7) & !7;
+                    if padded > remaining {
+                        return Err(FsError::Io);
+                    }
+                    if check_hint_matches {
+                        let next_off = usize::try_from(next_off_u64).map_err(|_| FsError::Io)?;
+                        if !cycle.step(offset, next_off) {
+                            return Err(FsError::Io);
+                        }
+                        offset = next_off;
+                    }
+                    pos += padded;
+
+                    if dtype != DT_DIR && dtype != DT_UNKNOWN {
+                        continue;
+                    }
+                    let hint_matches = ino == target_ino;
+                    if check_hint_matches != hint_matches {
+                        continue;
+                    }
+                    let name_bytes = &rec[FUSE_DIRENT_HDR..name_end];
+                    if name_bytes == b"." || name_bytes == b".." {
+                        continue;
+                    }
+                    if kernel_core::current_pid()
+                        .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+                    {
+                        return Err(FsError::Interrupted);
+                    }
+                    let Ok(name_str) = core::str::from_utf8(name_bytes) else {
+                        continue;
+                    };
+                    match self.lookup(&parent, name_str) {
+                        Ok(resolved) => {
+                            if resolved.fs_id() == self.fs_id()
+                                && resolved.ino() == target_ino
+                                && resolved.is_dir()
+                            {
+                                let name = try_dirent_name(name_str)?;
+                                return Ok(Some(DirectoryParent {
+                                    inode: parent,
+                                    name,
+                                    attached: true,
+                                }));
+                            }
+                        }
+                        Err(FsError::Interrupted) => return Err(FsError::Interrupted),
+                        Err(FsError::NoMem) => return Err(FsError::NoMem),
+                        Err(FsError::NotFound) => {}
+                        Err(e) => {
+                            if first_lookup_err.is_none() {
+                                first_lookup_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(first_lookup_err.unwrap_or(FsError::NotFound))
+    }
+
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
         if name.is_empty() || name.len() > 255 {
             return Err(FsError::Invalid);
@@ -1131,16 +1827,36 @@ impl FileSystem for VirtioFs {
         if nodeid == 0 {
             return Err(FsError::NotFound);
         }
-        // Reject the reserved root node ID in child LOOKUP replies so a malformed
-        // FUSE daemon cannot overwrite the mount root's cached attributes.
-        if nodeid == FUSE_ROOT_ID {
-            return Err(FsError::Io);
-        }
         let attr_valid = u64::from_le_bytes(body[24..32].try_into().map_err(|_| FsError::Io)?);
         let attr_valid_nsec = u32::from_le_bytes(body[36..40].try_into().map_err(|_| FsError::Io)?);
-        let attr = decode_fuse_attr_slice(&body[40..128], attr_valid, attr_valid_nsec)?;
+        let attr = match decode_fuse_attr_slice(&body[40..128], attr_valid, attr_valid_nsec) {
+            Ok(attr) => attr,
+            Err(e) => {
+                // Balance the host lookup reference (and transport forget
+                // reservation) whenever a nonzero nodeid reply fails decoding.
+                self.core.send_forget_raw(nodeid, 1);
+                return Err(e);
+            }
+        };
+        // Permit `FUSE_ROOT_ID` specifically for `".."` lookups from a direct
+        // child of the mount root when the reply confirms directory mode,
+        // returning the existing root inode without overwriting its cached
+        // attributes; reject root aliasing on any other child name or mode.
+        if nodeid == FUSE_ROOT_ID {
+            // Balance the extra lookup reference the host daemon granted for
+            // this FUSE_LOOKUP reply while retaining the mount's permanent
+            // root reference.
+            self.core.send_forget_raw(FUSE_ROOT_ID, 1);
+            if name == ".." && fuse_raw_mode_to_file_mode(attr.raw_mode).is_dir() {
+                return Ok(self.root.clone());
+            }
+            return Err(FsError::Io);
+        }
         let node = self.get_or_insert_node(nodeid, attr)?;
-        let inode = Arc::try_new(VirtioFsInode { node }).map_err(|_| FsError::NoMem)?;
+        let inode = alloc_virtiofs_arc_vfs(|charge| VirtioFsInode {
+            node,
+            _heap_charge: charge,
+        })?;
         Ok(inode)
     }
 
@@ -1676,5 +2392,180 @@ mod tests {
             VirtioFs::try_new("hostshare"),
             Err(FsError::NoDevice)
         ));
+    }
+
+    struct BatchReaddirTransport {
+        tag: &'static str,
+        total_entries: usize,
+        inject_bad_name: Mutex<Option<&'static [u8]>>,
+        opendir_count: core::sync::atomic::AtomicUsize,
+        readdir_count: core::sync::atomic::AtomicUsize,
+        releasedir_count: core::sync::atomic::AtomicUsize,
+    }
+
+    impl VirtioFsTransport for BatchReaddirTransport {
+        fn tag(&self) -> &str {
+            self.tag
+        }
+
+        // lint-fallible-fn: INFALLIBLE-OK(hosted unit test mock virtiofs transport)
+        fn submit_fuse_request(&self, req: &[u8]) -> Result<Vec<u8>, ()> {
+            let hdr = FuseInHeader::decode(req).ok_or(())?;
+            let req_body = &req[40..];
+            let mut out = Vec::new();
+            match hdr.opcode {
+                FUSE_INIT => {
+                    let resp = FuseOutHeader {
+                        len: 40,
+                        error: 0,
+                        unique: hdr.unique,
+                    };
+                    out.extend_from_slice(&resp.encode());
+                    out.extend_from_slice(&7u32.to_le_bytes());
+                    out.extend_from_slice(&31u32.to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    out.extend_from_slice(&12u16.to_le_bytes());
+                    out.extend_from_slice(&9u16.to_le_bytes());
+                    out.extend_from_slice(&8192u32.to_le_bytes());
+                }
+                FUSE_OPENDIR => {
+                    // lint-fetch-add: allow (test opendir counter)
+                    self.opendir_count.fetch_add(1, Ordering::SeqCst);
+                    let resp = FuseOutHeader {
+                        len: 32,
+                        error: 0,
+                        unique: hdr.unique,
+                    };
+                    out.extend_from_slice(&resp.encode());
+                    out.extend_from_slice(&99u64.to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                }
+                FUSE_RELEASEDIR => {
+                    // lint-fetch-add: allow (test releasedir counter)
+                    self.releasedir_count.fetch_add(1, Ordering::SeqCst);
+                    let resp = FuseOutHeader {
+                        len: 16,
+                        error: 0,
+                        unique: hdr.unique,
+                    };
+                    out.extend_from_slice(&resp.encode());
+                }
+                FUSE_READDIR => {
+                    // lint-fetch-add: allow (test readdir counter)
+                    self.readdir_count.fetch_add(1, Ordering::SeqCst);
+                    let off = u64::from_le_bytes(req_body[8..16].try_into().unwrap()) as usize;
+                    let max_sz = u32::from_le_bytes(req_body[16..20].try_into().unwrap()) as usize;
+                    let mut payload = Vec::new();
+                    if let Some(bad) = *self.inject_bad_name.lock() {
+                        let rec_len = (24 + bad.len() + 7) & !7;
+                        payload.resize(rec_len, 0);
+                        payload[0..8].copy_from_slice(&500u64.to_le_bytes());
+                        payload[8..16].copy_from_slice(&1u64.to_le_bytes());
+                        payload[16..20].copy_from_slice(&(bad.len() as u32).to_le_bytes());
+                        payload[20..24].copy_from_slice(&8u32.to_le_bytes());
+                        payload[24..24 + bad.len()].copy_from_slice(bad);
+                    } else {
+                        let mut idx = off;
+                        while idx < self.total_entries {
+                            let name = alloc::format!("vfile_{:04}", idx);
+                            let rec_len = (24 + name.len() + 7) & !7;
+                            if payload.len() + rec_len > max_sz {
+                                break;
+                            }
+                            let start = payload.len();
+                            payload.resize(start + rec_len, 0);
+                            payload[start..start + 8]
+                                .copy_from_slice(&((2000 + idx) as u64).to_le_bytes());
+                            payload[start + 8..start + 16]
+                                .copy_from_slice(&((idx + 1) as u64).to_le_bytes());
+                            payload[start + 16..start + 20]
+                                .copy_from_slice(&(name.len() as u32).to_le_bytes());
+                            payload[start + 20..start + 24].copy_from_slice(&8u32.to_le_bytes());
+                            payload[start + 24..start + 24 + name.len()]
+                                .copy_from_slice(name.as_bytes());
+                            idx += 1;
+                        }
+                    }
+                    let resp = FuseOutHeader {
+                        len: (16 + payload.len()) as u32,
+                        error: 0,
+                        unique: hdr.unique,
+                    };
+                    out.extend_from_slice(&resp.encode());
+                    out.extend_from_slice(&payload);
+                }
+                _ => {
+                    let resp = FuseOutHeader {
+                        len: 16,
+                        error: 0,
+                        unique: hdr.unique,
+                    };
+                    out.extend_from_slice(&resp.encode());
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying virtiofs batched readdir and name validation)
+    fn virtiofs_open_dir_batches_1000_entries_and_rejects_bad_dirent_names() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        const TOTAL: usize = 1000;
+        let mock = Arc::new(BatchReaddirTransport {
+            tag: "batchdir",
+            total_entries: TOTAL,
+            inject_bad_name: Mutex::new(None),
+            opendir_count: core::sync::atomic::AtomicUsize::new(0),
+            readdir_count: core::sync::atomic::AtomicUsize::new(0),
+            releasedir_count: core::sync::atomic::AtomicUsize::new(0),
+        });
+        register_virtio_fs_transport(mock.clone());
+        let fs = VirtioFs::try_new("batchdir").expect("mount batchdir");
+        let root = fs.root_inode();
+        let prepared = PreparedFileHandle::try_new()
+            .expect("prepared")
+            .bind_filesystem(fs.clone());
+        let fd = root
+            .clone()
+            .open(OpenFlags(OpenFlags::O_RDONLY), prepared)
+            .expect("open virtiofs dir");
+        let fh = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("FileHandle");
+        let open_dir = fh.inode();
+
+        let mut names = Vec::new();
+        let mut off = 0usize;
+        while let Some((next, ent)) = open_dir.readdir(off).expect("virtiofs readdir") {
+            names.push(ent.name);
+            off = next;
+        }
+        assert_eq!(names.len(), TOTAL);
+        assert_eq!(names[0], "vfile_0000");
+        assert_eq!(names[TOTAL - 1], "vfile_0999");
+
+        drop(fd);
+        assert_eq!(mock.opendir_count.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.releasedir_count.load(Ordering::SeqCst), 1);
+        let rcnt = mock.readdir_count.load(Ordering::SeqCst);
+        assert!(
+            rcnt <= 12,
+            "expected ~11 virtiofs FUSE_READDIR batches for 1,000 entries, got {}",
+            rcnt
+        );
+
+        // Verify dirent names containing '/' or NUL are rejected fail-closed (#466 vfs-otherfs-24).
+        for bad in [b"evil/slash".as_slice(), b"evil\0nul".as_slice()] {
+            *mock.inject_bad_name.lock() = Some(bad);
+            assert!(matches!(root.readdir(0), Err(FsError::Io)));
+        }
+
+        unregister_virtio_fs_transport("batchdir");
     }
 }
