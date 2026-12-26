@@ -112,6 +112,17 @@ class TrustedControlTests(unittest.TestCase):
                                              'CI_PLANNED_JOBS': '["license", "build"]'})
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
+    def test_main_push_workflows_do_not_cancel_in_progress(self):
+        for name in ('ci.yml', 'megatest.yml'):
+            workflow = (ROOT / '.github/workflows' / name).read_text(encoding='utf8')
+            match = re.search(r'^concurrency:\n((?:  .*\n)+)', workflow, re.M)
+            self.assertIsNotNone(match, f'{name} missing concurrency block')
+            self.assertIn(
+                "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+                match[1],
+                f'{name} must not cancel in-progress runs on main/schedule/dispatch',
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

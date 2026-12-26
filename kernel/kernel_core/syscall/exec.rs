@@ -1359,7 +1359,7 @@ pub(super) fn exec_from_bytes(
         min_initial_stack_bytes,
     )
     .map_err(|e| {
-        klog!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
+        klog_ratelimited!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
         SyscallError::ENOEXEC
     })?;
     // load_elf has consumed every byte it needs. Release the image
@@ -3440,6 +3440,7 @@ mod exec_exe_path_tests {
 
     #[test]
     fn resolve_exec_chain_carries_canonical_vfs_leaf_path_across_shebangs() {
+        let _serial = crate::HOSTED_IMA_MODE_TEST_LOCK.lock();
         let read = |p: &str| -> Result<ExecReadResult, SyscallError> {
             match p {
                 "/usr/bin/script" => Ok(ExecReadResult {

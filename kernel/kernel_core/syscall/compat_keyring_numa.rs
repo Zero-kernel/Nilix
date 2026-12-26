@@ -876,7 +876,7 @@ pub(super) fn sys_name_to_handle_at(
     const AT_SYMLINK_FOLLOW_I32: i32 = 0x400;
     const VALID_FLAGS: i32 = AT_EMPTY_PATH_I32 | AT_SYMLINK_FOLLOW_I32;
     const HANDLE_TYPE_FS_INO: i32 = 1;
-    const HANDLE_PAYLOAD_BYTES: u32 = 16;
+    const HANDLE_PAYLOAD_BYTES: u32 = 24;
 
     if (flags & !VALID_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
@@ -890,15 +890,16 @@ pub(super) fn sys_name_to_handle_at(
 
     let follow = (flags & AT_SYMLINK_FOLLOW_I32) != 0;
     let empty_path = (flags & AT_EMPTY_PATH_I32) != 0;
+    let register = user_bytes >= HANDLE_PAYLOAD_BYTES;
     let cb = get_vfs_lease_handle_callbacks()?;
-    let (fs_id, ino, mnt_id) = if name.is_null() {
+    let (fs_id, ino, handle_gen, mnt_id) = if name.is_null() {
         if !empty_path {
             return Err(SyscallError::EFAULT);
         }
-        (cb.name_to_handle)(dfd, None, follow, true)?
+        (cb.name_to_handle)(dfd, None, follow, true, register)?
     } else {
         with_user_path_str(name, |p| {
-            (cb.name_to_handle)(dfd, Some(p), follow, empty_path && p.is_empty())
+            (cb.name_to_handle)(dfd, Some(p), follow, empty_path && p.is_empty(), register)
         })?
     };
 
@@ -908,11 +909,12 @@ pub(super) fn sys_name_to_handle_at(
         return Err(SyscallError::EOVERFLOW);
     }
 
-    let mut out = [0u8; 24];
+    let mut out = [0u8; 32];
     out[0..4].copy_from_slice(&HANDLE_PAYLOAD_BYTES.to_ne_bytes());
     out[4..8].copy_from_slice(&HANDLE_TYPE_FS_INO.to_ne_bytes());
     out[8..16].copy_from_slice(&fs_id.to_ne_bytes());
     out[16..24].copy_from_slice(&ino.to_ne_bytes());
+    out[24..32].copy_from_slice(&handle_gen.to_ne_bytes());
     copy_to_user(handle_ptr, &out)?;
     copy_to_user(mnt_id_ptr as *mut u8, &mnt_id.to_ne_bytes())?;
     Ok(0)
@@ -925,7 +927,7 @@ pub(super) fn sys_open_by_handle_at(
     flags: i32,
 ) -> SyscallResult {
     const HANDLE_TYPE_FS_INO: i32 = 1;
-    const HANDLE_PAYLOAD_BYTES: u32 = 16;
+    const HANDLE_PAYLOAD_BYTES: u32 = 24;
 
     if !current_has_root_cap(CAP_DAC_READ_SEARCH)? {
         return Err(SyscallError::EPERM);
@@ -946,13 +948,14 @@ pub(super) fn sys_open_by_handle_at(
     if handle_type != HANDLE_TYPE_FS_INO || handle_bytes != HANDLE_PAYLOAD_BYTES {
         return Err(SyscallError::ESTALE);
     }
-    let mut payload = [0u8; 16];
+    let mut payload = [0u8; 24];
     let payload_ptr = (handle_ptr as usize)
         .checked_add(8)
         .ok_or(SyscallError::EFAULT)? as *const u8;
     copy_from_user(&mut payload, payload_ptr)?;
     let fs_id = u64::from_ne_bytes(payload[0..8].try_into().unwrap());
     let ino = u64::from_ne_bytes(payload[8..16].try_into().unwrap());
+    let handle_gen = u64::from_ne_bytes(payload[16..24].try_into().unwrap());
 
     const O_CLOEXEC_U32: u32 = 0o2000000;
     let cloexec = (flags as u32 & O_CLOEXEC_U32) != 0;
@@ -969,6 +972,7 @@ pub(super) fn sys_open_by_handle_at(
         mount_fd,
         fs_id,
         ino,
+        handle_gen,
         flags as u32,
         &credential_authorization,
     )?;

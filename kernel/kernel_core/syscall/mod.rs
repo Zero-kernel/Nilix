@@ -280,18 +280,17 @@ pub use signal::{
     deliver_ptrace_handler_on_exception_return, finish_irq_signal_delivery,
     run_exec_signal_safepoint_self_test, run_irq_signal_delivery_self_test,
     run_sigframe_stack_locator_self_test, sanitize_fxsave_for_export,
-    try_deliver_signal_on_irq_return, ExceptionSignalOutcome, IrqSignalRedirect,
+    try_deliver_signal_on_irq_return, try_has_deliverable_irq_signal, ExceptionSignalOutcome,
+    IrqSignalRedirect,
 };
-pub(crate) use socket::wait_queue_uninterruptible_since;
 pub use socket::{
     check_socket_timeouts, drain_socket_waiter_cleanup, register_cgroup_port_hooks,
     register_netns_device_hooks, register_socket_hooks, run_socket_waiter_deferred_free_self_test,
     KernelSocketWaitHooks,
 };
+pub(crate) use socket::{wait_queue_killable_since, wait_queue_uninterruptible_since};
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
-#[cfg(feature = "host_harness")]
-pub use uring_security::LandlockLayer;
 pub(crate) use uring_security::{detach_xdp_for_ifindex, drain_xdp_for_netns};
 pub use uring_security::{
     has_active_landlock_fs_domains, perf_on_pmu_overflow_sample, perf_on_timer_tick_sample,
@@ -303,6 +302,8 @@ pub use uring_security::{
     LANDLOCK_ACCESS_FS_REMOVE_DIR, LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE,
     LANDLOCK_ACCESS_FS_WRITE_FILE,
 };
+#[cfg(feature = "host_harness")]
+pub use uring_security::{LandlockLayer, LandlockPathRule};
 
 /// Maximum number of mmap regions per process.
 ///
@@ -563,29 +564,89 @@ pub fn init() {
 /// Mask uninitialized caller argument registers beyond a syscall's actual arity
 /// before audit staging so logs never carry garbage registers and trailing-zero
 /// compaction can keep 0/1-arg syscalls inside 2 inner SHA-256 blocks.
-#[cfg(not(feature = "kcov"))]
-#[inline(always)]
-fn mask_audited_syscall_args(syscall_num: u64, args: [u64; 6]) -> [u64; 6] {
-    match syscall_num {
-        // 0-arg: setsid, vhangup
-        112 | 153 => [0, 0, 0, 0, 0, 0],
-        // 1-arg: setuid, setgid, setfsuid, setfsgid, chroot, acct, unshare
-        105 | 106 | 122 | 123 | 161 | 163 | 272 => [args[0], 0, 0, 0, 0, 0],
-        // 2-arg: fchmod, setpgid, setreuid, setregid, setgroups, capset, pivot_root, setrlimit,
-        // umount2, swapon, swapoff, sethostname, setdomainname, delete_module, tkill, setns
-        91 | 109 | 113 | 114 | 116 | 126 | 155 | 160 | 166 | 167 | 168 | 170 | 171 | 176 | 200
-        | 308 => [args[0], args[1], 0, 0, 0, 0],
-        // 3-arg: chown, fchown, lchown, setresuid, setresgid, rt_sigqueueinfo, setpriority,
-        // init_module, tgkill, finit_module, seccomp, bpf
-        92 | 93 | 94 | 117 | 119 | 129 | 141 | 175 | 234 | 313 | 317 | 321 => {
-            [args[0], args[1], args[2], 0, 0, 0]
-        }
-        // 4-arg: ptrace, reboot, rt_tgsigqueueinfo, prlimit64, pidfd_send_signal
-        101 | 169 | 297 | 302 | 424 => [args[0], args[1], args[2], args[3], 0, 0],
-        // 5-arg: mount, fchownat
-        165 | 260 => [args[0], args[1], args[2], args[3], args[4], 0],
-        _ => args,
+const SYSCALL_ARITY: [u8; 525] = {
+    const ARITY_1: &[usize] = &[
+        3, 12, 22, 32, 37, 60, 63, 67, 74, 75, 80, 81, 84, 87, 95, 99, 100, 105, 106, 121, 122,
+        123, 124, 135, 145, 146, 147, 151, 159, 161, 163, 168, 172, 201, 205, 207, 211, 213, 218,
+        225, 226, 231, 241, 272, 284, 291, 294, 306, 323, 331, 447, 472, 501, 502, 505, 507, 510,
+        511, 512, 520,
+    ];
+    const ARITY_2: &[usize] = &[
+        4, 5, 6, 11, 21, 33, 35, 36, 48, 50, 62, 68, 73, 76, 77, 79, 82, 83, 85, 86, 88, 90, 91,
+        96, 97, 98, 109, 113, 114, 115, 116, 125, 126, 127, 130, 131, 132, 136, 137, 138, 140, 142,
+        143, 148, 149, 150, 155, 158, 160, 164, 166, 167, 170, 171, 176, 197, 198, 199, 200, 206,
+        224, 227, 228, 229, 235, 244, 252, 255, 273, 283, 287, 290, 293, 300, 305, 308, 319, 330,
+        425, 430, 434, 435, 446, 448, 500, 504, 509, 513, 518, 523,
+    ];
+    const ARITY_3: &[usize] = &[
+        0, 1, 2, 7, 8, 10, 16, 19, 20, 26, 27, 28, 29, 30, 31, 38, 41, 42, 43, 46, 47, 49, 51, 52,
+        59, 64, 65, 71, 72, 78, 89, 92, 93, 94, 103, 117, 118, 119, 120, 129, 133, 139, 141, 144,
+        154, 173, 175, 187, 194, 195, 196, 203, 204, 209, 210, 217, 222, 234, 238, 245, 251, 254,
+        258, 261, 263, 266, 268, 269, 274, 282, 292, 304, 309, 313, 314, 317, 318, 321, 324, 325,
+        428, 432, 433, 436, 438, 444, 453, 461, 462, 503, 516,
+    ];
+    const ARITY_4: &[usize] = &[
+        13, 14, 17, 18, 40, 53, 61, 66, 69, 101, 128, 169, 179, 191, 192, 193, 220, 221, 223, 230,
+        232, 233, 240, 246, 249, 256, 257, 259, 262, 264, 267, 276, 277, 278, 280, 285, 286, 288,
+        289, 297, 302, 307, 315, 329, 334, 424, 427, 437, 439, 443, 445, 450, 451, 452, 454, 456,
+        457, 458, 459, 460, 466, 470, 508, 517,
+    ];
+    const ARITY_5: &[usize] = &[
+        23, 25, 54, 55, 56, 70, 157, 165, 188, 189, 190, 208, 216, 239, 242, 243, 247, 248, 250,
+        260, 265, 271, 295, 296, 298, 299, 301, 303, 312, 316, 320, 322, 332, 429, 431, 440, 442,
+        449, 465, 467, 468, 469,
+    ];
+    const ARITY_6: &[usize] = &[
+        9, 44, 45, 202, 237, 270, 275, 279, 281, 310, 311, 326, 327, 328, 333, 426, 441, 455, 463,
+        464,
+    ];
+    let mut table = [0u8; 525];
+    let mut i = 0;
+    while i < ARITY_1.len() {
+        table[ARITY_1[i]] = 1;
+        i += 1;
     }
+    i = 0;
+    while i < ARITY_2.len() {
+        table[ARITY_2[i]] = 2;
+        i += 1;
+    }
+    i = 0;
+    while i < ARITY_3.len() {
+        table[ARITY_3[i]] = 3;
+        i += 1;
+    }
+    i = 0;
+    while i < ARITY_4.len() {
+        table[ARITY_4[i]] = 4;
+        i += 1;
+    }
+    i = 0;
+    while i < ARITY_5.len() {
+        table[ARITY_5[i]] = 5;
+        i += 1;
+    }
+    i = 0;
+    while i < ARITY_6.len() {
+        table[ARITY_6[i]] = 6;
+        i += 1;
+    }
+    table
+};
+
+#[inline(always)]
+fn mask_audited_syscall_args(syscall_num: u64, mut args: [u64; 6]) -> [u64; 6] {
+    let arity = if (syscall_num as usize) < SYSCALL_ARITY.len() {
+        SYSCALL_ARITY[syscall_num as usize] as usize
+    } else {
+        0
+    };
+    let mut i = arity;
+    while i < 6 {
+        args[i] = 0;
+        i += 1;
+    }
+    args
 }
 
 #[cfg(not(feature = "kcov"))]
@@ -677,34 +738,22 @@ const TIER0_TAG: [u8; TIER0_TABLE_LEN] = {
     t[324] = 19; // membarrier(QUERY, 0)
     t[135] = 20; // personality(0xffffffff)
     t[154] = 21; // modify_ldt(0|2)
-                 // Tag 22..41: pure-argument validation rejects (non-EPERM/EACCES)
+                 // Tag 22..48: pure-argument validation rejects (non-security-relevant,
+                 // non-EPERM/EACCES). Security-relevant syscalls must route through
+                 // Tier-1/full so `audit_tier1_epilogue` / `audit_syscall_exit` runs.
     t[151] = 22;
-    t[172] = 23;
-    t[173] = 24;
     t[210] = 26;
     t[216] = 27;
-    t[227] = 28;
-    t[298] = 47; // perf_event_open invalid flags / pid+cpu / null attr
     t[300] = 29;
     t[301] = 30;
-    t[320] = 50; // kexec_file_load (root + CAP_SYS_BOOT invalid flags / fd < 0)
-    t[323] = 31;
     t[201] = 46; // time(NULL) -> realtime_ns / 1e9
     t[330] = 32;
     t[334] = 33;
-    t[430] = 34;
-    t[431] = 35;
-    t[432] = 36;
-    t[433] = 37;
-    t[442] = 38;
     t[443] = 39;
-    t[444] = 45; // landlock_create_ruleset(NULL, 0, VERSION) -> LANDLOCK_ABI_VERSION
-    t[446] = 40;
     t[447] = 41;
     t[448] = 42;
     t[453] = 43;
     t[460] = 48; // lsm_set_self_attr invalid flags / attr / size
-    t[472] = 44;
     t
 };
 
@@ -833,15 +882,6 @@ pub fn try_dispatch_tier0_leaf(
             }
         }
         22 if (arg0 as i32) == 0 || ((arg0 as i32) & !7) != 0 => SyscallError::EINVAL.as_i64(),
-        23 if (arg0 as u32) > 3 => SyscallError::EINVAL.as_i64(),
-        23 if (arg0 as u32) == 0 => 0,
-        24 if (arg0 as usize)
-            .checked_add(arg1 as usize)
-            .is_none_or(|e| e > 0x10000) =>
-        {
-            SyscallError::EINVAL.as_i64()
-        }
-        24 if (arg2 as i32) == 0 => 0,
         26 if arg0 == 0 => SyscallError::EINVAL.as_i64(),
         27 => {
             if arg2 != 0 || (arg0 & 0xfff) != 0 || (arg1 & 0xfff) != 0 {
@@ -850,13 +890,10 @@ pub fn try_dispatch_tier0_leaf(
                 SyscallError::EOPNOTSUPP.as_i64()
             }
         }
-        28 if (arg0 as i32) != 0 => SyscallError::EINVAL.as_i64(),
-        28 if arg1 == 0 => SyscallError::EFAULT.as_i64(),
         29 if ((arg0 as u32) & !crate::fs_notify::FAN_VALID_INIT_FLAGS) != 0 => {
             SyscallError::EINVAL.as_i64()
         }
         30 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
-        31 if ((arg0 as u32) & !(0o2000000 | 0o4000 | 1)) != 0 => SyscallError::EINVAL.as_i64(),
         32 => {
             if (arg0 as u32) != 0 || ((arg1 as u32) & !0x3) != 0 {
                 SyscallError::EINVAL.as_i64()
@@ -865,19 +902,7 @@ pub fn try_dispatch_tier0_leaf(
             }
         }
         33 if arg0 == 0 && (arg2 as i32) == 0 => SyscallError::EINVAL.as_i64(),
-        34 if ((arg1 as u32) & !1) != 0 => SyscallError::EINVAL.as_i64(),
-        35 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
-        36 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
-        36 if ((arg1 as u32) & !1) != 0 => SyscallError::EINVAL.as_i64(),
-        37 if ((arg2 as u32) & !0xf) != 0 => SyscallError::EINVAL.as_i64(),
-        38 if ((arg2 as u32) & !(0x1000 | 0x100 | 0x800 | 0x8000)) != 0 => {
-            SyscallError::EINVAL.as_i64()
-        }
-        38 if arg3 == 0 => SyscallError::EFAULT.as_i64(),
-        38 if (arg4 as usize) < 32 || (arg4 as usize) > 4096 => SyscallError::EINVAL.as_i64(),
         39 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
-        40 if (arg1 as u32) != 0 => SyscallError::EINVAL.as_i64(),
-        40 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
         41 if ((arg0 as u32) & !0o2000000) != 0 => SyscallError::EINVAL.as_i64(),
         42 if (arg1 as u32) != 0 => SyscallError::EINVAL.as_i64(),
         42 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
@@ -888,26 +913,10 @@ pub fn try_dispatch_tier0_leaf(
         {
             SyscallError::EINVAL.as_i64()
         }
-        44 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
-        45 if arg0 == 0 && arg1 == 0 && (arg2 as u32) == 1 => LANDLOCK_ABI_VERSION as i64,
         46 if arg0 == 0 => (crate::time::realtime_ns() / 1_000_000_000) as i64,
-        47 if (arg4 & !0x0f) != 0 || ((arg1 as i32) == -1 && (arg2 as i32) == -1) => {
-            SyscallError::EINVAL.as_i64()
-        }
-        47 if arg0 == 0 => SyscallError::EFAULT.as_i64(),
         48 if (arg3 as u32) != 0 => SyscallError::EINVAL.as_i64(),
         48 if !(100..=105).contains(&(arg0 as u32)) => SyscallError::EOPNOTSUPP.as_i64(),
         48 if (arg2 as usize) < 32 => SyscallError::EINVAL.as_i64(),
-        50 if slot.is_root_user_ns() && (slot.caps().0 & (1u64 << 22)) != 0 => {
-            if ((arg4 as usize) & !0x7) != 0 {
-                SyscallError::EINVAL.as_i64()
-            } else if ((arg4 as usize) & crate::kexec::KEXEC_FILE_UNLOAD) == 0 && (arg0 as i32) < 0
-            {
-                SyscallError::EBADF.as_i64()
-            } else {
-                return None;
-            }
-        }
         _ => return None,
     };
     // Post-check: `IF=0` on bare-metal Tier-0 prevents local IRQ interleaving;
@@ -959,11 +968,15 @@ fn validate_short_user_cstr_on_cpu(
 #[cfg(not(feature = "kcov"))]
 #[inline(never)]
 fn emit_tier1_audit(syscall_num: u64, args: &[u64; 6], tgid: u64, euid_egid: u64) {
+    if !audit::is_active() {
+        return;
+    }
     let clean_args = mask_audited_syscall_args(syscall_num, *args);
+    let zero_arg = syscall_num == 112;
     let _ = audit::emit_syscall_fast(
         syscall_num,
         &clean_args,
-        false,
+        zero_arg,
         AuditOutcome::Success,
         0,
         tgid as u32,
@@ -971,6 +984,34 @@ fn emit_tier1_audit(syscall_num: u64, args: &[u64; 6], tgid: u64, euid_egid: u64
         (euid_egid >> 32) as u32,
         crate::time::get_ticks(),
     );
+}
+
+#[cfg(not(feature = "kcov"))]
+#[inline]
+fn audit_tier1_epilogue(
+    syscall_num: u64,
+    args: [u64; 6],
+    tgid: u64,
+    euid_egid: u64,
+    result: &SyscallResult,
+) -> bool {
+    match result {
+        Ok(_) => {
+            if audit::is_security_relevant_syscall(syscall_num, args[0], args[2], 0) {
+                emit_tier1_audit(syscall_num, &args, tgid, euid_egid);
+                return true;
+            }
+            false
+        }
+        Err(err) => {
+            let errno = err.as_i64() as i32;
+            if audit::is_security_relevant_syscall(syscall_num, args[0], args[2], errno) {
+                audit_fast_leaf_err(syscall_num, args, tgid, euid_egid, *err);
+                return true;
+            }
+            false
+        }
+    }
 }
 
 #[cfg(not(feature = "kcov"))]
@@ -2437,21 +2478,7 @@ fn try_dispatch_tier1_leaf(
                 (euid_egid >> 32) as u32,
                 event_seq,
             ) {
-                Some(Ok(v)) => {
-                    let _ = audit::emit_syscall_fast(
-                        90,
-                        &args,
-                        false,
-                        AuditOutcome::Success,
-                        0,
-                        tgid as u32,
-                        euid_egid as u32,
-                        (euid_egid >> 32) as u32,
-                        crate::time::get_ticks(),
-                    );
-                    Ok(v)
-                }
-                Some(Err(e)) => Err(e),
+                Some(r) => r,
                 None => return None,
             }
         }
@@ -2470,21 +2497,7 @@ fn try_dispatch_tier1_leaf(
                 (euid_egid >> 32) as u32,
                 event_seq,
             ) {
-                Some(Ok(v)) => {
-                    let _ = audit::emit_syscall_fast(
-                        268,
-                        &args,
-                        false,
-                        AuditOutcome::Success,
-                        0,
-                        tgid as u32,
-                        euid_egid as u32,
-                        (euid_egid >> 32) as u32,
-                        crate::time::get_ticks(),
-                    );
-                    Ok(v)
-                }
-                Some(Err(e)) => Err(e),
+                Some(r) => r,
                 None => return None,
             }
         }
@@ -2503,21 +2516,7 @@ fn try_dispatch_tier1_leaf(
                 (euid_egid >> 32) as u32,
                 event_seq,
             ) {
-                Some(Ok(v)) => {
-                    let _ = audit::emit_syscall_fast(
-                        452,
-                        &args,
-                        false,
-                        AuditOutcome::Success,
-                        0,
-                        tgid as u32,
-                        euid_egid as u32,
-                        (euid_egid >> 32) as u32,
-                        crate::time::get_ticks(),
-                    );
-                    Ok(v)
-                }
-                Some(Err(e)) => Err(e),
+                Some(r) => r,
                 None => return None,
             }
         }
@@ -2794,9 +2793,6 @@ fn try_dispatch_tier1_leaf(
                 && (arg0 as i32) > 0
                 && (arg0 as u64) == ns_tgid
             {
-                if audit::is_active() {
-                    emit_tier1_audit(62, &args, tgid, euid_egid);
-                }
                 Ok(0)
             } else {
                 let sig_is_dfl =
@@ -2822,23 +2818,7 @@ fn try_dispatch_tier1_leaf(
                     sys_kill_self_blocked_fast_on_cpu(cpu, pid, arg0 as i32, sig_i32, sig_is_dfl)
                 });
                 match fast_res {
-                    Some((Ok(v), true)) => {
-                        if audit::is_active() {
-                            let _ = audit::emit_syscall_fast(
-                                62,
-                                &args,
-                                false,
-                                AuditOutcome::Success,
-                                0,
-                                tgid as u32,
-                                euid_egid as u32,
-                                (euid_egid >> 32) as u32,
-                                crate::time::get_ticks(),
-                            );
-                        }
-                        Ok(v)
-                    }
-                    Some((Err(e), true)) => Err(e),
+                    Some((r, true)) => r,
                     _ => return None,
                 }
             }
@@ -3022,9 +3002,6 @@ fn try_dispatch_tier1_leaf(
             let new_cur = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
             let new_max = u64::from_ne_bytes(raw[8..16].try_into().unwrap());
             if new_cur == cur_cached as u64 && new_max == max_cached as u64 {
-                if audit::is_active() {
-                    emit_tier1_audit(302, &args, tgid, euid_egid);
-                }
                 Ok(0)
             } else {
                 return None;
@@ -3342,13 +3319,7 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_sched_setparam(arg0 as i32, arg1 as *const i32) {
-                Ok(v) => {
-                    emit_tier1_audit(142, &args, tgid, euid_egid);
-                    Ok(v)
-                }
-                Err(e) => Err(e),
-            }
+            sys_sched_setparam(arg0 as i32, arg1 as *const i32)
         }
         143 => {
             if arg0 == 0 {
@@ -3364,13 +3335,7 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_sched_setscheduler(arg0 as i32, arg1 as i32, arg2 as *const i32) {
-                Ok(v) => {
-                    emit_tier1_audit(144, &args, tgid, euid_egid);
-                    Ok(v)
-                }
-                Err(e) => Err(e),
-            }
+            sys_sched_setscheduler(arg0 as i32, arg1 as i32, arg2 as *const i32)
         }
         145 => {
             if arg0 == 0 {
@@ -3389,20 +3354,13 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            let res = if arg0 == 0 {
+            if arg0 == 0 {
                 match sys_sched_setattr_self_fast_on_cpu(cpu, pid, arg1 as *mut u8, arg2 as u32) {
                     Some(r) => r,
                     None => sys_sched_setattr(0, arg1 as *mut u8, arg2 as u32),
                 }
             } else {
                 sys_sched_setattr(arg0 as i32, arg1 as *mut u8, arg2 as u32)
-            };
-            match res {
-                Ok(v) => {
-                    emit_tier1_audit(314, &args, tgid, euid_egid);
-                    Ok(v)
-                }
-                Err(e) => Err(e),
             }
         }
         315 => {
@@ -3465,7 +3423,7 @@ fn try_dispatch_tier1_leaf(
         }
         424 => {
             let files_ptr = slot.files_table_ptr();
-            let tgid = tgid as ProcessId;
+            let tgid_pid = tgid as ProcessId;
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -3473,17 +3431,13 @@ fn try_dispatch_tier1_leaf(
                 cpu,
                 pid,
                 files_ptr,
-                tgid,
+                tgid_pid,
                 arg0 as i32,
                 arg1 as i32,
                 arg2 as *const u8,
                 arg3 as u32,
             ) {
-                Some(Ok(v)) => {
-                    emit_tier1_audit(424, &args, tgid as u64, euid_egid);
-                    Ok(v)
-                }
-                Some(Err(e)) => Err(e),
+                Some(r) => r,
                 None => return None,
             }
         }
@@ -3491,14 +3445,14 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let nofile = slot.rlim_nofile_cur();
-            let tgid = tgid as ProcessId;
+            let tgid_pid = tgid as ProcessId;
             if !slot.verify_seqlock() {
                 return None;
             }
             match sys_pidfd_getfd_self_fast_on_cpu(
                 cpu,
                 pid,
-                tgid,
+                tgid_pid,
                 arg0 as i32,
                 arg1 as i32,
                 arg2 as u32,
@@ -3506,11 +3460,7 @@ fn try_dispatch_tier1_leaf(
                 files_ptr,
                 cap_ptr,
             ) {
-                Some(Ok(v)) => {
-                    emit_tier1_audit(438, &args, tgid as u64, euid_egid);
-                    Ok(v)
-                }
-                Some(Err(e)) => Err(e),
+                Some(r) => r,
                 None => return None,
             }
         }
@@ -5001,8 +4951,8 @@ fn try_dispatch_tier1_leaf(
         }
         471 => sys_rseq_slice_yield(),
         // Audited DAC / credential / process / signal-probe / admin Tier-1 arms:
-        // every `Ok` emits `emit_tier1_audit`, every security-relevant `Err` runs
-        // `audit_fast_leaf_err` (100% audit parity with `syscall_dispatcher_full`).
+        // every `Ok` and `Err` is audited uniformly in the shared Tier-1 epilogue
+        // via `audit_tier1_epilogue` (100% parity with `syscall_dispatcher_full`).
         91 | 92 | 93 | 94 | 260 | 105 | 106 | 109 | 112 | 113 | 114 | 116 | 117 | 119 | 122
         | 123 | 126 | 141 | 160 | 101 | 155 | 161 | 165 | 166 | 167 | 168 | 170 | 171 | 175
         | 176 | 308 | 313 | 321 => {
@@ -5556,9 +5506,6 @@ fn try_dispatch_tier1_leaf(
                 }
                 _ => unreachable!(),
             };
-            if r.is_ok() {
-                emit_tier1_audit(syscall_num, &args, tgid, euid_egid);
-            }
             r
         }
         169 if (arg0 as u32) != 0xfee1_dead => {
@@ -5577,7 +5524,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            emit_tier1_audit(272, &args, tgid, euid_egid);
             Ok(0)
         }
         317 if (arg0 as u32) > 3 => Err(SyscallError::EINVAL),
@@ -5585,7 +5531,7 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            let r = if (arg1 as u32) != 0 {
+            if (arg1 as u32) != 0 {
                 Err(SyscallError::EINVAL)
             } else if arg2 == 0 {
                 Err(SyscallError::EFAULT)
@@ -5612,11 +5558,7 @@ fn try_dispatch_tier1_leaf(
                         _ => Err(SyscallError::EOPNOTSUPP),
                     }
                 }
-            };
-            if r.is_ok() && audit::is_active() {
-                emit_tier1_audit(317, &args, tgid, euid_egid);
             }
-            r
         }
         // Zero-signal probes (`sig == 0`): can never deliver a signal or terminate self.
         200 if (arg1 as i32) == 0 => {
@@ -5624,15 +5566,11 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            let r = if (arg0 as i32) > 0 && (arg0 as u64) == ns_tid {
+            if (arg0 as i32) > 0 && (arg0 as u64) == ns_tid {
                 Ok(0)
             } else {
                 sys_tkill(arg0 as i32, 0)
-            };
-            if r.is_ok() {
-                emit_tier1_audit(200, &args, tgid, euid_egid);
             }
-            r
         }
         234 if (arg2 as i32) == 0 => {
             let ns_tid = slot.ns_tid();
@@ -5640,7 +5578,7 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            let r = if (arg0 as i32) > 0
+            if (arg0 as i32) > 0
                 && (arg1 as i32) > 0
                 && (arg0 as u64) == ns_tgid
                 && (arg1 as u64) == ns_tid
@@ -5648,18 +5586,14 @@ fn try_dispatch_tier1_leaf(
                 Ok(0)
             } else {
                 sys_tgkill(arg0 as i32, arg1 as i32, 0)
-            };
-            if r.is_ok() {
-                emit_tier1_audit(234, &args, tgid, euid_egid);
             }
-            r
         }
         129 if (arg1 as i32) == 0 => {
             let ns_tgid = slot.ns_tgid();
             if !slot.verify_seqlock() {
                 return None;
             }
-            let r = if (arg0 as i32) > 0 && (arg0 as u64) == ns_tgid && arg2 != 0 {
+            if (arg0 as i32) > 0 && (arg0 as u64) == ns_tgid && arg2 != 0 {
                 let mut raw = [0u8; 128];
                 if crate::usercopy::copy_from_user_safe_on_cpu(
                     cpu,
@@ -5675,11 +5609,7 @@ fn try_dispatch_tier1_leaf(
                 }
             } else {
                 sys_rt_sigqueueinfo(arg0 as i32, 0, arg2 as *const u8)
-            };
-            if r.is_ok() {
-                emit_tier1_audit(129, &args, tgid, euid_egid);
             }
-            r
         }
         297 if (arg2 as i32) == 0 => {
             let ns_tid = slot.ns_tid();
@@ -5687,7 +5617,7 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            let r = if (arg0 as i32) > 0
+            if (arg0 as i32) > 0
                 && (arg1 as i32) > 0
                 && (arg0 as u64) == ns_tgid
                 && (arg1 as u64) == ns_tid
@@ -5708,11 +5638,7 @@ fn try_dispatch_tier1_leaf(
                 }
             } else {
                 sys_rt_tgsigqueueinfo(arg0 as i32, arg1 as i32, 0, arg3 as *const u8)
-            };
-            if r.is_ok() {
-                emit_tier1_audit(297, &args, tgid, euid_egid);
             }
-            r
         }
         // Non-audited admin/mount/compat validation & stub Tier-1 arms
         // (any `EPERM`/`EACCES` still triggers `audit_fast_leaf_err` auditing).
@@ -5988,15 +5914,10 @@ fn try_dispatch_tier1_leaf(
         336 => sys_uprobe(),
         _ => return None,
     };
+    let _ = audit_tier1_epilogue(syscall_num, args, tgid, euid_egid, &result);
     let ret = match result {
         Ok(v) => v as i64,
-        Err(err) => {
-            let errno = err.as_i64() as i32;
-            if audit::is_security_relevant_syscall(syscall_num, arg0, arg2, errno) {
-                audit_fast_leaf_err(syscall_num, args, tgid, euid_egid, err);
-            }
-            err.as_i64()
-        }
+        Err(err) => err.as_i64(),
     };
     if crate::process::syscall_slow_event_seq() != event_seq {
         increment_counter(TraceCounter::SyscallEntry, 1);
@@ -7812,6 +7733,9 @@ fn audit_syscall_exit(
     // and lazy `get_ticks()` only when an audit event is actually emitted).
     let (outcome, errno) = match result {
         Ok(_) => (AuditOutcome::Success, 0),
+        Err(e @ (SyscallError::EPERM | SyscallError::EACCES)) => {
+            (AuditOutcome::Denied, e.as_i64() as i32)
+        }
         Err(e) => (AuditOutcome::Error, e.as_i64() as i32),
     };
     if audit::should_audit_syscall(syscall_num, args[0], args[2], errno) {
@@ -7819,9 +7743,10 @@ fn audit_syscall_exit(
             syscall_num,
             24 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186
         );
+        let clean_args = mask_audited_syscall_args(syscall_num, *args);
         let _ = audit::emit_syscall_fast(
             syscall_num,
-            args,
+            &clean_args,
             zero_arg,
             outcome,
             errno,
@@ -9737,5 +9662,97 @@ mod extended_syscall_tests {
             )
             .0
         );
+    }
+
+    #[cfg(not(feature = "kcov"))]
+    #[test]
+    fn tier1_shared_epilogue_audits_all_security_relevant_syscalls_on_success_and_error() {
+        // Table-driven parity check (#431 audit-2): every syscall in TIER1_BITMAP
+        // that `is_security_relevant_syscall` classifies as security-relevant MUST
+        // emit an audit record in the Tier-1 shared epilogue on both `Ok(0)` and `Err`,
+        // matching the slow path (`syscall_dispatcher_full`).
+        let mut checked_relevant = 0usize;
+        let must_audit_on_success = [
+            164u64, 167, 168, 172, 173, 227, 246, 248, 250, 298, 304, 310, 311, 320, 323, 428, 429,
+            430, 431, 432, 433, 442, 444, 446, 467, 472,
+        ];
+        for nr in 0..512u64 {
+            let in_tier1 = (TIER1_BITMAP[(nr as usize) >> 6] & (1u64 << (nr & 63))) != 0;
+            if !in_tier1 {
+                continue;
+            }
+            let args = if nr == 302 {
+                [0, 0, 0x1000, 0, 0, 0] // mutating prlimit64 (new_limit != NULL)
+            } else if nr == 157 {
+                [15, 0, 0, 0, 0, 0] // mutating prctl(PR_SET_NAME)
+            } else {
+                [0; 6]
+            };
+            let expected_ok = audit::is_security_relevant_syscall(nr, args[0], args[2], 0);
+            let emitted_ok = audit_tier1_epilogue(nr, args, 1234, (1000u64 << 32) | 1000, &Ok(0));
+            assert_eq!(
+                emitted_ok, expected_ok,
+                "Tier-1 Ok audit mismatch for syscall nr={nr}"
+            );
+            if expected_ok {
+                checked_relevant += 1;
+            }
+            // Any EPERM/EACCES denial on ANY Tier-1 syscall must be audited.
+            assert!(
+                audit_tier1_epilogue(
+                    nr,
+                    [0; 6],
+                    1234,
+                    (1000u64 << 32) | 1000,
+                    &Err(SyscallError::EPERM),
+                ),
+                "Tier-1 EPERM denial must be audited for syscall nr={nr}"
+            );
+        }
+        assert!(checked_relevant >= must_audit_on_success.len());
+        for nr in must_audit_on_success {
+            let in_tier1 = (TIER1_BITMAP[(nr as usize) >> 6] & (1u64 << (nr & 63))) != 0;
+            assert!(in_tier1, "expected nr={nr} in TIER1_BITMAP");
+            assert!(
+                audit_tier1_epilogue(nr, [0; 6], 1234, 0, &Ok(0)),
+                "previously silent Tier-1 nr={nr} must now audit on Ok(0)"
+            );
+        }
+        // Read-only PR_GET_NAME (157, arg0=16) and read-only prlimit64 (302, arg2=0) remain quiet on Ok(0).
+        assert!(!audit_tier1_epilogue(
+            157,
+            [16, 0, 0, 0, 0, 0],
+            1234,
+            0,
+            &Ok(0)
+        ));
+        assert!(!audit_tier1_epilogue(302, [0; 6], 1234, 0, &Ok(0)));
+        // Tier-0 must never short-circuit any security-relevant syscall before
+        // Tier-1 / full-path audit emission runs.
+        for nr in 0..TIER0_TABLE_LEN as u64 {
+            if TIER0_TAG[nr as usize] != 0 {
+                assert!(
+                    !audit::is_security_relevant_syscall(nr, 0, 0, 0),
+                    "Tier-0 must not bypass auditing for security-relevant syscall nr={nr}"
+                );
+            }
+        }
+        // Newly audited Tier-1 and full-path syscalls mask unused caller registers.
+        let dirty = [1, 2, 3, 4, 5, 6];
+        assert_eq!(mask_audited_syscall_args(57, dirty), [0, 0, 0, 0, 0, 0]); // fork
+        assert_eq!(mask_audited_syscall_args(58, dirty), [0, 0, 0, 0, 0, 0]); // vfork
+        assert_eq!(mask_audited_syscall_args(59, dirty), [1, 2, 3, 0, 0, 0]); // execve
+        assert_eq!(mask_audited_syscall_args(103, dirty), [1, 2, 3, 0, 0, 0]); // syslog
+        assert_eq!(mask_audited_syscall_args(172, dirty), [1, 0, 0, 0, 0, 0]); // iopl
+        assert_eq!(mask_audited_syscall_args(173, dirty), [1, 2, 3, 0, 0, 0]); // ioperm
+        assert_eq!(mask_audited_syscall_args(168, dirty), [1, 0, 0, 0, 0, 0]); // swapoff
+        assert_eq!(mask_audited_syscall_args(62, dirty), [1, 2, 0, 0, 0, 0]); // kill
+        assert_eq!(mask_audited_syscall_args(90, dirty), [1, 2, 0, 0, 0, 0]); // chmod
+        assert_eq!(mask_audited_syscall_args(268, dirty), [1, 2, 3, 0, 0, 0]); // fchmodat
+        assert_eq!(mask_audited_syscall_args(452, dirty), [1, 2, 3, 4, 0, 0]); // fchmodat2
+        assert_eq!(mask_audited_syscall_args(472, dirty), [1, 0, 0, 0, 0, 0]); // fchroot
+        assert_eq!(mask_audited_syscall_args(429, dirty), [1, 2, 3, 4, 5, 0]); // move_mount
+        assert_eq!(mask_audited_syscall_args(300, dirty), [1, 2, 0, 0, 0, 0]); // fanotify_init
+        assert_eq!(mask_audited_syscall_args(521, dirty), [0, 0, 0, 0, 0, 0]); // kcov_enable
     }
 }
