@@ -1225,7 +1225,7 @@ fn cross_cpu_pending_promotions_drain_in_global_mru_order() {
 
     // Nonblocking drain (used by `lru_age_active`) must commit in exact global
     // chronological order: A oldest (closest to active_tail), then B, then C newest.
-    assert_eq!(try_drain_all_pagevecs(), 0);
+    assert_eq!(try_drain_all_pagevecs().all_blocked(), 0);
     let shard_a = shard_for_phys(PAGE_A);
     if shard_a == shard_for_phys(PAGE_B) && shard_a == shard_for_phys(PAGE_C) {
         let order_ok = with_lru_shard(shard_a, |shard, static_nodes, _| {
@@ -1253,5 +1253,550 @@ fn cross_cpu_pending_promotions_drain_in_global_mru_order() {
     lru_anon_account_remove_sync(PAGE_A, 1);
     lru_anon_account_remove_sync(PAGE_B, 1);
     lru_anon_account_remove_sync(PAGE_C, 1);
+    drain_all_pagevecs();
+}
+
+#[test]
+fn lru_untrack_page_blocks_concurrent_track_resurrection() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    drain_all_pagevecs();
+    const PHYS: u64 = 0x2680_0000;
+
+    // 1. Seed `PHYS` into the LRU shard, then invoke `lru_track_page` in the
+    //    window between `drain_conflicting_pagevecs` and `shard.remove_page`.
+    //    `BatchRemoveGuard` must prevent `lru_track_page` from resurrecting
+    //    the untracked frame on the subsequent flush.
+    lru_track_page(PHYS, LruPageKind::File);
+    drain_all_pagevecs();
+    let mut raced_track = false;
+    assert!(lru_untrack_page_with_hook(PHYS, || {
+        raced_track = true;
+        lru_track_page(PHYS, LruPageKind::File);
+    }));
+    assert!(raced_track);
+    drain_all_pagevecs();
+    assert!(
+        !lru_untrack_page(PHYS),
+        "freed frame must not be resurrected by a concurrent lru_track_page during lru_untrack_page"
+    );
+
+    // 2. Also verify the Dekker post-publish rollback when `BatchRemoveGuard`
+    //    becomes active after `lru_track_page` passes its pre-check.
+    let mut hook_fired = false;
+    {
+        let mut active_guard: Option<BatchRemoveGuard> = None;
+        lru_track_page_with_hook(PHYS, LruPageKind::File, || {
+            hook_fired = true;
+            active_guard = Some(BatchRemoveGuard::enter());
+        });
+        assert!(hook_fired);
+    }
+    drain_all_pagevecs();
+    assert!(
+        !lru_untrack_page(PHYS),
+        "post-publish Dekker rollback must drop insert when BatchRemoveGuard activates"
+    );
+}
+
+#[test]
+fn sparse_numa_domains_are_included_in_residency_aging_and_reclaim() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    drain_all_pagevecs();
+
+    struct NumaRestoreGuard;
+    impl Drop for NumaRestoreGuard {
+        fn drop(&mut self) {
+            drain_all_pagevecs();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _restore = NumaRestoreGuard;
+
+    // Install a sparse SRAT topology with online domains {0, 2}:
+    // `online_node_count() == 2`, yet physical memory on domain 2 maps to shard 2.
+    let mut topo = crate::numa::NumaTopology::single_node_default();
+    topo.online_nodes_mask = (1u64 << 0) | (1u64 << 2);
+    topo.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x1_0000_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0x2_0000_0000,
+        end: 0x3_0000_0000,
+        node: 2,
+        hotpluggable: false,
+    });
+    topo.mem_range_count = 2;
+    crate::numa::install_numa_topology(topo);
+
+    const NODE2_PHYS: u64 = 0x2_0010_0000;
+    assert_eq!(shard_for_phys(NODE2_PHYS), 2);
+    assert_eq!(active_lru_shard_count(), 3);
+
+    let (base_active, base_inactive, _, _, base_res) = snapshot_all_lru_shard_counts_consistent();
+    lru_anon_account_add_sync(NODE2_PHYS, false, true, 1);
+
+    // 1a. Exact snapshot before draining must fold pending node-2 pagevec add.
+    let (exact_active, exact_inactive, _, _, exact_res) = snapshot_all_lru_shard_counts_exact();
+    assert_eq!(exact_active, base_active + 1);
+    assert_eq!(exact_inactive, base_inactive);
+    assert_eq!(exact_res, base_res + 1);
+
+    drain_all_pagevecs();
+
+    // 1b. Committed residency snapshot must include sparse shard 2.
+    let (after_active, after_inactive, _, _, after_res) =
+        snapshot_all_lru_shard_counts_consistent();
+    assert_eq!(after_active, base_active + 1);
+    assert_eq!(after_inactive, base_inactive);
+    assert_eq!(after_res, base_res + 1);
+
+    // 2. Active aging must visit sparse shard 2 and demote NODE2_PHYS to Inactive.
+    let mut demoted_node2 = false;
+    for _ in 0..8 {
+        let _ = lru_age_active_counted(64);
+        if lru_anon_pages_in_range(NODE2_PHYS, 1) == (0, 1) {
+            demoted_node2 = true;
+            break;
+        }
+    }
+    assert!(
+        demoted_node2,
+        "lru_age_active_counted must visit sparse NUMA shard 2"
+    );
+
+    // 3. Inactive candidate scan must visit sparse shard 2 and return NODE2_PHYS.
+    let mut out = [0u64; 32];
+    let mut found_node2 = false;
+    for _ in 0..8 {
+        let scan = lru_scan_inactive_anon_candidates(64, &mut out);
+        if out[..scan.candidates].contains(&NODE2_PHYS) {
+            found_node2 = true;
+            break;
+        }
+    }
+    assert!(
+        found_node2,
+        "lru_scan_inactive_anon_candidates must visit sparse NUMA shard 2"
+    );
+
+    lru_anon_account_remove_sync(NODE2_PHYS, 1);
+    drain_all_pagevecs();
+}
+
+#[test]
+fn cross_srat_boundary_huge_page_access_marks_head_shard() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    drain_all_pagevecs();
+
+    struct NumaRestoreGuard;
+    impl Drop for NumaRestoreGuard {
+        fn drop(&mut self) {
+            drain_all_pagevecs();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _restore = NumaRestoreGuard;
+
+    // Split a single 2 MiB region [0x2_0000_0000, 0x2_0020_0000) across SRAT
+    // domains 0 (head) and 2 (interior subpage at +0x10_0000).
+    let mut topo = crate::numa::NumaTopology::single_node_default();
+    topo.online_nodes_mask = (1u64 << 0) | (1u64 << 2);
+    topo.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x2_0010_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0x2_0010_0000,
+        end: 0x3_0000_0000,
+        node: 2,
+        hotpluggable: false,
+    });
+    topo.mem_range_count = 2;
+    crate::numa::install_numa_topology(topo);
+
+    const HUGE_HEAD: u64 = 0x2_0000_0000;
+    const INTERIOR_NODE2: u64 = 0x2_0010_0000;
+    assert_eq!(shard_for_phys(HUGE_HEAD), 0);
+    assert_eq!(shard_for_phys(INTERIOR_NODE2), 2);
+
+    // Track the 2 MiB huge page on Inactive in shard 0.
+    lru_anon_account_add_sync(HUGE_HEAD, true, false, 512);
+    drain_all_pagevecs();
+    assert_eq!(lru_anon_pages_in_range(HUGE_HEAD, 1), (0, 512));
+
+    // Accessing the interior subpage on shard 2 via BOTH nonblocking and sync
+    // paths must locate and promote the 2 MiB head in shard 0.
+    assert!(lru_mark_accessed(INTERIOR_NODE2));
+    assert!(lru_mark_accessed_sync(INTERIOR_NODE2));
+    assert_eq!(lru_anon_pages_in_range(HUGE_HEAD, 1), (512, 0));
+
+    lru_anon_account_remove_sync(HUGE_HEAD, 512);
+    drain_all_pagevecs();
+}
+
+#[test]
+fn sparse_numa_domains_receive_equal_round_robin_reclaim_budget() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    struct NumaRestoreGuard;
+    impl Drop for NumaRestoreGuard {
+        fn drop(&mut self) {
+            drain_all_pagevecs();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _restore = NumaRestoreGuard;
+
+    // Sparse domains {0, 15}: online_count == 2, while shard index span is 16.
+    let mut topo = crate::numa::NumaTopology::single_node_default();
+    topo.online_nodes_mask = (1u64 << 0) | (1u64 << 15);
+    topo.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x1_0000_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0xF_0000_0000,
+        end: 0x10_0000_0000,
+        node: 15,
+        hotpluggable: false,
+    });
+    topo.mem_range_count = 2;
+    crate::numa::install_numa_topology(topo);
+
+    const N0_BASE: u64 = 0x0_8000_0000;
+    const N15_BASE: u64 = 0xF_8000_0000;
+    assert_eq!(shard_for_phys(N0_BASE), 0);
+    assert_eq!(shard_for_phys(N15_BASE), 15);
+
+    const PER_SHARD: usize = 8;
+    for i in 0..PER_SHARD {
+        let p0 = N0_BASE + (i as u64) * 0x1000;
+        let p15 = N15_BASE + (i as u64) * 0x1000;
+        lru_anon_account_add_sync(p0, false, true, 1);
+        lru_anon_account_add_sync(p15, false, true, 1);
+    }
+    drain_all_pagevecs();
+
+    // 8 budget-1 aging calls must split strictly 4/4 between shard 0 and shard 15
+    // rather than 1/7 skewed by the gap between 0 and 15.
+    for _ in 0..8 {
+        let (sc, dm) = lru_age_active_counted(1);
+        assert_eq!((sc, dm), (1, 1));
+    }
+    assert_eq!(
+        lru_anon_pages_in_range(N0_BASE, PER_SHARD),
+        (4, 4),
+        "shard 0 must receive half of budget-1 aging rounds across sparse {{0, 15}}"
+    );
+    assert_eq!(
+        lru_anon_pages_in_range(N15_BASE, PER_SHARD),
+        (4, 4),
+        "shard 15 must receive half of budget-1 aging rounds across sparse {{0, 15}}"
+    );
+
+    // 8 budget-1 inactive candidate scans must likewise pick 4 from shard 0 and
+    // 4 from shard 15.
+    let mut hits0 = 0usize;
+    let mut hits15 = 0usize;
+    let mut out = [0u64; 1];
+    for _ in 0..8 {
+        let scan = lru_scan_inactive_anon_candidates(1, &mut out);
+        assert_eq!(scan.candidates, 1);
+        if out[0] >= N0_BASE && out[0] < N0_BASE + (PER_SHARD as u64) * 0x1000 {
+            hits0 += 1;
+        } else if out[0] >= N15_BASE && out[0] < N15_BASE + (PER_SHARD as u64) * 0x1000 {
+            hits15 += 1;
+        } else {
+            panic!("unexpected candidate phys {:#x}", out[0]);
+        }
+    }
+    assert_eq!(
+        (hits0, hits15),
+        (4, 4),
+        "inactive scans must distribute budget equally across sparse {{0, 15}}"
+    );
+
+    for i in 0..PER_SHARD {
+        lru_anon_account_remove_sync(N0_BASE + (i as u64) * 0x1000, 1);
+        lru_anon_account_remove_sync(N15_BASE + (i as u64) * 0x1000, 1);
+    }
+    drain_all_pagevecs();
+}
+
+#[test]
+fn nonzero_only_srat_domains_ignore_empty_fallback_shard0_for_round_robin() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    struct NumaRestoreGuard;
+    impl Drop for NumaRestoreGuard {
+        fn drop(&mut self) {
+            drain_all_pagevecs();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _restore = NumaRestoreGuard;
+
+    // Nonzero-only SRAT domains {2, 15}: fallback shard 0 is empty and must not
+    // skew budget-1 aging/scanning toward shard 2.
+    let mut topo = crate::numa::NumaTopology::single_node_default();
+    topo.online_nodes_mask = (1u64 << 2) | (1u64 << 15);
+    topo.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0x2_0000_0000,
+        end: 0x3_0000_0000,
+        node: 2,
+        hotpluggable: false,
+    });
+    topo.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0xF_0000_0000,
+        end: 0x10_0000_0000,
+        node: 15,
+        hotpluggable: false,
+    });
+    topo.mem_range_count = 2;
+    crate::numa::install_numa_topology(topo);
+
+    const N2_BASE: u64 = 0x2_8000_0000;
+    const N15_BASE: u64 = 0xF_8000_0000;
+    const FALLBACK0_PHYS: u64 = 0x0_9000_0000;
+    assert_eq!(shard_for_phys(N2_BASE), 2);
+    assert_eq!(shard_for_phys(N15_BASE), 15);
+    assert_eq!(shard_for_phys(FALLBACK0_PHYS), 0);
+
+    const PER_SHARD: usize = 8;
+    for i in 0..PER_SHARD {
+        lru_anon_account_add_sync(N2_BASE + (i as u64) * 0x1000, false, true, 1);
+        lru_anon_account_add_sync(N15_BASE + (i as u64) * 0x1000, false, true, 1);
+    }
+    drain_all_pagevecs();
+
+    // 8 budget-1 aging calls must split strictly 4/4 between shard 2 and shard 15.
+    for _ in 0..8 {
+        let (sc, dm) = lru_age_active_counted(1);
+        assert_eq!((sc, dm), (1, 1));
+    }
+    assert_eq!(lru_anon_pages_in_range(N2_BASE, PER_SHARD), (4, 4));
+    assert_eq!(lru_anon_pages_in_range(N15_BASE, PER_SHARD), (4, 4));
+
+    // 8 budget-1 inactive scans must likewise split 4/4 between shard 2 and shard 15.
+    let mut hits2 = 0usize;
+    let mut hits15 = 0usize;
+    let mut out = [0u64; 1];
+    for _ in 0..8 {
+        let scan = lru_scan_inactive_anon_candidates(1, &mut out);
+        assert_eq!(scan.candidates, 1);
+        if out[0] >= N2_BASE && out[0] < N2_BASE + (PER_SHARD as u64) * 0x1000 {
+            hits2 += 1;
+        } else if out[0] >= N15_BASE && out[0] < N15_BASE + (PER_SHARD as u64) * 0x1000 {
+            hits15 += 1;
+        } else {
+            panic!("unexpected candidate phys {:#x}", out[0]);
+        }
+    }
+    assert_eq!((hits2, hits15), (4, 4));
+
+    // Once an out-of-range page actually lands in fallback shard 0, round-robin
+    // aging and scanning must automatically include shard 0 too.
+    lru_anon_account_add_sync(FALLBACK0_PHYS, false, true, 1);
+    drain_all_pagevecs();
+    let mut aged_fb0 = false;
+    for _ in 0..6 {
+        let _ = lru_age_active_counted(1);
+        if lru_anon_pages_in_range(FALLBACK0_PHYS, 1) == (0, 1) {
+            aged_fb0 = true;
+            break;
+        }
+    }
+    assert!(
+        aged_fb0,
+        "non-empty fallback shard 0 must be aged on nonzero-only SRAT topologies"
+    );
+
+    lru_anon_account_remove_sync(FALLBACK0_PHYS, 1);
+    for i in 0..PER_SHARD {
+        lru_anon_account_remove_sync(N2_BASE + (i as u64) * 0x1000, 1);
+        lru_anon_account_remove_sync(N15_BASE + (i as u64) * 0x1000, 1);
+    }
+    drain_all_pagevecs();
+
+    // Cross-shard batch insert into empty fallback shard 0 + shard 2 must also
+    // refresh `LRU_SHARDS_NONEMPTY_MASK` so fallback shard 0 is immediately
+    // reachable by aging and reclaim scanning.
+    let batch_adds = [FALLBACK0_PHYS, N2_BASE];
+    lru_anon_account_batch_sync(&batch_adds, &[], true);
+    let mut aged_batch_fb0 = false;
+    for _ in 0..6 {
+        let _ = lru_age_active_counted(1);
+        if lru_anon_pages_in_range(FALLBACK0_PHYS, 1) == (0, 1) {
+            aged_batch_fb0 = true;
+            break;
+        }
+    }
+    assert!(
+        aged_batch_fb0,
+        "cross-shard batch insert into fallback shard 0 must be reachable by aging"
+    );
+    let mut scanned_batch_fb0 = false;
+    for _ in 0..6 {
+        let scan = lru_scan_inactive_anon_candidates(1, &mut out);
+        if scan.candidates == 1 && out[0] == FALLBACK0_PHYS {
+            scanned_batch_fb0 = true;
+            break;
+        }
+    }
+    assert!(
+        scanned_batch_fb0,
+        "cross-shard batch insert into fallback shard 0 must be reachable by inactive scans"
+    );
+    lru_anon_account_batch_sync(&[], &batch_adds, false);
+    drain_all_pagevecs();
+}
+
+/// Regression test for the `BatchRemoveGuard` ABA window: if `lru_track_page`
+/// passes its entry guard check while `BATCH_REMOVE_ACTIVE == 0`, then a full
+/// `lru_untrack_page` enters, drains, removes, and drops `BatchRemoveGuard`
+/// (returning `BATCH_REMOVE_ACTIVE` to 0) before `lru_track_page` publishes to
+/// its per-CPU pagevec, `lru_track_page` must detect the `BATCH_REMOVE_EPOCH`
+/// advance, roll back its stale insert, and never resurrect the untracked frame.
+#[test]
+fn lru_track_page_rolls_back_when_untrack_completes_before_publish() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    drain_all_pagevecs();
+
+    const PHYS: u64 = 0x9100_0000;
+    lru_anon_account_add_sync(PHYS, false, false, 1);
+    drain_all_pagevecs();
+    assert_eq!(lru_anon_pages_in_range(PHYS, 1), (0, 1));
+
+    let mut untrack_ran = false;
+    lru_track_page_with_hooks(
+        PHYS,
+        LruPageKind::Anon,
+        || {
+            // Simulate a complete `lru_untrack_page` cycle occurring after the
+            // tracker passed its initial `BATCH_REMOVE_ACTIVE == 0` check and
+            // before the tracker acquires `pv` to publish its insert.
+            assert!(lru_untrack_page(PHYS));
+            untrack_ran = true;
+        },
+        || {},
+    );
+    assert!(untrack_ran);
+
+    // Flushing all pagevecs must NOT resurrect `PHYS`.
+    drain_all_pagevecs();
+    assert_eq!(
+        lru_anon_pages_in_range(PHYS, 1),
+        (0, 0),
+        "stale lru_track_page must roll back via BATCH_REMOVE_EPOCH and never resurrect an untracked frame"
+    );
+    // Rebalance anonymous residency accounting from the initial add above.
+    lru_anon_account_remove_sync(PHYS, 1);
+    drain_all_pagevecs();
+}
+
+/// Regression test for coalesced `Remove -> Insert(Anon)` (`reset_existing: true`)
+/// followed by a newer `lru_track_page(..., File)`:
+/// 1. Same-CPU and cross-CPU older `reset_existing` ops (`op_seq < start_seq`)
+///    must NOT abort the newer `File` kind transition.
+/// 2. A concurrent `Remove -> Insert(File)` queued AFTER a stale
+///    `lru_track_page(..., Anon)` started (`op_seq >= start_seq`) MUST abort
+///    the stale tracker so `File` is never clobbered back to `Anon`.
+#[test]
+fn coalesced_reset_existing_followed_by_kind_change_preserves_new_kind() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    let local_cpu = current_lru_cpu_id();
+    let remote_cpu = (local_cpu + 1) % cpu_local::MAX_CPUS;
+
+    // Case 1: same-CPU coalesced Remove -> Insert(Anon), then newer File track.
+    const PHYS_LOCAL: u64 = 0x9200_0000;
+    lru_anon_account_add_sync(PHYS_LOCAL, false, false, 1);
+    drain_all_pagevecs();
+    lru_anon_account_remove_sync(PHYS_LOCAL, 1);
+    lru_track_page(PHYS_LOCAL, LruPageKind::Anon);
+    lru_track_page(PHYS_LOCAL, LruPageKind::File);
+    drain_all_pagevecs();
+    assert_eq!(
+        lru_anon_pages_in_range(PHYS_LOCAL, 1),
+        (0, 0),
+        "same-CPU newer File track after coalesced Remove->Insert(Anon) must classify frame as File"
+    );
+    assert!(lru_untrack_page(PHYS_LOCAL));
+
+    // Case 2: cross-CPU coalesced Remove -> Insert(Anon) on remote_cpu, then newer File track on local_cpu.
+    const PHYS_REMOTE: u64 = 0x9200_1000;
+    lru_anon_account_add_sync(PHYS_REMOTE, false, false, 1);
+    drain_all_pagevecs();
+    with_cpu_pagevec(remote_cpu, |pv, slot| {
+        let op = PagevecOp::Insert {
+            phys_aligned: PHYS_REMOTE,
+            kind: LruPageKind::Anon,
+            is_huge_2m: false,
+            active_hint: false,
+            pre_access: 0,
+            post_access: 0,
+            reset_existing: true,
+            anon_delta: 0,
+        };
+        pv.push(op);
+        mark_slot_pending_locked(remote_cpu, slot, pv, op);
+    });
+    lru_track_page(PHYS_REMOTE, LruPageKind::File);
+    drain_all_pagevecs();
+    assert_eq!(
+        lru_anon_pages_in_range(PHYS_REMOTE, 1),
+        (0, 0),
+        "cross-CPU newer File track after coalesced Remove->Insert(Anon) must classify frame as File"
+    );
+    assert!(lru_untrack_page(PHYS_REMOTE));
+    lru_anon_account_remove_sync(PHYS_REMOTE, 1);
+    drain_all_pagevecs();
+
+    // Case 3: stale Anon track started BEFORE a concurrent Remove -> Insert(File)
+    // on remote_cpu must observe the concurrent reset_existing epoch/seq and NOT
+    // overwrite File back to Anon.
+    const PHYS_CONCURRENT: u64 = 0x9200_2000;
+    lru_anon_account_add_sync(PHYS_CONCURRENT, false, false, 1);
+    drain_all_pagevecs();
+    lru_track_page_with_hooks(
+        PHYS_CONCURRENT,
+        LruPageKind::Anon,
+        || {
+            with_cpu_pagevec(remote_cpu, |pv, slot| {
+                let op = PagevecOp::Insert {
+                    phys_aligned: PHYS_CONCURRENT,
+                    kind: LruPageKind::File,
+                    is_huge_2m: false,
+                    active_hint: false,
+                    pre_access: 0,
+                    post_access: 0,
+                    reset_existing: true,
+                    anon_delta: 0,
+                };
+                pv.push(op);
+                mark_slot_pending_locked(remote_cpu, slot, pv, op);
+            });
+            drain_all_pagevecs();
+        },
+        || {},
+    );
+    drain_all_pagevecs();
+    assert_eq!(
+        lru_anon_pages_in_range(PHYS_CONCURRENT, 1),
+        (0, 0),
+        "stale Anon track must not overwrite a concurrent Remove->Insert(File) recycle"
+    );
+    assert!(lru_untrack_page(PHYS_CONCURRENT));
+    lru_anon_account_remove_sync(PHYS_CONCURRENT, 1);
     drain_all_pagevecs();
 }
