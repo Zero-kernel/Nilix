@@ -1896,11 +1896,11 @@ unsafe fn serial_init_interrupt() {
     //    OUT2 是 8250/16550 的中断使能位，控制 IRQ 线是否连接到 PIC
     core::arch::asm!("out dx, al", in("dx") mcr, in("al") 0x0Bu8, options(nostack, nomem));
 
-    // 5. 清空可能残留的接收数据，确保 FIFO 为空
-    loop {
+    // 5. 清空可能残留的接收数据，确保 FIFO 为空（有界循环防止无 COM1 返回 0xFF 时启动挂死）
+    for _ in 0..64 {
         let lsr: u8;
         core::arch::asm!("in al, dx", out("al") lsr, in("dx") (SERIAL_PORT + 5), options(nostack, nomem));
-        if lsr & 0x01 == 0 {
+        if lsr == 0xFF || (lsr & 0x01) == 0 {
             break;
         }
         // 读取并丢弃数据
