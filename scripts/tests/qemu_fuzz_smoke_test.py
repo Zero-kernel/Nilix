@@ -23,6 +23,7 @@ class GuestEvidenceTests(unittest.TestCase):
             (run / "serial.log").write_text(
                 f"NILIX_SYZ_V2_BEGIN {identity}\n"
                 f"NILIX_SYZ_V2_PASS {identity} slots={slots} tag={'c' * 64}\n"
+                "CI-EXIT pid=1 code=0 stage=teardown-complete\n"
             )
             (run / "authenticated-returns.json").write_text(json.dumps({
                 "sequence": f"{index:016x}", "run": "a" * 32, "program": "b" * 64,
@@ -96,6 +97,12 @@ class GuestEvidenceTests(unittest.TestCase):
     def test_panic_after_pass_cannot_pass(self):
         path = self.root / "nilix-syz-v2-1/serial.log"
         path.write_text(path.read_text() + "KERNEL PANIC\n")
+        with self.assertRaises(RuntimeError):
+            check_guest_evidence(self.root, self.output)
+
+    def test_missing_ci_exit_cannot_pass(self):
+        path = self.root / "nilix-syz-v2-1/serial.log"
+        path.write_text(path.read_text().replace("CI-EXIT pid=1 code=0 stage=teardown-complete\n", ""))
         with self.assertRaises(RuntimeError):
             check_guest_evidence(self.root, self.output)
 

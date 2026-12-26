@@ -117,6 +117,9 @@ def check_guest_evidence(artifact_root, output, reference=None):
         passes = re.findall(r"^NILIX_SYZ_V2_PASS (seq=\w+ run=\w+ program=\w+) slots=([0-9]+) tag=[0-9a-f]{64}\r?$", serial, re.M)
         if len(begins) != 1 or len(passes) != 1 or passes[0][0] != begins[0]:
             raise RuntimeError(f"missing/mismatched guest completion: {run}")
+        ci_exits = re.findall(r"^CI-EXIT pid=1 code=0 stage=teardown-complete\r?$", serial, re.M)
+        if len(ci_exits) != 1:
+            raise RuntimeError(f"missing or duplicate clean PID 1 CI-EXIT teardown: {run}")
         receipt = json.loads((run / "authenticated-returns.json").read_text())
         identity = f"seq={receipt.get('sequence')} run={receipt.get('run')} program={receipt.get('program')}"
         if identity != begins[0]:
