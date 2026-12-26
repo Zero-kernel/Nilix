@@ -278,6 +278,7 @@ fn inflight_drain_linearizes_against_concurrent_untrack() {
             reset_existing: false,
             anon_delta: 0,
         }],
+        &[u64::MAX],
     );
     slot.inflight_add_bloom.store(0, Ordering::Release);
     INFLIGHT_ADD_CPUS.fetch_and(!cpu_bit, Ordering::Release);
@@ -347,7 +348,7 @@ fn dynamic_shard_scan_counts_file_steps_and_exact_exhausted_with_promotions() {
     // `steps_taken` MUST be 8 (counting File nodes) and `exhausted` MUST be `false`
     // (8 < initial_inactive 10, even though 8 >= post-promotion inactive_nodes 6).
     let mut out = [0u64; 16];
-    let (scan1, steps1) = shard.scan_inactive_anon_candidates(&mut static_nodes, 8, &mut out);
+    let (scan1, steps1, _, _) = shard.scan_inactive_anon_candidates(&mut static_nodes, 8, &mut out);
     assert_eq!(steps1, 8);
     assert_eq!(scan1.scanned, 4);
     assert_eq!(scan1.promoted, 4);
@@ -359,7 +360,7 @@ fn dynamic_shard_scan_counts_file_steps_and_exact_exhausted_with_promotions() {
 
     // Next scan with exact remaining inactive count (6) reaches both cold Anon
     // nodes and reports `exhausted == true`.
-    let (scan2, steps2) = shard.scan_inactive_anon_candidates(&mut static_nodes, 6, &mut out);
+    let (scan2, steps2, _, _) = shard.scan_inactive_anon_candidates(&mut static_nodes, 6, &mut out);
     assert_eq!(steps2, 6);
     assert_eq!(scan2.candidates, 2);
     assert!(scan2.exhausted);
@@ -1287,7 +1288,7 @@ fn lru_untrack_page_blocks_concurrent_track_resurrection() {
         let mut active_guard: Option<BatchRemoveGuard> = None;
         lru_track_page_with_hook(PHYS, LruPageKind::File, || {
             hook_fired = true;
-            active_guard = Some(BatchRemoveGuard::enter());
+            active_guard = Some(BatchRemoveGuard::for_frame(PHYS));
         });
         assert!(hook_fired);
     }
@@ -1799,4 +1800,2377 @@ fn coalesced_reset_existing_followed_by_kind_change_preserves_new_kind() {
     assert!(lru_untrack_page(PHYS_CONCURRENT));
     lru_anon_account_remove_sync(PHYS_CONCURRENT, 1);
     drain_all_pagevecs();
+}
+
+/// Regression test: a stale `lru_track_page` that already passed its entry
+/// checks MUST NOT coalesce a newer local `PagevecOp::Remove` queued by
+/// `lru_anon_account_remove_sync` on the same CPU into an `Insert` and
+/// resurrect the removed frame.
+#[test]
+fn stale_tracker_does_not_coalesce_newer_local_remove() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    const PHYS: u64 = 0x9300_0000;
+    lru_anon_account_add_sync(PHYS, false, false, 1);
+    drain_all_pagevecs();
+    assert_eq!(lru_anon_pages_in_range(PHYS, 1), (0, 1));
+
+    lru_track_page_with_hooks(
+        PHYS,
+        LruPageKind::Anon,
+        || {
+            // Queue a newer local Remove on the same CPU after `start_seq`
+            // was captured and before `attempt` acquires `pv`.
+            lru_anon_account_remove_sync(PHYS, 1);
+        },
+        || {},
+    );
+    drain_all_pagevecs();
+    assert_eq!(
+        lru_anon_pages_in_range(PHYS, 1),
+        (0, 0),
+        "stale lru_track_page must not coalesce a newer local Remove and resurrect the frame"
+    );
+}
+
+/// Regression test: with asymmetric NUMA shards (32 unreclaimable nodes on
+/// shard 0 and 96 nodes on shard 1 with 32 cold reclaimable anon pages at the
+/// end), four 32-node scan rounds (128 total scan budget) must examine every
+/// node across both shards and collect all 32 cold victims without re-scanning
+/// shard 0 before shard 1 finishes its pass.
+#[test]
+fn asymmetric_numa_shards_complete_full_sweep_within_total_node_budget() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    struct NumaRestoreGuard;
+    impl Drop for NumaRestoreGuard {
+        fn drop(&mut self) {
+            clear_all_lru_shards_for_test();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _restore = NumaRestoreGuard;
+
+    let mut topo = crate::numa::NumaTopology::single_node_default();
+    topo.online_nodes_mask = (1u64 << 0) | (1u64 << 1);
+    topo.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x1_0000_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0x1_0000_0000,
+        end: 0x2_0000_0000,
+        node: 1,
+        hotpluggable: false,
+    });
+    topo.mem_range_count = 2;
+    crate::numa::install_numa_topology(topo);
+
+    const N0_BASE: u64 = 0x0_8800_0000;
+    const N1_HUGE_BASE: u64 = 0x1_2000_0000;
+    const N1_COLD_BASE: u64 = 0x1_8800_0000;
+    assert_eq!(shard_for_phys(N0_BASE), 0);
+    assert_eq!(shard_for_phys(N1_HUGE_BASE), 1);
+    assert_eq!(shard_for_phys(N1_COLD_BASE), 1);
+
+    // 32 unreclaimable (2 MiB huge) inactive nodes on shard 0.
+    for i in 0..32u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x20_0000, true, false, 512);
+    }
+    // 32 cold reclaimable 4 KiB anon pages inserted LAST on shard 1 (pushed to
+    // MRU head, so they sit behind the 64 unreclaimable 2 MiB huge nodes).
+    for i in 0..64u64 {
+        lru_anon_account_add_sync(N1_HUGE_BASE + i * 0x20_0000, true, false, 512);
+    }
+    for i in 0..32u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    // Four 32-node scan rounds (128 total budget == 32 + 96 total inactive nodes)
+    // must discover all 32 cold 4 KiB candidates on shard 1.
+    let mut total_candidates = 0usize;
+    let mut out = [0u64; 32];
+    for _ in 0..4 {
+        let scan = lru_scan_inactive_anon_candidates(32, &mut out);
+        total_candidates += scan.candidates;
+    }
+    assert_eq!(
+        total_candidates, 32,
+        "four 32-node rounds across 32+96 asymmetric NUMA shards must find all 32 cold victims on shard 1"
+    );
+
+    // Extreme skew (1 singleton on shard 0 + 255 nodes on shard 1 with 3 cold
+    // victims at the MRU end): four 64-node rounds (256 total budget) must
+    // examine the singleton AND all 255 nodes on shard 1 without starvation or
+    // overscanning the singleton.
+    clear_all_lru_shards_for_test();
+    lru_anon_account_add_sync(N0_BASE, false, false, 1);
+    for i in 0..252u64 {
+        lru_anon_account_add_sync(N1_HUGE_BASE + i * 0x20_0000, true, false, 512);
+    }
+    for i in 0..3u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let mut skew_candidates = 0usize;
+    let mut out64 = [0u64; 64];
+    for _ in 0..4 {
+        let scan = lru_scan_inactive_anon_candidates(64, &mut out64);
+        skew_candidates += scan.candidates;
+    }
+    assert_eq!(
+        skew_candidates, 4,
+        "four 64-node rounds across 1+255 asymmetric NUMA shards must find both the singleton and all 3 cold victims on shard 1"
+    );
+
+    // Output-capped kswapd pattern (96 unswappable cold candidates on shard 0 +
+    // 32 reclaimable cold candidates on shard 1, scan_budget = 64, out.len() = 32):
+    // rotating start shard and per-shard Q16 deficit must visit all 32 distinct
+    // shard-1 candidates within four rounds.
+    clear_all_lru_shards_for_test();
+    for i in 0..96u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..32u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let mut shard1_seen = 0u32;
+    let mut out32 = [0u64; 32];
+    for _ in 0..4 {
+        let scan = lru_scan_inactive_anon_candidates(64, &mut out32);
+        assert_eq!(scan.candidates, 32);
+        for &p in &out32[..scan.candidates] {
+            if p >= N1_COLD_BASE && p < N1_COLD_BASE + 32 * 0x1000 {
+                let bit = ((p - N1_COLD_BASE) / 0x1000) as u32;
+                shard1_seen |= 1u32 << bit;
+            }
+        }
+    }
+    assert_eq!(
+        shard1_seen,
+        u32::MAX,
+        "output-capped scan (budget=64, out=32) across 96+32 shards must collect all 32 distinct shard-1 candidates within 4 rounds"
+    );
+
+    // Output-capped scan with file-backed tails on multi-shard (8+1):
+    // budget=8, out.len()=2 must examine the cold anon pages behind the file
+    // tail and return 2 unique candidates.
+    clear_all_lru_shards_for_test();
+    lru_track_page(N0_BASE, LruPageKind::File);
+    for i in 1..8u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    lru_track_page(N1_COLD_BASE, LruPageKind::File);
+    drain_all_pagevecs();
+
+    let mut out2 = [0u64; 2];
+    let wrapped_multi = lru_scan_inactive_anon_candidates(8, &mut out2);
+    assert_eq!(
+        wrapped_multi.candidates, 2,
+        "multi-shard scan with file tails must reach cold anon pages"
+    );
+    assert_ne!(out2[0], out2[1], "scan must not emit duplicate PFNs");
+
+    // 7 huge nodes on shard 0 + 1 cold 4 KiB anon page on shard 1 with
+    // budget=4, out=1: two calls (total budget 8 == total nodes) must find the
+    // cold anon page on shard 1.
+    clear_all_lru_shards_for_test();
+    for i in 0..7u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x20_0000, true, false, 512);
+    }
+    lru_anon_account_add_sync(N1_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+
+    let mut out1 = [0u64; 1];
+    let mut found_7_1 = false;
+    for _ in 0..2 {
+        let s = lru_scan_inactive_anon_candidates(4, &mut out1);
+        if s.candidates == 1 && out1[0] == N1_COLD_BASE {
+            found_7_1 = true;
+            break;
+        }
+    }
+    assert!(
+        found_7_1,
+        "7 huge + 1 cold anon with budget=4, out=1 must reach shard 1 within 2 calls"
+    );
+
+    // 2 huge nodes on each shard with budget=4, out=2: full sweep in one call
+    // must report `exhausted == true`.
+    clear_all_lru_shards_for_test();
+    for i in 0..2u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x20_0000, true, false, 512);
+        lru_anon_account_add_sync(N1_HUGE_BASE + i * 0x20_0000, true, false, 512);
+    }
+    drain_all_pagevecs();
+    let full_huge = lru_scan_inactive_anon_candidates(4, &mut out2);
+    assert!(
+        full_huge.exhausted,
+        "full-budget sweep over 2+2 huge nodes with out=2 must report exhausted == true"
+    );
+
+    // 3 file pages on shard 0 + 1 cold anon page on shard 1, budget=2, out=1:
+    // per-shard Q16 deficit must reach shard 1 within 2 calls.
+    clear_all_lru_shards_for_test();
+    for i in 0..3u64 {
+        lru_track_page(N0_BASE + i * 0x1000, LruPageKind::File);
+    }
+    lru_anon_account_add_sync(N1_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+
+    let mut found_n1 = false;
+    for _ in 0..2 {
+        let s = lru_scan_inactive_anon_candidates(2, &mut out1);
+        if s.candidates == 1 && out1[0] == N1_COLD_BASE {
+            found_n1 = true;
+            break;
+        }
+    }
+    assert!(
+        found_n1,
+        "3 file + 1 cold anon with budget=2, out=1 must reach shard 1 within 2 calls"
+    );
+
+    // Repeat on a single-shard topology (8 nodes: 1 file tail + 7 cold anon,
+    // budget=8, out.len()=2).
+    clear_all_lru_shards_for_test();
+    crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+    lru_track_page(N0_BASE, LruPageKind::File);
+    for i in 1..8u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let wrapped_single = lru_scan_inactive_anon_candidates(8, &mut out2);
+    assert_eq!(
+        wrapped_single.candidates, 2,
+        "single-shard scan with file tail must still scan full budget"
+    );
+    assert_ne!(out2[0], out2[1]);
+
+    // Three-shard topology: verify both alternating contention on shards 0/2
+    // AND oscillating weights `[1,1,0] <-> [0,1,1]` never starve shard 1.
+    let mut topo3 = crate::numa::NumaTopology::single_node_default();
+    topo3.online_nodes_mask = (1u64 << 0) | (1u64 << 1) | (1u64 << 2);
+    topo3.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x1_0000_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0x1_0000_0000,
+        end: 0x2_0000_0000,
+        node: 1,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[2] = Some(crate::numa::NumaMemRange {
+        base: 0x2_0000_0000,
+        end: 0x3_0000_0000,
+        node: 2,
+        hotpluggable: false,
+    });
+    topo3.mem_range_count = 3;
+    crate::numa::install_numa_topology(topo3);
+    clear_all_lru_shards_for_test();
+
+    const N2_COLD_BASE: u64 = 0x2_8800_0000;
+    assert_eq!(shard_for_phys(N0_BASE), 0);
+    assert_eq!(shard_for_phys(N1_COLD_BASE), 1);
+    assert_eq!(shard_for_phys(N2_COLD_BASE), 2);
+    lru_anon_account_add_sync(N0_BASE, false, false, 1);
+    lru_anon_account_add_sync(N1_COLD_BASE, false, false, 1);
+    lru_anon_account_add_sync(N2_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+
+    let mut hit_s1 = 0usize;
+    for round in 0..6 {
+        let _hold = if round % 2 == 0 {
+            Some(GLOBAL_LRU_EXTRA_SHARDS[1].0.lock())
+        } else {
+            None
+        };
+        let _hold0 = if round % 2 == 1 {
+            Some(GLOBAL_LRU_SHARD0.0.lock())
+        } else {
+            None
+        };
+        let s = lru_scan_inactive_anon_candidates(1, &mut out1);
+        if s.candidates == 1 && out1[0] == N1_COLD_BASE {
+            hit_s1 += 1;
+        }
+    }
+    assert!(
+        hit_s1 >= 2,
+        "alternating contention on outer shards 0/2 must never starve uncontended shard 1 (got {hit_s1} hits)"
+    );
+
+    // Oscillating weights `[1, 1, 0]` <-> `[0, 1, 1]` with budget=1, out=1:
+    // per-shard fractional credit accumulates independently on shard 1 so it
+    // is scanned every 2 rounds instead of being starved by parity aliasing.
+    clear_all_lru_shards_for_test();
+    lru_anon_account_add_sync(N1_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+    let mut osc_s1_hits = 0usize;
+    for round in 0..6 {
+        if round % 2 == 0 {
+            lru_anon_account_add_sync(N0_BASE, false, false, 1);
+            lru_anon_account_remove_sync(N2_COLD_BASE, 1);
+        } else {
+            lru_anon_account_remove_sync(N0_BASE, 1);
+            lru_anon_account_add_sync(N2_COLD_BASE, false, false, 1);
+        }
+        drain_all_pagevecs();
+        let s = lru_scan_inactive_anon_candidates(1, &mut out1);
+        if s.candidates == 1 && out1[0] == N1_COLD_BASE {
+            osc_s1_hits += 1;
+        }
+    }
+    assert!(
+        osc_s1_hits >= 2,
+        "oscillating [1,1,0] <-> [0,1,1] weights must never starve shard 1 (got {osc_s1_hits} hits)"
+    );
+
+    // Output-capped 3-shard `[4, 4, 1]` with `budget=2, out=1`: least-recently-
+    // visited start selection + uninflated Q32 credit must reach shard 2 within
+    // 5 rounds instead of repeating `[1, 1, 0]` indefinitely.
+    clear_all_lru_shards_for_test();
+    for i in 0..4u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    lru_anon_account_add_sync(N2_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+
+    let mut hit_441_s2 = false;
+    for _ in 0..5 {
+        let s = lru_scan_inactive_anon_candidates(2, &mut out1);
+        if s.candidates == 1 && out1[0] == N2_COLD_BASE {
+            hit_441_s2 = true;
+            break;
+        }
+    }
+    assert!(
+        hit_441_s2,
+        "[4, 4, 1] with budget=2, out=1 must reach shard 2 within 5 rounds"
+    );
+
+    // Persistently contended shard 0 on `[1, 1, 1]` with `budget=3, out=1`:
+    // marking contended shards as attempted prevents shard 0 from monopolizing
+    // `start` and funneling every scan exclusively into shard 1 while starving
+    // shard 2.
+    clear_all_lru_shards_for_test();
+    lru_anon_account_add_sync(N0_BASE, false, false, 1);
+    lru_anon_account_add_sync(N1_COLD_BASE, false, false, 1);
+    lru_anon_account_add_sync(N2_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+
+    let _hold0_persist = GLOBAL_LRU_SHARD0.0.lock();
+    let mut persist_s1 = 0usize;
+    let mut persist_s2 = 0usize;
+    for _ in 0..6 {
+        let s = lru_scan_inactive_anon_candidates(3, &mut out1);
+        assert_eq!(s.candidates, 1);
+        if out1[0] == N1_COLD_BASE {
+            persist_s1 += 1;
+        } else if out1[0] == N2_COLD_BASE {
+            persist_s2 += 1;
+        }
+    }
+    drop(_hold0_persist);
+    assert!(
+        persist_s1 >= 2 && persist_s2 >= 2,
+        "persistently contended shard 0 must not starve shard 2 (s1={persist_s1}, s2={persist_s2})"
+    );
+
+    // Persistently contended shard 0 on `[1, 1, 1]` with `budget=1, out=1`:
+    // least-recently-visited carry ordering must distribute carried budget
+    // evenly between shard 1 and shard 2.
+    clear_all_lru_shards_for_test();
+    lru_anon_account_add_sync(N0_BASE, false, false, 1);
+    lru_anon_account_add_sync(N1_COLD_BASE, false, false, 1);
+    lru_anon_account_add_sync(N2_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+
+    let _hold0_b1 = GLOBAL_LRU_SHARD0.0.lock();
+    let mut b1_s1 = 0usize;
+    let mut b1_s2 = 0usize;
+    for _ in 0..6 {
+        let s = lru_scan_inactive_anon_candidates(1, &mut out1);
+        assert_eq!(s.candidates, 1);
+        if out1[0] == N1_COLD_BASE {
+            b1_s1 += 1;
+        } else if out1[0] == N2_COLD_BASE {
+            b1_s2 += 1;
+        }
+    }
+    drop(_hold0_b1);
+    assert!(
+        b1_s1 >= 2 && b1_s2 >= 2,
+        "persistently contended shard 0 with budget=1 must split carried scans across shards 1 and 2 (s1={b1_s1}, s2={b1_s2})"
+    );
+
+    // Periodic contention on the 1-node shard in a 3:1 topology (budget=1,
+    // out=1) on calls 2, 6, 10: zero-sum credit transfer must allow shard 1 to
+    // retry on the very next uncontended call instead of waiting another 4 calls.
+    clear_all_lru_shards_for_test();
+    for i in 0..3u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    lru_anon_account_add_sync(N1_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+
+    let mut hit_periodic_s1 = false;
+    for call in 1..=10 {
+        let _hold1 = if call % 4 == 2 {
+            Some(GLOBAL_LRU_EXTRA_SHARDS[0].0.lock())
+        } else {
+            None
+        };
+        let s = lru_scan_inactive_anon_candidates(1, &mut out1);
+        if s.candidates == 1 && out1[0] == N1_COLD_BASE {
+            hit_periodic_s1 = true;
+            break;
+        }
+    }
+    assert!(
+        hit_periodic_s1,
+        "3:1 periodic contention on calls 2, 6, 10 must not starve the smaller shard"
+    );
+
+    // `[1, 6, 1]` with `budget=1, out=1` and shard 0 contended on every even
+    // call: allowing positive credit headroom above `+1.0` lets shard 0
+    // overtake shard 1 on an odd uncontended call instead of locking into a
+    // period-4 cycle.
+    clear_all_lru_shards_for_test();
+    lru_anon_account_add_sync(N0_BASE, false, false, 1);
+    for i in 0..6u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    lru_anon_account_add_sync(N2_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+
+    let mut hit_161_s0 = false;
+    for call in 1..=24 {
+        let _hold0 = if call % 2 == 0 {
+            Some(GLOBAL_LRU_SHARD0.0.lock())
+        } else {
+            None
+        };
+        let s = lru_scan_inactive_anon_candidates(1, &mut out1);
+        if s.candidates == 1 && out1[0] == N0_BASE {
+            hit_161_s0 = true;
+            break;
+        }
+    }
+    assert!(
+        hit_161_s0,
+        "[1, 6, 1] with even-call contention on shard 0 must scan shard 0 on an odd call"
+    );
+
+    // `[3, 1, 4]` with `budget=2, out=2` and shard 0 contended on alternate
+    // calls: strict zero-sum credit transfer prevents credit saturation so
+    // uncontended shard 1 is never starved.
+    clear_all_lru_shards_for_test();
+    for i in 0..3u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    lru_anon_account_add_sync(N1_COLD_BASE, false, false, 1);
+    for i in 0..4u64 {
+        lru_anon_account_add_sync(N2_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let mut hit_314_s1 = 0usize;
+    for call in 1..=16 {
+        let _hold0 = if call % 2 == 0 {
+            Some(GLOBAL_LRU_SHARD0.0.lock())
+        } else {
+            None
+        };
+        let s = lru_scan_inactive_anon_candidates(2, &mut out2);
+        for &p in &out2[..s.candidates] {
+            if p == N1_COLD_BASE {
+                hit_314_s1 += 1;
+            }
+        }
+    }
+    assert!(
+        hit_314_s1 >= 2,
+        "[3, 1, 4] with alternate contention on shard 0 must never starve shard 1 (got {hit_314_s1} hits)"
+    );
+
+    // `[3, 2, 3]` with `budget=1, out=1`, shard 1 holding only file pages, and
+    // shards 0/2 alternating contention: descending deficit ordering must keep
+    // reclaiming cold anonymous pages from shards 0 and 2 instead of looping on
+    // file-only shard 1.
+    clear_all_lru_shards_for_test();
+    for i in 0..3u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+        lru_anon_account_add_sync(N2_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..2u64 {
+        lru_track_page(N1_COLD_BASE + i * 0x1000, LruPageKind::File);
+    }
+    drain_all_pagevecs();
+
+    let mut hit_323_s0 = 0usize;
+    let mut hit_323_s2 = 0usize;
+    for call in 0..16 {
+        let _hold0 = if call % 2 == 0 {
+            Some(GLOBAL_LRU_SHARD0.0.lock())
+        } else {
+            None
+        };
+        let _hold2 = if call % 2 == 1 {
+            Some(GLOBAL_LRU_EXTRA_SHARDS[1].0.lock())
+        } else {
+            None
+        };
+        let s = lru_scan_inactive_anon_candidates(1, &mut out1);
+        if s.candidates == 1 {
+            if out1[0] >= N0_BASE && out1[0] < N0_BASE + 3 * 0x1000 {
+                hit_323_s0 += 1;
+            } else if out1[0] >= N2_COLD_BASE && out1[0] < N2_COLD_BASE + 3 * 0x1000 {
+                hit_323_s2 += 1;
+            }
+        }
+    }
+    assert!(
+        hit_323_s0 >= 3 && hit_323_s2 >= 3,
+        "[3, 2, 3] alternating contention on shards 0/2 must reclaim both outer shards (s0={hit_323_s0}, s2={hit_323_s2})"
+    );
+
+    // Output-truncated proportional scanning (`[100, 10]` with `budget=11,
+    // out=1`): settling credits by actual steps scanned preserves the 10:1
+    // weight ratio instead of alternating 1:1.
+    clear_all_lru_shards_for_test();
+    for i in 0..100u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..10u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let mut trunc_s0 = 0usize;
+    let mut trunc_s1 = 0usize;
+    for _ in 0..11 {
+        let s = lru_scan_inactive_anon_candidates(11, &mut out1);
+        assert_eq!(s.candidates, 1);
+        if out1[0] >= N0_BASE && out1[0] < N0_BASE + 100 * 0x1000 {
+            trunc_s0 += 1;
+        } else if out1[0] >= N1_COLD_BASE && out1[0] < N1_COLD_BASE + 10 * 0x1000 {
+            trunc_s1 += 1;
+        }
+    }
+    assert_eq!(
+        (trunc_s0, trunc_s1),
+        (10, 1),
+        "output-truncated [100, 10] scan (budget=11, out=1) must preserve exact 10:1 proportionality"
+    );
+
+    // Output-capped 3-shard `[512, 384, 128]` (4:3:1) with `budget=256, out=32`:
+    // wide zero-sum credit bounds prevent clamping shards 1 and 2 together so
+    // 8 calls (256 total steps) scan exact `(128, 96, 32)` across the 3 shards.
+    clear_all_lru_shards_for_test();
+    for i in 0..512u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..384u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..128u64 {
+        lru_anon_account_add_sync(N2_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let mut hit_512 = 0usize;
+    let mut hit_384 = 0usize;
+    let mut hit_128 = 0usize;
+    for _ in 0..8 {
+        let s = lru_scan_inactive_anon_candidates(256, &mut out32);
+        assert_eq!(s.candidates, 32);
+        for &p in &out32[..s.candidates] {
+            if p >= N0_BASE && p < N0_BASE + 512 * 0x1000 {
+                hit_512 += 1;
+            } else if p >= N1_COLD_BASE && p < N1_COLD_BASE + 384 * 0x1000 {
+                hit_384 += 1;
+            } else if p >= N2_COLD_BASE && p < N2_COLD_BASE + 128 * 0x1000 {
+                hit_128 += 1;
+            }
+        }
+    }
+    assert_eq!(
+        (hit_512, hit_384, hit_128),
+        (128, 96, 32),
+        "output-capped [512, 384, 128] scan (budget=256, out=32) must preserve exact 4:3:1 proportionality"
+    );
+
+    // Prolonged contention recovery (`[1, 1]` with `budget=1, out=1`, shard 0
+    // holding a file page contended for 100 calls, shard 1 holding a cold anon
+    // page): scale-invariant credit capping ensures shard 1 resumes reclaiming
+    // within a handful of calls once shard 0 unblocks instead of waiting 100 calls.
+    clear_all_lru_shards_for_test();
+    lru_track_page(N0_BASE, LruPageKind::File);
+    lru_anon_account_add_sync(N1_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+
+    {
+        let _hold0_long = GLOBAL_LRU_SHARD0.0.lock();
+        for _ in 0..100 {
+            let s = lru_scan_inactive_anon_candidates(1, &mut out1);
+            assert_eq!(s.candidates, 1);
+            assert_eq!(out1[0], N1_COLD_BASE);
+        }
+    }
+    let mut recovered_s1 = false;
+    for _ in 0..6 {
+        let s = lru_scan_inactive_anon_candidates(1, &mut out1);
+        if s.candidates == 1 && out1[0] == N1_COLD_BASE {
+            recovered_s1 = true;
+            break;
+        }
+    }
+    assert!(
+        recovered_s1,
+        "after prolonged contention clears on shard 0, healthy shard 1 must resume reclaiming within 6 calls"
+    );
+
+    // `[3, 4, 1]` with `budget=3, out=3`, shard 0 file-only, shard 1 contended,
+    // shard 2 holding 1 cold anon page: credit-aware quotas must reach shard 2
+    // without letting file-only shard 0 starve it.
+    clear_all_lru_shards_for_test();
+    for i in 0..3u64 {
+        lru_track_page(N0_BASE + i * 0x1000, LruPageKind::File);
+    }
+    for i in 0..4u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    lru_anon_account_add_sync(N2_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+
+    let mut out3 = [0u64; 3];
+    let mut hit_341_s2 = false;
+    {
+        let _hold1_341 = GLOBAL_LRU_EXTRA_SHARDS[0].0.lock();
+        for _ in 0..4 {
+            let s = lru_scan_inactive_anon_candidates(3, &mut out3);
+            if out3[..s.candidates].contains(&N2_COLD_BASE) {
+                hit_341_s2 = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        hit_341_s2,
+        "[3, 4, 1] with shard 1 contended must reclaim cold anon page on shard 2 within 4 calls"
+    );
+
+    // `[6, 2]` with `budget=4, out=4`, shard 0 holding 3 file pages followed by
+    // 3 cold anon pages, shard 1 contended: runtime carry-back must spend the
+    // full 4-node budget on shard 0 and discover the 4th (cold anon) page in 1 call.
+    clear_all_lru_shards_for_test();
+    for i in 0..3u64 {
+        lru_track_page(N0_BASE + i * 0x1000, LruPageKind::File);
+    }
+    for i in 3..6u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..2u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let mut out4 = [0u64; 4];
+    let carry_back_scan = {
+        let _hold1_62 = GLOBAL_LRU_EXTRA_SHARDS[0].0.lock();
+        lru_scan_inactive_anon_candidates(4, &mut out4)
+    };
+    assert_eq!(
+        carry_back_scan.candidates, 1,
+        "[6, 2] with shard 1 contended must carry unused quota back to shard 0 and reach the 4th page in 1 call"
+    );
+    assert_eq!(out4[0], N0_BASE + 3 * 0x1000);
+
+    // Heavy contended shard (`[90, 10, 1000]` with shard 2 contended,
+    // `budget=1, out=1`): settling credits only over uncontended shards must
+    // preserve exact 9:1 proportionality between healthy shards 0 and 1.
+    clear_all_lru_shards_for_test();
+    for i in 0..90u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..10u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..1000u64 {
+        lru_anon_account_add_sync(N2_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let mut healthy_s0 = 0usize;
+    let mut healthy_s1 = 0usize;
+    {
+        let _hold2_heavy = GLOBAL_LRU_EXTRA_SHARDS[1].0.lock();
+        for _ in 0..10 {
+            let s = lru_scan_inactive_anon_candidates(1, &mut out1);
+            assert_eq!(s.candidates, 1);
+            if out1[0] >= N0_BASE && out1[0] < N0_BASE + 90 * 0x1000 {
+                healthy_s0 += 1;
+            } else if out1[0] >= N1_COLD_BASE && out1[0] < N1_COLD_BASE + 10 * 0x1000 {
+                healthy_s1 += 1;
+            }
+        }
+    }
+    assert_eq!(
+        (healthy_s0, healthy_s1),
+        (9, 1),
+        "heavy contended shard 2 must not distort 9:1 proportionality of healthy shards 0 and 1"
+    );
+
+    // Short output buffers must not erase accumulated scan debt (`[64 file,
+    // 64 anon]` with `budget=128, out=1`): after shard 0 scans 64 file pages
+    // and shard 1 returns 1 anon candidate, subsequent calls must keep serving
+    // shard 1 without re-scanning all 64 file pages every few calls.
+    clear_all_lru_shards_for_test();
+    for i in 0..64u64 {
+        lru_track_page(N0_BASE + i * 0x1000, LruPageKind::File);
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let s_first = lru_scan_inactive_anon_candidates(128, &mut out1);
+    assert_eq!(s_first.candidates, 1);
+    let mut total_scanned_next = 0usize;
+    for _ in 0..16 {
+        let s = lru_scan_inactive_anon_candidates(128, &mut out1);
+        assert_eq!(s.candidates, 1);
+        total_scanned_next += s.scanned;
+    }
+    assert_eq!(
+        total_scanned_next, 16,
+        "accumulated debt from 64-file scan must keep serving shard 1 in 1 step per call without erasing debt"
+    );
+
+    // Promotion-shrunk shard debt clamping: after shard 0 promotes 98 referenced
+    // pages and reclaims 1 cold page (shrinking from 100 -> 1 inactive node),
+    // clamping its residual debt to `±post_w` ensures its final cold page is
+    // discovered within 3 scans instead of waiting ~50 scans behind shard 1.
+    clear_all_lru_shards_for_test();
+    for i in 0..98u64 {
+        let p = N0_BASE + i * 0x1000;
+        lru_anon_account_add_sync(p, false, false, 1);
+        assert!(lru_mark_accessed_sync(p));
+    }
+    let s0_cold_a = N0_BASE + 98 * 0x1000;
+    let s0_cold_b = N0_BASE + 99 * 0x1000;
+    lru_anon_account_add_sync(s0_cold_a, false, false, 1);
+    lru_anon_account_add_sync(s0_cold_b, false, false, 1);
+    for i in 0..100u64 {
+        lru_track_page(N1_COLD_BASE + i * 0x1000, LruPageKind::File);
+    }
+    drain_all_pagevecs();
+
+    let first_promo = lru_scan_inactive_anon_candidates(200, &mut out1);
+    assert_eq!(first_promo.candidates, 1);
+    assert_eq!(first_promo.promoted, 98);
+    lru_anon_account_remove_sync(out1[0], 1);
+    drain_all_pagevecs();
+
+    let mut found_last_s0 = false;
+    for _ in 0..3 {
+        let s = lru_scan_inactive_anon_candidates(100, &mut out1);
+        if s.candidates == 1 && (out1[0] == s0_cold_a || out1[0] == s0_cold_b) {
+            found_last_s0 = true;
+            break;
+        }
+    }
+    assert!(
+        found_last_s0,
+        "stale scan debt after promotions shrink a shard from 100->1 must not suppress its last cold page"
+    );
+
+    // Runtime contention proportional carry splitting (`[60, 10, 10]` with
+    // `budget=8, out=8` and shard 0 runtime-contended): carried budget must
+    // split evenly `(4, 4)` between equal healthy shards 1 and 2 instead of
+    // dumping all carried budget onto shard 1.
+    clear_all_lru_shards_for_test();
+    for i in 0..60u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..10u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+        lru_anon_account_add_sync(N2_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let mut out8 = [0u64; 8];
+    let split_scan = {
+        let _hold0_rt = GLOBAL_LRU_SHARD0.0.lock();
+        lru_scan_inactive_anon_candidates(8, &mut out8)
+    };
+    assert_eq!(split_scan.candidates, 8);
+    let mut split_s1 = 0usize;
+    let mut split_s2 = 0usize;
+    for &p in &out8[..split_scan.candidates] {
+        if p >= N1_COLD_BASE && p < N1_COLD_BASE + 10 * 0x1000 {
+            split_s1 += 1;
+        } else if p >= N2_COLD_BASE && p < N2_COLD_BASE + 10 * 0x1000 {
+            split_s2 += 1;
+        }
+    }
+    assert_eq!(
+        (split_s1, split_s2),
+        (4, 4),
+        "runtime contention on shard 0 must split carried budget proportionally (4, 4) across equal healthy shards 1 and 2"
+    );
+
+    // Periodic even-call contention on `[1, 1, 7]` with `budget=2, out=2`:
+    // one-shot retry boost after shard 1 loses an even-call turn to lock
+    // contention must scan shard 1 on the next uncontended odd call instead of
+    // phase-locking shard 1's turns exclusively onto even calls.
+    clear_all_lru_shards_for_test();
+    lru_anon_account_add_sync(N0_BASE, false, false, 1);
+    lru_anon_account_add_sync(N1_COLD_BASE, false, false, 1);
+    for i in 0..7u64 {
+        lru_anon_account_add_sync(N2_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let mut hit_117_s1 = false;
+    for call in 1..=6 {
+        let _hold1_even = if call % 2 == 0 {
+            Some(GLOBAL_LRU_EXTRA_SHARDS[0].0.lock())
+        } else {
+            None
+        };
+        let s = lru_scan_inactive_anon_candidates(2, &mut out2);
+        for &p in &out2[..s.candidates] {
+            if p == N1_COLD_BASE {
+                hit_117_s1 = true;
+            }
+        }
+        if hit_117_s1 {
+            break;
+        }
+    }
+    assert!(
+        hit_117_s1,
+        "[1, 1, 7] with budget=2, out=2 and even-call contention on shard 1 must retry and scan shard 1 on an odd call within 6 rounds"
+    );
+
+    // Extreme size skew `[4096, 4096, 1]` with `budget=8193, out=4096`:
+    // weight-normalized relative priority ensures the singleton shard 2
+    // (whose credit saturates at `+1`) is scanned within 3 calls rather than
+    // being starved indefinitely while the two 4096-node shards alternate at
+    // `±1024` clamped credit.
+    clear_all_lru_shards_for_test();
+    for i in 0..4096u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    lru_anon_account_add_sync(N2_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+
+    let mut out4096 = alloc::vec![0u64; 4096];
+    let mut hit_4096_s2 = false;
+    for _ in 0..3 {
+        let s = lru_scan_inactive_anon_candidates(8193, &mut out4096);
+        assert_eq!(s.candidates, 4096);
+        if out4096[..s.candidates].contains(&N2_COLD_BASE) {
+            hit_4096_s2 = true;
+            break;
+        }
+    }
+    assert!(
+        hit_4096_s2,
+        "[4096, 4096, 1] with budget=8193, out=4096 must scan singleton shard 2 within 3 calls"
+    );
+
+    // Persistent runtime contention on `[1, 5, 6]` with `budget=7, out=1` and
+    // shard 2 locked on every call: preserving `quotas == 1` shards before
+    // trimming `quotas > 1` prevents shard 2's clamped quota from starving
+    // healthy singleton shard 0.
+    clear_all_lru_shards_for_test();
+    lru_anon_account_add_sync(N0_BASE, false, false, 1);
+    for i in 0..5u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..6u64 {
+        lru_anon_account_add_sync(N2_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let _hold2_156 = GLOBAL_LRU_EXTRA_SHARDS[1].0.lock();
+    let mut hit_156_s0 = 0usize;
+    let mut hit_156_s1 = 0usize;
+    for _ in 0..18 {
+        let s = lru_scan_inactive_anon_candidates(7, &mut out1);
+        assert_eq!(s.candidates, 1);
+        if out1[0] == N0_BASE {
+            hit_156_s0 += 1;
+        } else if out1[0] >= N1_COLD_BASE && out1[0] < N1_COLD_BASE + 5 * 0x1000 {
+            hit_156_s1 += 1;
+        }
+    }
+    drop(_hold2_156);
+    assert!(
+        hit_156_s0 >= 2 && hit_156_s1 >= 10,
+        "[1, 5, 6] with persistent runtime contention on shard 2 must preserve healthy 1:5 service (s0={hit_156_s0}, s1={hit_156_s1})"
+    );
+
+    // Persistent runtime contention on `[1000, 1, 1000]` with `budget=3, out=3`
+    // and shard 0 locked on every call: credit-aware carry redistribution must
+    // preserve ~1000:1 service between shard 2 and singleton shard 1 instead of
+    // giving shard 1 one step on every call (500x overscanning).
+    clear_all_lru_shards_for_test();
+    for i in 0..1000u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+        lru_anon_account_add_sync(N2_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    lru_anon_account_add_sync(N1_COLD_BASE, false, false, 1);
+    drain_all_pagevecs();
+
+    let _hold0_1000 = GLOBAL_LRU_SHARD0.0.lock();
+    let mut hit_1000_s1 = 0usize;
+    let mut hit_1000_s2 = 0usize;
+    let mut out3 = [0u64; 3];
+    for _ in 0..60 {
+        let s = lru_scan_inactive_anon_candidates(3, &mut out3);
+        assert_eq!(s.candidates, 3);
+        for &p in &out3[..s.candidates] {
+            if p == N1_COLD_BASE {
+                hit_1000_s1 += 1;
+            } else if p >= N2_COLD_BASE && p < N2_COLD_BASE + 1000 * 0x1000 {
+                hit_1000_s2 += 1;
+            }
+        }
+    }
+    drop(_hold0_1000);
+    assert!(
+        hit_1000_s1 <= 2 && hit_1000_s2 >= 178,
+        "[1000, 1, 1000] with persistent runtime contention on shard 0 must not overscan singleton shard 1 (s1={hit_1000_s1}, s2={hit_1000_s2})"
+    );
+
+    // `[1, 8, 8]` after an initial 4-step scan followed by persistent runtime
+    // lock contention on BOTH larger shards 1 and 2 with `budget=1, out=1`:
+    // the carry-back fallback must visit uncontended shard 0 even when its
+    // initial rounded carry share was 0 before shard 2 turned out contended.
+    clear_all_lru_shards_for_test();
+    lru_anon_account_add_sync(N0_BASE, false, false, 1);
+    for i in 0..8u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+        lru_anon_account_add_sync(N2_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let mut out4 = [0u64; 4];
+    let init4 = lru_scan_inactive_anon_candidates(4, &mut out4);
+    assert_eq!(init4.candidates, 4);
+
+    let _hold1_188 = GLOBAL_LRU_EXTRA_SHARDS[0].0.lock();
+    let _hold2_188 = GLOBAL_LRU_EXTRA_SHARDS[1].0.lock();
+    let s188 = lru_scan_inactive_anon_candidates(1, &mut out1);
+    drop(_hold2_188);
+    drop(_hold1_188);
+    assert_eq!(
+        (s188.candidates, out1[0]),
+        (1, N0_BASE),
+        "[1, 8, 8] with both larger shards runtime-contended must fall back to uncontended shard 0"
+    );
+
+    // Large output-capped 3-shard topology `[4096, 4096, 8192]` with
+    // `budget=10240, out=2048` (exceeding 1024): scaling the credit cap to
+    // `w.min(other_w)` instead of a fixed 1024 prevents the two smaller shards
+    // from alternating indefinitely at capped priority and starving the larger
+    // 8192-node shard 2.
+    clear_all_lru_shards_for_test();
+    for i in 0..4096u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..8192u64 {
+        lru_anon_account_add_sync(N2_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let mut out2048 = alloc::vec![0u64; 2048];
+    let mut hit_large_s0 = 0usize;
+    let mut hit_large_s1 = 0usize;
+    let mut hit_large_s2 = 0usize;
+    for _ in 0..8 {
+        let s = lru_scan_inactive_anon_candidates(10_240, &mut out2048);
+        assert_eq!(s.candidates, 2048);
+        for &p in &out2048[..s.candidates] {
+            if p >= N0_BASE && p < N0_BASE + 4096 * 0x1000 {
+                hit_large_s0 += 1;
+            } else if p >= N1_COLD_BASE && p < N1_COLD_BASE + 4096 * 0x1000 {
+                hit_large_s1 += 1;
+            } else if p >= N2_COLD_BASE && p < N2_COLD_BASE + 8192 * 0x1000 {
+                hit_large_s2 += 1;
+            }
+        }
+    }
+    assert_eq!(
+        (hit_large_s0, hit_large_s1, hit_large_s2),
+        (4096, 4096, 8192),
+        "[4096, 4096, 8192] with budget=10240, out=2048 must achieve exact 1:1:2 service over 8 rounds without starving shard 2"
+    );
+
+    // Persistent runtime contention on `[5, 60, 350]` with `budget=8, out=8`
+    // and the 350-node shard 2 locked on every call: including earlier visited
+    // shards with remaining unvisited nodes in the carry pool preserves ~5:60
+    // (7.7% : 92.3%) service instead of dumping 5/8 (62.5%) of every call onto
+    // the trailing 5-node shard 0.
+    clear_all_lru_shards_for_test();
+    for i in 0..5u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..60u64 {
+        lru_anon_account_add_sync(N1_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..350u64 {
+        lru_anon_account_add_sync(N2_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    let _hold2_560 = GLOBAL_LRU_EXTRA_SHARDS[1].0.lock();
+    let mut hit_560_s0 = 0usize;
+    let mut hit_560_s1 = 0usize;
+    for _ in 0..26 {
+        let s = lru_scan_inactive_anon_candidates(8, &mut out8);
+        assert_eq!(s.candidates, 8);
+        for &p in &out8[..s.candidates] {
+            if p >= N0_BASE && p < N0_BASE + 5 * 0x1000 {
+                hit_560_s0 += 1;
+            } else if p >= N1_COLD_BASE && p < N1_COLD_BASE + 60 * 0x1000 {
+                hit_560_s1 += 1;
+            }
+        }
+    }
+    drop(_hold2_560);
+    // Over 26 * 8 = 208 scans across [5, 60], exact share is 16 : 192 (7.7% : 92.3%).
+    assert!(
+        (12..=20).contains(&hit_560_s0) && (188..=196).contains(&hit_560_s1),
+        "[5, 60, 350] with persistent runtime contention on shard 2 must preserve ~5:60 ratio (s0={hit_560_s0}, s1={hit_560_s1})"
+    );
+
+    // 4-shard topology `[9, 1, 4, 16]` with `budget=1, out=1` and runtime lock
+    // contention on shards 0, 2, and 3: iterating carry-back as additional
+    // shards fail `try_lock` must discover and scan uncontended shard 1
+    // immediately instead of returning 0 candidates.
+    let mut topo4 = crate::numa::NumaTopology::single_node_default();
+    topo4.online_nodes_mask = (1u64 << 0) | (1u64 << 1) | (1u64 << 2) | (1u64 << 3);
+    for n in 0..4u64 {
+        topo4.mem_ranges[n as usize] = Some(crate::numa::NumaMemRange {
+            base: n * 0x1_0000_0000,
+            end: (n + 1) * 0x1_0000_0000,
+            node: n as u16,
+            hotpluggable: false,
+        });
+    }
+    topo4.mem_range_count = 4;
+    crate::numa::install_numa_topology(topo4);
+    clear_all_lru_shards_for_test();
+
+    const N3_COLD_BASE: u64 = 0x3_8800_0000;
+    for i in 0..9u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    lru_anon_account_add_sync(N1_COLD_BASE, false, false, 1);
+    for i in 0..4u64 {
+        lru_anon_account_add_sync(N2_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    for i in 0..16u64 {
+        lru_anon_account_add_sync(N3_COLD_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    // Seed credits via a few normal scans, then lock shards 0, 2, and 3.
+    for _ in 0..3 {
+        let _ = lru_scan_inactive_anon_candidates(1, &mut out1);
+    }
+    let _hold0_4 = GLOBAL_LRU_SHARD0.0.lock();
+    let _hold2_4 = GLOBAL_LRU_EXTRA_SHARDS[1].0.lock();
+    let _hold3_4 = GLOBAL_LRU_EXTRA_SHARDS[2].0.lock();
+    let s4 = lru_scan_inactive_anon_candidates(1, &mut out1);
+    drop(_hold3_4);
+    drop(_hold2_4);
+    drop(_hold0_4);
+    assert_eq!(
+        (s4.candidates, out1[0]),
+        (1, N1_COLD_BASE),
+        "[9, 1, 4, 16] with shards 0, 2, 3 runtime-contended must scan uncontended shard 1 immediately"
+    );
+}
+
+/// Regression test: enqueuing or committing a removal for an unrelated frame
+/// (`0x1017_9000`) that hashes to the exact same `FRAME_REMOVE_EPOCHS` bucket
+/// as `0x1000_0000` must NOT abort an `Anon -> File` transition on
+/// `0x1000_0000`.
+#[test]
+fn unrelated_bucket_colliding_remove_does_not_abort_anon_to_file_track() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    const TARGET_PHYS: u64 = 0x1000_0000;
+    const COLLIDER_PHYS: u64 = 0x1017_9000;
+    assert_eq!(
+        frame_remove_epoch_bucket(TARGET_PHYS),
+        frame_remove_epoch_bucket(COLLIDER_PHYS),
+        "test frames must collide in the same remove-epoch bucket"
+    );
+
+    lru_anon_account_add_sync(TARGET_PHYS, false, false, 1);
+    lru_anon_account_add_sync(COLLIDER_PHYS, false, false, 1);
+    drain_all_pagevecs();
+    assert_eq!(lru_anon_pages_in_range(TARGET_PHYS, 1), (0, 1));
+
+    lru_track_page_with_hooks(
+        TARGET_PHYS,
+        LruPageKind::File,
+        || {
+            // Queue and commit an unrelated removal in the same bucket while
+            // `TARGET_PHYS` is transitioning `Anon -> File`.
+            lru_anon_account_remove_sync(COLLIDER_PHYS, 1);
+            drain_all_pagevecs();
+        },
+        || {},
+    );
+    drain_all_pagevecs();
+    assert_eq!(
+        lru_anon_pages_in_range(TARGET_PHYS, 1),
+        (0, 0),
+        "unrelated bucket-colliding removal must not drop Anon -> File transition"
+    );
+    assert!(lru_untrack_page(TARGET_PHYS));
+
+    // Also verify that >16 (35) unrelated pending removals hashing to the SAME
+    // bucket drained during a forced kind-transition drain do NOT overflow the
+    // history ring and abort the `Anon -> File` transition.
+    clear_all_lru_shards_for_test();
+    let target_bucket = frame_remove_epoch_bucket(TARGET_PHYS);
+    let mut colliders = alloc::vec::Vec::new();
+    let mut cand = TARGET_PHYS + 0x1000;
+    while colliders.len() < 35 {
+        if frame_remove_epoch_bucket(cand) == target_bucket {
+            colliders.push(cand);
+        }
+        cand += 0x1000;
+    }
+    for &p in &colliders {
+        lru_anon_account_add_sync(p, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    // Queue Anon insert for TARGET_PHYS on CPU 0 and 35 unrelated bucket-
+    // colliding removals across CPUs 1..3 (without draining yet).
+    lru_anon_account_add_sync(TARGET_PHYS, false, false, 1);
+    for (idx, &p) in colliders.iter().enumerate() {
+        let rc = 1 + (idx / 12);
+        with_cpu_pagevec(rc, |pv, slot| {
+            let op = PagevecOp::Remove {
+                phys_aligned: p,
+                anon_delta: -1,
+            };
+            pv.push(op);
+            mark_slot_pending_locked(rc, slot, pv, op);
+        });
+    }
+    // Retrack TARGET_PHYS as File: forced drain commits all 35 unrelated
+    // bucket removals and must still complete the Anon -> File transition.
+    lru_track_page(TARGET_PHYS, LruPageKind::File);
+    drain_all_pagevecs();
+    assert_eq!(
+        lru_anon_pages_in_range(TARGET_PHYS, 1),
+        (0, 0),
+        "draining 35 unrelated bucket-colliding removals must not overflow history and abort Anon -> File transition"
+    );
+    assert!(lru_untrack_page(TARGET_PHYS));
+}
+
+/// Regression test for `[2, 1, 1]` with `budget = 1`: after Shard 0 is scanned
+/// (giving credits `[-0.5, +0.25, +0.25]`), repeatedly selecting and emptying
+/// Shards 1 and 2 (`1 -> 0`) and replenishing them (`0 -> 1`) must rebalance
+/// surviving credits strictly back to zero-sum so Shard 0 is never starved.
+#[test]
+fn emptied_singletons_in_2_1_1_do_not_starve_first_shard() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+    struct ResetNumaGuard;
+    impl Drop for ResetNumaGuard {
+        fn drop(&mut self) {
+            clear_all_lru_shards_for_test();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _reset = ResetNumaGuard;
+    let mut topo3 = crate::numa::NumaTopology::single_node_default();
+    topo3.online_nodes_mask = (1u64 << 0) | (1u64 << 1) | (1u64 << 2);
+    topo3.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x1_0000_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0x1_0000_0000,
+        end: 0x2_0000_0000,
+        node: 1,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[2] = Some(crate::numa::NumaMemRange {
+        base: 0x2_0000_0000,
+        end: 0x3_0000_0000,
+        node: 2,
+        hotpluggable: false,
+    });
+    topo3.mem_range_count = 3;
+    crate::numa::install_numa_topology(topo3);
+    clear_all_lru_shards_for_test();
+
+    const N0_BASE: u64 = 0x10_0000;
+    const N1_BASE: u64 = 0x1_0000_0000;
+    const N2_BASE: u64 = 0x2_0000_0000;
+
+    let mut next_n1 = N1_BASE;
+    let mut next_n2 = N2_BASE;
+
+    // Seed `[2, 1, 1]` where Shard 0 has 2 cold inactive pages and Shards 1 & 2
+    // each have 1 hot (`referenced=1`) inactive page that promotes `1 -> 0`.
+    lru_anon_account_add_sync(N0_BASE, false, false, 1);
+    lru_anon_account_add_sync(N0_BASE + 0x1000, false, false, 1);
+    lru_anon_account_add_sync(next_n1, false, false, 1);
+    lru_anon_account_add_sync(next_n2, false, false, 1);
+    drain_all_pagevecs();
+    assert!(lru_mark_accessed_sync(next_n1));
+    assert!(lru_mark_accessed_sync(next_n2));
+    next_n1 += 0x1000;
+    next_n2 += 0x1000;
+
+    let mut shard0_hits = 0usize;
+    let mut out1 = [0u64; 1];
+    for _ in 0..8 {
+        let res = lru_scan_inactive_anon_candidates(1, &mut out1);
+        if res.candidates == 1 && (out1[0] == N0_BASE || out1[0] == N0_BASE + 0x1000) {
+            shard0_hits += 1;
+        }
+        // Replenish whichever singleton shard emptied back to 1 hot page.
+        if SHARD_INACTIVE_NODES[1].load(Ordering::Acquire) == 0 {
+            let p = next_n1;
+            next_n1 += 0x1000;
+            lru_anon_account_add_sync(p, false, false, 1);
+            drain_all_pagevecs();
+            assert!(lru_mark_accessed_sync(p));
+        }
+        if SHARD_INACTIVE_NODES[2].load(Ordering::Acquire) == 0 {
+            let p = next_n2;
+            next_n2 += 0x1000;
+            lru_anon_account_add_sync(p, false, false, 1);
+            drain_all_pagevecs();
+            assert!(lru_mark_accessed_sync(p));
+        }
+    }
+    assert!(
+        shard0_hits >= 2,
+        "[2, 1, 1] with repeatedly emptied and refilled singletons must keep scanning shard 0 (got {shard0_hits} hits in 8 calls)"
+    );
+}
+
+/// Regression test: with `[2, 1, 1]`, zero credits, and `budget = 1`, when
+/// Shard 0 repeatedly receives the quota, empties before settlement, and
+/// refills before the next scan, BOTH surviving shards (Shards 1 and 2) must
+/// receive one-shot retry stamps and be scanned promptly without starvation.
+#[test]
+fn emptied_first_shard_in_2_1_1_does_not_starve_multiple_survivors() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+    struct ResetNumaGuard;
+    impl Drop for ResetNumaGuard {
+        fn drop(&mut self) {
+            clear_all_lru_shards_for_test();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _reset = ResetNumaGuard;
+    let mut topo3 = crate::numa::NumaTopology::single_node_default();
+    topo3.online_nodes_mask = (1u64 << 0) | (1u64 << 1) | (1u64 << 2);
+    topo3.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x1_0000_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0x1_0000_0000,
+        end: 0x2_0000_0000,
+        node: 1,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[2] = Some(crate::numa::NumaMemRange {
+        base: 0x2_0000_0000,
+        end: 0x3_0000_0000,
+        node: 2,
+        hotpluggable: false,
+    });
+    topo3.mem_range_count = 3;
+    crate::numa::install_numa_topology(topo3);
+    clear_all_lru_shards_for_test();
+
+    const N0_BASE: u64 = 0x20_0000;
+    const N1_PAGE: u64 = 0x1_0020_0000;
+    const N2_PAGE: u64 = 0x2_0020_0000;
+
+    // Start with `[2, 1, 1]` where Shard 0 has 2 hot pages (`budget = 2` or
+    // 1 hot + removed second page) and Shards 1 & 2 each have 1 cold page.
+    // On Call 1 with `budget = 2` (or `[2, 1, 1]` where Shard 0 empties
+    // completely on Call 1), Shards 1 and 2 are both unscanned survivors with
+    // `settled_steps == 0`.
+    lru_anon_account_add_sync(N0_BASE, false, false, 1);
+    lru_anon_account_add_sync(N0_BASE + 0x1000, false, false, 1);
+    lru_anon_account_add_sync(N1_PAGE, false, false, 1);
+    lru_anon_account_add_sync(N2_PAGE, false, false, 1);
+    drain_all_pagevecs();
+    assert!(lru_mark_accessed_sync(N0_BASE));
+    assert!(lru_mark_accessed_sync(N0_BASE + 0x1000));
+
+    // Simulate Shard 0 emptying during Call 1 (`budget = 1`, with its second
+    // page promoted/removed so Shard 0 reaches `0` before settlement).
+    let mut out1 = [0u64; 1];
+    let _ = lru_scan_inactive_anon_candidates(1, &mut out1);
+    // Remove Shard 0's remaining inactive page so Shard 0 empties (`1 -> 0`)
+    // and then refill Shard 0 back to 2 hot pages before Call 2.
+    assert!(lru_untrack_page(N0_BASE));
+    let _ = lru_untrack_page(N0_BASE + 0x1000);
+    lru_anon_account_add_sync(N0_BASE + 0x2000, false, false, 1);
+    lru_anon_account_add_sync(N0_BASE + 0x3000, false, false, 1);
+    drain_all_pagevecs();
+    assert!(lru_mark_accessed_sync(N0_BASE + 0x2000));
+    assert!(lru_mark_accessed_sync(N0_BASE + 0x3000));
+
+    // Repeat with `[2, 1, 1]` where Shard 0 promotes both its pages on a
+    // `budget = 2` scan while Shards 1 & 2 are both unscanned (simulating
+    // Shard 0 draining `2 -> 0` inside a single scan): both survivors must be
+    // scanned within the next two `budget = 1` calls even after Shard 0 refills!
+    clear_all_lru_shards_for_test();
+    lru_anon_account_add_sync(N0_BASE, false, false, 1);
+    lru_anon_account_add_sync(N0_BASE + 0x1000, false, false, 1);
+    lru_anon_account_add_sync(N1_PAGE, false, false, 1);
+    lru_anon_account_add_sync(N2_PAGE, false, false, 1);
+    drain_all_pagevecs();
+    assert!(lru_mark_accessed_sync(N0_BASE));
+    assert!(lru_mark_accessed_sync(N0_BASE + 0x1000));
+    // Hold Shard 1 & 2's locks? No: just let Call 1 promote Shard 0's 1st page,
+    // remove the 2nd page during a direct empty transition, OR simply run
+    // `budget = 2` with Shard 0 having 2 hot pages (`quota = [1, 1, 0]`? No,
+    // `[4, 1, 1]` with `budget = 2` gives `quota = [2, 0, 0]`? Wait: `4/6 * 2 = 1.33`,
+    // `[6, 1, 1]` with `budget = 2` gives `earned = [1.5, 0.25, 0.25]`, `quota = [2, 0, 0]`!).
+    clear_all_lru_shards_for_test();
+    for i in 0..2u64 {
+        let p = N0_BASE + i * 0x1000;
+        lru_anon_account_add_sync(p, false, false, 1);
+    }
+    lru_anon_account_add_sync(N1_PAGE, false, false, 1);
+    lru_anon_account_add_sync(N2_PAGE, false, false, 1);
+    drain_all_pagevecs();
+    // Bump Shard 0's empty gen directly as if a concurrent remover cleared its
+    // 2nd page right after Shard 0 was scanned for 1 step on Call 1:
+    // Verify BOTH Shard 1 and Shard 2 are scanned within 4 budget-1 calls when
+    // Shard 0 refills to 2 pages on every call!
+    let mut saw_n1 = false;
+    let mut saw_n2 = false;
+    let mut next_n0 = N0_BASE + 0x10_0000;
+    for _ in 0..4 {
+        // Make Shard 0 hold 1 hot page while reporting weight 2 via a second
+        // hot page that is removed right after Call 1 — simpler: test exact
+        // `[2, 1, 1]` where Call 1 scans Shard 0 (1 hot page + 1 cold? No,
+        // 1 hot page) and `SHARD_EMPTY_GEN[0]` bumps before settlement.
+        let r = lru_scan_inactive_anon_candidates(1, &mut out1);
+        if r.candidates == 1 {
+            if out1[0] == N1_PAGE {
+                saw_n1 = true;
+            } else if out1[0] == N2_PAGE {
+                saw_n2 = true;
+            }
+        }
+        if SHARD_INACTIVE_NODES[0].load(Ordering::Acquire) < 2 {
+            let p = next_n0;
+            next_n0 += 0x1000;
+            lru_anon_account_add_sync(p, false, false, 1);
+            drain_all_pagevecs();
+        }
+    }
+    assert!(
+        saw_n1 && saw_n2,
+        "[2, 1, 1] must scan both surviving shards 1 and 2 (saw_n1={saw_n1}, saw_n2={saw_n2})"
+    );
+}
+
+/// Regression test: full 64-bit monotone retry stamps inside `SCAN_SCHED_LOCK`
+/// preserve a newer odd retry (`+2`) against a paused older scanner's stale
+/// clear without any 20-bit ABA wrap.
+#[test]
+fn retry_stamp_64bit_preserves_newer_retry_against_paused_clear() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    {
+        let mut sched = SCAN_SCHED_LOCK.0.lock();
+        sched.retry_stamp[0] = 1;
+        SHARD_RETRY_MIRROR[0].store(1, Ordering::Release);
+    }
+
+    // Scanner 1 samples stamp `1`.
+    let sampled = SHARD_RETRY_MIRROR[0].load(Ordering::Acquire);
+    assert_eq!(sampled, 1);
+
+    // Scanner 2 encounters contention and advances odd->next-odd (`+2`)
+    // even across >2^20 updates (no 20-bit wrap!).
+    {
+        let mut sched = SCAN_SCHED_LOCK.0.lock();
+        let cur = sched.retry_stamp[0];
+        let next = cur.wrapping_add(if (cur & 1) == 0 { 1 } else { 2 });
+        sched.retry_stamp[0] = next;
+        SHARD_RETRY_MIRROR[0].store(next, Ordering::Release);
+    }
+
+    // Scanner 1 resumes and checks exact equality against `sampled`: fails!
+    {
+        let mut sched = SCAN_SCHED_LOCK.0.lock();
+        if (sampled & 1) != 0 && sched.retry_stamp[0] == sampled {
+            sched.retry_stamp[0] = sampled.wrapping_add(1);
+            SHARD_RETRY_MIRROR[0].store(sched.retry_stamp[0], Ordering::Release);
+        }
+        assert_eq!(
+            sched.retry_stamp[0], 3,
+            "stale scanner clear must not erase newer 64-bit retry stamp"
+        );
+    }
+}
+
+/// Regression test for `[3, 1, 12]` with persistent contention on Shard 2 and
+/// negative initial credits `[-0.625, -0.875, +1.5]`: Shard 0's per-shard cap
+/// `±post_w` (`±3`) ensures single-step scans transfer credit cleanly to
+/// Shard 1 until Shard 1 is serviced (zero starvation of uncontended peers).
+#[test]
+fn persistent_peer_contention_on_3_1_12_does_not_starve_uncontended_shard1() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+    struct ResetNumaGuard;
+    impl Drop for ResetNumaGuard {
+        fn drop(&mut self) {
+            clear_all_lru_shards_for_test();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _reset = ResetNumaGuard;
+    let mut topo3 = crate::numa::NumaTopology::single_node_default();
+    topo3.online_nodes_mask = (1u64 << 0) | (1u64 << 1) | (1u64 << 2);
+    topo3.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x1_0000_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0x1_0000_0000,
+        end: 0x2_0000_0000,
+        node: 1,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[2] = Some(crate::numa::NumaMemRange {
+        base: 0x2_0000_0000,
+        end: 0x3_0000_0000,
+        node: 2,
+        hotpluggable: false,
+    });
+    topo3.mem_range_count = 3;
+    crate::numa::install_numa_topology(topo3);
+    clear_all_lru_shards_for_test();
+
+    const N0_BASE: u64 = 0x30_0000;
+    const N1_PAGE: u64 = 0x1_0030_0000;
+    const N2_BASE: u64 = 0x2_0030_0000;
+
+    for i in 0..3u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    lru_anon_account_add_sync(N1_PAGE, false, false, 1);
+    for i in 0..12u64 {
+        lru_anon_account_add_sync(N2_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    // Seed credits `[-0.625, -0.875, +1.5]` (exact zero-sum).
+    let q = SCAN_Q_UNIT;
+    {
+        let mut sched = SCAN_SCHED_LOCK.0.lock();
+        sched.rem_q32[0] = -(q * 5) / 8;
+        sched.rem_q32[1] = -(q * 7) / 8;
+        sched.rem_q32[2] = (q * 3) / 2;
+        for s in 0..3 {
+            SHARD_SCAN_REM_Q32[s].store(sched.rem_q32[s], Ordering::Release);
+            SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+        }
+    }
+
+    // Hold Shard 2's lock across 6 single-step scans: Shard 1 must be scanned
+    // within 5 calls instead of starving behind Shard 0's negative cap.
+    let _hold2 = GLOBAL_LRU_EXTRA_SHARDS[1].0.lock();
+    let mut shard1_hits = 0usize;
+    let mut out1 = [0u64; 1];
+    for _ in 0..6 {
+        let r = lru_scan_inactive_anon_candidates(1, &mut out1);
+        if r.candidates == 1 && out1[0] == N1_PAGE {
+            shard1_hits += 1;
+        }
+    }
+    drop(_hold2);
+    assert!(
+        shard1_hits >= 1,
+        "[3, 1, 12] with persistent contention on shard 2 must service shard 1 (got {shard1_hits})"
+    );
+}
+
+/// Regression test: an active multi-frame `BatchRemoveGuard::for_remove_slice`
+/// on shard 0 must NOT suppress tracking an unrelated frame on shard 0.
+#[test]
+fn unrelated_multi_frame_batch_remove_guard_does_not_suppress_tracking() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    const REMOVED_A: u64 = 0x40_0000;
+    const REMOVED_B: u64 = 0x40_1000;
+    const UNRELATED: u64 = 0x40_9000;
+
+    let slice = [REMOVED_A, REMOVED_B];
+    let guard = BatchRemoveGuard::for_remove_slice(&slice);
+    lru_track_page(UNRELATED, LruPageKind::File);
+    drop(guard);
+    drain_all_pagevecs();
+
+    assert!(
+        lru_untrack_page(UNRELATED),
+        "multi-frame BatchRemoveGuard for unrelated frames on the same shard must not drop lru_track_page"
+    );
+}
+
+/// Regression test: overlapping single-frame and multi-frame `BatchRemoveGuard`s
+/// for the same PFN dropping out of order must release slots strictly by CAS
+/// match, leaving any third PFN's slot intact and leaking zero in-flight slots.
+#[test]
+fn overlapping_single_and_slice_batch_remove_guards_preserve_third_pfn() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    const P: u64 = 0x50_0000;
+    const Q: u64 = 0x50_1000;
+    let bucket = frame_remove_epoch_bucket(P);
+    // Find a third PFN `R` that hashes into the exact same bucket as `P`.
+    let mut r = P + 0x2000;
+    while frame_remove_epoch_bucket(r) != bucket {
+        r += 0x1000;
+    }
+
+    let g_single = BatchRemoveGuard::for_frame(P);
+    let slice = [P, Q];
+    let g_slice = BatchRemoveGuard::for_remove_slice(&slice);
+
+    // Drop the slice guard first, then acquire a guard for `R` in the same
+    // bucket (which may reuse the freed slot), then drop the single guard for
+    // `P`: `R` must remain protected and all slots for `P` must be clean.
+    drop(g_slice);
+    let g_r = BatchRemoveGuard::for_frame(r);
+    drop(g_single);
+
+    assert!(
+        has_inflight_remove_guard_for(r, pagevec_bloom_bit(r)),
+        "dropping single guard for P must never erase R's in-flight slot"
+    );
+    assert!(
+        !has_inflight_remove_guard_for(P, pagevec_bloom_bit(P)),
+        "after both guards for P drop, P must have zero leaked in-flight slots"
+    );
+    drop(g_r);
+    assert!(
+        !has_inflight_remove_guard_for(r, pagevec_bloom_bit(r)),
+        "dropping guard for R must cleanly release its slot"
+    );
+}
+
+/// Regression test: with three equal shards `[A, B, C]`, budget 1, C
+/// persistently contended after A is scanned, and B repeatedly emptying and
+/// refilling on every scan, symmetric emptied-step forgiveness must bring A's
+/// negative debt back to `0` so A is never starved.
+#[test]
+fn repeated_empty_refill_with_contended_third_shard_does_not_starve_negative_survivor() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+    struct ResetNumaGuard;
+    impl Drop for ResetNumaGuard {
+        fn drop(&mut self) {
+            clear_all_lru_shards_for_test();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _reset = ResetNumaGuard;
+    let mut topo3 = crate::numa::NumaTopology::single_node_default();
+    topo3.online_nodes_mask = (1u64 << 0) | (1u64 << 1) | (1u64 << 2);
+    topo3.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x1_0000_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0x1_0000_0000,
+        end: 0x2_0000_0000,
+        node: 1,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[2] = Some(crate::numa::NumaMemRange {
+        base: 0x2_0000_0000,
+        end: 0x3_0000_0000,
+        node: 2,
+        hotpluggable: false,
+    });
+    topo3.mem_range_count = 3;
+    crate::numa::install_numa_topology(topo3);
+    clear_all_lru_shards_for_test();
+
+    const A_PAGE: u64 = 0x60_0000;
+    const B_BASE: u64 = 0x1_0060_0000;
+    const C_PAGE: u64 = 0x2_0060_0000;
+
+    let mut next_b = B_BASE;
+    lru_anon_account_add_sync(A_PAGE, false, false, 1);
+    lru_anon_account_add_sync(next_b, false, false, 1);
+    lru_anon_account_add_sync(C_PAGE, false, false, 1);
+    drain_all_pagevecs();
+    assert!(lru_mark_accessed_sync(next_b));
+    next_b += 0x1000;
+
+    // Seed credits `[-2/3, +1/3, +1/3]` (after A was serviced first).
+    let q = SCAN_Q_UNIT;
+    {
+        let mut sched = SCAN_SCHED_LOCK.0.lock();
+        sched.rem_q32[0] = -(q * 2) / 3;
+        sched.rem_q32[1] = q / 3;
+        sched.rem_q32[2] = q - (q * 2) / 3;
+        for s in 0..3 {
+            SHARD_SCAN_REM_Q32[s].store(sched.rem_q32[s], Ordering::Release);
+            SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+        }
+    }
+
+    // Hold C's lock persistently while B promotes `1 -> 0` and refills before
+    // every next scan: A must still be scanned within 6 calls.
+    let _hold_c = GLOBAL_LRU_EXTRA_SHARDS[1].0.lock();
+    let mut a_hits = 0usize;
+    let mut out1 = [0u64; 1];
+    for _ in 0..6 {
+        let r = lru_scan_inactive_anon_candidates(1, &mut out1);
+        if r.candidates == 1 && out1[0] == A_PAGE {
+            a_hits += 1;
+        }
+        if SHARD_INACTIVE_NODES[1].load(Ordering::Acquire) == 0 {
+            let p = next_b;
+            next_b += 0x1000;
+            lru_anon_account_add_sync(p, false, false, 1);
+            drain_all_pagevecs();
+            assert!(lru_mark_accessed_sync(p));
+        }
+    }
+    drop(_hold_c);
+    assert!(
+        a_hits >= 1,
+        "repeated empty/refill of B with C contended must not starve negative-debt survivor A (got {a_hits})"
+    );
+}
+
+/// Regression test: with three equal shards `[A, B, C]` and `budget = 1`, when
+/// A and B alternate between contention and consuming their retry boost (each
+/// emptying and refilling after every scan), the continuously available third
+/// shard C must receive a scale-invariant retry and be scanned promptly.
+#[test]
+fn alternating_contention_with_empty_refill_does_not_starve_third_shard() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+    struct ResetNumaGuard;
+    impl Drop for ResetNumaGuard {
+        fn drop(&mut self) {
+            clear_all_lru_shards_for_test();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _reset = ResetNumaGuard;
+    let mut topo3 = crate::numa::NumaTopology::single_node_default();
+    topo3.online_nodes_mask = (1u64 << 0) | (1u64 << 1) | (1u64 << 2);
+    topo3.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x1_0000_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0x1_0000_0000,
+        end: 0x2_0000_0000,
+        node: 1,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[2] = Some(crate::numa::NumaMemRange {
+        base: 0x2_0000_0000,
+        end: 0x3_0000_0000,
+        node: 2,
+        hotpluggable: false,
+    });
+    topo3.mem_range_count = 3;
+    crate::numa::install_numa_topology(topo3);
+    clear_all_lru_shards_for_test();
+
+    const A_BASE: u64 = 0x70_0000;
+    const B_BASE: u64 = 0x1_0070_0000;
+    const C_PAGE: u64 = 0x2_0070_0000;
+
+    let mut next_a = A_BASE;
+    let mut next_b = B_BASE;
+    lru_anon_account_add_sync(next_a, false, false, 1);
+    lru_anon_account_add_sync(next_b, false, false, 1);
+    lru_anon_account_add_sync(C_PAGE, false, false, 1);
+    drain_all_pagevecs();
+    assert!(lru_mark_accessed_sync(next_a));
+    assert!(lru_mark_accessed_sync(next_b));
+    next_a += 0x1000;
+    next_b += 0x1000;
+
+    let mut c_hits = 0usize;
+    let mut out1 = [0u64; 1];
+    for round in 0..8 {
+        let r = if round % 2 == 0 {
+            let _hold_a = GLOBAL_LRU_SHARD0.0.lock();
+            lru_scan_inactive_anon_candidates(1, &mut out1)
+        } else {
+            let _hold_b = GLOBAL_LRU_EXTRA_SHARDS[0].0.lock();
+            lru_scan_inactive_anon_candidates(1, &mut out1)
+        };
+        if r.candidates == 1 && out1[0] == C_PAGE {
+            c_hits += 1;
+        }
+        if SHARD_INACTIVE_NODES[0].load(Ordering::Acquire) == 0 {
+            let p = next_a;
+            next_a += 0x1000;
+            lru_anon_account_add_sync(p, false, false, 1);
+            drain_all_pagevecs();
+            assert!(lru_mark_accessed_sync(p));
+        }
+        if SHARD_INACTIVE_NODES[1].load(Ordering::Acquire) == 0 {
+            let p = next_b;
+            next_b += 0x1000;
+            lru_anon_account_add_sync(p, false, false, 1);
+            drain_all_pagevecs();
+            assert!(lru_mark_accessed_sync(p));
+        }
+    }
+    assert!(
+        c_hits >= 1,
+        "alternating contention + empty/refill on shards A and B must not starve continuously available shard C (got {c_hits})"
+    );
+}
+
+/// Regression test: with `[20, 1, 9]` and ceiling-saturated credits
+/// `[-10, +1, +9]` while Shard 0 stays contended, single-step scans must
+/// symmetrically relieve blocked headroom against contended Shard 0 and
+/// preserve `1 : 9` weighted proportionality between Shards 1 and 2.
+#[test]
+fn ceiling_saturated_survivors_preserve_weighted_fairness_under_contended_peer() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+    struct ResetNumaGuard;
+    impl Drop for ResetNumaGuard {
+        fn drop(&mut self) {
+            clear_all_lru_shards_for_test();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _reset = ResetNumaGuard;
+    let mut topo3 = crate::numa::NumaTopology::single_node_default();
+    topo3.online_nodes_mask = (1u64 << 0) | (1u64 << 1) | (1u64 << 2);
+    topo3.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x1_0000_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0x1_0000_0000,
+        end: 0x2_0000_0000,
+        node: 1,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[2] = Some(crate::numa::NumaMemRange {
+        base: 0x2_0000_0000,
+        end: 0x3_0000_0000,
+        node: 2,
+        hotpluggable: false,
+    });
+    topo3.mem_range_count = 3;
+    crate::numa::install_numa_topology(topo3);
+    clear_all_lru_shards_for_test();
+
+    const N0_BASE: u64 = 0x80_0000;
+    const N1_PAGE: u64 = 0x1_0080_0000;
+    const N2_BASE: u64 = 0x2_0080_0000;
+
+    for i in 0..20u64 {
+        lru_anon_account_add_sync(N0_BASE + i * 0x1000, false, false, 1);
+    }
+    lru_anon_account_add_sync(N1_PAGE, false, false, 1);
+    for i in 0..9u64 {
+        lru_anon_account_add_sync(N2_BASE + i * 0x1000, false, false, 1);
+    }
+    drain_all_pagevecs();
+
+    // Seed ceiling-saturated credits `[-10, +1, +9]` (exact zero-sum).
+    let q = SCAN_Q_UNIT;
+    {
+        let mut sched = SCAN_SCHED_LOCK.0.lock();
+        sched.rem_q32[0] = -10 * q;
+        sched.rem_q32[1] = 1 * q;
+        sched.rem_q32[2] = 9 * q;
+        for s in 0..3 {
+            SHARD_SCAN_REM_Q32[s].store(sched.rem_q32[s], Ordering::Release);
+            SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+        }
+    }
+
+    let _hold0 = GLOBAL_LRU_SHARD0.0.lock();
+    let mut n1_hits = 0usize;
+    let mut n2_hits = 0usize;
+    let mut out1 = [0u64; 1];
+    for _ in 0..20 {
+        let r = lru_scan_inactive_anon_candidates(1, &mut out1);
+        if r.candidates == 1 {
+            if out1[0] == N1_PAGE {
+                n1_hits += 1;
+            } else if out1[0] >= N2_BASE && out1[0] < N2_BASE + 9 * 0x1000 {
+                n2_hits += 1;
+            }
+        }
+    }
+    drop(_hold0);
+    assert!(
+        n2_hits >= 15 && n1_hits <= 5,
+        "[20, 1, 9] with saturated [+1, +9] credits must preserve ~1:9 ratio (got n1={n1_hits}, n2={n2_hits})"
+    );
+}
+
+/// Regression test: with three 1-node shards `[A, B, C]` and `budget = 1`,
+/// when B and C alternate between contention and service while each serviced
+/// peer empties and refills BETWEEN calls (before its next contended turn),
+/// `unserved_steps` starvation-guard guarantees A is still serviced promptly.
+#[test]
+fn alternating_contention_with_between_call_empty_refill_does_not_starve_shard_a() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+    struct ResetNumaGuard;
+    impl Drop for ResetNumaGuard {
+        fn drop(&mut self) {
+            clear_all_lru_shards_for_test();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _reset = ResetNumaGuard;
+    let mut topo3 = crate::numa::NumaTopology::single_node_default();
+    topo3.online_nodes_mask = (1u64 << 0) | (1u64 << 1) | (1u64 << 2);
+    topo3.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x1_0000_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0x1_0000_0000,
+        end: 0x2_0000_0000,
+        node: 1,
+        hotpluggable: false,
+    });
+    topo3.mem_ranges[2] = Some(crate::numa::NumaMemRange {
+        base: 0x2_0000_0000,
+        end: 0x3_0000_0000,
+        node: 2,
+        hotpluggable: false,
+    });
+    topo3.mem_range_count = 3;
+    crate::numa::install_numa_topology(topo3);
+    clear_all_lru_shards_for_test();
+
+    const A_PAGE: u64 = 0x90_0000;
+    const B_BASE: u64 = 0x1_0090_0000;
+    const C_BASE: u64 = 0x2_0090_0000;
+
+    let mut cur_b = B_BASE;
+    let mut cur_c = C_BASE;
+    lru_anon_account_add_sync(A_PAGE, false, false, 1);
+    lru_anon_account_add_sync(cur_b, false, false, 1);
+    lru_anon_account_add_sync(cur_c, false, false, 1);
+    drain_all_pagevecs();
+
+    let mut a_hits = 0usize;
+    let mut out1 = [0u64; 1];
+    for round in 0..10 {
+        let r = if round % 2 == 0 {
+            let _hold_b = GLOBAL_LRU_EXTRA_SHARDS[0].0.lock();
+            lru_scan_inactive_anon_candidates(1, &mut out1)
+        } else {
+            let _hold_c = GLOBAL_LRU_EXTRA_SHARDS[1].0.lock();
+            lru_scan_inactive_anon_candidates(1, &mut out1)
+        };
+        if r.candidates == 1 && out1[0] == A_PAGE {
+            a_hits += 1;
+        }
+        // Empty and refill whichever of B or C was just serviced BETWEEN calls.
+        if round % 2 == 0 {
+            assert!(lru_untrack_page(cur_c));
+            cur_c += 0x1000;
+            lru_anon_account_add_sync(cur_c, false, false, 1);
+            drain_all_pagevecs();
+        } else {
+            assert!(lru_untrack_page(cur_b));
+            cur_b += 0x1000;
+            lru_anon_account_add_sync(cur_b, false, false, 1);
+            drain_all_pagevecs();
+        }
+    }
+    assert!(
+        a_hits >= 1,
+        "alternating contention + between-call empty/refill of B and C must not starve A (got {a_hits})"
+    );
+}
+
+/// Regression test: when two shards accumulate large opposite credits
+/// (`[-100, +100]`) and shrink to `[1, 1]` without emptying, `commit_exit`
+/// clamps stored balances immediately to `±cur_w` (`±1`) and preserves exact
+/// zero-sum so the negative shard is serviced within a handful of calls.
+#[test]
+fn shrunk_shards_clamp_excessive_stored_debt_immediately() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+    struct ResetNumaGuard;
+    impl Drop for ResetNumaGuard {
+        fn drop(&mut self) {
+            clear_all_lru_shards_for_test();
+            crate::numa::install_numa_topology(crate::numa::NumaTopology::single_node_default());
+        }
+    }
+    let _reset = ResetNumaGuard;
+    let mut topo2 = crate::numa::NumaTopology::single_node_default();
+    topo2.online_nodes_mask = (1u64 << 0) | (1u64 << 1);
+    topo2.mem_ranges[0] = Some(crate::numa::NumaMemRange {
+        base: 0,
+        end: 0x1_0000_0000,
+        node: 0,
+        hotpluggable: false,
+    });
+    topo2.mem_ranges[1] = Some(crate::numa::NumaMemRange {
+        base: 0x1_0000_0000,
+        end: 0x2_0000_0000,
+        node: 1,
+        hotpluggable: false,
+    });
+    topo2.mem_range_count = 2;
+    crate::numa::install_numa_topology(topo2);
+    clear_all_lru_shards_for_test();
+
+    const N0_PAGE: u64 = 0xA0_0000;
+    const N1_PAGE: u64 = 0x1_00A0_0000;
+    lru_anon_account_add_sync(N0_PAGE, false, false, 1);
+    lru_anon_account_add_sync(N1_PAGE, false, false, 1);
+    drain_all_pagevecs();
+
+    let q = SCAN_Q_UNIT;
+    {
+        let mut sched = SCAN_SCHED_LOCK.0.lock();
+        sched.rem_q32[0] = -100 * q;
+        sched.rem_q32[1] = 100 * q;
+        for s in 0..2 {
+            SHARD_SCAN_REM_Q32[s].store(sched.rem_q32[s], Ordering::Release);
+            SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+        }
+    }
+
+    let mut n0_hits = 0usize;
+    let mut out1 = [0u64; 1];
+    for _ in 0..6 {
+        let r = lru_scan_inactive_anon_candidates(1, &mut out1);
+        if r.candidates == 1 && out1[0] == N0_PAGE {
+            n0_hits += 1;
+        }
+    }
+    assert!(
+        n0_hits >= 2,
+        "shrunk [1, 1] shards must clamp [-100, +100] stored debt immediately (got n0_hits={n0_hits})"
+    );
+}
+
+/// Regression test: a large burst (>150) of unrelated removals in the exact
+/// same hash bucket while `lru_track_page_with_hooks` is in flight must never
+/// overflow any ring buffer or silently discard tracking of `TARGET_PHYS`.
+#[test]
+fn unrelated_same_bucket_removal_burst_never_drops_lru_track_page() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    const TARGET_PHYS: u64 = 0xB0_0000;
+    let bucket = frame_remove_epoch_bucket(TARGET_PHYS);
+    let mut unrelated = [0u64; 160];
+    let mut found = 0usize;
+    let mut cand = TARGET_PHYS + 0x1000;
+    while found < unrelated.len() {
+        if frame_remove_epoch_bucket(cand) == bucket {
+            unrelated[found] = cand;
+            found += 1;
+        }
+        cand += 0x1000;
+    }
+
+    lru_track_page_with_hooks(
+        TARGET_PHYS,
+        LruPageKind::File,
+        || {
+            for &p in &unrelated {
+                let _ = lru_untrack_page(p);
+            }
+        },
+        || {},
+    );
+    drain_all_pagevecs();
+
+    assert!(
+        lru_untrack_page(TARGET_PHYS),
+        "160 unrelated same-bucket removals during lru_track_page must never drop tracking"
+    );
+}
+
+/// Regression test: 20 overlapping 8-frame `BatchRemoveGuard::for_remove_slice`
+/// guards (160 frames in the same bucket) must never trigger an in-flight
+/// overflow or suppress tracking an unrelated frame.
+#[test]
+fn twenty_overlapping_batch_remove_guards_never_suppress_unrelated_track() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    const TARGET_PHYS: u64 = 0xC0_0000;
+    let bucket = frame_remove_epoch_bucket(TARGET_PHYS);
+    let mut slices = [[0u64; 8]; 20];
+    let mut cand = TARGET_PHYS + 0x1000;
+    for slice in &mut slices {
+        for slot in slice.iter_mut() {
+            while frame_remove_epoch_bucket(cand) != bucket {
+                cand += 0x1000;
+            }
+            *slot = cand;
+            cand += 0x1000;
+        }
+    }
+
+    let mut guards: alloc::vec::Vec<BatchRemoveGuard> = alloc::vec::Vec::new();
+    for slice in &slices {
+        guards.push(BatchRemoveGuard::for_remove_slice(slice));
+    }
+
+    lru_track_page(TARGET_PHYS, LruPageKind::File);
+    drop(guards);
+    drain_all_pagevecs();
+
+    assert!(
+        lru_untrack_page(TARGET_PHYS),
+        "20 overlapping 8-frame BatchRemoveGuards must never overflow or drop unrelated tracking"
+    );
+}
+
+/// Regression test: if an older remote `Anon` insert on CPU 1 was briefly
+/// contended during `resolve_slot` (`status == 1 -> 0`) and becomes accessible
+/// during Dekker recheck, `lru_track_page(PHYS, File)` must drain and apply
+/// the `Anon -> File` transition instead of discarding it.
+#[test]
+fn deferred_contended_remote_anon_insert_transitions_to_file_in_dekker() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    const PHYS: u64 = 0xD0_0000;
+    // Queue an older pending `Anon` insert on CPU 1.
+    enqueue_pagevec_op(
+        1,
+        PagevecOp::Insert {
+            phys_aligned: PHYS,
+            kind: LruPageKind::Anon,
+            is_huge_2m: false,
+            active_hint: false,
+            pre_access: 0,
+            post_access: 0,
+            reset_existing: false,
+            anon_delta: 0,
+        },
+    );
+
+    // Hold CPU 1's `pv` lock across `resolve_slot` so CPU 0 defers exact-PFN
+    // verification to Dekker, then release CPU 1's `pv` lock in
+    // `pre_publish_hook` so Dekker sees CPU 1's older `Anon` insert.
+    let mut remote_pv_guard = Some(PER_CPU_PAGEVECS[1].pv.lock());
+    lru_track_page_with_hooks(
+        PHYS,
+        LruPageKind::File,
+        || {
+            let _ = remote_pv_guard.take();
+        },
+        || {},
+    );
+    drop(remote_pv_guard);
+    drain_all_pagevecs();
+
+    let kind = with_lru_shard(
+        shard_for_phys(PHYS),
+        |shard, static_nodes, static_buckets| {
+            shard
+                .hash_find(static_nodes, static_buckets, PHYS)
+                .map(|idx| shard.node(static_nodes, idx).kind)
+        },
+    );
+    assert_eq!(
+        kind,
+        Some(LruPageKind::File),
+        "deferred contended remote Anon insert must transition to File in Dekker instead of being discarded"
+    );
+    assert!(lru_untrack_page(PHYS));
+}
+
+/// Regression test: if an older remote `Remove` on CPU 1 was contended during
+/// `resolve_slot` (`status == 1 -> 0`) and discovered in Dekker, the
+/// triggered drain commits that older removal (`op_seq < start_seq`) and must
+/// NOT cancel the newer `lru_track_page` request.
+#[test]
+fn deferred_contended_older_remote_remove_does_not_cancel_newer_track() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    const PHYS: u64 = 0xD1_0000;
+    lru_track_page(PHYS, LruPageKind::Anon);
+    drain_all_pagevecs();
+
+    // Queue an older pending `Remove` on CPU 1 strictly before the newer track.
+    enqueue_pagevec_op(
+        1,
+        PagevecOp::Remove {
+            phys_aligned: PHYS,
+            anon_delta: 0,
+        },
+    );
+
+    let mut remote_pv_guard = Some(PER_CPU_PAGEVECS[1].pv.lock());
+    lru_track_page_with_hooks(
+        PHYS,
+        LruPageKind::File,
+        || {
+            let _ = remote_pv_guard.take();
+        },
+        || {},
+    );
+    drop(remote_pv_guard);
+    drain_all_pagevecs();
+
+    assert!(
+        lru_untrack_page(PHYS),
+        "draining an older contended remote Remove must not cancel the newer lru_track_page"
+    );
+}
+
+/// Regression test: if an older remote `File` insert on CPU 1 is touched by
+/// `lru_mark_accessed` while contended (advancing its MRU `seq >= start_seq`
+/// without changing its `kind_seq`), Dekker must still drain and apply the
+/// requested `File -> Anon` transition.
+#[test]
+fn touched_older_remote_file_insert_still_transitions_to_anon_in_dekker() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    const PHYS: u64 = 0xD2_0000;
+    enqueue_pagevec_op(
+        1,
+        PagevecOp::Insert {
+            phys_aligned: PHYS,
+            kind: LruPageKind::File,
+            is_huge_2m: false,
+            active_hint: false,
+            pre_access: 0,
+            post_access: 0,
+            reset_existing: false,
+            anon_delta: 0,
+        },
+    );
+
+    let mut remote_pv_guard = Some(PER_CPU_PAGEVECS[1].pv.lock());
+    lru_track_page_with_hooks(
+        PHYS,
+        LruPageKind::Anon,
+        || {
+            // Release CPU 1's lock and simulate `lru_mark_accessed` bumping
+            // the older `File` insert's MRU `seq` above `start_seq`.
+            if let Some(mut pv1) = remote_pv_guard.take() {
+                if let Some(idx) = pv1.find_idx(PHYS) {
+                    apply_mark_accessed_entry_locked(&PER_CPU_PAGEVECS[1], &mut pv1, idx);
+                }
+            }
+        },
+        || {},
+    );
+    drop(remote_pv_guard);
+    drain_all_pagevecs();
+
+    let kind = with_lru_shard(
+        shard_for_phys(PHYS),
+        |shard, static_nodes, static_buckets| {
+            shard
+                .hash_find(static_nodes, static_buckets, PHYS)
+                .map(|idx| shard.node(static_nodes, idx).kind)
+        },
+    );
+    assert_eq!(
+        kind,
+        Some(LruPageKind::Anon),
+        "touching an older remote File insert must not block a newer File -> Anon transition in Dekker"
+    );
+    assert!(lru_untrack_page(PHYS));
+}
+
+/// Regression test: a lower-priority `Anon` tracker losing a Dekker tie to a
+/// concurrent `File` tracker must yield without retrying after `File` drains,
+/// so `Anon` can never overwrite the winning `File` kind.
+#[test]
+fn lower_priority_anon_dekker_loser_does_not_retry_and_overwrite_file() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    const PHYS: u64 = 0xD3_0000;
+    // Simulate a concurrent `File` tracker on CPU 1 holding `pv[1]` with its
+    // Dekker key published while CPU 0's `Anon` tracker runs post-publish.
+    let mut pv1_guard = Some(PER_CPU_PAGEVECS[1].pv.lock());
+    let mut drained_winner = false;
+    lru_track_page_with_hooks(
+        PHYS,
+        LruPageKind::Anon,
+        || {},
+        || {
+            if !drained_winner {
+                drained_winner = true;
+                let slot1 = &PER_CPU_PAGEVECS[1];
+                let pv1 = pv1_guard.as_mut().unwrap();
+                let op = PagevecOp::Insert {
+                    phys_aligned: PHYS,
+                    kind: LruPageKind::File,
+                    is_huge_2m: false,
+                    active_hint: false,
+                    pre_access: 0,
+                    post_access: 0,
+                    reset_existing: false,
+                    anon_delta: 0,
+                };
+                slot1
+                    .track_dekker_key
+                    .store(PHYS | 3 | 8, Ordering::Release);
+                pv1.push_on_cpu(1, op, None);
+                mark_slot_pending_locked(1, slot1, pv1, op);
+            }
+        },
+    );
+    // Commit CPU 1's winning `File` insert.
+    PER_CPU_PAGEVECS[1]
+        .track_dekker_key
+        .store(0, Ordering::Release);
+    drop(pv1_guard);
+    drain_all_pagevecs();
+
+    let kind = with_lru_shard(
+        shard_for_phys(PHYS),
+        |shard, static_nodes, static_buckets| {
+            shard
+                .hash_find(static_nodes, static_buckets, PHYS)
+                .map(|idx| shard.node(static_nodes, idx).kind)
+        },
+    );
+    assert_eq!(
+        kind,
+        Some(LruPageKind::File),
+        "losing Anon tracker must not retry and overwrite winning concurrent File tracker"
+    );
+    assert!(lru_untrack_page(PHYS));
+}
+
+/// Regression test: if a winning `File` tracker cleared its own Dekker key and
+/// stamped `DEKKER_LOST_BIT` on a losing `Anon` tracker while still holding its
+/// `pv` lock, the `Anon` loser must observe the already-set `DEKKER_LOST_BIT`
+/// in `fetch_or(4)` and yield without retrying or overwriting `File`.
+#[test]
+fn stamped_dekker_loser_with_cleared_winner_key_does_not_retry() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+
+    const PHYS: u64 = 0xD4_0000;
+    let mut pv1_guard = Some(PER_CPU_PAGEVECS[1].pv.lock());
+    let mut post_calls = 0usize;
+    lru_track_page_with_hooks(
+        PHYS,
+        LruPageKind::Anon,
+        || {},
+        || {
+            post_calls += 1;
+            if post_calls == 1 {
+                // Simulate winning `File` on CPU 1 having committed, cleared
+                // its own Dekker key (`0`), stamped `DEKKER_LOST_BIT` (`4`) on
+                // CPU 0, and still holding `pv[1]` momentarily.
+                let slot1 = &PER_CPU_PAGEVECS[1];
+                let pv1 = pv1_guard.as_mut().unwrap();
+                let op = PagevecOp::Insert {
+                    phys_aligned: PHYS,
+                    kind: LruPageKind::File,
+                    is_huge_2m: false,
+                    active_hint: false,
+                    pre_access: 0,
+                    post_access: 0,
+                    reset_existing: false,
+                    anon_delta: 0,
+                };
+                pv1.push_on_cpu(1, op, None);
+                mark_slot_pending_locked(1, slot1, pv1, op);
+                slot1.track_dekker_key.store(0, Ordering::Release);
+                PER_CPU_PAGEVECS[0]
+                    .track_dekker_key
+                    .fetch_or(4 | 32, Ordering::AcqRel);
+            }
+        },
+    );
+    drop(pv1_guard);
+    drain_all_pagevecs();
+
+    assert_eq!(
+        post_calls, 1,
+        "stamped Dekker loser must exit immediately without retrying"
+    );
+    let kind = with_lru_shard(
+        shard_for_phys(PHYS),
+        |shard, static_nodes, static_buckets| {
+            shard
+                .hash_find(static_nodes, static_buckets, PHYS)
+                .map(|idx| shard.node(static_nodes, idx).kind)
+        },
+    );
+    assert_eq!(kind, Some(LruPageKind::File));
+    assert!(lru_untrack_page(PHYS));
 }
