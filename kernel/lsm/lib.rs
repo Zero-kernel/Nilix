@@ -433,6 +433,10 @@ pub type GetSubjectCallback = fn() -> Option<SubjectSnapshot>;
 /// Callback type for getting current tick count (for timestamps)
 pub type GetTicksCallback = fn() -> u64;
 
+/// Callback type for resolving host-mapped `(uid, gid, user_ns_id)` audit
+/// identity for a given process ID on the cold LSM denial path.
+pub type GetAuditSubjectCallback = fn(ProcessId) -> Option<(u32, u32, u64)>;
+
 // Replace Mutex<ContextProvider> with atomic function pointers.
 // These callbacks are set once at init and read on every syscall (hot path).
 // A Mutex on the hot path is both inefficient and structurally IRQ-unsafe:
@@ -447,6 +451,17 @@ static CTX_GET_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 static CTX_GET_TGID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Combined subject provider (pid + tgid + credentials in one PCB lookup).
 static CTX_GET_SUBJECT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Cold-path resolver mapping a task PID to host-mapped `(euid, egid, user_ns_id)`.
+static CTX_GET_AUDIT_SUBJECT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Register a cold-path resolver for host-mapped `(euid, egid, user_ns_id)`
+/// used when recording LSM denial audit events.
+pub fn register_audit_subject_provider(get_audit_subject: GetAuditSubjectCallback) {
+    CTX_GET_AUDIT_SUBJECT.store(
+        get_audit_subject as u64,
+        core::sync::atomic::Ordering::Release,
+    );
+}
 
 /// Register a combined subject provider that returns `(pid, tgid, creds)` in
 /// one `PROCESS_TABLE` + `PCB` lookup, avoiding duplicate locks in
@@ -861,10 +876,24 @@ pub struct NetControlCtx {
 // Audit Helpers (LSM feature only)
 // ============================================================================
 
-/// Convert LSM context to audit subject.
+/// Convert LSM context to audit subject, resolving host-mapped `(uid, gid, user_ns_id)`
+/// when a kernel audit-subject resolver is registered.
 #[cfg(feature = "lsm")]
 #[inline]
 fn audit_subject_from_ctx(pid: ProcessId, uid: u32, gid: u32, cap: Option<CapId>) -> AuditSubject {
+    let ptr = CTX_GET_AUDIT_SUBJECT.load(core::sync::atomic::Ordering::Acquire);
+    if ptr != 0 {
+        let resolver: GetAuditSubjectCallback = unsafe { core::mem::transmute(ptr) };
+        if let Some((host_uid, host_gid, user_ns_id)) = resolver(pid) {
+            return AuditSubject::new_in_user_ns(
+                pid as u32,
+                host_uid,
+                host_gid,
+                cap.map(|c| c.raw()),
+                user_ns_id,
+            );
+        }
+    }
     AuditSubject::new(pid as u32, uid, gid, cap.map(|c| c.raw()))
 }
 

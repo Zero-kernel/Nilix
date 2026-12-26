@@ -3456,20 +3456,13 @@ pub(super) fn validate_user_ptr_mut(ptr: *mut u8, len: usize) -> Result<(), Sysc
 
 /// Get audit subject from current process context
 ///
-/// Returns AuditSubject with pid, uid, gid from current process credentials.
-/// Falls back to kernel subject (pid 0) if no current process.
+/// Returns AuditSubject with host-mapped euid/egid (65534 if unmapped) and
+/// `user_ns_id`. Uses `AuditSubject::UNKNOWN_ID` when credentials cannot be read
+/// (never defaulting to host uid 0) and `AuditSubject::kernel()` only when there
+/// is no current process.
 #[inline]
 pub(super) fn get_audit_subject() -> AuditSubject {
-    if let Some(pid) = current_pid() {
-        if let Some(creds) = crate::process::current_credentials() {
-            AuditSubject::new(pid as u32, creds.euid, creds.egid, None)
-        } else {
-            // Process exists but credentials unavailable
-            AuditSubject::new(pid as u32, 0, 0, None)
-        }
-    } else {
-        AuditSubject::kernel()
-    }
+    crate::process::current_audit_subject()
 }
 
 // ============================================================================

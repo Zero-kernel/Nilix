@@ -19354,6 +19354,8 @@ fn try_read_syscall_entry_cache(
     let cached_ns_tid = slot.ns_tid.load(Ordering::Relaxed);
     let uid_gid = slot.uid_gid.load(Ordering::Relaxed);
     let euid_egid = slot.euid_egid.load(Ordering::Relaxed);
+    let meta_flags = slot.meta_flags.load(Ordering::Relaxed);
+    let is_root_user_ns_cached = ((meta_flags >> 41) & 1) != 0;
 
     let fast_cache = if syscall_needs_extended_entry_cache(syscall_num) {
         let suid_sgid = slot.suid_sgid.load(Ordering::Relaxed);
@@ -19361,7 +19363,6 @@ fn try_read_syscall_entry_cache(
         let blocked = slot.blocked.load(Ordering::Relaxed);
         let altstack_sp = slot.altstack_sp.load(Ordering::Relaxed);
         let altstack_size = slot.altstack_size.load(Ordering::Relaxed);
-        let meta_flags = slot.meta_flags.load(Ordering::Relaxed);
         let cgroup_id = slot.cgroup_id.load(Ordering::Relaxed);
         let rlim_nofile_packed = slot.rlim_nofile_packed.load(Ordering::Relaxed);
         let (
@@ -19433,6 +19434,11 @@ fn try_read_syscall_entry_cache(
             euid: euid_egid as u32,
             egid: (euid_egid >> 32) as u32,
         }),
+        audit_ids: is_root_user_ns_cached.then_some((
+            euid_egid as u32,
+            (euid_egid >> 32) as u32,
+            audit::AuditSubject::ROOT_USER_NS_ID,
+        )),
         fast_ns_id,
         fast_cache,
         fast_clean_tail: syscall_clean_tail_eligible_with_args(syscall_num, args),
@@ -19557,6 +19563,10 @@ pub enum SyscallEntryState {
         verdict: SeccompVerdict,
         tgid: ProcessId,
         creds: Option<CredentialIds>,
+        /// Host-mapped `(euid, egid, user_ns_id)` for audit/seccomp emission.
+        /// `None` means a cached non-root user_ns task whose host mapping is
+        /// resolved lazily only if an audit/seccomp record is actually emitted.
+        audit_ids: Option<(u32, u32, u64)>,
         /// Pre-resolved namespace ID for `sys_getpid` (39) or `sys_gettid` (186):
         /// `Some(Ok(id))` or `Some(Err(()))` (EFAULT on missing ns translation).
         fast_ns_id: Option<Result<usize, ()>>,
@@ -19588,6 +19598,7 @@ impl core::fmt::Debug for SyscallEntryState {
                 verdict,
                 tgid,
                 creds,
+                audit_ids,
                 fast_ns_id,
                 fast_cache,
                 fast_clean_tail,
@@ -19599,6 +19610,7 @@ impl core::fmt::Debug for SyscallEntryState {
                 .field("verdict", verdict)
                 .field("tgid", tgid)
                 .field("creds", creds)
+                .field("audit_ids", audit_ids)
                 .field("fast_ns_id", fast_ns_id)
                 .field("fast_cache", fast_cache)
                 .field("fast_clean_tail", fast_clean_tail)
@@ -20657,6 +20669,7 @@ pub fn syscall_entry_prepare(
         capture_seccomp_eval_job_locked(&proc)
     };
     let tgid = proc.tgid;
+    let non_root_user_ns = (!proc.user_ns.is_root()).then(|| proc.user_ns.clone());
     let (creds, creds_extra) = match proc.credentials.try_read() {
         Some(c) => {
             let [uid, euid, suid, fsuid] = c.visible_uids(&proc.user_ns);
@@ -20893,6 +20906,10 @@ pub fn syscall_entry_prepare(
                 (c, ntgid, ntid, ext, line2)
             });
         drop(table);
+        let audit_ids = creds.map(|c| match non_root_user_ns.as_ref() {
+            Some(ns) => map_audit_ids_for_user_ns(ns, c.euid, c.egid),
+            None => (c.euid, c.egid, audit::AuditSubject::ROOT_USER_NS_ID),
+        });
         let verdict = match seccomp_eval_job {
             Some(job) => job.evaluate(syscall_num, args),
             None => SeccompVerdict::allow(),
@@ -20912,6 +20929,7 @@ pub fn syscall_entry_prepare(
             verdict,
             tgid,
             creds,
+            audit_ids,
             fast_ns_id,
             fast_cache,
             fast_clean_tail: true,
@@ -20953,6 +20971,10 @@ pub fn syscall_entry_prepare(
         (c, ntgid, ntid, ext, line2)
     });
     drop(table);
+    let audit_ids = creds.map(|c| match non_root_user_ns.as_ref() {
+        Some(ns) => map_audit_ids_for_user_ns(ns, c.euid, c.egid),
+        None => (c.euid, c.egid, audit::AuditSubject::ROOT_USER_NS_ID),
+    });
     let verdict = match seccomp_eval_job {
         Some(job) => job.evaluate(syscall_num, args),
         None => SeccompVerdict::allow(),
@@ -20975,6 +20997,7 @@ pub fn syscall_entry_prepare(
         verdict,
         tgid,
         creds,
+        audit_ids,
         fast_ns_id,
         fast_cache,
         fast_clean_tail: false,
@@ -23654,6 +23677,127 @@ pub struct CredentialIds {
     pub egid: u32,
 }
 
+/// Map namespace-local `(ns_euid, ns_egid)` to host-mapped `(uid, gid, user_ns_id)`
+/// for audit attribution. Unmapped IDs in a non-root user namespace map to
+/// `audit::AuditSubject::OVERFLOW_ID` (65534).
+#[inline]
+pub fn map_audit_ids_for_user_ns(
+    user_ns: &crate::user_namespace::UserNamespace,
+    ns_euid: u32,
+    ns_egid: u32,
+) -> (u32, u32, u64) {
+    if user_ns.is_root() {
+        (ns_euid, ns_egid, audit::AuditSubject::ROOT_USER_NS_ID)
+    } else {
+        let host_euid = user_ns
+            .map_uid_from_ns(ns_euid)
+            .unwrap_or(audit::AuditSubject::OVERFLOW_ID);
+        let host_egid = user_ns
+            .map_gid_from_ns(ns_egid)
+            .unwrap_or(audit::AuditSubject::OVERFLOW_ID);
+        (host_euid, host_egid, user_ns.id().raw())
+    }
+}
+
+/// Build an [`audit::AuditSubject`] for a specific process using host-mapped
+/// `(euid, egid)` and its `user_ns_id`.
+///
+/// If the process exists (or cannot be found) and its credentials cannot be read,
+/// records `AuditSubject::UNKNOWN_ID` rather than defaulting to host root (`0`).
+pub fn audit_subject_for_pid(pid: ProcessId) -> audit::AuditSubject {
+    let Some(proc_arc) = get_process(pid) else {
+        return audit::AuditSubject::unknown_creds(
+            pid as u32,
+            audit::AuditSubject::ROOT_USER_NS_ID,
+        );
+    };
+    let (creds_opt, non_root_user_ns) = {
+        let proc = proc_arc.lock();
+        let creds = proc.credentials.try_read().map(|c| (c.euid, c.egid));
+        let ns = (!proc.user_ns.is_root()).then(|| proc.user_ns.clone());
+        (creds, ns)
+    };
+    match creds_opt {
+        Some((ns_euid, ns_egid)) => match non_root_user_ns {
+            Some(ns) => {
+                let (host_uid, host_gid, ns_id) = map_audit_ids_for_user_ns(&ns, ns_euid, ns_egid);
+                audit::AuditSubject::new_in_user_ns(pid as u32, host_uid, host_gid, None, ns_id)
+            }
+            None => audit::AuditSubject::new(pid as u32, ns_euid, ns_egid, None),
+        },
+        None => {
+            let ns_id = non_root_user_ns
+                .as_ref()
+                .map_or(audit::AuditSubject::ROOT_USER_NS_ID, |ns| ns.id().raw());
+            audit::AuditSubject::unknown_creds(pid as u32, ns_id)
+        }
+    }
+}
+
+/// Non-blocking variant of [`audit_subject_for_pid`] safe to invoke from paths
+/// that may already hold `PROCESS_TABLE` or the task's `Process` mutex (such as
+/// LSM hooks or capability-allocation audit drop guards).
+///
+/// Returns `None` if `PROCESS_TABLE` or the task's PCB mutex is currently held.
+pub fn try_audit_subject_for_pid(pid: ProcessId) -> Option<audit::AuditSubject> {
+    let proc_arc = {
+        let table = PROCESS_TABLE.try_read()?;
+        match table.get(pid).and_then(|slot| slot.as_ref()) {
+            Some(arc) => Arc::clone(arc),
+            None => {
+                return Some(audit::AuditSubject::unknown_creds(
+                    pid as u32,
+                    audit::AuditSubject::ROOT_USER_NS_ID,
+                ));
+            }
+        }
+    };
+    let (creds_opt, non_root_user_ns) = {
+        let proc = proc_arc.try_lock()?;
+        let creds = proc.credentials.try_read().map(|c| (c.euid, c.egid));
+        let ns = (!proc.user_ns.is_root()).then(|| proc.user_ns.clone());
+        (creds, ns)
+    };
+    Some(match creds_opt {
+        Some((ns_euid, ns_egid)) => match non_root_user_ns {
+            Some(ns) => {
+                let (host_uid, host_gid, ns_id) = map_audit_ids_for_user_ns(&ns, ns_euid, ns_egid);
+                audit::AuditSubject::new_in_user_ns(pid as u32, host_uid, host_gid, None, ns_id)
+            }
+            None => audit::AuditSubject::new(pid as u32, ns_euid, ns_egid, None),
+        },
+        None => {
+            let ns_id = non_root_user_ns
+                .as_ref()
+                .map_or(audit::AuditSubject::ROOT_USER_NS_ID, |ns| ns.id().raw());
+            audit::AuditSubject::unknown_creds(pid as u32, ns_id)
+        }
+    })
+}
+
+/// Resolve host-mapped `(uid, gid, user_ns_id)` for a task PID (cold-path hook
+/// for LSM denial auditing and slow/non-root audit fallback).
+///
+/// Uses `try_lock` so invoking an LSM hook while a caller holds `Process` or
+/// `PROCESS_TABLE` can never self-deadlock.
+pub fn audit_ids_for_pid(pid: ProcessId) -> Option<(u32, u32, u64)> {
+    let subject = try_audit_subject_for_pid(pid)?;
+    Some((subject.uid, subject.gid, subject.user_ns_id))
+}
+
+/// Build an [`audit::AuditSubject`] for the current process context.
+///
+/// Returns `AuditSubject::kernel()` only when there is no current user process.
+/// When a current process exists, maps `(euid, egid)` through its `user_ns`
+/// (using `65534` if unmapped), attaches `user_ns_id`, and uses `UNKNOWN_ID`
+/// (never `0`) if credentials cannot be read.
+pub fn current_audit_subject() -> audit::AuditSubject {
+    match current_pid() {
+        Some(pid) => audit_subject_for_pid(pid),
+        None => audit::AuditSubject::kernel(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialsError {
     NoCurrentProcess,
@@ -24123,6 +24267,8 @@ pub struct CgroupGovernanceAuth {
     pub ns_euid: u32,
     pub ns_egid: u32,
     pub host_euid: Option<u32>,
+    pub host_egid: Option<u32>,
+    pub user_ns_id: u64,
     pub is_host_root: bool,
     pub has_cap_rights: bool,
 }
@@ -24193,9 +24339,17 @@ pub fn current_cgroup_governance_auth_with_proc(
                 )
             }
         };
-    let host_euid = match non_root_user_ns {
-        Some(user_ns) => user_ns.map_uid_from_ns(ns_euid),
-        None => root_host_euid,
+    let (host_euid, host_egid, user_ns_id) = match non_root_user_ns {
+        Some(user_ns) => (
+            user_ns.map_uid_from_ns(ns_euid),
+            user_ns.map_gid_from_ns(ns_egid),
+            user_ns.id().raw(),
+        ),
+        None => (
+            root_host_euid,
+            Some(ns_egid),
+            audit::AuditSubject::ROOT_USER_NS_ID,
+        ),
     };
     // N-5: Cgroup governance requires root-ns CAP_SYS_ADMIN (not bare euid == 0).
     let is_host_root = has_root_sys_admin;
@@ -24204,6 +24358,8 @@ pub fn current_cgroup_governance_auth_with_proc(
         ns_euid,
         ns_egid,
         host_euid,
+        host_egid,
+        user_ns_id,
         is_host_root,
         has_cap_rights,
     })
@@ -36478,6 +36634,137 @@ mod process_hotpath_tests {
             core::mem::size_of::<SharedCredentials>() <= 160,
             "SharedCredentials size must stay within the 160-byte 1x boot CoreProcess budget"
         );
+    }
+
+    #[test]
+    fn audit_subject_maps_user_ns_root_to_host_uid_and_unknown_creds_not_root() {
+        mm::publish_heap_budgets();
+
+        // Create a child user namespace mapping inner uid/gid 0 -> host 1000.
+        let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        let child_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_ns))
+            .expect("create child user_ns");
+        let child_ns_id = child_ns.id().raw();
+        assert_ne!(
+            child_ns_id,
+            audit::AuditSubject::ROOT_USER_NS_ID,
+            "child user namespace must have a non-root id"
+        );
+        child_ns
+            .set_uid_map_from_parent(
+                alloc::vec![crate::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &root_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("set uid_map");
+        child_ns
+            .set_gid_map_from_parent(
+                alloc::vec![crate::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &root_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("set gid_map");
+
+        let proc_arc = Process::try_new_pcb(
+            54321,
+            1,
+            ProcessNameSnapshot::from_parts("userns-audit", ""),
+            120,
+        )
+        .expect("create pcb");
+        let pid = {
+            let mut table = PROCESS_TABLE.lock();
+            let idx = table.len();
+            table.try_push(Some(Arc::clone(&proc_arc))).unwrap();
+            {
+                let mut p = proc_arc.lock();
+                p.pid = idx;
+                p.tgid = idx;
+                p.user_ns = Arc::clone(&child_ns);
+                let mut c = p.credentials.credentials.write();
+                c.uid = 0;
+                c.euid = 0;
+                c.gid = 0;
+                c.egid = 0;
+            }
+            idx
+        };
+        struct SlotCleanup(usize);
+        impl Drop for SlotCleanup {
+            fn drop(&mut self) {
+                let mut table = PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.0) {
+                    *s = None;
+                }
+            }
+        }
+        let _cleanup = SlotCleanup(pid);
+
+        // 1. Inner uid/gid 0 mapped to host 1000 must audit as host uid/gid 1000 + child_ns_id.
+        let subject = audit_subject_for_pid(pid);
+        assert_eq!(subject.pid, pid as u32);
+        assert_eq!(subject.uid, 1000);
+        assert_eq!(subject.gid, 1000);
+        assert_eq!(subject.user_ns_id, child_ns_id);
+        assert_eq!(audit_ids_for_pid(pid), Some((1000, 1000, child_ns_id)));
+
+        // Syscall entry preparation must also carry host-mapped (1000, 1000, child_ns_id).
+        match syscall_entry_prepare(pid, 257, &[0; 6], None, false) {
+            SyscallEntryState::Ready {
+                audit_ids: Some((uid, gid, ns_id)),
+                ..
+            } => {
+                assert_eq!(uid, 1000);
+                assert_eq!(gid, 1000);
+                assert_eq!(ns_id, child_ns_id);
+            }
+            other => panic!("expected Ready with host-mapped audit_ids, got {:?}", other),
+        }
+
+        // 2. Unmapped inner uid/gid in child user_ns must record overflow id 65534.
+        {
+            let p = proc_arc.lock();
+            let mut c = p.credentials.credentials.write();
+            c.euid = 500;
+            c.egid = 501;
+        }
+        let unmapped = audit_subject_for_pid(pid);
+        assert_eq!(unmapped.uid, audit::AuditSubject::OVERFLOW_ID);
+        assert_eq!(unmapped.gid, audit::AuditSubject::OVERFLOW_ID);
+        assert_eq!(unmapped.user_ns_id, child_ns_id);
+
+        // 3. Unreadable/contended credentials must record UNKNOWN_ID, never uid 0.
+        let creds_arc = {
+            let p = proc_arc.lock();
+            Arc::clone(&p.credentials)
+        };
+        let _cred_write_guard = creds_arc.credentials.write();
+        let unknown = audit_subject_for_pid(pid);
+        assert_eq!(unknown.pid, pid as u32);
+        assert_eq!(unknown.uid, audit::AuditSubject::UNKNOWN_ID);
+        assert_eq!(unknown.gid, audit::AuditSubject::UNKNOWN_ID);
+        assert_ne!(unknown.uid, 0);
+        assert_ne!(unknown.gid, 0);
+        assert_eq!(unknown.user_ns_id, child_ns_id);
+        drop(_cred_write_guard);
+
+        // 4. Missing process slot must also never default to uid 0.
+        let missing = audit_subject_for_pid(usize::MAX);
+        assert_eq!(missing.uid, audit::AuditSubject::UNKNOWN_ID);
+        assert_eq!(missing.gid, audit::AuditSubject::UNKNOWN_ID);
+        assert_ne!(missing.uid, 0);
     }
 
     #[test]

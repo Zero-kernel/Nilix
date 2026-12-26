@@ -2205,12 +2205,19 @@ pub(super) fn emit_cap_allocate_audit(proc_ctx: &lsm::ProcessCtx, cap_id: cap::C
     if !audit::is_active() {
         return;
     }
-    let subject = audit::AuditSubject::new(
-        proc_ctx.pid as u32,
-        proc_ctx.uid,
-        proc_ctx.gid,
-        proc_ctx.cap.map(|c| c.raw()),
-    );
+    let cap_raw = proc_ctx.cap.map(|c| c.raw());
+    let subject = if crate::user_namespace::user_ns_count() <= 1 {
+        audit::AuditSubject::new(proc_ctx.pid as u32, proc_ctx.euid, proc_ctx.egid, cap_raw)
+    } else {
+        crate::process::try_audit_subject_for_pid(proc_ctx.pid)
+            .unwrap_or_else(|| {
+                audit::AuditSubject::unknown_creds(
+                    proc_ctx.pid as u32,
+                    audit::AuditSubject::ROOT_USER_NS_ID,
+                )
+            })
+            .with_cap_id(cap_raw)
+    };
     let timestamp = crate::time::get_ticks();
     let _ = audit::emit_capability_event(
         audit::AuditOutcome::Success,

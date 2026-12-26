@@ -694,6 +694,7 @@ pub(super) fn sys_epoll_create1_fast_on_cpu(
     cap_ptr: usize,
     rlim_nofile_cur: u32,
     euid_egid: u64,
+    is_root_user_ns: bool,
     cgroup_id: u64,
 ) -> Option<SyscallResult> {
     if (flags & !EPOLL_CLOEXEC) != 0 {
@@ -723,6 +724,7 @@ pub(super) fn sys_epoll_create1_fast_on_cpu(
         cap_ptr,
         rlim_nofile_cur,
         euid_egid,
+        is_root_user_ns,
         cloexec,
         cap_entry,
         |cap_id| descriptor.finalize(EpollFile::new_with_cached(cap_id, ep_id, Some(ep))),
