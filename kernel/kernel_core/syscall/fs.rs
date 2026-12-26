@@ -1637,13 +1637,21 @@ fn write_slow_buffered(
         }
         // One console write session for the whole call.
         let mut session = console_write_session();
-        write_console_lossy(&mut session, tmp.as_slice());
-        drop(session);
+        let written = match write_console_lossy(&mut session, tmp.as_slice()) {
+            Ok(n) => match session.finish_checked() {
+                Ok(flushed) => flushed.min(n).max(if n > 0 { n.min(tmp.len()) } else { 0 }),
+                Err(()) => return Err(SyscallError::EINTR),
+            },
+            Err(err) => {
+                drop(session);
+                return Err(err);
+            }
+        };
         // F11 diagnostic: console output is the stress runner's progress.
         #[cfg(feature = "stall_dump")]
         crate::process::LAST_CONSOLE_WRITE_TICK
             .store(crate::get_ticks(), core::sync::atomic::Ordering::Relaxed);
-        Ok(tmp.len())
+        Ok(written)
     } else if let Some(direct) = direct_rw {
         #[cfg(feature = "kcov")]
         {
@@ -2770,24 +2778,66 @@ pub(super) fn console_write_session() -> drivers::vga_buffer::ConsoleWrite {
 /// size on all-invalid bytes: write valid spans and one replacement character
 /// per invalid sequence. R190-13: user stdout is TTY data, written byte-exact
 /// to the serial console (kernel diagnostics use the sanitizing `print!`).
-pub(super) fn write_console_lossy(session: &mut drivers::vga_buffer::ConsoleWrite, bytes: &[u8]) {
+pub(super) fn write_console_lossy(
+    session: &mut drivers::vga_buffer::ConsoleWrite,
+    bytes: &[u8],
+) -> Result<usize, SyscallError> {
     let mut rest = bytes;
+    let mut accepted_in = 0usize;
     while !rest.is_empty() {
         match core::str::from_utf8(rest) {
-            Ok(valid) => {
-                session.write_str(valid);
-                break;
-            }
+            Ok(valid) => match session.write_str_checked(valid) {
+                Ok(n) => {
+                    accepted_in += n;
+                    break;
+                }
+                Err(()) => {
+                    return if accepted_in > 0 {
+                        Ok(accepted_in)
+                    } else {
+                        Err(SyscallError::EINTR)
+                    };
+                }
+            },
             Err(error) => {
                 let (valid, invalid) = rest.split_at(error.valid_up_to());
-                if let Ok(valid) = core::str::from_utf8(valid) {
-                    session.write_str(valid);
+                if !valid.is_empty() {
+                    if let Ok(valid) = core::str::from_utf8(valid) {
+                        match session.write_str_checked(valid) {
+                            Ok(n) => {
+                                accepted_in += n;
+                                if n < valid.len() {
+                                    return Ok(accepted_in);
+                                }
+                            }
+                            Err(()) => {
+                                return if accepted_in > 0 {
+                                    Ok(accepted_in)
+                                } else {
+                                    Err(SyscallError::EINTR)
+                                };
+                            }
+                        }
+                    }
                 }
-                session.write_str("\u{FFFD}");
-                rest = &invalid[error.error_len().unwrap_or(1).min(invalid.len())..];
+                let bad_len = error.error_len().unwrap_or(1).min(invalid.len());
+                match session.write_str_checked("\u{FFFD}") {
+                    Ok(_) => {
+                        accepted_in += bad_len;
+                    }
+                    Err(()) => {
+                        return if accepted_in > 0 {
+                            Ok(accepted_in)
+                        } else {
+                            Err(SyscallError::EINTR)
+                        };
+                    }
+                }
+                rest = &invalid[bad_len..];
             }
         }
     }
+    Ok(accepted_in)
 }
 
 #[inline(never)]
@@ -2949,7 +2999,28 @@ fn stream_iovec_to_console(
             }
         }
         if flush_len > 0 {
-            write_console_lossy(session, &active[..flush_len]);
+            match write_console_lossy(session, &active[..flush_len]) {
+                Ok(n) => {
+                    if n < flush_len || session.is_interrupted() {
+                        let partial = n.saturating_sub(carry_len).min(copied_len);
+                        seg_written = seg_written
+                            .checked_add(partial)
+                            .ok_or(SyscallError::EOVERFLOW)?;
+                        return if seg_written > 0 {
+                            Ok(seg_written)
+                        } else {
+                            Err(SyscallError::EINTR)
+                        };
+                    }
+                }
+                Err(err) => {
+                    return if seg_written > 0 {
+                        Ok(seg_written)
+                    } else {
+                        Err(err)
+                    };
+                }
+            }
         }
         seg_written = seg_written
             .checked_add(copied_len)
@@ -2957,7 +3028,7 @@ fn stream_iovec_to_console(
     }
 
     if carry_len > 0 {
-        write_console_lossy(session, &utf8_carry[..carry_len]);
+        let _ = write_console_lossy(session, &utf8_carry[..carry_len]);
     }
     Ok(seg_written)
 }
@@ -5905,8 +5976,11 @@ impl PinnedIoTarget {
                     return Err(SyscallError::EBADF);
                 }
                 let mut session = console_write_session();
-                write_console_lossy(&mut session, data);
-                Ok(data.len())
+                let n = write_console_lossy(&mut session, data)?;
+                match session.finish_checked() {
+                    Ok(_) => Ok(n),
+                    Err(()) => Err(SyscallError::EINTR),
+                }
             }
             Self::Socket(sock) => sock.send_kernel_slice(data, nonblock_override),
             Self::Direct(direct) => direct.write(data).inspect_err(|&e| {
@@ -6444,8 +6518,13 @@ fn sys_splice_resolved(
                             Err(SyscallError::EAGAIN)
                         } else {
                             let mut session = console_write_session();
-                            write_console_lossy(&mut session, data);
-                            Ok(data.len())
+                            match write_console_lossy(&mut session, data) {
+                                Ok(n) => match session.finish_checked() {
+                                    Ok(_) => Ok(n),
+                                    Err(()) => Err(SyscallError::EINTR),
+                                },
+                                Err(e) => Err(e),
+                            }
                         }
                     } else if let Some(off) = user_off_out {
                         match out_target.as_ref() {

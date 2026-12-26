@@ -18,8 +18,53 @@
 
 use crate::process::{JobGroup, ProcessState, PROCESS_TABLE};
 use crate::signal::Signal;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
+
+/// Wait queue for user console writes blocked on `SERIAL_TX_RING` backpressure.
+static CONSOLE_TX_WAIT_QUEUE: net::WaitQueue = net::WaitQueue::new_const();
+/// Lock-free IRQ4 latch indicating UART TX space became available.
+static CONSOLE_TX_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+/// Bounded wait-queue sleep slice (5 ms) as a backstop while UART drains.
+const CONSOLE_TX_WAIT_SLICE_NS: u64 = 5_000_000;
+
+/// IRQ4-safe callback registered with `drivers::vga_buffer` and invoked by
+/// `serial_tx_irq_drain()` after releasing serial locks when bytes drain.
+pub fn on_serial_tx_space_irq() {
+    CONSOLE_TX_WAKE_PENDING.store(true, Ordering::Release);
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_SOFT_PROGRESS);
+}
+
+/// Process-context blocking wait invoked by `ConsoleWrite` when the user
+/// budget of `SERIAL_TX_RING` is full. Sleeps on `CONSOLE_TX_WAIT_QUEUE`
+/// (allowing unrelated tasks to run on this CPU) and returns `false` promptly
+/// when a fatal signal (`SIGKILL` / `wait_should_abort`) is pending.
+pub fn wait_console_tx_space(observed_drain_seq: u64) -> bool {
+    let fatal_pending = || {
+        crate::process::current_pid().is_some_and(|pid| {
+            crate::process::wait_should_abort(pid) || crate::signal::has_pending_sigkill(pid)
+        })
+    };
+    if fatal_pending() {
+        return false;
+    }
+    let epoch = CONSOLE_TX_WAIT_QUEUE.wake_epoch();
+    if drivers::vga_buffer::serial_tx_drain_seq() != observed_drain_seq
+        || drivers::vga_buffer::serial_tx_user_space_available()
+    {
+        return true;
+    }
+    match CONSOLE_TX_WAIT_QUEUE.wait_since(epoch, Some(CONSOLE_TX_WAIT_SLICE_NS)) {
+        net::WaitOutcome::Interrupted => false,
+        _ => !fatal_pending(),
+    }
+}
+
+/// Wire the IRQ4 space waker and process-context waiter into `drivers::vga_buffer`.
+pub fn register_console_tx_hooks() {
+    drivers::vga_buffer::register_serial_tx_space_waker(on_serial_tx_space_irq);
+    drivers::vga_buffer::register_console_tx_waiter(wait_console_tx_space);
+}
 
 /// Linux x86_64 kernel UAPI `struct termios` wire size in bytes (`NCCS = 19`,
 /// `include/uapi/asm-generic/termbits.h`: `4*u32 + u8 + [u8; 19] = 36`).
@@ -400,6 +445,9 @@ pub(crate) fn deliver_latched_signals_after_hangup(fg: JobGroup, bits: u64) {
 
 /// Deferred soft-progress drain for TTY signals latched by `on_rx_byte_irq()`.
 pub fn drain_pending_tty_signals() {
+    if CONSOLE_TX_WAKE_PENDING.swap(false, Ordering::AcqRel) {
+        CONSOLE_TX_WAIT_QUEUE.wake_all();
+    }
     if PENDING_TTY_SIGNALS.load(Ordering::Acquire) == 0 {
         return;
     }
