@@ -9,6 +9,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Ordering as CmpOrdering;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use mm::resource_ledger::{
+    LedgerError, LedgerGuard, OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger,
+    ResourcePrincipal,
+};
 use mm::{
     arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedMap, AdmittedString, AdmittedVec,
     HeapCharge, HeapClass,
@@ -384,6 +388,7 @@ struct ShmInner {
     nattch: u64,
     marked_rmid: bool,
     backing: Arc<SharedAnonPages>,
+    ns_quota: Option<LedgerGuard<'static>>,
 }
 
 #[cfg(test)]
@@ -409,106 +414,46 @@ impl Drop for ShmSegment {
     }
 }
 
-/// Leaf-lock per-IPC-namespace object counter enforcing Linux per-namespace
-/// `shmmni` / `semmni` / `msgmni` / `queues_max` limits so one container cannot
-/// exhaust another namespace's IPC slots (#439 `ipc-7`).
-///
-/// Always acquired strictly while holding the corresponding registry `*_TABLE.write()`.
-struct NsCountMap {
-    counts: AdmittedMap<u64, usize>,
-}
-
-impl NsCountMap {
-    const fn new() -> Self {
-        Self {
-            counts: AdmittedMap::new(HeapClass::CoreProcess),
-        }
-    }
-
-    #[inline]
-    fn count(&self, ipc_ns_id: u64) -> usize {
-        self.counts.get(&ipc_ns_id).copied().unwrap_or(0)
-    }
-
-    fn try_charge(&mut self, ipc_ns_id: u64, limit: usize) -> Result<(), SyscallError> {
-        let cur = self.count(ipc_ns_id);
-        if cur >= limit {
-            return Err(SyscallError::ENOSPC);
-        }
-        if let Some(slot) = self.counts.get_mut(&ipc_ns_id) {
-            *slot = slot.checked_add(1).ok_or(SyscallError::ENOSPC)?;
-        } else {
-            self.counts
-                .try_insert(ipc_ns_id, 1)
-                .map_err(|_| SyscallError::ENOMEM)?;
-        }
-        Ok(())
-    }
-
-    fn uncharge(&mut self, ipc_ns_id: u64) {
-        if let Some(slot) = self.counts.get_mut(&ipc_ns_id) {
-            if *slot <= 1 {
-                self.counts.remove(&ipc_ns_id);
-            } else {
-                *slot -= 1;
-            }
-        }
+#[inline]
+fn map_ipc_ns_ledger_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::ENOSPC,
     }
 }
 
-/// Leaf-lock per-host-UID POSIX message queue byte ledger enforcing
-/// `RLIMIT_MSGQUEUE` across all live queues owned by a user (#439 `ipc-7`).
-///
-/// Always acquired strictly while holding `MQ_TABLE.write()`.
-struct MqUserBytesTable {
-    bytes: AdmittedMap<u32, u64>,
+#[inline]
+fn map_mq_rlimit_ledger_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::EMFILE,
+    }
 }
 
-impl MqUserBytesTable {
-    const fn new() -> Self {
-        Self {
-            bytes: AdmittedMap::new(HeapClass::CoreProcess),
-        }
-    }
+/// Shared S7 per-IPC-namespace ledgers enforcing Linux per-namespace
+/// `shmmni` / `semmni` / `msgmni` / `queues_max` limits (#439, #685).
+static SHM_NS_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::SysvShmNs, HeapClass::CoreProcess);
+static SEM_NS_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::SysvSemNs, HeapClass::CoreProcess);
+static MSG_NS_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::SysvMsgNs, HeapClass::CoreProcess);
+static MQ_NS_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::PosixMqNs, HeapClass::CoreProcess);
 
-    #[cfg(test)]
-    fn used_bytes(&self, host_uid: u32) -> u64 {
-        self.bytes.get(&host_uid).copied().unwrap_or(0)
-    }
+/// Shared S7 per-real-host-UID POSIX message queue byte ledger enforcing
+/// `RLIMIT_MSGQUEUE` across all live queues owned by a user (#439, #685).
+static MQ_USER_BYTES_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::PosixMqBytes, HeapClass::CoreProcess);
 
-    fn try_charge(
-        &mut self,
-        host_uid: u32,
-        add_bytes: u64,
-        rlimit: u64,
-    ) -> Result<(), SyscallError> {
-        let cur = self.bytes.get(&host_uid).copied().unwrap_or(0);
-        let next = cur.checked_add(add_bytes).ok_or(SyscallError::EMFILE)?;
-        if next > rlimit {
-            return Err(SyscallError::EMFILE);
-        }
-        if let Some(slot) = self.bytes.get_mut(&host_uid) {
-            *slot = next;
-        } else {
-            self.bytes
-                .try_insert(host_uid, next)
-                .map_err(|_| SyscallError::ENOMEM)?;
-        }
-        Ok(())
-    }
+#[cfg(test)]
+fn mq_user_used_bytes(host_uid: u32) -> u64 {
+    MQ_USER_BYTES_LEDGER.owner_used(OwnerKey::RealHostUid(host_uid))
+}
 
-    fn uncharge(&mut self, host_uid: u32, sub_bytes: u64) {
-        if sub_bytes == 0 {
-            return;
-        }
-        if let Some(slot) = self.bytes.get_mut(&host_uid) {
-            if *slot <= sub_bytes {
-                self.bytes.remove(&host_uid);
-            } else {
-                *slot -= sub_bytes;
-            }
-        }
-    }
+#[cfg(test)]
+fn mq_ns_count(ipc_ns_id: u64) -> usize {
+    MQ_NS_LEDGER.owner_used(OwnerKey::IpcNamespace(ipc_ns_id)) as usize
 }
 
 /// Compute the Linux-aligned `RLIMIT_MSGQUEUE` byte charge for one POSIX MQ,
@@ -533,7 +478,6 @@ fn mq_queue_charge_bytes(maxmsg: usize, msgsize: usize) -> Result<u64, SyscallEr
 static NEXT_SHM_ID: AtomicU64 = AtomicU64::new(1);
 static SHM_TABLE: RwLock<AdmittedMap<i32, Arc<ShmSegment>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
-static SHM_NS_COUNTS: Mutex<NsCountMap> = Mutex::new(NsCountMap::new());
 static SHM_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
@@ -621,6 +565,7 @@ pub fn shm_get(
             nattch: 0,
             marked_rmid: false,
             backing,
+            ns_quota: None,
         }),
         _arc_charge: charge,
     })
@@ -653,33 +598,52 @@ pub fn shm_get(
             }
         }
     }
-    SHM_NS_COUNTS
-        .lock()
-        .try_charge(ipc_ns_id, SHM_MAX_SEGMENTS)?;
-    let id = match alloc_sysv_id(&NEXT_SHM_ID, &table) {
-        Ok(id) => id,
-        Err(err) => {
-            SHM_NS_COUNTS.lock().uncharge(ipc_ns_id);
-            return Err(err);
+    let ns_principal = ResourcePrincipal::ipc_namespace(ipc_ns_id);
+    let ns_policy = QuotaPolicy::per_owner_only(SHM_MAX_SEGMENTS as u64, false);
+    SHM_NS_LEDGER
+        .check_reserve(ns_principal, 1, ns_policy)
+        .map_err(map_ipc_ns_ledger_err)?;
+    let id = alloc_sysv_id(&NEXT_SHM_ID, &table)?;
+    let prepared_table = match table.prepare_capacity_for(1) {
+        Ok(p) => p,
+        Err(_) => {
+            drop(keys);
+            drop(table);
+            drop(seg);
+            return Err(SyscallError::ENOMEM);
         }
     };
+    let prepared_keys = if key != IPC_PRIVATE {
+        match keys.prepare_capacity_for(1) {
+            Ok(p) => p,
+            Err(_) => {
+                drop(prepared_table);
+                drop(keys);
+                drop(table);
+                drop(seg);
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+    } else {
+        None
+    };
+    let ns_quota = SHM_NS_LEDGER
+        .try_reserve(ns_principal, 1, ns_policy)
+        .map_err(map_ipc_ns_ledger_err)?;
+    if let Some(p) = prepared_table {
+        let _ = table.install_prepared_deferred(p);
+    }
+    if let Some(p) = prepared_keys {
+        let _ = keys.install_prepared_deferred(p);
+    }
+    if key != IPC_PRIVATE {
+        let _ = keys.insert_unique_reserved((ipc_ns_id, key), id);
+    }
     if let Some(inst) = Arc::get_mut(&mut seg) {
         inst.id = id;
-        inst.inner.get_mut().perm.seq = id as u16;
-    }
-    if table.ensure_capacity_for(1).is_err() {
-        SHM_NS_COUNTS.lock().uncharge(ipc_ns_id);
-        drop(keys);
-        drop(table);
-        drop(seg);
-        return Err(SyscallError::ENOMEM);
-    }
-    if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
-        SHM_NS_COUNTS.lock().uncharge(ipc_ns_id);
-        drop(keys);
-        drop(table);
-        drop(seg);
-        return Err(SyscallError::ENOMEM);
+        let inner = inst.inner.get_mut();
+        inner.perm.seq = id as u16;
+        inner.ns_quota = Some(ns_quota);
     }
     let _ = table.insert_unique_reserved(id, seg);
     Ok(id)
@@ -771,7 +735,7 @@ pub fn shm_on_detach(shmid: i32) {
             if reap {
                 let removed = table.remove(&shmid);
                 if let Some(ref seg) = removed {
-                    SHM_NS_COUNTS.lock().uncharge(seg.ipc_ns_id);
+                    let _ = seg.inner.lock().ns_quota.take();
                 }
                 removed
             } else {
@@ -874,7 +838,7 @@ pub fn shm_rmid(
         let removed = if reap_now {
             let rem = table.remove(&shmid);
             if let Some(ref s) = rem {
-                SHM_NS_COUNTS.lock().uncharge(s.ipc_ns_id);
+                let _ = s.inner.lock().ns_quota.take();
             }
             rem
         } else {
@@ -944,6 +908,7 @@ struct SemInner {
     ctime: i64,
     sems: AdmittedVec<SemEntry>,
     removed: bool,
+    ns_quota: Option<LedgerGuard<'static>>,
 }
 
 pub struct SemArray {
@@ -958,7 +923,6 @@ static NEXT_SEM_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SEM_GEN: AtomicU64 = AtomicU64::new(1);
 static SEM_TABLE: RwLock<AdmittedMap<i32, Arc<SemArray>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
-static SEM_NS_COUNTS: Mutex<NsCountMap> = Mutex::new(NsCountMap::new());
 static SEM_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
@@ -1202,6 +1166,7 @@ pub fn sem_get(
             inner.otime = 0;
             inner.ctime = now;
             inner.removed = false;
+            inner.ns_quota = None;
             inner.sems.clear_retaining_capacity();
             let mut ok = inner.sems.try_reserve(nsems as usize).is_ok();
             if ok {
@@ -1247,6 +1212,7 @@ pub fn sem_get(
                 ctime: now,
                 sems,
                 removed: false,
+                ns_quota: None,
             }),
             _arc_charge: charge,
         })
@@ -1255,34 +1221,32 @@ pub fn sem_get(
 
     if key == IPC_PRIVATE {
         let mut table = SEM_TABLE.write();
-        SEM_NS_COUNTS.lock().try_charge(ipc_ns_id, SEM_MAX_ARRAYS)?;
-        let id = match alloc_sysv_id(&NEXT_SEM_ID, &table) {
-            Ok(id) => id,
-            Err(err) => {
-                SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
-                return Err(err);
-            }
-        };
-        let generation =
-            match NEXT_SEM_GEN
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            {
-                Ok(g) => g,
-                Err(_) => {
-                    SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
-                    return Err(SyscallError::ENOSPC);
-                }
-            };
+        let ns_principal = ResourcePrincipal::ipc_namespace(ipc_ns_id);
+        let ns_policy = QuotaPolicy::per_owner_only(SEM_MAX_ARRAYS as u64, false);
+        SEM_NS_LEDGER
+            .check_reserve(ns_principal, 1, ns_policy)
+            .map_err(map_ipc_ns_ledger_err)?;
+        let id = alloc_sysv_id(&NEXT_SEM_ID, &table)?;
+        let generation = NEXT_SEM_GEN
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .map_err(|_| SyscallError::ENOSPC)?;
+        let prepared_table = table
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let ns_quota = SEM_NS_LEDGER
+            .try_reserve(ns_principal, 1, ns_policy)
+            .map_err(map_ipc_ns_ledger_err)?;
+        if let Some(p) = prepared_table {
+            let _ = table.install_prepared_deferred(p);
+        }
         if let Some(inst) = Arc::get_mut(&mut arr) {
             inst.id = id;
             let inner = inst.inner.get_mut();
             inner.generation = generation;
             inner.perm.seq = id as u16;
+            inner.ns_quota = Some(ns_quota);
         }
-        if table.try_insert(id, arr).is_err() {
-            SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
-            return Err(SyscallError::ENOMEM);
-        }
+        let _ = table.insert_unique_reserved(id, arr);
         return Ok(id);
     }
 
@@ -1313,40 +1277,44 @@ pub fn sem_get(
             }
         }
     }
-    SEM_NS_COUNTS.lock().try_charge(ipc_ns_id, SEM_MAX_ARRAYS)?;
-    let id = match alloc_sysv_id(&NEXT_SEM_ID, &table) {
-        Ok(id) => id,
-        Err(err) => {
-            SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
-            return Err(err);
-        }
-    };
-    let generation = match NEXT_SEM_GEN
+    let ns_principal = ResourcePrincipal::ipc_namespace(ipc_ns_id);
+    let ns_policy = QuotaPolicy::per_owner_only(SEM_MAX_ARRAYS as u64, false);
+    SEM_NS_LEDGER
+        .check_reserve(ns_principal, 1, ns_policy)
+        .map_err(map_ipc_ns_ledger_err)?;
+    let id = alloc_sysv_id(&NEXT_SEM_ID, &table)?;
+    let generation = NEXT_SEM_GEN
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-    {
-        Ok(g) => g,
-        Err(_) => {
-            SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
-            return Err(SyscallError::ENOSPC);
-        }
+        .map_err(|_| SyscallError::ENOSPC)?;
+    let prepared_table = table
+        .prepare_capacity_for(1)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let prepared_keys = if key != IPC_PRIVATE {
+        keys.prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?
+    } else {
+        None
     };
+    let ns_quota = SEM_NS_LEDGER
+        .try_reserve(ns_principal, 1, ns_policy)
+        .map_err(map_ipc_ns_ledger_err)?;
+    if let Some(p) = prepared_table {
+        let _ = table.install_prepared_deferred(p);
+    }
+    if let Some(p) = prepared_keys {
+        let _ = keys.install_prepared_deferred(p);
+    }
+    if key != IPC_PRIVATE {
+        let _ = keys.insert_unique_reserved((ipc_ns_id, key), id);
+    }
     if let Some(inst) = Arc::get_mut(&mut arr) {
         inst.id = id;
         let inner = inst.inner.get_mut();
         inner.generation = generation;
         inner.perm.seq = id as u16;
+        inner.ns_quota = Some(ns_quota);
     }
-    if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
-        SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
-        return Err(SyscallError::ENOMEM);
-    }
-    if table.try_insert(id, arr).is_err() {
-        if key != IPC_PRIVATE {
-            keys.remove(&(ipc_ns_id, key));
-        }
-        SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
-        return Err(SyscallError::ENOMEM);
-    }
+    let _ = table.insert_unique_reserved(id, arr);
     Ok(id)
 }
 
@@ -1971,7 +1939,7 @@ pub fn sem_ctl_rmid(
         let arr = table
             .remove_retaining_capacity(&semid)
             .ok_or(SyscallError::EINVAL)?;
-        SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+        let _ = arr.inner.lock().ns_quota.take();
         (arr, arr_gen, cap_ok)
     };
     if Arc::strong_count(&arr) > 1 {
@@ -2300,6 +2268,7 @@ struct MsgQueueInner {
     lrpid: i32,
     msgs: AdmittedVec<SysvMsg>,
     removed: bool,
+    ns_quota: Option<LedgerGuard<'static>>,
 }
 
 pub struct SysvMsgQueue {
@@ -2314,7 +2283,6 @@ pub struct SysvMsgQueue {
 static NEXT_MSG_ID: AtomicU64 = AtomicU64::new(1);
 static MSG_TABLE: RwLock<AdmittedMap<i32, Arc<SysvMsgQueue>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
-static MSG_NS_COUNTS: Mutex<NsCountMap> = Mutex::new(NsCountMap::new());
 static MSG_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
@@ -2383,6 +2351,7 @@ pub fn msg_get(
             inner.lspid = 0;
             inner.lrpid = 0;
             inner.removed = false;
+            inner.ns_quota = None;
             reused
         } else {
             drop(reused);
@@ -2411,6 +2380,7 @@ pub fn msg_get(
                 lrpid: 0,
                 msgs: AdmittedVec::new(HeapClass::CoreProcess),
                 removed: false,
+                ns_quota: None,
             }),
             _arc_charge: charge,
         })
@@ -2419,22 +2389,28 @@ pub fn msg_get(
 
     if key == IPC_PRIVATE {
         let mut table = MSG_TABLE.write();
-        MSG_NS_COUNTS.lock().try_charge(ipc_ns_id, MSG_MAX_QUEUES)?;
-        let id = match alloc_sysv_id(&NEXT_MSG_ID, &table) {
-            Ok(id) => id,
-            Err(err) => {
-                MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
-                return Err(err);
-            }
-        };
+        let ns_principal = ResourcePrincipal::ipc_namespace(ipc_ns_id);
+        let ns_policy = QuotaPolicy::per_owner_only(MSG_MAX_QUEUES as u64, false);
+        MSG_NS_LEDGER
+            .check_reserve(ns_principal, 1, ns_policy)
+            .map_err(map_ipc_ns_ledger_err)?;
+        let id = alloc_sysv_id(&NEXT_MSG_ID, &table)?;
+        let prepared_table = table
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let ns_quota = MSG_NS_LEDGER
+            .try_reserve(ns_principal, 1, ns_policy)
+            .map_err(map_ipc_ns_ledger_err)?;
+        if let Some(p) = prepared_table {
+            let _ = table.install_prepared_deferred(p);
+        }
         if let Some(inst) = Arc::get_mut(&mut q) {
             inst.id = id;
-            inst.inner.get_mut().perm.seq = id as u16;
+            let inner = inst.inner.get_mut();
+            inner.perm.seq = id as u16;
+            inner.ns_quota = Some(ns_quota);
         }
-        if table.try_insert(id, q).is_err() {
-            MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
-            return Err(SyscallError::ENOMEM);
-        }
+        let _ = table.insert_unique_reserved(id, q);
         return Ok(id);
     }
 
@@ -2462,29 +2438,40 @@ pub fn msg_get(
             }
         }
     }
-    MSG_NS_COUNTS.lock().try_charge(ipc_ns_id, MSG_MAX_QUEUES)?;
-    let id = match alloc_sysv_id(&NEXT_MSG_ID, &table) {
-        Ok(id) => id,
-        Err(err) => {
-            MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
-            return Err(err);
-        }
+    let ns_principal = ResourcePrincipal::ipc_namespace(ipc_ns_id);
+    let ns_policy = QuotaPolicy::per_owner_only(MSG_MAX_QUEUES as u64, false);
+    MSG_NS_LEDGER
+        .check_reserve(ns_principal, 1, ns_policy)
+        .map_err(map_ipc_ns_ledger_err)?;
+    let id = alloc_sysv_id(&NEXT_MSG_ID, &table)?;
+    let prepared_table = table
+        .prepare_capacity_for(1)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let prepared_keys = if key != IPC_PRIVATE {
+        keys.prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?
+    } else {
+        None
     };
+    let ns_quota = MSG_NS_LEDGER
+        .try_reserve(ns_principal, 1, ns_policy)
+        .map_err(map_ipc_ns_ledger_err)?;
+    if let Some(p) = prepared_table {
+        let _ = table.install_prepared_deferred(p);
+    }
+    if let Some(p) = prepared_keys {
+        let _ = keys.install_prepared_deferred(p);
+    }
+    if key != IPC_PRIVATE {
+        let _ = keys.insert_unique_reserved((ipc_ns_id, key), id);
+    }
     if let Some(inst) = Arc::get_mut(&mut q) {
         inst.id = id;
-        inst.inner.get_mut().perm.seq = id as u16;
+        let inner = inst.inner.get_mut();
+        inner.perm.seq = id as u16;
+        inner.ns_quota = Some(ns_quota);
     }
-    if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
-        MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
-        return Err(SyscallError::ENOMEM);
-    }
-    if table.try_insert(id, q).is_err() {
-        if key != IPC_PRIVATE {
-            keys.remove(&(ipc_ns_id, key));
-        }
-        MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
-        return Err(SyscallError::ENOMEM);
-    }
+    let _ = table.insert_unique_reserved(id, q);
     Ok(id)
 }
 
@@ -3076,7 +3063,7 @@ pub fn msg_ctl_rmid(
         let q = table
             .remove_retaining_capacity(&msqid)
             .ok_or(SyscallError::EINVAL)?;
-        MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
+        let _ = q.inner.lock().ns_quota.take();
         (q, empty_ok)
     };
     if Arc::strong_count(&q) > 1 {
@@ -3298,6 +3285,8 @@ struct PosixMqInner {
     msgsize: usize,
     charged_uid: u32,
     charged_bytes: u64,
+    ns_quota: Option<LedgerGuard<'static>>,
+    bytes_quota: Option<LedgerGuard<'static>>,
     msgs: PosixMqQueue,
     notify: Option<MqNotifyReg>,
     waiting_receivers: usize,
@@ -3336,24 +3325,20 @@ static NEXT_MQ_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_MQ_NOTIFICATIONS: AtomicUsize = AtomicUsize::new(0);
 static MQ_TABLE: RwLock<AdmittedMap<u64, Arc<PosixMq>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
-static MQ_NS_COUNTS: Mutex<NsCountMap> = Mutex::new(NsCountMap::new());
-static MQ_USER_BYTES: Mutex<MqUserBytesTable> = Mutex::new(MqUserBytesTable::new());
 
 /// Remove an unlinked, handle-less `PosixMq` from `MQ_TABLE` and atomically
-/// uncharge its per-namespace queue slot and per-user `RLIMIT_MSGQUEUE` bytes.
+/// release its RAII per-namespace queue slot and per-user `RLIMIT_MSGQUEUE` byte guards.
 fn reap_mq_entry_locked(
     table: &mut AdmittedMap<u64, Arc<PosixMq>>,
     id: u64,
 ) -> Option<Arc<PosixMq>> {
     let mq = table.remove_retaining_capacity(&id)?;
-    let (ns_id, charged_uid, charged_bytes) = {
+    {
         let mut inner = mq.inner.lock();
-        let bytes = inner.charged_bytes;
         inner.charged_bytes = 0;
-        (inner.ipc_ns_id, inner.charged_uid, bytes)
-    };
-    MQ_NS_COUNTS.lock().uncharge(ns_id);
-    MQ_USER_BYTES.lock().uncharge(charged_uid, charged_bytes);
+        let _ = inner.bytes_quota.take();
+        let _ = inner.ns_quota.take();
+    }
     Some(mq)
 }
 
@@ -3601,7 +3586,7 @@ pub fn mq_open_arc_with_limits(
 
     let id = next_u64_id(&NEXT_MQ_ID)?;
     let effective_mode = (mode & !umask) & 0o777;
-    let mq = if let Some(mut reused) = try_pop_recycled_sysv(&MQ_RECYCLE_POOL) {
+    let mut mq = if let Some(mut reused) = try_pop_recycled_sysv(&MQ_RECYCLE_POOL) {
         if let Some(inst) = Arc::get_mut(&mut reused) {
             inst.id.store(id, Ordering::Relaxed);
             inst.rx_seq.store(0, Ordering::Relaxed);
@@ -3615,6 +3600,8 @@ pub fn mq_open_arc_with_limits(
             inner.msgsize = msgsize;
             inner.charged_uid = ruid;
             inner.charged_bytes = charge_bytes;
+            inner.ns_quota = None;
+            inner.bytes_quota = None;
             inner.msgs.clear();
             inner.notify = None;
             inner.waiting_receivers = 0;
@@ -3641,6 +3628,8 @@ pub fn mq_open_arc_with_limits(
                     msgsize,
                     charged_uid: ruid,
                     charged_bytes: charge_bytes,
+                    ns_quota: None,
+                    bytes_quota: None,
                     msgs: PosixMqQueue::new(),
                     notify: None,
                     waiting_receivers: 0,
@@ -3671,6 +3660,8 @@ pub fn mq_open_arc_with_limits(
                 msgsize,
                 charged_uid: ruid,
                 charged_bytes: charge_bytes,
+                ns_quota: None,
+                bytes_quota: None,
                 msgs: PosixMqQueue::new(),
                 notify: None,
                 waiting_receivers: 0,
@@ -3705,40 +3696,81 @@ pub fn mq_open_arc_with_limits(
     } else {
         MQ_MAX_QUEUES
     };
-    if let Err(err) = MQ_NS_COUNTS.lock().try_charge(ipc_ns_id, queue_cap) {
+    let ns_principal = ResourcePrincipal::ipc_namespace(ipc_ns_id);
+    let ns_policy = QuotaPolicy::per_owner_only(queue_cap as u64, false);
+    let bytes_principal = ResourcePrincipal::real_host_uid(ruid, true);
+    let bytes_policy = QuotaPolicy::per_owner_only(rlimit_msgqueue, false);
+    if let Err(err) = MQ_NS_LEDGER.check_reserve(ns_principal, 1, ns_policy) {
         drop(names);
         drop(table);
         recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
-        return Err(err);
+        return Err(map_ipc_ns_ledger_err(err));
     }
-    if let Err(err) = MQ_USER_BYTES
-        .lock()
-        .try_charge(ruid, charge_bytes, rlimit_msgqueue)
+    if let Err(err) =
+        MQ_USER_BYTES_LEDGER.check_reserve(bytes_principal, charge_bytes, bytes_policy)
     {
-        MQ_NS_COUNTS.lock().uncharge(ipc_ns_id);
         drop(names);
         drop(table);
         recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
-        return Err(err);
+        return Err(map_mq_rlimit_ledger_err(err));
+    }
+    let prepared_table = match table.prepare_capacity_for(1) {
+        Ok(p) => p,
+        Err(_) => {
+            drop(names);
+            drop(table);
+            recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
+            return Err(SyscallError::ENOMEM);
+        }
+    };
+    let prepared_names = match names.prepare_capacity_for(1) {
+        Ok(p) => p,
+        Err(_) => {
+            drop(prepared_table);
+            drop(names);
+            drop(table);
+            recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
+            return Err(SyscallError::ENOMEM);
+        }
+    };
+    let ns_quota = match MQ_NS_LEDGER.try_reserve(ns_principal, 1, ns_policy) {
+        Ok(guard) => guard,
+        Err(err) => {
+            drop(prepared_names);
+            drop(prepared_table);
+            drop(names);
+            drop(table);
+            recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
+            return Err(map_ipc_ns_ledger_err(err));
+        }
+    };
+    let bytes_quota =
+        match MQ_USER_BYTES_LEDGER.try_reserve(bytes_principal, charge_bytes, bytes_policy) {
+            Ok(guard) => guard,
+            Err(err) => {
+                drop(ns_quota);
+                drop(prepared_names);
+                drop(prepared_table);
+                drop(names);
+                drop(table);
+                recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
+                return Err(map_mq_rlimit_ledger_err(err));
+            }
+        };
+    if let Some(inst) = Arc::get_mut(&mut mq) {
+        let inner = inst.inner.get_mut();
+        inner.ns_quota = Some(ns_quota);
+        inner.bytes_quota = Some(bytes_quota);
     }
     let ret_mq = Arc::clone(&mq);
-    if table.try_insert(id, mq).is_err() {
-        MQ_USER_BYTES.lock().uncharge(ruid, charge_bytes);
-        MQ_NS_COUNTS.lock().uncharge(ipc_ns_id);
-        drop(names);
-        drop(table);
-        return Err(SyscallError::ENOMEM);
+    if let Some(p) = prepared_table {
+        let _ = table.install_prepared_deferred(p);
     }
-    if names.try_insert(lookup_key, id).is_err() {
-        let removed = reap_mq_entry_locked(&mut table, id);
-        drop(names);
-        drop(table);
-        drop(ret_mq);
-        if let Some(m) = removed {
-            recycle_or_drop_sysv(&MQ_RECYCLE_POOL, m);
-        }
-        return Err(SyscallError::ENOMEM);
+    if let Some(p) = prepared_names {
+        let _ = names.install_prepared_deferred(p);
     }
+    let _ = table.insert_unique_reserved(id, mq);
+    let _ = names.insert_unique_reserved(lookup_key, id);
     Ok((id, ret_mq))
 }
 
@@ -4955,35 +4987,58 @@ mod tests {
     #[test]
     fn ipc_7_per_ns_limits_rlimit_msgqueue_cap_sys_resource_and_prio_fifo() {
         // 1) Per-namespace counter isolation: filling ns_a does not block ns_b.
-        let mut ns_counts = NsCountMap::new();
+        let ns_ledger = ResourceLedger::new(ResourceClass::PosixMqNs, HeapClass::CoreProcess);
+        let mq_policy = QuotaPolicy::per_owner_only(MQ_MAX_QUEUES as u64, false);
+        let mut ns_guards = alloc::vec::Vec::with_capacity(MQ_MAX_QUEUES);
         for _ in 0..MQ_MAX_QUEUES {
-            ns_counts
-                .try_charge(101, MQ_MAX_QUEUES)
-                .expect("charge ns_a");
+            ns_guards.push(
+                ns_ledger
+                    .try_reserve(ResourcePrincipal::ipc_namespace(101), 1, mq_policy)
+                    .map_err(map_ipc_ns_ledger_err)
+                    .expect("charge ns_a"),
+            );
         }
         assert_eq!(
-            ns_counts.try_charge(101, MQ_MAX_QUEUES),
-            Err(SyscallError::ENOSPC)
+            ns_ledger
+                .try_reserve(ResourcePrincipal::ipc_namespace(101), 1, mq_policy)
+                .map_err(map_ipc_ns_ledger_err)
+                .err(),
+            Some(SyscallError::ENOSPC)
         );
-        ns_counts
-            .try_charge(102, MQ_MAX_QUEUES)
+        let _ns_b_guard = ns_ledger
+            .try_reserve(ResourcePrincipal::ipc_namespace(102), 1, mq_policy)
+            .map_err(map_ipc_ns_ledger_err)
             .expect("sibling namespace must remain unaffected");
-        assert_eq!(ns_counts.count(101), MQ_MAX_QUEUES);
-        assert_eq!(ns_counts.count(102), 1);
+        assert_eq!(
+            ns_ledger.owner_used(OwnerKey::IpcNamespace(101)) as usize,
+            MQ_MAX_QUEUES
+        );
+        assert_eq!(ns_ledger.owner_used(OwnerKey::IpcNamespace(102)), 1);
+        drop(_ns_b_guard);
+        drop(ns_guards);
+        assert_eq!(ns_ledger.owner_used(OwnerKey::IpcNamespace(101)), 0);
 
         // Same isolation for SHM_MAX_SEGMENTS without allocating 4096 live segments.
-        let mut shm_counts = NsCountMap::new();
-        for _ in 0..SHM_MAX_SEGMENTS {
-            shm_counts
-                .try_charge(201, SHM_MAX_SEGMENTS)
-                .expect("charge shm ns_a");
-        }
+        let shm_ledger = ResourceLedger::new(ResourceClass::SysvShmNs, HeapClass::CoreProcess);
+        let shm_policy = QuotaPolicy::per_owner_only(SHM_MAX_SEGMENTS as u64, false);
+        let _shm_full = shm_ledger
+            .try_reserve(
+                ResourcePrincipal::ipc_namespace(201),
+                SHM_MAX_SEGMENTS as u64,
+                shm_policy,
+            )
+            .map_err(map_ipc_ns_ledger_err)
+            .expect("charge shm ns_a");
         assert_eq!(
-            shm_counts.try_charge(201, SHM_MAX_SEGMENTS),
-            Err(SyscallError::ENOSPC)
+            shm_ledger
+                .try_reserve(ResourcePrincipal::ipc_namespace(201), 1, shm_policy)
+                .map_err(map_ipc_ns_ledger_err)
+                .err(),
+            Some(SyscallError::ENOSPC)
         );
-        shm_counts
-            .try_charge(202, SHM_MAX_SEGMENTS)
+        let _shm_sibling = shm_ledger
+            .try_reserve(ResourcePrincipal::ipc_namespace(202), 1, shm_policy)
+            .map_err(map_ipc_ns_ledger_err)
             .expect("sibling shm namespace must succeed");
 
         // 2) Live mq_open: unprivileged caller cannot exceed MQ_DEFAULT_MAXMSG
@@ -5042,8 +5097,8 @@ mod tests {
             single_charge,
         )
         .expect("first mq within RLIMIT_MSGQUEUE");
-        assert_eq!(MQ_USER_BYTES.lock().used_bytes(uid), single_charge);
-        assert_eq!(MQ_NS_COUNTS.lock().count(ns_a), 1);
+        assert_eq!(mq_user_used_bytes(uid), single_charge);
+        assert_eq!(mq_ns_count(ns_a), 1);
         assert_eq!(
             mq_open_arc_with_limits(
                 ns_b,
@@ -5106,15 +5161,15 @@ mod tests {
         }
         assert!(mq_priv.inner.lock().msgs.is_empty());
 
-        // Cleanup uncharges both MQ_NS_COUNTS and MQ_USER_BYTES to 0.
+        // Cleanup uncharges both MQ_NS_LEDGER and MQ_USER_BYTES_LEDGER to 0.
         mq_unlink(ns_a, "ipc7_rlim_1", uid, false).unwrap();
         mq_release_handle_arc(id1, Some(mq1));
         mq_unlink(ns_b, "ipc7_priv_queue", uid + 1, false).unwrap();
         mq_release_handle_arc(id_priv, Some(mq_priv));
-        assert_eq!(MQ_USER_BYTES.lock().used_bytes(uid), 0);
-        assert_eq!(MQ_USER_BYTES.lock().used_bytes(uid + 1), 0);
-        assert_eq!(MQ_NS_COUNTS.lock().count(ns_a), 0);
-        assert_eq!(MQ_NS_COUNTS.lock().count(ns_b), 0);
+        assert_eq!(mq_user_used_bytes(uid), 0);
+        assert_eq!(mq_user_used_bytes(uid + 1), 0);
+        assert_eq!(mq_ns_count(ns_a), 0);
+        assert_eq!(mq_ns_count(ns_b), 0);
     }
 }
 
