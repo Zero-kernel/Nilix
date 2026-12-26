@@ -1910,15 +1910,24 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Register order-0 physical frame allocator for DRM dumb/PRIME buffers before
     // initializing `/dev/dri/card0` & `/dev/dri/renderD128` so Mesa/compositor
     // multi-megabyte surfaces bypass the bounded kernel heap.
+    // S7 (#685): also charge per-host-UID DRM backing bytes through the shared
+    // resource ledger with initial-user_ns root reserve (1/4 share per UID).
+    static DRM_BACKING_LEDGER: mm::ResourceLedger =
+        mm::ResourceLedger::new(mm::ResourceClass::DrmBackingBytes, mm::HeapClass::Vfs);
     drivers::drm_virtio_gpu::register_page_allocator(
         drivers::drm_virtio_gpu::DrmPageAllocatorHooks {
             try_charge: |bytes| {
-                // Keep this hard charge armed for the entire backing lifetime.
-                // Its saved ancestry allows final PRIME release under a device
-                // lock without looking up the creator or taking cgroup locks.
+                // Keep both the cgroup hard charge and S7 per-UID ledger guard
+                // armed for the entire backing lifetime (including PRIME).
                 let id = kernel_core::process::current_cgroup_id()?;
+                let limit = drivers::drm_virtio_gpu::runtime_max_live_dumb_bytes();
+                let policy = mm::QuotaPolicy::global_with_root_reserve(limit, limit / 4, limit / 4);
+                let principal = kernel_core::resource_owner::current_effective_host_principal();
+                let ledger_guard = DRM_BACKING_LEDGER
+                    .try_reserve(principal, bytes, policy)
+                    .ok()?;
                 let receipt = kernel_core::cgroup::FaultMemoryCharge::try_new(id, bytes).ok()?;
-                drivers::drm_virtio_gpu::DrmMemoryCharge::try_new(receipt)
+                drivers::drm_virtio_gpu::DrmMemoryCharge::try_new((receipt, ledger_guard))
             },
             alloc_zeroed_page: || {
                 let frame = mm::buddy_allocator::alloc_physical_pages_no_oom(1)?;

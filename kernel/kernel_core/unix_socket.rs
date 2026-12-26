@@ -25,6 +25,10 @@
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use mm::resource_ledger::{
+    LedgerError, LedgerGuard, OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger,
+    ResourcePrincipal, UNMAPPED_HOST_UID,
+};
 use mm::{
     arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedMap, AdmittedVec, HeapCharge,
     HeapClass,
@@ -292,89 +296,47 @@ pub enum UnixConnState {
 }
 
 // ============================================================================
-// In-flight SCM_RIGHTS FD Wrapper & Per-UID / Global Quota
+// In-flight SCM_RIGHTS FD Wrapper & Per-UID / Global Quota (S7 ResourceLedger)
 // ============================================================================
 
-static GLOBAL_INFLIGHT_FDS: AtomicUsize = AtomicUsize::new(0);
+static UNIX_INFLIGHT_FD_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::UnixInflightFd, HeapClass::SocketObject);
 
-struct InFlightQuotaState {
-    global: usize,
-    by_uid: AdmittedMap<u32, usize>,
-}
+const UNIX_INFLIGHT_POLICY: QuotaPolicy = QuotaPolicy::global_with_root_reserve(
+    UNIX_MAX_INFLIGHT_FDS as u64,
+    UNIX_ROOT_RESERVE_INFLIGHT_FDS as u64,
+    UNIX_MAX_INFLIGHT_FDS_PER_UID as u64,
+);
 
-impl InFlightQuotaState {
-    const fn new() -> Self {
-        Self {
-            global: 0,
-            by_uid: AdmittedMap::new(HeapClass::SocketObject),
-        }
+#[inline]
+fn map_unix_inflight_ledger_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::ETOOMANYREFS,
     }
 }
 
-static INFLIGHT_FD_QUOTA: Mutex<InFlightQuotaState> = Mutex::new(InFlightQuotaState::new());
-
 /// RAII quota token for one in-flight `SCM_RIGHTS` file descriptor, charging
-/// both the global ceiling and the sending host UID's share (#449).
-struct InFlightQuotaGuard {
-    sender_host_uid: u32,
-}
+/// both the global ceiling and the sending host UID's share (#449, #685).
+struct InFlightQuotaGuard(LedgerGuard<'static>);
 
 impl InFlightQuotaGuard {
     fn try_acquire(sender_host_uid: u32) -> Result<Self, SyscallError> {
-        let mut state = INFLIGHT_FD_QUOTA.lock();
-        if state.global >= UNIX_MAX_INFLIGHT_FDS {
-            return Err(SyscallError::ETOOMANYREFS);
-        }
-        if sender_host_uid != 0 {
-            if state.global >= UNIX_MAX_INFLIGHT_FDS - UNIX_ROOT_RESERVE_INFLIGHT_FDS {
-                return Err(SyscallError::ETOOMANYREFS);
-            }
-            let cur_uid = state.by_uid.get(&sender_host_uid).copied().unwrap_or(0);
-            if cur_uid >= UNIX_MAX_INFLIGHT_FDS_PER_UID {
-                return Err(SyscallError::ETOOMANYREFS);
-            }
-            let next_uid = cur_uid.checked_add(1).ok_or(SyscallError::ETOOMANYREFS)?;
-            if let Some(slot) = state.by_uid.get_mut(&sender_host_uid) {
-                *slot = next_uid;
-            } else {
-                state
-                    .by_uid
-                    .try_insert(sender_host_uid, next_uid)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            }
-        }
-        state.global = state.global.saturating_add(1);
-        GLOBAL_INFLIGHT_FDS.store(state.global, Ordering::Release);
-        Ok(Self { sender_host_uid })
-    }
-}
-
-impl Drop for InFlightQuotaGuard {
-    fn drop(&mut self) {
-        let mut state = INFLIGHT_FD_QUOTA.lock();
-        debug_assert!(state.global > 0, "GLOBAL_INFLIGHT_FDS underflow");
-        state.global = state.global.saturating_sub(1);
-        GLOBAL_INFLIGHT_FDS.store(state.global, Ordering::Release);
-        if self.sender_host_uid != 0 {
-            let remove_entry = match state.by_uid.get_mut(&self.sender_host_uid) {
-                Some(slot) => {
-                    debug_assert!(*slot > 0, "per-UID inflight FD count underflow");
-                    *slot = slot.saturating_sub(1);
-                    *slot == 0
-                }
-                None => false,
-            };
-            if remove_entry {
-                let _ = state.by_uid.remove(&self.sender_host_uid);
-            }
-        }
+        let principal = ResourcePrincipal::effective_host_uid(
+            sender_host_uid,
+            sender_host_uid != UNMAPPED_HOST_UID,
+        );
+        UNIX_INFLIGHT_FD_LEDGER
+            .try_reserve(principal, 1, UNIX_INFLIGHT_POLICY)
+            .map(Self)
+            .map_err(map_unix_inflight_ledger_err)
     }
 }
 
 /// Current number of in-flight `SCM_RIGHTS` descriptors (for tests/diagnostics).
 #[inline]
 pub fn global_inflight_fd_count() -> usize {
-    GLOBAL_INFLIGHT_FDS.load(Ordering::Acquire)
+    UNIX_INFLIGHT_FD_LEDGER.global_used() as usize
 }
 
 /// One detached file descriptor queued in an `AF_UNIX` message via `SCM_RIGHTS`.
@@ -1584,11 +1546,32 @@ struct FsSocketBinding {
     _pin: SocketInodePin,
 }
 
+/// Shared S7 ledger for `AF_UNIX` socket quotas (effective host UID, 1/4 share,
+/// `UNIX_ROOT_RESERVE_SOCKETS` reserved for initial-`user_ns` host root).
+static UNIX_SOCKET_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::UnixSocket, HeapClass::SocketObject);
+
+const UNIX_SOCKET_POLICY: QuotaPolicy = QuotaPolicy::global_with_root_reserve(
+    UNIX_MAX_SOCKETS as u64,
+    UNIX_ROOT_RESERVE_SOCKETS as u64,
+    UNIX_MAX_SOCKETS_PER_UID as u64,
+);
+
+#[inline]
+fn map_unix_socket_ledger_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::ENFILE,
+    }
+}
+
+struct RegisteredUnixSocket {
+    sock: Arc<UnixSocketState>,
+    _quota: LedgerGuard<'static>,
+}
+
 struct UnixSocketTable {
-    sockets: AdmittedMap<u64, Arc<UnixSocketState>>,
-    /// Per-host-UID count of live registered sockets for unprivileged UIDs
-    /// (UID 0 is bounded only by `UNIX_MAX_SOCKETS` with reserved headroom).
-    uid_socket_counts: AdmittedMap<u32, usize>,
+    sockets: AdmittedMap<u64, RegisteredUnixSocket>,
     fs_bindings: AdmittedMap<FsSocketKey, FsSocketBinding>,
     abstract_bindings: AdmittedMap<(cap::NamespaceId, UnixAbstractName), u64>,
 }
@@ -1597,67 +1580,27 @@ impl UnixSocketTable {
     const fn new() -> Self {
         Self {
             sockets: AdmittedMap::new(HeapClass::SocketObject),
-            uid_socket_counts: AdmittedMap::new(HeapClass::SocketObject),
             fs_bindings: AdmittedMap::new(HeapClass::SocketObject),
             abstract_bindings: AdmittedMap::new(HeapClass::SocketObject),
         }
     }
 
+    #[cfg(test)]
     fn check_socket_quota(
         total_live: usize,
         uid_live: usize,
         host_uid: u32,
         count: usize,
     ) -> Result<(), SyscallError> {
-        if total_live.saturating_add(count) > UNIX_MAX_SOCKETS {
-            return Err(SyscallError::ENFILE);
-        }
-        if host_uid != 0 {
-            if total_live.saturating_add(count) > UNIX_MAX_SOCKETS - UNIX_ROOT_RESERVE_SOCKETS {
-                return Err(SyscallError::ENFILE);
-            }
-            if uid_live.saturating_add(count) > UNIX_MAX_SOCKETS_PER_UID {
-                return Err(SyscallError::ENFILE);
-            }
-        }
-        Ok(())
-    }
-
-    fn charge_uid_sockets(&mut self, host_uid: u32, count: usize) -> Result<(), SyscallError> {
-        let cur_uid = if host_uid != 0 {
-            self.uid_socket_counts.get(&host_uid).copied().unwrap_or(0)
-        } else {
-            0
-        };
-        Self::check_socket_quota(self.sockets.len(), cur_uid, host_uid, count)?;
-        if host_uid != 0 {
-            let next_uid = cur_uid.saturating_add(count);
-            if let Some(slot) = self.uid_socket_counts.get_mut(&host_uid) {
-                *slot = next_uid;
-            } else {
-                self.uid_socket_counts
-                    .try_insert(host_uid, next_uid)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn uncharge_uid_sockets(&mut self, host_uid: u32, count: usize) {
-        if host_uid == 0 || count == 0 {
-            return;
-        }
-        let remove_entry = match self.uid_socket_counts.get_mut(&host_uid) {
-            Some(slot) => {
-                debug_assert!(*slot >= count, "per-UID unix socket count underflow");
-                *slot = slot.saturating_sub(count);
-                *slot == 0
-            }
-            None => false,
-        };
-        if remove_entry {
-            let _ = self.uid_socket_counts.remove(&host_uid);
-        }
+        let principal = ResourcePrincipal::effective_host_uid(host_uid, true);
+        ResourceLedger::check_policy_only(
+            total_live as u64,
+            uid_live as u64,
+            principal,
+            count as u64,
+            UNIX_SOCKET_POLICY,
+        )
+        .map_err(map_unix_socket_ledger_err)
     }
 
     fn try_register_socket(
@@ -1666,12 +1609,21 @@ impl UnixSocketTable {
         sock: Arc<UnixSocketState>,
     ) -> Result<(), SyscallError> {
         let host_uid = sock.quota_host_uid;
-        self.charge_uid_sockets(host_uid, 1)?;
-        if self.sockets.try_insert(id, sock).is_err() {
-            self.uncharge_uid_sockets(host_uid, 1);
-            return Err(SyscallError::ENOMEM);
-        }
-        Ok(())
+        let principal =
+            ResourcePrincipal::effective_host_uid(host_uid, host_uid != UNMAPPED_HOST_UID);
+        let quota = UNIX_SOCKET_LEDGER
+            .try_reserve(principal, 1, UNIX_SOCKET_POLICY)
+            .map_err(map_unix_socket_ledger_err)?;
+        self.sockets
+            .try_insert(
+                id,
+                RegisteredUnixSocket {
+                    sock,
+                    _quota: quota,
+                },
+            )
+            .map(|_| ())
+            .map_err(|_| SyscallError::ENOMEM)
     }
 
     fn try_register_socketpair(
@@ -1682,29 +1634,47 @@ impl UnixSocketTable {
         sock1: Arc<UnixSocketState>,
     ) -> Result<(), SyscallError> {
         let host_uid = sock0.quota_host_uid;
-        self.charge_uid_sockets(host_uid, 2)?;
-        if self.sockets.try_reserve(2).is_err() {
-            self.uncharge_uid_sockets(host_uid, 2);
+        let principal =
+            ResourcePrincipal::effective_host_uid(host_uid, host_uid != UNMAPPED_HOST_UID);
+        let mut quota0 = UNIX_SOCKET_LEDGER
+            .try_reserve(principal, 2, UNIX_SOCKET_POLICY)
+            .map_err(map_unix_socket_ledger_err)?;
+        let quota1 = quota0.split(1).ok_or(SyscallError::ENFILE)?;
+        self.sockets
+            .try_reserve(2)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        if self
+            .sockets
+            .try_insert(
+                id0,
+                RegisteredUnixSocket {
+                    sock: sock0,
+                    _quota: quota0,
+                },
+            )
+            .is_err()
+        {
             return Err(SyscallError::ENOMEM);
         }
-        if self.sockets.try_insert(id0, sock0).is_err() {
-            self.uncharge_uid_sockets(host_uid, 2);
-            return Err(SyscallError::ENOMEM);
-        }
-        if self.sockets.try_insert(id1, sock1).is_err() {
+        if self
+            .sockets
+            .try_insert(
+                id1,
+                RegisteredUnixSocket {
+                    sock: sock1,
+                    _quota: quota1,
+                },
+            )
+            .is_err()
+        {
             let _ = self.sockets.remove(&id0);
-            self.uncharge_uid_sockets(host_uid, 2);
             return Err(SyscallError::ENOMEM);
         }
         Ok(())
     }
 
     fn unregister_socket(&mut self, id: u64) -> Option<Arc<UnixSocketState>> {
-        let removed = self.sockets.remove(&id);
-        if let Some(ref s) = removed {
-            self.uncharge_uid_sockets(s.quota_host_uid, 1);
-        }
-        removed
+        self.sockets.remove(&id).map(|entry| entry.sock)
     }
 }
 
@@ -1771,7 +1741,8 @@ pub fn snapshot_unix_diag(
     let mut handles: AdmittedVec<Arc<UnixSocketState>> = AdmittedVec::new(HeapClass::SocketPayload);
     {
         let table = UNIX_TABLE.read();
-        for sock in table.sockets.values() {
+        for entry in table.sockets.values() {
+            let sock = &entry.sock;
             if sock.net_ns_id != target_ns {
                 continue;
             }
@@ -1825,7 +1796,11 @@ pub fn snapshot_unix_diag(
 
 /// Look up a live `AF_UNIX` socket by ID.
 pub fn get_unix_socket(id: u64) -> Option<Arc<UnixSocketState>> {
-    UNIX_TABLE.read().sockets.get(&id).cloned()
+    UNIX_TABLE
+        .read()
+        .sockets
+        .get(&id)
+        .map(|entry| Arc::clone(&entry.sock))
 }
 
 /// Create a new unbound `AF_UNIX` socket and register it in `UNIX_TABLE`.
@@ -1908,7 +1883,7 @@ pub fn bind_unix_pathname(
     if !table
         .sockets
         .get(&sock.id)
-        .is_some_and(|registered| Arc::ptr_eq(registered, sock))
+        .is_some_and(|registered| Arc::ptr_eq(&registered.sock, sock))
     {
         return Err(SyscallError::EBADF);
     }
@@ -2008,7 +1983,7 @@ pub fn listen_unix(sock: &Arc<UnixSocketState>, backlog: u32) -> Result<(), Sysc
 pub fn lookup_unix_by_fs_key(key: FsSocketKey) -> Option<Arc<UnixSocketState>> {
     let table = UNIX_TABLE.read();
     let id = table.fs_bindings.get(&key)?.owner;
-    table.sockets.get(&id).cloned()
+    table.sockets.get(&id).map(|entry| Arc::clone(&entry.sock))
 }
 
 /// Look up a bound `AF_UNIX` target socket by `(net_ns_id, abstract_name)`.
@@ -2018,7 +1993,7 @@ pub fn lookup_unix_by_abstract(
 ) -> Option<Arc<UnixSocketState>> {
     let table = UNIX_TABLE.read();
     let id = *table.abstract_bindings.get(&(net_ns_id, name))?;
-    table.sockets.get(&id).cloned()
+    table.sockets.get(&id).map(|entry| Arc::clone(&entry.sock))
 }
 
 /// Disconnect a `SOCK_DGRAM` socket (`connect(AF_UNSPEC)`).
@@ -5474,7 +5449,10 @@ mod tests {
         drop(guard_1001);
         drop(guard_root);
         // After dropping all guards, UID 1000 recovers and its map entry is cleaned up.
-        assert!(INFLIGHT_FD_QUOTA.lock().by_uid.get(&1000).is_none());
+        assert_eq!(
+            UNIX_INFLIGHT_FD_LEDGER.owner_used(OwnerKey::EffectiveHostUid(1000)),
+            0
+        );
         let recovered = InFlightQuotaGuard::try_acquire(1000).expect("uid 1000 recovered");
         drop(recovered);
 
@@ -5537,15 +5515,15 @@ mod tests {
             create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(2000), tenant_cred)
                 .expect("pair");
         assert_eq!(
-            UNIX_TABLE.read().uid_socket_counts.get(&2000).copied(),
-            Some(3)
+            UNIX_SOCKET_LEDGER.owner_used(OwnerKey::EffectiveHostUid(2000)),
+            3
         );
 
         connect_unix(&client, &listener, tenant_cred, test_ctx(1)).expect("connect");
         // Connecting to root listener creates child socket charged to client UID 2000.
         assert_eq!(
-            UNIX_TABLE.read().uid_socket_counts.get(&2000).copied(),
-            Some(4)
+            UNIX_SOCKET_LEDGER.owner_used(OwnerKey::EffectiveHostUid(2000)),
+            4
         );
         let accepted = listener
             .pop_pending_accept()
@@ -5556,6 +5534,9 @@ mod tests {
         close_unix_socket(p0.id);
         close_unix_socket(p1.id);
         close_unix_socket(listener.id);
-        assert!(UNIX_TABLE.read().uid_socket_counts.get(&2000).is_none());
+        assert_eq!(
+            UNIX_SOCKET_LEDGER.owner_used(OwnerKey::EffectiveHostUid(2000)),
+            0
+        );
     }
 }
