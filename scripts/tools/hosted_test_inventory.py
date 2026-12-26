@@ -165,7 +165,7 @@ def compile_suite(root, target, logs, profile, name, kind, args, *, inventory_on
         binary.parent.mkdir(parents=True, exist_ok=True)
         # This is the independent RuntimeTest source-discovery oracle, not the
         # number of libtest functions in this suite. Preserve its existing gate.
-        env['NILIX_TEST_TOTAL'] = '85'
+        env['NILIX_TEST_TOTAL'] = '86'
         command(['rustc', TOOLCHAIN, '--edition=2021', *(['-O'] if flags else []),
                  '--test', source_file, '-o', str(binary)], cwd, env, logs / f'{name}.build.log')
         return binary, cwd, env, [], []

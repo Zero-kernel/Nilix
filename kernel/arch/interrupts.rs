@@ -2115,8 +2115,10 @@ extern "C" fn debug_handler(
 
     let returning_to_user = (stack_frame.code_segment.0 & 0x3) == 3;
     if !returning_to_user {
+        let mut rip = stack_frame.instruction_pointer.as_u64();
         let mut rflags = stack_frame.cpu_flags.bits();
-        if kernel_core::probes::handle_kprobe_singlestep(&mut rflags) {
+        if kernel_core::probes::handle_kprobe_singlestep(&mut rip, &mut rflags) {
+            stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
             stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(rflags);
         } else {
             // Non-kprobe Ring-0 `#DB`: covers both Ring-0 `usercopy` hitting a
