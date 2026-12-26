@@ -524,4 +524,92 @@ mod tests {
         assert!(table.entries.is_empty());
         assert!(table.holds.is_empty());
     }
+
+    #[test]
+    fn flock_per_uid_quota_isolates_tenants_and_releases_on_unlock() {
+        use mm::heap_admission::{set_current_owner, HeapOwner};
+
+        struct CurrentOwnerGuard;
+        impl Drop for CurrentOwnerGuard {
+            fn drop(&mut self) {
+                set_current_owner(None);
+            }
+        }
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut table = FlockTable::new();
+        let owner_a = HeapOwner::try_new_for_uid(46451).expect("flock tenant A");
+        let owner_b = HeapOwner::try_new_for_uid(46452).expect("flock tenant B");
+        let key_shared = FlockKey { fs_id: 9, ino: 100 };
+        let key_a_extra = FlockKey { fs_id: 9, ino: 101 };
+        let key_b_only = FlockKey { fs_id: 9, ino: 200 };
+
+        let _owner_guard = CurrentOwnerGuard;
+        set_current_owner(Some(owner_a.clone()));
+
+        // Acquire one lock as tenant A, then exhaust the remaining per-UID flock
+        // units for tenant A.
+        assert_eq!(
+            table.try_apply(key_shared, 1001, Some(LockKind::Shared)),
+            Ok(ApplyOutcome::Done {
+                wake_waiters: false
+            })
+        );
+        let mut quota_filler = FileLockCharge::try_new().expect("tenant A filler unit");
+        assert!(quota_filler.try_resize(FileLockCharge::MAX_UNITS - 1));
+
+        // Exhausted tenant A fails closed with ENOLCK on both new-inode and
+        // existing-inode paths without leaking entries or holds.
+        assert_eq!(
+            table.try_apply(key_a_extra, 1001, Some(LockKind::Exclusive)),
+            Err(SyscallError::ENOLCK)
+        );
+        assert_eq!(
+            table.try_apply(key_shared, 1002, Some(LockKind::Shared)),
+            Err(SyscallError::ENOLCK)
+        );
+        assert_eq!(table.entries.len(), 1);
+        assert_eq!(table.holds.len(), 1);
+
+        // Tenant B (separate UID) is completely unaffected by tenant A's quota.
+        set_current_owner(Some(owner_b.clone()));
+        assert_eq!(
+            table.try_apply(key_shared, 2001, Some(LockKind::Shared)),
+            Ok(ApplyOutcome::Done {
+                wake_waiters: false
+            })
+        );
+        assert_eq!(
+            table.try_apply(key_b_only, 2001, Some(LockKind::Exclusive)),
+            Ok(ApplyOutcome::Done {
+                wake_waiters: false
+            })
+        );
+
+        // Unlocking tenant A's hold immediately returns its unit so tenant A can
+        // lock another inode without dropping the rest of its quota.
+        set_current_owner(Some(owner_a));
+        assert_eq!(
+            table.try_apply(key_shared, 1001, None),
+            Ok(ApplyOutcome::Done { wake_waiters: true })
+        );
+        assert_eq!(
+            table.try_apply(key_a_extra, 1001, Some(LockKind::Exclusive)),
+            Ok(ApplyOutcome::Done {
+                wake_waiters: false
+            })
+        );
+
+        let mut wake_buf = [FlockKey { fs_id: 0, ino: 0 }; 8];
+        let (n_a, more_a) = table.release_owner(1001, &mut wake_buf);
+        assert_eq!((n_a, more_a), (1, false));
+        let (n_b, more_b) = table.release_owner(2001, &mut wake_buf);
+        assert_eq!((n_b, more_b), (2, false));
+        assert!(table.entries.is_empty());
+        assert!(table.holds.is_empty());
+
+        drop(quota_filler);
+        assert!(FileLockCharge::try_new().is_some());
+    }
 }

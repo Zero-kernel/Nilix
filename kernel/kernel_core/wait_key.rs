@@ -898,6 +898,100 @@ pub fn unsubscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) {
     drop(removed_vec);
 }
 
+/// Visit every distinct `epoll_id` currently subscribed to `key`, invoking
+/// `f(epoll_id, upgraded_instance)` strictly OUTSIDE `EPOLL_SUBSCRIBERS` lock
+/// and with interrupts enabled (#442 `kc-events-tty-4`).
+///
+/// Uses fixed 64-entry stack chunks and an ascending `epoll_id` cursor:
+/// - O(1) zero-lock return when `key` has no subscribers (the common `close()` path).
+/// - Zero heap allocation even when >64 epoll instances watch the same `WaitKey`.
+/// - Skips already-dropped weak instances without touching `EPOLL_TABLE`.
+pub fn for_each_subscribed_epoll(
+    key: WaitKey,
+    mut f: impl FnMut(u64, Option<alloc::sync::Arc<crate::epoll::EpollInstance>>),
+) {
+    if ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+
+    const CHUNK: usize = 64;
+    let mut cursor: Option<u64> = None;
+
+    loop {
+        let mut batch: [(
+            u64,
+            Option<alloc::sync::Arc<crate::epoll::EpollInstance>>,
+            bool,
+        ); CHUNK] = [const { (0, None, false) }; CHUNK];
+        let mut n = 0usize;
+        let mut more = false;
+
+        with_irq_disabled(|| {
+            let table = EPOLL_SUBSCRIBERS.read();
+            let Some(slice) = table.get_slice(&key) else {
+                return;
+            };
+            // Step 1: Select the <= CHUNK smallest distinct epoll_ids strictly
+            // greater than `cursor` using plain integers so no `Arc` is ever
+            // dropped under `EPOLL_SUBSCRIBERS.read()` or with IRQs disabled.
+            let mut selected: [(u64, usize); CHUNK] = [(0, 0); CHUNK];
+            for (slice_idx, s) in slice.iter().enumerate() {
+                if let Some(prev) = cursor {
+                    if s.epoll_id <= prev {
+                        continue;
+                    }
+                }
+                match selected[..n].binary_search_by_key(&s.epoll_id, |e| e.0) {
+                    Ok(_) => continue,
+                    Err(ins) => {
+                        if n < CHUNK {
+                            for j in (ins..n).rev() {
+                                selected[j + 1] = selected[j];
+                            }
+                            selected[ins] = (s.epoll_id, slice_idx);
+                            n += 1;
+                        } else {
+                            more = true;
+                            if ins < CHUNK {
+                                for j in (ins..CHUNK - 1).rev() {
+                                    selected[j + 1] = selected[j];
+                                }
+                                selected[ins] = (s.epoll_id, slice_idx);
+                            }
+                        }
+                    }
+                }
+            }
+            // Step 2: Upgrade weak handles only for the final selected winners.
+            for i in 0..n {
+                let (ep_id, slice_idx) = selected[i];
+                let s = &slice[slice_idx];
+                let ep = if s.has_weak { s.ep.upgrade() } else { None };
+                batch[i] = (ep_id, ep, s.has_weak);
+            }
+        });
+
+        if n == 0 {
+            break;
+        }
+        let last_id = batch[n - 1].0;
+        for slot in &mut batch[..n] {
+            let ep_id = slot.0;
+            let ep = slot.1.take();
+            let has_weak = slot.2;
+            if has_weak && ep.is_none() {
+                // Instance already dropped; cannot hold live watches.
+                continue;
+            }
+            f(ep_id, ep);
+        }
+        if !more {
+            break;
+        }
+        cursor = Some(last_id);
+    }
+}
+
 // ============================================================================
 // Unified Event Notification Entry Point
 // ============================================================================

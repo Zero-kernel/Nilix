@@ -573,6 +573,7 @@ mod res_2_mremap_tests {
                 lsm::set_ima_mode(self.0);
             }
         }
+        let _serial = crate::HOSTED_IMA_MODE_TEST_LOCK.lock();
         let _restore = Restore(lsm::ima_mode());
         let subject = || {
             Some(lsm::ProcessCtx {
@@ -3653,55 +3654,63 @@ fn try_demand_grow_user_stack_inner(
     // reservation, and floor a single transaction without any blocking re-lock.
     let mapped = unsafe {
         try_with_current_manager(VirtAddr::new(0), |manager| {
-            mm::buddy_allocator::try_with_allocator(|buddy| {
-                let mut frame_alloc =
-                    FaultStackFrameAllocator::new(buddy, &mut charge, MAX_GROW_PT_PAGES);
-                let mut outcome = FaultStackMapOutcome::new();
-                let flags = PageTableFlags::PRESENT
-                    | PageTableFlags::WRITABLE
-                    | PageTableFlags::USER_ACCESSIBLE
-                    | PageTableFlags::NO_EXECUTE;
+            mm::buddy_allocator::try_with_allocator_with_reserves(
+                mm::buddy_allocator::AllocClass::User,
+                |buddy, reserves| {
+                    let mut frame_alloc = FaultStackFrameAllocator::new(
+                        buddy,
+                        &mut charge,
+                        MAX_GROW_PT_PAGES,
+                        reserves,
+                    );
+                    let mut outcome = FaultStackMapOutcome::new();
+                    let flags = PageTableFlags::PRESENT
+                        | PageTableFlags::WRITABLE
+                        | PageTableFlags::USER_ACCESSIBLE
+                        | PageTableFlags::NO_EXECUTE;
 
-                // Publish only a top-down prefix. A fatal partial mapping can
-                // therefore lower the committed floor by exactly k pages; it
-                // never leaves a mapped island below an unmapped hole.
-                for page_index in 0..pages_to_map {
-                    let vaddr = VirtAddr::new((old_floor - (page_index + 1) * PAGE_SIZE) as u64);
-                    let page = Page::containing_address(vaddr);
-                    if manager.translate_addr(vaddr).is_some() {
-                        outcome.error = Some(SyscallError::EINVAL);
-                        break;
+                    // Publish only a top-down prefix. A fatal partial mapping can
+                    // therefore lower the committed floor by exactly k pages; it
+                    // never leaves a mapped island below an unmapped hole.
+                    for page_index in 0..pages_to_map {
+                        let vaddr =
+                            VirtAddr::new((old_floor - (page_index + 1) * PAGE_SIZE) as u64);
+                        let page = Page::containing_address(vaddr);
+                        if manager.translate_addr(vaddr).is_some() {
+                            outcome.error = Some(SyscallError::EINVAL);
+                            break;
+                        }
+                        let Some(frame) = frame_alloc.allocate_data_frame() else {
+                            outcome.error = Some(SyscallError::ENOMEM);
+                            outcome.exhausted_physical = true;
+                            break;
+                        };
+
+                        // The direct map is required under SMAP and makes zero-before-
+                        // publication explicit to both the compiler and x86 hardware.
+                        let direct = mm::phys_to_virt(frame.start_address());
+                        core::ptr::write_bytes(direct.as_mut_ptr::<u8>(), 0, PAGE_SIZE);
+                        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+
+                        if manager
+                            .map_page(page, frame, flags, &mut frame_alloc)
+                            .is_err()
+                        {
+                            frame_alloc.deallocate_frame(frame);
+                            outcome.error = frame_alloc.take_error().or(Some(SyscallError::ENOMEM));
+                            outcome.exhausted_physical |= frame_alloc.exhausted_physical;
+                            break;
+                        }
+                        outcome.mapped_data_pages += 1;
                     }
-                    let Some(frame) = frame_alloc.allocate_data_frame() else {
-                        outcome.error = Some(SyscallError::ENOMEM);
-                        outcome.exhausted_physical = true;
-                        break;
-                    };
-
-                    // The direct map is required under SMAP and makes zero-before-
-                    // publication explicit to both the compiler and x86 hardware.
-                    let direct = mm::phys_to_virt(frame.start_address());
-                    core::ptr::write_bytes(direct.as_mut_ptr::<u8>(), 0, PAGE_SIZE);
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
-
-                    if manager
-                        .map_page(page, frame, flags, &mut frame_alloc)
-                        .is_err()
-                    {
-                        frame_alloc.deallocate_frame(frame);
-                        outcome.error = frame_alloc.take_error().or(Some(SyscallError::ENOMEM));
-                        outcome.exhausted_physical |= frame_alloc.exhausted_physical;
-                        break;
+                    outcome.charged_pt_pages = frame_alloc.charged_pt_pages();
+                    outcome.exhausted_physical |= frame_alloc.exhausted_physical;
+                    if outcome.error.is_none() {
+                        outcome.error = frame_alloc.take_error();
                     }
-                    outcome.mapped_data_pages += 1;
-                }
-                outcome.charged_pt_pages = frame_alloc.charged_pt_pages();
-                outcome.exhausted_physical |= frame_alloc.exhausted_physical;
-                if outcome.error.is_none() {
-                    outcome.error = frame_alloc.take_error();
-                }
-                outcome
-            })
+                    outcome
+                },
+            )
         })
     };
 
@@ -3774,6 +3783,7 @@ impl FaultStackMapOutcome {
 pub(super) struct FaultStackFrameAllocator<'a, 'charge> {
     pub(super) inner: &'a mut mm::buddy_allocator::BuddyAllocator,
     pub(super) charge: &'charge mut cgroup::FaultMemoryCharge,
+    pub(super) reserves: mm::buddy_allocator::ZoneReserves,
     pub(super) charged_pt_pages: usize,
     pub(super) max_pt_pages: usize,
     pub(super) error: Option<SyscallError>,
@@ -3785,10 +3795,12 @@ impl<'a, 'charge> FaultStackFrameAllocator<'a, 'charge> {
         inner: &'a mut mm::buddy_allocator::BuddyAllocator,
         charge: &'charge mut cgroup::FaultMemoryCharge,
         max_pt_pages: usize,
+        reserves: mm::buddy_allocator::ZoneReserves,
     ) -> Self {
         Self {
             inner,
             charge,
+            reserves,
             charged_pt_pages: 0,
             max_pt_pages,
             error: None,
@@ -3797,7 +3809,7 @@ impl<'a, 'charge> FaultStackFrameAllocator<'a, 'charge> {
     }
 
     pub(super) fn allocate_data_frame(&mut self) -> Option<x86_64::structures::paging::PhysFrame> {
-        self.inner.alloc_pages(0)
+        self.inner.alloc_pages_with_reserve(0, self.reserves.user)
     }
 
     pub(super) fn deallocate_frame(&mut self, frame: x86_64::structures::paging::PhysFrame) {
@@ -3828,7 +3840,7 @@ unsafe impl x86_64::structures::paging::FrameAllocator<x86_64::structures::pagin
         }
         self.charged_pt_pages += 1;
 
-        let Some(frame) = self.inner.alloc_pages(0) else {
+        let Some(frame) = self.inner.alloc_pages_with_reserve(0, self.reserves.kernel) else {
             if self.charge.refund(PAGE_SIZE as u64).is_ok() {
                 self.charged_pt_pages -= 1;
             } else {

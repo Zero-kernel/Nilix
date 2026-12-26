@@ -1263,6 +1263,19 @@ fn process_worker_respawn_pass() -> bool {
     any_retry
 }
 
+const WORKER_IDLE_SAFETY_TIMEOUT_NS: u64 = 5_000_000_000;
+const RESPAWN_MANAGER_RETRY_WAIT_NS: u64 = 10_000_000;
+const RESPAWN_MANAGER_IDLE_WAIT_NS: u64 = 5_000_000_000;
+
+#[inline]
+fn respawn_manager_wait_ns(any_retry: bool) -> u64 {
+    if any_retry {
+        RESPAWN_MANAGER_RETRY_WAIT_NS
+    } else {
+        RESPAWN_MANAGER_IDLE_WAIT_NS
+    }
+}
+
 /// Dedicated task-context manager kthread (`kworker/manager`) that respawns
 /// replacement workqueue workers strictly outside `SoftProgressGuard`.
 fn workqueue_respawn_manager_main(_arg: usize) -> i32 {
@@ -1276,7 +1289,7 @@ fn workqueue_respawn_manager_main(_arg: usize) -> i32 {
         if !any_retry && has_pending_respawns() {
             continue;
         }
-        let wait_ns = if any_retry { 10_000_000 } else { 50_000_000 };
+        let wait_ns = respawn_manager_wait_ns(any_retry);
         wait_queue_uninterruptible_step(wait_q, epoch, wait_ns);
     }
     RESPAWN_MANAGER_STARTED.store(false, Ordering::Release);
@@ -1840,16 +1853,17 @@ impl WorkqueueCore {
     }
 
     fn next_delayed_wait_ns(&self, now_ms: u64) -> u64 {
-        const DEFAULT_IDLE_NS: u64 = 20_000_000;
         let g = self.inner.lock();
         let Some(min_deadline) = g.earliest_delayed_deadline() else {
-            return DEFAULT_IDLE_NS;
+            return WORKER_IDLE_SAFETY_TIMEOUT_NS;
         };
         let delta_ms = min_deadline.saturating_sub(now_ms);
         if delta_ms == 0 {
             1_000_000
         } else {
-            delta_ms.saturating_mul(1_000_000).min(DEFAULT_IDLE_NS)
+            delta_ms
+                .saturating_mul(1_000_000)
+                .min(WORKER_IDLE_SAFETY_TIMEOUT_NS)
         }
     }
 
@@ -3750,5 +3764,44 @@ mod tests {
             e1, e2,
             "work completion must advance workqueue WaitQueue epoch"
         );
+    }
+
+    /// Regression test for #445 (`kc-infra-10`): idle workqueue workers and the
+    /// respawn manager use a multi-second safety-net timeout instead of polling
+    /// every 20 ms / 50 ms, while delayed submissions wake the wait queue and
+    /// honor exact sub-second deadlines.
+    #[test]
+    fn idle_workqueue_and_respawn_manager_avoid_short_polling_timeouts() {
+        let wq =
+            Workqueue::try_new(WorkqueueConfig::ordered("test_wq_idle_sleep")).expect("create");
+        assert_eq!(
+            wq.core.next_delayed_wait_ns(1_000),
+            WORKER_IDLE_SAFETY_TIMEOUT_NS
+        );
+        assert!(WORKER_IDLE_SAFETY_TIMEOUT_NS >= 1_000_000_000);
+
+        // Queueing a 500 ms delayed item wakes waiters and sleeps the full 500 ms
+        // rather than waking 25 times on a 20 ms polling cap.
+        let e0 = wq.core.wait_q.wake_epoch();
+        let _ = wq
+            .queue_delayed_work_at(noop_work, 0, 1_000, 500)
+            .expect("queue 500ms delayed");
+        let e1 = wq.core.wait_q.wake_epoch();
+        assert_ne!(e0, e1, "delayed enqueue must wake sleeping workers");
+        assert_eq!(wq.core.next_delayed_wait_ns(1_000), 500_000_000);
+
+        // An earlier 15 ms delayed item wakes waiters again and narrows the sleep.
+        let _ = wq
+            .queue_delayed_work_at(noop_work, 0, 1_000, 15)
+            .expect("queue 15ms delayed");
+        let e2 = wq.core.wait_q.wake_epoch();
+        assert_ne!(e1, e2, "earlier delayed enqueue must wake sleeping workers");
+        assert_eq!(wq.core.next_delayed_wait_ns(1_000), 15_000_000);
+        assert_eq!(wq.core.next_delayed_wait_ns(1_020), 1_000_000);
+
+        // Respawn manager sleeps for seconds when idle and retains 10 ms retry backoff.
+        assert_eq!(respawn_manager_wait_ns(false), RESPAWN_MANAGER_IDLE_WAIT_NS);
+        assert!(RESPAWN_MANAGER_IDLE_WAIT_NS >= 1_000_000_000);
+        assert_eq!(respawn_manager_wait_ns(true), RESPAWN_MANAGER_RETRY_WAIT_NS);
     }
 }

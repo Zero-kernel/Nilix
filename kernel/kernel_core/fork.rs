@@ -1216,7 +1216,7 @@ mod shared_anon_region_tests {
         // The slot view used by the first-touch path exposes exactly the
         // admitted window and nothing beyond it.
         let observed = region
-            .with_slots_try(|slots| (slots.len(), slots.iter().all(|slot| slot.is_none())))
+            .with_slots_ref_try(|slots| (slots.len(), slots.iter().all(|slot| slot.is_none())))
             .expect("an uncontended region must lend its slots");
         assert_eq!(observed, (page_count, true));
     }
@@ -2459,37 +2459,8 @@ fn fork_prepare_child_state(
             }
         };
 
-        // shared-anonymous region metadata is a second admitted
-        // map.  Its values are Arc handles to the parent's page slots, so
-        // regular fork inherits the same demand-paged frames and region
-        // pin; CLONE_VM already shares this MmState directly.
-        let mut child_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
-        if parent_mm.shared_regions.len() > max_maps {
-            return Err(ForkError::MemoryAllocationFailed);
-        }
-        if child_shared_regions
-            .try_reserve(parent_mm.shared_regions.len())
-            .is_err()
-        {
-            return Err(ForkError::MemoryAllocationFailed);
-        }
-        for (&base, region) in parent_mm.shared_regions.iter() {
-            if has_madv_flags
-                && (parent_mm.query_madv_flags(base) & crate::process::VMA_MADV_DONTFORK) != 0
-            {
-                continue;
-            }
-            let child_region = if region.shm_id.is_some() {
-                region
-                    .try_clone_for_fork()
-                    .map_err(|_| ForkError::MemoryAllocationFailed)?
-            } else {
-                Arc::clone(region)
-            };
-            if child_shared_regions.try_insert(base, child_region).is_err() {
-                return Err(ForkError::MemoryAllocationFailed);
-            }
-        }
+        let child_shared_regions =
+            clone_shared_regions_for_fork(&parent_mm, max_maps, has_madv_flags)?;
 
         // clone file-backed VMA metadata fallibly into the fork child.
         let child_peer_mm_id = child_mm_guard.peer_mm_id();
@@ -4338,19 +4309,18 @@ pub fn reclaim_for_page_fault() -> bool {
     const MAX_PF_RECLAIM_ROUNDS: usize = 6;
 
     crate::kswapd::kick_kswapd_now();
+    let min_wm = mm::buddy_allocator::min_watermark_pages();
     let free_before = mm::buddy_allocator::free_and_total_pages_fast()
         .map(|(free, _)| free)
         .unwrap_or(0);
+    let user_resume_floor = free_before.max(min_wm);
 
     for _ in 0..MAX_PF_RECLAIM_ROUNDS {
         let out = mm::reclaim::direct_reclaim_with_status(64);
-        if out.reclaimed_pages > 0 {
-            return true;
-        }
         let free_now = mm::buddy_allocator::free_and_total_pages_fast()
             .map(|(free, _)| free)
             .unwrap_or(0);
-        if free_now > free_before {
+        if free_now > user_resume_floor || (out.reclaimed_pages > 0 && free_now > min_wm) {
             return true;
         }
         if out.contended || out.has_dirty_pages || crate::swap::has_active_swap() {
@@ -4363,6 +4333,9 @@ pub fn reclaim_for_page_fault() -> bool {
 
     // The allocator only posts a fatal exit. On this lock-free path we
     // can give it CPU time without burning additional fault retry slots.
+    // Request `min_wm + 1` free pages so OOM killer recognizes pressure when
+    // user faults are blocked at `free_pages <= min_wm` (and returns `Freed`
+    // without killing if global free memory already exceeds `min_wm`).
     let Some(pid) = current_pid() else {
         return false;
     };
@@ -4371,15 +4344,16 @@ pub fn reclaim_for_page_fault() -> bool {
     mm::oom_killer::wait_for_progress(
         tgid,
         || {
-            mm::oom_killer::on_allocation_failure(1);
+            mm::oom_killer::on_allocation_failure(min_wm.saturating_add(1));
             mm::oom_killer::poll_and_handle_oom()
         },
         || {
             mm::buddy_allocator::free_and_total_pages_fast()
-                .is_some_and(|(free, _)| free > free_before)
+                .is_some_and(|(free, _)| free > user_resume_floor)
         },
         || {
             crate::process::is_pending_irq_kill(pid)
+                || crate::process::is_emergency_alloc_pid(pid)
                 || crate::process::try_with_process_ref(pid, |arc| {
                     arc.try_lock()
                         .is_some_and(|p| p.needs_exit_progress() || p.thread_group.is_oom_killed())
@@ -4394,6 +4368,10 @@ pub fn reclaim_for_page_fault() -> bool {
 
 struct SharedFaultFrameAllocator<'a> {
     buddy: &'a mut mm::buddy_allocator::BuddyAllocator,
+    reserves: mm::buddy_allocator::ZoneReserves,
+    /// Set once the fault's first frame clears the `User` (`min_wm`) floor;
+    /// subsequent companion page-table frames draw against `Kernel` (`min_wm / 2`).
+    admitted_user_floor: bool,
     pt_frames: [Option<PhysFrame>; 3],
     pt_len: usize,
     pt_limit: usize,
@@ -4404,9 +4382,15 @@ const SHARED_FAULT_PT_PAGES: usize = 3;
 const SHARED_FAULT_PAGE_SIZE: u64 = 0x1000;
 
 impl<'a> SharedFaultFrameAllocator<'a> {
-    fn new(buddy: &'a mut mm::buddy_allocator::BuddyAllocator, pt_spare: usize) -> Self {
+    fn new(
+        buddy: &'a mut mm::buddy_allocator::BuddyAllocator,
+        pt_spare: usize,
+        reserves: mm::buddy_allocator::ZoneReserves,
+    ) -> Self {
         Self {
             buddy,
+            reserves,
+            admitted_user_floor: false,
             pt_frames: [None, None, None],
             pt_len: 0,
             pt_limit: pt_spare.min(SHARED_FAULT_PT_PAGES),
@@ -4415,7 +4399,9 @@ impl<'a> SharedFaultFrameAllocator<'a> {
     }
 
     fn allocate_data_frame(&mut self) -> Option<PhysFrame> {
-        self.buddy.alloc_pages(0)
+        let frame = self.buddy.alloc_pages_with_reserve(0, self.reserves.user)?;
+        self.admitted_user_floor = true;
+        Some(frame)
     }
 
     fn deallocate_frame(&mut self, frame: PhysFrame) {
@@ -4475,10 +4461,16 @@ unsafe impl x86_64::structures::paging::FrameAllocator<Size4KiB> for SharedFault
         if self.pt_len == self.pt_limit {
             return None;
         }
-        let Some(frame) = self.buddy.alloc_pages(0) else {
+        let reserve = if self.admitted_user_floor {
+            self.reserves.kernel
+        } else {
+            self.reserves.user
+        };
+        let Some(frame) = self.buddy.alloc_pages_with_reserve(0, reserve) else {
             self.exhausted_physical = true;
             return None;
         };
+        self.admitted_user_floor = true;
         self.pt_frames[self.pt_len] = Some(frame);
         self.pt_len += 1;
         Some(frame)
@@ -6056,11 +6048,10 @@ unsafe fn handle_shared_page_fault_locked(
         return SharedFaultResult::NotShared;
     }
 
-    let Some(result) = region.with_slots_try(|slots| {
-        if index >= slots.len() {
-            return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
-        }
-        let slot = &mut slots[index];
+    if index >= region.page_count {
+        return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+    }
+    let Some(result) = region.with_slot_mut_try(index, |slot| {
         let existing = *slot;
         if existing.is_none() && region.is_secret() {
             // `memfd_secret` pages are eagerly materialized and direct-map
@@ -6129,115 +6120,119 @@ unsafe fn handle_shared_page_fault_locked(
         };
 
         let mapped = try_with_current_manager(VirtAddr::new(0), |manager| {
-            mm::buddy_allocator::try_with_allocator(|buddy| {
-                let spare = mm_state
-                    .shared_fault_pt_frames
-                    .capacity()
-                    .saturating_sub(mm_state.shared_fault_pt_frames.len());
-                let mut allocator = SharedFaultFrameAllocator::new(buddy, spare);
-                let (frame, owns_new_frame) = if let Some(shared) = existing {
-                    let frame =
-                        PhysFrame::containing_address(PhysAddr::new(shared.phys_addr as u64));
-                    if PAGE_REF_COUNT
-                        .acquire_shared_mapping(shared.phys_addr)
+            mm::buddy_allocator::try_with_allocator_with_reserves(
+                mm::buddy_allocator::AllocClass::User,
+                |buddy, reserves| {
+                    let spare = mm_state
+                        .shared_fault_pt_frames
+                        .capacity()
+                        .saturating_sub(mm_state.shared_fault_pt_frames.len());
+                    let mut allocator = SharedFaultFrameAllocator::new(buddy, spare, reserves);
+                    let (frame, owns_new_frame) = if let Some(shared) = existing {
+                        let frame =
+                            PhysFrame::containing_address(PhysAddr::new(shared.phys_addr as u64));
+                        if PAGE_REF_COUNT
+                            .acquire_shared_mapping(shared.phys_addr)
+                            .is_err()
+                        {
+                            return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+                        }
+                        (frame, false)
+                    } else {
+                        let Some(frame) = allocator.allocate_data_frame() else {
+                            return SharedFaultResult::NeedsReclaim;
+                        };
+                        let direct = mm::phys_to_virt(frame.start_address());
+                        core::ptr::write_bytes(direct.as_mut_ptr::<u8>(), 0, 0x1000);
+                        let phys_addr = frame.start_address().as_u64() as usize;
+                        if PAGE_REF_COUNT.track_shared_frame(phys_addr).is_err() {
+                            allocator.deallocate_frame(frame);
+                            return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+                        }
+                        if PAGE_REF_COUNT.acquire_shared_mapping(phys_addr).is_err() {
+                            let _ = PAGE_REF_COUNT.release(phys_addr);
+                            allocator.deallocate_frame(frame);
+                            return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+                        }
+                        (frame, true)
+                    };
+
+                    if manager.translate_addr(virt).is_some() {
+                        let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
+                        if owns_new_frame {
+                            let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
+                            allocator.deallocate_frame(frame);
+                        }
+                        return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
+                    }
+                    if manager
+                        .map_page_with_rmap_flags(
+                            Page::containing_address(virt),
+                            frame,
+                            flags,
+                            mm::RMAP_FLAG_ANON | mm::RMAP_FLAG_SHARED,
+                            &mut allocator,
+                        )
                         .is_err()
                     {
-                        return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+                        // `map_page` may have allocated and linked intermediate
+                        // tables before failing.  Detach only proven-empty tables;
+                        // the returned count is the retained PT charge.
+                        let retained_pt_pages = allocator.rollback_pt_tables(manager, virt);
+                        let retained_pt_bytes = (retained_pt_pages as u64) * SHARED_FAULT_PAGE_SIZE;
+                        let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
+                        if owns_new_frame {
+                            let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
+                            allocator.deallocate_frame(frame);
+                        }
+                        let refund = charge.charged_bytes().saturating_sub(retained_pt_bytes);
+                        if charge.refund(refund).is_err() {
+                            // Retain the full reservation on an accounting
+                            // invariant failure; this is conservative and leaves
+                            // no newly linked table uncharged.
+                        }
+                        let committed_pt_bytes = charge.charged_bytes();
+                        mm_state.record_shared_fault_pt_charge(
+                            allocator.tracked_pt_frames(),
+                            committed_pt_bytes,
+                        );
+                        charge.commit();
+                        if allocator.exhausted_physical {
+                            return SharedFaultResult::NeedsReclaim;
+                        }
+                        return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
                     }
-                    (frame, false)
-                } else {
-                    let Some(frame) = allocator.allocate_data_frame() else {
-                        return SharedFaultResult::NeedsReclaim;
-                    };
-                    let direct = mm::phys_to_virt(frame.start_address());
-                    core::ptr::write_bytes(direct.as_mut_ptr::<u8>(), 0, 0x1000);
-                    let phys_addr = frame.start_address().as_u64() as usize;
-                    if PAGE_REF_COUNT.track_shared_frame(phys_addr).is_err() {
-                        allocator.deallocate_frame(frame);
-                        return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
-                    }
-                    if PAGE_REF_COUNT.acquire_shared_mapping(phys_addr).is_err() {
-                        let _ = PAGE_REF_COUNT.release(phys_addr);
-                        allocator.deallocate_frame(frame);
-                        return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
-                    }
-                    (frame, true)
-                };
 
-                if manager.translate_addr(virt).is_some() {
-                    let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
-                    if owns_new_frame {
-                        let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
-                        allocator.deallocate_frame(frame);
-                    }
-                    return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
-                }
-                if manager
-                    .map_page_with_rmap_flags(
-                        Page::containing_address(virt),
-                        frame,
-                        flags,
-                        mm::RMAP_FLAG_ANON | mm::RMAP_FLAG_SHARED,
-                        &mut allocator,
-                    )
-                    .is_err()
-                {
-                    // `map_page` may have allocated and linked intermediate
-                    // tables before failing.  Detach only proven-empty tables;
-                    // the returned count is the retained PT charge.
-                    let retained_pt_pages = allocator.rollback_pt_tables(manager, virt);
-                    let retained_pt_bytes = (retained_pt_pages as u64) * SHARED_FAULT_PAGE_SIZE;
-                    let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
-                    if owns_new_frame {
-                        let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
-                        allocator.deallocate_frame(frame);
-                    }
-                    let refund = charge.charged_bytes().saturating_sub(retained_pt_bytes);
+                    let pt_bytes = allocator.pt_bytes();
+                    let mapped_data_bytes = if owns_new_frame {
+                        SHARED_FAULT_PAGE_SIZE
+                    } else {
+                        0
+                    };
+                    let actual_charge = mapped_data_bytes.saturating_add(pt_bytes);
+                    let refund = charge.charged_bytes().saturating_sub(actual_charge);
                     if charge.refund(refund).is_err() {
-                        // Retain the full reservation on an accounting
-                        // invariant failure; this is conservative and leaves
-                        // no newly linked table uncharged.
+                        // Keep the full pre-charge on an invariant failure.  The
+                        // retained accounting is deliberately conservative.
                     }
-                    let committed_pt_bytes = charge.charged_bytes();
+                    let committed_pt_bytes =
+                        charge.charged_bytes().saturating_sub(mapped_data_bytes);
                     mm_state.record_shared_fault_pt_charge(
                         allocator.tracked_pt_frames(),
                         committed_pt_bytes,
                     );
-                    charge.commit();
-                    if allocator.exhausted_physical {
-                        return SharedFaultResult::NeedsReclaim;
+                    if owns_new_frame {
+                        *slot = Some(SharedPage {
+                            phys_addr: frame.start_address().as_u64() as usize,
+                            owner: proc.cgroup_id,
+                            secret_aliases: 0,
+                            is_alias: false,
+                        });
                     }
-                    return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
-                }
-
-                let pt_bytes = allocator.pt_bytes();
-                let mapped_data_bytes = if owns_new_frame {
-                    SHARED_FAULT_PAGE_SIZE
-                } else {
-                    0
-                };
-                let actual_charge = mapped_data_bytes.saturating_add(pt_bytes);
-                let refund = charge.charged_bytes().saturating_sub(actual_charge);
-                if charge.refund(refund).is_err() {
-                    // Keep the full pre-charge on an invariant failure.  The
-                    // retained accounting is deliberately conservative.
-                }
-                let committed_pt_bytes = charge.charged_bytes().saturating_sub(mapped_data_bytes);
-                mm_state.record_shared_fault_pt_charge(
-                    allocator.tracked_pt_frames(),
-                    committed_pt_bytes,
-                );
-                if owns_new_frame {
-                    *slot = Some(SharedPage {
-                        phys_addr: frame.start_address().as_u64() as usize,
-                        owner: proc.cgroup_id,
-                        secret_aliases: 0,
-                        is_alias: false,
-                    });
-                }
-                charge.commit();
-                SharedFaultResult::Handled
-            })
+                    charge.commit();
+                    SharedFaultResult::Handled
+                },
+            )
         });
 
         match mapped {
@@ -7249,6 +7244,9 @@ pub struct SharedAnonPages {
     /// `true` for `memfd_secret(447)` backing whose physical frames are unmapped
     /// from the kernel direct map until final teardown + zero-scrub.
     is_secret: bool,
+    /// Atomic O(1) count of materialized (`Some`) slots in `pages` so `SHM_INFO`
+    /// and stats never walk all page slots under `SHM_TABLE.read()`.
+    resident_count: core::sync::atomic::AtomicUsize,
     pages: Mutex<Vec<Option<SharedPage>>>,
     #[cfg(feature = "host_harness")]
     hosted_buf: Option<Mutex<Vec<u8>>>,
@@ -7274,6 +7272,7 @@ impl SharedAnonPages {
             futex_space_id: alloc_shared_anon_futex_id(),
             page_count,
             is_secret: false,
+            resident_count: core::sync::atomic::AtomicUsize::new(0),
             pages: Mutex::new(Vec::new()),
             hosted_buf: Some(Mutex::new(alloc::vec![0u8; page_count * 0x1000])),
             _metadata_charge: charge,
@@ -7326,6 +7325,7 @@ impl SharedAnonPages {
             futex_space_id: alloc_shared_anon_futex_id(),
             page_count,
             is_secret,
+            resident_count: core::sync::atomic::AtomicUsize::new(0),
             pages: Mutex::new(pages),
             #[cfg(feature = "host_harness")]
             hosted_buf: None,
@@ -7353,12 +7353,9 @@ impl SharedAnonPages {
         self.page_count
     }
 
+    #[inline]
     pub fn resident_pages(&self) -> usize {
-        self.pages
-            .lock()
-            .iter()
-            .filter(|slot| slot.is_some())
-            .count()
+        self.resident_count.load(Ordering::Acquire)
     }
 
     /// Eagerly materialize, zero-fill, pin, and direct-map-unmap every backing
@@ -7409,6 +7406,9 @@ impl SharedAnonPages {
                 secret_aliases,
                 is_alias: false,
             });
+            // Bounded by `page_count <= 1 << 20`; paired symmetrically with teardown.
+            // lint-fetch-add: allow
+            self.resident_count.fetch_add(1, Ordering::Release);
             charge.commit();
         }
         Ok(())
@@ -7445,6 +7445,9 @@ impl SharedAnonPages {
                 secret_aliases: 0,
                 is_alias: false,
             });
+            // Bounded by `page_count <= 1 << 20`; paired symmetrically with teardown.
+            // lint-fetch-add: allow
+            self.resident_count.fetch_add(1, Ordering::Release);
             charge.commit();
         }
         Ok(())
@@ -7490,6 +7493,8 @@ impl SharedAnonPages {
                     secret_aliases: 0,
                     is_alias: false,
                 });
+                // lint-fetch-add: allow (bounded by ringbuf page_count)
+                backing.resident_count.fetch_add(1, Ordering::Release);
                 charge.commit();
             }
             // 2. Populate mirror slots `[prefix_pages + data_pages .. prefix_pages + 2*data_pages)`
@@ -7505,6 +7510,8 @@ impl SharedAnonPages {
                     secret_aliases: 0,
                     is_alias: true,
                 });
+                // lint-fetch-add: allow (bounded by ringbuf page_count)
+                backing.resident_count.fetch_add(1, Ordering::Release);
             }
         }
         Ok(backing)
@@ -7746,6 +7753,42 @@ impl Drop for SharedAnonPages {
     }
 }
 
+/// Clone shared-anonymous region metadata for a forked child address space.
+///
+/// Every region gets its own `SharedAnonRegion` handle (via `try_clone_for_fork`)
+/// so per-mapping `prot` updates (`mprotect`) stay isolated between parent and
+/// child while sharing the same underlying `SharedAnonPages` backing.
+fn clone_shared_regions_for_fork(
+    parent_mm: &crate::process::MmState,
+    max_maps: usize,
+    has_madv_flags: bool,
+) -> Result<mm::AdmittedMap<usize, Arc<SharedAnonRegion>>, ForkError> {
+    let mut child_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+    if parent_mm.shared_regions.len() > max_maps {
+        return Err(ForkError::MemoryAllocationFailed);
+    }
+    if child_shared_regions
+        .try_reserve(parent_mm.shared_regions.len())
+        .is_err()
+    {
+        return Err(ForkError::MemoryAllocationFailed);
+    }
+    for (&base, region) in parent_mm.shared_regions.iter() {
+        if has_madv_flags
+            && (parent_mm.query_madv_flags(base) & crate::process::VMA_MADV_DONTFORK) != 0
+        {
+            continue;
+        }
+        let child_region = region
+            .try_clone_for_fork()
+            .map_err(|_| ForkError::MemoryAllocationFailed)?;
+        if child_shared_regions.try_insert(base, child_region).is_err() {
+            return Err(ForkError::MemoryAllocationFailed);
+        }
+    }
+    Ok(child_shared_regions)
+}
+
 /// Shared-anonymous region metadata.  The inner lock is acquired with
 /// `try_lock` by the page-fault path and is never taken under PT_LOCK by
 /// teardown.  The retained heap charges keep metadata admission symmetric with
@@ -7913,22 +7956,73 @@ impl SharedAnonRegion {
     }
 
     #[inline]
-    pub fn with_slots_try<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> Option<T> {
-        let mut pages = self.backing.pages.try_lock()?;
+    pub fn with_slots_ref_try<T>(&self, f: impl FnOnce(&[Option<SharedPage>]) -> T) -> Option<T> {
+        let pages = self.backing.pages.try_lock()?;
         let end = self.page_offset.checked_add(self.page_count)?;
-        let slice = pages.get_mut(self.page_offset..end)?;
+        let slice = pages.get(self.page_offset..end)?;
         Some(f(slice))
     }
 
     #[inline]
-    pub fn with_slots<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> T {
-        let mut pages = self.backing.pages.lock();
-        let end = self
+    pub fn with_slot_ref<T>(&self, index: usize, f: impl FnOnce(Option<SharedPage>) -> T) -> T {
+        let pages = self.backing.pages.lock();
+        let slot = self
             .page_offset
-            .saturating_add(self.page_count)
-            .min(pages.len());
-        let start = self.page_offset.min(end);
-        f(&mut pages[start..end])
+            .checked_add(index)
+            .filter(|&abs| index < self.page_count && abs < pages.len())
+            .and_then(|abs| pages[abs]);
+        f(slot)
+    }
+
+    #[inline]
+    pub fn with_slot_mut_try<T>(
+        &self,
+        index: usize,
+        f: impl FnOnce(&mut Option<SharedPage>) -> T,
+    ) -> Option<T> {
+        if index >= self.page_count {
+            return None;
+        }
+        let abs = self.page_offset.checked_add(index)?;
+        let mut pages = self.backing.pages.try_lock()?;
+        let slot = pages.get_mut(abs)?;
+        let was_some = slot.is_some();
+        let out = f(slot);
+        let now_some = slot.is_some();
+        if !was_some && now_some {
+            // Bounded by `page_count <= 1 << 20`.
+            // lint-fetch-add: allow
+            self.backing.resident_count.fetch_add(1, Ordering::Release);
+        } else if was_some && !now_some {
+            self.backing.resident_count.fetch_sub(1, Ordering::Release);
+        }
+        Some(out)
+    }
+
+    #[inline]
+    pub fn with_slot_mut<T>(
+        &self,
+        index: usize,
+        f: impl FnOnce(&mut Option<SharedPage>) -> T,
+    ) -> T {
+        assert!(index < self.page_count, "SharedAnonRegion slot index OOB");
+        let abs = self
+            .page_offset
+            .checked_add(index)
+            .expect("SharedAnonRegion slot offset overflow");
+        let mut pages = self.backing.pages.lock();
+        let slot = &mut pages[abs];
+        let was_some = slot.is_some();
+        let out = f(slot);
+        let now_some = slot.is_some();
+        if !was_some && now_some {
+            // Bounded by `page_count <= 1 << 20`.
+            // lint-fetch-add: allow
+            self.backing.resident_count.fetch_add(1, Ordering::Release);
+        } else if was_some && !now_some {
+            self.backing.resident_count.fetch_sub(1, Ordering::Release);
+        }
+        out
     }
 
     pub fn resident_pages(&self) -> usize {
@@ -9768,8 +9862,8 @@ pub fn run_cow_refcount_self_test() {
         .expect("acquire shared probe PTE");
     crate::cgroup::charge_memory_forced(owner, 0x1000);
     region
-        .with_slots_try(|slots| {
-            slots[0] = Some(SharedPage {
+        .with_slot_mut_try(0, |slot| {
+            *slot = Some(SharedPage {
                 phys_addr: shared_phys,
                 owner,
                 secret_aliases: 0,
@@ -11385,5 +11479,90 @@ mod tests {
         drop(resv);
         assert!(!mm.lock().fork_in_progress);
         releaser.join().unwrap();
+    }
+
+    #[test]
+    fn fork_clones_shared_anon_region_so_child_mprotect_isolates_parent_prot() {
+        mm::publish_heap_budgets();
+        const PROT_NONE: i32 = 0;
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const PROT_RW: i32 = PROT_READ | PROT_WRITE;
+
+        let mut parent_mm = crate::process::MmState::new(0x1000_0000);
+        let shared_base = 0x2000_0000usize;
+        let dontfork_base = 0x2001_0000usize;
+
+        let parent_region =
+            SharedAnonRegion::try_new(shared_base, 0x2000, PROT_RW).expect("shared anon region");
+        let dontfork_region =
+            SharedAnonRegion::try_new(dontfork_base, 0x1000, PROT_RW).expect("dontfork region");
+
+        parent_mm
+            .shared_regions
+            .try_insert(shared_base, Arc::clone(&parent_region))
+            .expect("insert shared region");
+        parent_mm
+            .shared_regions
+            .try_insert(dontfork_base, dontfork_region)
+            .expect("insert dontfork region");
+        parent_mm
+            .madv_flags
+            .try_insert(
+                dontfork_base,
+                (dontfork_base + 0x1000, crate::process::VMA_MADV_DONTFORK),
+            )
+            .expect("insert madv dontfork");
+
+        let child_regions =
+            clone_shared_regions_for_fork(&parent_mm, 64, true).expect("clone shared regions");
+
+        // MADV_DONTFORK region must not be inherited.
+        assert!(!child_regions.contains_key(&dontfork_base));
+
+        let child_region = child_regions
+            .get(&shared_base)
+            .expect("child inherited shared region");
+
+        // Parent and child must have distinct SharedAnonRegion handles sharing
+        // the exact same SharedAnonPages backing.
+        assert!(!Arc::ptr_eq(&parent_region, child_region));
+        assert_eq!(
+            parent_region.backing_identity(),
+            child_region.backing_identity()
+        );
+        assert_eq!(parent_region.prot(), PROT_RW);
+        assert_eq!(child_region.prot(), PROT_RW);
+
+        // Child mprotect(PROT_READ) and mprotect(PROT_NONE) must never alter
+        // the parent's region protection.
+        child_region.set_prot(PROT_READ);
+        assert_eq!(child_region.prot(), PROT_READ);
+        assert_eq!(parent_region.prot(), PROT_RW);
+
+        child_region.set_prot(PROT_NONE);
+        assert_eq!(child_region.prot(), PROT_NONE);
+        assert_eq!(parent_region.prot(), PROT_RW);
+
+        // Pages installed into the shared backing remain visible to both sides.
+        let installed = SharedPage {
+            phys_addr: 0x4000_2000,
+            owner: 0,
+            secret_aliases: 0,
+            is_alias: false,
+        };
+        assert_eq!(parent_region.page_count, 2);
+        parent_region.with_slot_mut(1, |slot| {
+            *slot = Some(installed);
+        });
+        assert_eq!(
+            child_region.with_slot_ref(1, |slot| slot.map(|p| p.phys_addr)),
+            Some(0x4000_2000)
+        );
+        // Clear the synthetic physical address before drop so Drop does not
+        // try to release a fake frame to PAGE_REF_COUNT.
+        parent_region.with_slot_mut(1, |slot| {
+            *slot = None;
+        });
     }
 }

@@ -1449,7 +1449,7 @@ help:
 	@echo "  make test         - 运行时套件门禁（Test Summary + panic/NX；exit 0/1/2）"
 	@echo "  make test-strict  - 严格运行时门禁（ZERO_OS_STRICT_TESTS=1，QUALIFIED 记为失败）"
 	@echo "  make test-strict-smp4 - 同上，4 个 vCPU（KERNEL_TEST_CPUS=4）"
-	@echo "  make test-hosted-subcrates - 主机侧内核子 crate 测试（638 tests + 3 compile checks，默认并行，精确计数门禁）"
+	@echo "  make test-hosted-subcrates - 主机侧内核子 crate 测试（动态测试清单 + 3 compile checks，默认并行，精确身份门禁）"
 	@echo ""
 	@echo "SMP多核模式:"
 	@echo "  make run-smp      - 启用SMP多核模式（默认2核）"

@@ -241,6 +241,13 @@ pub fn stop_kswapd() -> Result<i32, KthreadError> {
     res
 }
 
+/// Return `true` iff `pid` is the active `kswapd0` background reclaim thread.
+#[inline]
+pub fn is_kswapd_pid(pid: ProcessId) -> bool {
+    let kswapd_pid = KSWAPD_PID.load(Ordering::Acquire);
+    kswapd_pid != 0 && kswapd_pid == pid
+}
+
 /// Return a point-in-time telemetry snapshot for `kswapd0`.
 pub fn kswapd_stats() -> KswapdStats {
     let pid = KSWAPD_PID.load(Ordering::Acquire);
