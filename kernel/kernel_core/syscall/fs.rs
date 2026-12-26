@@ -31,27 +31,23 @@ pub(super) fn sys_pipe(fds: *mut i32, entry_proc: Option<&ProcessArc>) -> Syscal
     // 获取回调函数指针（无锁原子读取）
     let create_fn = get_pipe_create_callback().ok_or(SyscallError::ENOSYS)?;
 
-    // 调用管道创建回调
-    let (read_fd, write_fd) = create_fn(0, entry_proc)?;
-
-    // 将文件描述符写回用户空间
-    let fd_array = [read_fd, write_fd];
-    // lint-repr-c-copy: allow (no-padding: [i32; 2] = 8 bytes, primitive array)
-    let bytes = unsafe {
-        core::slice::from_raw_parts(
-            fd_array.as_ptr() as *const u8,
-            core::mem::size_of::<[i32; 2]>(),
-        )
-    };
-
-    // copy_to_user 失败时回滚：关闭已创建的文件描述符
-    if let Err(e) = copy_to_user(fds as *mut u8, bytes) {
-        if let Some(close) = get_fd_close_callback() {
-            let _ = close(read_fd, entry_proc);
-            let _ = close(write_fd, entry_proc);
-        }
-        return Err(e);
-    }
+    // 在发布描述符前将预留的 [read_fd, write_fd] 写回用户空间，
+    // copy_to_user 失败时直接取消预留，不与并发 CLONE_FILES 兄弟线程竞态。
+    create_fn(
+        0,
+        &mut |read_fd, write_fd| {
+            let fd_array = [read_fd, write_fd];
+            // lint-repr-c-copy: allow (no-padding: [i32; 2] = 8 bytes, primitive array)
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    fd_array.as_ptr() as *const u8,
+                    core::mem::size_of::<[i32; 2]>(),
+                )
+            };
+            copy_to_user(fds as *mut u8, bytes)
+        },
+        entry_proc,
+    )?;
 
     Ok(0)
 }
@@ -89,18 +85,20 @@ pub(super) fn sys_pipe2_on_cpu(
     validate_user_ptr_mut(fds as *mut u8, core::mem::size_of::<[i32; 2]>())?;
 
     let create_fn = get_pipe_create_callback().ok_or(SyscallError::ENOSYS)?;
-    let (read_fd, write_fd) = create_fn(flags as u32, None)?;
-
-    let packed = (read_fd as u32 as u64) | ((write_fd as u32 as u64) << 32);
-    if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, fds as *mut u8, &packed.to_ne_bytes())
-        .is_err()
-    {
-        if let Some(close) = get_fd_close_callback() {
-            let _ = close(read_fd, None);
-            let _ = close(write_fd, None);
-        }
-        return Err(SyscallError::EFAULT);
-    }
+    create_fn(
+        flags as u32,
+        &mut |read_fd, write_fd| {
+            let packed = (read_fd as u32 as u64) | ((write_fd as u32 as u64) << 32);
+            crate::usercopy::copy_to_user_safe_on_cpu(
+                cpu,
+                pid,
+                fds as *mut u8,
+                &packed.to_ne_bytes(),
+            )
+            .map_err(|_| SyscallError::EFAULT)
+        },
+        None,
+    )?;
     Ok(0)
 }
 
@@ -130,28 +128,24 @@ pub(super) fn sys_pipe2(
     let create_fn = get_pipe_create_callback().ok_or(SyscallError::ENOSYS)?;
 
     // Prepare NONBLOCK and both CLOEXEC slots before publication.
-    // The callback reserves both numeric descriptors within soft NOFILE and
-    // rolls back both ends if any preflight resource cannot be acquired.
-    let (read_fd, write_fd) = create_fn(flags as u32, entry_proc)?;
-
-    // Write fds to user space
-    let fd_array = [read_fd, write_fd];
-    // lint-repr-c-copy: allow (no-padding: [i32; 2] = 8 bytes, primitive array)
-    let bytes = unsafe {
-        core::slice::from_raw_parts(
-            fd_array.as_ptr() as *const u8,
-            core::mem::size_of::<[i32; 2]>(),
-        )
-    };
-
-    // copy_to_user failure → rollback: close allocated fds
-    if let Err(e) = copy_to_user(fds as *mut u8, bytes) {
-        if let Some(close) = get_fd_close_callback() {
-            let _ = close(read_fd, entry_proc);
-            let _ = close(write_fd, entry_proc);
-        }
-        return Err(e);
-    }
+    // The callback reserves both numeric descriptors within soft NOFILE,
+    // copies them to user space before publication, and cancels both
+    // reservations cleanly if copyout faults.
+    create_fn(
+        flags as u32,
+        &mut |read_fd, write_fd| {
+            let fd_array = [read_fd, write_fd];
+            // lint-repr-c-copy: allow (no-padding: [i32; 2] = 8 bytes, primitive array)
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    fd_array.as_ptr() as *const u8,
+                    core::mem::size_of::<[i32; 2]>(),
+                )
+            };
+            copy_to_user(fds as *mut u8, bytes)
+        },
+        entry_proc,
+    )?;
 
     Ok(0)
 }
@@ -487,32 +481,15 @@ pub(super) fn sys_fcntl(
                 }
                 let min_fd = arg as i32;
 
-                // Get the source fd
-                let cloned_desc = proc
-                    .get_fd(fd)
-                    .ok_or(SyscallError::EBADF)?
-                    .try_clone_box()
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                let cid = cloned_desc.cap_id();
-                // One Process transaction chooses the lowest non-published and
-                // non-reserved fd >= min_fd, admits both retained containers,
-                // charges files.max, and publishes CLOEXEC atomically.
-                let new_fd = match proc.allocate_fd_from_with_cloexec(
-                    cloned_desc,
+                // One FilesTable transaction clones the descriptor, acquires its
+                // capability refcount before publication, charges files.max, and
+                // installs the FD + CLOEXEC marker atomically.
+                let new_fd = proc.dup_fd_from_with_cloexec(
+                    fd,
                     min_fd,
                     cmd == F_DUPFD_CLOEXEC,
-                ) {
-                    Ok(fd) => fd,
-                    Err(rejected) => {
-                        rejected_fd = Some(rejected);
-                        return Err(SyscallError::EMFILE);
-                    }
-                };
-                // U.S3-A3 FIX: bump the shared CapEntry refcount for the installed
-                // copy only after publication succeeds.
-                if let Some(cid) = cid {
-                    proc.capability_increment_refcount(cid);
-                }
+                    &mut rejected_fd,
+                )?;
 
                 Ok(new_fd as usize)
             });
@@ -3750,13 +3727,18 @@ where
             {
                 return Err(SyscallError::EAGAIN);
             }
-            let existing_pipe_cap = if descriptor.pipe_id().is_some() {
-                descriptor.cap_id()
-            } else {
-                None
-            };
-            if let Some(cid) = existing_pipe_cap {
-                proc.capability_lookup(cid)
+            // Acquire the existing pipe's capability refcount strictly BEFORE
+            // publishing the FD (verifying both `pipe_id` and `end_type` match
+            // the caller's own `CapTable` entry so a foreign `/proc/<pid>/fd/<n>`
+            // or opposite-end pipe cannot increment an unrelated capability
+            // sharing the same numeric CapId).
+            if let (Some(pipe_id), Some(cid)) = (descriptor.pipe_id(), descriptor.cap_id()) {
+                let end_type = match descriptor.type_name() {
+                    "PipeRead" => cap::PipeEndType::Read,
+                    "PipeWrite" => cap::PipeEndType::Write,
+                    _ => return Err(SyscallError::EBADF),
+                };
+                proc.capability_increment_pipe_refcount(cid, pipe_id, end_type)
                     .map_err(|_| SyscallError::EBADF)?;
             }
             let grant = if mode & S_IFMT == 0o100000
@@ -3788,9 +3770,6 @@ where
             };
             let pty_ep = descriptor.pty_endpoint();
             let fd = commit_fd(&mut proc, descriptor);
-            if let Some(cid) = existing_pipe_cap {
-                proc.capability_increment_refcount(cid);
-            }
             (fd, grant, pty_ep)
         };
         if let Some(grant) = grant {
@@ -3863,23 +3842,31 @@ where
     })?;
     let (fd, grant, pty_ep) = {
         let mut proc = process.lock();
-        let existing_pipe_cap = if descriptor.pipe_id().is_some() {
-            descriptor.cap_id()
-        } else {
-            None
-        };
-        if let Some(cid) = existing_pipe_cap {
-            if proc.capability_lookup(cid).is_err() {
+        // Acquire existing pipe refcount (verifying both `pipe_id` and
+        // `end_type` match the caller's own `CapTable` entry) and install any
+        // reserved capability strictly BEFORE `commit_fd` (which is infallible)
+        // so a sibling thread closing the new FD immediately after publication
+        // sees the live capability slot and never leaks it.
+        if let (Some(pipe_id), Some(cid)) = (descriptor.pipe_id(), descriptor.cap_id()) {
+            let end_type = match descriptor.type_name() {
+                "PipeRead" => cap::PipeEndType::Read,
+                "PipeWrite" => cap::PipeEndType::Write,
+                _ => {
+                    drop(prepared_cap);
+                    return Err(SyscallError::EBADF);
+                }
+            };
+            if proc
+                .capability_increment_pipe_refcount(cid, pipe_id, end_type)
+                .is_err()
+            {
                 drop(prepared_cap);
                 return Err(SyscallError::EBADF);
             }
         }
+        let grant = prepared_cap.map(|(reservation, entry)| reservation.install(entry));
         let pty_ep = descriptor.pty_endpoint();
         let fd = commit_fd(&mut proc, descriptor);
-        if let Some(cid) = existing_pipe_cap {
-            proc.capability_increment_refcount(cid);
-        }
-        let grant = prepared_cap.map(|(reservation, entry)| reservation.install(entry));
         (fd, grant, pty_ep)
     };
     if let Some(grant) = grant {
@@ -5453,25 +5440,7 @@ pub(super) fn sys_dup(oldfd: i32, entry_proc: Option<&ProcessArc>) -> SyscallRes
     let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
     let mut dup_in_proc = |proc_arc: &ProcessArc| -> SyscallResult {
         let mut proc = proc_arc.lock();
-
-        let cloned = proc
-            .get_fd(oldfd)
-            .ok_or(SyscallError::EBADF)?
-            .try_clone_box()
-            .map_err(|_| SyscallError::ENOMEM)?;
-        let cid = cloned.cap_id();
-        let newfd = match proc.allocate_fd_with_cloexec(cloned, false) {
-            Ok(fd) => fd,
-            Err(rejected) => {
-                // Defer drop strictly outside both PCB lock and `PROCESS_TABLE.read()`.
-                rejected_fd = Some(rejected);
-                return Err(SyscallError::EMFILE);
-            }
-        };
-        // U.S3-A3 FIX: bump CapEntry refcount under the already-held Process lock.
-        if let Some(cid) = cid {
-            proc.capability_increment_refcount(cid);
-        }
+        let newfd = proc.dup_fd_from_with_cloexec(oldfd, 0, false, &mut rejected_fd)?;
         Ok(newfd as usize)
     };
     let res = if let Some(proc_arc) = entry_proc {
@@ -5515,25 +5484,7 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32, entry_proc: Option<&ProcessArc>) 
     let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
     let mut dup2_in_proc = |proc_arc: &ProcessArc| {
         let mut proc = proc_arc.lock();
-        if newfd >= proc.effective_fd_limit() {
-            return Err(SyscallError::EBADF);
-        }
-        let cloned = proc
-            .get_fd(oldfd)
-            .ok_or(SyscallError::EBADF)?
-            .try_clone_box()
-            .map_err(|_| SyscallError::ENOMEM)?;
-        let cid = cloned.cap_id();
-        let displaced = match proc.replace_fd_charged_with_cloexec(newfd, cloned, false) {
-            Ok(displaced) => displaced,
-            Err(rejected) => {
-                rejected_fd = Some(rejected);
-                return Err(SyscallError::EMFILE);
-            }
-        };
-        if let Some(cid) = cid {
-            proc.capability_increment_refcount(cid);
-        }
+        let displaced = proc.dup_fd_replace_with_cloexec(oldfd, newfd, false, &mut rejected_fd)?;
         let tgid = proc.tgid;
         let detach = if epoll_active {
             displaced.as_ref().and_then(|d| {
@@ -5547,7 +5498,7 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32, entry_proc: Option<&ProcessArc>) 
         };
         Ok((displaced, detach, tgid))
     };
-    let outcome = if let Some(proc_arc) = entry_proc {
+    let outcome: Result<_, SyscallError> = if let Some(proc_arc) = entry_proc {
         dup2_in_proc(proc_arc)
     } else {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -5600,27 +5551,12 @@ pub(super) fn sys_dup3(
     let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
     let mut dup3_in_proc = |proc_arc: &ProcessArc| {
         let mut proc = proc_arc.lock();
-        if newfd >= proc.effective_fd_limit() {
-            return Err(SyscallError::EBADF);
-        }
-        let cloned = proc
-            .get_fd(oldfd)
-            .ok_or(SyscallError::EBADF)?
-            .try_clone_box()
-            .map_err(|_| SyscallError::ENOMEM)?;
-        let cid = cloned.cap_id();
-        let removed =
-            match proc.replace_fd_charged_with_cloexec(newfd, cloned, flags & O_CLOEXEC != 0) {
-                Ok(removed) => removed,
-                Err(rejected) => {
-                    rejected_fd = Some(rejected);
-                    return Err(SyscallError::EMFILE);
-                }
-            };
-
-        if let Some(cid) = cid {
-            proc.capability_increment_refcount(cid);
-        }
+        let removed = proc.dup_fd_replace_with_cloexec(
+            oldfd,
+            newfd,
+            flags & O_CLOEXEC != 0,
+            &mut rejected_fd,
+        )?;
 
         let tgid = proc.tgid;
         let detach = if epoll_active {
@@ -5635,7 +5571,7 @@ pub(super) fn sys_dup3(
         };
         Ok((removed, detach, tgid))
     };
-    let outcome = if let Some(proc_arc) = entry_proc {
+    let outcome: Result<_, SyscallError> = if let Some(proc_arc) = entry_proc {
         dup3_in_proc(proc_arc)
     } else {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -8695,22 +8631,7 @@ pub(super) fn sys_dup_fast_on_cpu(
     }
     let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
     let res = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-        let cloned = proc
-            .get_fd(oldfd)
-            .ok_or(SyscallError::EBADF)?
-            .try_clone_box()
-            .map_err(|_| SyscallError::ENOMEM)?;
-        let cid = cloned.cap_id();
-        let newfd = match proc.allocate_fd_with_cloexec(cloned, false) {
-            Ok(fd) => fd,
-            Err(rejected) => {
-                rejected_fd = Some(rejected);
-                return Err(SyscallError::EMFILE);
-            }
-        };
-        if let Some(cid) = cid {
-            proc.capability_increment_refcount(cid);
-        }
+        let newfd = proc.dup_fd_from_with_cloexec(oldfd, 0, false, &mut rejected_fd)?;
         Ok(newfd as usize)
     })?;
     drop(rejected_fd);
@@ -8829,25 +8750,8 @@ pub(super) fn sys_dup_target_fast_on_cpu(
     }
     let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
     let outcome = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-        if newfd >= proc.effective_fd_limit() {
-            return Err(SyscallError::EBADF);
-        }
-        let cloned = proc
-            .get_fd(oldfd)
-            .ok_or(SyscallError::EBADF)?
-            .try_clone_box()
-            .map_err(|_| SyscallError::ENOMEM)?;
-        let cid = cloned.cap_id();
-        let displaced = match proc.replace_fd_charged_with_cloexec(newfd, cloned, cloexec) {
-            Ok(d) => d,
-            Err(rejected) => {
-                rejected_fd = Some(rejected);
-                return Err(SyscallError::EMFILE);
-            }
-        };
-        if let Some(cid) = cid {
-            proc.capability_increment_refcount(cid);
-        }
+        let displaced =
+            proc.dup_fd_replace_with_cloexec(oldfd, newfd, cloexec, &mut rejected_fd)?;
         let owner_tgid = proc.tgid;
         let detach = if epoll_active {
             displaced.as_ref().and_then(|d| {

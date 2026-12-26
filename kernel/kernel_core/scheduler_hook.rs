@@ -876,6 +876,22 @@ pub fn cond_resched() -> bool {
         return false;
     }
     let cpu = current_cpu();
+    let interrupts_enabled = {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::are_enabled()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            true
+        }
+    };
+    if interrupts_enabled && cpu.preemptible() && !cpu.in_irq() && !crate::softirq::in_softirq() {
+        trace::watchdog::cpu_heartbeat(
+            cpu_local::current_cpu_id(),
+            crate::time::monotonic_ns() / 1_000_000,
+        );
+    }
     let need = cpu.need_resched.load(Ordering::Relaxed);
     let lazy = !need && cpu.need_resched_lazy();
     let irq_pending = !need && !lazy && irq_resched_pending_slot().load(Ordering::Relaxed);

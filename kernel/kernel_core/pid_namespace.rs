@@ -138,36 +138,29 @@ pub const MAX_PID_NS_COUNT: u32 = 4096;
 /// Atomic counter to enforce MAX_PID_NS_COUNT limit.
 static PID_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 
-/// A child namespace owns exactly one live-count permit. The permit
-/// is moved into the payload before Arc allocation, so every failure path and
-/// normal payload destruction decrements the quota exactly once.
+/// A child namespace owns exactly one live-count permit (global + per-host-UID
+/// quota with `ROOT_NS_RESERVE` protection). Moved into the payload before Arc
+/// allocation so every failure path and normal destruction releases both counts.
 #[derive(Debug)]
-struct PidNamespaceCountPermit;
+struct PidNamespaceCountPermit(crate::mount_namespace::namespace_accounting::NamespaceCountPermit);
 
 impl PidNamespaceCountPermit {
-    fn try_acquire() -> Result<Self, PidNamespaceError> {
-        let mut current = PID_NS_COUNT.load(Ordering::SeqCst);
-        loop {
-            if current >= MAX_PID_NS_COUNT {
-                return Err(PidNamespaceError::MaxNamespaces);
+    fn try_acquire(
+        charge_set: crate::mount_namespace::namespace_accounting::NamespaceChargeSet,
+    ) -> Result<Self, PidNamespaceError> {
+        crate::mount_namespace::namespace_accounting::NamespaceCountPermit::try_acquire_with_quota(
+            &PID_NS_COUNT,
+            MAX_PID_NS_COUNT,
+            crate::mount_namespace::namespace_accounting::NamespaceKind::Pid,
+            charge_set,
+        )
+        .map(Self)
+        .map_err(|e| match e {
+            crate::mount_namespace::namespace_accounting::NamespaceCreateError::OutOfMemory => {
+                PidNamespaceError::OutOfMemory
             }
-            match PID_NS_COUNT.compare_exchange(
-                current,
-                current + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return Ok(Self),
-                Err(observed) => current = observed,
-            }
-        }
-    }
-}
-
-impl Drop for PidNamespaceCountPermit {
-    fn drop(&mut self) {
-        let previous = PID_NS_COUNT.fetch_sub(1, Ordering::SeqCst);
-        assert!(previous > 1, "PID namespace live-count permit underflow");
+            _ => PidNamespaceError::MaxNamespaces,
+        })
     }
 }
 
@@ -872,12 +865,49 @@ impl PidNamespace {
     ///
     /// New namespace or error if max depth exceeded
     pub fn new_child(parent: PidNamespaceArc) -> Result<PidNamespaceArc, PidNamespaceError> {
-        Self::new_child_with_fault(parent, PidNamespaceCreateFault::default())
+        let charge_set =
+            crate::mount_namespace::namespace_accounting::NamespaceChargeSet::for_current_task();
+        Self::new_child_with_fault_and_charge(
+            parent,
+            PidNamespaceCreateFault::default(),
+            charge_set,
+        )
+    }
+
+    /// Create a new child PID namespace charged against `owner_user_ns` and its
+    /// ancestor user-namespace creators.
+    pub fn new_child_in_user_ns(
+        parent: PidNamespaceArc,
+        owner_user_ns: &crate::user_namespace::UserNamespace,
+        creator_host_uid: u32,
+    ) -> Result<PidNamespaceArc, PidNamespaceError> {
+        let charge_set =
+            crate::mount_namespace::namespace_accounting::NamespaceChargeSet::from_user_ns(
+                owner_user_ns,
+                creator_host_uid,
+            );
+        Self::new_child_with_fault_and_charge(
+            parent,
+            PidNamespaceCreateFault::default(),
+            charge_set,
+        )
     }
 
     fn new_child_with_fault(
         parent: PidNamespaceArc,
         fault: PidNamespaceCreateFault,
+    ) -> Result<PidNamespaceArc, PidNamespaceError> {
+        Self::new_child_with_fault_and_charge(
+            parent,
+            fault,
+            crate::mount_namespace::namespace_accounting::NamespaceChargeSet::for_current_task(),
+        )
+    }
+
+    fn new_child_with_fault_and_charge(
+        parent: PidNamespaceArc,
+        fault: PidNamespaceCreateFault,
+        charge_set: crate::mount_namespace::namespace_accounting::NamespaceChargeSet,
     ) -> Result<PidNamespaceArc, PidNamespaceError> {
         if parent.is_shutting_down() {
             return Err(PidNamespaceError::NamespaceShuttingDown);
@@ -887,7 +917,7 @@ impl PidNamespace {
             return Err(PidNamespaceError::MaxDepthExceeded);
         }
 
-        let count_permit = PidNamespaceCountPermit::try_acquire()?;
+        let count_permit = PidNamespaceCountPermit::try_acquire(charge_set)?;
 
         // Generate unique namespace ID (R112-2: overflow-safe allocation)
         let id = NEXT_NS_ID
@@ -1337,6 +1367,22 @@ impl PidNamespace {
     /// The namespace-local PID if the process is visible in this namespace
     pub fn lookup_ns_pid(&self, global_pid: ProcessId) -> Option<ProcessId> {
         self.pid_by_global.lock().get(&global_pid).copied()
+    }
+
+    /// Return the next `(ns_pid, global_pid)` entry with `ns_pid >= start_ns_pid`
+    /// in ascending namespace-local PID order without allocating.
+    ///
+    /// Returns `None` for the root PID namespace (which indexes `PROCESS_TABLE`
+    /// directly by global PID).
+    pub fn next_member_from(&self, start_ns_pid: ProcessId) -> Option<(ProcessId, ProcessId)> {
+        if self.is_root() {
+            return None;
+        }
+        self.pid_by_ns
+            .lock()
+            .range(start_ns_pid..)
+            .next()
+            .map(|(&ns_pid, &global_pid)| (ns_pid, global_pid))
     }
 
     /// Set the init process for this namespace.
