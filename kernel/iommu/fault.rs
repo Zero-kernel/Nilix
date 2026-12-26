@@ -598,10 +598,77 @@ impl FaultLogRateLimiter {
             FaultLogDecision::Suppress
         }
     }
+
+    pub(crate) fn should_log_retry(
+        &mut self,
+        unit_index: usize,
+        source_id: u16,
+        first_failure: bool,
+    ) -> bool {
+        let unit_u16 = unit_index.min(u16::MAX as usize) as u16;
+        if let Some(pos) = self
+            .slots
+            .iter()
+            .position(|s| s.occupied && s.unit_index == unit_u16 && s.source_id == source_id)
+        {
+            let slot = &mut self.slots[pos];
+            if first_failure {
+                slot.suppressed = 1;
+                return true;
+            }
+            slot.suppressed = slot.suppressed.saturating_add(1);
+            return false;
+        }
+
+        if let Some(free) = self.slots.iter().position(|s| !s.occupied) {
+            self.slots[free] = FaultLogRlSlot {
+                occupied: true,
+                unit_index: unit_u16,
+                source_id,
+                suppressed: 1,
+            };
+            return true;
+        }
+
+        if first_failure {
+            return true;
+        }
+        if !self.overflow_notice_emitted {
+            self.overflow_notice_emitted = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn clear(&mut self, unit_index: usize, source_id: u16) {
+        let unit_u16 = unit_index.min(u16::MAX as usize) as u16;
+        let mut freed = false;
+        for slot in &mut self.slots {
+            if slot.occupied && slot.unit_index == unit_u16 && slot.source_id == source_id {
+                *slot = FaultLogRlSlot::empty();
+                freed = true;
+            }
+        }
+        if freed {
+            self.overflow_notice_emitted = false;
+        }
+    }
 }
 
 static FAULT_LOG_RATE_LIMITER: spin::Mutex<FaultLogRateLimiter> =
     spin::Mutex::new(FaultLogRateLimiter::new());
+
+static RETRY_LOG_RATE_LIMITER: spin::Mutex<FaultLogRateLimiter> =
+    spin::Mutex::new(FaultLogRateLimiter::new());
+
+static FULL_QUARANTINE_RETRY_LOGGED_MASK: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static FULL_QUARANTINE_RETRY_OVERFLOW_LOGGED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static BME_RETRY_LOGGED_MASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static BME_RETRY_OVERFLOW_LOGGED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// Decide whether console/audit output should be emitted for `(unit_index, source_id)`.
 pub(crate) fn decide_fault_log(
@@ -612,6 +679,71 @@ pub(crate) fn decide_fault_log(
     FAULT_LOG_RATE_LIMITER
         .lock()
         .decide(unit_index, source_id, newly_quarantined)
+}
+
+/// Rate-limit repeated console error logs when per-SID quarantine invalidation
+/// keeps failing across retries. `first_failure` is true when this SID's
+/// pending hardware fault record is being audited for the first time, ensuring
+/// the initial failure of a 65th+ distinct SID is never silently suppressed.
+pub(crate) fn should_log_quarantine_retry(
+    unit_index: usize,
+    source_id: u16,
+    first_failure: bool,
+) -> bool {
+    RETRY_LOG_RATE_LIMITER
+        .lock()
+        .should_log_retry(unit_index, source_id, first_failure)
+}
+
+/// Clear per-SID retry log suppression once quarantine succeeds again.
+pub(crate) fn clear_quarantine_retry_log(unit_index: usize, source_id: u16) {
+    RETRY_LOG_RATE_LIMITER.lock().clear(unit_index, source_id);
+}
+
+/// Rate-limit repeated console error logs when full-unit overflow quarantine
+/// keeps failing across retries.
+pub(crate) fn should_log_full_quarantine_retry(unit_index: usize) -> bool {
+    if unit_index < 64 {
+        let bit = 1u64 << unit_index;
+        (FULL_QUARANTINE_RETRY_LOGGED_MASK.fetch_or(bit, core::sync::atomic::Ordering::AcqRel)
+            & bit)
+            == 0
+    } else {
+        !FULL_QUARANTINE_RETRY_OVERFLOW_LOGGED.swap(true, core::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+/// Clear full-unit retry log suppression once overflow quarantine succeeds.
+pub(crate) fn clear_full_quarantine_retry_log(unit_index: usize) {
+    if unit_index < 64 {
+        let bit = 1u64 << unit_index;
+        FULL_QUARANTINE_RETRY_LOGGED_MASK.fetch_and(!bit, core::sync::atomic::Ordering::AcqRel);
+    } else {
+        FULL_QUARANTINE_RETRY_OVERFLOW_LOGGED.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Rate-limit repeated console error logs when background BME isolation sweeps
+/// keep failing across retries (tracked separately from full-unit cache
+/// invalidation failures so neither suppresses the other).
+pub(crate) fn should_log_bme_retry(unit_index: usize) -> bool {
+    if unit_index < 64 {
+        let bit = 1u64 << unit_index;
+        (BME_RETRY_LOGGED_MASK.fetch_or(bit, core::sync::atomic::Ordering::AcqRel) & bit) == 0
+    } else {
+        !BME_RETRY_OVERFLOW_LOGGED.swap(true, core::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+/// Clear background BME retry log suppression once all pending BME disables
+/// succeed for `unit_index`.
+pub(crate) fn clear_bme_retry_log(unit_index: usize) {
+    if unit_index < 64 {
+        let bit = 1u64 << unit_index;
+        BME_RETRY_LOGGED_MASK.fetch_and(!bit, core::sync::atomic::Ordering::AcqRel);
+    } else {
+        BME_RETRY_OVERFLOW_LOGGED.store(false, core::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Enable or disable fault event interrupts.

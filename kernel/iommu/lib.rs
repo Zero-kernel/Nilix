@@ -2245,6 +2245,52 @@ fn log_captured_fault(record: &FaultRecord, unit_index: usize, config: FaultConf
     }
 }
 
+fn emit_fault_log_decision(
+    record: &FaultRecord,
+    unit_index: usize,
+    config: FaultConfig,
+    newly_quarantined: bool,
+) -> fault::FaultLogDecision {
+    let log_decision = fault::decide_fault_log(unit_index, record.source_id, newly_quarantined);
+    match log_decision {
+        fault::FaultLogDecision::EmitFull => {
+            log_captured_fault(record, unit_index, config);
+        }
+        fault::FaultLogDecision::EmitSuppressedNotice => {
+            if config.console_logging || config.isolate_devices {
+                kprintln!(
+                    "[IOMMU] Unit {}: suppressing repeated DMA faults from already-quarantined SID {:04x}",
+                    unit_index,
+                    record.source_id
+                );
+            }
+            if config.audit_logging || config.isolate_devices {
+                fault::log_fault_to_audit(record, unit_index);
+            }
+        }
+        fault::FaultLogDecision::Suppress => {}
+    }
+    log_decision
+}
+
+pub(crate) fn log_retired_fault_for_unit(
+    unit: &vtd::VtdUnit,
+    source_id: u16,
+    detail: Option<FaultRecord>,
+) {
+    let config = *FAULT_CONFIG.lock();
+    let count = FAULT_UNIT_COUNT
+        .load(Ordering::Acquire)
+        .min(MAX_IOMMU_UNITS);
+    let unit_ptr = unit as *const vtd::VtdUnit;
+    let unit_index = (0..count)
+        .find(|&idx| fault_unit(idx).is_some_and(|u| core::ptr::eq(u, unit_ptr)))
+        .unwrap_or(0);
+    fault::clear_quarantine_retry_log(unit_index, source_id);
+    let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
+    let _ = emit_fault_log_decision(&record, unit_index, config, true);
+}
+
 /// Timer/IRQ half: capture into fixed atomic ownership slots. No allocation,
 /// logging, PCI access, or blocking lock is permitted here.
 pub fn capture_dma_faults_irq() -> bool {
@@ -2278,14 +2324,31 @@ pub fn drain_dma_fault_work() -> usize {
         let Some(unit) = fault_unit(unit_index) else {
             continue;
         };
-        if !unit.has_pending_fault_work() {
+        if !unit.has_pending_fault_work_for(config.isolate_devices) {
             continue;
         }
+        // Snapshot whether a BME retry sweep was already pending before this
+        // pass (preserving the flag if `isolate_devices` is disabled), but
+        // ALWAYS execute mandatory fault-context revocation first so BME
+        // retries never delay containing newly faulting devices.
+        let run_bme_retry =
+            core::cell::Cell::new(config.isolate_devices && unit.take_bme_retry_pending());
         let completed = unit.drain_fault_work(
             vtd::MAX_FAULT_DRAIN_PER_PASS,
             || {
                 match unit.quarantine_all_fault_contexts() {
                     Ok(()) => {
+                        fault::clear_full_quarantine_retry_log(unit_index);
+                        if config.isolate_devices {
+                            // Defer bounded BME sweep to the single post-drain
+                            // pass so one `drain_dma_fault_work` invocation
+                            // executes at most one per-pass BME budget.
+                            run_bme_retry.set(true);
+                        } else {
+                            // Preserve pending BME work so re-enabling
+                            // `isolate_devices` later discovers and sweeps it.
+                            unit.mark_bme_retry_pending();
+                        }
                         kprintln!(
                             "[IOMMU] SECURITY: Unit {} fault overflow/detail loss; all contexts quarantined{}",
                             unit_index,
@@ -2298,11 +2361,22 @@ pub fn drain_dma_fault_work() -> usize {
                         true
                     }
                     Err(error) => {
-                        kprintln!(
-                            "[IOMMU] Unit {} full quarantine retry required: {:?}",
-                            unit_index,
-                            error
-                        );
+                        // Even when VT-d cache invalidation fails, still run
+                        // bounded PCI BME isolation after this drain pass so
+                        // devices with stale IOTLB entries are stopped at the
+                        // PCIe source.
+                        if config.isolate_devices {
+                            run_bme_retry.set(true);
+                        } else {
+                            unit.mark_bme_retry_pending();
+                        }
+                        if fault::should_log_full_quarantine_retry(unit_index) {
+                            kprintln!(
+                                "[IOMMU] Unit {} full quarantine retry required: {:?}",
+                                unit_index,
+                                error
+                            );
+                        }
                         false
                     }
                 }
@@ -2311,14 +2385,48 @@ pub fn drain_dma_fault_work() -> usize {
                 // Mandatory isolation first. Logging and optional PCI config
                 // access must never delay revocation of the hardware context.
                 let outcome = match unit.quarantine_fault_source(source_id) {
-                    Ok(outcome) => outcome,
+                    Ok(vtd::QuarantineWorkResult::Quarantined(outcome)) => {
+                        fault::clear_quarantine_retry_log(unit_index, source_id);
+                        outcome
+                    }
+                    Ok(vtd::QuarantineWorkResult::LogOnlyRetired) => {
+                        fault::clear_quarantine_retry_log(unit_index, source_id);
+                        let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
+                        let _ = emit_fault_log_decision(&record, unit_index, config, true);
+                        return true;
+                    }
+                    Ok(vtd::QuarantineWorkResult::StaleRetired) => {
+                        fault::clear_quarantine_retry_log(unit_index, source_id);
+                        return true;
+                    }
                     Err(error) => {
-                        kprintln!(
-                            "[IOMMU] SID {:04x} quarantine retry required on unit {}: {:?}",
-                            source_id,
+                        // Context revocation already marked this SID (and any
+                        // bus-root siblings) quarantined; run bounded PCI BME
+                        // isolation after this drain pass even if cache
+                        // invalidation timed out.
+                        if config.isolate_devices {
+                            run_bme_retry.set(true);
+                        } else {
+                            unit.mark_bme_retry_pending();
+                        }
+                        let first_fault_failure = unit.take_pending_audit_log(source_id);
+                        if first_fault_failure {
+                            let record =
+                                detail.unwrap_or_else(|| source_only_fault(unit, source_id));
+                            let _ = emit_fault_log_decision(&record, unit_index, config, true);
+                        }
+                        if fault::should_log_quarantine_retry(
                             unit_index,
-                            error
-                        );
+                            source_id,
+                            first_fault_failure,
+                        ) {
+                            kprintln!(
+                                "[IOMMU] SID {:04x} quarantine retry required on unit {}: {:?}",
+                                source_id,
+                                unit_index,
+                                error
+                            );
+                        }
                         return false;
                     }
                 };
@@ -2346,34 +2454,66 @@ pub fn drain_dma_fault_work() -> usize {
                     fault::FaultLogDecision::Suppress => {}
                 }
 
-                if outcome.needs_bme_disable
-                    && outcome.bme_epoch != 0
-                    && config.isolate_devices
-                    && unit.segment() == 0
-                {
-                    let device = PciDeviceId::new(
-                        unit.segment(),
-                        record.bus(),
-                        record.device(),
-                        record.function(),
-                    );
-                    if let Err(error) =
-                        unit.disable_quarantined_bme(source_id, outcome.bme_epoch, &device)
-                    {
-                        if log_decision != fault::FaultLogDecision::Suppress {
-                            kprintln!(
-                                "[IOMMU] BME isolation unavailable for segment {} SID {:04x}: {:?}; retiring context",
-                                unit.segment(),
-                                source_id,
-                                error
-                            );
+                if outcome.needs_bme_disable && outcome.bme_epoch != 0 && unit.segment() == 0 {
+                    if config.isolate_devices {
+                        let device = PciDeviceId::new(
+                            unit.segment(),
+                            record.bus(),
+                            record.device(),
+                            record.function(),
+                        );
+                        if let Err(error) =
+                            unit.disable_quarantined_bme(source_id, outcome.bme_epoch, &device)
+                        {
+                            if log_decision != fault::FaultLogDecision::Suppress {
+                                kprintln!(
+                                    "[IOMMU] BME isolation unavailable for segment {} SID {:04x}: {:?}; retiring context",
+                                    unit.segment(),
+                                    source_id,
+                                    error
+                                );
+                            }
+                            if !matches!(
+                                error,
+                                IommuError::DeviceNotFound | IommuError::PermissionDenied
+                            ) {
+                                // Context is already revoked and invalidated; retry ONLY
+                                // BME disable on still-quarantined state so a concurrent
+                                // detach+reattach cannot be revoked by re-running
+                                // `quarantine_fault_source`.
+                                unit.mark_bme_retry_pending();
+                            }
                         }
+                    } else {
+                        // Isolation is currently disabled; arm this SID's
+                        // pending sweep bit and the unit-wide retry flag so
+                        // re-enabling `isolate_devices` later sweeps it even if
+                        // FPD suppresses further faults.
+                        unit.defer_quarantined_bme(source_id, outcome.bme_epoch);
                     }
                 }
                 true
             },
         );
         total = total.saturating_add(completed);
+        if run_bme_retry.get() && config.isolate_devices {
+            let sweep = unit.disable_quarantined_bme_budget(vtd::MAX_FAULT_DRAIN_PER_PASS);
+            total = total.saturating_add(sweep.processed);
+            if let Some(error) = sweep.error {
+                unit.mark_bme_retry_pending();
+                if fault::should_log_bme_retry(unit_index) {
+                    kprintln!(
+                        "[IOMMU] Unit {} quarantined BME isolation retry required: {:?}",
+                        unit_index,
+                        error
+                    );
+                }
+            } else if sweep.more_remaining {
+                unit.mark_bme_retry_pending();
+            } else {
+                fault::clear_bme_retry_log(unit_index);
+            }
+        }
     }
     total
 }
