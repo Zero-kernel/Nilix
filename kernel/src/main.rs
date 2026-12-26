@@ -1916,8 +1916,9 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // the global ceiling and 1/4 DRM master reserve to `DrmBackingQuota` (so a
     // non-root compositor holding DRM master retains its reserved last quarter
     // even when other UIDs occupy 3/4).
-    static DRM_BACKING_LEDGER: mm::BoundedResourceLedger<512> =
-        mm::BoundedResourceLedger::new(mm::ResourceClass::DrmBackingBytes);
+    static DRM_BACKING_LEDGER: mm::BoundedResourceLedger<
+        { drivers::drm_virtio_gpu::DRM_MAX_LIVE_BACKINGS },
+    > = mm::BoundedResourceLedger::new(mm::ResourceClass::DrmBackingBytes);
     drivers::drm_virtio_gpu::register_page_allocator(
         drivers::drm_virtio_gpu::DrmPageAllocatorHooks {
             try_charge: |bytes| {
