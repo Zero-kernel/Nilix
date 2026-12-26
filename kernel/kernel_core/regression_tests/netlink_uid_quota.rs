@@ -76,7 +76,8 @@ fn netlink_quota_preserves_inherited_host_uid_across_unmapped_userns() {
     let sock_1001 = make_test_netlink_sock(99_991, Arc::clone(&ns), Arc::clone(&root_uns), 1001);
     let sock_root = make_test_netlink_sock(99_992, Arc::clone(&ns), Arc::clone(&root_uns), 0);
 
-    let mut table = NetlinkSocketTable::new();
+    let ledger = ResourceLedger::new(ResourceClass::NetlinkSocket, HeapClass::SocketObject);
+    let mut table = NetlinkSocketTable::new(&ledger);
     for i in 0..MAX_NETLINK_SOCKETS_PER_UID {
         table
             .try_register(90_000 + i as u64, Arc::clone(&sock_1000))
@@ -87,11 +88,8 @@ fn netlink_quota_preserves_inherited_host_uid_across_unmapped_userns() {
         table.try_register(99_999, Arc::clone(&sock_1000)),
         Err(SyscallError::ENFILE)
     );
-    assert_eq!(
-        table.uid_counts.get(&1000).copied(),
-        Some(MAX_NETLINK_SOCKETS_PER_UID)
-    );
-    assert!(table.uid_counts.get(&u32::MAX).is_none());
+    assert_eq!(table.uid_count(1000), MAX_NETLINK_SOCKETS_PER_UID);
+    assert_eq!(table.uid_count(u32::MAX), 0);
 
     // Another unprivileged UID and host root remain unaffected.
     table
@@ -103,10 +101,7 @@ fn netlink_quota_preserves_inherited_host_uid_across_unmapped_userns() {
 
     // Closing one socket frees a slot for UID 1000.
     assert!(table.unregister(90_000).is_some());
-    assert_eq!(
-        table.uid_counts.get(&1000).copied(),
-        Some(MAX_NETLINK_SOCKETS_PER_UID - 1)
-    );
+    assert_eq!(table.uid_count(1000), MAX_NETLINK_SOCKETS_PER_UID - 1);
     table
         .try_register(99_999, sock_1000)
         .expect("slot reclaimed after unregister");

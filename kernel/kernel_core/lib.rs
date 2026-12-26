@@ -110,6 +110,8 @@ pub mod exception_table;
 // `crate::fallible_map::…` and `kernel_core::fallible_map::…` references keep
 // resolving unchanged.
 pub use mm::fallible_map;
+/// S7: Shared resource accounting ledger (re-exported from `mm`).
+pub use mm::resource_ledger;
 pub mod bdi_flush;
 pub mod epoll;
 pub mod evdev;
@@ -132,6 +134,7 @@ pub mod livepatch_ops;
 #[cfg(feature = "mitigation_probe")]
 mod mitigation_probe;
 pub mod mount_namespace;
+pub mod resource_owner;
 pub use mount_namespace::namespace_accounting;
 #[cfg(feature = "namespace_probe")]
 pub mod namespace_probe;
@@ -227,6 +230,7 @@ pub use process::{
     kernel_stack_slot,
     non_thread_group_vm_share_count,
     // Cpuset callback registration
+    register_cpuset_kick_cpus,
     register_cpuset_task_joined,
     register_cpuset_task_left,
     register_ipc_cleanup,
@@ -242,6 +246,7 @@ pub use process::{
     sync_kpti_cr3,
     // Thread group support
     thread_group_size,
+    CpusetKickCpusCallback,
     CpusetTaskJoinedCallback,
     CpusetTaskLeftCallback,
     // DAC support

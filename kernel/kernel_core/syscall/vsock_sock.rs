@@ -37,6 +37,23 @@ pub const VMADDR_PORT_ANY: u32 = u32::MAX;
 /// Linux `struct sockaddr_vm` size (16 bytes).
 pub const SOCKADDR_VM_LEN: usize = 16;
 
+/// Maximum simultaneously live `AF_VSOCK` endpoints per unprivileged host UID
+/// (S7 shared ledger ceiling; initial-`user_ns` host root is exempt).
+pub const VSOCK_MAX_SOCKETS_PER_UID: u64 = 256;
+
+static VSOCK_SOCKET_LEDGER: mm::resource_ledger::StaticAtomicLedger<1024> =
+    mm::resource_ledger::StaticAtomicLedger::new(mm::resource_ledger::ResourceClass::VsockSocket);
+
+#[inline]
+fn current_vsock_quota_principal() -> mm::resource_ledger::ResourcePrincipal {
+    if crate::process::current_pid().is_some() {
+        crate::resource_owner::current_effective_host_principal()
+    } else {
+        let uid = mm::heap_admission::current_host_uid().unwrap_or(0);
+        mm::resource_ledger::ResourcePrincipal::effective_host_uid(uid, true)
+    }
+}
+
 static NEXT_VSOCK_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alloc_vsock_id() -> Result<u64, SyscallError> {
@@ -1082,6 +1099,8 @@ pub struct VsockEndpoint {
     /// -> `connect_tx_lock` -> `state`).
     connect_tx_lock: Mutex<()>,
     pending_control: AtomicUsize,
+    quota_principal: mm::resource_ledger::ResourcePrincipal,
+    _socket_quota: mm::resource_ledger::StaticLedgerGuard<'static, 1024>,
     object_charge: HeapCharge,
 }
 
@@ -1098,10 +1117,11 @@ impl VsockEndpoint {
         net_ns_id: cap::NamespaceId,
         state: VsockSocketState,
     ) -> Result<Arc<Self>, SyscallError> {
+        let principal = current_vsock_quota_principal();
         let bytes = mm::arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
         let charge = mm::try_reserve_heap(HeapClass::SocketObject, bytes)
             .map_err(|_| SyscallError::ENOMEM)?;
-        Self::new_reserved(net_ns_id, state, charge)
+        Self::new_reserved_for_principal(net_ns_id, state, charge, principal)
     }
 
     fn accepted(listener: &Self, state: VsockSocketState) -> Result<Arc<Self>, SyscallError> {
@@ -1110,17 +1130,49 @@ impl VsockEndpoint {
             .object_charge
             .try_reserve_more(bytes)
             .map_err(|_| SyscallError::ENOMEM)?;
-        Self::new_reserved(listener.net_ns_id, state, charge)
+        Self::new_reserved_for_principal(
+            listener.net_ns_id,
+            state,
+            charge,
+            listener.quota_principal,
+        )
     }
 
+    #[cfg(test)]
     fn new_reserved(
         net_ns_id: cap::NamespaceId,
         state: VsockSocketState,
         reservation: mm::heap_admission::HeapReservation,
     ) -> Result<Arc<Self>, SyscallError> {
+        Self::new_reserved_for_principal(
+            net_ns_id,
+            state,
+            reservation,
+            current_vsock_quota_principal(),
+        )
+    }
+
+    fn new_reserved_for_principal(
+        net_ns_id: cap::NamespaceId,
+        state: VsockSocketState,
+        reservation: mm::heap_admission::HeapReservation,
+        principal: mm::resource_ledger::ResourcePrincipal,
+    ) -> Result<Arc<Self>, SyscallError> {
+        let uid = principal
+            .host_uid()
+            .unwrap_or(mm::resource_ledger::UNMAPPED_HOST_UID);
+        let socket_quota = VSOCK_SOCKET_LEDGER
+            .try_reserve_unit(
+                uid,
+                VSOCK_MAX_SOCKETS_PER_UID,
+                principal.eligible_for_root_reserve(),
+            )
+            .map_err(|_| SyscallError::ENFILE)?;
         let id = alloc_vsock_id()?;
         Arc::try_new(Self {
             object_charge: reservation.commit().map_err(|_| SyscallError::ENOMEM)?,
+            quota_principal: principal,
+            _socket_quota: socket_quota,
             id,
             net_ns_id,
             state: Mutex::new(state),

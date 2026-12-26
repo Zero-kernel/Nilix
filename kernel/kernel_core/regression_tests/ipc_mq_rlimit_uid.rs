@@ -46,8 +46,8 @@ fn mq_rlimit_charges_real_uid_while_keeping_effective_uid_as_dac_owner() {
     .expect("first queue within ruid RLIMIT_MSGQUEUE");
 
     // 1. Byte quota must be charged to real UID (`ruid`), NOT effective UID (`euid`).
-    assert_eq!(MQ_USER_BYTES.lock().used_bytes(ruid), charge);
-    assert_eq!(MQ_USER_BYTES.lock().used_bytes(euid), 0);
+    assert_eq!(mq_user_used_bytes(ruid), charge);
+    assert_eq!(mq_user_used_bytes(euid), 0);
 
     // 2. DAC ownership of the created queue still belongs to effective UID/GID.
     {
@@ -81,7 +81,7 @@ fn mq_rlimit_charges_real_uid_while_keeping_effective_uid_as_dac_owner() {
     // 4. Unlink + final close must release `ruid`'s charge back to zero.
     mq_unlink(ns, "mq_ruid_vs_euid_1", euid, false).expect("unlink by euid");
     mq_release_handle_arc(id, Some(mq));
-    assert_eq!(MQ_USER_BYTES.lock().used_bytes(ruid), 0);
-    assert_eq!(MQ_USER_BYTES.lock().used_bytes(euid), 0);
-    assert_eq!(MQ_NS_COUNTS.lock().count(ns), 0);
+    assert_eq!(mq_user_used_bytes(ruid), 0);
+    assert_eq!(mq_user_used_bytes(euid), 0);
+    assert_eq!(mq_ns_count(ns), 0);
 }

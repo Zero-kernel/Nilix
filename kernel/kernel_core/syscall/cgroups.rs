@@ -513,6 +513,7 @@ pub(super) fn sys_cgroup_attach(
 
     proc.set_cgroup_id(cgroup_id);
     drop(proc);
+    cgroup::notify_task_migrated_cpuset(cgroup_id, crate::process::current_pid() == Some(pid));
     let _ = audit::emit_cgroup_governance_event(
         get_audit_subject(),
         audit::AuditCgroupGovernanceOp::Attach,

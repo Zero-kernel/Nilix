@@ -144,6 +144,18 @@ fn control_files_enforce_live_delegation_and_mapped_identity() {
     }
     assert_eq!(read(&memory_max).unwrap(), "8192\n");
     assert_eq!(memory_max.write_at(0, b"4096").unwrap(), 4);
+    let child_cpuset_cpus = fs.lookup(&child_dir, "cpuset.cpus").unwrap();
+    let child_cpuset_eff = fs.lookup(&child_dir, "cpuset.cpus.effective").unwrap();
+    let child_cpuset_mems = fs.lookup(&child_dir, "cpuset.mems").unwrap();
+    assert_eq!(child_cpuset_cpus.write_at(0, b"0\n").unwrap(), 2);
+    assert_eq!(read(&child_cpuset_eff).unwrap(), "0\n");
+    assert_eq!(
+        child_cpuset_cpus.write_at(0, b"63\n"),
+        Err(FsError::Invalid)
+    );
+    assert_eq!(child_cpuset_mems.write_at(0, b"0\n").unwrap(), 2);
+    assert_eq!(child_cpuset_mems.write_at(0, b"1\n"), Err(FsError::Invalid));
+    assert_eq!(child_cpuset_cpus.write_at(0, b"\n").unwrap(), 1);
     let foreign_stats = fs.lookup(&foreign_dir, "memory.current").unwrap();
     assert_eq!(read(&foreign_stats), Err(FsError::PermDenied));
     let fd = open(&fs, &controls[0]).unwrap();

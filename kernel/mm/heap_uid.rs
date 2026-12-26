@@ -36,6 +36,7 @@
 //! existing UIDs can still acquire owners.
 
 use super::{HeapAdmissionError, HeapClass, NsBudgetSnapshot, NsByteBudget, HEAP_CLASS_COUNT};
+use crate::resource_ledger::{OwnerKey, TransferPolicy};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const UID_NON_EXEC_BYTES: usize = 768 * 1024;
@@ -216,6 +217,12 @@ impl UidLease {
         self.uid
     }
 
+    /// Canonical S7 owner identity (`OwnerKey::RealHostUid`, transferable on `setuid`).
+    #[inline]
+    pub const fn owner_key(&self) -> OwnerKey {
+        OwnerKey::RealHostUid(self.uid)
+    }
+
     pub fn snapshot(&self) -> NsBudgetSnapshot {
         let mut snap = BUDGETS[self.slot()].total.snapshot();
         snap.limit_bytes = UID_HEAP_BYTES;
@@ -292,9 +299,24 @@ impl Drop for UidLease {
 /// One futex table slot charged to its creator's real host UID. A
 /// shared bucket can outlive its original waiters. Pin this UID until
 /// unlink, independent of task exit, later setuid or address-space reuse.
+///
+/// S7 contract: `OwnerKey::RealHostUid`, `TransferPolicy::CreationOwnerOnly`,
+/// static IRQ-safe slot table.
 pub struct FutexBucketSlot(UidLease);
 
 impl FutexBucketSlot {
+    /// Canonical S7 owner key for this futex bucket charge.
+    #[inline]
+    pub const fn owner_key(&self) -> OwnerKey {
+        self.0.owner_key()
+    }
+
+    /// Explicit S7 transfer policy (`CreationOwnerOnly`).
+    #[inline]
+    pub const fn transfer_policy() -> TransferPolicy {
+        TransferPolicy::CreationOwnerOnly
+    }
+
     /// Reserve before taking a futex shard or bucket lock. Contexts
     /// without a task owner share the existing taskless principal.
     pub fn try_reserve(limit: usize) -> Option<Self> {
@@ -325,6 +347,9 @@ impl Drop for FutexBucketSlot {
 /// One charge per (lock owner, inode), or per sleeping advisory-lock
 /// request. Keep the original real host UID through FD passing and exit.
 /// Every locked inode consumes at least one unit across all shards.
+///
+/// S7 contract: `OwnerKey::RealHostUid`, `TransferPolicy::CreationOwnerOnly`,
+/// static IRQ-safe slot table.
 pub struct FileLockCharge {
     lease: UidLease,
     units: usize,
@@ -334,6 +359,18 @@ pub struct FileLockCharge {
 impl FileLockCharge {
     pub const MAX_UNITS: usize = 8192;
     pub const MAX_WAITERS: usize = 2048;
+
+    /// Canonical S7 owner key for this advisory file-lock charge.
+    #[inline]
+    pub const fn owner_key(&self) -> OwnerKey {
+        self.lease.owner_key()
+    }
+
+    /// Explicit S7 transfer policy (`CreationOwnerOnly`).
+    #[inline]
+    pub const fn transfer_policy() -> TransferPolicy {
+        TransferPolicy::CreationOwnerOnly
+    }
 
     pub fn try_new() -> Option<Self> {
         Self::acquire(super::current_host_uid().unwrap_or(65534), false)
