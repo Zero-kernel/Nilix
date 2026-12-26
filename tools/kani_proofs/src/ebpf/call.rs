@@ -111,6 +111,10 @@ mod mm {
                 Err(())
             }
         }
+        /// Copies the size but not the bytes, which no rule looks at.
+        pub fn try_copy_from_slice(class: HeapClass, from: &[u8]) -> Result<Self, ()> {
+            Self::try_zeroed(class, from.len())
+        }
     }
 
     impl<T> AdmittedVec<T> {

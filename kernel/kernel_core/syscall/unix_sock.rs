@@ -583,6 +583,7 @@ fn parse_sendmsg_control(
     delegate_caps
         .try_reserve_exact(fd_count)
         .map_err(|_| SyscallError::ENOMEM)?;
+    let sender_host_uid = current_host_peer_cred()?.host_uid;
     let mut leftover_fd: Option<InFlightFd> = None;
     let collect_err = {
         let proc = process.lock();
@@ -637,7 +638,7 @@ fn parse_sendmsg_control(
                     break;
                 }
             };
-            match InFlightFd::try_new(detached, cap_entry, unix_id) {
+            match InFlightFd::try_new_for_uid(detached, cap_entry, unix_id, sender_host_uid) {
                 Ok(inflight) => {
                     if let Err((_, returned)) = rights.try_push(inflight) {
                         leftover_fd = Some(returned);
@@ -1133,6 +1134,9 @@ pub(super) fn sys_unix_accept_resolved_for_proc(
     let mut lost_races: u32 = 0;
 
     let (prepared, child) = loop {
+        // Snapshot wake_epoch BEFORE checking accept_queue so a concurrent
+        // connect() wakeup cannot be missed between NotReady and sleep (#449).
+        let accept_epoch = sock.accept_wait_queue().wake_epoch();
         let attempt = accept_after_preflight(
             sock.has_pending_accept(),
             || prepare_unix_publication(process.clone(), &cap_authority, cloexec),
@@ -1158,7 +1162,7 @@ pub(super) fn sys_unix_accept_resolved_for_proc(
                 if listener_nonblock {
                     return Err(SyscallError::EAGAIN);
                 }
-                match sock.accept_wait_queue().wait_with_timeout(None) {
+                match sock.accept_wait_queue().wait_since(accept_epoch, None) {
                     net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => continue,
                     net::WaitOutcome::Closed => return Err(SyscallError::ECONNABORTED),
                     net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),

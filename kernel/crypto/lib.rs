@@ -7,6 +7,364 @@
 
 #![no_std]
 
+#[cfg(all(feature = "test_fault_hooks", target_os = "none"))]
+compile_error!("crypto: feature `test_fault_hooks` must never be enabled on bare metal");
+
+/// Canonical fail-closed FIPS state and non-FIPS admission gate shared by
+/// `crypto`, `security`, `livepatch`, `audit`, `lsm`, and `compliance` without
+/// introducing cyclic crate dependencies.
+///
+/// The backing `AtomicU8` is kept strictly private inside this module and every
+/// production transition is routed through [`set_fips_state`], which masks local
+/// IRQs on bare metal, closes and drains the non-FIPS operation gate, and
+/// publishes the resulting state atomically in a single CAS.
+pub mod fips {
+    use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    /// FIPS mode states.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum FipsState {
+        /// FIPS mode not enabled.
+        Disabled = 0,
+        /// FIPS mode enabled (sticky until reboot).
+        Enabled = 1,
+        /// FIPS mode enable failed (e.g., self-test failure) or state corrupted.
+        Failed = 2,
+    }
+
+    const DEFAULT_MAX_GATE_SPINS: u64 = 10_000_000;
+    const GATE_CLOSED: usize = 1usize << (usize::BITS - 1);
+    const GATE_ACTIVE_MASK: usize = GATE_CLOSED - 1;
+
+    /// Execute `f` with local hardware interrupts masked on bare metal so an
+    /// IRQ handler on the transitioning CPU cannot preempt `set_fips_state`
+    /// between closing `GATE_CLOSED` and publishing `mode`.
+    #[inline]
+    fn with_fips_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        {
+            let rflags: u64;
+            // SAFETY: Reading RFLAGS and masking/restoring IF is valid in ring 0.
+            unsafe {
+                core::arch::asm!(
+                    "pushfq",
+                    "pop {}",
+                    out(reg) rflags,
+                    options(preserves_flags),
+                );
+                if (rflags & (1 << 9)) != 0 {
+                    core::arch::asm!("cli", options(nostack, preserves_flags));
+                }
+            }
+            let res = f();
+            if (rflags & (1 << 9)) != 0 {
+                // SAFETY: Restores the prior IF=1 interrupt state.
+                unsafe {
+                    core::arch::asm!("sti", options(nostack, preserves_flags));
+                }
+            }
+            res
+        }
+        #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+        {
+            f()
+        }
+    }
+
+    /// RAII guard holding an active non-FIPS operation slot on `GLOBAL_FIPS`.
+    pub struct NonFipsOperationGuard {
+        gate: *const AtomicUsize,
+    }
+
+    impl Drop for NonFipsOperationGuard {
+        fn drop(&mut self) {
+            // SAFETY: `gate` always points to `&'static GLOBAL_FIPS.gate`.
+            let previous = unsafe { (*self.gate).fetch_sub(1, Ordering::Release) };
+            debug_assert!(
+                previous & GATE_ACTIVE_MASK != 0,
+                "non-FIPS operation counter underflow"
+            );
+        }
+    }
+
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    struct LocalNonFipsGuard<'a> {
+        gate: &'a AtomicUsize,
+    }
+
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    impl Drop for LocalNonFipsGuard<'_> {
+        fn drop(&mut self) {
+            let previous = self.gate.fetch_sub(1, Ordering::Release);
+            debug_assert!(
+                previous & GATE_ACTIVE_MASK != 0,
+                "local non-FIPS operation counter underflow"
+            );
+        }
+    }
+
+    struct FipsGateState {
+        mode: AtomicU8,
+        gate: AtomicUsize,
+    }
+
+    impl FipsGateState {
+        const fn new() -> Self {
+            Self {
+                mode: AtomicU8::new(FipsState::Disabled as u8),
+                gate: AtomicUsize::new(0),
+            }
+        }
+
+        #[inline]
+        fn state(&self) -> FipsState {
+            match self.mode.load(Ordering::Acquire) {
+                0 => FipsState::Disabled,
+                1 => FipsState::Enabled,
+                2 => FipsState::Failed,
+                _ => FipsState::Failed,
+            }
+        }
+
+        fn begin_non_fips_operation(&'static self) -> Result<NonFipsOperationGuard, FipsState> {
+            const MAX_TRANSITION_SPINS: u64 = 10_000_000;
+
+            let state = self.state();
+            if state != FipsState::Disabled {
+                return Err(state);
+            }
+
+            let mut gate = self.gate.load(Ordering::Acquire);
+            loop {
+                if gate & GATE_CLOSED != 0 {
+                    let mut spins = 0u64;
+                    loop {
+                        let current = self.state();
+                        if current != FipsState::Disabled {
+                            return Err(current);
+                        }
+                        spins = spins.saturating_add(1);
+                        if spins >= MAX_TRANSITION_SPINS {
+                            return Err(FipsState::Failed);
+                        }
+                        core::hint::spin_loop();
+                    }
+                }
+                if gate & GATE_ACTIVE_MASK == GATE_ACTIVE_MASK {
+                    return Err(FipsState::Failed);
+                }
+                match self.gate.compare_exchange_weak(
+                    gate,
+                    gate + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => gate = observed,
+                }
+            }
+
+            Ok(NonFipsOperationGuard {
+                gate: &self.gate as *const AtomicUsize,
+            })
+        }
+
+        #[cfg(any(test, feature = "test_fault_hooks"))]
+        fn begin_non_fips_operation_local(&self) -> Result<LocalNonFipsGuard<'_>, FipsState> {
+            let state = self.state();
+            if state != FipsState::Disabled {
+                return Err(state);
+            }
+            let mut gate = self.gate.load(Ordering::Acquire);
+            loop {
+                if gate & GATE_CLOSED != 0 || gate & GATE_ACTIVE_MASK == GATE_ACTIVE_MASK {
+                    return Err(FipsState::Failed);
+                }
+                match self.gate.compare_exchange_weak(
+                    gate,
+                    gate + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => gate = observed,
+                }
+            }
+            Ok(LocalNonFipsGuard { gate: &self.gate })
+        }
+
+        fn set_state(&self, state: FipsState, max_gate_spins: u64) -> FipsState {
+            let desired = state as u8;
+            if desired == FipsState::Disabled as u8 {
+                return self.state();
+            }
+            with_fips_irqs_disabled(|| {
+                let mut gate = self.gate.load(Ordering::Acquire);
+                loop {
+                    let current = self.state();
+                    if current != FipsState::Disabled {
+                        return current;
+                    }
+                    if gate & GATE_CLOSED != 0 {
+                        let mut spins = 0u64;
+                        while self.state() == FipsState::Disabled {
+                            spins = spins.saturating_add(1);
+                            if spins >= max_gate_spins {
+                                let _ = self.mode.compare_exchange(
+                                    FipsState::Disabled as u8,
+                                    FipsState::Failed as u8,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
+                                return self.state();
+                            }
+                            core::hint::spin_loop();
+                        }
+                        return self.state();
+                    }
+                    match self.gate.compare_exchange_weak(
+                        gate,
+                        gate | GATE_CLOSED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(observed) => gate = observed,
+                    }
+                }
+
+                let mut spins = 0u64;
+                let mut target = desired;
+                while self.gate.load(Ordering::Acquire) & GATE_ACTIVE_MASK != 0 {
+                    spins = spins.saturating_add(1);
+                    if spins >= max_gate_spins {
+                        target = FipsState::Failed as u8;
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+
+                let _ = self.mode.compare_exchange(
+                    FipsState::Disabled as u8,
+                    target,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                self.state()
+            })
+        }
+    }
+
+    static GLOBAL_FIPS: FipsGateState = FipsGateState::new();
+
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    static TEST_MAX_GATE_SPINS: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_GATE_SPINS as usize);
+
+    /// Get the current canonical FIPS state (fail-closed on corruption).
+    #[inline]
+    pub fn fips_state() -> FipsState {
+        GLOBAL_FIPS.state()
+    }
+
+    /// Enter a non-FIPS-approved primitive only while FIPS is stably `Disabled`.
+    #[inline]
+    pub fn begin_non_fips_operation() -> Result<NonFipsOperationGuard, FipsState> {
+        GLOBAL_FIPS.begin_non_fips_operation()
+    }
+
+    /// Transition the canonical global FIPS state through the non-FIPS
+    /// admission gate and return the state actually published.
+    #[inline]
+    pub fn set_fips_state(state: FipsState) -> FipsState {
+        #[cfg(any(test, feature = "test_fault_hooks"))]
+        let max_spins = TEST_MAX_GATE_SPINS.load(Ordering::Acquire) as u64;
+        #[cfg(not(any(test, feature = "test_fault_hooks")))]
+        let max_spins = DEFAULT_MAX_GATE_SPINS;
+
+        GLOBAL_FIPS.set_state(state, max_spins)
+    }
+
+    /// Returns `true` when FIPS is in the fail-closed `Failed` (or corrupted) state.
+    #[inline]
+    pub fn is_fips_failed() -> bool {
+        fips_state() == FipsState::Failed
+    }
+
+    /// Returns `true` when SHA-256 is permitted by the active FIPS policy.
+    #[inline]
+    pub fn is_sha256_permitted() -> bool {
+        !is_fips_failed()
+    }
+
+    /// Returns `true` when HMAC-SHA256 is permitted by the active FIPS policy.
+    #[inline]
+    pub fn is_hmac_sha256_permitted() -> bool {
+        !is_fips_failed()
+    }
+
+    /// Returns `true` when ECDSA P-256 is permitted by the active FIPS policy.
+    #[inline]
+    pub fn is_ecdsa_p256_permitted() -> bool {
+        !is_fips_failed()
+    }
+
+    /// Hosted test-only RAII guard holding an active non-FIPS operation slot.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub struct TestNonFipsGuard {
+        _inner: NonFipsOperationGuard,
+    }
+
+    /// Hosted test-only helper to acquire a `NonFipsOperationGuard` on the global
+    /// FIPS gate so `compliance` tests can deterministically trigger drain timeout.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub fn acquire_non_fips_guard_for_test() -> Result<TestNonFipsGuard, FipsState> {
+        begin_non_fips_operation().map(|inner| TestNonFipsGuard { _inner: inner })
+    }
+
+    /// Hosted test-only helper to configure the bounded drain spin limit.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub fn set_gate_spin_limit_for_test(limit: u64) {
+        let clamped = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
+        TEST_MAX_GATE_SPINS.store(clamped, Ordering::Release);
+    }
+
+    /// Hosted test-only setter allowing regression tests to force `Failed`
+    /// or restore `Disabled`.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub fn set_fips_state_for_test(raw: u8) {
+        GLOBAL_FIPS.mode.store(raw, Ordering::Release);
+    }
+
+    /// Hosted test-only reset restoring `Disabled`, gate, and spin limit between tests.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub fn reset_fips_state_for_test() {
+        GLOBAL_FIPS
+            .mode
+            .store(FipsState::Disabled as u8, Ordering::Release);
+        GLOBAL_FIPS.gate.store(0, Ordering::Release);
+        TEST_MAX_GATE_SPINS.store(DEFAULT_MAX_GATE_SPINS as usize, Ordering::Release);
+    }
+
+    /// Hosted test-only self-test verifying bounded drain timeout returns `Failed`.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub fn assert_non_fips_guard_drain_timeout_returns_failed() {
+        let local = FipsGateState::new();
+        let guard = local
+            .begin_non_fips_operation_local()
+            .expect("fresh FipsGateState must admit non-FIPS operation");
+        let resulting = local.set_state(FipsState::Enabled, 64);
+        assert_eq!(
+            resulting,
+            FipsState::Failed,
+            "holding NonFipsOperationGuard past spin limit must return FipsState::Failed"
+        );
+        assert_eq!(local.state(), FipsState::Failed);
+        assert_eq!(local.set_state(FipsState::Enabled, 64), FipsState::Failed);
+        drop(guard);
+    }
+}
+
 /// SHA-256 (FIPS 180-4) implementation for no_std kernel environment.
 pub mod sha256 {
     /// SHA-256 round constants (FIPS 180-4, Section 4.2.2), 16-byte aligned for SHA-NI.
@@ -41,6 +399,23 @@ pub mod sha256 {
         #[cfg(target_os = "none")]
         static SHA_NI_CPU_SEEN: core::sync::atomic::AtomicBool =
             core::sync::atomic::AtomicBool::new(false);
+
+        #[cfg(any(test, feature = "test_fault_hooks"))]
+        static FAULT_FLIP_COMPRESS_BLOCKS: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        #[cfg(any(test, feature = "test_fault_hooks"))]
+        static FAULT_FLIP_HMAC_ASM: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+
+        #[cfg(any(test, feature = "test_fault_hooks"))]
+        pub(super) fn set_compress_fault_for_test(enabled: bool) {
+            FAULT_FLIP_COMPRESS_BLOCKS.store(enabled, Ordering::Release);
+        }
+
+        #[cfg(any(test, feature = "test_fault_hooks"))]
+        pub(super) fn set_hmac_fault_for_test(enabled: bool) {
+            FAULT_FLIP_HMAC_ASM.store(enabled, Ordering::Release);
+        }
 
         #[repr(C, align(16))]
         struct AlignedBytes16([u8; 16]);
@@ -123,13 +498,207 @@ pub mod sha256 {
             ok
         }
 
+        /// Execute `f` with hardware interrupts masked on bare metal, restoring
+        /// the previous `RFLAGS.IF` state on exit.
+        #[inline]
+        fn with_irqs_disabled_hw<R>(f: impl FnOnce() -> R) -> R {
+            #[cfg(target_os = "none")]
+            {
+                let rflags: u64;
+                // SAFETY: Save RFLAGS and disable IRQs if currently enabled.
+                unsafe {
+                    core::arch::asm!(
+                        "pushfq",
+                        "pop {}",
+                        out(reg) rflags,
+                        options(preserves_flags),
+                    );
+                    if (rflags & (1 << 9)) != 0 {
+                        core::arch::asm!("cli", options(nostack, preserves_flags));
+                    }
+                }
+                let res = f();
+                if (rflags & (1 << 9)) != 0 {
+                    // SAFETY: Restores prior IF=1 state.
+                    unsafe {
+                        core::arch::asm!("sti", options(nostack, preserves_flags));
+                    }
+                }
+                res
+            }
+            #[cfg(not(target_os = "none"))]
+            {
+                f()
+            }
+        }
+
+        /// Self-test both hardware SHA-NI assembly paths (`try_compress_blocks_hw`
+        /// and `hmac_from_midstates_padded_asm_into`) against NIST FIPS 180-4 /
+        /// NIST CSRC known-answer vectors BEFORE publishing `SHA_NI_STATE = 2`.
+        ///
+        /// Returns `true` only if every vector executed on hardware and matched
+        /// bit-for-bit.
+        pub(super) fn self_test_hw() -> bool {
+            // NIST FIPS 180-4: SHA-256("a" x 1,000,000)
+            const EXPECT_1M_A: [u8; 32] = [
+                0xcd, 0xc7, 0x6e, 0x5c, 0x99, 0x14, 0xfb, 0x92, 0x81, 0xa1, 0xc7, 0xe2, 0x84, 0xd7,
+                0x3e, 0x67, 0xf1, 0x80, 0x9a, 0x48, 0xa4, 0x97, 0x20, 0x0e, 0x04, 0x6d, 0x39, 0xcc,
+                0xc7, 0x11, 0x2c, 0xd0,
+            ];
+            // NIST CSRC HMAC-SHA256 vectors (keylen = 64, 32, 100)
+            const EXPECT_HMAC_64: [u8; 32] = [
+                0x8b, 0xb9, 0xa1, 0xdb, 0x98, 0x06, 0xf2, 0x0d, 0xf7, 0xf7, 0x7b, 0x82, 0x13, 0x8c,
+                0x79, 0x14, 0xd1, 0x74, 0xd5, 0x9e, 0x13, 0xdc, 0x4d, 0x01, 0x69, 0xc9, 0x05, 0x7b,
+                0x13, 0x3e, 0x1d, 0x62,
+            ];
+            const EXPECT_HMAC_32: [u8; 32] = [
+                0xa2, 0x8c, 0xf4, 0x31, 0x30, 0xee, 0x69, 0x6a, 0x98, 0xf1, 0x4a, 0x37, 0x67, 0x8b,
+                0x56, 0xbc, 0xfc, 0xbd, 0xd9, 0xe5, 0xcf, 0x69, 0x71, 0x7f, 0xec, 0xf5, 0x48, 0x0f,
+                0x0e, 0xbd, 0xf7, 0x90,
+            ];
+            const EXPECT_HMAC_100: [u8; 32] = [
+                0xbd, 0xcc, 0xb6, 0xc7, 0x2d, 0xde, 0xad, 0xb5, 0x00, 0xae, 0x76, 0x83, 0x86, 0xcb,
+                0x38, 0xcc, 0x41, 0xc6, 0x3d, 0xbb, 0x08, 0x78, 0xdd, 0xb9, 0xc7, 0xa3, 0x8a, 0x43,
+                0x1b, 0x78, 0x37, 0x8d,
+            ];
+
+            // Static 4 KiB 'a' chunk avoids placing 4 KiB on early-boot kernel stacks.
+            static A_CHUNK_4096: [u8; 4096] = [b'a'; 4096];
+
+            // 1) Verify `try_compress_blocks_hw` with 1,000,000 x 'a' in 4096-byte slices.
+            let mut state = super::INIT_STATE;
+            let mut remaining = 1_000_000usize;
+            while remaining >= 4096 {
+                if try_compress_blocks_hw(&mut state, &A_CHUNK_4096) != 4096 {
+                    return false;
+                }
+                remaining -= 4096;
+            }
+            // 1_000_000 % 4096 = 576 = 9 * 64 (exact multiple of 64 bytes).
+            if remaining != 0
+                && try_compress_blocks_hw(&mut state, &A_CHUNK_4096[..remaining]) != remaining
+            {
+                return false;
+            }
+            let mut final_pad = [0u8; 64];
+            final_pad[0] = 0x80;
+            let total_bits = 1_000_000u64 * 8;
+            final_pad[56..64].copy_from_slice(&total_bits.to_be_bytes());
+            if try_compress_blocks_hw(&mut state, &final_pad) != 64 {
+                return false;
+            }
+            let mut digest = [0u8; 32];
+            for (i, chunk) in digest.chunks_exact_mut(4).enumerate() {
+                chunk.copy_from_slice(&state[i].to_be_bytes());
+            }
+            if !crate::ct_eq(&digest, &EXPECT_1M_A) {
+                return false;
+            }
+
+            // 2) Verify `hmac_from_midstates_padded_asm_into` via the scoped batch token.
+            let mut key_64 = [0u8; 64];
+            for (i, b) in key_64.iter_mut().enumerate() {
+                *b = i as u8;
+            }
+            let mut key_32 = [0u8; 32];
+            for (i, b) in key_32.iter_mut().enumerate() {
+                *b = i as u8;
+            }
+            let mut key_100 = [0u8; 100];
+            for (i, b) in key_100.iter_mut().enumerate() {
+                *b = i as u8;
+            }
+
+            let vectors: [(&[u8], &[u8], &[u8; 32]); 3] = [
+                (
+                    &key_64,
+                    b"Sample message for keylen=blocklen",
+                    &EXPECT_HMAC_64,
+                ),
+                (
+                    &key_32,
+                    b"Sample message for keylen<blocklen",
+                    &EXPECT_HMAC_32,
+                ),
+                (
+                    &key_100,
+                    b"Sample message for keylen=blocklen",
+                    &EXPECT_HMAC_100,
+                ),
+            ];
+
+            for (key, msg, expected) in vectors {
+                let mut key_block = [0u8; 64];
+                if key.len() > 64 {
+                    let kh = super::Sha256::digest(key);
+                    key_block[..32].copy_from_slice(&kh);
+                } else {
+                    key_block[..key.len()].copy_from_slice(key);
+                }
+                let mut ipad_blk = [0x36u8; 64];
+                let mut opad_blk = [0x5cu8; 64];
+                for i in 0..64 {
+                    ipad_blk[i] ^= key_block[i];
+                    opad_blk[i] ^= key_block[i];
+                }
+                let mut ipad_state = [0u32; 8];
+                let mut opad_state = [0u32; 8];
+                super::Sha256::compute_block_midstate(&ipad_blk, &mut ipad_state);
+                super::Sha256::compute_block_midstate(&opad_blk, &mut opad_state);
+
+                // All three messages are 34 bytes -> single 64-byte padded inner block.
+                let mut padded = [0u8; 64];
+                padded[..msg.len()].copy_from_slice(msg);
+                padded[msg.len()] = 0x80;
+                let inner_bits = (64u64 + msg.len() as u64) * 8;
+                padded[56..64].copy_from_slice(&inner_bits.to_be_bytes());
+
+                let mut mac = [0u8; 32];
+                let mut scratch = ShaNiScratch::uninit();
+                let used = with_irqs_disabled_hw(|| {
+                    // SAFETY: Interrupts are disabled on bare metal, CPUID/CR0/CR4 were
+                    // verified before calling `self_test_hw`, and the callback only runs
+                    // pure in-memory SHA-NI HMAC instructions.
+                    unsafe {
+                        with_sha_ni_batch_irqs_disabled_hw(|token| {
+                            let Some(t) = token else {
+                                return false;
+                            };
+                            t.try_hmac_from_midstates_padded_into(
+                                &ipad_state,
+                                &opad_state,
+                                &padded,
+                                &mut mac,
+                                &mut scratch,
+                            )
+                        })
+                    }
+                });
+                ShaNiScratch::scrub(&mut scratch);
+                if !used || !crate::ct_eq(&mac, expected) {
+                    return false;
+                }
+            }
+
+            true
+        }
+
         /// Finalize bare-metal SHA-NI publication once BSP and all admitted APs
-        /// have run [`record_current_cpu`]. Publishes `2` only if at least one
-        /// CPU was verified and none lacked the required instructions.
+        /// have run [`record_current_cpu`]. Runs [`self_test_hw`] before the
+        /// `0 -> 2` transition and stores `1` (scalar-only) on mismatch so
+        /// acceleration is never published untested.
         pub(super) fn finalize_boot() -> bool {
             #[cfg(target_os = "none")]
             {
                 if !SHA_NI_CPU_SEEN.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let current = SHA_NI_STATE.load(Ordering::Acquire);
+                if current != 0 {
+                    return current == 2;
+                }
+                if !self_test_hw() {
+                    SHA_NI_STATE.store(1, Ordering::SeqCst);
                     return false;
                 }
                 let _ = SHA_NI_STATE.compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
@@ -139,6 +708,19 @@ pub mod sha256 {
             {
                 is_available()
             }
+        }
+
+        /// Permanently disable hardware SHA-NI acceleration at runtime (e.g.
+        /// after a FIPS KAT mismatch) so all subsequent SHA-256 and audit
+        /// HMAC-SHA256 operations fall back to portable software SHA-256.
+        #[inline]
+        pub(super) fn disable() {
+            SHA_NI_STATE.store(1, Ordering::SeqCst);
+        }
+
+        #[cfg(any(test, feature = "test_fault_hooks"))]
+        pub(super) fn reset_state_for_test() {
+            SHA_NI_STATE.store(0, Ordering::SeqCst);
         }
 
         #[inline]
@@ -154,13 +736,13 @@ pub mod sha256 {
                     2 => true,
                     1 => false,
                     _ => {
-                        let ok = detect_current_cpu();
-                        let _ = SHA_NI_STATE.compare_exchange(
-                            0,
-                            if ok { 2 } else { 1 },
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        );
+                        let ok = detect_current_cpu() && self_test_hw();
+                        if !ok {
+                            SHA_NI_STATE.store(1, Ordering::SeqCst);
+                            return false;
+                        }
+                        let _ =
+                            SHA_NI_STATE.compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
                         SHA_NI_STATE.load(Ordering::Acquire) == 2
                     }
                 }
@@ -689,6 +1271,11 @@ pub mod sha256 {
                  movdqu xmm9, [r8 + 144]\n\
                  movdqu xmm10, [r8 + 160]"
             );
+
+            #[cfg(any(test, feature = "test_fault_hooks"))]
+            if FAULT_FLIP_HMAC_ASM.load(Ordering::Acquire) {
+                out[0] ^= 1;
+            }
         }
 
         #[inline]
@@ -732,7 +1319,10 @@ pub mod sha256 {
                 out: &mut [u8; 32],
                 scratch: &mut core::mem::MaybeUninit<ShaNiScratch>,
             ) -> bool {
-                if padded_blocks.is_empty() || padded_blocks.len() % 64 != 0 {
+                if SHA_NI_STATE.load(Ordering::Acquire) == 1
+                    || padded_blocks.is_empty()
+                    || padded_blocks.len() % 64 != 0
+                {
                     return false;
                 }
                 // SAFETY: Same invariants as `try_hmac_from_midstates_padded`.
@@ -762,7 +1352,10 @@ pub mod sha256 {
                 padded_blocks: &[u8],
                 scratch: &mut core::mem::MaybeUninit<ShaNiScratch>,
             ) -> Option<[u8; 32]> {
-                if padded_blocks.is_empty() || padded_blocks.len() % 64 != 0 {
+                if SHA_NI_STATE.load(Ordering::Acquire) == 1
+                    || padded_blocks.is_empty()
+                    || padded_blocks.len() % 64 != 0
+                {
                     return None;
                 }
                 // SAFETY:
@@ -864,6 +1457,18 @@ pub mod sha256 {
             if !is_available() {
                 return f(None);
             }
+            // SAFETY: Caller upholds `with_sha_ni_batch_irqs_disabled` contract
+            // and `is_available()` verified CPUID + CR0/CR4 + self-test.
+            unsafe { with_sha_ni_batch_irqs_disabled_hw(f) }
+        }
+
+        /// Internal core of [`with_sha_ni_batch_irqs_disabled`] used both by
+        /// normal callers (after `is_available()`) and by [`self_test_hw`]
+        /// before `SHA_NI_STATE` transitions `0 -> 2`.
+        #[inline]
+        unsafe fn with_sha_ni_batch_irqs_disabled_hw<R>(
+            f: impl FnOnce(Option<&ShaNiBatchToken<'_>>) -> R,
+        ) -> R {
             #[cfg(target_os = "none")]
             let cr0 = {
                 let rflags: u64;
@@ -983,7 +1588,15 @@ pub mod sha256 {
         /// while giving ~8-10x speedup on 4 KiB filesystem/exec hashing.
         #[inline(never)]
         pub(super) fn try_compress_blocks(state: &mut [u32; 8], blocks: &[u8]) -> usize {
-            if !is_available() || blocks.is_empty() || blocks.len() % 64 != 0 {
+            if !is_available() {
+                return 0;
+            }
+            try_compress_blocks_hw(state, blocks)
+        }
+
+        #[inline(never)]
+        fn try_compress_blocks_hw(state: &mut [u32; 8], blocks: &[u8]) -> usize {
+            if blocks.is_empty() || blocks.len() % 64 != 0 {
                 return 0;
             }
 
@@ -1307,6 +1920,10 @@ pub mod sha256 {
 
             if compressed_bytes != 0 {
                 ShaNiScratch::scrub(&mut scratch);
+                #[cfg(any(test, feature = "test_fault_hooks"))]
+                if FAULT_FLIP_COMPRESS_BLOCKS.load(Ordering::Acquire) {
+                    state[0] ^= 1;
+                }
             }
             compressed_bytes
         }
@@ -1397,7 +2014,8 @@ pub mod sha256 {
     }
 
     /// Publish hardware SHA-NI availability once BSP and every admitted AP
-    /// have verified uniform FXSR + SSE2 + SSSE3 + SSE4.1 + SHA-NI support.
+    /// have verified uniform FXSR + SSE2 + SSSE3 + SSE4.1 + SHA-NI support
+    /// and passed the hardware SHA-NI self-test.
     pub fn finalize_boot_sha_ni() -> bool {
         #[cfg(target_arch = "x86_64")]
         {
@@ -1407,6 +2025,57 @@ pub mod sha256 {
         {
             false
         }
+    }
+
+    /// Returns `true` when hardware SHA-NI acceleration is active for SHA-256
+    /// and midstate HMAC-SHA256 operations.
+    #[inline]
+    pub fn sha_ni_active() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            sha_ni::is_available()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    /// Permanently disable hardware SHA-NI acceleration (e.g. after a runtime
+    /// FIPS KAT failure) so subsequent SHA-256 and audit HMAC-SHA256 operations
+    /// execute on the portable software implementation.
+    #[inline]
+    pub fn disable_sha_ni() {
+        #[cfg(target_arch = "x86_64")]
+        sha_ni::disable();
+    }
+
+    /// Hosted test-only reset restoring `SHA_NI_STATE` to unprobed (`0`) after
+    /// fault-injection KAT tests disable SHA-NI.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub fn reset_sha_ni_state_for_test() {
+        #[cfg(target_arch = "x86_64")]
+        sha_ni::reset_state_for_test();
+    }
+
+    /// Hosted test-only fault hook: when enabled, flips one bit in the output
+    /// state of `sha_ni::try_compress_blocks`.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub fn set_sha_ni_compress_fault_for_test(enabled: bool) {
+        #[cfg(target_arch = "x86_64")]
+        sha_ni::set_compress_fault_for_test(enabled);
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = enabled;
+    }
+
+    /// Hosted test-only fault hook: when enabled, flips one bit in the output
+    /// digest of `sha_ni::hmac_from_midstates_padded_asm_into`.
+    #[cfg(any(test, feature = "test_fault_hooks"))]
+    pub fn set_sha_ni_hmac_fault_for_test(enabled: bool) {
+        #[cfg(target_arch = "x86_64")]
+        sha_ni::set_hmac_fault_for_test(enabled);
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = enabled;
     }
 
     /// SHA-256 initial hash values (FIPS 180-4, Section 5.3.3)
@@ -1451,25 +2120,59 @@ pub mod sha256 {
         x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
     }
 
+    /// Hosted test-only wrapper invoking `sha_ni::self_test_hw()` directly.
+    #[cfg(test)]
+    pub(crate) fn run_sha_ni_self_test_for_test() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            sha_ni::self_test_hw()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    /// 8-byte-aligned SHA-256 message schedule so scrubbing executes as 32
+    /// `u64` volatile stores rather than 64 `u32` stores.
+    #[repr(align(8))]
+    pub(crate) struct AlignedSchedule(pub(crate) [u32; 64]);
+
+    #[inline]
+    fn scrub_schedule(w: &mut AlignedSchedule) {
+        let p = w.0.as_mut_ptr().cast::<u64>();
+        for i in 0..32 {
+            // SAFETY: `AlignedSchedule` is 8-byte aligned and 256 bytes (32 u64s).
+            unsafe { core::ptr::write_volatile(p.add(i), 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Streaming SHA-256 hasher.
     ///
-    /// Implements [`Drop`] with volatile zeroization so key-derived HMAC
-    /// chaining state and partial message blocks are scrubbed on every exit
-    /// path without relying on callers to consume the hasher by value.
+    /// Implements [`Drop`] with aligned 64-bit volatile zeroization so
+    /// key-derived HMAC chaining state and partial message blocks are scrubbed
+    /// on every exit path without relying on callers to consume the hasher by
+    /// value.
+    #[repr(C, align(8))]
     pub struct Sha256 {
-        state: [u32; 8],
-        buffer: [u8; 64],
-        buffer_len: usize,
-        total_len: u64,
+        pub(crate) state: [u32; 8],
+        pub(crate) buffer: [u8; 64],
+        pub(crate) buffer_len: usize,
+        pub(crate) total_len: u64,
     }
 
     impl Drop for Sha256 {
         fn drop(&mut self) {
-            for word in &mut self.state {
-                unsafe { core::ptr::write_volatile(word, 0) };
+            // `#[repr(C, align(8))]` places `state` at offset 0 (32 B = 4 u64s)
+            // and `buffer` at offset 32 (64 B = 8 u64s), both 8-byte aligned.
+            let state_p = self.state.as_mut_ptr().cast::<u64>();
+            for i in 0..4 {
+                unsafe { core::ptr::write_volatile(state_p.add(i), 0) };
             }
-            for byte in &mut self.buffer {
-                unsafe { core::ptr::write_volatile(byte, 0) };
+            let buf_p = self.buffer.as_mut_ptr().cast::<u64>();
+            for i in 0..8 {
+                unsafe { core::ptr::write_volatile(buf_p.add(i), 0) };
             }
             unsafe {
                 core::ptr::write_volatile(&mut self.buffer_len, 0);
@@ -1494,9 +2197,9 @@ pub mod sha256 {
     /// [`scrub_crypto_stack`] on [`Drop`].
     #[repr(align(8))]
     pub struct SwHmacBatchScratch {
-        inner_state: [u32; 8],
-        outer_state: [u32; 8],
-        w: [u32; 64],
+        pub(crate) inner_state: [u32; 8],
+        pub(crate) outer_state: [u32; 8],
+        pub(crate) w: [u32; 64],
         dirty: bool,
     }
 
@@ -1512,7 +2215,7 @@ pub mod sha256 {
         }
 
         #[inline]
-        fn scrub_now(&mut self) {
+        pub(crate) fn scrub_now(&mut self) {
             if !self.dirty {
                 return;
             }
@@ -1837,27 +2540,34 @@ pub mod sha256 {
             prefix_bytes: u64,
             data: &[u8; 32],
         ) -> [u8; 32] {
-            let mut local_state = [0u32; 8];
-            local_state.copy_from_slice(state);
+            #[repr(align(8))]
+            struct AlignedState([u32; 8]);
+            #[repr(align(8))]
+            struct AlignedBlock([u8; 64]);
+
+            let mut local_state = AlignedState([0u32; 8]);
+            local_state.0.copy_from_slice(state);
             let total_bits = prefix_bytes.wrapping_add(32).wrapping_mul(8);
-            let mut block = [0u8; 64];
-            block[..32].copy_from_slice(data);
-            block[32] = 0x80;
-            block[56..64].copy_from_slice(&total_bits.to_be_bytes());
-            Self::compress_state(&mut local_state, &block);
+            let mut block = AlignedBlock([0u8; 64]);
+            block.0[..32].copy_from_slice(data);
+            block.0[32] = 0x80;
+            block.0[56..64].copy_from_slice(&total_bits.to_be_bytes());
+            Self::compress_state(&mut local_state.0, &block.0);
 
             let mut out = [0u8; 32];
             for (i, chunk) in out.chunks_exact_mut(4).enumerate() {
-                chunk.copy_from_slice(&local_state[i].to_be_bytes());
+                chunk.copy_from_slice(&local_state.0[i].to_be_bytes());
             }
 
             // Scrub key-derived chaining state, intermediate block, and any
             // compiler-spilled slots left below RSP by `compress_state`.
-            for word in &mut local_state {
-                unsafe { core::ptr::write_volatile(word, 0) };
+            let state_p = local_state.0.as_mut_ptr().cast::<u64>();
+            for i in 0..4 {
+                unsafe { core::ptr::write_volatile(state_p.add(i), 0) };
             }
-            for byte in &mut block {
-                unsafe { core::ptr::write_volatile(byte, 0) };
+            let block_p = block.0.as_mut_ptr().cast::<u64>();
+            for i in 0..8 {
+                unsafe { core::ptr::write_volatile(block_p.add(i), 0) };
             }
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
             scrub_crypto_stack();
@@ -1988,25 +2698,64 @@ pub mod sha256 {
             (out, false)
         }
 
+        /// Compress one or more full 64-byte blocks in software, reusing one
+        /// 8-byte-aligned message schedule across the loop and scrubbing it
+        /// once at the end with 32 `u64` volatile stores.
+        #[inline(never)]
+        fn compress_blocks_sw(state: &mut [u32; 8], blocks: &[u8]) {
+            let mut w = AlignedSchedule([0u32; 64]);
+            Self::compress_blocks_sw_with_schedule(state, blocks, &mut w);
+        }
+
+        #[inline(always)]
+        pub(crate) fn compress_blocks_sw_with_schedule(
+            state: &mut [u32; 8],
+            blocks: &[u8],
+            w: &mut AlignedSchedule,
+        ) {
+            let mut ran = false;
+            for chunk in blocks.chunks_exact(64) {
+                let block: &[u8; 64] = chunk.try_into().expect("64-byte SHA-256 block");
+                Self::load_block_words(block, &mut w.0);
+                Self::compress_words(state, &mut w.0);
+                ran = true;
+            }
+            if ran {
+                scrub_schedule(w);
+            }
+        }
+
         /// Compress full 64-byte blocks directly from the caller's slice.
         /// Uses hardware SHA-NI for multi-block slices (>= 128 B) when verified
         /// across all online CPUs, amortizing XMM save/restore and scrub.
+        /// Returns `true` if hardware SHA-NI compressed at least one block.
         #[inline]
-        fn compress_full_blocks(&mut self, mut blocks: &[u8]) {
+        fn compress_full_blocks(&mut self, mut blocks: &[u8]) -> bool {
+            let mut used_hw = false;
             #[cfg(target_arch = "x86_64")]
             if blocks.len() >= 128 {
                 let done = sha_ni::try_compress_blocks(&mut self.state, blocks);
+                if done != 0 {
+                    used_hw = true;
+                }
                 blocks = &blocks[done..];
             }
-            for chunk in blocks.chunks_exact(64) {
-                let block: &[u8; 64] = chunk.try_into().expect("64-byte SHA-256 block");
-                Self::compress_state(&mut self.state, block);
+            if blocks.len() >= 64 {
+                Self::compress_blocks_sw(&mut self.state, blocks);
             }
+            used_hw
         }
 
         /// Feed more data into the hasher.
         pub fn update(&mut self, data: &[u8]) {
+            let _ = self.update_report_hw(data);
+        }
+
+        /// Feed more data into the hasher and report whether hardware SHA-NI
+        /// compressed at least one full block during this call.
+        pub fn update_report_hw(&mut self, data: &[u8]) -> bool {
             let mut input = data;
+            let mut used_hw = false;
             self.total_len = self.total_len.wrapping_add(input.len() as u64);
 
             // Fill an existing partial block first.
@@ -2026,7 +2775,7 @@ pub mod sha256 {
             // Compress full 64-byte blocks directly from the caller's slice.
             let full_len = input.len() & !63;
             if full_len != 0 {
-                self.compress_full_blocks(&input[..full_len]);
+                used_hw = self.compress_full_blocks(&input[..full_len]);
                 input = &input[full_len..];
             }
 
@@ -2035,6 +2784,7 @@ pub mod sha256 {
                 self.buffer[..input.len()].copy_from_slice(input);
                 self.buffer_len = input.len();
             }
+            used_hw
         }
 
         /// Finalize in place without moving `self` by value, avoiding extra
@@ -2083,14 +2833,12 @@ pub mod sha256 {
         /// compiler-spilled frame slots left below RSP.
         #[inline(never)]
         fn compress_state(state: &mut [u32; 8], block: &[u8; 64]) {
-            let mut w = [0u32; 64];
-            Self::load_block_words(block, &mut w);
-            Self::compress_words(state, &mut w);
-            // Scrub message schedule words so key-derived pad blocks do not linger.
-            for word in &mut w {
-                unsafe { core::ptr::write_volatile(word, 0) };
-            }
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            let mut w = AlignedSchedule([0u32; 64]);
+            Self::load_block_words(block, &mut w.0);
+            Self::compress_words(state, &mut w.0);
+            // Scrub message schedule words with aligned 64-bit stores so
+            // key-derived pad blocks do not linger.
+            scrub_schedule(&mut w);
         }
 
         #[inline(always)]
@@ -2264,9 +3012,15 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     extern crate std;
     use super::sha256::{with_sha_ni_batch_irqs_disabled, Sha256, ShaNiScratch};
+    use std::sync::RwLock;
+
+    /// Prevents the SHA-NI fault-injection test from flipping bits while
+    /// normal SHA-256 / SHA-NI tests run concurrently on other threads.
+    static SHA_NI_FAULT_LOCK: RwLock<()> = RwLock::new(());
 
     #[test]
     fn sha256_known_answers_and_random_streaming() {
+        let _guard = SHA_NI_FAULT_LOCK.read().unwrap();
         // FIPS 180-4 / NIST SHA-256 known answers: independent of both paths.
         for (input, hex) in [
             (
@@ -2322,6 +3076,7 @@ mod tests {
 
     #[test]
     fn sha256_sha_ni_matches_software_across_block_and_chunk_boundaries() {
+        let _guard = SHA_NI_FAULT_LOCK.read().unwrap();
         let mut buf = [0u8; 12_500];
         for (i, b) in buf.iter_mut().enumerate() {
             *b = ((i.wrapping_mul(131) ^ (i >> 3)) & 0xff) as u8;
@@ -2344,6 +3099,7 @@ mod tests {
 
     #[test]
     fn sha_ni_batch_token_matches_software_and_rejects_invalid_lengths() {
+        let _guard = SHA_NI_FAULT_LOCK.read().unwrap();
         let mut ipad_blk = [0x36u8; 64];
         let mut opad_blk = [0x5cu8; 64];
         for i in 0..32 {
@@ -2433,5 +3189,121 @@ mod tests {
         let opad_state = [0xbb67ae85u32; 8];
         let bad_buf = [0u8; 63];
         let _ = Sha256::hmac_from_midstates_padded(&ipad_state, &opad_state, &bad_buf);
+    }
+
+    #[test]
+    fn portable_sha256_scrubs_schedule_and_hasher_after_keyed_operation() {
+        // 1) Verify multi-block software compression clears the reusable
+        //    8-byte-aligned schedule after compressing keyed pad + payload blocks.
+        let mut state = [0x6a09e667u32; 8];
+        let mut keyed_blocks = [0x36u8; 192];
+        for (i, b) in keyed_blocks.iter_mut().enumerate() {
+            *b ^= (i as u8).wrapping_mul(17).wrapping_add(5);
+        }
+        let mut schedule = super::sha256::AlignedSchedule([0xA5A5_A5A5u32; 64]);
+        Sha256::compress_blocks_sw_with_schedule(&mut state, &keyed_blocks, &mut schedule);
+        assert_eq!(
+            schedule.0, [0u32; 64],
+            "reusable message schedule must be scrubbed to zero after keyed blocks"
+        );
+
+        // 2) Verify SwHmacBatchScratch clears inner_state, outer_state, and w on scrub.
+        let mut ipad_state = [0u32; 8];
+        let mut opad_state = [0u32; 8];
+        let ipad_blk: &[u8; 64] = keyed_blocks[..64].try_into().unwrap();
+        let opad_blk: &[u8; 64] = keyed_blocks[64..128].try_into().unwrap();
+        Sha256::compute_block_midstate(ipad_blk, &mut ipad_state);
+        Sha256::compute_block_midstate(opad_blk, &mut opad_state);
+        let mut padded = [0u8; 64];
+        padded[..11].copy_from_slice(b"secret-data");
+        padded[11] = 0x80;
+        let bits = (64u64 + 11) * 8;
+        padded[56..64].copy_from_slice(&bits.to_be_bytes());
+        let mut sha_scratch = ShaNiScratch::uninit();
+        let mut sw_scratch = super::sha256::SwHmacBatchScratch::new();
+        let (_mac, used_hw) = Sha256::hmac_from_midstates_padded_with_session_sw_batch(
+            &ipad_state,
+            &opad_state,
+            &padded,
+            None,
+            &mut sha_scratch,
+            &mut sw_scratch,
+        );
+        assert!(!used_hw);
+        assert!(sw_scratch.w.iter().any(|&w| w != 0));
+        sw_scratch.scrub_now();
+        assert_eq!(sw_scratch.inner_state, [0u32; 8]);
+        assert_eq!(sw_scratch.outer_state, [0u32; 8]);
+        assert_eq!(sw_scratch.w, [0u32; 64]);
+
+        // 3) Verify Sha256::drop clears every initialized field via 64-bit stores
+        // without reading struct padding bytes (which would be UB on 32-bit targets).
+        let mut slot = core::mem::MaybeUninit::new(Sha256::from_midstate(&ipad_state, 64));
+        unsafe {
+            let hasher = slot.assume_init_mut();
+            hasher.update(b"sensitive-key-tail-bytes");
+            core::ptr::drop_in_place(hasher);
+            let ptr = slot.as_ptr();
+            let state_ptr = core::ptr::addr_of!((*ptr).state).cast::<u32>();
+            for i in 0..8 {
+                assert_eq!(
+                    core::ptr::read_volatile(state_ptr.add(i)),
+                    0,
+                    "Sha256.state[{i}] was not zeroed by Drop"
+                );
+            }
+            let buf_ptr = core::ptr::addr_of!((*ptr).buffer).cast::<u8>();
+            for i in 0..64 {
+                assert_eq!(
+                    core::ptr::read_volatile(buf_ptr.add(i)),
+                    0,
+                    "Sha256.buffer[{i}] was not zeroed by Drop"
+                );
+            }
+            assert_eq!(
+                core::ptr::read_volatile(core::ptr::addr_of!((*ptr).buffer_len)),
+                0,
+                "Sha256.buffer_len was not zeroed by Drop"
+            );
+            assert_eq!(
+                core::ptr::read_volatile(core::ptr::addr_of!((*ptr).total_len)),
+                0,
+                "Sha256.total_len was not zeroed by Drop"
+            );
+        }
+    }
+
+    #[test]
+    fn sha_ni_boot_self_test_detects_compress_and_hmac_faults() {
+        let _write_guard = SHA_NI_FAULT_LOCK.write().unwrap();
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !super::sha256::sha_ni_active() {
+                return;
+            }
+            struct FaultResetGuard;
+            impl Drop for FaultResetGuard {
+                fn drop(&mut self) {
+                    super::sha256::set_sha_ni_compress_fault_for_test(false);
+                    super::sha256::set_sha_ni_hmac_fault_for_test(false);
+                }
+            }
+            let _guard = FaultResetGuard;
+            assert!(super::sha256::run_sha_ni_self_test_for_test());
+
+            super::sha256::set_sha_ni_compress_fault_for_test(true);
+            assert!(
+                !super::sha256::run_sha_ni_self_test_for_test(),
+                "self_test_hw must fail when try_compress_blocks flips a bit"
+            );
+            super::sha256::set_sha_ni_compress_fault_for_test(false);
+
+            super::sha256::set_sha_ni_hmac_fault_for_test(true);
+            assert!(
+                !super::sha256::run_sha_ni_self_test_for_test(),
+                "self_test_hw must fail when hmac_from_midstates_padded_asm_into flips a bit"
+            );
+            super::sha256::set_sha_ni_hmac_fault_for_test(false);
+        }
     }
 }
