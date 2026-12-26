@@ -510,9 +510,13 @@ pub fn decode_xol_instruction(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Safe, exported kernel `.text` function for runtime kprobe `int3` verification.
+/// Placed in `.text.kprobe_selftest` (immediately after `.text._start`, strictly
+/// before general `.text.*` probe/arch/livepatch internals) so generous
+/// blacklist spans on probe helpers can never accidentally swallow it.
 /// Its entry instruction is a regular arithmetic/register op safe to patch and single-step.
 #[inline(never)]
 #[no_mangle]
+#[cfg_attr(target_os = "none", link_section = ".text.kprobe_selftest")]
 pub extern "C" fn kprobe_selftest_target(arg0: u64, arg1: u64) -> u64 {
     core::hint::black_box(arg0.wrapping_add(arg1))
 }
