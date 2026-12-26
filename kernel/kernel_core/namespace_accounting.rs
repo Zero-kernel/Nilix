@@ -1,7 +1,9 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use mm::{AdmittedMap, HeapClass};
-use spin::Mutex;
+use mm::resource_ledger::{
+    LedgerError, MultiOwnerLedgerGuard, OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger,
+};
+use mm::HeapClass;
 
 /// Namespace types tracked by per-host-UID namespace quotas (`user.max_*_namespaces`).
 #[repr(usize)]
@@ -45,111 +47,49 @@ pub fn max_namespaces_per_user(kind: NamespaceKind) -> u32 {
 
 /// Update the active per-host-UID limit for `kind` (`0..=MAX_SYSCTL_NS_PER_USER`).
 ///
-/// Serializes against `PER_UID_NS_COUNTS[kind]` so a concurrent limit reduction
+/// Serializes against `NS_LEDGERS[kind]` so a concurrent limit reduction
 /// is strictly linearized with in-flight quota checks.
 pub fn set_max_namespaces_per_user(kind: NamespaceKind, value: u32) -> Result<(), ()> {
     if value > MAX_SYSCTL_NS_PER_USER {
         return Err(());
     }
-    let _guard = PER_UID_NS_COUNTS[kind as usize].lock();
-    SYSCTL_MAX_NAMESPACES[kind as usize].store(value, Ordering::Release);
+    NS_LEDGERS[kind as usize].with_lock(|| {
+        SYSCTL_MAX_NAMESPACES[kind as usize].store(value, Ordering::Release);
+    });
     Ok(())
 }
 
-/// Dynamic, heap-admitted per-host-UID namespace counter table for one
-/// `NamespaceKind`. Entries are pruned immediately at zero and capacity is
+/// Shared S7 per-host-UID namespace ledgers (one leaf-lock ledger per
+/// `NamespaceKind`). Entries are pruned immediately at zero and capacity is
 /// pre-reserved atomically before charging so historical ancestor UIDs can
 /// never trigger spurious fixed-table exhaustion.
-struct PerUidKindTable {
-    counts: AdmittedMap<u32, u16>,
-}
-
-impl PerUidKindTable {
-    const fn new() -> Self {
-        Self {
-            counts: AdmittedMap::new(HeapClass::CoreProcess),
-        }
-    }
-
-    fn count_for(&self, uid: u32) -> u32 {
-        self.counts.get(&uid).copied().map(u32::from).unwrap_or(0)
-    }
-
-    fn try_charge(&mut self, uids: &[u32], limit: u32) -> Result<(), NamespaceCreateError> {
-        if uids.is_empty() {
-            return Ok(());
-        }
-        if limit == 0 {
-            return Err(NamespaceCreateError::MaxCount);
-        }
-        let mut new_rows_needed = 0usize;
-        for &uid in uids {
-            match self.counts.get(&uid) {
-                Some(&cur) => {
-                    let cur = u32::from(cur);
-                    if cur >= limit || cur >= u32::from(u16::MAX) {
-                        return Err(NamespaceCreateError::MaxCount);
-                    }
-                }
-                None => {
-                    new_rows_needed += 1;
-                }
-            }
-        }
-        if new_rows_needed > 0 {
-            self.counts
-                .ensure_capacity_for(new_rows_needed)
-                .map_err(|_| NamespaceCreateError::OutOfMemory)?;
-        }
-        for &uid in uids {
-            if let Some(cur) = self.counts.get_mut(&uid) {
-                *cur += 1;
-            } else {
-                let _ = self.counts.insert_unique_reserved(uid, 1);
-            }
-        }
-        Ok(())
-    }
-
-    fn release(&mut self, uids: &[u32]) {
-        for &uid in uids {
-            let remove = if let Some(cur) = self.counts.get_mut(&uid) {
-                *cur = cur.saturating_sub(1);
-                *cur == 0
-            } else {
-                false
-            };
-            if remove {
-                self.counts.remove(&uid);
-            }
-        }
-    }
-}
-
-static PER_UID_NS_COUNTS: [Mutex<PerUidKindTable>; NAMESPACE_KIND_COUNT] =
-    [const { Mutex::new(PerUidKindTable::new()) }; NAMESPACE_KIND_COUNT];
+static NS_LEDGERS: [ResourceLedger; NAMESPACE_KIND_COUNT] = [
+    ResourceLedger::new(ResourceClass::NamespaceUser, HeapClass::CoreProcess),
+    ResourceLedger::new(ResourceClass::NamespacePid, HeapClass::CoreProcess),
+    ResourceLedger::new(ResourceClass::NamespaceMount, HeapClass::CoreProcess),
+    ResourceLedger::new(ResourceClass::NamespaceIpc, HeapClass::CoreProcess),
+    ResourceLedger::new(ResourceClass::NamespaceUts, HeapClass::CoreProcess),
+    ResourceLedger::new(ResourceClass::NamespaceCgroup, HeapClass::CoreProcess),
+    ResourceLedger::new(ResourceClass::NamespaceTime, HeapClass::CoreProcess),
+    ResourceLedger::new(ResourceClass::NamespaceNet, HeapClass::CoreProcess),
+];
 
 /// Resolve the current task's effective host UID consistently across legacy
 /// namespace constructors without a pre-captured credential snapshot. Never
-/// substitutes the real UID on lock contention; uses blocking credential
-/// authorization and fails closed to `u32::MAX` if unmapped.
+/// substitutes the real UID on lock contention; uses canonical blocking
+/// credential authorization (`crate::resource_owner`) and fails closed to
+/// `u32::MAX` if unmapped.
 pub(crate) fn current_effective_host_uid() -> u32 {
-    if let Some(pid) = crate::process::current_pid() {
-        if let Some((creds_arc, user_ns)) = crate::process::with_process_ref(pid, |proc_arc| {
-            let proc = proc_arc.lock();
-            (proc.shared_credentials(), proc.user_ns.clone())
-        }) {
-            let auth = creds_arc.begin_authorization();
-            let c = auth.read();
-            return c.host_effective_ids(&user_ns).0.unwrap_or(u32::MAX);
-        }
+    if crate::process::current_pid().is_some() {
+        crate::resource_owner::current_effective_host_uid()
+    } else {
+        mm::heap_admission::current_host_uid().unwrap_or(0)
     }
-    mm::heap_admission::current_host_uid().unwrap_or(0)
 }
 
 /// Read the active live namespace count charged to host `uid` for `kind`.
 pub fn per_uid_namespace_count(uid: u32, kind: NamespaceKind) -> u32 {
-    PER_UID_NS_COUNTS[kind as usize].lock().count_for(uid)
+    NS_LEDGERS[kind as usize].owner_used(OwnerKey::EffectiveHostUid(uid)) as u32
 }
 
 /// Deduplicated stack set of non-root host UIDs charged for one namespace
@@ -247,8 +187,7 @@ impl NamespaceChargeSet {
 #[derive(Debug)]
 pub(crate) struct NamespaceCountPermit {
     counter: &'static AtomicU32,
-    kind: Option<NamespaceKind>,
-    charge_set: NamespaceChargeSet,
+    _ledger_guard: Option<MultiOwnerLedgerGuard<'static, MAX_CHARGED_UIDS>>,
 }
 
 impl NamespaceCountPermit {
@@ -264,8 +203,7 @@ impl NamespaceCountPermit {
             .map_err(|_| ())?;
         Ok(Self {
             counter,
-            kind: None,
-            charge_set: NamespaceChargeSet::empty(),
+            _ledger_guard: None,
         })
     }
 
@@ -294,33 +232,44 @@ impl NamespaceCountPermit {
             })
             .map_err(|_| NamespaceCreateError::MaxCount)?;
 
-        if charge_set.is_non_root() {
-            let mut table = PER_UID_NS_COUNTS[kind as usize].lock();
-            let per_user_limit = max_namespaces_per_user(kind);
-            if let Err(err) = table.try_charge(charge_set.as_slice(), per_user_limit) {
-                drop(table);
-                counter.fetch_sub(1, Ordering::SeqCst);
-                return Err(err);
+        let ledger_guard = if charge_set.is_non_root() {
+            let mut owners = [OwnerKey::KernelInternal; MAX_CHARGED_UIDS];
+            let slice = charge_set.as_slice();
+            for (idx, &uid) in slice.iter().enumerate() {
+                owners[idx] = OwnerKey::EffectiveHostUid(uid);
             }
-        }
+            let per_user_limit = max_namespaces_per_user(kind);
+            let policy = QuotaPolicy::per_owner_only(u64::from(per_user_limit), true);
+            match NS_LEDGERS[kind as usize].try_reserve_multi::<MAX_CHARGED_UIDS>(
+                &owners[..slice.len()],
+                charge_set.in_initial_user_ns,
+                1,
+                policy,
+            ) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    counter.fetch_sub(1, Ordering::SeqCst);
+                    return Err(match err {
+                        LedgerError::OutOfMemory => NamespaceCreateError::OutOfMemory,
+                        _ => NamespaceCreateError::MaxCount,
+                    });
+                }
+            }
+        } else {
+            None
+        };
 
         Ok(Self {
             counter,
-            kind: Some(kind),
-            charge_set,
+            _ledger_guard: ledger_guard,
         })
     }
 }
 
 impl Drop for NamespaceCountPermit {
     fn drop(&mut self) {
-        if let Some(kind) = self.kind {
-            if self.charge_set.is_non_root() {
-                PER_UID_NS_COUNTS[kind as usize]
-                    .lock()
-                    .release(self.charge_set.as_slice());
-            }
-        }
+        // Drop RAII ledger guard (if any) before decrementing the global counter.
+        self._ledger_guard = None;
         self.counter.fetch_sub(1, Ordering::SeqCst);
     }
 }

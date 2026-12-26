@@ -21,8 +21,13 @@
 //!   `inner` lock while calling `wait_q.wake_*`, `wait_key::notify_wait_key`,
 //!   `epoll::detach_watches_for_wait_key`, or locking any `Process`.
 
+use crate::resource_owner::{current_effective_host_principal, resolve_process_host_euid};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use mm::resource_ledger::{
+    LedgerError, LedgerGuard, OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger,
+    ResourcePrincipal, UNMAPPED_HOST_UID,
+};
 use mm::{arc_charge_bytes, try_reserve_heap, AdmittedMap, HeapCharge, HeapClass};
 use spin::{Mutex, RwLock};
 
@@ -74,135 +79,94 @@ pub const EVENT_FD_ROOT_RESERVE: usize = 256;
 const NS_PER_SEC: u64 = 1_000_000_000;
 const O_NONBLOCK_FLAG: u32 = 0o4000;
 
-/// Resolve a process's host-mapped effective UID using canonical lock order
-/// (`begin_authorization()` -> `proc.lock()`) and `host_effective_ids(&user_ns)`
-/// so neither credential write contention nor `unshare(CLONE_NEWUSER)` before
-/// `uid_map` setup can divert a task into the unmapped `u32::MAX` quota bucket.
-fn resolve_process_host_euid(proc_arc: &crate::process::ProcessArc) -> u32 {
-    let mut creds_arc = {
-        let proc = proc_arc.lock();
-        proc.shared_credentials()
-    };
-    loop {
-        let auth = creds_arc.begin_authorization();
-        let verified = {
-            let proc = proc_arc.lock();
-            let live_creds = proc.shared_credentials();
-            if Arc::ptr_eq(&live_creds, &creds_arc) {
-                Ok(Arc::clone(&proc.user_ns))
-            } else {
-                Err(live_creds)
-            }
-        };
-        match verified {
-            Ok(user_ns) => {
-                let creds = auth.read();
-                let (host_uid, _) = creds.host_effective_ids(&user_ns);
-                return host_uid.unwrap_or(u32::MAX);
-            }
-            Err(next_creds) => {
-                drop(auth);
-                creds_arc = next_creds;
-                core::hint::spin_loop();
-            }
-        }
+/// Shared S7 ledgers for `eventfd`, `timerfd`, `signalfd`, and `pidfd`
+/// instance quotas (effective host UID, 1/4 per-UID share, `EVENT_FD_ROOT_RESERVE`
+/// reserved exclusively for initial-`user_ns` host root).
+static EVENTFD_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::EventFdInstance, HeapClass::SocketObject);
+static TIMERFD_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::TimerFdInstance, HeapClass::SocketObject);
+static SIGNALFD_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::SignalFdInstance, HeapClass::SocketObject);
+static PIDFD_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::PidFdInstance, HeapClass::SocketObject);
+
+#[inline]
+fn map_eventfd_ledger_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::ENFILE,
     }
 }
 
-/// Resolve the calling task's host-mapped effective UID for per-user quota
-/// accounting (`None` in an unmapped userns maps to non-root bucket `u32::MAX`;
-/// kernel/test contexts with no current task charge UID 0).
-#[inline]
-fn current_caller_host_uid() -> u32 {
-    let Some(pid) = current_pid() else {
-        return 0;
-    };
-    let Some(proc_arc) = get_process(pid) else {
-        return u32::MAX;
-    };
-    resolve_process_host_euid(&proc_arc)
+struct RegisteredEventInstance<T> {
+    inst: Arc<T>,
+    _quota: LedgerGuard<'static>,
 }
 
 /// Generic registry table enforcing a global cap, a per-unprivileged-host-UID
-/// 1/4 share, and a root reserve for `eventfd`/`timerfd`/`signalfd`/`pidfd` (#442).
+/// 1/4 share, and an initial-`user_ns` root reserve via S7 [`ResourceLedger`] (#442, #685).
 struct QuotaInstanceTable<T, const MAX: usize> {
-    instances: AdmittedMap<u64, Arc<T>>,
-    uid_counts: AdmittedMap<u32, usize>,
+    instances: AdmittedMap<u64, RegisteredEventInstance<T>>,
+    ledger: &'static ResourceLedger,
 }
 
 impl<T, const MAX: usize> QuotaInstanceTable<T, MAX> {
     const PER_UID_CAP: usize = MAX / 4;
     const ROOT_RESERVE: usize = EVENT_FD_ROOT_RESERVE;
+    const POLICY: QuotaPolicy = QuotaPolicy::global_with_root_reserve(
+        MAX as u64,
+        Self::ROOT_RESERVE as u64,
+        Self::PER_UID_CAP as u64,
+    );
 
-    const fn new() -> Self {
+    const fn new(ledger: &'static ResourceLedger) -> Self {
         Self {
             instances: AdmittedMap::new(HeapClass::SocketObject),
-            uid_counts: AdmittedMap::new(HeapClass::SocketObject),
+            ledger,
         }
     }
 
+    #[cfg(test)]
     fn check_quota(total_live: usize, uid_live: usize, host_uid: u32) -> Result<(), SyscallError> {
-        if total_live >= MAX {
-            return Err(SyscallError::ENFILE);
-        }
-        if host_uid != 0 {
-            if total_live >= MAX.saturating_sub(Self::ROOT_RESERVE) {
-                return Err(SyscallError::ENFILE);
-            }
-            if uid_live >= Self::PER_UID_CAP {
-                return Err(SyscallError::ENFILE);
-            }
-        }
-        Ok(())
+        let principal = ResourcePrincipal::effective_host_uid(host_uid, true);
+        ResourceLedger::check_policy_only(
+            total_live as u64,
+            uid_live as u64,
+            principal,
+            1,
+            Self::POLICY,
+        )
+        .map_err(map_eventfd_ledger_err)
     }
 
-    fn try_register(&mut self, id: u64, inst: Arc<T>, host_uid: u32) -> Result<(), SyscallError> {
-        let cur_uid = if host_uid != 0 {
-            self.uid_counts.get(&host_uid).copied().unwrap_or(0)
-        } else {
-            0
-        };
-        Self::check_quota(self.instances.len(), cur_uid, host_uid)?;
-        if host_uid != 0 {
-            let next_uid = cur_uid.saturating_add(1);
-            if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
-                *slot = next_uid;
-            } else {
-                self.uid_counts
-                    .try_insert(host_uid, next_uid)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            }
-        }
-        if self.instances.try_insert(id, inst).is_err() {
-            self.uncharge_uid(host_uid);
-            return Err(SyscallError::ENOMEM);
-        }
-        Ok(())
+    #[cfg(test)]
+    fn uid_count(&self, host_uid: u32) -> usize {
+        self.ledger.owner_used(OwnerKey::EffectiveHostUid(host_uid)) as usize
     }
 
-    fn uncharge_uid(&mut self, host_uid: u32) {
-        if host_uid == 0 {
-            return;
-        }
-        let remove_entry = match self.uid_counts.get_mut(&host_uid) {
-            Some(slot) => {
-                debug_assert!(*slot > 0, "per-UID descriptor count underflow");
-                *slot = slot.saturating_sub(1);
-                *slot == 0
-            }
-            None => false,
-        };
-        if remove_entry {
-            let _ = self.uid_counts.remove(&host_uid);
-        }
+    fn try_register(
+        &mut self,
+        id: u64,
+        inst: Arc<T>,
+        quota: LedgerGuard<'static>,
+    ) -> Result<(), SyscallError> {
+        self.instances
+            .try_insert(
+                id,
+                RegisteredEventInstance {
+                    inst,
+                    _quota: quota,
+                },
+            )
+            .map(|_| ())
+            .map_err(|_| SyscallError::ENOMEM)
     }
 
-    fn unregister(&mut self, id: u64, host_uid_of: impl FnOnce(&T) -> u32) -> Option<Arc<T>> {
-        let removed = self.instances.remove_retaining_capacity(&id);
-        if let Some(ref inst) = removed {
-            self.uncharge_uid(host_uid_of(inst));
-        }
-        removed
+    fn unregister(&mut self, id: u64) -> Option<Arc<T>> {
+        self.instances
+            .remove_retaining_capacity(&id)
+            .map(|entry| entry.inst)
     }
 }
 
@@ -733,11 +697,15 @@ impl EventFdInstance {
 }
 
 static EVENTFD_TABLE: RwLock<QuotaInstanceTable<EventFdInstance, EVENTFD_MAX_INSTANCES>> =
-    RwLock::new(QuotaInstanceTable::new());
+    RwLock::new(QuotaInstanceTable::new(&EVENTFD_LEDGER));
 static NEXT_EVENTFD_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn get_eventfd(id: u64) -> Option<Arc<EventFdInstance>> {
-    EVENTFD_TABLE.read().instances.get(&id).cloned()
+    EVENTFD_TABLE
+        .read()
+        .instances
+        .get(&id)
+        .map(|e| Arc::clone(&e.inst))
 }
 
 const EVENTFD_RECYCLE_CAP: usize = 4;
@@ -848,15 +816,43 @@ pub fn create_eventfd(
     semaphore: bool,
     nonblock: bool,
 ) -> Result<Arc<EventFdInstance>, SyscallError> {
-    create_eventfd_for_host_uid(initval, semaphore, nonblock, current_caller_host_uid())
+    create_eventfd_for_principal(
+        initval,
+        semaphore,
+        nonblock,
+        current_effective_host_principal(),
+    )
 }
 
+#[cfg(test)]
 fn create_eventfd_for_host_uid(
     initval: u32,
     semaphore: bool,
     nonblock: bool,
     host_uid: u32,
 ) -> Result<Arc<EventFdInstance>, SyscallError> {
+    create_eventfd_for_principal(
+        initval,
+        semaphore,
+        nonblock,
+        ResourcePrincipal::effective_host_uid(host_uid, true),
+    )
+}
+
+fn create_eventfd_for_principal(
+    initval: u32,
+    semaphore: bool,
+    nonblock: bool,
+    principal: ResourcePrincipal,
+) -> Result<Arc<EventFdInstance>, SyscallError> {
+    let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
+    let quota = EVENTFD_LEDGER
+        .try_reserve(
+            principal,
+            1,
+            QuotaInstanceTable::<EventFdInstance, EVENTFD_MAX_INSTANCES>::POLICY,
+        )
+        .map_err(map_eventfd_ledger_err)?;
     let id = NEXT_EVENTFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::ENFILE)?;
@@ -882,10 +878,7 @@ fn create_eventfd_for_host_uid(
     } else {
         EventFdInstance::try_new_arc(id, initval, semaphore, nonblock, host_uid)?
     };
-    if let Err(err) = EVENTFD_TABLE
-        .write()
-        .try_register(id, efd.clone(), host_uid)
-    {
+    if let Err(err) = EVENTFD_TABLE.write().try_register(id, efd.clone(), quota) {
         drop(efd);
         return Err(err);
     }
@@ -893,7 +886,7 @@ fn create_eventfd_for_host_uid(
 }
 
 pub fn close_eventfd(id: u64) {
-    let Some(efd) = EVENTFD_TABLE.write().unregister(id, |e| e.quota_host_uid) else {
+    let Some(efd) = EVENTFD_TABLE.write().unregister(id) else {
         return;
     };
     let fast_uncontended = Arc::strong_count(&efd) == 1
@@ -1304,7 +1297,7 @@ impl TimerFdInstance {
 }
 
 static TIMERFD_TABLE: RwLock<QuotaInstanceTable<TimerFdInstance, TIMERFD_MAX_INSTANCES>> =
-    RwLock::new(QuotaInstanceTable::new());
+    RwLock::new(QuotaInstanceTable::new(&TIMERFD_LEDGER));
 static NEXT_TIMERFD_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Earliest armed `timerfd` monotonic expiry in nanoseconds (`u64::MAX` when idle).
@@ -1312,21 +1305,46 @@ static NEXT_TIMERFD_EXPIRY_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 static TIMERFD_DEFERRED: AtomicBool = AtomicBool::new(false);
 
 pub fn get_timerfd(id: u64) -> Option<Arc<TimerFdInstance>> {
-    TIMERFD_TABLE.read().instances.get(&id).cloned()
+    TIMERFD_TABLE
+        .read()
+        .instances
+        .get(&id)
+        .map(|e| Arc::clone(&e.inst))
 }
 
 pub fn create_timerfd(clockid: i32, nonblock: bool) -> Result<Arc<TimerFdInstance>, SyscallError> {
-    create_timerfd_for_host_uid(clockid, nonblock, current_caller_host_uid())
+    create_timerfd_for_principal(clockid, nonblock, current_effective_host_principal())
 }
 
+#[cfg(test)]
 fn create_timerfd_for_host_uid(
     clockid: i32,
     nonblock: bool,
     host_uid: u32,
 ) -> Result<Arc<TimerFdInstance>, SyscallError> {
+    create_timerfd_for_principal(
+        clockid,
+        nonblock,
+        ResourcePrincipal::effective_host_uid(host_uid, true),
+    )
+}
+
+fn create_timerfd_for_principal(
+    clockid: i32,
+    nonblock: bool,
+    principal: ResourcePrincipal,
+) -> Result<Arc<TimerFdInstance>, SyscallError> {
     if !matches!(clockid, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
         return Err(SyscallError::EINVAL);
     }
+    let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
+    let quota = TIMERFD_LEDGER
+        .try_reserve(
+            principal,
+            1,
+            QuotaInstanceTable::<TimerFdInstance, TIMERFD_MAX_INSTANCES>::POLICY,
+        )
+        .map_err(map_eventfd_ledger_err)?;
     let id = NEXT_TIMERFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::ENFILE)?;
@@ -1351,10 +1369,7 @@ fn create_timerfd_for_host_uid(
     } else {
         TimerFdInstance::try_new_arc(id, clockid, nonblock, host_uid)?
     };
-    if let Err(err) = TIMERFD_TABLE
-        .write()
-        .try_register(id, tfd.clone(), host_uid)
-    {
+    if let Err(err) = TIMERFD_TABLE.write().try_register(id, tfd.clone(), quota) {
         drop(tfd);
         return Err(err);
     }
@@ -1362,7 +1377,7 @@ fn create_timerfd_for_host_uid(
 }
 
 pub fn close_timerfd(id: u64) {
-    let Some(tfd) = TIMERFD_TABLE.write().unregister(id, |t| t.quota_host_uid) else {
+    let Some(tfd) = TIMERFD_TABLE.write().unregister(id) else {
         return;
     };
     {
@@ -2208,7 +2223,7 @@ impl SignalFdInstance {
 }
 
 static SIGNALFD_TABLE: RwLock<QuotaInstanceTable<SignalFdInstance, SIGNALFD_MAX_INSTANCES>> =
-    RwLock::new(QuotaInstanceTable::new());
+    RwLock::new(QuotaInstanceTable::new(&SIGNALFD_LEDGER));
 static NEXT_SIGNALFD_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_SIGNALFDS: AtomicUsize = AtomicUsize::new(0);
 static SIGNALFD_BLOCKING_WAITERS: AtomicUsize = AtomicUsize::new(0);
@@ -2225,21 +2240,46 @@ pub fn has_active_signalfd_waiters() -> bool {
 }
 
 pub fn get_signalfd(id: u64) -> Option<Arc<SignalFdInstance>> {
-    SIGNALFD_TABLE.read().instances.get(&id).cloned()
+    SIGNALFD_TABLE
+        .read()
+        .instances
+        .get(&id)
+        .map(|e| Arc::clone(&e.inst))
 }
 
 pub fn create_signalfd(
     raw_mask: u64,
     nonblock: bool,
 ) -> Result<Arc<SignalFdInstance>, SyscallError> {
-    create_signalfd_for_host_uid(raw_mask, nonblock, current_caller_host_uid())
+    create_signalfd_for_principal(raw_mask, nonblock, current_effective_host_principal())
 }
 
+#[cfg(test)]
 fn create_signalfd_for_host_uid(
     raw_mask: u64,
     nonblock: bool,
     host_uid: u32,
 ) -> Result<Arc<SignalFdInstance>, SyscallError> {
+    create_signalfd_for_principal(
+        raw_mask,
+        nonblock,
+        ResourcePrincipal::effective_host_uid(host_uid, true),
+    )
+}
+
+fn create_signalfd_for_principal(
+    raw_mask: u64,
+    nonblock: bool,
+    principal: ResourcePrincipal,
+) -> Result<Arc<SignalFdInstance>, SyscallError> {
+    let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
+    let quota = SIGNALFD_LEDGER
+        .try_reserve(
+            principal,
+            1,
+            QuotaInstanceTable::<SignalFdInstance, SIGNALFD_MAX_INSTANCES>::POLICY,
+        )
+        .map_err(map_eventfd_ledger_err)?;
     let id = NEXT_SIGNALFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::ENFILE)?;
@@ -2262,7 +2302,7 @@ fn create_signalfd_for_host_uid(
     };
     {
         let mut table = SIGNALFD_TABLE.write();
-        if let Err(err) = table.try_register(id, sfd.clone(), host_uid) {
+        if let Err(err) = table.try_register(id, sfd.clone(), quota) {
             drop(table);
             drop(sfd);
             return Err(err);
@@ -2276,7 +2316,7 @@ fn create_signalfd_for_host_uid(
 pub fn close_signalfd(id: u64) {
     let Some(sfd) = ({
         let mut table = SIGNALFD_TABLE.write();
-        let removed = table.unregister(id, |s| s.quota_host_uid);
+        let removed = table.unregister(id);
         if removed.is_some() {
             let prev = ACTIVE_SIGNALFDS.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "ACTIVE_SIGNALFDS underflow");
@@ -2319,7 +2359,8 @@ pub fn notify_signalfds_for_signal(signal: Signal) {
     let mut overflow = false;
     {
         let table = SIGNALFD_TABLE.read();
-        for (&id, sfd) in table.instances.iter() {
+        for (&id, entry) in table.instances.iter() {
+            let sfd = &entry.inst;
             if (sfd.mask() & bit) != 0 {
                 sfd.bump_notify_seq();
                 // Always wake when any blocking signalfd reader is active (even if
@@ -2343,7 +2384,8 @@ pub fn notify_signalfds_for_signal(signal: Signal) {
             let mut last_seen = 0u64;
             {
                 let table = SIGNALFD_TABLE.read();
-                for (&id, sfd) in table.instances.range(cursor..) {
+                for (&id, entry) in table.instances.range(cursor..) {
+                    let sfd = &entry.inst;
                     last_seen = id;
                     if (sfd.mask() & bit) != 0 {
                         chunk[chunk_len] = id;
@@ -2513,11 +2555,15 @@ impl PidFdInstance {
 }
 
 static PIDFD_TABLE: RwLock<QuotaInstanceTable<PidFdInstance, PIDFD_MAX_INSTANCES>> =
-    RwLock::new(QuotaInstanceTable::new());
+    RwLock::new(QuotaInstanceTable::new(&PIDFD_LEDGER));
 static NEXT_PIDFD_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn get_pidfd(id: u64) -> Option<Arc<PidFdInstance>> {
-    PIDFD_TABLE.read().instances.get(&id).cloned()
+    PIDFD_TABLE
+        .read()
+        .instances
+        .get(&id)
+        .map(|e| Arc::clone(&e.inst))
 }
 
 pub fn create_pidfd(
@@ -2525,25 +2571,48 @@ pub fn create_pidfd(
     target_generation: u64,
     nonblock: bool,
 ) -> Result<Arc<PidFdInstance>, SyscallError> {
-    create_pidfd_for_host_uid(
+    create_pidfd_for_principal(
         target_tgid,
         target_generation,
         nonblock,
-        current_caller_host_uid(),
+        current_effective_host_principal(),
     )
 }
 
+#[cfg(test)]
 fn create_pidfd_for_host_uid(
     target_tgid: crate::process::ProcessId,
     target_generation: u64,
     nonblock: bool,
     host_uid: u32,
 ) -> Result<Arc<PidFdInstance>, SyscallError> {
+    create_pidfd_for_principal(
+        target_tgid,
+        target_generation,
+        nonblock,
+        ResourcePrincipal::effective_host_uid(host_uid, true),
+    )
+}
+
+fn create_pidfd_for_principal(
+    target_tgid: crate::process::ProcessId,
+    target_generation: u64,
+    nonblock: bool,
+    principal: ResourcePrincipal,
+) -> Result<Arc<PidFdInstance>, SyscallError> {
+    let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
+    let quota = PIDFD_LEDGER
+        .try_reserve(
+            principal,
+            1,
+            QuotaInstanceTable::<PidFdInstance, PIDFD_MAX_INSTANCES>::POLICY,
+        )
+        .map_err(map_eventfd_ledger_err)?;
     let id = NEXT_PIDFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::ENFILE)?;
     let pfd = PidFdInstance::try_new_arc(id, target_tgid, target_generation, nonblock, host_uid)?;
-    if let Err(err) = PIDFD_TABLE.write().try_register(id, pfd.clone(), host_uid) {
+    if let Err(err) = PIDFD_TABLE.write().try_register(id, pfd.clone(), quota) {
         drop(pfd);
         return Err(err);
     }
@@ -2551,7 +2620,7 @@ fn create_pidfd_for_host_uid(
 }
 
 pub fn close_pidfd(id: u64) {
-    let removed = PIDFD_TABLE.write().unregister(id, |p| p.quota_host_uid);
+    let removed = PIDFD_TABLE.write().unregister(id);
     drop(removed);
 }
 
@@ -2888,23 +2957,20 @@ mod tests {
         let sfd = create_signalfd_for_host_uid(Signal::SIGUSR1.bit(), true, 3100).expect("sfd");
         let pfd = create_pidfd_for_host_uid(999_998, 1, true, 3100).expect("pfd");
 
-        assert_eq!(EVENTFD_TABLE.read().uid_counts.get(&3100).copied(), Some(1));
-        assert_eq!(TIMERFD_TABLE.read().uid_counts.get(&3100).copied(), Some(1));
-        assert_eq!(
-            SIGNALFD_TABLE.read().uid_counts.get(&3100).copied(),
-            Some(1)
-        );
-        assert_eq!(PIDFD_TABLE.read().uid_counts.get(&3100).copied(), Some(1));
+        assert_eq!(EVENTFD_TABLE.read().uid_count(3100), 1);
+        assert_eq!(TIMERFD_TABLE.read().uid_count(3100), 1);
+        assert_eq!(SIGNALFD_TABLE.read().uid_count(3100), 1);
+        assert_eq!(PIDFD_TABLE.read().uid_count(3100), 1);
 
         close_eventfd(efd.id);
         close_timerfd(tfd.id);
         close_signalfd(sfd.id);
         close_pidfd(pfd.id);
 
-        assert!(EVENTFD_TABLE.read().uid_counts.get(&3100).is_none());
-        assert!(TIMERFD_TABLE.read().uid_counts.get(&3100).is_none());
-        assert!(SIGNALFD_TABLE.read().uid_counts.get(&3100).is_none());
-        assert!(PIDFD_TABLE.read().uid_counts.get(&3100).is_none());
+        assert_eq!(EVENTFD_TABLE.read().uid_count(3100), 0);
+        assert_eq!(TIMERFD_TABLE.read().uid_count(3100), 0);
+        assert_eq!(SIGNALFD_TABLE.read().uid_count(3100), 0);
+        assert_eq!(PIDFD_TABLE.read().uid_count(3100), 0);
     }
 }
 
