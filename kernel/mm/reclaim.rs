@@ -531,6 +531,7 @@ impl LruCore {
     /// its current Active/Inactive list and reference bit untouched. If its
     /// weight changes (e.g., 4 KiB <-> 2 MiB), updates its weight in place while
     /// preserving its Active/Inactive list placement.
+    #[cfg(test)]
     fn upsert_page(
         &mut self,
         nodes: &mut [LruNode],
@@ -562,58 +563,6 @@ impl LruCore {
             LIST_INACTIVE
         };
         self.insert_fresh_node(nodes, buckets, phys_aligned, kind, is_huge_2m, target_list);
-    }
-
-    /// Transition a 2 MiB huge head node when its last covering 2 MiB anon
-    /// mapping is removed or split:
-    /// - If `keep_page0_4k` is `true`, shrinks its weight from 512 to 1 in place
-    ///   while preserving its Active/Inactive list placement.
-    /// - Otherwise removes the head node completely.
-    /// Returns `true` if the huge head was on `LIST_ACTIVE` prior to transition.
-    fn demote_huge_head(
-        &mut self,
-        nodes: &mut [LruNode],
-        buckets: &mut [u32],
-        base_phys: u64,
-        keep_page0_4k: bool,
-    ) -> bool {
-        let debit = if keep_page0_4k {
-            HUGE_2M_BASE_PAGES - 1
-        } else {
-            HUGE_2M_BASE_PAGES
-        };
-        self.total_resident_anon = self.total_resident_anon.saturating_sub(debit);
-        let base_aligned = base_phys & !0x1f_ffff;
-        let Some(idx) = self.hash_find(nodes, buckets, base_aligned) else {
-            if keep_page0_4k {
-                self.ensure_init(nodes, buckets);
-                self.insert_fresh_node(
-                    nodes,
-                    buckets,
-                    base_aligned,
-                    LruPageKind::Anon,
-                    false,
-                    LIST_INACTIVE,
-                );
-            }
-            return false;
-        };
-        let cur = nodes[idx as usize];
-        let was_active = cur.list == LIST_ACTIVE;
-        if keep_page0_4k {
-            if cur.is_huge_2m || cur.kind != LruPageKind::Anon {
-                let prev_list = cur.list;
-                let prev_ref = cur.referenced;
-                self.list_unlink(nodes, idx);
-                nodes[idx as usize].kind = LruPageKind::Anon;
-                nodes[idx as usize].is_huge_2m = false;
-                nodes[idx as usize].referenced = prev_ref;
-                self.list_push_front(nodes, idx, prev_list);
-            }
-        } else {
-            self.free_slot(nodes, buckets, idx);
-        }
-        was_active
     }
 
     fn mark_accessed(&mut self, nodes: &mut [LruNode], buckets: &[u32], phys_addr: u64) -> bool {
@@ -764,6 +713,7 @@ impl LruCore {
     /// removing them; actual removal happens atomically via `mm::rmap_remove`
     /// when swap-out commits. Referenced inactive anon nodes are promoted back
     /// to `LIST_ACTIVE` head (second-chance clock).
+    #[cfg(test)]
     fn scan_inactive_anon_candidates(
         &mut self,
         nodes: &mut [LruNode],
@@ -903,105 +853,7988 @@ impl ActiveInactiveLru {
     }
 }
 
-/// Fixed-capacity `.bss` global LRU backing `/proc/vmstat` and `kswapd` aging
-/// with zero heap allocation (16,384 pages = 64 MiB tracked directly).
-const GLOBAL_LRU_CAPACITY: usize = 16_384;
-const GLOBAL_LRU_BUCKETS: usize = 16_384;
+/// Number of NUMA-partitioned global LRU shards (one per ACPI NUMA node).
+const MAX_LRU_SHARDS: usize = crate::numa::MAX_ACPI_NUMA_NODES;
+/// Static `.bss` initial capacity for NUMA node 0 (zero heap before slab init).
+const GLOBAL_LRU_STATIC_CAPACITY: usize = 16_384;
+const GLOBAL_LRU_STATIC_BUCKETS: usize = 16_384;
+/// Dynamic chunk geometry for unbounded anonymous/file LRU growth (4,096 nodes
+/// = 96 KiB per chunk; up to 1,024 dynamic chunks = 4,194,304 extra nodes =
+/// 16 GiB of 4 KiB pages per NUMA node).
+const LRU_CHUNK_SHIFT: usize = 12;
+const LRU_CHUNK_LEN: usize = 1 << LRU_CHUNK_SHIFT;
+const LRU_CHUNK_MASK: usize = LRU_CHUNK_LEN - 1;
+const MAX_DYNAMIC_CHUNKS: usize = 1024;
+/// Maximum hash bucket table length per NUMA shard (`1 << 20` = 4 MiB =
+/// 1,024 pages = max buddy allocation order 10).
+const MAX_LRU_BUCKETS: usize = 1 << 20;
+const REHASH_BUCKETS_PER_LOCK: usize = 32;
+const REHASH_NODES_PER_LOCK: usize = 64;
+/// Per-CPU pagevec batch size: flushes to the shard LRU lock at most once per
+/// 31 single-page operations (well under the <= N/15 bound).
+const LRU_PAGEVEC_CAP: usize = 31;
 
-struct StaticGlobalLru {
-    core: LruCore,
-    nodes: [LruNode; GLOBAL_LRU_CAPACITY],
-    buckets: [u32; GLOBAL_LRU_BUCKETS],
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
+#[inline]
+fn heap_ready_for_lru_growth() -> bool {
+    #[cfg(feature = "host_harness")]
+    {
+        true
+    }
+    #[cfg(not(feature = "host_harness"))]
+    {
+        crate::slab::is_active()
+    }
 }
 
-impl StaticGlobalLru {
-    const fn new() -> Self {
-        Self {
-            core: LruCore::new(),
-            nodes: [LruNode::zeroed(); GLOBAL_LRU_CAPACITY],
-            buckets: [0; GLOBAL_LRU_BUCKETS],
+#[inline]
+fn can_alloc_large_lru_buckets() -> bool {
+    #[cfg(feature = "host_harness")]
+    {
+        true
+    }
+    #[cfg(not(feature = "host_harness"))]
+    {
+        x86_64::instructions::interrupts::are_enabled()
+    }
+}
+
+#[inline]
+fn current_lru_cpu_id() -> usize {
+    cpu_local::current_cpu_id() % cpu_local::MAX_CPUS
+}
+
+/// Bitmask of NUMA shards currently tracking at least one LRU node (updated
+/// lazily on empty <-> non-empty transitions under the shard lock).
+static LRU_SHARDS_NONEMPTY_MASK: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+/// Approximate inactive-node count mirrored per NUMA shard under the shard
+/// lock so stateless proportional reclaim scanning distributes per-call scan
+/// budgets across asymmetric NUMA shards without cross-caller shared state.
+static SHARD_INACTIVE_NODES: [AtomicUsize; MAX_LRU_SHARDS] =
+    [const { AtomicUsize::new(0) }; MAX_LRU_SHARDS];
+
+#[inline]
+fn note_shard_residency(shard_id: usize, nonempty: bool, inactive_nodes: usize) {
+    if shard_id >= MAX_LRU_SHARDS {
+        return;
+    }
+    let prev = SHARD_INACTIVE_NODES[shard_id].swap(inactive_nodes, Ordering::AcqRel);
+    if prev != 0 && inactive_nodes == 0 {
+        // Bump the 64-bit monotone empty-transition generation wait-freely
+        // under the shard lock so any concurrent scanner from the previous
+        // population rejects stale credits/retries and the next population
+        // starts cleanly at `(rem = 0, retry = false)`.
+        // lint-fetch-add: allow (64-bit per-shard monotone empty-transition generation)
+        SHARD_EMPTY_GEN[shard_id].fetch_add(1, Ordering::AcqRel);
+    }
+    let bit = 1u32 << shard_id;
+    let cur = LRU_SHARDS_NONEMPTY_MASK.load(Ordering::Relaxed);
+    if nonempty && (cur & bit) == 0 {
+        LRU_SHARDS_NONEMPTY_MASK.fetch_or(bit, Ordering::Release);
+    } else if !nonempty && (cur & bit) != 0 {
+        LRU_SHARDS_NONEMPTY_MASK.fetch_and(!bit, Ordering::Release);
+    }
+}
+
+/// Bitmask of online NUMA shards within `0..MAX_LRU_SHARDS` (bit 0 is always
+/// set as the fallback shard for out-of-range domains).
+#[inline]
+fn active_lru_shard_mask() -> u32 {
+    let valid_bits = if MAX_LRU_SHARDS >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << MAX_LRU_SHARDS) - 1
+    };
+    ((crate::numa::online_nodes_mask() as u32) & valid_bits) | 1u32
+}
+
+/// Bitmask of shards eligible for fair round-robin aging and reclaim scanning:
+/// every online SRAT domain plus any fallback shard (e.g. shard 0 on nonzero-only
+/// SRAT topologies like `{2, 15}`) that actually holds tracked pages.
+#[inline]
+fn reclaim_round_robin_shard_mask() -> u32 {
+    let valid_bits = if MAX_LRU_SHARDS >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << MAX_LRU_SHARDS) - 1
+    };
+    let raw_online = (crate::numa::online_nodes_mask() as u32) & valid_bits;
+    let nonempty = LRU_SHARDS_NONEMPTY_MASK.load(Ordering::Acquire) & valid_bits;
+    let mask = raw_online | nonempty;
+    if mask == 0 {
+        1u32
+    } else {
+        mask
+    }
+}
+
+#[inline]
+fn shard_for_phys(phys_addr: u64) -> usize {
+    let node = crate::numa::node_for_phys_addr(phys_addr) as usize;
+    if node < MAX_LRU_SHARDS && (active_lru_shard_mask() & (1u32 << node)) != 0 {
+        node
+    } else {
+        0
+    }
+}
+
+/// Exclusive upper bound `1..=MAX_LRU_SHARDS` covering EVERY online NUMA
+/// domain ID, including sparse ACPI SRAT domains (e.g. `{0, 2}` where
+/// `online_node_count() == 2` would otherwise skip shard 2).
+#[inline]
+fn active_lru_shard_count() -> usize {
+    let mask = active_lru_shard_mask();
+    let span = 32usize - (mask.leading_zeros() as usize);
+    span.clamp(1, MAX_LRU_SHARDS)
+}
+
+#[inline]
+fn pagevec_bloom_bit(phys_aligned: u64) -> u64 {
+    let pfn = phys_aligned >> 12;
+    let h = pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    1u64 << ((h >> 58) as u32)
+}
+
+#[inline]
+fn pagevec_bloom_mask(phys_aligned: u64) -> u64 {
+    let bit = pagevec_bloom_bit(phys_aligned);
+    let huge_head = phys_aligned & !0x1f_ffff;
+    if huge_head != phys_aligned {
+        bit | pagevec_bloom_bit(huge_head)
+    } else {
+        bit
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LruAllocError {
+    #[cfg_attr(feature = "host_harness", allow(dead_code))]
+    Busy,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LruAllocMode {
+    /// Strictly non-blocking (`try_lock` only; used by `try_drain_all_pagevecs_opts`).
+    NonBlocking,
+    /// Spins across ordinary IRQ-masked buddy holds (`buddy_holder_cpu == u32::MAX`)
+    /// so `IF == 0` drains never hit transient `Busy` on normal buddy traffic,
+    /// while returning `Err(Busy)` immediately if `try_with_allocator` holds
+    /// `GLOBAL_BUDDY` (zero AB-BA deadlock).
+    WaitUnlessTryWithAllocator,
+    /// Like `WaitUnlessTryWithAllocator`, and if `Busy` persists while
+    /// interrupts are enabled and the current CPU does not hold `GLOBAL_BUDDY`,
+    /// waits for `try_with_allocator` to finish.
+    Blocking,
+}
+
+#[cfg(not(feature = "host_harness"))]
+pub(crate) enum LruPrewarmOp {
+    Alloc(usize),
+    Free(x86_64::structures::paging::PhysFrame, usize),
+}
+
+#[cfg(not(feature = "host_harness"))]
+mod lru_phys_backing {
+    use super::{
+        active_lru_shard_count, active_lru_shard_mask, can_alloc_large_lru_buckets,
+        heap_ready_for_lru_growth, LruAllocError, LruAllocMode, LruNode, LruPrewarmOp,
+        LRU_CHUNK_LEN, LRU_NONE, LRU_PAGEVEC_CAP, MAX_LRU_BUCKETS, MAX_LRU_SHARDS,
+    };
+    use core::ops::{Deref, DerefMut};
+    use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+    use spin::Mutex;
+    use x86_64::structures::paging::PhysFrame;
+    use x86_64::PhysAddr;
+
+    const LRU_CHUNK_PAGES: usize = (LRU_CHUNK_LEN * core::mem::size_of::<LruNode>())
+        .div_ceil(4096)
+        .next_power_of_two();
+    const LRU_INITIAL_BUCKETS_PAGES: usize = (LRU_CHUNK_LEN * core::mem::size_of::<u32>())
+        .div_ceil(4096)
+        .next_power_of_two();
+    const MAX_DRAIN_PER_CALL: usize = 64;
+    const LRU_RESERVE_CHUNKS_BASE: usize = 4;
+    const LRU_RESERVE_CHUNKS_CAP: usize = MAX_LRU_SHARDS;
+    const LRU_RESERVE_BUCKETS_CAP: usize = MAX_LRU_SHARDS;
+    /// A single `try_with_allocator` drain can touch up to `MAX_LRU_SHARDS`
+    /// previously uninitialized or low-headroom NUMA shards simultaneously.
+    const LRU_HOLDER_RESERVE_CHUNKS: usize = MAX_LRU_SHARDS;
+    const LRU_HOLDER_RESERVE_BUCKETS: usize = MAX_LRU_SHARDS;
+    /// Maximum inserts that all per-CPU pagevecs plus one `try_with_allocator`
+    /// fault can deliver to a single shard before buddy lock release (`< 4096`).
+    /// Any shard with strictly more free nodes cannot exhaust its current chunk
+    /// during a single `try_with_allocator` call.
+    const SHARD_LOW_FREE_THRESHOLD: usize = cpu_local::MAX_CPUS * LRU_PAGEVEC_CAP + 64;
+    const WATERMARK_RESERVE_HEADROOM_PAGES: usize = 64;
+
+    /// Bitmask of NUMA shards currently having `<= SHARD_LOW_FREE_THRESHOLD`
+    /// free nodes (updated lazily under the shard lock when crossing the threshold).
+    static LRU_SHARDS_LOW_FREE_MASK: AtomicU32 = AtomicU32::new(0);
+    /// Bitmask of NUMA shards that already have a non-empty hash bucket table
+    /// (shard 0 always has its static bucket table).
+    static LRU_SHARDS_HAS_BUCKETS_MASK: AtomicU32 = AtomicU32::new(1);
+
+    #[inline]
+    pub(super) fn note_shard_capacity(shard_id: usize, free_nodes: usize, buckets_len: usize) {
+        if shard_id >= 32 {
+            return;
+        }
+        let bit = 1u32 << shard_id;
+        let low = free_nodes <= SHARD_LOW_FREE_THRESHOLD;
+        let cur_low = LRU_SHARDS_LOW_FREE_MASK.load(Ordering::Relaxed);
+        if low && (cur_low & bit) == 0 {
+            LRU_SHARDS_LOW_FREE_MASK.fetch_or(bit, Ordering::Release);
+        } else if !low && (cur_low & bit) != 0 {
+            LRU_SHARDS_LOW_FREE_MASK.fetch_and(!bit, Ordering::Release);
+        }
+        let has_buckets = buckets_len > 0;
+        let cur_b = LRU_SHARDS_HAS_BUCKETS_MASK.load(Ordering::Relaxed);
+        if has_buckets && (cur_b & bit) == 0 {
+            LRU_SHARDS_HAS_BUCKETS_MASK.fetch_or(bit, Ordering::Release);
+        } else if !has_buckets && shard_id != 0 && (cur_b & bit) != 0 {
+            LRU_SHARDS_HAS_BUCKETS_MASK.fetch_and(!bit, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(super) fn shards_needing_growth_mask() -> u32 {
+        let online_mask = active_lru_shard_mask();
+        let no_bucket_mask = online_mask & !LRU_SHARDS_HAS_BUCKETS_MASK.load(Ordering::Acquire);
+        (LRU_SHARDS_LOW_FREE_MASK.load(Ordering::Acquire) & online_mask) | no_bucket_mask
+    }
+
+    /// Exact `(chunks_needed, initial_buckets_needed)` across all online NUMA
+    /// shards that either lack an initial bucket table or have `<= SHARD_LOW_FREE_THRESHOLD`
+    /// free nodes, so `try_with_allocator` can reserve non-stealable backing for
+    /// every shard that could possibly grow during one buddy-locked fault.
+    #[inline]
+    fn holder_reserve_targets() -> (usize, usize) {
+        let online_mask = active_lru_shard_mask();
+        let no_bucket_mask = online_mask & !LRU_SHARDS_HAS_BUCKETS_MASK.load(Ordering::Acquire);
+        let low_free_mask =
+            (LRU_SHARDS_LOW_FREE_MASK.load(Ordering::Acquire) & online_mask) | no_bucket_mask;
+        let need_chunks = (low_free_mask.count_ones() as usize).min(LRU_HOLDER_RESERVE_CHUNKS);
+        let need_buckets = (no_bucket_mask.count_ones() as usize).min(LRU_HOLDER_RESERVE_BUCKETS);
+        (need_chunks, need_buckets)
+    }
+
+    #[inline]
+    fn shared_reserve_targets() -> (usize, usize) {
+        let (need_chunks, need_buckets) = holder_reserve_targets();
+        let chunk_target = need_chunks
+            .max(LRU_RESERVE_CHUNKS_BASE)
+            .min(LRU_RESERVE_CHUNKS_CAP);
+        let bucket_target = need_buckets.min(LRU_RESERVE_BUCKETS_CAP);
+        (chunk_target, bucket_target)
+    }
+
+    /// Intrusive node stored directly in the first 24 bytes of a dropped,
+    /// direct-mapped, page-aligned LRU buffer when `GLOBAL_BUDDY` is contended.
+    /// Managed as a lock-free `AtomicPtr` stack (`swap(null)` to drain, CAS to
+    /// push) so neither `Drop` nor nonblocking reclaim paths ever spin on a lock.
+    #[repr(C)]
+    struct DeferredFreeNode {
+        next: *mut DeferredFreeNode,
+        phys: u64,
+        pages: usize,
+    }
+
+    const _: () = assert!(core::mem::size_of::<DeferredFreeNode>() <= 4096);
+    const _: () = assert!(core::mem::align_of::<DeferredFreeNode>() <= 4096);
+
+    static DEFERRED_HEAD: AtomicPtr<DeferredFreeNode> = AtomicPtr::new(core::ptr::null_mut());
+
+    struct LruReservePool {
+        chunks: [Option<LruChunkBox>; LRU_RESERVE_CHUNKS_CAP],
+        chunk_len: usize,
+        buckets: [Option<LruBucketsBox>; LRU_RESERVE_BUCKETS_CAP],
+        bucket_len: usize,
+    }
+
+    impl LruReservePool {
+        const fn new() -> Self {
+            Self {
+                chunks: [const { None }; LRU_RESERVE_CHUNKS_CAP],
+                chunk_len: 0,
+                buckets: [const { None }; LRU_RESERVE_BUCKETS_CAP],
+                bucket_len: 0,
+            }
+        }
+    }
+
+    /// Dedicated non-stealable reserve for the single CPU currently executing a
+    /// `try_with_allocator` closure while holding `GLOBAL_BUDDY`. Because only
+    /// one CPU can hold `GLOBAL_BUDDY` at a time, `try_lock()` is uncontended.
+    struct HolderReservePool {
+        chunks: [Option<LruChunkBox>; LRU_HOLDER_RESERVE_CHUNKS],
+        chunk_len: usize,
+        buckets: [Option<LruBucketsBox>; LRU_HOLDER_RESERVE_BUCKETS],
+        bucket_len: usize,
+    }
+
+    impl HolderReservePool {
+        const fn new() -> Self {
+            Self {
+                chunks: [const { None }; LRU_HOLDER_RESERVE_CHUNKS],
+                chunk_len: 0,
+                buckets: [const { None }; LRU_HOLDER_RESERVE_BUCKETS],
+                bucket_len: 0,
+            }
+        }
+    }
+
+    static LRU_RESERVE_POOL: Mutex<LruReservePool> = Mutex::new(LruReservePool::new());
+    static LRU_RESERVE_CHUNKS_AVAIL: AtomicUsize = AtomicUsize::new(0);
+    static LRU_RESERVE_BUCKETS_AVAIL: AtomicUsize = AtomicUsize::new(0);
+
+    static HOLDER_RESERVE_POOL: Mutex<HolderReservePool> = Mutex::new(HolderReservePool::new());
+    static HOLDER_RESERVE_CHUNKS_AVAIL: AtomicUsize = AtomicUsize::new(0);
+    static HOLDER_RESERVE_BUCKETS_AVAIL: AtomicUsize = AtomicUsize::new(0);
+
+    struct DeferredDrainState {
+        leftover: *mut DeferredFreeNode,
+        unmapped_leftover: u64,
+    }
+
+    unsafe impl Send for DeferredDrainState {}
+
+    /// Lock-free fallback slots for freshly allocated frames whose direct-map
+    /// translation failed (no virtual pointer for an intrusive node) and whose
+    /// nonblocking buddy free hit contention. Each non-zero slot encodes
+    /// `(phys & !0xfff) | ((order as u64) + 1)`.
+    ///
+    /// `UNMAPPED_DEFERRED_RESERVED` counts `in_flight_allocs + occupied_slots +
+    /// unmapped_leftover` and is strictly bounded by `UNMAPPED_DEFERRED_CAP`,
+    /// guaranteeing a free slot is always available on `try_phys_to_virt`
+    /// failure with zero physical-page leaks even with `IF == 0`.
+    const UNMAPPED_DEFERRED_CAP: usize = cpu_local::MAX_CPUS + 16;
+    static UNMAPPED_DEFERRED_FREES: [core::sync::atomic::AtomicU64; UNMAPPED_DEFERRED_CAP] =
+        [const { core::sync::atomic::AtomicU64::new(0) }; UNMAPPED_DEFERRED_CAP];
+    static UNMAPPED_DEFERRED_RESERVED: AtomicUsize = AtomicUsize::new(0);
+    static UNMAPPED_DEFERRED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    /// Single-consumer leftover head protected by `try_lock()` inside
+    /// `without_interrupts`: lets `drain_deferred_lru_frees` stop at
+    /// `MAX_DRAIN_PER_CALL` or on buddy contention in O(1) without walking the
+    /// remaining chain.
+    static DEFERRED_DRAIN_LOCK: Mutex<DeferredDrainState> = Mutex::new(DeferredDrainState {
+        leftover: core::ptr::null_mut(),
+        unmapped_leftover: 0,
+    });
+    static DEFERRED_LEFTOVER_NONEMPTY: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    struct UnmappedFreeReservation;
+
+    impl UnmappedFreeReservation {
+        #[inline]
+        fn try_acquire() -> Option<Self> {
+            let mut cur = UNMAPPED_DEFERRED_RESERVED.load(Ordering::Acquire);
+            while cur < UNMAPPED_DEFERRED_CAP {
+                match UNMAPPED_DEFERRED_RESERVED.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Some(Self),
+                    Err(next) => cur = next,
+                }
+            }
+            None
+        }
+
+        fn free_unmapped(self, frame: PhysFrame, pages: usize) {
+            if crate::buddy_allocator::try_free_physical_pages_nonblocking(frame, pages).is_ok() {
+                drop(self);
+                drain_deferred_lru_frees();
+                return;
+            }
+            let Some(encoded) = encode_unmapped_deferred(frame, pages) else {
+                drop(self);
+                return;
+            };
+            // Because `UNMAPPED_DEFERRED_RESERVED <= UNMAPPED_DEFERRED_CAP`
+            // accounts for occupied slots, `unmapped_leftover`, and active
+            // reservations, at least one slot in `UNMAPPED_DEFERRED_FREES` is
+            // guaranteed to be 0.
+            loop {
+                for slot in &UNMAPPED_DEFERRED_FREES {
+                    if slot
+                        .compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        // Transfer our reservation into the occupied slot so
+                        // `drain_deferred_lru_frees` releases it on free.
+                        core::mem::forget(self);
+                        // lint-fetch-add: allow (bounded 16-slot unmapped deferred free count)
+                        UNMAPPED_DEFERRED_COUNT.fetch_add(1, Ordering::Release);
+                        return;
+                    }
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    impl Drop for UnmappedFreeReservation {
+        #[inline]
+        fn drop(&mut self) {
+            UNMAPPED_DEFERRED_RESERVED.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn encode_unmapped_deferred(frame: PhysFrame, pages: usize) -> Option<u64> {
+        if pages == 0 || !pages.is_power_of_two() {
+            return None;
+        }
+        let order = pages.trailing_zeros() as u64;
+        if order >= 15 {
+            return None;
+        }
+        Some((frame.start_address().as_u64() & !0xfff) | (order + 1))
+    }
+
+    #[inline]
+    fn decode_unmapped_deferred(encoded: u64) -> (PhysFrame, usize) {
+        let phys = encoded & !0xfff;
+        let order = ((encoded & 0xfff) - 1) as usize;
+        (
+            PhysFrame::containing_address(PhysAddr::new(phys)),
+            1usize << order,
+        )
+    }
+
+    #[inline]
+    fn push_deferred_node(node: *mut DeferredFreeNode) {
+        let mut head = DEFERRED_HEAD.load(Ordering::Acquire);
+        loop {
+            // SAFETY: `node` is exclusively owned by this caller and mapped for
+            // at least 4096 bytes (`>= size_of::<DeferredFreeNode>()`).
+            unsafe {
+                (*node).next = head;
+            }
+            match DEFERRED_HEAD.compare_exchange_weak(
+                head,
+                node,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(cur) => head = cur,
+            }
+        }
+    }
+
+    pub(super) fn drain_deferred_lru_frees() {
+        if DEFERRED_HEAD.load(Ordering::Acquire).is_null()
+            && !DEFERRED_LEFTOVER_NONEMPTY.load(Ordering::Acquire)
+            && UNMAPPED_DEFERRED_COUNT.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let Some(mut state) = DEFERRED_DRAIN_LOCK.try_lock() else {
+                return;
+            };
+            let mut processed = 0usize;
+            if state.unmapped_leftover != 0 {
+                let (frame, pages) = decode_unmapped_deferred(state.unmapped_leftover);
+                if crate::buddy_allocator::try_free_physical_pages_nonblocking(frame, pages).is_ok()
+                {
+                    state.unmapped_leftover = 0;
+                    UNMAPPED_DEFERRED_RESERVED.fetch_sub(1, Ordering::Release);
+                    processed += 1;
+                } else {
+                    DEFERRED_LEFTOVER_NONEMPTY.store(true, Ordering::Release);
+                    return;
+                }
+            }
+            if UNMAPPED_DEFERRED_COUNT.load(Ordering::Acquire) > 0 {
+                for slot in &UNMAPPED_DEFERRED_FREES {
+                    if processed >= MAX_DRAIN_PER_CALL {
+                        break;
+                    }
+                    let encoded = slot.swap(0, Ordering::AcqRel);
+                    if encoded == 0 {
+                        continue;
+                    }
+                    let (frame, pages) = decode_unmapped_deferred(encoded);
+                    if crate::buddy_allocator::try_free_physical_pages_nonblocking(frame, pages)
+                        .is_ok()
+                    {
+                        UNMAPPED_DEFERRED_COUNT.fetch_sub(1, Ordering::Release);
+                        UNMAPPED_DEFERRED_RESERVED.fetch_sub(1, Ordering::Release);
+                        processed += 1;
+                    } else {
+                        if slot
+                            .compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                        {
+                            UNMAPPED_DEFERRED_COUNT.fetch_sub(1, Ordering::Release);
+                            state.unmapped_leftover = encoded;
+                        }
+                        DEFERRED_LEFTOVER_NONEMPTY.store(
+                            !state.leftover.is_null() || state.unmapped_leftover != 0,
+                            Ordering::Release,
+                        );
+                        return;
+                    }
+                }
+            }
+            while processed < MAX_DRAIN_PER_CALL {
+                if state.leftover.is_null() {
+                    let incoming = DEFERRED_HEAD.swap(core::ptr::null_mut(), Ordering::AcqRel);
+                    if incoming.is_null() {
+                        break;
+                    }
+                    state.leftover = incoming;
+                }
+                let cur = state.leftover;
+                // Read metadata before freeing so `cur` is never dereferenced
+                // after its frames are returned to the buddy allocator.
+                let (next, phys, pages) = unsafe { ((*cur).next, (*cur).phys, (*cur).pages) };
+                let frame = PhysFrame::containing_address(PhysAddr::new(phys));
+                if crate::buddy_allocator::try_free_physical_pages_nonblocking(frame, pages)
+                    .is_err()
+                {
+                    break;
+                }
+                state.leftover = next;
+                processed += 1;
+            }
+            DEFERRED_LEFTOVER_NONEMPTY.store(
+                !state.leftover.is_null() || state.unmapped_leftover != 0,
+                Ordering::Release,
+            );
+        });
+    }
+
+    fn free_lru_phys_backing(ptr: NonNull<u8>, frame: PhysFrame, pages: usize) {
+        if crate::buddy_allocator::try_free_physical_pages_nonblocking(frame, pages).is_ok() {
+            drain_deferred_lru_frees();
+            return;
+        }
+        let phys = frame.start_address().as_u64();
+        let node_ptr = ptr.as_ptr().cast::<DeferredFreeNode>();
+        // SAFETY: `ptr` is exclusively owned by the dropping wrapper,
+        // direct-mapped for `pages * 4096 >= 4096` bytes, and 4096-aligned.
+        unsafe {
+            node_ptr.write(DeferredFreeNode {
+                next: core::ptr::null_mut(),
+                phys,
+                pages,
+            });
+        }
+        push_deferred_node(node_ptr);
+    }
+
+    #[inline]
+    fn has_watermark_headroom(free_pages: usize, low_wm: usize, pages_needed: usize) -> bool {
+        free_pages
+            >= low_wm
+                .saturating_add(pages_needed)
+                .saturating_add(WATERMARK_RESERVE_HEADROOM_PAGES)
+    }
+
+    #[inline]
+    fn fast_has_watermark_headroom(pages_needed: usize) -> bool {
+        let Some((free_pages, _)) = crate::buddy_allocator::free_and_total_pages_fast() else {
+            return false;
+        };
+        let low_wm = crate::buddy_allocator::low_watermark_pages();
+        has_watermark_headroom(free_pages, low_wm, pages_needed)
+    }
+
+    fn pop_holder_reserve_chunk() -> Option<LruChunkBox> {
+        if HOLDER_RESERVE_CHUNKS_AVAIL.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut pool = HOLDER_RESERVE_POOL.lock();
+            if pool.chunk_len == 0 {
+                HOLDER_RESERVE_CHUNKS_AVAIL.store(0, Ordering::Release);
+                return None;
+            }
+            pool.chunk_len -= 1;
+            let idx = pool.chunk_len;
+            let chunk = pool.chunks[idx].take();
+            HOLDER_RESERVE_CHUNKS_AVAIL.store(pool.chunk_len, Ordering::Release);
+            chunk
+        })
+    }
+
+    fn try_push_holder_reserve_chunk(chunk: LruChunkBox) -> Result<(), LruChunkBox> {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            // Strict leaf lock (IRQs disabled, 5-instruction array update, zero
+            // nested locks or allocator calls): blocking acquisition guarantees
+            // prewarming never silently drops a reserve under transient contention.
+            let mut pool = HOLDER_RESERVE_POOL.lock();
+            if pool.chunk_len < LRU_HOLDER_RESERVE_CHUNKS {
+                let idx = pool.chunk_len;
+                pool.chunks[idx] = Some(chunk);
+                pool.chunk_len += 1;
+                HOLDER_RESERVE_CHUNKS_AVAIL.store(pool.chunk_len, Ordering::Release);
+                Ok(())
+            } else {
+                Err(chunk)
+            }
+        })
+    }
+
+    fn pop_holder_reserve_initial_buckets() -> Option<LruBucketsBox> {
+        if HOLDER_RESERVE_BUCKETS_AVAIL.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut pool = HOLDER_RESERVE_POOL.lock();
+            if pool.bucket_len == 0 {
+                HOLDER_RESERVE_BUCKETS_AVAIL.store(0, Ordering::Release);
+                return None;
+            }
+            pool.bucket_len -= 1;
+            let idx = pool.bucket_len;
+            let buckets = pool.buckets[idx].take();
+            HOLDER_RESERVE_BUCKETS_AVAIL.store(pool.bucket_len, Ordering::Release);
+            buckets
+        })
+    }
+
+    fn try_push_holder_reserve_initial_buckets(
+        buckets: LruBucketsBox,
+    ) -> Result<(), LruBucketsBox> {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut pool = HOLDER_RESERVE_POOL.lock();
+            if pool.bucket_len < LRU_HOLDER_RESERVE_BUCKETS {
+                let idx = pool.bucket_len;
+                pool.buckets[idx] = Some(buckets);
+                pool.bucket_len += 1;
+                HOLDER_RESERVE_BUCKETS_AVAIL.store(pool.bucket_len, Ordering::Release);
+                Ok(())
+            } else {
+                Err(buckets)
+            }
+        })
+    }
+
+    fn pop_reserve_chunk() -> Option<LruChunkBox> {
+        if LRU_RESERVE_CHUNKS_AVAIL.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut pool = LRU_RESERVE_POOL.lock();
+            if pool.chunk_len == 0 {
+                LRU_RESERVE_CHUNKS_AVAIL.store(0, Ordering::Release);
+                return None;
+            }
+            pool.chunk_len -= 1;
+            let idx = pool.chunk_len;
+            let chunk = pool.chunks[idx].take();
+            LRU_RESERVE_CHUNKS_AVAIL.store(pool.chunk_len, Ordering::Release);
+            chunk
+        })
+    }
+
+    fn try_push_reserve_chunk(chunk: LruChunkBox, target_len: usize) -> Result<(), LruChunkBox> {
+        let cap = target_len.min(LRU_RESERVE_CHUNKS_CAP);
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut pool = LRU_RESERVE_POOL.lock();
+            if pool.chunk_len < cap {
+                let idx = pool.chunk_len;
+                pool.chunks[idx] = Some(chunk);
+                pool.chunk_len += 1;
+                LRU_RESERVE_CHUNKS_AVAIL.store(pool.chunk_len, Ordering::Release);
+                Ok(())
+            } else {
+                Err(chunk)
+            }
+        })
+    }
+
+    fn pop_reserve_initial_buckets() -> Option<LruBucketsBox> {
+        if LRU_RESERVE_BUCKETS_AVAIL.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut pool = LRU_RESERVE_POOL.lock();
+            if pool.bucket_len == 0 {
+                LRU_RESERVE_BUCKETS_AVAIL.store(0, Ordering::Release);
+                return None;
+            }
+            pool.bucket_len -= 1;
+            let idx = pool.bucket_len;
+            let buckets = pool.buckets[idx].take();
+            LRU_RESERVE_BUCKETS_AVAIL.store(pool.bucket_len, Ordering::Release);
+            buckets
+        })
+    }
+
+    fn try_push_reserve_initial_buckets(
+        buckets: LruBucketsBox,
+        target_len: usize,
+    ) -> Result<(), LruBucketsBox> {
+        let cap = target_len.min(LRU_RESERVE_BUCKETS_CAP);
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut pool = LRU_RESERVE_POOL.lock();
+            if pool.bucket_len < cap {
+                let idx = pool.bucket_len;
+                pool.buckets[idx] = Some(buckets);
+                pool.bucket_len += 1;
+                LRU_RESERVE_BUCKETS_AVAIL.store(pool.bucket_len, Ordering::Release);
+                Ok(())
+            } else {
+                Err(buckets)
+            }
+        })
+    }
+
+    #[inline]
+    pub(super) fn lru_reserve_needs_prewarm() -> bool {
+        if !heap_ready_for_lru_growth() {
+            return false;
+        }
+        let (need_chunks, need_buckets) = holder_reserve_targets();
+        let (shared_chunks, shared_buckets) = shared_reserve_targets();
+        if HOLDER_RESERVE_CHUNKS_AVAIL.load(Ordering::Relaxed) < need_chunks
+            || HOLDER_RESERVE_BUCKETS_AVAIL.load(Ordering::Relaxed) < need_buckets
+            || LRU_RESERVE_CHUNKS_AVAIL.load(Ordering::Relaxed) < shared_chunks
+        {
+            return true;
+        }
+        active_lru_shard_count() > 1
+            && LRU_RESERVE_BUCKETS_AVAIL.load(Ordering::Relaxed) < shared_buckets
+    }
+
+    /// Pre-warm the buddy-holder exclusive reserve and shared reserve directly
+    /// from the already-locked buddy allocator right before `try_with_allocator`
+    /// invokes its closure, so LRU chunk/bucket growth inside `try_with_allocator`
+    /// never loses anonymous pages to self-contention while respecting low
+    /// watermarks under memory pressure.
+    pub(super) fn prewarm_lru_reserve_with(
+        mut free_pages: usize,
+        low_wm: usize,
+        min_reserve: usize,
+        mut buddy_op: impl FnMut(LruPrewarmOp) -> Option<PhysFrame>,
+    ) {
+        if !heap_ready_for_lru_growth() {
+            return;
+        }
+        let multi_numa = active_lru_shard_count() > 1;
+        let (need_chunks, need_buckets) = holder_reserve_targets();
+        let emergency_floor = min_reserve.max(32);
+
+        // 1. Holder-exclusive chunks: cover every online shard that is
+        //    uninitialized or below `SHARD_LOW_FREE_THRESHOLD`. Below the
+        //    buddy low watermark, still cover every shard actively needing
+        //    growth while free memory remains above the kernel reserve floor.
+        while HOLDER_RESERVE_CHUNKS_AVAIL.load(Ordering::Relaxed) < need_chunks {
+            let cur = HOLDER_RESERVE_CHUNKS_AVAIL.load(Ordering::Relaxed);
+            let allowed = free_pages >= LRU_CHUNK_PAGES.saturating_add(min_reserve)
+                && (has_watermark_headroom(free_pages, low_wm, LRU_CHUNK_PAGES)
+                    || (cur < need_chunks
+                        && free_pages >= LRU_CHUNK_PAGES.saturating_add(emergency_floor)));
+            if !allowed {
+                break;
+            }
+            let Some(frame) = buddy_op(LruPrewarmOp::Alloc(LRU_CHUNK_PAGES)) else {
+                break;
+            };
+            match LruChunkBox::from_preallocated(frame) {
+                Some(chunk) => match try_push_holder_reserve_chunk(chunk) {
+                    Ok(()) => free_pages = free_pages.saturating_sub(LRU_CHUNK_PAGES),
+                    Err(unused) => {
+                        let f = unused.into_raw_frame();
+                        let _ = buddy_op(LruPrewarmOp::Free(f, LRU_CHUNK_PAGES));
+                        break;
+                    }
+                },
+                None => {
+                    let _ = buddy_op(LruPrewarmOp::Free(frame, LRU_CHUNK_PAGES));
+                    break;
+                }
+            }
+        }
+
+        // 2. Holder-exclusive initial bucket tables for all uninitialized
+        //    online secondary NUMA shards.
+        while HOLDER_RESERVE_BUCKETS_AVAIL.load(Ordering::Relaxed) < need_buckets {
+            let cur = HOLDER_RESERVE_BUCKETS_AVAIL.load(Ordering::Relaxed);
+            let allowed = free_pages >= LRU_INITIAL_BUCKETS_PAGES.saturating_add(min_reserve)
+                && (has_watermark_headroom(free_pages, low_wm, LRU_INITIAL_BUCKETS_PAGES)
+                    || (cur < need_buckets
+                        && free_pages
+                            >= LRU_INITIAL_BUCKETS_PAGES.saturating_add(emergency_floor)));
+            if !allowed {
+                break;
+            }
+            let Some(frame) = buddy_op(LruPrewarmOp::Alloc(LRU_INITIAL_BUCKETS_PAGES)) else {
+                break;
+            };
+            match LruBucketsBox::from_preallocated_initial(frame) {
+                Some(buckets) => match try_push_holder_reserve_initial_buckets(buckets) {
+                    Ok(()) => {
+                        free_pages = free_pages.saturating_sub(LRU_INITIAL_BUCKETS_PAGES);
+                    }
+                    Err(unused) => {
+                        let (f, p) = unused.into_raw_frame();
+                        let _ = buddy_op(LruPrewarmOp::Free(f, p));
+                        break;
+                    }
+                },
+                None => {
+                    let _ = buddy_op(LruPrewarmOp::Free(frame, LRU_INITIAL_BUCKETS_PAGES));
+                    break;
+                }
+            }
+        }
+
+        // 3. Shared reserve chunks & initial bucket tables: above the buddy low
+        //    watermark fill up to `shared_chunks`/`shared_buckets`; below the
+        //    low watermark still cover every shard actively needing growth
+        //    (`need_chunks.max(1)`/`need_buckets`) while free memory remains
+        //    above the kernel reserve floor so concurrent `IF == 0` drains on
+        //    other CPUs never exhaust `SHARED_RESERVE` during a
+        //    `try_with_allocator` hold.
+        let (shared_chunks, shared_buckets) = shared_reserve_targets();
+        let min_shared_chunks = need_chunks.max(1).min(shared_chunks);
+        while LRU_RESERVE_CHUNKS_AVAIL.load(Ordering::Relaxed) < shared_chunks {
+            let cur = LRU_RESERVE_CHUNKS_AVAIL.load(Ordering::Relaxed);
+            let allowed = free_pages >= LRU_CHUNK_PAGES.saturating_add(min_reserve)
+                && (has_watermark_headroom(free_pages, low_wm, LRU_CHUNK_PAGES)
+                    || (cur < min_shared_chunks
+                        && free_pages >= LRU_CHUNK_PAGES.saturating_add(emergency_floor)));
+            if !allowed {
+                break;
+            }
+            let Some(frame) = buddy_op(LruPrewarmOp::Alloc(LRU_CHUNK_PAGES)) else {
+                break;
+            };
+            match LruChunkBox::from_preallocated(frame) {
+                Some(chunk) => match try_push_reserve_chunk(chunk, shared_chunks) {
+                    Ok(()) => free_pages = free_pages.saturating_sub(LRU_CHUNK_PAGES),
+                    Err(unused) => {
+                        let f = unused.into_raw_frame();
+                        let _ = buddy_op(LruPrewarmOp::Free(f, LRU_CHUNK_PAGES));
+                        break;
+                    }
+                },
+                None => {
+                    let _ = buddy_op(LruPrewarmOp::Free(frame, LRU_CHUNK_PAGES));
+                    break;
+                }
+            }
+        }
+
+        if multi_numa {
+            while LRU_RESERVE_BUCKETS_AVAIL.load(Ordering::Relaxed) < shared_buckets {
+                let cur = LRU_RESERVE_BUCKETS_AVAIL.load(Ordering::Relaxed);
+                let allowed = free_pages >= LRU_INITIAL_BUCKETS_PAGES.saturating_add(min_reserve)
+                    && (has_watermark_headroom(free_pages, low_wm, LRU_INITIAL_BUCKETS_PAGES)
+                        || (cur < need_buckets
+                            && free_pages
+                                >= LRU_INITIAL_BUCKETS_PAGES.saturating_add(emergency_floor)));
+                if !allowed {
+                    break;
+                }
+                let Some(frame) = buddy_op(LruPrewarmOp::Alloc(LRU_INITIAL_BUCKETS_PAGES)) else {
+                    break;
+                };
+                match LruBucketsBox::from_preallocated_initial(frame) {
+                    Some(buckets) => {
+                        match try_push_reserve_initial_buckets(buckets, shared_buckets) {
+                            Ok(()) => {
+                                free_pages = free_pages.saturating_sub(LRU_INITIAL_BUCKETS_PAGES);
+                            }
+                            Err(unused) => {
+                                let (f, p) = unused.into_raw_frame();
+                                let _ = buddy_op(LruPrewarmOp::Free(f, p));
+                                break;
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = buddy_op(LruPrewarmOp::Free(frame, LRU_INITIAL_BUCKETS_PAGES));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return a freshly initialized, unused chunk straight back to the shared
+    /// reserve when below target so concurrent growth races never waste
+    /// pre-warmed reserve capacity.
+    pub(super) fn recycle_unused_lru_chunk(chunk: Option<LruChunkBox>) {
+        let Some(chunk) = chunk else {
+            return;
+        };
+        let (shared_chunks, _) = shared_reserve_targets();
+        if let Err(extra) = try_push_reserve_chunk(chunk, shared_chunks) {
+            drop(extra);
+        }
+    }
+
+    /// Strictly nonblocking (`try_lock`-only) variant of `recycle_unused_lru_chunk`
+    /// for `try_drain_all_pagevecs_opts`.
+    pub(super) fn try_recycle_unused_lru_chunk_nonblocking(chunk: Option<LruChunkBox>) {
+        let Some(chunk) = chunk else {
+            return;
+        };
+        let (shared_chunks, _) = shared_reserve_targets();
+        let cap = shared_chunks.min(LRU_RESERVE_CHUNKS_CAP);
+        let extra = x86_64::instructions::interrupts::without_interrupts(|| {
+            let Some(mut pool) = LRU_RESERVE_POOL.try_lock() else {
+                return Some(chunk);
+            };
+            if pool.chunk_len < cap {
+                let idx = pool.chunk_len;
+                pool.chunks[idx] = Some(chunk);
+                pool.chunk_len += 1;
+                LRU_RESERVE_CHUNKS_AVAIL.store(pool.chunk_len, Ordering::Release);
+                None
+            } else {
+                Some(chunk)
+            }
+        });
+        drop(extra);
+    }
+
+    /// Return a freshly initialized, unused initial-size bucket table straight
+    /// back to the shared reserve when below target.
+    pub(super) fn recycle_unused_lru_buckets(buckets: Option<LruBucketsBox>) {
+        let Some(buckets) = buckets else {
+            return;
+        };
+        if buckets.len as usize == LRU_CHUNK_LEN {
+            let (_, shared_buckets) = shared_reserve_targets();
+            if let Err(extra) = try_push_reserve_initial_buckets(buckets, shared_buckets) {
+                drop(extra);
+            }
+        } else {
+            drop(buckets);
+        }
+    }
+
+    /// Strictly nonblocking (`try_lock`-only) variant of `recycle_unused_lru_buckets`
+    /// for `try_drain_all_pagevecs_opts`.
+    pub(super) fn try_recycle_unused_lru_buckets_nonblocking(buckets: Option<LruBucketsBox>) {
+        let Some(buckets) = buckets else {
+            return;
+        };
+        if buckets.len as usize != LRU_CHUNK_LEN {
+            drop(buckets);
+            return;
+        }
+        let (_, shared_buckets) = shared_reserve_targets();
+        let cap = shared_buckets.min(LRU_RESERVE_BUCKETS_CAP);
+        let extra = x86_64::instructions::interrupts::without_interrupts(|| {
+            let Some(mut pool) = LRU_RESERVE_POOL.try_lock() else {
+                return Some(buckets);
+            };
+            if pool.bucket_len < cap {
+                let idx = pool.bucket_len;
+                pool.buckets[idx] = Some(buckets);
+                pool.bucket_len += 1;
+                LRU_RESERVE_BUCKETS_AVAIL.store(pool.bucket_len, Ordering::Release);
+                None
+            } else {
+                Some(buckets)
+            }
+        });
+        drop(extra);
+    }
+
+    /// Opportunistically pre-warm the nonblocking LRU chunk/bucket reserve pool
+    /// ONLY on normal pagevec-drain paths (never during reclaim aging/scanning)
+    /// and strictly while free physical memory remains comfortably above the
+    /// buddy low watermark (enforced atomically inside the buddy lock).
+    pub(super) fn refill_lru_reserve_pool(max_per_kind: usize) {
+        if max_per_kind == 0 || !heap_ready_for_lru_growth() {
+            return;
+        }
+        let min_free_after = crate::buddy_allocator::low_watermark_pages()
+            .saturating_add(WATERMARK_RESERVE_HEADROOM_PAGES);
+        let (shared_chunks, shared_buckets) = shared_reserve_targets();
+        let mut added_chunks = 0usize;
+        while added_chunks < max_per_kind
+            && LRU_RESERVE_CHUNKS_AVAIL.load(Ordering::Relaxed) < shared_chunks
+            && fast_has_watermark_headroom(LRU_CHUNK_PAGES)
+        {
+            let Ok(chunk) = LruChunkBox::try_new_direct_with_headroom(min_free_after) else {
+                break;
+            };
+            if let Err(extra) = try_push_reserve_chunk(chunk, shared_chunks) {
+                drop(extra);
+                break;
+            }
+            added_chunks += 1;
+        }
+        if active_lru_shard_count() > 1 {
+            let mut added_buckets = 0usize;
+            while added_buckets < max_per_kind
+                && LRU_RESERVE_BUCKETS_AVAIL.load(Ordering::Relaxed) < shared_buckets
+                && fast_has_watermark_headroom(LRU_INITIAL_BUCKETS_PAGES)
+            {
+                let Ok(buckets) =
+                    LruBucketsBox::try_new_direct_with_headroom(LRU_CHUNK_LEN, min_free_after)
+                else {
+                    break;
+                };
+                if let Err(extra) = try_push_reserve_initial_buckets(buckets, shared_buckets) {
+                    drop(extra);
+                    break;
+                }
+                added_buckets += 1;
+            }
+        }
+    }
+
+    /// Non-blocking, no-OOM direct-mapped physical backing for one 4,096-node
+    /// LRU chunk. Never touches slab locks, never spins on the global buddy
+    /// lock (preventing recursive deadlock from `try_with_allocator` callers),
+    /// and never invokes the OOM killer.
+    pub(super) struct LruChunkBox {
+        ptr: NonNull<LruNode>,
+        frame: PhysFrame,
+    }
+
+    unsafe impl Send for LruChunkBox {}
+    unsafe impl Sync for LruChunkBox {}
+
+    impl LruChunkBox {
+        fn from_preallocated(frame: PhysFrame) -> Option<Self> {
+            let bytes = (LRU_CHUNK_PAGES * 4096) as u64;
+            let virt = crate::page_table::try_phys_to_virt(frame.start_address(), bytes)?;
+            let ptr = NonNull::new(virt.as_mut_ptr::<LruNode>())?;
+            unsafe {
+                for i in 0..LRU_CHUNK_LEN {
+                    ptr.as_ptr().add(i).write(LruNode::empty());
+                }
+            }
+            Some(Self { ptr, frame })
+        }
+
+        fn into_raw_frame(self) -> PhysFrame {
+            let frame = self.frame;
+            core::mem::forget(self);
+            frame
+        }
+
+        fn try_new_direct() -> Result<Self, LruAllocError> {
+            Self::try_new_direct_with_headroom(0)
+        }
+
+        fn try_new_direct_with_headroom(min_free_after: usize) -> Result<Self, LruAllocError> {
+            drain_deferred_lru_frees();
+            let reservation =
+                UnmappedFreeReservation::try_acquire().ok_or(LruAllocError::Unavailable)?;
+            let frame =
+                match crate::buddy_allocator::try_alloc_physical_pages_nonblocking_with_headroom(
+                    LRU_CHUNK_PAGES,
+                    min_free_after,
+                ) {
+                    Ok(frame) => frame,
+                    Err(crate::buddy_allocator::AllocError::Busy) => {
+                        return Err(LruAllocError::Busy)
+                    }
+                    Err(_) => return Err(LruAllocError::Unavailable),
+                };
+            match Self::from_preallocated(frame) {
+                Some(chunk) => Ok(chunk),
+                None => {
+                    reservation.free_unmapped(frame, LRU_CHUNK_PAGES);
+                    Err(LruAllocError::Unavailable)
+                }
+            }
+        }
+
+        fn try_new_direct_wait_safe() -> Result<Self, LruAllocError> {
+            drain_deferred_lru_frees();
+            let reservation =
+                UnmappedFreeReservation::try_acquire().ok_or(LruAllocError::Unavailable)?;
+            let frame = match crate::buddy_allocator::try_alloc_physical_pages_wait_unless_try_with_allocator_no_oom(
+                LRU_CHUNK_PAGES,
+            ) {
+                Ok(frame) => frame,
+                Err(crate::buddy_allocator::AllocError::Busy) => return Err(LruAllocError::Busy),
+                Err(_) => return Err(LruAllocError::Unavailable),
+            };
+            match Self::from_preallocated(frame) {
+                Some(chunk) => Ok(chunk),
+                None => {
+                    reservation.free_unmapped(frame, LRU_CHUNK_PAGES);
+                    Err(LruAllocError::Unavailable)
+                }
+            }
+        }
+
+        fn try_new_direct_blocking() -> Result<Self, LruAllocError> {
+            drain_deferred_lru_frees();
+            let reservation =
+                UnmappedFreeReservation::try_acquire().ok_or(LruAllocError::Unavailable)?;
+            let frame =
+                crate::buddy_allocator::try_alloc_physical_pages_blocking_no_oom(LRU_CHUNK_PAGES)
+                    .map_err(|_| LruAllocError::Unavailable)?;
+            match Self::from_preallocated(frame) {
+                Some(chunk) => Ok(chunk),
+                None => {
+                    reservation.free_unmapped(frame, LRU_CHUNK_PAGES);
+                    Err(LruAllocError::Unavailable)
+                }
+            }
+        }
+
+        pub(super) fn try_new_result(mode: LruAllocMode) -> Result<Self, LruAllocError> {
+            if mode == LruAllocMode::NonBlocking {
+                // Nonblocking callers (`try_drain_all_pagevecs_opts`) never
+                // discard pending inserts on growth failure (they drain
+                // independent removals, defer the shard in
+                // `growth_blocked_shards`, and keep reclaiming cold pages), so
+                // they must never consume pre-warmed reserves dedicated to
+                // synchronous `IF == 0` drains during `try_with_allocator`.
+                return Self::try_new_direct();
+            }
+            let err = match Self::try_new_direct_wait_safe() {
+                Ok(chunk) => return Ok(chunk),
+                Err(err) => err,
+            };
+            let is_holder = crate::buddy_allocator::is_global_buddy_held_by_current_cpu();
+            if is_holder {
+                if let Some(chunk) = pop_holder_reserve_chunk() {
+                    return Ok(chunk);
+                }
+            } else if err == LruAllocError::Busy
+                && mode == LruAllocMode::Blocking
+                && can_alloc_large_lru_buckets()
+            {
+                if let Ok(chunk) = Self::try_new_direct_blocking() {
+                    return Ok(chunk);
+                }
+            }
+            if let Some(chunk) = pop_reserve_chunk() {
+                return Ok(chunk);
+            }
+            Err(err)
+        }
+    }
+
+    impl Deref for LruChunkBox {
+        type Target = [LruNode];
+        #[inline]
+        fn deref(&self) -> &[LruNode] {
+            unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), LRU_CHUNK_LEN) }
+        }
+    }
+
+    impl DerefMut for LruChunkBox {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut [LruNode] {
+            unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), LRU_CHUNK_LEN) }
+        }
+    }
+
+    impl Drop for LruChunkBox {
+        fn drop(&mut self) {
+            free_lru_phys_backing(self.ptr.cast::<u8>(), self.frame, LRU_CHUNK_PAGES);
+        }
+    }
+
+    /// Non-blocking, no-OOM direct-mapped physical backing for a power-of-two
+    /// LRU hash bucket table (up to `MAX_LRU_BUCKETS` = 4 MiB).
+    pub(super) struct LruBucketsBox {
+        ptr: NonNull<u32>,
+        len: u32,
+        pages: u16,
+        frame: PhysFrame,
+    }
+
+    unsafe impl Send for LruBucketsBox {}
+    unsafe impl Sync for LruBucketsBox {}
+
+    impl LruBucketsBox {
+        fn from_preallocated(frame: PhysFrame, len: usize, pages: usize) -> Option<Self> {
+            let virt =
+                crate::page_table::try_phys_to_virt(frame.start_address(), (pages * 4096) as u64)?;
+            let ptr = NonNull::new(virt.as_mut_ptr::<u32>())?;
+            // Initialize every slot through raw pointer writes before any
+            // `&mut [u32]` reference is ever constructed.
+            unsafe {
+                for i in 0..len {
+                    ptr.as_ptr().add(i).write(LRU_NONE);
+                }
+            }
+            Some(Self {
+                ptr,
+                len: len as u32,
+                pages: pages as u16,
+                frame,
+            })
+        }
+
+        fn from_preallocated_initial(frame: PhysFrame) -> Option<Self> {
+            Self::from_preallocated(frame, LRU_CHUNK_LEN, LRU_INITIAL_BUCKETS_PAGES)
+        }
+
+        fn into_raw_frame(self) -> (PhysFrame, usize) {
+            let frame = self.frame;
+            let pages = self.pages as usize;
+            core::mem::forget(self);
+            (frame, pages)
+        }
+
+        fn try_new_direct(len: usize) -> Result<Self, LruAllocError> {
+            Self::try_new_direct_with_headroom(len, 0)
+        }
+
+        fn try_new_direct_with_headroom(
+            len: usize,
+            min_free_after: usize,
+        ) -> Result<Self, LruAllocError> {
+            if len == 0 || !len.is_power_of_two() || len > MAX_LRU_BUCKETS {
+                return Err(LruAllocError::Unavailable);
+            }
+            drain_deferred_lru_frees();
+            let reservation =
+                UnmappedFreeReservation::try_acquire().ok_or(LruAllocError::Unavailable)?;
+            let bytes = len
+                .checked_mul(core::mem::size_of::<u32>())
+                .ok_or(LruAllocError::Unavailable)?;
+            let pages = bytes
+                .div_ceil(4096)
+                .checked_next_power_of_two()
+                .ok_or(LruAllocError::Unavailable)?;
+            let frame =
+                match crate::buddy_allocator::try_alloc_physical_pages_nonblocking_with_headroom(
+                    pages,
+                    min_free_after,
+                ) {
+                    Ok(frame) => frame,
+                    Err(crate::buddy_allocator::AllocError::Busy) => {
+                        return Err(LruAllocError::Busy)
+                    }
+                    Err(_) => return Err(LruAllocError::Unavailable),
+                };
+            match Self::from_preallocated(frame, len, pages) {
+                Some(buckets) => Ok(buckets),
+                None => {
+                    reservation.free_unmapped(frame, pages);
+                    Err(LruAllocError::Unavailable)
+                }
+            }
+        }
+
+        fn try_new_direct_wait_safe(len: usize) -> Result<Self, LruAllocError> {
+            if len == 0 || !len.is_power_of_two() || len > MAX_LRU_BUCKETS {
+                return Err(LruAllocError::Unavailable);
+            }
+            drain_deferred_lru_frees();
+            let reservation =
+                UnmappedFreeReservation::try_acquire().ok_or(LruAllocError::Unavailable)?;
+            let bytes = len
+                .checked_mul(core::mem::size_of::<u32>())
+                .ok_or(LruAllocError::Unavailable)?;
+            let pages = bytes
+                .div_ceil(4096)
+                .checked_next_power_of_two()
+                .ok_or(LruAllocError::Unavailable)?;
+            let frame = match crate::buddy_allocator::try_alloc_physical_pages_wait_unless_try_with_allocator_no_oom(
+                pages,
+            ) {
+                Ok(frame) => frame,
+                Err(crate::buddy_allocator::AllocError::Busy) => return Err(LruAllocError::Busy),
+                Err(_) => return Err(LruAllocError::Unavailable),
+            };
+            match Self::from_preallocated(frame, len, pages) {
+                Some(buckets) => Ok(buckets),
+                None => {
+                    reservation.free_unmapped(frame, pages);
+                    Err(LruAllocError::Unavailable)
+                }
+            }
+        }
+
+        fn try_new_direct_blocking(len: usize) -> Result<Self, LruAllocError> {
+            if len == 0 || !len.is_power_of_two() || len > MAX_LRU_BUCKETS {
+                return Err(LruAllocError::Unavailable);
+            }
+            drain_deferred_lru_frees();
+            let reservation =
+                UnmappedFreeReservation::try_acquire().ok_or(LruAllocError::Unavailable)?;
+            let bytes = len
+                .checked_mul(core::mem::size_of::<u32>())
+                .ok_or(LruAllocError::Unavailable)?;
+            let pages = bytes
+                .div_ceil(4096)
+                .checked_next_power_of_two()
+                .ok_or(LruAllocError::Unavailable)?;
+            let frame = crate::buddy_allocator::try_alloc_physical_pages_blocking_no_oom(pages)
+                .map_err(|_| LruAllocError::Unavailable)?;
+            match Self::from_preallocated(frame, len, pages) {
+                Some(buckets) => Ok(buckets),
+                None => {
+                    reservation.free_unmapped(frame, pages);
+                    Err(LruAllocError::Unavailable)
+                }
+            }
+        }
+
+        pub(super) fn try_new_result(
+            len: usize,
+            mode: LruAllocMode,
+        ) -> Result<Self, LruAllocError> {
+            if mode == LruAllocMode::NonBlocking {
+                // Nonblocking callers (`try_drain_all_pagevecs_opts`) never
+                // discard pending inserts on growth failure, so they must never
+                // consume pre-warmed initial bucket tables dedicated to
+                // synchronous `IF == 0` drains during `try_with_allocator`.
+                return Self::try_new_direct(len);
+            }
+            let err = match Self::try_new_direct_wait_safe(len) {
+                Ok(buckets) => return Ok(buckets),
+                Err(err) => err,
+            };
+            let is_holder = crate::buddy_allocator::is_global_buddy_held_by_current_cpu();
+            if is_holder {
+                if len == LRU_CHUNK_LEN {
+                    if let Some(buckets) = pop_holder_reserve_initial_buckets() {
+                        return Ok(buckets);
+                    }
+                }
+            } else if err == LruAllocError::Busy
+                && mode == LruAllocMode::Blocking
+                && can_alloc_large_lru_buckets()
+            {
+                if let Ok(buckets) = Self::try_new_direct_blocking(len) {
+                    return Ok(buckets);
+                }
+            }
+            if len == LRU_CHUNK_LEN {
+                if let Some(buckets) = pop_reserve_initial_buckets() {
+                    return Ok(buckets);
+                }
+            }
+            Err(err)
+        }
+
+        /// Optional performance hash-table resize: strictly requires headroom
+        /// above `low_watermark_pages + WATERMARK_RESERVE_HEADROOM_PAGES` so
+        /// optional rehashes never dip into low or emergency reserves.
+        pub(super) fn try_new_optional(len: usize) -> Result<Self, LruAllocError> {
+            let min_free_after = crate::buddy_allocator::low_watermark_pages()
+                .saturating_add(WATERMARK_RESERVE_HEADROOM_PAGES);
+            Self::try_new_direct_with_headroom(len, min_free_after)
+        }
+    }
+
+    impl Deref for LruBucketsBox {
+        type Target = [u32];
+        #[inline]
+        fn deref(&self) -> &[u32] {
+            unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
+        }
+    }
+
+    impl DerefMut for LruBucketsBox {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut [u32] {
+            unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len as usize) }
+        }
+    }
+
+    impl Drop for LruBucketsBox {
+        fn drop(&mut self) {
+            free_lru_phys_backing(self.ptr.cast::<u8>(), self.frame, self.pages as usize);
+        }
+    }
+
+    /// Non-blocking, no-OOM direct-mapped buffer for sorted deduplicated batch
+    /// removal physical addresses.
+    pub(super) struct LruU64Buf {
+        ptr: NonNull<u64>,
+        len: usize,
+        pages: usize,
+        frame: PhysFrame,
+    }
+
+    unsafe impl Send for LruU64Buf {}
+    unsafe impl Sync for LruU64Buf {}
+
+    impl LruU64Buf {
+        pub(super) fn try_from_sorted_dedup(remove_phys: &[u64]) -> Option<Self> {
+            if remove_phys.is_empty() {
+                return None;
+            }
+            drain_deferred_lru_frees();
+            let reservation = UnmappedFreeReservation::try_acquire()?;
+            let bytes = remove_phys.len().checked_mul(core::mem::size_of::<u64>())?;
+            let pages = bytes.div_ceil(4096).checked_next_power_of_two()?;
+            let frame =
+                crate::buddy_allocator::try_alloc_physical_pages_wait_unless_try_with_allocator_no_oom(
+                    pages,
+                )
+                .ok()?;
+            let Some(virt) =
+                crate::page_table::try_phys_to_virt(frame.start_address(), (pages * 4096) as u64)
+            else {
+                reservation.free_unmapped(frame, pages);
+                return None;
+            };
+            let Some(ptr) = NonNull::new(virt.as_mut_ptr::<u64>()) else {
+                reservation.free_unmapped(frame, pages);
+                return None;
+            };
+            // Initialize every element through raw pointer writes before
+            // constructing `&mut [u64]` to sort and deduplicate.
+            let dedup_len = unsafe {
+                for (i, &src) in remove_phys.iter().enumerate() {
+                    ptr.as_ptr().add(i).write(src & !0xfff);
+                }
+                let slice = core::slice::from_raw_parts_mut(ptr.as_ptr(), remove_phys.len());
+                slice.sort_unstable();
+                let mut w = 0usize;
+                for r in 0..slice.len() {
+                    if w == 0 || slice[r] != slice[w - 1] {
+                        slice[w] = slice[r];
+                        w += 1;
+                    }
+                }
+                w
+            };
+            Some(Self {
+                ptr,
+                len: dedup_len,
+                pages,
+                frame,
+            })
+        }
+    }
+
+    impl Deref for LruU64Buf {
+        type Target = [u64];
+        #[inline]
+        fn deref(&self) -> &[u64] {
+            unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    impl Drop for LruU64Buf {
+        fn drop(&mut self) {
+            free_lru_phys_backing(self.ptr.cast::<u8>(), self.frame, self.pages);
         }
     }
 }
 
-static GLOBAL_LRU: Mutex<StaticGlobalLru> = Mutex::new(StaticGlobalLru::new());
+#[cfg(feature = "host_harness")]
+mod lru_phys_backing {
+    use super::{LruAllocError, LruAllocMode, LruNode, LRU_CHUNK_LEN, LRU_NONE, MAX_LRU_BUCKETS};
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    use core::ops::{Deref, DerefMut};
+
+    #[inline]
+    pub(super) fn note_shard_capacity(_shard_id: usize, _free_nodes: usize, _buckets_len: usize) {}
+
+    #[inline]
+    pub(super) fn shards_needing_growth_mask() -> u32 {
+        0
+    }
+
+    #[inline]
+    pub(super) fn drain_deferred_lru_frees() {}
+
+    #[inline]
+    pub(super) fn refill_lru_reserve_pool(_max_per_kind: usize) {}
+
+    #[inline]
+    pub(super) fn recycle_unused_lru_chunk(_chunk: Option<LruChunkBox>) {}
+
+    #[inline]
+    pub(super) fn try_recycle_unused_lru_chunk_nonblocking(_chunk: Option<LruChunkBox>) {}
+
+    #[inline]
+    pub(super) fn recycle_unused_lru_buckets(_buckets: Option<LruBucketsBox>) {}
+
+    #[inline]
+    pub(super) fn try_recycle_unused_lru_buckets_nonblocking(_buckets: Option<LruBucketsBox>) {}
+
+    pub(super) struct LruChunkBox(Box<[LruNode; LRU_CHUNK_LEN]>);
+
+    impl LruChunkBox {
+        pub(super) fn try_new_result(_mode: LruAllocMode) -> Result<Self, LruAllocError> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(LRU_CHUNK_LEN)
+                .map_err(|_| LruAllocError::Unavailable)?;
+            v.resize(LRU_CHUNK_LEN, LruNode::empty());
+            let boxed: Box<[LruNode]> = v.into_boxed_slice();
+            boxed
+                .try_into()
+                .map(Self)
+                .map_err(|_| LruAllocError::Unavailable)
+        }
+    }
+
+    impl Deref for LruChunkBox {
+        type Target = [LruNode];
+        #[inline]
+        fn deref(&self) -> &[LruNode] {
+            &self.0[..]
+        }
+    }
+
+    impl DerefMut for LruChunkBox {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut [LruNode] {
+            &mut self.0[..]
+        }
+    }
+
+    pub(super) struct LruBucketsBox(Box<[u32]>);
+
+    impl LruBucketsBox {
+        pub(super) fn try_new_result(
+            len: usize,
+            _mode: LruAllocMode,
+        ) -> Result<Self, LruAllocError> {
+            if len == 0 || !len.is_power_of_two() || len > MAX_LRU_BUCKETS {
+                return Err(LruAllocError::Unavailable);
+            }
+            let mut v = Vec::new();
+            v.try_reserve_exact(len)
+                .map_err(|_| LruAllocError::Unavailable)?;
+            v.resize(len, LRU_NONE);
+            Ok(Self(v.into_boxed_slice()))
+        }
+
+        pub(super) fn try_new_optional(len: usize) -> Result<Self, LruAllocError> {
+            Self::try_new_result(len, LruAllocMode::NonBlocking)
+        }
+    }
+
+    impl Deref for LruBucketsBox {
+        type Target = [u32];
+        #[inline]
+        fn deref(&self) -> &[u32] {
+            &self.0
+        }
+    }
+
+    impl DerefMut for LruBucketsBox {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut [u32] {
+            &mut self.0
+        }
+    }
+
+    pub(super) struct LruU64Buf(Vec<u64>);
+
+    impl LruU64Buf {
+        pub(super) fn try_from_sorted_dedup(remove_phys: &[u64]) -> Option<Self> {
+            if remove_phys.is_empty() {
+                return None;
+            }
+            let mut v = Vec::new();
+            v.try_reserve_exact(remove_phys.len()).ok()?;
+            for &p in remove_phys {
+                v.push(p & !0xfff);
+            }
+            v.sort_unstable();
+            v.dedup();
+            Some(Self(v))
+        }
+    }
+
+    impl Deref for LruU64Buf {
+        type Target = [u64];
+        #[inline]
+        fn deref(&self) -> &[u64] {
+            &self.0
+        }
+    }
+}
+
+use lru_phys_backing::{
+    drain_deferred_lru_frees, note_shard_capacity, recycle_unused_lru_buckets,
+    recycle_unused_lru_chunk, refill_lru_reserve_pool, shards_needing_growth_mask,
+    try_recycle_unused_lru_buckets_nonblocking, try_recycle_unused_lru_chunk_nonblocking,
+    LruBucketsBox, LruChunkBox, LruU64Buf,
+};
+
+#[cfg(not(feature = "host_harness"))]
+#[inline]
+pub(crate) fn lru_reserve_needs_prewarm() -> bool {
+    lru_phys_backing::lru_reserve_needs_prewarm()
+}
+
+#[cfg(not(feature = "host_harness"))]
+pub(crate) fn prewarm_lru_reserve_with(
+    free_pages: usize,
+    low_wm: usize,
+    min_reserve: usize,
+    buddy_op: impl FnMut(LruPrewarmOp) -> Option<x86_64::structures::paging::PhysFrame>,
+) {
+    lru_phys_backing::prewarm_lru_reserve_with(free_pages, low_wm, min_reserve, buddy_op);
+}
+
+fn try_alloc_lru_chunk_result(mode: LruAllocMode) -> Result<LruChunkBox, LruAllocError> {
+    if !heap_ready_for_lru_growth() {
+        return Err(LruAllocError::Unavailable);
+    }
+    LruChunkBox::try_new_result(mode)
+}
+
+fn try_alloc_lru_buckets_result(
+    len: usize,
+    mode: LruAllocMode,
+) -> Result<LruBucketsBox, LruAllocError> {
+    if !heap_ready_for_lru_growth() {
+        return Err(LruAllocError::Unavailable);
+    }
+    LruBucketsBox::try_new_result(len, mode)
+}
+
+fn try_alloc_lru_buckets_optional(len: usize) -> Result<LruBucketsBox, LruAllocError> {
+    if !heap_ready_for_lru_growth() {
+        return Err(LruAllocError::Unavailable);
+    }
+    LruBucketsBox::try_new_optional(len)
+}
+
+fn try_alloc_lru_buckets(len: usize) -> Option<LruBucketsBox> {
+    try_alloc_lru_buckets_optional(len).ok()
+}
+
+fn try_alloc_lru_chunk_blocking() -> Option<LruChunkBox> {
+    try_alloc_lru_chunk_result(LruAllocMode::Blocking).ok()
+}
+
+fn try_alloc_lru_buckets_blocking(len: usize) -> Option<LruBucketsBox> {
+    try_alloc_lru_buckets_result(len, LruAllocMode::Blocking).ok()
+}
+
+/// Chunked O(1) 2-list Active/Inactive LRU shard that starts from an optional
+/// zero-heap `.bss` static slice and grows dynamically in 4,096-node chunks
+/// outside its spinlock so cold anonymous pages are never forgotten when
+/// resident memory exceeds 64 MiB.
+struct DynamicLruShard {
+    initialized: bool,
+    free_head: u32,
+    free_nodes: usize,
+    inactive_head: u32,
+    inactive_tail: u32,
+    active_head: u32,
+    active_tail: u32,
+    active_nodes: usize,
+    inactive_nodes: usize,
+    active_anon: usize,
+    inactive_anon: usize,
+    resident_anon: usize,
+    active_file: usize,
+    inactive_file: usize,
+    num_dyn_chunks: usize,
+    dyn_chunks: [Option<LruChunkBox>; MAX_DYNAMIC_CHUNKS],
+    dyn_buckets: Option<LruBucketsBox>,
+    /// Previous dynamic bucket table being incrementally migrated into
+    /// `dyn_buckets` in O(1) bounded steps so `IF=0` latency stays bounded.
+    rehash_old_buckets: Option<LruBucketsBox>,
+    /// `true` while incrementally migrating shard 0's static `.bss` bucket
+    /// table into its first dynamically allocated `dyn_buckets` table.
+    rehash_from_static: bool,
+    /// Next old bucket index awaiting incremental migration into `dyn_buckets`.
+    rehash_cursor: usize,
+}
+
+impl DynamicLruShard {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            free_head: LRU_NONE,
+            free_nodes: 0,
+            inactive_head: LRU_NONE,
+            inactive_tail: LRU_NONE,
+            active_head: LRU_NONE,
+            active_tail: LRU_NONE,
+            active_nodes: 0,
+            inactive_nodes: 0,
+            active_anon: 0,
+            inactive_anon: 0,
+            resident_anon: 0,
+            active_file: 0,
+            inactive_file: 0,
+            num_dyn_chunks: 0,
+            dyn_chunks: [const { None }; MAX_DYNAMIC_CHUNKS],
+            dyn_buckets: None,
+            rehash_old_buckets: None,
+            rehash_from_static: false,
+            rehash_cursor: 0,
+        }
+    }
+
+    #[inline]
+    fn ensure_init(&mut self, static_nodes: &mut [LruNode], static_buckets: &mut [u32]) {
+        if self.initialized {
+            return;
+        }
+        self.inactive_head = LRU_NONE;
+        self.inactive_tail = LRU_NONE;
+        self.active_head = LRU_NONE;
+        self.active_tail = LRU_NONE;
+        for b in static_buckets.iter_mut() {
+            *b = LRU_NONE;
+        }
+        let len = static_nodes.len();
+        for (i, node) in static_nodes.iter_mut().enumerate() {
+            *node = LruNode::empty();
+            node.next = if i + 1 < len {
+                (i + 1) as u32
+            } else {
+                LRU_NONE
+            };
+        }
+        self.free_head = if len > 0 { 0 } else { LRU_NONE };
+        self.free_nodes = len;
+        self.initialized = true;
+    }
+
+    #[inline]
+    fn buckets_len(&self, static_buckets: &[u32]) -> usize {
+        match self.dyn_buckets.as_deref() {
+            Some(b) => b.len(),
+            None => static_buckets.len(),
+        }
+    }
+
+    #[inline]
+    fn active_buckets<'a>(&'a self, static_buckets: &'a [u32]) -> &'a [u32] {
+        match self.dyn_buckets.as_deref() {
+            Some(b) => b,
+            None => static_buckets,
+        }
+    }
+
+    #[inline]
+    fn active_buckets_mut<'a>(&'a mut self, static_buckets: &'a mut [u32]) -> &'a mut [u32] {
+        match self.dyn_buckets.as_deref_mut() {
+            Some(b) => b,
+            None => static_buckets,
+        }
+    }
+
+    #[inline]
+    fn node<'a>(&'a self, static_nodes: &'a [LruNode], idx: u32) -> &'a LruNode {
+        let i = idx as usize;
+        let static_len = static_nodes.len();
+        if i < static_len {
+            &static_nodes[i]
+        } else {
+            let dyn_i = i - static_len;
+            let chunk = dyn_i >> LRU_CHUNK_SHIFT;
+            let off = dyn_i & LRU_CHUNK_MASK;
+            &self.dyn_chunks[chunk].as_deref().unwrap()[off]
+        }
+    }
+
+    #[inline]
+    fn node_mut<'a>(&'a mut self, static_nodes: &'a mut [LruNode], idx: u32) -> &'a mut LruNode {
+        let i = idx as usize;
+        let static_len = static_nodes.len();
+        if i < static_len {
+            &mut static_nodes[i]
+        } else {
+            let dyn_i = i - static_len;
+            let chunk = dyn_i >> LRU_CHUNK_SHIFT;
+            let off = dyn_i & LRU_CHUNK_MASK;
+            &mut self.dyn_chunks[chunk].as_deref_mut().unwrap()[off]
+        }
+    }
+
+    #[inline]
+    fn apply_anon_delta(&mut self, delta: i32) {
+        if delta > 0 {
+            self.resident_anon = self.resident_anon.saturating_add(delta as usize);
+        } else if delta < 0 {
+            self.resident_anon = self
+                .resident_anon
+                .saturating_sub(delta.unsigned_abs() as usize);
+        }
+    }
+
+    #[inline]
+    fn tracked_nodes(&self) -> usize {
+        self.active_nodes.saturating_add(self.inactive_nodes)
+    }
+
+    #[inline]
+    fn can_grow_chunks(&self) -> bool {
+        self.num_dyn_chunks < MAX_DYNAMIC_CHUNKS
+    }
+
+    #[inline]
+    fn is_rehashing(&self) -> bool {
+        self.rehash_from_static || self.rehash_old_buckets.is_some()
+    }
+
+    #[inline]
+    fn desired_buckets_len(&self, static_buckets: &[u32]) -> usize {
+        if self.is_rehashing() {
+            return 0;
+        }
+        let cur = self.buckets_len(static_buckets);
+        if cur == 0 {
+            return LRU_CHUNK_LEN;
+        }
+        if self.tracked_nodes() > cur && cur < MAX_LRU_BUCKETS {
+            (cur * 2).min(MAX_LRU_BUCKETS)
+        } else {
+            0
+        }
+    }
+
+    fn attach_chunk(
+        &mut self,
+        static_len: usize,
+        mut chunk: LruChunkBox,
+        min_free_target: usize,
+    ) -> Option<LruChunkBox> {
+        if self.num_dyn_chunks >= MAX_DYNAMIC_CHUNKS {
+            return Some(chunk);
+        }
+        // If another CPU already grew plenty of headroom while we dropped the
+        // lock, hand the redundant chunk back to be dropped outside the lock.
+        if self.free_nodes >= min_free_target.max(LRU_CHUNK_LEN) {
+            return Some(chunk);
+        }
+        let chunk_idx = self.num_dyn_chunks;
+        let base = static_len + chunk_idx * LRU_CHUNK_LEN;
+        for (off, node) in chunk.iter_mut().enumerate() {
+            *node = LruNode::empty();
+            node.next = if off + 1 < LRU_CHUNK_LEN {
+                (base + off + 1) as u32
+            } else {
+                self.free_head
+            };
+        }
+        self.dyn_chunks[chunk_idx] = Some(chunk);
+        self.num_dyn_chunks += 1;
+        self.free_head = base as u32;
+        self.free_nodes = self.free_nodes.saturating_add(LRU_CHUNK_LEN);
+        None
+    }
+
+    /// Install a larger bucket table in O(1) without walking tracked nodes under
+    /// `IF=0`; existing entries are migrated incrementally by [`rehash_step`].
+    fn install_buckets(
+        &mut self,
+        static_buckets: &[u32],
+        new_buckets: LruBucketsBox,
+    ) -> Option<LruBucketsBox> {
+        if self.is_rehashing() || new_buckets.len() <= self.buckets_len(static_buckets) {
+            return Some(new_buckets);
+        }
+        let has_entries = self.tracked_nodes() > 0;
+        match self.dyn_buckets.replace(new_buckets) {
+            None => {
+                if has_entries && !static_buckets.is_empty() {
+                    self.rehash_from_static = true;
+                    self.rehash_cursor = 0;
+                }
+                None
+            }
+            Some(old) => {
+                if has_entries {
+                    self.rehash_old_buckets = Some(old);
+                    self.rehash_from_static = false;
+                    self.rehash_cursor = 0;
+                    None
+                } else {
+                    Some(old)
+                }
+            }
+        }
+    }
+
+    /// Migrate up to `max_buckets` old hash buckets / `max_nodes` tracked nodes
+    /// into `dyn_buckets` in O(1) bounded time. Returns the retired dynamic old
+    /// bucket table once migration completes so the caller drops it outside the
+    /// shard spinlock.
+    fn rehash_step(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        static_buckets: &mut [u32],
+        max_buckets: usize,
+        max_nodes: usize,
+    ) -> Option<LruBucketsBox> {
+        if !self.is_rehashing() {
+            return None;
+        }
+        let new_len = match self.dyn_buckets.as_deref() {
+            Some(b) if !b.is_empty() => b.len(),
+            _ => return None,
+        };
+        let old_len = if self.rehash_from_static {
+            static_buckets.len()
+        } else {
+            self.rehash_old_buckets.as_deref().map_or(0, |b| b.len())
+        };
+        let mut buckets_done = 0usize;
+        let mut nodes_done = 0usize;
+        while self.rehash_cursor < old_len && buckets_done < max_buckets && nodes_done < max_nodes {
+            let cursor = self.rehash_cursor;
+            let idx = if self.rehash_from_static {
+                static_buckets[cursor]
+            } else {
+                self.rehash_old_buckets.as_deref().unwrap()[cursor]
+            };
+            if idx == LRU_NONE {
+                self.rehash_cursor += 1;
+                buckets_done += 1;
+                continue;
+            }
+            let (phys, next) = {
+                let n = self.node(static_nodes, idx);
+                (n.phys_addr, n.hash_next)
+            };
+            if self.rehash_from_static {
+                static_buckets[cursor] = next;
+            } else {
+                self.rehash_old_buckets.as_deref_mut().unwrap()[cursor] = next;
+            }
+            let nb = LruCore::bucket_idx(phys, new_len);
+            let new_head = self.dyn_buckets.as_deref().unwrap()[nb];
+            self.node_mut(static_nodes, idx).hash_next = new_head;
+            self.dyn_buckets.as_deref_mut().unwrap()[nb] = idx;
+            nodes_done += 1;
+            if next == LRU_NONE {
+                self.rehash_cursor += 1;
+                buckets_done += 1;
+            }
+        }
+        if self.rehash_cursor >= old_len {
+            self.rehash_from_static = false;
+            self.rehash_cursor = 0;
+            return self.rehash_old_buckets.take();
+        }
+        None
+    }
+
+    #[inline]
+    fn inc_counter(&mut self, list: u8, kind: LruPageKind, weight: usize) {
+        match list {
+            LIST_ACTIVE => self.active_nodes += 1,
+            LIST_INACTIVE => self.inactive_nodes += 1,
+            _ => return,
+        }
+        match (list, kind) {
+            (LIST_ACTIVE, LruPageKind::Anon) => self.active_anon += weight,
+            (LIST_ACTIVE, LruPageKind::File) => self.active_file += weight,
+            (LIST_INACTIVE, LruPageKind::Anon) => self.inactive_anon += weight,
+            (LIST_INACTIVE, LruPageKind::File) => self.inactive_file += weight,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn dec_counter(&mut self, list: u8, kind: LruPageKind, weight: usize) {
+        match list {
+            LIST_ACTIVE => self.active_nodes -= 1,
+            LIST_INACTIVE => self.inactive_nodes -= 1,
+            _ => return,
+        }
+        match (list, kind) {
+            (LIST_ACTIVE, LruPageKind::Anon) => self.active_anon -= weight,
+            (LIST_ACTIVE, LruPageKind::File) => self.active_file -= weight,
+            (LIST_INACTIVE, LruPageKind::Anon) => self.inactive_anon -= weight,
+            (LIST_INACTIVE, LruPageKind::File) => self.inactive_file -= weight,
+            _ => {}
+        }
+    }
+
+    fn hash_find(
+        &self,
+        static_nodes: &[LruNode],
+        static_buckets: &[u32],
+        phys_addr: u64,
+    ) -> Option<u32> {
+        if !self.initialized {
+            return None;
+        }
+        let buckets = self.active_buckets(static_buckets);
+        if buckets.is_empty() {
+            return None;
+        }
+        let b = LruCore::bucket_idx(phys_addr, buckets.len());
+        let mut cur = buckets[b];
+        while cur != LRU_NONE {
+            let node = self.node(static_nodes, cur);
+            if node.phys_addr == phys_addr {
+                return Some(cur);
+            }
+            cur = node.hash_next;
+        }
+        if self.is_rehashing() {
+            let old_buckets: &[u32] = if self.rehash_from_static {
+                static_buckets
+            } else {
+                self.rehash_old_buckets.as_deref().unwrap_or(&[])
+            };
+            if !old_buckets.is_empty() {
+                let ob = LruCore::bucket_idx(phys_addr, old_buckets.len());
+                if ob >= self.rehash_cursor {
+                    let mut ocur = old_buckets[ob];
+                    while ocur != LRU_NONE {
+                        let node = self.node(static_nodes, ocur);
+                        if node.phys_addr == phys_addr {
+                            return Some(ocur);
+                        }
+                        ocur = node.hash_next;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn hash_insert(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        static_buckets: &mut [u32],
+        idx: u32,
+        phys_addr: u64,
+    ) {
+        let bucket_len = self.buckets_len(static_buckets);
+        let b = LruCore::bucket_idx(phys_addr, bucket_len);
+        let old_head = self.active_buckets(static_buckets)[b];
+        self.node_mut(static_nodes, idx).hash_next = old_head;
+        self.active_buckets_mut(static_buckets)[b] = idx;
+    }
+
+    fn hash_remove(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        static_buckets: &mut [u32],
+        idx: u32,
+        phys_addr: u64,
+    ) {
+        let bucket_len = self.buckets_len(static_buckets);
+        if bucket_len == 0 {
+            return;
+        }
+        let b = LruCore::bucket_idx(phys_addr, bucket_len);
+        let mut prev = LRU_NONE;
+        let mut cur = self.active_buckets(static_buckets)[b];
+        while cur != LRU_NONE {
+            let next = self.node(static_nodes, cur).hash_next;
+            if cur == idx {
+                if prev == LRU_NONE {
+                    self.active_buckets_mut(static_buckets)[b] = next;
+                } else {
+                    self.node_mut(static_nodes, prev).hash_next = next;
+                }
+                self.node_mut(static_nodes, cur).hash_next = LRU_NONE;
+                return;
+            }
+            prev = cur;
+            cur = next;
+        }
+        if self.is_rehashing() {
+            let old_len = if self.rehash_from_static {
+                static_buckets.len()
+            } else {
+                self.rehash_old_buckets.as_deref().map_or(0, |v| v.len())
+            };
+            if old_len == 0 {
+                return;
+            }
+            let ob = LruCore::bucket_idx(phys_addr, old_len);
+            if ob < self.rehash_cursor {
+                return;
+            }
+            let mut oprev = LRU_NONE;
+            let mut ocur = if self.rehash_from_static {
+                static_buckets[ob]
+            } else {
+                self.rehash_old_buckets.as_deref().unwrap()[ob]
+            };
+            while ocur != LRU_NONE {
+                let next = self.node(static_nodes, ocur).hash_next;
+                if ocur == idx {
+                    if oprev == LRU_NONE {
+                        if self.rehash_from_static {
+                            static_buckets[ob] = next;
+                        } else {
+                            self.rehash_old_buckets.as_deref_mut().unwrap()[ob] = next;
+                        }
+                    } else {
+                        self.node_mut(static_nodes, oprev).hash_next = next;
+                    }
+                    self.node_mut(static_nodes, ocur).hash_next = LRU_NONE;
+                    return;
+                }
+                oprev = ocur;
+                ocur = next;
+            }
+        }
+    }
+
+    fn list_unlink(&mut self, static_nodes: &mut [LruNode], idx: u32) {
+        let node = *self.node(static_nodes, idx);
+        let prev = node.prev;
+        let next = node.next;
+        if prev != LRU_NONE {
+            self.node_mut(static_nodes, prev).next = next;
+        } else {
+            match node.list {
+                LIST_INACTIVE => self.inactive_head = next,
+                LIST_ACTIVE => self.active_head = next,
+                _ => return,
+            }
+        }
+        if next != LRU_NONE {
+            self.node_mut(static_nodes, next).prev = prev;
+        } else {
+            match node.list {
+                LIST_INACTIVE => self.inactive_tail = prev,
+                LIST_ACTIVE => self.active_tail = prev,
+                _ => return,
+            }
+        }
+        let slot = self.node_mut(static_nodes, idx);
+        slot.prev = LRU_NONE;
+        slot.next = LRU_NONE;
+        slot.list = LIST_FREE;
+        self.dec_counter(node.list, node.kind, node.page_weight());
+    }
+
+    fn list_push_front(&mut self, static_nodes: &mut [LruNode], idx: u32, target_list: u8) {
+        let (kind, weight) = {
+            let n = self.node(static_nodes, idx);
+            (n.kind, n.page_weight())
+        };
+        let old_head = match target_list {
+            LIST_INACTIVE => self.inactive_head,
+            LIST_ACTIVE => self.active_head,
+            _ => return,
+        };
+        {
+            let slot = self.node_mut(static_nodes, idx);
+            slot.prev = LRU_NONE;
+            slot.next = old_head;
+            slot.list = target_list;
+        }
+        if old_head != LRU_NONE {
+            self.node_mut(static_nodes, old_head).prev = idx;
+        } else {
+            match target_list {
+                LIST_INACTIVE => self.inactive_tail = idx,
+                LIST_ACTIVE => self.active_tail = idx,
+                _ => return,
+            }
+        }
+        match target_list {
+            LIST_INACTIVE => self.inactive_head = idx,
+            LIST_ACTIVE => self.active_head = idx,
+            _ => return,
+        }
+        self.inc_counter(target_list, kind, weight);
+    }
+
+    /// Move `idx` (which was just pushed to the front of its `list`) behind any
+    /// contiguous prefix of nodes whose `phys_addr` was pushed to `list` after
+    /// `idx`'s original chronological position (`newer_phys`).
+    fn place_behind_newer_prefix(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        idx: u32,
+        newer_phys: &[u64],
+    ) {
+        if idx == LRU_NONE || newer_phys.is_empty() {
+            return;
+        }
+        let target_list = self.node(static_nodes, idx).list;
+        if target_list != LIST_ACTIVE && target_list != LIST_INACTIVE {
+            return;
+        }
+        let mut after = LRU_NONE;
+        let mut cur = self.node(static_nodes, idx).next;
+        while cur != LRU_NONE {
+            let cur_phys = self.node(static_nodes, cur).phys_addr;
+            if newer_phys.iter().any(|&p| p == cur_phys) {
+                after = cur;
+                cur = self.node(static_nodes, cur).next;
+            } else {
+                break;
+            }
+        }
+        if after == LRU_NONE {
+            return;
+        }
+        let next_of_idx = self.node(static_nodes, idx).next;
+        self.node_mut(static_nodes, next_of_idx).prev = LRU_NONE;
+        match target_list {
+            LIST_INACTIVE => self.inactive_head = next_of_idx,
+            LIST_ACTIVE => self.active_head = next_of_idx,
+            _ => return,
+        }
+        let after_next = self.node(static_nodes, after).next;
+        self.node_mut(static_nodes, after).next = idx;
+        {
+            let slot = self.node_mut(static_nodes, idx);
+            slot.prev = after;
+            slot.next = after_next;
+        }
+        if after_next != LRU_NONE {
+            self.node_mut(static_nodes, after_next).prev = idx;
+        } else {
+            match target_list {
+                LIST_INACTIVE => self.inactive_tail = idx,
+                LIST_ACTIVE => self.active_tail = idx,
+                _ => {}
+            }
+        }
+    }
+
+    fn free_slot(&mut self, static_nodes: &mut [LruNode], static_buckets: &mut [u32], idx: u32) {
+        let (phys, was_huge) = {
+            let n = self.node(static_nodes, idx);
+            (n.phys_addr, n.is_huge_2m)
+        };
+        if was_huge {
+            dec_live_huge_2m(phys);
+        }
+        self.list_unlink(static_nodes, idx);
+        self.hash_remove(static_nodes, static_buckets, idx, phys);
+        let prev_free = self.free_head;
+        let slot = self.node_mut(static_nodes, idx);
+        *slot = LruNode::empty();
+        slot.next = prev_free;
+        self.free_head = idx;
+        self.free_nodes = self.free_nodes.saturating_add(1);
+    }
+
+    /// Attempt to insert a fresh node. Returns `false` if storage needs growth
+    /// (free list empty or bucket table unallocated); callers grow outside the
+    /// shard lock and NEVER evict the cold `inactive_tail`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_insert_fresh_node(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        static_buckets: &mut [u32],
+        phys_aligned: u64,
+        kind: LruPageKind,
+        is_huge_2m: bool,
+        target_list: u8,
+        referenced: bool,
+    ) -> bool {
+        if self.free_head == LRU_NONE || self.buckets_len(static_buckets) == 0 {
+            return false;
+        }
+        let idx = self.free_head;
+        self.free_head = self.node(static_nodes, idx).next;
+        self.free_nodes = self.free_nodes.saturating_sub(1);
+        *self.node_mut(static_nodes, idx) = LruNode {
+            phys_addr: phys_aligned,
+            prev: LRU_NONE,
+            next: LRU_NONE,
+            hash_next: LRU_NONE,
+            kind,
+            list: LIST_FREE,
+            referenced,
+            is_huge_2m,
+        };
+        self.hash_insert(static_nodes, static_buckets, idx, phys_aligned);
+        self.list_push_front(static_nodes, idx, target_list);
+        if is_huge_2m {
+            inc_live_huge_2m(phys_aligned);
+        }
+        true
+    }
+
+    #[inline]
+    fn apply_access_steps(mut list: u8, mut referenced: bool, steps: u8) -> (u8, bool) {
+        for _ in 0..steps {
+            match list {
+                LIST_INACTIVE => {
+                    if referenced {
+                        referenced = false;
+                        list = LIST_ACTIVE;
+                    } else {
+                        referenced = true;
+                    }
+                }
+                LIST_ACTIVE => {
+                    referenced = true;
+                }
+                _ => break,
+            }
+        }
+        (list, referenced)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_insert_or_update(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        static_buckets: &mut [u32],
+        phys_aligned: u64,
+        kind: LruPageKind,
+        is_huge_2m: bool,
+        active_hint: bool,
+        pre_access: u8,
+        post_access: u8,
+        reset_existing: bool,
+    ) -> bool {
+        self.try_insert_or_update_pushed_list(
+            static_nodes,
+            static_buckets,
+            phys_aligned,
+            kind,
+            is_huge_2m,
+            active_hint,
+            pre_access,
+            post_access,
+            reset_existing,
+        )
+        .is_some()
+    }
+
+    /// Like `try_insert_or_update`, returning `None` if storage needs growth,
+    /// `Some(LIST_FREE)` if the existing node required no list-front move, or
+    /// `Some(LIST_ACTIVE | LIST_INACTIVE)` if the node was pushed to the front
+    /// of that list.
+    #[allow(clippy::too_many_arguments)]
+    fn try_insert_or_update_pushed_list(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        static_buckets: &mut [u32],
+        phys_aligned: u64,
+        kind: LruPageKind,
+        is_huge_2m: bool,
+        active_hint: bool,
+        pre_access: u8,
+        post_access: u8,
+        reset_existing: bool,
+    ) -> Option<u8> {
+        self.try_insert_or_update_pushed_list_with_seq(
+            static_nodes,
+            static_buckets,
+            phys_aligned,
+            kind,
+            is_huge_2m,
+            active_hint,
+            pre_access,
+            post_access,
+            reset_existing,
+            u64::MAX,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_insert_or_update_pushed_list_with_seq(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        static_buckets: &mut [u32],
+        phys_aligned: u64,
+        kind: LruPageKind,
+        is_huge_2m: bool,
+        active_hint: bool,
+        pre_access: u8,
+        post_access: u8,
+        reset_existing: bool,
+        reset_seq: u64,
+    ) -> Option<u8> {
+        self.ensure_init(static_nodes, static_buckets);
+        if let Some(existing) = self.hash_find(static_nodes, static_buckets, phys_aligned) {
+            let cur = *self.node(static_nodes, existing);
+            let (base_list, base_ref) = if reset_existing {
+                (LIST_INACTIVE, false)
+            } else {
+                (cur.list, cur.referenced)
+            };
+            let (mut want_list, mut want_ref) =
+                Self::apply_access_steps(base_list, base_ref, pre_access);
+            if active_hint && want_list != LIST_ACTIVE {
+                want_list = LIST_ACTIVE;
+                want_ref = false;
+            }
+            (want_list, want_ref) = Self::apply_access_steps(want_list, want_ref, post_access);
+            // A non-resetting re-track must never silently downgrade a live
+            // 2 MiB huge head to a 4 KiB candidate (only `demote_huge_head`
+            // or a `Remove -> Insert` recycle with `reset_existing = true` may).
+            let effective_huge_2m = is_huge_2m || (!reset_existing && cur.is_huge_2m);
+            let effective_kind = if !reset_existing && cur.is_huge_2m && !is_huge_2m {
+                cur.kind
+            } else {
+                kind
+            };
+            if !reset_existing
+                && pre_access == 0
+                && post_access == 0
+                && cur.kind == effective_kind
+                && cur.is_huge_2m == effective_huge_2m
+                && cur.list == want_list
+                && cur.referenced == want_ref
+            {
+                return Some(LIST_FREE);
+            }
+            self.list_unlink(static_nodes, existing);
+            if !cur.is_huge_2m && effective_huge_2m {
+                inc_live_huge_2m(phys_aligned);
+            } else if cur.is_huge_2m && !effective_huge_2m {
+                dec_live_huge_2m(phys_aligned);
+            }
+            {
+                let slot = self.node_mut(static_nodes, existing);
+                slot.kind = effective_kind;
+                slot.is_huge_2m = effective_huge_2m;
+                slot.referenced = want_ref;
+            }
+            self.list_push_front(static_nodes, existing, want_list);
+            if reset_existing {
+                notify_remove_watchers(phys_aligned, reset_seq, None);
+            }
+            return Some(want_list);
+        }
+        let (mut want_list, mut want_ref) =
+            Self::apply_access_steps(LIST_INACTIVE, false, pre_access);
+        if active_hint && want_list != LIST_ACTIVE {
+            want_list = LIST_ACTIVE;
+            want_ref = false;
+        }
+        (want_list, want_ref) = Self::apply_access_steps(want_list, want_ref, post_access);
+        if self.try_insert_fresh_node(
+            static_nodes,
+            static_buckets,
+            phys_aligned,
+            kind,
+            is_huge_2m,
+            want_list,
+            want_ref,
+        ) {
+            if reset_existing {
+                notify_remove_watchers(phys_aligned, reset_seq, None);
+            }
+            Some(want_list)
+        } else {
+            None
+        }
+    }
+
+    fn remove_page(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        static_buckets: &mut [u32],
+        phys_addr: u64,
+    ) -> bool {
+        self.remove_page_with_seq(static_nodes, static_buckets, phys_addr, u64::MAX, None)
+    }
+
+    fn remove_page_with_seq(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        static_buckets: &mut [u32],
+        phys_addr: u64,
+        op_seq: u64,
+        ignore_watch: Option<usize>,
+    ) -> bool {
+        let phys_aligned = phys_addr & !0xfff;
+        // Notify exact-PFN active trackers before AND strictly after `free_slot`
+        // so no concurrent `lru_track_page_with_hooks` can enter mid-removal
+        // and slip past without seeing the removal.
+        notify_remove_watchers(phys_aligned, op_seq, ignore_watch);
+        let removed = if let Some(idx) = self.hash_find(static_nodes, static_buckets, phys_aligned)
+        {
+            self.free_slot(static_nodes, static_buckets, idx);
+            true
+        } else {
+            false
+        };
+        notify_remove_watchers(phys_aligned, op_seq, ignore_watch);
+        removed
+    }
+
+    /// Mark a committed page as referenced without moving it to the MRU front.
+    /// Used when a shard has an older pending op blocked on chunk growth so
+    /// committed pages still receive second-chance protection during reclaim
+    /// scans without inverting MRU order relative to the older pending op.
+    fn mark_accessed_in_place(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        static_buckets: &[u32],
+        phys_addr: u64,
+    ) -> bool {
+        let phys_aligned = phys_addr & !0xfff;
+        let idx = match self.hash_find(static_nodes, static_buckets, phys_aligned) {
+            Some(i) => i,
+            None => {
+                let huge_head = phys_aligned & !0x1f_ffff;
+                if huge_head != phys_aligned {
+                    if let Some(hi) = self
+                        .hash_find(static_nodes, static_buckets, huge_head)
+                        .filter(|&hi| self.node(static_nodes, hi).is_huge_2m)
+                    {
+                        hi
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        };
+        let list = self.node(static_nodes, idx).list;
+        match list {
+            LIST_INACTIVE | LIST_ACTIVE => {
+                self.node_mut(static_nodes, idx).referenced = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn mark_accessed(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        static_buckets: &[u32],
+        phys_addr: u64,
+    ) -> bool {
+        let phys_aligned = phys_addr & !0xfff;
+        let idx = match self.hash_find(static_nodes, static_buckets, phys_aligned) {
+            Some(i) => i,
+            None => {
+                let huge_head = phys_aligned & !0x1f_ffff;
+                if huge_head != phys_aligned {
+                    if let Some(hi) = self
+                        .hash_find(static_nodes, static_buckets, huge_head)
+                        .filter(|&hi| self.node(static_nodes, hi).is_huge_2m)
+                    {
+                        hi
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        };
+        let (list, was_ref) = {
+            let n = self.node(static_nodes, idx);
+            (n.list, n.referenced)
+        };
+        self.list_unlink(static_nodes, idx);
+        match list {
+            LIST_INACTIVE => {
+                if was_ref {
+                    self.node_mut(static_nodes, idx).referenced = false;
+                    self.list_push_front(static_nodes, idx, LIST_ACTIVE);
+                } else {
+                    self.node_mut(static_nodes, idx).referenced = true;
+                    self.list_push_front(static_nodes, idx, LIST_INACTIVE);
+                }
+                true
+            }
+            LIST_ACTIVE => {
+                self.node_mut(static_nodes, idx).referenced = true;
+                self.list_push_front(static_nodes, idx, LIST_ACTIVE);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn demote_huge_head(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        static_buckets: &mut [u32],
+        base_phys: u64,
+        keep_page0_4k: bool,
+    ) -> (bool, bool) {
+        let base_aligned = base_phys & !0x1f_ffff;
+        if !keep_page0_4k {
+            notify_remove_watchers(base_aligned, u64::MAX, None);
+        }
+        let Some(idx) = self.hash_find(static_nodes, static_buckets, base_aligned) else {
+            if keep_page0_4k {
+                self.ensure_init(static_nodes, static_buckets);
+                let inserted = self.try_insert_fresh_node(
+                    static_nodes,
+                    static_buckets,
+                    base_aligned,
+                    LruPageKind::Anon,
+                    false,
+                    LIST_INACTIVE,
+                    false,
+                );
+                return (false, !inserted);
+            }
+            notify_remove_watchers(base_aligned, u64::MAX, None);
+            return (false, false);
+        };
+        let cur = *self.node(static_nodes, idx);
+        let was_active = cur.list == LIST_ACTIVE;
+        if keep_page0_4k {
+            if cur.is_huge_2m || cur.kind != LruPageKind::Anon {
+                let prev_list = cur.list;
+                let prev_ref = cur.referenced;
+                self.list_unlink(static_nodes, idx);
+                if cur.is_huge_2m {
+                    dec_live_huge_2m(base_aligned);
+                }
+                {
+                    let slot = self.node_mut(static_nodes, idx);
+                    slot.kind = LruPageKind::Anon;
+                    slot.is_huge_2m = false;
+                    slot.referenced = prev_ref;
+                }
+                self.list_push_front(static_nodes, idx, prev_list);
+            }
+        } else {
+            self.free_slot(static_nodes, static_buckets, idx);
+            notify_remove_watchers(base_aligned, u64::MAX, None);
+        }
+        (was_active, false)
+    }
+
+    fn shrink_active_list_counted(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        nr_to_scan: usize,
+    ) -> (usize, usize) {
+        if !self.initialized || nr_to_scan == 0 {
+            return (0, 0);
+        }
+        let mut scanned = 0usize;
+        let mut demoted = 0usize;
+        let scan = nr_to_scan.min(self.active_nodes);
+        for _ in 0..scan {
+            let idx = self.active_tail;
+            if idx == LRU_NONE {
+                break;
+            }
+            scanned += 1;
+            let node = *self.node(static_nodes, idx);
+            self.list_unlink(static_nodes, idx);
+            if frame_has_pending_or_inflight_pagevec_op(node.phys_addr) {
+                self.list_push_front(static_nodes, idx, LIST_ACTIVE);
+                continue;
+            }
+            if node.referenced {
+                self.node_mut(static_nodes, idx).referenced = false;
+                self.list_push_front(static_nodes, idx, LIST_ACTIVE);
+            } else {
+                self.list_push_front(static_nodes, idx, LIST_INACTIVE);
+                demoted += 1;
+            }
+        }
+        (scanned, demoted)
+    }
+
+    fn scan_inactive_anon_candidates(
+        &mut self,
+        static_nodes: &mut [LruNode],
+        scan_budget: usize,
+        out: &mut [u64],
+    ) -> (InactiveAnonScan, usize, usize, bool) {
+        if !self.initialized || scan_budget == 0 || out.is_empty() || self.inactive_nodes == 0 {
+            return (
+                InactiveAnonScan {
+                    candidates: 0,
+                    scanned: 0,
+                    promoted: 0,
+                    exhausted: self.inactive_nodes == 0,
+                },
+                0,
+                self.inactive_nodes,
+                false,
+            );
+        }
+
+        let initial_inactive = self.inactive_nodes;
+        let max_steps = scan_budget.min(initial_inactive);
+        let mut steps = 0usize;
+        let mut anon_scanned = 0usize;
+        let mut promoted = 0usize;
+        let mut collected = 0usize;
+        let mut skipped_pending = false;
+
+        while steps < max_steps && collected < out.len() {
+            let idx = self.inactive_tail;
+            if idx == LRU_NONE {
+                break;
+            }
+            steps += 1;
+            let node = *self.node(static_nodes, idx);
+            self.list_unlink(static_nodes, idx);
+            if node.kind != LruPageKind::Anon {
+                self.list_push_front(static_nodes, idx, LIST_INACTIVE);
+                continue;
+            }
+            if frame_has_pending_or_inflight_pagevec_op(node.phys_addr) {
+                // Skip this single frame while a concurrent pending or
+                // mid-flush pagevec update (e.g. recycled-frame reset,
+                // promotion, removal, or covering 2 MiB huge insert) is still
+                // in transit, without blocking unrelated cold pages on this
+                // shard.
+                self.list_push_front(static_nodes, idx, LIST_INACTIVE);
+                skipped_pending = true;
+                continue;
+            }
+            anon_scanned += 1;
+            if node.referenced {
+                self.node_mut(static_nodes, idx).referenced = false;
+                self.list_push_front(static_nodes, idx, LIST_ACTIVE);
+                promoted += 1;
+            } else if node.is_huge_2m {
+                self.list_push_front(static_nodes, idx, LIST_INACTIVE);
+            } else {
+                self.list_push_front(static_nodes, idx, LIST_INACTIVE);
+                out[collected] = node.phys_addr;
+                collected += 1;
+            }
+        }
+
+        (
+            InactiveAnonScan {
+                candidates: collected,
+                scanned: anon_scanned,
+                promoted,
+                exhausted: !skipped_pending && steps >= initial_inactive,
+            },
+            steps,
+            initial_inactive,
+            skipped_pending,
+        )
+    }
+}
+
+struct Shard0Lru {
+    shard: DynamicLruShard,
+    static_nodes: [LruNode; GLOBAL_LRU_STATIC_CAPACITY],
+    static_buckets: [u32; GLOBAL_LRU_STATIC_BUCKETS],
+}
+
+impl Shard0Lru {
+    const fn new() -> Self {
+        Self {
+            shard: DynamicLruShard::new(),
+            static_nodes: [LruNode::zeroed(); GLOBAL_LRU_STATIC_CAPACITY],
+            static_buckets: [0; GLOBAL_LRU_STATIC_BUCKETS],
+        }
+    }
+}
+
+static GLOBAL_LRU_SHARD0: CacheAligned<Mutex<Shard0Lru>> =
+    CacheAligned(Mutex::new(Shard0Lru::new()));
+static GLOBAL_LRU_EXTRA_SHARDS: [CacheAligned<Mutex<DynamicLruShard>>; MAX_LRU_SHARDS - 1] =
+    [const { CacheAligned(Mutex::new(DynamicLruShard::new())) }; MAX_LRU_SHARDS - 1];
+
+/// Independent round-robin cursors across active NUMA shards so alternating
+/// `lru_age_active_counted` and `lru_scan_inactive_anon_candidates` calls never
+/// starve any NUMA node.
+static AGE_SHARD_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+const SCAN_Q_UNIT: i64 = 1i64 << 32;
+/// Upper safety cap in nodes (`2^28` pages = 1 TiB per shard) so
+/// `±cap * SCAN_Q_UNIT` fits comfortably within signed `i64` (`<= 2^60`) while
+/// preserving full Q32 (`2^32`) fractional precision and exact zero-sum credit
+/// settlement without `.max(1)` bias.
+const SCAN_REM_CAP_NODES: usize = 1usize << 28;
+const SCAN_REM_CAP: i64 = (SCAN_REM_CAP_NODES as i64) * SCAN_Q_UNIT;
+
+/// 64-bit monotone empty-transition generation bumped wait-freely under the
+/// shard lock in `note_shard_residency` whenever `inactive_nodes` transitions
+/// from non-zero to zero (never wraps in practice).
+static SHARD_EMPTY_GEN: [AtomicU64; MAX_LRU_SHARDS] = [const { AtomicU64::new(0) }; MAX_LRU_SHARDS];
+
+/// Lock-free entry mirrors of per-shard Q32 credits, 64-bit retry stamps
+/// (even = idle, odd = one-shot retry pending), and their synchronized
+/// generation (`SHARD_SCAN_GEN_MIRROR[s] == gen` implies `SHARD_SCAN_REM_Q32[s]`
+/// and `SHARD_RETRY_MIRROR[s]` belong to `gen`; otherwise the shard emptied
+/// since last sync and its effective state is `(rem = 0, retry = false)`).
+/// Entry reads ZERO locks; exit commits under the strict leaf lock
+/// `SCAN_SCHED_LOCK` (no shard/pagevec lock ever held) for exact atomic
+/// zero-sum settlement and ABA-free 64-bit retry transitions.
+static SHARD_SCAN_REM_Q32: [core::sync::atomic::AtomicI64; MAX_LRU_SHARDS] =
+    [const { core::sync::atomic::AtomicI64::new(0) }; MAX_LRU_SHARDS];
+static SHARD_RETRY_MIRROR: [AtomicU64; MAX_LRU_SHARDS] =
+    [const { AtomicU64::new(0) }; MAX_LRU_SHARDS];
+static SHARD_UNSERVED_MIRROR: [AtomicU64; MAX_LRU_SHARDS] =
+    [const { AtomicU64::new(0) }; MAX_LRU_SHARDS];
+static SHARD_SCAN_GEN_MIRROR: [AtomicU64; MAX_LRU_SHARDS] =
+    [const { AtomicU64::new(0) }; MAX_LRU_SHARDS];
+
+struct ScanSchedState {
+    gen: [u64; MAX_LRU_SHARDS],
+    rem_q32: [i64; MAX_LRU_SHARDS],
+    /// Full 64-bit strictly monotone per-shard contention retry stamp
+    /// (even = idle, odd = one-shot retry pending; zero ABA wrap).
+    retry_stamp: [u64; MAX_LRU_SHARDS],
+    /// Packed `(unserved_calls_hi32, unserved_steps_lo32)` since this shard
+    /// was last scanned or emptied; guarantees starvation-freedom once an
+    /// available shard has waited `>= 2 * online_count` calls AND
+    /// `>= (2 + advance_debt_units) * ceil(total_weight / w)` peer steps even
+    /// under alternating peer contention and between-call empty/refill.
+    unserved_steps: [u64; MAX_LRU_SHARDS],
+}
+
+impl ScanSchedState {
+    const fn new() -> Self {
+        Self {
+            gen: [0; MAX_LRU_SHARDS],
+            rem_q32: [0; MAX_LRU_SHARDS],
+            retry_stamp: [0; MAX_LRU_SHARDS],
+            unserved_steps: [0; MAX_LRU_SHARDS],
+        }
+    }
+}
+
+/// Strict leaf mutex used ONLY at exit settlement of
+/// `lru_scan_inactive_anon_candidates` (after all shard and pagevec locks are
+/// dropped; ~20 instructions, zero nested locks, zero allocations). Entry
+/// snapshots are 100% lock-free via `SHARD_SCAN_GEN_MIRROR`,
+/// `SHARD_SCAN_REM_Q32`, `SHARD_RETRY_MIRROR`, and `SHARD_UNSERVED_MIRROR`.
+static SCAN_SCHED_LOCK: CacheAligned<Mutex<ScanSchedState>> =
+    CacheAligned(Mutex::new(ScanSchedState::new()));
+
+static SCAN_RR_TIE: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+#[inline]
+fn reset_scan_sched_for_test() {
+    let mut sched = SCAN_SCHED_LOCK.0.lock();
+    *sched = ScanSchedState::new();
+    for s in 0..MAX_LRU_SHARDS {
+        SHARD_EMPTY_GEN[s].store(0, Ordering::Relaxed);
+        SHARD_SCAN_REM_Q32[s].store(0, Ordering::Relaxed);
+        SHARD_RETRY_MIRROR[s].store(0, Ordering::Relaxed);
+        SHARD_UNSERVED_MIRROR[s].store(0, Ordering::Relaxed);
+        SHARD_SCAN_GEN_MIRROR[s].store(0, Ordering::Relaxed);
+    }
+    SCAN_RR_TIE.store(0, Ordering::Relaxed);
+}
+/// Telemetry counter of global/shard LRU list lock acquisitions.
+static LRU_LIST_LOCK_ACQUISITIONS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(test, feature = "host_harness"))]
+std::thread_local! {
+    static TLS_LRU_LIST_LOCK_ACQUISITIONS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
 
 #[inline]
-fn with_global_lru<R>(f: impl FnOnce(&mut StaticGlobalLru) -> R) -> R {
-    #[cfg(feature = "host_harness")]
+fn record_lru_list_lock_acquisition() {
+    // lint-fetch-add: allow (u64 diagnostic lock-acquisition counter)
+    LRU_LIST_LOCK_ACQUISITIONS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(all(test, feature = "host_harness"))]
     {
-        let mut guard = GLOBAL_LRU.lock();
-        f(&mut guard)
-    }
-    #[cfg(not(feature = "host_harness"))]
-    {
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            let mut guard = GLOBAL_LRU.lock();
-            f(&mut guard)
-        })
+        TLS_LRU_LIST_LOCK_ACQUISITIONS.with(|c| c.set(c.get().wrapping_add(1)));
     }
 }
 
 #[inline]
-fn try_with_global_lru<R>(f: impl FnOnce(&mut StaticGlobalLru) -> R) -> Option<R> {
+fn with_lru_shard<R>(
+    shard_id: usize,
+    f: impl FnOnce(&mut DynamicLruShard, &mut [LruNode], &mut [u32]) -> R,
+) -> R {
+    let run = || {
+        record_lru_list_lock_acquisition();
+        if shard_id == 0 || shard_id >= MAX_LRU_SHARDS {
+            let mut g = GLOBAL_LRU_SHARD0.0.lock();
+            let g = &mut *g;
+            let out = f(&mut g.shard, &mut g.static_nodes, &mut g.static_buckets);
+            if g.shard.initialized {
+                let buckets_len = g.shard.buckets_len(&g.static_buckets);
+                note_shard_capacity(0, g.shard.free_nodes, buckets_len);
+                note_shard_residency(0, g.shard.tracked_nodes() > 0, g.shard.inactive_nodes);
+            }
+            out
+        } else {
+            let mut g = GLOBAL_LRU_EXTRA_SHARDS[shard_id - 1].0.lock();
+            let out = f(&mut g, &mut [], &mut []);
+            if g.initialized {
+                let buckets_len = g.buckets_len(&[]);
+                note_shard_capacity(shard_id, g.free_nodes, buckets_len);
+                note_shard_residency(shard_id, g.tracked_nodes() > 0, g.inactive_nodes);
+            }
+            out
+        }
+    };
     #[cfg(feature = "host_harness")]
     {
-        let mut guard = GLOBAL_LRU.try_lock()?;
-        Some(f(&mut guard))
+        run()
     }
     #[cfg(not(feature = "host_harness"))]
     {
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            let mut guard = GLOBAL_LRU.try_lock()?;
-            Some(f(&mut guard))
-        })
+        x86_64::instructions::interrupts::without_interrupts(run)
     }
 }
 
-/// Track a newly cached/faulted physical frame in the global 2-list LRU
-/// (nonblocking leaf lock; skips cleanly on transient contention).
-pub fn lru_track_page(phys_addr: u64, kind: LruPageKind) {
-    let _ = try_with_global_lru(|g| {
-        g.core
-            .add_new_page(&mut g.nodes, &mut g.buckets, phys_addr, kind);
+#[inline]
+fn try_with_lru_shard<R>(
+    shard_id: usize,
+    f: impl FnOnce(&mut DynamicLruShard, &mut [LruNode], &mut [u32]) -> R,
+) -> Option<R> {
+    let run = || {
+        if shard_id == 0 || shard_id >= MAX_LRU_SHARDS {
+            let mut g = GLOBAL_LRU_SHARD0.0.try_lock()?;
+            record_lru_list_lock_acquisition();
+            let g = &mut *g;
+            let out = f(&mut g.shard, &mut g.static_nodes, &mut g.static_buckets);
+            if g.shard.initialized {
+                let buckets_len = g.shard.buckets_len(&g.static_buckets);
+                note_shard_capacity(0, g.shard.free_nodes, buckets_len);
+                note_shard_residency(0, g.shard.tracked_nodes() > 0, g.shard.inactive_nodes);
+            }
+            Some(out)
+        } else {
+            let mut g = GLOBAL_LRU_EXTRA_SHARDS[shard_id - 1].0.try_lock()?;
+            record_lru_list_lock_acquisition();
+            let out = f(&mut g, &mut [], &mut []);
+            if g.initialized {
+                let buckets_len = g.buckets_len(&[]);
+                note_shard_capacity(shard_id, g.free_nodes, buckets_len);
+                note_shard_residency(shard_id, g.tracked_nodes() > 0, g.inactive_nodes);
+            }
+            Some(out)
+        }
+    };
+    #[cfg(feature = "host_harness")]
+    {
+        run()
+    }
+    #[cfg(not(feature = "host_harness"))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(run)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PagevecOp {
+    Insert {
+        phys_aligned: u64,
+        kind: LruPageKind,
+        is_huge_2m: bool,
+        active_hint: bool,
+        /// Accesses observed while pending BEFORE `active_hint` was asserted
+        /// (saturating at 3). Applied against the committed node state before
+        /// any `active_hint` promotion so Inactive->Active promotions clear
+        /// `referenced` identically to sequential execution while preserving
+        /// accesses on already-Active nodes.
+        pre_access: u8,
+        /// Accesses observed while pending AFTER `active_hint` was asserted
+        /// (saturating at 1).
+        post_access: u8,
+        /// When `true`, reset an existing shard node's list & reference bit
+        /// (fresh page or frame recycled after a coalesced local `Remove`).
+        /// When `false`, preserve existing `Active` placement & reference bit.
+        reset_existing: bool,
+        /// Net resident anonymous base-page delta committed atomically under
+        /// the shard lock when this pagevec entry flushes (or spills on OOM).
+        anon_delta: i32,
+    },
+    Remove {
+        phys_aligned: u64,
+        /// Net resident anonymous base-page delta committed atomically under
+        /// the shard lock when this pagevec entry flushes.
+        anon_delta: i32,
+    },
+}
+
+impl PagevecOp {
+    const fn empty() -> Self {
+        Self::Remove {
+            phys_aligned: 0,
+            anon_delta: 0,
+        }
+    }
+
+    #[inline]
+    fn phys_aligned(&self) -> u64 {
+        match *self {
+            Self::Insert { phys_aligned, .. } | Self::Remove { phys_aligned, .. } => phys_aligned,
+        }
+    }
+
+    #[inline]
+    fn anon_delta(&self) -> i32 {
+        match *self {
+            Self::Insert { anon_delta, .. } | Self::Remove { anon_delta, .. } => anon_delta,
+        }
+    }
+
+    #[inline]
+    fn is_huge_2m(&self) -> bool {
+        matches!(
+            *self,
+            Self::Insert {
+                is_huge_2m: true,
+                ..
+            }
+        )
+    }
+
+    #[inline]
+    fn is_remove(&self) -> bool {
+        matches!(*self, Self::Remove { .. })
+    }
+
+    #[inline]
+    fn is_reset_existing(&self) -> bool {
+        matches!(
+            *self,
+            Self::Insert {
+                reset_existing: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Global monotonic sequence counter stamped onto every queued or promoted
+/// pagevec entry so multi-CPU drains commit operations in exact global MRU
+/// order rather than fixed CPU-index order.
+static PAGEVEC_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_pagevec_seq() -> u64 {
+    // lint-fetch-add: allow (monotonic u64 sequence counter, never wraps in practice)
+    PAGEVEC_SEQ.fetch_add(1, Ordering::AcqRel)
+}
+
+struct LruPagevec {
+    len: usize,
+    entries: [PagevecOp; LRU_PAGEVEC_CAP],
+    seqs: [u64; LRU_PAGEVEC_CAP],
+    /// Monotonic sequence stamped when a `Remove -> Insert` (`reset_existing`)
+    /// recycle was originally coalesced (`0` if not a reset). Preserved
+    /// unchanged across subsequent MRU touch/promotion moves so concurrent
+    /// accesses cannot make an older recycle look like a newer removal.
+    reset_seqs: [u64; LRU_PAGEVEC_CAP],
+    /// Monotonic sequence stamped when this entry's `LruPageKind` was set or
+    /// changed. Preserved unchanged across pure MRU touch/promotion moves
+    /// (`lru_mark_accessed`) so an older remote `File` insert touched while
+    /// contended never looks like a newer competing `File` insert to a
+    /// `File -> Anon` transition.
+    kind_seqs: [u64; LRU_PAGEVEC_CAP],
+}
+
+impl LruPagevec {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            entries: [PagevecOp::empty(); LRU_PAGEVEC_CAP],
+            seqs: [0; LRU_PAGEVEC_CAP],
+            reset_seqs: [0; LRU_PAGEVEC_CAP],
+            kind_seqs: [0; LRU_PAGEVEC_CAP],
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn push(&mut self, op: PagevecOp) {
+        self.push_on_cpu(current_lru_cpu_id(), op, None);
+    }
+
+    #[inline]
+    fn push_on_cpu(&mut self, slot_cpu: usize, op: PagevecOp, ignore_watch: Option<usize>) {
+        let idx = self.len;
+        let seq = if op.is_remove() || op.is_reset_existing() {
+            // Publish exact in-flight PFN on this slot's dedicated per-CPU
+            // word (protected by `PER_CPU_PAGEVECS[slot_cpu].pv`, so zero
+            // overflow or contention is possible) across `next_pagevec_seq()`,
+            // then notify active exact-PFN trackers strictly AFTER `PAGEVEC_SEQ`
+            // advances and BEFORE clearing the in-flight bit.
+            let phys_aligned = op.phys_aligned();
+            let marker = (phys_aligned >> 12) | REMOVE_INFLIGHT_ACTIVE_BIT;
+            let cpu_bit = 1u64 << slot_cpu;
+            PUSH_INFLIGHT_PFNS[slot_cpu].store(marker, Ordering::Release);
+            PUSH_INFLIGHT_ACTIVE_MASK.fetch_or(cpu_bit, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let s = next_pagevec_seq();
+            notify_remove_watchers(phys_aligned, s, ignore_watch);
+            PUSH_INFLIGHT_ACTIVE_MASK.fetch_and(!cpu_bit, Ordering::Release);
+            PUSH_INFLIGHT_PFNS[slot_cpu].store(0, Ordering::Release);
+            s
+        } else {
+            next_pagevec_seq()
+        };
+        self.entries[idx] = op;
+        self.seqs[idx] = seq;
+        self.reset_seqs[idx] = if op.is_reset_existing() { seq } else { 0 };
+        self.kind_seqs[idx] = seq;
+        self.len = idx + 1;
+    }
+
+    #[inline]
+    fn push_with_meta(&mut self, op: PagevecOp, reset_seq: u64, kind_seq: Option<u64>) {
+        let idx = self.len;
+        let seq = next_pagevec_seq();
+        self.entries[idx] = op;
+        self.seqs[idx] = seq;
+        self.reset_seqs[idx] = if op.is_reset_existing() { reset_seq } else { 0 };
+        self.kind_seqs[idx] = kind_seq.unwrap_or(seq);
+        self.len = idx + 1;
+    }
+
+    #[inline]
+    fn head_seq(&self) -> u64 {
+        if self.len > 0 {
+            self.seqs[0]
+        } else {
+            u64::MAX
+        }
+    }
+
+    fn find_idx(&self, phys_aligned: u64) -> Option<usize> {
+        for i in 0..self.len {
+            if self.entries[i].phys_aligned() == phys_aligned {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn find_idx_or_huge_head(&self, phys_aligned: u64) -> Option<usize> {
+        let exact = self.find_idx(phys_aligned);
+        if let Some(i) = exact {
+            if !self.entries[i].is_remove() {
+                return Some(i);
+            }
+        }
+        let huge_head = phys_aligned & !0x1f_ffff;
+        if huge_head != phys_aligned {
+            if let Some(hi) = self.find_idx(huge_head) {
+                let entry = self.entries[hi];
+                if entry.is_huge_2m() {
+                    return Some(hi);
+                }
+                if exact.is_none()
+                    && (entry.is_remove() || entry.is_reset_existing())
+                    && has_huge_2m_for_head(huge_head)
+                {
+                    return Some(hi);
+                }
+            }
+        }
+        exact
+    }
+
+    fn remove_at(&mut self, idx: usize) {
+        if idx >= self.len {
+            return;
+        }
+        for i in idx + 1..self.len {
+            self.entries[i - 1] = self.entries[i];
+            self.seqs[i - 1] = self.seqs[i];
+            self.reset_seqs[i - 1] = self.reset_seqs[i];
+            self.kind_seqs[i - 1] = self.kind_seqs[i];
+        }
+        self.len -= 1;
+        self.entries[self.len] = PagevecOp::empty();
+        self.seqs[self.len] = 0;
+        self.reset_seqs[self.len] = 0;
+        self.kind_seqs[self.len] = 0;
+    }
+
+    /// Restore an entry that `coalesce_at(orig_idx, ...)` moved to the tail
+    /// back to its exact pre-coalesce index, value, and monotonic
+    /// `seq`/`reset_seq`/`kind_seq`, keeping every other buffered entry and
+    /// sequence number intact.
+    fn restore_moved_at(
+        &mut self,
+        orig_idx: usize,
+        orig_op: PagevecOp,
+        orig_seq: u64,
+        orig_reset_seq: u64,
+        orig_kind_seq: u64,
+    ) {
+        if self.len == 0 || orig_idx >= self.len {
+            return;
+        }
+        let tail = self.len - 1;
+        for i in (orig_idx..tail).rev() {
+            self.entries[i + 1] = self.entries[i];
+            self.seqs[i + 1] = self.seqs[i];
+            self.reset_seqs[i + 1] = self.reset_seqs[i];
+            self.kind_seqs[i + 1] = self.kind_seqs[i];
+        }
+        self.entries[orig_idx] = orig_op;
+        self.seqs[orig_idx] = orig_seq;
+        self.reset_seqs[orig_idx] = orig_reset_seq;
+        self.kind_seqs[orig_idx] = orig_kind_seq;
+    }
+
+    /// Update a pending 4 KiB `Insert`'s `LruPageKind` in place and refresh
+    /// its MRU tail position, sequence number, and `kind_seq` when shard
+    /// growth is blocked.
+    fn update_kind_and_touch_at(&mut self, idx: usize, new_kind: LruPageKind) -> bool {
+        if idx >= self.len {
+            return false;
+        }
+        if let PagevecOp::Insert {
+            kind: ref mut old_kind,
+            is_huge_2m: false,
+            ..
+        } = self.entries[idx]
+        {
+            if *old_kind == new_kind {
+                return false;
+            }
+            *old_kind = new_kind;
+            let updated = self.entries[idx];
+            let old_reset_seq = self.reset_seqs[idx];
+            self.remove_at(idx);
+            self.push_with_meta(updated, old_reset_seq, None);
+            return true;
+        }
+        false
+    }
+
+    fn coalesce_at_on_cpu(
+        &mut self,
+        slot_cpu: usize,
+        idx: usize,
+        new_op: PagevecOp,
+        ignore_watch: Option<usize>,
+    ) {
+        let combined_delta = self.entries[idx]
+            .anon_delta()
+            .saturating_add(new_op.anon_delta());
+        match (self.entries[idx], new_op) {
+            (
+                PagevecOp::Remove { .. },
+                PagevecOp::Insert {
+                    phys_aligned,
+                    kind,
+                    is_huge_2m,
+                    active_hint,
+                    pre_access,
+                    post_access,
+                    ..
+                },
+            ) => {
+                // Coalescing Remove -> Insert must reset any stale Active/referenced
+                // state still committed in the shard AND move the recycled frame
+                // to the tail of the pagevec so it flushes AFTER older queued
+                // pages (MRU order, not oldest eviction candidate).
+                let merged = PagevecOp::Insert {
+                    phys_aligned,
+                    kind,
+                    is_huge_2m,
+                    active_hint,
+                    pre_access,
+                    post_access,
+                    reset_existing: true,
+                    anon_delta: combined_delta,
+                };
+                self.remove_at(idx);
+                self.push_on_cpu(slot_cpu, merged, ignore_watch);
+            }
+            (
+                PagevecOp::Insert {
+                    kind: old_kind,
+                    is_huge_2m: old_huge,
+                    active_hint: old_active,
+                    pre_access: old_pre,
+                    post_access: old_post,
+                    reset_existing: old_reset,
+                    ..
+                },
+                PagevecOp::Insert {
+                    phys_aligned,
+                    kind: new_kind,
+                    is_huge_2m: new_huge,
+                    active_hint: new_active,
+                    pre_access: new_pre,
+                    post_access: new_post,
+                    reset_existing: false,
+                    ..
+                },
+            ) => {
+                let is_huge_2m = old_huge || new_huge;
+                let kind = if old_huge && !new_huge {
+                    old_kind
+                } else {
+                    new_kind
+                };
+                let active_hint = old_active || new_active;
+                let (pre_access, post_access) = if old_active {
+                    (
+                        old_pre,
+                        old_post
+                            .saturating_add(new_pre)
+                            .saturating_add(new_post)
+                            .min(1),
+                    )
+                } else if new_active {
+                    (old_pre.saturating_add(new_pre).min(3), new_post.min(1))
+                } else {
+                    (
+                        old_pre.saturating_add(new_pre).min(3),
+                        old_post.saturating_add(new_post).min(1),
+                    )
+                };
+                let merged = PagevecOp::Insert {
+                    phys_aligned,
+                    kind,
+                    is_huge_2m,
+                    active_hint,
+                    pre_access,
+                    post_access,
+                    reset_existing: old_reset,
+                    anon_delta: combined_delta,
+                };
+                let was_already_active = old_active || old_pre >= 2;
+                let promoted_or_upgraded = (new_active && !was_already_active)
+                    || (new_huge && !old_huge)
+                    || new_pre > 0
+                    || new_post > 0
+                    || kind != old_kind;
+                if promoted_or_upgraded {
+                    let old_reset_seq = self.reset_seqs[idx];
+                    let keep_kind_seq = if kind == old_kind {
+                        Some(self.kind_seqs[idx])
+                    } else {
+                        None
+                    };
+                    self.remove_at(idx);
+                    self.push_with_meta(merged, old_reset_seq, keep_kind_seq);
+                } else {
+                    self.entries[idx] = merged;
+                }
+            }
+            (
+                _,
+                PagevecOp::Insert {
+                    phys_aligned,
+                    kind,
+                    is_huge_2m,
+                    active_hint,
+                    pre_access,
+                    post_access,
+                    reset_existing: true,
+                    ..
+                },
+            ) => {
+                let replacement = PagevecOp::Insert {
+                    phys_aligned,
+                    kind,
+                    is_huge_2m,
+                    active_hint,
+                    pre_access,
+                    post_access,
+                    reset_existing: true,
+                    anon_delta: combined_delta,
+                };
+                self.remove_at(idx);
+                self.push_on_cpu(slot_cpu, replacement, ignore_watch);
+            }
+            (_, PagevecOp::Remove { phys_aligned, .. }) => {
+                // Move the coalesced Remove to the tail with a fresh monotonic
+                // `seq` so it flushes AFTER older queued entries on all CPUs
+                // and allows concurrent `lru_track_page` callers to distinguish
+                // a newer removal (`seq >= start_seq`) from an older one.
+                self.remove_at(idx);
+                self.push_on_cpu(
+                    slot_cpu,
+                    PagevecOp::Remove {
+                        phys_aligned,
+                        anon_delta: combined_delta,
+                    },
+                    ignore_watch,
+                );
+            }
+        }
+    }
+}
+
+#[repr(align(64))]
+struct PerCpuPagevecSlot {
+    /// Serializes draining this CPU's pagevec so detached batches always commit
+    /// to the target shard(s) before conflicting cross-CPU operations proceed.
+    /// Lock order: `flush_lock` -> `inflight_buf` -> `pv` (released before shard lock) -> shard lock.
+    flush_lock: Mutex<()>,
+    /// Detached staging buffer owned exclusively by the holder of `flush_lock`.
+    /// Lets `drain_pagevecs_merged_up_to` detach all `<= limit_seq` entries in
+    /// one atomic `pv` critical section without stack blowup or re-locking `pv`.
+    inflight_buf: Mutex<LruPagevec>,
+    pv: Mutex<LruPagevec>,
+    /// Combined pending Bloom (`add_bloom | remove_bloom`) updated in a single
+    /// atomic word so `Insert <-> Remove` coalescing never produces a transient
+    /// zero for concurrent readers.
+    any_bloom: AtomicU64,
+    add_bloom: AtomicU64,
+    remove_bloom: AtomicU64,
+    inflight_add_bloom: AtomicU64,
+    inflight_remove_bloom: AtomicU64,
+    pending_shards: AtomicU32,
+    inflight_shards: AtomicU32,
+    /// Sequence number of `pv.entries[0]` (`u64::MAX` when empty), published
+    /// under `pv` lock so multi-CPU drains process entries in global MRU order.
+    head_seq: AtomicU64,
+    /// Non-zero `(phys_aligned | kind_bits | 1)` published while this CPU holds
+    /// `pv` inside `lru_track_page`'s Dekker check for a fresh insert, cleared
+    /// strictly after dropping `pv` so concurrent same-frame `lru_track_page`
+    /// callers break symmetry deterministically (lower `cpu_id` wins).
+    track_dekker_key: AtomicU64,
+}
+
+impl PerCpuPagevecSlot {
+    const fn new() -> Self {
+        Self {
+            flush_lock: Mutex::new(()),
+            inflight_buf: Mutex::new(LruPagevec::new()),
+            pv: Mutex::new(LruPagevec::new()),
+            any_bloom: AtomicU64::new(0),
+            add_bloom: AtomicU64::new(0),
+            remove_bloom: AtomicU64::new(0),
+            inflight_add_bloom: AtomicU64::new(0),
+            inflight_remove_bloom: AtomicU64::new(0),
+            pending_shards: AtomicU32::new(0),
+            inflight_shards: AtomicU32::new(0),
+            head_seq: AtomicU64::new(u64::MAX),
+            track_dekker_key: AtomicU64::new(0),
+        }
+    }
+}
+
+static PER_CPU_PAGEVECS: [PerCpuPagevecSlot; cpu_local::MAX_CPUS] =
+    [const { PerCpuPagevecSlot::new() }; cpu_local::MAX_CPUS];
+static PENDING_ANY_CPUS: AtomicU64 = AtomicU64::new(0);
+static PENDING_ADD_CPUS: AtomicU64 = AtomicU64::new(0);
+static PENDING_REMOVE_CPUS: AtomicU64 = AtomicU64::new(0);
+static INFLIGHT_ADD_CPUS: AtomicU64 = AtomicU64::new(0);
+static INFLIGHT_REMOVE_CPUS: AtomicU64 = AtomicU64::new(0);
+/// Per-2 MiB-bucket exact counts of live 2 MiB huge-page nodes committed across
+/// all NUMA shards, paired with per-CPU pending/in-flight huge-page bitmasks so
+/// 4 KiB subpage `Remove` lookups stay on the zero-lock local path unless a
+/// covering 2 MiB huge page is actively tracked for that address bucket.
+const HUGE_2M_TRACK_BUCKETS: usize = 256;
+static LIVE_HUGE_2M_BUCKETS: [AtomicU32; HUGE_2M_TRACK_BUCKETS] =
+    [const { AtomicU32::new(0) }; HUGE_2M_TRACK_BUCKETS];
+static PENDING_HUGE_2M_CPUS: AtomicU64 = AtomicU64::new(0);
+static INFLIGHT_HUGE_2M_CPUS: AtomicU64 = AtomicU64::new(0);
+/// Exact-PFN active-tracker watch table & lock-free in-flight removal guards.
+///
+/// Replaces fixed-size per-bucket removal rings (which could overflow under
+/// bursts of unrelated same-bucket removals or stall on mid-write slots) with
+/// direct exact-PFN watcher notification (`TRACK_WATCH_PFNS`) paired via
+/// `SeqCst` Dekker fences against exact-PFN in-flight guards:
+/// - `PUSH_INFLIGHT_PFNS`: 1 dedicated slot per `PerCpuPagevecSlot` (held only
+///   under `slot.pv`, so overflow is impossible) covering `LruPagevec::push`.
+/// - `BATCH_REMOVE_GROUPS`: 128 dedicated 8-PFN groups (1024 exact PFNs, 2x
+///   `MAX_CPUS`) acquired one group per `BatchRemoveGuard` (zero lock nesting,
+///   zero `in_flight_overflow`, zero false suppression of unrelated PFNs).
+const REMOVE_INFLIGHT_ACTIVE_BIT: u64 = 1u64 << 63;
+const BATCH_REMOVE_CHUNK_MAX: usize = 8;
+const BATCH_REMOVE_GROUP_WORDS: usize = 2;
+const BATCH_REMOVE_GROUP_COUNT: usize = BATCH_REMOVE_GROUP_WORDS * 64;
+
+const TRACK_WATCH_WORDS: usize = 8;
+const TRACK_WATCH_SLOTS: usize = TRACK_WATCH_WORDS * 64; // 512 slots (8x MAX_CPUS)
+const TRACK_WATCH_ACTIVE_BIT: u64 = 1u64 << 63;
+
+#[repr(align(64))]
+struct AlignedWatchMasks {
+    words: [AtomicU64; TRACK_WATCH_WORDS],
+}
+
+impl AlignedWatchMasks {
+    const fn new() -> Self {
+        Self {
+            words: [const { AtomicU64::new(0) }; TRACK_WATCH_WORDS],
+        }
+    }
+}
+
+struct TrackWatchState {
+    active: bool,
+    pfn: u64,
+    max_rem_seq: u64,
+    max_file_seq: u64,
+}
+
+impl TrackWatchState {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            pfn: 0,
+            max_rem_seq: 0,
+            max_file_seq: 0,
+        }
+    }
+}
+
+/// Leaf-locked watch slot paired with lock-free atomic filters:
+/// - `pfn_hint`: `(pfn | TRACK_WATCH_ACTIVE_BIT)` so non-matching removals or
+///   `File` commits skip without touching `lock`.
+/// - `max_rem_seq`: monotonic maximum removal tag (`0` = none, `op_seq + 1`
+///   for queued removals/recycles, `u64::MAX` for direct/synchronous removals).
+/// - `max_file_seq`: monotonic maximum committed `File` tag (`kind_seq + 1` or
+///   `u64::MAX`), so a concurrent `File` commit permanently supersedes any
+///   in-flight `Anon` tracker across its entire lifetime (even across retries
+///   after `track_dekker_key` is cleared and `File` drains to the shard).
+struct TrackWatchSlot {
+    lock: Mutex<TrackWatchState>,
+    pfn_hint: AtomicU64,
+    max_rem_seq: AtomicU64,
+    max_file_seq: AtomicU64,
+}
+
+impl TrackWatchSlot {
+    const fn new() -> Self {
+        Self {
+            lock: Mutex::new(TrackWatchState::new()),
+            pfn_hint: AtomicU64::new(0),
+            max_rem_seq: AtomicU64::new(0),
+            max_file_seq: AtomicU64::new(0),
+        }
+    }
+}
+
+static TRACK_WATCH_ACTIVE_MASK: AlignedWatchMasks = AlignedWatchMasks::new();
+static TRACK_WATCH_SLOTS_ARR: [TrackWatchSlot; TRACK_WATCH_SLOTS] =
+    [const { TrackWatchSlot::new() }; TRACK_WATCH_SLOTS];
+
+static PUSH_INFLIGHT_ACTIVE_MASK: AtomicU64 = AtomicU64::new(0);
+static PUSH_INFLIGHT_PFNS: [AtomicU64; cpu_local::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; cpu_local::MAX_CPUS];
+
+struct BatchRemoveGroup {
+    bloom: AtomicU64,
+    pfns: [AtomicU64; BATCH_REMOVE_CHUNK_MAX],
+}
+
+impl BatchRemoveGroup {
+    const fn new() -> Self {
+        Self {
+            bloom: AtomicU64::new(0),
+            pfns: [const { AtomicU64::new(0) }; BATCH_REMOVE_CHUNK_MAX],
+        }
+    }
+}
+
+static BATCH_REMOVE_CLAIMED_MASK: [AtomicU64; BATCH_REMOVE_GROUP_WORDS] =
+    [const { AtomicU64::new(0) }; BATCH_REMOVE_GROUP_WORDS];
+static BATCH_REMOVE_ACTIVE_MASK: [AtomicU64; BATCH_REMOVE_GROUP_WORDS] =
+    [const { AtomicU64::new(0) }; BATCH_REMOVE_GROUP_WORDS];
+static BATCH_REMOVE_GROUPS: [BatchRemoveGroup; BATCH_REMOVE_GROUP_COUNT] =
+    [const { BatchRemoveGroup::new() }; BATCH_REMOVE_GROUP_COUNT];
+
+/// RAII exact-PFN watch registration for `lru_track_page_with_hooks`.
+/// Immune to unrelated removals of any volume, older-removal registration
+/// races, and generation-wrap ABA.
+struct TrackWatchGuard {
+    slot: usize,
+}
+
+impl TrackWatchGuard {
+    #[inline]
+    fn new(phys_aligned: u64, cpu_id: usize) -> Option<Self> {
+        let target_pfn = phys_aligned >> 12;
+        let hint = target_pfn | TRACK_WATCH_ACTIVE_BIT;
+        let start = (cpu_id * 8) % TRACK_WATCH_SLOTS;
+        for _ in 0..16 {
+            for offset in 0..TRACK_WATCH_SLOTS {
+                let slot_idx = (start + offset) % TRACK_WATCH_SLOTS;
+                let slot = &TRACK_WATCH_SLOTS_ARR[slot_idx];
+                if slot.pfn_hint.load(Ordering::Relaxed) != 0 {
+                    continue;
+                }
+                let claim = || -> bool {
+                    let Some(mut st) = slot.lock.try_lock() else {
+                        return false;
+                    };
+                    if st.active {
+                        return false;
+                    }
+                    st.active = true;
+                    st.pfn = target_pfn;
+                    st.max_rem_seq = 0;
+                    st.max_file_seq = 0;
+                    slot.max_rem_seq.store(0, Ordering::Release);
+                    slot.max_file_seq.store(0, Ordering::Release);
+                    slot.pfn_hint.store(hint, Ordering::Release);
+                    TRACK_WATCH_ACTIVE_MASK.words[slot_idx >> 6]
+                        .fetch_or(1u64 << (slot_idx & 63), Ordering::Release);
+                    true
+                };
+                #[cfg(feature = "host_harness")]
+                let claimed = claim();
+                #[cfg(not(feature = "host_harness"))]
+                let claimed = x86_64::instructions::interrupts::without_interrupts(claim);
+                if claimed {
+                    core::sync::atomic::fence(Ordering::SeqCst);
+                    return Some(Self { slot: slot_idx });
+                }
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
+    #[inline]
+    fn was_superseded(&self, start_seq: u64, kind: LruPageKind) -> bool {
+        let slot = &TRACK_WATCH_SLOTS_ARR[self.slot];
+        if slot.max_rem_seq.load(Ordering::Acquire) > start_seq {
+            return true;
+        }
+        kind != LruPageKind::File && slot.max_file_seq.load(Ordering::Acquire) > start_seq
+    }
+}
+
+impl Drop for TrackWatchGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let slot_idx = self.slot;
+        let slot = &TRACK_WATCH_SLOTS_ARR[slot_idx];
+        TRACK_WATCH_ACTIVE_MASK.words[slot_idx >> 6]
+            .fetch_and(!(1u64 << (slot_idx & 63)), Ordering::Release);
+        let release = || {
+            let mut st = slot.lock.lock();
+            st.active = false;
+            st.pfn = 0;
+            st.max_rem_seq = 0;
+            st.max_file_seq = 0;
+            slot.pfn_hint.store(0, Ordering::Release);
+            slot.max_rem_seq.store(0, Ordering::Release);
+            slot.max_file_seq.store(0, Ordering::Release);
+        };
+        #[cfg(feature = "host_harness")]
+        release();
+        #[cfg(not(feature = "host_harness"))]
+        x86_64::instructions::interrupts::without_interrupts(release);
+    }
+}
+
+/// Notify every active `TrackWatchGuard` watching `phys_aligned` that a removal
+/// or recycle with `op_seq` (`u64::MAX` for direct/synchronous removals) has
+/// occurred. Fast path checks one cache line (`TRACK_WATCH_ACTIVE_MASK`) and
+/// returns immediately when no tracker is active; non-matching PFNs skip via
+/// `pfn_hint` without taking the per-slot leaf lock.
+#[inline]
+fn notify_remove_watchers(phys_aligned: u64, op_seq: u64, ignore_slot: Option<usize>) {
+    let mut any = 0u64;
+    let mut masks = [0u64; TRACK_WATCH_WORDS];
+    for w in 0..TRACK_WATCH_WORDS {
+        let m = TRACK_WATCH_ACTIVE_MASK.words[w].load(Ordering::Acquire);
+        masks[w] = m;
+        any |= m;
+    }
+    if any == 0 {
+        return;
+    }
+    let target_pfn = phys_aligned >> 12;
+    let want_hint = target_pfn | TRACK_WATCH_ACTIVE_BIT;
+    let rem_tag = if op_seq == u64::MAX {
+        u64::MAX
+    } else {
+        op_seq.saturating_add(1)
+    };
+    for (w, &mask_word) in masks.iter().enumerate() {
+        let mut m = mask_word;
+        while m != 0 {
+            let bit = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let slot_idx = (w << 6) | bit;
+            if ignore_slot == Some(slot_idx) {
+                continue;
+            }
+            let slot = &TRACK_WATCH_SLOTS_ARR[slot_idx];
+            if slot.pfn_hint.load(Ordering::Acquire) != want_hint {
+                continue;
+            }
+            let update = || {
+                let mut st = slot.lock.lock();
+                if st.active && st.pfn == target_pfn && rem_tag > st.max_rem_seq {
+                    st.max_rem_seq = rem_tag;
+                    slot.max_rem_seq.store(rem_tag, Ordering::Release);
+                }
+            };
+            #[cfg(feature = "host_harness")]
+            update();
+            #[cfg(not(feature = "host_harness"))]
+            x86_64::instructions::interrupts::without_interrupts(update);
+        }
+    }
+}
+
+/// Notify every active `TrackWatchGuard` watching `phys_aligned` that a
+/// `LruPageKind::File` insert with `file_seq` (`u64::MAX` for direct shard
+/// commits) has committed, permanently superseding any concurrent `Anon`
+/// tracker (`start_seq <= file_seq`) even across Dekker retries and drains.
+#[inline]
+fn notify_file_watchers(phys_aligned: u64, file_seq: u64, ignore_slot: Option<usize>) {
+    let mut any = 0u64;
+    let mut masks = [0u64; TRACK_WATCH_WORDS];
+    for w in 0..TRACK_WATCH_WORDS {
+        let m = TRACK_WATCH_ACTIVE_MASK.words[w].load(Ordering::Acquire);
+        masks[w] = m;
+        any |= m;
+    }
+    if any == 0 {
+        return;
+    }
+    let target_pfn = phys_aligned >> 12;
+    let want_hint = target_pfn | TRACK_WATCH_ACTIVE_BIT;
+    let file_tag = if file_seq == u64::MAX {
+        u64::MAX
+    } else {
+        file_seq.saturating_add(1)
+    };
+    for (w, &mask_word) in masks.iter().enumerate() {
+        let mut m = mask_word;
+        while m != 0 {
+            let bit = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let slot_idx = (w << 6) | bit;
+            if ignore_slot == Some(slot_idx) {
+                continue;
+            }
+            let slot = &TRACK_WATCH_SLOTS_ARR[slot_idx];
+            if slot.pfn_hint.load(Ordering::Acquire) != want_hint {
+                continue;
+            }
+            let update = || {
+                let mut st = slot.lock.lock();
+                if st.active && st.pfn == target_pfn && file_tag > st.max_file_seq {
+                    st.max_file_seq = file_tag;
+                    slot.max_file_seq.store(file_tag, Ordering::Release);
+                }
+            };
+            #[cfg(feature = "host_harness")]
+            update();
+            #[cfg(not(feature = "host_harness"))]
+            x86_64::instructions::interrupts::without_interrupts(update);
+        }
+    }
+}
+
+/// Wait-free exact-PFN check for any active `LruPagevec::push` or
+/// `BatchRemoveGuard` protecting `phys_aligned`. Never overflows and never
+/// suppresses unrelated PFNs.
+#[inline]
+fn has_inflight_remove_guard_for(phys_aligned: u64, bbit: u64) -> bool {
+    let want = (phys_aligned >> 12) | REMOVE_INFLIGHT_ACTIVE_BIT;
+    let mut pm = PUSH_INFLIGHT_ACTIVE_MASK.load(Ordering::Acquire);
+    while pm != 0 {
+        let c = pm.trailing_zeros() as usize;
+        pm &= pm - 1;
+        if PUSH_INFLIGHT_PFNS[c].load(Ordering::Acquire) == want {
+            return true;
+        }
+    }
+    for w in 0..BATCH_REMOVE_GROUP_WORDS {
+        let mut active = BATCH_REMOVE_ACTIVE_MASK[w].load(Ordering::Acquire);
+        while active != 0 {
+            let bit = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let group = &BATCH_REMOVE_GROUPS[(w << 6) | bit];
+            if (group.bloom.load(Ordering::Acquire) & bbit) == 0 {
+                continue;
+            }
+            for slot in &group.pfns {
+                if slot.load(Ordering::Acquire) == want {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+#[inline]
+fn frame_remove_epoch_bucket(phys_aligned: u64) -> usize {
+    let pfn = phys_aligned >> 12;
+    let h = pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 56) as usize
+}
+/// Per-shard bitmask serializing mandatory chunk/initial-bucket growth in
+/// `flush_ops_for_shard` (always held inside `without_interrupts`) so a
+/// multi-CPU drain stampede on the same shard consumes at most 1 pre-warmed
+/// chunk/bucket table from `SHARED_RESERVE`.
+static SHARD_GROWING_MASK: AtomicU32 = AtomicU32::new(0);
+
+/// Exact-PFN RAII guard backed by 128 dedicated 8-PFN `BATCH_REMOVE_GROUPS`
+/// (zero `in_flight_overflow` across all CPUs, zero lock nesting). Every
+/// removed frame is published by exact PFN before draining pagevecs and
+/// notifies active `TrackWatchGuard`s both on entry and strictly before
+/// releasing the group on drop.
+struct BatchRemoveGuard {
+    group_idx: usize,
+    len: usize,
+    pfns_aligned: [u64; BATCH_REMOVE_CHUNK_MAX],
+}
+
+impl BatchRemoveGuard {
+    #[inline]
+    fn claim_group() -> usize {
+        let start_word = (current_lru_cpu_id() >> 5) % BATCH_REMOVE_GROUP_WORDS;
+        loop {
+            for off in 0..BATCH_REMOVE_GROUP_WORDS {
+                let w = (start_word + off) % BATCH_REMOVE_GROUP_WORDS;
+                let mask_atom = &BATCH_REMOVE_CLAIMED_MASK[w];
+                let mut cur = mask_atom.load(Ordering::Acquire);
+                while cur != u64::MAX {
+                    let bit = (!cur).trailing_zeros() as usize;
+                    let next = cur | (1u64 << bit);
+                    match mask_atom.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return (w << 6) | bit,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn for_frame(phys_addr: u64) -> Self {
+        let phys_aligned = phys_addr & !0xfff;
+        let slice = [phys_aligned];
+        Self::for_remove_slice(&slice)
+    }
+
+    #[inline]
+    fn for_remove_slice(remove_phys: &[u64]) -> Self {
+        if remove_phys.is_empty() {
+            return Self {
+                group_idx: usize::MAX,
+                len: 0,
+                pfns_aligned: [0; BATCH_REMOVE_CHUNK_MAX],
+            };
+        }
+        debug_assert!(remove_phys.len() <= BATCH_REMOVE_CHUNK_MAX);
+        let len = remove_phys.len().min(BATCH_REMOVE_CHUNK_MAX);
+        let group_idx = Self::claim_group();
+        let group = &BATCH_REMOVE_GROUPS[group_idx];
+        let mut pfns_aligned = [0u64; BATCH_REMOVE_CHUNK_MAX];
+        let mut bloom = 0u64;
+        for i in 0..len {
+            let phys_aligned = remove_phys[i] & !0xfff;
+            pfns_aligned[i] = phys_aligned;
+            bloom |= pagevec_bloom_bit(phys_aligned);
+            group.pfns[i].store(
+                (phys_aligned >> 12) | REMOVE_INFLIGHT_ACTIVE_BIT,
+                Ordering::Release,
+            );
+        }
+        group.bloom.store(bloom, Ordering::Release);
+        BATCH_REMOVE_ACTIVE_MASK[group_idx >> 6]
+            .fetch_or(1u64 << (group_idx & 63), Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        for &p in &pfns_aligned[..len] {
+            notify_remove_watchers(p, u64::MAX, None);
+        }
+        Self {
+            group_idx,
+            len,
+            pfns_aligned,
+        }
+    }
+}
+
+impl Drop for BatchRemoveGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.group_idx == usize::MAX {
+            return;
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        for &p in &self.pfns_aligned[..self.len] {
+            notify_remove_watchers(p, u64::MAX, None);
+        }
+        let g = self.group_idx;
+        let group = &BATCH_REMOVE_GROUPS[g];
+        BATCH_REMOVE_ACTIVE_MASK[g >> 6].fetch_and(!(1u64 << (g & 63)), Ordering::Release);
+        group.bloom.store(0, Ordering::Release);
+        for i in 0..self.len {
+            group.pfns[i].store(0, Ordering::Release);
+        }
+        BATCH_REMOVE_CLAIMED_MASK[g >> 6].fetch_and(!(1u64 << (g & 63)), Ordering::Release);
+    }
+}
+
+#[inline]
+fn huge_2m_bucket_idx(huge_head: u64) -> usize {
+    let h = (huge_head >> 21).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 56) as usize
+}
+
+#[inline]
+fn inc_live_huge_2m(huge_head: u64) {
+    let idx = huge_2m_bucket_idx(huge_head & !0x1f_ffff);
+    // lint-fetch-add: allow (per-bucket live 2 MiB huge-page count)
+    LIVE_HUGE_2M_BUCKETS[idx].fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn dec_live_huge_2m(huge_head: u64) {
+    let idx = huge_2m_bucket_idx(huge_head & !0x1f_ffff);
+    let _ = LIVE_HUGE_2M_BUCKETS[idx].fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(cur.saturating_sub(1))
     });
 }
 
-/// Synchronously account and track an anonymous physical frame (4 KiB or 2 MiB
-/// huge page) in `GLOBAL_LRU` under the IRQ-safe leaf lock. `credit_pages` is
-/// added to `total_resident_anon` so residency totals remain exact even if older
-/// tracking nodes spill out of the bounded `.bss` table.
+#[inline]
+fn has_huge_2m_for_head(huge_head: u64) -> bool {
+    let bbit = pagevec_bloom_bit(huge_head);
+    let mut pending = PENDING_HUGE_2M_CPUS.load(Ordering::Acquire);
+    while pending != 0 {
+        let c = pending.trailing_zeros() as usize;
+        pending &= pending - 1;
+        if (PER_CPU_PAGEVECS[c].add_bloom.load(Ordering::Acquire) & bbit) != 0 {
+            return true;
+        }
+    }
+    let mut inflight = INFLIGHT_HUGE_2M_CPUS.load(Ordering::Acquire);
+    while inflight != 0 {
+        let c = inflight.trailing_zeros() as usize;
+        inflight &= inflight - 1;
+        if (PER_CPU_PAGEVECS[c]
+            .inflight_add_bloom
+            .load(Ordering::Acquire)
+            & bbit)
+            != 0
+        {
+            return true;
+        }
+    }
+    LIVE_HUGE_2M_BUCKETS[huge_2m_bucket_idx(huge_head)].load(Ordering::Acquire) != 0
+}
+
+#[inline]
+fn with_cpu_pagevec<R>(
+    cpu_id: usize,
+    f: impl FnOnce(&mut LruPagevec, &PerCpuPagevecSlot) -> R,
+) -> R {
+    let slot = &PER_CPU_PAGEVECS[cpu_id];
+    let run = || {
+        let mut guard = slot.pv.lock();
+        f(&mut guard, slot)
+    };
+    #[cfg(feature = "host_harness")]
+    {
+        run()
+    }
+    #[cfg(not(feature = "host_harness"))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(run)
+    }
+}
+
+#[inline]
+fn try_with_cpu_pagevec<R>(
+    cpu_id: usize,
+    f: impl FnOnce(&mut LruPagevec, &PerCpuPagevecSlot) -> R,
+) -> Option<R> {
+    let slot = &PER_CPU_PAGEVECS[cpu_id];
+    let run = || {
+        let mut guard = slot.pv.try_lock()?;
+        Some(f(&mut guard, slot))
+    };
+    #[cfg(feature = "host_harness")]
+    {
+        run()
+    }
+    #[cfg(not(feature = "host_harness"))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(run)
+    }
+}
+
+#[inline]
+fn mark_slot_pending_locked(
+    cpu_id: usize,
+    slot: &PerCpuPagevecSlot,
+    pv: &LruPagevec,
+    op: PagevecOp,
+) {
+    slot.head_seq.store(pv.head_seq(), Ordering::Release);
+    let bbit = pagevec_bloom_bit(op.phys_aligned());
+    let cpu_bit = 1u64 << cpu_id;
+    let shard_bit = 1u32 << shard_for_phys(op.phys_aligned());
+    slot.pending_shards.fetch_or(shard_bit, Ordering::Release);
+    slot.any_bloom.fetch_or(bbit, Ordering::Release);
+    if op.is_remove() {
+        slot.remove_bloom.fetch_or(bbit, Ordering::Release);
+        if (PENDING_ANY_CPUS.load(Ordering::Relaxed) & cpu_bit) == 0 {
+            PENDING_ANY_CPUS.fetch_or(cpu_bit, Ordering::Release);
+        }
+        if (PENDING_REMOVE_CPUS.load(Ordering::Relaxed) & cpu_bit) == 0 {
+            PENDING_REMOVE_CPUS.fetch_or(cpu_bit, Ordering::Release);
+        }
+    } else {
+        slot.add_bloom.fetch_or(bbit, Ordering::Release);
+        if (PENDING_ANY_CPUS.load(Ordering::Relaxed) & cpu_bit) == 0 {
+            PENDING_ANY_CPUS.fetch_or(cpu_bit, Ordering::Release);
+        }
+        if op.is_huge_2m() && (PENDING_HUGE_2M_CPUS.load(Ordering::Relaxed) & cpu_bit) == 0 {
+            PENDING_HUGE_2M_CPUS.fetch_or(cpu_bit, Ordering::Release);
+        }
+        if (PENDING_ADD_CPUS.load(Ordering::Relaxed) & cpu_bit) == 0 {
+            PENDING_ADD_CPUS.fetch_or(cpu_bit, Ordering::Release);
+        }
+    }
+}
+
+/// Recompute exact pending blooms, shard bitmask, global pending CPU masks, and
+/// `head_seq` from the current `pv` contents (must hold `slot.pv`).
+#[inline]
+fn sync_slot_metadata_locked(cpu_id: usize, slot: &PerCpuPagevecSlot, pv: &LruPagevec) {
+    let cpu_bit = 1u64 << cpu_id;
+    if pv.len == 0 {
+        slot.head_seq.store(u64::MAX, Ordering::Release);
+        PENDING_ADD_CPUS.fetch_and(!cpu_bit, Ordering::AcqRel);
+        PENDING_REMOVE_CPUS.fetch_and(!cpu_bit, Ordering::AcqRel);
+        PENDING_HUGE_2M_CPUS.fetch_and(!cpu_bit, Ordering::AcqRel);
+        PENDING_ANY_CPUS.fetch_and(!cpu_bit, Ordering::AcqRel);
+        slot.any_bloom.store(0, Ordering::Release);
+        slot.add_bloom.store(0, Ordering::Release);
+        slot.remove_bloom.store(0, Ordering::Release);
+        slot.pending_shards.store(0, Ordering::Release);
+        return;
+    }
+    let mut ab = 0u64;
+    let mut rb = 0u64;
+    let mut ps = 0u32;
+    let mut has_huge = false;
+    for i in 0..pv.len {
+        let op = pv.entries[i];
+        let bbit = pagevec_bloom_bit(op.phys_aligned());
+        ps |= 1u32 << shard_for_phys(op.phys_aligned());
+        if op.is_remove() {
+            rb |= bbit;
+        } else {
+            ab |= bbit;
+            if op.is_huge_2m() {
+                has_huge = true;
+            }
+        }
+    }
+    slot.head_seq.store(pv.seqs[0], Ordering::Release);
+    slot.any_bloom.store(ab | rb, Ordering::Release);
+    slot.add_bloom.store(ab, Ordering::Release);
+    slot.remove_bloom.store(rb, Ordering::Release);
+    slot.pending_shards.store(ps, Ordering::Release);
+    // Keep `PENDING_ANY_CPUS` set continuously while `pv.len > 0` so readers
+    // never observe a transient zero across `Remove <-> Insert` coalescing.
+    if (PENDING_ANY_CPUS.load(Ordering::Relaxed) & cpu_bit) == 0 {
+        PENDING_ANY_CPUS.fetch_or(cpu_bit, Ordering::Release);
+    }
+    if ab != 0 {
+        PENDING_ADD_CPUS.fetch_or(cpu_bit, Ordering::Release);
+    } else {
+        PENDING_ADD_CPUS.fetch_and(!cpu_bit, Ordering::AcqRel);
+    }
+    if rb != 0 {
+        PENDING_REMOVE_CPUS.fetch_or(cpu_bit, Ordering::Release);
+    } else {
+        PENDING_REMOVE_CPUS.fetch_and(!cpu_bit, Ordering::AcqRel);
+    }
+    if has_huge {
+        PENDING_HUGE_2M_CPUS.fetch_or(cpu_bit, Ordering::Release);
+    } else {
+        PENDING_HUGE_2M_CPUS.fetch_and(!cpu_bit, Ordering::AcqRel);
+    }
+}
+
+/// Apply one `PagevecOp` to `shard`. Returns `false` if storage needs growth.
+#[inline]
+fn apply_op_locked(
+    shard: &mut DynamicLruShard,
+    static_nodes: &mut [LruNode],
+    static_buckets: &mut [u32],
+    op: PagevecOp,
+    op_notify_seq: u64,
+) -> Option<u8> {
+    match op {
+        PagevecOp::Insert {
+            phys_aligned,
+            kind,
+            is_huge_2m,
+            active_hint,
+            pre_access,
+            post_access,
+            reset_existing,
+            ..
+        } => shard.try_insert_or_update_pushed_list_with_seq(
+            static_nodes,
+            static_buckets,
+            phys_aligned,
+            kind,
+            is_huge_2m,
+            active_hint,
+            pre_access,
+            post_access,
+            reset_existing,
+            op_notify_seq,
+        ),
+        PagevecOp::Remove { phys_aligned, .. } => {
+            let _ = shard.remove_page_with_seq(
+                static_nodes,
+                static_buckets,
+                phys_aligned,
+                op_notify_seq,
+                None,
+            );
+            Some(LIST_FREE)
+        }
+    }
+}
+
+#[inline]
+fn reposition_retried_deferred_node(
+    shard: &mut DynamicLruShard,
+    static_nodes: &mut [LruNode],
+    pushed_list_ret: u8,
+    dop_phys: u64,
+    deferred_pos: usize,
+    cur_pos: usize,
+    pushed_phys: &[u64; MERGED_DRAIN_BATCH_CAP],
+    pushed_list: &[u8; MERGED_DRAIN_BATCH_CAP],
+) {
+    if pushed_list_ret != LIST_ACTIVE && pushed_list_ret != LIST_INACTIVE {
+        return;
+    }
+    let head_idx = if pushed_list_ret == LIST_ACTIVE {
+        shard.active_head
+    } else {
+        shard.inactive_head
+    };
+    let end = cur_pos.min(MERGED_DRAIN_BATCH_CAP);
+    let mut newer_phys = [0u64; MERGED_DRAIN_BATCH_CAP];
+    let mut newer_len = 0usize;
+    for k in (deferred_pos + 1)..end {
+        if pushed_list[k] == pushed_list_ret && pushed_phys[k] != dop_phys {
+            newer_phys[newer_len] = pushed_phys[k];
+            newer_len += 1;
+        }
+    }
+    if newer_len > 0 {
+        shard.place_behind_newer_prefix(static_nodes, head_idx, &newer_phys[..newer_len]);
+    }
+}
+
+/// Flush a slice of operations targeting a single NUMA shard, performing any
+/// chunk or hash-bucket growth strictly outside the shard spinlock.
+#[inline(never)]
+fn flush_ops_for_shard(shard_id: usize, ops: &[PagevecOp], op_seqs: &[u64]) -> usize {
+    if ops.is_empty() {
+        return 0;
+    }
+    let mut next_idx = 0usize;
+    let mut growth_failed = false;
+
+    let mut pending_chunk: Option<LruChunkBox> = None;
+    let mut pending_buckets: Option<LruBucketsBox> = None;
+    let mut deferred_buckets_len = 0usize;
+    let allow_resize = can_alloc_large_lru_buckets();
+
+    loop {
+        let mut need_chunk = false;
+        let mut need_buckets_len = 0usize;
+        let mut drop_chunk: Option<LruChunkBox> = None;
+        let mut drop_buckets: Option<LruBucketsBox> = None;
+        let mut drop_rehash_buckets: Option<LruBucketsBox> = None;
+
+        with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+            shard.ensure_init(static_nodes, static_buckets);
+            if let Some(chunk) = pending_chunk.take() {
+                drop_chunk = shard.attach_chunk(static_nodes.len(), chunk, LRU_CHUNK_LEN);
+            }
+            if let Some(buckets) = pending_buckets.take() {
+                drop_buckets = shard.install_buckets(static_buckets, buckets);
+            }
+            drop_rehash_buckets = shard.rehash_step(
+                static_nodes,
+                static_buckets,
+                REHASH_BUCKETS_PER_LOCK,
+                REHASH_NODES_PER_LOCK,
+            );
+
+            let mut deferred_mask: u64 = 0;
+            let mut pushed_phys = [0u64; MERGED_DRAIN_BATCH_CAP];
+            let mut pushed_list = [LIST_FREE; MERGED_DRAIN_BATCH_CAP];
+            while next_idx < ops.len() {
+                let op = ops[next_idx];
+                let op_seq = op_seqs[next_idx];
+                if let Some(pushed) =
+                    apply_op_locked(shard, static_nodes, static_buckets, op, op_seq)
+                {
+                    if pushed != LIST_FREE && next_idx < MERGED_DRAIN_BATCH_CAP {
+                        pushed_phys[next_idx] = op.phys_aligned();
+                        pushed_list[next_idx] = pushed;
+                    }
+                    shard.apply_anon_delta(op.anon_delta());
+                    if op.is_remove() && deferred_mask != 0 {
+                        // First discard any deferred insert superseded by this
+                        // removal (accounting its anon_delta once), then
+                        // immediately retry the oldest remaining deferred
+                        // inserts in FIFO order, placing each retried node
+                        // behind any newer batch entries already pushed to the
+                        // same list so MRU/aging order is never inverted.
+                        let rem_phys = op.phys_aligned();
+                        let mut m = deferred_mask;
+                        while m != 0 {
+                            let idx = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            if ops[idx].phys_aligned() == rem_phys {
+                                shard.apply_anon_delta(ops[idx].anon_delta());
+                                deferred_mask &= !(1u64 << idx);
+                            }
+                        }
+                        if shard.free_head != LRU_NONE && deferred_mask != 0 {
+                            let mut rm = deferred_mask;
+                            while rm != 0 {
+                                let idx = rm.trailing_zeros() as usize;
+                                rm &= rm - 1;
+                                let dop = ops[idx];
+                                let dop_seq = op_seqs[idx];
+                                if let Some(dpushed) = apply_op_locked(
+                                    shard,
+                                    static_nodes,
+                                    static_buckets,
+                                    dop,
+                                    dop_seq,
+                                ) {
+                                    shard.apply_anon_delta(dop.anon_delta());
+                                    deferred_mask &= !(1u64 << idx);
+                                    if dpushed != LIST_FREE {
+                                        pushed_phys[idx] = dop.phys_aligned();
+                                        pushed_list[idx] = dpushed;
+                                        reposition_retried_deferred_node(
+                                            shard,
+                                            static_nodes,
+                                            dpushed,
+                                            dop.phys_aligned(),
+                                            idx,
+                                            next_idx,
+                                            &pushed_phys,
+                                            &pushed_list,
+                                        );
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    next_idx += 1;
+                } else if !growth_failed && heap_ready_for_lru_growth() {
+                    if shard.free_head == LRU_NONE && shard.can_grow_chunks() {
+                        need_chunk = true;
+                    }
+                    if shard.buckets_len(static_buckets) == 0 {
+                        need_buckets_len = LRU_CHUNK_LEN;
+                    } else if allow_resize {
+                        need_buckets_len = shard.desired_buckets_len(static_buckets);
+                    }
+                    if !need_chunk && need_buckets_len == 0 {
+                        // Max chunk capacity reached: preserve cold `inactive_tail`,
+                        // and defer so a later Remove in this batch can immediately
+                        // retry it in FIFO order before newer inserts run.
+                        if next_idx < 64 {
+                            deferred_mask |= 1u64 << next_idx;
+                        } else {
+                            shard.apply_anon_delta(op.anon_delta());
+                        }
+                        next_idx += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    // Allocation unavailable (early boot or true OOM): preserve
+                    // existing cold `inactive_tail`, and defer so a later Remove
+                    // in this batch can retry it in FIFO order.
+                    if next_idx < 64 {
+                        deferred_mask |= 1u64 << next_idx;
+                    } else {
+                        shard.apply_anon_delta(op.anon_delta());
+                    }
+                    next_idx += 1;
+                }
+            }
+            if deferred_mask != 0 {
+                // Any still-deferred entries remained spilled through the end
+                // of the batch; account their residency delta once.
+                let mut mask = deferred_mask;
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    shard.apply_anon_delta(ops[idx].anon_delta());
+                }
+            }
+
+            if next_idx >= ops.len() && !growth_failed && heap_ready_for_lru_growth() {
+                let want = shard.desired_buckets_len(static_buckets);
+                if want > 0 {
+                    if allow_resize {
+                        need_buckets_len = want;
+                    } else {
+                        deferred_buckets_len = want;
+                    }
+                }
+            }
+        });
+
+        recycle_unused_lru_chunk(drop_chunk);
+        recycle_unused_lru_buckets(drop_buckets);
+        drop(drop_rehash_buckets);
+
+        if !need_chunk && need_buckets_len == 0 {
+            break;
+        }
+
+        // Serialize mandatory per-shard growth (`need_chunk` or initial bucket
+        // table) inside `without_interrupts` so concurrent CPUs targeting the
+        // same shard never stampede `SHARED_RESERVE` while `try_with_allocator`
+        // holds `GLOBAL_BUDDY`.
+        let mandatory_growth = need_chunk || need_buckets_len == LRU_CHUNK_LEN;
+        if mandatory_growth && shard_id < 32 {
+            let bit = 1u32 << shard_id;
+            let grow_and_attach = || -> bool {
+                if (SHARD_GROWING_MASK.fetch_or(bit, Ordering::Acquire) & bit) != 0 {
+                    return false;
+                }
+                struct ClearGrowBit(u32);
+                impl Drop for ClearGrowBit {
+                    fn drop(&mut self) {
+                        SHARD_GROWING_MASK.fetch_and(!self.0, Ordering::Release);
+                    }
+                }
+                let _guard = ClearGrowBit(bit);
+                let chunk = if need_chunk {
+                    try_alloc_lru_chunk_result(LruAllocMode::WaitUnlessTryWithAllocator).ok()
+                } else {
+                    None
+                };
+                let buckets = if need_buckets_len > 0 {
+                    if need_buckets_len > LRU_CHUNK_LEN {
+                        try_alloc_lru_buckets_optional(need_buckets_len).ok()
+                    } else {
+                        try_alloc_lru_buckets_result(
+                            need_buckets_len,
+                            LruAllocMode::WaitUnlessTryWithAllocator,
+                        )
+                        .ok()
+                    }
+                } else {
+                    None
+                };
+                if chunk.is_none() && buckets.is_none() {
+                    growth_failed = true;
+                    return true;
+                }
+                if (need_chunk && chunk.is_none()) || (need_buckets_len > 0 && buckets.is_none()) {
+                    growth_failed = true;
+                }
+                let mut drop_c = None;
+                let mut drop_b = None;
+                with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+                    shard.ensure_init(static_nodes, static_buckets);
+                    if let Some(c) = chunk {
+                        drop_c = shard.attach_chunk(static_nodes.len(), c, LRU_CHUNK_LEN);
+                    }
+                    if let Some(b) = buckets {
+                        drop_b = shard.install_buckets(static_buckets, b);
+                    }
+                });
+                drop(_guard);
+                recycle_unused_lru_chunk(drop_c);
+                recycle_unused_lru_buckets(drop_b);
+                true
+            };
+            #[cfg(feature = "host_harness")]
+            let won = {
+                let mut grow_and_attach = grow_and_attach;
+                grow_and_attach()
+            };
+            #[cfg(not(feature = "host_harness"))]
+            let won = x86_64::instructions::interrupts::without_interrupts(grow_and_attach);
+            if !won {
+                while (SHARD_GROWING_MASK.load(Ordering::Acquire) & bit) != 0 {
+                    #[cfg(feature = "host_harness")]
+                    std::thread::yield_now();
+                    #[cfg(not(feature = "host_harness"))]
+                    core::hint::spin_loop();
+                }
+                continue;
+            }
+            if growth_failed && next_idx >= ops.len() {
+                break;
+            }
+            continue;
+        }
+
+        if need_chunk {
+            match try_alloc_lru_chunk_result(LruAllocMode::WaitUnlessTryWithAllocator) {
+                Ok(chunk) => pending_chunk = Some(chunk),
+                Err(_) => {
+                    growth_failed = true;
+                }
+            }
+        }
+        if need_buckets_len > 0 {
+            let alloc_res = if next_idx >= ops.len() || need_buckets_len > LRU_CHUNK_LEN {
+                try_alloc_lru_buckets_optional(need_buckets_len)
+            } else {
+                try_alloc_lru_buckets_result(
+                    need_buckets_len,
+                    LruAllocMode::WaitUnlessTryWithAllocator,
+                )
+            };
+            match alloc_res {
+                Ok(buckets) => pending_buckets = Some(buckets),
+                Err(_) => {
+                    growth_failed = true;
+                }
+            }
+        }
+        if pending_chunk.is_none() && pending_buckets.is_none() {
+            if next_idx >= ops.len() {
+                break;
+            }
+            // Retry with `growth_failed = true` so all remaining removals and
+            // updates to already-tracked pages still execute without dropping
+            // cold `inactive_tail` entries.
+        }
+    }
+    deferred_buckets_len
+}
+
+/// Flush a stack-copied pagevec batch grouped by NUMA shard (1 list lock per
+/// touched NUMA node; 1 single lock on single-node systems). Returns any
+/// deferred optional bucket-table resize lengths per shard so callers holding
+/// `without_interrupts` can allocate and install them after re-enabling IRQs.
+#[inline(never)]
+fn flush_pagevec_ops(ops: &[PagevecOp], op_seqs: &[u64]) -> [usize; MAX_LRU_SHARDS] {
+    let mut deferred = [0usize; MAX_LRU_SHARDS];
+    if ops.is_empty() {
+        return deferred;
+    }
+    if active_lru_shard_count() == 1 {
+        deferred[0] = flush_ops_for_shard(0, ops, op_seqs);
+        return deferred;
+    }
+    debug_assert!(ops.len() <= MERGED_DRAIN_BATCH_CAP);
+    let mut shard_mask: u32 = 0;
+    let mut op_shards = [0u8; MERGED_DRAIN_BATCH_CAP];
+    for (i, op) in ops.iter().enumerate() {
+        let s = shard_for_phys(op.phys_aligned());
+        op_shards[i] = s as u8;
+        shard_mask |= 1u32 << s;
+    }
+    if shard_mask.count_ones() == 1 {
+        let s = shard_mask.trailing_zeros() as usize;
+        let want = flush_ops_for_shard(s, ops, op_seqs);
+        if s < MAX_LRU_SHARDS {
+            deferred[s] = want;
+        }
+        return deferred;
+    }
+    let mut mask = shard_mask;
+    while mask != 0 {
+        let s = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let mut grouped = [PagevecOp::empty(); MERGED_DRAIN_BATCH_CAP];
+        let mut grouped_seqs = [u64::MAX; MERGED_DRAIN_BATCH_CAP];
+        let mut count = 0usize;
+        for (i, &op) in ops.iter().enumerate() {
+            if op_shards[i] as usize == s {
+                grouped[count] = op;
+                grouped_seqs[count] = op_seqs[i];
+                count += 1;
+            }
+        }
+        let want = flush_ops_for_shard(s, &grouped[..count], &grouped_seqs[..count]);
+        if s < MAX_LRU_SHARDS {
+            deferred[s] = want;
+        }
+    }
+    deferred
+}
+
+/// Drain a single CPU's pagevec into the shard LRU lists. Holds `slot.flush_lock`
+/// (with interrupts disabled on bare metal so a preempted drainer on the same
+/// CPU cannot deadlock a subsequent `#PF` rmap caller) and keeps in-flight bloom
+/// masks published until `flush_pagevec_ops` has committed to the shard(s).
+/// Any large optional bucket-table resize is deferred until after `flush_lock`
+/// is released and interrupts are re-enabled.
+/// Maximum merged cross-CPU batch size flushed per shard-lock round when
+/// multiple CPUs hold overlapping sequence ranges (`32 > 31`, preserving
+/// `<= N/31` shard lock amortization while bounding kernel stack frame depth).
+const MERGED_DRAIN_BATCH_CAP: usize = 32;
+
+fn drain_cpu_pagevec(cpu_id: usize) {
+    drain_pagevecs_merged_up_to(1u64 << cpu_id, None);
+}
+
+#[inline(never)]
+fn detach_pagevecs_phase1(
+    cpus_mask: u64,
+    required_cpus: u64,
+    cutoff_seq: Option<u64>,
+    check_growth_mask: u32,
+) -> (u64, u64, [u16; MAX_LRU_SHARDS], u32) {
+    let mut expand_mask = 0u64;
+    let mut contrib_mask = 0u64;
+    let mut inserts_per_shard = [0u16; MAX_LRU_SHARDS];
+    let mut growth_shard_mask = 0u32;
+    let mut pv_guards: [Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS] =
+        [const { None }; cpu_local::MAX_CPUS];
+    let mut lm = cpus_mask;
+    while lm != 0 {
+        let c = lm.trailing_zeros() as usize;
+        lm &= lm - 1;
+        pv_guards[c] = Some(PER_CPU_PAGEVECS[c].pv.lock());
+    }
+
+    let limit_seq = match cutoff_seq {
+        Some(v) => v,
+        None => {
+            let mut max_req = 0u64;
+            let mut rm = required_cpus;
+            while rm != 0 {
+                let c = rm.trailing_zeros() as usize;
+                rm &= rm - 1;
+                let pv = pv_guards[c].as_ref().unwrap();
+                if pv.len > 0 {
+                    max_req = max_req.max(pv.seqs[pv.len - 1]);
+                }
+            }
+            if max_req > 0 {
+                let other_pending = PENDING_ANY_CPUS.load(Ordering::Acquire) & !cpus_mask;
+                let other_inflight = (INFLIGHT_ADD_CPUS.load(Ordering::Acquire)
+                    | INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire))
+                    & !cpus_mask;
+                let mut add = other_inflight;
+                let mut opm = other_pending & !add;
+                while opm != 0 {
+                    let c = opm.trailing_zeros() as usize;
+                    opm &= opm - 1;
+                    if PER_CPU_PAGEVECS[c].head_seq.load(Ordering::Acquire) < max_req {
+                        add |= 1u64 << c;
+                    }
+                }
+                if add != 0 {
+                    expand_mask = add;
+                }
+            }
+            max_req
+        }
+    };
+
+    if expand_mask == 0 && check_growth_mask != 0 {
+        // Count exact pending `Insert` ops per shard before detaching `pv` so
+        // interrupt-enabled callers can grow any low-headroom or uninitialized
+        // shard outside `without_interrupts` using buddy-waiting allocation,
+        // while removal-only drains allocate nothing.
+        let mut cm = cpus_mask;
+        while cm != 0 {
+            let c = cm.trailing_zeros() as usize;
+            cm &= cm - 1;
+            let pv = pv_guards[c].as_ref().unwrap();
+            let mut i = 0usize;
+            while i < pv.len && pv.seqs[i] <= limit_seq {
+                let op = pv.entries[i];
+                if !op.is_remove() {
+                    let s = shard_for_phys(op.phys_aligned());
+                    if s < MAX_LRU_SHARDS && (check_growth_mask & (1u32 << s)) != 0 {
+                        inserts_per_shard[s] = inserts_per_shard[s].saturating_add(1);
+                        growth_shard_mask |= 1u32 << s;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
+    if expand_mask == 0 && growth_shard_mask == 0 {
+        let mut cm = cpus_mask;
+        while cm != 0 {
+            let c = cm.trailing_zeros() as usize;
+            cm &= cm - 1;
+            let slot = &PER_CPU_PAGEVECS[c];
+            let pv = pv_guards[c].as_mut().unwrap();
+            let mut k = 0usize;
+            while k < pv.len && pv.seqs[k] <= limit_seq {
+                k += 1;
+            }
+            if k > 0 {
+                let mut ibuf = slot.inflight_buf.lock();
+                ibuf.len = k;
+                let mut ab = 0u64;
+                let mut rb = 0u64;
+                let mut ps = 0u32;
+                let mut has_huge = false;
+                for i in 0..k {
+                    let op = pv.entries[i];
+                    ibuf.entries[i] = op;
+                    ibuf.seqs[i] = pv.seqs[i];
+                    ibuf.reset_seqs[i] = pv.reset_seqs[i];
+                    ibuf.kind_seqs[i] = pv.kind_seqs[i];
+                    let bbit = pagevec_bloom_bit(op.phys_aligned());
+                    ps |= 1u32 << shard_for_phys(op.phys_aligned());
+                    if op.is_remove() {
+                        rb |= bbit;
+                    } else {
+                        ab |= bbit;
+                        if op.is_huge_2m() {
+                            has_huge = true;
+                        }
+                    }
+                }
+                drop(ibuf);
+                let rem = pv.len - k;
+                for i in 0..rem {
+                    pv.entries[i] = pv.entries[i + k];
+                    pv.seqs[i] = pv.seqs[i + k];
+                    pv.reset_seqs[i] = pv.reset_seqs[i + k];
+                    pv.kind_seqs[i] = pv.kind_seqs[i + k];
+                }
+                for i in rem..pv.len {
+                    pv.entries[i] = PagevecOp::empty();
+                    pv.seqs[i] = 0;
+                    pv.reset_seqs[i] = 0;
+                    pv.kind_seqs[i] = 0;
+                }
+                pv.len = rem;
+
+                // Publish INFLIGHT metadata strictly BEFORE updating
+                // PENDING metadata so no detached op is ever missed.
+                let cpu_bit = 1u64 << c;
+                contrib_mask |= cpu_bit;
+                slot.inflight_add_bloom.store(ab, Ordering::Release);
+                slot.inflight_remove_bloom.store(rb, Ordering::Release);
+                slot.inflight_shards.store(ps, Ordering::Release);
+                if ab != 0 {
+                    INFLIGHT_ADD_CPUS.fetch_or(cpu_bit, Ordering::Release);
+                }
+                if rb != 0 {
+                    INFLIGHT_REMOVE_CPUS.fetch_or(cpu_bit, Ordering::Release);
+                }
+                if has_huge {
+                    INFLIGHT_HUGE_2M_CPUS.fetch_or(cpu_bit, Ordering::Release);
+                }
+                sync_slot_metadata_locked(c, slot, pv);
+            } else if pv.len == 0 {
+                sync_slot_metadata_locked(c, slot, pv);
+            }
+        }
+    }
+
+    for g in pv_guards.iter_mut().rev() {
+        drop(g.take());
+    }
+    (
+        expand_mask,
+        contrib_mask,
+        inserts_per_shard,
+        growth_shard_mask,
+    )
+}
+
+#[inline(never)]
+fn collect_inflight_batch_phase2(
+    contrib_mask: u64,
+    cursors: &mut [u8; cpu_local::MAX_CPUS],
+    merged: &mut [PagevecOp; MERGED_DRAIN_BATCH_CAP],
+    merged_notify_seqs: &mut [u64; MERGED_DRAIN_BATCH_CAP],
+) -> usize {
+    let mut merged_len = 0usize;
+    let mut ibuf_guards: [Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS] =
+        [const { None }; cpu_local::MAX_CPUS];
+    let mut im = contrib_mask;
+    while im != 0 {
+        let c = im.trailing_zeros() as usize;
+        im &= im - 1;
+        ibuf_guards[c] = Some(PER_CPU_PAGEVECS[c].inflight_buf.lock());
+    }
+    while merged_len < MERGED_DRAIN_BATCH_CAP {
+        let mut best_c: Option<usize> = None;
+        let mut best_seq = u64::MAX;
+        let mut cm = contrib_mask;
+        while cm != 0 {
+            let c = cm.trailing_zeros() as usize;
+            cm &= cm - 1;
+            let ibuf = ibuf_guards[c].as_ref().unwrap();
+            let cur = cursors[c] as usize;
+            if cur < ibuf.len && ibuf.seqs[cur] < best_seq {
+                best_seq = ibuf.seqs[cur];
+                best_c = Some(c);
+            }
+        }
+        let Some(c) = best_c else {
+            break;
+        };
+        let ibuf = ibuf_guards[c].as_ref().unwrap();
+        let cur = cursors[c] as usize;
+        let op = ibuf.entries[cur];
+        merged[merged_len] = op;
+        merged_notify_seqs[merged_len] = if op.is_remove() {
+            ibuf.seqs[cur]
+        } else if op.is_reset_existing() {
+            ibuf.reset_seqs[cur]
+        } else {
+            u64::MAX
+        };
+        merged_len += 1;
+        cursors[c] += 1;
+    }
+    for g in ibuf_guards.iter_mut().rev() {
+        drop(g.take());
+    }
+    merged_len
+}
+
+/// Drain all entries with `seq <= cutoff_seq` (or, when `cutoff_seq` is `None`,
+/// all entries present in `required_cpus` once their `pv` locks are held, plus
+/// any older entries on other CPUs) in exact global ascending `seq` order.
+/// Uses the single-CPU fast path when no other CPU overlaps, and merges up to
+/// `MERGED_DRAIN_BATCH_CAP` ops per flush when multiple CPUs overlap (keeping
+/// shard locks `<= N/31`).
+#[inline(never)]
+fn drain_pagevecs_merged_up_to(required_cpus: u64, cutoff_seq: Option<u64>) {
+    // Always read PENDING masks strictly BEFORE INFLIGHT masks so a concurrent
+    // drain transitioning PENDING -> INFLIGHT is never missed.
+    let scan_cutoff = cutoff_seq.unwrap_or_else(|| PAGEVEC_SEQ.load(Ordering::Acquire));
+    let pending =
+        PENDING_ADD_CPUS.load(Ordering::Acquire) | PENDING_REMOVE_CPUS.load(Ordering::Acquire);
+    let inflight =
+        INFLIGHT_ADD_CPUS.load(Ordering::Acquire) | INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire);
+
+    let mut cpus_mask = required_cpus | inflight;
+    let mut scan = pending & !cpus_mask;
+    while scan != 0 {
+        let c = scan.trailing_zeros() as usize;
+        scan &= scan - 1;
+        if PER_CPU_PAGEVECS[c].head_seq.load(Ordering::Acquire) <= scan_cutoff {
+            cpus_mask |= 1u64 << c;
+        }
+    }
+    if cpus_mask == 0 {
+        return;
+    }
+
+    let can_pregrow_blocking = can_alloc_large_lru_buckets() && heap_ready_for_lru_growth();
+    let mut skip_growth_mask = 0u32;
+    let mut growth_retries = 0usize;
+    const MAX_GROWTH_RETRIES: usize = 8;
+
+    let deferred = loop {
+        let check_growth_mask = if can_pregrow_blocking && growth_retries < MAX_GROWTH_RETRIES {
+            shards_needing_growth_mask() & !skip_growth_mask
+        } else {
+            0
+        };
+        let run = move || -> ([usize; MAX_LRU_SHARDS], u64, [u16; MAX_LRU_SHARDS], u32) {
+            let mut cpus_mask_local = cpus_mask;
+            let mut total_deferred = [0usize; MAX_LRU_SHARDS];
+            loop {
+                // Acquire `flush_lock[c]` in strict ascending CPU order (matching
+                // `snapshot_all_lru_shard_counts_exact`; zero lock-order cycles).
+                let mut flush_guards: [Option<spin::MutexGuard<'_, ()>>; cpu_local::MAX_CPUS] =
+                    [const { None }; cpu_local::MAX_CPUS];
+                let mut m = cpus_mask_local;
+                while m != 0 {
+                    let c = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    flush_guards[c] = Some(PER_CPU_PAGEVECS[c].flush_lock.lock());
+                }
+
+                // Phase 1: Inspect exact Insert demand (if growth pre-check is
+                // active) or detach EVERY entry `<= limit_seq` across
+                // `cpus_mask_local` into `inflight_buf` atomically.
+                let (expand_mask, contrib_mask, inserts_per_shard, growth_shard_mask) =
+                    detach_pagevecs_phase1(
+                        cpus_mask_local,
+                        required_cpus,
+                        cutoff_seq,
+                        check_growth_mask,
+                    );
+
+                if expand_mask == 0 && growth_shard_mask != 0 {
+                    for fg in flush_guards.iter_mut().rev() {
+                        drop(fg.take());
+                    }
+                    return (
+                        total_deferred,
+                        cpus_mask_local,
+                        inserts_per_shard,
+                        growth_shard_mask,
+                    );
+                }
+
+                // Phase 2: Merge-flush the immutable detached `inflight_buf` slices
+                // in exact global ascending `seq` order in `MERGED_DRAIN_BATCH_CAP`
+                // chunks (strictly bounded, zero re-locking of `pv`, zero livelock).
+                if expand_mask == 0 && contrib_mask != 0 {
+                    let mut cursors = [0u8; cpu_local::MAX_CPUS];
+                    let mut merged = [PagevecOp::empty(); MERGED_DRAIN_BATCH_CAP];
+                    let mut merged_notify_seqs = [u64::MAX; MERGED_DRAIN_BATCH_CAP];
+                    loop {
+                        let merged_len = collect_inflight_batch_phase2(
+                            contrib_mask,
+                            &mut cursors,
+                            &mut merged,
+                            &mut merged_notify_seqs,
+                        );
+                        if merged_len == 0 {
+                            break;
+                        }
+                        let res = flush_pagevec_ops(
+                            &merged[..merged_len],
+                            &merged_notify_seqs[..merged_len],
+                        );
+                        for s in 0..MAX_LRU_SHARDS {
+                            if res[s] > total_deferred[s] {
+                                total_deferred[s] = res[s];
+                            }
+                        }
+                    }
+
+                    let mut cm = contrib_mask;
+                    while cm != 0 {
+                        let c = cm.trailing_zeros() as usize;
+                        cm &= cm - 1;
+                        let slot = &PER_CPU_PAGEVECS[c];
+                        let cpu_bit = 1u64 << c;
+                        slot.inflight_add_bloom.store(0, Ordering::Release);
+                        slot.inflight_remove_bloom.store(0, Ordering::Release);
+                        slot.inflight_shards.store(0, Ordering::Release);
+                        INFLIGHT_ADD_CPUS.fetch_and(!cpu_bit, Ordering::Release);
+                        INFLIGHT_REMOVE_CPUS.fetch_and(!cpu_bit, Ordering::Release);
+                        INFLIGHT_HUGE_2M_CPUS.fetch_and(!cpu_bit, Ordering::Release);
+                        // Clear `inflight_buf.len` strictly AFTER clearing
+                        // `inflight_remove_bloom` / `INFLIGHT_REMOVE_CPUS` so
+                        // `slot_has_inflight_remove_for` always observes the
+                        // exact detached PFNs while the Bloom bit is live.
+                        slot.inflight_buf.lock().len = 0;
+                    }
+                }
+
+                for fg in flush_guards.iter_mut().rev() {
+                    drop(fg.take());
+                }
+                if expand_mask != 0 {
+                    cpus_mask_local |= expand_mask;
+                    continue;
+                }
+                return (total_deferred, cpus_mask_local, [0u16; MAX_LRU_SHARDS], 0);
+            }
+        };
+
+        #[cfg(feature = "host_harness")]
+        let (total_deferred, next_cpus_mask, inserts_per_shard, growth_shard_mask) = run();
+        #[cfg(not(feature = "host_harness"))]
+        let (total_deferred, next_cpus_mask, inserts_per_shard, growth_shard_mask) =
+            x86_64::instructions::interrupts::without_interrupts(run);
+
+        cpus_mask = next_cpus_mask;
+        if growth_shard_mask == 0 {
+            break total_deferred;
+        }
+
+        // Interrupts are enabled and no pagevec/flush/shard locks are held:
+        // allocate strictly for shards whose free nodes are below the exact
+        // pending insert count (or that lack initial buckets).
+        growth_retries += 1;
+        let mut todo = growth_shard_mask;
+        while todo != 0 {
+            let s = todo.trailing_zeros() as usize;
+            todo &= todo - 1;
+            let needed_inserts = inserts_per_shard[s] as usize;
+            let (want_chunk, want_buckets) =
+                with_lru_shard(s, |shard, static_nodes, static_buckets| {
+                    shard.ensure_init(static_nodes, static_buckets);
+                    let wc = shard.free_nodes < needed_inserts && shard.can_grow_chunks();
+                    let wb = shard.buckets_len(static_buckets) == 0;
+                    (wc, wb)
+                });
+            if !want_chunk && !want_buckets {
+                skip_growth_mask |= 1u32 << s;
+                continue;
+            }
+            if want_chunk {
+                if let Some(chunk) = try_alloc_lru_chunk_blocking() {
+                    let mut drop_c = None;
+                    with_lru_shard(s, |shard, static_nodes, static_buckets| {
+                        shard.ensure_init(static_nodes, static_buckets);
+                        drop_c = shard.attach_chunk(static_nodes.len(), chunk, needed_inserts);
+                    });
+                    recycle_unused_lru_chunk(drop_c);
+                } else {
+                    skip_growth_mask |= 1u32 << s;
+                }
+            }
+            if want_buckets {
+                if let Some(buckets) = try_alloc_lru_buckets_blocking(LRU_CHUNK_LEN) {
+                    let mut drop_b = None;
+                    with_lru_shard(s, |shard, static_nodes, static_buckets| {
+                        shard.ensure_init(static_nodes, static_buckets);
+                        drop_b = shard.install_buckets(static_buckets, buckets);
+                    });
+                    recycle_unused_lru_buckets(drop_b);
+                } else {
+                    skip_growth_mask |= 1u32 << s;
+                }
+            }
+        }
+    };
+
+    if can_alloc_large_lru_buckets() {
+        for (s, &want_len) in deferred.iter().enumerate() {
+            if want_len > 0 {
+                if let Some(buckets) = try_alloc_lru_buckets(want_len) {
+                    let mut drop_b = None;
+                    with_lru_shard(s, |shard, _, static_buckets| {
+                        drop_b = shard.install_buckets(static_buckets, buckets);
+                    });
+                    drop(drop_b);
+                }
+            }
+        }
+    }
+    drain_deferred_lru_frees();
+    refill_lru_reserve_pool(1);
+}
+
+#[inline]
+fn frame_has_pending_or_inflight_pagevec_op(phys_aligned: u64) -> bool {
+    let bmask = pagevec_bloom_mask(phys_aligned);
+    let huge_head = phys_aligned & !0x1f_ffff;
+    let is_subpage = huge_head != phys_aligned;
+    // Read `PENDING` strictly before `INFLIGHT` while the caller holds the
+    // target shard lock: any op that commits to this shard either did so before
+    // the shard lock was acquired or is still observable in `pv` or `INFLIGHT`.
+    let mut pending = PENDING_ANY_CPUS.load(Ordering::Acquire);
+    while pending != 0 {
+        let c = pending.trailing_zeros() as usize;
+        pending &= pending - 1;
+        let slot = &PER_CPU_PAGEVECS[c];
+        let b = slot.any_bloom.load(Ordering::Acquire);
+        if (b & bmask) != 0 {
+            // `shard -> pv` respects the canonical lock hierarchy and uses
+            // `try_lock` only so unrelated cold pages on Bloom collisions are
+            // never falsely skipped or blocked.
+            let exact = slot.pv.try_lock().map_or(true, |pv| {
+                pv.find_idx(phys_aligned).is_some()
+                    || (is_subpage
+                        && pv
+                            .find_idx(huge_head)
+                            .is_some_and(|hi| pv.entries[hi].is_huge_2m()))
+            });
+            if exact {
+                return true;
+            }
+        }
+    }
+    let mut inflight =
+        INFLIGHT_ADD_CPUS.load(Ordering::Acquire) | INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire);
+    while inflight != 0 {
+        let c = inflight.trailing_zeros() as usize;
+        inflight &= inflight - 1;
+        let slot = &PER_CPU_PAGEVECS[c];
+        let ib = slot.inflight_add_bloom.load(Ordering::Acquire)
+            | slot.inflight_remove_bloom.load(Ordering::Acquire);
+        if (ib & bmask) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lock-free conservative check for any pending or in-flight `Remove` matching
+/// `phys_aligned` on any CPU. Safe to call while holding a `slot.pv` lock; read
+/// `PENDING_REMOVE_CPUS` strictly before `INFLIGHT_REMOVE_CPUS`. When the caller
+/// already holds `PER_CPU_PAGEVECS[c].pv` and has verified that `phys_aligned`
+/// is an `Insert` (not a `Remove`) in that pagevec, pass `Some(c)` for
+/// `skip_pending_cpu` so unrelated Bloom collisions in the held pagevec do not
+/// cause false positives (in-flight removes on `c` are still checked).
+#[inline]
+/// Exact-PFN nonblocking check for whether any pending or in-flight `Remove`
+/// (or newer in-flight `reset_existing` recycle with `reset_seq >= start_seq`)
+/// targets `phys_aligned`, ignoring unrelated Bloom collisions.
+fn frame_has_pending_or_inflight_remove_op(
+    phys_aligned: u64,
+    skip_pending_cpu: Option<usize>,
+    start_seq: u64,
+) -> bool {
+    let bbit = pagevec_bloom_bit(phys_aligned);
+    let mut pending = PENDING_REMOVE_CPUS.load(Ordering::Acquire);
+    if let Some(skip) = skip_pending_cpu {
+        pending &= !(1u64 << skip);
+    }
+    while pending != 0 {
+        let c = pending.trailing_zeros() as usize;
+        pending &= pending - 1;
+        let rslot = &PER_CPU_PAGEVECS[c];
+        if (rslot.remove_bloom.load(Ordering::Acquire) & bbit) == 0 {
+            continue;
+        }
+        let mut exact_hit = None;
+        for _ in 0..4 {
+            if let Some(pv_c) = rslot.pv.try_lock() {
+                exact_hit = Some(
+                    pv_c.find_idx(phys_aligned)
+                        .is_some_and(|i| pv_c.entries[i].is_remove()),
+                );
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if exact_hit.unwrap_or(true) {
+            return true;
+        }
+    }
+    let mut inflight = INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire);
+    while inflight != 0 {
+        let c = inflight.trailing_zeros() as usize;
+        inflight &= inflight - 1;
+        let rslot = &PER_CPU_PAGEVECS[c];
+        let mut hit = None;
+        for _ in 0..4 {
+            hit = slot_has_inflight_remove_for(rslot, phys_aligned, bbit, start_seq);
+            if hit.is_some() {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if hit.unwrap_or(true) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Default)]
+struct NonblockingDrainOutcome {
+    /// Shards with contended pagevec/shard locks or an active in-flight flush.
+    contended_shards: u32,
+    /// Shards whose mandatory chunk/initial-bucket growth failed (e.g. buddy
+    /// fragmentation with exhausted reserves). Aging and inactive-candidate
+    /// scans still visit these shards so cold pages can be reclaimed and free
+    /// both physical memory and LRU slots, while per-frame
+    /// `frame_has_pending_or_inflight_pagevec_op` protects pending entries.
+    growth_blocked_shards: u32,
+    /// True when this drain applied a `Remove` or newer `reset_existing`
+    /// targeting the caller's watched `phys_aligned`.
+    removed_watched: bool,
+}
+
+impl NonblockingDrainOutcome {
+    #[inline]
+    fn all_blocked(self) -> u32 {
+        self.contended_shards | self.growth_blocked_shards
+    }
+}
+
+/// Nonblocking best-effort drain of all pending per-CPU pagevecs in global
+/// chronological `seq` order up to `cutoff_seq` (`try_lock` only; used by
+/// nonblocking aging, inactive-candidate scanning, `lru_mark_accessed`, and
+/// `lru_track_page`). Merges up to `MERGED_DRAIN_BATCH_CAP` (64) alternating
+/// cross-CPU operations targeting the same NUMA shard under a single shard
+/// lock acquisition, and never drains newer entries to a shard that already
+/// has an older in-flight or contended CPU pending.
+fn try_drain_all_pagevecs() -> NonblockingDrainOutcome {
+    try_drain_all_pagevecs_opts_for(false, None)
+}
+
+fn try_drain_all_pagevecs_opts(allow_bucket_resize: bool) -> NonblockingDrainOutcome {
+    try_drain_all_pagevecs_opts_for(allow_bucket_resize, None)
+}
+
+#[inline(never)]
+fn try_drain_all_pagevecs_opts_for(
+    allow_bucket_resize: bool,
+    watch: Option<(u64, u64)>,
+) -> NonblockingDrainOutcome {
+    let cutoff_seq = PAGEVEC_SEQ.load(Ordering::Acquire);
+    let mut contended_shards = 0u32;
+    let mut growth_blocked_shards = 0u32;
+    let mut removed_watched = false;
+    let mut pending_chunk: Option<(usize, LruChunkBox)> = None;
+    let mut bucket_growth_failed_shards: u32 = 0;
+
+    const MAX_ROUNDS: usize = cpu_local::MAX_CPUS * LRU_PAGEVEC_CAP + MAX_LRU_SHARDS + 4;
+    let mut finished = false;
+    for _ in 0..MAX_ROUNDS {
+        let mut need_chunk_shard: Option<usize> = None;
+        let mut need_buckets: Option<(usize, usize, bool)> = None;
+        let mut drop_chunk: Option<LruChunkBox> = None;
+        let mut drop_rehash_buckets: Option<LruBucketsBox> = None;
+        let mut applied_any = false;
+        let mut done = false;
+        let mut newly_blocked = false;
+
+        let step = || {
+            // Read PENDING strictly before locking, then read INFLIGHT after
+            // acquiring `flush_lock`/`pv` try-locks so no PENDING -> INFLIGHT
+            // transition can be missed and no newer op can jump ahead of an
+            // older in-flight batch on the same shard.
+            let pending = PENDING_ANY_CPUS.load(Ordering::Acquire);
+
+            let mut flush_guards: [Option<spin::MutexGuard<'_, ()>>; cpu_local::MAX_CPUS] =
+                [const { None }; cpu_local::MAX_CPUS];
+            let mut pv_guards: [Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS] =
+                [const { None }; cpu_local::MAX_CPUS];
+            let mut locked_mask = 0u64;
+
+            let mut pm = pending;
+            while pm != 0 {
+                let c = pm.trailing_zeros() as usize;
+                pm &= pm - 1;
+                let slot = &PER_CPU_PAGEVECS[c];
+                let Some(fg) = slot.flush_lock.try_lock() else {
+                    let s = slot.pending_shards.load(Ordering::Acquire);
+                    contended_shards |= if s != 0 { s } else { u32::MAX };
+                    newly_blocked = true;
+                    continue;
+                };
+                let Some(pv) = slot.pv.try_lock() else {
+                    drop(fg);
+                    let s = slot.pending_shards.load(Ordering::Acquire);
+                    contended_shards |= if s != 0 { s } else { u32::MAX };
+                    newly_blocked = true;
+                    continue;
+                };
+                flush_guards[c] = Some(fg);
+                pv_guards[c] = Some(pv);
+                locked_mask |= 1u64 << c;
+            }
+
+            let mut inflight = INFLIGHT_ADD_CPUS.load(Ordering::Acquire)
+                | INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire);
+            while inflight != 0 {
+                let c = inflight.trailing_zeros() as usize;
+                inflight &= inflight - 1;
+                let s = PER_CPU_PAGEVECS[c].inflight_shards.load(Ordering::Acquire);
+                contended_shards |= if s != 0 { s } else { u32::MAX };
+            }
+
+            // Pick the globally oldest unblocked operation (`seq <= cutoff_seq`)
+            // to select `target_shard`.
+            let skip_shards = contended_shards | growth_blocked_shards;
+            let mut target_shard_opt: Option<usize> = None;
+            let mut best_seq = u64::MAX;
+            let mut lm = locked_mask;
+            while lm != 0 {
+                let c = lm.trailing_zeros() as usize;
+                lm &= lm - 1;
+                let pv = pv_guards[c].as_ref().unwrap();
+                for i in 0..pv.len {
+                    if pv.seqs[i] > cutoff_seq {
+                        break;
+                    }
+                    let s = shard_for_phys(pv.entries[i].phys_aligned());
+                    if (skip_shards & (1u32 << s)) != 0 {
+                        continue;
+                    }
+                    if pv.seqs[i] < best_seq {
+                        best_seq = pv.seqs[i];
+                        target_shard_opt = Some(s);
+                    }
+                    break;
+                }
+            }
+
+            let Some(target_shard) = target_shard_opt else {
+                for g in pv_guards.iter_mut().rev() {
+                    drop(g.take());
+                }
+                for fg in flush_guards.iter_mut().rev() {
+                    drop(fg.take());
+                }
+                done = true;
+                return;
+            };
+
+            let target_bit = 1u32 << target_shard;
+            let bucket_growth_failed = (bucket_growth_failed_shards & target_bit) != 0;
+            let mut touched_cpus = 0u64;
+
+            let shard_contended =
+                try_with_lru_shard(target_shard, |shard, static_nodes, static_buckets| {
+                    shard.ensure_init(static_nodes, static_buckets);
+                    if let Some((cs, chunk)) = pending_chunk.take() {
+                        if cs == target_shard {
+                            drop_chunk =
+                                shard.attach_chunk(static_nodes.len(), chunk, LRU_CHUNK_LEN);
+                        } else {
+                            pending_chunk = Some((cs, chunk));
+                        }
+                    }
+                    drop_rehash_buckets = shard.rehash_step(
+                        static_nodes,
+                        static_buckets,
+                        REHASH_BUCKETS_PER_LOCK,
+                        REHASH_NODES_PER_LOCK,
+                    );
+
+                    let mut batch_len = 0usize;
+                    let mut deferred = [PagevecOp::empty(); MERGED_DRAIN_BATCH_CAP];
+                    let mut deferred_seqs = [0u64; MERGED_DRAIN_BATCH_CAP];
+                    let mut deferred_active_mask: u64 = 0;
+                    let mut pushed_phys = [0u64; MERGED_DRAIN_BATCH_CAP];
+                    let mut pushed_list = [LIST_FREE; MERGED_DRAIN_BATCH_CAP];
+
+                    while batch_len < MERGED_DRAIN_BATCH_CAP {
+                        let mut next_pick: Option<(usize, usize)> = None;
+                        let mut next_seq = u64::MAX;
+                        let mut cm = locked_mask;
+                        while cm != 0 {
+                            let c = cm.trailing_zeros() as usize;
+                            cm &= cm - 1;
+                            let pv = pv_guards[c].as_ref().unwrap();
+                            for i in 0..pv.len {
+                                if pv.seqs[i] > cutoff_seq {
+                                    break;
+                                }
+                                if shard_for_phys(pv.entries[i].phys_aligned()) != target_shard {
+                                    continue;
+                                }
+                                if pv.seqs[i] < next_seq {
+                                    next_seq = pv.seqs[i];
+                                    next_pick = Some((c, i));
+                                }
+                                break;
+                            }
+                        }
+                        let Some((c, idx)) = next_pick else {
+                            break;
+                        };
+                        let (op, op_seq, op_reset_seq) = {
+                            let pv = pv_guards[c].as_ref().unwrap();
+                            (pv.entries[idx], pv.seqs[idx], pv.reset_seqs[idx])
+                        };
+                        let op_notify_seq = if op.is_remove() {
+                            op_seq
+                        } else if op.is_reset_existing() {
+                            op_reset_seq
+                        } else {
+                            u64::MAX
+                        };
+                        if let Some(pushed) =
+                            apply_op_locked(shard, static_nodes, static_buckets, op, op_notify_seq)
+                        {
+                            if pushed != LIST_FREE {
+                                pushed_phys[batch_len] = op.phys_aligned();
+                                pushed_list[batch_len] = pushed;
+                            }
+                            shard.apply_anon_delta(op.anon_delta());
+                            if op.is_remove() || op.is_reset_existing() {
+                                let rem_phys = op.phys_aligned();
+                                if let Some((wp, wseq)) = watch {
+                                    if rem_phys == wp
+                                        && ((op.is_remove() && op_seq >= wseq)
+                                            || (op.is_reset_existing() && op_reset_seq >= wseq))
+                                    {
+                                        removed_watched = true;
+                                    }
+                                }
+                            }
+                            if op.is_remove() && deferred_active_mask != 0 {
+                                let rem_phys = op.phys_aligned();
+                                let mut m = deferred_active_mask;
+                                while m != 0 {
+                                    let d = m.trailing_zeros() as usize;
+                                    m &= m - 1;
+                                    if deferred[d].phys_aligned() == rem_phys {
+                                        shard.apply_anon_delta(deferred[d].anon_delta());
+                                        deferred_active_mask &= !(1u64 << d);
+                                    }
+                                }
+                                if shard.free_head != LRU_NONE && deferred_active_mask != 0 {
+                                    let mut rm = deferred_active_mask;
+                                    while rm != 0 {
+                                        let d = rm.trailing_zeros() as usize;
+                                        rm &= rm - 1;
+                                        let dop = deferred[d];
+                                        let dseq = deferred_seqs[d];
+                                        let d_notify_seq = if dop.is_reset_existing() {
+                                            dseq
+                                        } else {
+                                            u64::MAX
+                                        };
+                                        if let Some(dpushed) = apply_op_locked(
+                                            shard,
+                                            static_nodes,
+                                            static_buckets,
+                                            dop,
+                                            d_notify_seq,
+                                        ) {
+                                            shard.apply_anon_delta(dop.anon_delta());
+                                            deferred_active_mask &= !(1u64 << d);
+                                            if dop.is_reset_existing() {
+                                                let dphys = dop.phys_aligned();
+                                                if let Some((wp, wseq)) = watch {
+                                                    if dphys == wp && dseq >= wseq {
+                                                        removed_watched = true;
+                                                    }
+                                                }
+                                            }
+                                            if dpushed != LIST_FREE {
+                                                pushed_phys[d] = dop.phys_aligned();
+                                                pushed_list[d] = dpushed;
+                                                reposition_retried_deferred_node(
+                                                    shard,
+                                                    static_nodes,
+                                                    dpushed,
+                                                    dop.phys_aligned(),
+                                                    d,
+                                                    batch_len,
+                                                    &pushed_phys,
+                                                    &pushed_list,
+                                                );
+                                            }
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            batch_len += 1;
+                            pv_guards[c].as_mut().unwrap().remove_at(idx);
+                            touched_cpus |= 1u64 << c;
+                            applied_any = true;
+                        } else {
+                            // If this shard is full (`free_head == LRU_NONE`)
+                            // but already has buckets, drain any conflict-free
+                            // pending `Remove` targeting `target_shard` first
+                            // so later removals immediately reclaim LRU slots
+                            // even under permanent chunk fragmentation.
+                            if shard.free_head == LRU_NONE && shard.buckets_len(static_buckets) > 0
+                            {
+                                let mut rem_pick: Option<(usize, usize, u64)> = None;
+                                let mut rm = locked_mask;
+                                while rm != 0 {
+                                    let rc = rm.trailing_zeros() as usize;
+                                    rm &= rm - 1;
+                                    let rpv = pv_guards[rc].as_ref().unwrap();
+                                    for ri in 0..rpv.len {
+                                        let rseq = rpv.seqs[ri];
+                                        if rseq > cutoff_seq {
+                                            break;
+                                        }
+                                        let rop = rpv.entries[ri];
+                                        if !rop.is_remove() {
+                                            continue;
+                                        }
+                                        let rphys = rop.phys_aligned();
+                                        if shard_for_phys(rphys) != target_shard {
+                                            continue;
+                                        }
+                                        if rem_pick.is_some_and(|(_, _, bs)| rseq >= bs) {
+                                            continue;
+                                        }
+                                        let mut has_earlier_conflict = false;
+                                        let mut om = locked_mask;
+                                        while om != 0 && !has_earlier_conflict {
+                                            let oc = om.trailing_zeros() as usize;
+                                            om &= om - 1;
+                                            let opv = pv_guards[oc].as_ref().unwrap();
+                                            for oi in 0..opv.len {
+                                                if opv.seqs[oi] >= rseq {
+                                                    break;
+                                                }
+                                                if opv.entries[oi].phys_aligned() == rphys {
+                                                    has_earlier_conflict = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if !has_earlier_conflict {
+                                            rem_pick = Some((rc, ri, rseq));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some((rc, ri, rseq)) = rem_pick {
+                                    let rop = pv_guards[rc].as_ref().unwrap().entries[ri];
+                                    let _ = apply_op_locked(
+                                        shard,
+                                        static_nodes,
+                                        static_buckets,
+                                        rop,
+                                        rseq,
+                                    );
+                                    if let Some((wp, wseq)) = watch {
+                                        if rop.phys_aligned() == wp && rseq >= wseq {
+                                            removed_watched = true;
+                                        }
+                                    }
+                                    shard.apply_anon_delta(rop.anon_delta());
+                                    batch_len += 1;
+                                    pv_guards[rc].as_mut().unwrap().remove_at(ri);
+                                    touched_cpus |= 1u64 << rc;
+                                    applied_any = true;
+                                    continue;
+                                }
+                            }
+                            if heap_ready_for_lru_growth() {
+                                if shard.free_head == LRU_NONE && shard.can_grow_chunks() {
+                                    need_chunk_shard = Some(target_shard);
+                                }
+                                if shard.buckets_len(static_buckets) == 0 {
+                                    need_buckets = Some((target_shard, LRU_CHUNK_LEN, true));
+                                }
+                                if need_chunk_shard.is_none() && need_buckets.is_none() {
+                                    deferred[batch_len] = op;
+                                    deferred_seqs[batch_len] = op_reset_seq;
+                                    deferred_active_mask |= 1u64 << batch_len;
+                                    batch_len += 1;
+                                    pv_guards[c].as_mut().unwrap().remove_at(idx);
+                                    touched_cpus |= 1u64 << c;
+                                    applied_any = true;
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                deferred[batch_len] = op;
+                                deferred_seqs[batch_len] = op_reset_seq;
+                                deferred_active_mask |= 1u64 << batch_len;
+                                batch_len += 1;
+                                pv_guards[c].as_mut().unwrap().remove_at(idx);
+                                touched_cpus |= 1u64 << c;
+                                applied_any = true;
+                            }
+                        }
+                    }
+
+                    if deferred_active_mask != 0 {
+                        let mut m = deferred_active_mask;
+                        while m != 0 {
+                            let d = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            shard.apply_anon_delta(deferred[d].anon_delta());
+                        }
+                    }
+
+                    if !bucket_growth_failed
+                        && allow_bucket_resize
+                        && heap_ready_for_lru_growth()
+                        && need_buckets.is_none()
+                    {
+                        let want = shard.desired_buckets_len(static_buckets);
+                        if want > 0 {
+                            need_buckets = Some((target_shard, want, false));
+                        }
+                    }
+                })
+                .is_none();
+
+            if shard_contended {
+                contended_shards |= target_bit;
+                newly_blocked = true;
+            }
+
+            let mut tm = touched_cpus;
+            while tm != 0 {
+                let c = tm.trailing_zeros() as usize;
+                tm &= tm - 1;
+                sync_slot_metadata_locked(c, &PER_CPU_PAGEVECS[c], pv_guards[c].as_ref().unwrap());
+            }
+
+            for g in pv_guards.iter_mut().rev() {
+                drop(g.take());
+            }
+            for fg in flush_guards.iter_mut().rev() {
+                drop(fg.take());
+            }
+        };
+
+        #[cfg(feature = "host_harness")]
+        {
+            let mut step = step;
+            step();
+        }
+        #[cfg(not(feature = "host_harness"))]
+        x86_64::instructions::interrupts::without_interrupts(step);
+
+        try_recycle_unused_lru_chunk_nonblocking(drop_chunk);
+        drop(drop_rehash_buckets);
+
+        if done {
+            finished = true;
+            break;
+        }
+        if let Some(s) = need_chunk_shard {
+            match try_alloc_lru_chunk_result(LruAllocMode::NonBlocking) {
+                Ok(chunk) => pending_chunk = Some((s, chunk)),
+                Err(_) => {
+                    // Best-effort nonblocking drain never discards pending
+                    // inserts when chunk growth fails (whether due to buddy
+                    // contention or fragmentation): leave ops intact in `pv`
+                    // and mark `growth_blocked_shards` so reclaim can still
+                    // scan existing cold pages on this shard to free memory.
+                    growth_blocked_shards |= 1u32 << s;
+                    newly_blocked = true;
+                }
+            }
+        }
+        if let Some((s, want_b, is_mandatory)) = need_buckets {
+            let alloc_res = if is_mandatory {
+                try_alloc_lru_buckets_result(want_b, LruAllocMode::NonBlocking)
+            } else {
+                try_alloc_lru_buckets_optional(want_b)
+            };
+            match alloc_res {
+                Ok(buckets) => {
+                    let mut drop_b = Some(buckets);
+                    let installed = try_with_lru_shard(s, |shard, static_nodes, static_buckets| {
+                        shard.ensure_init(static_nodes, static_buckets);
+                        if let Some(b) = drop_b.take() {
+                            drop_b = shard.install_buckets(static_buckets, b);
+                        }
+                    })
+                    .is_some();
+                    try_recycle_unused_lru_buckets_nonblocking(drop_b);
+                    if !installed {
+                        contended_shards |= 1u32 << s;
+                        newly_blocked = true;
+                    }
+                }
+                Err(_) if want_b == LRU_CHUNK_LEN => {
+                    // Mandatory initial bucket table allocation failed on a
+                    // nonblocking drain: defer this shard rather than dropping
+                    // pending inserts.
+                    growth_blocked_shards |= 1u32 << s;
+                    newly_blocked = true;
+                }
+                Err(_) => {
+                    bucket_growth_failed_shards |= 1u32 << s;
+                }
+            }
+        }
+        if !applied_any && need_chunk_shard.is_none() && need_buckets.is_none() && !newly_blocked {
+            finished = true;
+            break;
+        }
+    }
+    try_recycle_unused_lru_chunk_nonblocking(pending_chunk.map(|(_, c)| c));
+    if !finished {
+        contended_shards = u32::MAX;
+    }
+
+    let mut inflight =
+        INFLIGHT_ADD_CPUS.load(Ordering::Acquire) | INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire);
+    while inflight != 0 {
+        let cpu = inflight.trailing_zeros() as usize;
+        inflight &= inflight - 1;
+        let s = PER_CPU_PAGEVECS[cpu]
+            .inflight_shards
+            .load(Ordering::Acquire);
+        contended_shards |= if s != 0 { s } else { u32::MAX };
+    }
+    NonblockingDrainOutcome {
+        contended_shards,
+        growth_blocked_shards,
+        removed_watched,
+    }
+}
+
+/// Drain all non-empty or in-flight per-CPU pagevecs in global chronological
+/// `seq` order up to `cutoff_seq` (used by cold-path scanners/queries such as
+/// `/proc/vmstat`, `lru_mark_accessed_sync`, and bulk THP operations).
+/// Reads `PENDING` masks strictly BEFORE `INFLIGHT` masks so a concurrent drain
+/// transitioning `PENDING -> INFLIGHT` can never slip unobserved.
+fn drain_all_pagevecs() {
+    for _ in 0..4 {
+        let pending = PENDING_ANY_CPUS.load(Ordering::Acquire);
+        let inflight = INFLIGHT_ADD_CPUS.load(Ordering::Acquire)
+            | INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire);
+        let mask = pending | inflight;
+        if mask == 0 {
+            break;
+        }
+        drain_pagevecs_merged_up_to(mask, None);
+    }
+    // Final INFLIGHT barrier after reading PENDING=0 (or bounded retries) so
+    // any concurrent drain detached right before exit finishes committing.
+    let mut inflight =
+        INFLIGHT_ADD_CPUS.load(Ordering::Acquire) | INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire);
+    while inflight != 0 {
+        let cpu = inflight.trailing_zeros() as usize;
+        inflight &= inflight - 1;
+        let slot = &PER_CPU_PAGEVECS[cpu];
+        let await_flush = || {
+            let _g = slot.flush_lock.lock();
+        };
+        #[cfg(feature = "host_harness")]
+        await_flush();
+        #[cfg(not(feature = "host_harness"))]
+        x86_64::instructions::interrupts::without_interrupts(await_flush);
+    }
+    drain_deferred_lru_frees();
+    refill_lru_reserve_pool(4);
+}
+
+/// Drain any CPU pagevec whose pending or in-flight bloom intersects
+/// `bloom_mask`. `skip_pending_cpu` skips only local pending coalescing on the
+/// caller's own CPU; in-flight flushes are always awaited on all CPUs.
+#[inline]
+fn drain_conflicting_pagevecs(
+    skip_pending_cpu: Option<usize>,
+    phys_aligned: u64,
+    also_match_huge_head: bool,
+    check_adds: bool,
+    check_removes: bool,
+) {
+    let huge_head = phys_aligned & !0x1f_ffff;
+    let bloom_mask = if also_match_huge_head {
+        pagevec_bloom_mask(phys_aligned)
+    } else {
+        pagevec_bloom_bit(phys_aligned)
+    };
+    let mut pending_mask = if check_adds && check_removes {
+        PENDING_ANY_CPUS.load(Ordering::Acquire)
+    } else {
+        let mut m = 0u64;
+        if check_adds {
+            m |= PENDING_ADD_CPUS.load(Ordering::Acquire);
+        }
+        if check_removes {
+            m |= PENDING_REMOVE_CPUS.load(Ordering::Acquire);
+        }
+        m
+    };
+    if let Some(cpu) = skip_pending_cpu {
+        pending_mask &= !(1u64 << cpu);
+    }
+
+    // Read INFLIGHT masks strictly AFTER PENDING masks (producer publishes
+    // INFLIGHT before clearing PENDING) so no detached batch is ever missed.
+    let mut inflight_mask = 0u64;
+    if check_adds {
+        inflight_mask |= INFLIGHT_ADD_CPUS.load(Ordering::Acquire);
+    }
+    if check_removes {
+        inflight_mask |= INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire);
+    }
+
+    let mut mask = pending_mask | inflight_mask;
+    while mask != 0 {
+        let cpu = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let slot = &PER_CPU_PAGEVECS[cpu];
+        let check_pending = (pending_mask & (1u64 << cpu)) != 0;
+        if check_pending {
+            let pending_bloom_hit = if check_adds && check_removes {
+                (slot.any_bloom.load(Ordering::Acquire) & bloom_mask) != 0
+            } else if check_adds {
+                (slot.add_bloom.load(Ordering::Acquire) & bloom_mask) != 0
+            } else {
+                check_removes && (slot.remove_bloom.load(Ordering::Acquire) & bloom_mask) != 0
+            };
+            if pending_bloom_hit {
+                // Verify an exact physical-address conflict before draining so
+                // unrelated frames sharing a 64-bit Bloom bit do not force
+                // redundant remote drains and shard locks.
+                let exact_pending_hit = with_cpu_pagevec(cpu, |pv, _| {
+                    let matches = |addr: u64| {
+                        pv.find_idx(addr).is_some_and(|i| {
+                            let is_rem = pv.entries[i].is_remove();
+                            (check_removes && is_rem) || (check_adds && !is_rem)
+                        })
+                    };
+                    matches(phys_aligned)
+                        || (also_match_huge_head && huge_head != phys_aligned && matches(huge_head))
+                });
+                if exact_pending_hit {
+                    drain_cpu_pagevec(cpu);
+                    continue;
+                }
+            }
+        }
+        // Always read in-flight blooms STRICTLY AFTER reading pending blooms
+        // and `slot.pv`: `drain_cpu_pagevec` publishes `inflight_*_bloom`
+        // before clearing `add_bloom`/`remove_bloom` and unlocking `slot.pv`,
+        // so checking in-flight afterward cannot miss a concurrent detach.
+        let inflight_hit = (check_adds
+            && (slot.inflight_add_bloom.load(Ordering::Acquire) & bloom_mask) != 0)
+            || (check_removes
+                && (slot.inflight_remove_bloom.load(Ordering::Acquire) & bloom_mask) != 0);
+        if inflight_hit {
+            drain_cpu_pagevec(cpu);
+        }
+    }
+}
+
+#[inline]
+fn enqueue_pagevec_op(cpu_id: usize, op: PagevecOp) {
+    let phys_aligned = op.phys_aligned();
+    loop {
+        let mut need_drain = false;
+        let enqueued = with_cpu_pagevec(cpu_id, |pv, slot| {
+            if let Some(existing_idx) = pv.find_idx(phys_aligned) {
+                // Flush before coalescing when:
+                // 1. An incoming non-resetting `active_hint = true` targets an
+                //    earlier non-resetting Insert (so promotion decisions
+                //    observe the committed shard's exact `list`/`referenced`), or
+                // 2. An incoming non-resetting Insert changes `kind` (e.g.
+                //    Anon <-> File), so an `Anon -> File -> Anon` sequence
+                //    preserves its MRU list-front move instead of collapsing
+                //    into a no-op against the committed shard state.
+                let need_pre_drain = match (pv.entries[existing_idx], op) {
+                    (
+                        PagevecOp::Insert {
+                            active_hint: false,
+                            reset_existing: false,
+                            pre_access: 0..=1,
+                            ..
+                        },
+                        PagevecOp::Insert {
+                            active_hint: true,
+                            reset_existing: false,
+                            ..
+                        },
+                    ) => true,
+                    (
+                        PagevecOp::Insert {
+                            kind: old_kind,
+                            is_huge_2m: old_huge,
+                            ..
+                        },
+                        PagevecOp::Insert {
+                            kind: new_kind,
+                            is_huge_2m: new_huge,
+                            reset_existing: false,
+                            ..
+                        },
+                    ) if (!old_huge || new_huge) && old_kind != new_kind => true,
+                    (
+                        PagevecOp::Insert {
+                            is_huge_2m: false,
+                            reset_existing: false,
+                            ..
+                        },
+                        PagevecOp::Insert {
+                            is_huge_2m: true,
+                            reset_existing: false,
+                            ..
+                        },
+                    ) => true,
+                    _ => false,
+                };
+                if need_pre_drain {
+                    need_drain = true;
+                    return false;
+                }
+                pv.coalesce_at_on_cpu(cpu_id, existing_idx, op, None);
+                sync_slot_metadata_locked(cpu_id, slot, pv);
+            } else if pv.len < LRU_PAGEVEC_CAP {
+                pv.push_on_cpu(cpu_id, op, None);
+                mark_slot_pending_locked(cpu_id, slot, pv, op);
+            } else {
+                need_drain = true;
+                return false;
+            }
+            need_drain = pv.len >= LRU_PAGEVEC_CAP;
+            true
+        });
+        if need_drain {
+            drain_cpu_pagevec(cpu_id);
+        }
+        if enqueued {
+            break;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalPagevecAccess {
+    Hit(bool),
+    SubpageRemoved,
+    HugeHeadRemoved,
+    Contended,
+    Miss,
+}
+
+#[inline]
+fn apply_mark_accessed_entry_locked(slot: &PerCpuPagevecSlot, pv: &mut LruPagevec, idx: usize) {
+    let mut op = pv.entries[idx];
+    if let PagevecOp::Insert {
+        active_hint,
+        pre_access,
+        post_access,
+        ..
+    } = &mut op
+    {
+        if *active_hint {
+            *post_access = post_access.saturating_add(1).min(1);
+        } else {
+            *pre_access = pre_access.saturating_add(1).min(3);
+        }
+        let old_reset_seq = pv.reset_seqs[idx];
+        let old_kind_seq = pv.kind_seqs[idx];
+        pv.remove_at(idx);
+        pv.push_with_meta(op, old_reset_seq, Some(old_kind_seq));
+        slot.head_seq.store(pv.head_seq(), Ordering::Release);
+    }
+}
+
+#[inline]
+fn apply_mark_accessed_in_pagevec_locked(
+    slot: &PerCpuPagevecSlot,
+    pv: &mut LruPagevec,
+    phys_aligned: u64,
+) -> LocalPagevecAccess {
+    let Some(idx) = pv.find_idx_or_huge_head(phys_aligned) else {
+        return LocalPagevecAccess::Miss;
+    };
+    match pv.entries[idx] {
+        PagevecOp::Insert {
+            phys_aligned: entry_phys,
+            is_huge_2m: false,
+            reset_existing: true,
+            ..
+        } if entry_phys != phys_aligned => {
+            // A coalesced `Remove -> 4 KiB Insert` at `huge_head` invalidates
+            // any obsolete committed 2 MiB huge page at `huge_head` without
+            // covering interior subpage `phys_aligned`.
+            LocalPagevecAccess::HugeHeadRemoved
+        }
+        PagevecOp::Insert {
+            phys_aligned: entry_phys,
+            ..
+        } if entry_phys != phys_aligned => {
+            // A pending 2 MiB huge head must not intercept accesses to an
+            // interior 4 KiB subpage (`phys_aligned != huge_head`) because an
+            // exact 4 KiB entry may already exist in the shard or another CPU's
+            // pagevec and takes precedence per `DynamicLruShard::mark_accessed`.
+            // Fall through so the caller drains and resolves exact-match first.
+            LocalPagevecAccess::Miss
+        }
+        PagevecOp::Insert { .. } => {
+            apply_mark_accessed_entry_locked(slot, pv, idx);
+            LocalPagevecAccess::Hit(true)
+        }
+        PagevecOp::Remove {
+            phys_aligned: removed_phys,
+            ..
+        } => {
+            let huge_head = phys_aligned & !0x1f_ffff;
+            if removed_phys != phys_aligned {
+                // Matched `huge_head` via `find_idx_or_huge_head` while accessing a
+                // 4 KiB subpage. This `Remove` may belong to a 4 KiB page at
+                // `huge_head` (not a 2 MiB huge page), so never suppress an exact
+                // 4 KiB match for `phys_aligned`; only invalidate the covering
+                // huge-head fallback.
+                LocalPagevecAccess::HugeHeadRemoved
+            } else if (removed_phys & 0x1f_ffff) != 0 && has_huge_2m_for_head(huge_head) {
+                if pv.find_idx(huge_head).is_some_and(|hi| {
+                    let e = pv.entries[hi];
+                    e.is_remove() || (e.is_reset_existing() && !e.is_huge_2m())
+                }) {
+                    LocalPagevecAccess::Hit(false)
+                } else {
+                    // A 4 KiB subpage Remove may be superseded by a newer 2 MiB
+                    // huge-page Insert on another CPU or in the shard.
+                    LocalPagevecAccess::SubpageRemoved
+                }
+            } else {
+                LocalPagevecAccess::Hit(false)
+            }
+        }
+    }
+}
+
+#[inline]
+fn apply_mark_accessed_in_local_pagevec(cpu_id: usize, phys_aligned: u64) -> LocalPagevecAccess {
+    with_cpu_pagevec(cpu_id, |pv, slot| {
+        apply_mark_accessed_in_pagevec_locked(slot, pv, phys_aligned)
+    })
+}
+
+#[inline]
+fn try_apply_mark_accessed_in_pagevec(cpu_id: usize, phys_aligned: u64) -> LocalPagevecAccess {
+    try_with_cpu_pagevec(cpu_id, |pv, slot| {
+        apply_mark_accessed_in_pagevec_locked(slot, pv, phys_aligned)
+    })
+    .unwrap_or(LocalPagevecAccess::Contended)
+}
+
+/// Track a newly cached/faulted physical frame in the global 2-list LRU
+/// (strictly nonblocking: `try_lock` only, skips cleanly on transient
+/// contention, resolves pending remote conflicts before adding, and drains full
+/// pagevecs non-blockingly without rehashing populated shards).
+pub fn lru_track_page(phys_addr: u64, kind: LruPageKind) {
+    lru_track_page_with_hooks(phys_addr, kind, || {}, || {});
+}
+
+#[cfg(test)]
+fn lru_track_page_with_hook(phys_addr: u64, kind: LruPageKind, post_publish_hook: impl FnMut()) {
+    lru_track_page_with_hooks(phys_addr, kind, || {}, post_publish_hook);
+}
+
+/// Exact-PFN check for whether `slot` currently has an in-flight `Remove` (or
+/// `reset_existing` recycle) matching `phys_aligned`:
+/// - `Some(false)`: no matching in-flight removal (including unrelated Bloom
+///   collisions verified against the detached `inflight_buf`).
+/// - `Some(true)`: exact PFN match in `inflight_buf`, or a synthetic
+///   bloom-only in-flight marker (`ibuf.len == 0`).
+/// - `None`: `inflight_buf.try_lock()` transiently contended during detach/merge.
+#[inline]
+fn slot_has_inflight_remove_for(
+    slot: &PerCpuPagevecSlot,
+    phys_aligned: u64,
+    bbit: u64,
+    start_seq: u64,
+) -> Option<bool> {
+    if (slot.inflight_remove_bloom.load(Ordering::Acquire) & bbit) == 0 {
+        return Some(false);
+    }
+    match slot.inflight_buf.try_lock() {
+        Some(ibuf) => {
+            if ibuf.len == 0 {
+                return Some((slot.inflight_remove_bloom.load(Ordering::Acquire) & bbit) != 0);
+            }
+            for i in 0..ibuf.len {
+                let e = ibuf.entries[i];
+                if e.phys_aligned() == phys_aligned
+                    && (e.is_remove() || (e.is_reset_existing() && ibuf.reset_seqs[i] >= start_seq))
+                {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }
+        None => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackAttemptOutcome {
+    Done { drain_after: bool },
+    RetrySpin,
+    RetryLocalContended,
+    DrainAndRetry,
+}
+
+/// Update matching pending 4 KiB Inserts across `target_cpus` in place when
+/// shard growth is blocked, verifying no concurrent removal occurred.
+/// Returns `(raced_abort, updated_any, remaining_contended_cpus)`.
+fn try_update_remote_pending_kind_in_place(
+    phys_aligned: u64,
+    bbit: u64,
+    start_seq: u64,
+    kind: LruPageKind,
+    watch: &TrackWatchGuard,
+    initial_cpus: u64,
+    max_retries: usize,
+) -> (bool, bool, u64) {
+    let mut target_cpus = initial_cpus;
+    let mut raced_abort = false;
+    let mut updated_any = false;
+    let mut contended_cpus = 0u64;
+    for retry in 0..max_retries {
+        let mut scan = if retry == 0 {
+            target_cpus
+        } else {
+            contended_cpus
+        };
+        contended_cpus = 0;
+        while scan != 0 {
+            let rc = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            let rslot = &PER_CPU_PAGEVECS[rc];
+            if (rslot.add_bloom.load(Ordering::Acquire) & bbit) == 0 {
+                continue;
+            }
+            // 0 = not-present, 1 = raced abort, 2 = contended, 3 = found/updated insert
+            let update_one_cpu = || -> u8 {
+                let Some(mut pv_rc) = rslot.pv.try_lock() else {
+                    return 2;
+                };
+                if frame_has_pending_or_inflight_remove_op(phys_aligned, Some(rc), start_seq) {
+                    return 1;
+                }
+                core::sync::atomic::fence(Ordering::SeqCst);
+                if has_inflight_remove_guard_for(phys_aligned, bbit)
+                    || watch.was_superseded(start_seq, kind)
+                {
+                    return 1;
+                }
+                if let Some(idx) = pv_rc.find_idx(phys_aligned) {
+                    let e = pv_rc.entries[idx];
+                    if (e.is_remove() && pv_rc.seqs[idx] >= start_seq)
+                        || (e.is_reset_existing() && pv_rc.reset_seqs[idx] >= start_seq)
+                        || (matches!(
+                            e,
+                            PagevecOp::Insert {
+                                kind: LruPageKind::File,
+                                ..
+                            }
+                        ) && kind != LruPageKind::File
+                            && pv_rc.kind_seqs[idx] >= start_seq)
+                    {
+                        return 1;
+                    }
+                    if !e.is_remove() {
+                        if pv_rc.update_kind_and_touch_at(idx, kind) {
+                            sync_slot_metadata_locked(rc, rslot, &pv_rc);
+                            if kind == LruPageKind::File {
+                                notify_file_watchers(phys_aligned, u64::MAX, Some(watch.slot));
+                            }
+                        }
+                        return 3;
+                    }
+                }
+                0
+            };
+            #[cfg(feature = "host_harness")]
+            let st = update_one_cpu();
+            #[cfg(not(feature = "host_harness"))]
+            let st = x86_64::instructions::interrupts::without_interrupts(update_one_cpu);
+            if st == 1 {
+                raced_abort = true;
+                break;
+            } else if st == 2 {
+                contended_cpus |= 1u64 << rc;
+            } else if st == 3 {
+                updated_any = true;
+            }
+        }
+        if raced_abort || contended_cpus == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+        target_cpus = contended_cpus;
+    }
+    (raced_abort, updated_any, contended_cpus)
+}
+
+/// Check whether any CPU in `override_cpus` (excluding `local_cpu`) currently
+/// holds a newer `File` insert or newer recycle for `phys_aligned`, or remains
+/// contended so an `Anon` local override cannot safely proceed over it.
+/// Returns `0` = clean, `1` = confirmed newer `File`/recycle/Remove (abort),
+/// `2` = transiently contended (retry).
+#[inline]
+fn check_override_cpus_for_anon(
+    override_cpus: u64,
+    local_cpu: usize,
+    phys_aligned: u64,
+    bbit: u64,
+    start_seq: u64,
+) -> u8 {
+    let mut scan = override_cpus & !(1u64 << local_cpu);
+    while scan != 0 {
+        let rc = scan.trailing_zeros() as usize;
+        scan &= scan - 1;
+        let rslot = &PER_CPU_PAGEVECS[rc];
+        if (rslot.any_bloom.load(Ordering::Acquire) & bbit) == 0 {
+            continue;
+        }
+        match rslot.pv.try_lock() {
+            Some(pv_c) => {
+                if let Some(idx) = pv_c.find_idx(phys_aligned) {
+                    match pv_c.entries[idx] {
+                        PagevecOp::Remove { .. } => return 1,
+                        PagevecOp::Insert {
+                            kind: old_kind,
+                            reset_existing,
+                            ..
+                        } => {
+                            if (reset_existing && pv_c.reset_seqs[idx] >= start_seq)
+                                || (pv_c.kind_seqs[idx] >= start_seq
+                                    && old_kind == LruPageKind::File)
+                            {
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                let rk = rslot.track_dekker_key.load(Ordering::Acquire);
+                if (rk & !0xfff) == phys_aligned && (rk & 1) != 0 {
+                    return 1;
+                }
+                return 2;
+            }
+        }
+    }
+    0
+}
+
+fn lru_track_page_with_hooks(
+    phys_addr: u64,
+    kind: LruPageKind,
+    mut pre_publish_hook: impl FnMut(),
+    mut post_publish_hook: impl FnMut(),
+) {
+    let phys_aligned = phys_addr & !0xfff;
+    let shard_id = shard_for_phys(phys_aligned);
+    let cpu_id = current_lru_cpu_id();
+    let bbit = pagevec_bloom_bit(phys_aligned);
+    // Register exact-PFN watcher strictly BEFORE sampling `PAGEVEC_SEQ` and
+    // checking in-flight removal guards (`SeqCst` fence inside `new`), so any
+    // concurrent `BatchRemoveGuard`, `LruPagevec::push(Remove|reset_existing)`,
+    // `remove_page`, `demote_huge_head`, or higher-priority `File` commit for
+    // `phys_aligned` is observed with zero ring overflow and zero false
+    // suppression from unrelated frames.
+    let Some(watch) = TrackWatchGuard::new(phys_aligned, cpu_id) else {
+        return;
+    };
+    let start_seq = PAGEVEC_SEQ.load(Ordering::Acquire);
+    if has_inflight_remove_guard_for(phys_aligned, bbit) || watch.was_superseded(start_seq, kind) {
+        return;
+    }
+    let mut growth_blocked_override_cpus = 0u64;
+
+    // Nonblocking linearizability against pending or in-flight Adds/Removes on
+    // other CPUs: inspect PENDING first, then INFLIGHT (producer publishes
+    // INFLIGHT before clearing PENDING).
+    let mut remote_pending = PENDING_ANY_CPUS.load(Ordering::Acquire) & !(1u64 << cpu_id);
+    while remote_pending != 0 {
+        let c = remote_pending.trailing_zeros() as usize;
+        remote_pending &= remote_pending - 1;
+        let slot = &PER_CPU_PAGEVECS[c];
+        let b = slot.any_bloom.load(Ordering::Acquire);
+        if (b & bbit) == 0 {
+            continue;
+        }
+        // 0 = no match, 1 = contended, 2 = remote pending insert / drain needed,
+        // 3 = applied older remove, 4 = concurrent newer remove (abort)
+        let resolve_slot = || -> u8 {
+            let Some(mut pv_c) = slot.pv.try_lock() else {
+                return 1;
+            };
+            if let Some(idx) = pv_c.find_idx(phys_aligned) {
+                match pv_c.entries[idx] {
+                    PagevecOp::Remove { anon_delta, .. } => {
+                        let rem_seq = pv_c.seqs[idx];
+                        if rem_seq >= start_seq {
+                            // A concurrent removal queued AFTER our
+                            // `lru_track_page` started: abort cleanly without
+                            // deleting or overriding the newer removal.
+                            return 4;
+                        }
+                        // If an older in-flight Add on `slot` shares `bbit`,
+                        // drain in order rather than applying this Remove
+                        // ahead of the in-flight Add.
+                        if (slot.inflight_add_bloom.load(Ordering::Acquire) & bbit) != 0 {
+                            return 2;
+                        }
+                        // Apply the older removal to the shard non-blockingly
+                        // and drop it from `pv_c` so it cannot later delete our
+                        // new entry. If the shard lock is contended, return
+                        // `status = 2` so we drain cleanly instead of aborting.
+                        if try_with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+                            let _ = shard.remove_page_with_seq(
+                                static_nodes,
+                                static_buckets,
+                                phys_aligned,
+                                rem_seq,
+                                Some(watch.slot),
+                            );
+                            shard.apply_anon_delta(anon_delta);
+                        })
+                        .is_none()
+                        {
+                            return 2;
+                        }
+                        pv_c.remove_at(idx);
+                        sync_slot_metadata_locked(c, slot, &pv_c);
+                        return 3;
+                    }
+                    PagevecOp::Insert {
+                        kind: old_kind,
+                        reset_existing,
+                        ..
+                    } => {
+                        if (reset_existing && pv_c.reset_seqs[idx] >= start_seq)
+                            || (pv_c.kind_seqs[idx] >= start_seq
+                                && old_kind == LruPageKind::File
+                                && kind != LruPageKind::File)
+                        {
+                            // A concurrent newer recycle or concurrent
+                            // higher-priority `File` insert takes precedence
+                            // over our `Anon` track: abort cleanly instead of
+                            // draining and overwriting it.
+                            return 4;
+                        }
+                        // A remote CPU holds an older (or lower-priority)
+                        // pending Insert for this frame: drain pending
+                        // pagevecs in exact global `seq` order outside
+                        // `without_interrupts` before queueing our local insert.
+                        return 2;
+                    }
+                }
+            }
+            0
+        };
+        let mut status = 0u8;
+        for _ in 0..16 {
+            #[cfg(feature = "host_harness")]
+            {
+                status = resolve_slot();
+            }
+            #[cfg(not(feature = "host_harness"))]
+            {
+                status = x86_64::instructions::interrupts::without_interrupts(resolve_slot);
+            }
+            if status != 1 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if status == 1 {
+            // `slot.pv` remained contended through 16 spins without establishing
+            // an exact-PFN conflict: defer exact-PFN verification to the Dekker
+            // publish-then-recheck retry loop below (which still triggers a
+            // drain/kind transition if an older remote Insert or Remove is
+            // observed once unlocked, and rejects any real removal) so
+            // unrelated Bloom collisions never silently discard tracking.
+            status = 0;
+        }
+        if status == 3 {
+            if watch.was_superseded(start_seq, kind) {
+                return;
+            }
+        } else if status == 2 {
+            let drain = try_drain_all_pagevecs_opts_for(
+                can_alloc_large_lru_buckets(),
+                Some((phys_aligned, start_seq)),
+            );
+            if drain.removed_watched || watch.was_superseded(start_seq, kind) {
+                return;
+            }
+            if (drain.contended_shards & (1u32 << shard_id)) != 0 {
+                return;
+            }
+            if (drain.growth_blocked_shards & (1u32 << shard_id)) != 0
+                && frame_has_pending_or_inflight_pagevec_op(phys_aligned)
+            {
+                let (raced_abort, updated_any, contended_cpus) =
+                    try_update_remote_pending_kind_in_place(
+                        phys_aligned,
+                        bbit,
+                        start_seq,
+                        kind,
+                        &watch,
+                        PENDING_ADD_CPUS.load(Ordering::Acquire),
+                        8,
+                    );
+                if raced_abort {
+                    return;
+                }
+                if contended_cpus == 0 && updated_any {
+                    return;
+                }
+                growth_blocked_override_cpus = contended_cpus;
+                break;
+            }
+        } else if status != 0 {
+            return;
+        }
+    }
+
+    // Abort on any exact-PFN matching in-flight Remove (so we never resurrect
+    // a frame being unmapped), without silently discarding unrelated Bloom
+    // collisions. An older in-flight Add (`INFLIGHT_ADD_CPUS`) does NOT abort
+    // here: both `try_drain_all_pagevecs_opts_for` (`inflight_shards`) and
+    // `drain_pagevecs_merged_up_to` (`flush_lock`) strictly serialize our newer
+    // local Insert AFTER the in-flight Add commits.
+    let mut inflight_rem = INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire);
+    while inflight_rem != 0 {
+        let c = inflight_rem.trailing_zeros() as usize;
+        inflight_rem &= inflight_rem - 1;
+        let slot = &PER_CPU_PAGEVECS[c];
+        for _ in 0..8 {
+            match slot_has_inflight_remove_for(slot, phys_aligned, bbit, start_seq) {
+                Some(true) => return,
+                Some(false) => break,
+                None => core::hint::spin_loop(),
+            }
+        }
+    }
+
+    let op = PagevecOp::Insert {
+        phys_aligned,
+        kind,
+        is_huge_2m: false,
+        active_hint: false,
+        pre_access: 0,
+        post_access: 0,
+        reset_existing: false,
+        anon_delta: 0,
+    };
+
+    // Encode `(phys_aligned | is_file_bit | valid_bit=2)` so concurrent fresh
+    // inserts for the same frame on two CPUs have a strict total order even
+    // across different kinds (`File` wins over `Anon`; equal kinds break ties
+    // by lower `cpu_id`), guaranteeing neither dual-insert nor dual-rollback.
+    let my_is_file = kind == LruPageKind::File;
+    let dekker_key = phys_aligned | if my_is_file { 3 } else { 2 };
+    pre_publish_hook();
+    let mut last_drain = NonblockingDrainOutcome::default();
+    let mut drain_attempts = 0usize;
+    let mut attempt_idx = 0usize;
+    let mut local_lock_retries = 0usize;
+    loop {
+        let attempt = || -> TrackAttemptOutcome {
+            let slot = &PER_CPU_PAGEVECS[cpu_id];
+            let Some(mut pv) = slot.pv.try_lock() else {
+                return TrackAttemptOutcome::RetryLocalContended;
+            };
+            let mut published_dekker_key = 0u64;
+            let (prior_remove, was_existing_insert) = if let Some(existing_idx) =
+                pv.find_idx(phys_aligned)
+            {
+                // If a pending 4 KiB Insert changes `kind` (e.g. Anon <-> File),
+                // drain first so an `Anon -> File -> Anon` sequence preserves
+                // its MRU list-front move against the committed shard. If
+                // draining could not proceed because shard growth is blocked,
+                // update the pending entry's kind in place on the retry so
+                // it never commits under the stale kind.
+                if let PagevecOp::Insert {
+                    kind: old_kind,
+                    is_huge_2m: false,
+                    reset_existing,
+                    ..
+                } = pv.entries[existing_idx]
+                {
+                    if (reset_existing && pv.reset_seqs[existing_idx] >= start_seq)
+                        || (pv.kind_seqs[existing_idx] >= start_seq
+                            && old_kind == LruPageKind::File
+                            && kind != LruPageKind::File)
+                    {
+                        // A newer recycle or concurrent higher-priority
+                        // `File` insert already queued on this CPU after
+                        // our `start_seq`: abort cleanly instead of
+                        // draining or downgrading it.
+                        return TrackAttemptOutcome::Done { drain_after: false };
+                    }
+                    if old_kind != kind {
+                        if (drain_attempts > 0
+                            && (last_drain.growth_blocked_shards & (1u32 << shard_id)) != 0)
+                            || growth_blocked_override_cpus != 0
+                        {
+                            if !my_is_file && growth_blocked_override_cpus != 0 {
+                                match check_override_cpus_for_anon(
+                                    growth_blocked_override_cpus,
+                                    cpu_id,
+                                    phys_aligned,
+                                    bbit,
+                                    start_seq,
+                                ) {
+                                    1 => {
+                                        return TrackAttemptOutcome::Done { drain_after: false };
+                                    }
+                                    2 => return TrackAttemptOutcome::RetrySpin,
+                                    _ => {}
+                                }
+                            }
+                            if !frame_has_pending_or_inflight_remove_op(
+                                phys_aligned,
+                                Some(cpu_id),
+                                start_seq,
+                            ) && !(pv.entries[existing_idx].is_reset_existing()
+                                && pv.reset_seqs[existing_idx] >= start_seq)
+                            {
+                                core::sync::atomic::fence(Ordering::SeqCst);
+                                if !has_inflight_remove_guard_for(phys_aligned, bbit)
+                                    && !watch.was_superseded(start_seq, kind)
+                                    && pv.update_kind_and_touch_at(existing_idx, kind)
+                                {
+                                    sync_slot_metadata_locked(cpu_id, slot, &pv);
+                                    if my_is_file {
+                                        notify_file_watchers(
+                                            phys_aligned,
+                                            u64::MAX,
+                                            Some(watch.slot),
+                                        );
+                                    }
+                                }
+                            }
+                            return TrackAttemptOutcome::Done { drain_after: false };
+                        }
+                        return TrackAttemptOutcome::DrainAndRetry;
+                    } else if growth_blocked_override_cpus != 0 {
+                        if !my_is_file {
+                            match check_override_cpus_for_anon(
+                                growth_blocked_override_cpus,
+                                cpu_id,
+                                phys_aligned,
+                                bbit,
+                                start_seq,
+                            ) {
+                                1 => {
+                                    return TrackAttemptOutcome::Done { drain_after: false };
+                                }
+                                2 => return TrackAttemptOutcome::RetrySpin,
+                                _ => {}
+                            }
+                        }
+                        // Refresh our local Insert's `seq` strictly after any
+                        // contended remote CPU's older Insert so global merge
+                        // applies our requested `kind` last.
+                        if !frame_has_pending_or_inflight_remove_op(
+                            phys_aligned,
+                            Some(cpu_id),
+                            start_seq,
+                        ) && !(pv.entries[existing_idx].is_reset_existing()
+                            && pv.reset_seqs[existing_idx] >= start_seq)
+                        {
+                            core::sync::atomic::fence(Ordering::SeqCst);
+                            if !has_inflight_remove_guard_for(phys_aligned, bbit)
+                                && !watch.was_superseded(start_seq, kind)
+                            {
+                                let updated = pv.entries[existing_idx];
+                                let old_reset_seq = pv.reset_seqs[existing_idx];
+                                pv.remove_at(existing_idx);
+                                pv.push_with_meta(updated, old_reset_seq, None);
+                                sync_slot_metadata_locked(cpu_id, slot, &pv);
+                                if my_is_file {
+                                    notify_file_watchers(phys_aligned, u64::MAX, Some(watch.slot));
+                                }
+                            }
+                        }
+                        return TrackAttemptOutcome::Done { drain_after: false };
+                    }
+                }
+                let prior = match pv.entries[existing_idx] {
+                    r @ PagevecOp::Remove { .. } => {
+                        if pv.seqs[existing_idx] >= start_seq {
+                            // A local removal (e.g. `lru_anon_account_remove_sync`)
+                            // was queued AFTER our `lru_track_page` started:
+                            // leave that newer removal intact and abort so
+                            // we never resurrect the freed frame.
+                            return TrackAttemptOutcome::Done { drain_after: false };
+                        }
+                        Some((
+                            existing_idx,
+                            r,
+                            pv.seqs[existing_idx],
+                            pv.reset_seqs[existing_idx],
+                            pv.kind_seqs[existing_idx],
+                        ))
+                    }
+                    _ => None,
+                };
+                let was_ins = prior.is_none();
+                pv.coalesce_at_on_cpu(cpu_id, existing_idx, op, Some(watch.slot));
+                sync_slot_metadata_locked(cpu_id, slot, &pv);
+                (prior, was_ins)
+            } else if pv.len < LRU_PAGEVEC_CAP {
+                // Publish `track_dekker_key` strictly BEFORE `add_bloom` /
+                // `PENDING_ADD_CPUS`. Set `DEKKER_FRESH_BLOOM_BIT` (bit 3)
+                // ONLY when `slot.any_bloom` had NO prior entry matching
+                // `bbit`, proving to a concurrent CPU inserting a distinct PFN
+                // with the same Bloom bit that `pv[cpu_id]` contains no prior
+                // entry for that remote PFN.
+                const DEKKER_FRESH_BLOOM_BIT: u64 = 8;
+                let fresh_bloom = (slot.any_bloom.load(Ordering::Relaxed) & bbit) == 0;
+                let key = dekker_key
+                    | if fresh_bloom {
+                        DEKKER_FRESH_BLOOM_BIT
+                    } else {
+                        0
+                    };
+                slot.track_dekker_key.store(key, Ordering::Release);
+                published_dekker_key = key;
+                pv.push_on_cpu(cpu_id, op, Some(watch.slot));
+                mark_slot_pending_locked(cpu_id, slot, &pv, op);
+                (None, false)
+            } else {
+                return TrackAttemptOutcome::DrainAndRetry;
+            };
+
+            post_publish_hook();
+
+            // Dekker publish-then-recheck while still holding `pv[cpu_id]` so
+            // rollback is atomic and cannot fail on local lock contention or
+            // race with a newer insertion. Check remote PENDING/INFLIGHT masks
+            // strictly BEFORE checking `has_inflight_remove_guard_for` and
+            // `watch.was_removed()` so a concurrent removal that commits and
+            // clears `INFLIGHT_REMOVE_CPUS` mid-check cannot slip past both.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let mut contended_bloom_rollback = false;
+            let mut remote_needs_drain = false;
+            let mut raced_conflict =
+                match slot_has_inflight_remove_for(slot, phys_aligned, bbit, start_seq) {
+                    Some(hit) => hit,
+                    None => {
+                        contended_bloom_rollback = true;
+                        true
+                    }
+                };
+            let mut remote_conflict = if raced_conflict {
+                0
+            } else {
+                (PENDING_ANY_CPUS.load(Ordering::Acquire)
+                    | INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire))
+                    & !(1u64 << cpu_id)
+            };
+            // Defer stamping `DEKKER_LOST_BIT` on lower-priority same-PFN
+            // remote keys until ALL remote and removal checks pass so we never
+            // mark a remote tracker lost and then roll back ourselves due to an
+            // unrelated Bloom collision on another CPU.
+            let mut won_mask = 0u64;
+            let mut won_keys = [0u64; cpu_local::MAX_CPUS];
+            while remote_conflict != 0 {
+                let c = remote_conflict.trailing_zeros() as usize;
+                remote_conflict &= remote_conflict - 1;
+                let rslot = &PER_CPU_PAGEVECS[c];
+                if (growth_blocked_override_cpus & (1u64 << c)) != 0 {
+                    if (rslot.any_bloom.load(Ordering::Acquire) & bbit) != 0 {
+                        match rslot.pv.try_lock() {
+                            Some(pv_c) => {
+                                if let Some(idx) = pv_c.find_idx(phys_aligned) {
+                                    match pv_c.entries[idx] {
+                                        PagevecOp::Remove { .. } => {
+                                            if pv_c.seqs[idx] < start_seq {
+                                                remote_needs_drain = true;
+                                            }
+                                            raced_conflict = true;
+                                            break;
+                                        }
+                                        PagevecOp::Insert {
+                                            kind: old_kind,
+                                            reset_existing,
+                                            ..
+                                        } => {
+                                            if (reset_existing && pv_c.reset_seqs[idx] >= start_seq)
+                                                || (pv_c.kind_seqs[idx] >= start_seq
+                                                    && old_kind == LruPageKind::File
+                                                    && kind != LruPageKind::File)
+                                            {
+                                                raced_conflict = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                let rk = rslot.track_dekker_key.load(Ordering::Acquire);
+                                let higher_file_key =
+                                    (rk & !0xfff) == phys_aligned && (rk & 1) != 0 && !my_is_file;
+                                if higher_file_key {
+                                    raced_conflict = true;
+                                    break;
+                                }
+                                if !my_is_file
+                                    || (rslot.remove_bloom.load(Ordering::Acquire) & bbit) != 0
+                                {
+                                    contended_bloom_rollback = true;
+                                    raced_conflict = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    match slot_has_inflight_remove_for(rslot, phys_aligned, bbit, start_seq) {
+                        Some(true) => {
+                            raced_conflict = true;
+                            break;
+                        }
+                        Some(false) => {}
+                        None => {
+                            contended_bloom_rollback = true;
+                            raced_conflict = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if (rslot.any_bloom.load(Ordering::Acquire) & bbit) != 0 {
+                    let remote_key_before = rslot.track_dekker_key.load(Ordering::Acquire);
+                    let exact_or_contended = match rslot.pv.try_lock() {
+                        Some(pv_c) => {
+                            if let Some(idx) = pv_c.find_idx(phys_aligned) {
+                                match pv_c.entries[idx] {
+                                    PagevecOp::Remove { .. } => {
+                                        if pv_c.seqs[idx] < start_seq {
+                                            // Older remote Remove missed due to
+                                            // `resolve_slot` contention: drain
+                                            // it before queueing our Insert.
+                                            remote_needs_drain = true;
+                                        }
+                                        true
+                                    }
+                                    PagevecOp::Insert {
+                                        kind: old_kind,
+                                        is_huge_2m,
+                                        reset_existing,
+                                        ..
+                                    } => {
+                                        if !(reset_existing && pv_c.reset_seqs[idx] >= start_seq)
+                                            && !is_huge_2m
+                                            && old_kind != kind
+                                            && (pv_c.kind_seqs[idx] < start_seq
+                                                || (my_is_file && old_kind != LruPageKind::File))
+                                        {
+                                            // Older (or lower-priority) remote
+                                            // 4 KiB Insert with a different
+                                            // kind whose slot was contended in
+                                            // `resolve_slot` (using `kind_seqs`
+                                            // so `lru_mark_accessed` touches
+                                            // never disguise an older `File`
+                                            // insert as a newer competitor):
+                                            // drain and apply the requested
+                                            // kind transition.
+                                            remote_needs_drain = true;
+                                        }
+                                        true
+                                    }
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        None => {
+                            const DEKKER_FRESH_BLOOM_BIT: u64 = 8;
+                            const DEKKER_COMMITTING_BIT: u64 = 16;
+                            const DEKKER_WINNER_STAMP_BIT: u64 = 32;
+                            let mut lost_same_pfn_tie = false;
+                            let mut check_rk = |rk: u64| -> bool {
+                                if rk == 0 {
+                                    return false;
+                                }
+                                if (rk & !0xfff) == phys_aligned {
+                                    let remote_is_file = (rk & 1) != 0;
+                                    if (rk & DEKKER_COMMITTING_BIT) != 0 {
+                                        if my_is_file && !remote_is_file {
+                                            // Remote is finishing its 3-instruction
+                                            // `Anon` commit while holding `pv[c]`:
+                                            // spin/retry (`contended_bloom_rollback`)
+                                            // until `pv[c]` unlocks, then drain and
+                                            // apply `File` cleanly without wasting
+                                            // nonblocking drain attempts on a held lock.
+                                            return false;
+                                        }
+                                        lost_same_pfn_tie = true;
+                                        return false;
+                                    }
+                                    let higher_prio = (my_is_file && !remote_is_file)
+                                        || (my_is_file == remote_is_file && cpu_id < c);
+                                    if !higher_prio {
+                                        // Lower-priority same-PFN loser must
+                                        // yield without retrying (otherwise a
+                                        // losing `Anon` tracker could retry
+                                        // after the winning `File` drained and
+                                        // overwrite it).
+                                        lost_same_pfn_tie = true;
+                                        return false;
+                                    }
+                                    if (rk & DEKKER_WINNER_STAMP_BIT) != 0 {
+                                        return true;
+                                    }
+                                    won_mask |= 1u64 << c;
+                                    won_keys[c] = rk;
+                                    true
+                                } else {
+                                    let remote_phys = rk & !0xfff;
+                                    (rk & DEKKER_FRESH_BLOOM_BIT) != 0
+                                        && pagevec_bloom_bit(remote_phys) == bbit
+                                        && (rslot.remove_bloom.load(Ordering::Acquire) & bbit) == 0
+                                }
+                            };
+                            let won = published_dekker_key != 0
+                                && (check_rk(remote_key_before)
+                                    || check_rk(rslot.track_dekker_key.load(Ordering::Acquire)));
+                            if !won && !lost_same_pfn_tie && !remote_needs_drain {
+                                contended_bloom_rollback = true;
+                            }
+                            !won
+                        }
+                    };
+                    if exact_or_contended {
+                        raced_conflict = true;
+                        break;
+                    }
+                }
+                match slot_has_inflight_remove_for(rslot, phys_aligned, bbit, start_seq) {
+                    Some(true) => {
+                        raced_conflict = true;
+                        break;
+                    }
+                    Some(false) => {}
+                    None => {
+                        contended_bloom_rollback = true;
+                        raced_conflict = true;
+                        break;
+                    }
+                }
+            }
+            if !raced_conflict {
+                core::sync::atomic::fence(Ordering::SeqCst);
+                if has_inflight_remove_guard_for(phys_aligned, bbit)
+                    || watch.was_superseded(start_seq, kind)
+                {
+                    raced_conflict = true;
+                }
+            }
+            const DEKKER_LOST_BIT: u64 = 4;
+            const DEKKER_COMMITTING_BIT: u64 = 16;
+            const DEKKER_WINNER_STAMP_BIT: u64 = 32;
+            let mut prev_dekker_on_rollback = 0u64;
+            if published_dekker_key != 0 {
+                if !raced_conflict {
+                    // Atomically lock in our commit state (`DEKKER_COMMITTING_BIT`)
+                    // while keeping our non-zero `(phys_aligned | kind)` key
+                    // published until STRICTLY AFTER `drop(pv)`: no concurrent
+                    // lower-priority loser observing `pv.try_lock() == None` can
+                    // ever read a zero remote key and misclassify the conflict
+                    // as retryable Bloom contention.
+                    if slot
+                        .track_dekker_key
+                        .compare_exchange(
+                            published_dekker_key,
+                            published_dekker_key | DEKKER_COMMITTING_BIT,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err()
+                    {
+                        raced_conflict = true;
+                        contended_bloom_rollback = false;
+                        remote_needs_drain = false;
+                    } else {
+                        let mut wm = won_mask;
+                        while wm != 0 {
+                            let tc = wm.trailing_zeros() as usize;
+                            wm &= wm - 1;
+                            let trk = won_keys[tc];
+                            let stamp_res = PER_CPU_PAGEVECS[tc].track_dekker_key.fetch_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |cur| {
+                                    if cur == 0 || (cur & DEKKER_COMMITTING_BIT) != 0 {
+                                        return None;
+                                    }
+                                    if (cur & !(DEKKER_LOST_BIT | DEKKER_WINNER_STAMP_BIT))
+                                        != (trk & !(DEKKER_LOST_BIT | DEKKER_WINNER_STAMP_BIT))
+                                    {
+                                        return None;
+                                    }
+                                    Some(cur | DEKKER_LOST_BIT | DEKKER_WINNER_STAMP_BIT)
+                                },
+                            );
+                            if stamp_res.is_err() {
+                                let mut pv_tc_opt = PER_CPU_PAGEVECS[tc].pv.try_lock();
+                                if pv_tc_opt.is_none() {
+                                    for _ in 0..4 {
+                                        core::hint::spin_loop();
+                                        pv_tc_opt = PER_CPU_PAGEVECS[tc].pv.try_lock();
+                                        if pv_tc_opt.is_some() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                match pv_tc_opt {
+                                    Some(pv_tc) => {
+                                        if pv_tc.find_idx(phys_aligned).is_some() {
+                                            raced_conflict = true;
+                                            if my_is_file && (trk & 1) == 0 {
+                                                remote_needs_drain = true;
+                                            } else {
+                                                contended_bloom_rollback = false;
+                                            }
+                                            slot.track_dekker_key.store(
+                                                published_dekker_key | DEKKER_LOST_BIT,
+                                                Ordering::Release,
+                                            );
+                                            break;
+                                        }
+                                    }
+                                    None => {
+                                        // Transiently contended `pv_tc`: retry
+                                        // instead of abandoning in case `tc`
+                                        // already rolled back.
+                                        raced_conflict = true;
+                                        contended_bloom_rollback = true;
+                                        slot.track_dekker_key.store(
+                                            published_dekker_key | DEKKER_LOST_BIT,
+                                            Ordering::Release,
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    prev_dekker_on_rollback = slot
+                        .track_dekker_key
+                        .fetch_or(DEKKER_LOST_BIT, Ordering::AcqRel);
+                }
+            }
+            if !raced_conflict && my_is_file {
+                // Permanently notify every currently active `Anon`
+                // `TrackWatchGuard` watching `phys_aligned` strictly BEFORE
+                // dropping `pv` (using `u64::MAX` since every watcher active
+                // right now overlapped our `File` commit, even if `File`
+                // reserved its pagevec sequence before `Anon` sampled
+                // `start_seq`), so no retrying `Anon` loser can ever overwrite
+                // our winning `File` classification.
+                notify_file_watchers(phys_aligned, u64::MAX, Some(watch.slot));
+            }
+            let mut res = if raced_conflict && !was_existing_insert {
+                if let Some((orig_idx, orig_remove, orig_seq, orig_reset_seq, orig_kind_seq)) =
+                    prior_remove
+                {
+                    pv.restore_moved_at(
+                        orig_idx,
+                        orig_remove,
+                        orig_seq,
+                        orig_reset_seq,
+                        orig_kind_seq,
+                    );
+                    sync_slot_metadata_locked(cpu_id, slot, &pv);
+                } else if let Some(idx) = pv.find_idx(phys_aligned) {
+                    pv.remove_at(idx);
+                    sync_slot_metadata_locked(cpu_id, slot, &pv);
+                }
+                if remote_needs_drain {
+                    TrackAttemptOutcome::DrainAndRetry
+                } else if contended_bloom_rollback {
+                    TrackAttemptOutcome::RetrySpin
+                } else {
+                    TrackAttemptOutcome::Done { drain_after: false }
+                }
+            } else {
+                TrackAttemptOutcome::Done {
+                    drain_after: pv.len >= LRU_PAGEVEC_CAP,
+                }
+            };
+            drop(pv);
+            if published_dekker_key != 0 {
+                let final_k = slot.track_dekker_key.swap(0, Ordering::AcqRel);
+                if raced_conflict
+                    && (((prev_dekker_on_rollback | final_k) & DEKKER_WINNER_STAMP_BIT) != 0
+                        || watch.was_superseded(start_seq, kind))
+                {
+                    // A higher-priority same-PFN winner stamped our key or
+                    // committed `File` to our watch slot: yield cleanly without
+                    // retrying.
+                    res = TrackAttemptOutcome::Done { drain_after: false };
+                }
+            }
+            res
+        };
+        #[cfg(feature = "host_harness")]
+        let outcome = {
+            let mut attempt = attempt;
+            attempt()
+        };
+        #[cfg(not(feature = "host_harness"))]
+        let outcome = x86_64::instructions::interrupts::without_interrupts(attempt);
+        match outcome {
+            TrackAttemptOutcome::RetryLocalContended => {
+                if watch.was_superseded(start_seq, kind) {
+                    return;
+                }
+                if local_lock_retries < 16 {
+                    local_lock_retries += 1;
+                    core::hint::spin_loop();
+                    continue;
+                }
+                return;
+            }
+            TrackAttemptOutcome::RetrySpin => {
+                if watch.was_superseded(start_seq, kind) {
+                    return;
+                }
+                attempt_idx += 1;
+                if attempt_idx >= 16 {
+                    break;
+                }
+                for _ in 0..=cpu_id.min(7) {
+                    core::hint::spin_loop();
+                }
+                continue;
+            }
+            TrackAttemptOutcome::DrainAndRetry => {
+                if watch.was_superseded(start_seq, kind) {
+                    return;
+                }
+                if drain_attempts >= 2 {
+                    break;
+                }
+                drain_attempts += 1;
+                last_drain = try_drain_all_pagevecs_opts_for(
+                    can_alloc_large_lru_buckets(),
+                    Some((phys_aligned, start_seq)),
+                );
+                if last_drain.removed_watched || watch.was_superseded(start_seq, kind) {
+                    return;
+                }
+                if (last_drain.growth_blocked_shards & (1u32 << shard_id)) != 0
+                    && frame_has_pending_or_inflight_pagevec_op(phys_aligned)
+                {
+                    let (raced_abort, updated_any, contended_cpus) =
+                        try_update_remote_pending_kind_in_place(
+                            phys_aligned,
+                            bbit,
+                            start_seq,
+                            kind,
+                            &watch,
+                            PENDING_ADD_CPUS.load(Ordering::Acquire),
+                            8,
+                        );
+                    if raced_abort {
+                        return;
+                    }
+                    if contended_cpus == 0 && updated_any {
+                        return;
+                    }
+                    growth_blocked_override_cpus |= contended_cpus;
+                }
+                continue;
+            }
+            TrackAttemptOutcome::Done { drain_after } => {
+                if drain_after {
+                    let _ = try_drain_all_pagevecs_opts(can_alloc_large_lru_buckets());
+                }
+                return;
+            }
+        }
+    }
+    // If a growth-blocked remote CPU held a matching pending Insert — or if
+    // `my_is_file` exhausted retries while a concurrent `Anon` was committing
+    // to another CPU's pagevec — run a bounded nonblocking reconciliation loop
+    // that upgrades any matching pending remote Insert in place and, when
+    // clear, commits directly into a healthy unblocked shard (always paired
+    // with `notify_file_watchers(u64::MAX)` + post-commit pending/in-flight
+    // verification while holding the shard lock).
+    let shard_contended = (last_drain.contended_shards & (1u32 << shard_id)) != 0;
+    let shard_growth_blocked = (last_drain.growth_blocked_shards & (1u32 << shard_id)) != 0;
+    let mut remote_upgrade_cpus = if growth_blocked_override_cpus != 0 {
+        growth_blocked_override_cpus
+    } else if my_is_file && frame_has_pending_or_inflight_pagevec_op(phys_aligned) {
+        PENDING_ADD_CPUS.load(Ordering::Acquire)
+    } else {
+        0
+    };
+    for _round in 0..8 {
+        if watch.was_superseded(start_seq, kind) {
+            return;
+        }
+        if remote_upgrade_cpus != 0 {
+            let (raced_abort, updated_remote, pending_retry) =
+                try_update_remote_pending_kind_in_place(
+                    phys_aligned,
+                    bbit,
+                    start_seq,
+                    kind,
+                    &watch,
+                    remote_upgrade_cpus,
+                    16,
+                );
+            if raced_abort || (pending_retry == 0 && updated_remote) {
+                return;
+            }
+            remote_upgrade_cpus = pending_retry;
+        }
+        if shard_contended {
+            return;
+        }
+        let mut retry_round = false;
+        let mut finished = false;
+        let locked = try_with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+            if frame_has_pending_or_inflight_remove_op(phys_aligned, None, start_seq) {
+                finished = true;
+                return;
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if has_inflight_remove_guard_for(phys_aligned, bbit)
+                || watch.was_superseded(start_seq, kind)
+            {
+                finished = true;
+                return;
+            }
+            if !my_is_file {
+                if frame_has_pending_or_inflight_pagevec_op(phys_aligned) {
+                    finished = true;
+                    return;
+                }
+                if shard_growth_blocked
+                    && !shard
+                        .hash_find(static_nodes, static_buckets, phys_aligned)
+                        .is_some_and(|i| shard.node(static_nodes, i).kind != kind)
+                {
+                    finished = true;
+                    return;
+                }
+                shard.ensure_init(static_nodes, static_buckets);
+                let _ = shard.try_insert_or_update(
+                    static_nodes,
+                    static_buckets,
+                    phys_aligned,
+                    kind,
+                    false,
+                    false,
+                    0,
+                    0,
+                    false,
+                );
+                finished = true;
+                return;
+            }
+
+            // `File` direct/reconciliation path while holding the shard lock:
+            // first upgrade any pending remote `Anon` insert in place and check
+            // for any matching in-flight `Add` (which cannot commit to this
+            // shard until we release the shard lock).
+            let mut upgraded_pending = false;
+            let mut still_contended_cpus = 0u64;
+            let mut padd = PENDING_ADD_CPUS.load(Ordering::Acquire);
+            while padd != 0 {
+                let rc = padd.trailing_zeros() as usize;
+                padd &= padd - 1;
+                let rslot = &PER_CPU_PAGEVECS[rc];
+                if (rslot.add_bloom.load(Ordering::Acquire) & bbit) == 0 {
+                    continue;
+                }
+                let mut checked = false;
+                for _ in 0..8 {
+                    if let Some(mut pv_rc) = rslot.pv.try_lock() {
+                        if let Some(idx) = pv_rc.find_idx(phys_aligned) {
+                            let e = pv_rc.entries[idx];
+                            if e.is_remove()
+                                || (e.is_reset_existing() && pv_rc.reset_seqs[idx] >= start_seq)
+                            {
+                                finished = true;
+                                return;
+                            }
+                            if pv_rc.update_kind_and_touch_at(idx, LruPageKind::File) {
+                                sync_slot_metadata_locked(rc, rslot, &pv_rc);
+                            }
+                            upgraded_pending = true;
+                        }
+                        checked = true;
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                if !checked {
+                    still_contended_cpus |= 1u64 << rc;
+                }
+            }
+            let mut still_inflight = false;
+            let mut iadd = INFLIGHT_ADD_CPUS.load(Ordering::Acquire);
+            while iadd != 0 {
+                let rc = iadd.trailing_zeros() as usize;
+                iadd &= iadd - 1;
+                let rslot = &PER_CPU_PAGEVECS[rc];
+                if (rslot.inflight_add_bloom.load(Ordering::Acquire) & bbit) == 0 {
+                    continue;
+                }
+                let exact_or_contended = rslot.inflight_buf.try_lock().map_or(true, |ibuf| {
+                    ibuf.len == 0
+                        || (0..ibuf.len).any(|i| {
+                            let e = ibuf.entries[i];
+                            e.phys_aligned() == phys_aligned && !e.is_remove()
+                        })
+                });
+                if exact_or_contended {
+                    still_inflight = true;
+                    break;
+                }
+            }
+            if still_contended_cpus != 0 || still_inflight {
+                remote_upgrade_cpus = still_contended_cpus;
+                retry_round = true;
+                return;
+            }
+            if upgraded_pending {
+                notify_file_watchers(phys_aligned, u64::MAX, Some(watch.slot));
+                finished = true;
+                return;
+            }
+            if shard_growth_blocked
+                && !shard
+                    .hash_find(static_nodes, static_buckets, phys_aligned)
+                    .is_some_and(|i| shard.node(static_nodes, i).kind != LruPageKind::File)
+            {
+                finished = true;
+                return;
+            }
+            shard.ensure_init(static_nodes, static_buckets);
+            if shard.try_insert_or_update(
+                static_nodes,
+                static_buckets,
+                phys_aligned,
+                LruPageKind::File,
+                false,
+                false,
+                0,
+                0,
+                false,
+            ) {
+                notify_file_watchers(phys_aligned, u64::MAX, Some(watch.slot));
+                core::sync::atomic::fence(Ordering::SeqCst);
+                // Re-check for any `Anon` that slipped into `PENDING_ADD_CPUS`
+                // or `INFLIGHT_ADD_CPUS` between our pre-check and
+                // `notify_file_watchers`: upgrade immediately if unlocked, or
+                // retry after releasing the shard lock so it can never drain
+                // over our committed `File` classification.
+                let mut post_contended = 0u64;
+                let mut post_padd = PENDING_ADD_CPUS.load(Ordering::Acquire);
+                while post_padd != 0 {
+                    let rc = post_padd.trailing_zeros() as usize;
+                    post_padd &= post_padd - 1;
+                    let rslot = &PER_CPU_PAGEVECS[rc];
+                    if (rslot.add_bloom.load(Ordering::Acquire) & bbit) == 0 {
+                        continue;
+                    }
+                    let mut checked = false;
+                    for _ in 0..8 {
+                        if let Some(mut pv_rc) = rslot.pv.try_lock() {
+                            if let Some(idx) = pv_rc.find_idx(phys_aligned) {
+                                let e = pv_rc.entries[idx];
+                                if !e.is_remove()
+                                    && !(e.is_reset_existing()
+                                        && pv_rc.reset_seqs[idx] >= start_seq)
+                                    && pv_rc.update_kind_and_touch_at(idx, LruPageKind::File)
+                                {
+                                    sync_slot_metadata_locked(rc, rslot, &pv_rc);
+                                }
+                            }
+                            checked = true;
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
+                    if !checked {
+                        post_contended |= 1u64 << rc;
+                    }
+                }
+                let mut post_inflight = false;
+                let mut post_iadd = INFLIGHT_ADD_CPUS.load(Ordering::Acquire);
+                while post_iadd != 0 {
+                    let rc = post_iadd.trailing_zeros() as usize;
+                    post_iadd &= post_iadd - 1;
+                    if (PER_CPU_PAGEVECS[rc]
+                        .inflight_add_bloom
+                        .load(Ordering::Acquire)
+                        & bbit)
+                        != 0
+                    {
+                        post_inflight = true;
+                        break;
+                    }
+                }
+                if post_contended != 0 || post_inflight {
+                    remote_upgrade_cpus = post_contended;
+                    retry_round = true;
+                    return;
+                }
+            }
+            finished = true;
+        })
+        .is_some();
+        if finished || (locked && !retry_round) {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Synchronously account and batch-queue an anonymous physical frame (4 KiB or
+/// 2 MiB huge page) into the current CPU's LRU pagevec. Flushes to the NUMA
+/// shard LRU lock only once per `LRU_PAGEVEC_CAP` (31) operations.
 pub(crate) fn lru_anon_account_add_sync(
     phys_addr: u64,
     is_huge_2m: bool,
     active_hint: bool,
     credit_pages: usize,
 ) {
-    with_global_lru(|g| {
-        g.core.total_resident_anon = g.core.total_resident_anon.saturating_add(credit_pages);
-        g.core.upsert_page(
-            &mut g.nodes,
-            &mut g.buckets,
-            phys_addr,
-            LruPageKind::Anon,
+    let phys_aligned = if is_huge_2m {
+        phys_addr & !0x1f_ffff
+    } else {
+        phys_addr & !0xfff
+    };
+    let cpu_id = current_lru_cpu_id();
+    // Preserve linearizability if another CPU recently queued or is flushing a
+    // Remove or an older Insert (e.g. `lru_track_page` with `reset_existing`)
+    // for this exact frame.
+    drain_conflicting_pagevecs(Some(cpu_id), phys_aligned, false, true, true);
+    let anon_delta = credit_pages.min(i32::MAX as usize) as i32;
+    enqueue_pagevec_op(
+        cpu_id,
+        PagevecOp::Insert {
+            phys_aligned,
+            kind: LruPageKind::Anon,
             is_huge_2m,
             active_hint,
-        );
-    });
+            pre_access: 0,
+            post_access: 0,
+            reset_existing: false,
+            anon_delta,
+        },
+    );
 }
 
-/// Synchronously debit `debit_pages` from `total_resident_anon` and remove
-/// `phys_addr` from `GLOBAL_LRU` if still present in the tracking table.
+/// Synchronously debit `debit_pages` and batch-queue removal of `phys_addr` in
+/// the current CPU's LRU pagevec.
 pub(crate) fn lru_anon_account_remove_sync(phys_addr: u64, debit_pages: usize) {
-    with_global_lru(|g| {
-        g.core.total_resident_anon = g.core.total_resident_anon.saturating_sub(debit_pages);
-        let _ = g.core.remove_page(&mut g.nodes, &mut g.buckets, phys_addr);
-    });
+    let phys_aligned = phys_addr & !0xfff;
+    let cpu_id = current_lru_cpu_id();
+    let bbit = pagevec_bloom_bit(phys_aligned);
+    // Preserve linearizability if another CPU recently queued or is flushing an
+    // Add for this frame.
+    drain_conflicting_pagevecs(Some(cpu_id), phys_aligned, false, true, false);
+    let anon_delta = -(debit_pages.min(i32::MAX as usize) as i32);
+    let remove_op = PagevecOp::Remove {
+        phys_aligned,
+        anon_delta,
+    };
+
+    // Enqueue and run the Dekker publish-then-recheck while holding `pv[cpu_id]`
+    // so our Remove cannot be drained prematurely before we know whether a
+    // concurrent `lru_track_page` published an Add on another CPU. If a race is
+    // detected, retract our Remove from `pv[cpu_id]` before releasing the lock
+    // and execute a synchronized drain + shard removal directly so a recycled
+    // frame can never be deleted twice.
+    let mut fall_back_direct = false;
+    loop {
+        let (done, need_drain, raced) = with_cpu_pagevec(cpu_id, |pv, slot| {
+            let prior_entry = if let Some(existing_idx) = pv.find_idx(phys_aligned) {
+                let orig = pv.entries[existing_idx];
+                let orig_seq = pv.seqs[existing_idx];
+                let orig_reset_seq = pv.reset_seqs[existing_idx];
+                let orig_kind_seq = pv.kind_seqs[existing_idx];
+                pv.coalesce_at_on_cpu(cpu_id, existing_idx, remove_op, None);
+                sync_slot_metadata_locked(cpu_id, slot, pv);
+                Some((existing_idx, orig, orig_seq, orig_reset_seq, orig_kind_seq))
+            } else if pv.len < LRU_PAGEVEC_CAP {
+                pv.push_on_cpu(cpu_id, remove_op, None);
+                mark_slot_pending_locked(cpu_id, slot, pv, remove_op);
+                None
+            } else {
+                return (false, true, false);
+            };
+
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let mut remote_add = (PENDING_ADD_CPUS.load(Ordering::Acquire)
+                | INFLIGHT_ADD_CPUS.load(Ordering::Acquire))
+                & !(1u64 << cpu_id);
+            let mut raced_add = false;
+            while remote_add != 0 {
+                let c = remote_add.trailing_zeros() as usize;
+                remote_add &= remote_add - 1;
+                let rslot = &PER_CPU_PAGEVECS[c];
+                let exact_pending_hit = if (rslot.add_bloom.load(Ordering::Acquire) & bbit) != 0 {
+                    rslot.pv.try_lock().map_or(true, |rpv| {
+                        rpv.find_idx(phys_aligned)
+                            .is_some_and(|i| !rpv.entries[i].is_remove())
+                    })
+                } else {
+                    false
+                };
+                // Always read `inflight_add_bloom` strictly AFTER `add_bloom`
+                // and `rslot.pv` so a concurrent drain cannot slip between.
+                if exact_pending_hit
+                    || (rslot.inflight_add_bloom.load(Ordering::Acquire) & bbit) != 0
+                {
+                    raced_add = true;
+                    break;
+                }
+            }
+            if raced_add {
+                if let Some((orig_idx, orig_op, orig_seq, orig_reset_seq, orig_kind_seq)) =
+                    prior_entry
+                {
+                    pv.restore_moved_at(orig_idx, orig_op, orig_seq, orig_reset_seq, orig_kind_seq);
+                } else if let Some(idx) = pv.find_idx(phys_aligned) {
+                    pv.remove_at(idx);
+                }
+                sync_slot_metadata_locked(cpu_id, slot, pv);
+                return (true, false, true);
+            }
+            (true, pv.len >= LRU_PAGEVEC_CAP, false)
+        });
+        if raced {
+            fall_back_direct = true;
+            break;
+        }
+        if need_drain {
+            drain_cpu_pagevec(cpu_id);
+        }
+        if done {
+            break;
+        }
+    }
+    if fall_back_direct {
+        let _remove_guard = BatchRemoveGuard::for_frame(phys_aligned);
+        drain_conflicting_pagevecs(None, phys_aligned, false, true, true);
+        let shard_id = shard_for_phys(phys_aligned);
+        with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+            let _ = shard.remove_page(static_nodes, static_buckets, phys_aligned);
+            shard.apply_anon_delta(anon_delta);
+        });
+    }
+}
+
+const OOM_SKIP_ADD_WORDS: usize = 32;
+const OOM_SKIP_ADD_BITS: usize = OOM_SKIP_ADD_WORDS * 64;
+
+fn build_oom_skip_add_mask(add_phys: &[u64], remove_phys: &[u64]) -> [u64; OOM_SKIP_ADD_WORDS] {
+    let mut mask = [0u64; OOM_SKIP_ADD_WORDS];
+    for (i, &ap) in add_phys.iter().enumerate().take(OOM_SKIP_ADD_BITS) {
+        let a = ap & !0xfff;
+        if remove_phys.iter().any(|&rp| (rp & !0xfff) == a) {
+            mask[i >> 6] |= 1u64 << (i & 63);
+        }
+    }
+    mask
+}
+
+fn try_build_sorted_removes(remove_phys: &[u64]) -> Option<LruU64Buf> {
+    if !heap_ready_for_lru_growth() {
+        return None;
+    }
+    LruU64Buf::try_from_sorted_dedup(remove_phys)
+}
+
+/// Atomically apply all additions and removals targeting `shard_id` in a single
+/// shard lock acquisition, pre-growing any needed chunks/initial buckets strictly
+/// outside the lock before mutating the shard.
+#[inline(never)]
+fn flush_anon_batch_for_shard(
+    shard_id: usize,
+    filter_by_shard: bool,
+    add_phys: &[u64],
+    remove_phys: &[u64],
+    active_hint: bool,
+) {
+    let add_count = if filter_by_shard {
+        add_phys
+            .iter()
+            .filter(|&&p| shard_for_phys(p & !0xfff) == shard_id)
+            .count()
+    } else {
+        add_phys.len()
+    };
+    let rem_count = if filter_by_shard {
+        remove_phys
+            .iter()
+            .filter(|&&p| shard_for_phys(p & !0xfff) == shard_id)
+            .count()
+    } else {
+        remove_phys.len()
+    };
+    if add_count == 0 && rem_count == 0 {
+        return;
+    }
+
+    let mut growth_failed = false;
+    let mut committed = false;
+    let mut pending_chunk: Option<LruChunkBox> = None;
+    let mut pending_buckets: Option<LruBucketsBox> = None;
+    let mut sorted_removes: Option<LruU64Buf> = None;
+    let mut oom_skip_add_mask: Option<[u64; OOM_SKIP_ADD_WORDS]> = None;
+    let mut sorted_removes_attempted = false;
+
+    loop {
+        let can_resize_buckets = can_alloc_large_lru_buckets();
+        let mut need_chunk = false;
+        let mut need_buckets_len = 0usize;
+        let mut need_sorted_removes = false;
+        let mut drop_chunk: Option<LruChunkBox> = None;
+        let mut drop_buckets: Option<LruBucketsBox> = None;
+        let mut drop_rehash_buckets: Option<LruBucketsBox> = None;
+        let sorted_removes_slice = sorted_removes.as_deref();
+        let oom_skip_mask_ref = oom_skip_add_mask.as_ref();
+
+        with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+            shard.ensure_init(static_nodes, static_buckets);
+            if let Some(chunk) = pending_chunk.take() {
+                drop_chunk = shard.attach_chunk(static_nodes.len(), chunk, add_count);
+            }
+            if let Some(buckets) = pending_buckets.take() {
+                drop_buckets = shard.install_buckets(static_buckets, buckets);
+            }
+            drop_rehash_buckets = shard.rehash_step(
+                static_nodes,
+                static_buckets,
+                REHASH_BUCKETS_PER_LOCK,
+                REHASH_NODES_PER_LOCK,
+            );
+            if committed {
+                return;
+            }
+
+            if !growth_failed && heap_ready_for_lru_growth() && add_count > 0 {
+                if shard.buckets_len(static_buckets) == 0 {
+                    need_buckets_len = LRU_CHUNK_LEN;
+                }
+                if shard.free_nodes < add_count && shard.can_grow_chunks() {
+                    need_chunk = true;
+                }
+                if need_chunk || need_buckets_len > 0 {
+                    return;
+                }
+            }
+
+            if shard.free_nodes >= add_count || remove_phys.is_empty() {
+                // Fast O(N + M) path: sufficient free slots exist for all
+                // additions without freeing removals first.
+                for &phys in add_phys {
+                    let phys_aligned = phys & !0xfff;
+                    if filter_by_shard && shard_for_phys(phys_aligned) != shard_id {
+                        continue;
+                    }
+                    let _ = shard.try_insert_or_update(
+                        static_nodes,
+                        static_buckets,
+                        phys_aligned,
+                        LruPageKind::Anon,
+                        false,
+                        active_hint,
+                        0,
+                        0,
+                        false,
+                    );
+                }
+                for &phys in remove_phys {
+                    let phys_aligned = phys & !0xfff;
+                    if filter_by_shard && shard_for_phys(phys_aligned) != shard_id {
+                        continue;
+                    }
+                    let _ = shard.remove_page(static_nodes, static_buckets, phys_aligned);
+                }
+            } else {
+                // Shard is at capacity / OOM with pending removals: build a
+                // sorted removal index outside the lock when `remove_phys` is
+                // large so filtering stays O(N log M) (never O(N * M)).
+                if remove_phys.len() > 16 && !sorted_removes_attempted {
+                    need_sorted_removes = true;
+                    return;
+                }
+                for &phys in remove_phys {
+                    let phys_aligned = phys & !0xfff;
+                    if filter_by_shard && shard_for_phys(phys_aligned) != shard_id {
+                        continue;
+                    }
+                    let _ = shard.remove_page(static_nodes, static_buckets, phys_aligned);
+                }
+                for (i, &phys) in add_phys.iter().enumerate() {
+                    let phys_aligned = phys & !0xfff;
+                    if filter_by_shard && shard_for_phys(phys_aligned) != shard_id {
+                        continue;
+                    }
+                    if remove_phys.len() <= 16 {
+                        if remove_phys.iter().any(|&r| (r & !0xfff) == phys_aligned) {
+                            continue;
+                        }
+                    } else if let Some(sr) = sorted_removes_slice {
+                        if sr.binary_search(&phys_aligned).is_ok() {
+                            continue;
+                        }
+                    } else if let Some(mask) = oom_skip_mask_ref {
+                        if i < OOM_SKIP_ADD_BITS {
+                            if (mask[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                continue;
+                            }
+                        } else if remove_phys.iter().any(|&r| (r & !0xfff) == phys_aligned) {
+                            continue;
+                        }
+                    } else if remove_phys.iter().any(|&r| (r & !0xfff) == phys_aligned) {
+                        continue;
+                    }
+                    let _ = shard.try_insert_or_update(
+                        static_nodes,
+                        static_buckets,
+                        phys_aligned,
+                        LruPageKind::Anon,
+                        false,
+                        active_hint,
+                        0,
+                        0,
+                        false,
+                    );
+                }
+            }
+            match add_count.cmp(&rem_count) {
+                core::cmp::Ordering::Greater => {
+                    shard.resident_anon = shard.resident_anon.saturating_add(add_count - rem_count);
+                }
+                core::cmp::Ordering::Less => {
+                    shard.resident_anon = shard.resident_anon.saturating_sub(rem_count - add_count);
+                }
+                core::cmp::Ordering::Equal => {}
+            }
+            committed = true;
+
+            if !growth_failed && heap_ready_for_lru_growth() && can_resize_buckets {
+                need_buckets_len = shard.desired_buckets_len(static_buckets);
+            }
+        });
+
+        recycle_unused_lru_chunk(drop_chunk);
+        recycle_unused_lru_buckets(drop_buckets);
+        drop(drop_rehash_buckets);
+
+        if committed && need_buckets_len == 0 {
+            break;
+        }
+        if need_sorted_removes {
+            sorted_removes = try_build_sorted_removes(remove_phys);
+            if sorted_removes.is_none() {
+                oom_skip_add_mask = Some(build_oom_skip_add_mask(add_phys, remove_phys));
+            }
+            sorted_removes_attempted = true;
+            continue;
+        }
+        if need_chunk {
+            if let Some(chunk) = try_alloc_lru_chunk_blocking() {
+                pending_chunk = Some(chunk);
+            } else {
+                growth_failed = true;
+            }
+        }
+        if need_buckets_len > 0 {
+            let buckets = if committed {
+                try_alloc_lru_buckets(need_buckets_len)
+            } else {
+                try_alloc_lru_buckets_blocking(need_buckets_len)
+            };
+            if let Some(buckets) = buckets {
+                pending_buckets = Some(buckets);
+            } else {
+                growth_failed = true;
+            }
+        }
+        if committed && pending_buckets.is_none() {
+            break;
+        }
+    }
+    drop(sorted_removes);
+}
+
+/// Atomically commit a cross-NUMA anonymous batch across all touched shards
+/// in canonical ascending shard order (`0 < 1 < ... < shards - 1`) so
+/// `snapshot_all_lru_shard_counts` never observes a torn cross-shard migration.
+#[inline(never)]
+fn flush_anon_batch_multi_shard(
+    shard_mask: u32,
+    add_phys: &[u64],
+    remove_phys: &[u64],
+    active_hint: bool,
+) {
+    let mut add_counts = [0usize; MAX_LRU_SHARDS];
+    let mut rem_counts = [0usize; MAX_LRU_SHARDS];
+    for &p in add_phys {
+        let s = shard_for_phys(p & !0xfff);
+        if s < MAX_LRU_SHARDS {
+            add_counts[s] += 1;
+        }
+    }
+    for &p in remove_phys {
+        let s = shard_for_phys(p & !0xfff);
+        if s < MAX_LRU_SHARDS {
+            rem_counts[s] += 1;
+        }
+    }
+
+    let mut growth_failed = false;
+    let mut pending_chunks: [Option<LruChunkBox>; MAX_LRU_SHARDS] =
+        [const { None }; MAX_LRU_SHARDS];
+    let mut pending_buckets: [Option<LruBucketsBox>; MAX_LRU_SHARDS] =
+        [const { None }; MAX_LRU_SHARDS];
+    let mut post_buckets = [0usize; MAX_LRU_SHARDS];
+    let mut sorted_removes: Option<LruU64Buf> = None;
+    let mut oom_skip_add_mask: Option<[u64; OOM_SKIP_ADD_WORDS]> = None;
+    let mut sorted_removes_attempted = false;
+
+    // Acquire all touched shards in strictly ascending order; if any touched
+    // shard lacks free nodes or initial buckets under the multi-shard lock,
+    // release all locks without mutating, allocate outside locks, and retry so
+    // concurrent allocations on other CPUs cannot starve this atomic commit.
+    loop {
+        let mut need_chunks = [false; MAX_LRU_SHARDS];
+        let mut need_init_buckets = [false; MAX_LRU_SHARDS];
+        let mut need_sorted_removes = false;
+        let mut drop_chunks: [Option<LruChunkBox>; MAX_LRU_SHARDS] =
+            [const { None }; MAX_LRU_SHARDS];
+        let mut drop_buckets: [Option<LruBucketsBox>; MAX_LRU_SHARDS] =
+            [const { None }; MAX_LRU_SHARDS];
+        let mut drop_rehash: [Option<LruBucketsBox>; MAX_LRU_SHARDS] =
+            [const { None }; MAX_LRU_SHARDS];
+        let mut committed = false;
+        let sorted_removes_slice = sorted_removes.as_deref();
+        let oom_skip_mask_ref = oom_skip_add_mask.as_ref();
+
+        let commit = || {
+            let mut s0_guard = if (shard_mask & 1) != 0 {
+                record_lru_list_lock_acquisition();
+                Some(GLOBAL_LRU_SHARD0.0.lock())
+            } else {
+                None
+            };
+            let mut extra_guards: [Option<spin::MutexGuard<'_, DynamicLruShard>>;
+                MAX_LRU_SHARDS - 1] = [const { None }; MAX_LRU_SHARDS - 1];
+            for s in 1..MAX_LRU_SHARDS {
+                if (shard_mask & (1u32 << s)) != 0 {
+                    record_lru_list_lock_acquisition();
+                    extra_guards[s - 1] = Some(GLOBAL_LRU_EXTRA_SHARDS[s - 1].0.lock());
+                }
+            }
+
+            if let Some(ref mut g0) = s0_guard {
+                let g0 = &mut **g0;
+                g0.shard
+                    .ensure_init(&mut g0.static_nodes, &mut g0.static_buckets);
+                if let Some(chunk) = pending_chunks[0].take() {
+                    drop_chunks[0] =
+                        g0.shard
+                            .attach_chunk(g0.static_nodes.len(), chunk, add_counts[0]);
+                }
+                if let Some(buckets) = pending_buckets[0].take() {
+                    drop_buckets[0] = g0.shard.install_buckets(&g0.static_buckets, buckets);
+                }
+                drop_rehash[0] = g0.shard.rehash_step(
+                    &mut g0.static_nodes,
+                    &mut g0.static_buckets,
+                    REHASH_BUCKETS_PER_LOCK,
+                    REHASH_NODES_PER_LOCK,
+                );
+            }
+            for s in 1..MAX_LRU_SHARDS {
+                if let Some(ref mut gs) = extra_guards[s - 1] {
+                    gs.ensure_init(&mut [], &mut []);
+                    if let Some(chunk) = pending_chunks[s].take() {
+                        drop_chunks[s] = gs.attach_chunk(0, chunk, add_counts[s]);
+                    }
+                    if let Some(buckets) = pending_buckets[s].take() {
+                        drop_buckets[s] = gs.install_buckets(&[], buckets);
+                    }
+                    drop_rehash[s] = gs.rehash_step(
+                        &mut [],
+                        &mut [],
+                        REHASH_BUCKETS_PER_LOCK,
+                        REHASH_NODES_PER_LOCK,
+                    );
+                }
+            }
+
+            if !growth_failed && heap_ready_for_lru_growth() {
+                let mut need_any = false;
+                if let Some(ref g0) = s0_guard {
+                    if add_counts[0] > 0 {
+                        if g0.shard.buckets_len(&g0.static_buckets) == 0 {
+                            need_init_buckets[0] = true;
+                            need_any = true;
+                        }
+                        if g0.shard.free_nodes < add_counts[0] && g0.shard.can_grow_chunks() {
+                            need_chunks[0] = true;
+                            need_any = true;
+                        }
+                    }
+                }
+                for s in 1..MAX_LRU_SHARDS {
+                    if let Some(ref gs) = extra_guards[s - 1] {
+                        if add_counts[s] > 0 {
+                            if gs.buckets_len(&[]) == 0 {
+                                need_init_buckets[s] = true;
+                                need_any = true;
+                            }
+                            if gs.free_nodes < add_counts[s] && gs.can_grow_chunks() {
+                                need_chunks[s] = true;
+                                need_any = true;
+                            }
+                        }
+                    }
+                }
+                if need_any {
+                    for g in extra_guards.iter_mut().rev() {
+                        drop(g.take());
+                    }
+                    drop(s0_guard);
+                    return;
+                }
+            }
+
+            let mut all_shards_have_room = true;
+            if let Some(ref g0) = s0_guard {
+                if g0.shard.free_nodes < add_counts[0] {
+                    all_shards_have_room = false;
+                }
+            }
+            for s in 1..MAX_LRU_SHARDS {
+                if let Some(ref gs) = extra_guards[s - 1] {
+                    if gs.free_nodes < add_counts[s] {
+                        all_shards_have_room = false;
+                    }
+                }
+            }
+
+            if all_shards_have_room || remove_phys.is_empty() {
+                // Fast O(N + M) path: every touched shard already has enough
+                // free slots for all additions.
+                for &phys in add_phys {
+                    let phys_aligned = phys & !0xfff;
+                    let s = shard_for_phys(phys_aligned);
+                    if s == 0 {
+                        let g0 = &mut **s0_guard.as_mut().unwrap();
+                        let _ = g0.shard.try_insert_or_update(
+                            &mut g0.static_nodes,
+                            &mut g0.static_buckets,
+                            phys_aligned,
+                            LruPageKind::Anon,
+                            false,
+                            active_hint,
+                            0,
+                            0,
+                            false,
+                        );
+                    } else {
+                        let gs = &mut **extra_guards[s - 1].as_mut().unwrap();
+                        let _ = gs.try_insert_or_update(
+                            &mut [],
+                            &mut [],
+                            phys_aligned,
+                            LruPageKind::Anon,
+                            false,
+                            active_hint,
+                            0,
+                            0,
+                            false,
+                        );
+                    }
+                }
+                for &phys in remove_phys {
+                    let phys_aligned = phys & !0xfff;
+                    let s = shard_for_phys(phys_aligned);
+                    if s == 0 {
+                        let g0 = &mut **s0_guard.as_mut().unwrap();
+                        let _ = g0.shard.remove_page(
+                            &mut g0.static_nodes,
+                            &mut g0.static_buckets,
+                            phys_aligned,
+                        );
+                    } else {
+                        let gs = &mut **extra_guards[s - 1].as_mut().unwrap();
+                        let _ = gs.remove_page(&mut [], &mut [], phys_aligned);
+                    }
+                }
+            } else {
+                if remove_phys.len() > 16 && !sorted_removes_attempted {
+                    need_sorted_removes = true;
+                    for g in extra_guards.iter_mut().rev() {
+                        drop(g.take());
+                    }
+                    drop(s0_guard);
+                    return;
+                }
+                for &phys in remove_phys {
+                    let phys_aligned = phys & !0xfff;
+                    let s = shard_for_phys(phys_aligned);
+                    if s == 0 {
+                        let g0 = &mut **s0_guard.as_mut().unwrap();
+                        let _ = g0.shard.remove_page(
+                            &mut g0.static_nodes,
+                            &mut g0.static_buckets,
+                            phys_aligned,
+                        );
+                    } else {
+                        let gs = &mut **extra_guards[s - 1].as_mut().unwrap();
+                        let _ = gs.remove_page(&mut [], &mut [], phys_aligned);
+                    }
+                }
+                for (i, &phys) in add_phys.iter().enumerate() {
+                    let phys_aligned = phys & !0xfff;
+                    if remove_phys.len() <= 16 {
+                        if remove_phys.iter().any(|&r| (r & !0xfff) == phys_aligned) {
+                            continue;
+                        }
+                    } else if let Some(sr) = sorted_removes_slice {
+                        if sr.binary_search(&phys_aligned).is_ok() {
+                            continue;
+                        }
+                    } else if let Some(mask) = oom_skip_mask_ref {
+                        if i < OOM_SKIP_ADD_BITS {
+                            if (mask[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                continue;
+                            }
+                        } else if remove_phys.iter().any(|&r| (r & !0xfff) == phys_aligned) {
+                            continue;
+                        }
+                    } else if remove_phys.iter().any(|&r| (r & !0xfff) == phys_aligned) {
+                        continue;
+                    }
+                    let s = shard_for_phys(phys_aligned);
+                    if s == 0 {
+                        let g0 = &mut **s0_guard.as_mut().unwrap();
+                        let _ = g0.shard.try_insert_or_update(
+                            &mut g0.static_nodes,
+                            &mut g0.static_buckets,
+                            phys_aligned,
+                            LruPageKind::Anon,
+                            false,
+                            active_hint,
+                            0,
+                            0,
+                            false,
+                        );
+                    } else {
+                        let gs = &mut **extra_guards[s - 1].as_mut().unwrap();
+                        let _ = gs.try_insert_or_update(
+                            &mut [],
+                            &mut [],
+                            phys_aligned,
+                            LruPageKind::Anon,
+                            false,
+                            active_hint,
+                            0,
+                            0,
+                            false,
+                        );
+                    }
+                }
+            }
+
+            if let Some(ref mut g0) = s0_guard {
+                let g0 = &mut **g0;
+                match add_counts[0].cmp(&rem_counts[0]) {
+                    core::cmp::Ordering::Greater => {
+                        g0.shard.resident_anon = g0
+                            .shard
+                            .resident_anon
+                            .saturating_add(add_counts[0] - rem_counts[0]);
+                    }
+                    core::cmp::Ordering::Less => {
+                        g0.shard.resident_anon = g0
+                            .shard
+                            .resident_anon
+                            .saturating_sub(rem_counts[0] - add_counts[0]);
+                    }
+                    core::cmp::Ordering::Equal => {}
+                }
+                if heap_ready_for_lru_growth() {
+                    post_buckets[0] = g0.shard.desired_buckets_len(&g0.static_buckets);
+                }
+            }
+            for s in 1..MAX_LRU_SHARDS {
+                if let Some(ref mut gs) = extra_guards[s - 1] {
+                    match add_counts[s].cmp(&rem_counts[s]) {
+                        core::cmp::Ordering::Greater => {
+                            gs.resident_anon = gs
+                                .resident_anon
+                                .saturating_add(add_counts[s] - rem_counts[s]);
+                        }
+                        core::cmp::Ordering::Less => {
+                            gs.resident_anon = gs
+                                .resident_anon
+                                .saturating_sub(rem_counts[s] - add_counts[s]);
+                        }
+                        core::cmp::Ordering::Equal => {}
+                    }
+                    if heap_ready_for_lru_growth() {
+                        post_buckets[s] = gs.desired_buckets_len(&[]);
+                    }
+                }
+            }
+
+            committed = true;
+            if let Some(ref s0) = s0_guard {
+                if s0.shard.initialized {
+                    let blen = s0.shard.buckets_len(&s0.static_buckets);
+                    note_shard_capacity(0, s0.shard.free_nodes, blen);
+                    note_shard_residency(0, s0.shard.tracked_nodes() > 0, s0.shard.inactive_nodes);
+                }
+            }
+            for s in 1..MAX_LRU_SHARDS {
+                if let Some(ref gs) = extra_guards[s - 1] {
+                    if gs.initialized {
+                        let blen = gs.buckets_len(&[]);
+                        note_shard_capacity(s, gs.free_nodes, blen);
+                        note_shard_residency(s, gs.tracked_nodes() > 0, gs.inactive_nodes);
+                    }
+                }
+            }
+            for g in extra_guards.iter_mut().rev() {
+                drop(g.take());
+            }
+            drop(s0_guard);
+        };
+        #[cfg(feature = "host_harness")]
+        {
+            let mut commit = commit;
+            commit();
+        }
+        #[cfg(not(feature = "host_harness"))]
+        x86_64::instructions::interrupts::without_interrupts(commit);
+
+        for c in drop_chunks.iter_mut() {
+            recycle_unused_lru_chunk(c.take());
+        }
+        for b in drop_buckets.iter_mut() {
+            recycle_unused_lru_buckets(b.take());
+        }
+        drop(drop_rehash);
+
+        if committed {
+            break;
+        }
+        if need_sorted_removes {
+            sorted_removes = try_build_sorted_removes(remove_phys);
+            if sorted_removes.is_none() {
+                oom_skip_add_mask = Some(build_oom_skip_add_mask(add_phys, remove_phys));
+            }
+            sorted_removes_attempted = true;
+            continue;
+        }
+        for s in 0..MAX_LRU_SHARDS {
+            if need_chunks[s] {
+                if let Some(chunk) = try_alloc_lru_chunk_blocking() {
+                    pending_chunks[s] = Some(chunk);
+                } else {
+                    growth_failed = true;
+                }
+            }
+            if need_init_buckets[s] {
+                if let Some(buckets) = try_alloc_lru_buckets_blocking(LRU_CHUNK_LEN) {
+                    pending_buckets[s] = Some(buckets);
+                } else {
+                    growth_failed = true;
+                }
+            }
+        }
+    }
+    for c in pending_chunks.iter_mut() {
+        recycle_unused_lru_chunk(c.take());
+    }
+    for b in pending_buckets.iter_mut() {
+        recycle_unused_lru_buckets(b.take());
+    }
+    drop(sorted_removes);
+
+    // Phase 3: install any O(1) incremental bucket growth outside the multi-shard
+    // critical section (only when interrupts are enabled).
+    if can_alloc_large_lru_buckets() {
+        for (s, &want_len) in post_buckets.iter().enumerate() {
+            if want_len > 0 {
+                if let Some(buckets) = try_alloc_lru_buckets(want_len) {
+                    let mut drop_b = None;
+                    with_lru_shard(s, |shard, _, static_buckets| {
+                        drop_b = shard.install_buckets(static_buckets, buckets);
+                    });
+                    drop(drop_b);
+                }
+            }
+        }
+    }
 }
 
 /// Synchronously apply a batch of 4 KiB anonymous subpage LRU additions and
-/// removals under a single `GLOBAL_LRU` lock acquisition (used by batched THP
-/// 2 MiB splits and subpage reconciliation to avoid ~1,000 lock round-trips).
+/// removals atomically under a single NUMA shard lock acquisition per touched
+/// node.
 pub(crate) fn lru_anon_account_batch_sync(
     add_phys: &[u64],
     remove_phys: &[u64],
@@ -1010,63 +8843,388 @@ pub(crate) fn lru_anon_account_batch_sync(
     if add_phys.is_empty() && remove_phys.is_empty() {
         return;
     }
-    with_global_lru(|g| {
+    // Chunk large removal slices to at most `BATCH_REMOVE_CHUNK_MAX` (8)
+    // frames per guard (against `REMOVE_HIST_INFLIGHT_SLOTS = 32` slots per
+    // bucket) so even multiple overlapping removal batches never overflow any
+    // bucket's exact-PFN in-flight slots or suppress unrelated frames.
+    if remove_phys.len() > BATCH_REMOVE_CHUNK_MAX {
+        for chunk in remove_phys.chunks(BATCH_REMOVE_CHUNK_MAX) {
+            lru_anon_account_batch_sync(&[], chunk, active_hint);
+        }
         if !add_phys.is_empty() {
-            g.core.total_resident_anon = g.core.total_resident_anon.saturating_add(add_phys.len());
-            for &phys_addr in add_phys {
-                g.core.upsert_page(
-                    &mut g.nodes,
-                    &mut g.buckets,
-                    phys_addr,
-                    LruPageKind::Anon,
-                    false,
-                    active_hint,
-                );
-            }
+            lru_anon_account_batch_sync(add_phys, &[], active_hint);
         }
-        if !remove_phys.is_empty() {
-            g.core.total_resident_anon =
-                g.core.total_resident_anon.saturating_sub(remove_phys.len());
-            for &phys_addr in remove_phys {
-                let _ = g.core.remove_page(&mut g.nodes, &mut g.buckets, phys_addr);
-            }
+        return;
+    }
+    // Publish active batch-removal state strictly BEFORE draining pagevecs so
+    // any concurrent lockless `lru_track_page` either drains before removal or
+    // rolls back via its Dekker check (never resurrecting a removed frame).
+    let _remove_guard =
+        (!remove_phys.is_empty()).then(|| BatchRemoveGuard::for_remove_slice(remove_phys));
+    // Bulk THP split / fork batch: flush pending per-CPU pagevecs first so
+    // ordering between queued single-page ops and this bulk update is exact.
+    drain_all_pagevecs();
+
+    if active_lru_shard_count() == 1 {
+        flush_anon_batch_for_shard(0, false, add_phys, remove_phys, active_hint);
+    } else {
+        let mut shard_mask: u32 = 0;
+        for &p in add_phys {
+            shard_mask |= 1u32 << shard_for_phys(p & !0xfff);
         }
-    });
+        for &p in remove_phys {
+            shard_mask |= 1u32 << shard_for_phys(p & !0xfff);
+        }
+        if shard_mask.count_ones() == 1 {
+            flush_anon_batch_for_shard(
+                shard_mask.trailing_zeros() as usize,
+                false,
+                add_phys,
+                remove_phys,
+                active_hint,
+            );
+        } else {
+            flush_anon_batch_multi_shard(shard_mask, add_phys, remove_phys, active_hint);
+        }
+    }
 }
 
 /// Synchronously demote or remove a 2 MiB anonymous huge head node under the
-/// IRQ-safe leaf lock when its last covering 2 MiB rmap entry disappears.
-/// Debits `total_resident_anon` by 511 (if `keep_page0_4k`) or 512 (otherwise).
+/// NUMA shard's IRQ-safe lock when its last covering 2 MiB rmap entry disappears.
+/// Debits `resident_anon` by 511 (if `keep_page0_4k`) or 512 (otherwise).
 /// Returns `true` if the huge node was on `LIST_ACTIVE` prior to transition.
 pub(crate) fn lru_demote_huge_head_sync(base_phys: u64, keep_page0_4k: bool) -> bool {
-    with_global_lru(|g| {
-        g.core
-            .demote_huge_head(&mut g.nodes, &mut g.buckets, base_phys, keep_page0_4k)
-    })
+    let debit = if keep_page0_4k {
+        HUGE_2M_BASE_PAGES - 1
+    } else {
+        HUGE_2M_BASE_PAGES
+    };
+    let base_aligned = base_phys & !0x1f_ffff;
+    let _remove_guard = (!keep_page0_4k).then(|| BatchRemoveGuard::for_frame(base_aligned));
+    if keep_page0_4k {
+        // Retaining page 0 as a 4 KiB node moves it to the MRU front of its
+        // shard list; drain all older pending pagevecs first so earlier
+        // pending insertions on the same shard do not subsequently drain ahead
+        // of it and invert eviction order.
+        drain_all_pagevecs();
+    } else {
+        drain_conflicting_pagevecs(None, base_aligned, false, true, true);
+    }
+    let shard_id = shard_for_phys(base_aligned);
+    let (was_active, needs_growth) =
+        with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+            shard.resident_anon = shard.resident_anon.saturating_sub(debit);
+            shard.demote_huge_head(static_nodes, static_buckets, base_aligned, keep_page0_4k)
+        });
+    if needs_growth && keep_page0_4k {
+        let _ = flush_ops_for_shard(
+            shard_id,
+            &[PagevecOp::Insert {
+                phys_aligned: base_aligned,
+                kind: LruPageKind::Anon,
+                is_huge_2m: false,
+                active_hint: false,
+                pre_access: 0,
+                post_access: 0,
+                reset_existing: false,
+                anon_delta: 0,
+            }],
+            &[u64::MAX],
+        );
+    }
+    was_active
 }
 
-/// Record an access to `phys_addr` in the global 2-list LRU (second-chance promotion).
+/// Record an access to `phys_addr` in the global 2-list LRU (second-chance
+/// promotion; nonblocking across local pagevec, remote pending pagevecs, and
+/// target NUMA shard).
 pub fn lru_mark_accessed(phys_addr: u64) -> bool {
-    try_with_global_lru(|g| g.core.mark_accessed(&mut g.nodes, &g.buckets, phys_addr))
-        .unwrap_or(false)
+    let phys_aligned = phys_addr & !0xfff;
+    let cpu_id = current_lru_cpu_id();
+    let local = try_apply_mark_accessed_in_pagevec(cpu_id, phys_aligned);
+    match local {
+        LocalPagevecAccess::Hit(hit) => return hit,
+        LocalPagevecAccess::Contended => return false,
+        LocalPagevecAccess::SubpageRemoved
+        | LocalPagevecAccess::HugeHeadRemoved
+        | LocalPagevecAccess::Miss => {}
+    }
+    let mut only_huge_head = local == LocalPagevecAccess::SubpageRemoved;
+    let mut skip_huge_head = local == LocalPagevecAccess::HugeHeadRemoved;
+    let mut lookup_phys = if only_huge_head {
+        phys_aligned & !0x1f_ffff
+    } else {
+        phys_aligned
+    };
+    let bloom_mask = pagevec_bloom_mask(phys_aligned);
+    let mut remote_mask = PENDING_ANY_CPUS.load(Ordering::Acquire) & !(1u64 << cpu_id);
+    while remote_mask != 0 {
+        if only_huge_head && skip_huge_head {
+            return false;
+        }
+        let c = remote_mask.trailing_zeros() as usize;
+        remote_mask &= remote_mask - 1;
+        let slot = &PER_CPU_PAGEVECS[c];
+        let b = slot.any_bloom.load(Ordering::Acquire);
+        if (b & bloom_mask) != 0 {
+            if only_huge_head {
+                let res = try_with_cpu_pagevec(c, |pv, slot| {
+                    let Some(idx) = pv.find_idx(lookup_phys) else {
+                        return LocalPagevecAccess::Miss;
+                    };
+                    let entry = pv.entries[idx];
+                    if entry.is_reset_existing() && !entry.is_huge_2m() {
+                        return LocalPagevecAccess::Hit(false);
+                    }
+                    if !entry.is_huge_2m() && !entry.is_remove() {
+                        return LocalPagevecAccess::Miss;
+                    }
+                    apply_mark_accessed_in_pagevec_locked(slot, pv, lookup_phys)
+                })
+                .unwrap_or(LocalPagevecAccess::Contended);
+                match res {
+                    LocalPagevecAccess::Hit(h) => return h,
+                    LocalPagevecAccess::Contended => return false,
+                    LocalPagevecAccess::SubpageRemoved
+                    | LocalPagevecAccess::HugeHeadRemoved
+                    | LocalPagevecAccess::Miss => {}
+                }
+            } else if skip_huge_head {
+                let res = try_with_cpu_pagevec(c, |pv, slot| {
+                    let Some(idx) = pv.find_idx(phys_aligned) else {
+                        return LocalPagevecAccess::Miss;
+                    };
+                    match pv.entries[idx] {
+                        PagevecOp::Insert { .. } => {
+                            apply_mark_accessed_entry_locked(slot, pv, idx);
+                            LocalPagevecAccess::Hit(true)
+                        }
+                        PagevecOp::Remove { .. } => LocalPagevecAccess::Hit(false),
+                    }
+                })
+                .unwrap_or(LocalPagevecAccess::Contended);
+                match res {
+                    LocalPagevecAccess::Hit(h) => return h,
+                    LocalPagevecAccess::Contended => return false,
+                    LocalPagevecAccess::SubpageRemoved
+                    | LocalPagevecAccess::HugeHeadRemoved
+                    | LocalPagevecAccess::Miss => {}
+                }
+            } else {
+                match try_apply_mark_accessed_in_pagevec(c, lookup_phys) {
+                    LocalPagevecAccess::Hit(hit) => return hit,
+                    LocalPagevecAccess::Contended => return false,
+                    LocalPagevecAccess::SubpageRemoved => {
+                        only_huge_head = true;
+                        lookup_phys = phys_aligned & !0x1f_ffff;
+                    }
+                    LocalPagevecAccess::HugeHeadRemoved => {
+                        skip_huge_head = true;
+                    }
+                    LocalPagevecAccess::Miss => {}
+                }
+            }
+        }
+    }
+    if only_huge_head && skip_huge_head {
+        return false;
+    }
+    // If any CPU has a matching detached batch mid-flush (e.g. a recycled frame
+    // reset or removal about to commit), return `false` cleanly rather than
+    // marking a stale shard entry that will immediately be overwritten/removed.
+    let inflight_mask = if skip_huge_head {
+        pagevec_bloom_bit(phys_aligned)
+    } else {
+        bloom_mask
+    };
+    let mut inflight =
+        INFLIGHT_ADD_CPUS.load(Ordering::Acquire) | INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire);
+    while inflight != 0 {
+        let c = inflight.trailing_zeros() as usize;
+        inflight &= inflight - 1;
+        let slot = &PER_CPU_PAGEVECS[c];
+        let ib = slot.inflight_add_bloom.load(Ordering::Acquire)
+            | slot.inflight_remove_bloom.load(Ordering::Acquire);
+        if (ib & inflight_mask) != 0 {
+            return false;
+        }
+    }
+    // Flush pending pagevecs targeting this shard nonblockingly before
+    // promoting a committed shard entry so earlier local or remote pending
+    // promotions preserve strict MRU order relative to this access. Skip only
+    // `contended_shards` (not `growth_blocked_shards`): an unrelated pending
+    // insert blocked by chunk fragmentation must not suppress second-chance
+    // promotions for committed pages while per-frame
+    // `frame_has_pending_or_inflight_pagevec_op` guards matching frames.
+    let shard_id = shard_for_phys(lookup_phys);
+    let drain = try_drain_all_pagevecs();
+    if (drain.contended_shards & (1u32 << shard_id)) != 0 {
+        return false;
+    }
+    let shard_growth_blocked = (drain.growth_blocked_shards & (1u32 << shard_id)) != 0;
+    let huge_head = phys_aligned & !0x1f_ffff;
+    let huge_shard_id = if !only_huge_head && !skip_huge_head && huge_head != phys_aligned {
+        shard_for_phys(huge_head)
+    } else {
+        shard_id
+    };
+    let primary = try_with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+        let mark_fn = |s: &mut DynamicLruShard, sn: &mut [LruNode], sb: &[u32], p: u64| {
+            if shard_growth_blocked {
+                s.mark_accessed_in_place(sn, sb, p)
+            } else {
+                s.mark_accessed(sn, sb, p)
+            }
+        };
+        if only_huge_head {
+            if frame_has_pending_or_inflight_pagevec_op(lookup_phys) {
+                return Some(false);
+            }
+            Some(
+                match shard.hash_find(static_nodes, static_buckets, lookup_phys) {
+                    Some(hi) if shard.node(static_nodes, hi).is_huge_2m => {
+                        mark_fn(shard, static_nodes, static_buckets, lookup_phys)
+                    }
+                    _ => false,
+                },
+            )
+        } else if skip_huge_head {
+            if shard
+                .hash_find(static_nodes, static_buckets, phys_aligned)
+                .is_some()
+            {
+                if frame_has_pending_or_inflight_pagevec_op(phys_aligned) {
+                    return Some(false);
+                }
+                Some(mark_fn(shard, static_nodes, static_buckets, phys_aligned))
+            } else {
+                Some(false)
+            }
+        } else if shard
+            .hash_find(static_nodes, static_buckets, phys_aligned)
+            .is_some()
+        {
+            if frame_has_pending_or_inflight_pagevec_op(phys_aligned) {
+                return Some(false);
+            }
+            Some(mark_fn(shard, static_nodes, static_buckets, phys_aligned))
+        } else if huge_head == phys_aligned {
+            Some(false)
+        } else if huge_shard_id == shard_id {
+            if frame_has_pending_or_inflight_pagevec_op(huge_head) {
+                return Some(false);
+            }
+            Some(mark_fn(shard, static_nodes, static_buckets, phys_aligned))
+        } else {
+            // Subpage absent on `shard_id`, while the enclosing 2 MiB head
+            // maps to a different NUMA shard across an SRAT boundary.
+            None
+        }
+    });
+    match primary {
+        None => false,
+        Some(Some(hit)) => hit,
+        Some(None) => {
+            if (drain.contended_shards & (1u32 << huge_shard_id)) != 0 {
+                return false;
+            }
+            let huge_growth_blocked = (drain.growth_blocked_shards & (1u32 << huge_shard_id)) != 0;
+            try_with_lru_shard(huge_shard_id, |shard, static_nodes, static_buckets| {
+                if frame_has_pending_or_inflight_pagevec_op(phys_aligned)
+                    || frame_has_pending_or_inflight_pagevec_op(huge_head)
+                {
+                    return false;
+                }
+                match shard.hash_find(static_nodes, static_buckets, huge_head) {
+                    Some(hi) if shard.node(static_nodes, hi).is_huge_2m => {
+                        if huge_growth_blocked {
+                            shard.mark_accessed_in_place(static_nodes, static_buckets, huge_head)
+                        } else {
+                            shard.mark_accessed(static_nodes, static_buckets, huge_head)
+                        }
+                    }
+                    _ => false,
+                }
+            })
+            .unwrap_or(false)
+        }
+    }
 }
 
 /// Synchronously record an access to `phys_addr` under the IRQ-safe leaf lock
 /// (used from rmap transitions serialized under `RmapShard`).
 pub(crate) fn lru_mark_accessed_sync(phys_addr: u64) -> bool {
-    with_global_lru(|g| g.core.mark_accessed(&mut g.nodes, &g.buckets, phys_addr))
+    let phys_aligned = phys_addr & !0xfff;
+    let cpu_id = current_lru_cpu_id();
+    match apply_mark_accessed_in_local_pagevec(cpu_id, phys_aligned) {
+        LocalPagevecAccess::Hit(hit) => return hit,
+        LocalPagevecAccess::SubpageRemoved
+        | LocalPagevecAccess::HugeHeadRemoved
+        | LocalPagevecAccess::Miss
+        | LocalPagevecAccess::Contended => {}
+    }
+    // Flush any pending local or remote pagevec ops before mutating the shard
+    // directly so earlier promotions/inserts land ahead of this access in
+    // strict MRU order (never reordered behind it when pagevecs drain later).
+    drain_all_pagevecs();
+    let shard_id = shard_for_phys(phys_aligned);
+    if with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+        shard.mark_accessed(static_nodes, static_buckets, phys_aligned)
+    }) {
+        return true;
+    }
+    let huge_head = phys_aligned & !0x1f_ffff;
+    if huge_head != phys_aligned {
+        let huge_shard_id = shard_for_phys(huge_head);
+        if huge_shard_id != shard_id {
+            return with_lru_shard(
+                huge_shard_id,
+                |shard, static_nodes, static_buckets| match shard.hash_find(
+                    static_nodes,
+                    static_buckets,
+                    huge_head,
+                ) {
+                    Some(hi) if shard.node(static_nodes, hi).is_huge_2m => {
+                        shard.mark_accessed(static_nodes, static_buckets, huge_head)
+                    }
+                    _ => false,
+                },
+            );
+        }
+    }
+    false
 }
 
 #[cfg(test)]
 pub(crate) fn lru_anon_pages_in_range(start_phys: u64, pages: usize) -> (usize, usize) {
-    with_global_lru(|g| {
-        let mut active = 0usize;
-        let mut inactive = 0usize;
-        let base = start_phys & !0xfff;
-        for i in 0..pages {
-            let p = base + (i as u64) * 4096;
-            if let Some(idx) = g.core.hash_find(&g.nodes, &g.buckets, p) {
-                let node = g.nodes[idx as usize];
+    drain_all_pagevecs();
+    let base = start_phys & !0xfff;
+    let mut active = 0usize;
+    let mut inactive = 0usize;
+    if active_lru_shard_count() == 1 {
+        with_lru_shard(0, |shard, static_nodes, static_buckets| {
+            for i in 0..pages {
+                let p = base + (i as u64) * 4096;
+                if let Some(idx) = shard.hash_find(static_nodes, static_buckets, p) {
+                    let node = *shard.node(static_nodes, idx);
+                    if node.kind == LruPageKind::Anon {
+                        match node.list {
+                            LIST_ACTIVE => active += node.page_weight(),
+                            LIST_INACTIVE => inactive += node.page_weight(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+        return (active, inactive);
+    }
+    for i in 0..pages {
+        let p = base + (i as u64) * 4096;
+        let shard_id = shard_for_phys(p);
+        with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+            if let Some(idx) = shard.hash_find(static_nodes, static_buckets, p) {
+                let node = *shard.node(static_nodes, idx);
                 if node.kind == LruPageKind::Anon {
                     match node.list {
                         LIST_ACTIVE => active += node.page_weight(),
@@ -1075,23 +9233,98 @@ pub(crate) fn lru_anon_pages_in_range(start_phys: u64, pages: usize) -> (usize, 
                     }
                 }
             }
-        }
-        (active, inactive)
-    })
+        });
+    }
+    (active, inactive)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_all_lru_shards_for_test() {
+    drain_all_pagevecs();
+    for s in 0..MAX_LRU_SHARDS {
+        with_lru_shard(s, |shard, static_nodes, static_buckets| {
+            while shard.active_tail != LRU_NONE {
+                let idx = shard.active_tail;
+                shard.free_slot(static_nodes, static_buckets, idx);
+            }
+            while shard.inactive_tail != LRU_NONE {
+                let idx = shard.inactive_tail;
+                shard.free_slot(static_nodes, static_buckets, idx);
+            }
+            shard.resident_anon = 0;
+        });
+    }
+    reset_scan_sched_for_test();
 }
 
 /// Remove `phys_addr` from the global 2-list LRU when freed or evicted.
 /// Uses the IRQ-safe leaf lock so freed frames never leave stale entries.
 pub fn lru_untrack_page(phys_addr: u64) -> bool {
-    with_global_lru(|g| g.core.remove_page(&mut g.nodes, &mut g.buckets, phys_addr))
+    lru_untrack_page_with_hook(phys_addr, || {})
+}
+
+fn lru_untrack_page_with_hook(phys_addr: u64, mut after_drain_hook: impl FnMut()) -> bool {
+    let phys_aligned = phys_addr & !0xfff;
+    // Hold `BatchRemoveGuard` across the conflicting-pagevec drain and direct
+    // shard removal so a concurrent `lru_track_page` cannot publish a new
+    // insert between the drain and `shard.remove_page` and resurrect a freed
+    // frame on the next pagevec flush.
+    let _remove_guard = BatchRemoveGuard::for_frame(phys_aligned);
+    drain_conflicting_pagevecs(None, phys_aligned, false, true, true);
+    after_drain_hook();
+    let shard_id = shard_for_phys(phys_aligned);
+    with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+        shard.remove_page(static_nodes, static_buckets, phys_aligned)
+    })
 }
 
 /// Age up to `nr_to_scan` pages from the global Active list into Inactive,
 /// returning `(scanned, demoted)` so callers can include anonymous aging in
 /// per-round scan budgets and `pgscan_*` counters.
 pub fn lru_age_active_counted(nr_to_scan: usize) -> (usize, usize) {
-    try_with_global_lru(|g| g.core.shrink_active_list_counted(&mut g.nodes, nr_to_scan))
-        .unwrap_or((0, 0))
+    if nr_to_scan == 0 {
+        return (0, 0);
+    }
+    drain_deferred_lru_frees();
+    let drain = try_drain_all_pagevecs();
+    let online_mask = reclaim_round_robin_shard_mask();
+    let mut online_shards = [0u8; MAX_LRU_SHARDS];
+    let mut online_count = 0usize;
+    let mut m = online_mask;
+    while m != 0 {
+        let s = m.trailing_zeros() as usize;
+        m &= m - 1;
+        if s < MAX_LRU_SHARDS {
+            online_shards[online_count] = s as u8;
+            online_count += 1;
+        }
+    }
+    let start = if online_count > 1 {
+        // lint-fetch-add: allow (round-robin shard aging cursor)
+        AGE_SHARD_CURSOR.fetch_add(1, Ordering::Relaxed) % online_count
+    } else {
+        0
+    };
+    let mut remaining = nr_to_scan;
+    let mut total_scanned = 0usize;
+    let mut total_demoted = 0usize;
+    for offset in 0..online_count {
+        if remaining == 0 {
+            break;
+        }
+        let s = online_shards[(start + offset) % online_count] as usize;
+        if (drain.contended_shards & (1u32 << s)) != 0 {
+            continue;
+        }
+        if let Some((sc, dm)) = try_with_lru_shard(s, |shard, static_nodes, _| {
+            shard.shrink_active_list_counted(static_nodes, remaining)
+        }) {
+            total_scanned = total_scanned.saturating_add(sc);
+            total_demoted = total_demoted.saturating_add(dm);
+            remaining = remaining.saturating_sub(sc);
+        }
+    }
+    (total_scanned, total_demoted)
 }
 
 /// Age up to `nr_to_scan` pages from the global Active list into Inactive
@@ -1100,33 +9333,2021 @@ pub fn lru_age_active(nr_to_scan: usize) -> usize {
     lru_age_active_counted(nr_to_scan).1
 }
 
-/// Return current `(active_anon, inactive_anon)` base-page counts from `GLOBAL_LRU`.
-pub fn active_inactive_anon_counts() -> (usize, usize) {
-    let (aa, ia, _, _) = with_global_lru(|g| g.core.counts_by_kind());
-    (aa, ia)
+/// Acquire all active NUMA LRU shard locks in canonical ascending order
+/// (`0, 1, ..., shards - 1`) under a single IRQ-safe critical section so
+/// cross-shard residency snapshots never double-count pages migrating between
+/// shards.
+fn snapshot_all_lru_shard_counts() -> (usize, usize, usize, usize, usize, u64) {
+    let shards = active_lru_shard_count().min(MAX_LRU_SHARDS);
+    let online_mask = active_lru_shard_mask();
+    let run = || {
+        record_lru_list_lock_acquisition();
+        let s0 = GLOBAL_LRU_SHARD0.0.lock();
+        let mut extra_guards: [Option<spin::MutexGuard<'_, DynamicLruShard>>; MAX_LRU_SHARDS - 1] =
+            [const { None }; MAX_LRU_SHARDS - 1];
+        for s in 1..shards {
+            if (online_mask & (1u32 << s)) == 0 {
+                continue;
+            }
+            record_lru_list_lock_acquisition();
+            extra_guards[s - 1] = Some(GLOBAL_LRU_EXTRA_SHARDS[s - 1].0.lock());
+        }
+        let mut active_anon = s0.shard.active_anon;
+        let mut inactive_anon = s0.shard.inactive_anon;
+        let mut active_nodes = s0.shard.active_nodes;
+        let mut inactive_nodes = s0.shard.inactive_nodes;
+        let mut total_res = s0.shard.resident_anon;
+        for g in extra_guards.iter().flatten() {
+            active_anon = active_anon.saturating_add(g.active_anon);
+            inactive_anon = inactive_anon.saturating_add(g.inactive_anon);
+            active_nodes = active_nodes.saturating_add(g.active_nodes);
+            inactive_nodes = inactive_nodes.saturating_add(g.inactive_nodes);
+            total_res = total_res.saturating_add(g.resident_anon);
+        }
+        let pending_ops = PENDING_ANY_CPUS.load(Ordering::Acquire)
+            | INFLIGHT_ADD_CPUS.load(Ordering::Acquire)
+            | INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire);
+        for g in extra_guards.iter_mut().rev() {
+            drop(g.take());
+        }
+        drop(s0);
+        (
+            active_anon,
+            inactive_anon,
+            active_nodes,
+            inactive_nodes,
+            total_res,
+            pending_ops,
+        )
+    };
+    #[cfg(feature = "host_harness")]
+    {
+        run()
+    }
+    #[cfg(not(feature = "host_harness"))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(run)
+    }
 }
 
-/// Return current `(active_nodes, inactive_nodes)` tracked in `GLOBAL_LRU`
-/// (1 node per tracked 4 KiB or 2 MiB entry, excluding untracked overflow).
+/// Simulate the exact post-flush `(kind, list, referenced, is_huge_2m)` node
+/// state produced by applying `op` to `cur` (mirroring `try_insert_or_update`
+/// and `remove_page` verbatim).
+#[inline]
+fn simulate_pagevec_op(
+    cur: Option<(LruPageKind, u8, bool, bool)>,
+    op: PagevecOp,
+) -> Option<(LruPageKind, u8, bool, bool)> {
+    match op {
+        PagevecOp::Insert {
+            kind,
+            is_huge_2m,
+            active_hint,
+            pre_access,
+            post_access,
+            reset_existing,
+            ..
+        } => {
+            if let Some((cur_kind, cur_list, cur_ref, cur_huge)) = cur {
+                let (base_list, base_ref) = if reset_existing {
+                    (LIST_INACTIVE, false)
+                } else {
+                    (cur_list, cur_ref)
+                };
+                let (mut want_list, mut want_ref) =
+                    DynamicLruShard::apply_access_steps(base_list, base_ref, pre_access);
+                if active_hint && want_list != LIST_ACTIVE {
+                    want_list = LIST_ACTIVE;
+                    want_ref = false;
+                }
+                (want_list, want_ref) =
+                    DynamicLruShard::apply_access_steps(want_list, want_ref, post_access);
+                let effective_huge_2m = is_huge_2m || (!reset_existing && cur_huge);
+                let effective_kind = if !reset_existing && cur_huge && !is_huge_2m {
+                    cur_kind
+                } else {
+                    kind
+                };
+                Some((effective_kind, want_list, want_ref, effective_huge_2m))
+            } else {
+                let (mut want_list, mut want_ref) =
+                    DynamicLruShard::apply_access_steps(LIST_INACTIVE, false, pre_access);
+                if active_hint && want_list != LIST_ACTIVE {
+                    want_list = LIST_ACTIVE;
+                    want_ref = false;
+                }
+                (want_list, want_ref) =
+                    DynamicLruShard::apply_access_steps(want_list, want_ref, post_access);
+                Some((kind, want_list, want_ref, is_huge_2m))
+            }
+        }
+        PagevecOp::Remove { .. } => None,
+    }
+}
+
+/// Slow-path atomic snapshot used only if bounded lock-free drain retries all
+/// raced with continuous concurrent pagevec traffic. Acquires `flush_lock[0..N]`
+/// -> `shard[0..S]` -> `pv[0..N]` in canonical ascending order strictly INSIDE
+/// `without_interrupts` (every `flush_lock` holder runs with `IF=0`, so no
+/// preempted task on the same CPU can hold a `flush_lock`, and a single pass
+/// completes monotonically with zero livelock). Guarantees `INFLIGHT == 0` while
+/// folding every pending per-CPU pagevec entry in drain order (`0..N`) with
+/// exact shard-capacity spill semantics at one exact linearization point.
+/// Static `.bss` scratch buffers for `snapshot_all_lru_shard_counts_exact` so
+/// `/proc/vmstat` and `kswapd` never place multi-KiB simulation arrays on the
+/// kernel task stack. Always acquired strictly AFTER `flush_lock[0..MAX_CPUS]`
+/// (which already globally serializes `snapshot_all_lru_shard_counts_exact`).
+struct SnapshotExactScratch {
+    pending_inserts: [usize; MAX_LRU_SHARDS],
+    shard_free_est: [usize; MAX_LRU_SHARDS],
+    cursor: [u8; cpu_local::MAX_CPUS],
+    cpu_applied_mask: [u32; cpu_local::MAX_CPUS],
+    batch: [(u8, u8, PagevecOp); MERGED_DRAIN_BATCH_CAP],
+    prev_matches: [(u64, PagevecOp); cpu_local::MAX_CPUS],
+}
+
+impl SnapshotExactScratch {
+    const fn new() -> Self {
+        Self {
+            pending_inserts: [0; MAX_LRU_SHARDS],
+            shard_free_est: [0; MAX_LRU_SHARDS],
+            cursor: [0; cpu_local::MAX_CPUS],
+            cpu_applied_mask: [0; cpu_local::MAX_CPUS],
+            batch: [(0, 0, PagevecOp::empty()); MERGED_DRAIN_BATCH_CAP],
+            prev_matches: [(u64::MAX, PagevecOp::empty()); cpu_local::MAX_CPUS],
+        }
+    }
+}
+
+static SNAPSHOT_EXACT_SCRATCH: Mutex<SnapshotExactScratch> =
+    Mutex::new(SnapshotExactScratch::new());
+
+#[inline(never)]
+fn replay_snapshot_cur_state(
+    pv_guards: &[Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS],
+    applied_masks: &[u32; cpu_local::MAX_CPUS],
+    prev_matches: &mut [(u64, PagevecOp); cpu_local::MAX_CPUS],
+    phys_aligned: u64,
+    initial_state: Option<(LruPageKind, u8, bool, bool)>,
+) -> Option<(LruPageKind, u8, bool, bool)> {
+    let mut cur_state = initial_state;
+    let mut prev_count = 0usize;
+    for prev_c in 0..cpu_local::MAX_CPUS {
+        let applied = applied_masks[prev_c];
+        if applied == 0 {
+            continue;
+        }
+        let prev_pv = pv_guards[prev_c].as_ref().unwrap();
+        if let Some(pi) = prev_pv.find_idx(phys_aligned) {
+            if (applied & (1u32 << pi)) != 0 && prev_count < prev_matches.len() {
+                prev_matches[prev_count] = (prev_pv.seqs[pi], prev_pv.entries[pi]);
+                prev_count += 1;
+            }
+        }
+    }
+    for a in 1..prev_count {
+        let mut j = a;
+        while j > 0 && prev_matches[j - 1].0 > prev_matches[j].0 {
+            prev_matches.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    for &(_, prev_op) in &prev_matches[..prev_count] {
+        cur_state = simulate_pagevec_op(cur_state, prev_op);
+    }
+    cur_state
+}
+
+#[inline(never)]
+fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) {
+    let shards = active_lru_shard_count();
+    let online_mask = active_lru_shard_mask();
+    let mut growth_failed = false;
+    let mut pending_chunks: [Option<LruChunkBox>; MAX_LRU_SHARDS] =
+        [const { None }; MAX_LRU_SHARDS];
+    let mut pending_buckets: [Option<LruBucketsBox>; MAX_LRU_SHARDS] =
+        [const { None }; MAX_LRU_SHARDS];
+
+    // At most 2 iterations: if any shard lacks free slots or initial buckets
+    // for the currently pending pagevec inserts, release locks, allocate 1
+    // chunk (4,096 > 1,984 = MAX_CPUS * 31) and/or initial buckets outside
+    // `without_interrupts`, and attach them directly under `flush_lock + shard
+    // + pv` so no concurrent drain can consume capacity before simulation.
+    loop {
+        let mut need_chunks = [false; MAX_LRU_SHARDS];
+        let mut need_init_buckets = [false; MAX_LRU_SHARDS];
+        let mut drop_chunks: [Option<LruChunkBox>; MAX_LRU_SHARDS] =
+            [const { None }; MAX_LRU_SHARDS];
+        let mut drop_buckets: [Option<LruBucketsBox>; MAX_LRU_SHARDS] =
+            [const { None }; MAX_LRU_SHARDS];
+
+        let run = || -> Option<(usize, usize, usize, usize, usize)> {
+            let mut flush_guards: [Option<spin::MutexGuard<'_, ()>>; cpu_local::MAX_CPUS] =
+                [const { None }; cpu_local::MAX_CPUS];
+            for c in 0..cpu_local::MAX_CPUS {
+                flush_guards[c] = Some(PER_CPU_PAGEVECS[c].flush_lock.lock());
+            }
+            let mut scratch_guard = SNAPSHOT_EXACT_SCRATCH.lock();
+            let scratch = &mut *scratch_guard;
+
+            record_lru_list_lock_acquisition();
+            let mut s0 = GLOBAL_LRU_SHARD0.0.lock();
+            let mut extra_guards: [Option<spin::MutexGuard<'_, DynamicLruShard>>;
+                MAX_LRU_SHARDS - 1] = [const { None }; MAX_LRU_SHARDS - 1];
+            for s in 1..shards {
+                if (online_mask & (1u32 << s)) == 0 {
+                    continue;
+                }
+                record_lru_list_lock_acquisition();
+                extra_guards[s - 1] = Some(GLOBAL_LRU_EXTRA_SHARDS[s - 1].0.lock());
+            }
+            let mut pv_guards: [Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS] =
+                [const { None }; cpu_local::MAX_CPUS];
+            for c in 0..cpu_local::MAX_CPUS {
+                pv_guards[c] = Some(PER_CPU_PAGEVECS[c].pv.lock());
+            }
+
+            // Count pending inserts per shard while holding `flush_lock + shard
+            // + pv` so capacity checks and chunk attachment are atomic with the
+            // simulation (zero window for concurrent drains to consume slots).
+            scratch.pending_inserts.fill(0);
+            for c in 0..cpu_local::MAX_CPUS {
+                let pv = pv_guards[c].as_ref().unwrap();
+                for i in 0..pv.len {
+                    if !pv.entries[i].is_remove() {
+                        let sid = shard_for_phys(pv.entries[i].phys_aligned());
+                        if sid < MAX_LRU_SHARDS {
+                            scratch.pending_inserts[sid] += 1;
+                        }
+                    }
+                }
+            }
+
+            {
+                let g0 = &mut *s0;
+                g0.shard
+                    .ensure_init(&mut g0.static_nodes, &mut g0.static_buckets);
+                if let Some(chunk) = pending_chunks[0].take() {
+                    drop_chunks[0] = g0.shard.attach_chunk(
+                        g0.static_nodes.len(),
+                        chunk,
+                        scratch.pending_inserts[0],
+                    );
+                }
+                if let Some(buckets) = pending_buckets[0].take() {
+                    drop_buckets[0] = g0.shard.install_buckets(&g0.static_buckets, buckets);
+                }
+            }
+            for s in 1..shards {
+                if let Some(ref mut gs) = extra_guards[s - 1] {
+                    gs.ensure_init(&mut [], &mut []);
+                    if let Some(chunk) = pending_chunks[s].take() {
+                        drop_chunks[s] = gs.attach_chunk(0, chunk, scratch.pending_inserts[s]);
+                    }
+                    if let Some(buckets) = pending_buckets[s].take() {
+                        drop_buckets[s] = gs.install_buckets(&[], buckets);
+                    }
+                }
+            }
+
+            if !growth_failed && heap_ready_for_lru_growth() {
+                let mut need_any = false;
+                if scratch.pending_inserts[0] > 0 {
+                    if s0.shard.buckets_len(&s0.static_buckets) == 0 {
+                        need_init_buckets[0] = true;
+                        need_any = true;
+                    }
+                    if s0.shard.free_nodes < scratch.pending_inserts[0]
+                        && s0.shard.can_grow_chunks()
+                    {
+                        need_chunks[0] = true;
+                        need_any = true;
+                    }
+                }
+                for s in 1..shards {
+                    if scratch.pending_inserts[s] > 0 {
+                        if let Some(ref gs) = extra_guards[s - 1] {
+                            if gs.buckets_len(&[]) == 0 {
+                                need_init_buckets[s] = true;
+                                need_any = true;
+                            }
+                            if gs.free_nodes < scratch.pending_inserts[s] && gs.can_grow_chunks() {
+                                need_chunks[s] = true;
+                                need_any = true;
+                            }
+                        }
+                    }
+                }
+                if need_any {
+                    for g in pv_guards.iter_mut().rev() {
+                        drop(g.take());
+                    }
+                    for g in extra_guards.iter_mut().rev() {
+                        drop(g.take());
+                    }
+                    drop(s0);
+                    drop(scratch_guard);
+                    for fg in flush_guards.iter_mut().rev() {
+                        drop(fg.take());
+                    }
+                    return None;
+                }
+            }
+
+            let mut active_anon = s0.shard.active_anon as i128;
+            let mut inactive_anon = s0.shard.inactive_anon as i128;
+            let mut active_nodes = s0.shard.active_nodes as i128;
+            let mut inactive_nodes = s0.shard.inactive_nodes as i128;
+            let mut total_res = s0.shard.resident_anon as i128;
+
+            // Use ONLY genuinely allocated free slots so heap OOM or max
+            // capacity reflects exact spill behavior matching a real drain.
+            scratch.shard_free_est.fill(0);
+            scratch.shard_free_est[0] = if s0.shard.initialized {
+                s0.shard.free_nodes
+            } else {
+                GLOBAL_LRU_STATIC_CAPACITY
+            };
+            for s in 1..shards {
+                if let Some(g) = extra_guards[s - 1].as_ref() {
+                    active_anon += g.active_anon as i128;
+                    inactive_anon += g.inactive_anon as i128;
+                    active_nodes += g.active_nodes as i128;
+                    inactive_nodes += g.inactive_nodes as i128;
+                    total_res += g.resident_anon as i128;
+                    scratch.shard_free_est[s] = if g.initialized && g.buckets_len(&[]) > 0 {
+                        g.free_nodes
+                    } else {
+                        0
+                    };
+                }
+            }
+
+            let lookup_existing = |phys_aligned: u64, shard_id: usize| -> Option<LruNode> {
+                if shard_id == 0 {
+                    if s0.shard.initialized {
+                        s0.shard
+                            .hash_find(&s0.static_nodes, &s0.static_buckets, phys_aligned)
+                            .map(|idx| *s0.shard.node(&s0.static_nodes, idx))
+                    } else {
+                        None
+                    }
+                } else if let Some(gs) = extra_guards[shard_id - 1].as_ref() {
+                    if gs.initialized {
+                        gs.hash_find(&[], &[], phys_aligned)
+                            .map(|idx| *gs.node(&[], idx))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            // Simulate draining all CPUs in exact global ascending `seq` order in
+            // `MERGED_DRAIN_BATCH_CAP`-op chunks, matching
+            // `drain_pagevecs_merged_up_to` and `flush_ops_for_shard` verbatim
+            // (including same-batch deferred retry after removals at shard capacity).
+            scratch.cursor.fill(0);
+            scratch.cpu_applied_mask.fill(0);
+
+            loop {
+                let mut batch_len = 0usize;
+                while batch_len < MERGED_DRAIN_BATCH_CAP {
+                    let mut best_c: Option<usize> = None;
+                    let mut best_seq = u64::MAX;
+                    for c in 0..cpu_local::MAX_CPUS {
+                        let pv = pv_guards[c].as_ref().unwrap();
+                        let idx = scratch.cursor[c] as usize;
+                        if idx < pv.len && pv.seqs[idx] < best_seq {
+                            best_seq = pv.seqs[idx];
+                            best_c = Some(c);
+                        }
+                    }
+                    let Some(c) = best_c else {
+                        break;
+                    };
+                    let idx = scratch.cursor[c] as usize;
+                    let pv = pv_guards[c].as_ref().unwrap();
+                    scratch.batch[batch_len] = (c as u8, idx as u8, pv.entries[idx]);
+                    batch_len += 1;
+                    scratch.cursor[c] += 1;
+                }
+                if batch_len == 0 {
+                    break;
+                }
+
+                let mut deferred_mask: u64 = 0;
+
+                // Apply every entry in this global-seq batch, immediately
+                // retrying oldest deferred inserts on the same shard in FIFO order
+                // whenever a removal frees a slot (matching `flush_ops_for_shard`
+                // and `try_drain_all_pagevecs` verbatim).
+                for pos in 0..batch_len {
+                    let (c_u8, i_u8, op) = scratch.batch[pos];
+                    let c = c_u8 as usize;
+                    let i = i_u8 as usize;
+                    total_res += op.anon_delta() as i128;
+
+                    let phys_aligned = op.phys_aligned();
+                    let shard_id = shard_for_phys(phys_aligned);
+                    let initial_state = lookup_existing(phys_aligned, shard_id)
+                        .map(|n| (n.kind, n.list, n.referenced, n.is_huge_2m));
+                    let cur_state = replay_snapshot_cur_state(
+                        &pv_guards,
+                        &scratch.cpu_applied_mask,
+                        &mut scratch.prev_matches,
+                        phys_aligned,
+                        initial_state,
+                    );
+
+                    if op.is_remove() {
+                        scratch.cpu_applied_mask[c] |= 1u32 << i;
+                        if let Some((old_kind, old_list, _, old_huge)) = cur_state {
+                            let old_w = if old_huge {
+                                HUGE_2M_BASE_PAGES as i128
+                            } else {
+                                1
+                            };
+                            if old_list == LIST_ACTIVE {
+                                active_nodes -= 1;
+                                if old_kind == LruPageKind::Anon {
+                                    active_anon -= old_w;
+                                }
+                            } else if old_list == LIST_INACTIVE {
+                                inactive_nodes -= 1;
+                                if old_kind == LruPageKind::Anon {
+                                    inactive_anon -= old_w;
+                                }
+                            }
+                            if shard_id < MAX_LRU_SHARDS {
+                                scratch.shard_free_est[shard_id] =
+                                    scratch.shard_free_est[shard_id].saturating_add(1);
+                            }
+                        }
+                        if deferred_mask != 0 {
+                            let mut m = deferred_mask;
+                            while m != 0 {
+                                let d = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                if scratch.batch[d].2.phys_aligned() == phys_aligned {
+                                    deferred_mask &= !(1u64 << d);
+                                }
+                            }
+                            if shard_id < MAX_LRU_SHARDS && scratch.shard_free_est[shard_id] > 0 {
+                                let mut rm = deferred_mask;
+                                while rm != 0 {
+                                    let d = rm.trailing_zeros() as usize;
+                                    rm &= rm - 1;
+                                    let (dc_u8, di_u8, dop) = scratch.batch[d];
+                                    let dc = dc_u8 as usize;
+                                    let di = di_u8 as usize;
+                                    let dphys = dop.phys_aligned();
+                                    let dshard = shard_for_phys(dphys);
+                                    if dshard != shard_id {
+                                        continue;
+                                    }
+                                    let d_initial = lookup_existing(dphys, dshard)
+                                        .map(|n| (n.kind, n.list, n.referenced, n.is_huge_2m));
+                                    let d_cur_state = replay_snapshot_cur_state(
+                                        &pv_guards,
+                                        &scratch.cpu_applied_mask,
+                                        &mut scratch.prev_matches,
+                                        dphys,
+                                        d_initial,
+                                    );
+                                    if let Some((old_kind, old_list, _, old_huge)) = d_cur_state {
+                                        // Duplicate deferred insert for a frame
+                                        // already materialized by an earlier
+                                        // deferred entry updates in place without
+                                        // consuming another free slot.
+                                        scratch.cpu_applied_mask[dc] |= 1u32 << di;
+                                        deferred_mask &= !(1u64 << d);
+                                        let old_w = if old_huge {
+                                            HUGE_2M_BASE_PAGES as i128
+                                        } else {
+                                            1
+                                        };
+                                        if old_list == LIST_ACTIVE {
+                                            active_nodes -= 1;
+                                            if old_kind == LruPageKind::Anon {
+                                                active_anon -= old_w;
+                                            }
+                                        } else if old_list == LIST_INACTIVE {
+                                            inactive_nodes -= 1;
+                                            if old_kind == LruPageKind::Anon {
+                                                inactive_anon -= old_w;
+                                            }
+                                        }
+                                        if let Some((new_kind, new_list, _, new_huge)) =
+                                            simulate_pagevec_op(d_cur_state, dop)
+                                        {
+                                            let new_w = if new_huge {
+                                                HUGE_2M_BASE_PAGES as i128
+                                            } else {
+                                                1
+                                            };
+                                            if new_list == LIST_ACTIVE {
+                                                active_nodes += 1;
+                                                if new_kind == LruPageKind::Anon {
+                                                    active_anon += new_w;
+                                                }
+                                            } else if new_list == LIST_INACTIVE {
+                                                inactive_nodes += 1;
+                                                if new_kind == LruPageKind::Anon {
+                                                    inactive_anon += new_w;
+                                                }
+                                            }
+                                        }
+                                    } else if dshard < MAX_LRU_SHARDS
+                                        && scratch.shard_free_est[dshard] > 0
+                                    {
+                                        scratch.shard_free_est[dshard] -= 1;
+                                        scratch.cpu_applied_mask[dc] |= 1u32 << di;
+                                        deferred_mask &= !(1u64 << d);
+                                        if let Some((new_kind, new_list, _, new_huge)) =
+                                            simulate_pagevec_op(None, dop)
+                                        {
+                                            let new_w = if new_huge {
+                                                HUGE_2M_BASE_PAGES as i128
+                                            } else {
+                                                1
+                                            };
+                                            if new_list == LIST_ACTIVE {
+                                                active_nodes += 1;
+                                                if new_kind == LruPageKind::Anon {
+                                                    active_anon += new_w;
+                                                }
+                                            } else if new_list == LIST_INACTIVE {
+                                                inactive_nodes += 1;
+                                                if new_kind == LruPageKind::Anon {
+                                                    inactive_anon += new_w;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some((old_kind, old_list, _, old_huge)) = cur_state {
+                        scratch.cpu_applied_mask[c] |= 1u32 << i;
+                        let old_w = if old_huge {
+                            HUGE_2M_BASE_PAGES as i128
+                        } else {
+                            1
+                        };
+                        if old_list == LIST_ACTIVE {
+                            active_nodes -= 1;
+                            if old_kind == LruPageKind::Anon {
+                                active_anon -= old_w;
+                            }
+                        } else if old_list == LIST_INACTIVE {
+                            inactive_nodes -= 1;
+                            if old_kind == LruPageKind::Anon {
+                                inactive_anon -= old_w;
+                            }
+                        }
+                        if let Some((new_kind, new_list, _, new_huge)) =
+                            simulate_pagevec_op(cur_state, op)
+                        {
+                            let new_w = if new_huge {
+                                HUGE_2M_BASE_PAGES as i128
+                            } else {
+                                1
+                            };
+                            if new_list == LIST_ACTIVE {
+                                active_nodes += 1;
+                                if new_kind == LruPageKind::Anon {
+                                    active_anon += new_w;
+                                }
+                            } else if new_list == LIST_INACTIVE {
+                                inactive_nodes += 1;
+                                if new_kind == LruPageKind::Anon {
+                                    inactive_anon += new_w;
+                                }
+                            }
+                        }
+                    } else if shard_id < MAX_LRU_SHARDS && scratch.shard_free_est[shard_id] > 0 {
+                        scratch.shard_free_est[shard_id] -= 1;
+                        scratch.cpu_applied_mask[c] |= 1u32 << i;
+                        if let Some((new_kind, new_list, _, new_huge)) =
+                            simulate_pagevec_op(None, op)
+                        {
+                            let new_w = if new_huge {
+                                HUGE_2M_BASE_PAGES as i128
+                            } else {
+                                1
+                            };
+                            if new_list == LIST_ACTIVE {
+                                active_nodes += 1;
+                                if new_kind == LruPageKind::Anon {
+                                    active_anon += new_w;
+                                }
+                            } else if new_list == LIST_INACTIVE {
+                                inactive_nodes += 1;
+                                if new_kind == LruPageKind::Anon {
+                                    inactive_anon += new_w;
+                                }
+                            }
+                        }
+                    } else {
+                        deferred_mask |= 1u64 << pos;
+                    }
+                }
+            }
+
+            for g in pv_guards.iter_mut().rev() {
+                drop(g.take());
+            }
+            if s0.shard.initialized {
+                let blen = s0.shard.buckets_len(&s0.static_buckets);
+                note_shard_capacity(0, s0.shard.free_nodes, blen);
+                note_shard_residency(0, s0.shard.tracked_nodes() > 0, s0.shard.inactive_nodes);
+            }
+            for s in 1..MAX_LRU_SHARDS {
+                if let Some(ref gs) = extra_guards[s - 1] {
+                    if gs.initialized {
+                        let blen = gs.buckets_len(&[]);
+                        note_shard_capacity(s, gs.free_nodes, blen);
+                        note_shard_residency(s, gs.tracked_nodes() > 0, gs.inactive_nodes);
+                    }
+                }
+            }
+            for g in extra_guards.iter_mut().rev() {
+                drop(g.take());
+            }
+            drop(s0);
+            drop(scratch_guard);
+            for fg in flush_guards.iter_mut().rev() {
+                drop(fg.take());
+            }
+            Some((
+                active_anon.max(0) as usize,
+                inactive_anon.max(0) as usize,
+                active_nodes.max(0) as usize,
+                inactive_nodes.max(0) as usize,
+                total_res.max(0) as usize,
+            ))
+        };
+
+        #[cfg(feature = "host_harness")]
+        let res = {
+            let mut run = run;
+            run()
+        };
+        #[cfg(not(feature = "host_harness"))]
+        let res = x86_64::instructions::interrupts::without_interrupts(run);
+
+        for c in drop_chunks.iter_mut() {
+            recycle_unused_lru_chunk(c.take());
+        }
+        for b in drop_buckets.iter_mut() {
+            recycle_unused_lru_buckets(b.take());
+        }
+
+        if let Some(counts) = res {
+            for c in pending_chunks.iter_mut() {
+                recycle_unused_lru_chunk(c.take());
+            }
+            for b in pending_buckets.iter_mut() {
+                recycle_unused_lru_buckets(b.take());
+            }
+            return counts;
+        }
+
+        for s in 0..shards {
+            if need_chunks[s] {
+                if let Some(chunk) = try_alloc_lru_chunk_blocking() {
+                    pending_chunks[s] = Some(chunk);
+                } else {
+                    growth_failed = true;
+                }
+            }
+            if need_init_buckets[s] {
+                if let Some(buckets) = try_alloc_lru_buckets_blocking(LRU_CHUNK_LEN) {
+                    pending_buckets[s] = Some(buckets);
+                } else {
+                    growth_failed = true;
+                }
+            }
+        }
+    }
+}
+
+fn snapshot_all_lru_shard_counts_consistent() -> (usize, usize, usize, usize, usize) {
+    const MAX_ATTEMPTS: usize = 8;
+    for _ in 0..MAX_ATTEMPTS {
+        drain_all_pagevecs();
+        let (aa, ia, an, in_, total_res, pending_rem) = snapshot_all_lru_shard_counts();
+        if pending_rem == 0 {
+            return (aa, ia, an, in_, total_res);
+        }
+    }
+    snapshot_all_lru_shard_counts_exact()
+}
+
+/// Return current `(active_anon, inactive_anon)` base-page counts across all
+/// NUMA LRU shards.
+pub fn active_inactive_anon_counts() -> (usize, usize) {
+    let (active_anon, inactive_anon, _, _, total_res) = snapshot_all_lru_shard_counts_consistent();
+    let tracked = active_anon.saturating_add(inactive_anon);
+    let spilled = total_res.saturating_sub(tracked);
+    (active_anon, inactive_anon.saturating_add(spilled))
+}
+
+/// Return current `(active_nodes, inactive_nodes)` tracked across all NUMA LRU
+/// shards (1 node per tracked 4 KiB or 2 MiB entry, excluding untracked overflow).
 /// Used by `kswapd` to size bounded no-progress sweeps in scannable node units.
 pub fn active_inactive_tracked_node_counts() -> (usize, usize) {
-    with_global_lru(|g| (g.core.active_nodes, g.core.inactive_nodes))
+    let (_, _, active, inactive, _) = snapshot_all_lru_shard_counts_consistent();
+    (active, inactive)
 }
 
-/// Scan up to `scan_budget` nodes from the global `InactiveAnon` tail for cold
-/// 4 KiB swap-out candidates (nonblocking leaf lock; skips cleanly on transient
-/// contention).
+/// Scan up to `scan_budget` nodes from the global `InactiveAnon` tail(s) for
+/// cold 4 KiB swap-out candidates (drains per-CPU pagevecs first so newly
+/// faulted pages are visible, then scans NUMA shards round-robin).
 pub fn lru_scan_inactive_anon_candidates(scan_budget: usize, out: &mut [u64]) -> InactiveAnonScan {
-    try_with_global_lru(|g| {
-        g.core
-            .scan_inactive_anon_candidates(&mut g.nodes, scan_budget, out)
-    })
-    .unwrap_or(InactiveAnonScan {
-        candidates: 0,
-        scanned: 0,
-        promoted: 0,
-        exhausted: false,
-    })
+    if scan_budget == 0 || out.is_empty() {
+        return InactiveAnonScan {
+            candidates: 0,
+            scanned: 0,
+            promoted: 0,
+            exhausted: false,
+        };
+    }
+    drain_deferred_lru_frees();
+    let drain = try_drain_all_pagevecs();
+    let online_mask = reclaim_round_robin_shard_mask();
+    let mut online_shards = [0u8; MAX_LRU_SHARDS];
+    let mut online_count = 0usize;
+    let mut weights = [0usize; MAX_LRU_SHARDS];
+    let mut entry_gens = [0u64; MAX_LRU_SHARDS];
+    let mut entry_retry_stamps = [0u64; MAX_LRU_SHARDS];
+    let mut entry_unserved = [0u64; MAX_LRU_SHARDS];
+    let mut entry_rems = [0i64; MAX_LRU_SHARDS];
+    let mut entry_retry_mask = 0u32;
+    let mut total_weight = 0usize;
+    let mut m = online_mask;
+    while m != 0 {
+        let s = m.trailing_zeros() as usize;
+        m &= m - 1;
+        if s < MAX_LRU_SHARDS {
+            // Lock-free consistent entry snapshot: verify `SHARD_EMPTY_GEN[s]`
+            // BEFORE and AFTER loading `SHARD_INACTIVE_NODES[s]` (bounded
+            // 2-try check) so an empty/refill transition can never pair a new
+            // population's weight with the previous population's credits or
+            // retry stamp.
+            let mut gen = 0u64;
+            let mut retry_stamp = 0u64;
+            let mut unserved_s = 0u64;
+            let mut raw_rem = 0i64;
+            let mut w = 0usize;
+            let mut consistent = false;
+            for _ in 0..2 {
+                let gen_before = SHARD_EMPTY_GEN[s].load(Ordering::Acquire);
+                let g1 = SHARD_SCAN_GEN_MIRROR[s].load(Ordering::Acquire);
+                let (r, stamp_s, un_s) = if g1 == gen_before {
+                    let v = SHARD_SCAN_REM_Q32[s].load(Ordering::Acquire);
+                    let st = SHARD_RETRY_MIRROR[s].load(Ordering::Acquire);
+                    let un = SHARD_UNSERVED_MIRROR[s].load(Ordering::Acquire);
+                    if SHARD_SCAN_GEN_MIRROR[s].load(Ordering::Acquire) == gen_before {
+                        (v, st, un)
+                    } else {
+                        (0, 0, 0)
+                    }
+                } else {
+                    (0, 0, 0)
+                };
+                let w_s = SHARD_INACTIVE_NODES[s].load(Ordering::Acquire);
+                let gen_after = SHARD_EMPTY_GEN[s].load(Ordering::Acquire);
+                if gen_after == gen_before {
+                    gen = gen_before;
+                    w = w_s;
+                    raw_rem = r;
+                    retry_stamp = stamp_s;
+                    unserved_s = un_s;
+                    consistent = true;
+                    break;
+                }
+                gen = gen_after;
+            }
+            if !consistent {
+                // Repeated empty/refill transitions while snapshotting: use a
+                // sentinel generation (`u64::MAX`) so this thrashing shard can
+                // still be scanned neutrally (`rem = 0, retry = false`) while
+                // never matching `sched.gen[s]` during exit settlement or
+                // retry-stamp updates with a mismatched population weight.
+                w = SHARD_INACTIVE_NODES[s].load(Ordering::Acquire);
+                gen = u64::MAX;
+                raw_rem = 0;
+                retry_stamp = 0;
+                unserved_s = 0;
+            }
+            let retry = (retry_stamp & 1) != 0;
+            online_shards[online_count] = s as u8;
+            weights[online_count] = w;
+            entry_gens[online_count] = gen;
+            entry_retry_stamps[online_count] = retry_stamp;
+            entry_unserved[online_count] = unserved_s;
+            entry_rems[online_count] = raw_rem;
+            if retry {
+                entry_retry_mask |= 1u32 << s;
+            }
+            total_weight = total_weight.saturating_add(w);
+            online_count += 1;
+        }
+    }
+
+    // Per-shard Q32 weighted deficit scheduler governed by a single zero-sum
+    // conservation law over ACTUAL work done:
+    //   `rem_q32[s] += (w_s / settled_weight) * settled_steps - actual_steps[s]`
+    // Entry snapshots credits lock-free via `SHARD_SCAN_GEN_MIRROR` /
+    // `SHARD_SCAN_REM_Q32` so scanners never contend with exit settlement,
+    // excludes upfront contended shards in `drain.contended_shards`, computes
+    // credit-aware quotas in bounded `O(online_count * log(scan_budget))`
+    // steps, and orders visit/carry priority by weight-normalized
+    // `(eff_rem + earned_step) / w`. Exit settles credits strictly zero-sum
+    // under the strict leaf lock `SCAN_SCHED_LOCK` with symmetric headroom
+    // scaling (`S = min(S_neg, S_pos)`).
+    let mut uncontended_count = 0usize;
+    let mut uncontended_weight = 0usize;
+    for i in 0..online_count {
+        let s = online_shards[i] as usize;
+        if (drain.contended_shards & (1u32 << s)) == 0 {
+            uncontended_count += 1;
+            uncontended_weight = uncontended_weight.saturating_add(weights[i]);
+        }
+    }
+    let use_quotas =
+        uncontended_count > 1 && uncontended_weight > 0 && scan_budget < uncontended_weight;
+    let mut quotas = [0usize; MAX_LRU_SHARDS];
+    let mut cur_rems = [0i64; MAX_LRU_SHARDS];
+    let mut visit_order = [0usize; MAX_LRU_SHARDS];
+    let mut dists = [0usize; MAX_LRU_SHARDS];
+    let mut retry_set_mask = 0u32;
+    let mut retry_clear_mask = 0u32;
+    for i in 0..online_count {
+        visit_order[i] = i;
+    }
+    if online_count > 1 && total_weight > 0 {
+        // lint-fetch-add: allow (lock-free monotonic round-robin tie-breaker)
+        let tie_anchor = SCAN_RR_TIE.fetch_add(1, Ordering::Relaxed) % online_count;
+        let cyclic_dist =
+            |idx: usize| -> usize { (idx + online_count - tie_anchor) % online_count };
+        let retry_mask = entry_retry_mask;
+
+        let mut retry_boost = [0i64; MAX_LRU_SHARDS];
+        let mut assigned = 0usize;
+
+        for i in 0..online_count {
+            let s = online_shards[i] as usize;
+            dists[i] = cyclic_dist(i);
+            let w = weights[i];
+            if w == 0 {
+                continue;
+            }
+            let max_rem = (w.min(SCAN_REM_CAP_NODES) as i64).saturating_mul(SCAN_Q_UNIT);
+            let cur_rem = entry_rems[i].clamp(-max_rem, max_rem);
+            cur_rems[i] = cur_rem;
+            let is_upfront_contended = (drain.contended_shards & (1u32 << s)) != 0;
+            if is_upfront_contended {
+                let total_earned = ((((w as u128)
+                    .saturating_mul(scan_budget as u128)
+                    .saturating_mul(SCAN_Q_UNIT as u128))
+                    / (total_weight as u128))
+                    .min(i64::MAX as u128)) as i64;
+                if cur_rem >= 0 || cur_rem.saturating_add(total_earned) >= SCAN_Q_UNIT {
+                    retry_set_mask |= 1u32 << s;
+                }
+            }
+            // One-shot local retry boost (`+1`) for contention, plus a
+            // monotonically growing starvation-guard boost (`>= +2`) once an
+            // available shard has waited `>= 2 * online_count` calls AND
+            // `>= (2 + advance_debt_units) * ceil(total_weight / w)` peer
+            // steps (accounting for prior advance service so weighted fairness
+            // is preserved, and guaranteeing `quota >= 1` via `cur_rem.max(0) + Q`
+            // once overdue).
+            let cont_boost = if !is_upfront_contended
+                && (retry_mask & (1u32 << s)) != 0
+                && cur_rem < SCAN_Q_UNIT
+            {
+                1i64
+            } else {
+                0i64
+            };
+            let overdue_boost = if !is_upfront_contended && total_weight > 0 {
+                let unserved_calls = entry_unserved[i] >> 32;
+                let unserved_steps = entry_unserved[i] & 0xffff_ffff;
+                let min_calls = (online_count as u64).saturating_mul(2);
+                let advance_debt_units = if cur_rem < 0 {
+                    (cur_rem.unsigned_abs() as u128) / (SCAN_Q_UNIT as u128)
+                } else {
+                    0u128
+                };
+                let prod = (unserved_steps as u128).saturating_mul(w as u128);
+                let thresh = 2u128
+                    .saturating_add(advance_debt_units)
+                    .saturating_mul(total_weight as u128);
+                if unserved_calls >= min_calls && prod >= thresh {
+                    (unserved_calls / (online_count as u64).max(1)).clamp(2, 1024) as i64
+                } else {
+                    0i64
+                }
+            } else {
+                0i64
+            };
+            let boost = cont_boost.max(overdue_boost);
+            retry_boost[i] = boost;
+            let eff_rem = if overdue_boost >= 2 {
+                cur_rem.max(0).saturating_add(SCAN_Q_UNIT)
+            } else if cont_boost > 0 && cur_rem < SCAN_Q_UNIT {
+                cur_rem.saturating_add(SCAN_Q_UNIT)
+            } else {
+                cur_rem
+            };
+
+            if use_quotas && !is_upfront_contended {
+                let num = (w as u128)
+                    .saturating_mul(scan_budget as u128)
+                    .saturating_mul(SCAN_Q_UNIT as u128);
+                let earned = ((num / (uncontended_weight as u128)).min(i64::MAX as u128)) as i64;
+                let credit = eff_rem.saturating_add(earned);
+                let q = if credit >= SCAN_Q_UNIT {
+                    ((credit / SCAN_Q_UNIT) as usize).min(w).min(scan_budget)
+                } else {
+                    0
+                };
+                quotas[i] = q;
+                assigned = assigned.saturating_add(q);
+            }
+        }
+
+        // Exact rational weight-normalized comparator over
+        // `(cur_rem - q * Q) / cap_w + retry_boost` in `i128` (zero
+        // floor-rounding bias and scale-invariant `+1.0` retry priority boost
+        // so both zero-credit shards and multi-shard retry sets tie identically
+        // regardless of weight and rotate strictly via uniform `dists[i]`).
+        let norm_num = |idx: usize, q: usize| -> i128 {
+            let cap_w = weights[idx].min(SCAN_REM_CAP_NODES) as i128;
+            let base_rem = if retry_boost[idx] >= 2 {
+                cur_rems[idx].max(0) as i128
+            } else {
+                cur_rems[idx] as i128
+            };
+            base_rem - (q as i128) * (SCAN_Q_UNIT as i128)
+                + (retry_boost[idx] as i128) * cap_w * (SCAN_Q_UNIT as i128)
+        };
+        let norm_gt = |num_a: i128, w_a: usize, d_a: usize, num_b: i128, w_b: usize, d_b: usize| {
+            let ca = w_a.min(SCAN_REM_CAP_NODES) as i128;
+            let cb = w_b.min(SCAN_REM_CAP_NODES) as i128;
+            let lhs = num_a.saturating_mul(cb);
+            let rhs = num_b.saturating_mul(ca);
+            lhs > rhs || (lhs == rhs && d_a < d_b)
+        };
+        let norm_lt = |num_a: i128, w_a: usize, d_a: usize, num_b: i128, w_b: usize, d_b: usize| {
+            let ca = w_a.min(SCAN_REM_CAP_NODES) as i128;
+            let cb = w_b.min(SCAN_REM_CAP_NODES) as i128;
+            let lhs = num_a.saturating_mul(cb);
+            let rhs = num_b.saturating_mul(ca);
+            lhs < rhs || (lhs == rhs && d_a > d_b)
+        };
+
+        if use_quotas {
+            while assigned < scan_budget {
+                let mut avail_count = 0usize;
+                let mut best: Option<(usize, i128, usize, usize)> = None;
+                for i in 0..online_count {
+                    let s = online_shards[i] as usize;
+                    if weights[i] == 0
+                        || (drain.contended_shards & (1u32 << s)) != 0
+                        || quotas[i] >= weights[i]
+                    {
+                        continue;
+                    }
+                    avail_count += 1;
+                    let num = norm_num(i, quotas[i]);
+                    let w = weights[i];
+                    let d = dists[i];
+                    let better = match best {
+                        None => true,
+                        Some((_, bn, bw, bd)) => norm_gt(num, w, d, bn, bw, bd),
+                    };
+                    if better {
+                        best = Some((i, num, w, d));
+                    }
+                }
+                let Some((bi, _, _, _)) = best else {
+                    break;
+                };
+                let deficit = scan_budget - assigned;
+                let step = (deficit / avail_count.max(1))
+                    .max(1)
+                    .min(weights[bi] - quotas[bi]);
+                quotas[bi] += step;
+                assigned += step;
+            }
+
+            while assigned > scan_budget {
+                let mut gt1_count = 0usize;
+                let mut worst_gt1: Option<(usize, i128, usize, usize)> = None;
+                let mut pos_count = 0usize;
+                let mut worst_any: Option<(usize, i128, usize, usize)> = None;
+                for i in 0..online_count {
+                    if quotas[i] == 0 {
+                        continue;
+                    }
+                    pos_count += 1;
+                    let w = weights[i];
+                    let d = dists[i];
+                    if quotas[i] > 1 {
+                        gt1_count += 1;
+                        let num = norm_num(i, quotas[i]);
+                        let worse = match worst_gt1 {
+                            None => true,
+                            Some((_, wn, ww, wd)) => norm_lt(num, w, d, wn, ww, wd),
+                        };
+                        if worse {
+                            worst_gt1 = Some((i, num, w, d));
+                        }
+                    } else {
+                        let num = norm_num(i, 0);
+                        let worse = match worst_any {
+                            None => true,
+                            Some((_, wn, ww, wd)) => norm_lt(num, w, d, wn, ww, wd),
+                        };
+                        if worse {
+                            worst_any = Some((i, num, w, d));
+                        }
+                    }
+                }
+                let excess = assigned - scan_budget;
+                if let Some((wi, _, _, _)) = worst_gt1 {
+                    let step = (excess / gt1_count.max(1)).max(1).min(quotas[wi] - 1);
+                    quotas[wi] -= step;
+                    assigned -= step;
+                } else if let Some((wi, _, _, _)) = worst_any {
+                    let step = (excess / pos_count.max(1)).max(1).min(quotas[wi]);
+                    quotas[wi] -= step;
+                    assigned -= step;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Insertion-sort `visit_order` so positive-quota uncontended shards
+        // come first in descending `(cur_rem / cap_w + retry_boost, Reverse(cyclic_dist))`
+        // order, followed by zero-quota uncontended shards for contention carry-over.
+        let ahead = |a: usize, b: usize| -> bool {
+            let a_cont = (drain.contended_shards & (1u32 << (online_shards[a] as usize))) != 0;
+            let b_cont = (drain.contended_shards & (1u32 << (online_shards[b] as usize))) != 0;
+            if a_cont != b_cont {
+                return !a_cont;
+            }
+            let a_pos = if use_quotas {
+                quotas[a] > 0
+            } else {
+                weights[a] > 0
+            };
+            let b_pos = if use_quotas {
+                quotas[b] > 0
+            } else {
+                weights[b] > 0
+            };
+            if a_pos != b_pos {
+                return a_pos;
+            }
+            if (weights[a] > 0) != (weights[b] > 0) {
+                return weights[a] > 0;
+            }
+            if weights[a] == 0 {
+                return dists[a] < dists[b];
+            }
+            norm_gt(
+                norm_num(a, 0),
+                weights[a],
+                dists[a],
+                norm_num(b, 0),
+                weights[b],
+                dists[b],
+            )
+        };
+        for i in 1..online_count {
+            let key = visit_order[i];
+            let mut pos = i;
+            while pos > 0 && ahead(key, visit_order[pos - 1]) {
+                visit_order[pos] = visit_order[pos - 1];
+                pos -= 1;
+            }
+            visit_order[pos] = key;
+        }
+    }
+
+    let mut remaining_budget = scan_budget;
+    let mut carry = 0usize;
+    let mut collected = 0usize;
+    let mut total_scanned = 0usize;
+    let mut total_promoted = 0usize;
+    let mut total_steps_taken = 0usize;
+    let mut actual_steps = [0usize; MAX_LRU_SHARDS];
+    let mut unvisited_nodes = [0usize; MAX_LRU_SHARDS];
+    let mut visited_mask = 0u32;
+    let mut contended_mask = drain.contended_shards;
+    let mut runtime_contended = false;
+    let mut all_exhausted = drain.contended_shards == 0 && drain.growth_blocked_shards == 0;
+
+    for offset in 0..online_count {
+        if remaining_budget == 0 || collected >= out.len() {
+            // Any remaining unvisited shard with nodes was not exhausted.
+            for rem_off in offset..online_count {
+                let rem_idx = visit_order[rem_off];
+                let rem_s = online_shards[rem_idx] as usize;
+                if weights[rem_idx] > 0 || SHARD_INACTIVE_NODES[rem_s].load(Ordering::Acquire) > 0 {
+                    all_exhausted = false;
+                    break;
+                }
+            }
+            break;
+        }
+        let idx = visit_order[offset];
+        let s = online_shards[idx] as usize;
+        let budget = if !use_quotas {
+            remaining_budget
+        } else {
+            let share = if carry > 0 && weights[idx] > 0 && (contended_mask & (1u32 << s)) == 0 {
+                // Include ALL uncontended shards with remaining capacity (both
+                // not-yet-visited shards in `offset..online_count` AND earlier
+                // visited shards with `unvisited_nodes > 0` that will run in
+                // the carry-back pass) so a tiny trailing shard never absorbs
+                // the entire failed quota of a large contended shard.
+                let mut pool_weight = 0usize;
+                let mut pool_credit_sum: i128 = 0;
+                let mut has_other = false;
+                for j in 0..online_count {
+                    let j_idx = visit_order[j];
+                    let j_s = online_shards[j_idx] as usize;
+                    if (contended_mask & (1u32 << j_s)) != 0 {
+                        continue;
+                    }
+                    let cap_j = if j >= offset {
+                        weights[j_idx]
+                    } else {
+                        unvisited_nodes[j_idx]
+                    };
+                    if cap_j == 0 {
+                        continue;
+                    }
+                    let adj_j = (cur_rems[j_idx] as i128)
+                        - (actual_steps[j_idx] as i128) * (SCAN_Q_UNIT as i128);
+                    pool_weight = pool_weight.saturating_add(weights[j_idx]);
+                    pool_credit_sum = pool_credit_sum.saturating_add(adj_j);
+                    if j != offset {
+                        has_other = true;
+                    }
+                }
+                if !has_other || pool_weight == 0 {
+                    carry
+                } else {
+                    let pw = pool_weight as i128;
+                    let w = weights[idx] as i128;
+                    let adj_self = (cur_rems[idx] as i128)
+                        - (actual_steps[idx] as i128) * (SCAN_Q_UNIT as i128);
+                    let rel_credit = adj_self - (pool_credit_sum * w) / pw;
+                    let carry_earned = ((carry as i128) * w * (SCAN_Q_UNIT as i128)) / pw;
+                    let avail = rel_credit.saturating_add(carry_earned);
+                    let half = (SCAN_Q_UNIT as i128) / 2;
+                    if avail <= -half {
+                        0
+                    } else {
+                        (((avail + half) / (SCAN_Q_UNIT as i128)).max(0) as usize).min(carry)
+                    }
+                }
+            } else {
+                0
+            };
+            let target_q = if out.len() < scan_budget && cur_rems[idx] > 0 && quotas[idx] > 0 {
+                let credit_boost = (cur_rems[idx] / SCAN_Q_UNIT) as usize;
+                quotas[idx]
+                    .saturating_add(credit_boost)
+                    .min(out.len())
+                    .min(weights[idx])
+                    .max(quotas[idx])
+            } else {
+                quotas[idx]
+            };
+            let base = target_q.saturating_add(share);
+            if base == 0 {
+                if weights[idx] > 0 || SHARD_INACTIVE_NODES[s].load(Ordering::Acquire) > 0 {
+                    all_exhausted = false;
+                }
+                continue;
+            }
+            carry = carry.saturating_sub(share);
+            base.min(remaining_budget)
+        };
+        let shard_growth_blocked = (drain.growth_blocked_shards & (1u32 << s)) != 0;
+        if shard_growth_blocked {
+            all_exhausted = false;
+        }
+        if (drain.contended_shards & (1u32 << s)) != 0 {
+            all_exhausted = false;
+            if use_quotas {
+                carry = carry.saturating_add(budget);
+            }
+            continue;
+        }
+        match try_with_lru_shard(s, |shard, static_nodes, _| {
+            shard.scan_inactive_anon_candidates(static_nodes, budget, &mut out[collected..])
+        }) {
+            Some((res, steps_taken, init_inactive, _)) => {
+                visited_mask |= 1u32 << s;
+                if steps_taken > 0 || res.exhausted {
+                    retry_clear_mask |= 1u32 << s;
+                }
+                actual_steps[idx] = steps_taken;
+                unvisited_nodes[idx] = if res.exhausted {
+                    0
+                } else {
+                    init_inactive.saturating_sub(steps_taken)
+                };
+                total_steps_taken = total_steps_taken.saturating_add(steps_taken);
+                collected += res.candidates;
+                total_scanned = total_scanned.saturating_add(res.scanned);
+                total_promoted = total_promoted.saturating_add(res.promoted);
+                remaining_budget = remaining_budget.saturating_sub(steps_taken);
+                if use_quotas {
+                    carry = carry.saturating_add(budget.saturating_sub(steps_taken));
+                }
+                if !res.exhausted {
+                    all_exhausted = false;
+                }
+            }
+            None => {
+                contended_mask |= 1u32 << s;
+                retry_set_mask |= 1u32 << s;
+                runtime_contended = true;
+                all_exhausted = false;
+                if use_quotas {
+                    carry = carry.saturating_add(budget);
+                }
+            }
+        }
+    }
+
+    // If a downstream shard hit runtime lock contention after earlier shards
+    // already finished their initial quotas (or were skipped with rounded
+    // carry share 0 before later shards turned out contended), redistribute
+    // any leftover budget to non-exhausted uncontended shards (deduplicating
+    // against earlier candidates; `all_exhausted` is already `false`).
+    if runtime_contended && remaining_budget > 0 && collected < out.len() {
+        let mut carry_contended_mask = contended_mask;
+        for _ in 0..online_count {
+            if remaining_budget == 0 || collected >= out.len() {
+                break;
+            }
+            let mut progressed_or_contended = false;
+            for offset in 0..online_count {
+                if remaining_budget == 0 || collected >= out.len() {
+                    break;
+                }
+                let idx = visit_order[offset];
+                let s = online_shards[idx] as usize;
+                if (carry_contended_mask & (1u32 << s)) != 0 {
+                    continue;
+                }
+                let rem_unvisited = if (visited_mask & (1u32 << s)) != 0 {
+                    unvisited_nodes[idx]
+                } else {
+                    weights[idx]
+                };
+                if rem_unvisited == 0 {
+                    continue;
+                }
+                let mut cb_weight = 0usize;
+                let mut cb_credit_sum: i128 = 0;
+                let mut has_later_cb = false;
+                for j in offset..online_count {
+                    let j_idx = visit_order[j];
+                    let j_s = online_shards[j_idx] as usize;
+                    if (carry_contended_mask & (1u32 << j_s)) != 0 {
+                        continue;
+                    }
+                    let j_unv = if (visited_mask & (1u32 << j_s)) != 0 {
+                        unvisited_nodes[j_idx]
+                    } else {
+                        weights[j_idx]
+                    };
+                    if j_unv == 0 {
+                        continue;
+                    }
+                    let adj_j = (cur_rems[j_idx] as i128)
+                        - (actual_steps[j_idx] as i128) * (SCAN_Q_UNIT as i128);
+                    cb_weight = cb_weight.saturating_add(weights[j_idx]);
+                    cb_credit_sum = cb_credit_sum.saturating_add(adj_j);
+                    if j > offset {
+                        has_later_cb = true;
+                    }
+                }
+                let cb_share = if !has_later_cb || cb_weight == 0 {
+                    remaining_budget
+                } else {
+                    let pw = cb_weight as i128;
+                    let w = weights[idx] as i128;
+                    let adj_self = (cur_rems[idx] as i128)
+                        - (actual_steps[idx] as i128) * (SCAN_Q_UNIT as i128);
+                    let rel_credit = adj_self - (cb_credit_sum * w) / pw;
+                    let earned = ((remaining_budget as i128) * w * (SCAN_Q_UNIT as i128)) / pw;
+                    let avail = rel_credit.saturating_add(earned);
+                    let half = (SCAN_Q_UNIT as i128) / 2;
+                    if avail <= -half {
+                        0
+                    } else {
+                        (((avail + half) / (SCAN_Q_UNIT as i128)).max(0) as usize)
+                            .min(remaining_budget)
+                    }
+                };
+                let extra_budget = cb_share.min(rem_unvisited);
+                if extra_budget == 0 {
+                    continue;
+                }
+                let base = collected;
+                match try_with_lru_shard(s, |shard, static_nodes, _| {
+                    shard.scan_inactive_anon_candidates(
+                        static_nodes,
+                        extra_budget,
+                        &mut out[base..],
+                    )
+                }) {
+                    Some((wres, wsteps, winit, _)) => {
+                        visited_mask |= 1u32 << s;
+                        unvisited_nodes[idx] = if wres.exhausted {
+                            0
+                        } else {
+                            rem_unvisited
+                                .saturating_sub(wsteps)
+                                .min(winit.saturating_sub(wsteps))
+                        };
+                        if wsteps > 0 || wres.exhausted {
+                            retry_clear_mask |= 1u32 << s;
+                            progressed_or_contended = true;
+                        }
+                        let mut write = base;
+                        for r in base..base + wres.candidates {
+                            let p = out[r];
+                            if !out[..base].contains(&p) {
+                                out[write] = p;
+                                write += 1;
+                            }
+                        }
+                        collected = write;
+                        actual_steps[idx] = actual_steps[idx].saturating_add(wsteps);
+                        total_steps_taken = total_steps_taken.saturating_add(wsteps);
+                        total_scanned = total_scanned.saturating_add(wres.scanned);
+                        total_promoted = total_promoted.saturating_add(wres.promoted);
+                        remaining_budget = remaining_budget.saturating_sub(wsteps);
+                    }
+                    None => {
+                        carry_contended_mask |= 1u32 << s;
+                        // Only exclude from settlement and grant a contention
+                        // retry if this shard received ZERO service in this
+                        // scan; otherwise preserve its completed initial-pass
+                        // work in zero-sum credit accounting.
+                        if actual_steps[idx] == 0 {
+                            contended_mask |= 1u32 << s;
+                            retry_set_mask |= 1u32 << s;
+                        }
+                        progressed_or_contended = true;
+                    }
+                }
+            }
+            if !progressed_or_contended {
+                break;
+            }
+        }
+    }
+
+    // Settle credits strictly zero-sum and update full 64-bit ABA-free retry
+    // stamps under `SCAN_SCHED_LOCK` (strict leaf lock; no shard or pagevec
+    // lock is held, entry snapshots are 100% lock-free, so zero settlements
+    // are aborted under scanner contention). Only shards that stayed in their
+    // entry generation (`cur_gen == entry_gens[i]`) participate in credit
+    // settlement or retry transitions, and clipped deltas are scaled
+    // symmetrically (`S = min(S_neg, S_pos)`) so `sum(applied_deltas) == 0`
+    // holds to the exact last Q32 bit even when one of 3+ shards shrinks.
+    if online_count > 1 && (total_steps_taken > 0 || (retry_set_mask | retry_clear_mask) != 0) {
+        let commit_exit = || {
+            let mut sched = SCAN_SCHED_LOCK.0.lock();
+            // First sync every shard whose `SHARD_EMPTY_GEN` advanced to `0`
+            // (advancing its 64-bit retry stamp to the next strictly greater
+            // even value) and immediately rebalance any resulting non-zero
+            // global credit sum back to exact `0` by pulling only opposite-sign
+            // entries toward `0` (so emptying positive shards can never trap
+            // surviving negative shards in indefinite starvation, e.g. `[2, 1, 1]`).
+            for s in 0..MAX_LRU_SHARDS {
+                let cur_gen = SHARD_EMPTY_GEN[s].load(Ordering::Acquire);
+                if sched.gen[s] < cur_gen {
+                    sched.gen[s] = cur_gen;
+                    sched.rem_q32[s] = 0;
+                    let next_even = sched.retry_stamp[s].wrapping_add(2) & !1u64;
+                    sched.retry_stamp[s] = next_even;
+                    sched.unserved_steps[s] = 0;
+                    SHARD_SCAN_REM_Q32[s].store(0, Ordering::Release);
+                    SHARD_RETRY_MIRROR[s].store(next_even, Ordering::Release);
+                    SHARD_UNSERVED_MIRROR[s].store(0, Ordering::Release);
+                    SHARD_SCAN_GEN_MIRROR[s].store(cur_gen, Ordering::Release);
+                } else if sched.rem_q32[s] != 0 {
+                    // If a shard shrank without emptying, clamp its stored
+                    // balance immediately to its current residency bound
+                    // `±cur_w` before the global zero-sum rebalance below so
+                    // shrunk shards never carry stale multi-round debt.
+                    let cur_w = SHARD_INACTIVE_NODES[s].load(Ordering::Acquire).max(1);
+                    let cur_cap = (cur_w.min(SCAN_REM_CAP_NODES) as i64)
+                        .saturating_mul(SCAN_Q_UNIT)
+                        .min(SCAN_REM_CAP);
+                    let clamped = sched.rem_q32[s].clamp(-cur_cap, cur_cap);
+                    if clamped != sched.rem_q32[s] {
+                        sched.rem_q32[s] = clamped;
+                        SHARD_SCAN_REM_Q32[s].store(clamped, Ordering::Release);
+                        SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                    }
+                }
+            }
+            let mut net_sum: i128 = 0;
+            for s in 0..MAX_LRU_SHARDS {
+                net_sum += sched.rem_q32[s] as i128;
+            }
+            if net_sum != 0 {
+                let target_neg = net_sum < 0;
+                let mag_to_clear: u128 = net_sum.unsigned_abs();
+                let mut side_total: u128 = 0;
+                for s in 0..MAX_LRU_SHARDS {
+                    let v = sched.rem_q32[s];
+                    if (target_neg && v < 0) || (!target_neg && v > 0) {
+                        side_total = side_total.saturating_add(v.unsigned_abs() as u128);
+                    }
+                }
+                if side_total > 0 {
+                    let mut adj = [0u128; MAX_LRU_SHARDS];
+                    let mut frac = [0u128; MAX_LRU_SHARDS];
+                    let mut acc: u128 = 0;
+                    for s in 0..MAX_LRU_SHARDS {
+                        let v = sched.rem_q32[s];
+                        if (target_neg && v < 0) || (!target_neg && v > 0) {
+                            let m = v.unsigned_abs() as u128;
+                            let num = m.saturating_mul(mag_to_clear);
+                            let q = (num / side_total).min(m);
+                            frac[s] = num % side_total;
+                            adj[s] = q;
+                            acc = acc.saturating_add(q);
+                        }
+                    }
+                    let mut rem_bits = mag_to_clear.saturating_sub(acc);
+                    let mut used = 0u32;
+                    while rem_bits > 0 {
+                        let mut best: Option<(usize, u128)> = None;
+                        for s in 0..MAX_LRU_SHARDS {
+                            if (used & (1u32 << s)) != 0 {
+                                continue;
+                            }
+                            let v = sched.rem_q32[s];
+                            if !((target_neg && v < 0) || (!target_neg && v > 0)) {
+                                continue;
+                            }
+                            if adj[s] >= v.unsigned_abs() as u128 {
+                                continue;
+                            }
+                            let f = frac[s];
+                            if best.is_none_or(|(_, bf)| f > bf) {
+                                best = Some((s, f));
+                            }
+                        }
+                        let Some((bs, _)) = best else {
+                            break;
+                        };
+                        adj[bs] = adj[bs].saturating_add(1);
+                        used |= 1u32 << bs;
+                        rem_bits -= 1;
+                    }
+                    for s in 0..MAX_LRU_SHARDS {
+                        if adj[s] == 0 {
+                            continue;
+                        }
+                        let delta = adj[s].min(i64::MAX as u128) as i64;
+                        let next = if target_neg {
+                            sched.rem_q32[s].saturating_add(delta)
+                        } else {
+                            sched.rem_q32[s].saturating_sub(delta)
+                        };
+                        sched.rem_q32[s] = next;
+                        SHARD_SCAN_REM_Q32[s].store(next, Ordering::Release);
+                        SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                    }
+                }
+            }
+
+            let mut same_gen_mask = 0u32;
+            let mut settled_count = 0usize;
+            let mut settled_weight = 0usize;
+            let mut settled_steps = 0usize;
+            let mut emptied_steps = 0usize;
+            let mut active_weight_with_emptied = 0usize;
+
+            if total_steps_taken > 0 {
+                for i in 0..online_count {
+                    let s = online_shards[i] as usize;
+                    let cur_gen = sched.gen[s];
+                    if weights[i] == 0 || (contended_mask & (1u32 << s)) != 0 {
+                        continue;
+                    }
+                    if cur_gen != entry_gens[i] {
+                        if entry_gens[i] != u64::MAX {
+                            emptied_steps = emptied_steps.saturating_add(actual_steps[i]);
+                            active_weight_with_emptied =
+                                active_weight_with_emptied.saturating_add(weights[i]);
+                        }
+                        continue;
+                    }
+                    same_gen_mask |= 1u32 << s;
+                    settled_count += 1;
+                    settled_weight = settled_weight.saturating_add(weights[i]);
+                    settled_steps = settled_steps.saturating_add(actual_steps[i]);
+                    active_weight_with_emptied =
+                        active_weight_with_emptied.saturating_add(weights[i]);
+                }
+            }
+
+            if total_steps_taken > 0 && settled_count > 1 && settled_weight > 0 && settled_steps > 0
+            {
+                let mut post_weights = [0usize; MAX_LRU_SHARDS];
+                for i in 0..online_count {
+                    let s = online_shards[i] as usize;
+                    if (same_gen_mask & (1u32 << s)) == 0 {
+                        continue;
+                    }
+                    post_weights[i] = SHARD_INACTIVE_NODES[s].load(Ordering::Acquire).max(1);
+                }
+                let total_q32 = (settled_steps as u128).saturating_mul(SCAN_Q_UNIT as u128);
+                let mut earned_arr = [0i64; MAX_LRU_SHARDS];
+                let mut earned_sum: u128 = 0;
+                let mut rem_frac = [0u128; MAX_LRU_SHARDS];
+                for i in 0..online_count {
+                    let s = online_shards[i] as usize;
+                    if (same_gen_mask & (1u32 << s)) == 0 {
+                        continue;
+                    }
+                    let num = (weights[i] as u128).saturating_mul(total_q32);
+                    let q = num / (settled_weight as u128);
+                    rem_frac[i] = num % (settled_weight as u128);
+                    earned_arr[i] = q.min(i64::MAX as u128) as i64;
+                    earned_sum = earned_sum.saturating_add(q);
+                }
+                let mut leftover = total_q32.saturating_sub(earned_sum);
+                let mut given = 0u32;
+                while leftover > 0 {
+                    let mut best: Option<(usize, u128, usize)> = None;
+                    for i in 0..online_count {
+                        let s = online_shards[i] as usize;
+                        if (same_gen_mask & (1u32 << s)) == 0 || (given & (1u32 << i)) != 0 {
+                            continue;
+                        }
+                        let rf = rem_frac[i];
+                        let d = dists[i];
+                        if best.is_none_or(|(_, brf, bd)| rf > brf || (rf == brf && d < bd)) {
+                            best = Some((i, rf, d));
+                        }
+                    }
+                    let Some((bi, _, _)) = best else {
+                        break;
+                    };
+                    earned_arr[bi] = earned_arr[bi].saturating_add(1);
+                    given |= 1u32 << bi;
+                    leftover -= 1;
+                }
+
+                // Compute per-shard raw deltas and allowable headroom to `±caps[i]`,
+                // then symmetrically scale positive and negative deltas to
+                // `min(allowed_neg_sum, allowed_pos_sum)` so clipping a shrunk
+                // shard never leaves unearned aggregate credit on peers.
+                let mut raw_delta = [0i64; MAX_LRU_SHARDS];
+                let mut allow_pos = [0u128; MAX_LRU_SHARDS];
+                let mut allow_neg = [0u128; MAX_LRU_SHARDS];
+                let mut sum_pos: u128 = 0;
+                let mut sum_neg: u128 = 0;
+                for i in 0..online_count {
+                    let s = online_shards[i] as usize;
+                    if (same_gen_mask & (1u32 << s)) == 0 {
+                        continue;
+                    }
+                    let post_w = post_weights[i];
+                    // Cap each shard symmetrically at `±post_w` (bounded by
+                    // `SCAN_REM_CAP_NODES`): because zero-sum binds total
+                    // positive and negative credits, any shard hitting its
+                    // negative floor `-cap` has normalized priority `-1.0`
+                    // (global minimum) and can never starve an uncontended
+                    // peer even when a large peer shard stays persistently
+                    // contended.
+                    let cap = (post_w.min(SCAN_REM_CAP_NODES) as i64)
+                        .saturating_mul(SCAN_Q_UNIT)
+                        .min(SCAN_REM_CAP);
+                    let cur = sched.rem_q32[s];
+                    let spent = (actual_steps[i] as i64).saturating_mul(SCAN_Q_UNIT);
+                    let d = earned_arr[i].saturating_sub(spent);
+                    raw_delta[i] = d;
+                    if d > 0 {
+                        let room = cap.saturating_sub(cur).max(0) as u128;
+                        let a = (d as u128).min(room);
+                        allow_pos[i] = a;
+                        sum_pos = sum_pos.saturating_add(a);
+                    } else if d < 0 {
+                        let room = cur.saturating_add(cap).max(0) as u128;
+                        let a = (d.unsigned_abs() as u128).min(room);
+                        allow_neg[i] = a;
+                        sum_neg = sum_neg.saturating_add(a);
+                    }
+                }
+                let balanced = sum_pos.min(sum_neg);
+                let mut applied_pos = [0i64; MAX_LRU_SHARDS];
+                let mut applied_neg = [0i64; MAX_LRU_SHARDS];
+                let scale_side =
+                    |allow: &[u128; MAX_LRU_SHARDS],
+                     side_sum: u128,
+                     target: u128,
+                     out_mag: &mut [i64; MAX_LRU_SHARDS]| {
+                        if target == 0 || side_sum == 0 {
+                            return;
+                        }
+                        if side_sum == target {
+                            for i in 0..online_count {
+                                out_mag[i] = allow[i].min(i64::MAX as u128) as i64;
+                            }
+                            return;
+                        }
+                        let mut acc: u128 = 0;
+                        let mut frac = [0u128; MAX_LRU_SHARDS];
+                        for i in 0..online_count {
+                            if allow[i] == 0 {
+                                continue;
+                            }
+                            let num = allow[i].saturating_mul(target);
+                            let q = num / side_sum;
+                            frac[i] = num % side_sum;
+                            out_mag[i] = q.min(i64::MAX as u128) as i64;
+                            acc = acc.saturating_add(q);
+                        }
+                        let mut rem_bits = target.saturating_sub(acc);
+                        let mut used = 0u32;
+                        while rem_bits > 0 {
+                            let mut best: Option<(usize, u128, usize)> = None;
+                            for i in 0..online_count {
+                                if allow[i] == 0 || (used & (1u32 << i)) != 0 {
+                                    continue;
+                                }
+                                let f = frac[i];
+                                let d = dists[i];
+                                if best.is_none_or(|(_, bf, bd)| f > bf || (f == bf && d < bd)) {
+                                    best = Some((i, f, d));
+                                }
+                            }
+                            let Some((bi, _, _)) = best else {
+                                break;
+                            };
+                            out_mag[bi] = out_mag[bi].saturating_add(1);
+                            used |= 1u32 << bi;
+                            rem_bits -= 1;
+                        }
+                    };
+                if balanced > 0 {
+                    scale_side(&allow_pos, sum_pos, balanced, &mut applied_pos);
+                    scale_side(&allow_neg, sum_neg, balanced, &mut applied_neg);
+                }
+
+                // If an in-set peer is pinned at its `±cap` ceiling/floor while
+                // out-of-set shards (e.g. a persistently contended peer holding
+                // opposite-sign credit) carry offsetting credit, relieve the
+                // blocked unapplied delta symmetrically against those out-of-set
+                // shards toward `0` (preserving exact global zero-sum and
+                // weighted proportionality among uncontended survivors).
+                let mut ext_delta = [0i64; MAX_LRU_SHARDS];
+                let mut relieve_against_external =
+                    |in_allow: &[u128; MAX_LRU_SHARDS],
+                     in_applied: &mut [i64; MAX_LRU_SHARDS],
+                     want_ext_neg: bool| {
+                        let mut rem_allow = [0u128; MAX_LRU_SHARDS];
+                        let mut rem_sum: u128 = 0;
+                        for i in 0..online_count {
+                            let used_i = in_applied[i].max(0) as u128;
+                            let r = in_allow[i].saturating_sub(used_i);
+                            rem_allow[i] = r;
+                            rem_sum = rem_sum.saturating_add(r);
+                        }
+                        if rem_sum == 0 {
+                            return;
+                        }
+                        let mut ext_allow = [0u128; MAX_LRU_SHARDS];
+                        let mut ext_sum: u128 = 0;
+                        for s in 0..MAX_LRU_SHARDS {
+                            if (same_gen_mask & (1u32 << s)) != 0 {
+                                continue;
+                            }
+                            let v = sched.rem_q32[s];
+                            if (want_ext_neg && v < 0) || (!want_ext_neg && v > 0) {
+                                let m = v.unsigned_abs() as u128;
+                                ext_allow[s] = m;
+                                ext_sum = ext_sum.saturating_add(m);
+                            }
+                        }
+                        let relief = rem_sum.min(ext_sum);
+                        if relief == 0 {
+                            return;
+                        }
+                        let mut extra_in = [0i64; MAX_LRU_SHARDS];
+                        scale_side(&rem_allow, rem_sum, relief, &mut extra_in);
+                        for i in 0..online_count {
+                            in_applied[i] = in_applied[i].saturating_add(extra_in[i]);
+                        }
+                        let mut ext_mag = [0i64; MAX_LRU_SHARDS];
+                        if ext_sum == relief {
+                            for s in 0..MAX_LRU_SHARDS {
+                                ext_mag[s] = ext_allow[s].min(i64::MAX as u128) as i64;
+                            }
+                        } else {
+                            let mut acc: u128 = 0;
+                            let mut frac = [0u128; MAX_LRU_SHARDS];
+                            for s in 0..MAX_LRU_SHARDS {
+                                if ext_allow[s] == 0 {
+                                    continue;
+                                }
+                                let num = ext_allow[s].saturating_mul(relief);
+                                let q = num / ext_sum;
+                                frac[s] = num % ext_sum;
+                                ext_mag[s] = q.min(i64::MAX as u128) as i64;
+                                acc = acc.saturating_add(q);
+                            }
+                            let mut rem_bits = relief.saturating_sub(acc);
+                            let mut used = 0u32;
+                            while rem_bits > 0 {
+                                let mut best: Option<(usize, u128)> = None;
+                                for s in 0..MAX_LRU_SHARDS {
+                                    if ext_allow[s] == 0 || (used & (1u32 << s)) != 0 {
+                                        continue;
+                                    }
+                                    let f = frac[s];
+                                    if best.is_none_or(|(_, bf)| f > bf) {
+                                        best = Some((s, f));
+                                    }
+                                }
+                                let Some((bs, _)) = best else {
+                                    break;
+                                };
+                                ext_mag[bs] = ext_mag[bs].saturating_add(1);
+                                used |= 1u32 << bs;
+                                rem_bits -= 1;
+                            }
+                        }
+                        for s in 0..MAX_LRU_SHARDS {
+                            if ext_mag[s] == 0 {
+                                continue;
+                            }
+                            ext_delta[s] = if want_ext_neg {
+                                ext_delta[s].saturating_add(ext_mag[s])
+                            } else {
+                                ext_delta[s].saturating_sub(ext_mag[s])
+                            };
+                        }
+                    };
+                if sum_neg > balanced {
+                    relieve_against_external(&allow_neg, &mut applied_neg, true);
+                }
+                if sum_pos > balanced {
+                    relieve_against_external(&allow_pos, &mut applied_pos, false);
+                }
+
+                for i in 0..online_count {
+                    let s = online_shards[i] as usize;
+                    if (same_gen_mask & (1u32 << s)) == 0 {
+                        continue;
+                    }
+                    let delta = if raw_delta[i] > 0 {
+                        applied_pos[i]
+                    } else if raw_delta[i] < 0 {
+                        -applied_neg[i]
+                    } else {
+                        0
+                    };
+                    if delta == 0 {
+                        continue;
+                    }
+                    let next = sched.rem_q32[s].saturating_add(delta);
+                    sched.rem_q32[s] = next;
+                    SHARD_SCAN_REM_Q32[s].store(next, Ordering::Release);
+                    SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                }
+                for s in 0..MAX_LRU_SHARDS {
+                    if ext_delta[s] == 0 {
+                        continue;
+                    }
+                    let next = sched.rem_q32[s].saturating_add(ext_delta[s]);
+                    sched.rem_q32[s] = next;
+                    SHARD_SCAN_REM_Q32[s].store(next, Ordering::Release);
+                    SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                }
+            }
+
+            // When an uncontended shard scanned and emptied before settlement
+            // (`emptied_steps > 0`), its work was excluded from normal credit
+            // settlement. If any unscanned surviving shard still carries
+            // negative debt (e.g. owed to a persistently contended 3rd shard),
+            // symmetrically forgive up to its earned share of `emptied_steps`
+            // toward `0` against positive-credit shards (never crossing `0` and
+            // preserving exact global zero-sum), so repeated empty/refill of a
+            // peer can never starve a negative-debt survivor indefinitely.
+            if emptied_steps > 0 && settled_count > 0 && active_weight_with_emptied > 0 {
+                let mut allow_forgive_neg = [0u128; MAX_LRU_SHARDS];
+                let mut sum_forgive_neg: u128 = 0;
+                for i in 0..online_count {
+                    let s = online_shards[i] as usize;
+                    if (same_gen_mask & (1u32 << s)) == 0 || actual_steps[i] != 0 {
+                        continue;
+                    }
+                    let cur = sched.rem_q32[s];
+                    if cur >= 0 {
+                        continue;
+                    }
+                    let earned = ((weights[i] as u128)
+                        .saturating_mul(emptied_steps as u128)
+                        .saturating_mul(SCAN_Q_UNIT as u128))
+                        / (active_weight_with_emptied as u128);
+                    let a = earned.min(cur.unsigned_abs() as u128);
+                    allow_forgive_neg[s] = a;
+                    sum_forgive_neg = sum_forgive_neg.saturating_add(a);
+                }
+                if sum_forgive_neg > 0 {
+                    let mut allow_forgive_pos = [0u128; MAX_LRU_SHARDS];
+                    let mut sum_forgive_pos: u128 = 0;
+                    for s in 0..MAX_LRU_SHARDS {
+                        let cur = sched.rem_q32[s];
+                        if cur > 0 {
+                            let m = cur as u128;
+                            allow_forgive_pos[s] = m;
+                            sum_forgive_pos = sum_forgive_pos.saturating_add(m);
+                        }
+                    }
+                    let forgive = sum_forgive_neg.min(sum_forgive_pos);
+                    if forgive > 0 {
+                        let scale_all =
+                            |allow: &[u128; MAX_LRU_SHARDS],
+                             side_sum: u128,
+                             out_mag: &mut [i64; MAX_LRU_SHARDS]| {
+                                if side_sum == forgive {
+                                    for s in 0..MAX_LRU_SHARDS {
+                                        out_mag[s] = allow[s].min(i64::MAX as u128) as i64;
+                                    }
+                                    return;
+                                }
+                                let mut acc: u128 = 0;
+                                let mut frac = [0u128; MAX_LRU_SHARDS];
+                                for s in 0..MAX_LRU_SHARDS {
+                                    if allow[s] == 0 {
+                                        continue;
+                                    }
+                                    let num = allow[s].saturating_mul(forgive);
+                                    let q = num / side_sum;
+                                    frac[s] = num % side_sum;
+                                    out_mag[s] = q.min(i64::MAX as u128) as i64;
+                                    acc = acc.saturating_add(q);
+                                }
+                                let mut rem_bits = forgive.saturating_sub(acc);
+                                let mut used = 0u32;
+                                while rem_bits > 0 {
+                                    let mut best: Option<(usize, u128)> = None;
+                                    for s in 0..MAX_LRU_SHARDS {
+                                        if allow[s] == 0 || (used & (1u32 << s)) != 0 {
+                                            continue;
+                                        }
+                                        let f = frac[s];
+                                        if best.is_none_or(|(_, bf)| f > bf) {
+                                            best = Some((s, f));
+                                        }
+                                    }
+                                    let Some((bs, _)) = best else {
+                                        break;
+                                    };
+                                    out_mag[bs] = out_mag[bs].saturating_add(1);
+                                    used |= 1u32 << bs;
+                                    rem_bits -= 1;
+                                }
+                            };
+                        let mut add_neg = [0i64; MAX_LRU_SHARDS];
+                        let mut sub_pos = [0i64; MAX_LRU_SHARDS];
+                        scale_all(&allow_forgive_neg, sum_forgive_neg, &mut add_neg);
+                        scale_all(&allow_forgive_pos, sum_forgive_pos, &mut sub_pos);
+                        for s in 0..MAX_LRU_SHARDS {
+                            let d = add_neg[s].saturating_sub(sub_pos[s]);
+                            if d == 0 {
+                                continue;
+                            }
+                            let next = sched.rem_q32[s].saturating_add(d);
+                            sched.rem_q32[s] = next;
+                            SHARD_SCAN_REM_Q32[s].store(next, Ordering::Release);
+                            SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                        }
+                    }
+                }
+            }
+
+            // Update per-shard packed `(unserved_calls_hi32, unserved_steps_lo32)`
+            // for every shard that stayed in its entry generation so any
+            // available shard waiting `>= 2 * online_count` calls AND
+            // `>= 2 * ceil(total_weight / w)` total steps is guaranteed service.
+            if total_steps_taken > 0 {
+                for i in 0..online_count {
+                    let s = online_shards[i] as usize;
+                    if weights[i] == 0 || sched.gen[s] != entry_gens[i] {
+                        continue;
+                    }
+                    let next_unserved = if actual_steps[i] > 0 {
+                        0u64
+                    } else {
+                        let prev = sched.unserved_steps[s];
+                        let prev_calls = prev >> 32;
+                        let prev_steps = prev & 0xffff_ffff;
+                        let new_calls = prev_calls.saturating_add(1).min(u32::MAX as u64);
+                        let new_steps = prev_steps
+                            .saturating_add(total_steps_taken as u64)
+                            .min(u32::MAX as u64);
+                        (new_calls << 32) | new_steps
+                    };
+                    if next_unserved != sched.unserved_steps[s] {
+                        sched.unserved_steps[s] = next_unserved;
+                        SHARD_UNSERVED_MIRROR[s].store(next_unserved, Ordering::Release);
+                        SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                    }
+                }
+            }
+
+            // Update full 64-bit strictly monotone retry stamps (even = idle,
+            // odd = retry pending) strictly for shards still in `entry_gens[i]`.
+            // When all scanned work landed on shards that emptied before
+            // settlement (`emptied_steps > 0 && settled_steps == 0`), also
+            // grant unscanned survivors a scale-invariant one-shot retry so
+            // alternating peer contention + empty/refill can never starve a
+            // continuously available shard.
+            let mut local_retry_set_mask = retry_set_mask;
+            if emptied_steps > 0 && settled_steps == 0 && settled_count > 0 {
+                for i in 0..online_count {
+                    let s = online_shards[i] as usize;
+                    if (same_gen_mask & (1u32 << s)) != 0 && actual_steps[i] == 0 {
+                        local_retry_set_mask |= 1u32 << s;
+                    }
+                }
+            }
+            let retry_touched_mask = local_retry_set_mask | retry_clear_mask;
+            if retry_touched_mask != 0 {
+                for i in 0..online_count {
+                    let s = online_shards[i] as usize;
+                    let bit = 1u32 << s;
+                    if (retry_touched_mask & bit) == 0 || sched.gen[s] != entry_gens[i] {
+                        continue;
+                    }
+                    if (local_retry_set_mask & bit) != 0 {
+                        let cur = sched.retry_stamp[s];
+                        let next = cur.wrapping_add(if (cur & 1) == 0 { 1 } else { 2 });
+                        sched.retry_stamp[s] = next;
+                        SHARD_RETRY_MIRROR[s].store(next, Ordering::Release);
+                        SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                    } else if (retry_clear_mask & bit) != 0 {
+                        let stamp = entry_retry_stamps[i];
+                        if (stamp & 1) != 0 && sched.retry_stamp[s] == stamp {
+                            let next = stamp.wrapping_add(1);
+                            sched.retry_stamp[s] = next;
+                            SHARD_RETRY_MIRROR[s].store(next, Ordering::Release);
+                            SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                        }
+                    }
+                }
+            }
+        };
+        #[cfg(feature = "host_harness")]
+        commit_exit();
+        #[cfg(not(feature = "host_harness"))]
+        x86_64::instructions::interrupts::without_interrupts(commit_exit);
+    }
+
+    let has_pending_adds = PENDING_ADD_CPUS.load(Ordering::Acquire) != 0
+        || INFLIGHT_ADD_CPUS.load(Ordering::Acquire) != 0;
+    InactiveAnonScan {
+        candidates: collected,
+        scanned: total_scanned,
+        promoted: total_promoted,
+        exhausted: all_exhausted && !has_pending_adds,
+    }
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+pub(crate) fn lru_list_lock_acquisitions_this_thread() -> u64 {
+    TLS_LRU_LIST_LOCK_ACQUISITIONS.with(|c| c.get())
 }
 
 /// Page compaction state for a single frame in a contiguous zone bitmap.
@@ -1490,7 +11711,7 @@ pub struct VmStatSnapshot {
 /// (covering every resident entry up to the runtime RAM cap with zero tracking
 /// ceiling), while anonymous Active/Inactive counts come from `GLOBAL_LRU`.
 pub fn vmstat_snapshot() -> VmStatSnapshot {
-    let (aa, ia, _, _) = with_global_lru(|g| g.core.counts_by_kind());
+    let (aa, ia) = active_inactive_anon_counts();
     let (af, inf) = crate::page_cache::active_inactive_file_counts();
     VmStatSnapshot {
         nr_active_anon: aa,
@@ -1659,7 +11880,7 @@ pub fn direct_reclaim(target_pages: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1903,4 +12124,141 @@ mod tests {
         assert_eq!(zone[32], CompactionFrameState::Movable);
         assert_eq!(zone[33], CompactionFrameState::Movable);
     }
+
+    #[cfg(test)]
+    pub(crate) static GLOBAL_LRU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn global_lru_retains_cold_pages_beyond_100k_anon_frames() {
+        let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+        const TOTAL: usize = 100_000;
+        const COLD_PREFIX: usize = 1_000;
+        const HOT_SUFFIX: usize = 1_000;
+        const BASE: u64 = 0x40_0000_0000;
+
+        struct Cleanup {
+            count: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut batch = [0u64; 512];
+                let mut i = 0usize;
+                while i < self.count {
+                    let n = (self.count - i).min(batch.len());
+                    for j in 0..n {
+                        batch[j] = BASE + ((i + j) as u64) * 4096;
+                    }
+                    lru_anon_account_batch_sync(&[], &batch[..n], false);
+                    i += n;
+                }
+            }
+        }
+
+        let _cleanup = Cleanup { count: TOTAL };
+
+        for i in 0..TOTAL {
+            let phys = BASE + (i as u64) * 4096;
+            lru_anon_account_add_sync(phys, false, false, 1);
+        }
+
+        // Touch the last 1,000 frames twice so they are promoted to Active.
+        for i in (TOTAL - HOT_SUFFIX)..TOTAL {
+            let phys = BASE + (i as u64) * 4096;
+            assert!(lru_mark_accessed_sync(phys));
+            assert!(lru_mark_accessed_sync(phys));
+        }
+
+        // Scan inactive tail: cold frames from the first 1,000 MUST still be
+        // present and returned as swap-out candidates (never forgotten on
+        // 16,384-node overflow), and none of the active hot suffix may appear.
+        let cold_end = BASE + (COLD_PREFIX as u64) * 4096;
+        let hot_start = BASE + ((TOTAL - HOT_SUFFIX) as u64) * 4096;
+        let hot_end = BASE + (TOTAL as u64) * 4096;
+
+        let mut cold_hits = 0usize;
+        let mut cands = [0u64; 256];
+        for _ in 0..32 {
+            let scan = lru_scan_inactive_anon_candidates(256, &mut cands);
+            assert!(scan.candidates > 0, "expected cold anon candidates");
+            for &p in &cands[..scan.candidates] {
+                assert!(
+                    !(p >= hot_start && p < hot_end),
+                    "active hot frame {:#x} must not be returned as cold candidate",
+                    p
+                );
+                if p >= BASE && p < cold_end {
+                    cold_hits += 1;
+                }
+            }
+            if cold_hits >= COLD_PREFIX {
+                break;
+            }
+        }
+        assert!(
+            cold_hits >= COLD_PREFIX,
+            "expected at least {} cold frames from first 1,000, got {}",
+            COLD_PREFIX,
+            cold_hits
+        );
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn global_lru_pagevec_batches_single_page_adds_below_n_div_15_locks() {
+        let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+        const N: usize = 3_100;
+        const BASE: u64 = 0x50_0000_0000;
+
+        struct Cleanup {
+            count: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut batch = [0u64; 512];
+                let mut i = 0usize;
+                while i < self.count {
+                    let n = (self.count - i).min(batch.len());
+                    for j in 0..n {
+                        batch[j] = BASE + ((i + j) as u64) * 4096;
+                    }
+                    lru_anon_account_batch_sync(&[], &batch[..n], false);
+                    i += n;
+                }
+            }
+        }
+
+        drain_all_pagevecs();
+        let _cleanup = Cleanup { count: N };
+
+        let locks_before = lru_list_lock_acquisitions_this_thread();
+        for i in 0..N {
+            let phys = BASE + (i as u64) * 4096;
+            lru_anon_account_add_sync(phys, false, false, 1);
+        }
+        let locks_used = lru_list_lock_acquisitions_this_thread() - locks_before;
+        assert!(
+            locks_used <= (N / 15) as u64,
+            "expected <= {} list lock acquisitions for {} single-page adds, got {}",
+            N / 15,
+            N,
+            locks_used
+        );
+
+        // A single-page add followed immediately by mark_accessed and remove on
+        // the same CPU stays inside the local pagevec with 0 list locks.
+        let extra = BASE + (N as u64) * 4096;
+        let before_local = lru_list_lock_acquisitions_this_thread();
+        lru_anon_account_add_sync(extra, false, false, 1);
+        assert!(lru_mark_accessed_sync(extra));
+        assert!(lru_mark_accessed_sync(extra));
+        lru_anon_account_remove_sync(extra, 1);
+        assert!(!lru_mark_accessed_sync(extra));
+        let local_locks = lru_list_lock_acquisitions_this_thread() - before_local;
+        assert_eq!(local_locks, 0);
+    }
 }
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/anon_lru_batch.rs"]
+mod anon_lru_batch_regression_tests;

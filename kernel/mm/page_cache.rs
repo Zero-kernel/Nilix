@@ -10030,6 +10030,7 @@ mod tests {
 
     #[test]
     fn workingset_refault_activates_thrashing_pages_and_spares_streaming_scans() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         let cache = GlobalPageCache::new(4);
         let inode = 0x7700_0001;
         let mut next_pfn = 0x4000u64;

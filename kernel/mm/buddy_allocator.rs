@@ -158,9 +158,12 @@ struct FreeBit {
 /// `DerefMut`: both `BuddyAllocator` and the lock-free PCP fast path access
 /// elements strictly through shared `&[AtomicU8]` references, avoiding any
 /// `&mut` aliasing UB under Stacked/Tree Borrows while keeping exact 1 B/page
-/// storage size (`size_of::<AtomicU8>() == 1`).
+/// storage size (`size_of::<AtomicU8>() == 1`). Wrapping heap backing in `Arc`
+/// allows unlocked NUMA/compaction scans to hold a safe, zero-copy reference
+/// without raw pointers even across allocator replacement.
+#[derive(Clone)]
 enum PageStateStore {
-    Heap(Vec<AtomicU8>),
+    Heap(alloc::sync::Arc<Vec<AtomicU8>>),
     Boot(&'static [AtomicU8]),
 }
 
@@ -173,7 +176,10 @@ impl PageStateStore {
         for _ in 0..len {
             storage.push(AtomicU8::new(fill));
         }
-        Ok(Self::Heap(storage))
+        Ok(Self::Heap(
+            alloc::sync::Arc::try_new(storage)
+                .map_err(|_| BuddyInitError::MetadataAllocationFailed)?,
+        ))
     }
 
     #[inline]
@@ -2663,137 +2669,6 @@ impl BuddyZoneSet {
         Err(last_err)
     }
 
-    fn node_page_counts(
-        &self,
-        node: u16,
-        ranges: &[(u64, u64)],
-        allow_uma_wildcard: bool,
-    ) -> (usize, usize) {
-        let mut total = 0usize;
-        let mut free = 0usize;
-        if ranges.is_empty() {
-            if !allow_uma_wildcard || node != 0 {
-                return (0, 0);
-            }
-            for z in self.zones[..self.len].iter().flatten() {
-                if z.numa_node == 0 {
-                    total = total.saturating_add(z.total_pages.saturating_sub(z.reserved_pages));
-                    free = free.saturating_add(z.free_pages);
-                }
-            }
-            return (total, free);
-        }
-        for z in self.zones[..self.len].iter().flatten() {
-            for &(r_start, r_end) in ranges {
-                let (t, f) = z.page_counts_in_phys_range(r_start, r_end);
-                total = total.saturating_add(t);
-                free = free.saturating_add(f);
-            }
-        }
-        (total, free)
-    }
-
-    fn scan_compactable_2m_block(
-        &self,
-        cursor: usize,
-        max_blocks: usize,
-        out_frames: &mut [u64],
-    ) -> PageblockScanResult {
-        if self.len == 0 || max_blocks == 0 || out_frames.is_empty() {
-            return PageblockScanResult::default();
-        }
-        let mut total_blocks = 0usize;
-        let mut zone_counts = [0usize; MAX_BUDDY_ZONES];
-        let mut zone_first = [0u64; MAX_BUDDY_ZONES];
-        let mut zone_span_pages = [0usize; MAX_BUDDY_ZONES];
-        for idx in 0..self.len {
-            if let Some(z) = self.zones[idx].as_ref() {
-                let (first, count, span_pages) = z.compact_block_bounds();
-                zone_first[idx] = first;
-                zone_counts[idx] = count;
-                zone_span_pages[idx] = span_pages;
-                total_blocks = total_blocks.saturating_add(count);
-            }
-        }
-        if total_blocks == 0 {
-            return PageblockScanResult::default();
-        }
-        let to_scan = max_blocks.min(total_blocks);
-        let start = cursor % total_blocks;
-        let mut best_zone = 0usize;
-        let mut best_block_phys = 0u64;
-        let mut best_span_pages = 0usize;
-        let mut best_flat_idx = 0usize;
-        let mut best_order0 = usize::MAX;
-        let mut scanned_pages = 0usize;
-        let mut free_pages_seen = 0usize;
-
-        for step in 0..to_scan {
-            let flat_idx = (start + step) % total_blocks;
-            let mut rem = flat_idx;
-            let mut chosen_zone = None;
-            for idx in (0..self.len).rev() {
-                let c = zone_counts[idx];
-                if rem < c {
-                    chosen_zone = Some((idx, rem));
-                    break;
-                }
-                rem -= c;
-            }
-            let Some((z_idx, local_block)) = chosen_zone else {
-                continue;
-            };
-            let Some(z) = self.zones[z_idx].as_ref() else {
-                continue;
-            };
-            let span_pages = zone_span_pages[z_idx];
-            let span_bytes = (span_pages as u64) * (PAGE_SIZE as u64);
-            let block_phys = zone_first[z_idx] + (local_block as u64) * span_bytes;
-            let (free_cnt, pcp_cnt, order0_cnt, unmovable_cnt, inspected) =
-                z.inspect_span_block(block_phys, span_pages);
-            scanned_pages += inspected;
-            free_pages_seen += free_cnt;
-            if unmovable_cnt > 0 || order0_cnt == 0 {
-                continue;
-            }
-            if free_cnt + pcp_cnt == 0 && order0_cnt > out_frames.len() {
-                continue;
-            }
-            if order0_cnt < best_order0 {
-                best_order0 = order0_cnt;
-                best_zone = z_idx;
-                best_block_phys = block_phys;
-                best_span_pages = span_pages;
-                best_flat_idx = flat_idx;
-            }
-        }
-
-        if best_block_phys == 0 {
-            return PageblockScanResult {
-                block_phys: 0,
-                block_bytes: 0,
-                candidate_count: 0,
-                total_order0_in_block: 0,
-                scanned_pages,
-                free_pages_seen,
-                next_cursor: (start + to_scan) % total_blocks,
-            };
-        }
-
-        let candidate_count = self.zones[best_zone].as_ref().map_or(0, |z| {
-            z.collect_span_block_order0(best_block_phys, best_span_pages, out_frames)
-        });
-        PageblockScanResult {
-            block_phys: best_block_phys,
-            block_bytes: (best_span_pages as u64) * (PAGE_SIZE as u64),
-            candidate_count,
-            total_order0_in_block: best_order0,
-            scanned_pages,
-            free_pages_seen,
-            next_cursor: (best_flat_idx + 1) % total_blocks,
-        }
-    }
-
     fn try_alloc_2m_huge_as_order0(&mut self) -> Result<(PhysFrame, bool), AllocError> {
         if self.len == 0 {
             return Err(AllocError::AllocatorUnavailable);
@@ -2954,6 +2829,10 @@ struct PcpBuddyPool {
     buddy_free_pages: AtomicUsize,
     /// Total managed pages mirrored under `self.buddy.lock()` for lock-free `sysinfo`.
     buddy_total_pages: AtomicUsize,
+    /// CPU ID currently executing a `try_with_allocator*` closure while holding
+    /// `self.buddy` (`u32::MAX` when idle), so that CPU can draw from its
+    /// dedicated non-stealable LRU reserve chunk/bucket without contention.
+    buddy_holder_cpu: core::sync::atomic::AtomicU32,
     /// Minimum free-page watermark derived from `total_pages` when zones are published
     /// (`#455 mm-alloc-cache-3`). Enforced per [`AllocClass`] so user faults cannot
     /// drain the last frames and starve kernel allocations or OOM-victim teardown.
@@ -2975,6 +2854,7 @@ impl PcpBuddyPool {
             zone_count: AtomicUsize::new(0),
             buddy_free_pages: AtomicUsize::new(0),
             buddy_total_pages: AtomicUsize::new(0),
+            buddy_holder_cpu: core::sync::atomic::AtomicU32::new(u32::MAX),
             min_watermark_pages: AtomicUsize::new(0),
             poisoned: AtomicBool::new(false),
             stat_misses: AtomicU64::new(0),
@@ -2983,6 +2863,22 @@ impl PcpBuddyPool {
             stat_cross_cpu_drains: AtomicU64::new(0),
             stat_refcount_rejections: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn with_buddy_locked<R>(&self, f: impl FnOnce(&mut BuddyZoneSet) -> R) -> R {
+        with_irqs_disabled(|| {
+            let mut guard = self.buddy.lock();
+            f(&mut guard)
+        })
+    }
+
+    #[inline]
+    fn try_with_buddy_locked<R>(&self, f: impl FnOnce(&mut BuddyZoneSet) -> R) -> Option<R> {
+        with_irqs_disabled(|| {
+            let mut guard = self.buddy.try_lock()?;
+            Some(f(&mut guard))
+        })
     }
 
     #[inline]
@@ -3045,43 +2941,44 @@ impl PcpBuddyPool {
             !allocators.is_empty() && allocators.len() <= MAX_BUDDY_ZONES,
             "N3.1a: buddy zone count must be in 1..=MAX_BUDDY_ZONES"
         );
-        self.zone_count.store(0, Ordering::Release);
-        for slot in &self.pcp {
-            with_irqs_disabled(|| {
-                slot.lock.lock().len = 0;
-                slot.cached_count.store(0, Ordering::Release);
-            });
-        }
-
-        let mut guard = self.buddy.lock();
-        *guard = BuddyZoneSet::empty();
-        let mut any_poisoned = false;
-        let mut count = 0usize;
-        for slot in allocators.iter_mut() {
-            let Some(allocator) = slot.take() else {
-                continue;
-            };
-            any_poisoned |= allocator.poisoned;
-            let base = allocator.base_addr.as_u64();
-            let total_pages = allocator.total_pages;
-            let ptr = allocator.page_state.as_ptr() as usize;
-            self.zone_views[count].base.store(base, Ordering::Relaxed);
-            self.zone_views[count]
-                .page_state_ptr
-                .store(ptr, Ordering::Relaxed);
-            self.zone_views[count]
-                .pages
-                .store(total_pages, Ordering::Relaxed);
-            guard.zones[count] = Some(allocator);
-            count += 1;
-        }
-        guard.len = count;
-        self.sync_buddy_free_pages(&guard);
-        let total_pages = guard.free_and_total_pages().map(|(_, t)| t).unwrap_or(0);
-        self.min_watermark_pages
-            .store(compute_min_watermark_pages(total_pages), Ordering::Release);
-        self.poisoned.store(any_poisoned, Ordering::Release);
-        self.zone_count.store(count, Ordering::Release);
+        self.with_buddy_locked(|guard| {
+            // Single-publication invariant (matching `COW_REFCOUNT_TABLES`):
+            // `zone_views` and `zone_count` transition `0 -> count` at most
+            // once, so lock-free PCP / COW readers never observe torn
+            // zone-view updates, skipped refcount checks, or stale drains.
+            assert!(
+                guard.len == 0 && self.zone_count.load(Ordering::Acquire) == 0,
+                "N3.1a: buddy zones must be published exactly once"
+            );
+            *guard = BuddyZoneSet::empty();
+            let mut any_poisoned = false;
+            let mut count = 0usize;
+            for slot in allocators.iter_mut() {
+                let Some(allocator) = slot.take() else {
+                    continue;
+                };
+                any_poisoned |= allocator.poisoned;
+                let base = allocator.base_addr.as_u64();
+                let total_pages = allocator.total_pages;
+                let ptr = allocator.page_state.as_ptr() as usize;
+                self.zone_views[count].base.store(base, Ordering::Relaxed);
+                self.zone_views[count]
+                    .page_state_ptr
+                    .store(ptr, Ordering::Relaxed);
+                self.zone_views[count]
+                    .pages
+                    .store(total_pages, Ordering::Relaxed);
+                guard.zones[count] = Some(allocator);
+                count += 1;
+            }
+            guard.len = count;
+            self.sync_buddy_free_pages(guard);
+            let total_pages = guard.free_and_total_pages().map(|(_, t)| t).unwrap_or(0);
+            self.min_watermark_pages
+                .store(compute_min_watermark_pages(total_pages), Ordering::Release);
+            self.poisoned.store(any_poisoned, Ordering::Release);
+            self.zone_count.store(count, Ordering::Release);
+        });
     }
 
     #[inline]
@@ -3186,32 +3083,40 @@ impl PcpBuddyPool {
     #[inline]
     fn mark_poisoned(&self) {
         self.poisoned.store(true, Ordering::Release);
-        if let Some(mut guard) = self.buddy.try_lock() {
+        let _ = self.try_with_buddy_locked(|guard| {
             guard.mark_all_poisoned();
-        }
+        });
     }
 
     fn return_pcp_frames_to_buddy(&self, cpu: usize, frames: &[u64], count_already_in_total: bool) {
         if frames.is_empty() {
             return;
         }
-        let mut guard = self.buddy.lock();
-        if count_already_in_total {
-            self.pcp[cpu]
-                .cached_count
-                .fetch_sub(frames.len(), Ordering::AcqRel);
-        }
-        if !guard.is_empty() {
-            for &phys in frames {
-                let frame = PhysFrame::containing_address(PhysAddr::new(phys));
-                if let Err(err) = guard.try_free_pcp_page(frame) {
-                    if err.is_metadata_corruption() {
-                        self.poisoned.store(true, Ordering::Release);
-                    }
-                    kprintln!("[buddy][pcp] drain return failed: {:?}", err);
-                }
+        let first_err = self.with_buddy_locked(|guard| {
+            let mut err_out: Option<FreeError> = None;
+            if count_already_in_total {
+                self.pcp[cpu]
+                    .cached_count
+                    .fetch_sub(frames.len(), Ordering::AcqRel);
             }
-            self.sync_buddy_free_pages(&guard);
+            if !guard.is_empty() {
+                for &phys in frames {
+                    let frame = PhysFrame::containing_address(PhysAddr::new(phys));
+                    if let Err(err) = guard.try_free_pcp_page(frame) {
+                        if err.is_metadata_corruption() {
+                            self.poisoned.store(true, Ordering::Release);
+                        }
+                        if err_out.is_none() {
+                            err_out = Some(err);
+                        }
+                    }
+                }
+                self.sync_buddy_free_pages(guard);
+            }
+            err_out
+        });
+        if let Some(err) = first_err {
+            kprintln!("[buddy][pcp] drain return failed: {:?}", err);
         }
     }
 
@@ -3558,52 +3463,55 @@ impl PcpBuddyPool {
         // `Exhausted` (or `Busy` if any magazine lock was contended).
         let mut single = [PhysFrame::containing_address(PhysAddr::new(0)); 1];
         let (_, zeroed_mask) = {
-            let Some(mut guard) = self.buddy.try_lock() else {
-                return Err(AllocError::Busy);
-            };
-            let mut pcp_contended = false;
-            let mut res = if self.watermark_allows_locked(&guard, 1, class) {
-                guard.try_alloc_pcp_batch(&mut single)
-            } else {
-                Err(AllocError::Exhausted)
-            };
-            if matches!(res, Err(AllocError::Exhausted)) {
-                let reserve = class.reserve_pages(self.min_watermark_pages());
-                pcp_contended = self.drain_pcp_into_locked_zones(
-                    &mut guard,
-                    cpu_limit,
-                    usize::MAX,
-                    reserve.saturating_add(1),
-                );
-                if self.poisoned.load(Ordering::Acquire) {
-                    self.sync_buddy_free_pages(&guard);
-                    return Err(AllocError::AllocatorPoisoned);
-                }
-                if !self.watermark_allows_locked(&guard, 1, class) {
-                    self.sync_buddy_free_pages(&guard);
-                    return Err(if pcp_contended {
-                        AllocError::Busy
+            let res = self
+                .try_with_buddy_locked(|guard| {
+                    let mut pcp_contended = false;
+                    let mut res = if self.watermark_allows_locked(guard, 1, class) {
+                        guard.try_alloc_pcp_batch(&mut single)
                     } else {
-                        AllocError::Exhausted
-                    });
-                }
-                res = guard.try_alloc_pcp_batch(&mut single);
-            }
-            self.sync_buddy_free_pages(&guard);
+                        Err(AllocError::Exhausted)
+                    };
+                    if matches!(res, Err(AllocError::Exhausted)) {
+                        let reserve = class.reserve_pages(self.min_watermark_pages());
+                        pcp_contended = self.drain_pcp_into_locked_zones(
+                            guard,
+                            cpu_limit,
+                            usize::MAX,
+                            reserve.saturating_add(1),
+                        );
+                        if self.poisoned.load(Ordering::Acquire) {
+                            self.sync_buddy_free_pages(guard);
+                            return Err(AllocError::AllocatorPoisoned);
+                        }
+                        if !self.watermark_allows_locked(guard, 1, class) {
+                            self.sync_buddy_free_pages(guard);
+                            return Err(if pcp_contended {
+                                AllocError::Busy
+                            } else {
+                                AllocError::Exhausted
+                            });
+                        }
+                        res = guard.try_alloc_pcp_batch(&mut single);
+                    }
+                    self.sync_buddy_free_pages(guard);
+                    match res {
+                        Ok(ok) => Ok(ok),
+                        Err(AllocError::Exhausted) if pcp_contended => Err(AllocError::Busy),
+                        Err(err) => {
+                            if matches!(
+                                err,
+                                AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned
+                            ) {
+                                self.poisoned.store(true, Ordering::Release);
+                            }
+                            Err(err)
+                        }
+                    }
+                })
+                .unwrap_or(Err(AllocError::Busy));
             match res {
                 Ok(ok) => ok,
-                Err(AllocError::Exhausted) if pcp_contended => {
-                    return Err(AllocError::Busy);
-                }
-                Err(err) => {
-                    if matches!(
-                        err,
-                        AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned
-                    ) {
-                        self.poisoned.store(true, Ordering::Release);
-                    }
-                    return Err(err);
-                }
+                Err(err) => return Err(err),
             }
         };
 
@@ -3659,9 +3567,11 @@ impl PcpBuddyPool {
             return true;
         }
 
-        if let Some(mut guard) = self.buddy.try_lock() {
+        if let Some(ok) = self.try_with_buddy_locked(|guard| {
             let ok = guard.try_free_pcp_page(frame).is_ok();
-            self.sync_buddy_free_pages(&guard);
+            self.sync_buddy_free_pages(guard);
+            ok
+        }) {
             return ok;
         }
 
@@ -3785,27 +3695,28 @@ impl PcpBuddyPool {
 
             let chunk_len = remaining.min(PCP_REFILL_BATCH);
             let alloc_direct = |buf: &mut [PhysFrame]| -> Result<(usize, u32), AllocError> {
-                let mut guard = self.buddy.lock();
-                let reserve = class.reserve_pages(self.min_watermark_pages());
-                let allowed = if reserve == 0 {
-                    buf.len()
-                } else {
-                    Self::buddy_free_pages_locked(&guard)
-                        .saturating_sub(reserve)
-                        .min(buf.len())
-                };
-                if allowed == 0 {
-                    return Err(AllocError::Exhausted);
-                }
-                let res = guard.try_alloc_direct_batch(&mut buf[..allowed]);
-                self.sync_buddy_free_pages(&guard);
-                if matches!(
-                    res,
-                    Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
-                ) {
-                    self.poisoned.store(true, Ordering::Release);
-                }
-                res
+                self.with_buddy_locked(|guard| {
+                    let reserve = class.reserve_pages(self.min_watermark_pages());
+                    let allowed = if reserve == 0 {
+                        buf.len()
+                    } else {
+                        Self::buddy_free_pages_locked(guard)
+                            .saturating_sub(reserve)
+                            .min(buf.len())
+                    };
+                    if allowed == 0 {
+                        return Err(AllocError::Exhausted);
+                    }
+                    let res = guard.try_alloc_direct_batch(&mut buf[..allowed]);
+                    self.sync_buddy_free_pages(guard);
+                    if matches!(
+                        res,
+                        Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+                    ) {
+                        self.poisoned.store(true, Ordering::Release);
+                    }
+                    res
+                })
             };
 
             let target = &mut out[filled..filled + chunk_len];
@@ -4025,41 +3936,42 @@ impl PcpBuddyPool {
         batch: &mut [PhysFrame],
         class: AllocClass,
     ) -> Result<(usize, u32), AllocError> {
-        let mut guard = self.buddy.lock();
-        let reserve = class.reserve_pages(self.min_watermark_pages());
-        let allowed = if reserve == 0 {
-            batch.len()
-        } else {
-            Self::buddy_free_pages_locked(&guard)
-                .saturating_sub(reserve)
-                .min(batch.len())
-        };
-        if allowed == 0 {
-            return Err(AllocError::Exhausted);
-        }
-        let res = guard.try_alloc_pcp_batch(&mut batch[..allowed]);
-        self.sync_buddy_free_pages(&guard);
-        match res {
-            Ok((count, zeroed_mask)) => {
-                // Conserve `buddy.free_pages + sum(pcp[c].cached_count)`
-                // atomically under the buddy lock (Invariant S3).
-                if count > 1 {
-                    self.pcp[cpu]
-                        .cached_count
-                        .fetch_add(count - 1, Ordering::AcqRel);
-                }
-                Ok((count, zeroed_mask))
+        self.with_buddy_locked(|guard| {
+            let reserve = class.reserve_pages(self.min_watermark_pages());
+            let allowed = if reserve == 0 {
+                batch.len()
+            } else {
+                Self::buddy_free_pages_locked(guard)
+                    .saturating_sub(reserve)
+                    .min(batch.len())
+            };
+            if allowed == 0 {
+                return Err(AllocError::Exhausted);
             }
-            Err(err) => {
-                if matches!(
-                    err,
-                    AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned
-                ) {
-                    self.poisoned.store(true, Ordering::Release);
+            let res = guard.try_alloc_pcp_batch(&mut batch[..allowed]);
+            self.sync_buddy_free_pages(guard);
+            match res {
+                Ok((count, zeroed_mask)) => {
+                    // Conserve `buddy.free_pages + sum(pcp[c].cached_count)`
+                    // atomically under the buddy lock (Invariant S3).
+                    if count > 1 {
+                        self.pcp[cpu]
+                            .cached_count
+                            .fetch_add(count - 1, Ordering::AcqRel);
+                    }
+                    Ok((count, zeroed_mask))
                 }
-                Err(err)
+                Err(err) => {
+                    if matches!(
+                        err,
+                        AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned
+                    ) {
+                        self.poisoned.store(true, Ordering::Release);
+                    }
+                    Err(err)
+                }
             }
-        }
+        })
     }
 
     fn try_alloc_multi_with(
@@ -4074,19 +3986,20 @@ impl PcpBuddyPool {
             return Err(AllocError::AllocatorPoisoned);
         }
         let alloc_once = || -> Result<PhysFrame, AllocError> {
-            let mut guard = self.buddy.lock();
-            if !self.watermark_allows_locked(&guard, pages_needed, class) {
-                return Err(AllocError::Exhausted);
-            }
-            let res = guard.try_alloc_pages(order);
-            self.sync_buddy_free_pages(&guard);
-            if matches!(
-                res,
-                Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
-            ) {
-                self.poisoned.store(true, Ordering::Release);
-            }
-            res
+            self.with_buddy_locked(|guard| {
+                if !self.watermark_allows_locked(guard, pages_needed, class) {
+                    return Err(AllocError::Exhausted);
+                }
+                let res = guard.try_alloc_pages(order);
+                self.sync_buddy_free_pages(guard);
+                if matches!(
+                    res,
+                    Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+                ) {
+                    self.poisoned.store(true, Ordering::Release);
+                }
+                res
+            })
         };
 
         match alloc_once() {
@@ -4223,19 +4136,20 @@ impl PcpBuddyPool {
             return Err(AllocError::AllocatorPoisoned);
         }
         let alloc_once = || -> Result<(PhysFrame, bool), AllocError> {
-            let mut guard = self.buddy.lock();
-            if !self.watermark_allows_locked(&guard, HUGE_PAGE_2M_PAGES, class) {
-                return Err(AllocError::Exhausted);
-            }
-            let res = guard.try_alloc_2m_huge_as_order0();
-            self.sync_buddy_free_pages(&guard);
-            if matches!(
-                res,
-                Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
-            ) {
-                self.poisoned.store(true, Ordering::Release);
-            }
-            res
+            self.with_buddy_locked(|guard| {
+                if !self.watermark_allows_locked(guard, HUGE_PAGE_2M_PAGES, class) {
+                    return Err(AllocError::Exhausted);
+                }
+                let res = guard.try_alloc_2m_huge_as_order0();
+                self.sync_buddy_free_pages(guard);
+                if matches!(
+                    res,
+                    Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+                ) {
+                    self.poisoned.store(true, Ordering::Release);
+                }
+                res
+            })
         };
 
         let finish = |(frame, was_zeroed): (PhysFrame, bool)| -> PhysFrame {
@@ -4328,43 +4242,44 @@ impl PcpBuddyPool {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(AllocError::AllocatorPoisoned);
         }
-        let Some(mut guard) = self.buddy.try_lock() else {
-            return Err(AllocError::Busy);
-        };
-        let mut pcp_contended = false;
-        let mut res = if self.watermark_allows_locked(&guard, HUGE_PAGE_2M_PAGES, class) {
-            guard.try_alloc_2m_huge_as_order0()
-        } else {
-            Err(AllocError::Exhausted)
-        };
-        if matches!(res, Err(AllocError::Exhausted)) {
-            pcp_contended =
-                self.drain_pcp_into_locked_zones(&mut guard, cpu_limit, usize::MAX, usize::MAX);
-            if self.poisoned.load(Ordering::Acquire) {
-                self.sync_buddy_free_pages(&guard);
-                return Err(AllocError::AllocatorPoisoned);
-            }
-            if self.watermark_allows_locked(&guard, HUGE_PAGE_2M_PAGES, class) {
-                res = guard.try_alloc_2m_huge_as_order0();
-            } else {
-                res = Err(if pcp_contended {
-                    AllocError::Busy
+        let res = self
+            .try_with_buddy_locked(|guard| {
+                let mut pcp_contended = false;
+                let mut res = if self.watermark_allows_locked(guard, HUGE_PAGE_2M_PAGES, class) {
+                    guard.try_alloc_2m_huge_as_order0()
                 } else {
-                    AllocError::Exhausted
-                });
-            }
-        }
-        if matches!(res, Err(AllocError::Exhausted)) && pcp_contended {
-            res = Err(AllocError::Busy);
-        }
-        self.sync_buddy_free_pages(&guard);
-        if matches!(
-            res,
-            Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
-        ) {
-            self.poisoned.store(true, Ordering::Release);
-        }
-        drop(guard);
+                    Err(AllocError::Exhausted)
+                };
+                if matches!(res, Err(AllocError::Exhausted)) {
+                    pcp_contended =
+                        self.drain_pcp_into_locked_zones(guard, cpu_limit, usize::MAX, usize::MAX);
+                    if self.poisoned.load(Ordering::Acquire) {
+                        self.sync_buddy_free_pages(guard);
+                        return Err(AllocError::AllocatorPoisoned);
+                    }
+                    if self.watermark_allows_locked(guard, HUGE_PAGE_2M_PAGES, class) {
+                        res = guard.try_alloc_2m_huge_as_order0();
+                    } else {
+                        res = Err(if pcp_contended {
+                            AllocError::Busy
+                        } else {
+                            AllocError::Exhausted
+                        });
+                    }
+                }
+                if matches!(res, Err(AllocError::Exhausted)) && pcp_contended {
+                    res = Err(AllocError::Busy);
+                }
+                self.sync_buddy_free_pages(guard);
+                if matches!(
+                    res,
+                    Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+                ) {
+                    self.poisoned.store(true, Ordering::Release);
+                }
+                res
+            })
+            .unwrap_or(Err(AllocError::Busy));
         if matches!(res, Err(AllocError::Exhausted)) {
             crate::reclaim::request_kcompactd(HUGE_PAGE_2M_ORDER as u32);
         }
@@ -4388,20 +4303,21 @@ impl PcpBuddyPool {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(AllocError::AllocatorPoisoned);
         }
-        let mut guard = self.buddy.lock();
-        let res = guard.try_alloc_order0_excluding_range(
-            exclude_phys_start,
-            exclude_phys_end,
-            target_order,
-        );
-        self.sync_buddy_free_pages(&guard);
-        if matches!(
-            res,
-            Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
-        ) {
-            self.poisoned.store(true, Ordering::Release);
-        }
-        drop(guard);
+        let res = self.with_buddy_locked(|guard| {
+            let res = guard.try_alloc_order0_excluding_range(
+                exclude_phys_start,
+                exclude_phys_end,
+                target_order,
+            );
+            self.sync_buddy_free_pages(guard);
+            if matches!(
+                res,
+                Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+            ) {
+                self.poisoned.store(true, Ordering::Release);
+            }
+            res
+        });
         let (frame, was_zeroed) = res?;
         if !was_zeroed {
             scrub(frame);
@@ -4516,21 +4432,22 @@ impl PcpBuddyPool {
                 scrub,
             );
         }
-        let mut guard = self.buddy.lock();
-        let res = guard.try_alloc_order0_excluding_range_for_node(
-            exclude_phys_start,
-            exclude_phys_end,
-            target_order,
-            node_ranges,
-        );
-        self.sync_buddy_free_pages(&guard);
-        if matches!(
-            res,
-            Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
-        ) {
-            self.poisoned.store(true, Ordering::Release);
-        }
-        drop(guard);
+        let res = self.with_buddy_locked(|guard| {
+            let res = guard.try_alloc_order0_excluding_range_for_node(
+                exclude_phys_start,
+                exclude_phys_end,
+                target_order,
+                node_ranges,
+            );
+            self.sync_buddy_free_pages(guard);
+            if matches!(
+                res,
+                Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+            ) {
+                self.poisoned.store(true, Ordering::Release);
+            }
+            res
+        });
         let (frame, was_zeroed) = res?;
         if !was_zeroed {
             scrub(frame);
@@ -4612,39 +4529,42 @@ impl PcpBuddyPool {
         }
 
         let attempt = || -> Result<(PhysFrame, bool), AllocError> {
-            let mut guard = if nonblocking {
-                self.buddy.try_lock().ok_or(AllocError::Busy)?
-            } else {
-                self.buddy.lock()
-            };
-            let mut pcp_contended = false;
-            let mut res = if self.watermark_allows_locked(&guard, 1, class) {
-                guard.try_alloc_order0_on_node(node, node_ranges, allow_uma_wildcard)
-            } else {
-                Err(AllocError::Exhausted)
-            };
-            if nonblocking && matches!(res, Err(AllocError::Exhausted)) {
-                pcp_contended =
-                    self.drain_pcp_into_locked_zones(&mut guard, cpu_limit, usize::MAX, usize::MAX);
-                if self.poisoned.load(Ordering::Acquire) {
-                    self.sync_buddy_free_pages(&guard);
-                    return Err(AllocError::AllocatorPoisoned);
+            let run = |guard: &mut BuddyZoneSet| {
+                let mut pcp_contended = false;
+                let mut res = if self.watermark_allows_locked(guard, 1, class) {
+                    guard.try_alloc_order0_on_node(node, node_ranges, allow_uma_wildcard)
+                } else {
+                    Err(AllocError::Exhausted)
+                };
+                if nonblocking && matches!(res, Err(AllocError::Exhausted)) {
+                    pcp_contended =
+                        self.drain_pcp_into_locked_zones(guard, cpu_limit, usize::MAX, usize::MAX);
+                    if self.poisoned.load(Ordering::Acquire) {
+                        self.sync_buddy_free_pages(guard);
+                        return Err(AllocError::AllocatorPoisoned);
+                    }
+                    if self.watermark_allows_locked(guard, 1, class) {
+                        res = guard.try_alloc_order0_on_node(node, node_ranges, allow_uma_wildcard);
+                    }
                 }
-                if self.watermark_allows_locked(&guard, 1, class) {
-                    res = guard.try_alloc_order0_on_node(node, node_ranges, allow_uma_wildcard);
+                self.sync_buddy_free_pages(guard);
+                if matches!(
+                    res,
+                    Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+                ) {
+                    self.poisoned.store(true, Ordering::Release);
                 }
+                if matches!(res, Err(AllocError::Exhausted)) && pcp_contended {
+                    return Err(AllocError::Busy);
+                }
+                res
+            };
+            if nonblocking {
+                self.try_with_buddy_locked(run)
+                    .unwrap_or(Err(AllocError::Busy))
+            } else {
+                self.with_buddy_locked(run)
             }
-            self.sync_buddy_free_pages(&guard);
-            if matches!(
-                res,
-                Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
-            ) {
-                self.poisoned.store(true, Ordering::Release);
-            }
-            if matches!(res, Err(AllocError::Exhausted)) && pcp_contended {
-                return Err(AllocError::Busy);
-            }
-            res
         };
 
         let mut res = attempt();
@@ -4708,19 +4628,20 @@ impl PcpBuddyPool {
             .checked_shl(order as u32)
             .ok_or(AllocError::InvalidOrder)?;
         let alloc_once = || -> Result<PhysFrame, AllocError> {
-            let mut guard = self.buddy.lock();
-            if !self.watermark_allows_locked(&guard, needed, class) {
-                return Err(AllocError::Exhausted);
-            }
-            let res = guard.try_alloc_pages_below(order, max_phys_exclusive);
-            self.sync_buddy_free_pages(&guard);
-            if matches!(
-                res,
-                Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
-            ) {
-                self.poisoned.store(true, Ordering::Release);
-            }
-            res
+            self.with_buddy_locked(|guard| {
+                if !self.watermark_allows_locked(guard, needed, class) {
+                    return Err(AllocError::Exhausted);
+                }
+                let res = guard.try_alloc_pages_below(order, max_phys_exclusive);
+                self.sync_buddy_free_pages(guard);
+                if matches!(
+                    res,
+                    Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+                ) {
+                    self.poisoned.store(true, Ordering::Release);
+                }
+                res
+            })
         };
         match alloc_once() {
             Ok(frame) => Ok(frame),
@@ -4869,6 +4790,115 @@ impl PcpBuddyPool {
         self.try_free_multi_impl(frame, order, read_refcount, false)
     }
 
+    fn try_alloc_pages_nonblocking_no_oom(
+        &self,
+        order: usize,
+        min_free_after: usize,
+    ) -> Result<PhysFrame, AllocError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(AllocError::AllocatorPoisoned);
+        }
+        let pages = 1usize
+            .checked_shl(order as u32)
+            .ok_or(AllocError::InvalidOrder)?;
+        let class = effective_alloc_class(AllocClass::Kernel);
+        self.try_with_buddy_locked(|guard| {
+            if self.poisoned.load(Ordering::Acquire) {
+                guard.mark_all_poisoned();
+                return Err(AllocError::AllocatorPoisoned);
+            }
+            let effective_floor =
+                min_free_after.max(class.reserve_pages(self.min_watermark_pages()));
+            if effective_floor > 0
+                && Self::buddy_free_pages_locked(guard) < effective_floor.saturating_add(pages)
+            {
+                return Err(AllocError::Exhausted);
+            }
+            let res = guard.try_alloc_pages(order);
+            self.sync_buddy_free_pages(guard);
+            if matches!(
+                res,
+                Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+            ) {
+                self.poisoned.store(true, Ordering::Release);
+            }
+            res
+        })
+        .unwrap_or(Err(AllocError::Busy))
+    }
+
+    /// Wait for `self.buddy` cleanly across ordinary IRQ-masked allocator holds
+    /// (`buddy_holder_cpu == u32::MAX`), returning `Err(AllocError::Busy)`
+    /// immediately if a `try_with_allocator` closure currently holds `self.buddy`
+    /// (preventing any AB-BA deadlock with `RmapShard`/`flush_lock` while
+    /// eliminating spurious `Busy` drops under sustained ordinary buddy traffic).
+    fn try_alloc_pages_wait_unless_try_with_allocator_no_oom(
+        &self,
+        order: usize,
+    ) -> Result<PhysFrame, AllocError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(AllocError::AllocatorPoisoned);
+        }
+        let pages = 1usize
+            .checked_shl(order as u32)
+            .ok_or(AllocError::InvalidOrder)?;
+        let class = effective_alloc_class(AllocClass::Kernel);
+        loop {
+            if let Some(res) = self.try_with_buddy_locked(|guard| {
+                if self.poisoned.load(Ordering::Acquire) {
+                    guard.mark_all_poisoned();
+                    return Err(AllocError::AllocatorPoisoned);
+                }
+                if !self.watermark_allows_locked(guard, pages, class) {
+                    return Err(AllocError::Exhausted);
+                }
+                let res = guard.try_alloc_pages(order);
+                self.sync_buddy_free_pages(guard);
+                if matches!(
+                    res,
+                    Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+                ) {
+                    self.poisoned.store(true, Ordering::Release);
+                }
+                res
+            }) {
+                return res;
+            }
+            if self.buddy_holder_cpu.load(Ordering::Acquire) != u32::MAX {
+                return Err(AllocError::Busy);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn try_alloc_pages_blocking_no_oom(&self, order: usize) -> Result<PhysFrame, AllocError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(AllocError::AllocatorPoisoned);
+        }
+        let pages = 1usize
+            .checked_shl(order as u32)
+            .ok_or(AllocError::InvalidOrder)?;
+        let class = effective_alloc_class(AllocClass::Kernel);
+        self.with_buddy_locked(|guard| {
+            if self.poisoned.load(Ordering::Acquire) {
+                guard.mark_all_poisoned();
+                return Err(AllocError::AllocatorPoisoned);
+            }
+            if !self.watermark_allows_locked(guard, pages, class) {
+                return Err(AllocError::Exhausted);
+            }
+            let res = guard.try_alloc_pages(order);
+            self.sync_buddy_free_pages(guard);
+            if matches!(
+                res,
+                Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+            ) {
+                self.poisoned.store(true, Ordering::Release);
+            }
+            res
+        })
+    }
+
     fn try_free_multi_nonblocking_with_phys<FRef>(
         &self,
         frame: PhysFrame,
@@ -4906,19 +4936,22 @@ impl PcpBuddyPool {
                 }
             }
         }
-        let mut guard = if nonblocking {
-            self.buddy.try_lock().ok_or(FreeError::Busy)?
-        } else {
-            self.buddy.lock()
-        };
-        let res = guard.try_free_pages(frame, order);
-        self.sync_buddy_free_pages(&guard);
-        if let Err(err) = res {
-            if err.is_metadata_corruption() {
-                self.poisoned.store(true, Ordering::Release);
+        let run = |guard: &mut BuddyZoneSet| {
+            let res = guard.try_free_pages(frame, order);
+            self.sync_buddy_free_pages(guard);
+            if let Err(err) = res {
+                if err.is_metadata_corruption() {
+                    self.poisoned.store(true, Ordering::Release);
+                }
             }
+            res
+        };
+        if nonblocking {
+            self.try_with_buddy_locked(run)
+                .unwrap_or(Err(FreeError::Busy))
+        } else {
+            self.with_buddy_locked(run)
         }
-        res
     }
 
     fn total_cached_pages(&self) -> usize {
@@ -4929,14 +4962,15 @@ impl PcpBuddyPool {
     }
 
     fn stats(&self) -> Option<AllocatorStats> {
-        let guard = self.buddy.lock();
-        let cached = self.total_cached_pages();
-        let mut s = guard.stats()?;
-        // Invariant S3: `buddy.free_pages + sum(pcp[c].cached_count)` is exact
-        // under the buddy lock (refill and drain update both together inside it).
-        s.free_pages = s.free_pages.saturating_add(cached).min(s.total_pages);
-        s.used_pages = s.total_pages.saturating_sub(s.free_pages);
-        Some(s)
+        self.with_buddy_locked(|guard| {
+            let cached = self.total_cached_pages();
+            let mut s = guard.stats()?;
+            // Invariant S3: `buddy.free_pages + sum(pcp[c].cached_count)` is exact
+            // under the buddy lock (refill and drain update both together inside it).
+            s.free_pages = s.free_pages.saturating_add(cached).min(s.total_pages);
+            s.used_pages = s.total_pages.saturating_sub(s.free_pages);
+            Some(s)
+        })
     }
 
     /// Fast capacity check for lazy `mmap` overcommit admission without running
@@ -4953,28 +4987,30 @@ impl PcpBuddyPool {
                 return true;
             }
         }
-        let guard = self.buddy.lock();
-        let Some((free_pages, total_pages)) = guard.free_and_total_pages() else {
-            return true;
-        };
-        if free_pages >= required {
-            return true;
-        }
-        let total_free = free_pages
-            .saturating_add(self.total_cached_pages())
-            .min(total_pages);
-        total_free >= required
+        self.with_buddy_locked(|guard| {
+            let Some((free_pages, total_pages)) = guard.free_and_total_pages() else {
+                return true;
+            };
+            if free_pages >= required {
+                return true;
+            }
+            let total_free = free_pages
+                .saturating_add(self.total_cached_pages())
+                .min(total_pages);
+            total_free >= required
+        })
     }
 
     /// Integer-only `(free_pages, total_pages)` snapshot (including PCP cached pages)
     /// without running `calculate_fragmentation()` floating-point math.
     fn free_and_total_pages_with_pcp(&self) -> Option<(usize, usize)> {
-        let guard = self.buddy.lock();
-        let (free_pages, total_pages) = guard.free_and_total_pages()?;
-        let total_free = free_pages
-            .saturating_add(self.total_cached_pages())
-            .min(total_pages);
-        Some((total_free, total_pages))
+        self.with_buddy_locked(|guard| {
+            let (free_pages, total_pages) = guard.free_and_total_pages()?;
+            let total_free = free_pages
+                .saturating_add(self.total_cached_pages())
+                .min(total_pages);
+            Some((total_free, total_pages))
+        })
     }
 
     /// Lock-free approximate `(free_pages, total_pages)` for `sysinfo(2)`
@@ -5147,16 +5183,21 @@ impl PcpBuddyPool {
             }
         }
 
-        let res =
-            match self.try_with_allocator_with_reserve(cpu_limit, class, |alloc, zone_reserve| {
+        let res = match self.try_with_allocator_with_reserves_impl(
+            cpu_limit,
+            class,
+            false,
+            |alloc, reserves| {
+                let zone_reserve = reserves.for_class(class);
                 if alloc.free_pages < zone_reserve.saturating_add(1) {
                     return Err(AllocError::Exhausted);
                 }
                 alloc.try_alloc_pages(0)
-            }) {
-                None => return Err(AllocError::Busy),
-                Some(res) => res,
-            };
+            },
+        ) {
+            None => return Err(AllocError::Busy),
+            Some(res) => res,
+        };
         match res {
             Ok(frame) => {
                 scrub(frame);
@@ -5178,15 +5219,19 @@ impl PcpBuddyPool {
     where
         F: FnOnce(&mut BuddyAllocator) -> T,
     {
-        self.try_with_allocator_with_reserve(cpu_limit, AllocClass::Emergency, |allocator, _| {
-            f(allocator)
-        })
+        self.try_with_allocator_with_reserves_impl(
+            cpu_limit,
+            AllocClass::Emergency,
+            false,
+            |allocator, _| f(allocator),
+        )
     }
 
-    /// Acquire the global buddy lock non-blockingly, drain PCP caches, pick the
-    /// best zone, and pass both the zone allocator and the exact per-zone
-    /// `User`/`Kernel` reserve floors (`global_reserve.saturating_sub(other_zones_free)`)
-    /// so multi-zone systems enforce global watermarks without spurious per-zone ENOMEM.
+    /// Acquire the global buddy lock non-blockingly (with IRQs disabled),
+    /// drain PCP caches, pre-warm per-CPU LRU reserves when `prewarm_lru` is
+    /// set, pick the best zone, and pass both the zone allocator and the exact
+    /// per-zone `User`/`Kernel` reserve floors
+    /// (`global_reserve.saturating_sub(other_zones_free)`).
     fn try_with_allocator_with_reserves<T, F>(
         &self,
         cpu_limit: usize,
@@ -5196,46 +5241,81 @@ impl PcpBuddyPool {
     where
         F: FnOnce(&mut BuddyAllocator, ZoneReserves) -> T,
     {
-        let mut guard = self.buddy.try_lock()?;
-        if guard.is_empty() {
-            return None;
+        self.try_with_allocator_with_reserves_impl(cpu_limit, class, true, f)
+    }
+
+    fn try_with_allocator_with_reserves_impl<T, F>(
+        &self,
+        cpu_limit: usize,
+        class: AllocClass,
+        prewarm_lru: bool,
+        f: F,
+    ) -> Option<T>
+    where
+        F: FnOnce(&mut BuddyAllocator, ZoneReserves) -> T,
+    {
+        enum FirstPass<T, F> {
+            Done(Option<T>),
+            NeedsReclaim(F),
         }
-        let min_wm = self.min_watermark_pages();
-        let global_reserve = class.reserve_pages(min_wm);
-        let skip_above = global_reserve.saturating_add(PCP_HIGH_WATERMARK);
-        let busy_below = global_reserve.saturating_add(PCP_REFILL_BATCH);
-        if self.drain_pcp_into_locked_zones(&mut guard, cpu_limit, skip_above, busy_below) {
-            return None;
-        }
-        if guard.total_free_pages() < busy_below && oom_killer::has_transient_cache_reclaim() {
-            drop(guard);
-            let reclaim = oom_killer::reclaim_transient_caches_nonblocking();
-            if reclaim.busy {
-                return None;
+        let first = with_irqs_disabled(|| {
+            let Some(mut guard) = self.buddy.try_lock() else {
+                return FirstPass::Done(None);
+            };
+            if guard.is_empty() {
+                return FirstPass::Done(None);
             }
+            let min_wm = self.min_watermark_pages();
+            let global_reserve = class.reserve_pages(min_wm);
+            let skip_above = global_reserve.saturating_add(PCP_HIGH_WATERMARK);
+            let busy_below = global_reserve.saturating_add(PCP_REFILL_BATCH);
+            if !self.poisoned.load(Ordering::Acquire) {
+                if self.drain_pcp_into_locked_zones(&mut guard, cpu_limit, skip_above, busy_below) {
+                    return FirstPass::Done(None);
+                }
+                if guard.total_free_pages() < busy_below
+                    && oom_killer::has_transient_cache_reclaim()
+                {
+                    return FirstPass::NeedsReclaim(f);
+                }
+            }
+            FirstPass::Done(self.run_with_locked_zone_set(
+                &mut guard,
+                min_wm,
+                busy_below,
+                prewarm_lru,
+                f,
+            ))
+        });
+        let f = match first {
+            FirstPass::Done(out) => return out,
+            FirstPass::NeedsReclaim(f) => f,
+        };
+        let reclaim = oom_killer::reclaim_transient_caches_nonblocking();
+        if reclaim.busy {
+            return None;
+        }
+        with_irqs_disabled(|| {
             let mut retry_guard = self.buddy.try_lock()?;
             if retry_guard.is_empty() {
                 return None;
             }
-            if self.drain_pcp_into_locked_zones(&mut retry_guard, cpu_limit, skip_above, busy_below)
+            let min_wm = self.min_watermark_pages();
+            let global_reserve = class.reserve_pages(min_wm);
+            let skip_above = global_reserve.saturating_add(PCP_HIGH_WATERMARK);
+            let busy_below = global_reserve.saturating_add(PCP_REFILL_BATCH);
+            if !self.poisoned.load(Ordering::Acquire)
+                && self.drain_pcp_into_locked_zones(
+                    &mut retry_guard,
+                    cpu_limit,
+                    skip_above,
+                    busy_below,
+                )
             {
                 return None;
             }
-            let total_free = retry_guard.total_free_pages();
-            let retry_allocator = retry_guard.best_zone_mut()?;
-            let other_zones_free = total_free.saturating_sub(retry_allocator.free_pages);
-            let reserves = ZoneReserves::from_global(min_wm, other_zones_free);
-            let out = f(retry_allocator, reserves);
-            self.sync_buddy_free_pages(&retry_guard);
-            return Some(out);
-        }
-        let total_free = guard.total_free_pages();
-        let allocator = guard.best_zone_mut()?;
-        let other_zones_free = total_free.saturating_sub(allocator.free_pages);
-        let reserves = ZoneReserves::from_global(min_wm, other_zones_free);
-        let out = f(allocator, reserves);
-        self.sync_buddy_free_pages(&guard);
-        Some(out)
+            self.run_with_locked_zone_set(&mut retry_guard, min_wm, busy_below, prewarm_lru, f)
+        })
     }
 
     fn try_with_allocator_with_reserve<T, F>(
@@ -5250,6 +5330,364 @@ impl PcpBuddyPool {
         self.try_with_allocator_with_reserves(cpu_limit, class, |allocator, reserves| {
             f(allocator, reserves.for_class(class))
         })
+    }
+
+    fn run_with_locked_zone_set<T, F>(
+        &self,
+        guard: &mut BuddyZoneSet,
+        min_wm: usize,
+        #[allow(unused_variables)] busy_below: usize,
+        prewarm_lru: bool,
+        f: F,
+    ) -> Option<T>
+    where
+        F: FnOnce(&mut BuddyAllocator, ZoneReserves) -> T,
+    {
+        struct BuddyHolderGuard<'a>(&'a core::sync::atomic::AtomicU32);
+        impl Drop for BuddyHolderGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(u32::MAX, Ordering::Release);
+            }
+        }
+
+        // Propagate pool-level poisoning to every zone without returning `None`,
+        // so fault callers receive a terminal `AllocatorPoisoned` error from the
+        // callback instead of mistaking permanent poisoning for transient `Busy`.
+        if self.poisoned.load(Ordering::Acquire) {
+            guard.mark_all_poisoned();
+        }
+
+        #[cfg(not(feature = "host_harness"))]
+        if prewarm_lru
+            && !self.poisoned.load(Ordering::Acquire)
+            && crate::reclaim::lru_reserve_needs_prewarm()
+        {
+            let free_pages = guard.total_free_pages();
+            let low_wm = low_watermark_pages();
+            // Never allow LRU prewarming to pull global free pages below either
+            // the kernel watermark reserve or the caller's `busy_below` floor
+            // (so PCP contention discounted before prewarming can never become
+            // a false `Exhausted` after prewarming).
+            let prewarm_floor = effective_alloc_class(AllocClass::Kernel)
+                .reserve_pages(min_wm)
+                .max(busy_below);
+            crate::reclaim::prewarm_lru_reserve_with(free_pages, low_wm, prewarm_floor, |op| {
+                match op {
+                    crate::reclaim::LruPrewarmOp::Alloc(pages) => {
+                        if self.poisoned.load(Ordering::Acquire)
+                            || pages == 0
+                            || !pages.is_power_of_two()
+                            || Self::buddy_free_pages_locked(guard)
+                                < prewarm_floor.saturating_add(pages)
+                        {
+                            return None;
+                        }
+                        let order = pages.trailing_zeros() as usize;
+                        if order >= ORDER_COUNT {
+                            return None;
+                        }
+                        match guard.try_alloc_pages(order) {
+                            Ok(frame) => Some(frame),
+                            Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned) => {
+                                self.poisoned.store(true, Ordering::Release);
+                                None
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                    crate::reclaim::LruPrewarmOp::Free(frame, pages) => {
+                        if pages > 0 && pages.is_power_of_two() {
+                            let order = pages.trailing_zeros() as usize;
+                            if order < ORDER_COUNT {
+                                if let Err(err) = guard.try_free_pages(frame, order) {
+                                    if err.is_metadata_corruption() {
+                                        self.poisoned.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    }
+                }
+            });
+            if self.poisoned.load(Ordering::Acquire) {
+                guard.mark_all_poisoned();
+            }
+            self.sync_buddy_free_pages(guard);
+        }
+
+        let total_free = guard.total_free_pages();
+        let allocator = guard.best_zone_mut()?;
+        let other_zones_free = total_free.saturating_sub(allocator.free_pages);
+        let reserves = ZoneReserves::from_global(min_wm, other_zones_free);
+        // Publish `buddy_holder_cpu` strictly AFTER reserve pre-warming has
+        // completed so concurrent IRQ-disabled LRU drains never observe `Busy`
+        // before reserves are populated.
+        let _holder = if prewarm_lru {
+            self.buddy_holder_cpu
+                .store(cpu_local::current_cpu_id() as u32, Ordering::Release);
+            Some(BuddyHolderGuard(&self.buddy_holder_cpu))
+        } else {
+            None
+        };
+        let out = f(allocator, reserves);
+        let zone_poisoned = allocator.poisoned;
+        drop(_holder);
+        if zone_poisoned {
+            self.poisoned.store(true, Ordering::Release);
+            guard.mark_all_poisoned();
+        }
+        self.sync_buddy_free_pages(guard);
+        Some(out)
+    }
+
+    /// Compute `(usable_total_pages, free_pages)` for NUMA `node` while holding
+    /// `self.buddy` (with interrupts disabled) only for O(MAX_BUDDY_ZONES)
+    /// metadata snapshotting; any partial-overlap per-page `AtomicU8` scan
+    /// runs outside the lock with interrupts enabled.
+    fn node_page_counts(
+        &self,
+        node: u16,
+        ranges: &[(u64, u64)],
+        allow_uma_wildcard: bool,
+    ) -> (usize, usize) {
+        if ranges.is_empty() {
+            if !allow_uma_wildcard || node != 0 {
+                return (0, 0);
+            }
+            return self.with_buddy_locked(|guard| {
+                let mut total = 0usize;
+                let mut free = 0usize;
+                for z in guard.zones[..guard.len].iter().flatten() {
+                    if z.numa_node == 0 {
+                        total =
+                            total.saturating_add(z.total_pages.saturating_sub(z.reserved_pages));
+                        free = free.saturating_add(z.free_pages);
+                    }
+                }
+                (total, free)
+            });
+        }
+
+        let mut zone_meta = [(0u64, 0usize, 0usize, 0usize); MAX_BUDDY_ZONES];
+        let mut zone_states: [Option<PageStateStore>; MAX_BUDDY_ZONES] =
+            [const { None }; MAX_BUDDY_ZONES];
+        let zone_len = self.with_buddy_locked(|guard| {
+            let mut n = 0usize;
+            for z in guard.zones[..guard.len].iter().flatten() {
+                zone_meta[n] = (
+                    z.base_addr.as_u64(),
+                    z.total_pages,
+                    z.total_pages.saturating_sub(z.reserved_pages),
+                    z.free_pages,
+                );
+                zone_states[n] = Some(z.page_state.clone());
+                n += 1;
+            }
+            n
+        });
+
+        let mut total = 0usize;
+        let mut free = 0usize;
+        for idx in 0..zone_len {
+            let (z_start, z_pages, z_usable, z_free) = zone_meta[idx];
+            if z_pages == 0 {
+                continue;
+            }
+            let z_bytes = (z_pages as u64).saturating_mul(PAGE_SIZE as u64);
+            let z_end = z_start.saturating_add(z_bytes);
+            let states: &[AtomicU8] = match zone_states[idx].as_deref() {
+                Some(s) => s,
+                None => continue,
+            };
+            let scan_pages = z_pages.min(states.len());
+            for &(r_start, r_end) in ranges {
+                if r_start >= r_end || r_end <= z_start || r_start >= z_end {
+                    continue;
+                }
+                if r_start <= z_start && r_end >= z_end {
+                    total = total.saturating_add(z_usable);
+                    free = free.saturating_add(z_free);
+                    continue;
+                }
+                let ov_start = r_start.max(z_start);
+                let ov_end = r_end.min(z_end);
+                let range_start = ((ov_start - z_start).div_ceil(PAGE_SIZE as u64)) as usize;
+                let range_end = (((ov_end - z_start) / PAGE_SIZE as u64) as usize).min(scan_pages);
+                if range_start >= range_end {
+                    continue;
+                }
+                for st_cell in &states[range_start..range_end] {
+                    let st = st_cell.load(Ordering::Relaxed);
+                    if st != PAGE_RESERVED {
+                        total = total.saturating_add(1);
+                        if is_free_page_state(st) {
+                            free = free.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+        (total, free)
+    }
+
+    /// Lock-free, IRQ-enabled compaction block scan over cloned `PageStateStore`
+    /// handles so compaction never disables interrupts, holds `self.buddy`
+    /// across multi-block scans, or dereferences raw pointers.
+    fn scan_compactable_2m_block(
+        &self,
+        cursor: usize,
+        max_blocks: usize,
+        out_frames: &mut [u64],
+    ) -> PageblockScanResult {
+        if max_blocks == 0 || out_frames.is_empty() {
+            return PageblockScanResult::default();
+        }
+        let mut total_blocks = 0usize;
+        let mut zone_counts = [0usize; MAX_BUDDY_ZONES];
+        let mut zone_first = [0u64; MAX_BUDDY_ZONES];
+        let mut zone_pages = [0usize; MAX_BUDDY_ZONES];
+        let mut zone_states: [Option<PageStateStore>; MAX_BUDDY_ZONES] =
+            [const { None }; MAX_BUDDY_ZONES];
+        let mut zone_span_pages = [0usize; MAX_BUDDY_ZONES];
+        let count = self.with_buddy_locked(|guard| {
+            let mut n = 0usize;
+            for z in guard.zones[..guard.len].iter().flatten() {
+                let base = z.base_addr.as_u64();
+                let pages = z.total_pages.min(z.page_state.len());
+                if pages == 0 {
+                    continue;
+                }
+                let span_order = if (base & HUGE_PAGE_2M_MASK) == 0 {
+                    HUGE_PAGE_2M_ORDER
+                } else {
+                    HUGE_PAGE_2M_ORDER + 1
+                };
+                let span_pages = 1usize << span_order;
+                let blocks = pages / span_pages;
+                zone_first[n] = base;
+                zone_pages[n] = pages;
+                zone_states[n] = Some(z.page_state.clone());
+                zone_counts[n] = blocks;
+                zone_span_pages[n] = span_pages;
+                total_blocks = total_blocks.saturating_add(blocks);
+                n += 1;
+            }
+            n
+        });
+        if count == 0 || total_blocks == 0 {
+            return PageblockScanResult::default();
+        }
+        let to_scan = max_blocks.min(total_blocks);
+        let start = cursor % total_blocks;
+        let mut best_zone = 0usize;
+        let mut best_block_phys = 0u64;
+        let mut best_span_pages = 0usize;
+        let mut best_flat_idx = 0usize;
+        let mut best_order0 = usize::MAX;
+        let mut scanned_pages = 0usize;
+        let mut free_pages_seen = 0usize;
+
+        for step in 0..to_scan {
+            let flat_idx = (start + step) % total_blocks;
+            let mut rem = flat_idx;
+            let mut chosen_zone = None;
+            for idx in (0..count).rev() {
+                let c = zone_counts[idx];
+                if rem < c {
+                    chosen_zone = Some((idx, rem));
+                    break;
+                }
+                rem -= c;
+            }
+            let Some((z_idx, local_block)) = chosen_zone else {
+                continue;
+            };
+            let Some(states) = zone_states[z_idx].as_deref() else {
+                continue;
+            };
+            let z_pages = zone_pages[z_idx].min(states.len());
+            let span_pages = zone_span_pages[z_idx];
+            let start_idx = local_block * span_pages;
+            if start_idx + span_pages > z_pages {
+                continue;
+            }
+            let span_bytes = (span_pages as u64) * (PAGE_SIZE as u64);
+            let block_phys = zone_first[z_idx] + (local_block as u64) * span_bytes;
+            let mut free_cnt = 0usize;
+            let mut pcp_cnt = 0usize;
+            let mut order0_cnt = 0usize;
+            let mut unmovable_cnt = 0usize;
+            let mut inspected = 0usize;
+            for st_cell in &states[start_idx..start_idx + span_pages] {
+                inspected += 1;
+                let st = st_cell.load(Ordering::Relaxed);
+                if is_free_page_state(st) {
+                    free_cnt += 1;
+                } else if st == PAGE_PCP_CACHED {
+                    pcp_cnt += 1;
+                } else if st == PAGE_ALLOC_ORDER0 {
+                    order0_cnt += 1;
+                } else {
+                    unmovable_cnt = 1;
+                    break;
+                }
+            }
+            scanned_pages += inspected;
+            free_pages_seen += free_cnt;
+            if unmovable_cnt > 0 || order0_cnt == 0 {
+                continue;
+            }
+            if free_cnt + pcp_cnt == 0 && order0_cnt > out_frames.len() {
+                continue;
+            }
+            if order0_cnt < best_order0 {
+                best_order0 = order0_cnt;
+                best_zone = z_idx;
+                best_block_phys = block_phys;
+                best_span_pages = span_pages;
+                best_flat_idx = flat_idx;
+            }
+        }
+
+        if best_block_phys == 0 {
+            return PageblockScanResult {
+                block_phys: 0,
+                block_bytes: 0,
+                candidate_count: 0,
+                total_order0_in_block: 0,
+                scanned_pages,
+                free_pages_seen,
+                next_cursor: (start + to_scan) % total_blocks,
+            };
+        }
+
+        let start_idx = ((best_block_phys - zone_first[best_zone]) / PAGE_SIZE as u64) as usize;
+        let mut candidate_count = 0usize;
+        if let Some(states) = zone_states[best_zone].as_deref() {
+            let z_pages = zone_pages[best_zone].min(states.len());
+            if start_idx + best_span_pages <= z_pages {
+                for off in 0..best_span_pages {
+                    if candidate_count >= out_frames.len() {
+                        break;
+                    }
+                    if states[start_idx + off].load(Ordering::Relaxed) == PAGE_ALLOC_ORDER0 {
+                        out_frames[candidate_count] =
+                            best_block_phys + (off as u64) * PAGE_SIZE as u64;
+                        candidate_count += 1;
+                    }
+                }
+            }
+        }
+        PageblockScanResult {
+            block_phys: best_block_phys,
+            block_bytes: (best_span_pages as u64) * (PAGE_SIZE as u64),
+            candidate_count,
+            total_order0_in_block: best_order0,
+            scanned_pages,
+            free_pages_seen,
+            next_cursor: (best_flat_idx + 1) % total_blocks,
+        }
     }
 }
 
@@ -5479,7 +5917,18 @@ pub fn try_with_allocator<T, F>(f: F) -> Option<T>
 where
     F: FnOnce(&mut BuddyAllocator) -> T,
 {
-    GLOBAL_BUDDY.try_with_allocator_with(cpu_local::max_cpus(), f)
+    GLOBAL_BUDDY.try_with_allocator_with_reserves_impl(
+        cpu_local::max_cpus(),
+        AllocClass::Emergency,
+        true,
+        |allocator, _| f(allocator),
+    )
+}
+
+#[cfg(not(feature = "host_harness"))]
+#[inline]
+pub(crate) fn is_global_buddy_held_by_current_cpu() -> bool {
+    GLOBAL_BUDDY.buddy_holder_cpu.load(Ordering::Acquire) == cpu_local::current_cpu_id() as u32
 }
 
 /// Per-zone projected reserve floors derived from the global minimum watermark
@@ -5780,7 +6229,7 @@ pub fn refresh_zone_numa_nodes() {
     if GLOBAL_BUDDY.poisoned.load(Ordering::Acquire) {
         return;
     }
-    GLOBAL_BUDDY.buddy.lock().refresh_zone_numa_nodes();
+    GLOBAL_BUDDY.with_buddy_locked(|guard| guard.refresh_zone_numa_nodes());
 }
 
 /// Return `(usable_total_pages, free_pages)` belonging to NUMA `node` across all
@@ -5792,8 +6241,7 @@ pub fn numa_node_page_counts(node: u16) -> (usize, usize) {
     let mut ranges = [(0u64, 0u64); crate::numa::MAX_NUMA_MEM_RANGES];
     let range_cnt = crate::numa::phys_ranges_for_node(node, &mut ranges);
     let allow_uma_wildcard = !crate::numa::has_mem_ranges() && node == 0;
-    let guard = GLOBAL_BUDDY.buddy.lock();
-    guard.node_page_counts(node, &ranges[..range_cnt], allow_uma_wildcard)
+    GLOBAL_BUDDY.node_page_counts(node, &ranges[..range_cnt], allow_uma_wildcard)
 }
 
 /// Allocate one pre-zeroed order-0 frame strictly on NUMA `node` (blocking; drains
@@ -5925,7 +6373,7 @@ pub fn has_free_order_block(target_order: usize) -> bool {
     if GLOBAL_BUDDY.poisoned.load(Ordering::Acquire) {
         return false;
     }
-    GLOBAL_BUDDY.buddy.lock().has_free_order_block(target_order)
+    GLOBAL_BUDDY.with_buddy_locked(|guard| guard.has_free_order_block(target_order))
 }
 
 /// Scan up to `max_blocks` zone-relative buddy huge-page blocks across all managed
@@ -5939,10 +6387,7 @@ pub fn scan_compactable_2m_block(
     if GLOBAL_BUDDY.poisoned.load(Ordering::Acquire) {
         return PageblockScanResult::default();
     }
-    GLOBAL_BUDDY
-        .buddy
-        .lock()
-        .scan_compactable_2m_block(cursor, max_blocks, out_frames)
+    GLOBAL_BUDDY.scan_compactable_2m_block(cursor, max_blocks, out_frames)
 }
 
 /// Allocate a zeroed order-0 migration destination frame strictly outside
@@ -6126,6 +6571,78 @@ pub fn try_free_physical_pages(frame: PhysFrame, count: usize) -> Result<(), Fre
         );
     }
     GLOBAL_BUDDY.try_free_multi_with_phys(frame, order, read_production_cow_refcount_phys)
+}
+
+/// Strictly non-blocking, no-OOM physical allocation for optional metadata
+/// growth (such as LRU chunk/bucket expansion) reachable while a caller may
+/// already hold `GLOBAL_BUDDY` (e.g. `try_with_allocator`). Never spins on the
+/// buddy lock, never invokes direct reclaim, and never triggers the OOM killer.
+#[cfg_attr(feature = "host_harness", allow(dead_code))]
+pub(crate) fn try_alloc_physical_pages_nonblocking_no_oom(
+    count: usize,
+) -> Result<PhysFrame, AllocError> {
+    try_alloc_physical_pages_nonblocking_with_headroom(count, 0)
+}
+
+/// Strictly non-blocking, no-OOM physical allocation that atomically enforces
+/// `guard.total_free_pages() >= min_free_after + alloc_pages` while holding
+/// `GLOBAL_BUDDY`, preventing concurrent reserve refills from breaching watermarks.
+#[cfg_attr(feature = "host_harness", allow(dead_code))]
+pub(crate) fn try_alloc_physical_pages_nonblocking_with_headroom(
+    count: usize,
+    min_free_after: usize,
+) -> Result<PhysFrame, AllocError> {
+    if count == 0 {
+        return Err(AllocError::InvalidOrder);
+    }
+    let pages_needed = count
+        .checked_next_power_of_two()
+        .ok_or(AllocError::InvalidOrder)?;
+    let order = pages_needed.trailing_zeros() as usize;
+    if order >= ORDER_COUNT {
+        return Err(AllocError::InvalidOrder);
+    }
+    GLOBAL_BUDDY.try_alloc_pages_nonblocking_no_oom(order, min_free_after)
+}
+
+/// Wait across ordinary IRQ-masked buddy holds (`buddy_holder_cpu == u32::MAX`)
+/// without invoking OOM or reclaim, returning `Err(AllocError::Busy)`
+/// immediately whenever a `try_with_allocator` closure holds `GLOBAL_BUDDY`.
+#[cfg_attr(feature = "host_harness", allow(dead_code))]
+pub(crate) fn try_alloc_physical_pages_wait_unless_try_with_allocator_no_oom(
+    count: usize,
+) -> Result<PhysFrame, AllocError> {
+    if count == 0 {
+        return Err(AllocError::InvalidOrder);
+    }
+    let pages_needed = count
+        .checked_next_power_of_two()
+        .ok_or(AllocError::InvalidOrder)?;
+    let order = pages_needed.trailing_zeros() as usize;
+    if order >= ORDER_COUNT {
+        return Err(AllocError::InvalidOrder);
+    }
+    GLOBAL_BUDDY.try_alloc_pages_wait_unless_try_with_allocator_no_oom(order)
+}
+
+/// Blocking (mutex-waiting), strictly no-OOM and no-reclaim physical allocation
+/// for LRU metadata growth on interrupt-enabled, lock-free paths where this CPU
+/// does NOT hold `GLOBAL_BUDDY`, `RmapShard`, `AS_PT_LOCK`, or `flush_lock`.
+#[cfg_attr(feature = "host_harness", allow(dead_code))]
+pub(crate) fn try_alloc_physical_pages_blocking_no_oom(
+    count: usize,
+) -> Result<PhysFrame, AllocError> {
+    if count == 0 {
+        return Err(AllocError::InvalidOrder);
+    }
+    let pages_needed = count
+        .checked_next_power_of_two()
+        .ok_or(AllocError::InvalidOrder)?;
+    let order = pages_needed.trailing_zeros() as usize;
+    if order >= ORDER_COUNT {
+        return Err(AllocError::InvalidOrder);
+    }
+    GLOBAL_BUDDY.try_alloc_pages_blocking_no_oom(order)
 }
 
 /// Strictly non-blocking checked deallocation for interrupt-masked or

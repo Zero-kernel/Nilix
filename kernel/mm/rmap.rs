@@ -1868,6 +1868,7 @@ mod tests {
 
     #[test]
     fn rmap_add_dedup_collect_and_remove_multi_as_mappings() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         let table = RmapTable::new_boxed();
         let frame = 0x0020_0000u64;
 
@@ -2006,6 +2007,7 @@ mod tests {
 
     #[test]
     fn rmap_shard_overflow_fails_closed_and_reclaims_slots() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         let table = RmapTable::new_boxed();
         let frame = 0x0040_0000u64;
         for i in 0..RMAP_SLOTS_PER_SHARD {
@@ -2171,6 +2173,7 @@ mod tests {
 
     #[test]
     fn rmap_batch_clone_and_remove_4k_preserve_flags_and_lru_accounting() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         // 1. Local table: parent lookup (exact 4K anon, exact 4K file, covering 2M
         //    huge entry -> subpage, and miss fallback) + batched 4K removal.
         let table = RmapTable::new_boxed();
