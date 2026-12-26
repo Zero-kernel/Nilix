@@ -1359,6 +1359,7 @@ fn dispatch_drm_ioctl_inner(
                         drivers::drm_virtio_gpu::DrmCreateError::OutOfMemory => {
                             SyscallError::ENOMEM
                         }
+                        drivers::drm_virtio_gpu::DrmCreateError::Contended => SyscallError::EAGAIN,
                     })?;
             put_u32(&mut raw, 16, buf.handle);
             put_u32(&mut raw, 20, buf.pitch);

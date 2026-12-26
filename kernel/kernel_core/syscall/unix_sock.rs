@@ -120,6 +120,59 @@ const CRED_CMSG_LEN: usize = CMSG_HDR_LEN + core::mem::size_of::<UCred>(); // 28
 const CRED_CMSG_SPACE: usize = cmsg_align(CRED_CMSG_LEN); // 32
 
 /// Snapshot the calling process's canonical host credentials (`host_tgid`,
+/// host-mapped `euid`/`egid`) AND S7 effective-host-UID quota principal from
+/// ONE authorized `(Credentials, UserNamespace)` snapshot so a concurrent
+/// `CLONE_THREAD` `setresuid` can never split `SO_PEERCRED` from quota ownership.
+fn current_host_peer_cred_and_principal(
+) -> Result<(UnixPeerCred, mm::resource_ledger::ResourcePrincipal), SyscallError> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let mut creds_arc = {
+        let proc = process.lock();
+        proc.shared_credentials()
+    };
+    let (host_tgid, host_uid, host_gid, in_initial_user_ns) = loop {
+        let auth = creds_arc.begin_authorization();
+        let verified = {
+            let proc = process.lock();
+            let live_creds = proc.shared_credentials();
+            if Arc::ptr_eq(&live_creds, &creds_arc) {
+                Ok((proc.tgid, Arc::clone(&proc.user_ns)))
+            } else {
+                Err(live_creds)
+            }
+        };
+        match verified {
+            Ok((host_tgid, user_ns)) => {
+                let creds = auth.read();
+                let (host_uid, host_gid) = creds.host_effective_ids(&user_ns);
+                break (host_tgid, host_uid, host_gid, user_ns.is_root());
+            }
+            Err(next_creds) => {
+                drop(auth);
+                creds_arc = next_creds;
+                core::hint::spin_loop();
+            }
+        }
+    };
+    let peer_cred = UnixPeerCred {
+        host_tgid,
+        host_uid,
+        host_gid,
+    };
+    let principal = match host_uid {
+        Some(uid) => {
+            mm::resource_ledger::ResourcePrincipal::effective_host_uid(uid, in_initial_user_ns)
+        }
+        None => mm::resource_ledger::ResourcePrincipal::effective_host_uid(
+            mm::resource_ledger::UNMAPPED_HOST_UID,
+            false,
+        ),
+    };
+    Ok((peer_cred, principal))
+}
+
+/// Snapshot the calling process's canonical host credentials (`host_tgid`,
 /// host-mapped `euid`/`egid`). Drops the Process lock before taking
 /// `user_ns` map read locks.
 fn current_host_peer_cred() -> Result<UnixPeerCred, SyscallError> {
@@ -797,8 +850,7 @@ pub(super) fn sys_unix_socket(type_: i32, protocol: i32) -> SyscallResult {
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let creator_cred = current_host_peer_cred()?;
-    let creator_principal = crate::resource_owner::current_effective_host_principal();
+    let (creator_cred, creator_principal) = current_host_peer_cred_and_principal()?;
     let cap_authority = { process.lock().capability_table_authority() };
 
     let (prepared, socket) = socket_publish_after_preflight(
@@ -862,8 +914,7 @@ pub(super) fn sys_socketpair(
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let cred = current_host_peer_cred()?;
-    let quota_principal = crate::resource_owner::current_effective_host_principal();
+    let (cred, quota_principal) = current_host_peer_cred_and_principal()?;
     let (cap_authority, credentials) = {
         let proc = process.lock();
         (proc.capability_table_authority(), proc.shared_credentials())
@@ -1224,8 +1275,7 @@ pub(super) fn sys_unix_connect(
     lsm_ctx.remote = target.bound_addr().lsm_hash();
     lsm::hook_net_connect(&proc_ctx, &lsm_ctx).map_err(lsm_error_to_syscall)?;
 
-    let cred = current_host_peer_cred()?;
-    let client_principal = crate::resource_owner::current_effective_host_principal();
+    let (cred, client_principal) = current_host_peer_cred_and_principal()?;
     unix_socket::connect_unix_for_principal(
         &sock,
         &target,

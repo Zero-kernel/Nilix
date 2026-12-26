@@ -346,17 +346,21 @@ pub enum DrmChargeError {
     QuotaExceeded,
     /// Kernel heap or ledger table allocation failed (`ENOMEM`).
     OutOfMemory,
+    /// Retryable cgroup registry/limits contention (`EAGAIN`).
+    Contended,
 }
 
 /// Failure reason from [`create_dumb_owned_global`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrmCreateError {
-    /// Invalid buffer geometry or handle/master state.
+    /// Invalid buffer geometry.
     Invalid,
-    /// Global backing quota, master reserve, or per-UID / cgroup quota exceeded.
+    /// Global backing quota, master reserve, handle capacity, or per-UID / cgroup quota exceeded.
     QuotaExceeded,
-    /// Backing memory or ledger table allocation failed (`ENOMEM`).
+    /// Backing memory, handle table, or ledger table allocation failed (`ENOMEM`).
     OutOfMemory,
+    /// Retryable cgroup registry/limits contention (`EAGAIN`).
+    Contended,
 }
 
 /// Optional bare-metal order-0 4 KiB physical frame allocator for DRM dumb/PRIME buffers.
@@ -858,18 +862,25 @@ impl DrmKmsDevice {
         size: u64,
         pixels: DrmPixelBuffer,
         quota: DrmBackingQuota,
-    ) -> Result<DrmDumbBuffer, ()> {
+    ) -> Result<DrmDumbBuffer, DrmCreateError> {
         // Allocation ran outside the global device lock. Check capacity
         // and any master privilege again before publishing a handle.
         if !self.has_handle_room(owner_id) || (quota.as_master && !self.is_master(owner_id)) {
-            return Err(());
+            return Err(DrmCreateError::QuotaExceeded);
         }
-        self.buffers.try_reserve(1).map_err(|_| ())?;
+        self.buffers
+            .try_reserve(1)
+            .map_err(|_| DrmCreateError::OutOfMemory)?;
 
         let backing_id = self.next_backing_id;
-        let next_backing_id = self.next_backing_id.checked_add(1).ok_or(())?;
+        let next_backing_id = self
+            .next_backing_id
+            .checked_add(1)
+            .ok_or(DrmCreateError::QuotaExceeded)?;
         let prev_next_handle = self.next_handle;
-        let handle = self.alloc_free_handle()?;
+        let handle = self
+            .alloc_free_handle()
+            .map_err(|_| DrmCreateError::QuotaExceeded)?;
         let buf = DrmDumbBuffer {
             handle,
             resource_id: handle,
@@ -888,7 +899,7 @@ impl DrmKmsDevice {
             Ok(b) => b,
             Err(_) => {
                 self.next_handle = prev_next_handle;
-                return Err(());
+                return Err(DrmCreateError::OutOfMemory);
             }
         };
         self.next_backing_id = next_backing_id;
@@ -912,6 +923,7 @@ impl DrmKmsDevice {
         let quota = self.reserve_dumb(owner_id, size)?;
         let pixels = DrmPixelBuffer::try_new_zeroed(size as usize).map_err(|_| ())?;
         self.insert_preallocated_dumb(owner_id, width, height, bpp, pitch, size, pixels, quota)
+            .map_err(|_| ())
     }
 
     /// Export a dumb/GEM handle owned by `owner_id` as a shared [`DrmPrimeBuffer`]
@@ -2342,11 +2354,11 @@ pub fn create_dumb_owned_global(
     let pixels = DrmPixelBuffer::try_new_zeroed(size as usize).map_err(|err| match err {
         DrmChargeError::QuotaExceeded => DrmCreateError::QuotaExceeded,
         DrmChargeError::OutOfMemory => DrmCreateError::OutOfMemory,
+        DrmChargeError::Contended => DrmCreateError::Contended,
     })?;
     with_drm_device(|drm| {
         drm.insert_preallocated_dumb(owner_id, width, height, bpp, pitch, size, pixels, quota)
     })
-    .map_err(|_| DrmCreateError::Invalid)
 }
 
 /// Drop each deferred backing outside `GLOBAL_DRM_DEVICE` via `Arc::into_inner`,
@@ -3169,6 +3181,16 @@ mod tests {
         assert_eq!(
             create_dumb_owned_global(owner, 16, 16, 32).err(),
             Some(DrmCreateError::QuotaExceeded)
+        );
+        register_page_allocator(DrmPageAllocatorHooks {
+            try_charge: |_| Err(DrmChargeError::Contended),
+            alloc_zeroed_page: || Some(NEXT_PAGE_ADDR.fetch_add(4096, Ordering::SeqCst)),
+            free_page: |_| {},
+            phys_to_virt: |_| TEST_PAGE.lock().as_mut_ptr(),
+        });
+        assert_eq!(
+            create_dumb_owned_global(owner, 16, 16, 32).err(),
+            Some(DrmCreateError::Contended)
         );
         register_page_allocator(DrmPageAllocatorHooks {
             try_charge: |_| DrmMemoryCharge::try_new(()).ok_or(DrmChargeError::OutOfMemory),

@@ -342,6 +342,7 @@ fn store_setxattr_inner(
 
     // Deferred drops released strictly outside `XATTR_STORE.write()`.
     let mut retired_inode = None;
+    let mut retired_new_inode = None;
     let mut retired_inodes = None;
     let mut displaced_val = None;
 
@@ -406,25 +407,30 @@ fn store_setxattr_inner(
                     return Err(SyscallError::ENOSPC);
                 }
             }
-            // Reserve quota BEFORE allocating key/value payload so quota
-            // exhaustion returns `ENOSPC` rather than tripping `HeapClass::Vfs` OOM.
-            let quota = XATTR_BYTES_LEDGER
-                .try_reserve(new_principal, add_bytes as u64, policy)
+            // Preflight quota WITHOUT growing the shared owner table so quota
+            // exhaustion returns `ENOSPC` ahead of `ENOMEM`, while a subsequent
+            // payload or map-capacity OOM never leaves an enlarged owner table
+            // charged to the failing caller.
+            XATTR_BYTES_LEDGER
+                .check_reserve(new_principal, add_bytes as u64, policy)
                 .map_err(map_xattr_ledger_err)?;
             let key_str = XattrKey::try_from_str(name)?;
             let val_vec = AdmittedVec::try_copy_from_slice(HeapClass::Vfs, value)
                 .map_err(|_| SyscallError::ENOMEM)?;
-            let entry = XattrEntry {
-                quota,
-                value: val_vec,
-            };
 
-            // Prepare map backing before inserting; on any OOM, `entry` (and its
-            // RAII `quota` guard) drops automatically with zero leaked charge.
+            // Stage all map capacities BEFORE committing the ledger reservation
+            // so no fallible allocation remains after owner-table growth.
             if let Some(inode_map_ref) = store.inodes.get(&(fs_id, ino)) {
                 let prepared_inode = inode_map_ref
                     .prepare_capacity_for(1)
                     .map_err(|_| SyscallError::ENOMEM)?;
+                let quota = XATTR_BYTES_LEDGER
+                    .try_reserve(new_principal, add_bytes as u64, policy)
+                    .map_err(map_xattr_ledger_err)?;
+                let entry = XattrEntry {
+                    quota,
+                    value: val_vec,
+                };
                 if let Some(prepared) = prepared_inode {
                     retired_inode = Some(
                         store
@@ -444,13 +450,33 @@ fn store_setxattr_inner(
                 }
             } else {
                 let mut new_inode_map = AdmittedMap::new(HeapClass::Vfs);
-                new_inode_map
-                    .try_insert(key_str, entry)
+                let prepared_new_inode = new_inode_map
+                    .prepare_capacity_for(1)
                     .map_err(|_| SyscallError::ENOMEM)?;
                 let prepared_inodes = store
                     .inodes
                     .prepare_capacity_for(1)
                     .map_err(|_| SyscallError::ENOMEM)?;
+                let quota = XATTR_BYTES_LEDGER
+                    .try_reserve(new_principal, add_bytes as u64, policy)
+                    .map_err(map_xattr_ledger_err)?;
+                let entry = XattrEntry {
+                    quota,
+                    value: val_vec,
+                };
+                if let Some(prepared) = prepared_new_inode {
+                    retired_new_inode = Some(
+                        new_inode_map
+                            .install_prepared_deferred(prepared)
+                            .map_err(|_| SyscallError::ENOMEM)?,
+                    );
+                }
+                if new_inode_map
+                    .insert_unique_reserved(key_str, entry)
+                    .is_err()
+                {
+                    return Err(SyscallError::ENOMEM);
+                }
                 if let Some(prepared) = prepared_inodes {
                     retired_inodes = Some(
                         store
@@ -473,6 +499,7 @@ fn store_setxattr_inner(
     })();
     drop(displaced_val);
     drop(retired_inode);
+    drop(retired_new_inode);
     drop(retired_inodes);
     res
 }

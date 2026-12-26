@@ -1934,8 +1934,15 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                         }
                         _ => drivers::drm_virtio_gpu::DrmChargeError::QuotaExceeded,
                     })?;
-                let receipt = kernel_core::cgroup::FaultMemoryCharge::try_new(id, bytes)
-                    .map_err(|_| drivers::drm_virtio_gpu::DrmChargeError::QuotaExceeded)?;
+                let receipt =
+                    kernel_core::cgroup::FaultMemoryCharge::try_new(id, bytes).map_err(|err| {
+                        match err {
+                            kernel_core::cgroup::FaultChargeError::Contended => {
+                                drivers::drm_virtio_gpu::DrmChargeError::Contended
+                            }
+                            _ => drivers::drm_virtio_gpu::DrmChargeError::QuotaExceeded,
+                        }
+                    })?;
                 drivers::drm_virtio_gpu::DrmMemoryCharge::try_new((receipt, ledger_guard))
                     .ok_or(drivers::drm_virtio_gpu::DrmChargeError::OutOfMemory)
             },

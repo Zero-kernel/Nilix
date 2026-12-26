@@ -517,6 +517,28 @@ impl ResourceLedger {
         Ok(())
     }
 
+    /// Allocation-free quota preflight matching [`Self::try_reserve`].
+    ///
+    /// Checks global limit, root reserve, and per-owner ceiling without growing
+    /// the internal owner table, so callers can stage heap allocations before
+    /// committing owner-table growth while still reporting quota refusals ahead
+    /// of `ENOMEM`.
+    pub fn check_reserve(
+        &self,
+        principal: ResourcePrincipal,
+        amount: u64,
+        policy: QuotaPolicy,
+    ) -> Result<(), LedgerError> {
+        let track_owner = policy.tracks_owner(principal);
+        let inner = self.inner.lock();
+        let cur_owner = if track_owner {
+            inner.owners.get(&principal.owner).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        Self::check_policy_only(inner.global, cur_owner, principal, amount, policy)
+    }
+
     /// Fallibly reserve `amount` units for `principal` under `policy`, returning
     /// an RAII [`LedgerGuard`] that releases the charge automatically on `Drop`.
     pub fn try_reserve<'a>(
@@ -563,9 +585,10 @@ impl ResourceLedger {
                                 .map_err(|_| LedgerError::OutOfMemory)?,
                         );
                     }
-                    let _ = inner
+                    inner
                         .owners
-                        .insert_unique_reserved(principal.owner, next_owner);
+                        .insert_unique_reserved(principal.owner, next_owner)
+                        .expect("pre-reserved ledger owner slot must accept unique insert");
                 }
             }
 
