@@ -639,8 +639,11 @@ impl SysFsInode {
                         let num = dev.partition_number().ok_or(FsError::NotFound)?;
                         let _ = writeln!(out, "{}", num);
                     }
-                    BlockAttr::LogicalBlockSize | BlockAttr::PhysicalBlockSize => {
+                    BlockAttr::LogicalBlockSize => {
                         let _ = writeln!(out, "{}", dev.sector_size());
+                    }
+                    BlockAttr::PhysicalBlockSize => {
+                        let _ = writeln!(out, "{}", dev.physical_block_size());
                     }
                     BlockAttr::MaxSectorsKb => {
                         let kb =
@@ -2071,7 +2074,11 @@ impl FileSystem for SysFs {
             SysFsKind::DevicesSystemCpuDir => {
                 if let Some(num_str) = name.strip_prefix("cpu") {
                     if let Ok(cpu_id) = num_str.parse::<usize>() {
-                        if cpu_id < kernel_core::MAX_CPUS {
+                        if cpu_id < kernel_core::MAX_CPUS
+                            && kernel_core::online_cpu_mask() & (1u64 << cpu_id) != 0
+                            && num_str.as_bytes()[0].is_ascii_digit()
+                            && (num_str.len() == 1 || !num_str.starts_with('0'))
+                        {
                             return Ok(alloc_sysfs_inode(
                                 self.fs_id,
                                 dynamic_ino(11, "cpu", name),
@@ -3114,18 +3121,30 @@ impl Inode for SysFsInode {
                 )))
             }
             SysFsKind::DevicesSystemCpuDir => {
-                const ENTRIES: &[(&str, FileType)] = &[
-                    ("cpu0", FileType::Directory),
-                    ("online", FileType::Regular),
-                    ("possible", FileType::Regular),
-                    ("present", FileType::Regular),
-                ];
-                let Some(&(name, ftype)) = ENTRIES.get(offset) else {
+                const ATTRS: &[&str] = &["online", "possible", "present"];
+                if let Some(&name) = ATTRS.get(offset) {
+                    return Ok(Some((
+                        offset + 1,
+                        dir_entry(name, dynamic_ino(9, "cpu", name), FileType::Regular)?,
+                    )));
+                }
+
+                // Use CPU IDs as directory cookies so gaps in the mask are stable.
+                let first = offset - ATTRS.len();
+                if first >= kernel_core::MAX_CPUS {
                     return Ok(None);
-                };
+                }
+                let remaining = kernel_core::online_cpu_mask() & (u64::MAX << first);
+                if remaining == 0 {
+                    return Ok(None);
+                }
+                let cpu = remaining.trailing_zeros() as usize;
+                let mut buf = StackBuf::new();
+                let _ = write!(buf, "cpu{}", cpu);
+                let name = core::str::from_utf8(buf.as_slice()).map_err(|_| FsError::Invalid)?;
                 Ok(Some((
-                    offset + 1,
-                    dir_entry(name, dynamic_ino(9, "cpu", name), ftype)?,
+                    ATTRS.len() + cpu + 1,
+                    dir_entry(name, dynamic_ino(11, "cpu", name), FileType::Directory)?,
                 )))
             }
             SysFsKind::CpuUnitDir(cpu_id) => {
@@ -3497,6 +3516,24 @@ mod tests {
         // /sys/devices/system/node/{online,possible,node0/{cpulist,distance,meminfo}}
         let dev_dir = fs.lookup(&root, "devices").expect("devices");
         let sys_dir = fs.lookup(&dev_dir, "system").expect("system");
+        let cpu_dir = fs.lookup(&sys_dir, "cpu").expect("cpu");
+        let mut offset = 0;
+        let mut listed = 0u64;
+        while let Some((next, entry)) = cpu_dir.readdir(offset).unwrap() {
+            assert!(next > offset);
+            offset = next;
+            if let Some(id) = entry.name.strip_prefix("cpu") {
+                let cpu = id.parse::<usize>().unwrap();
+                let inode = fs.lookup(&cpu_dir, &entry.name).unwrap();
+                assert_eq!(inode.ino(), entry.ino);
+                listed |= 1u64 << cpu;
+            }
+        }
+        assert_eq!(listed, kernel_core::online_cpu_mask());
+        assert!(matches!(
+            fs.lookup(&cpu_dir, "cpu00"),
+            Err(FsError::NotFound)
+        ));
         let node_dir = fs.lookup(&sys_dir, "node").expect("node");
         assert!(!read_to_string(&fs.lookup(&node_dir, "online").expect("node online")).is_empty());
         let node0 = fs.lookup(&node_dir, "node0").expect("node0");

@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 from scripts.tests import gate_log_test as gate_fixture
+from scripts.tests.kernel_trace_policy_test import SERIAL as STRICT_SERIAL
 from scripts.gates.stress import stress_protocol
 
 
@@ -178,6 +179,14 @@ class StressEvidenceTests(unittest.TestCase):
 
 @unittest.skipUnless(BASH, "bash is required for shell outcome tests")
 class OtherCallerOutcomeTests(unittest.TestCase):
+    DISK_PROBES = (
+        "R180-6 production JBD2 write path passed\n"
+        "EXT2-MUT production truncate path passed\n"
+        "EXT2-MUT production indirect path passed\n"
+        "EXT2-MUT production namespace path passed\n"
+        "KSA-019-BLOCK PASS sector_bytes=512 sector=126 capacity_sectors=128 restored=exact\n"
+    )
+
     def setUp(self):
         # Composition avoids rerunning inherited gate fixture test methods.
         self.fixture = gate_fixture.ShellTests()
@@ -201,6 +210,26 @@ class OtherCallerOutcomeTests(unittest.TestCase):
                 result = self.fixture.run_gate("perf_regression_test.sh", "")
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)
 
+    def test_strict_disk_gate_requires_iommu_and_journal_evidence(self):
+        shutil.copyfile(
+            ROOT / "scripts" / "ci" / "strict_scope.txt",
+            self.fixture.work / "scripts" / "ci" / "strict_scope.txt",
+        )
+        disk = self.fixture.work / "attached disk.img"
+        disk.write_bytes(b"synthetic disk fixture")
+        environment = {"ZERO_OS_STRICT_TESTS": "1", "KERNEL_TEST_DISK": self.fixture.shell_path(disk)}
+        with mock.patch.dict(os.environ, environment):
+            for iommu, disk_probes, expected in ((True, True, 0), (False, True, 1), (True, False, 1)):
+                with self.subTest(iommu=iommu, disk_probes=disk_probes):
+                    serial = (gate_fixture.IOMMU if iommu else "") + STRICT_SERIAL
+                    if disk_probes:
+                        serial += self.DISK_PROBES
+                    result = self.fixture.run_gate("kernel_test.sh", serial)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    args = (self.fixture.work / "qemu.arguments").read_text().splitlines()
+                    self.assertIn("q35", args)
+                    self.assertIn("intel-iommu,intremap=on", args)
+
     def test_final_caller_status_disambiguates_parser_json(self):
         disk = self.fixture.work / "attached disk.img"
         disk.write_bytes(b"synthetic disk fixture; no real disk is used")
@@ -212,13 +241,7 @@ class OtherCallerOutcomeTests(unittest.TestCase):
         for has_probe, expected in ((False, 1), (True, 0)):
             with self.subTest(has_probe=has_probe), mock.patch.dict(os.environ, environment):
                 before = set((self.fixture.work / "tmp").glob("*.counts.json"))
-                serial = gate_fixture.CLEAN
-                if has_probe:
-                    serial += "R180-6 production JBD2 write path passed\n"
-                    serial += "EXT2-MUT production truncate path passed\n"
-                    serial += "EXT2-MUT production indirect path passed\n"
-                    serial += "EXT2-MUT production namespace path passed\n"
-                    serial += "KSA-019-BLOCK PASS sector_bytes=512 sector=126 capacity_sectors=128 restored=exact\n"
+                serial = gate_fixture.CLEAN + (self.DISK_PROBES if has_probe else "")
                 result = self.fixture.run_gate("kernel_test.sh", serial)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 produced = set((self.fixture.work / "tmp").glob("*.counts.json")) - before

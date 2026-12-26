@@ -303,6 +303,17 @@ pub(super) fn timeval_pair_to_ns(sec: i64, usec: i64) -> Result<u64, SyscallErro
         .saturating_add((usec as u64).saturating_mul(1_000)))
 }
 
+// CPU clocks expose integral millisecond accounting even with a high-resolution HPET.
+fn resolution_for_clock_ns(clockid: i32) -> u64 {
+    match clockid {
+        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => 1_000_000,
+        _ => crate::time::clock_resolution_ns(matches!(
+            clockid,
+            CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE
+        )),
+    }
+}
+
 /// Read the nanosecond timestamp for a supported `CLOCK_*` id, applying active
 /// `CLONE_NEWTIME` namespace offsets to `CLOCK_MONOTONIC`, `CLOCK_MONOTONIC_COARSE`,
 /// and `CLOCK_BOOTTIME` (never `CLOCK_REALTIME` or `CLOCK_MONOTONIC_RAW`).
@@ -342,14 +353,7 @@ pub(super) fn read_clock_ns(clockid: i32) -> Result<u64, SyscallError> {
                 .ok_or(SyscallError::ESRCH)?;
             Ok(ticks.saturating_mul(1_000_000))
         }
-        CLOCK_BOOTTIME => {
-            let host_ns = crate::time::monotonic_ns();
-            if !crate::time_namespace::any_nonzero_timens_offsets() {
-                return Ok(host_ns);
-            }
-            Ok(crate::process::current_time_ns()
-                .map_or(host_ns, |ns| ns.apply_boottime_ns(host_ns)))
-        }
+        CLOCK_BOOTTIME => Ok(crate::time::current_boottime_ns()),
         _ => Err(SyscallError::EINVAL),
     }
 }
@@ -596,8 +600,7 @@ pub(super) fn sys_clock_getres_on_cpu(
     if res.is_null() {
         return Ok(0);
     }
-    let coarse = matches!(clockid, CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE);
-    let res_ts = timespec_from_ns(crate::time::clock_resolution_ns(coarse));
+    let res_ts = timespec_from_ns(resolution_for_clock_ns(clockid));
     crate::usercopy::copy_to_user_u64x2_on_cpu(
         cpu,
         pid,
@@ -619,8 +622,7 @@ pub(super) fn sys_clock_getres(clockid: i32, res: *mut TimeSpec) -> SyscallResul
     if res.is_null() {
         return Ok(0);
     }
-    let coarse = matches!(clockid, CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE);
-    let res_ts = timespec_from_ns(crate::time::clock_resolution_ns(coarse));
+    let res_ts = timespec_from_ns(resolution_for_clock_ns(clockid));
     // lint-repr-c-copy: allow (no-padding: TimeSpec {i64,i64} = 16 bytes)
     let bytes = unsafe {
         core::slice::from_raw_parts(
@@ -1549,6 +1551,9 @@ mod timer_tests {
 
     #[test]
     fn clock_resolution_and_abstime_deadline_math() {
+        for clock in [CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID] {
+            assert_eq!(resolution_for_clock_ns(clock), 1_000_000);
+        }
         assert_eq!(crate::time::clock_resolution_ns(true), 1_000_000);
         assert!(crate::time::clock_resolution_ns(false) >= 1);
         assert_eq!(

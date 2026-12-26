@@ -693,6 +693,7 @@ dependencies = [
  "crypto",
  "drivers",
  "klog",
+ "mm",
  "security",
  "spin 0.9.9",
 ]

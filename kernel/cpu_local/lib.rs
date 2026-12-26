@@ -48,7 +48,7 @@ const INVALID_LAPIC_ID: u32 = u32::MAX;
 const INVALID_CPU_ID: usize = usize::MAX;
 
 /// Size of LAPIC ID reverse mapping table (covers all 8-bit LAPIC IDs)
-const LAPIC_ID_REVERSE_MAP_SIZE: usize = 256;
+pub const LAPIC_ID_REVERSE_MAP_SIZE: usize = 256;
 
 /// Architected xAPIC MMIO base address (Intel SDM reset default).
 ///

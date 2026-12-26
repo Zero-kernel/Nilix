@@ -928,16 +928,18 @@ pub fn force_init_usercopy_locals() {}
 
 /// Combined SMAP + per-CPU fault-tracking scope for hot usercopy paths.
 ///
-/// Perf Phase 6:
-/// - `enter_fast`: used for small copies (`<= 256` bytes), C-string scans, and
-///   atomic scalar loads/stores. Executes `STAC` / `CLAC` WITHOUT `pushfq` /
-///   `cli` / `sti`, matching Linux x86-64 `user_access_begin`/`user_access_end`.
-///   This is safe because Nilix Ring-0 execution is strictly non-preemptible
-///   (timer IRQ only preempts `RPL==3`), every IDT entry executes `clac_if_smap()`
-///   before touching any kernel code, and `IRETQ` atomically restores `RFLAGS.AC`.
-/// - `enter_irq_disabled`: used for bulk chunked copies (`> 256` bytes) and
-///   `compare_exchange_user_u32`, preserving the `IF=0` `#PF` retry path tested
-///   by `ST-K2-FORCED-BUSY-USERCOPY-IF0`.
+/// Perf Phase 6/7:
+/// - `enter_fast`: used for production `copy_from_user`/`copy_to_user` (both
+///   small copies `<= USERCOPY_SMALL_FAST_MAX` and chunked copies), C-string
+///   scans, and atomic scalar loads/stores. Executes `STAC` / `CLAC` WITHOUT
+///   `pushfq` / `cli` / `sti`, matching Linux x86-64 `user_access_begin` /
+///   `user_access_end`. This is safe because Nilix Ring-0 execution is strictly
+///   non-preemptible (timer IRQ only preempts `RPL==3`), every IDT entry
+///   executes `clac_if_smap()` before touching any kernel code, and `IRETQ`
+///   atomically restores `RFLAGS.AC`.
+/// - `enter_irq_disabled`: used for `compare_exchange_user_u32` and for the
+///   `syscall_test`-only `IF=0` shared-fault Busy/remote-holder probes
+///   (`ST-K2-FORCED-BUSY-USERCOPY-IF0`, `ST-K2-REMOTE-HOLDER-ACK`).
 #[inline(always)]
 fn read_rflags_raw() -> u64 {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -1035,21 +1037,17 @@ impl UserCopyScope {
         })
     }
 
-    /// Interrupt-disabled usercopy scope for bulk chunked copies (`> 256` bytes)
-    /// and `compare_exchange_user_u32`.
+    /// Interrupt-disabled usercopy scope for `compare_exchange_user_u32` and
+    /// `syscall_test` `IF=0` shared-fault Busy probes.
     #[inline]
     fn enter_irq_disabled(buffer_start: usize, len: usize, nofault: bool) -> Option<Self> {
         let smap_active = smap_enabled_cached();
-        let mut restore_interrupts = false;
-        let mut did_stac = false;
-        if smap_active {
-            let saved_rflags = read_rflags_raw();
-            restore_interrupts = (saved_rflags & RFLAGS_IF_BIT) != 0;
-            if restore_interrupts {
-                x86_64::instructions::interrupts::disable();
-            }
-            did_stac = (saved_rflags & RFLAGS_AC_BIT) == 0;
+        let saved_rflags = read_rflags_raw();
+        let restore_interrupts = (saved_rflags & RFLAGS_IF_BIT) != 0;
+        if restore_interrupts {
+            x86_64::instructions::interrupts::disable();
         }
+        let did_stac = smap_active && (saved_rflags & RFLAGS_AC_BIT) == 0;
         let cpu_id = current_cpu_id();
         if !ensure_user_address_space_active(cpu_id) {
             if restore_interrupts {
@@ -1121,9 +1119,9 @@ impl Drop for UserCopyScope {
                     core::arch::asm!("clac", options(nostack, nomem));
                 }
             }
-            if self.restore_interrupts {
-                x86_64::instructions::interrupts::enable();
-            }
+        }
+        if self.restore_interrupts {
+            x86_64::instructions::interrupts::enable();
         }
     }
 }
@@ -2388,10 +2386,20 @@ fn copy_to_user_safe_once(pid: usize, dst: *mut u8, src: &[u8]) -> Result<(), ()
         return Err(());
     }
 
-    // Perf Phase 6/8: Zero-CLI fast paths for small copies (<= 256 bytes),
+    #[cfg(feature = "syscall_test")]
+    let force_irq_disabled = crate::fork::is_shared_fault_busy_usercopy_probe_armed()
+        || crate::fork::shared_fault_test::is_remote_holder_target(dst_base, len);
+    #[cfg(not(feature = "syscall_test"))]
+    let force_irq_disabled = false;
+
+    // Perf Phase 6/8: Zero-CLI fast paths for small copies (<= USERCOPY_SMALL_FAST_MAX),
     // avoiding `pushfq`/`cli`/`sti`, `CpuLocal` indirection, and `rep movsb` startup.
     if len <= USERCOPY_SMALL_FAST_MAX {
-        let _scope = UserCopyScope::enter_fast_for_pid(Some(pid), dst_base, len, false).ok_or(())?;
+        let _scope = if force_irq_disabled {
+            UserCopyScope::enter_irq_disabled(dst_base, len, false).ok_or(())?
+        } else {
+            UserCopyScope::enter_fast_for_pid(Some(pid), dst_base, len, false).ok_or(())?
+        };
         match len {
             1 => {
                 if unsafe { call_put_u8(dst_base as *mut u8, src[0]) } != 0 {
@@ -2477,9 +2485,12 @@ fn copy_to_user_safe_once(pid: usize, dst: *mut u8, src: &[u8]) -> Result<(), ()
         let chunk_len = chunk_end - offset;
         let user_chunk_start = dst_base.wrapping_add(offset);
 
-        let _scope =
+        let _scope = if force_irq_disabled {
+            UserCopyScope::enter_irq_disabled(user_chunk_start, chunk_len, false).ok_or(())?
+        } else {
             UserCopyScope::enter_fast_for_pid(Some(pid), user_chunk_start, chunk_len, false)
-                .ok_or(())?;
+                .ok_or(())?
+        };
 
         // SAFETY: user range validated in [MMAP_MIN_ADDR, USER_SPACE_TOP);
         // src is a disjoint kernel slice; `.ex_table` recovers any user #PF.

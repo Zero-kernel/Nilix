@@ -241,7 +241,8 @@ fn write_rseq_cpu_fields(rseq_addr: u64, cur_cpu: u32) -> Result<(), SyscallErro
         .map_err(|_| SyscallError::EFAULT)?;
     // Offsets 20 (`node_id`) and 24 (`mm_cid`) fit inside every valid `rseq_len >= 32`.
     let mut node_cid = [0u8; 8];
-    node_cid[0..4].copy_from_slice(&0u32.to_ne_bytes());
+    let node = u32::from(mm::numa::node_for_cpu(cur_cpu as usize));
+    node_cid[0..4].copy_from_slice(&node.to_ne_bytes());
     node_cid[4..8].copy_from_slice(&cur_cpu.to_ne_bytes());
     crate::usercopy::copy_to_user_safe((rseq_addr + 20) as *mut u8, &node_cid)
         .map_err(|_| SyscallError::EFAULT)?;

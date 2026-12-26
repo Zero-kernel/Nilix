@@ -1275,6 +1275,21 @@ pub fn heartbeat(handle: &WatchdogHandle, now_ms: u64) -> Result<(), WatchdogErr
     try_heartbeat(handle, now_ms).map(|_| ())
 }
 
+// At the deadline the task trips, with zero excess time.
+fn overdue_ms(now: u64, last: u64, timeout: u64) -> Option<u64> {
+    now.saturating_sub(last).checked_sub(timeout)
+}
+
+#[cfg(test)]
+#[test]
+fn overdue_is_measured_from_deadline() {
+    assert_eq!(overdue_ms(9_000, 10_000, 1_000), None);
+    assert_eq!(overdue_ms(10_999, 10_000, 1_000), None);
+    assert_eq!(overdue_ms(11_000, 10_000, 1_000), Some(0));
+    assert_eq!(overdue_ms(11_250, 10_000, 1_000), Some(250));
+    assert_eq!(overdue_ms(u64::MAX, u64::MAX - 1, 2), None);
+}
+
 /// Poll active watchdogs (at most once per [`WATCHDOG_POLL_INTERVAL_MS`]) and
 /// report tasks stuck in uninterruptible sleep past their configured timeout.
 #[inline]
@@ -1347,10 +1362,7 @@ pub fn poll_watchdogs(now_ms: u64) -> usize {
                 (rec, None)
             } else {
                 let since_ms = inner.uninterruptible_since_ms - 1;
-                let overdue = now_ms.saturating_sub(since_ms);
-                if overdue < inner.timeout_ms {
-                    (rec, None)
-                } else {
+                if let Some(overdue) = overdue_ms(now_ms, since_ms, inner.timeout_ms) {
                     inner.tripped_gen = inner.generation;
                     (
                         rec,
@@ -1361,6 +1373,8 @@ pub fn poll_watchdogs(now_ms: u64) -> usize {
                             inner.last_cpu as u64,
                         )),
                     )
+                } else {
+                    (rec, None)
                 }
             }
         };
@@ -1436,14 +1450,10 @@ pub fn snapshot_watchdogs(now_ms: u64) -> Result<Vec<WatchdogEvent>, TraceError>
 
         let tripped = snap.tripped_gen == snap.generation && snap.generation != 0;
         let overdue = if snap.uninterruptible_since_ms != 0
+            && snap.timeout_ms != 0
             && (snap.uninterruptible_until_ms == 0 || now_ms < snap.uninterruptible_until_ms - 1)
         {
-            let diff = now_ms.saturating_sub(snap.uninterruptible_since_ms - 1);
-            if diff >= snap.timeout_ms {
-                diff
-            } else {
-                0
-            }
+            overdue_ms(now_ms, snap.uninterruptible_since_ms - 1, snap.timeout_ms).unwrap_or(0)
         } else {
             0
         };

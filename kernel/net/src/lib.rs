@@ -456,6 +456,23 @@ impl NetDeviceRegistry {
             .map(|d| (d.device.clone(), d.index))
     }
 
+    fn link_snapshot(&self, index: usize) -> Option<(MacAddress, DeviceStats)> {
+        let handle = self.get_by_index(index)?.0;
+        let device = handle.lock();
+        Some((
+            device.mac_address(),
+            DeviceStats {
+                rx_bytes: device.rx_bytes(),
+                rx_packets: device.rx_packets(),
+                rx_errors: device.rx_errors(),
+                rx_dropped: device.rx_dropped(),
+                tx_bytes: device.tx_bytes(),
+                tx_packets: device.tx_packets(),
+                tx_errors: device.tx_errors(),
+            },
+        ))
+    }
+
     /// RX-INGRESS: snapshot every registered device handle in
     /// ONE read-lock critical section. Registration order is preserved and the
     /// registry lock is released before ANY per-device mutex is taken (the RX
@@ -583,6 +600,24 @@ pub fn device_mac_by_index(device_idx: usize) -> Option<[u8; 6]> {
     let handle = registry().get_by_index(device_idx)?.0;
     let mac = handle.lock().mac_address();
     Some(mac)
+}
+
+/// Interface counters available to /proc/net/dev. Unsupported counters are zero.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceStats {
+    pub rx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_errors: u64,
+    pub rx_dropped: u64,
+    pub tx_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_errors: u64,
+}
+
+/// Copy MAC and counters under one device lock after releasing the registry
+/// lock. Callers exposing these values must verify namespace ownership.
+pub fn device_link_by_index(device_idx: usize) -> Option<(MacAddress, DeviceStats)> {
+    registry().link_snapshot(device_idx)
 }
 
 /// metadata-only stable-registry-index accessor. The
@@ -1613,6 +1648,34 @@ mod tests {
         }
 
         fn handle_interrupt(&mut self) {}
+
+        fn rx_bytes(&self) -> u64 {
+            100
+        }
+
+        fn rx_packets(&self) -> u64 {
+            1
+        }
+
+        fn rx_errors(&self) -> u64 {
+            2
+        }
+
+        fn rx_dropped(&self) -> u64 {
+            3
+        }
+
+        fn tx_bytes(&self) -> u64 {
+            400
+        }
+
+        fn tx_packets(&self) -> u64 {
+            4
+        }
+
+        fn tx_errors(&self) -> u64 {
+            5
+        }
     }
 
     fn lifecycle_log() -> Arc<Mutex<Vec<&'static str>>> {
@@ -1769,6 +1832,28 @@ mod tests {
         );
         assert_events(&log, &["reset", "contain", "mapping-quarantine"]);
         assert_allocator_released(0x3000);
+    }
+
+    #[test]
+    fn link_snapshot_reads_driver_counters_by_registry_index() {
+        let registry = NetDeviceRegistry::new();
+        let index = registry
+            .register_handle(fault_device("eth-test", true, lifecycle_log()))
+            .unwrap();
+        let (_, stats) = registry.link_snapshot(index).unwrap();
+        assert_eq!(
+            stats,
+            DeviceStats {
+                rx_bytes: 100,
+                rx_packets: 1,
+                rx_errors: 2,
+                rx_dropped: 3,
+                tx_bytes: 400,
+                tx_packets: 4,
+                tx_errors: 5,
+            }
+        );
+        assert!(registry.link_snapshot(index + 1).is_none());
     }
 
     #[test]

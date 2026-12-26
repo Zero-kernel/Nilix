@@ -8549,9 +8549,12 @@ fn kick_net_rx_softirq(cpu: usize) {
         raise_net_rx_softirq_on_cpu(cpu);
         return;
     }
-    if cpu != exec_cpu {
+    if cpu != exec_cpu && rps_cpu_mask() != 0 {
         // Remote RPS steering: wake the target CPU's NET_RX softirq / ksoftirqd
-        // instead of draining its backlog inline on the sending CPU.
+        // instead of draining its backlog inline on the sending CPU. When RPS
+        // is disabled (`rps_cpu_mask() == 0`), `cpu != exec_cpu` only happens
+        // if the sender migrated between `rps_select_cpu` and here; drain `cpu`
+        // inline so loopback delivery stays synchronous across migration.
         raise_net_rx_softirq_on_cpu(cpu);
         return;
     }

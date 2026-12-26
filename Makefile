@@ -14,6 +14,10 @@ OVMF_PATH = $(shell \
 	fi)
 QEMU = qemu-system-x86_64
 QEMU_ESP ?= esp
+# Resolve caller-supplied paths once, before changing into a Cargo workspace.
+CARGO_OUTPUT := $(if $(CARGO_TARGET_DIR),$(if $(filter /%,$(firstword $(CARGO_TARGET_DIR))),,$(CURDIR)/)$(CARGO_TARGET_DIR))
+USERSPACE_TARGET := $(or $(CARGO_OUTPUT),$(CURDIR)/userspace/target)
+SYSTEM_TARGET := $(or $(CARGO_OUTPUT),$(CURDIR)/userspace/system/target)
 ESP_DIR = $(shell pwd)/esp/EFI/BOOT
 KERNEL_LD = $(shell pwd)/kernel/kernel.ld
 MUSL_TARGET_DIR := kernel-target/musl
@@ -103,8 +107,8 @@ retpoline-check:
 build-shell:
 	@echo "=== 构建 Shell 用户程序 ==="
 	cd userspace && \
-	cargo build --release --bin shell --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
-	cp userspace/target/x86_64-unknown-none/release/shell kernel/src/shell.elf
+	cargo build --release --target-dir "$(USERSPACE_TARGET)" --bin shell --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+	cp "$(USERSPACE_TARGET)/x86_64-unknown-none/release/shell" kernel/src/shell.elf
 
 	@echo "=== 构建 Bootloader (UEFI) ==="
 	cd bootloader && \
@@ -132,8 +136,8 @@ build-shell:
 build-syscall-test:
 	@echo "=== 构建 Syscall Test 用户程序 ==="
 	cd userspace && \
-	cargo build --release --bin syscall_test --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
-	cp userspace/target/x86_64-unknown-none/release/syscall_test kernel/src/syscall_test.elf
+	cargo build --release --target-dir "$(USERSPACE_TARGET)" --bin syscall_test --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+	cp "$(USERSPACE_TARGET)/x86_64-unknown-none/release/syscall_test" kernel/src/syscall_test.elf
 
 	@echo "=== 构建 Bootloader (UEFI) ==="
 	cd bootloader && \
@@ -619,9 +623,9 @@ boot-rollback-gate:
 kernel-rolling-gate:
 	@echo "=== Building UEFI Bootloader (KASLR) & Host nilixctl ==="
 	cd bootloader && CARGO_TARGET_DIR=../bootloader-target cargo build --release --target x86_64-unknown-uefi --features kaslr
-	cd userspace/system && cargo build --release --target x86_64-unknown-linux-gnu --bin nilixctl
+	cd userspace/system && cargo build --release --target-dir "$(SYSTEM_TARGET)" --target x86_64-unknown-linux-gnu --bin nilixctl
 	@echo "=== Running Nilix P1 Rolling Kernel QEMU/OVMF Gate ==="
-	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/boot/kernel_rolling_gate.py --nilixctl userspace/system/target/x86_64-unknown-linux-gnu/release/nilixctl
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/boot/kernel_rolling_gate.py --nilixctl "$(SYSTEM_TARGET)/x86_64-unknown-linux-gnu/release/nilixctl"
 
 # P2 Declarative userspace block registry validation (substrates, blocks, overlays, presets).
 distro-validate:
@@ -630,9 +634,9 @@ distro-validate:
 # P3 Declarative userspace block convergence & profile rollback gate (host nilixctl + distro/).
 declarative-blocks-gate:
 	@echo "=== Building Host nilixctl ==="
-	cd userspace/system && cargo build --release --target x86_64-unknown-linux-gnu --bin nilixctl
+	cd userspace/system && cargo build --release --target-dir "$(SYSTEM_TARGET)" --target x86_64-unknown-linux-gnu --bin nilixctl
 	@echo "=== Running Nilix P3 Declarative Blocks & Profile Rollback Gate ==="
-	python3 scripts/gates/boot/declarative_blocks_gate.py --nilixctl userspace/system/target/x86_64-unknown-linux-gnu/release/nilixctl
+	python3 scripts/gates/boot/declarative_blocks_gate.py --nilixctl "$(SYSTEM_TARGET)/x86_64-unknown-linux-gnu/release/nilixctl"
 
 # N4.6 (#68): Reproducible PERF-BASELINE microbenchmark suite & regression gate.
 PERF_BASELINE_ACCEL ?= kvm
@@ -972,16 +976,21 @@ test-strict-smp4: build
 
 # R180-6 production filesystem gate: attach the reproducibly journaled image
 # so the mounted-image probe exercises real JBD2 transactions.
-test-ext3: build ensure-ext3-image
+# Both offline fsck and the guest's journal upgrade modify the image. Prepare
+# and boot a private fixture, including when no source image exists yet.
+define run_ext3_gate
+test_dir=$$(mktemp -d "$(CURDIR)/.r180-ext3-test.XXXXXX") || exit 1; \
+	test_image="$$test_dir/disk-ext2.img"; \
+	trap 'rm -f "$$test_image"; rmdir "$$test_dir"' 0; \
+	trap 'exit 129' 1; trap 'exit 130' 2; trap 'exit 131' 3; trap 'exit 143' 15; \
+	if [ -f disk-ext2.img ]; then cp disk-ext2.img "$$test_image" || exit 1; fi; \
+	$(MAKE) --no-print-directory -C "$$test_dir" -f "$(CURDIR)/Makefile" ensure-ext3-image || exit 1; \
+	OVMF_PATH="$(OVMF_PATH)" KERNEL_TEST_DISK="$$test_image" bash scripts/gates/boot/kernel_test.sh esp
+endef
+
+test-ext3: build
 	@echo "=== Running Ext3/JBD2 production-image gate ==="
-	@# RF180-50 FIX: the kernel intentionally upgrades its mounted journal with
-	@# a private incompat bit that host e2fsprogs must reject. Boot a disposable
-	@# copy so the canonical fixture stays host-checkable and the gate is repeatable.
-	@test_image=$$(mktemp "$(CURDIR)/.r180-ext3-test.XXXXXX") || exit 1; \
-		trap 'rm -f "$$test_image"' 0; \
-		trap 'exit 129' 1; trap 'exit 130' 2; trap 'exit 131' 3; trap 'exit 143' 15; \
-		cp disk-ext2.img "$$test_image" || exit 1; \
-		OVMF_PATH="$(OVMF_PATH)" KERNEL_TEST_DISK="$$test_image" bash scripts/gates/boot/kernel_test.sh esp
+	@$(run_ext3_gate)
 
 # CI boot-health gate — exit code reflects REAL boot health. Boots under QEMU
 # and asserts the kernel reaches userspace with zero NX-violation #PF. See
@@ -1317,7 +1326,7 @@ test-smp-32core: build
 	@EXTENDED_SMP_CPUS=32 bash scripts/gates/boot/extended_smp_test.sh esp
 
 # Comprehensive test suite - all test categories
-test-comprehensive: build build-musl-test build-stress ensure-ext3-image
+test-comprehensive: build build-musl-test build-stress
 	@echo "=== Running Comprehensive Test Suite ==="
 	@echo ""
 	@echo "1. Boot health check..."
@@ -1339,7 +1348,7 @@ test-comprehensive: build build-musl-test build-stress ensure-ext3-image
 	@bash scripts/gates/boot/extended_smp_test.sh esp || exit 1
 	@echo ""
 	@echo "7. Ext3/JBD2 production gate..."
-	@bash scripts/gates/boot/kernel_test.sh esp || exit 1
+	@$(run_ext3_gate)
 	@echo ""
 	@echo "8. Stress test suite..."
 	@bash scripts/tests/stress_test_test.sh || exit 1
@@ -1415,7 +1424,7 @@ clean:
 	rm -rf esp
 	rm -rf esp-stress
 	rm -f userspace/stress_runner.elf kernel/src/stress_runner.elf
-	rm -f qemu-debug.log qemu-verbose.log qemu-smp.log disk-ext2.img
+	rm -f qemu-debug.log qemu-verbose.log qemu-smp.log
 
 # AFL++ Fuzzing Targets
 # NOTE: AFL++ QEMU mode cannot fuzz bare-metal x86_64-unknown-none kernel.

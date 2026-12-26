@@ -579,7 +579,7 @@ impl FileSystem for ProcFs {
 
         // Check if parent is a PID directory
         if let Some(proc_dir) = parent.as_any().downcast_ref::<ProcPidDirInode>() {
-            return proc_dir.lookup_child(name);
+            return proc_dir.lookup_child(name, ProcStatScope::Pid);
         }
 
         // Traverse /proc/self/<...> by delegating to the current PID directory
@@ -589,7 +589,7 @@ impl FileSystem for ProcFs {
                 identity: self_link.identity.clone(),
                 _heap_charge: None,
             };
-            return alias_dir.lookup_child(name);
+            return alias_dir.lookup_child(name, ProcStatScope::Pid);
         }
 
         // Resolve entries under /proc/[pid]/fd
@@ -1285,7 +1285,11 @@ struct ProcPidDirInode {
 }
 
 impl ProcPidDirInode {
-    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+    fn lookup_child(
+        &self,
+        name: &str,
+        stat_scope: ProcStatScope,
+    ) -> Result<Arc<dyn Inode>, FsError> {
         // A newly-created user namespace has no UID mapping yet, so its
         // creator cannot pass the normal host-UID /proc DAC check.  Permit the
         // two map files through the narrowly-scoped map validator; every
@@ -1313,6 +1317,7 @@ impl ProcPidDirInode {
             "stat" => Ok(try_new_procfs_arc(|charge| ProcPidStatInode {
                 fs_id: self.fs_id,
                 identity: self.identity.clone(),
+                scope: stat_scope,
                 _heap_charge: Some(charge),
             })?),
             "maps" => Ok(try_new_procfs_arc(|charge| ProcPidMapsInode {
@@ -2649,10 +2654,18 @@ impl Inode for ProcPidCmdlineInode {
 // /proc/[pid]/stat
 // ============================================================================
 
+/// The leader also has a per-task stat file under `task/<tgid>`.
+#[derive(Clone, Copy)]
+enum ProcStatScope {
+    Pid,
+    Task,
+}
+
 // Bind procfs authorization to process identity (generation)
 struct ProcPidStatInode {
     fs_id: u64,
     identity: ProcIdentity,
+    scope: ProcStatScope,
     _heap_charge: Option<HeapCharge>,
 }
 
@@ -2710,7 +2723,7 @@ impl Inode for ProcPidStatInode {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         // Validate both ownership and generation
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let content = generate_stat(&self.identity, &process)?;
+        let content = generate_stat(&self.identity, &process, self.scope)?;
         read_from_content(&content, offset, buf)
     }
 
@@ -4084,7 +4097,7 @@ fn task_entry_lookup(
         identity: task.clone(),
         _heap_charge: None,
     };
-    alias_dir.lookup_child(name)
+    alias_dir.lookup_child(name, ProcStatScope::Task)
 }
 
 impl Inode for ProcTaskTidDirInode {
@@ -6120,17 +6133,9 @@ impl Inode for ProcPidPathLinkInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let _ = authorize_proc_ptrace_read(&self.identity, |_| ())?;
-        if self.is_root {
-            return read_from_content("/", offset, buf);
-        }
-        let caller = get_current_pid();
-        if caller == self.identity.pid {
-            if let Ok(cwd) = crate::manager::VFS.getcwd() {
-                return read_from_content(&cwd, offset, buf);
-            }
-        }
-        read_from_content("/", offset, buf)
+        let context = crate::context::OperationContext::current()?;
+        let target = crate::manager::VFS.render_proc_dir_link(&context, self)?;
+        read_from_content(&target, offset, buf)
     }
 
     fn is_symlink(&self) -> bool {
@@ -10588,6 +10593,16 @@ struct ThreadGroupFacts {
     /// The leader's id in the viewer's namespace while its PID chain is
     /// attached (the chain is detached when the leader exits).
     leader_display: Option<u32>,
+    /// Group user and system time, including reaped members, before tick conversion.
+    cpu_ms: (u64, u64),
+}
+
+fn add_task_cpu_ms((user, sys): (u64, u64), task: &process::Process) -> (u64, u64) {
+    let kernel = u64::from(task.sys_ticks);
+    (
+        user.saturating_add(task.cpu_time.saturating_sub(kernel)),
+        sys.saturating_add(kernel),
+    )
 }
 
 /// Scan PROCESS_TABLE once for the members of `bound`'s thread group.
@@ -10615,7 +10630,12 @@ fn scan_thread_group(
     // Read under PROCESS_TABLE: the CLONE_THREAD commit installs a new
     // member's group while holding it.
     let group = Arc::clone(&bound.lock().thread_group);
-    let mut facts = ThreadGroupFacts::default();
+    // The reaper transfers ticks and removes the PCB under the table write
+    // lock. Sample both sources under this read lock to count each task once.
+    let mut facts = ThreadGroupFacts {
+        cpu_ms: group.exited_member_ticks(),
+        ..ThreadGroupFacts::default()
+    };
     for (pid, slot) in table.iter().enumerate().skip(1) {
         let Some(task) = slot.as_ref() else {
             continue;
@@ -10624,6 +10644,8 @@ fn scan_thread_group(
         if !Arc::ptr_eq(&task.thread_group, &group) {
             continue;
         }
+        // A zombie worker disappears from the listing before it is reaped.
+        facts.cpu_ms = add_task_cpu_ms(facts.cpu_ms, &task);
         let display = match viewer_ns {
             Some(ns) => task
                 .pid_ns_chain
@@ -10688,6 +10710,8 @@ struct TaskGroupFields {
     ns_ppid: usize,
     /// Live members of the group.
     threads: usize,
+    /// Total user and system milliseconds for the group.
+    cpu_ms: (u64, u64),
 }
 
 fn task_group_fields(
@@ -10695,7 +10719,7 @@ fn task_group_fields(
     bound: &BoundProcess,
 ) -> Result<TaskGroupFields, FsError> {
     let viewer = identity.viewer_ns.as_ref();
-    let (tgid, pid, own_ppid, cached_ns_tgid, owned_by_viewer, alone) = {
+    let (tgid, pid, own_ppid, cached_ns_tgid, owned_by_viewer, solo_cpu_ms) = {
         let task = bound.lock();
         let owned_by_viewer = match (viewer, task.pid_ns_chain.last()) {
             (Some(ns), Some(owning)) => Arc::ptr_eq(ns, &owning.ns),
@@ -10710,12 +10734,13 @@ fn task_group_fields(
             // Each member PCB holds one reference to the group, so a count
             // of one proves no other task shares it; every single-threaded
             // process takes this path and skips the table scan.
-            Arc::strong_count(&task.thread_group) == 1,
+            (Arc::strong_count(&task.thread_group) == 1)
+                .then(|| add_task_cpu_ms(task.thread_group.exited_member_ticks(), &task)),
         )
     };
     let leader = is_thread_group_leader(pid, tgid);
-    let (threads, group_ppid, leader_display) = if alone {
-        (1, own_ppid, None)
+    let (threads, group_ppid, leader_display, cpu_ms) = if let Some(cpu_ms) = solo_cpu_ms {
+        (1, own_ppid, None, cpu_ms)
     } else {
         let facts = scan_thread_group(bound, viewer, None)?;
         // A thread is outside the process tree (ppid 0); its group's parent
@@ -10725,7 +10750,7 @@ fn task_group_fields(
         } else {
             facts.leader_ppid.unwrap_or(own_ppid)
         };
-        (facts.live, group_ppid, facts.leader_display)
+        (facts.live, group_ppid, facts.leader_display, facts.cpu_ms)
     };
     // PID-namespace lookups run with no PROCESS_TABLE or PCB lock held.
     let ns_tgid = match viewer {
@@ -10746,6 +10771,7 @@ fn task_group_fields(
         ns_tgid,
         ns_ppid,
         threads,
+        cpu_ms,
     })
 }
 
@@ -11071,10 +11097,13 @@ fn generate_status(
     }
 }
 
-/// Generate /proc/[pid]/stat content
-///
-/// Now uses real process data
-fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<AdmittedString, FsError> {
+/// Generate a process or task stat line, converting CPU time to USER_HZ only
+/// after combining the millisecond counters.
+fn generate_stat(
+    identity: &ProcIdentity,
+    bound: &BoundProcess,
+    scope: ProcStatScope,
+) -> Result<AdmittedString, FsError> {
     const MS_PER_USER_TICK: u64 = 10;
     // Snapshot the exact bound process object.
     let snapshot = {
@@ -11096,15 +11125,16 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             ProcessState::Ready | ProcessState::Running => 'R',
             ProcessState::Provisioning | ProcessState::Blocked | ProcessState::Sleeping => 'S',
         };
-        let sys_ms = process.sys_ticks as u64;
-        let user_ms = process.cpu_time.saturating_sub(sys_ms);
+        // A direct /proc/<nonleader-tid>/stat lookup also names one task.
+        let whole_group = matches!(scope, ProcStatScope::Pid)
+            && is_thread_group_leader(process.pid, process.tgid);
+        let task_cpu_ms = (!whole_group).then(|| add_task_cpu_ms((0, 0), &process));
         let (cu_ms, cs_ms, _) = process.thread_group.children_rusage();
         (
             AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())
                 .map_err(|_| FsError::NoMem)?,
             state_char,
-            user_ms / MS_PER_USER_TICK,
-            sys_ms / MS_PER_USER_TICK,
+            task_cpu_ms,
             cu_ms / MS_PER_USER_TICK,
             cs_ms / MS_PER_USER_TICK,
             process.priority,
@@ -11114,11 +11144,12 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
         )
     };
 
-    let (name, state_char, utime, stime, cutime, cstime, priority, nice, starttime, processor) =
+    let (name, state_char, task_cpu_ms, cutime, cstime, priority, nice, starttime, processor) =
         snapshot;
     // G8: the parent, process group and num_threads of a thread are
     // its group's.
     let group = task_group_fields(identity, bound)?;
+    let (user_ms, sys_ms) = task_cpu_ms.unwrap_or(group.cpu_ms);
 
     let mut output = AdmittedString::new(HeapClass::Procfs);
     write_stat_line(
@@ -11130,8 +11161,8 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             ppid: group.ns_ppid,
             pgrp: group.ns_tgid,
             session: group.ns_tgid,
-            utime,
-            stime,
+            utime: user_ms / MS_PER_USER_TICK,
+            stime: sys_ms / MS_PER_USER_TICK,
             cutime,
             cstime,
             priority,
@@ -11900,7 +11931,16 @@ fn generate_meminfo() -> Result<AdmittedString, FsError> {
     // Convert pages to KB (4KB pages)
     let total_kb = mem_stats.total_physical_pages * 4;
     let free_kb = mem_stats.free_physical_pages * 4;
-    let used_kb = mem_stats.used_physical_pages * 4;
+    // Match /proc/vmstat. Cached pages already belong to one of the file LRUs.
+    let vm = mm::reclaim::vmstat_snapshot();
+    let active_kb = vm
+        .nr_active_anon
+        .saturating_add(vm.nr_active_file)
+        .saturating_mul(4);
+    let inactive_kb = vm
+        .nr_inactive_anon
+        .saturating_add(vm.nr_inactive_file)
+        .saturating_mul(4);
     let cached_kb = cache_stats.nr_pages as usize * 4;
     let buffers_kb = cache_stats.nr_dirty as usize * 4;
     let available_kb = free_kb + cached_kb;
@@ -11932,8 +11972,8 @@ fn generate_meminfo() -> Result<AdmittedString, FsError> {
         cached_kb,
         swap_total_kb,
         swap_free_kb,
-        used_kb,    // Active = used pages
-        cached_kb,  // Inactive = cached pages
+        active_kb,
+        inactive_kb,
         buffers_kb, // Dirty = dirty pages in cache
         mem_stats.heap_used_bytes / 1024,
         hp.total,
@@ -12154,13 +12194,12 @@ fn format_u32_decimal(mut n: u32, buf: &mut [u8; 12]) -> &str {
 
 /// Generate /proc/uptime content
 ///
-/// Shows system uptime in seconds (timer tick count / 1000 assuming 1kHz timer).
+/// Only uptime follows the time namespace. Idle time is summed over the CPUs.
 /// Format: uptime_seconds idle_seconds
 fn generate_uptime() -> Result<AdmittedString, FsError> {
-    let ticks = time::get_ticks();
-    // Internal kernel ticks run at 1000 Hz (1 tick = 1 ms).
-    let uptime_secs = ticks / 1000;
-    let uptime_frac = (ticks % 1000) / 10; // Two decimal places
+    let uptime = time::current_boottime_ns();
+    let uptime_secs = uptime / 1_000_000_000;
+    let uptime_frac = (uptime % 1_000_000_000) / 10_000_000;
 
     // Sum idle milliseconds across all online CPUs (matching Linux /proc/uptime).
     let mut online_mask = process::sched_online_cpu_mask();
@@ -12734,6 +12773,16 @@ mod thread_listing_tests {
         }
         // Same tgid number, different group object: never a member.
         impostor.lock().tgid = leader_pid;
+        for (member, user, sys) in [
+            (&leader, 86, 59),
+            (&thread, 167, 17),
+            (&second, 18, 17),
+            (&impostor, 5000, 5000),
+        ] {
+            let mut task = member.lock();
+            task.cpu_time = user + u64::from(sys);
+            task.sys_ticks = sys;
+        }
 
         {
             let mut table = PROCESS_TABLE.lock();
@@ -12841,6 +12890,21 @@ mod thread_listing_tests {
         let leader_status = read_all(&fs.lookup(&leader_dir, "status").expect("status"));
         assert!(leader_status.contains("Threads:\t3\n"), "{leader_status}");
 
+        // The group has 271 user and 93 system ms. Rounding each thread
+        // separately would lose ticks in both fields.
+        let stat_ticks = |dir: &Arc<dyn Inode>| {
+            let line = read_all(&fs.lookup(dir, "stat").expect("stat"));
+            let mut fields = line.split_whitespace().skip(13);
+            let user = fields.next().unwrap().parse::<u64>().unwrap();
+            let sys = fields.next().unwrap().parse::<u64>().unwrap();
+            (user, sys)
+        };
+        let leader_task = fs.lookup(&task_dir, &all[0]).expect("leader task");
+        assert_eq!(stat_ticks(&leader_dir), (27, 9));
+        assert_eq!(stat_ticks(&leader_task), (8, 5));
+        assert_eq!(stat_ticks(&tid_dir), (16, 1));
+        assert_eq!(stat_ticks(&thread_dir), (16, 1));
+
         // `..` walks back up the new directories.
         let up = fs
             .directory_parent(&tid_dir)
@@ -12865,9 +12929,14 @@ mod thread_listing_tests {
             format!("{leader_pid}/task/{thread_pid}")
         );
 
-        // A zombie member leaves the listing and the count.
+        assert_eq!(stat_ticks(&self_link), (27, 9));
+        assert_eq!(stat_ticks(&thread_self), (16, 1));
+
+        // A zombie member leaves the listing and the count, but retains its
+        // CPU time through the transfer to the reaped-member counters.
         process::set_current_pid(Some(leader_pid));
         second.lock().state = ProcessState::Zombie;
+        assert_eq!(stat_ticks(&leader_dir), (27, 9));
         assert_eq!(
             names(&task_dir),
             [leader_pid.to_string(), thread_pid.to_string()]
@@ -12876,7 +12945,15 @@ mod thread_listing_tests {
         assert!(leader_status.contains("Threads:\t2\n"), "{leader_status}");
 
         // A member still being created is neither listed nor reachable.
-        second.lock().state = ProcessState::Provisioning;
+        {
+            let mut task = second.lock();
+            group.record_exited_member_ticks(18, 17);
+            task.cpu_time = 0;
+            task.sys_ticks = 0;
+            task.state = ProcessState::Provisioning;
+        }
+        assert_eq!(stat_ticks(&leader_dir), (27, 9));
+        assert_eq!(stat_ticks(&leader_task), (8, 5));
         assert_eq!(
             names(&task_dir),
             [leader_pid.to_string(), thread_pid.to_string()]
@@ -13529,6 +13606,19 @@ mod thread_listing_tests {
             read_all(&proc_fs.lookup(&attr_dir, "current").expect("attr/current")),
             "unconfined\n"
         );
+        // Direct inode reads use the global VFS. Bind the fixture to a real
+        // root so both links can render their saved directory handles.
+        let vfs = &*crate::manager::VFS;
+        if matches!(vfs.stat_trusted("/"), Err(FsError::NotFound)) {
+            vfs.mount_in_namespace(
+                &kernel_core::ROOT_MNT_NAMESPACE,
+                "/",
+                crate::RamFs::try_new().unwrap(),
+            )
+            .unwrap();
+        }
+        let (_, context) = vfs.exec_path_test_context("/").unwrap();
+        let _ = proc_arc.lock().fs.replace(context.fs);
         let cwd_inode = proc_fs.lookup(&pid_dir, "cwd").expect("cwd");
         assert!(cwd_inode.stat().expect("stat cwd").mode.is_symlink());
         assert_eq!(read_all(&cwd_inode), "/");
@@ -14132,6 +14222,21 @@ mod thread_listing_tests {
         assert_eq!(fields[14], "10", "field 15 stime (100ms / 10)");
         assert_eq!(fields[18], "5", "field 19 nice");
         assert_eq!(fields[38], "2", "field 39 processor (last_cpu)");
+
+        // With no sibling PCB left, process time still includes reaped
+        // workers. The leader's own task line remains unchanged.
+        proc_arc
+            .lock()
+            .thread_group
+            .record_exited_member_ticks(31, 22);
+        let after = read_all(&stat_inode);
+        let mut times = after.split_whitespace().skip(13);
+        assert_eq!((times.next(), times.next()), (Some("18"), Some("12")));
+        let tasks = proc_fs.lookup(&dir, "task").unwrap();
+        let own = proc_fs.lookup(&tasks, &format!("{pid}")).unwrap();
+        let own_stat = read_all(&proc_fs.lookup(&own, "stat").unwrap());
+        let mut times = own_stat.split_whitespace().skip(13);
+        assert_eq!((times.next(), times.next()), (Some("15"), Some("10")));
 
         // 2) sleep_until_ns armed only -> still S (sleeping)
         {

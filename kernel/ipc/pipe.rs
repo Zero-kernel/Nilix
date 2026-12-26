@@ -4542,29 +4542,30 @@ mod tests {
     fn pipe_resize_f_setpipe_sz_linearizes_wrapped_ring_and_enforces_ebusy() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         publish_heap_admission();
-        let (read_end, write_end) = create_pipe(PipeFlags::default()).expect("create pipe");
-        let init_cap = read_end.pipe_size().expect("F_GETPIPE_SZ");
-        assert_eq!(init_cap, runtime_default_pipe_capacity());
+        let (read_end, write_end) =
+            create_pipe_with_capacity(16 * 1024, PipeFlags::default()).expect("create pipe");
+        assert_eq!(read_end.pipe_size(), Ok(16 * 1024));
 
-        // Advance read/write heads past the middle, then wrap data around the ring end.
+        // Keep one page unread so the next write cannot reset the head to zero.
         let fill = [0xAAu8; 4096];
         assert_eq!(write_end.write(&fill).expect("w1"), 4096);
         assert_eq!(write_end.write(&fill).expect("w2"), 4096);
         let mut scratch = [0u8; 4096];
         assert_eq!(read_end.read(&mut scratch).expect("r1"), 4096);
-        assert_eq!(read_end.read(&mut scratch).expect("r2"), 4096);
 
-        // Now head is at 8192; write a distinctive 5000-byte pattern that wraps
-        // when capacity is 16384 or shrinks below initial capacity.
+        // Start writing at offset 8192. The last 808 bytes will wrap.
         let mut pattern = [0u8; 5000];
         for (i, b) in pattern.iter_mut().enumerate() {
             *b = ((i * 31 + 7) & 0xff) as u8;
         }
         assert_eq!(write_end.write(&pattern).expect("w_pat1"), 5000);
-        // Write another 4000 bytes so total unread = 9000 bytes and wraps around 16 KiB.
         assert_eq!(write_end.write(&pattern[..4000]).expect("w_pat2"), 4000);
+        {
+            let ring = read_end.pipe.inner.lock();
+            assert_eq!(ring.read_pos + ring.len, ring.capacity + 808);
+        }
 
-        // Shrinking below 9000 unread bytes (e.g. 4096 -> rounds to 4096) MUST fail with EBUSY.
+        // Shrinking below the 13096 unread bytes must fail without consuming data.
         assert_eq!(write_end.set_pipe_size(4096), Err(SyscallError::EBUSY));
         // Growing to 32768 (or non-power-of-two 20000 -> rounds up to 32768) linearizes wrapped bytes.
         let new_cap = write_end.set_pipe_size(20_000).expect("grow pipe");
@@ -4572,6 +4573,9 @@ mod tests {
         assert_eq!(read_end.pipe_size(), Ok(32_768));
 
         // Verify exact byte order preserved across resize.
+        scratch.fill(0);
+        assert_eq!(read_end.read(&mut scratch).expect("r2"), 4096);
+        assert_eq!(scratch, fill);
         let mut out1 = [0u8; 5000];
         let mut out2 = [0u8; 4000];
         assert_eq!(read_end.read(&mut out1).expect("r_pat1"), 5000);
