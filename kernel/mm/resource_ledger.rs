@@ -40,7 +40,7 @@
 //! [`LedgerError::RootReserveProtected`]). Every guard declares an explicit
 //! [`TransferPolicy`] (`CreationOwnerOnly` vs `Transferable`).
 
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::admitted::{AdmittedMap, RetiredAdmittedMapCapacity};
@@ -599,38 +599,53 @@ impl ResourceLedger {
         amount: u64,
         policy: QuotaPolicy,
     ) -> Result<MultiOwnerLedgerGuard<'a, MAX_OWNERS>, LedgerError> {
-        let mut dedup = [OwnerKey::KernelInternal; MAX_OWNERS];
-        let mut len = 0usize;
-        for &owner in owners {
-            if owner.is_kernel_internal() {
-                continue;
-            }
-            if policy.root_bypasses_per_owner
-                && in_initial_user_ns
-                && matches!(
-                    owner,
-                    OwnerKey::EffectiveHostUid(0)
-                        | OwnerKey::RealHostUid(0)
-                        | OwnerKey::FsHostUid(0)
-                )
-            {
-                continue;
-            }
-            if !dedup[..len].contains(&owner) {
-                if len >= MAX_OWNERS {
-                    return Err(LedgerError::Overflow);
-                }
-                dedup[len] = owner;
-                len += 1;
-            }
-        }
+        self.try_reserve_multi_with(owners, in_initial_user_ns, amount, || policy)
+    }
 
-        let eligible_for_root_reserve = in_initial_user_ns && len == 0;
+    /// Variant of [`Self::try_reserve_multi`] that evaluates `policy_fn` while
+    /// holding this ledger's leaf lock, so live sysctl limit reductions
+    /// (synchronized via [`Self::with_lock`]) are strictly linearized with
+    /// concurrent check-and-increment transactions.
+    pub fn try_reserve_multi_with<'a, const MAX_OWNERS: usize>(
+        &'a self,
+        owners: &[OwnerKey],
+        in_initial_user_ns: bool,
+        amount: u64,
+        policy_fn: impl FnOnce() -> QuotaPolicy,
+    ) -> Result<MultiOwnerLedgerGuard<'a, MAX_OWNERS>, LedgerError> {
         let mut retired: Option<RetiredAdmittedMapCapacity<OwnerKey, u64>> = None;
         let generation = self.generation.load(Ordering::Acquire);
+        let mut dedup = [OwnerKey::KernelInternal; MAX_OWNERS];
+        let mut len = 0usize;
 
         {
             let mut inner = self.inner.lock();
+            let policy = policy_fn();
+            for &owner in owners {
+                if owner.is_kernel_internal() {
+                    continue;
+                }
+                if policy.root_bypasses_per_owner
+                    && in_initial_user_ns
+                    && matches!(
+                        owner,
+                        OwnerKey::EffectiveHostUid(0)
+                            | OwnerKey::RealHostUid(0)
+                            | OwnerKey::FsHostUid(0)
+                    )
+                {
+                    continue;
+                }
+                if !dedup[..len].contains(&owner) {
+                    if len >= MAX_OWNERS {
+                        return Err(LedgerError::Overflow);
+                    }
+                    dedup[len] = owner;
+                    len += 1;
+                }
+            }
+
+            let eligible_for_root_reserve = in_initial_user_ns && len == 0;
             let next_global = inner
                 .global
                 .checked_add(amount)
@@ -681,7 +696,10 @@ impl ResourceLedger {
                     if let Some(slot) = inner.owners.get_mut(&owner) {
                         *slot += amount;
                     } else {
-                        let _ = inner.owners.insert_unique_reserved(owner, amount);
+                        inner
+                            .owners
+                            .insert_unique_reserved(owner, amount)
+                            .expect("multi-owner row pre-reserved");
                     }
                 }
             }
@@ -982,33 +1000,40 @@ impl<'a> LedgerGuard<'a> {
             }
 
             // Commit phase (infallible).
+            // Credit the destination owner BEFORE debiting the previous owner:
+            // if the previous owner held the sole row in `inner.owners`,
+            // `dec_owner` calls `AdmittedMap::remove`, which reclaims the
+            // entire backing when the map reaches length 0 — destroying the
+            // capacity reserved above for the destination row.
             if same_tracked_owner {
                 if new_amount > self.amount {
                     let inc = new_amount - self.amount;
                     if let Some(slot) = inner.owners.get_mut(&new_principal.owner) {
                         *slot += inc;
                     } else {
-                        let _ = inner
+                        inner
                             .owners
-                            .insert_unique_reserved(new_principal.owner, new_amount);
+                            .insert_unique_reserved(new_principal.owner, new_amount)
+                            .expect("same-owner row pre-reserved");
                     }
                 } else if self.amount > new_amount {
                     inner.dec_owner(self.principal.owner, self.amount - new_amount);
                 }
             } else {
-                if self.charged_owner && self.amount > 0 {
-                    inner.dec_owner(self.principal.owner, self.amount);
-                }
                 if let Some(target) = new_owner_target {
                     if target > 0 {
                         if let Some(slot) = inner.owners.get_mut(&new_principal.owner) {
                             *slot = target;
                         } else {
-                            let _ = inner
+                            inner
                                 .owners
-                                .insert_unique_reserved(new_principal.owner, target);
+                                .insert_unique_reserved(new_principal.owner, target)
+                                .expect("destination owner row pre-reserved");
                         }
                     }
+                }
+                if self.charged_owner && self.amount > 0 {
+                    inner.dec_owner(self.principal.owner, self.amount);
                 }
             }
 
@@ -1089,33 +1114,54 @@ impl<const MAX_OWNERS: usize> Drop for MultiOwnerLedgerGuard<'_, MAX_OWNERS> {
 }
 
 // ============================================================================
-// IRQ-Safe, Zero-Allocation Fixed-Slot Atomic Ledger (e.g. RLIMIT_SIGPENDING)
+// IRQ-Safe, Zero-Allocation Fixed-Slot Atomic Ledger (e.g. RLIMIT_SIGPENDING,
+// AF_VSOCK) with Lock-Free Release and Immediate Slot Reclamation
 // ============================================================================
 
+/// Packed 64-bit slot state: `(uid << 32) | count`.
+///
+/// - When `count == 0`, the slot is free (`uid == UNMAPPED_HOST_UID`).
+/// - When `count > 0`, `uid` is pinned to the slot until the final release
+///   atomically transitions `(uid, 1) -> (UNMAPPED_HOST_UID, 0)`.
+/// - Only holders of `alloc_lock` (IRQ-masked) perform `0 -> 1` transitions,
+///   so two slots can never simultaneously be live for the same UID.
+const STATIC_SLOT_FREE_STATE: u64 = (UNMAPPED_HOST_UID as u64) << 32;
+
+#[inline]
+const fn pack_static_slot(uid: u32, count: u32) -> u64 {
+    ((uid as u64) << 32) | (count as u64)
+}
+
+#[inline]
+const fn unpack_static_slot(state: u64) -> (u32, u32) {
+    ((state >> 32) as u32, state as u32)
+}
+
 struct StaticAtomicSlot {
-    uid: AtomicU32,
-    count: AtomicU32,
+    state: AtomicU64,
 }
 
 impl StaticAtomicSlot {
     const fn empty() -> Self {
         Self {
-            uid: AtomicU32::new(UNMAPPED_HOST_UID),
-            count: AtomicU32::new(0),
+            state: AtomicU64::new(STATIC_SLOT_FREE_STATE),
         }
     }
 }
 
-/// Zero-allocation, IRQ-safe fixed-slot per-UID atomic ledger.
+/// Zero-allocation, IRQ-safe fixed-slot per-UID atomic ledger with automatic
+/// slot reclamation once a UID's live count returns to zero.
 ///
 /// Designed for paths that may execute under PCB locks or inside interrupt
-/// handlers (such as `RLIMIT_SIGPENDING`), where heap allocation is forbidden.
-/// The fast path is completely lock-free; slow-path slot registration disables
-/// interrupts on bare-metal before taking a tiny leaf spinlock.
+/// handlers (such as `RLIMIT_SIGPENDING` and `AF_VSOCK`), where heap
+/// allocation is forbidden. Both increments on an already-live UID and all
+/// releases (including final `1 -> 0` reclamation) are completely lock-free
+/// and IRQ-safe; `0 -> 1` slot acquisition masks interrupts on bare-metal
+/// before taking a short leaf spinlock.
 pub struct StaticAtomicLedger<const SLOTS: usize> {
     class: ResourceClass,
     alloc_lock: Mutex<()>,
-    slot_count: AtomicUsize,
+    high_water: AtomicUsize,
     slots: [StaticAtomicSlot; SLOTS],
 }
 
@@ -1124,7 +1170,7 @@ impl<const SLOTS: usize> StaticAtomicLedger<SLOTS> {
         Self {
             class,
             alloc_lock: Mutex::new(()),
-            slot_count: AtomicUsize::new(0),
+            high_water: AtomicUsize::new(0),
             slots: [const { StaticAtomicSlot::empty() }; SLOTS],
         }
     }
@@ -1159,30 +1205,6 @@ impl<const SLOTS: usize> StaticAtomicLedger<SLOTS> {
         }
     }
 
-    fn find_or_register_slot(&self, host_uid: u32) -> Option<u16> {
-        let uid = Self::normalize_uid(host_uid);
-        let len = self.slot_count.load(Ordering::Acquire).min(SLOTS);
-        for (idx, slot) in self.slots.iter().enumerate().take(len) {
-            if slot.uid.load(Ordering::Acquire) == uid {
-                return Some(idx as u16);
-            }
-        }
-        self.with_alloc_lock(|| {
-            let cur_len = self.slot_count.load(Ordering::Acquire).min(SLOTS);
-            for (idx, slot) in self.slots.iter().enumerate().take(cur_len) {
-                if slot.uid.load(Ordering::Acquire) == uid {
-                    return Some(idx as u16);
-                }
-            }
-            if cur_len >= SLOTS || cur_len >= usize::from(STATIC_SLOT_UNCHARGED) {
-                return None;
-            }
-            self.slots[cur_len].uid.store(uid, Ordering::Release);
-            self.slot_count.store(cur_len + 1, Ordering::Release);
-            Some(cur_len as u16)
-        })
-    }
-
     /// Charge one unit against `host_uid`'s `rlim_cur` ceiling, returning a
     /// compact `u16` slot index (`STATIC_SLOT_UNCHARGED` when `override_limit`
     /// is `true` and the slot table or counter is saturated).
@@ -1192,29 +1214,129 @@ impl<const SLOTS: usize> StaticAtomicLedger<SLOTS> {
         rlim_cur: u64,
         override_limit: bool,
     ) -> Result<u16, LedgerError> {
-        let Some(slot_idx) = self.find_or_register_slot(host_uid) else {
-            return if override_limit {
-                Ok(STATIC_SLOT_UNCHARGED)
-            } else {
-                Err(LedgerError::SlotTableExhausted)
-            };
-        };
-        let counter = &self.slots[slot_idx as usize].count;
-        let res = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            if !override_limit && u64::from(cur) >= rlim_cur {
-                None
-            } else {
-                cur.checked_add(1)
+        let uid = Self::normalize_uid(host_uid);
+
+        // Lock-free fast path: increment an already-live slot for `uid`.
+        let hw = self.high_water.load(Ordering::Acquire).min(SLOTS);
+        for (idx, slot) in self.slots.iter().enumerate().take(hw) {
+            let mut cur = slot.state.load(Ordering::Acquire);
+            loop {
+                let (slot_uid, count) = unpack_static_slot(cur);
+                if slot_uid != uid || count == 0 {
+                    break;
+                }
+                if !override_limit && u64::from(count) >= rlim_cur {
+                    return Err(LedgerError::OwnerQuotaExceeded);
+                }
+                let Some(next_count) = count.checked_add(1) else {
+                    return if override_limit {
+                        Ok(STATIC_SLOT_UNCHARGED)
+                    } else {
+                        Err(LedgerError::OwnerQuotaExceeded)
+                    };
+                };
+                match slot.state.compare_exchange_weak(
+                    cur,
+                    pack_static_slot(uid, next_count),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Ok(idx as u16),
+                    Err(observed) => cur = observed,
+                }
             }
-        });
-        match res {
-            Ok(_) => Ok(slot_idx),
-            Err(_) if override_limit => Ok(STATIC_SLOT_UNCHARGED),
-            Err(_) => Err(LedgerError::OwnerQuotaExceeded),
         }
+
+        // Slow path: serialize `0 -> 1` slot claims so `uid` never occupies two slots.
+        self.with_alloc_lock(|| loop {
+            let cur_hw = self.high_water.load(Ordering::Acquire).min(SLOTS);
+            let mut free_idx: Option<(usize, u64)> = None;
+
+            for (idx, slot) in self.slots.iter().enumerate().take(cur_hw) {
+                let mut cur = slot.state.load(Ordering::Acquire);
+                loop {
+                    let (slot_uid, count) = unpack_static_slot(cur);
+                    if count == 0 {
+                        if free_idx.is_none() {
+                            free_idx = Some((idx, cur));
+                        }
+                        break;
+                    }
+                    if slot_uid != uid {
+                        break;
+                    }
+                    if !override_limit && u64::from(count) >= rlim_cur {
+                        return Err(LedgerError::OwnerQuotaExceeded);
+                    }
+                    let Some(next_count) = count.checked_add(1) else {
+                        return if override_limit {
+                            Ok(STATIC_SLOT_UNCHARGED)
+                        } else {
+                            Err(LedgerError::OwnerQuotaExceeded)
+                        };
+                    };
+                    match slot.state.compare_exchange_weak(
+                        cur,
+                        pack_static_slot(uid, next_count),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Ok(idx as u16),
+                        Err(observed) => cur = observed,
+                    }
+                }
+            }
+
+            if !override_limit && rlim_cur == 0 {
+                return Err(LedgerError::OwnerQuotaExceeded);
+            }
+
+            let target = if let Some((idx, expected)) = free_idx {
+                Some((idx, expected, false))
+            } else if cur_hw < SLOTS && cur_hw < usize::from(STATIC_SLOT_UNCHARGED) {
+                Some((cur_hw, STATIC_SLOT_FREE_STATE, true))
+            } else {
+                None
+            };
+
+            let Some((idx, expected, grow_hw)) = target else {
+                return if override_limit {
+                    Ok(STATIC_SLOT_UNCHARGED)
+                } else {
+                    Err(LedgerError::SlotTableExhausted)
+                };
+            };
+
+            if idx >= usize::from(STATIC_SLOT_UNCHARGED) {
+                return if override_limit {
+                    Ok(STATIC_SLOT_UNCHARGED)
+                } else {
+                    Err(LedgerError::SlotTableExhausted)
+                };
+            }
+
+            if self.slots[idx]
+                .state
+                .compare_exchange(
+                    expected,
+                    pack_static_slot(uid, 1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                if grow_hw {
+                    self.high_water.store(idx + 1, Ordering::Release);
+                }
+                return Ok(idx as u16);
+            }
+        })
     }
 
     /// Release one previously charged raw slot (lock-free, IRQ-safe).
+    ///
+    /// When the final live charge on a slot drops (`1 -> 0`), the slot's UID
+    /// identity is atomically cleared so another UID can immediately reuse it.
     #[inline]
     pub fn release_raw_slot(&self, slot: u16) {
         if slot == STATIC_SLOT_UNCHARGED {
@@ -1222,14 +1344,21 @@ impl<const SLOTS: usize> StaticAtomicLedger<SLOTS> {
         }
         let idx = slot as usize;
         if idx < SLOTS {
-            let prev = self.slots[idx]
-                .count
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(1))
-                })
-                .unwrap_or(0);
+            let res =
+                self.slots[idx]
+                    .state
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        let (uid, count) = unpack_static_slot(cur);
+                        if count > 1 {
+                            Some(pack_static_slot(uid, count - 1))
+                        } else if count == 1 {
+                            Some(STATIC_SLOT_FREE_STATE)
+                        } else {
+                            None
+                        }
+                    });
             debug_assert!(
-                prev > 0,
+                res.is_ok(),
                 "StaticAtomicLedger ({:?}) underflow on slot {}",
                 self.class,
                 idx
@@ -1251,10 +1380,11 @@ impl<const SLOTS: usize> StaticAtomicLedger<SLOTS> {
     /// Read the active count for `host_uid`.
     pub fn uid_count(&self, host_uid: u32) -> u32 {
         let uid = Self::normalize_uid(host_uid);
-        let len = self.slot_count.load(Ordering::Acquire).min(SLOTS);
+        let len = self.high_water.load(Ordering::Acquire).min(SLOTS);
         for slot in self.slots.iter().take(len) {
-            if slot.uid.load(Ordering::Acquire) == uid {
-                return slot.count.load(Ordering::Acquire);
+            let (slot_uid, count) = unpack_static_slot(slot.state.load(Ordering::Acquire));
+            if slot_uid == uid && count > 0 {
+                return count;
             }
         }
         0
@@ -1616,5 +1746,96 @@ mod tests {
         assert_eq!(ledger.uid_count(7001), 3);
         drop((g1, g2, g3));
         assert_eq!(ledger.uid_count(7001), 0);
+    }
+
+    #[test]
+    fn s7_ledger_transfer_sole_owner_preserves_destination_charge() {
+        let _serial = crate::heap_admission::TEST_LEDGER_LOCK.lock();
+        crate::publish_heap_budgets();
+        let ledger = ResourceLedger::new(ResourceClass::VfsXattrBytes, HeapClass::Vfs);
+        let policy = QuotaPolicy::global_and_per_owner_all(1024, 512)
+            .with_transfer_policy(TransferPolicy::Transferable);
+
+        let uid_a = ResourcePrincipal::fs_host_uid(8101, true);
+        let uid_b = ResourcePrincipal::fs_host_uid(8102, true);
+
+        // UID A holds the ONLY row in `owners` (len == 1).
+        let mut guard = ledger.try_reserve(uid_a, 128, policy).expect("reserve A");
+        assert_eq!(ledger.tracked_owner_count(), 1);
+        assert_eq!(ledger.owner_used(uid_a.owner), 128);
+
+        // Transferring the sole entry to previously unseen UID B MUST credit B
+        // before debiting A so `AdmittedMap::remove` never reclaims the backing
+        // before B's row is inserted.
+        guard
+            .try_update(uid_b, 96, policy)
+            .expect("transfer sole entry from A to B");
+        assert_eq!(ledger.owner_used(uid_a.owner), 0);
+        assert_eq!(ledger.owner_used(uid_b.owner), 96);
+        assert_eq!(ledger.global_used(), 96);
+        assert_eq!(ledger.tracked_owner_count(), 1);
+
+        // Dropping the transferred guard must cleanly release B's 96 bytes without panicking.
+        drop(guard);
+        assert_eq!(ledger.owner_used(uid_b.owner), 0);
+        assert_eq!(ledger.global_used(), 0);
+        assert_eq!(ledger.tracked_owner_count(), 0);
+    }
+
+    #[test]
+    fn s7_static_atomic_ledger_reclaims_slots_after_last_release() {
+        let ledger = StaticAtomicLedger::<4>::new(ResourceClass::VsockSocket);
+
+        // Fill all 4 slots with distinct live UIDs -> 5th live UID fails with SlotTableExhausted.
+        let g1 = ledger.try_reserve_unit(9001, 16, false).expect("uid 9001");
+        let g2 = ledger.try_reserve_unit(9002, 16, false).expect("uid 9002");
+        let g3 = ledger.try_reserve_unit(9003, 16, false).expect("uid 9003");
+        let g4 = ledger.try_reserve_unit(9004, 16, false).expect("uid 9004");
+        assert_eq!(
+            ledger.try_reserve_unit(9005, 16, false).err(),
+            Some(LedgerError::SlotTableExhausted)
+        );
+
+        // Releasing one UID immediately frees its slot for a brand-new UID.
+        drop(g2);
+        assert_eq!(ledger.uid_count(9002), 0);
+        let g5 = ledger
+            .try_reserve_unit(9005, 16, false)
+            .expect("reclaimed slot must accept uid 9005");
+        assert_eq!(ledger.uid_count(9005), 1);
+        drop((g1, g3, g4, g5));
+
+        // Cycling far more sequential UIDs than `SLOTS` must never exhaust the table.
+        for uid in 10_000u32..10_128u32 {
+            let g = ledger
+                .try_reserve_unit(uid, 16, false)
+                .expect("sequential UID must reuse reclaimed slot");
+            assert_eq!(ledger.uid_count(uid), 1);
+            drop(g);
+            assert_eq!(ledger.uid_count(uid), 0);
+        }
+
+        // Concurrent reserve/release stress across overlapping UIDs on a 4-slot table.
+        let conc = StaticAtomicLedger::<4>::new(ResourceClass::VsockSocket);
+        let barrier = Barrier::new(8);
+        let conc_ref = &conc;
+        let barrier_ref = &barrier;
+        thread::scope(|s| {
+            for tid in 0u32..8u32 {
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    let uid = 20_000 + (tid % 4);
+                    for _ in 0..64 {
+                        let g = conc_ref
+                            .try_reserve_unit(uid, 64, false)
+                            .expect("conc slot");
+                        drop(g);
+                    }
+                });
+            }
+        });
+        for uid in 20_000u32..20_004u32 {
+            assert_eq!(conc.uid_count(uid), 0);
+        }
     }
 }

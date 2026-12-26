@@ -1910,8 +1910,10 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Register order-0 physical frame allocator for DRM dumb/PRIME buffers before
     // initializing `/dev/dri/card0` & `/dev/dri/renderD128` so Mesa/compositor
     // multi-megabyte surfaces bypass the bounded kernel heap.
-    // S7 (#685): also charge per-host-UID DRM backing bytes through the shared
-    // resource ledger with initial-user_ns root reserve (1/4 share per UID).
+    // S7 (#685): enforce the per-host-UID 1/4 ceiling through the shared
+    // resource ledger, while leaving the global ceiling and 1/4 DRM master
+    // reserve to `DrmBackingQuota` (so a non-root compositor holding DRM master
+    // retains its reserved last quarter even when other UIDs occupy 3/4).
     static DRM_BACKING_LEDGER: mm::ResourceLedger =
         mm::ResourceLedger::new(mm::ResourceClass::DrmBackingBytes, mm::HeapClass::Vfs);
     drivers::drm_virtio_gpu::register_page_allocator(
@@ -1919,15 +1921,23 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             try_charge: |bytes| {
                 // Keep both the cgroup hard charge and S7 per-UID ledger guard
                 // armed for the entire backing lifetime (including PRIME).
-                let id = kernel_core::process::current_cgroup_id()?;
+                let id = kernel_core::process::current_cgroup_id()
+                    .ok_or(drivers::drm_virtio_gpu::DrmChargeError::QuotaExceeded)?;
                 let limit = drivers::drm_virtio_gpu::runtime_max_live_dumb_bytes();
-                let policy = mm::QuotaPolicy::global_with_root_reserve(limit, limit / 4, limit / 4);
+                let policy = mm::QuotaPolicy::per_owner_only(limit / 4, true);
                 let principal = kernel_core::resource_owner::current_effective_host_principal();
                 let ledger_guard = DRM_BACKING_LEDGER
                     .try_reserve(principal, bytes, policy)
-                    .ok()?;
-                let receipt = kernel_core::cgroup::FaultMemoryCharge::try_new(id, bytes).ok()?;
+                    .map_err(|err| match err {
+                        mm::LedgerError::OutOfMemory => {
+                            drivers::drm_virtio_gpu::DrmChargeError::OutOfMemory
+                        }
+                        _ => drivers::drm_virtio_gpu::DrmChargeError::QuotaExceeded,
+                    })?;
+                let receipt = kernel_core::cgroup::FaultMemoryCharge::try_new(id, bytes)
+                    .map_err(|_| drivers::drm_virtio_gpu::DrmChargeError::QuotaExceeded)?;
                 drivers::drm_virtio_gpu::DrmMemoryCharge::try_new((receipt, ledger_guard))
+                    .ok_or(drivers::drm_virtio_gpu::DrmChargeError::OutOfMemory)
             },
             alloc_zeroed_page: || {
                 let frame = mm::buddy_allocator::alloc_physical_pages_no_oom(1)?;

@@ -238,13 +238,11 @@ impl NamespaceCountPermit {
             for (idx, &uid) in slice.iter().enumerate() {
                 owners[idx] = OwnerKey::EffectiveHostUid(uid);
             }
-            let per_user_limit = max_namespaces_per_user(kind);
-            let policy = QuotaPolicy::per_owner_only(u64::from(per_user_limit), true);
-            match NS_LEDGERS[kind as usize].try_reserve_multi::<MAX_CHARGED_UIDS>(
+            match NS_LEDGERS[kind as usize].try_reserve_multi_with::<MAX_CHARGED_UIDS>(
                 &owners[..slice.len()],
                 charge_set.in_initial_user_ns,
                 1,
-                policy,
+                || QuotaPolicy::per_owner_only(u64::from(max_namespaces_per_user(kind)), true),
             ) {
                 Ok(guard) => Some(guard),
                 Err(err) => {

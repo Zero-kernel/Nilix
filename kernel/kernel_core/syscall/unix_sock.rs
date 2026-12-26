@@ -583,7 +583,7 @@ fn parse_sendmsg_control(
     delegate_caps
         .try_reserve_exact(fd_count)
         .map_err(|_| SyscallError::ENOMEM)?;
-    let sender_host_uid = current_host_peer_cred()?.host_uid;
+    let sender_principal = crate::resource_owner::current_effective_host_principal();
     let mut leftover_fd: Option<InFlightFd> = None;
     let collect_err = {
         let proc = process.lock();
@@ -638,7 +638,8 @@ fn parse_sendmsg_control(
                     break;
                 }
             };
-            match InFlightFd::try_new_for_uid(detached, cap_entry, unix_id, sender_host_uid) {
+            match InFlightFd::try_new_for_principal(detached, cap_entry, unix_id, sender_principal)
+            {
                 Ok(inflight) => {
                     if let Err((_, returned)) = rights.try_push(inflight) {
                         leftover_fd = Some(returned);
@@ -797,6 +798,7 @@ pub(super) fn sys_unix_socket(type_: i32, protocol: i32) -> SyscallResult {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
     let creator_cred = current_host_peer_cred()?;
+    let creator_principal = crate::resource_owner::current_effective_host_principal();
     let cap_authority = { process.lock().capability_table_authority() };
 
     let (prepared, socket) = socket_publish_after_preflight(
@@ -813,11 +815,12 @@ pub(super) fn sys_unix_socket(type_: i32, protocol: i32) -> SyscallResult {
             };
             lsm::hook_net_socket(prepared.process_context(), &lsm_ctx)
                 .map_err(lsm_error_to_syscall)?;
-            unix_socket::create_unix_socket(
+            unix_socket::create_unix_socket_for_principal(
                 ty,
                 prepared.net_ns_id(),
                 *prepared.process_context(),
                 creator_cred,
+                creator_principal,
             )
         },
     )?;
@@ -860,6 +863,7 @@ pub(super) fn sys_socketpair(
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
     let cred = current_host_peer_cred()?;
+    let quota_principal = crate::resource_owner::current_effective_host_principal();
     let (cap_authority, credentials) = {
         let proc = process.lock();
         (proc.capability_table_authority(), proc.shared_credentials())
@@ -887,11 +891,12 @@ pub(super) fn sys_socketpair(
     };
     lsm::hook_net_socket(prepared0.process_context(), &lsm_ctx).map_err(lsm_error_to_syscall)?;
 
-    let (sock0, sock1) = unix_socket::create_unix_socketpair(
+    let (sock0, sock1) = unix_socket::create_unix_socketpair_for_principal(
         ty,
         prepared0.net_ns_id(),
         *prepared0.process_context(),
         cred,
+        quota_principal,
     )?;
 
     // Copy reserved FD numbers to user `sv` BEFORE publishing either descriptor
@@ -1220,7 +1225,14 @@ pub(super) fn sys_unix_connect(
     lsm::hook_net_connect(&proc_ctx, &lsm_ctx).map_err(lsm_error_to_syscall)?;
 
     let cred = current_host_peer_cred()?;
-    unix_socket::connect_unix(&sock, &target, cred, target.creator)?;
+    let client_principal = crate::resource_owner::current_effective_host_principal();
+    unix_socket::connect_unix_for_principal(
+        &sock,
+        &target,
+        cred,
+        client_principal,
+        target.creator,
+    )?;
     Ok(0)
 }
 

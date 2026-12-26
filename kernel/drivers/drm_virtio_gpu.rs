@@ -339,6 +339,26 @@ impl DrmMemoryCharge {
     }
 }
 
+/// Failure reason from [`DrmPageAllocatorHooks::try_charge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrmChargeError {
+    /// Per-UID or cgroup backing quota exceeded.
+    QuotaExceeded,
+    /// Kernel heap or ledger table allocation failed (`ENOMEM`).
+    OutOfMemory,
+}
+
+/// Failure reason from [`create_dumb_owned_global`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrmCreateError {
+    /// Invalid buffer geometry or handle/master state.
+    Invalid,
+    /// Global backing quota, master reserve, or per-UID / cgroup quota exceeded.
+    QuotaExceeded,
+    /// Backing memory or ledger table allocation failed (`ENOMEM`).
+    OutOfMemory,
+}
+
 /// Optional bare-metal order-0 4 KiB physical frame allocator for DRM dumb/PRIME buffers.
 ///
 /// Backing multi-megabyte DRM framebuffers and Mesa `kms_swrast` textures directly with
@@ -346,7 +366,7 @@ impl DrmMemoryCharge {
 /// compositors (Weston/GNOME Shell/KWin) allocate dozens of 4 MiB buffers simultaneously.
 #[derive(Clone, Copy)]
 pub struct DrmPageAllocatorHooks {
-    pub try_charge: fn(u64) -> Option<DrmMemoryCharge>,
+    pub try_charge: fn(u64) -> Result<DrmMemoryCharge, DrmChargeError>,
     pub alloc_zeroed_page: fn() -> Option<u64>,
     pub free_page: fn(u64),
     pub phys_to_virt: fn(u64) -> *mut u8,
@@ -389,14 +409,18 @@ impl Drop for DrmPixelBuffer {
 }
 
 impl DrmPixelBuffer {
-    fn try_new_zeroed(len: usize) -> Result<Self, ()> {
+    fn try_new_zeroed(len: usize) -> Result<Self, DrmChargeError> {
         let allocator_hooks = *DRM_PAGE_ALLOCATOR.lock();
         if let Some(hooks) = allocator_hooks {
             let page_count = len.div_ceil(4096);
-            let charge =
-                (hooks.try_charge)((page_count as u64).checked_mul(4096).ok_or(())?).ok_or(())?;
+            let charge_bytes = (page_count as u64)
+                .checked_mul(4096)
+                .ok_or(DrmChargeError::OutOfMemory)?;
+            let charge = (hooks.try_charge)(charge_bytes)?;
             let mut frames = Vec::new();
-            frames.try_reserve_exact(page_count).map_err(|_| ())?;
+            frames
+                .try_reserve_exact(page_count)
+                .map_err(|_| DrmChargeError::OutOfMemory)?;
             for _ in 0..page_count {
                 match (hooks.alloc_zeroed_page)() {
                     Some(phys) => frames.push(phys),
@@ -404,7 +428,7 @@ impl DrmPixelBuffer {
                         for &p in frames.iter() {
                             (hooks.free_page)(p);
                         }
-                        return Err(());
+                        return Err(DrmChargeError::OutOfMemory);
                     }
                 }
             }
@@ -417,7 +441,9 @@ impl DrmPixelBuffer {
             });
         }
         let mut pixels = Vec::new();
-        pixels.try_reserve_exact(len).map_err(|_| ())?;
+        pixels
+            .try_reserve_exact(len)
+            .map_err(|_| DrmChargeError::OutOfMemory)?;
         pixels.resize(len, 0);
         Ok(Self::Heap(pixels))
     }
@@ -884,7 +910,7 @@ impl DrmKmsDevice {
     ) -> Result<DrmDumbBuffer, ()> {
         let (pitch, size) = Self::validate_dumb_geometry(width, height, bpp)?;
         let quota = self.reserve_dumb(owner_id, size)?;
-        let pixels = DrmPixelBuffer::try_new_zeroed(size as usize)?;
+        let pixels = DrmPixelBuffer::try_new_zeroed(size as usize).map_err(|_| ())?;
         self.insert_preallocated_dumb(owner_id, width, height, bpp, pitch, size, pixels, quota)
     }
 
@@ -2308,13 +2334,19 @@ pub fn create_dumb_owned_global(
     width: u32,
     height: u32,
     bpp: u32,
-) -> Result<DrmDumbBuffer, ()> {
-    let (pitch, size) = DrmKmsDevice::validate_dumb_geometry(width, height, bpp)?;
-    let quota = with_drm_device(|drm| drm.reserve_dumb(owner_id, size))?;
-    let pixels = DrmPixelBuffer::try_new_zeroed(size as usize)?;
+) -> Result<DrmDumbBuffer, DrmCreateError> {
+    let (pitch, size) = DrmKmsDevice::validate_dumb_geometry(width, height, bpp)
+        .map_err(|_| DrmCreateError::Invalid)?;
+    let quota = with_drm_device(|drm| drm.reserve_dumb(owner_id, size))
+        .map_err(|_| DrmCreateError::QuotaExceeded)?;
+    let pixels = DrmPixelBuffer::try_new_zeroed(size as usize).map_err(|err| match err {
+        DrmChargeError::QuotaExceeded => DrmCreateError::QuotaExceeded,
+        DrmChargeError::OutOfMemory => DrmCreateError::OutOfMemory,
+    })?;
     with_drm_device(|drm| {
         drm.insert_preallocated_dumb(owner_id, width, height, bpp, pitch, size, pixels, quota)
     })
+    .map_err(|_| DrmCreateError::Invalid)
 }
 
 /// Drop each deferred backing outside `GLOBAL_DRM_DEVICE` via `Arc::into_inner`,
@@ -2977,7 +3009,7 @@ mod tests {
         let _restore = Restore(*DRM_PAGE_ALLOCATOR.lock(), runtime_max_live_dumb_bytes());
         let before = live_dumb_backing_usage();
         let mut hooks = DrmPageAllocatorHooks {
-            try_charge: |_| None,
+            try_charge: |_| Err(DrmChargeError::QuotaExceeded),
             alloc_zeroed_page: || {
                 assert!(CHARGED.load(Ordering::SeqCst) > 0);
                 PAGES
@@ -2996,7 +3028,7 @@ mod tests {
         assert_eq!(live_dumb_backing_usage(), before);
         hooks.try_charge = |bytes| {
             CHARGED.fetch_add(bytes, Ordering::SeqCst);
-            DrmMemoryCharge::try_new(Receipt(bytes))
+            DrmMemoryCharge::try_new(Receipt(bytes)).ok_or(DrmChargeError::OutOfMemory)
         };
         register_page_allocator(hooks);
         // Two pages required, the second fails. Release the first before refund.
@@ -3086,7 +3118,7 @@ mod tests {
 
         *GLOBAL_DRM_DEVICE.lock() = Some(DrmKmsDevice::new(32, 32));
         register_page_allocator(DrmPageAllocatorHooks {
-            try_charge: |_| DrmMemoryCharge::try_new(()),
+            try_charge: |_| DrmMemoryCharge::try_new(()).ok_or(DrmChargeError::OutOfMemory),
             alloc_zeroed_page: || Some(NEXT_PAGE_ADDR.fetch_add(4096, Ordering::SeqCst)),
             free_page: |_| {
                 assert!(
@@ -3116,6 +3148,40 @@ mod tests {
             .expect("destroy b1")
             .is_some());
         assert_eq!(FREES_SEEN.load(Ordering::SeqCst), 1);
+
+        // Verify distinct error propagation: ledger/heap OOM vs quota refusal.
+        register_page_allocator(DrmPageAllocatorHooks {
+            try_charge: |_| Err(DrmChargeError::OutOfMemory),
+            alloc_zeroed_page: || Some(NEXT_PAGE_ADDR.fetch_add(4096, Ordering::SeqCst)),
+            free_page: |_| {},
+            phys_to_virt: |_| TEST_PAGE.lock().as_mut_ptr(),
+        });
+        assert_eq!(
+            create_dumb_owned_global(owner, 16, 16, 32).err(),
+            Some(DrmCreateError::OutOfMemory)
+        );
+        register_page_allocator(DrmPageAllocatorHooks {
+            try_charge: |_| Err(DrmChargeError::QuotaExceeded),
+            alloc_zeroed_page: || Some(NEXT_PAGE_ADDR.fetch_add(4096, Ordering::SeqCst)),
+            free_page: |_| {},
+            phys_to_virt: |_| TEST_PAGE.lock().as_mut_ptr(),
+        });
+        assert_eq!(
+            create_dumb_owned_global(owner, 16, 16, 32).err(),
+            Some(DrmCreateError::QuotaExceeded)
+        );
+        register_page_allocator(DrmPageAllocatorHooks {
+            try_charge: |_| DrmMemoryCharge::try_new(()).ok_or(DrmChargeError::OutOfMemory),
+            alloc_zeroed_page: || Some(NEXT_PAGE_ADDR.fetch_add(4096, Ordering::SeqCst)),
+            free_page: |_| {
+                assert!(
+                    GLOBAL_DRM_DEVICE.try_lock().is_some(),
+                    "GLOBAL_DRM_DEVICE must be unlocked when freeing backing pages"
+                );
+                FREES_SEEN.fetch_add(1, Ordering::SeqCst);
+            },
+            phys_to_virt: |_| TEST_PAGE.lock().as_mut_ptr(),
+        });
 
         // 2) set_crtc / page_flip / dirty_fb / dpms present outside GLOBAL_DRM_DEVICE,
         //    and rm_fb_owned_global frees final backing outside GLOBAL_DRM_DEVICE.

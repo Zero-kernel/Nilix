@@ -1351,7 +1351,15 @@ fn dispatch_drm_ioctl_inner(
             let bpp = get_u32(&raw, 8);
             let buf =
                 drivers::drm_virtio_gpu::create_dumb_owned_global(owner_id, width, height, bpp)
-                    .map_err(|_| SyscallError::EINVAL)?;
+                    .map_err(|err| match err {
+                        drivers::drm_virtio_gpu::DrmCreateError::Invalid => SyscallError::EINVAL,
+                        drivers::drm_virtio_gpu::DrmCreateError::QuotaExceeded => {
+                            SyscallError::ENOSPC
+                        }
+                        drivers::drm_virtio_gpu::DrmCreateError::OutOfMemory => {
+                            SyscallError::ENOMEM
+                        }
+                    })?;
             put_u32(&mut raw, 16, buf.handle);
             put_u32(&mut raw, 20, buf.pitch);
             put_u64(&mut raw, 24, buf.size);
