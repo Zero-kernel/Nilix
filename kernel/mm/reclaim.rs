@@ -1811,7 +1811,7 @@ mod lru_phys_backing {
         let Some(buckets) = buckets else {
             return;
         };
-        if buckets.len as usize == LRU_CHUNK_LEN {
+        if buckets.len() == LRU_CHUNK_LEN {
             let (_, shared_buckets) = shared_reserve_targets();
             if let Err(extra) = try_push_reserve_initial_buckets(buckets, shared_buckets) {
                 drop(extra);
@@ -1827,7 +1827,7 @@ mod lru_phys_backing {
         let Some(buckets) = buckets else {
             return;
         };
-        if buckets.len as usize != LRU_CHUNK_LEN {
+        if buckets.len() != LRU_CHUNK_LEN {
             drop(buckets);
             return;
         }
@@ -2046,19 +2046,47 @@ mod lru_phys_backing {
     }
 
     /// Non-blocking, no-OOM direct-mapped physical backing for a power-of-two
-    /// LRU hash bucket table (up to `MAX_LRU_BUCKETS` = 4 MiB).
+    /// LRU hash bucket table (up to `MAX_LRU_BUCKETS` = 4 MiB), packed into
+    /// 16 bytes (`Option<LruBucketsBox>` = 16 bytes via `NonNull` niche).
     pub(super) struct LruBucketsBox {
         ptr: NonNull<u32>,
-        len: u32,
-        pages: u16,
-        frame: PhysFrame,
+        /// `(frame_phys & !0xfff) | (len.trailing_zeros() as u64)`
+        frame_and_len_log2: u64,
     }
+
+    const _: () = assert!(core::mem::size_of::<Option<LruBucketsBox>>() <= 16);
 
     unsafe impl Send for LruBucketsBox {}
     unsafe impl Sync for LruBucketsBox {}
 
     impl LruBucketsBox {
+        #[inline]
+        fn len(&self) -> usize {
+            1usize << ((self.frame_and_len_log2 & 0x3f) as usize)
+        }
+
+        #[inline]
+        fn pages(&self) -> usize {
+            (self.len() * core::mem::size_of::<u32>())
+                .div_ceil(4096)
+                .next_power_of_two()
+        }
+
+        #[inline]
+        fn frame(&self) -> PhysFrame {
+            PhysFrame::containing_address(x86_64::PhysAddr::new(self.frame_and_len_log2 & !0xfff))
+        }
+
         fn from_preallocated(frame: PhysFrame, len: usize, pages: usize) -> Option<Self> {
+            if len == 0 || !len.is_power_of_two() || len > MAX_LRU_BUCKETS {
+                return None;
+            }
+            let expected_pages = (len * core::mem::size_of::<u32>())
+                .div_ceil(4096)
+                .next_power_of_two();
+            if pages != expected_pages {
+                return None;
+            }
             let virt =
                 crate::page_table::try_phys_to_virt(frame.start_address(), (pages * 4096) as u64)?;
             let ptr = NonNull::new(virt.as_mut_ptr::<u32>())?;
@@ -2069,11 +2097,11 @@ mod lru_phys_backing {
                     ptr.as_ptr().add(i).write(LRU_NONE);
                 }
             }
+            let phys = frame.start_address().as_u64();
+            debug_assert_eq!(phys & 0xfff, 0);
             Some(Self {
                 ptr,
-                len: len as u32,
-                pages: pages as u16,
-                frame,
+                frame_and_len_log2: phys | (len.trailing_zeros() as u64),
             })
         }
 
@@ -2082,8 +2110,8 @@ mod lru_phys_backing {
         }
 
         fn into_raw_frame(self) -> (PhysFrame, usize) {
-            let frame = self.frame;
-            let pages = self.pages as usize;
+            let frame = self.frame();
+            let pages = self.pages();
             core::mem::forget(self);
             (frame, pages)
         }
@@ -2236,20 +2264,20 @@ mod lru_phys_backing {
         type Target = [u32];
         #[inline]
         fn deref(&self) -> &[u32] {
-            unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
+            unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len()) }
         }
     }
 
     impl DerefMut for LruBucketsBox {
         #[inline]
         fn deref_mut(&mut self) -> &mut [u32] {
-            unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len as usize) }
+            unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len()) }
         }
     }
 
     impl Drop for LruBucketsBox {
         fn drop(&mut self) {
-            free_lru_phys_backing(self.ptr.cast::<u8>(), self.frame, self.pages as usize);
+            free_lru_phys_backing(self.ptr.cast::<u8>(), self.frame(), self.pages());
         }
     }
 
@@ -3667,6 +3695,57 @@ static SHARD_UNSERVED_MIRROR: [AtomicU64; MAX_LRU_SHARDS] =
 static SHARD_SCAN_GEN_MIRROR: [AtomicU64; MAX_LRU_SHARDS] =
     [const { AtomicU64::new(0) }; MAX_LRU_SHARDS];
 
+/// BSS scratch buffers owned by `SCAN_SCHED_LOCK` for `settle_scan_sched_exit`,
+/// keeping `[u128; MAX_LRU_SHARDS]` settlement intermediates off the 32 KiB
+/// kernel stack during direct reclaim / `kswapd`.
+struct ScanSchedScratch {
+    adj: [u128; MAX_LRU_SHARDS],
+    frac: [u128; MAX_LRU_SHARDS],
+    post_weights: [usize; MAX_LRU_SHARDS],
+    earned_arr: [i64; MAX_LRU_SHARDS],
+    rem_frac: [u128; MAX_LRU_SHARDS],
+    raw_delta: [i64; MAX_LRU_SHARDS],
+    allow_pos: [u128; MAX_LRU_SHARDS],
+    allow_neg: [u128; MAX_LRU_SHARDS],
+    applied_pos: [i64; MAX_LRU_SHARDS],
+    applied_neg: [i64; MAX_LRU_SHARDS],
+    ext_delta: [i64; MAX_LRU_SHARDS],
+    rem_allow: [u128; MAX_LRU_SHARDS],
+    ext_allow: [u128; MAX_LRU_SHARDS],
+    extra_in: [i64; MAX_LRU_SHARDS],
+    ext_mag: [i64; MAX_LRU_SHARDS],
+    allow_forgive_neg: [u128; MAX_LRU_SHARDS],
+    allow_forgive_pos: [u128; MAX_LRU_SHARDS],
+    add_neg: [i64; MAX_LRU_SHARDS],
+    sub_pos: [i64; MAX_LRU_SHARDS],
+}
+
+impl ScanSchedScratch {
+    const fn new() -> Self {
+        Self {
+            adj: [0; MAX_LRU_SHARDS],
+            frac: [0; MAX_LRU_SHARDS],
+            post_weights: [0; MAX_LRU_SHARDS],
+            earned_arr: [0; MAX_LRU_SHARDS],
+            rem_frac: [0; MAX_LRU_SHARDS],
+            raw_delta: [0; MAX_LRU_SHARDS],
+            allow_pos: [0; MAX_LRU_SHARDS],
+            allow_neg: [0; MAX_LRU_SHARDS],
+            applied_pos: [0; MAX_LRU_SHARDS],
+            applied_neg: [0; MAX_LRU_SHARDS],
+            ext_delta: [0; MAX_LRU_SHARDS],
+            rem_allow: [0; MAX_LRU_SHARDS],
+            ext_allow: [0; MAX_LRU_SHARDS],
+            extra_in: [0; MAX_LRU_SHARDS],
+            ext_mag: [0; MAX_LRU_SHARDS],
+            allow_forgive_neg: [0; MAX_LRU_SHARDS],
+            allow_forgive_pos: [0; MAX_LRU_SHARDS],
+            add_neg: [0; MAX_LRU_SHARDS],
+            sub_pos: [0; MAX_LRU_SHARDS],
+        }
+    }
+}
+
 struct ScanSchedState {
     gen: [u64; MAX_LRU_SHARDS],
     rem_q32: [i64; MAX_LRU_SHARDS],
@@ -3679,6 +3758,7 @@ struct ScanSchedState {
     /// `>= (2 + advance_debt_units) * ceil(total_weight / w)` peer steps even
     /// under alternating peer contention and between-call empty/refill.
     unserved_steps: [u64; MAX_LRU_SHARDS],
+    scratch: ScanSchedScratch,
 }
 
 impl ScanSchedState {
@@ -3688,6 +3768,7 @@ impl ScanSchedState {
             rem_q32: [0; MAX_LRU_SHARDS],
             retry_stamp: [0; MAX_LRU_SHARDS],
             unserved_steps: [0; MAX_LRU_SHARDS],
+            scratch: ScanSchedScratch::new(),
         }
     }
 }
@@ -3706,7 +3787,10 @@ static SCAN_RR_TIE: AtomicUsize = AtomicUsize::new(0);
 #[inline]
 fn reset_scan_sched_for_test() {
     let mut sched = SCAN_SCHED_LOCK.0.lock();
-    *sched = ScanSchedState::new();
+    sched.gen.fill(0);
+    sched.rem_q32.fill(0);
+    sched.retry_stamp.fill(0);
+    sched.unserved_steps.fill(0);
     for s in 0..MAX_LRU_SHARDS {
         SHARD_EMPTY_GEN[s].store(0, Ordering::Relaxed);
         SHARD_SCAN_REM_Q32[s].store(0, Ordering::Relaxed);
@@ -4251,17 +4335,289 @@ impl LruPagevec {
     }
 }
 
+/// Compact spinlock with Acquire/Release ordering plus bitmask-tracked raw
+/// lock/unlock primitives so multi-CPU pagevec drains hold an 8-byte `u64`
+/// mask guard on the kernel stack instead of a 1,024-byte
+/// `[Option<spin::MutexGuard>; MAX_CPUS]` array.
+struct PagevecSlotLock<T> {
+    locked: AtomicBool,
+    data: core::cell::UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Send for PagevecSlotLock<T> {}
+unsafe impl<T: Send> Sync for PagevecSlotLock<T> {}
+
+struct PagevecSlotGuard<'a, T> {
+    lock: &'a PagevecSlotLock<T>,
+}
+
+impl<T> core::ops::Deref for PagevecSlotGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        // SAFETY: `PagevecSlotGuard` proves exclusive ownership of `self.lock`.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> core::ops::DerefMut for PagevecSlotGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: `PagevecSlotGuard` proves exclusive ownership of `self.lock`.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for PagevecSlotGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
+impl<T> PagevecSlotLock<T> {
+    const fn new(val: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: core::cell::UnsafeCell::new(val),
+        }
+    }
+
+    #[inline]
+    fn try_lock_raw(&self) -> bool {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    #[inline]
+    fn lock_raw(&self) {
+        while !self.try_lock_raw() {
+            while self.locked.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    /// SAFETY: Caller must currently own this lock and hold no active `&T` / `&mut T`.
+    #[inline]
+    unsafe fn unlock_raw(&self) {
+        self.locked.store(false, Ordering::Release);
+    }
+
+    /// SAFETY: Caller must currently own this lock and uphold aliasing rules.
+    #[inline]
+    unsafe fn get_ref(&self) -> &T {
+        &*self.data.get()
+    }
+
+    /// SAFETY: Caller must currently own this lock and uphold aliasing rules.
+    #[inline]
+    unsafe fn get_mut(&self) -> &mut T {
+        &mut *self.data.get()
+    }
+
+    #[inline]
+    fn lock(&self) -> PagevecSlotGuard<'_, T> {
+        self.lock_raw();
+        PagevecSlotGuard { lock: self }
+    }
+
+    #[inline]
+    fn try_lock(&self) -> Option<PagevecSlotGuard<'_, T>> {
+        if self.try_lock_raw() {
+            Some(PagevecSlotGuard { lock: self })
+        } else {
+            None
+        }
+    }
+}
+
+const _: () = assert!(cpu_local::MAX_CPUS <= 64);
+const ALL_CPUS_MASK: u64 = if cpu_local::MAX_CPUS >= 64 {
+    u64::MAX
+} else {
+    (1u64 << cpu_local::MAX_CPUS) - 1
+};
+
+/// 8-byte RAII guard for a bitmask of locked `PER_CPU_PAGEVECS[c].flush_lock`
+/// slots, unlocking in strictly descending CPU order on drop.
+struct FlushMaskGuard(u64);
+
+impl FlushMaskGuard {
+    #[inline]
+    const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    fn lock_mask(mask: u64) -> Self {
+        let mut g = Self(0);
+        let mut m = mask;
+        while m != 0 {
+            let c = m.trailing_zeros() as usize;
+            m &= m - 1;
+            PER_CPU_PAGEVECS[c].flush_lock.lock_raw();
+            g.0 |= 1u64 << c;
+        }
+        g
+    }
+
+    #[inline]
+    fn try_lock_cpu(&mut self, c: usize) -> bool {
+        debug_assert!((self.0 & (1u64 << c)) == 0);
+        if PER_CPU_PAGEVECS[c].flush_lock.try_lock_raw() {
+            self.0 |= 1u64 << c;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn unlock_cpu(&mut self, c: usize) {
+        let bit = 1u64 << c;
+        if (self.0 & bit) != 0 {
+            self.0 &= !bit;
+            // SAFETY: bit was set in `self.0`, so this guard owns `flush_lock[c]`.
+            unsafe {
+                PER_CPU_PAGEVECS[c].flush_lock.unlock_raw();
+            }
+        }
+    }
+}
+
+impl Drop for FlushMaskGuard {
+    fn drop(&mut self) {
+        let mut m = self.0;
+        self.0 = 0;
+        while m != 0 {
+            let c = 63 - (m.leading_zeros() as usize);
+            m &= !(1u64 << c);
+            // SAFETY: every bit in `self.0` was locked exclusively by this guard.
+            unsafe {
+                PER_CPU_PAGEVECS[c].flush_lock.unlock_raw();
+            }
+        }
+    }
+}
+
+/// 8-byte RAII guard for a bitmask of locked `PER_CPU_PAGEVECS[c].pv` slots,
+/// unlocking in strictly descending CPU order on drop.
+struct PvMaskGuard(u64);
+
+impl PvMaskGuard {
+    #[inline]
+    const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    fn lock_mask(mask: u64) -> Self {
+        let mut g = Self(0);
+        let mut m = mask;
+        while m != 0 {
+            let c = m.trailing_zeros() as usize;
+            m &= m - 1;
+            PER_CPU_PAGEVECS[c].pv.lock_raw();
+            g.0 |= 1u64 << c;
+        }
+        g
+    }
+
+    #[inline]
+    fn try_lock_cpu(&mut self, c: usize) -> bool {
+        debug_assert!((self.0 & (1u64 << c)) == 0);
+        if PER_CPU_PAGEVECS[c].pv.try_lock_raw() {
+            self.0 |= 1u64 << c;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn get(&self, c: usize) -> &LruPagevec {
+        debug_assert!((self.0 & (1u64 << c)) != 0);
+        // SAFETY: `self` owns `PER_CPU_PAGEVECS[c].pv` and `&self` prevents `&mut`.
+        unsafe { PER_CPU_PAGEVECS[c].pv.get_ref() }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, c: usize) -> &mut LruPagevec {
+        debug_assert!((self.0 & (1u64 << c)) != 0);
+        // SAFETY: `self` owns `PER_CPU_PAGEVECS[c].pv` and `&mut self` is exclusive.
+        unsafe { PER_CPU_PAGEVECS[c].pv.get_mut() }
+    }
+}
+
+impl Drop for PvMaskGuard {
+    fn drop(&mut self) {
+        let mut m = self.0;
+        self.0 = 0;
+        while m != 0 {
+            let c = 63 - (m.leading_zeros() as usize);
+            m &= !(1u64 << c);
+            // SAFETY: every bit in `self.0` was locked exclusively by this guard.
+            unsafe {
+                PER_CPU_PAGEVECS[c].pv.unlock_raw();
+            }
+        }
+    }
+}
+
+/// 8-byte RAII guard for a bitmask of locked `PER_CPU_PAGEVECS[c].inflight_buf`
+/// slots, unlocking in strictly descending CPU order on drop.
+struct InflightMaskGuard(u64);
+
+impl InflightMaskGuard {
+    #[inline]
+    fn lock_mask(mask: u64) -> Self {
+        let mut g = Self(0);
+        let mut m = mask;
+        while m != 0 {
+            let c = m.trailing_zeros() as usize;
+            m &= m - 1;
+            PER_CPU_PAGEVECS[c].inflight_buf.lock_raw();
+            g.0 |= 1u64 << c;
+        }
+        g
+    }
+
+    #[inline]
+    fn get(&self, c: usize) -> &LruPagevec {
+        debug_assert!((self.0 & (1u64 << c)) != 0);
+        // SAFETY: `self` owns `PER_CPU_PAGEVECS[c].inflight_buf`.
+        unsafe { PER_CPU_PAGEVECS[c].inflight_buf.get_ref() }
+    }
+}
+
+impl Drop for InflightMaskGuard {
+    fn drop(&mut self) {
+        let mut m = self.0;
+        self.0 = 0;
+        while m != 0 {
+            let c = 63 - (m.leading_zeros() as usize);
+            m &= !(1u64 << c);
+            // SAFETY: every bit in `self.0` was locked exclusively by this guard.
+            unsafe {
+                PER_CPU_PAGEVECS[c].inflight_buf.unlock_raw();
+            }
+        }
+    }
+}
+
 #[repr(align(64))]
 struct PerCpuPagevecSlot {
     /// Serializes draining this CPU's pagevec so detached batches always commit
     /// to the target shard(s) before conflicting cross-CPU operations proceed.
     /// Lock order: `flush_lock` -> `inflight_buf` -> `pv` (released before shard lock) -> shard lock.
-    flush_lock: Mutex<()>,
+    flush_lock: PagevecSlotLock<()>,
     /// Detached staging buffer owned exclusively by the holder of `flush_lock`.
     /// Lets `drain_pagevecs_merged_up_to` detach all `<= limit_seq` entries in
     /// one atomic `pv` critical section without stack blowup or re-locking `pv`.
-    inflight_buf: Mutex<LruPagevec>,
-    pv: Mutex<LruPagevec>,
+    inflight_buf: PagevecSlotLock<LruPagevec>,
+    pv: PagevecSlotLock<LruPagevec>,
     /// Combined pending Bloom (`add_bloom | remove_bloom`) updated in a single
     /// atomic word so `Insert <-> Remove` coalescing never produces a transient
     /// zero for concurrent readers.
@@ -4285,9 +4641,9 @@ struct PerCpuPagevecSlot {
 impl PerCpuPagevecSlot {
     const fn new() -> Self {
         Self {
-            flush_lock: Mutex::new(()),
-            inflight_buf: Mutex::new(LruPagevec::new()),
-            pv: Mutex::new(LruPagevec::new()),
+            flush_lock: PagevecSlotLock::new(()),
+            inflight_buf: PagevecSlotLock::new(LruPagevec::new()),
+            pv: PagevecSlotLock::new(LruPagevec::new()),
             any_bloom: AtomicU64::new(0),
             add_bloom: AtomicU64::new(0),
             remove_bloom: AtomicU64::new(0),
@@ -5317,6 +5673,34 @@ fn flush_ops_for_shard(shard_id: usize, ops: &[PagevecOp], op_seqs: &[u64]) -> u
 /// deferred optional bucket-table resize lengths per shard so callers holding
 /// `without_interrupts` can allocate and install them after re-enabling IRQs.
 #[inline(never)]
+fn flush_pagevec_ops_multi(
+    ops: &[PagevecOp],
+    op_seqs: &[u64],
+    op_shards: &[u8; MERGED_DRAIN_BATCH_CAP],
+    mut mask: u32,
+    deferred: &mut [usize; MAX_LRU_SHARDS],
+) {
+    while mask != 0 {
+        let s = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let mut grouped = [PagevecOp::empty(); MERGED_DRAIN_BATCH_CAP];
+        let mut grouped_seqs = [u64::MAX; MERGED_DRAIN_BATCH_CAP];
+        let mut count = 0usize;
+        for (i, &op) in ops.iter().enumerate() {
+            if op_shards[i] as usize == s {
+                grouped[count] = op;
+                grouped_seqs[count] = op_seqs[i];
+                count += 1;
+            }
+        }
+        let want = flush_ops_for_shard(s, &grouped[..count], &grouped_seqs[..count]);
+        if s < MAX_LRU_SHARDS {
+            deferred[s] = want;
+        }
+    }
+}
+
+#[inline(never)]
 fn flush_pagevec_ops(ops: &[PagevecOp], op_seqs: &[u64]) -> [usize; MAX_LRU_SHARDS] {
     let mut deferred = [0usize; MAX_LRU_SHARDS];
     if ops.is_empty() {
@@ -5342,25 +5726,7 @@ fn flush_pagevec_ops(ops: &[PagevecOp], op_seqs: &[u64]) -> [usize; MAX_LRU_SHAR
         }
         return deferred;
     }
-    let mut mask = shard_mask;
-    while mask != 0 {
-        let s = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let mut grouped = [PagevecOp::empty(); MERGED_DRAIN_BATCH_CAP];
-        let mut grouped_seqs = [u64::MAX; MERGED_DRAIN_BATCH_CAP];
-        let mut count = 0usize;
-        for (i, &op) in ops.iter().enumerate() {
-            if op_shards[i] as usize == s {
-                grouped[count] = op;
-                grouped_seqs[count] = op_seqs[i];
-                count += 1;
-            }
-        }
-        let want = flush_ops_for_shard(s, &grouped[..count], &grouped_seqs[..count]);
-        if s < MAX_LRU_SHARDS {
-            deferred[s] = want;
-        }
-    }
+    flush_pagevec_ops_multi(ops, op_seqs, &op_shards, shard_mask, &mut deferred);
     deferred
 }
 
@@ -5390,14 +5756,7 @@ fn detach_pagevecs_phase1(
     let mut contrib_mask = 0u64;
     let mut inserts_per_shard = [0u16; MAX_LRU_SHARDS];
     let mut growth_shard_mask = 0u32;
-    let mut pv_guards: [Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS] =
-        [const { None }; cpu_local::MAX_CPUS];
-    let mut lm = cpus_mask;
-    while lm != 0 {
-        let c = lm.trailing_zeros() as usize;
-        lm &= lm - 1;
-        pv_guards[c] = Some(PER_CPU_PAGEVECS[c].pv.lock());
-    }
+    let mut pv_guards = PvMaskGuard::lock_mask(cpus_mask);
 
     let limit_seq = match cutoff_seq {
         Some(v) => v,
@@ -5407,7 +5766,7 @@ fn detach_pagevecs_phase1(
             while rm != 0 {
                 let c = rm.trailing_zeros() as usize;
                 rm &= rm - 1;
-                let pv = pv_guards[c].as_ref().unwrap();
+                let pv = pv_guards.get(c);
                 if pv.len > 0 {
                     max_req = max_req.max(pv.seqs[pv.len - 1]);
                 }
@@ -5443,7 +5802,7 @@ fn detach_pagevecs_phase1(
         while cm != 0 {
             let c = cm.trailing_zeros() as usize;
             cm &= cm - 1;
-            let pv = pv_guards[c].as_ref().unwrap();
+            let pv = pv_guards.get(c);
             let mut i = 0usize;
             while i < pv.len && pv.seqs[i] <= limit_seq {
                 let op = pv.entries[i];
@@ -5465,7 +5824,7 @@ fn detach_pagevecs_phase1(
             let c = cm.trailing_zeros() as usize;
             cm &= cm - 1;
             let slot = &PER_CPU_PAGEVECS[c];
-            let pv = pv_guards[c].as_mut().unwrap();
+            let pv = pv_guards.get_mut(c);
             let mut k = 0usize;
             while k < pv.len && pv.seqs[k] <= limit_seq {
                 k += 1;
@@ -5533,9 +5892,7 @@ fn detach_pagevecs_phase1(
         }
     }
 
-    for g in pv_guards.iter_mut().rev() {
-        drop(g.take());
-    }
+    drop(pv_guards);
     (
         expand_mask,
         contrib_mask,
@@ -5552,14 +5909,7 @@ fn collect_inflight_batch_phase2(
     merged_notify_seqs: &mut [u64; MERGED_DRAIN_BATCH_CAP],
 ) -> usize {
     let mut merged_len = 0usize;
-    let mut ibuf_guards: [Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS] =
-        [const { None }; cpu_local::MAX_CPUS];
-    let mut im = contrib_mask;
-    while im != 0 {
-        let c = im.trailing_zeros() as usize;
-        im &= im - 1;
-        ibuf_guards[c] = Some(PER_CPU_PAGEVECS[c].inflight_buf.lock());
-    }
+    let ibuf_guards = InflightMaskGuard::lock_mask(contrib_mask);
     while merged_len < MERGED_DRAIN_BATCH_CAP {
         let mut best_c: Option<usize> = None;
         let mut best_seq = u64::MAX;
@@ -5567,7 +5917,7 @@ fn collect_inflight_batch_phase2(
         while cm != 0 {
             let c = cm.trailing_zeros() as usize;
             cm &= cm - 1;
-            let ibuf = ibuf_guards[c].as_ref().unwrap();
+            let ibuf = ibuf_guards.get(c);
             let cur = cursors[c] as usize;
             if cur < ibuf.len && ibuf.seqs[cur] < best_seq {
                 best_seq = ibuf.seqs[cur];
@@ -5577,7 +5927,7 @@ fn collect_inflight_batch_phase2(
         let Some(c) = best_c else {
             break;
         };
-        let ibuf = ibuf_guards[c].as_ref().unwrap();
+        let ibuf = ibuf_guards.get(c);
         let cur = cursors[c] as usize;
         let op = ibuf.entries[cur];
         merged[merged_len] = op;
@@ -5591,10 +5941,32 @@ fn collect_inflight_batch_phase2(
         merged_len += 1;
         cursors[c] += 1;
     }
-    for g in ibuf_guards.iter_mut().rev() {
-        drop(g.take());
-    }
+    drop(ibuf_guards);
     merged_len
+}
+
+#[inline(never)]
+fn flush_detached_inflight_phase2(contrib_mask: u64, total_deferred: &mut [usize; MAX_LRU_SHARDS]) {
+    let mut cursors = [0u8; cpu_local::MAX_CPUS];
+    let mut merged = [PagevecOp::empty(); MERGED_DRAIN_BATCH_CAP];
+    let mut merged_notify_seqs = [u64::MAX; MERGED_DRAIN_BATCH_CAP];
+    loop {
+        let merged_len = collect_inflight_batch_phase2(
+            contrib_mask,
+            &mut cursors,
+            &mut merged,
+            &mut merged_notify_seqs,
+        );
+        if merged_len == 0 {
+            break;
+        }
+        let res = flush_pagevec_ops(&merged[..merged_len], &merged_notify_seqs[..merged_len]);
+        for s in 0..MAX_LRU_SHARDS {
+            if res[s] > total_deferred[s] {
+                total_deferred[s] = res[s];
+            }
+        }
+    }
 }
 
 /// Drain all entries with `seq <= cutoff_seq` (or, when `cutoff_seq` is `None`,
@@ -5643,14 +6015,7 @@ fn drain_pagevecs_merged_up_to(required_cpus: u64, cutoff_seq: Option<u64>) {
             loop {
                 // Acquire `flush_lock[c]` in strict ascending CPU order (matching
                 // `snapshot_all_lru_shard_counts_exact`; zero lock-order cycles).
-                let mut flush_guards: [Option<spin::MutexGuard<'_, ()>>; cpu_local::MAX_CPUS] =
-                    [const { None }; cpu_local::MAX_CPUS];
-                let mut m = cpus_mask_local;
-                while m != 0 {
-                    let c = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    flush_guards[c] = Some(PER_CPU_PAGEVECS[c].flush_lock.lock());
-                }
+                let flush_guards = FlushMaskGuard::lock_mask(cpus_mask_local);
 
                 // Phase 1: Inspect exact Insert demand (if growth pre-check is
                 // active) or detach EVERY entry `<= limit_seq` across
@@ -5664,9 +6029,7 @@ fn drain_pagevecs_merged_up_to(required_cpus: u64, cutoff_seq: Option<u64>) {
                     );
 
                 if expand_mask == 0 && growth_shard_mask != 0 {
-                    for fg in flush_guards.iter_mut().rev() {
-                        drop(fg.take());
-                    }
+                    drop(flush_guards);
                     return (
                         total_deferred,
                         cpus_mask_local,
@@ -5679,29 +6042,7 @@ fn drain_pagevecs_merged_up_to(required_cpus: u64, cutoff_seq: Option<u64>) {
                 // in exact global ascending `seq` order in `MERGED_DRAIN_BATCH_CAP`
                 // chunks (strictly bounded, zero re-locking of `pv`, zero livelock).
                 if expand_mask == 0 && contrib_mask != 0 {
-                    let mut cursors = [0u8; cpu_local::MAX_CPUS];
-                    let mut merged = [PagevecOp::empty(); MERGED_DRAIN_BATCH_CAP];
-                    let mut merged_notify_seqs = [u64::MAX; MERGED_DRAIN_BATCH_CAP];
-                    loop {
-                        let merged_len = collect_inflight_batch_phase2(
-                            contrib_mask,
-                            &mut cursors,
-                            &mut merged,
-                            &mut merged_notify_seqs,
-                        );
-                        if merged_len == 0 {
-                            break;
-                        }
-                        let res = flush_pagevec_ops(
-                            &merged[..merged_len],
-                            &merged_notify_seqs[..merged_len],
-                        );
-                        for s in 0..MAX_LRU_SHARDS {
-                            if res[s] > total_deferred[s] {
-                                total_deferred[s] = res[s];
-                            }
-                        }
-                    }
+                    flush_detached_inflight_phase2(contrib_mask, &mut total_deferred);
 
                     let mut cm = contrib_mask;
                     while cm != 0 {
@@ -5723,9 +6064,7 @@ fn drain_pagevecs_merged_up_to(required_cpus: u64, cutoff_seq: Option<u64>) {
                     }
                 }
 
-                for fg in flush_guards.iter_mut().rev() {
-                    drop(fg.take());
-                }
+                drop(flush_guards);
                 if expand_mask != 0 {
                     cpus_mask_local |= expand_mask;
                     continue;
@@ -5984,10 +6323,8 @@ fn try_drain_all_pagevecs_opts_for(
             // older in-flight batch on the same shard.
             let pending = PENDING_ANY_CPUS.load(Ordering::Acquire);
 
-            let mut flush_guards: [Option<spin::MutexGuard<'_, ()>>; cpu_local::MAX_CPUS] =
-                [const { None }; cpu_local::MAX_CPUS];
-            let mut pv_guards: [Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS] =
-                [const { None }; cpu_local::MAX_CPUS];
+            let mut flush_guards = FlushMaskGuard::empty();
+            let mut pv_guards = PvMaskGuard::empty();
             let mut locked_mask = 0u64;
 
             let mut pm = pending;
@@ -5995,21 +6332,19 @@ fn try_drain_all_pagevecs_opts_for(
                 let c = pm.trailing_zeros() as usize;
                 pm &= pm - 1;
                 let slot = &PER_CPU_PAGEVECS[c];
-                let Some(fg) = slot.flush_lock.try_lock() else {
+                if !flush_guards.try_lock_cpu(c) {
                     let s = slot.pending_shards.load(Ordering::Acquire);
                     contended_shards |= if s != 0 { s } else { u32::MAX };
                     newly_blocked = true;
                     continue;
-                };
-                let Some(pv) = slot.pv.try_lock() else {
-                    drop(fg);
+                }
+                if !pv_guards.try_lock_cpu(c) {
+                    flush_guards.unlock_cpu(c);
                     let s = slot.pending_shards.load(Ordering::Acquire);
                     contended_shards |= if s != 0 { s } else { u32::MAX };
                     newly_blocked = true;
                     continue;
-                };
-                flush_guards[c] = Some(fg);
-                pv_guards[c] = Some(pv);
+                }
                 locked_mask |= 1u64 << c;
             }
 
@@ -6031,7 +6366,7 @@ fn try_drain_all_pagevecs_opts_for(
             while lm != 0 {
                 let c = lm.trailing_zeros() as usize;
                 lm &= lm - 1;
-                let pv = pv_guards[c].as_ref().unwrap();
+                let pv = pv_guards.get(c);
                 for i in 0..pv.len {
                     if pv.seqs[i] > cutoff_seq {
                         break;
@@ -6049,12 +6384,8 @@ fn try_drain_all_pagevecs_opts_for(
             }
 
             let Some(target_shard) = target_shard_opt else {
-                for g in pv_guards.iter_mut().rev() {
-                    drop(g.take());
-                }
-                for fg in flush_guards.iter_mut().rev() {
-                    drop(fg.take());
-                }
+                drop(pv_guards);
+                drop(flush_guards);
                 done = true;
                 return;
             };
@@ -6095,7 +6426,7 @@ fn try_drain_all_pagevecs_opts_for(
                         while cm != 0 {
                             let c = cm.trailing_zeros() as usize;
                             cm &= cm - 1;
-                            let pv = pv_guards[c].as_ref().unwrap();
+                            let pv = pv_guards.get(c);
                             for i in 0..pv.len {
                                 if pv.seqs[i] > cutoff_seq {
                                     break;
@@ -6114,7 +6445,7 @@ fn try_drain_all_pagevecs_opts_for(
                             break;
                         };
                         let (op, op_seq, op_reset_seq) = {
-                            let pv = pv_guards[c].as_ref().unwrap();
+                            let pv = pv_guards.get(c);
                             (pv.entries[idx], pv.seqs[idx], pv.reset_seqs[idx])
                         };
                         let op_notify_seq = if op.is_remove() {
@@ -6204,7 +6535,7 @@ fn try_drain_all_pagevecs_opts_for(
                                 }
                             }
                             batch_len += 1;
-                            pv_guards[c].as_mut().unwrap().remove_at(idx);
+                            pv_guards.get_mut(c).remove_at(idx);
                             touched_cpus |= 1u64 << c;
                             applied_any = true;
                         } else {
@@ -6220,7 +6551,7 @@ fn try_drain_all_pagevecs_opts_for(
                                 while rm != 0 {
                                     let rc = rm.trailing_zeros() as usize;
                                     rm &= rm - 1;
-                                    let rpv = pv_guards[rc].as_ref().unwrap();
+                                    let rpv = pv_guards.get(rc);
                                     for ri in 0..rpv.len {
                                         let rseq = rpv.seqs[ri];
                                         if rseq > cutoff_seq {
@@ -6242,7 +6573,7 @@ fn try_drain_all_pagevecs_opts_for(
                                         while om != 0 && !has_earlier_conflict {
                                             let oc = om.trailing_zeros() as usize;
                                             om &= om - 1;
-                                            let opv = pv_guards[oc].as_ref().unwrap();
+                                            let opv = pv_guards.get(oc);
                                             for oi in 0..opv.len {
                                                 if opv.seqs[oi] >= rseq {
                                                     break;
@@ -6260,7 +6591,7 @@ fn try_drain_all_pagevecs_opts_for(
                                     }
                                 }
                                 if let Some((rc, ri, rseq)) = rem_pick {
-                                    let rop = pv_guards[rc].as_ref().unwrap().entries[ri];
+                                    let rop = pv_guards.get(rc).entries[ri];
                                     let _ = apply_op_locked(
                                         shard,
                                         static_nodes,
@@ -6275,7 +6606,7 @@ fn try_drain_all_pagevecs_opts_for(
                                     }
                                     shard.apply_anon_delta(rop.anon_delta());
                                     batch_len += 1;
-                                    pv_guards[rc].as_mut().unwrap().remove_at(ri);
+                                    pv_guards.get_mut(rc).remove_at(ri);
                                     touched_cpus |= 1u64 << rc;
                                     applied_any = true;
                                     continue;
@@ -6293,7 +6624,7 @@ fn try_drain_all_pagevecs_opts_for(
                                     deferred_seqs[batch_len] = op_reset_seq;
                                     deferred_active_mask |= 1u64 << batch_len;
                                     batch_len += 1;
-                                    pv_guards[c].as_mut().unwrap().remove_at(idx);
+                                    pv_guards.get_mut(c).remove_at(idx);
                                     touched_cpus |= 1u64 << c;
                                     applied_any = true;
                                 } else {
@@ -6304,7 +6635,7 @@ fn try_drain_all_pagevecs_opts_for(
                                 deferred_seqs[batch_len] = op_reset_seq;
                                 deferred_active_mask |= 1u64 << batch_len;
                                 batch_len += 1;
-                                pv_guards[c].as_mut().unwrap().remove_at(idx);
+                                pv_guards.get_mut(c).remove_at(idx);
                                 touched_cpus |= 1u64 << c;
                                 applied_any = true;
                             }
@@ -6342,15 +6673,11 @@ fn try_drain_all_pagevecs_opts_for(
             while tm != 0 {
                 let c = tm.trailing_zeros() as usize;
                 tm &= tm - 1;
-                sync_slot_metadata_locked(c, &PER_CPU_PAGEVECS[c], pv_guards[c].as_ref().unwrap());
+                sync_slot_metadata_locked(c, &PER_CPU_PAGEVECS[c], pv_guards.get(c));
             }
 
-            for g in pv_guards.iter_mut().rev() {
-                drop(g.take());
-            }
-            for fg in flush_guards.iter_mut().rev() {
-                drop(fg.take());
-            }
+            drop(pv_guards);
+            drop(flush_guards);
         };
 
         #[cfg(feature = "host_harness")]
@@ -8460,10 +8787,6 @@ fn flush_anon_batch_multi_shard(
         let mut need_chunks = [false; MAX_LRU_SHARDS];
         let mut need_init_buckets = [false; MAX_LRU_SHARDS];
         let mut need_sorted_removes = false;
-        let mut drop_chunks: [Option<LruChunkBox>; MAX_LRU_SHARDS] =
-            [const { None }; MAX_LRU_SHARDS];
-        let mut drop_buckets: [Option<LruBucketsBox>; MAX_LRU_SHARDS] =
-            [const { None }; MAX_LRU_SHARDS];
         let mut drop_rehash: [Option<LruBucketsBox>; MAX_LRU_SHARDS] =
             [const { None }; MAX_LRU_SHARDS];
         let mut committed = false;
@@ -8491,12 +8814,12 @@ fn flush_anon_batch_multi_shard(
                 g0.shard
                     .ensure_init(&mut g0.static_nodes, &mut g0.static_buckets);
                 if let Some(chunk) = pending_chunks[0].take() {
-                    drop_chunks[0] =
+                    pending_chunks[0] =
                         g0.shard
                             .attach_chunk(g0.static_nodes.len(), chunk, add_counts[0]);
                 }
                 if let Some(buckets) = pending_buckets[0].take() {
-                    drop_buckets[0] = g0.shard.install_buckets(&g0.static_buckets, buckets);
+                    pending_buckets[0] = g0.shard.install_buckets(&g0.static_buckets, buckets);
                 }
                 drop_rehash[0] = g0.shard.rehash_step(
                     &mut g0.static_nodes,
@@ -8509,10 +8832,10 @@ fn flush_anon_batch_multi_shard(
                 if let Some(ref mut gs) = extra_guards[s - 1] {
                     gs.ensure_init(&mut [], &mut []);
                     if let Some(chunk) = pending_chunks[s].take() {
-                        drop_chunks[s] = gs.attach_chunk(0, chunk, add_counts[s]);
+                        pending_chunks[s] = gs.attach_chunk(0, chunk, add_counts[s]);
                     }
                     if let Some(buckets) = pending_buckets[s].take() {
-                        drop_buckets[s] = gs.install_buckets(&[], buckets);
+                        pending_buckets[s] = gs.install_buckets(&[], buckets);
                     }
                     drop_rehash[s] = gs.rehash_step(
                         &mut [],
@@ -8771,10 +9094,10 @@ fn flush_anon_batch_multi_shard(
         #[cfg(not(feature = "host_harness"))]
         x86_64::instructions::interrupts::without_interrupts(commit);
 
-        for c in drop_chunks.iter_mut() {
+        for c in pending_chunks.iter_mut() {
             recycle_unused_lru_chunk(c.take());
         }
-        for b in drop_buckets.iter_mut() {
+        for b in pending_buckets.iter_mut() {
             recycle_unused_lru_buckets(b.take());
         }
         drop(drop_rehash);
@@ -9484,7 +9807,7 @@ static SNAPSHOT_EXACT_SCRATCH: Mutex<SnapshotExactScratch> =
 
 #[inline(never)]
 fn replay_snapshot_cur_state(
-    pv_guards: &[Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS],
+    pv_guards: &PvMaskGuard,
     applied_masks: &[u32; cpu_local::MAX_CPUS],
     prev_matches: &mut [(u64, PagevecOp); cpu_local::MAX_CPUS],
     phys_aligned: u64,
@@ -9497,7 +9820,7 @@ fn replay_snapshot_cur_state(
         if applied == 0 {
             continue;
         }
-        let prev_pv = pv_guards[prev_c].as_ref().unwrap();
+        let prev_pv = pv_guards.get(prev_c);
         if let Some(pi) = prev_pv.find_idx(phys_aligned) {
             if (applied & (1u32 << pi)) != 0 && prev_count < prev_matches.len() {
                 prev_matches[prev_count] = (prev_pv.seqs[pi], prev_pv.entries[pi]);
@@ -9536,17 +9859,9 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
     loop {
         let mut need_chunks = [false; MAX_LRU_SHARDS];
         let mut need_init_buckets = [false; MAX_LRU_SHARDS];
-        let mut drop_chunks: [Option<LruChunkBox>; MAX_LRU_SHARDS] =
-            [const { None }; MAX_LRU_SHARDS];
-        let mut drop_buckets: [Option<LruBucketsBox>; MAX_LRU_SHARDS] =
-            [const { None }; MAX_LRU_SHARDS];
 
         let run = || -> Option<(usize, usize, usize, usize, usize)> {
-            let mut flush_guards: [Option<spin::MutexGuard<'_, ()>>; cpu_local::MAX_CPUS] =
-                [const { None }; cpu_local::MAX_CPUS];
-            for c in 0..cpu_local::MAX_CPUS {
-                flush_guards[c] = Some(PER_CPU_PAGEVECS[c].flush_lock.lock());
-            }
+            let flush_guards = FlushMaskGuard::lock_mask(ALL_CPUS_MASK);
             let mut scratch_guard = SNAPSHOT_EXACT_SCRATCH.lock();
             let scratch = &mut *scratch_guard;
 
@@ -9561,18 +9876,14 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                 record_lru_list_lock_acquisition();
                 extra_guards[s - 1] = Some(GLOBAL_LRU_EXTRA_SHARDS[s - 1].0.lock());
             }
-            let mut pv_guards: [Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS] =
-                [const { None }; cpu_local::MAX_CPUS];
-            for c in 0..cpu_local::MAX_CPUS {
-                pv_guards[c] = Some(PER_CPU_PAGEVECS[c].pv.lock());
-            }
+            let pv_guards = PvMaskGuard::lock_mask(ALL_CPUS_MASK);
 
             // Count pending inserts per shard while holding `flush_lock + shard
             // + pv` so capacity checks and chunk attachment are atomic with the
             // simulation (zero window for concurrent drains to consume slots).
             scratch.pending_inserts.fill(0);
             for c in 0..cpu_local::MAX_CPUS {
-                let pv = pv_guards[c].as_ref().unwrap();
+                let pv = pv_guards.get(c);
                 for i in 0..pv.len {
                     if !pv.entries[i].is_remove() {
                         let sid = shard_for_phys(pv.entries[i].phys_aligned());
@@ -9588,24 +9899,24 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                 g0.shard
                     .ensure_init(&mut g0.static_nodes, &mut g0.static_buckets);
                 if let Some(chunk) = pending_chunks[0].take() {
-                    drop_chunks[0] = g0.shard.attach_chunk(
+                    pending_chunks[0] = g0.shard.attach_chunk(
                         g0.static_nodes.len(),
                         chunk,
                         scratch.pending_inserts[0],
                     );
                 }
                 if let Some(buckets) = pending_buckets[0].take() {
-                    drop_buckets[0] = g0.shard.install_buckets(&g0.static_buckets, buckets);
+                    pending_buckets[0] = g0.shard.install_buckets(&g0.static_buckets, buckets);
                 }
             }
             for s in 1..shards {
                 if let Some(ref mut gs) = extra_guards[s - 1] {
                     gs.ensure_init(&mut [], &mut []);
                     if let Some(chunk) = pending_chunks[s].take() {
-                        drop_chunks[s] = gs.attach_chunk(0, chunk, scratch.pending_inserts[s]);
+                        pending_chunks[s] = gs.attach_chunk(0, chunk, scratch.pending_inserts[s]);
                     }
                     if let Some(buckets) = pending_buckets[s].take() {
-                        drop_buckets[s] = gs.install_buckets(&[], buckets);
+                        pending_buckets[s] = gs.install_buckets(&[], buckets);
                     }
                 }
             }
@@ -9639,17 +9950,13 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                     }
                 }
                 if need_any {
-                    for g in pv_guards.iter_mut().rev() {
-                        drop(g.take());
-                    }
+                    drop(pv_guards);
                     for g in extra_guards.iter_mut().rev() {
                         drop(g.take());
                     }
                     drop(s0);
                     drop(scratch_guard);
-                    for fg in flush_guards.iter_mut().rev() {
-                        drop(fg.take());
-                    }
+                    drop(flush_guards);
                     return None;
                 }
             }
@@ -9717,7 +10024,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                     let mut best_c: Option<usize> = None;
                     let mut best_seq = u64::MAX;
                     for c in 0..cpu_local::MAX_CPUS {
-                        let pv = pv_guards[c].as_ref().unwrap();
+                        let pv = pv_guards.get(c);
                         let idx = scratch.cursor[c] as usize;
                         if idx < pv.len && pv.seqs[idx] < best_seq {
                             best_seq = pv.seqs[idx];
@@ -9728,7 +10035,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                         break;
                     };
                     let idx = scratch.cursor[c] as usize;
-                    let pv = pv_guards[c].as_ref().unwrap();
+                    let pv = pv_guards.get(c);
                     scratch.batch[batch_len] = (c as u8, idx as u8, pv.entries[idx]);
                     batch_len += 1;
                     scratch.cursor[c] += 1;
@@ -9958,9 +10265,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                 }
             }
 
-            for g in pv_guards.iter_mut().rev() {
-                drop(g.take());
-            }
+            drop(pv_guards);
             if s0.shard.initialized {
                 let blen = s0.shard.buckets_len(&s0.static_buckets);
                 note_shard_capacity(0, s0.shard.free_nodes, blen);
@@ -9980,9 +10285,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
             }
             drop(s0);
             drop(scratch_guard);
-            for fg in flush_guards.iter_mut().rev() {
-                drop(fg.take());
-            }
+            drop(flush_guards);
             Some((
                 active_anon.max(0) as usize,
                 inactive_anon.max(0) as usize,
@@ -10000,10 +10303,10 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
         #[cfg(not(feature = "host_harness"))]
         let res = x86_64::instructions::interrupts::without_interrupts(run);
 
-        for c in drop_chunks.iter_mut() {
+        for c in pending_chunks.iter_mut() {
             recycle_unused_lru_chunk(c.take());
         }
-        for b in drop_buckets.iter_mut() {
+        for b in pending_buckets.iter_mut() {
             recycle_unused_lru_buckets(b.take());
         }
 
@@ -10737,602 +11040,19 @@ pub fn lru_scan_inactive_anon_candidates(scan_budget: usize, out: &mut [u64]) ->
     // symmetrically (`S = min(S_neg, S_pos)`) so `sum(applied_deltas) == 0`
     // holds to the exact last Q32 bit even when one of 3+ shards shrinks.
     if online_count > 1 && (total_steps_taken > 0 || (retry_set_mask | retry_clear_mask) != 0) {
-        let commit_exit = || {
-            let mut sched = SCAN_SCHED_LOCK.0.lock();
-            // First sync every shard whose `SHARD_EMPTY_GEN` advanced to `0`
-            // (advancing its 64-bit retry stamp to the next strictly greater
-            // even value) and immediately rebalance any resulting non-zero
-            // global credit sum back to exact `0` by pulling only opposite-sign
-            // entries toward `0` (so emptying positive shards can never trap
-            // surviving negative shards in indefinite starvation, e.g. `[2, 1, 1]`).
-            for s in 0..MAX_LRU_SHARDS {
-                let cur_gen = SHARD_EMPTY_GEN[s].load(Ordering::Acquire);
-                if sched.gen[s] < cur_gen {
-                    sched.gen[s] = cur_gen;
-                    sched.rem_q32[s] = 0;
-                    let next_even = sched.retry_stamp[s].wrapping_add(2) & !1u64;
-                    sched.retry_stamp[s] = next_even;
-                    sched.unserved_steps[s] = 0;
-                    SHARD_SCAN_REM_Q32[s].store(0, Ordering::Release);
-                    SHARD_RETRY_MIRROR[s].store(next_even, Ordering::Release);
-                    SHARD_UNSERVED_MIRROR[s].store(0, Ordering::Release);
-                    SHARD_SCAN_GEN_MIRROR[s].store(cur_gen, Ordering::Release);
-                } else if sched.rem_q32[s] != 0 {
-                    // If a shard shrank without emptying, clamp its stored
-                    // balance immediately to its current residency bound
-                    // `±cur_w` before the global zero-sum rebalance below so
-                    // shrunk shards never carry stale multi-round debt.
-                    let cur_w = SHARD_INACTIVE_NODES[s].load(Ordering::Acquire).max(1);
-                    let cur_cap = (cur_w.min(SCAN_REM_CAP_NODES) as i64)
-                        .saturating_mul(SCAN_Q_UNIT)
-                        .min(SCAN_REM_CAP);
-                    let clamped = sched.rem_q32[s].clamp(-cur_cap, cur_cap);
-                    if clamped != sched.rem_q32[s] {
-                        sched.rem_q32[s] = clamped;
-                        SHARD_SCAN_REM_Q32[s].store(clamped, Ordering::Release);
-                        SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
-                    }
-                }
-            }
-            let mut net_sum: i128 = 0;
-            for s in 0..MAX_LRU_SHARDS {
-                net_sum += sched.rem_q32[s] as i128;
-            }
-            if net_sum != 0 {
-                let target_neg = net_sum < 0;
-                let mag_to_clear: u128 = net_sum.unsigned_abs();
-                let mut side_total: u128 = 0;
-                for s in 0..MAX_LRU_SHARDS {
-                    let v = sched.rem_q32[s];
-                    if (target_neg && v < 0) || (!target_neg && v > 0) {
-                        side_total = side_total.saturating_add(v.unsigned_abs() as u128);
-                    }
-                }
-                if side_total > 0 {
-                    let mut adj = [0u128; MAX_LRU_SHARDS];
-                    let mut frac = [0u128; MAX_LRU_SHARDS];
-                    let mut acc: u128 = 0;
-                    for s in 0..MAX_LRU_SHARDS {
-                        let v = sched.rem_q32[s];
-                        if (target_neg && v < 0) || (!target_neg && v > 0) {
-                            let m = v.unsigned_abs() as u128;
-                            let num = m.saturating_mul(mag_to_clear);
-                            let q = (num / side_total).min(m);
-                            frac[s] = num % side_total;
-                            adj[s] = q;
-                            acc = acc.saturating_add(q);
-                        }
-                    }
-                    let mut rem_bits = mag_to_clear.saturating_sub(acc);
-                    let mut used = 0u32;
-                    while rem_bits > 0 {
-                        let mut best: Option<(usize, u128)> = None;
-                        for s in 0..MAX_LRU_SHARDS {
-                            if (used & (1u32 << s)) != 0 {
-                                continue;
-                            }
-                            let v = sched.rem_q32[s];
-                            if !((target_neg && v < 0) || (!target_neg && v > 0)) {
-                                continue;
-                            }
-                            if adj[s] >= v.unsigned_abs() as u128 {
-                                continue;
-                            }
-                            let f = frac[s];
-                            if best.is_none_or(|(_, bf)| f > bf) {
-                                best = Some((s, f));
-                            }
-                        }
-                        let Some((bs, _)) = best else {
-                            break;
-                        };
-                        adj[bs] = adj[bs].saturating_add(1);
-                        used |= 1u32 << bs;
-                        rem_bits -= 1;
-                    }
-                    for s in 0..MAX_LRU_SHARDS {
-                        if adj[s] == 0 {
-                            continue;
-                        }
-                        let delta = adj[s].min(i64::MAX as u128) as i64;
-                        let next = if target_neg {
-                            sched.rem_q32[s].saturating_add(delta)
-                        } else {
-                            sched.rem_q32[s].saturating_sub(delta)
-                        };
-                        sched.rem_q32[s] = next;
-                        SHARD_SCAN_REM_Q32[s].store(next, Ordering::Release);
-                        SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
-                    }
-                }
-            }
-
-            let mut same_gen_mask = 0u32;
-            let mut settled_count = 0usize;
-            let mut settled_weight = 0usize;
-            let mut settled_steps = 0usize;
-            let mut emptied_steps = 0usize;
-            let mut active_weight_with_emptied = 0usize;
-
-            if total_steps_taken > 0 {
-                for i in 0..online_count {
-                    let s = online_shards[i] as usize;
-                    let cur_gen = sched.gen[s];
-                    if weights[i] == 0 || (contended_mask & (1u32 << s)) != 0 {
-                        continue;
-                    }
-                    if cur_gen != entry_gens[i] {
-                        if entry_gens[i] != u64::MAX {
-                            emptied_steps = emptied_steps.saturating_add(actual_steps[i]);
-                            active_weight_with_emptied =
-                                active_weight_with_emptied.saturating_add(weights[i]);
-                        }
-                        continue;
-                    }
-                    same_gen_mask |= 1u32 << s;
-                    settled_count += 1;
-                    settled_weight = settled_weight.saturating_add(weights[i]);
-                    settled_steps = settled_steps.saturating_add(actual_steps[i]);
-                    active_weight_with_emptied =
-                        active_weight_with_emptied.saturating_add(weights[i]);
-                }
-            }
-
-            if total_steps_taken > 0 && settled_count > 1 && settled_weight > 0 && settled_steps > 0
-            {
-                let mut post_weights = [0usize; MAX_LRU_SHARDS];
-                for i in 0..online_count {
-                    let s = online_shards[i] as usize;
-                    if (same_gen_mask & (1u32 << s)) == 0 {
-                        continue;
-                    }
-                    post_weights[i] = SHARD_INACTIVE_NODES[s].load(Ordering::Acquire).max(1);
-                }
-                let total_q32 = (settled_steps as u128).saturating_mul(SCAN_Q_UNIT as u128);
-                let mut earned_arr = [0i64; MAX_LRU_SHARDS];
-                let mut earned_sum: u128 = 0;
-                let mut rem_frac = [0u128; MAX_LRU_SHARDS];
-                for i in 0..online_count {
-                    let s = online_shards[i] as usize;
-                    if (same_gen_mask & (1u32 << s)) == 0 {
-                        continue;
-                    }
-                    let num = (weights[i] as u128).saturating_mul(total_q32);
-                    let q = num / (settled_weight as u128);
-                    rem_frac[i] = num % (settled_weight as u128);
-                    earned_arr[i] = q.min(i64::MAX as u128) as i64;
-                    earned_sum = earned_sum.saturating_add(q);
-                }
-                let mut leftover = total_q32.saturating_sub(earned_sum);
-                let mut given = 0u32;
-                while leftover > 0 {
-                    let mut best: Option<(usize, u128, usize)> = None;
-                    for i in 0..online_count {
-                        let s = online_shards[i] as usize;
-                        if (same_gen_mask & (1u32 << s)) == 0 || (given & (1u32 << i)) != 0 {
-                            continue;
-                        }
-                        let rf = rem_frac[i];
-                        let d = dists[i];
-                        if best.is_none_or(|(_, brf, bd)| rf > brf || (rf == brf && d < bd)) {
-                            best = Some((i, rf, d));
-                        }
-                    }
-                    let Some((bi, _, _)) = best else {
-                        break;
-                    };
-                    earned_arr[bi] = earned_arr[bi].saturating_add(1);
-                    given |= 1u32 << bi;
-                    leftover -= 1;
-                }
-
-                // Compute per-shard raw deltas and allowable headroom to `±caps[i]`,
-                // then symmetrically scale positive and negative deltas to
-                // `min(allowed_neg_sum, allowed_pos_sum)` so clipping a shrunk
-                // shard never leaves unearned aggregate credit on peers.
-                let mut raw_delta = [0i64; MAX_LRU_SHARDS];
-                let mut allow_pos = [0u128; MAX_LRU_SHARDS];
-                let mut allow_neg = [0u128; MAX_LRU_SHARDS];
-                let mut sum_pos: u128 = 0;
-                let mut sum_neg: u128 = 0;
-                for i in 0..online_count {
-                    let s = online_shards[i] as usize;
-                    if (same_gen_mask & (1u32 << s)) == 0 {
-                        continue;
-                    }
-                    let post_w = post_weights[i];
-                    // Cap each shard symmetrically at `±post_w` (bounded by
-                    // `SCAN_REM_CAP_NODES`): because zero-sum binds total
-                    // positive and negative credits, any shard hitting its
-                    // negative floor `-cap` has normalized priority `-1.0`
-                    // (global minimum) and can never starve an uncontended
-                    // peer even when a large peer shard stays persistently
-                    // contended.
-                    let cap = (post_w.min(SCAN_REM_CAP_NODES) as i64)
-                        .saturating_mul(SCAN_Q_UNIT)
-                        .min(SCAN_REM_CAP);
-                    let cur = sched.rem_q32[s];
-                    let spent = (actual_steps[i] as i64).saturating_mul(SCAN_Q_UNIT);
-                    let d = earned_arr[i].saturating_sub(spent);
-                    raw_delta[i] = d;
-                    if d > 0 {
-                        let room = cap.saturating_sub(cur).max(0) as u128;
-                        let a = (d as u128).min(room);
-                        allow_pos[i] = a;
-                        sum_pos = sum_pos.saturating_add(a);
-                    } else if d < 0 {
-                        let room = cur.saturating_add(cap).max(0) as u128;
-                        let a = (d.unsigned_abs() as u128).min(room);
-                        allow_neg[i] = a;
-                        sum_neg = sum_neg.saturating_add(a);
-                    }
-                }
-                let balanced = sum_pos.min(sum_neg);
-                let mut applied_pos = [0i64; MAX_LRU_SHARDS];
-                let mut applied_neg = [0i64; MAX_LRU_SHARDS];
-                let scale_side =
-                    |allow: &[u128; MAX_LRU_SHARDS],
-                     side_sum: u128,
-                     target: u128,
-                     out_mag: &mut [i64; MAX_LRU_SHARDS]| {
-                        if target == 0 || side_sum == 0 {
-                            return;
-                        }
-                        if side_sum == target {
-                            for i in 0..online_count {
-                                out_mag[i] = allow[i].min(i64::MAX as u128) as i64;
-                            }
-                            return;
-                        }
-                        let mut acc: u128 = 0;
-                        let mut frac = [0u128; MAX_LRU_SHARDS];
-                        for i in 0..online_count {
-                            if allow[i] == 0 {
-                                continue;
-                            }
-                            let num = allow[i].saturating_mul(target);
-                            let q = num / side_sum;
-                            frac[i] = num % side_sum;
-                            out_mag[i] = q.min(i64::MAX as u128) as i64;
-                            acc = acc.saturating_add(q);
-                        }
-                        let mut rem_bits = target.saturating_sub(acc);
-                        let mut used = 0u32;
-                        while rem_bits > 0 {
-                            let mut best: Option<(usize, u128, usize)> = None;
-                            for i in 0..online_count {
-                                if allow[i] == 0 || (used & (1u32 << i)) != 0 {
-                                    continue;
-                                }
-                                let f = frac[i];
-                                let d = dists[i];
-                                if best.is_none_or(|(_, bf, bd)| f > bf || (f == bf && d < bd)) {
-                                    best = Some((i, f, d));
-                                }
-                            }
-                            let Some((bi, _, _)) = best else {
-                                break;
-                            };
-                            out_mag[bi] = out_mag[bi].saturating_add(1);
-                            used |= 1u32 << bi;
-                            rem_bits -= 1;
-                        }
-                    };
-                if balanced > 0 {
-                    scale_side(&allow_pos, sum_pos, balanced, &mut applied_pos);
-                    scale_side(&allow_neg, sum_neg, balanced, &mut applied_neg);
-                }
-
-                // If an in-set peer is pinned at its `±cap` ceiling/floor while
-                // out-of-set shards (e.g. a persistently contended peer holding
-                // opposite-sign credit) carry offsetting credit, relieve the
-                // blocked unapplied delta symmetrically against those out-of-set
-                // shards toward `0` (preserving exact global zero-sum and
-                // weighted proportionality among uncontended survivors).
-                let mut ext_delta = [0i64; MAX_LRU_SHARDS];
-                let mut relieve_against_external =
-                    |in_allow: &[u128; MAX_LRU_SHARDS],
-                     in_applied: &mut [i64; MAX_LRU_SHARDS],
-                     want_ext_neg: bool| {
-                        let mut rem_allow = [0u128; MAX_LRU_SHARDS];
-                        let mut rem_sum: u128 = 0;
-                        for i in 0..online_count {
-                            let used_i = in_applied[i].max(0) as u128;
-                            let r = in_allow[i].saturating_sub(used_i);
-                            rem_allow[i] = r;
-                            rem_sum = rem_sum.saturating_add(r);
-                        }
-                        if rem_sum == 0 {
-                            return;
-                        }
-                        let mut ext_allow = [0u128; MAX_LRU_SHARDS];
-                        let mut ext_sum: u128 = 0;
-                        for s in 0..MAX_LRU_SHARDS {
-                            if (same_gen_mask & (1u32 << s)) != 0 {
-                                continue;
-                            }
-                            let v = sched.rem_q32[s];
-                            if (want_ext_neg && v < 0) || (!want_ext_neg && v > 0) {
-                                let m = v.unsigned_abs() as u128;
-                                ext_allow[s] = m;
-                                ext_sum = ext_sum.saturating_add(m);
-                            }
-                        }
-                        let relief = rem_sum.min(ext_sum);
-                        if relief == 0 {
-                            return;
-                        }
-                        let mut extra_in = [0i64; MAX_LRU_SHARDS];
-                        scale_side(&rem_allow, rem_sum, relief, &mut extra_in);
-                        for i in 0..online_count {
-                            in_applied[i] = in_applied[i].saturating_add(extra_in[i]);
-                        }
-                        let mut ext_mag = [0i64; MAX_LRU_SHARDS];
-                        if ext_sum == relief {
-                            for s in 0..MAX_LRU_SHARDS {
-                                ext_mag[s] = ext_allow[s].min(i64::MAX as u128) as i64;
-                            }
-                        } else {
-                            let mut acc: u128 = 0;
-                            let mut frac = [0u128; MAX_LRU_SHARDS];
-                            for s in 0..MAX_LRU_SHARDS {
-                                if ext_allow[s] == 0 {
-                                    continue;
-                                }
-                                let num = ext_allow[s].saturating_mul(relief);
-                                let q = num / ext_sum;
-                                frac[s] = num % ext_sum;
-                                ext_mag[s] = q.min(i64::MAX as u128) as i64;
-                                acc = acc.saturating_add(q);
-                            }
-                            let mut rem_bits = relief.saturating_sub(acc);
-                            let mut used = 0u32;
-                            while rem_bits > 0 {
-                                let mut best: Option<(usize, u128)> = None;
-                                for s in 0..MAX_LRU_SHARDS {
-                                    if ext_allow[s] == 0 || (used & (1u32 << s)) != 0 {
-                                        continue;
-                                    }
-                                    let f = frac[s];
-                                    if best.is_none_or(|(_, bf)| f > bf) {
-                                        best = Some((s, f));
-                                    }
-                                }
-                                let Some((bs, _)) = best else {
-                                    break;
-                                };
-                                ext_mag[bs] = ext_mag[bs].saturating_add(1);
-                                used |= 1u32 << bs;
-                                rem_bits -= 1;
-                            }
-                        }
-                        for s in 0..MAX_LRU_SHARDS {
-                            if ext_mag[s] == 0 {
-                                continue;
-                            }
-                            ext_delta[s] = if want_ext_neg {
-                                ext_delta[s].saturating_add(ext_mag[s])
-                            } else {
-                                ext_delta[s].saturating_sub(ext_mag[s])
-                            };
-                        }
-                    };
-                if sum_neg > balanced {
-                    relieve_against_external(&allow_neg, &mut applied_neg, true);
-                }
-                if sum_pos > balanced {
-                    relieve_against_external(&allow_pos, &mut applied_pos, false);
-                }
-
-                for i in 0..online_count {
-                    let s = online_shards[i] as usize;
-                    if (same_gen_mask & (1u32 << s)) == 0 {
-                        continue;
-                    }
-                    let delta = if raw_delta[i] > 0 {
-                        applied_pos[i]
-                    } else if raw_delta[i] < 0 {
-                        -applied_neg[i]
-                    } else {
-                        0
-                    };
-                    if delta == 0 {
-                        continue;
-                    }
-                    let next = sched.rem_q32[s].saturating_add(delta);
-                    sched.rem_q32[s] = next;
-                    SHARD_SCAN_REM_Q32[s].store(next, Ordering::Release);
-                    SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
-                }
-                for s in 0..MAX_LRU_SHARDS {
-                    if ext_delta[s] == 0 {
-                        continue;
-                    }
-                    let next = sched.rem_q32[s].saturating_add(ext_delta[s]);
-                    sched.rem_q32[s] = next;
-                    SHARD_SCAN_REM_Q32[s].store(next, Ordering::Release);
-                    SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
-                }
-            }
-
-            // When an uncontended shard scanned and emptied before settlement
-            // (`emptied_steps > 0`), its work was excluded from normal credit
-            // settlement. If any unscanned surviving shard still carries
-            // negative debt (e.g. owed to a persistently contended 3rd shard),
-            // symmetrically forgive up to its earned share of `emptied_steps`
-            // toward `0` against positive-credit shards (never crossing `0` and
-            // preserving exact global zero-sum), so repeated empty/refill of a
-            // peer can never starve a negative-debt survivor indefinitely.
-            if emptied_steps > 0 && settled_count > 0 && active_weight_with_emptied > 0 {
-                let mut allow_forgive_neg = [0u128; MAX_LRU_SHARDS];
-                let mut sum_forgive_neg: u128 = 0;
-                for i in 0..online_count {
-                    let s = online_shards[i] as usize;
-                    if (same_gen_mask & (1u32 << s)) == 0 || actual_steps[i] != 0 {
-                        continue;
-                    }
-                    let cur = sched.rem_q32[s];
-                    if cur >= 0 {
-                        continue;
-                    }
-                    let earned = ((weights[i] as u128)
-                        .saturating_mul(emptied_steps as u128)
-                        .saturating_mul(SCAN_Q_UNIT as u128))
-                        / (active_weight_with_emptied as u128);
-                    let a = earned.min(cur.unsigned_abs() as u128);
-                    allow_forgive_neg[s] = a;
-                    sum_forgive_neg = sum_forgive_neg.saturating_add(a);
-                }
-                if sum_forgive_neg > 0 {
-                    let mut allow_forgive_pos = [0u128; MAX_LRU_SHARDS];
-                    let mut sum_forgive_pos: u128 = 0;
-                    for s in 0..MAX_LRU_SHARDS {
-                        let cur = sched.rem_q32[s];
-                        if cur > 0 {
-                            let m = cur as u128;
-                            allow_forgive_pos[s] = m;
-                            sum_forgive_pos = sum_forgive_pos.saturating_add(m);
-                        }
-                    }
-                    let forgive = sum_forgive_neg.min(sum_forgive_pos);
-                    if forgive > 0 {
-                        let scale_all =
-                            |allow: &[u128; MAX_LRU_SHARDS],
-                             side_sum: u128,
-                             out_mag: &mut [i64; MAX_LRU_SHARDS]| {
-                                if side_sum == forgive {
-                                    for s in 0..MAX_LRU_SHARDS {
-                                        out_mag[s] = allow[s].min(i64::MAX as u128) as i64;
-                                    }
-                                    return;
-                                }
-                                let mut acc: u128 = 0;
-                                let mut frac = [0u128; MAX_LRU_SHARDS];
-                                for s in 0..MAX_LRU_SHARDS {
-                                    if allow[s] == 0 {
-                                        continue;
-                                    }
-                                    let num = allow[s].saturating_mul(forgive);
-                                    let q = num / side_sum;
-                                    frac[s] = num % side_sum;
-                                    out_mag[s] = q.min(i64::MAX as u128) as i64;
-                                    acc = acc.saturating_add(q);
-                                }
-                                let mut rem_bits = forgive.saturating_sub(acc);
-                                let mut used = 0u32;
-                                while rem_bits > 0 {
-                                    let mut best: Option<(usize, u128)> = None;
-                                    for s in 0..MAX_LRU_SHARDS {
-                                        if allow[s] == 0 || (used & (1u32 << s)) != 0 {
-                                            continue;
-                                        }
-                                        let f = frac[s];
-                                        if best.is_none_or(|(_, bf)| f > bf) {
-                                            best = Some((s, f));
-                                        }
-                                    }
-                                    let Some((bs, _)) = best else {
-                                        break;
-                                    };
-                                    out_mag[bs] = out_mag[bs].saturating_add(1);
-                                    used |= 1u32 << bs;
-                                    rem_bits -= 1;
-                                }
-                            };
-                        let mut add_neg = [0i64; MAX_LRU_SHARDS];
-                        let mut sub_pos = [0i64; MAX_LRU_SHARDS];
-                        scale_all(&allow_forgive_neg, sum_forgive_neg, &mut add_neg);
-                        scale_all(&allow_forgive_pos, sum_forgive_pos, &mut sub_pos);
-                        for s in 0..MAX_LRU_SHARDS {
-                            let d = add_neg[s].saturating_sub(sub_pos[s]);
-                            if d == 0 {
-                                continue;
-                            }
-                            let next = sched.rem_q32[s].saturating_add(d);
-                            sched.rem_q32[s] = next;
-                            SHARD_SCAN_REM_Q32[s].store(next, Ordering::Release);
-                            SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
-                        }
-                    }
-                }
-            }
-
-            // Update per-shard packed `(unserved_calls_hi32, unserved_steps_lo32)`
-            // for every shard that stayed in its entry generation so any
-            // available shard waiting `>= 2 * online_count` calls AND
-            // `>= 2 * ceil(total_weight / w)` total steps is guaranteed service.
-            if total_steps_taken > 0 {
-                for i in 0..online_count {
-                    let s = online_shards[i] as usize;
-                    if weights[i] == 0 || sched.gen[s] != entry_gens[i] {
-                        continue;
-                    }
-                    let next_unserved = if actual_steps[i] > 0 {
-                        0u64
-                    } else {
-                        let prev = sched.unserved_steps[s];
-                        let prev_calls = prev >> 32;
-                        let prev_steps = prev & 0xffff_ffff;
-                        let new_calls = prev_calls.saturating_add(1).min(u32::MAX as u64);
-                        let new_steps = prev_steps
-                            .saturating_add(total_steps_taken as u64)
-                            .min(u32::MAX as u64);
-                        (new_calls << 32) | new_steps
-                    };
-                    if next_unserved != sched.unserved_steps[s] {
-                        sched.unserved_steps[s] = next_unserved;
-                        SHARD_UNSERVED_MIRROR[s].store(next_unserved, Ordering::Release);
-                        SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
-                    }
-                }
-            }
-
-            // Update full 64-bit strictly monotone retry stamps (even = idle,
-            // odd = retry pending) strictly for shards still in `entry_gens[i]`.
-            // When all scanned work landed on shards that emptied before
-            // settlement (`emptied_steps > 0 && settled_steps == 0`), also
-            // grant unscanned survivors a scale-invariant one-shot retry so
-            // alternating peer contention + empty/refill can never starve a
-            // continuously available shard.
-            let mut local_retry_set_mask = retry_set_mask;
-            if emptied_steps > 0 && settled_steps == 0 && settled_count > 0 {
-                for i in 0..online_count {
-                    let s = online_shards[i] as usize;
-                    if (same_gen_mask & (1u32 << s)) != 0 && actual_steps[i] == 0 {
-                        local_retry_set_mask |= 1u32 << s;
-                    }
-                }
-            }
-            let retry_touched_mask = local_retry_set_mask | retry_clear_mask;
-            if retry_touched_mask != 0 {
-                for i in 0..online_count {
-                    let s = online_shards[i] as usize;
-                    let bit = 1u32 << s;
-                    if (retry_touched_mask & bit) == 0 || sched.gen[s] != entry_gens[i] {
-                        continue;
-                    }
-                    if (local_retry_set_mask & bit) != 0 {
-                        let cur = sched.retry_stamp[s];
-                        let next = cur.wrapping_add(if (cur & 1) == 0 { 1 } else { 2 });
-                        sched.retry_stamp[s] = next;
-                        SHARD_RETRY_MIRROR[s].store(next, Ordering::Release);
-                        SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
-                    } else if (retry_clear_mask & bit) != 0 {
-                        let stamp = entry_retry_stamps[i];
-                        if (stamp & 1) != 0 && sched.retry_stamp[s] == stamp {
-                            let next = stamp.wrapping_add(1);
-                            sched.retry_stamp[s] = next;
-                            SHARD_RETRY_MIRROR[s].store(next, Ordering::Release);
-                            SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
-                        }
-                    }
-                }
-            }
-        };
-        #[cfg(feature = "host_harness")]
-        commit_exit();
-        #[cfg(not(feature = "host_harness"))]
-        x86_64::instructions::interrupts::without_interrupts(commit_exit);
+        settle_scan_sched_exit(
+            online_count,
+            &online_shards,
+            &weights,
+            &entry_gens,
+            &entry_retry_stamps,
+            &actual_steps,
+            &dists,
+            total_steps_taken,
+            contended_mask,
+            retry_set_mask,
+            retry_clear_mask,
+        );
     }
 
     let has_pending_adds = PENDING_ADD_CPUS.load(Ordering::Acquire) != 0
@@ -11343,6 +11063,623 @@ pub fn lru_scan_inactive_anon_candidates(scan_budget: usize, out: &mut [u64]) ->
         promoted: total_promoted,
         exhausted: all_exhausted && !has_pending_adds,
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn settle_scan_sched_exit(
+    online_count: usize,
+    online_shards: &[u8; MAX_LRU_SHARDS],
+    weights: &[usize; MAX_LRU_SHARDS],
+    entry_gens: &[u64; MAX_LRU_SHARDS],
+    entry_retry_stamps: &[u64; MAX_LRU_SHARDS],
+    actual_steps: &[usize; MAX_LRU_SHARDS],
+    dists: &[usize; MAX_LRU_SHARDS],
+    total_steps_taken: usize,
+    contended_mask: u32,
+    retry_set_mask: u32,
+    retry_clear_mask: u32,
+) {
+    let commit_exit = || {
+        let mut sched_guard = SCAN_SCHED_LOCK.0.lock();
+        let sched = &mut *sched_guard;
+        // First sync every shard whose `SHARD_EMPTY_GEN` advanced to `0`
+        // (advancing its 64-bit retry stamp to the next strictly greater
+        // even value) and immediately rebalance any resulting non-zero
+        // global credit sum back to exact `0` by pulling only opposite-sign
+        // entries toward `0` (so emptying positive shards can never trap
+        // surviving negative shards in indefinite starvation, e.g. `[2, 1, 1]`).
+        for s in 0..MAX_LRU_SHARDS {
+            let cur_gen = SHARD_EMPTY_GEN[s].load(Ordering::Acquire);
+            if sched.gen[s] < cur_gen {
+                sched.gen[s] = cur_gen;
+                sched.rem_q32[s] = 0;
+                let next_even = sched.retry_stamp[s].wrapping_add(2) & !1u64;
+                sched.retry_stamp[s] = next_even;
+                sched.unserved_steps[s] = 0;
+                SHARD_SCAN_REM_Q32[s].store(0, Ordering::Release);
+                SHARD_RETRY_MIRROR[s].store(next_even, Ordering::Release);
+                SHARD_UNSERVED_MIRROR[s].store(0, Ordering::Release);
+                SHARD_SCAN_GEN_MIRROR[s].store(cur_gen, Ordering::Release);
+            } else if sched.rem_q32[s] != 0 {
+                // If a shard shrank without emptying, clamp its stored
+                // balance immediately to its current residency bound
+                // `±cur_w` before the global zero-sum rebalance below so
+                // shrunk shards never carry stale multi-round debt.
+                let cur_w = SHARD_INACTIVE_NODES[s].load(Ordering::Acquire).max(1);
+                let cur_cap = (cur_w.min(SCAN_REM_CAP_NODES) as i64)
+                    .saturating_mul(SCAN_Q_UNIT)
+                    .min(SCAN_REM_CAP);
+                let clamped = sched.rem_q32[s].clamp(-cur_cap, cur_cap);
+                if clamped != sched.rem_q32[s] {
+                    sched.rem_q32[s] = clamped;
+                    SHARD_SCAN_REM_Q32[s].store(clamped, Ordering::Release);
+                    SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                }
+            }
+        }
+        let mut net_sum: i128 = 0;
+        for s in 0..MAX_LRU_SHARDS {
+            net_sum += sched.rem_q32[s] as i128;
+        }
+        if net_sum != 0 {
+            let target_neg = net_sum < 0;
+            let mag_to_clear: u128 = net_sum.unsigned_abs();
+            let mut side_total: u128 = 0;
+            for s in 0..MAX_LRU_SHARDS {
+                let v = sched.rem_q32[s];
+                if (target_neg && v < 0) || (!target_neg && v > 0) {
+                    side_total = side_total.saturating_add(v.unsigned_abs() as u128);
+                }
+            }
+            if side_total > 0 {
+                sched.scratch.adj.fill(0);
+                sched.scratch.frac.fill(0);
+                let mut acc: u128 = 0;
+                for s in 0..MAX_LRU_SHARDS {
+                    let v = sched.rem_q32[s];
+                    if (target_neg && v < 0) || (!target_neg && v > 0) {
+                        let m = v.unsigned_abs() as u128;
+                        let num = m.saturating_mul(mag_to_clear);
+                        let q = (num / side_total).min(m);
+                        sched.scratch.frac[s] = num % side_total;
+                        sched.scratch.adj[s] = q;
+                        acc = acc.saturating_add(q);
+                    }
+                }
+                let mut rem_bits = mag_to_clear.saturating_sub(acc);
+                let mut used = 0u32;
+                while rem_bits > 0 {
+                    let mut best: Option<(usize, u128)> = None;
+                    for s in 0..MAX_LRU_SHARDS {
+                        if (used & (1u32 << s)) != 0 {
+                            continue;
+                        }
+                        let v = sched.rem_q32[s];
+                        if !((target_neg && v < 0) || (!target_neg && v > 0)) {
+                            continue;
+                        }
+                        if sched.scratch.adj[s] >= v.unsigned_abs() as u128 {
+                            continue;
+                        }
+                        let f = sched.scratch.frac[s];
+                        if best.is_none_or(|(_, bf)| f > bf) {
+                            best = Some((s, f));
+                        }
+                    }
+                    let Some((bs, _)) = best else {
+                        break;
+                    };
+                    sched.scratch.adj[bs] = sched.scratch.adj[bs].saturating_add(1);
+                    used |= 1u32 << bs;
+                    rem_bits -= 1;
+                }
+                for s in 0..MAX_LRU_SHARDS {
+                    if sched.scratch.adj[s] == 0 {
+                        continue;
+                    }
+                    let delta = sched.scratch.adj[s].min(i64::MAX as u128) as i64;
+                    let next = if target_neg {
+                        sched.rem_q32[s].saturating_add(delta)
+                    } else {
+                        sched.rem_q32[s].saturating_sub(delta)
+                    };
+                    sched.rem_q32[s] = next;
+                    SHARD_SCAN_REM_Q32[s].store(next, Ordering::Release);
+                    SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                }
+            }
+        }
+
+        let mut same_gen_mask = 0u32;
+        let mut settled_count = 0usize;
+        let mut settled_weight = 0usize;
+        let mut settled_steps = 0usize;
+        let mut emptied_steps = 0usize;
+        let mut active_weight_with_emptied = 0usize;
+
+        if total_steps_taken > 0 {
+            for i in 0..online_count {
+                let s = online_shards[i] as usize;
+                let cur_gen = sched.gen[s];
+                if weights[i] == 0 || (contended_mask & (1u32 << s)) != 0 {
+                    continue;
+                }
+                if cur_gen != entry_gens[i] {
+                    if entry_gens[i] != u64::MAX {
+                        emptied_steps = emptied_steps.saturating_add(actual_steps[i]);
+                        active_weight_with_emptied =
+                            active_weight_with_emptied.saturating_add(weights[i]);
+                    }
+                    continue;
+                }
+                same_gen_mask |= 1u32 << s;
+                settled_count += 1;
+                settled_weight = settled_weight.saturating_add(weights[i]);
+                settled_steps = settled_steps.saturating_add(actual_steps[i]);
+                active_weight_with_emptied = active_weight_with_emptied.saturating_add(weights[i]);
+            }
+        }
+
+        let scale_side = |allow: &[u128; MAX_LRU_SHARDS],
+                          side_sum: u128,
+                          target: u128,
+                          out_mag: &mut [i64; MAX_LRU_SHARDS],
+                          frac: &mut [u128; MAX_LRU_SHARDS]| {
+            out_mag.fill(0);
+            if target == 0 || side_sum == 0 {
+                return;
+            }
+            if side_sum == target {
+                for i in 0..online_count {
+                    out_mag[i] = allow[i].min(i64::MAX as u128) as i64;
+                }
+                return;
+            }
+            let mut acc: u128 = 0;
+            frac.fill(0);
+            for i in 0..online_count {
+                if allow[i] == 0 {
+                    continue;
+                }
+                let num = allow[i].saturating_mul(target);
+                let q = num / side_sum;
+                frac[i] = num % side_sum;
+                out_mag[i] = q.min(i64::MAX as u128) as i64;
+                acc = acc.saturating_add(q);
+            }
+            let mut rem_bits = target.saturating_sub(acc);
+            let mut used = 0u32;
+            while rem_bits > 0 {
+                let mut best: Option<(usize, u128, usize)> = None;
+                for i in 0..online_count {
+                    if allow[i] == 0 || (used & (1u32 << i)) != 0 {
+                        continue;
+                    }
+                    let f = frac[i];
+                    let d = dists[i];
+                    if best.is_none_or(|(_, bf, bd)| f > bf || (f == bf && d < bd)) {
+                        best = Some((i, f, d));
+                    }
+                }
+                let Some((bi, _, _)) = best else {
+                    break;
+                };
+                out_mag[bi] = out_mag[bi].saturating_add(1);
+                used |= 1u32 << bi;
+                rem_bits -= 1;
+            }
+        };
+
+        if total_steps_taken > 0 && settled_count > 1 && settled_weight > 0 && settled_steps > 0 {
+            let sc = &mut sched.scratch;
+            sc.post_weights.fill(0);
+            for i in 0..online_count {
+                let s = online_shards[i] as usize;
+                if (same_gen_mask & (1u32 << s)) == 0 {
+                    continue;
+                }
+                sc.post_weights[i] = SHARD_INACTIVE_NODES[s].load(Ordering::Acquire).max(1);
+            }
+            let total_q32 = (settled_steps as u128).saturating_mul(SCAN_Q_UNIT as u128);
+            sc.earned_arr.fill(0);
+            let mut earned_sum: u128 = 0;
+            sc.rem_frac.fill(0);
+            for i in 0..online_count {
+                let s = online_shards[i] as usize;
+                if (same_gen_mask & (1u32 << s)) == 0 {
+                    continue;
+                }
+                let num = (weights[i] as u128).saturating_mul(total_q32);
+                let q = num / (settled_weight as u128);
+                sc.rem_frac[i] = num % (settled_weight as u128);
+                sc.earned_arr[i] = q.min(i64::MAX as u128) as i64;
+                earned_sum = earned_sum.saturating_add(q);
+            }
+            let mut leftover = total_q32.saturating_sub(earned_sum);
+            let mut given = 0u32;
+            while leftover > 0 {
+                let mut best: Option<(usize, u128, usize)> = None;
+                for i in 0..online_count {
+                    let s = online_shards[i] as usize;
+                    if (same_gen_mask & (1u32 << s)) == 0 || (given & (1u32 << i)) != 0 {
+                        continue;
+                    }
+                    let rf = sc.rem_frac[i];
+                    let d = dists[i];
+                    if best.is_none_or(|(_, brf, bd)| rf > brf || (rf == brf && d < bd)) {
+                        best = Some((i, rf, d));
+                    }
+                }
+                let Some((bi, _, _)) = best else {
+                    break;
+                };
+                sc.earned_arr[bi] = sc.earned_arr[bi].saturating_add(1);
+                given |= 1u32 << bi;
+                leftover -= 1;
+            }
+
+            sc.raw_delta.fill(0);
+            sc.allow_pos.fill(0);
+            sc.allow_neg.fill(0);
+            let mut sum_pos: u128 = 0;
+            let mut sum_neg: u128 = 0;
+            for i in 0..online_count {
+                let s = online_shards[i] as usize;
+                if (same_gen_mask & (1u32 << s)) == 0 {
+                    continue;
+                }
+                let post_w = sc.post_weights[i];
+                let cap = (post_w.min(SCAN_REM_CAP_NODES) as i64)
+                    .saturating_mul(SCAN_Q_UNIT)
+                    .min(SCAN_REM_CAP);
+                let cur = sched.rem_q32[s];
+                let spent = (actual_steps[i] as i64).saturating_mul(SCAN_Q_UNIT);
+                let d = sc.earned_arr[i].saturating_sub(spent);
+                sc.raw_delta[i] = d;
+                if d > 0 {
+                    let room = cap.saturating_sub(cur).max(0) as u128;
+                    let a = (d as u128).min(room);
+                    sc.allow_pos[i] = a;
+                    sum_pos = sum_pos.saturating_add(a);
+                } else if d < 0 {
+                    let room = cur.saturating_add(cap).max(0) as u128;
+                    let a = (d.unsigned_abs() as u128).min(room);
+                    sc.allow_neg[i] = a;
+                    sum_neg = sum_neg.saturating_add(a);
+                }
+            }
+            let balanced = sum_pos.min(sum_neg);
+            sc.applied_pos.fill(0);
+            sc.applied_neg.fill(0);
+            if balanced > 0 {
+                scale_side(
+                    &sc.allow_pos,
+                    sum_pos,
+                    balanced,
+                    &mut sc.applied_pos,
+                    &mut sc.frac,
+                );
+                scale_side(
+                    &sc.allow_neg,
+                    sum_neg,
+                    balanced,
+                    &mut sc.applied_neg,
+                    &mut sc.frac,
+                );
+            }
+
+            sc.ext_delta.fill(0);
+            for (want_ext_neg, active) in [(true, sum_neg > balanced), (false, sum_pos > balanced)]
+            {
+                if !active {
+                    continue;
+                }
+                let in_allow = if want_ext_neg {
+                    &sc.allow_neg
+                } else {
+                    &sc.allow_pos
+                };
+                let in_applied_ref = if want_ext_neg {
+                    &sc.applied_neg
+                } else {
+                    &sc.applied_pos
+                };
+                sc.rem_allow.fill(0);
+                let mut rem_sum: u128 = 0;
+                for i in 0..online_count {
+                    let used_i = in_applied_ref[i].max(0) as u128;
+                    let r = in_allow[i].saturating_sub(used_i);
+                    sc.rem_allow[i] = r;
+                    rem_sum = rem_sum.saturating_add(r);
+                }
+                if rem_sum == 0 {
+                    continue;
+                }
+                sc.ext_allow.fill(0);
+                let mut ext_sum: u128 = 0;
+                for s in 0..MAX_LRU_SHARDS {
+                    if (same_gen_mask & (1u32 << s)) != 0 {
+                        continue;
+                    }
+                    let v = sched.rem_q32[s];
+                    if (want_ext_neg && v < 0) || (!want_ext_neg && v > 0) {
+                        let m = v.unsigned_abs() as u128;
+                        sc.ext_allow[s] = m;
+                        ext_sum = ext_sum.saturating_add(m);
+                    }
+                }
+                let relief = rem_sum.min(ext_sum);
+                if relief == 0 {
+                    continue;
+                }
+                scale_side(
+                    &sc.rem_allow,
+                    rem_sum,
+                    relief,
+                    &mut sc.extra_in,
+                    &mut sc.frac,
+                );
+                let in_applied = if want_ext_neg {
+                    &mut sc.applied_neg
+                } else {
+                    &mut sc.applied_pos
+                };
+                for i in 0..online_count {
+                    in_applied[i] = in_applied[i].saturating_add(sc.extra_in[i]);
+                }
+                sc.ext_mag.fill(0);
+                if ext_sum == relief {
+                    for s in 0..MAX_LRU_SHARDS {
+                        sc.ext_mag[s] = sc.ext_allow[s].min(i64::MAX as u128) as i64;
+                    }
+                } else {
+                    let mut acc: u128 = 0;
+                    sc.frac.fill(0);
+                    for s in 0..MAX_LRU_SHARDS {
+                        if sc.ext_allow[s] == 0 {
+                            continue;
+                        }
+                        let num = sc.ext_allow[s].saturating_mul(relief);
+                        let q = num / ext_sum;
+                        sc.frac[s] = num % ext_sum;
+                        sc.ext_mag[s] = q.min(i64::MAX as u128) as i64;
+                        acc = acc.saturating_add(q);
+                    }
+                    let mut rem_bits = relief.saturating_sub(acc);
+                    let mut used = 0u32;
+                    while rem_bits > 0 {
+                        let mut best: Option<(usize, u128)> = None;
+                        for s in 0..MAX_LRU_SHARDS {
+                            if sc.ext_allow[s] == 0 || (used & (1u32 << s)) != 0 {
+                                continue;
+                            }
+                            let f = sc.frac[s];
+                            if best.is_none_or(|(_, bf)| f > bf) {
+                                best = Some((s, f));
+                            }
+                        }
+                        let Some((bs, _)) = best else {
+                            break;
+                        };
+                        sc.ext_mag[bs] = sc.ext_mag[bs].saturating_add(1);
+                        used |= 1u32 << bs;
+                        rem_bits -= 1;
+                    }
+                }
+                for s in 0..MAX_LRU_SHARDS {
+                    if sc.ext_mag[s] == 0 {
+                        continue;
+                    }
+                    sc.ext_delta[s] = if want_ext_neg {
+                        sc.ext_delta[s].saturating_add(sc.ext_mag[s])
+                    } else {
+                        sc.ext_delta[s].saturating_sub(sc.ext_mag[s])
+                    };
+                }
+            }
+
+            for i in 0..online_count {
+                let s = online_shards[i] as usize;
+                if (same_gen_mask & (1u32 << s)) == 0 {
+                    continue;
+                }
+                let delta = if sc.raw_delta[i] > 0 {
+                    sc.applied_pos[i]
+                } else if sc.raw_delta[i] < 0 {
+                    -sc.applied_neg[i]
+                } else {
+                    0
+                };
+                if delta == 0 {
+                    continue;
+                }
+                let next = sched.rem_q32[s].saturating_add(delta);
+                sched.rem_q32[s] = next;
+                SHARD_SCAN_REM_Q32[s].store(next, Ordering::Release);
+                SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+            }
+            for s in 0..MAX_LRU_SHARDS {
+                if sc.ext_delta[s] == 0 {
+                    continue;
+                }
+                let next = sched.rem_q32[s].saturating_add(sc.ext_delta[s]);
+                sched.rem_q32[s] = next;
+                SHARD_SCAN_REM_Q32[s].store(next, Ordering::Release);
+                SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+            }
+        }
+
+        if emptied_steps > 0 && settled_count > 0 && active_weight_with_emptied > 0 {
+            let sc = &mut sched.scratch;
+            sc.allow_forgive_neg.fill(0);
+            let mut sum_forgive_neg: u128 = 0;
+            for i in 0..online_count {
+                let s = online_shards[i] as usize;
+                if (same_gen_mask & (1u32 << s)) == 0 || actual_steps[i] != 0 {
+                    continue;
+                }
+                let cur = sched.rem_q32[s];
+                if cur >= 0 {
+                    continue;
+                }
+                let earned = ((weights[i] as u128)
+                    .saturating_mul(emptied_steps as u128)
+                    .saturating_mul(SCAN_Q_UNIT as u128))
+                    / (active_weight_with_emptied as u128);
+                let a = earned.min(cur.unsigned_abs() as u128);
+                sc.allow_forgive_neg[s] = a;
+                sum_forgive_neg = sum_forgive_neg.saturating_add(a);
+            }
+            if sum_forgive_neg > 0 {
+                sc.allow_forgive_pos.fill(0);
+                let mut sum_forgive_pos: u128 = 0;
+                for s in 0..MAX_LRU_SHARDS {
+                    let cur = sched.rem_q32[s];
+                    if cur > 0 {
+                        let m = cur as u128;
+                        sc.allow_forgive_pos[s] = m;
+                        sum_forgive_pos = sum_forgive_pos.saturating_add(m);
+                    }
+                }
+                let forgive = sum_forgive_neg.min(sum_forgive_pos);
+                if forgive > 0 {
+                    let scale_all =
+                        |allow: &[u128; MAX_LRU_SHARDS],
+                         side_sum: u128,
+                         out_mag: &mut [i64; MAX_LRU_SHARDS],
+                         frac: &mut [u128; MAX_LRU_SHARDS]| {
+                            out_mag.fill(0);
+                            if side_sum == forgive {
+                                for s in 0..MAX_LRU_SHARDS {
+                                    out_mag[s] = allow[s].min(i64::MAX as u128) as i64;
+                                }
+                                return;
+                            }
+                            let mut acc: u128 = 0;
+                            frac.fill(0);
+                            for s in 0..MAX_LRU_SHARDS {
+                                if allow[s] == 0 {
+                                    continue;
+                                }
+                                let num = allow[s].saturating_mul(forgive);
+                                let q = num / side_sum;
+                                frac[s] = num % side_sum;
+                                out_mag[s] = q.min(i64::MAX as u128) as i64;
+                                acc = acc.saturating_add(q);
+                            }
+                            let mut rem_bits = forgive.saturating_sub(acc);
+                            let mut used = 0u32;
+                            while rem_bits > 0 {
+                                let mut best: Option<(usize, u128)> = None;
+                                for s in 0..MAX_LRU_SHARDS {
+                                    if allow[s] == 0 || (used & (1u32 << s)) != 0 {
+                                        continue;
+                                    }
+                                    let f = frac[s];
+                                    if best.is_none_or(|(_, bf)| f > bf) {
+                                        best = Some((s, f));
+                                    }
+                                }
+                                let Some((bs, _)) = best else {
+                                    break;
+                                };
+                                out_mag[bs] = out_mag[bs].saturating_add(1);
+                                used |= 1u32 << bs;
+                                rem_bits -= 1;
+                            }
+                        };
+                    scale_all(
+                        &sc.allow_forgive_neg,
+                        sum_forgive_neg,
+                        &mut sc.add_neg,
+                        &mut sc.frac,
+                    );
+                    scale_all(
+                        &sc.allow_forgive_pos,
+                        sum_forgive_pos,
+                        &mut sc.sub_pos,
+                        &mut sc.frac,
+                    );
+                    for s in 0..MAX_LRU_SHARDS {
+                        let d = sc.add_neg[s].saturating_sub(sc.sub_pos[s]);
+                        if d == 0 {
+                            continue;
+                        }
+                        let next = sched.rem_q32[s].saturating_add(d);
+                        sched.rem_q32[s] = next;
+                        SHARD_SCAN_REM_Q32[s].store(next, Ordering::Release);
+                        SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                    }
+                }
+            }
+        }
+
+        if total_steps_taken > 0 {
+            for i in 0..online_count {
+                let s = online_shards[i] as usize;
+                if weights[i] == 0 || sched.gen[s] != entry_gens[i] {
+                    continue;
+                }
+                let next_unserved = if actual_steps[i] > 0 {
+                    0u64
+                } else {
+                    let prev = sched.unserved_steps[s];
+                    let prev_calls = prev >> 32;
+                    let prev_steps = prev & 0xffff_ffff;
+                    let new_calls = prev_calls.saturating_add(1).min(u32::MAX as u64);
+                    let new_steps = prev_steps
+                        .saturating_add(total_steps_taken as u64)
+                        .min(u32::MAX as u64);
+                    (new_calls << 32) | new_steps
+                };
+                if next_unserved != sched.unserved_steps[s] {
+                    sched.unserved_steps[s] = next_unserved;
+                    SHARD_UNSERVED_MIRROR[s].store(next_unserved, Ordering::Release);
+                    SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                }
+            }
+        }
+
+        let mut local_retry_set_mask = retry_set_mask;
+        if emptied_steps > 0 && settled_steps == 0 && settled_count > 0 {
+            for i in 0..online_count {
+                let s = online_shards[i] as usize;
+                if (same_gen_mask & (1u32 << s)) != 0 && actual_steps[i] == 0 {
+                    local_retry_set_mask |= 1u32 << s;
+                }
+            }
+        }
+        let retry_touched_mask = local_retry_set_mask | retry_clear_mask;
+        if retry_touched_mask != 0 {
+            for i in 0..online_count {
+                let s = online_shards[i] as usize;
+                let bit = 1u32 << s;
+                if (retry_touched_mask & bit) == 0 || sched.gen[s] != entry_gens[i] {
+                    continue;
+                }
+                if (local_retry_set_mask & bit) != 0 {
+                    let cur = sched.retry_stamp[s];
+                    let next = cur.wrapping_add(if (cur & 1) == 0 { 1 } else { 2 });
+                    sched.retry_stamp[s] = next;
+                    SHARD_RETRY_MIRROR[s].store(next, Ordering::Release);
+                    SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                } else if (retry_clear_mask & bit) != 0 {
+                    let stamp = entry_retry_stamps[i];
+                    if (stamp & 1) != 0 && sched.retry_stamp[s] == stamp {
+                        let next = stamp.wrapping_add(1);
+                        sched.retry_stamp[s] = next;
+                        SHARD_RETRY_MIRROR[s].store(next, Ordering::Release);
+                        SHARD_SCAN_GEN_MIRROR[s].store(sched.gen[s], Ordering::Release);
+                    }
+                }
+            }
+        }
+    };
+    #[cfg(feature = "host_harness")]
+    commit_exit();
+    #[cfg(not(feature = "host_harness"))]
+    x86_64::instructions::interrupts::without_interrupts(commit_exit);
 }
 
 #[cfg(all(test, feature = "host_harness"))]

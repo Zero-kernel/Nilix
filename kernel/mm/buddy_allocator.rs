@@ -5254,68 +5254,74 @@ impl PcpBuddyPool {
     where
         F: FnOnce(&mut BuddyAllocator, ZoneReserves) -> T,
     {
-        enum FirstPass<T, F> {
-            Done(Option<T>),
-            NeedsReclaim(F),
-        }
-        let first = with_irqs_disabled(|| {
-            let Some(mut guard) = self.buddy.try_lock() else {
-                return FirstPass::Done(None);
-            };
-            if guard.is_empty() {
-                return FirstPass::Done(None);
+        struct BuddyHolderGuard<'a>(&'a core::sync::atomic::AtomicU32);
+        impl Drop for BuddyHolderGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(u32::MAX, Ordering::Release);
             }
-            let min_wm = self.min_watermark_pages();
-            let global_reserve = class.reserve_pages(min_wm);
-            let skip_above = global_reserve.saturating_add(PCP_HIGH_WATERMARK);
-            let busy_below = global_reserve.saturating_add(PCP_REFILL_BATCH);
-            if !self.poisoned.load(Ordering::Acquire) {
-                if self.drain_pcp_into_locked_zones(&mut guard, cpu_limit, skip_above, busy_below) {
-                    return FirstPass::Done(None);
-                }
-                if guard.total_free_pages() < busy_below
-                    && oom_killer::has_transient_cache_reclaim()
-                {
-                    return FirstPass::NeedsReclaim(f);
-                }
-            }
-            FirstPass::Done(self.run_with_locked_zone_set(
-                &mut guard,
-                min_wm,
-                busy_below,
-                prewarm_lru,
-                f,
-            ))
-        });
-        let f = match first {
-            FirstPass::Done(out) => return out,
-            FirstPass::NeedsReclaim(f) => f,
-        };
-        let reclaim = oom_killer::reclaim_transient_caches_nonblocking();
-        if reclaim.busy {
-            return None;
         }
-        with_irqs_disabled(|| {
-            let mut retry_guard = self.buddy.try_lock()?;
-            if retry_guard.is_empty() {
+
+        // Keep `f` in a single `Option<F>` slot (never moved through a generic
+        // `FirstPass<T, F>` return enum or duplicated across two call sites)
+        // and keep pre-warming/teardown in non-generic `#[inline(never)]`
+        // helpers so `#PF` callers stay well inside the 32 KiB kernel stack.
+        let mut f_opt = Some(f);
+        let mut retried = false;
+        loop {
+            let mut needs_reclaim = false;
+            let out = with_irqs_disabled(|| {
+                let Some(mut guard) = self.buddy.try_lock() else {
+                    return None;
+                };
+                if guard.is_empty() {
+                    return None;
+                }
+                let min_wm = self.min_watermark_pages();
+                let global_reserve = class.reserve_pages(min_wm);
+                let skip_above = global_reserve.saturating_add(PCP_HIGH_WATERMARK);
+                let busy_below = global_reserve.saturating_add(PCP_REFILL_BATCH);
+                if !self.poisoned.load(Ordering::Acquire) {
+                    if self
+                        .drain_pcp_into_locked_zones(&mut guard, cpu_limit, skip_above, busy_below)
+                    {
+                        return None;
+                    }
+                    if !retried
+                        && guard.total_free_pages() < busy_below
+                        && oom_killer::has_transient_cache_reclaim()
+                    {
+                        needs_reclaim = true;
+                        return None;
+                    }
+                }
+                let reserves =
+                    self.prepare_locked_zone_set(&mut guard, min_wm, busy_below, prewarm_lru)?;
+                let allocator = guard.best_zone_mut()?;
+                // Publish `buddy_holder_cpu` strictly AFTER reserve pre-warming
+                // has completed so concurrent IRQ-disabled LRU drains never
+                // observe `Busy` before reserves are populated.
+                let _holder = if prewarm_lru {
+                    self.buddy_holder_cpu
+                        .store(cpu_local::current_cpu_id() as u32, Ordering::Release);
+                    Some(BuddyHolderGuard(&self.buddy_holder_cpu))
+                } else {
+                    None
+                };
+                let out = (f_opt.take().unwrap())(allocator, reserves);
+                let zone_poisoned = allocator.poisoned;
+                drop(_holder);
+                self.finish_locked_zone_set(&mut guard, zone_poisoned);
+                Some(out)
+            });
+            if !needs_reclaim {
+                return out;
+            }
+            retried = true;
+            let reclaim = oom_killer::reclaim_transient_caches_nonblocking();
+            if reclaim.busy {
                 return None;
             }
-            let min_wm = self.min_watermark_pages();
-            let global_reserve = class.reserve_pages(min_wm);
-            let skip_above = global_reserve.saturating_add(PCP_HIGH_WATERMARK);
-            let busy_below = global_reserve.saturating_add(PCP_REFILL_BATCH);
-            if !self.poisoned.load(Ordering::Acquire)
-                && self.drain_pcp_into_locked_zones(
-                    &mut retry_guard,
-                    cpu_limit,
-                    skip_above,
-                    busy_below,
-                )
-            {
-                return None;
-            }
-            self.run_with_locked_zone_set(&mut retry_guard, min_wm, busy_below, prewarm_lru, f)
-        })
+        }
     }
 
     fn try_with_allocator_with_reserve<T, F>(
@@ -5332,24 +5338,14 @@ impl PcpBuddyPool {
         })
     }
 
-    fn run_with_locked_zone_set<T, F>(
+    #[inline(never)]
+    fn prepare_locked_zone_set(
         &self,
         guard: &mut BuddyZoneSet,
         min_wm: usize,
         #[allow(unused_variables)] busy_below: usize,
         prewarm_lru: bool,
-        f: F,
-    ) -> Option<T>
-    where
-        F: FnOnce(&mut BuddyAllocator, ZoneReserves) -> T,
-    {
-        struct BuddyHolderGuard<'a>(&'a core::sync::atomic::AtomicU32);
-        impl Drop for BuddyHolderGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(u32::MAX, Ordering::Release);
-            }
-        }
-
+    ) -> Option<ZoneReserves> {
         // Propagate pool-level poisoning to every zone without returning `None`,
         // so fault callers receive a terminal `AllocatorPoisoned` error from the
         // callback instead of mistaking permanent poisoning for transient `Busy`.
@@ -5362,83 +5358,87 @@ impl PcpBuddyPool {
             && !self.poisoned.load(Ordering::Acquire)
             && crate::reclaim::lru_reserve_needs_prewarm()
         {
-            let free_pages = guard.total_free_pages();
-            let low_wm = low_watermark_pages();
-            // Never allow LRU prewarming to pull global free pages below either
-            // the kernel watermark reserve or the caller's `busy_below` floor
-            // (so PCP contention discounted before prewarming can never become
-            // a false `Exhausted` after prewarming).
-            let prewarm_floor = effective_alloc_class(AllocClass::Kernel)
-                .reserve_pages(min_wm)
-                .max(busy_below);
-            crate::reclaim::prewarm_lru_reserve_with(free_pages, low_wm, prewarm_floor, |op| {
-                match op {
-                    crate::reclaim::LruPrewarmOp::Alloc(pages) => {
-                        if self.poisoned.load(Ordering::Acquire)
-                            || pages == 0
-                            || !pages.is_power_of_two()
-                            || Self::buddy_free_pages_locked(guard)
-                                < prewarm_floor.saturating_add(pages)
-                        {
-                            return None;
-                        }
-                        let order = pages.trailing_zeros() as usize;
-                        if order >= ORDER_COUNT {
-                            return None;
-                        }
-                        match guard.try_alloc_pages(order) {
-                            Ok(frame) => Some(frame),
-                            Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned) => {
-                                self.poisoned.store(true, Ordering::Release);
-                                None
-                            }
-                            Err(_) => None,
-                        }
-                    }
-                    crate::reclaim::LruPrewarmOp::Free(frame, pages) => {
-                        if pages > 0 && pages.is_power_of_two() {
-                            let order = pages.trailing_zeros() as usize;
-                            if order < ORDER_COUNT {
-                                if let Err(err) = guard.try_free_pages(frame, order) {
-                                    if err.is_metadata_corruption() {
-                                        self.poisoned.store(true, Ordering::Release);
-                                    }
-                                }
-                            }
-                        }
-                        None
-                    }
-                }
-            });
-            if self.poisoned.load(Ordering::Acquire) {
-                guard.mark_all_poisoned();
-            }
-            self.sync_buddy_free_pages(guard);
+            self.prewarm_lru_reserve_locked(guard, min_wm, busy_below);
         }
 
         let total_free = guard.total_free_pages();
         let allocator = guard.best_zone_mut()?;
         let other_zones_free = total_free.saturating_sub(allocator.free_pages);
-        let reserves = ZoneReserves::from_global(min_wm, other_zones_free);
-        // Publish `buddy_holder_cpu` strictly AFTER reserve pre-warming has
-        // completed so concurrent IRQ-disabled LRU drains never observe `Busy`
-        // before reserves are populated.
-        let _holder = if prewarm_lru {
-            self.buddy_holder_cpu
-                .store(cpu_local::current_cpu_id() as u32, Ordering::Release);
-            Some(BuddyHolderGuard(&self.buddy_holder_cpu))
-        } else {
-            None
-        };
-        let out = f(allocator, reserves);
-        let zone_poisoned = allocator.poisoned;
-        drop(_holder);
+        Some(ZoneReserves::from_global(min_wm, other_zones_free))
+    }
+
+    #[cfg(not(feature = "host_harness"))]
+    #[inline(never)]
+    fn prewarm_lru_reserve_locked(
+        &self,
+        guard: &mut BuddyZoneSet,
+        min_wm: usize,
+        busy_below: usize,
+    ) {
+        let free_pages = guard.total_free_pages();
+        let low_wm = low_watermark_pages();
+        // Never allow LRU prewarming to pull global free pages below either
+        // the kernel watermark reserve or the caller's `busy_below` floor
+        // (so PCP contention discounted before prewarming can never become
+        // a false `Exhausted` after prewarming).
+        let prewarm_floor = effective_alloc_class(AllocClass::Kernel)
+            .reserve_pages(min_wm)
+            .max(busy_below);
+        crate::reclaim::prewarm_lru_reserve_with(
+            free_pages,
+            low_wm,
+            prewarm_floor,
+            |op| match op {
+                crate::reclaim::LruPrewarmOp::Alloc(pages) => {
+                    if self.poisoned.load(Ordering::Acquire)
+                        || pages == 0
+                        || !pages.is_power_of_two()
+                        || Self::buddy_free_pages_locked(guard)
+                            < prewarm_floor.saturating_add(pages)
+                    {
+                        return None;
+                    }
+                    let order = pages.trailing_zeros() as usize;
+                    if order >= ORDER_COUNT {
+                        return None;
+                    }
+                    match guard.try_alloc_pages(order) {
+                        Ok(frame) => Some(frame),
+                        Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned) => {
+                            self.poisoned.store(true, Ordering::Release);
+                            None
+                        }
+                        Err(_) => None,
+                    }
+                }
+                crate::reclaim::LruPrewarmOp::Free(frame, pages) => {
+                    if pages > 0 && pages.is_power_of_two() {
+                        let order = pages.trailing_zeros() as usize;
+                        if order < ORDER_COUNT {
+                            if let Err(err) = guard.try_free_pages(frame, order) {
+                                if err.is_metadata_corruption() {
+                                    self.poisoned.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                    }
+                    None
+                }
+            },
+        );
+        if self.poisoned.load(Ordering::Acquire) {
+            guard.mark_all_poisoned();
+        }
+        self.sync_buddy_free_pages(guard);
+    }
+
+    #[inline(never)]
+    fn finish_locked_zone_set(&self, guard: &mut BuddyZoneSet, zone_poisoned: bool) {
         if zone_poisoned {
             self.poisoned.store(true, Ordering::Release);
             guard.mark_all_poisoned();
         }
         self.sync_buddy_free_pages(guard);
-        Some(out)
     }
 
     /// Compute `(usable_total_pages, free_pages)` for NUMA `node` while holding

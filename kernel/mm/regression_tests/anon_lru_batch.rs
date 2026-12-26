@@ -4174,3 +4174,123 @@ fn stamped_dekker_loser_with_cleared_winner_key_does_not_retry() {
     assert_eq!(kind, Some(LruPageKind::File));
     assert!(lru_untrack_page(PHYS));
 }
+
+#[test]
+fn multi_cpu_pagevec_mask_guards_stay_word_sized_and_release_cleanly() {
+    let _serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
+
+    // Prevent stack-frame regressions on the 32 KiB per-process kernel stack:
+    // multi-CPU drain guards must stay 8-byte bitmasks rather than 1 KiB
+    // `[Option<MutexGuard>; MAX_CPUS]` arrays.
+    assert_eq!(core::mem::size_of::<FlushMaskGuard>(), 8);
+    assert_eq!(core::mem::size_of::<PvMaskGuard>(), 8);
+    assert_eq!(core::mem::size_of::<InflightMaskGuard>(), 8);
+
+    // Exercise `try_lock_cpu` + partial rollback (`unlock_cpu`) + RAII drop.
+    let mut fg = FlushMaskGuard::empty();
+    assert!(fg.try_lock_cpu(0));
+    assert!(fg.try_lock_cpu(3));
+    assert!(PER_CPU_PAGEVECS[0].flush_lock.try_lock().is_none());
+    assert!(PER_CPU_PAGEVECS[3].flush_lock.try_lock().is_none());
+    fg.unlock_cpu(3);
+    assert!(PER_CPU_PAGEVECS[3].flush_lock.try_lock().is_some());
+    assert!(PER_CPU_PAGEVECS[0].flush_lock.try_lock().is_none());
+    drop(fg);
+    assert!(PER_CPU_PAGEVECS[0].flush_lock.try_lock().is_some());
+
+    // Exercise `PvMaskGuard::lock_mask` + `InflightMaskGuard::lock_mask` and
+    // verify all locked bits are released on drop.
+    let mask = (1u64 << 0) | (1u64 << 2) | (1u64 << 5);
+    {
+        let _pv = PvMaskGuard::lock_mask(mask);
+        let _ib = InflightMaskGuard::lock_mask(mask);
+        assert!(PER_CPU_PAGEVECS[2].pv.try_lock().is_none());
+        assert!(PER_CPU_PAGEVECS[5].inflight_buf.try_lock().is_none());
+    }
+    assert!(PER_CPU_PAGEVECS[0].pv.try_lock().is_some());
+    assert!(PER_CPU_PAGEVECS[2].pv.try_lock().is_some());
+    assert!(PER_CPU_PAGEVECS[5].pv.try_lock().is_some());
+    assert!(PER_CPU_PAGEVECS[0].inflight_buf.try_lock().is_some());
+    assert!(PER_CPU_PAGEVECS[2].inflight_buf.try_lock().is_some());
+    assert!(PER_CPU_PAGEVECS[5].inflight_buf.try_lock().is_some());
+}
+
+#[test]
+fn settle_scan_sched_exit_zeroes_bss_scratch_across_repeated_settlements() {
+    let _serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
+    reset_scan_sched_for_test();
+
+    // Poison every BSS scratch array with non-zero sentinel values before
+    // running `settle_scan_sched_exit` to prove no stale scratch value leaks
+    // into zero-sum credit settlement.
+    {
+        let mut sched = SCAN_SCHED_LOCK.0.lock();
+        sched.scratch.adj.fill(u128::MAX);
+        sched.scratch.frac.fill(u128::MAX);
+        sched.scratch.post_weights.fill(usize::MAX);
+        sched.scratch.earned_arr.fill(i64::MAX);
+        sched.scratch.rem_frac.fill(u128::MAX);
+        sched.scratch.raw_delta.fill(i64::MAX);
+        sched.scratch.allow_pos.fill(u128::MAX);
+        sched.scratch.allow_neg.fill(u128::MAX);
+        sched.scratch.applied_pos.fill(i64::MAX);
+        sched.scratch.applied_neg.fill(i64::MAX);
+        sched.scratch.ext_delta.fill(i64::MAX);
+        sched.scratch.rem_allow.fill(u128::MAX);
+        sched.scratch.ext_allow.fill(u128::MAX);
+        sched.scratch.extra_in.fill(i64::MAX);
+        sched.scratch.ext_mag.fill(i64::MAX);
+        sched.scratch.allow_forgive_neg.fill(u128::MAX);
+        sched.scratch.allow_forgive_pos.fill(u128::MAX);
+        sched.scratch.add_neg.fill(i64::MAX);
+        sched.scratch.sub_pos.fill(i64::MAX);
+        // Seed shard 0/1 residency so post-weights are positive.
+        SHARD_INACTIVE_NODES[0].store(32, Ordering::Release);
+        SHARD_INACTIVE_NODES[1].store(32, Ordering::Release);
+    }
+
+    let mut online_shards = [0u8; MAX_LRU_SHARDS];
+    online_shards[0] = 0;
+    online_shards[1] = 1;
+    let mut weights = [0usize; MAX_LRU_SHARDS];
+    weights[0] = 32;
+    weights[1] = 32;
+    let entry_gens = [0u64; MAX_LRU_SHARDS];
+    let entry_retry_stamps = [0u64; MAX_LRU_SHARDS];
+    let mut actual_steps = [0usize; MAX_LRU_SHARDS];
+    actual_steps[0] = 6;
+    actual_steps[1] = 2;
+    let mut dists = [0usize; MAX_LRU_SHARDS];
+    dists[0] = 0;
+    dists[1] = 1;
+
+    settle_scan_sched_exit(
+        2,
+        &online_shards,
+        &weights,
+        &entry_gens,
+        &entry_retry_stamps,
+        &actual_steps,
+        &dists,
+        8,
+        0,
+        0,
+        0,
+    );
+
+    let (r0, r1, sum): (i64, i64, i128) = {
+        let sched = SCAN_SCHED_LOCK.0.lock();
+        let sum: i128 = sched.rem_q32.iter().map(|&v| v as i128).sum();
+        (sched.rem_q32[0], sched.rem_q32[1], sum)
+    };
+    assert_eq!(
+        sum, 0,
+        "global zero-sum invariant must hold with dirty scratch"
+    );
+    assert_eq!(r0, -2 * SCAN_Q_UNIT);
+    assert_eq!(r1, 2 * SCAN_Q_UNIT);
+
+    SHARD_INACTIVE_NODES[0].store(0, Ordering::Release);
+    SHARD_INACTIVE_NODES[1].store(0, Ordering::Release);
+    reset_scan_sched_for_test();
+}
