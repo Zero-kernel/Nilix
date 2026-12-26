@@ -2676,6 +2676,7 @@ fn reposition_retried_deferred_node(
 
 /// Flush a slice of operations targeting a single NUMA shard, performing any
 /// chunk or hash-bucket growth strictly outside the shard spinlock.
+#[inline(never)]
 fn flush_ops_for_shard(shard_id: usize, ops: &[PagevecOp]) -> usize {
     if ops.is_empty() {
         return 0;
@@ -2863,6 +2864,7 @@ fn flush_ops_for_shard(shard_id: usize, ops: &[PagevecOp]) -> usize {
 /// touched NUMA node; 1 single lock on single-node systems). Returns any
 /// deferred optional bucket-table resize lengths per shard so callers holding
 /// `without_interrupts` can allocate and install them after re-enabling IRQs.
+#[inline(never)]
 fn flush_pagevec_ops(ops: &[PagevecOp]) -> [usize; MAX_LRU_SHARDS] {
     let mut deferred = [0usize; MAX_LRU_SHARDS];
     if ops.is_empty() {
@@ -2915,12 +2917,184 @@ fn flush_pagevec_ops(ops: &[PagevecOp]) -> [usize; MAX_LRU_SHARDS] {
 /// Any large optional bucket-table resize is deferred until after `flush_lock`
 /// is released and interrupts are re-enabled.
 /// Maximum merged cross-CPU batch size flushed per shard-lock round when
-/// multiple CPUs hold overlapping sequence ranges (`64 > 31`, preserving
-/// `<= N/31` shard lock amortization while enforcing exact global MRU order).
-const MERGED_DRAIN_BATCH_CAP: usize = 64;
+/// multiple CPUs hold overlapping sequence ranges (`32 > 31`, preserving
+/// `<= N/31` shard lock amortization while bounding kernel stack frame depth).
+const MERGED_DRAIN_BATCH_CAP: usize = 32;
 
 fn drain_cpu_pagevec(cpu_id: usize) {
     drain_pagevecs_merged_up_to(1u64 << cpu_id, None);
+}
+
+#[inline(never)]
+fn detach_pagevecs_phase1(
+    cpus_mask: u64,
+    required_cpus: u64,
+    cutoff_seq: Option<u64>,
+) -> (u64, u64) {
+    let mut expand_mask = 0u64;
+    let mut contrib_mask = 0u64;
+    let mut pv_guards: [Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS] =
+        [const { None }; cpu_local::MAX_CPUS];
+    let mut lm = cpus_mask;
+    while lm != 0 {
+        let c = lm.trailing_zeros() as usize;
+        lm &= lm - 1;
+        pv_guards[c] = Some(PER_CPU_PAGEVECS[c].pv.lock());
+    }
+
+    let limit_seq = match cutoff_seq {
+        Some(v) => v,
+        None => {
+            let mut max_req = 0u64;
+            let mut rm = required_cpus;
+            while rm != 0 {
+                let c = rm.trailing_zeros() as usize;
+                rm &= rm - 1;
+                let pv = pv_guards[c].as_ref().unwrap();
+                if pv.len > 0 {
+                    max_req = max_req.max(pv.seqs[pv.len - 1]);
+                }
+            }
+            if max_req > 0 {
+                let other_pending = (PENDING_ADD_CPUS.load(Ordering::Acquire)
+                    | PENDING_REMOVE_CPUS.load(Ordering::Acquire))
+                    & !cpus_mask;
+                let other_inflight = (INFLIGHT_ADD_CPUS.load(Ordering::Acquire)
+                    | INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire))
+                    & !cpus_mask;
+                let mut add = other_inflight;
+                let mut opm = other_pending & !add;
+                while opm != 0 {
+                    let c = opm.trailing_zeros() as usize;
+                    opm &= opm - 1;
+                    if PER_CPU_PAGEVECS[c].head_seq.load(Ordering::Acquire) < max_req {
+                        add |= 1u64 << c;
+                    }
+                }
+                if add != 0 {
+                    expand_mask = add;
+                }
+            }
+            max_req
+        }
+    };
+
+    if expand_mask == 0 {
+        let mut cm = cpus_mask;
+        while cm != 0 {
+            let c = cm.trailing_zeros() as usize;
+            cm &= cm - 1;
+            let slot = &PER_CPU_PAGEVECS[c];
+            let pv = pv_guards[c].as_mut().unwrap();
+            let mut k = 0usize;
+            while k < pv.len && pv.seqs[k] <= limit_seq {
+                k += 1;
+            }
+            if k > 0 {
+                let mut ibuf = slot.inflight_buf.lock();
+                ibuf.len = k;
+                let mut ab = 0u64;
+                let mut rb = 0u64;
+                let mut ps = 0u32;
+                let mut has_huge = false;
+                for i in 0..k {
+                    let op = pv.entries[i];
+                    ibuf.entries[i] = op;
+                    ibuf.seqs[i] = pv.seqs[i];
+                    let bbit = pagevec_bloom_bit(op.phys_aligned());
+                    ps |= 1u32 << shard_for_phys(op.phys_aligned());
+                    if op.is_remove() {
+                        rb |= bbit;
+                    } else {
+                        ab |= bbit;
+                        if op.is_huge_2m() {
+                            has_huge = true;
+                        }
+                    }
+                }
+                drop(ibuf);
+                let rem = pv.len - k;
+                for i in 0..rem {
+                    pv.entries[i] = pv.entries[i + k];
+                    pv.seqs[i] = pv.seqs[i + k];
+                }
+                for i in rem..pv.len {
+                    pv.entries[i] = PagevecOp::empty();
+                    pv.seqs[i] = 0;
+                }
+                pv.len = rem;
+
+                // Publish INFLIGHT metadata strictly BEFORE updating
+                // PENDING metadata so no detached op is ever missed.
+                let cpu_bit = 1u64 << c;
+                contrib_mask |= cpu_bit;
+                slot.inflight_add_bloom.store(ab, Ordering::Release);
+                slot.inflight_remove_bloom.store(rb, Ordering::Release);
+                slot.inflight_shards.store(ps, Ordering::Release);
+                if ab != 0 {
+                    INFLIGHT_ADD_CPUS.fetch_or(cpu_bit, Ordering::Release);
+                }
+                if rb != 0 {
+                    INFLIGHT_REMOVE_CPUS.fetch_or(cpu_bit, Ordering::Release);
+                }
+                if has_huge {
+                    INFLIGHT_HUGE_2M_CPUS.fetch_or(cpu_bit, Ordering::Release);
+                }
+                sync_slot_metadata_locked(c, slot, pv);
+            } else if pv.len == 0 {
+                sync_slot_metadata_locked(c, slot, pv);
+            }
+        }
+    }
+
+    for g in pv_guards.iter_mut().rev() {
+        drop(g.take());
+    }
+    (expand_mask, contrib_mask)
+}
+
+#[inline(never)]
+fn collect_inflight_batch_phase2(
+    contrib_mask: u64,
+    cursors: &mut [u8; cpu_local::MAX_CPUS],
+    merged: &mut [PagevecOp; MERGED_DRAIN_BATCH_CAP],
+) -> usize {
+    let mut merged_len = 0usize;
+    let mut ibuf_guards: [Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS] =
+        [const { None }; cpu_local::MAX_CPUS];
+    let mut im = contrib_mask;
+    while im != 0 {
+        let c = im.trailing_zeros() as usize;
+        im &= im - 1;
+        ibuf_guards[c] = Some(PER_CPU_PAGEVECS[c].inflight_buf.lock());
+    }
+    while merged_len < MERGED_DRAIN_BATCH_CAP {
+        let mut best_c: Option<usize> = None;
+        let mut best_seq = u64::MAX;
+        let mut cm = contrib_mask;
+        while cm != 0 {
+            let c = cm.trailing_zeros() as usize;
+            cm &= cm - 1;
+            let ibuf = ibuf_guards[c].as_ref().unwrap();
+            let cur = cursors[c] as usize;
+            if cur < ibuf.len && ibuf.seqs[cur] < best_seq {
+                best_seq = ibuf.seqs[cur];
+                best_c = Some(c);
+            }
+        }
+        let Some(c) = best_c else {
+            break;
+        };
+        let ibuf = ibuf_guards[c].as_ref().unwrap();
+        let cur = cursors[c] as usize;
+        merged[merged_len] = ibuf.entries[cur];
+        merged_len += 1;
+        cursors[c] += 1;
+    }
+    for g in ibuf_guards.iter_mut().rev() {
+        drop(g.take());
+    }
+    merged_len
 }
 
 /// Drain all entries with `seq <= cutoff_seq` (or, when `cutoff_seq` is `None`,
@@ -2929,6 +3103,7 @@ fn drain_cpu_pagevec(cpu_id: usize) {
 /// Uses the single-CPU fast path when no other CPU overlaps, and merges up to
 /// `MERGED_DRAIN_BATCH_CAP` ops per flush when multiple CPUs overlap (keeping
 /// shard locks `<= N/31`).
+#[inline(never)]
 fn drain_pagevecs_merged_up_to(required_cpus: u64, cutoff_seq: Option<u64>) {
     // Always read PENDING masks strictly BEFORE INFLIGHT masks so a concurrent
     // drain transitioning PENDING -> INFLIGHT is never missed.
@@ -2966,176 +3141,21 @@ fn drain_pagevecs_merged_up_to(required_cpus: u64, cutoff_seq: Option<u64>) {
                 flush_guards[c] = Some(PER_CPU_PAGEVECS[c].flush_lock.lock());
             }
 
-            let mut expand_mask = 0u64;
-            let mut contrib_mask = 0u64;
-
             // Phase 1: Detach EVERY entry `<= limit_seq` across `cpus_mask`
             // into each CPU's `flush_lock`-owned `inflight_buf` in ONE single
-            // atomic `pv_guards` acquisition. Once detached, concurrent
-            // accesses/coalescing cannot mutate or reorder these entries.
-            {
-                let mut pv_guards: [Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS] =
-                    [const { None }; cpu_local::MAX_CPUS];
-                let mut lm = cpus_mask;
-                while lm != 0 {
-                    let c = lm.trailing_zeros() as usize;
-                    lm &= lm - 1;
-                    pv_guards[c] = Some(PER_CPU_PAGEVECS[c].pv.lock());
-                }
-
-                let limit_seq = match cutoff_seq {
-                    Some(v) => v,
-                    None => {
-                        let mut max_req = 0u64;
-                        let mut rm = required_cpus;
-                        while rm != 0 {
-                            let c = rm.trailing_zeros() as usize;
-                            rm &= rm - 1;
-                            let pv = pv_guards[c].as_ref().unwrap();
-                            if pv.len > 0 {
-                                max_req = max_req.max(pv.seqs[pv.len - 1]);
-                            }
-                        }
-                        if max_req > 0 {
-                            let other_pending = (PENDING_ADD_CPUS.load(Ordering::Acquire)
-                                | PENDING_REMOVE_CPUS.load(Ordering::Acquire))
-                                & !cpus_mask;
-                            let other_inflight = (INFLIGHT_ADD_CPUS.load(Ordering::Acquire)
-                                | INFLIGHT_REMOVE_CPUS.load(Ordering::Acquire))
-                                & !cpus_mask;
-                            let mut add = other_inflight;
-                            let mut opm = other_pending & !add;
-                            while opm != 0 {
-                                let c = opm.trailing_zeros() as usize;
-                                opm &= opm - 1;
-                                if PER_CPU_PAGEVECS[c].head_seq.load(Ordering::Acquire) < max_req {
-                                    add |= 1u64 << c;
-                                }
-                            }
-                            if add != 0 {
-                                expand_mask = add;
-                            }
-                        }
-                        max_req
-                    }
-                };
-
-                if expand_mask == 0 {
-                    let mut cm = cpus_mask;
-                    while cm != 0 {
-                        let c = cm.trailing_zeros() as usize;
-                        cm &= cm - 1;
-                        let slot = &PER_CPU_PAGEVECS[c];
-                        let pv = pv_guards[c].as_mut().unwrap();
-                        let mut k = 0usize;
-                        while k < pv.len && pv.seqs[k] <= limit_seq {
-                            k += 1;
-                        }
-                        if k > 0 {
-                            let mut ibuf = slot.inflight_buf.lock();
-                            ibuf.len = k;
-                            let mut ab = 0u64;
-                            let mut rb = 0u64;
-                            let mut ps = 0u32;
-                            let mut has_huge = false;
-                            for i in 0..k {
-                                let op = pv.entries[i];
-                                ibuf.entries[i] = op;
-                                ibuf.seqs[i] = pv.seqs[i];
-                                let bbit = pagevec_bloom_bit(op.phys_aligned());
-                                ps |= 1u32 << shard_for_phys(op.phys_aligned());
-                                if op.is_remove() {
-                                    rb |= bbit;
-                                } else {
-                                    ab |= bbit;
-                                    if op.is_huge_2m() {
-                                        has_huge = true;
-                                    }
-                                }
-                            }
-                            drop(ibuf);
-                            let rem = pv.len - k;
-                            for i in 0..rem {
-                                pv.entries[i] = pv.entries[i + k];
-                                pv.seqs[i] = pv.seqs[i + k];
-                            }
-                            for i in rem..pv.len {
-                                pv.entries[i] = PagevecOp::empty();
-                                pv.seqs[i] = 0;
-                            }
-                            pv.len = rem;
-
-                            // Publish INFLIGHT metadata strictly BEFORE updating
-                            // PENDING metadata so no detached op is ever missed.
-                            let cpu_bit = 1u64 << c;
-                            contrib_mask |= cpu_bit;
-                            slot.inflight_add_bloom.store(ab, Ordering::Release);
-                            slot.inflight_remove_bloom.store(rb, Ordering::Release);
-                            slot.inflight_shards.store(ps, Ordering::Release);
-                            if ab != 0 {
-                                INFLIGHT_ADD_CPUS.fetch_or(cpu_bit, Ordering::Release);
-                            }
-                            if rb != 0 {
-                                INFLIGHT_REMOVE_CPUS.fetch_or(cpu_bit, Ordering::Release);
-                            }
-                            if has_huge {
-                                INFLIGHT_HUGE_2M_CPUS.fetch_or(cpu_bit, Ordering::Release);
-                            }
-                            sync_slot_metadata_locked(c, slot, pv);
-                        } else if pv.len == 0 {
-                            sync_slot_metadata_locked(c, slot, pv);
-                        }
-                    }
-                }
-
-                for g in pv_guards.iter_mut().rev() {
-                    drop(g.take());
-                }
-            }
+            // atomic `pv_guards` acquisition.
+            let (expand_mask, contrib_mask) =
+                detach_pagevecs_phase1(cpus_mask, required_cpus, cutoff_seq);
 
             // Phase 2: Merge-flush the immutable detached `inflight_buf` slices
-            // in exact global ascending `seq` order in 64-op chunks (strictly
-            // bounded, zero re-locking of `pv`, zero livelock).
+            // in exact global ascending `seq` order in `MERGED_DRAIN_BATCH_CAP`
+            // chunks (strictly bounded, zero re-locking of `pv`, zero livelock).
             if expand_mask == 0 && contrib_mask != 0 {
-                let mut cursors = [0usize; cpu_local::MAX_CPUS];
+                let mut cursors = [0u8; cpu_local::MAX_CPUS];
+                let mut merged = [PagevecOp::empty(); MERGED_DRAIN_BATCH_CAP];
                 loop {
-                    let mut merged = [PagevecOp::empty(); MERGED_DRAIN_BATCH_CAP];
-                    let mut merged_len = 0usize;
-                    {
-                        let mut ibuf_guards: [Option<spin::MutexGuard<'_, LruPagevec>>;
-                            cpu_local::MAX_CPUS] = [const { None }; cpu_local::MAX_CPUS];
-                        let mut im = contrib_mask;
-                        while im != 0 {
-                            let c = im.trailing_zeros() as usize;
-                            im &= im - 1;
-                            ibuf_guards[c] = Some(PER_CPU_PAGEVECS[c].inflight_buf.lock());
-                        }
-                        while merged_len < MERGED_DRAIN_BATCH_CAP {
-                            let mut best_c: Option<usize> = None;
-                            let mut best_seq = u64::MAX;
-                            let mut cm = contrib_mask;
-                            while cm != 0 {
-                                let c = cm.trailing_zeros() as usize;
-                                cm &= cm - 1;
-                                let ibuf = ibuf_guards[c].as_ref().unwrap();
-                                let cur = cursors[c];
-                                if cur < ibuf.len && ibuf.seqs[cur] < best_seq {
-                                    best_seq = ibuf.seqs[cur];
-                                    best_c = Some(c);
-                                }
-                            }
-                            let Some(c) = best_c else {
-                                break;
-                            };
-                            let ibuf = ibuf_guards[c].as_ref().unwrap();
-                            merged[merged_len] = ibuf.entries[cursors[c]];
-                            merged_len += 1;
-                            cursors[c] += 1;
-                        }
-                        for g in ibuf_guards.iter_mut().rev() {
-                            drop(g.take());
-                        }
-                    }
+                    let merged_len =
+                        collect_inflight_batch_phase2(contrib_mask, &mut cursors, &mut merged);
                     if merged_len == 0 {
                         break;
                     }
@@ -3254,6 +3274,7 @@ fn try_drain_all_pagevecs() -> u32 {
     try_drain_all_pagevecs_opts(false)
 }
 
+#[inline(never)]
 fn try_drain_all_pagevecs_opts(allow_bucket_resize: bool) -> u32 {
     let cutoff_seq = PAGEVEC_SEQ.load(Ordering::Acquire);
     let mut blocked_shards = 0u32;
@@ -4341,6 +4362,7 @@ fn try_build_sorted_removes(remove_phys: &[u64]) -> Option<Vec<u64>> {
 /// Atomically apply all additions and removals targeting `shard_id` in a single
 /// shard lock acquisition, pre-growing any needed chunks/initial buckets strictly
 /// outside the lock before mutating the shard.
+#[inline(never)]
 fn flush_anon_batch_for_shard(
     shard_id: usize,
     filter_by_shard: bool,
@@ -4549,6 +4571,7 @@ fn flush_anon_batch_for_shard(
 /// Atomically commit a cross-NUMA anonymous batch across all touched shards
 /// in canonical ascending shard order (`0 < 1 < ... < shards - 1`) so
 /// `snapshot_all_lru_shard_counts` never observes a torn cross-shard migration.
+#[inline(never)]
 fn flush_anon_batch_multi_shard(
     shard_mask: u32,
     add_phys: &[u64],
@@ -5425,6 +5448,71 @@ fn simulate_pagevec_op(
 /// completes monotonically with zero livelock). Guarantees `INFLIGHT == 0` while
 /// folding every pending per-CPU pagevec entry in drain order (`0..N`) with
 /// exact shard-capacity spill semantics at one exact linearization point.
+/// Static `.bss` scratch buffers for `snapshot_all_lru_shard_counts_exact` so
+/// `/proc/vmstat` and `kswapd` never place multi-KiB simulation arrays on the
+/// kernel task stack. Always acquired strictly AFTER `flush_lock[0..MAX_CPUS]`
+/// (which already globally serializes `snapshot_all_lru_shard_counts_exact`).
+struct SnapshotExactScratch {
+    pending_inserts: [usize; MAX_LRU_SHARDS],
+    shard_free_est: [usize; MAX_LRU_SHARDS],
+    cursor: [u8; cpu_local::MAX_CPUS],
+    cpu_applied_mask: [u32; cpu_local::MAX_CPUS],
+    batch: [(u8, u8, PagevecOp); MERGED_DRAIN_BATCH_CAP],
+    prev_matches: [(u64, PagevecOp); cpu_local::MAX_CPUS],
+}
+
+impl SnapshotExactScratch {
+    const fn new() -> Self {
+        Self {
+            pending_inserts: [0; MAX_LRU_SHARDS],
+            shard_free_est: [0; MAX_LRU_SHARDS],
+            cursor: [0; cpu_local::MAX_CPUS],
+            cpu_applied_mask: [0; cpu_local::MAX_CPUS],
+            batch: [(0, 0, PagevecOp::empty()); MERGED_DRAIN_BATCH_CAP],
+            prev_matches: [(u64::MAX, PagevecOp::empty()); cpu_local::MAX_CPUS],
+        }
+    }
+}
+
+static SNAPSHOT_EXACT_SCRATCH: Mutex<SnapshotExactScratch> =
+    Mutex::new(SnapshotExactScratch::new());
+
+#[inline(never)]
+fn replay_snapshot_cur_state(
+    pv_guards: &[Option<spin::MutexGuard<'_, LruPagevec>>; cpu_local::MAX_CPUS],
+    applied_masks: &[u32; cpu_local::MAX_CPUS],
+    prev_matches: &mut [(u64, PagevecOp); cpu_local::MAX_CPUS],
+    phys_aligned: u64,
+    initial_state: Option<(LruPageKind, u8, bool, bool)>,
+) -> Option<(LruPageKind, u8, bool, bool)> {
+    let mut cur_state = initial_state;
+    let mut prev_count = 0usize;
+    for prev_c in 0..cpu_local::MAX_CPUS {
+        let applied = applied_masks[prev_c];
+        if applied == 0 {
+            continue;
+        }
+        let prev_pv = pv_guards[prev_c].as_ref().unwrap();
+        if let Some(pi) = prev_pv.find_idx(phys_aligned) {
+            if (applied & (1u32 << pi)) != 0 && prev_count < prev_matches.len() {
+                prev_matches[prev_count] = (prev_pv.seqs[pi], prev_pv.entries[pi]);
+                prev_count += 1;
+            }
+        }
+    }
+    for a in 1..prev_count {
+        let mut j = a;
+        while j > 0 && prev_matches[j - 1].0 > prev_matches[j].0 {
+            prev_matches.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    for &(_, prev_op) in &prev_matches[..prev_count] {
+        cur_state = simulate_pagevec_op(cur_state, prev_op);
+    }
+    cur_state
+}
+
 #[inline(never)]
 fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) {
     let shards = active_lru_shard_count();
@@ -5453,6 +5541,8 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
             for c in 0..cpu_local::MAX_CPUS {
                 flush_guards[c] = Some(PER_CPU_PAGEVECS[c].flush_lock.lock());
             }
+            let mut scratch_guard = SNAPSHOT_EXACT_SCRATCH.lock();
+            let scratch = &mut *scratch_guard;
 
             record_lru_list_lock_acquisition();
             let mut s0 = GLOBAL_LRU_SHARD0.0.lock();
@@ -5471,14 +5561,14 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
             // Count pending inserts per shard while holding `flush_lock + shard
             // + pv` so capacity checks and chunk attachment are atomic with the
             // simulation (zero window for concurrent drains to consume slots).
-            let mut pending_inserts = [0usize; MAX_LRU_SHARDS];
+            scratch.pending_inserts.fill(0);
             for c in 0..cpu_local::MAX_CPUS {
                 let pv = pv_guards[c].as_ref().unwrap();
                 for i in 0..pv.len {
                     if !pv.entries[i].is_remove() {
                         let sid = shard_for_phys(pv.entries[i].phys_aligned());
                         if sid < MAX_LRU_SHARDS {
-                            pending_inserts[sid] += 1;
+                            scratch.pending_inserts[sid] += 1;
                         }
                     }
                 }
@@ -5489,9 +5579,11 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                 g0.shard
                     .ensure_init(&mut g0.static_nodes, &mut g0.static_buckets);
                 if let Some(chunk) = pending_chunks[0].take() {
-                    drop_chunks[0] =
-                        g0.shard
-                            .attach_chunk(g0.static_nodes.len(), chunk, pending_inserts[0]);
+                    drop_chunks[0] = g0.shard.attach_chunk(
+                        g0.static_nodes.len(),
+                        chunk,
+                        scratch.pending_inserts[0],
+                    );
                 }
                 if let Some(buckets) = pending_buckets[0].take() {
                     drop_buckets[0] = g0.shard.install_buckets(&g0.static_buckets, buckets);
@@ -5501,7 +5593,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                 if let Some(ref mut gs) = extra_guards[s - 1] {
                     gs.ensure_init(&mut [], &mut []);
                     if let Some(chunk) = pending_chunks[s].take() {
-                        drop_chunks[s] = gs.attach_chunk(0, chunk, pending_inserts[s]);
+                        drop_chunks[s] = gs.attach_chunk(0, chunk, scratch.pending_inserts[s]);
                     }
                     if let Some(buckets) = pending_buckets[s].take() {
                         drop_buckets[s] = gs.install_buckets(&[], buckets);
@@ -5511,24 +5603,26 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
 
             if !growth_failed && heap_ready_for_lru_growth() {
                 let mut need_any = false;
-                if pending_inserts[0] > 0 {
+                if scratch.pending_inserts[0] > 0 {
                     if s0.shard.buckets_len(&s0.static_buckets) == 0 {
                         need_init_buckets[0] = true;
                         need_any = true;
                     }
-                    if s0.shard.free_nodes < pending_inserts[0] && s0.shard.can_grow_chunks() {
+                    if s0.shard.free_nodes < scratch.pending_inserts[0]
+                        && s0.shard.can_grow_chunks()
+                    {
                         need_chunks[0] = true;
                         need_any = true;
                     }
                 }
                 for s in 1..shards {
-                    if pending_inserts[s] > 0 {
+                    if scratch.pending_inserts[s] > 0 {
                         if let Some(ref gs) = extra_guards[s - 1] {
                             if gs.buckets_len(&[]) == 0 {
                                 need_init_buckets[s] = true;
                                 need_any = true;
                             }
-                            if gs.free_nodes < pending_inserts[s] && gs.can_grow_chunks() {
+                            if gs.free_nodes < scratch.pending_inserts[s] && gs.can_grow_chunks() {
                                 need_chunks[s] = true;
                                 need_any = true;
                             }
@@ -5543,6 +5637,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                         drop(g.take());
                     }
                     drop(s0);
+                    drop(scratch_guard);
                     for fg in flush_guards.iter_mut().rev() {
                         drop(fg.take());
                     }
@@ -5558,8 +5653,8 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
 
             // Use ONLY genuinely allocated free slots so heap OOM or max
             // capacity reflects exact spill behavior matching a real drain.
-            let mut shard_free_est = [0usize; MAX_LRU_SHARDS];
-            shard_free_est[0] = if s0.shard.initialized {
+            scratch.shard_free_est.fill(0);
+            scratch.shard_free_est[0] = if s0.shard.initialized {
                 s0.shard.free_nodes
             } else {
                 GLOBAL_LRU_STATIC_CAPACITY
@@ -5571,7 +5666,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                     active_nodes += g.active_nodes as i128;
                     inactive_nodes += g.inactive_nodes as i128;
                     total_res += g.resident_anon as i128;
-                    shard_free_est[s] = if g.initialized && g.buckets_len(&[]) > 0 {
+                    scratch.shard_free_est[s] = if g.initialized && g.buckets_len(&[]) > 0 {
                         g.free_nodes
                     } else {
                         0
@@ -5601,21 +5696,20 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
             };
 
             // Simulate draining all CPUs in exact global ascending `seq` order in
-            // `MERGED_DRAIN_BATCH_CAP` (64)-op chunks, matching
+            // `MERGED_DRAIN_BATCH_CAP`-op chunks, matching
             // `drain_pagevecs_merged_up_to` and `flush_ops_for_shard` verbatim
             // (including same-batch deferred retry after removals at shard capacity).
-            let mut cursor = [0usize; cpu_local::MAX_CPUS];
-            let mut cpu_applied_mask = [0u32; cpu_local::MAX_CPUS];
+            scratch.cursor.fill(0);
+            scratch.cpu_applied_mask.fill(0);
 
             loop {
-                let mut batch = [(0usize, 0usize, PagevecOp::empty()); MERGED_DRAIN_BATCH_CAP];
                 let mut batch_len = 0usize;
                 while batch_len < MERGED_DRAIN_BATCH_CAP {
                     let mut best_c: Option<usize> = None;
                     let mut best_seq = u64::MAX;
                     for c in 0..cpu_local::MAX_CPUS {
                         let pv = pv_guards[c].as_ref().unwrap();
-                        let idx = cursor[c];
+                        let idx = scratch.cursor[c] as usize;
                         if idx < pv.len && pv.seqs[idx] < best_seq {
                             best_seq = pv.seqs[idx];
                             best_c = Some(c);
@@ -5624,11 +5718,11 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                     let Some(c) = best_c else {
                         break;
                     };
-                    let idx = cursor[c];
+                    let idx = scratch.cursor[c] as usize;
                     let pv = pv_guards[c].as_ref().unwrap();
-                    batch[batch_len] = (c, idx, pv.entries[idx]);
+                    scratch.batch[batch_len] = (c as u8, idx as u8, pv.entries[idx]);
                     batch_len += 1;
-                    cursor[c] += 1;
+                    scratch.cursor[c] += 1;
                 }
                 if batch_len == 0 {
                     break;
@@ -5636,59 +5730,30 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
 
                 let mut deferred_mask: u64 = 0;
 
-                let replay_cur_state =
-                    |phys_aligned: u64,
-                     shard_id: usize,
-                     applied_masks: &[u32; cpu_local::MAX_CPUS]| {
-                        let mut cur_state = lookup_existing(phys_aligned, shard_id)
-                            .map(|n| (n.kind, n.list, n.referenced, n.is_huge_2m));
-
-                        // Replay any already-applied entries for `phys_aligned` across
-                        // all CPUs in ascending `seq` order.
-                        let mut prev_matches =
-                            [(u64::MAX, PagevecOp::empty()); cpu_local::MAX_CPUS];
-                        let mut prev_count = 0usize;
-                        for prev_c in 0..cpu_local::MAX_CPUS {
-                            let applied = applied_masks[prev_c];
-                            if applied == 0 {
-                                continue;
-                            }
-                            let prev_pv = pv_guards[prev_c].as_ref().unwrap();
-                            if let Some(pi) = prev_pv.find_idx(phys_aligned) {
-                                if (applied & (1u32 << pi)) != 0 && prev_count < prev_matches.len()
-                                {
-                                    prev_matches[prev_count] =
-                                        (prev_pv.seqs[pi], prev_pv.entries[pi]);
-                                    prev_count += 1;
-                                }
-                            }
-                        }
-                        for a in 1..prev_count {
-                            let mut j = a;
-                            while j > 0 && prev_matches[j - 1].0 > prev_matches[j].0 {
-                                prev_matches.swap(j - 1, j);
-                                j -= 1;
-                            }
-                        }
-                        for &(_, prev_op) in &prev_matches[..prev_count] {
-                            cur_state = simulate_pagevec_op(cur_state, prev_op);
-                        }
-                        cur_state
-                    };
-
-                // Apply every entry in this 64-op global-seq batch, immediately
+                // Apply every entry in this global-seq batch, immediately
                 // retrying oldest deferred inserts on the same shard in FIFO order
                 // whenever a removal frees a slot (matching `flush_ops_for_shard`
                 // and `try_drain_all_pagevecs` verbatim).
-                for (pos, &(c, i, op)) in batch[..batch_len].iter().enumerate() {
+                for pos in 0..batch_len {
+                    let (c_u8, i_u8, op) = scratch.batch[pos];
+                    let c = c_u8 as usize;
+                    let i = i_u8 as usize;
                     total_res += op.anon_delta() as i128;
 
                     let phys_aligned = op.phys_aligned();
                     let shard_id = shard_for_phys(phys_aligned);
-                    let cur_state = replay_cur_state(phys_aligned, shard_id, &cpu_applied_mask);
+                    let initial_state = lookup_existing(phys_aligned, shard_id)
+                        .map(|n| (n.kind, n.list, n.referenced, n.is_huge_2m));
+                    let cur_state = replay_snapshot_cur_state(
+                        &pv_guards,
+                        &scratch.cpu_applied_mask,
+                        &mut scratch.prev_matches,
+                        phys_aligned,
+                        initial_state,
+                    );
 
                     if op.is_remove() {
-                        cpu_applied_mask[c] |= 1u32 << i;
+                        scratch.cpu_applied_mask[c] |= 1u32 << i;
                         if let Some((old_kind, old_list, _, old_huge)) = cur_state {
                             let old_w = if old_huge {
                                 HUGE_2M_BASE_PAGES as i128
@@ -5707,8 +5772,8 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                                 }
                             }
                             if shard_id < MAX_LRU_SHARDS {
-                                shard_free_est[shard_id] =
-                                    shard_free_est[shard_id].saturating_add(1);
+                                scratch.shard_free_est[shard_id] =
+                                    scratch.shard_free_est[shard_id].saturating_add(1);
                             }
                         }
                         if deferred_mask != 0 {
@@ -5716,29 +5781,38 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                             while m != 0 {
                                 let d = m.trailing_zeros() as usize;
                                 m &= m - 1;
-                                if batch[d].2.phys_aligned() == phys_aligned {
+                                if scratch.batch[d].2.phys_aligned() == phys_aligned {
                                     deferred_mask &= !(1u64 << d);
                                 }
                             }
-                            if shard_id < MAX_LRU_SHARDS && shard_free_est[shard_id] > 0 {
+                            if shard_id < MAX_LRU_SHARDS && scratch.shard_free_est[shard_id] > 0 {
                                 let mut rm = deferred_mask;
                                 while rm != 0 {
                                     let d = rm.trailing_zeros() as usize;
                                     rm &= rm - 1;
-                                    let (dc, di, dop) = batch[d];
+                                    let (dc_u8, di_u8, dop) = scratch.batch[d];
+                                    let dc = dc_u8 as usize;
+                                    let di = di_u8 as usize;
                                     let dphys = dop.phys_aligned();
                                     let dshard = shard_for_phys(dphys);
                                     if dshard != shard_id {
                                         continue;
                                     }
-                                    let d_cur_state =
-                                        replay_cur_state(dphys, dshard, &cpu_applied_mask);
+                                    let d_initial = lookup_existing(dphys, dshard)
+                                        .map(|n| (n.kind, n.list, n.referenced, n.is_huge_2m));
+                                    let d_cur_state = replay_snapshot_cur_state(
+                                        &pv_guards,
+                                        &scratch.cpu_applied_mask,
+                                        &mut scratch.prev_matches,
+                                        dphys,
+                                        d_initial,
+                                    );
                                     if let Some((old_kind, old_list, _, old_huge)) = d_cur_state {
                                         // Duplicate deferred insert for a frame
                                         // already materialized by an earlier
                                         // deferred entry updates in place without
                                         // consuming another free slot.
-                                        cpu_applied_mask[dc] |= 1u32 << di;
+                                        scratch.cpu_applied_mask[dc] |= 1u32 << di;
                                         deferred_mask &= !(1u64 << d);
                                         let old_w = if old_huge {
                                             HUGE_2M_BASE_PAGES as i128
@@ -5776,10 +5850,11 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                                                 }
                                             }
                                         }
-                                    } else if dshard < MAX_LRU_SHARDS && shard_free_est[dshard] > 0
+                                    } else if dshard < MAX_LRU_SHARDS
+                                        && scratch.shard_free_est[dshard] > 0
                                     {
-                                        shard_free_est[dshard] -= 1;
-                                        cpu_applied_mask[dc] |= 1u32 << di;
+                                        scratch.shard_free_est[dshard] -= 1;
+                                        scratch.cpu_applied_mask[dc] |= 1u32 << di;
                                         deferred_mask &= !(1u64 << d);
                                         if let Some((new_kind, new_list, _, new_huge)) =
                                             simulate_pagevec_op(None, dop)
@@ -5808,7 +5883,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                             }
                         }
                     } else if let Some((old_kind, old_list, _, old_huge)) = cur_state {
-                        cpu_applied_mask[c] |= 1u32 << i;
+                        scratch.cpu_applied_mask[c] |= 1u32 << i;
                         let old_w = if old_huge {
                             HUGE_2M_BASE_PAGES as i128
                         } else {
@@ -5845,9 +5920,9 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                                 }
                             }
                         }
-                    } else if shard_id < MAX_LRU_SHARDS && shard_free_est[shard_id] > 0 {
-                        shard_free_est[shard_id] -= 1;
-                        cpu_applied_mask[c] |= 1u32 << i;
+                    } else if shard_id < MAX_LRU_SHARDS && scratch.shard_free_est[shard_id] > 0 {
+                        scratch.shard_free_est[shard_id] -= 1;
+                        scratch.cpu_applied_mask[c] |= 1u32 << i;
                         if let Some((new_kind, new_list, _, new_huge)) =
                             simulate_pagevec_op(None, op)
                         {
@@ -5881,6 +5956,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                 drop(g.take());
             }
             drop(s0);
+            drop(scratch_guard);
             for fg in flush_guards.iter_mut().rev() {
                 drop(fg.take());
             }
