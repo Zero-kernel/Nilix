@@ -26,6 +26,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use mm::resource_ledger::{
+    LedgerError, LedgerGuard, OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger,
+    ResourcePrincipal, UNMAPPED_HOST_UID,
+};
 use mm::{
     arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedMap, AdmittedString, AdmittedVec,
     HeapCharge, HeapClass,
@@ -691,92 +695,103 @@ impl NetlinkSocketState {
     }
 }
 
-struct NetlinkSocketTable {
-    sockets: AdmittedMap<u64, Arc<NetlinkSocketState>>,
-    uid_counts: AdmittedMap<u32, usize>,
+/// Shared S7 ledger for `AF_NETLINK` socket quotas (effective host UID,
+/// `NETLINK_ROOT_RESERVE_SOCKETS` reserved exclusively for initial-`user_ns` host root).
+static NETLINK_SOCKET_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::NetlinkSocket, HeapClass::SocketObject);
+
+const NETLINK_SOCKET_POLICY: QuotaPolicy = QuotaPolicy::global_with_root_reserve(
+    MAX_NETLINK_SOCKETS as u64,
+    NETLINK_ROOT_RESERVE_SOCKETS as u64,
+    MAX_NETLINK_SOCKETS_PER_UID as u64,
+);
+
+#[inline]
+fn map_netlink_ledger_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::ENFILE,
+    }
 }
 
-impl NetlinkSocketTable {
-    const fn new() -> Self {
+struct RegisteredNetlink<'a> {
+    sock: Arc<NetlinkSocketState>,
+    _quota: LedgerGuard<'a>,
+}
+
+struct NetlinkSocketTable<'a> {
+    sockets: AdmittedMap<u64, RegisteredNetlink<'a>>,
+    ledger: &'a ResourceLedger,
+}
+
+impl<'a> NetlinkSocketTable<'a> {
+    const fn new(ledger: &'a ResourceLedger) -> Self {
         Self {
             sockets: AdmittedMap::new(HeapClass::SocketObject),
-            uid_counts: AdmittedMap::new(HeapClass::SocketObject),
+            ledger,
         }
     }
 
+    #[cfg(test)]
+    fn uid_count(&self, host_uid: u32) -> usize {
+        self.ledger.owner_used(OwnerKey::EffectiveHostUid(host_uid)) as usize
+    }
+
+    #[cfg(test)]
     fn check_socket_quota(
         total_live: usize,
         uid_live: usize,
         host_uid: u32,
     ) -> Result<(), SyscallError> {
-        if total_live >= MAX_NETLINK_SOCKETS {
-            return Err(SyscallError::ENFILE);
-        }
-        if host_uid != 0 {
-            if total_live >= MAX_NETLINK_SOCKETS - NETLINK_ROOT_RESERVE_SOCKETS {
-                return Err(SyscallError::ENFILE);
-            }
-            if uid_live >= MAX_NETLINK_SOCKETS_PER_UID {
-                return Err(SyscallError::ENFILE);
-            }
-        }
-        Ok(())
+        let principal = ResourcePrincipal::effective_host_uid(host_uid, true);
+        ResourceLedger::check_policy_only(
+            total_live as u64,
+            uid_live as u64,
+            principal,
+            1,
+            NETLINK_SOCKET_POLICY,
+        )
+        .map_err(map_netlink_ledger_err)
     }
 
     fn try_register(&mut self, id: u64, sock: Arc<NetlinkSocketState>) -> Result<(), SyscallError> {
         let host_uid = sock.quota_host_uid;
-        let cur_uid = if host_uid != 0 {
-            self.uid_counts.get(&host_uid).copied().unwrap_or(0)
-        } else {
-            0
-        };
-        Self::check_socket_quota(self.sockets.len(), cur_uid, host_uid)?;
-        if host_uid != 0 {
-            let next_uid = cur_uid.saturating_add(1);
-            if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
-                *slot = next_uid;
-            } else {
-                self.uid_counts
-                    .try_insert(host_uid, next_uid)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            }
+        let in_initial_user_ns = host_uid != UNMAPPED_HOST_UID && sock.user_ns.is_root();
+        let principal = ResourcePrincipal::effective_host_uid(host_uid, in_initial_user_ns);
+        self.ledger
+            .check_reserve(principal, 1, NETLINK_SOCKET_POLICY)
+            .map_err(map_netlink_ledger_err)?;
+        let prepared = self
+            .sockets
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let quota = self
+            .ledger
+            .try_reserve(principal, 1, NETLINK_SOCKET_POLICY)
+            .map_err(map_netlink_ledger_err)?;
+        if let Some(p) = prepared {
+            let _ = self.sockets.install_prepared_deferred(p);
         }
-        if self.sockets.try_insert(id, sock).is_err() {
-            self.uncharge_uid(host_uid);
-            return Err(SyscallError::ENOMEM);
-        }
-        Ok(())
-    }
-
-    fn uncharge_uid(&mut self, host_uid: u32) {
-        if host_uid == 0 {
-            return;
-        }
-        let remove_entry = match self.uid_counts.get_mut(&host_uid) {
-            Some(slot) => {
-                debug_assert!(*slot > 0, "per-UID netlink socket count underflow");
-                *slot = slot.saturating_sub(1);
-                *slot == 0
-            }
-            None => false,
-        };
-        if remove_entry {
-            let _ = self.uid_counts.remove(&host_uid);
-        }
+        self.sockets
+            .insert_unique_reserved(
+                id,
+                RegisteredNetlink {
+                    sock,
+                    _quota: quota,
+                },
+            )
+            .map_err(|_| SyscallError::ENOMEM)
     }
 
     fn unregister(&mut self, id: u64) -> Option<Arc<NetlinkSocketState>> {
-        let removed = self.sockets.remove(&id);
-        if let Some(ref s) = removed {
-            self.uncharge_uid(s.quota_host_uid);
-        }
-        removed
+        self.sockets.remove(&id).map(|entry| entry.sock)
     }
 }
 
 static NEXT_NETLINK_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_AUTO_VETH_SEQ: AtomicU64 = AtomicU64::new(0);
-static NETLINK_TABLE: RwLock<NetlinkSocketTable> = RwLock::new(NetlinkSocketTable::new());
+static NETLINK_TABLE: RwLock<NetlinkSocketTable<'static>> =
+    RwLock::new(NetlinkSocketTable::new(&NETLINK_SOCKET_LEDGER));
 
 fn alloc_netlink_id() -> Result<u64, SyscallError> {
     NEXT_NETLINK_ID
@@ -824,7 +839,8 @@ pub fn broadcast_netlink_group(protocol: u32, net_ns_id: u64, group_bit: u32, pa
         let mut max_seen_id = after_id;
         {
             let table = NETLINK_TABLE.read();
-            for (&id, sock) in table.sockets.iter() {
+            for (&id, entry) in table.sockets.iter() {
+                let sock = &entry.sock;
                 if id <= after_id {
                     continue;
                 }
@@ -1035,7 +1051,11 @@ pub fn create_netlink_socket_for_host_uid(
 
 /// Look up a live `NetlinkSocketState` by ID.
 pub fn get_netlink_socket(id: u64) -> Option<Arc<NetlinkSocketState>> {
-    NETLINK_TABLE.read().sockets.get(&id).cloned()
+    NETLINK_TABLE
+        .read()
+        .sockets
+        .get(&id)
+        .map(|entry| Arc::clone(&entry.sock))
 }
 
 /// Remove a Netlink socket from the global registry on final `close()`.
@@ -7207,18 +7227,15 @@ mod tests {
         )
         .expect("unmapped uid sock");
 
-        assert_eq!(NETLINK_TABLE.read().uid_counts.get(&2200).copied(), Some(2));
-        assert_eq!(
-            NETLINK_TABLE.read().uid_counts.get(&u32::MAX).copied(),
-            Some(1)
-        );
+        assert_eq!(NETLINK_TABLE.read().uid_count(2200), 2);
+        assert_eq!(NETLINK_TABLE.read().uid_count(u32::MAX), 1);
 
         close_netlink_socket(s1.id);
-        assert_eq!(NETLINK_TABLE.read().uid_counts.get(&2200).copied(), Some(1));
+        assert_eq!(NETLINK_TABLE.read().uid_count(2200), 1);
         close_netlink_socket(s2.id);
         close_netlink_socket(s_unmapped.id);
-        assert!(NETLINK_TABLE.read().uid_counts.get(&2200).is_none());
-        assert!(NETLINK_TABLE.read().uid_counts.get(&u32::MAX).is_none());
+        assert_eq!(NETLINK_TABLE.read().uid_count(2200), 0);
+        assert_eq!(NETLINK_TABLE.read().uid_count(u32::MAX), 0);
     }
 }
 

@@ -24,8 +24,13 @@
 //!   to skip epoll watch detachment with a single `Acquire` load when no epoll
 //!   instances exist.
 
+use crate::resource_owner::{current_effective_host_principal, resolve_process_host_euid};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use mm::resource_ledger::{
+    LedgerError, LedgerGuard, OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger,
+    ResourcePrincipal, UNMAPPED_HOST_UID,
+};
 use mm::{arc_charge_bytes, try_reserve_heap, AdmittedMap, AdmittedVec, HeapCharge, HeapClass};
 use spin::{Mutex, RwLock};
 
@@ -1283,53 +1288,23 @@ impl EpollInstance {
 // Global Epoll Registry & Graph Validation
 // ============================================================================
 
-/// Resolve a process's host-mapped effective UID using canonical lock order
-/// (`begin_authorization()` -> `proc.lock()`) and `host_effective_ids(&user_ns)`
-/// so neither credential write contention nor `unshare(CLONE_NEWUSER)` before
-/// `uid_map` setup can divert a task into the unmapped `u32::MAX` quota bucket.
-fn resolve_process_host_euid(proc_arc: &crate::process::ProcessArc) -> u32 {
-    let mut creds_arc = {
-        let proc = proc_arc.lock();
-        proc.shared_credentials()
-    };
-    loop {
-        let auth = creds_arc.begin_authorization();
-        let verified = {
-            let proc = proc_arc.lock();
-            let live_creds = proc.shared_credentials();
-            if Arc::ptr_eq(&live_creds, &creds_arc) {
-                Ok(Arc::clone(&proc.user_ns))
-            } else {
-                Err(live_creds)
-            }
-        };
-        match verified {
-            Ok(user_ns) => {
-                let creds = auth.read();
-                let (host_uid, _) = creds.host_effective_ids(&user_ns);
-                return host_uid.unwrap_or(u32::MAX);
-            }
-            Err(next_creds) => {
-                drop(auth);
-                creds_arc = next_creds;
-                core::hint::spin_loop();
-            }
-        }
-    }
-}
+/// Shared S7 ledger for `epoll` instance quotas (effective host UID,
+/// `EPOLL_ROOT_RESERVE_INSTANCES` reserved for initial-`user_ns` host root).
+static EPOLL_INSTANCE_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::EpollInstance, HeapClass::SocketObject);
 
-/// Resolve the calling task's host-mapped effective UID for per-user epoll
-/// instance quota accounting (`None` in an unmapped userns maps to non-root
-/// bucket `u32::MAX`; kernel/test contexts with no current task charge UID 0).
+const EPOLL_QUOTA_POLICY: QuotaPolicy = QuotaPolicy::global_with_root_reserve(
+    EPOLL_MAX_INSTANCES as u64,
+    EPOLL_ROOT_RESERVE_INSTANCES as u64,
+    EPOLL_MAX_INSTANCES_PER_UID as u64,
+);
+
 #[inline]
-fn current_caller_host_uid() -> u32 {
-    let Some(pid) = crate::process::current_pid() else {
-        return 0;
-    };
-    let Some(proc_arc) = crate::process::get_process(pid) else {
-        return u32::MAX;
-    };
-    resolve_process_host_euid(&proc_arc)
+fn map_epoll_ledger_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::EMFILE,
+    }
 }
 
 #[inline]
@@ -1338,77 +1313,77 @@ fn check_epoll_instance_quota(
     uid_count: usize,
     host_uid: u32,
 ) -> Result<(), SyscallError> {
-    if total >= EPOLL_MAX_INSTANCES {
-        return Err(SyscallError::EMFILE);
-    }
-    if host_uid != 0 {
-        if uid_count >= EPOLL_MAX_INSTANCES_PER_UID {
-            return Err(SyscallError::EMFILE);
-        }
-        if total >= EPOLL_MAX_INSTANCES.saturating_sub(EPOLL_ROOT_RESERVE_INSTANCES) {
-            return Err(SyscallError::EMFILE);
-        }
-    }
-    Ok(())
+    let principal = ResourcePrincipal::effective_host_uid(host_uid, true);
+    ResourceLedger::check_policy_only(
+        total as u64,
+        uid_count as u64,
+        principal,
+        1,
+        EPOLL_QUOTA_POLICY,
+    )
+    .map_err(map_epoll_ledger_err)
+}
+
+struct RegisteredEpoll {
+    inst: Arc<EpollInstance>,
+    _quota: LedgerGuard<'static>,
 }
 
 struct EpollTable {
-    instances: AdmittedMap<u64, Arc<EpollInstance>>,
-    uid_counts: AdmittedMap<u32, usize>,
+    instances: AdmittedMap<u64, RegisteredEpoll>,
 }
 
 impl EpollTable {
     const fn new() -> Self {
         Self {
             instances: AdmittedMap::new(HeapClass::SocketObject),
-            uid_counts: AdmittedMap::new(HeapClass::SocketObject),
         }
     }
 
     #[cfg(test)]
     fn uid_count(&self, host_uid: u32) -> usize {
-        self.uid_counts.get(&host_uid).copied().unwrap_or(0)
+        EPOLL_INSTANCE_LEDGER.owner_used(OwnerKey::EffectiveHostUid(host_uid)) as usize
     }
 
     fn try_register(
         &mut self,
         id: u64,
         ep: Arc<EpollInstance>,
-        host_uid: u32,
-    ) -> Result<(), SyscallError> {
-        let cur_uid = self.uid_counts.get(&host_uid).copied().unwrap_or(0);
-        check_epoll_instance_quota(self.instances.len(), cur_uid, host_uid)?;
-        if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
-            *slot = slot.checked_add(1).ok_or(SyscallError::EMFILE)?;
+        principal: ResourcePrincipal,
+    ) -> Result<Option<mm::admitted::RetiredAdmittedMapCapacity<u64, RegisteredEpoll>>, SyscallError>
+    {
+        let prepared = self
+            .instances
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let quota = EPOLL_INSTANCE_LEDGER
+            .try_reserve(principal, 1, EPOLL_QUOTA_POLICY)
+            .map_err(map_epoll_ledger_err)?;
+        let retired = if let Some(p) = prepared {
+            Some(
+                self.instances
+                    .install_prepared_deferred(p)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            )
         } else {
-            self.uid_counts
-                .try_insert(host_uid, 1)
-                .map_err(|_| SyscallError::ENOMEM)?;
-        }
-        if self.instances.try_insert(id, ep).is_err() {
-            if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
-                if *slot <= 1 {
-                    self.uid_counts.remove(&host_uid);
-                } else {
-                    *slot -= 1;
-                }
-            }
-            return Err(SyscallError::ENOMEM);
-        }
-        Ok(())
+            None
+        };
+        self.instances
+            .insert_unique_reserved(
+                id,
+                RegisteredEpoll {
+                    inst: ep,
+                    _quota: quota,
+                },
+            )
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(retired)
     }
 
     fn unregister(&mut self, id: u64) -> Option<Arc<EpollInstance>> {
-        let removed = self.instances.remove_retaining_capacity(&id)?;
-        let host_uid = removed.quota_host_uid;
-        if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
-            if *slot <= 1 {
-                self.uid_counts.remove(&host_uid);
-            } else {
-                *slot -= 1;
-            }
-        }
-        Some(removed)
+        self.instances
+            .remove_retaining_capacity(&id)
+            .map(|entry| entry.inst)
     }
 }
 
@@ -1547,30 +1522,54 @@ fn alloc_epoll_id() -> Result<u64, SyscallError> {
 
 /// Look up a live `EpollInstance` by ID.
 pub fn get_epoll_instance(id: u64) -> Option<Arc<EpollInstance>> {
-    EPOLL_TABLE.read().instances.get(&id).cloned()
+    EPOLL_TABLE
+        .read()
+        .instances
+        .get(&id)
+        .map(|entry| Arc::clone(&entry.inst))
 }
 
-/// Create and register a new `EpollInstance`, charged against the caller's host UID.
+/// Create and register a new `EpollInstance`, charged against the caller's
+/// canonical effective host-UID principal (excluding nested `user_ns` root
+/// from `EPOLL_ROOT_RESERVE_INSTANCES`).
 pub fn create_epoll_instance() -> Result<Arc<EpollInstance>, SyscallError> {
-    create_epoll_instance_for_host_uid(current_caller_host_uid())
+    create_epoll_instance_for_principal(current_effective_host_principal())
 }
 
-/// Create and register a new `EpollInstance` charged against `host_uid`.
+/// Create and register a new `EpollInstance` charged against `host_uid`
+/// (initial user namespace).
 pub(crate) fn create_epoll_instance_for_host_uid(
     host_uid: u32,
 ) -> Result<Arc<EpollInstance>, SyscallError> {
+    create_epoll_instance_for_principal(ResourcePrincipal::effective_host_uid(host_uid, true))
+}
+
+/// Create and register a new `EpollInstance` charged against `principal`.
+pub(crate) fn create_epoll_instance_for_principal(
+    principal: ResourcePrincipal,
+) -> Result<Arc<EpollInstance>, SyscallError> {
+    let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
+    EPOLL_INSTANCE_LEDGER
+        .check_reserve(principal, 1, EPOLL_QUOTA_POLICY)
+        .map_err(map_epoll_ledger_err)?;
     let id = alloc_epoll_id()?;
     let ep = match try_pop_recycled_epoll(id, host_uid) {
         Some(recycled) => recycled,
         None => EpollInstance::try_new_arc(id, host_uid)?,
     };
 
-    let mut table = EPOLL_TABLE.write();
-    if let Err(err) = table.try_register(id, ep.clone(), host_uid) {
-        drop(table);
-        drop(ep);
-        return Err(err);
-    }
+    let retired = {
+        let mut table = EPOLL_TABLE.write();
+        match table.try_register(id, ep.clone(), principal) {
+            Ok(retired) => retired,
+            Err(err) => {
+                drop(table);
+                drop(ep);
+                return Err(err);
+            }
+        }
+    };
+    drop(retired);
     let _ = ACTIVE_EPOLL_INSTANCES
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
     Ok(ep)
@@ -1672,7 +1671,11 @@ pub fn notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
 /// their deferred wake flag instead of silently dropping the wakeup.
 pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> Option<bool> {
     let table = EPOLL_TABLE.try_read()?;
-    let Some(ep) = table.instances.get(&epoll_id).cloned() else {
+    let Some(ep) = table
+        .instances
+        .get(&epoll_id)
+        .map(|entry| Arc::clone(&entry.inst))
+    else {
         return Some(false);
     };
     drop(table);

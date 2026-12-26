@@ -1,10 +1,15 @@
 //! Dynamic `int3` (`0xCC`) kprobe / uprobe text-patching and single-step engine.
 //!
 //! Architecture:
-//! - **W^X-preserving kernel `.text` patching**: kernel code pages remain `R-X`
-//!   at all times; single-byte `0xCC` / `orig_byte` updates go through the RW+NX
-//!   direct physical map alias resolved from the active CR3 page tables, followed
-//!   by local instruction-pipeline serialization and SMP cross-CPU `sync_core`.
+//! - **W^X-preserving kernel `.text` patching + XOL (Execute-Out-Of-Line)**:
+//!   kernel code pages remain `R-X` and their `PML4[273]` direct-map aliases
+//!   remain `RO+NX` at all times. Kprobe arm/disarm byte updates go strictly
+//!   through [`mm::with_text_poke_page`] (`TEXT_POKE_WINDOW_VA`), never through
+//!   the read-only direct-map alias, followed by local serialization and SMP
+//!   `sync_core`. Original instructions are decoded fail-closed and copied into
+//!   W^X-sealed `R-X` XOL pages ([`mm::map_bpf_jit_code`]) so `#BP` and `#DB`
+//!   never modify `.text`, never take `TEXT_POKE_LOCK`, and leave no SMP window
+//!   where `0xCC` is missing.
 //! - **Private COW user `.text` patching**: uprobe installation breaks CoW on
 //!   private executable user pages (matching `PTRACE_POKETEXT` invariants, never
 //!   touching `[vvar]/[vdso]`, `memfd_secret`, or shared read-only mappings)
@@ -38,6 +43,8 @@ pub const MAX_INT3_UPROBES: usize = 64;
 const MAX_PROBE_CPUS: usize = 64;
 /// Maximum concurrent Ring-3 single-step uprobe contexts.
 const MAX_PENDING_UPROBE_STEPS: usize = 64;
+/// Maximum length in bytes of a single x86_64 instruction (Intel SDM Vol. 2A).
+pub const MAX_X86_INSN_LEN: usize = 15;
 /// Maximum blacklisted kernel address ranges (`#BP`/`#DB`/probe/syscall internals).
 const MAX_BLACKLIST_RANGES: usize = 64;
 
@@ -289,10 +296,227 @@ pub fn is_probe_opcode_safe(bytes: &[u8]) -> bool {
 // Dedicated Safe Self-Test Target & Boot Symbol Registration
 // ============================================================================
 
+/// Decode a single 64-bit x86_64 instruction starting at `bytes` and return
+/// its exact byte length (`1..=15`) if and only if it is safe to execute
+/// out-of-line (XOL) from an arbitrary `R-X` page under `RFLAGS.TF=1, IF=0`
+/// and resume linearly at `probe_addr + insn_len`.
+///
+/// Fails closed (`None`) on:
+/// - Any RIP-relative ModRM operand (`mod == 0 && rm == 5` in 64-bit mode),
+/// - Any control-flow instruction (`call`, `jmp`, `jcc`, `ret`, `loop`,
+///   `jrcxz`, `syscall`, `sysret`, `int*`, `iret*`),
+/// - Any flag/interrupt/trap-shadow instruction (`cli`, `sti`, `hlt`, `pushf`,
+///   `popf`, `mov ss`, `pop ss`),
+/// - Address-size override (`0x67`), >4 legacy prefixes, redundant REX,
+///   unrecognized opcodes, or truncated encodings.
+pub fn decode_xol_instruction(bytes: &[u8]) -> Option<usize> {
+    #[inline]
+    fn imm_size_op(has_66: bool, rex_w: bool) -> usize {
+        if has_66 && !rex_w {
+            2
+        } else {
+            4
+        }
+    }
+
+    #[inline]
+    fn decode_modrm(bytes: &[u8], pos: usize) -> Option<(u8, usize)> {
+        let &modrm = bytes.get(pos)?;
+        let mod_bits = modrm >> 6;
+        let rm = modrm & 0x07;
+        let mut next = pos + 1;
+        // 64-bit RIP-relative addressing (`[rip + disp32]`): unsafe for unmodified XOL.
+        if mod_bits == 0 && rm == 5 {
+            return None;
+        }
+        // SIB byte when `mod != 3 && rm == 4`.
+        if mod_bits != 3 && rm == 4 {
+            let &sib = bytes.get(next)?;
+            next += 1;
+            if mod_bits == 0 && (sib & 0x07) == 5 {
+                next += 4;
+            }
+        }
+        match mod_bits {
+            1 => next += 1,
+            2 => next += 4,
+            _ => {}
+        }
+        if next <= bytes.len() && next <= MAX_X86_INSN_LEN {
+            Some((modrm, next))
+        } else {
+            None
+        }
+    }
+
+    if bytes.is_empty() || bytes[0] == INT3_OPCODE {
+        return None;
+    }
+    let mut idx = 0usize;
+    let mut has_66 = false;
+    while idx < bytes.len() && idx < 4 {
+        match bytes[idx] {
+            0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 => {
+                idx += 1;
+            }
+            0x66 => {
+                has_66 = true;
+                idx += 1;
+            }
+            // Reject 32-bit address-size override fail-closed so ModRM stays strictly 64-bit.
+            0x67 => return None,
+            _ => break,
+        }
+    }
+    let mut rex_w = false;
+    if idx < bytes.len() && (0x40..=0x4F).contains(&bytes[idx]) {
+        rex_w = (bytes[idx] & 0x08) != 0;
+        idx += 1;
+    }
+    let &op = bytes.get(idx)?;
+    let end = match op {
+        // Reject trailing legacy prefixes (>4), redundant REX, and unsafe/control-flow opcodes.
+        0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 | 0x66 | 0x67
+        | 0x40..=0x4F => return None,
+        // PUSH/POP r64 (`50..=5F`), NOP/XCHG rAX,r8 (`90`), CBW/CWDE/CDQE (`98`),
+        // CWD/CDQ/CQO (`99`), LEAVE (`C9`).
+        0x50..=0x5F | 0x90 | 0x98 | 0x99 | 0xC9 => idx + 1,
+        // ALU r/m,r and r,r/m (`ADD`/`OR`/`ADC`/`SBB`/`AND`/`SUB`/`XOR`/`CMP`).
+        0x00..=0x03
+        | 0x08..=0x0B
+        | 0x10..=0x13
+        | 0x18..=0x1B
+        | 0x20..=0x23
+        | 0x28..=0x2B
+        | 0x30..=0x33
+        | 0x38..=0x3B
+        | 0x63 // MOVSXD
+        | 0x84..=0x8B // TEST, XCHG, MOV r/m,r / r,r/m
+        | 0x8D // LEA (non-RIP-relative checked by decode_modrm)
+        | 0xD0..=0xD3 // Shift/rotate by 1 or CL
+        => decode_modrm(bytes, idx + 1)?.1,
+        // ALU/TEST AL, imm8; PUSH imm8; MOV r8, imm8.
+        0x04 | 0x0C | 0x14 | 0x1C | 0x24 | 0x2C | 0x34 | 0x3C | 0x6A | 0xA8 | 0xB0..=0xB7 => {
+            idx + 2
+        }
+        // ALU/TEST rAX, imm16/32; PUSH imm16/32.
+        0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D | 0x68 | 0xA9 => {
+            idx + 1 + imm_size_op(has_66, rex_w)
+        }
+        // IMUL r, r/m, imm16/32; Group 1 r/m, imm16/32.
+        0x69 | 0x81 => decode_modrm(bytes, idx + 1)?.1 + imm_size_op(has_66, rex_w),
+        // IMUL r, r/m, imm8; Group 1 r/m8/r/m, imm8; Shift/rotate r/m, imm8.
+        0x6B | 0x80 | 0x83 | 0xC0 | 0xC1 => decode_modrm(bytes, idx + 1)?.1 + 1,
+        // MOV r16/32/64, imm16/32/64.
+        0xB8..=0xBF => {
+            let imm = if rex_w {
+                8
+            } else if has_66 {
+                2
+            } else {
+                4
+            };
+            idx + 1 + imm
+        }
+        // MOV r/m8, imm8 (`/0` only).
+        0xC6 => {
+            let (modrm, next) = decode_modrm(bytes, idx + 1)?;
+            if ((modrm >> 3) & 0x07) != 0 {
+                return None;
+            }
+            next + 1
+        }
+        // MOV r/m16/32/64, imm16/32 (`/0` only).
+        0xC7 => {
+            let (modrm, next) = decode_modrm(bytes, idx + 1)?;
+            if ((modrm >> 3) & 0x07) != 0 {
+                return None;
+            }
+            next + imm_size_op(has_66, rex_w)
+        }
+        // Group 3 byte (`TEST` `/0`/`/1` has imm8; `NOT`/`NEG`/`MUL`/`IMUL`/`DIV`/`IDIV` none).
+        0xF6 => {
+            let (modrm, next) = decode_modrm(bytes, idx + 1)?;
+            let reg = (modrm >> 3) & 0x07;
+            if reg <= 1 {
+                next + 1
+            } else {
+                next
+            }
+        }
+        // Group 3 word/dword/qword.
+        0xF7 => {
+            let (modrm, next) = decode_modrm(bytes, idx + 1)?;
+            let reg = (modrm >> 3) & 0x07;
+            if reg <= 1 {
+                next + imm_size_op(has_66, rex_w)
+            } else {
+                next
+            }
+        }
+        // INC/DEC r/m8 (`/0`, `/1` only).
+        0xFE => {
+            let (modrm, next) = decode_modrm(bytes, idx + 1)?;
+            if ((modrm >> 3) & 0x07) > 1 {
+                return None;
+            }
+            next
+        }
+        // Group 5: allow ONLY INC (`/0`), DEC (`/1`), PUSH (`/6`); reject CALL/JMP (`/2..=/5`).
+        0xFF => {
+            let (modrm, next) = decode_modrm(bytes, idx + 1)?;
+            match (modrm >> 3) & 0x07 {
+                0 | 1 | 6 => next,
+                _ => return None,
+            }
+        }
+        // 2-byte opcodes (`0x0F ...`).
+        0x0F => {
+            let &op2 = bytes.get(idx + 1)?;
+            match op2 {
+                // ENDBR64 (`F3 0F 1E FA`), multi-byte NOP (`0F 1F`), CMOVcc, SETcc,
+                // BT/BTS/BTR/BTC, IMUL, MOVZX/MOVSX, BSF/BSR, XADD.
+                0x1E
+                | 0x1F
+                | 0x40..=0x4F
+                | 0x90..=0x9F
+                | 0xA3
+                | 0xAB
+                | 0xAF
+                | 0xB3
+                | 0xB6
+                | 0xB7
+                | 0xBB
+                | 0xBC
+                | 0xBD
+                | 0xBE
+                | 0xBF
+                | 0xC0
+                | 0xC1 => decode_modrm(bytes, idx + 2)?.1,
+                // BT/BTS/BTR/BTC r/m, imm8.
+                0xBA => decode_modrm(bytes, idx + 2)?.1 + 1,
+                // BSWAP r32/64.
+                0xC8..=0xCF => idx + 2,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    if end > idx && end <= bytes.len() && end <= MAX_X86_INSN_LEN {
+        Some(end)
+    } else {
+        None
+    }
+}
+
 /// Safe, exported kernel `.text` function for runtime kprobe `int3` verification.
+/// Placed in `.text.kprobe_selftest` (immediately after `.text._start`, strictly
+/// before general `.text.*` probe/arch/livepatch internals) so generous
+/// blacklist spans on probe helpers can never accidentally swallow it.
 /// Its entry instruction is a regular arithmetic/register op safe to patch and single-step.
 #[inline(never)]
 #[no_mangle]
+#[cfg_attr(target_os = "none", link_section = ".text.kprobe_selftest")]
 pub extern "C" fn kprobe_selftest_target(arg0: u64, arg1: u64) -> u64 {
     core::hint::black_box(arg0.wrapping_add(arg1))
 }
@@ -368,6 +592,12 @@ pub fn init_probe_subsystem() {
     }
 
     // Export safe kernel symbols resolvable by `kprobe_events` and `perf_event_open(PERF_TYPE_KPROBE)`.
+    #[cfg(target_os = "none")]
+    {
+        // Pre-allocate page-table levels backing `TEXT_POKE_WINDOW_VA` even when
+        // livepatch is disabled, so kprobe arm/disarm text-poking is ready.
+        let _ = mm::prepare_text_poke_window();
+    }
     trace::probes::register_kernel_symbol(
         "kprobe_selftest_target",
         kprobe_selftest_target as *const () as usize as u64,
@@ -704,14 +934,83 @@ pub(crate) fn livepatch_text_poke_u8(
     }
 }
 
-/// Resolve a validated kernel `.text` virtual address into its RW+NX direct-map
-/// alias address without ever marking kernel `.text` writable.
-fn validate_and_resolve_kprobe_alias(addr: u64) -> Result<(u64, u8), SyscallError> {
-    let (alias_va, text_end) = resolve_kernel_text_alias_va(addr)?;
+/// Verify that the `PML4[273]` direct-map alias for a validated kernel `.text`
+/// address is mapped strictly `RO+NX` (`PRESENT | NO_EXECUTE`, `!WRITABLE`).
+#[cfg(target_os = "none")]
+pub fn is_kernel_text_direct_map_ro_nx(addr: u64) -> Result<bool, SyscallError> {
+    use x86_64::structures::paging::PageTableFlags;
+    use x86_64::{PhysAddr, VirtAddr};
+
+    const PHYS_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+    let (leaf_phys, _) = resolve_kernel_text_phys(addr)?;
+    let phys = PhysAddr::try_new(leaf_phys).map_err(|_| SyscallError::EFAULT)?;
+    let alias_va = mm::page_table::try_phys_to_virt(phys, 1)
+        .ok_or(SyscallError::EFAULT)?
+        .as_u64();
+
+    let (cr3_frame, _) = x86_64::registers::control::Cr3::read();
+    let cr3_phys = cr3_frame.start_address().as_u64();
+    let read_pte = |table_phys: u64, idx: usize| -> Option<(PageTableFlags, u64)> {
+        let p = PhysAddr::try_new(table_phys).ok()?;
+        let table_va = mm::page_table::try_phys_to_virt(p, 4096)?.as_u64();
+        let entry_va = table_va.checked_add((idx as u64) * 8)? as usize;
+        let raw = crate::usercopy::probe_read_kernel_u64_ex(entry_va)?;
+        Some((
+            PageTableFlags::from_bits_truncate(raw),
+            raw & PHYS_ADDR_MASK,
+        ))
+    };
+
+    let v = VirtAddr::try_new(alias_va).map_err(|_| SyscallError::EINVAL)?;
+    let (f4, p3_phys) =
+        read_pte(cr3_phys, usize::from(v.p4_index())).ok_or(SyscallError::EFAULT)?;
+    if !f4.contains(PageTableFlags::PRESENT) || f4.contains(PageTableFlags::HUGE_PAGE) {
+        return Err(SyscallError::EFAULT);
+    }
+    let (f3, p2_phys) = read_pte(p3_phys, usize::from(v.p3_index())).ok_or(SyscallError::EFAULT)?;
+    if !f3.contains(PageTableFlags::PRESENT) {
+        return Err(SyscallError::EFAULT);
+    }
+    let leaf_flags = if f3.contains(PageTableFlags::HUGE_PAGE) {
+        f3
+    } else {
+        let (f2, p1_phys) =
+            read_pte(p2_phys, usize::from(v.p2_index())).ok_or(SyscallError::EFAULT)?;
+        if !f2.contains(PageTableFlags::PRESENT) {
+            return Err(SyscallError::EFAULT);
+        }
+        if f2.contains(PageTableFlags::HUGE_PAGE) {
+            f2
+        } else {
+            let (f1, _) =
+                read_pte(p1_phys, usize::from(v.p1_index())).ok_or(SyscallError::EFAULT)?;
+            if !f1.contains(PageTableFlags::PRESENT) {
+                return Err(SyscallError::EFAULT);
+            }
+            f1
+        }
+    };
+
+    Ok(
+        leaf_flags.contains(PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE)
+            && !leaf_flags.contains(PageTableFlags::WRITABLE),
+    )
+}
+
+/// Resolve a validated kernel `.text` virtual address into its backing
+/// physical address (bare-metal) or simulated address (hosted) and decode
+/// the full x86_64 instruction for out-of-line (XOL) execution.
+fn validate_and_decode_kprobe_target(
+    addr: u64,
+) -> Result<(u64, [u8; MAX_X86_INSN_LEN], usize), SyscallError> {
+    if is_kprobe_blacklisted(addr) {
+        return Err(SyscallError::EACCES);
+    }
 
     #[cfg(target_os = "none")]
     {
-        let mut opcode_buf = [0u8; 6];
+        let (leaf_phys, text_end) = resolve_kernel_text_phys(addr)?;
+        let mut opcode_buf = [0u8; MAX_X86_INSN_LEN];
         let mut opcode_len = 0usize;
         for i in 0..opcode_buf.len() {
             let Some(cur_va) = addr.checked_add(i as u64) else {
@@ -732,16 +1031,15 @@ fn validate_and_resolve_kprobe_alias(addr: u64) -> Result<(u64, u8), SyscallErro
         if opcode_buf[0] == INT3_OPCODE {
             return Err(SyscallError::EBUSY);
         }
-        if !is_probe_opcode_safe(&opcode_buf[..opcode_len]) {
-            return Err(SyscallError::EINVAL);
-        }
-        Ok((alias_va, opcode_buf[0]))
+        let insn_len =
+            decode_xol_instruction(&opcode_buf[..opcode_len]).ok_or(SyscallError::EINVAL)?;
+        Ok((leaf_phys, opcode_buf, insn_len))
     }
 
     #[cfg(not(target_os = "none"))]
     {
-        let _ = text_end;
-        let mut opcode_buf = [0u8; 6];
+        let hosted_va = resolve_hosted_alias(addr).ok_or(SyscallError::EACCES)?;
+        let mut opcode_buf = [0u8; MAX_X86_INSN_LEN];
         let mut opcode_len = 0usize;
         for i in 0..opcode_buf.len() {
             let Some(cur) = addr.checked_add(i as u64).and_then(resolve_hosted_alias) else {
@@ -756,10 +1054,73 @@ fn validate_and_resolve_kprobe_alias(addr: u64) -> Result<(u64, u8), SyscallErro
         if opcode_buf[0] == INT3_OPCODE {
             return Err(SyscallError::EBUSY);
         }
-        if !is_probe_opcode_safe(&opcode_buf[..opcode_len]) {
-            return Err(SyscallError::EINVAL);
-        }
-        Ok((alias_va, opcode_buf[0]))
+        let insn_len =
+            decode_xol_instruction(&opcode_buf[..opcode_len]).ok_or(SyscallError::EINVAL)?;
+        Ok((hosted_va, opcode_buf, insn_len))
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+static HOSTED_KPROBE_TEXT_POKE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically patch a single kprobe byte in kernel `.text` via
+/// [`mm::with_text_poke_page`] (mapping `TEXT_POKE_WINDOW_VA` strictly BEFORE
+/// disabling IRQs or acquiring `slot.step_lock`).
+///
+/// The `before_write` callback runs with local IRQs disabled and `slot.step_lock`
+/// held; if it returns `false`, the byte is NOT written.
+fn kprobe_text_poke_u8(
+    slot: &KprobeInt3Slot,
+    text_phys_or_hosted: u64,
+    new_byte: u8,
+    before_write: impl FnOnce() -> bool,
+) -> Result<bool, SyscallError> {
+    #[cfg(target_os = "none")]
+    {
+        let phys_page = x86_64::PhysAddr::try_new(text_phys_or_hosted & !0xfff)
+            .map_err(|_| SyscallError::EFAULT)?;
+        let page_off = text_phys_or_hosted & 0xfff;
+        mm::with_text_poke_page(phys_page, |poke_page_va| {
+            let poke_va = poke_page_va.as_u64().wrapping_add(page_off);
+            let was_irq = save_and_disable_irq();
+            let applied = {
+                let _step = slot.step_lock.lock();
+                if before_write() {
+                    unsafe {
+                        patch_code_byte_atomic(poke_va, new_byte);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            restore_irq(was_irq);
+            Ok::<bool, SyscallError>(applied)
+        })
+        .map_err(|err| match err {
+            mm::MapError::FrameAllocationFailed => SyscallError::ENOMEM,
+            _ => SyscallError::EFAULT,
+        })?
+    }
+
+    #[cfg(not(target_os = "none"))]
+    {
+        let was_irq = save_and_disable_irq();
+        let applied = {
+            let _step = slot.step_lock.lock();
+            if before_write() {
+                // lint-fetch-add: allow (monotonic hosted test counter)
+                HOSTED_KPROBE_TEXT_POKE_COUNT.fetch_add(1, Ordering::AcqRel);
+                unsafe {
+                    patch_code_byte_atomic(text_phys_or_hosted, new_byte);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        restore_irq(was_irq);
+        Ok(applied)
     }
 }
 
@@ -922,13 +1283,20 @@ pub fn try_current_task_trace_meta(cpu: usize) -> (u64, u64, u64, [u8; 16]) {
 // ============================================================================
 
 struct KprobeInt3Slot {
-    /// Tiny IRQ-disabled spinlock protecting `state`, `stepping_cpus`, and the
-    /// 1-byte `orig_byte`/`0xCC` writes. Never held across `IRETQ` or callbacks.
+    /// Tiny IRQ-disabled spinlock protecting `state`, `stepping_cpus`, and
+    /// slot metadata transitions. Never held across `IRETQ`, callbacks, or
+    /// `mm::with_text_poke_page` page-table setup.
     step_lock: Mutex<()>,
     state: AtomicU8,
     id: AtomicU64,
     addr: AtomicU64,
-    alias_va: AtomicU64,
+    /// Backing physical address of `addr` on bare-metal (used exclusively with
+    /// [`mm::with_text_poke_page`]) or simulated `.text` address in hosted tests.
+    text_phys: AtomicU64,
+    /// Start address of this slot's W^X `R-X` Execute-Out-Of-Line (XOL) buffer.
+    xol_va: AtomicU64,
+    /// Decoded length (`1..=15`) of the original instruction copied into `xol_va`.
+    insn_len: AtomicU8,
     symbol_offset: AtomicU64,
     orig_byte: AtomicU8,
     kind: AtomicU8,
@@ -941,7 +1309,12 @@ struct KprobeInt3Slot {
     symbol_len: AtomicU8,
     name: Mutex<[u8; 32]>,
     symbol: Mutex<[u8; 64]>,
+    #[cfg(not(target_os = "none"))]
+    hosted_xol_buf: UnsafeCell<[u8; 16]>,
 }
+
+#[cfg(not(target_os = "none"))]
+unsafe impl Sync for KprobeInt3Slot {}
 
 impl KprobeInt3Slot {
     const fn empty() -> Self {
@@ -950,7 +1323,9 @@ impl KprobeInt3Slot {
             state: AtomicU8::new(SLOT_EMPTY),
             id: AtomicU64::new(0),
             addr: AtomicU64::new(0),
-            alias_va: AtomicU64::new(0),
+            text_phys: AtomicU64::new(0),
+            xol_va: AtomicU64::new(0),
+            insn_len: AtomicU8::new(0),
             symbol_offset: AtomicU64::new(0),
             orig_byte: AtomicU8::new(0),
             kind: AtomicU8::new(0),
@@ -961,8 +1336,10 @@ impl KprobeInt3Slot {
             perf_event_id: AtomicU64::new(0),
             name_len: AtomicU8::new(0),
             symbol_len: AtomicU8::new(0),
-            name: Mutex::new([0u8; 32]),
-            symbol: Mutex::new([0u8; 64]),
+            name: Mutex::new([u8::MIN; 32]),
+            symbol: Mutex::new([u8::MIN; 64]),
+            #[cfg(not(target_os = "none"))]
+            hosted_xol_buf: UnsafeCell::new([INT3_OPCODE; 16]),
         }
     }
 }
@@ -974,6 +1351,8 @@ struct PendingKprobeStep {
     slot_idx: AtomicUsize,
     slot_id: AtomicU64,
     addr: AtomicU64,
+    xol_va: AtomicU64,
+    insn_len: AtomicU8,
     saved_if: AtomicBool,
     saved_tf: AtomicBool,
 }
@@ -984,6 +1363,8 @@ impl PendingKprobeStep {
             slot_idx: AtomicUsize::new(0),
             slot_id: AtomicU64::new(0),
             addr: AtomicU64::new(0),
+            xol_va: AtomicU64::new(0),
+            insn_len: AtomicU8::new(0),
             saved_if: AtomicBool::new(false),
             saved_tf: AtomicBool::new(false),
         }
@@ -1008,6 +1389,9 @@ static KPROBE_ADMIN_LOCK: Mutex<()> = Mutex::new(());
 static ACTIVE_INT3_KPROBES: AtomicUsize = AtomicUsize::new(0);
 static KPROBE_SLOTS: [KprobeInt3Slot; MAX_INT3_KPROBES] =
     [const { KprobeInt3Slot::empty() }; MAX_INT3_KPROBES];
+#[cfg(target_os = "none")]
+static KPROBE_XOL_REGIONS: Mutex<[Option<mm::KernelJitExecRegion>; MAX_INT3_KPROBES]> =
+    Mutex::new([const { None }; MAX_INT3_KPROBES]);
 static PENDING_KPROBE_STACK: [PendingKprobeStack; MAX_PROBE_CPUS] =
     [const { PendingKprobeStack::empty() }; MAX_PROBE_CPUS];
 static KPROBE_IN_HANDLER: [AtomicBool; MAX_PROBE_CPUS] =
@@ -1046,13 +1430,33 @@ pub fn install_int3_kprobe(
         }
     }
 
-    let (alias_va, orig_byte) = validate_and_resolve_kprobe_alias(addr)?;
+    let (text_phys, insn_buf, insn_len) = validate_and_decode_kprobe_target(addr)?;
+    let orig_byte = insn_buf[0];
     let slot_id = next_probe_slot_id()?;
 
-    let slot = KPROBE_SLOTS
+    let (slot_idx, slot) = KPROBE_SLOTS
         .iter()
-        .find(|s| s.state.load(Ordering::Acquire) == SLOT_EMPTY)
+        .enumerate()
+        .find(|(_, s)| s.state.load(Ordering::Acquire) == SLOT_EMPTY)
         .ok_or(SyscallError::ENOSPC)?;
+
+    let mut xol_code = [INT3_OPCODE; 16];
+    xol_code[..insn_len].copy_from_slice(&insn_buf[..insn_len]);
+
+    #[cfg(target_os = "none")]
+    let xol_region = mm::map_bpf_jit_code(&xol_code).map_err(|err| match err {
+        mm::MapError::FrameAllocationFailed => SyscallError::ENOMEM,
+        _ => SyscallError::EFAULT,
+    })?;
+    #[cfg(target_os = "none")]
+    let xol_va = xol_region.entry_addr();
+
+    #[cfg(not(target_os = "none"))]
+    let xol_va = unsafe {
+        let buf = &mut *slot.hosted_xol_buf.get();
+        *buf = xol_code;
+        buf.as_ptr() as usize as u64
+    };
 
     {
         let mut nbuf = slot.name.lock();
@@ -1069,12 +1473,20 @@ pub fn install_int3_kprobe(
         slot.symbol_len.store(slen as u8, Ordering::Relaxed);
     }
 
-    let was_irq = save_and_disable_irq();
+    #[cfg(target_os = "none")]
     {
-        let _step = slot.step_lock.lock();
+        let prev = KPROBE_XOL_REGIONS.lock()[slot_idx].replace(xol_region);
+        debug_assert!(prev.is_none());
+    }
+    #[cfg(not(target_os = "none"))]
+    let _ = slot_idx;
+
+    let poke_res = kprobe_text_poke_u8(slot, text_phys, INT3_OPCODE, || {
         slot.id.store(slot_id, Ordering::Relaxed);
         slot.addr.store(addr, Ordering::Relaxed);
-        slot.alias_va.store(alias_va, Ordering::Relaxed);
+        slot.text_phys.store(text_phys, Ordering::Relaxed);
+        slot.xol_va.store(xol_va, Ordering::Relaxed);
+        slot.insn_len.store(insn_len as u8, Ordering::Relaxed);
         slot.symbol_offset.store(symbol_offset, Ordering::Relaxed);
         slot.orig_byte.store(orig_byte, Ordering::Relaxed);
         slot.kind.store(0, Ordering::Relaxed);
@@ -1086,41 +1498,46 @@ pub fn install_int3_kprobe(
         slot.state.store(SLOT_ARMED, Ordering::Release);
         // lint-fetch-add: allow (bounded by MAX_INT3_KPROBES = 64)
         ACTIVE_INT3_KPROBES.fetch_add(1, Ordering::AcqRel);
-        unsafe {
-            patch_code_byte_atomic(alias_va, INT3_OPCODE);
-        }
+        true
+    });
+    if let Err(err) = poke_res {
+        #[cfg(target_os = "none")]
+        let stale_xol = KPROBE_XOL_REGIONS.lock()[slot_idx].take();
+        drop(_admin);
+        #[cfg(target_os = "none")]
+        drop(stale_xol);
+        return Err(err);
     }
-    restore_irq(was_irq);
     sync_all_cores_icache();
     Ok(slot_id)
 }
 
 #[inline(never)]
 fn disarm_kprobe_slot(
+    slot_idx: usize,
     slot: &KprobeInt3Slot,
     admin: spin::MutexGuard<'_, ()>,
 ) -> Result<(), SyscallError> {
     let slot_id = slot.id.load(Ordering::Acquire);
-    let was_irq = save_and_disable_irq();
-    let ok = {
-        let _step = slot.step_lock.lock();
+    let text_phys = slot.text_phys.load(Ordering::Acquire);
+    let orig = slot.orig_byte.load(Ordering::Acquire);
+    if slot.state.load(Ordering::Acquire) != SLOT_ARMED || text_phys == 0 {
+        return Err(SyscallError::ENOENT);
+    }
+
+    // Map `TEXT_POKE_WINDOW_VA` BEFORE disabling IRQs or taking `step_lock`.
+    // Because `#BP`/`#DB` execute out-of-line in `xol_va` and never write `.text`,
+    // restoring `orig_byte` unconditionally here is race-free even when remote
+    // CPUs are currently stepping this slot's XOL instruction.
+    let ok = kprobe_text_poke_u8(slot, text_phys, orig, || {
         if slot.state.load(Ordering::Acquire) != SLOT_ARMED {
             false
         } else {
-            // Keep `SLOT_DISARMING` visible to racing `#BP` handlers (P0-2)
-            // and restore `orig_byte` immediately if no CPU is stepping.
+            // Keep `SLOT_DISARMING` visible to racing `#BP` handlers (P0-2).
             slot.state.store(SLOT_DISARMING, Ordering::Release);
-            if slot.stepping_cpus.load(Ordering::Acquire) == 0 {
-                let alias_va = slot.alias_va.load(Ordering::Acquire);
-                let orig = slot.orig_byte.load(Ordering::Acquire);
-                unsafe {
-                    patch_code_byte_atomic(alias_va, orig);
-                }
-            }
             true
         }
-    };
-    restore_irq(was_irq);
+    })?;
     if !ok {
         return Err(SyscallError::ENOENT);
     }
@@ -1133,8 +1550,8 @@ fn disarm_kprobe_slot(
     // and flushes any prefetched `0xCC` before we drain & retire the slot.
     sync_all_cores_icache();
 
-    // Wait until EVERY in-flight `#BP` handler and single-stepping CPU completes
-    // (P0-3: never free or reuse a slot while `in_flight > 0 || stepping_cpus > 0`).
+    // Wait until EVERY in-flight `#BP` handler and XOL single-stepping CPU completes
+    // (P0-3: never free or unmap the slot's XOL page while `in_flight > 0 || stepping_cpus > 0`).
     while slot.in_flight.load(Ordering::Acquire) != 0
         || slot.stepping_cpus.load(Ordering::Acquire) != 0
     {
@@ -1146,7 +1563,7 @@ fn disarm_kprobe_slot(
     // pre-restore `0xCC` right before `SLOT_DISARMING -> SLOT_EMPTY`.
     sync_all_cores_icache();
 
-    let _admin = KPROBE_ADMIN_LOCK.lock();
+    let admin2 = KPROBE_ADMIN_LOCK.lock();
     if slot.state.load(Ordering::Acquire) != SLOT_DISARMING
         || slot.id.load(Ordering::Acquire) != slot_id
     {
@@ -1155,15 +1572,10 @@ fn disarm_kprobe_slot(
     let was_irq2 = save_and_disable_irq();
     {
         let _step = slot.step_lock.lock();
-        let alias_va = slot.alias_va.load(Ordering::Acquire);
-        let orig = slot.orig_byte.load(Ordering::Acquire);
-        if alias_va != 0 {
-            unsafe {
-                patch_code_byte_atomic(alias_va, orig);
-            }
-        }
         slot.addr.store(0, Ordering::Relaxed);
-        slot.alias_va.store(0, Ordering::Relaxed);
+        slot.text_phys.store(0, Ordering::Relaxed);
+        slot.xol_va.store(0, Ordering::Relaxed);
+        slot.insn_len.store(0, Ordering::Relaxed);
         slot.id.store(0, Ordering::Relaxed);
         slot.perf_event_id.store(0, Ordering::Relaxed);
         slot.state.store(SLOT_EMPTY, Ordering::Release);
@@ -1171,6 +1583,17 @@ fn disarm_kprobe_slot(
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
     }
     restore_irq(was_irq2);
+
+    #[cfg(target_os = "none")]
+    let retired_xol = KPROBE_XOL_REGIONS.lock()[slot_idx].take();
+    #[cfg(not(target_os = "none"))]
+    let _ = slot_idx;
+
+    // Release `KPROBE_ADMIN_LOCK` before dropping `KernelJitExecRegion` so its
+    // page-table unmap + cross-CPU TLB shootdown runs completely unlocked.
+    drop(admin2);
+    #[cfg(target_os = "none")]
+    drop(retired_xol);
     Ok(())
 }
 
@@ -1180,11 +1603,11 @@ pub fn remove_int3_kprobe(slot_id: u64) -> Result<(), SyscallError> {
         return Err(SyscallError::ENOENT);
     }
     let admin = KPROBE_ADMIN_LOCK.lock();
-    for slot in KPROBE_SLOTS.iter() {
+    for (slot_idx, slot) in KPROBE_SLOTS.iter().enumerate() {
         if slot.state.load(Ordering::Acquire) == SLOT_ARMED
             && slot.id.load(Ordering::Acquire) == slot_id
         {
-            return disarm_kprobe_slot(slot, admin);
+            return disarm_kprobe_slot(slot_idx, slot, admin);
         }
     }
     Err(SyscallError::ENOENT)
@@ -1193,7 +1616,7 @@ pub fn remove_int3_kprobe(slot_id: u64) -> Result<(), SyscallError> {
 /// Remove and unpatch a tracefs-owned (`perf_event_id == 0`) `int3` kprobe by name (P1-7).
 pub fn remove_int3_kprobe_by_name(name: &str) -> Result<(), SyscallError> {
     let admin = KPROBE_ADMIN_LOCK.lock();
-    for slot in KPROBE_SLOTS.iter() {
+    for (slot_idx, slot) in KPROBE_SLOTS.iter().enumerate() {
         if slot.state.load(Ordering::Acquire) != SLOT_ARMED
             || slot.perf_event_id.load(Ordering::Acquire) != 0
         {
@@ -1205,7 +1628,7 @@ pub fn remove_int3_kprobe_by_name(name: &str) -> Result<(), SyscallError> {
             nlen <= nbuf.len() && &nbuf[..nlen] == name.as_bytes()
         };
         if matches {
-            return disarm_kprobe_slot(slot, admin);
+            return disarm_kprobe_slot(slot_idx, slot, admin);
         }
     }
     Err(SyscallError::ENOENT)
@@ -1254,24 +1677,33 @@ pub fn handle_kprobe_breakpoint(
     let slot = &KPROBE_SLOTS[slot_idx];
     let pstack = &PENDING_KPROBE_STACK[cpu];
 
-    let (slot_id, perf_event_id, sym_offset, kind_raw, frame_depth) = {
+    let (slot_id, perf_event_id, sym_offset, kind_raw, frame_depth, xol_va, insn_len, skip_handler) = {
         let _step = slot.step_lock.lock();
         if slot.addr.load(Ordering::Acquire) != probe_addr {
             return None;
         }
         let st = slot.state.load(Ordering::Acquire);
         if st == SLOT_DISARMING {
-            // P0-2: Disarming race — `orig_byte` is already restored in place;
-            // rewind `RIP` cleanly without setting `TF` or skipping an instruction.
+            // P0-2: Disarming race — `orig_byte` was already restored via
+            // `mm::with_text_poke_page`; rewind `RIP` cleanly without setting `TF`.
             return Some(probe_addr);
         }
         if st != SLOT_ARMED {
             return None;
         }
+        let xol_va = slot.xol_va.load(Ordering::Acquire);
+        let insn_len = slot.insn_len.load(Ordering::Acquire);
+        if xol_va == 0 || insn_len == 0 {
+            return None;
+        }
         let cur_depth = pstack.depth.load(Ordering::Acquire);
-        // Defensive guard: if this exact slot is already on this CPU's stack,
-        // `orig_byte` is already restored (`stepping_cpus >= 1`), so rewinding
-        // `RIP` executes `orig_byte` without looping.
+        if cur_depth >= MAX_KPROBE_NEST {
+            // Architecturally unreachable on x86_64 (nesting depth 8); never
+            // write to `.text` from `#BP`.
+            // lint-fetch-add: allow (monotonic u64 nmissed counter)
+            slot.nmissed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         let mut already_on_stack = false;
         for i in 0..cur_depth.min(MAX_KPROBE_NEST) {
             if pstack.frames[i].slot_idx.load(Ordering::Relaxed) == slot_idx {
@@ -1279,90 +1711,78 @@ pub fn handle_kprobe_breakpoint(
                 break;
             }
         }
+        // XOL keeps `0xCC` armed continuously in `.text` without any write in
+        // `#BP`, removing both the RO direct-map write and the SMP miss window.
+        // lint-fetch-add: allow (bounded by CPU count * MAX_KPROBE_NEST)
+        slot.stepping_cpus.fetch_add(1, Ordering::AcqRel);
+        // lint-fetch-add: allow (bounded by CPU count * MAX_KPROBE_NEST)
+        slot.in_flight.fetch_add(1, Ordering::AcqRel);
         if already_on_stack {
             // lint-fetch-add: allow (monotonic u64 nmissed counter)
             slot.nmissed.fetch_add(1, Ordering::Relaxed);
-            return Some(probe_addr);
+        } else {
+            // lint-fetch-add: allow (monotonic u64 hit counter)
+            slot.hits.fetch_add(1, Ordering::Relaxed);
         }
-        if cur_depth >= MAX_KPROBE_NEST {
-            // Architecturally unreachable on x86_64 (nesting depth 8); disarm
-            // this slot's byte to guarantee forward progress instead of looping.
-            let alias_va = slot.alias_va.load(Ordering::Acquire);
-            let orig = slot.orig_byte.load(Ordering::Acquire);
-            unsafe {
-                patch_code_byte_atomic(alias_va, orig);
-            }
-            // lint-fetch-add: allow (monotonic u64 nmissed counter)
-            slot.nmissed.fetch_add(1, Ordering::Relaxed);
-            return Some(probe_addr);
-        }
-        // lint-fetch-add: allow (bounded by CPU count * MAX_KPROBE_NEST)
-        let prev_steppers = slot.stepping_cpus.fetch_add(1, Ordering::AcqRel);
-        if prev_steppers == 0 {
-            let alias_va = slot.alias_va.load(Ordering::Acquire);
-            let orig = slot.orig_byte.load(Ordering::Acquire);
-            unsafe {
-                patch_code_byte_atomic(alias_va, orig);
-            }
-        }
-        // lint-fetch-add: allow (bounded by CPU count * MAX_KPROBE_NEST)
-        slot.in_flight.fetch_add(1, Ordering::AcqRel);
-        // lint-fetch-add: allow (monotonic u64 hit counter)
-        slot.hits.fetch_add(1, Ordering::Relaxed);
         (
             slot.id.load(Ordering::Acquire),
             slot.perf_event_id.load(Ordering::Acquire),
             slot.symbol_offset.load(Ordering::Relaxed),
             slot.kind.load(Ordering::Relaxed),
             cur_depth,
+            xol_va,
+            insn_len,
+            already_on_stack,
         )
     };
 
-    if KPROBE_IN_HANDLER[cpu]
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_ok()
-    {
-        let mut sym_copy = [0u8; 64];
-        let mut sym_len = 0usize;
-        if let Some(sbuf) = slot.symbol.try_lock() {
-            sym_len = (slot.symbol_len.load(Ordering::Relaxed) as usize).min(sym_copy.len());
-            sym_copy[..sym_len].copy_from_slice(&sbuf[..sym_len]);
-        }
-        let sym_str = core::str::from_utf8(&sym_copy[..sym_len]).unwrap_or("");
-        let kind = if kind_raw == 0 {
-            ProbeKind::Entry
-        } else {
-            ProbeKind::Return
-        };
-        let (tid, tgid, cgroup_id, comm) = try_current_task_trace_meta(cpu);
-        if !sym_str.is_empty() {
-            let _ = trace::probes::dispatch_kprobe_at(
-                sym_str,
-                Some(sym_offset),
-                kind,
+    if !skip_handler {
+        if KPROBE_IN_HANDLER[cpu]
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            let mut sym_copy = [0u8; 64];
+            let mut sym_len = 0usize;
+            if let Some(sbuf) = slot.symbol.try_lock() {
+                sym_len = (slot.symbol_len.load(Ordering::Relaxed) as usize).min(sym_copy.len());
+                sym_copy[..sym_len].copy_from_slice(&sbuf[..sym_len]);
+            }
+            let sym_str = core::str::from_utf8(&sym_copy[..sym_len]).unwrap_or("");
+            let kind = if kind_raw == 0 {
+                ProbeKind::Entry
+            } else {
+                ProbeKind::Return
+            };
+            let (tid, tgid, cgroup_id, comm) = try_current_task_trace_meta(cpu);
+            if !sym_str.is_empty() {
+                let _ = trace::probes::dispatch_kprobe_at(
+                    sym_str,
+                    Some(sym_offset),
+                    kind,
+                    tid,
+                    regs.rdi,
+                    regs.rsi,
+                );
+            }
+            let mut fixed_regs = *regs;
+            fixed_regs.rip = probe_addr;
+            crate::syscall::uring_security::dispatch_probe_bpf_and_perf(
+                false,
+                slot_id,
+                perf_event_id,
+                probe_addr,
                 tid,
-                regs.rdi,
-                regs.rsi,
+                tgid,
+                cgroup_id,
+                comm,
+                cpu as u32,
+                &fixed_regs,
             );
+            KPROBE_IN_HANDLER[cpu].store(false, Ordering::Release);
+        } else {
+            // lint-fetch-add: allow (monotonic u64 nmissed counter)
+            slot.nmissed.fetch_add(1, Ordering::Relaxed);
         }
-        let mut fixed_regs = *regs;
-        fixed_regs.rip = probe_addr;
-        crate::syscall::uring_security::dispatch_probe_bpf_and_perf(
-            false,
-            slot_id,
-            perf_event_id,
-            probe_addr,
-            tid,
-            tgid,
-            cgroup_id,
-            comm,
-            cpu as u32,
-            &fixed_regs,
-        );
-        KPROBE_IN_HANDLER[cpu].store(false, Ordering::Release);
-    } else {
-        // lint-fetch-add: allow (monotonic u64 nmissed counter)
-        slot.nmissed.fetch_add(1, Ordering::Relaxed);
     }
 
     // Push nested `PendingKprobeStep` frame BEFORE releasing `in_flight` (P0-3, P0-4).
@@ -1372,6 +1792,8 @@ pub fn handle_kprobe_breakpoint(
     frame.slot_idx.store(slot_idx, Ordering::Relaxed);
     frame.slot_id.store(slot_id, Ordering::Relaxed);
     frame.addr.store(probe_addr, Ordering::Relaxed);
+    frame.xol_va.store(xol_va, Ordering::Relaxed);
+    frame.insn_len.store(insn_len, Ordering::Relaxed);
     frame.saved_if.store(saved_if, Ordering::Relaxed);
     frame.saved_tf.store(saved_tf, Ordering::Relaxed);
     pstack.depth.store(frame_depth + 1, Ordering::Release);
@@ -1381,12 +1803,14 @@ pub fn handle_kprobe_breakpoint(
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
 
     *rflags = (*rflags | RFLAGS_TF) & !RFLAGS_IF;
-    Some(probe_addr)
+    Some(xol_va)
 }
 
-/// Complete a Ring-0 kprobe single-step `#DB` trap on the current CPU (LIFO nesting, P0-4).
+/// Complete a Ring-0 kprobe XOL single-step `#DB` trap on the current CPU
+/// (LIFO nesting, P0-4) and redirect `rip` from `xol_va + insn_len` back to
+/// `probe_addr + insn_len` without ever writing to kernel `.text`.
 #[inline(never)]
-pub fn handle_kprobe_singlestep(rflags: &mut u64) -> bool {
+pub fn handle_kprobe_singlestep(rip: &mut u64, rflags: &mut u64) -> bool {
     let cpu = cpu_local::try_current_cpu_id_gs_fast()
         .unwrap_or_else(cpu_local::current_cpu_id)
         .min(MAX_PROBE_CPUS - 1);
@@ -1399,6 +1823,9 @@ pub fn handle_kprobe_singlestep(rflags: &mut u64) -> bool {
     let frame = &pstack.frames[top_idx];
     let slot_idx = frame.slot_idx.load(Ordering::Relaxed);
     let slot_id = frame.slot_id.load(Ordering::Relaxed);
+    let probe_addr = frame.addr.load(Ordering::Relaxed);
+    let xol_va = frame.xol_va.load(Ordering::Relaxed);
+    let insn_len = frame.insn_len.load(Ordering::Relaxed) as u64;
     let saved_if = frame.saved_if.load(Ordering::Relaxed);
     let saved_tf = frame.saved_tf.load(Ordering::Relaxed);
     pstack.depth.store(top_idx, Ordering::Release);
@@ -1406,19 +1833,17 @@ pub fn handle_kprobe_singlestep(rflags: &mut u64) -> bool {
     if let Some(slot) = KPROBE_SLOTS.get(slot_idx) {
         let _step = slot.step_lock.lock();
         if slot.id.load(Ordering::Acquire) == slot_id {
-            let prev = slot
+            let _ = slot
                 .stepping_cpus
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
-                .unwrap_or(0);
-            if prev == 1 && slot.state.load(Ordering::Acquire) == SLOT_ARMED {
-                let alias_va = slot.alias_va.load(Ordering::Acquire);
-                if alias_va != 0 {
-                    unsafe {
-                        patch_code_byte_atomic(alias_va, INT3_OPCODE);
-                    }
-                }
-            }
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
         }
+    }
+
+    // Redirect RIP from the XOL slot back to the instruction immediately
+    // following the probed instruction in kernel `.text`.
+    let xol_end = xol_va.wrapping_add(insn_len);
+    if *rip == xol_end || (*rip >= xol_va && *rip <= xol_va.wrapping_add(16)) {
+        *rip = probe_addr.wrapping_add(insn_len);
     }
 
     if saved_tf {
@@ -1432,6 +1857,65 @@ pub fn handle_kprobe_singlestep(rflags: &mut u64) -> bool {
         *rflags &= !RFLAGS_IF;
     }
     true
+}
+
+/// Bare-metal regression self-test for `kc-ebpf-probes-kexec-3`:
+/// arms a real `int3` kprobe on [`kprobe_selftest_target`] via
+/// [`mm::with_text_poke_page`], invokes it twice to exercise `#BP` -> XOL ->
+/// `#DB`, verifies hit count and return values, disarms it, and asserts the
+/// `PML4[273]` direct-map alias stays strictly `RO+NX` throughout.
+#[cfg(target_os = "none")]
+pub fn run_kprobe_text_poke_selftest() -> Result<(), &'static str> {
+    let target_addr = kprobe_selftest_target as *const () as usize as u64;
+    if !is_kernel_text_direct_map_ro_nx(target_addr)
+        .map_err(|_| "failed to inspect kprobe_selftest_target direct-map PTE before arm")?
+    {
+        return Err("kprobe_selftest_target direct-map alias was not RO+NX before arm");
+    }
+
+    let slot_id = install_int3_kprobe(
+        "kprobe_selftest",
+        "kprobe_selftest_target",
+        0,
+        target_addr,
+        ProbeKind::Entry,
+        0,
+    )
+    .map_err(|_| "install_int3_kprobe failed on kprobe_selftest_target")?;
+
+    let armed_ro_nx = is_kernel_text_direct_map_ro_nx(target_addr);
+    let r1 = kprobe_selftest_target(19, 23);
+    let r2 = kprobe_selftest_target(100, 23);
+    let hits = kprobe_slot_hits(slot_id);
+    let disarm_res = remove_int3_kprobe(slot_id);
+    let after_ro_nx = is_kernel_text_direct_map_ro_nx(target_addr);
+    let r3 = kprobe_selftest_target(5, 6);
+
+    if armed_ro_nx != Ok(true) {
+        return Err("kprobe_selftest_target direct-map alias lost RO+NX while armed");
+    }
+    if r1 != 42 || r2 != 123 {
+        return Err("kprobe_selftest_target returned wrong result under XOL single-step");
+    }
+    if hits != 2 {
+        return Err("kprobe_selftest_target did not record 2 kprobe hits");
+    }
+    if disarm_res.is_err() {
+        return Err("remove_int3_kprobe failed on kprobe_selftest_target");
+    }
+    if after_ro_nx != Ok(true) {
+        return Err("kprobe_selftest_target direct-map alias lost RO+NX after disarm");
+    }
+    if r3 != 11 {
+        return Err("kprobe_selftest_target returned wrong result after disarm");
+    }
+    Ok(())
+}
+
+/// Hosted compile-check stub for [`run_kprobe_text_poke_selftest`].
+#[cfg(not(target_os = "none"))]
+pub fn run_kprobe_text_poke_selftest() -> Result<(), &'static str> {
+    Ok(())
 }
 
 // ============================================================================
@@ -2880,39 +3364,62 @@ mod tests {
             "before_write must not run when kprobe occupies target"
         );
 
-        // 3. Simulate `#BP` hit at `(base + 4) + 1`: rewinds RIP, restores `0x55`, sets TF=1, IF=0.
+        // 3. Simulate `#BP` hit at `(base + 4) + 1`: redirects RIP to XOL slot,
+        //    leaves `0xCC` armed in `.text` (no `#BP` text poke), sets TF=1, IF=0.
+        let pokes_after_arm = HOSTED_KPROBE_TEXT_POKE_COUNT.load(Ordering::Acquire);
         let regs = ProbePtRegs {
             rdi: 0x11,
             rsi: 0x22,
             ..Default::default()
         };
         let mut rflags = RFLAGS_IF | 0x2;
+        let xol_va = handle_kprobe_breakpoint(base + 5, &regs, &mut rflags)
+            .expect("kprobe #BP must return XOL address");
+        assert_ne!(xol_va, base + 4, "XOL slot must be distinct from .text");
         assert_eq!(
-            handle_kprobe_breakpoint(base + 5, &regs, &mut rflags),
-            Some(base + 4)
+            unsafe { core::ptr::read_volatile(xol_va as *const u8) },
+            0x55
         );
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
-            0x55
+            INT3_OPCODE,
+            "0xCC must stay armed in .text during XOL single-step"
+        );
+        assert_eq!(
+            HOSTED_KPROBE_TEXT_POKE_COUNT.load(Ordering::Acquire),
+            pokes_after_arm,
+            "#BP must never write to .text"
         );
         assert_ne!(rflags & RFLAGS_TF, 0);
         assert_eq!(rflags & RFLAGS_IF, 0);
         assert_eq!(kprobe_slot_hits(kp_id), 1);
 
-        // 4. Simulate `#DB` single-step completion: re-patches `0xCC`, clears TF, restores IF=1.
-        assert!(handle_kprobe_singlestep(&mut rflags));
+        // 4. Simulate `#DB` single-step completion: redirects RIP from `xol_va + 1`
+        //    to `base + 5`, keeps `0xCC` armed without poking `.text`, restores TF/IF.
+        let mut step_rip = xol_va + 1;
+        assert!(handle_kprobe_singlestep(&mut step_rip, &mut rflags));
+        assert_eq!(step_rip, base + 5);
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
             INT3_OPCODE
         );
+        assert_eq!(
+            HOSTED_KPROBE_TEXT_POKE_COUNT.load(Ordering::Acquire),
+            pokes_after_arm,
+            "#DB must never write to .text"
+        );
         assert_eq!(rflags & RFLAGS_TF, 0);
         assert_ne!(rflags & RFLAGS_IF, 0);
 
-        // 5. Remove kprobe: restores original `0x55`.
+        // 5. Remove kprobe: restores original `0x55` via text poke.
         remove_int3_kprobe(kp_id).expect("remove kprobe");
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
             0x55
+        );
+        assert_eq!(
+            HOSTED_KPROBE_TEXT_POKE_COUNT.load(Ordering::Acquire),
+            pokes_after_arm + 1
         );
 
         // 5b. Livepatch alias text-poke installs `0xCC`, rejects double-poke and wrong expected byte
@@ -3027,45 +3534,60 @@ mod tests {
             0x48
         );
 
-        // 7. Nested Ring-0 kprobe single-step stack (P0-4): outer kprobe A + nested kprobe B
-        //    both restore `orig_byte`, single-step, and re-arm `0xCC` in LIFO order.
+        // 7. Nested Ring-0 kprobe XOL single-step stack (P0-4): outer kprobe A + nested
+        //    kprobe B both execute out of their XOL slots and restore RIP/RFLAGS in LIFO
+        //    order while keeping `0xCC` continuously armed in `.text`.
         let kp_a = install_int3_kprobe("kp_a", "sym_a", 0, base + 4, ProbeKind::Entry, 0)
             .expect("install kp_a");
         let kp_b = install_int3_kprobe("kp_b", "sym_b", 0, base + 28, ProbeKind::Entry, 0)
             .expect("install kp_b");
+        let pokes_before_nested = HOSTED_KPROBE_TEXT_POKE_COUNT.load(Ordering::Acquire);
         let mut rflags_outer = RFLAGS_IF | 0x2;
+        let xol_a = handle_kprobe_breakpoint(base + 5, &regs, &mut rflags_outer)
+            .expect("outer #BP XOL address");
         assert_eq!(
-            handle_kprobe_breakpoint(base + 5, &regs, &mut rflags_outer),
-            Some(base + 4)
+            unsafe { core::ptr::read_volatile(xol_a as *const u8) },
+            0x55
         );
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
-            0x55
+            INT3_OPCODE
         );
         let mut rflags_inner = 0x2u64; // IF=0 inside nested exception
+        let xol_b = handle_kprobe_breakpoint(base + 29, &regs, &mut rflags_inner)
+            .expect("inner #BP XOL address");
         assert_eq!(
-            handle_kprobe_breakpoint(base + 29, &regs, &mut rflags_inner),
-            Some(base + 28)
+            unsafe { core::ptr::read_volatile(xol_b as *const u8) },
+            0x90
         );
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 28) as *const u8) },
-            0x90
+            INT3_OPCODE
         );
         assert_ne!(rflags_inner & RFLAGS_TF, 0);
-        // Inner `#DB` completes first, re-arming kp_b (`base + 28`).
-        assert!(handle_kprobe_singlestep(&mut rflags_inner));
+        // Inner `#DB` completes first, advancing RIP back to `base + 29`.
+        let mut rip_inner = xol_b + 1;
+        assert!(handle_kprobe_singlestep(&mut rip_inner, &mut rflags_inner));
+        assert_eq!(rip_inner, base + 29);
         assert_eq!(rflags_inner & RFLAGS_TF, 0);
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 28) as *const u8) },
             INT3_OPCODE
         );
-        // Outer `#DB` completes second, re-arming kp_a (`base + 4`) and restoring IF=1.
-        assert!(handle_kprobe_singlestep(&mut rflags_outer));
+        // Outer `#DB` completes second, advancing RIP back to `base + 5` and restoring IF=1.
+        let mut rip_outer = xol_a + 1;
+        assert!(handle_kprobe_singlestep(&mut rip_outer, &mut rflags_outer));
+        assert_eq!(rip_outer, base + 5);
         assert_eq!(rflags_outer & RFLAGS_TF, 0);
         assert_ne!(rflags_outer & RFLAGS_IF, 0);
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
             INT3_OPCODE
+        );
+        assert_eq!(
+            HOSTED_KPROBE_TEXT_POKE_COUNT.load(Ordering::Acquire),
+            pokes_before_nested,
+            "nested #BP/#DB must never write to .text"
         );
         remove_int3_kprobe(kp_b).expect("remove kp_b");
         remove_int3_kprobe(kp_a).expect("remove kp_a");
@@ -3177,6 +3699,104 @@ mod tests {
         cleanup_uprobes_on_fork_child(6000, 0, 6001, &fork_snap)
             .expect("strip child using fork snapshot");
         assert_eq!(unsafe { core::ptr::read_volatile(va1 as *const u8) }, 0x55);
+
+        *HOSTED_TEXT_RANGE.lock() = None;
+    }
+
+    #[test]
+    fn kprobe_xol_decoder_and_text_poke_isolation() {
+        let _test_guard = HOSTED_PROBE_TEST_LOCK.lock();
+
+        // Common x86_64 kernel function entry instructions decode with exact lengths.
+        assert_eq!(decode_xol_instruction(&[0x55]), Some(1)); // push rbp
+        assert_eq!(decode_xol_instruction(&[0x41, 0x54]), Some(2)); // push r12
+        assert_eq!(decode_xol_instruction(&[0x48, 0x89, 0xE5]), Some(3)); // mov rbp, rsp
+        assert_eq!(decode_xol_instruction(&[0x48, 0x83, 0xEC, 0x28]), Some(4)); // sub rsp, 0x28
+        assert_eq!(
+            decode_xol_instruction(&[0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00]),
+            Some(7)
+        ); // sub rsp, 0x100
+        assert_eq!(decode_xol_instruction(&[0x48, 0x8D, 0x04, 0x37]), Some(4)); // lea rax, [rdi+rsi]
+        assert_eq!(decode_xol_instruction(&[0xF3, 0x0F, 0x1E, 0xFA]), Some(4)); // endbr64
+        assert_eq!(
+            decode_xol_instruction(&[0x0F, 0x1F, 0x44, 0x00, 0x00]),
+            Some(5)
+        ); // 5-byte nop
+        assert_eq!(
+            decode_xol_instruction(&[0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8]),
+            Some(10)
+        ); // movabs rax, imm64
+
+        // RIP-relative operands, control-flow, privileged/flag ops, and truncated encodings fail closed.
+        assert_eq!(
+            decode_xol_instruction(&[0x48, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00]),
+            None
+        ); // mov rax, [rip+0x10]
+        assert_eq!(
+            decode_xol_instruction(&[0x48, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00]),
+            None
+        ); // lea rdi, [rip+0]
+        assert_eq!(decode_xol_instruction(&[0xE8, 0, 0, 0, 0]), None); // call rel32
+        assert_eq!(decode_xol_instruction(&[0xE9, 0, 0, 0, 0]), None); // jmp rel32
+        assert_eq!(decode_xol_instruction(&[0xEB, 0x02]), None); // jmp rel8
+        assert_eq!(decode_xol_instruction(&[0x74, 0x05]), None); // je rel8
+        assert_eq!(decode_xol_instruction(&[0x0F, 0x84, 0, 0, 0, 0]), None); // je rel32
+        assert_eq!(decode_xol_instruction(&[0xC3]), None); // ret
+        assert_eq!(decode_xol_instruction(&[0xFF, 0xD0]), None); // call rax
+        assert_eq!(decode_xol_instruction(&[0xFF, 0xE0]), None); // jmp rax
+        assert_eq!(decode_xol_instruction(&[0x48, 0x83, 0xEC]), None); // truncated sub rsp, imm8
+        assert_eq!(decode_xol_instruction(&[0x67, 0x8B, 0x00]), None); // 0x67 addrsize override
+
+        // Multi-byte instruction (`lea rax, [rdi+rsi]` = 48 8D 04 37): XOL copies all 4 bytes,
+        // `#BP` redirects to XOL without poking `.text`, `#DB` resumes at `probe_addr + 4`,
+        // and RIP-relative instruction at offset 8 is rejected with `EINVAL`.
+        let mut code_buf = [0x90u8; 32];
+        code_buf[0..4].copy_from_slice(&[0x48, 0x8D, 0x04, 0x37]);
+        code_buf[8..15].copy_from_slice(&[0x48, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00]);
+        let base = code_buf.as_mut_ptr() as usize as u64;
+        *HOSTED_TEXT_RANGE.lock() = Some((base, code_buf.len()));
+
+        assert_eq!(
+            install_int3_kprobe("rip_rel", "rip_sym", 0, base + 8, ProbeKind::Entry, 0).err(),
+            Some(SyscallError::EINVAL)
+        );
+
+        let pokes_before = HOSTED_KPROBE_TEXT_POKE_COUNT.load(Ordering::Acquire);
+        let kp = install_int3_kprobe("lea_kp", "lea_sym", 0, base, ProbeKind::Entry, 0)
+            .expect("arm multi-byte kprobe");
+        assert_eq!(
+            HOSTED_KPROBE_TEXT_POKE_COUNT.load(Ordering::Acquire),
+            pokes_before + 1
+        );
+        assert_eq!(code_buf[0], INT3_OPCODE);
+        assert_eq!(&code_buf[1..4], &[0x8D, 0x04, 0x37]);
+
+        let regs = ProbePtRegs::default();
+        let mut rflags = RFLAGS_IF | 0x2;
+        let xol_va = handle_kprobe_breakpoint(base + 1, &regs, &mut rflags)
+            .expect("multi-byte #BP XOL address");
+        let xol_bytes = unsafe { core::slice::from_raw_parts(xol_va as *const u8, 5) };
+        assert_eq!(xol_bytes, &[0x48, 0x8D, 0x04, 0x37, INT3_OPCODE]);
+        assert_eq!(code_buf[0], INT3_OPCODE);
+        assert_eq!(
+            HOSTED_KPROBE_TEXT_POKE_COUNT.load(Ordering::Acquire),
+            pokes_before + 1
+        );
+
+        let mut step_rip = xol_va + 4;
+        assert!(handle_kprobe_singlestep(&mut step_rip, &mut rflags));
+        assert_eq!(step_rip, base + 4);
+        assert_eq!(
+            HOSTED_KPROBE_TEXT_POKE_COUNT.load(Ordering::Acquire),
+            pokes_before + 1
+        );
+
+        remove_int3_kprobe(kp).expect("disarm multi-byte kprobe");
+        assert_eq!(
+            HOSTED_KPROBE_TEXT_POKE_COUNT.load(Ordering::Acquire),
+            pokes_before + 2
+        );
+        assert_eq!(&code_buf[0..4], &[0x48, 0x8D, 0x04, 0x37]);
 
         *HOSTED_TEXT_RANGE.lock() = None;
     }

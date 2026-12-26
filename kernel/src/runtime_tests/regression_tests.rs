@@ -2390,19 +2390,43 @@ impl RuntimeTest for VfsDirectoryAtomicityTest {
     }
 }
 
+/// Verifies that arming, firing, and disarming a live Ring-0 kprobe on
+/// `kprobe_selftest_target` patches `.text` through `mm::with_text_poke_page`,
+/// executes the displaced instruction out-of-line (XOL), and keeps the
+/// `PML4[273]` direct-map alias strictly `RO+NX` throughout (`#441`).
+struct KprobeTextPokeXolTest;
+
+impl RuntimeTest for KprobeTextPokeXolTest {
+    fn name(&self) -> &'static str {
+        "kprobe_text_poke_xol"
+    }
+
+    fn description(&self) -> &'static str {
+        "Verify kprobe arm/hit/disarm uses text-poke + XOL while direct-map alias stays RO+NX (#441)"
+    }
+
+    fn run(&self) -> TestResult {
+        match kernel_core::probes::run_kprobe_text_poke_selftest() {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
+    }
+}
+
 // ============================================================================
 // TEST REGISTRY
 // ============================================================================
 
-/// Returns all 25 P0 regression tests for registration
+/// Returns all P0 regression tests for registration
 pub fn get_all_regression_tests() -> Vec<&'static dyn RuntimeTest> {
     alloc::vec![
-        // Category 1: Architecture (5 tests)
+        // Category 1: Architecture (6 tests)
         &ContextSwitchRipRflagsTest as &dyn RuntimeTest,
         &TlsIsolationTest,
         &SyscallActiveLeakTest,
         &WorkStealingOnCpuGateTest,
         &FpuStateIrqIsolationTest,
+        &KprobeTextPokeXolTest,
         // Category 2: Memory Management (5 tests)
         &CowTlbShootdownTest,
         &PtChargeTrackingTest,

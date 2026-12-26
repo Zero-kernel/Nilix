@@ -4,9 +4,14 @@
 //! `select(2)`, `epoll_wait(2)`, and blocking `read(2)` all wake with
 //! event-driven latency and zero overhead when no watches/marks are active.
 
+use crate::resource_owner::{current_effective_host_principal, resolve_process_host_euid};
 use alloc::sync::Arc;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use mm::resource_ledger::{
+    LedgerError, LedgerGuard, OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger,
+    ResourcePrincipal,
+};
 use mm::{
     arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedMap, AdmittedString, AdmittedVec,
     HeapCharge, HeapClass,
@@ -180,11 +185,16 @@ pub fn inotify_max_user_instances() -> usize {
 }
 
 /// Update `/proc/sys/fs/inotify/max_user_instances` (root-checked by procfs).
+///
+/// Serializes against `INOTIFY_INSTANCE_LEDGER` so concurrent limit reductions
+/// are strictly linearized with in-flight instance quota reservations.
 pub fn set_inotify_max_user_instances(val: usize) -> Result<(), SyscallError> {
     if val == 0 || val > INOTIFY_MAX_INSTANCES_CEILING {
         return Err(SyscallError::EINVAL);
     }
-    SYSCTL_INOTIFY_MAX_INSTANCES.store(val, Ordering::Release);
+    INOTIFY_INSTANCE_LEDGER.with_lock(|| {
+        SYSCTL_INOTIFY_MAX_INSTANCES.store(val, Ordering::Release);
+    });
     Ok(())
 }
 
@@ -195,11 +205,16 @@ pub fn inotify_max_user_watches() -> usize {
 }
 
 /// Update `/proc/sys/fs/inotify/max_user_watches` (root-checked by procfs).
+///
+/// Serializes against `INOTIFY_WATCH_LEDGER` so concurrent limit reductions
+/// are strictly linearized with in-flight watch quota reservations.
 pub fn set_inotify_max_user_watches(val: usize) -> Result<(), SyscallError> {
     if val == 0 || val > INOTIFY_MAX_WATCHES_CEILING {
         return Err(SyscallError::EINVAL);
     }
-    SYSCTL_INOTIFY_MAX_WATCHES.store(val, Ordering::Release);
+    INOTIFY_WATCH_LEDGER.with_lock(|| {
+        SYSCTL_INOTIFY_MAX_WATCHES.store(val, Ordering::Release);
+    });
     Ok(())
 }
 
@@ -243,55 +258,6 @@ fn next_id(counter: &AtomicU64) -> Result<u64, SyscallError> {
         .map_err(|_| SyscallError::ENOMEM)
 }
 
-/// Resolve a process's host-mapped effective UID using canonical lock order
-/// (`begin_authorization()` -> `proc.lock()`) and `host_effective_ids(&user_ns)`
-/// so neither credential write contention nor `unshare(CLONE_NEWUSER)` before
-/// `uid_map` setup can divert a task into the unmapped `u32::MAX` quota bucket.
-fn resolve_process_host_euid(proc_arc: &crate::process::ProcessArc) -> u32 {
-    let mut creds_arc = {
-        let proc = proc_arc.lock();
-        proc.shared_credentials()
-    };
-    loop {
-        let auth = creds_arc.begin_authorization();
-        let verified = {
-            let proc = proc_arc.lock();
-            let live_creds = proc.shared_credentials();
-            if Arc::ptr_eq(&live_creds, &creds_arc) {
-                Ok(Arc::clone(&proc.user_ns))
-            } else {
-                Err(live_creds)
-            }
-        };
-        match verified {
-            Ok(user_ns) => {
-                let creds = auth.read();
-                let (host_uid, _) = creds.host_effective_ids(&user_ns);
-                return host_uid.unwrap_or(u32::MAX);
-            }
-            Err(next_creds) => {
-                drop(auth);
-                creds_arc = next_creds;
-                core::hint::spin_loop();
-            }
-        }
-    }
-}
-
-/// Resolve the calling task's host-mapped effective UID for per-user quota
-/// accounting (`None` in an unmapped userns maps to non-root bucket `u32::MAX`;
-/// kernel/test contexts with no current task charge UID 0).
-#[inline]
-fn current_caller_host_uid() -> u32 {
-    let Some(pid) = current_pid() else {
-        return 0;
-    };
-    let Some(proc_arc) = get_process(pid) else {
-        return u32::MAX;
-    };
-    resolve_process_host_euid(&proc_arc)
-}
-
 #[inline]
 fn instance_root_reserve(global_limit: usize) -> usize {
     if global_limit >= 4 {
@@ -307,25 +273,46 @@ fn instance_per_uid_cap(global_limit: usize) -> usize {
 }
 
 #[inline]
+fn instance_quota_policy(global_limit: usize) -> QuotaPolicy {
+    QuotaPolicy::global_with_root_reserve(
+        global_limit as u64,
+        instance_root_reserve(global_limit) as u64,
+        instance_per_uid_cap(global_limit) as u64,
+    )
+}
+
+#[inline]
+fn map_notify_instance_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::EMFILE,
+    }
+}
+
+#[inline]
+fn map_notify_watch_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::ENOSPC,
+    }
+}
+
+#[inline]
 fn check_instance_quota(
     total: usize,
     uid_count: usize,
     global_limit: usize,
     host_uid: u32,
 ) -> Result<(), SyscallError> {
-    if total >= global_limit {
-        return Err(SyscallError::EMFILE);
-    }
-    if host_uid != 0 {
-        if uid_count >= instance_per_uid_cap(global_limit) {
-            return Err(SyscallError::EMFILE);
-        }
-        let reserve = instance_root_reserve(global_limit);
-        if total >= global_limit.saturating_sub(reserve) {
-            return Err(SyscallError::EMFILE);
-        }
-    }
-    Ok(())
+    let principal = ResourcePrincipal::effective_host_uid(host_uid, true);
+    ResourceLedger::check_policy_only(
+        total as u64,
+        uid_count as u64,
+        principal,
+        1,
+        instance_quota_policy(global_limit),
+    )
+    .map_err(map_notify_instance_err)
 }
 
 #[inline]
@@ -334,121 +321,101 @@ fn check_uid_watch_quota(
     per_uid_limit: usize,
     host_uid: u32,
 ) -> Result<(), SyscallError> {
-    if host_uid != 0 && uid_count >= per_uid_limit {
-        return Err(SyscallError::ENOSPC);
-    }
-    Ok(())
+    let principal = ResourcePrincipal::effective_host_uid(host_uid, true);
+    ResourceLedger::check_policy_only(
+        0,
+        uid_count as u64,
+        principal,
+        1,
+        QuotaPolicy::per_owner_only(per_uid_limit as u64, true),
+    )
+    .map_err(map_notify_watch_err)
+}
+
+struct RegisteredNotifyInstance<T> {
+    inst: Arc<T>,
+    _quota: LedgerGuard<'static>,
 }
 
 /// Global registry table enforcing a global cap, per-unprivileged-host-UID
-/// 1/4 share, and root reserve for `inotify` / `fanotify` instances (#444).
+/// 1/4 share, and initial-`user_ns` root reserve via S7 [`ResourceLedger`] (#444, #685).
 struct NotifyInstanceTable<T> {
-    instances: AdmittedMap<u64, Arc<T>>,
-    uid_counts: AdmittedMap<u32, usize>,
+    instances: AdmittedMap<u64, RegisteredNotifyInstance<T>>,
+    ledger: &'static ResourceLedger,
 }
 
 impl<T> NotifyInstanceTable<T> {
-    const fn new() -> Self {
+    const fn new(ledger: &'static ResourceLedger) -> Self {
         Self {
             instances: AdmittedMap::new(HeapClass::CoreProcess),
-            uid_counts: AdmittedMap::new(HeapClass::CoreProcess),
+            ledger,
         }
     }
 
     #[cfg(test)]
     fn uid_count(&self, host_uid: u32) -> usize {
-        self.uid_counts.get(&host_uid).copied().unwrap_or(0)
+        self.ledger.owner_used(OwnerKey::EffectiveHostUid(host_uid)) as usize
     }
 
     fn try_register(
         &mut self,
         id: u64,
         inst: Arc<T>,
-        host_uid: u32,
-        global_limit: usize,
-    ) -> Result<(), SyscallError> {
-        let cur_uid = self.uid_counts.get(&host_uid).copied().unwrap_or(0);
-        check_instance_quota(self.instances.len(), cur_uid, global_limit, host_uid)?;
-        if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
-            *slot = slot.checked_add(1).ok_or(SyscallError::EMFILE)?;
+        reserve_quota: impl FnOnce() -> Result<LedgerGuard<'static>, SyscallError>,
+    ) -> Result<
+        Option<mm::admitted::RetiredAdmittedMapCapacity<u64, RegisteredNotifyInstance<T>>>,
+        SyscallError,
+    > {
+        let prepared = self
+            .instances
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let quota = reserve_quota()?;
+        let retired = if let Some(p) = prepared {
+            Some(
+                self.instances
+                    .install_prepared_deferred(p)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            )
         } else {
-            self.uid_counts
-                .try_insert(host_uid, 1)
-                .map_err(|_| SyscallError::ENOMEM)?;
-        }
-        if self.instances.try_insert(id, inst).is_err() {
-            if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
-                if *slot <= 1 {
-                    self.uid_counts.remove(&host_uid);
-                } else {
-                    *slot -= 1;
-                }
-            }
-            return Err(SyscallError::ENOMEM);
-        }
-        Ok(())
+            None
+        };
+        self.instances
+            .insert_unique_reserved(
+                id,
+                RegisteredNotifyInstance {
+                    inst,
+                    _quota: quota,
+                },
+            )
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(retired)
     }
 
-    fn unregister(&mut self, id: u64, uid_of: impl FnOnce(&T) -> u32) -> Option<Arc<T>> {
-        let removed = self.instances.remove(&id)?;
-        let host_uid = uid_of(&removed);
-        if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
-            if *slot <= 1 {
-                self.uid_counts.remove(&host_uid);
-            } else {
-                *slot -= 1;
-            }
-        }
-        Some(removed)
+    fn unregister(&mut self, id: u64) -> Option<Arc<T>> {
+        self.instances.remove(&id).map(|entry| entry.inst)
     }
 }
 
-/// Leaf-lock per-host-UID counter for cross-instance watch/mark caps (#444).
-struct UidCounterTable {
-    counts: AdmittedMap<u32, usize>,
+/// Shared S7 ledgers for `inotify`/`fanotify` instances and cross-instance watches/marks.
+static INOTIFY_INSTANCE_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::InotifyInstance, HeapClass::CoreProcess);
+static FANOTIFY_INSTANCE_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::FanotifyInstance, HeapClass::CoreProcess);
+static INOTIFY_WATCH_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::InotifyWatch, HeapClass::CoreProcess);
+static FANOTIFY_MARK_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::FanotifyMark, HeapClass::CoreProcess);
+
+#[cfg(test)]
+fn inotify_uid_watch_count(host_uid: u32) -> usize {
+    INOTIFY_WATCH_LEDGER.owner_used(OwnerKey::EffectiveHostUid(host_uid)) as usize
 }
 
-impl UidCounterTable {
-    const fn new() -> Self {
-        Self {
-            counts: AdmittedMap::new(HeapClass::CoreProcess),
-        }
-    }
-
-    #[cfg(test)]
-    fn count(&self, host_uid: u32) -> usize {
-        self.counts.get(&host_uid).copied().unwrap_or(0)
-    }
-
-    fn try_charge(&mut self, host_uid: u32, per_uid_limit: usize) -> Result<(), SyscallError> {
-        let cur = self.counts.get(&host_uid).copied().unwrap_or(0);
-        check_uid_watch_quota(cur, per_uid_limit, host_uid)?;
-        if let Some(slot) = self.counts.get_mut(&host_uid) {
-            *slot = slot.checked_add(1).ok_or(SyscallError::ENOSPC)?;
-        } else {
-            self.counts
-                .try_insert(host_uid, 1)
-                .map_err(|_| SyscallError::ENOMEM)?;
-        }
-        Ok(())
-    }
-
-    fn uncharge(&mut self, host_uid: u32, count: usize) {
-        if count == 0 {
-            return;
-        }
-        if let Some(slot) = self.counts.get_mut(&host_uid) {
-            if *slot <= count {
-                self.counts.remove(&host_uid);
-            } else {
-                *slot -= count;
-            }
-        }
-    }
+#[cfg(test)]
+fn fanotify_uid_mark_count(host_uid: u32) -> usize {
+    FANOTIFY_MARK_LEDGER.owner_used(OwnerKey::EffectiveHostUid(host_uid)) as usize
 }
-
-static INOTIFY_UID_WATCHES: Mutex<UidCounterTable> = Mutex::new(UidCounterTable::new());
-static FANOTIFY_UID_MARKS: Mutex<UidCounterTable> = Mutex::new(UidCounterTable::new());
 
 /// Leaf-lock global watch/mark index keyed by `(target, instance_id)` so VFS
 /// event delivery and inode teardown only touch instances actually watching the
@@ -456,6 +423,20 @@ static FANOTIFY_UID_MARKS: Mutex<UidCounterTable> = Mutex::new(UidCounterTable::
 ///
 /// Lock order: `InotifyInstance::inner` / `FanotifyInstance::inner` ->
 /// `FS_NOTIFY_INDEX` (pure leaf lock; NEVER acquires any table or instance lock).
+enum PreparedFanotifyIndex {
+    None,
+    Inode(mm::PreparedAdmittedMapCapacity<(u64, u64, u64), ()>),
+    Mount(mm::PreparedAdmittedMapCapacity<(u64, u64), ()>),
+    Fs(mm::PreparedAdmittedMapCapacity<(u64, u64), ()>),
+}
+
+enum RetiredFanotifyIndex {
+    None,
+    Inode(mm::RetiredAdmittedMapCapacity<(u64, u64, u64), ()>),
+    Mount(mm::RetiredAdmittedMapCapacity<(u64, u64), ()>),
+    Fs(mm::RetiredAdmittedMapCapacity<(u64, u64), ()>),
+}
+
 struct FsNotifyIndex {
     inotify_by_inode: AdmittedMap<(u64, u64, u64), ()>,
     fanotify_by_inode: AdmittedMap<(u64, u64, u64), ()>,
@@ -473,32 +454,109 @@ impl FsNotifyIndex {
         }
     }
 
-    fn insert_inotify(&mut self, fs_id: u64, ino: u64, id: u64) -> Result<(), SyscallError> {
+    fn prepare_inotify(
+        &self,
+    ) -> Result<Option<mm::PreparedAdmittedMapCapacity<(u64, u64, u64), ()>>, SyscallError> {
         self.inotify_by_inode
-            .try_insert((fs_id, ino, id), ())
-            .map(|_| ())
+            .prepare_capacity_for(1)
             .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    fn publish_inotify(
+        &mut self,
+        fs_id: u64,
+        ino: u64,
+        id: u64,
+        prepared: Option<mm::PreparedAdmittedMapCapacity<(u64, u64, u64), ()>>,
+    ) -> Option<mm::RetiredAdmittedMapCapacity<(u64, u64, u64), ()>> {
+        let retired =
+            prepared.and_then(|p| self.inotify_by_inode.install_prepared_deferred(p).ok());
+        let _ = self
+            .inotify_by_inode
+            .insert_unique_reserved((fs_id, ino, id), ());
+        retired
     }
 
     fn remove_inotify(&mut self, fs_id: u64, ino: u64, id: u64) {
         let _ = self.inotify_by_inode.remove(&(fs_id, ino, id));
     }
 
-    fn insert_fanotify(&mut self, key: FanotifyMarkKey, id: u64) -> Result<(), SyscallError> {
+    fn prepare_fanotify(
+        &self,
+        key: FanotifyMarkKey,
+    ) -> Result<PreparedFanotifyIndex, SyscallError> {
         match key {
-            FanotifyMarkKey::Inode { fs_id, ino } => self
+            FanotifyMarkKey::Inode { .. } => self
                 .fanotify_by_inode
-                .try_insert((fs_id, ino, id), ())
-                .map(|_| ()),
-            FanotifyMarkKey::Mount { mount_id } => self
+                .prepare_capacity_for(1)
+                .map(|p| p.map_or(PreparedFanotifyIndex::None, PreparedFanotifyIndex::Inode)),
+            FanotifyMarkKey::Mount { .. } => self
                 .fanotify_by_mount
-                .try_insert((mount_id, id), ())
-                .map(|_| ()),
-            FanotifyMarkKey::Filesystem { fs_id } => {
-                self.fanotify_by_fs.try_insert((fs_id, id), ()).map(|_| ())
-            }
+                .prepare_capacity_for(1)
+                .map(|p| p.map_or(PreparedFanotifyIndex::None, PreparedFanotifyIndex::Mount)),
+            FanotifyMarkKey::Filesystem { .. } => self
+                .fanotify_by_fs
+                .prepare_capacity_for(1)
+                .map(|p| p.map_or(PreparedFanotifyIndex::None, PreparedFanotifyIndex::Fs)),
         }
         .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    fn publish_fanotify(
+        &mut self,
+        key: FanotifyMarkKey,
+        id: u64,
+        prepared: PreparedFanotifyIndex,
+    ) -> RetiredFanotifyIndex {
+        match (key, prepared) {
+            (FanotifyMarkKey::Inode { fs_id, ino }, PreparedFanotifyIndex::Inode(p)) => {
+                let retired = self
+                    .fanotify_by_inode
+                    .install_prepared_deferred(p)
+                    .ok()
+                    .map_or(RetiredFanotifyIndex::None, RetiredFanotifyIndex::Inode);
+                let _ = self
+                    .fanotify_by_inode
+                    .insert_unique_reserved((fs_id, ino, id), ());
+                retired
+            }
+            (FanotifyMarkKey::Inode { fs_id, ino }, _) => {
+                let _ = self
+                    .fanotify_by_inode
+                    .insert_unique_reserved((fs_id, ino, id), ());
+                RetiredFanotifyIndex::None
+            }
+            (FanotifyMarkKey::Mount { mount_id }, PreparedFanotifyIndex::Mount(p)) => {
+                let retired = self
+                    .fanotify_by_mount
+                    .install_prepared_deferred(p)
+                    .ok()
+                    .map_or(RetiredFanotifyIndex::None, RetiredFanotifyIndex::Mount);
+                let _ = self
+                    .fanotify_by_mount
+                    .insert_unique_reserved((mount_id, id), ());
+                retired
+            }
+            (FanotifyMarkKey::Mount { mount_id }, _) => {
+                let _ = self
+                    .fanotify_by_mount
+                    .insert_unique_reserved((mount_id, id), ());
+                RetiredFanotifyIndex::None
+            }
+            (FanotifyMarkKey::Filesystem { fs_id }, PreparedFanotifyIndex::Fs(p)) => {
+                let retired = self
+                    .fanotify_by_fs
+                    .install_prepared_deferred(p)
+                    .ok()
+                    .map_or(RetiredFanotifyIndex::None, RetiredFanotifyIndex::Fs);
+                let _ = self.fanotify_by_fs.insert_unique_reserved((fs_id, id), ());
+                retired
+            }
+            (FanotifyMarkKey::Filesystem { fs_id }, _) => {
+                let _ = self.fanotify_by_fs.insert_unique_reserved((fs_id, id), ());
+                RetiredFanotifyIndex::None
+            }
+        }
     }
 
     fn remove_fanotify(&mut self, key: FanotifyMarkKey, id: u64) {
@@ -723,8 +781,8 @@ fn for_each_inotify_target(
         {
             let table = INOTIFY_TABLE.read();
             for &id in &ids[..count] {
-                if let Some(inst) = table.instances.get(&id) {
-                    targets[target_len] = Some(Arc::clone(inst));
+                if let Some(entry) = table.instances.get(&id) {
+                    targets[target_len] = Some(Arc::clone(&entry.inst));
                     target_len += 1;
                 }
             }
@@ -785,8 +843,8 @@ fn for_each_fanotify_target(
         {
             let table = FANOTIFY_TABLE.read();
             for &id in &ids[..count] {
-                if let Some(inst) = table.instances.get(&id) {
-                    targets[target_len] = Some(Arc::clone(inst));
+                if let Some(entry) = table.instances.get(&id) {
+                    targets[target_len] = Some(Arc::clone(&entry.inst));
                     target_len += 1;
                 }
             }
@@ -817,11 +875,11 @@ fn for_each_fanotify_target(
 // 1. Inotify Engine
 // ============================================================================
 
-#[derive(Clone, Copy)]
 struct InotifyWatch {
     fs_id: u64,
     ino: u64,
     mask: u32,
+    _quota: LedgerGuard<'static>,
 }
 
 struct InotifyEvent {
@@ -979,7 +1037,7 @@ struct InotifyInner {
 
 pub struct InotifyInstance {
     pub id: u64,
-    quota_host_uid: u32,
+    quota_principal: ResourcePrincipal,
     nonblock: AtomicBool,
     refcount: AtomicUsize,
     rx_seq: AtomicU64,
@@ -990,16 +1048,28 @@ pub struct InotifyInstance {
 
 static NEXT_INOTIFY_ID: AtomicU64 = AtomicU64::new(1);
 static INOTIFY_TABLE: RwLock<NotifyInstanceTable<InotifyInstance>> =
-    RwLock::new(NotifyInstanceTable::new());
+    RwLock::new(NotifyInstanceTable::new(&INOTIFY_INSTANCE_LEDGER));
 
 pub fn create_inotify(flags: u32) -> Result<u64, SyscallError> {
-    create_inotify_for_host_uid(flags, current_caller_host_uid())
+    create_inotify_for_principal(flags, current_effective_host_principal())
 }
 
 pub(crate) fn create_inotify_for_host_uid(flags: u32, host_uid: u32) -> Result<u64, SyscallError> {
+    create_inotify_for_principal(flags, ResourcePrincipal::effective_host_uid(host_uid, true))
+}
+
+pub(crate) fn create_inotify_for_principal(
+    flags: u32,
+    principal: ResourcePrincipal,
+) -> Result<u64, SyscallError> {
     if (flags & !IN_VALID_INIT_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
+    INOTIFY_INSTANCE_LEDGER
+        .check_reserve_with(principal, 1, || {
+            instance_quota_policy(inotify_max_user_instances())
+        })
+        .map_err(map_notify_instance_err)?;
     let id = next_id(&NEXT_INOTIFY_ID)?;
     let bytes = arc_charge_bytes::<InotifyInstance>().map_err(|_| SyscallError::ENOMEM)?;
     let charge = try_reserve_heap(HeapClass::CoreProcess, bytes)
@@ -1008,7 +1078,7 @@ pub(crate) fn create_inotify_for_host_uid(flags: u32, host_uid: u32) -> Result<u
         .map_err(|_| SyscallError::ENOMEM)?;
     let inst = Arc::try_new(InotifyInstance {
         id,
-        quota_host_uid: host_uid,
+        quota_principal: principal,
         nonblock: AtomicBool::new((flags & IN_NONBLOCK) != 0),
         refcount: AtomicUsize::new(1),
         rx_seq: AtomicU64::new(0),
@@ -1024,20 +1094,31 @@ pub(crate) fn create_inotify_for_host_uid(flags: u32, host_uid: u32) -> Result<u
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 
-    let mut table = INOTIFY_TABLE.write();
-    table.try_register(id, inst, host_uid, inotify_max_user_instances())?;
+    let retired = {
+        let mut table = INOTIFY_TABLE.write();
+        table.try_register(id, inst, || {
+            INOTIFY_INSTANCE_LEDGER
+                .try_reserve_with(principal, 1, || {
+                    instance_quota_policy(inotify_max_user_instances())
+                })
+                .map_err(map_notify_instance_err)
+        })?
+    };
+    drop(retired);
     Ok(id)
 }
 
 #[inline]
 pub fn get_inotify(id: u64) -> Option<Arc<InotifyInstance>> {
-    INOTIFY_TABLE.read().instances.get(&id).cloned()
+    INOTIFY_TABLE
+        .read()
+        .instances
+        .get(&id)
+        .map(|entry| Arc::clone(&entry.inst))
 }
 
 pub fn close_inotify(id: u64) {
-    let removed = INOTIFY_TABLE
-        .write()
-        .unregister(id, |inst| inst.quota_host_uid);
+    let removed = INOTIFY_TABLE.write().unregister(id);
     if let Some(inst) = removed {
         let removed_watches = {
             let mut inner = inst.inner.lock();
@@ -1049,15 +1130,13 @@ pub fn close_inotify(id: u64) {
                     idx.remove_inotify(w.fs_id, w.ino, inst.id);
                 }
             }
+            // Dropping watches automatically releases every watch's RAII LedgerGuard.
             inner.watches.clear();
             inner.by_inode.clear();
             inner.queue.events.clear_retaining_capacity();
             count
         };
         if removed_watches > 0 {
-            INOTIFY_UID_WATCHES
-                .lock()
-                .uncharge(inst.quota_host_uid, removed_watches);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(removed_watches, Ordering::Release);
         }
         let _ = inst
@@ -1154,35 +1233,51 @@ impl InotifyInstance {
         let wd = inner.next_wd;
         let next_wd = wd.checked_add(1).ok_or(SyscallError::ENOSPC)?;
 
-        INOTIFY_UID_WATCHES
-            .lock()
-            .try_charge(self.quota_host_uid, max_watches)?;
-        if let Err(err) = FS_NOTIFY_INDEX.write().insert_inotify(fs_id, ino, self.id) {
-            INOTIFY_UID_WATCHES.lock().uncharge(self.quota_host_uid, 1);
-            return Err(err);
-        }
-        if inner.by_inode.try_insert((fs_id, ino), wd).is_err() {
-            FS_NOTIFY_INDEX.write().remove_inotify(fs_id, ino, self.id);
-            INOTIFY_UID_WATCHES.lock().uncharge(self.quota_host_uid, 1);
-            return Err(SyscallError::ENOMEM);
-        }
-        if inner
+        INOTIFY_WATCH_LEDGER
+            .check_reserve_with(self.quota_principal, 1, || {
+                QuotaPolicy::per_owner_only(inotify_max_user_watches() as u64, true)
+            })
+            .map_err(map_notify_watch_err)?;
+        let prepared_by_inode = inner
+            .by_inode
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let prepared_watches = inner
             .watches
-            .try_insert(
-                wd,
-                InotifyWatch {
-                    fs_id,
-                    ino,
-                    mask: effective_mask,
-                },
-            )
-            .is_err()
-        {
-            let _ = inner.by_inode.remove(&(fs_id, ino));
-            FS_NOTIFY_INDEX.write().remove_inotify(fs_id, ino, self.id);
-            INOTIFY_UID_WATCHES.lock().uncharge(self.quota_host_uid, 1);
-            return Err(SyscallError::ENOMEM);
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        // Stage global watch-index capacity BEFORE committing the final quota
+        // reservation and publish into `FS_NOTIFY_INDEX` only after quota
+        // succeeds, so a quota refusal never leaves an enlarged global index
+        // charged to the failing caller.
+        let (watch_quota, retired_idx) = {
+            let mut idx = FS_NOTIFY_INDEX.write();
+            let prepared_idx = idx.prepare_inotify()?;
+            let watch_quota = INOTIFY_WATCH_LEDGER
+                .try_reserve_with(self.quota_principal, 1, || {
+                    QuotaPolicy::per_owner_only(inotify_max_user_watches() as u64, true)
+                })
+                .map_err(map_notify_watch_err)?;
+            let retired_idx = idx.publish_inotify(fs_id, ino, self.id, prepared_idx);
+            (watch_quota, retired_idx)
+        };
+        drop(retired_idx);
+        if let Some(p) = prepared_by_inode {
+            let _ = inner.by_inode.install_prepared_deferred(p);
         }
+        if let Some(p) = prepared_watches {
+            let _ = inner.watches.install_prepared_deferred(p);
+        }
+        let _ = inner.by_inode.insert_unique_reserved((fs_id, ino), wd);
+        let _ = inner.watches.insert_unique_reserved(
+            wd,
+            InotifyWatch {
+                fs_id,
+                ino,
+                mask: effective_mask,
+                _quota: watch_quota,
+            },
+        );
         inner.next_wd = next_wd;
         // lint-fetch-add: allow (bounded active watch count <= inotify/fanotify ceilings)
         FS_NOTIFY_ACTIVE_WATCHES.fetch_add(1, Ordering::Release);
@@ -1202,7 +1297,7 @@ impl InotifyInstance {
             FS_NOTIFY_INDEX
                 .write()
                 .remove_inotify(removed.fs_id, removed.ino, self.id);
-            INOTIFY_UID_WATCHES.lock().uncharge(self.quota_host_uid, 1);
+            drop(removed);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(1, Ordering::Release);
             self.push_event_locked(&mut inner, wd, IN_IGNORED, 0, None);
             true
@@ -1315,9 +1410,6 @@ impl InotifyInstance {
             }
         }
         if removed_oneshot > 0 {
-            INOTIFY_UID_WATCHES
-                .lock()
-                .uncharge(self.quota_host_uid, removed_oneshot);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(removed_oneshot, Ordering::Release);
         }
         if fired {
@@ -1353,9 +1445,6 @@ impl InotifyInstance {
             }
         }
         if removed_count > 0 {
-            INOTIFY_UID_WATCHES
-                .lock()
-                .uncharge(self.quota_host_uid, removed_count);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(removed_count, Ordering::Release);
         }
         if fired {
@@ -1487,11 +1576,11 @@ enum FanotifyMarkKey {
     Filesystem { fs_id: u64 },
 }
 
-#[derive(Clone, Copy)]
 struct FanotifyMark {
     mask: u64,
     ignored_mask: u64,
     surv_modify: bool,
+    _quota: LedgerGuard<'static>,
 }
 
 #[derive(Clone)]
@@ -1558,7 +1647,7 @@ struct FanotifyInner {
 
 pub struct FanotifyInstance {
     pub id: u64,
-    quota_host_uid: u32,
+    quota_principal: ResourcePrincipal,
     pub flags: u32,
     pub event_f_flags: u32,
     /// True if created without `CAP_SYS_ADMIN` in root user_ns (unprivileged
@@ -1574,18 +1663,18 @@ pub struct FanotifyInstance {
 
 static NEXT_FANOTIFY_ID: AtomicU64 = AtomicU64::new(1);
 static FANOTIFY_TABLE: RwLock<NotifyInstanceTable<FanotifyInstance>> =
-    RwLock::new(NotifyInstanceTable::new());
+    RwLock::new(NotifyInstanceTable::new(&FANOTIFY_INSTANCE_LEDGER));
 
 pub fn create_fanotify(
     flags: u32,
     event_f_flags: u32,
     unprivileged: bool,
 ) -> Result<u64, SyscallError> {
-    create_fanotify_for_host_uid(
+    create_fanotify_for_principal(
         flags,
         event_f_flags,
         unprivileged,
-        current_caller_host_uid(),
+        current_effective_host_principal(),
     )
 }
 
@@ -1595,6 +1684,20 @@ pub(crate) fn create_fanotify_for_host_uid(
     unprivileged: bool,
     host_uid: u32,
 ) -> Result<u64, SyscallError> {
+    create_fanotify_for_principal(
+        flags,
+        event_f_flags,
+        unprivileged,
+        ResourcePrincipal::effective_host_uid(host_uid, true),
+    )
+}
+
+pub(crate) fn create_fanotify_for_principal(
+    flags: u32,
+    event_f_flags: u32,
+    unprivileged: bool,
+    principal: ResourcePrincipal,
+) -> Result<u64, SyscallError> {
     if (flags & !FAN_VALID_INIT_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -1602,6 +1705,9 @@ pub(crate) fn create_fanotify_for_host_uid(
     if class != FAN_CLASS_NOTIF && class != FAN_CLASS_CONTENT && class != FAN_CLASS_PRE_CONTENT {
         return Err(SyscallError::EINVAL);
     }
+    FANOTIFY_INSTANCE_LEDGER
+        .check_reserve(principal, 1, instance_quota_policy(FANOTIFY_MAX_INSTANCES))
+        .map_err(map_notify_instance_err)?;
     let id = next_id(&NEXT_FANOTIFY_ID)?;
     let bytes = arc_charge_bytes::<FanotifyInstance>().map_err(|_| SyscallError::ENOMEM)?;
     let charge = try_reserve_heap(HeapClass::CoreProcess, bytes)
@@ -1610,7 +1716,7 @@ pub(crate) fn create_fanotify_for_host_uid(
         .map_err(|_| SyscallError::ENOMEM)?;
     let inst = Arc::try_new(FanotifyInstance {
         id,
-        quota_host_uid: host_uid,
+        quota_principal: principal,
         flags,
         event_f_flags,
         unprivileged,
@@ -1627,20 +1733,29 @@ pub(crate) fn create_fanotify_for_host_uid(
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 
-    let mut table = FANOTIFY_TABLE.write();
-    table.try_register(id, inst, host_uid, FANOTIFY_MAX_INSTANCES)?;
+    let retired = {
+        let mut table = FANOTIFY_TABLE.write();
+        table.try_register(id, inst, || {
+            FANOTIFY_INSTANCE_LEDGER
+                .try_reserve(principal, 1, instance_quota_policy(FANOTIFY_MAX_INSTANCES))
+                .map_err(map_notify_instance_err)
+        })?
+    };
+    drop(retired);
     Ok(id)
 }
 
 #[inline]
 pub fn get_fanotify(id: u64) -> Option<Arc<FanotifyInstance>> {
-    FANOTIFY_TABLE.read().instances.get(&id).cloned()
+    FANOTIFY_TABLE
+        .read()
+        .instances
+        .get(&id)
+        .map(|entry| Arc::clone(&entry.inst))
 }
 
 pub fn close_fanotify(id: u64) {
-    let removed = FANOTIFY_TABLE
-        .write()
-        .unregister(id, |inst| inst.quota_host_uid);
+    let removed = FANOTIFY_TABLE.write().unregister(id);
     if let Some(inst) = removed {
         let removed_marks = {
             let mut inner = inst.inner.lock();
@@ -1652,14 +1767,12 @@ pub fn close_fanotify(id: u64) {
                     idx.remove_fanotify(key, inst.id);
                 }
             }
+            // Dropping marks automatically releases every mark's RAII LedgerGuard.
             inner.marks.clear();
             inner.queue.events.clear_retaining_capacity();
             count
         };
         if removed_marks > 0 {
-            FANOTIFY_UID_MARKS
-                .lock()
-                .uncharge(inst.quota_host_uid, removed_marks);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(removed_marks, Ordering::Release);
         }
         let _ = inst
@@ -1804,9 +1917,6 @@ impl FanotifyInstance {
                 }
             }
             if removed > 0 {
-                FANOTIFY_UID_MARKS
-                    .lock()
-                    .uncharge(self.quota_host_uid, removed);
                 FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(removed, Ordering::Release);
             }
             return Ok(());
@@ -1828,31 +1938,43 @@ impl FanotifyInstance {
                 if inner.marks.len() >= FANOTIFY_MAX_MARKS {
                     return Err(SyscallError::ENOSPC);
                 }
+                let mark_policy = QuotaPolicy::per_owner_only(FANOTIFY_MAX_MARKS as u64, true);
+                FANOTIFY_MARK_LEDGER
+                    .check_reserve(self.quota_principal, 1, mark_policy)
+                    .map_err(map_notify_watch_err)?;
+                let prepared_marks = inner
+                    .marks
+                    .prepare_capacity_for(1)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                let (mark_quota, retired_idx) = {
+                    let mut idx = FS_NOTIFY_INDEX.write();
+                    let prepared_idx = idx.prepare_fanotify(key)?;
+                    let mark_quota = FANOTIFY_MARK_LEDGER
+                        .try_reserve(self.quota_principal, 1, mark_policy)
+                        .map_err(map_notify_watch_err)?;
+                    let retired_idx = idx.publish_fanotify(key, self.id, prepared_idx);
+                    (mark_quota, retired_idx)
+                };
+                drop(retired_idx);
                 let entry = if is_ignored {
                     FanotifyMark {
                         mask: 0,
                         ignored_mask: mask,
                         surv_modify,
+                        _quota: mark_quota,
                     }
                 } else {
                     FanotifyMark {
                         mask,
                         ignored_mask: 0,
                         surv_modify: false,
+                        _quota: mark_quota,
                     }
                 };
-                FANOTIFY_UID_MARKS
-                    .lock()
-                    .try_charge(self.quota_host_uid, FANOTIFY_MAX_MARKS)?;
-                if let Err(err) = FS_NOTIFY_INDEX.write().insert_fanotify(key, self.id) {
-                    FANOTIFY_UID_MARKS.lock().uncharge(self.quota_host_uid, 1);
-                    return Err(err);
+                if let Some(p) = prepared_marks {
+                    let _ = inner.marks.install_prepared_deferred(p);
                 }
-                if inner.marks.try_insert(key, entry).is_err() {
-                    FS_NOTIFY_INDEX.write().remove_fanotify(key, self.id);
-                    FANOTIFY_UID_MARKS.lock().uncharge(self.quota_host_uid, 1);
-                    return Err(SyscallError::ENOMEM);
-                }
+                let _ = inner.marks.insert_unique_reserved(key, entry);
                 // lint-fetch-add: allow (bounded active mark count <= inotify/fanotify ceilings)
                 FS_NOTIFY_ACTIVE_WATCHES.fetch_add(1, Ordering::Release);
             }
@@ -1875,7 +1997,6 @@ impl FanotifyInstance {
         }
         if remove_key && inner.marks.remove(&key).is_some() {
             FS_NOTIFY_INDEX.write().remove_fanotify(key, self.id);
-            FANOTIFY_UID_MARKS.lock().uncharge(self.quota_host_uid, 1);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(1, Ordering::Release);
         }
         Ok(())
@@ -1896,7 +2017,6 @@ impl FanotifyInstance {
             }
         };
         if removed {
-            FANOTIFY_UID_MARKS.lock().uncharge(self.quota_host_uid, 1);
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(1, Ordering::Release);
         }
     }
@@ -2351,20 +2471,20 @@ mod tests {
         let wd2 = inst_a2
             .add_watch(7001, 102, IN_MODIFY | IN_ONESHOT)
             .expect("wd2");
-        assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid_a), 2);
+        assert_eq!(inotify_uid_watch_count(uid_a), 2);
 
         // Oneshot delivery uncharges watch automatically.
         emit_vfs_event(7001, 102, None, IN_MODIFY, 0, None);
-        assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid_a), 1);
+        assert_eq!(inotify_uid_watch_count(uid_a), 1);
         assert_eq!(inst_a2.rm_watch(wd2), Err(SyscallError::EINVAL));
 
         // rm_watch uncharges cleanly.
         inst_a1.rm_watch(wd1).expect("rm wd1");
-        assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid_a), 0);
+        assert_eq!(inotify_uid_watch_count(uid_a), 0);
 
         // Closing instance with live watch uncharges cleanly.
         let _ = inst_a1.add_watch(7001, 103, IN_MODIFY).expect("wd3");
-        assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid_a), 1);
+        assert_eq!(inotify_uid_watch_count(uid_a), 1);
         drop(inst_a1);
         drop(inst_a2);
         close_inotify(in_a1);
@@ -2372,7 +2492,7 @@ mod tests {
         close_inotify(in_b1);
         assert_eq!(INOTIFY_TABLE.read().uid_count(uid_a), 0);
         assert_eq!(INOTIFY_TABLE.read().uid_count(uid_b), 0);
-        assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid_a), 0);
+        assert_eq!(inotify_uid_watch_count(uid_a), 0);
 
         // Fanotify instance + mark lifecycle accounting.
         let fan_a = create_fanotify_for_host_uid(
@@ -2398,22 +2518,22 @@ mod tests {
         fan_inst_a
             .apply_mark(FAN_MARK_ADD, FAN_ACCESS, 7002, 0, 202)
             .expect("mark 202");
-        assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid_a), 2);
+        assert_eq!(fanotify_uid_mark_count(uid_a), 2);
         fan_inst_a
             .apply_mark(FAN_MARK_FLUSH, 0, 0, 0, 0)
             .expect("flush marks");
-        assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid_a), 0);
+        assert_eq!(fanotify_uid_mark_count(uid_a), 0);
 
         fan_inst_a
             .apply_mark(FAN_MARK_ADD, FAN_MODIFY, 7002, 0, 203)
             .expect("mark 203");
-        assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid_a), 1);
+        assert_eq!(fanotify_uid_mark_count(uid_a), 1);
         drop(fan_inst_a);
         close_fanotify(fan_a);
         close_fanotify(fan_b);
         assert_eq!(FANOTIFY_TABLE.read().uid_count(uid_a), 0);
         assert_eq!(FANOTIFY_TABLE.read().uid_count(uid_b), 0);
-        assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid_a), 0);
+        assert_eq!(fanotify_uid_mark_count(uid_a), 0);
     }
 
     /// Regression test for #444 (`kc-fs-syscalls-2`): global `(fs_id, ino)` /
@@ -2518,8 +2638,8 @@ mod tests {
         close_inotify(in_unrelated_id);
         close_fanotify(fan_watched_id);
         close_fanotify(fan_unrelated_id);
-        assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid), 0);
-        assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid), 0);
+        assert_eq!(inotify_uid_watch_count(uid), 0);
+        assert_eq!(fanotify_uid_mark_count(uid), 0);
     }
 }
 
