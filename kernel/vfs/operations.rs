@@ -3144,6 +3144,8 @@ impl Vfs {
                 guard.as_ref().cloned().ok_or(SyscallError::ENODEV)?
             }
             "devpts" => {
+                const DEVPTS_MAX_LIMIT: usize = 1_048_576;
+                let mut devpts_opts = crate::devpts::DevPtsOptions::default();
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
                         match tok {
@@ -3160,20 +3162,83 @@ impl Vfs {
                             "nosymfollow" => mount_flags |= MS_NOSYMFOLLOW,
                             "newinstance" | "strictatime" | "relatime" | "noatime"
                             | "nodiratime" => {}
-                            _ if tok.starts_with("mode=")
-                                || tok.starts_with("ptmxmode=")
-                                || tok.starts_with("gid=")
-                                || tok.starts_with("uid=") => {}
+                            _ if tok.starts_with("mode=") => {
+                                let val = &tok["mode=".len()..];
+                                if val.is_empty() || val.starts_with('+') {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                let parsed = u16::from_str_radix(val, 8)
+                                    .map_err(|_| SyscallError::EINVAL)?;
+                                if parsed > 0o777 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                devpts_opts.mode = parsed;
+                            }
+                            _ if tok.starts_with("ptmxmode=") => {
+                                let val = &tok["ptmxmode=".len()..];
+                                if val.is_empty() || val.starts_with('+') {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                let parsed = u16::from_str_radix(val, 8)
+                                    .map_err(|_| SyscallError::EINVAL)?;
+                                if parsed > 0o777 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                devpts_opts.ptmxmode = parsed;
+                            }
+                            _ if tok.starts_with("uid=") => {
+                                let val = &tok["uid=".len()..];
+                                if val.is_empty() || val.starts_with('+') {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                let parsed =
+                                    val.parse::<u32>().map_err(|_| SyscallError::EINVAL)?;
+                                let host_uid = if context.user_namespace().is_root() {
+                                    parsed
+                                } else {
+                                    context
+                                        .user_namespace()
+                                        .map_uid_from_ns(parsed)
+                                        .ok_or(SyscallError::EINVAL)?
+                                };
+                                devpts_opts.uid = Some(host_uid);
+                            }
+                            _ if tok.starts_with("gid=") => {
+                                let val = &tok["gid=".len()..];
+                                if val.is_empty() || val.starts_with('+') {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                let parsed =
+                                    val.parse::<u32>().map_err(|_| SyscallError::EINVAL)?;
+                                let host_gid = if context.user_namespace().is_root() {
+                                    parsed
+                                } else {
+                                    context
+                                        .user_namespace()
+                                        .map_gid_from_ns(parsed)
+                                        .ok_or(SyscallError::EINVAL)?
+                                };
+                                devpts_opts.gid = Some(host_gid);
+                            }
+                            _ if tok.starts_with("max=") => {
+                                let val = &tok["max=".len()..];
+                                if val.is_empty() || val.starts_with('+') {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                let parsed =
+                                    val.parse::<usize>().map_err(|_| SyscallError::EINVAL)?;
+                                if parsed > DEVPTS_MAX_LIMIT {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                devpts_opts.max_ptys = parsed;
+                            }
                             _ => return Err(SyscallError::EINVAL),
                         }
                     }
                 }
-                if let Some(existing) = self.devpts.read().as_ref() {
-                    existing.clone()
-                } else {
-                    crate::devpts::DevPtsFs::try_new()
-                        .map_err(crate::manager::fs_error_to_syscall)?
-                }
+                // Linux 4.7+: every `devpts` mount creates an isolated instance.
+                crate::devpts::DevPtsFs::try_new_with_options(devpts_opts)
+                    .map_err(crate::manager::fs_error_to_syscall)?
             }
             "cgroup2" => {
                 if let Some(opts) = non_empty_data {
@@ -4333,6 +4398,92 @@ impl Vfs {
     }
 
     #[inline]
+    /// Returns true if `inode` is a non-devpts PTY master multiplexer (`5:2`),
+    /// i.e. `/dev/ptmx` in `devfs` or a `mknod(5, 2)` node in `ramfs`/`tmpfs`.
+    /// `DevPtsPtmxInode` already carries its own `DevPtsFs` instance directly.
+    fn is_external_ptmx_inode(inode: &Arc<dyn Inode>) -> bool {
+        if inode.as_any().is::<crate::devfs::PtmxDevInode>() {
+            return true;
+        }
+        if inode.as_any().is::<crate::devpts::DevPtsPtmxInode>() {
+            return false;
+        }
+        if inode.as_any().is::<crate::ramfs::RamFsInode>() {
+            if let Ok(st) = inode.stat() {
+                const PTMX_RDEV: u32 = ((kernel_core::pty::PTMX_MAJOR & 0xFFF) << 8)
+                    | (kernel_core::pty::PTMX_MINOR & 0xFF)
+                    | ((kernel_core::pty::PTMX_MINOR & 0xFFF00) << 12);
+                return st.mode.is_char_device() && st.rdev == PTMX_RDEV;
+            }
+        }
+        false
+    }
+
+    /// Resolve the sibling `pts` `DevPtsFs` mount next to an external `ptmx` node
+    /// in the caller's mount namespace (Linux 4.7+ `devpts_mntget()` semantics).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_sibling_devpts_for_ptmx(
+        &self,
+        table: &crate::path::NamespaceMountTable,
+        context: &OperationContext,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        resolve: ResolveFlags,
+        final_link: FinalLink,
+        resolved: &ResolvedPath,
+    ) -> crate::traits::DevPtsOpenBinding {
+        let _topology = topology::read();
+        let view = table.view.read();
+        let base = match base_handle {
+            Some(h) => h.resolved_path(&view).ok(),
+            None => None,
+        };
+        let parent_dir = path::resolve_at_with_parent_opt(
+            context,
+            &view,
+            base.as_ref(),
+            name,
+            resolve,
+            final_link,
+            false,
+            true,
+        )
+        .ok()
+        .and_then(|(_, parent)| parent)
+        .or_else(|| {
+            if resolved.inode.as_any().is::<crate::devfs::PtmxDevInode>() {
+                Some(ResolvedPath {
+                    mount: Arc::clone(&resolved.mount),
+                    inode: resolved.mount.fs.root_inode(),
+                    epoch: view.epoch,
+                })
+            } else {
+                None
+            }
+        });
+        let Some(parent) = parent_dir else {
+            return crate::traits::DevPtsOpenBinding::Missing;
+        };
+        let Ok(Resolution::Found(pts_path)) = path::resolve_at(
+            context,
+            &view,
+            Some(&parent),
+            "pts",
+            ResolveFlags::empty(),
+            FinalLink::Follow,
+            false,
+        ) else {
+            return crate::traits::DevPtsOpenBinding::Missing;
+        };
+        if pts_path.mount.fs.fs_type() != "devpts" {
+            return crate::traits::DevPtsOpenBinding::Missing;
+        }
+        match crate::devpts::find_devpts_instance(pts_path.mount.fs.fs_id()) {
+            Some(devpts) => crate::traits::DevPtsOpenBinding::Instance(devpts),
+            None => crate::traits::DevPtsOpenBinding::Missing,
+        }
+    }
+
     fn enforce_devfd_resolve_flags(
         inode: &Arc<dyn Inode>,
         flags: OpenFlags,
@@ -7397,6 +7548,21 @@ impl Vfs {
                             .inode
                             .as_any()
                             .is::<crate::devfs::DevFdEntryInode>());
+                let prepared = if !flags.is_path() && Self::is_external_ptmx_inode(&resolved.inode)
+                {
+                    let binding = self.resolve_sibling_devpts_for_ptmx(
+                        &table,
+                        &context,
+                        base_handle,
+                        name,
+                        resolve,
+                        final_link,
+                        &resolved,
+                    );
+                    prepared.with_devpts_binding(binding)
+                } else {
+                    prepared
+                };
                 let prepared = if need_open_context {
                     prepared.try_bind_path(&resolved, context)?
                 } else {
@@ -7979,6 +8145,20 @@ impl Vfs {
                     .inode
                     .as_any()
                     .is::<crate::devfs::DevFdEntryInode>());
+        let prepared = if !flags.is_path() && Self::is_external_ptmx_inode(&resolved.inode) {
+            let binding = self.resolve_sibling_devpts_for_ptmx(
+                &table,
+                &context,
+                base_handle,
+                name,
+                resolve,
+                final_link,
+                &resolved,
+            );
+            prepared.with_devpts_binding(binding)
+        } else {
+            prepared
+        };
         let fd = if need_open_context {
             let prepared = prepared.try_bind_path(&resolved, context)?;
             resolved.inode.open(flags, prepared)?
@@ -21633,6 +21813,234 @@ mod tests {
         ] {
             vfs.umount2_syscall_with_context(target, 0, true, Some(root_ctx()))
                 .expect("umount container mount");
+        }
+    }
+
+    #[test]
+    fn test_devpts_newinstance_isolation_options_and_sibling_ptmx() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = crate::manager::Vfs::new();
+        let root_ramfs = crate::RamFs::try_new().expect("ramfs");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", root_ramfs)
+            .expect("mount /");
+
+        let _ = vfs
+            .create_trusted("/dev", FileMode::directory(0o755))
+            .expect("mkdir /dev");
+        let devfs = crate::devfs::DevFs::new();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/dev", devfs)
+            .expect("mount /dev");
+        let boot_devpts = crate::devpts::DevPtsFs::new();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/dev/pts", boot_devpts.clone())
+            .expect("mount /dev/pts");
+        *vfs.devpts.write() = Some(boot_devpts.clone());
+
+        let _ = vfs
+            .create_trusted("/pts_plain", FileMode::directory(0o755))
+            .expect("mkdir /pts_plain");
+        let _ = vfs
+            .create_trusted("/pts_container", FileMode::directory(0o755))
+            .expect("mkdir /pts_container");
+
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+
+        // Register a fake active PID/creds so opening /dev/ptmx & /pts_container/ptmx works.
+        let test_pid: kernel_core::ProcessId = 0x55AB_4676;
+        let prev_pid = kernel_core::current_pid();
+        kernel_core::process::set_current_pid(Some(test_pid));
+        let _creds_guard =
+            crate::context::ActiveOpCredsGuard::register_for_test(test_pid, Some(1000), Some(1000))
+                .expect("register active op creds");
+
+        // 1. Open /dev/ptmx -> allocates PTY 0 in boot /dev/pts instance.
+        let boot_master_fd = vfs
+            .open_trusted(
+                "/dev/ptmx",
+                OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_NOCTTY),
+                0,
+            )
+            .expect("open /dev/ptmx");
+        let boot_ep = boot_master_fd.pty_endpoint().expect("boot master pty");
+        assert_eq!(boot_ep.index, 0);
+        assert!(vfs
+            .lookup_using(
+                "/dev/pts/0",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx()
+            )
+            .is_ok());
+
+        // 2. Mount a second devpts with `newinstance`: readdir must be empty and lookup("0") -> ENOENT.
+        vfs.mount_syscall_with_context(
+            Some("devpts"),
+            "/pts_plain",
+            Some("devpts"),
+            0,
+            Some("newinstance"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount plain newinstance devpts");
+        let plain_root = vfs
+            .lookup_using(
+                "/pts_plain",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /pts_plain");
+        assert_ne!(plain_root.mount.fs.fs_id(), boot_devpts.fs_id());
+        assert!(plain_root.inode.readdir(0).expect("readdir").is_none());
+        assert_eq!(
+            vfs.lookup_using(
+                "/pts_plain/0",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx()
+            )
+            .err(),
+            Some(FsError::NotFound)
+        );
+        drop(plain_root);
+
+        // 3. Mount a third devpts with `newinstance,ptmxmode=0666,gid=5,mode=0620,max=2`.
+        vfs.mount_syscall_with_context(
+            Some("devpts"),
+            "/pts_container",
+            Some("devpts"),
+            0,
+            Some("newinstance,ptmxmode=0666,gid=5,mode=0620,max=2"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount container devpts with options");
+        let c_master0 = vfs
+            .open_trusted(
+                "/pts_container/ptmx",
+                OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_NOCTTY),
+                0,
+            )
+            .expect("open /pts_container/ptmx #0");
+        assert_eq!(c_master0.pty_endpoint().expect("c0").index, 0);
+        let c_slave0 = vfs
+            .lookup_using(
+                "/pts_container/0",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /pts_container/0");
+        let c_st0 = c_slave0.inode.stat().expect("stat /pts_container/0");
+        assert_eq!(c_st0.uid, 1000);
+        assert_eq!(c_st0.gid, 5);
+        assert_eq!(c_st0.mode.perm, 0o620);
+        drop(c_slave0);
+
+        let c_master1 = vfs
+            .open_trusted(
+                "/pts_container/ptmx",
+                OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_NOCTTY),
+                0,
+            )
+            .expect("open /pts_container/ptmx #1");
+        assert_eq!(c_master1.pty_endpoint().expect("c1").index, 1);
+        // 3rd allocation exceeds max=2 -> NoSpace (ENOSPC).
+        assert_eq!(
+            vfs.open_trusted(
+                "/pts_container/ptmx",
+                OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_NOCTTY),
+                0,
+            )
+            .err(),
+            Some(FsError::NoSpace)
+        );
+        // Boot /dev/pts still does not see container PTY 1.
+        assert_eq!(
+            vfs.lookup_using(
+                "/dev/pts/1",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx()
+            )
+            .err(),
+            Some(FsError::NotFound)
+        );
+
+        // 4. Invalid devpts mount options are rejected with EINVAL.
+        for bad in ["mode=999", "ptmxmode=888", "max=abc", "uid=xyz", "gid=xyz"] {
+            assert_eq!(
+                vfs.mount_syscall_with_context(
+                    Some("devpts"),
+                    "/pts_plain",
+                    Some("devpts"),
+                    0,
+                    Some(bad),
+                    true,
+                    Some(root_ctx()),
+                ),
+                Err(SyscallError::EINVAL),
+                "bad devpts option `{bad}` must fail with EINVAL"
+            );
+        }
+
+        // 5. Overmounting /dev/pts with a fresh devpts routes /dev/ptmx to the new mount!
+        vfs.mount_syscall_with_context(
+            Some("devpts"),
+            "/dev/pts",
+            Some("devpts"),
+            0,
+            Some("newinstance,gid=42,mode=0600"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("overmount /dev/pts");
+        assert_eq!(
+            vfs.lookup_using(
+                "/dev/pts/0",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx()
+            )
+            .err(),
+            Some(FsError::NotFound)
+        );
+        let over_master = vfs
+            .open_trusted(
+                "/dev/ptmx",
+                OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_NOCTTY),
+                0,
+            )
+            .expect("open /dev/ptmx against overmounted /dev/pts");
+        assert_eq!(over_master.pty_endpoint().expect("over").index, 0);
+        let over_slave0 = vfs
+            .lookup_using(
+                "/dev/pts/0",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup overmounted /dev/pts/0");
+        assert_eq!(over_slave0.inode.stat().expect("stat").gid, 42);
+        drop(over_slave0);
+
+        drop(over_master);
+        drop(c_master1);
+        drop(c_master0);
+        drop(boot_master_fd);
+        drop(_creds_guard);
+        kernel_core::process::set_current_pid(prev_pid);
+
+        for target in [
+            "/dev/pts",
+            "/pts_container",
+            "/pts_plain",
+            "/dev/pts",
+            "/dev",
+        ] {
+            vfs.umount2_syscall_with_context(target, 0, true, Some(root_ctx()))
+                .expect("umount devpts test mount");
         }
     }
 

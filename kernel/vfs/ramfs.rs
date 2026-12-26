@@ -4652,12 +4652,26 @@ impl Inode for RamFsInode {
                 }
                 // /dev/ptmx (5, 2): allocate a new PTY master endpoint.
                 (5, 2) => {
+                    let mut prepared = prepared;
+                    let binding = prepared.take_devpts_binding();
                     let prepared = prepared.try_reserve_extra()?;
                     let (uid, gid) = crate::context::ptmx_owner(
                         kernel_core::current_pid().ok_or(FsError::PermDenied)?,
                     )?;
-                    let endpoint = kernel_core::pty::allocate_pty(uid, gid)
-                        .map_err(crate::devpts::syscall_to_fs_error)?;
+                    let endpoint = match binding {
+                        crate::traits::DevPtsOpenBinding::Instance(devpts) => {
+                            devpts.allocate_master(uid, gid)?
+                        }
+                        crate::traits::DevPtsOpenBinding::Missing => return Err(FsError::NoDevice),
+                        crate::traits::DevPtsOpenBinding::Unbound => {
+                            if let Some(primary) = crate::devpts::primary_devpts() {
+                                primary.allocate_master(uid, gid)?
+                            } else {
+                                kernel_core::pty::allocate_pty(uid, gid)
+                                    .map_err(crate::devpts::syscall_to_fs_error)?
+                            }
+                        }
+                    };
                     let inode: Arc<dyn Inode> = self;
                     prepared.finalize_pty(inode, flags, endpoint)
                 }
