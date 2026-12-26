@@ -12,7 +12,7 @@
 use alloc::sync::{Arc, Weak};
 use core::any::Any;
 use core::borrow::Borrow;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel_core::FileDescriptor;
 use mm::{arc_charge_bytes, try_reserve_heap, AdmittedMap, AdmittedString, HeapCharge, HeapClass};
 use spin::RwLock;
@@ -127,6 +127,7 @@ pub(crate) struct BpfDirInode {
     mode: RwLock<u16>,
     uid: RwLock<u32>,
     gid: RwLock<u32>,
+    unlinked: AtomicBool,
     next_ino: Arc<AtomicU64>,
     entries: RwLock<AdmittedMap<BpfEntryName, BpfEntry>>,
     _heap_charge: HeapCharge,
@@ -161,6 +162,7 @@ impl BpfDirInode {
             uid,
             gid,
             mode: 0o600,
+            unlinked: AtomicBool::new(false),
             obj,
             _heap_charge: charge,
         })?;
@@ -184,6 +186,7 @@ pub(crate) struct BpfPinnedInode {
     uid: u32,
     gid: u32,
     mode: u16,
+    unlinked: AtomicBool,
     obj: Arc<dyn Any + Send + Sync>,
     _heap_charge: HeapCharge,
 }
@@ -231,13 +234,17 @@ impl Inode for BpfDirInode {
     fn stat(&self) -> Result<Stat, FsError> {
         let now = TimeSpec::now();
         let dac = self.dac_meta()?;
-        let nlink = 2u32.saturating_add(
-            self.entries
-                .read()
-                .values()
-                .filter(|e| matches!(e, BpfEntry::Dir(_)))
-                .count() as u32,
-        );
+        let nlink = if self.unlinked.load(Ordering::Acquire) {
+            0
+        } else {
+            2u32.saturating_add(
+                self.entries
+                    .read()
+                    .values()
+                    .filter(|e| matches!(e, BpfEntry::Dir(_)))
+                    .count() as u32,
+            )
+        };
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino,
@@ -344,7 +351,11 @@ impl Inode for BpfPinnedInode {
             dev: self.fs_id,
             ino: self.ino,
             mode: FileMode::regular(self.mode),
-            nlink: 1,
+            nlink: if self.unlinked.load(Ordering::Acquire) {
+                0
+            } else {
+                1
+            },
             uid: self.uid,
             gid: self.gid,
             rdev: 0,
@@ -397,6 +408,7 @@ impl BpfFs {
             mode: RwLock::new(0o755),
             uid: RwLock::new(0),
             gid: RwLock::new(0),
+            unlinked: AtomicBool::new(false),
             next_ino: Arc::clone(&next_ino),
             entries: RwLock::new(AdmittedMap::new(HeapClass::Vfs)),
             _heap_charge: charge,
@@ -419,6 +431,20 @@ impl FileSystem for BpfFs {
         "bpf"
     }
 
+    fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
+        true
+    }
+
+    fn is_inode_unlinked(&self, inode: &Arc<dyn Inode>) -> bool {
+        if let Some(dir) = inode.as_any().downcast_ref::<BpfDirInode>() {
+            return dir.unlinked.load(Ordering::Acquire);
+        }
+        if let Some(pinned) = inode.as_any().downcast_ref::<BpfPinnedInode>() {
+            return pinned.unlinked.load(Ordering::Acquire);
+        }
+        false
+    }
+
     fn root_inode(&self) -> Arc<dyn Inode> {
         Arc::clone(&self.root) as Arc<dyn Inode>
     }
@@ -437,7 +463,7 @@ impl FileSystem for BpfFs {
         Ok(Some(DirectoryParent {
             inode: parent_arc,
             name: crate::types::try_dirent_name(dir.name.as_str())?,
-            attached: true,
+            attached: !dir.unlinked.load(Ordering::Acquire),
         }))
     }
 
@@ -489,6 +515,7 @@ impl FileSystem for BpfFs {
             mode: RwLock::new(mode.perm),
             uid: RwLock::new(context.uid),
             gid: RwLock::new(context.gid),
+            unlinked: AtomicBool::new(false),
             next_ino: Arc::clone(&self.next_ino),
             entries: RwLock::new(AdmittedMap::new(HeapClass::Vfs)),
             _heap_charge: charge,
@@ -531,6 +558,12 @@ impl FileSystem for BpfFs {
             _ => {}
         }
         let removed = map.remove(name);
+        if let Some(ref entry) = removed {
+            match entry {
+                BpfEntry::Dir(sub) => sub.unlinked.store(true, Ordering::Release),
+                BpfEntry::Pinned(pinned) => pinned.unlinked.store(true, Ordering::Release),
+            }
+        }
         drop(map);
         drop(removed);
         Ok(())

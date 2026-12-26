@@ -110,6 +110,15 @@ impl<const N: usize, const STRIDE: usize> InFlight<N, STRIDE> {
         self.owners[slot] = Owner::Detached;
     }
 
+    /// Release a claimed slot that was never published into the avail ring.
+    pub fn cancel(&mut self, slot: usize) {
+        debug_assert!(matches!(
+            self.owners[slot],
+            Owner::Awaited | Owner::Detached
+        ));
+        self.owners[slot] = Owner::Free;
+    }
+
     pub fn is_device_owned(&self, slot: usize) -> bool {
         matches!(self.owners[slot], Owner::Awaited | Owner::Detached)
     }

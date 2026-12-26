@@ -582,7 +582,11 @@ const VTD_MMIO_VIRT_BASE: u64 = 0xffff_ffff_6000_0000;
 // LEAD-KSTACK-WINDOW-1: fixed windows stay above the kernel-stack region.
 const _: () = assert!(VTD_MMIO_VIRT_BASE >= mm::KSTACK_REGION_END);
 const VTD_MMIO_SLOT_BYTES: u64 = 0x1_0000;
-static VTD_MMIO_SLOTS: Mutex<[Option<(u64, usize)>; crate::MAX_IOMMU_UNITS]> =
+const _: () = assert!(
+    VTD_MMIO_VIRT_BASE + (crate::MAX_IOMMU_UNITS as u64) * VTD_MMIO_SLOT_BYTES
+        <= 0xffff_ffff_6200_0000
+);
+static VTD_MMIO_SLOTS: Mutex<[Option<(u64, u64)>; crate::MAX_IOMMU_UNITS]> =
     Mutex::new([None; crate::MAX_IOMMU_UNITS]);
 
 struct VtdRegisterMapping {
@@ -590,24 +594,30 @@ struct VtdRegisterMapping {
     phys_base: u64,
     virt_base: u64,
     mapped_bytes: usize,
+    reserved_bytes: u64,
 }
 
 impl VtdRegisterMapping {
+    #[cfg_attr(not(any(test, feature = "init_probe")), allow(dead_code))]
     fn new(phys_base: u64) -> Result<Self, VtdError> {
-        if phys_base == 0 || phys_base & (register_window::PAGE_BYTES as u64 - 1) != 0 {
+        Self::new_with_reserved_bytes(phys_base, register_window::PAGE_BYTES as u64)
+    }
+
+    fn new_with_reserved_bytes(phys_base: u64, reserved_bytes: u64) -> Result<Self, VtdError> {
+        let min_bytes = register_window::PAGE_BYTES as u64;
+        if phys_base == 0
+            || phys_base & (min_bytes - 1) != 0
+            || reserved_bytes < min_bytes
+            || reserved_bytes & (min_bytes - 1) != 0
+        {
             return Err(VtdError::InvalidRegisterWindow);
         }
-        mm::checked_physical_range(phys_base, register_window::PAGE_BYTES as u64)
+        mm::checked_physical_range(phys_base, reserved_bytes)
             .ok_or(VtdError::InvalidRegisterWindow)?;
         let slot = {
             let mut slots = VTD_MMIO_SLOTS.lock();
             if slots.iter().flatten().any(|&(base, length)| {
-                register_window::ranges_overlap(
-                    phys_base,
-                    register_window::PAGE_BYTES,
-                    base,
-                    length,
-                )
+                register_window::ranges_overlap_u64(phys_base, reserved_bytes, base, length)
             }) {
                 return Err(VtdError::InvalidRegisterWindow);
             }
@@ -615,7 +625,7 @@ impl VtdRegisterMapping {
                 .iter()
                 .position(Option::is_none)
                 .ok_or(VtdError::RegisterMappingFailed)?;
-            slots[slot] = Some((phys_base, register_window::PAGE_BYTES));
+            slots[slot] = Some((phys_base, reserved_bytes));
             slot
         };
         let mut mapping = Self {
@@ -623,6 +633,7 @@ impl VtdRegisterMapping {
             phys_base,
             virt_base: VTD_MMIO_VIRT_BASE + slot as u64 * VTD_MMIO_SLOT_BYTES,
             mapped_bytes: 0,
+            reserved_bytes,
         };
         mapping.extend(register_window::PAGE_BYTES)?;
         Ok(mapping)
@@ -635,19 +646,26 @@ impl VtdRegisterMapping {
         {
             return Err(VtdError::InvalidRegisterWindow);
         }
-        mm::checked_physical_range(self.phys_base, mapped_bytes as u64)
+        let next_reserved = self.reserved_bytes.max(mapped_bytes as u64);
+        mm::checked_physical_range(self.phys_base, next_reserved)
             .ok_or(VtdError::InvalidRegisterWindow)?;
         {
             let mut slots = VTD_MMIO_SLOTS.lock();
             if slots.iter().enumerate().any(|(index, entry)| {
                 index != self.slot
                     && entry.is_some_and(|(base, length)| {
-                        register_window::ranges_overlap(self.phys_base, mapped_bytes, base, length)
+                        register_window::ranges_overlap_u64(
+                            self.phys_base,
+                            next_reserved,
+                            base,
+                            length,
+                        )
                     })
             }) {
                 return Err(VtdError::InvalidRegisterWindow);
             }
-            slots[self.slot] = Some((self.phys_base, mapped_bytes));
+            slots[self.slot] = Some((self.phys_base, next_reserved));
+            self.reserved_bytes = next_reserved;
         }
         if mapped_bytes == self.mapped_bytes {
             return Ok(());
@@ -1872,7 +1890,10 @@ impl VtdUnit {
     ///
     /// Initialized VT-d unit or error
     pub fn new(drhd: &DrhdEntry) -> Result<Self, VtdError> {
-        let mut register_mapping = VtdRegisterMapping::new(drhd.register_base())?;
+        let mut register_mapping = VtdRegisterMapping::new_with_reserved_bytes(
+            drhd.register_base(),
+            drhd.register_size_bytes(),
+        )?;
         let reg_base = register_mapping.virt_base;
 
         // Read version register
@@ -1887,8 +1908,16 @@ impl VtdUnit {
             return Err(VtdError::InvalidRegisterWindow);
         }
 
+        // Always enforce the firmware-declared DRHD register-set size
+        // (`4096 << N`, Intel VT-d §8.3) so hardware never maps beyond the
+        // declared MMIO window regardless of `VER_REG.MAJOR`.
         let window =
-            register_window::decode(ver, cap, ecap).ok_or(VtdError::InvalidRegisterWindow)?;
+            register_window::decode_bounded(ver, cap, ecap, Some(drhd.register_size_bytes()))
+                .ok_or(VtdError::InvalidRegisterWindow)?;
+        let supported_agaw = ((cap >> 8) & 0x1f) as u8;
+        if register_window::common_kernel_address_width([supported_agaw]).is_none() {
+            return Err(VtdError::InvalidRegisterWindow);
+        }
         register_mapping.extend(window.mapped_bytes)?;
         let version = window.version;
 
@@ -2043,6 +2072,13 @@ impl VtdUnit {
         attachment_records_have_domain(devices.records.values(), domain_id)
     }
 
+    /// True iff this unit's attachment registry is complete and `device` has no
+    /// active or pending attachment record in any domain (kernel or VM).
+    pub fn is_device_unattached(&self, device: &PciDeviceId) -> bool {
+        let devices = self.attached_devices.lock();
+        devices.complete && !devices.records.contains_key(&device.source_id())
+    }
+
     fn attachment_registry_state(&self, domain_id: DomainId) -> (bool, bool) {
         let devices = self.attached_devices.lock();
         (
@@ -2061,6 +2097,11 @@ impl VtdUnit {
     /// Callers must retain the unit even if initialization is being aborted.
     pub(crate) fn owns_ambiguous_ir_table(&self) -> bool {
         self.ir_table.lock().is_some() || self.qi_queue.lock().is_some()
+    }
+
+    #[inline]
+    fn requires_queued_invalidation(&self) -> bool {
+        self.version.0 >= 6
     }
 
     fn setup_queued_invalidation(&self) -> Result<(), VtdError> {
@@ -2205,6 +2246,14 @@ impl VtdUnit {
         if !self.translation_enabled.load(Ordering::Acquire) {
             return Err(IommuError::NotInitialized);
         }
+        self.invalidate_cache_raw_inner(request, nonblocking)
+    }
+
+    fn invalidate_cache_raw_inner(
+        &self,
+        request: CacheInvalidation,
+        nonblocking: bool,
+    ) -> IommuResult<()> {
         // The mode cannot change between selection and completion. Try callers
         // acquire every lock with try_lock before any hardware mutation.
         let mut slot = if nonblocking {
@@ -2223,7 +2272,7 @@ impl VtdUnit {
         let enabled = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) } & GSTS_QIES != 0;
         match (enabled, slot.as_mut()) {
             (true, Some(queue)) => return self.submit_qi_locked(queue, request.descriptor()),
-            (false, None) => {}
+            (false, None) if !self.requires_queued_invalidation() => {}
             _ => {
                 self.qi_poisoned.store(true, Ordering::Release);
                 return Err(IommuError::HardwareInitFailed);
@@ -2384,6 +2433,47 @@ impl VtdUnit {
     /// 3. Program IRTA register with table address
     /// 4. Set SIRTP and await IRTPS before enabling IRE
     /// 5. Poll GSTS.IRES until set (hardware acknowledgment)
+    /// Validate IR/QI/TES preconditions before mutating hardware on any unit,
+    /// so an incompatible later unit cannot leave earlier units with active
+    /// empty interrupt-remapping tables on initialization failure.
+    pub(crate) fn preflight_interrupt_remapping(&self, required: bool) -> Result<(), VtdError> {
+        if self.ir_poisoned.load(Ordering::Acquire) || self.qi_poisoned.load(Ordering::Acquire) {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        let (gsts, fsts) = {
+            let _cmd_guard = self.cmd_lock.lock();
+            unsafe {
+                (
+                    Self::read_reg32(self.reg_base, VTD_REG_GSTS),
+                    Self::read_reg32(self.reg_base, VTD_REG_FSTS),
+                )
+            }
+        };
+        // Reject firmware-active translation or queued invalidation on EVERY
+        // unit before Phase 2 mutates any unit's IRTA/GCMD.IRE, and reject any
+        // pending QI fault bits that would poison the first global invalidation.
+        if gsts & (GSTS_TES | GSTS_QIES) != 0 {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        if (self.ecap & ECAP_QI) != 0 && (fsts & QI_ERROR_MASK) != 0 {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        if !self.supports_interrupt_remapping() {
+            return if required {
+                Err(VtdError::MissingCapability)
+            } else {
+                Ok(())
+            };
+        }
+        if self.ecap & ECAP_QI == 0 {
+            return Err(VtdError::MissingCapability);
+        }
+        if gsts & GSTS_IRES != 0 {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        Ok(())
+    }
+
     pub fn setup_interrupt_remapping(&self, required: bool) -> Result<bool, VtdError> {
         // Serialize setup to avoid double-programming IRTA/GCMD
         // and dropping a live table while hardware is racing.
@@ -2644,11 +2734,35 @@ impl VtdUnit {
     /// - Validates domain page table root is within direct map
     /// - Uses proper memory ordering for context entry publication
     pub fn attach_device(&self, device: &PciDeviceId, domain: &Arc<Domain>) -> IommuResult<()> {
+        self.attach_device_internal(device, domain, false)
+    }
+
+    /// Install a device context entry strictly BEFORE `enable_translation()`
+    /// turns on `GCMD.TE` (used to map firmware RMRR devices before DMA
+    /// remapping goes live). `enable_translation()` performs the global
+    /// context-cache and IOTLB invalidations immediately before setting TE.
+    pub(crate) fn attach_device_pre_translation(
+        &self,
+        device: &PciDeviceId,
+        domain: &Arc<Domain>,
+    ) -> IommuResult<()> {
+        self.attach_device_internal(device, domain, true)
+    }
+
+    fn attach_device_internal(
+        &self,
+        device: &PciDeviceId,
+        domain: &Arc<Domain>,
+        pre_translation: bool,
+    ) -> IommuResult<()> {
         let source_id = device.source_id();
 
-        // Fail-closed: require root table, translation, and cache state to be
-        // healthy before admitting new hardware ownership.
-        if self.root_table_phys.load(Ordering::Acquire) == 0 || !self.translation_enabled() {
+        // Fail-closed: require cache health and the expected translation phase.
+        if pre_translation {
+            if self.translation_enabled() {
+                return Err(IommuError::HardwareInitFailed);
+            }
+        } else if self.root_table_phys.load(Ordering::Acquire) == 0 || !self.translation_enabled() {
             return Err(IommuError::NotInitialized);
         }
         if !self.cache_healthy() {
@@ -2657,7 +2771,16 @@ impl VtdUnit {
 
         // Serialize context publication with detach and translation lifecycle.
         let _table_guard = self.table_lock.lock();
-        if !self.translation_enabled() || !self.cache_healthy() {
+        if !self.cache_healthy() {
+            return Err(IommuError::HardwareInitFailed);
+        }
+        if pre_translation {
+            if self.translation_enabled() {
+                return Err(IommuError::HardwareInitFailed);
+            }
+            self.init_root_table()
+                .map_err(|_| IommuError::HardwareInitFailed)?;
+        } else if !self.translation_enabled() {
             return Err(IommuError::HardwareInitFailed);
         }
 
@@ -2846,7 +2969,11 @@ impl VtdUnit {
                     AttachmentRecord {
                         domain_id: domain.id(),
                         domain: Some(Arc::clone(domain)),
-                        state: AttachmentState::Preparing,
+                        state: if pre_translation {
+                            AttachmentState::Live
+                        } else {
+                            AttachmentState::Preparing
+                        },
                         pending_quarantine_inv: QuarantineInvalidation::None,
                         fpd_flush_pending: false,
                         bme_epoch,
@@ -2874,6 +3001,13 @@ impl VtdUnit {
             entry as *const ContextEntry as *const u8,
             size_of::<ContextEntry>(),
         );
+
+        if pre_translation {
+            // Translation is still disabled (`GCMD.TE == 0`) and `Live` ownership
+            // was recorded before publishing the context entry; `enable_translation()`
+            // issues global context-cache and IOTLB invalidations before enabling TE.
+            return Ok(());
+        }
 
         // Run both invalidations even if the first one fails. They use distinct
         // hardware command registers; attempting the second can still reduce
@@ -2906,6 +3040,63 @@ impl VtdUnit {
         self.set_attachment_state(source_id, domain.id(), completion)?;
 
         Ok(())
+    }
+
+    /// Clear a device context entry strictly BEFORE `enable_translation()` turns
+    /// on `GCMD.TE` (used to roll back a partially configured firmware RMRR
+    /// device before DMA remapping goes live). `enable_translation()` performs
+    /// global context-cache and IOTLB invalidations immediately before setting TE.
+    pub(crate) fn detach_device_pre_translation(
+        &self,
+        device: &PciDeviceId,
+        domain_id: DomainId,
+    ) -> IommuResult<()> {
+        let source_id = device.source_id();
+        let _table_guard = self.table_lock.lock();
+        if self.translation_enabled() {
+            return Err(IommuError::HardwareInitFailed);
+        }
+
+        let root_phys = self.root_table_phys.load(Ordering::Acquire);
+        if root_phys == 0 || root_phys >= max_direct_map_phys() {
+            return Err(IommuError::HardwareInitFailed);
+        }
+        let root_virt = phys_to_virt(PhysAddr::new(root_phys));
+        let root_table = unsafe { &mut *root_virt.as_mut_ptr::<RootTable>() };
+        let root_entry = &root_table.entries[device.bus as usize];
+        if root_entry.is_present() {
+            let ctx_phys = root_entry.context_table_addr();
+            if !valid_context_table_phys(ctx_phys) {
+                return Err(IommuError::HardwareInitFailed);
+            }
+            let ctx_virt = phys_to_virt(PhysAddr::new(ctx_phys));
+            let context_table = unsafe { &mut *ctx_virt.as_mut_ptr::<ContextTable>() };
+            let ctx_index = ((device.device as usize) << 3) | (device.function as usize);
+            let entry = &mut context_table.entries[ctx_index];
+            if entry.is_present() {
+                if entry.domain_id() != domain_id {
+                    return Err(IommuError::HardwareInitFailed);
+                }
+                unsafe {
+                    write_volatile(&mut entry.lo, ContextEntry::empty().lo);
+                    core::sync::atomic::fence(Ordering::Release);
+                    write_volatile(&mut entry.hi, 0);
+                }
+                self.flush_cache_if_needed(
+                    entry as *const ContextEntry as *const u8,
+                    size_of::<ContextEntry>(),
+                );
+            }
+        }
+
+        let mut devices = self.attached_devices.lock();
+        match devices.records.get(&source_id) {
+            Some(record) if record.domain_id == domain_id => {
+                let _ = devices.records.remove(&source_id);
+                Ok(())
+            }
+            _ => Err(IommuError::DeviceNotAttached),
+        }
     }
 
     /// Detach a device from a domain.
@@ -3789,6 +3980,12 @@ impl VtdUnit {
             }
         }
 
+        // VT-d major >= 6 hardware drops register-based invalidation; Queued
+        // Invalidation must be active before DMA translation is enabled.
+        if self.requires_queued_invalidation() {
+            self.setup_queued_invalidation()?;
+        }
+
         // Flush write buffer if required
         if self.cap & CAP_RWBF != 0 {
             if let Err(error) =
@@ -3797,6 +3994,21 @@ impl VtdUnit {
                 self.cache_poisoned.store(true, Ordering::Release);
                 return Err(error);
             }
+        }
+
+        // Intel VT-d Architecture Spec §6.6: after updating the root-table
+        // pointer (SRTP) and before enabling translation (GCMD.TE), globally
+        // invalidate the context cache and then the IOTLB so stale cached
+        // translations cannot survive the root-table switch.
+        if self
+            .invalidate_cache_raw_inner(CacheInvalidation::ContextGlobal, false)
+            .is_err()
+            || self
+                .invalidate_cache_raw_inner(CacheInvalidation::IotlbGlobal, false)
+                .is_err()
+        {
+            self.cache_poisoned.store(true, Ordering::Release);
+            return Err(VtdError::HardwareInitFailed);
         }
 
         // Enable translation while preserving IRE, serialized through TES.
