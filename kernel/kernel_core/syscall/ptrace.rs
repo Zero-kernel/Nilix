@@ -498,6 +498,9 @@ pub(crate) fn write_tracee_regs(
         f.r11 = new_r11;
         proc.ptrace_irq_rip_rflags
             .set_syscall(new_rip, safe_rflags, frame_ptr as u64);
+        if current_pid() == Some(proc.pid) {
+            cpu_local::current_cpu().set_syscall_iretq_pending(true);
+        }
     } else {
         f.rcx = new_rip;
         f.r11 = safe_rflags;
@@ -648,6 +651,9 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
                 if (rflags & RFLAGS_TF) != 0 {
                     proc.ptrace_irq_rip_rflags
                         .set_syscall(rip, rflags, frame_ptr as u64);
+                    if current_pid() == Some(proc.pid) {
+                        cpu_local::current_cpu().set_syscall_iretq_pending(true);
+                    }
                 }
             }
         }
@@ -675,6 +681,9 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
         // instruction first. Promote every `TF=1` syscall exit to `IRETQ`.
         proc.ptrace_irq_rip_rflags
             .set_syscall(f.rcx, new_rflags, frame_ptr as u64);
+        if current_pid() == Some(proc.pid) {
+            cpu_local::current_cpu().set_syscall_iretq_pending(true);
+        }
         proc.ptrace_single_step = true;
         Ok(())
     } else {
@@ -687,6 +696,7 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
 /// `IRETQ` instead of `SYSRETQ` whenever `RCX`/`R11` diverged from `RIP`/`RFLAGS`,
 /// even if a reschedule (`sched_yield`/preemption) cleared the per-CPU frame slot.
 pub fn take_current_syscall_iretq() -> Option<(u64, u64, u64)> {
+    cpu_local::current_cpu().set_syscall_iretq_pending(false);
     let pid = current_pid()?;
     let proc_arc = get_process(pid)?;
     let mut proc = proc_arc.lock();
@@ -8152,6 +8162,7 @@ mod ptrace_tests {
         frame.rcx = 0x40_1000;
         frame.r11 = RFLAGS_BASE;
         proc.ptrace_irq_rip_rflags.clear();
+        let blockers_before = cpu_local::syscall_fast_blockers();
         let mut poke_rcx = read_tracee_regs(&proc).expect("read syscall regs");
         poke_rcx.words[11] = 0x1111_2222_3333_4444; // POKEUSER(RCX, ...)
         write_tracee_regs(&mut proc, &poke_rcx).expect("POKEUSER RCX at syscall stop");
@@ -8159,7 +8170,15 @@ mod ptrace_tests {
         assert_eq!(after_rcx.words[11], 0x1111_2222_3333_4444, "RCX preserved");
         assert_eq!(after_rcx.words[16], 0x40_1000, "RIP unchanged");
         assert!(proc.ptrace_irq_rip_rflags.is_syscall());
-        assert!(crate::process::has_pending_syscall_iretq());
+        assert_eq!(
+            cpu_local::syscall_fast_blockers(),
+            blockers_before,
+            "off-CPU tracee IRETQ overlay must not dirty GLOBAL_SYSCALL_BLOCKERS"
+        );
+        assert!(
+            !crate::process::has_pending_syscall_iretq(),
+            "off-CPU tracee IRETQ overlay must not set current CPU's syscall_iretq_pending"
+        );
         let mut poke_r11 = after_rcx;
         poke_r11.words[6] = 0x5555_6666_7777_8888; // POKEUSER(R11, ...)
         write_tracee_regs(&mut proc, &poke_r11).expect("POKEUSER R11 at syscall stop");

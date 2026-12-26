@@ -366,7 +366,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
             unused_frame_state = proc.signal_frames.install_heap_state(boxed);
         }
         proc.signal_frames.push(ctx.rsp, frame_rec);
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
         true
     })?;
     drop(unused_frame_state);
@@ -562,10 +562,11 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
         } else {
             proc.ptrace_irq_rip_rflags.clear();
         }
+        cpu_local::current_cpu().set_syscall_iretq_pending(divergent_rcx_r11);
         proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
         restore_uc_stack_locked(&mut proc.sigaltstack, restored.rsp, restored_uc_stack);
         let _ = proc.signal_frames.pop_on_sigreturn();
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
         let is_clean = !divergent_rcx_r11
             && proc.pending_bits() == 0
             && proc.ptrace_pending_bits() == 0
@@ -1254,7 +1255,7 @@ pub(super) fn sys_rt_sigprocmask(
             // mutating `signal_handler_depth` (preserving normal `rt_sigreturn`
             // for handlers that adjust their mask before returning).
             if next != old {
-                crate::process::bump_syscall_slow_event_seq();
+                proc.bump_task_slow_event_seq();
             }
             // G7 (review D3): group signals this task now blocks are left
             // to another member, which is woken if it waits. Always invoke
@@ -1770,7 +1771,7 @@ pub(super) fn sys_rt_sigsuspend(
         let mut p = proc_arc.lock();
         let old = p.blocked;
         p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, temp_mask);
-        crate::process::bump_syscall_slow_event_seq();
+        p.bump_task_slow_event_seq();
         let released = p.recalc_shared_signals_mask(true);
         let retarget = (released != 0).then(|| (Arc::clone(&p.thread_group), released));
         // Fast path: when a deliverable signal is already pending (and no
@@ -1797,11 +1798,11 @@ pub(super) fn sys_rt_sigsuspend(
         let mut p = proc_arc.lock();
         if crate::signal::has_deliverable_signal_locked(&p) {
             p.poll_restore_blocked = Some(old_mask);
-            crate::process::bump_syscall_slow_event_seq();
+            p.bump_task_slow_event_seq();
             None
         } else {
             p.blocked = old_mask & !crate::signal::uncatchable_mask();
-            crate::process::bump_syscall_slow_event_seq();
+            p.bump_task_slow_event_seq();
             let released = p.recalc_shared_signals_mask(false);
             (released != 0).then(|| (Arc::clone(&p.thread_group), released))
         }
@@ -2301,7 +2302,7 @@ pub(super) fn sys_sigaltstack(
         let (next, old_stack) = apply_sigaltstack_update(proc.sigaltstack, user_rsp, new_req)?;
         if new_req.is_some() && next != proc.sigaltstack {
             proc.sigaltstack = next;
-            crate::process::bump_syscall_slow_event_seq();
+            proc.bump_task_slow_event_seq();
         }
         old_stack
     };
@@ -2737,10 +2738,11 @@ pub(super) fn sys_rt_sigreturn(
         } else {
             proc.ptrace_irq_rip_rflags.clear();
         }
+        cpu_local::current_cpu().set_syscall_iretq_pending(divergent_rcx_r11);
         proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
         restore_uc_stack_locked(&mut proc.sigaltstack, restored.rsp, restored_uc_stack);
         let _ = proc.signal_frames.pop_on_sigreturn();
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
         let is_clean = !divergent_rcx_r11
             && proc.pending_bits() == 0
             && proc.ptrace_pending_bits() == 0
@@ -3088,7 +3090,7 @@ pub fn run_sigframe_stack_locator_self_test() {
 pub(super) fn restore_poll_blocked_locked(proc: &mut crate::process::Process) {
     if let Some(old) = proc.poll_restore_blocked.take() {
         proc.blocked = old & !crate::signal::uncatchable_mask();
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
     }
 }
 
@@ -3722,7 +3724,7 @@ fn finish_signal_handler(
             if proc.sigaltstack.is_autodisarm() {
                 proc.sigaltstack = crate::signal::SigAltStack::disabled();
             }
-            crate::process::bump_syscall_slow_event_seq();
+            proc.bump_task_slow_event_seq();
             let frame_rec = build_signal_frame_record_locked(
                 ctx.rsp,
                 layout.frame_base,
@@ -4420,7 +4422,7 @@ fn try_deliver_signal_on_irq_return_inner(
     if proc.sigaltstack.is_autodisarm() {
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
     }
-    crate::process::bump_syscall_slow_event_seq();
+    proc.bump_task_slow_event_seq();
     if sa_flags & crate::signal::SA_RESETHAND != 0 {
         sigactions.clear_action_locked(&mut actions, index);
     }
@@ -4930,7 +4932,7 @@ fn deliver_exception_signal_on_return_inner(
                 if proc.sigaltstack.is_autodisarm() {
                     proc.sigaltstack = crate::signal::SigAltStack::disabled();
                 }
-                crate::process::bump_syscall_slow_event_seq();
+                proc.bump_task_slow_event_seq();
                 if sa.flags & crate::signal::SA_RESETHAND != 0 {
                     sigactions.clear_action_locked(&mut actions, index);
                 }

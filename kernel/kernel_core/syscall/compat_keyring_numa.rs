@@ -211,7 +211,7 @@ pub(super) fn sys_personality_fast_on_cpu(
         (old, mutated)
     })?;
     if changed {
-        crate::process::bump_syscall_slow_event_seq();
+        crate::process::bump_current_task_slow_event_seq();
     }
     Some(Ok(prev as usize))
 }
@@ -231,7 +231,7 @@ pub(super) fn sys_personality(persona: u64) -> SyscallResult {
     })
     .ok_or(SyscallError::ESRCH)?;
     if changed {
-        crate::process::bump_syscall_slow_event_seq();
+        crate::process::bump_current_task_slow_event_seq();
     }
     Ok(prev as usize)
 }
@@ -1223,7 +1223,7 @@ pub(super) fn sys_set_mempolicy_fast_on_cpu(
         prev_mode != pure || prev_mask != eff_mask || prev_home != mm::numa::MPOL_HOME_NODE_UNSET
     })?;
     if changed {
-        crate::process::bump_syscall_slow_event_seq();
+        crate::process::bump_current_task_slow_event_seq();
     }
     Some(Ok(0))
 }
@@ -1240,9 +1240,9 @@ pub(super) fn sys_set_mempolicy(mode: i32, nodemask: *const u64, maxnode: usize)
         proc.numa_mempolicy = pure;
         proc.numa_nodemask = eff_mask;
         proc.numa_home_node = mm::numa::MPOL_HOME_NODE_UNSET;
+        proc.bump_task_slow_event_seq();
     })
     .ok_or(SyscallError::ESRCH)?;
-    crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }
 

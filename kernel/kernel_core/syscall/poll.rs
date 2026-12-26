@@ -1025,7 +1025,7 @@ pub(super) fn poll_restore_sigmask_tail(pid: ProcessId) {
         let mut p = proc_arc.lock();
         if let Some(old) = p.poll_restore_blocked.take() {
             p.blocked = old & !crate::signal::uncatchable_mask();
-            crate::process::bump_syscall_slow_event_seq();
+            p.bump_task_slow_event_seq();
         }
     }
 }
@@ -1343,7 +1343,7 @@ pub(super) fn sys_ppoll(
             let mut p = proc_arc.lock();
             let old = p.blocked;
             p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, m);
-            crate::process::bump_syscall_slow_event_seq();
+            p.bump_task_slow_event_seq();
             let released = p.recalc_shared_signals_mask(true);
             let retarget = (released != 0).then(|| (Arc::clone(&p.thread_group), released));
             (old, retarget)
@@ -1373,11 +1373,11 @@ pub(super) fn sys_ppoll(
                 && crate::signal::has_deliverable_signal_locked(&p)
             {
                 p.poll_restore_blocked = Some(old);
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 None
             } else {
                 p.blocked = old;
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 let released = p.recalc_shared_signals_mask(false);
                 (released != 0).then(|| (Arc::clone(&p.thread_group), released))
             }
@@ -1970,7 +1970,7 @@ pub(super) fn sys_pselect6(
             let mut p = proc_arc.lock();
             let old = p.blocked;
             p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, m);
-            crate::process::bump_syscall_slow_event_seq();
+            p.bump_task_slow_event_seq();
             let released = p.recalc_shared_signals_mask(true);
             let retarget = (released != 0).then(|| (Arc::clone(&p.thread_group), released));
             (old, retarget)
@@ -2004,11 +2004,11 @@ pub(super) fn sys_pselect6(
                 && crate::signal::has_deliverable_signal_locked(&p)
             {
                 p.poll_restore_blocked = Some(old);
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 None
             } else {
                 p.blocked = old;
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 let released = p.recalc_shared_signals_mask(false);
                 (released != 0).then(|| (Arc::clone(&p.thread_group), released))
             }
