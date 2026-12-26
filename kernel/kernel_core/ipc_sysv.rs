@@ -87,6 +87,9 @@ pub const MSG_MAX_SIZE: usize = 8192;
 pub const MSG_DEFAULT_QBYTES: usize = 16384;
 pub const MSG_HARD_QBYTES: usize = 16 * 1024 * 1024;
 pub const MQ_MAX_QUEUES: usize = 256;
+/// Hard ceiling for POSIX message queues per IPC namespace when the caller holds
+/// `CAP_SYS_RESOURCE` (matches Linux `HARD_QUEUESMAX = 1024`).
+pub const MQ_HARD_MAX_QUEUES: usize = 1024;
 pub const MQ_DEFAULT_MAXMSG: usize = 10;
 pub const MQ_DEFAULT_MSGSIZE: usize = 8192;
 pub const MQ_HARD_MAXMSG: usize = 65_536;
@@ -267,19 +270,26 @@ fn now_unix_sec() -> i64 {
     (crate::time::realtime_ns() / 1_000_000_000) as i64
 }
 
-#[inline]
-fn next_i32_id(counter: &AtomicU64) -> Result<i32, SyscallError> {
-    let raw = counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            let next = v.checked_add(1)?;
-            if next > i32::MAX as u64 {
-                None
-            } else {
-                Some(next)
-            }
-        })
-        .map_err(|_| SyscallError::ENOSPC)?;
-    Ok(raw as i32)
+/// Allocate the lowest unused positive SysV IPC identifier (`1..=i32::MAX`)
+/// starting at `hint`, wrapping around cleanly under `table`'s write lock so
+/// create/remove loops recycle deleted IDs and failed cap/existence checks
+/// never consume an ID.
+fn alloc_sysv_id<V>(hint: &AtomicU64, table: &AdmittedMap<i32, V>) -> Result<i32, SyscallError> {
+    const MAX_ID: u64 = i32::MAX as u64;
+    let start = hint.load(Ordering::Relaxed).clamp(1, MAX_ID);
+    let mut cand = start;
+    // Live table size is bounded (`<= 32_000 << i32::MAX`), so at most
+    // `table.len() + 1` probes always find an unused ID.
+    for _ in 0..=table.len() {
+        let id = cand as i32;
+        if !table.contains_key(&id) {
+            let next = if cand < MAX_ID { cand + 1 } else { 1 };
+            hint.store(next, Ordering::Relaxed);
+            return Ok(id);
+        }
+        cand = if cand < MAX_ID { cand + 1 } else { 1 };
+    }
+    Err(SyscallError::ENOSPC)
 }
 
 #[inline]
@@ -376,15 +386,154 @@ struct ShmInner {
     backing: Arc<SharedAnonPages>,
 }
 
+#[cfg(test)]
+static SHM_SEGMENT_DROP_HOOK: Mutex<Option<(i32, fn())>> = Mutex::new(None);
+
 pub struct ShmSegment {
     pub id: i32,
+    ipc_ns_id: u64,
     inner: Mutex<ShmInner>,
     _arc_charge: HeapCharge,
+}
+
+#[cfg(test)]
+impl Drop for ShmSegment {
+    fn drop(&mut self) {
+        let hook = {
+            let guard = SHM_SEGMENT_DROP_HOOK.lock();
+            guard.and_then(|(target_id, f)| (target_id == self.id).then_some(f))
+        };
+        if let Some(f) = hook {
+            f();
+        }
+    }
+}
+
+/// Leaf-lock per-IPC-namespace object counter enforcing Linux per-namespace
+/// `shmmni` / `semmni` / `msgmni` / `queues_max` limits so one container cannot
+/// exhaust another namespace's IPC slots (#439 `ipc-7`).
+///
+/// Always acquired strictly while holding the corresponding registry `*_TABLE.write()`.
+struct NsCountMap {
+    counts: AdmittedMap<u64, usize>,
+}
+
+impl NsCountMap {
+    const fn new() -> Self {
+        Self {
+            counts: AdmittedMap::new(HeapClass::CoreProcess),
+        }
+    }
+
+    #[inline]
+    fn count(&self, ipc_ns_id: u64) -> usize {
+        self.counts.get(&ipc_ns_id).copied().unwrap_or(0)
+    }
+
+    fn try_charge(&mut self, ipc_ns_id: u64, limit: usize) -> Result<(), SyscallError> {
+        let cur = self.count(ipc_ns_id);
+        if cur >= limit {
+            return Err(SyscallError::ENOSPC);
+        }
+        if let Some(slot) = self.counts.get_mut(&ipc_ns_id) {
+            *slot = slot.checked_add(1).ok_or(SyscallError::ENOSPC)?;
+        } else {
+            self.counts
+                .try_insert(ipc_ns_id, 1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        Ok(())
+    }
+
+    fn uncharge(&mut self, ipc_ns_id: u64) {
+        if let Some(slot) = self.counts.get_mut(&ipc_ns_id) {
+            if *slot <= 1 {
+                self.counts.remove(&ipc_ns_id);
+            } else {
+                *slot -= 1;
+            }
+        }
+    }
+}
+
+/// Leaf-lock per-host-UID POSIX message queue byte ledger enforcing
+/// `RLIMIT_MSGQUEUE` across all live queues owned by a user (#439 `ipc-7`).
+///
+/// Always acquired strictly while holding `MQ_TABLE.write()`.
+struct MqUserBytesTable {
+    bytes: AdmittedMap<u32, u64>,
+}
+
+impl MqUserBytesTable {
+    const fn new() -> Self {
+        Self {
+            bytes: AdmittedMap::new(HeapClass::CoreProcess),
+        }
+    }
+
+    #[cfg(test)]
+    fn used_bytes(&self, host_uid: u32) -> u64 {
+        self.bytes.get(&host_uid).copied().unwrap_or(0)
+    }
+
+    fn try_charge(
+        &mut self,
+        host_uid: u32,
+        add_bytes: u64,
+        rlimit: u64,
+    ) -> Result<(), SyscallError> {
+        let cur = self.bytes.get(&host_uid).copied().unwrap_or(0);
+        let next = cur.checked_add(add_bytes).ok_or(SyscallError::EMFILE)?;
+        if next > rlimit {
+            return Err(SyscallError::EMFILE);
+        }
+        if let Some(slot) = self.bytes.get_mut(&host_uid) {
+            *slot = next;
+        } else {
+            self.bytes
+                .try_insert(host_uid, next)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        Ok(())
+    }
+
+    fn uncharge(&mut self, host_uid: u32, sub_bytes: u64) {
+        if sub_bytes == 0 {
+            return;
+        }
+        if let Some(slot) = self.bytes.get_mut(&host_uid) {
+            if *slot <= sub_bytes {
+                self.bytes.remove(&host_uid);
+            } else {
+                *slot -= sub_bytes;
+            }
+        }
+    }
+}
+
+/// Compute the Linux-aligned `RLIMIT_MSGQUEUE` byte charge for one POSIX MQ,
+/// including per-message payload overhead and per-priority bucket/node overhead
+/// (`min(maxmsg, MQ_PRIO_MAX) * sizeof(AdmittedDeque<SmallIpcPayload>)`).
+#[inline]
+fn mq_queue_charge_bytes(maxmsg: usize, msgsize: usize) -> Result<u64, SyscallError> {
+    let per_msg = (msgsize as u64)
+        .checked_add(core::mem::size_of::<SmallIpcPayload>() as u64)
+        .ok_or(SyscallError::ENOMEM)?;
+    let msg_bytes = (maxmsg as u64)
+        .checked_mul(per_msg)
+        .ok_or(SyscallError::ENOMEM)?;
+    let prio_nodes = (maxmsg.min(MQ_PRIO_MAX as usize) as u64)
+        .checked_mul(core::mem::size_of::<AdmittedDeque<SmallIpcPayload>>() as u64)
+        .ok_or(SyscallError::ENOMEM)?;
+    msg_bytes
+        .checked_add(prio_nodes)
+        .ok_or(SyscallError::ENOMEM)
 }
 
 static NEXT_SHM_ID: AtomicU64 = AtomicU64::new(1);
 static SHM_TABLE: RwLock<AdmittedMap<i32, Arc<ShmSegment>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static SHM_NS_COUNTS: Mutex<NsCountMap> = Mutex::new(NsCountMap::new());
 static SHM_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
@@ -440,7 +589,6 @@ pub fn shm_get(
         .map(|v| v & !0xfff)
         .ok_or(SyscallError::EINVAL)?;
     let backing = SharedAnonPages::try_new(aligned_len).map_err(|_| SyscallError::ENOMEM)?;
-    let id = next_i32_id(&NEXT_SHM_ID)?;
     let bytes = arc_charge_bytes::<ShmSegment>().map_err(|_| SyscallError::ENOMEM)?;
     let charge = try_reserve_heap(HeapClass::CoreProcess, bytes)
         .map_err(|_| SyscallError::ENOMEM)?
@@ -455,11 +603,12 @@ pub fn shm_get(
         cuid: euid,
         cgid: egid,
         mode: mode_bits,
-        seq: (id as u16),
+        seq: 0,
         ..Default::default()
     };
-    let seg = Arc::try_new(ShmSegment {
-        id,
+    let mut seg = Arc::try_new(ShmSegment {
+        id: 0,
+        ipc_ns_id,
         inner: Mutex::new(ShmInner {
             ipc_ns_id,
             perm,
@@ -504,19 +653,35 @@ pub fn shm_get(
             }
         }
     }
-    if table.len() >= SHM_MAX_SEGMENTS {
-        return Err(SyscallError::ENOSPC);
-    }
-    if key != IPC_PRIVATE {
-        keys.try_insert((ipc_ns_id, key), id)
-            .map_err(|_| SyscallError::ENOMEM)?;
-    }
-    if table.try_insert(id, seg).is_err() {
-        if key != IPC_PRIVATE {
-            keys.remove(&(ipc_ns_id, key));
+    SHM_NS_COUNTS
+        .lock()
+        .try_charge(ipc_ns_id, SHM_MAX_SEGMENTS)?;
+    let id = match alloc_sysv_id(&NEXT_SHM_ID, &table) {
+        Ok(id) => id,
+        Err(err) => {
+            SHM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+            return Err(err);
         }
+    };
+    if let Some(inst) = Arc::get_mut(&mut seg) {
+        inst.id = id;
+        inst.inner.get_mut().perm.seq = id as u16;
+    }
+    if table.ensure_capacity_for(1).is_err() {
+        SHM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+        drop(keys);
+        drop(table);
+        drop(seg);
         return Err(SyscallError::ENOMEM);
     }
+    if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
+        SHM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+        drop(keys);
+        drop(table);
+        drop(seg);
+        return Err(SyscallError::ENOMEM);
+    }
+    let _ = table.insert_unique_reserved(id, seg);
     Ok(id)
 }
 
@@ -538,11 +703,11 @@ pub fn shm_prepare_attach(
     if want_exec && !rdonly {
         return Err(SyscallError::EACCES);
     }
-    let seg = SHM_TABLE
-        .read()
-        .get(&shmid)
-        .cloned()
-        .ok_or(SyscallError::EINVAL)?;
+    // Hold `SHM_TABLE.read()` across locking `seg.inner` and incrementing
+    // `nattch` so a concurrent `shm_rmid()` (`SHM_TABLE.write()`) cannot reap
+    // and recycle `shmid` while this attachment is being established.
+    let table = SHM_TABLE.read();
+    let seg = table.get(&shmid).cloned().ok_or(SyscallError::EINVAL)?;
     let mut inner = seg.inner.lock();
     if inner.ipc_ns_id != ipc_ns_id {
         return Err(SyscallError::EINVAL);
@@ -560,9 +725,12 @@ pub fn shm_prepare_attach(
     inner.nattch = inner.nattch.saturating_add(1);
     inner.atime = now_unix_sec();
     inner.lpid = pid;
+    let backing = Arc::clone(&inner.backing);
+    drop(inner);
+    drop(table);
     Ok((
         aligned_len,
-        Arc::clone(&inner.backing),
+        backing,
         ShmAttachToken {
             shm_id: Some(shmid),
         },
@@ -571,7 +739,8 @@ pub fn shm_prepare_attach(
 
 /// Called from `fork()` when a child inherits an attached SysV SHM mapping.
 pub fn shm_on_fork_attach(shmid: i32) {
-    if let Some(seg) = SHM_TABLE.read().get(&shmid).cloned() {
+    let table = SHM_TABLE.read();
+    if let Some(seg) = table.get(&shmid) {
         let mut inner = seg.inner.lock();
         inner.nattch = inner.nattch.saturating_add(1);
     }
@@ -593,14 +762,24 @@ pub fn shm_on_detach(shmid: i32) {
         inner.marked_rmid && inner.nattch == 0
     };
     if should_reap {
-        let mut table = SHM_TABLE.write();
-        if let Some(seg) = table.get(&shmid) {
-            let inner = seg.inner.lock();
-            if inner.marked_rmid && inner.nattch == 0 {
-                drop(inner);
-                table.remove(&shmid);
+        let removed = {
+            let mut table = SHM_TABLE.write();
+            let reap = table.get(&shmid).is_some_and(|seg| {
+                let inner = seg.inner.lock();
+                inner.marked_rmid && inner.nattch == 0
+            });
+            if reap {
+                let removed = table.remove(&shmid);
+                if let Some(ref seg) = removed {
+                    SHM_NS_COUNTS.lock().uncharge(seg.ipc_ns_id);
+                }
+                removed
+            } else {
+                None
             }
-        }
+        };
+        // Drop the segment (and release all backing pages) strictly OUTSIDE `SHM_TABLE.write()`.
+        drop(removed);
     }
 }
 
@@ -673,27 +852,40 @@ pub fn shm_rmid(
     euid: u32,
     has_cap_sys_admin: bool,
 ) -> Result<(), SyscallError> {
-    let mut table = SHM_TABLE.write();
-    let mut keys = SHM_KEYS.write();
-    let seg = table.get(&shmid).cloned().ok_or(SyscallError::EINVAL)?;
-    let mut inner = seg.inner.lock();
-    if inner.ipc_ns_id != ipc_ns_id {
-        return Err(SyscallError::EINVAL);
-    }
-    check_ipc_owner(&inner.perm, euid, has_cap_sys_admin)?;
-    if inner.perm.key != IPC_PRIVATE {
-        if keys.get(&(ipc_ns_id, inner.perm.key)) == Some(&shmid) {
-            keys.remove(&(ipc_ns_id, inner.perm.key));
+    let (seg, removed) = {
+        let mut table = SHM_TABLE.write();
+        let mut keys = SHM_KEYS.write();
+        let seg = table.get(&shmid).cloned().ok_or(SyscallError::EINVAL)?;
+        let mut inner = seg.inner.lock();
+        if inner.ipc_ns_id != ipc_ns_id {
+            return Err(SyscallError::EINVAL);
         }
-        inner.perm.key = IPC_PRIVATE;
-    }
-    inner.marked_rmid = true;
-    inner.perm.mode |= 0o1000; // SHM_DEST
-    let reap_now = inner.nattch == 0;
-    drop(inner);
-    if reap_now {
-        table.remove(&shmid);
-    }
+        check_ipc_owner(&inner.perm, euid, has_cap_sys_admin)?;
+        if inner.perm.key != IPC_PRIVATE {
+            if keys.get(&(ipc_ns_id, inner.perm.key)) == Some(&shmid) {
+                keys.remove(&(ipc_ns_id, inner.perm.key));
+            }
+            inner.perm.key = IPC_PRIVATE;
+        }
+        inner.marked_rmid = true;
+        inner.perm.mode |= 0o1000; // SHM_DEST
+        let reap_now = inner.nattch == 0;
+        drop(inner);
+        let removed = if reap_now {
+            let rem = table.remove(&shmid);
+            if let Some(ref s) = rem {
+                SHM_NS_COUNTS.lock().uncharge(s.ipc_ns_id);
+            }
+            rem
+        } else {
+            None
+        };
+        (seg, removed)
+    };
+    // Drop both Arc handles strictly AFTER releasing `SHM_KEYS.write()` and
+    // `SHM_TABLE.write()` so freeing backing pages never holds global SHM locks.
+    drop(seg);
+    drop(removed);
     Ok(())
 }
 
@@ -746,6 +938,7 @@ struct SemEntry {
 
 struct SemInner {
     ipc_ns_id: u64,
+    generation: u64,
     perm: IpcPerm,
     otime: i64,
     ctime: i64,
@@ -755,14 +948,17 @@ struct SemInner {
 
 pub struct SemArray {
     pub id: i32,
+    ipc_ns_id: u64,
     wait_q: net::WaitQueue,
     inner: Mutex<SemInner>,
     _arc_charge: HeapCharge,
 }
 
 static NEXT_SEM_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SEM_GEN: AtomicU64 = AtomicU64::new(1);
 static SEM_TABLE: RwLock<AdmittedMap<i32, Arc<SemArray>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static SEM_NS_COUNTS: Mutex<NsCountMap> = Mutex::new(NsCountMap::new());
 static SEM_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
@@ -925,9 +1121,11 @@ fn recycle_or_drop_sysv<T: SysvRecyclable>(
     drop(leftover);
 }
 
-/// One detachable ledger per thread group. Exit takes ownership without
-/// reserving memory or shifting the global sorted array once per adjustment.
-type SemUndoLedger = AdmittedMap<(i32, u16), i32>;
+/// One detachable ledger per thread group keyed by `(semid, generation, sem_num)`
+/// so recycled semaphore IDs never inherit stale `SEM_UNDO` adjustments across
+/// `IPC_RMID` or across IPC namespaces. Exit takes ownership without reserving
+/// memory or shifting the global sorted array once per adjustment.
+type SemUndoLedger = AdmittedMap<(i32, u64, u16), i32>;
 /// Only a fast-path hint. Writers publish it under the table lock.
 static SEM_UNDO_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SEM_UNDO_TABLE: Mutex<AdmittedMap<usize, SemUndoLedger>> =
@@ -982,7 +1180,6 @@ pub fn sem_get(
     if nsems <= 0 {
         return Err(SyscallError::EINVAL);
     }
-    let id = next_i32_id(&NEXT_SEM_ID)?;
     let now = now_unix_sec();
     let new_perm = IpcPerm {
         key,
@@ -991,14 +1188,16 @@ pub fn sem_get(
         cuid: euid,
         cgid: egid,
         mode: mode_bits,
-        seq: id as u16,
+        seq: 0,
         ..Default::default()
     };
-    let arr = if let Some(mut reused) = try_pop_recycled_sysv(&SEM_RECYCLE_POOL) {
+    let mut arr = if let Some(mut reused) = try_pop_recycled_sysv(&SEM_RECYCLE_POOL) {
         if let Some(inst) = Arc::get_mut(&mut reused) {
-            inst.id = id;
+            inst.id = 0;
+            inst.ipc_ns_id = ipc_ns_id;
             let inner = inst.inner.get_mut();
             inner.ipc_ns_id = ipc_ns_id;
+            inner.generation = 0;
             inner.perm = new_perm;
             inner.otime = 0;
             inner.ctime = now;
@@ -1037,10 +1236,12 @@ pub fn sem_get(
             .commit()
             .map_err(|_| SyscallError::ENOMEM)?;
         Arc::try_new(SemArray {
-            id,
+            id: 0,
+            ipc_ns_id,
             wait_q: net::WaitQueue::new(HeapClass::CoreProcess),
             inner: Mutex::new(SemInner {
                 ipc_ns_id,
+                generation: 0,
                 perm: new_perm,
                 otime: 0,
                 ctime: now,
@@ -1054,12 +1255,34 @@ pub fn sem_get(
 
     if key == IPC_PRIVATE {
         let mut table = SEM_TABLE.write();
-        if table.len() >= SEM_MAX_ARRAYS {
-            return Err(SyscallError::ENOSPC);
+        SEM_NS_COUNTS.lock().try_charge(ipc_ns_id, SEM_MAX_ARRAYS)?;
+        let id = match alloc_sysv_id(&NEXT_SEM_ID, &table) {
+            Ok(id) => id,
+            Err(err) => {
+                SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+                return Err(err);
+            }
+        };
+        let generation =
+            match NEXT_SEM_GEN
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            {
+                Ok(g) => g,
+                Err(_) => {
+                    SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+                    return Err(SyscallError::ENOSPC);
+                }
+            };
+        if let Some(inst) = Arc::get_mut(&mut arr) {
+            inst.id = id;
+            let inner = inst.inner.get_mut();
+            inner.generation = generation;
+            inner.perm.seq = id as u16;
         }
-        table
-            .try_insert(id, arr)
-            .map_err(|_| SyscallError::ENOMEM)?;
+        if table.try_insert(id, arr).is_err() {
+            SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+            return Err(SyscallError::ENOMEM);
+        }
         return Ok(id);
     }
 
@@ -1090,17 +1313,38 @@ pub fn sem_get(
             }
         }
     }
-    if table.len() >= SEM_MAX_ARRAYS {
-        return Err(SyscallError::ENOSPC);
+    SEM_NS_COUNTS.lock().try_charge(ipc_ns_id, SEM_MAX_ARRAYS)?;
+    let id = match alloc_sysv_id(&NEXT_SEM_ID, &table) {
+        Ok(id) => id,
+        Err(err) => {
+            SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+            return Err(err);
+        }
+    };
+    let generation = match NEXT_SEM_GEN
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+    {
+        Ok(g) => g,
+        Err(_) => {
+            SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+            return Err(SyscallError::ENOSPC);
+        }
+    };
+    if let Some(inst) = Arc::get_mut(&mut arr) {
+        inst.id = id;
+        let inner = inst.inner.get_mut();
+        inner.generation = generation;
+        inner.perm.seq = id as u16;
     }
-    if key != IPC_PRIVATE {
-        keys.try_insert((ipc_ns_id, key), id)
-            .map_err(|_| SyscallError::ENOMEM)?;
+    if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
+        SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+        return Err(SyscallError::ENOMEM);
     }
     if table.try_insert(id, arr).is_err() {
         if key != IPC_PRIVATE {
             keys.remove(&(ipc_ns_id, key));
         }
+        SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
         return Err(SyscallError::ENOMEM);
     }
     Ok(id)
@@ -1251,12 +1495,17 @@ pub fn try_sem_op_single_nonblock(
 
 /// Called under the array lock. `staged` contains one net delta per
 /// semaphore. Finish all fallible work before publishing any adjustment.
-fn commit_sem_undo(tgid: usize, semid: i32, staged: &mut [(u16, i32)]) -> Result<(), SyscallError> {
+fn commit_sem_undo(
+    tgid: usize,
+    semid: i32,
+    generation: u64,
+    staged: &mut [(u16, i32)],
+) -> Result<(), SyscallError> {
     let mut table = SEM_UNDO_TABLE.lock();
     let existing = table.get(&tgid);
     let mut new_keys = 0;
     for (num, delta) in staged.iter_mut() {
-        let old = existing.and_then(|ledger| ledger.get(&(semid, *num)));
+        let old = existing.and_then(|ledger| ledger.get(&(semid, generation, *num)));
         let next = old.copied().unwrap_or(0).saturating_add(*delta);
         if !(-SEM_VMX..=SEM_VMX).contains(&next) {
             return Err(SyscallError::ERANGE);
@@ -1287,7 +1536,7 @@ fn commit_sem_undo(tgid: usize, semid: i32, staged: &mut [(u16, i32)]) -> Result
 
     let ledger = table.get_mut(&tgid).expect("reserved ledger");
     for &(num, next) in staged.iter() {
-        let key = (semid, num);
+        let key = (semid, generation, num);
         if next == 0 {
             // A later addition in this batch still needs the reservation.
             ledger.remove_retaining_capacity(&key);
@@ -1482,7 +1731,7 @@ pub fn sem_timedop(
                     } else {
                         heap_staged_undo.as_mut_slice()
                     };
-                    commit_sem_undo(tgid, semid, staged)?;
+                    commit_sem_undo(tgid, semid, inner.generation, staged)?;
                 }
 
                 let touched_slice: &[(u16, i32)] = if ops.len() <= INLINE_OPS {
@@ -1594,12 +1843,15 @@ fn exit_sem_undo_slow(tgid: usize) {
         entries
     };
     // No ledger lock while acquiring array locks or waking waiters.
-    for (&(semid, sem_num), &adj) in entries.iter() {
+    for (&(semid, generation, sem_num), &adj) in entries.iter() {
         let array = SEM_TABLE.read().get(&semid).cloned();
         if let Some(arr) = array {
             let woke = {
                 let mut inner = arr.inner.lock();
-                if !inner.removed && (sem_num as usize) < inner.sems.len() {
+                if !inner.removed
+                    && inner.generation == generation
+                    && (sem_num as usize) < inner.sems.len()
+                {
                     let s = &mut inner.sems.as_mut_slice()[sem_num as usize];
                     s.val = s.val.saturating_add(adj).clamp(0, SEM_VMX);
                     true
@@ -1614,13 +1866,15 @@ fn exit_sem_undo_slow(tgid: usize) {
     }
 }
 
-fn clear_sem_undo_entries(semid: i32, sem_num_filter: Option<u16>) {
+fn clear_sem_undo_entries(semid: i32, generation: u64, sem_num_filter: Option<u16>) {
     if !SEM_UNDO_ACTIVE.load(Ordering::Acquire) {
         return;
     }
     let mut table = SEM_UNDO_TABLE.lock();
     for ledger in table.values_mut() {
-        ledger.retain(|&(sid, num), _| sid != semid || sem_num_filter.is_some_and(|f| f != num));
+        ledger.retain(|&(sid, gen, num), _| {
+            sid != semid || gen != generation || sem_num_filter.is_some_and(|f| f != num)
+        });
     }
     table.retain(|_, ledger| !ledger.is_empty());
     SEM_UNDO_ACTIVE.store(!table.is_empty(), Ordering::Release);
@@ -1693,9 +1947,9 @@ pub fn sem_ctl_rmid(
     euid: u32,
     has_cap_sys_admin: bool,
 ) -> Result<(), SyscallError> {
-    let (arr, recycle_ok) = {
+    let (arr, arr_gen, recycle_ok) = {
         let mut table = SEM_TABLE.write();
-        let (arr_key, cap_ok) = {
+        let (arr_key, arr_gen, cap_ok) = {
             let arr_ref = table.get(&semid).ok_or(SyscallError::EINVAL)?;
             let mut inner = arr_ref.inner.lock();
             if inner.ipc_ns_id != ipc_ns_id {
@@ -1703,9 +1957,10 @@ pub fn sem_ctl_rmid(
             }
             check_ipc_owner(&inner.perm, euid, has_cap_sys_admin)?;
             let k = inner.perm.key;
+            let gen = inner.generation;
             inner.removed = true;
             let small_cap = inner.sems.capacity() <= 8;
-            (k, small_cap)
+            (k, gen, small_cap)
         };
         if arr_key != IPC_PRIVATE {
             let mut keys = SEM_KEYS.write();
@@ -1716,7 +1971,8 @@ pub fn sem_ctl_rmid(
         let arr = table
             .remove_retaining_capacity(&semid)
             .ok_or(SyscallError::EINVAL)?;
-        (arr, cap_ok)
+        SEM_NS_COUNTS.lock().uncharge(ipc_ns_id);
+        (arr, arr_gen, cap_ok)
     };
     if Arc::strong_count(&arr) > 1 {
         arr.wait_q.wake_all();
@@ -1724,7 +1980,7 @@ pub fn sem_ctl_rmid(
         recycle_or_drop_sysv(&SEM_RECYCLE_POOL, arr);
         return Ok(());
     }
-    clear_sem_undo_entries(semid, None);
+    clear_sem_undo_entries(semid, arr_gen, None);
     Ok(())
 }
 
@@ -1818,7 +2074,7 @@ pub fn sem_ctl_single(
                 if !(0..=SEM_VMX).contains(&setval) {
                     return Err(SyscallError::ERANGE);
                 }
-                clear_sem_undo_entries(semid, Some(semnum as u16));
+                clear_sem_undo_entries(semid, inner.generation, Some(semnum as u16));
                 inner.sems.as_mut_slice()[idx].val = setval;
                 inner.sems.as_mut_slice()[idx].pid = pid;
                 inner.ctime = now_unix_sec();
@@ -1904,7 +2160,7 @@ pub fn sem_ctl_setall(
                 return Err(SyscallError::ERANGE);
             }
         }
-        clear_sem_undo_entries(semid, None);
+        clear_sem_undo_entries(semid, inner.generation, None);
         for (s, &v) in inner.sems.as_mut_slice().iter_mut().zip(vals.iter()) {
             s.val = v as i32;
             s.pid = pid;
@@ -2048,6 +2304,7 @@ struct MsgQueueInner {
 
 pub struct SysvMsgQueue {
     pub id: i32,
+    ipc_ns_id: u64,
     rx_wait: net::WaitQueue,
     tx_wait: net::WaitQueue,
     inner: Mutex<MsgQueueInner>,
@@ -2057,6 +2314,7 @@ pub struct SysvMsgQueue {
 static NEXT_MSG_ID: AtomicU64 = AtomicU64::new(1);
 static MSG_TABLE: RwLock<AdmittedMap<i32, Arc<SysvMsgQueue>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static MSG_NS_COUNTS: Mutex<NsCountMap> = Mutex::new(NsCountMap::new());
 static MSG_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
@@ -2099,7 +2357,6 @@ pub fn msg_get(
         }
     }
 
-    let id = next_i32_id(&NEXT_MSG_ID)?;
     let now = now_unix_sec();
     let new_perm = IpcPerm {
         key,
@@ -2108,12 +2365,13 @@ pub fn msg_get(
         cuid: euid,
         cgid: egid,
         mode: mode_bits,
-        seq: id as u16,
+        seq: 0,
         ..Default::default()
     };
-    let q = if let Some(mut reused) = try_pop_recycled_sysv(&MSG_RECYCLE_POOL) {
+    let mut q = if let Some(mut reused) = try_pop_recycled_sysv(&MSG_RECYCLE_POOL) {
         if let Some(inst) = Arc::get_mut(&mut reused) {
-            inst.id = id;
+            inst.id = 0;
+            inst.ipc_ns_id = ipc_ns_id;
             let inner = inst.inner.get_mut();
             inner.ipc_ns_id = ipc_ns_id;
             inner.perm = new_perm;
@@ -2137,7 +2395,8 @@ pub fn msg_get(
             .commit()
             .map_err(|_| SyscallError::ENOMEM)?;
         Arc::try_new(SysvMsgQueue {
-            id,
+            id: 0,
+            ipc_ns_id,
             rx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
             tx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
             inner: Mutex::new(MsgQueueInner {
@@ -2160,10 +2419,22 @@ pub fn msg_get(
 
     if key == IPC_PRIVATE {
         let mut table = MSG_TABLE.write();
-        if table.len() >= MSG_MAX_QUEUES {
-            return Err(SyscallError::ENOSPC);
+        MSG_NS_COUNTS.lock().try_charge(ipc_ns_id, MSG_MAX_QUEUES)?;
+        let id = match alloc_sysv_id(&NEXT_MSG_ID, &table) {
+            Ok(id) => id,
+            Err(err) => {
+                MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
+                return Err(err);
+            }
+        };
+        if let Some(inst) = Arc::get_mut(&mut q) {
+            inst.id = id;
+            inst.inner.get_mut().perm.seq = id as u16;
         }
-        table.try_insert(id, q).map_err(|_| SyscallError::ENOMEM)?;
+        if table.try_insert(id, q).is_err() {
+            MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
+            return Err(SyscallError::ENOMEM);
+        }
         return Ok(id);
     }
 
@@ -2191,17 +2462,27 @@ pub fn msg_get(
             }
         }
     }
-    if table.len() >= MSG_MAX_QUEUES {
-        return Err(SyscallError::ENOSPC);
+    MSG_NS_COUNTS.lock().try_charge(ipc_ns_id, MSG_MAX_QUEUES)?;
+    let id = match alloc_sysv_id(&NEXT_MSG_ID, &table) {
+        Ok(id) => id,
+        Err(err) => {
+            MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
+            return Err(err);
+        }
+    };
+    if let Some(inst) = Arc::get_mut(&mut q) {
+        inst.id = id;
+        inst.inner.get_mut().perm.seq = id as u16;
     }
-    if key != IPC_PRIVATE {
-        keys.try_insert((ipc_ns_id, key), id)
-            .map_err(|_| SyscallError::ENOMEM)?;
+    if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
+        MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
+        return Err(SyscallError::ENOMEM);
     }
     if table.try_insert(id, q).is_err() {
         if key != IPC_PRIVATE {
             keys.remove(&(ipc_ns_id, key));
         }
+        MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
         return Err(SyscallError::ENOMEM);
     }
     Ok(id)
@@ -2795,6 +3076,7 @@ pub fn msg_ctl_rmid(
         let q = table
             .remove_retaining_capacity(&msqid)
             .ok_or(SyscallError::EINVAL)?;
+        MSG_NS_COUNTS.lock().uncharge(ipc_ns_id);
         (q, empty_ok)
     };
     if Arc::strong_count(&q) > 1 {
@@ -2865,9 +3147,86 @@ impl Ord for MqNameKey {
     }
 }
 
-struct PosixMqMsg {
-    prio: u32,
-    data: SmallIpcPayload,
+/// Per-priority FIFO message storage for POSIX message queues (#439 `ipc-7`).
+///
+/// Maps each active priority `0..MQ_PRIO_MAX` to an `AdmittedDeque` FIFO list so
+/// sends and receives run in O(log P) where P is the number of distinct active
+/// priorities instead of O(N) `Vec` search + `rotate_right` / `remove(0)`.
+struct PosixMqQueue {
+    buckets: AdmittedMap<u32, AdmittedDeque<SmallIpcPayload>>,
+    len: usize,
+}
+
+impl PosixMqQueue {
+    fn new() -> Self {
+        Self {
+            buckets: AdmittedMap::new(HeapClass::CoreProcess),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.len = 0;
+    }
+
+    fn clear_retaining_capacity(&mut self) {
+        self.buckets.clear_retaining_capacity();
+        self.len = 0;
+    }
+
+    #[inline]
+    fn charge_owner_key(&self) -> usize {
+        self.buckets.charge_owner_key()
+    }
+
+    fn push(&mut self, prio: u32, data: SmallIpcPayload) -> Result<(), SyscallError> {
+        if let Some(deque) = self.buckets.get_mut(&prio) {
+            deque
+                .try_push_back(data)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        } else {
+            let mut deque = AdmittedDeque::new(HeapClass::CoreProcess);
+            deque
+                .try_push_back(data)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            self.buckets
+                .try_insert(prio, deque)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        self.len += 1;
+        Ok(())
+    }
+
+    fn peek_highest(&self) -> Option<(u32, &SmallIpcPayload)> {
+        let (&prio, deque) = self.buckets.iter().next_back()?;
+        let front = deque.front()?;
+        Some((prio, front))
+    }
+
+    fn pop_highest(&mut self) -> Option<(u32, SmallIpcPayload)> {
+        let prio = *self.buckets.keys().next_back()?;
+        let (payload, became_empty) = {
+            let deque = self.buckets.get_mut(&prio)?;
+            let payload = deque.pop_front_retaining_capacity()?;
+            (payload, deque.is_empty())
+        };
+        if became_empty {
+            self.buckets.remove(&prio);
+        }
+        self.len -= 1;
+        Some((prio, payload))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2937,7 +3296,9 @@ struct PosixMqInner {
     mode: u32,
     maxmsg: usize,
     msgsize: usize,
-    msgs: AdmittedVec<PosixMqMsg>,
+    charged_uid: u32,
+    charged_bytes: u64,
+    msgs: PosixMqQueue,
     notify: Option<MqNotifyReg>,
     waiting_receivers: usize,
     unlinked: bool,
@@ -2975,6 +3336,26 @@ static NEXT_MQ_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_MQ_NOTIFICATIONS: AtomicUsize = AtomicUsize::new(0);
 static MQ_TABLE: RwLock<AdmittedMap<u64, Arc<PosixMq>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static MQ_NS_COUNTS: Mutex<NsCountMap> = Mutex::new(NsCountMap::new());
+static MQ_USER_BYTES: Mutex<MqUserBytesTable> = Mutex::new(MqUserBytesTable::new());
+
+/// Remove an unlinked, handle-less `PosixMq` from `MQ_TABLE` and atomically
+/// uncharge its per-namespace queue slot and per-user `RLIMIT_MSGQUEUE` bytes.
+fn reap_mq_entry_locked(
+    table: &mut AdmittedMap<u64, Arc<PosixMq>>,
+    id: u64,
+) -> Option<Arc<PosixMq>> {
+    let mq = table.remove_retaining_capacity(&id)?;
+    let (ns_id, charged_uid, charged_bytes) = {
+        let mut inner = mq.inner.lock();
+        let bytes = inner.charged_bytes;
+        inner.charged_bytes = 0;
+        (inner.ipc_ns_id, inner.charged_uid, bytes)
+    };
+    MQ_NS_COUNTS.lock().uncharge(ns_id);
+    MQ_USER_BYTES.lock().uncharge(charged_uid, charged_bytes);
+    Some(mq)
+}
 
 /// Disarm any POSIX `mq_notify` registrations owned by `(tgid, group_id)`.
 ///
@@ -3123,6 +3504,37 @@ pub fn mq_open_arc(
     egid: u32,
     has_cap_dac_override: bool,
 ) -> Result<(u64, Arc<PosixMq>), SyscallError> {
+    mq_open_arc_with_limits(
+        ipc_ns_id,
+        name,
+        oflag,
+        mode,
+        umask,
+        attr,
+        euid,
+        euid,
+        egid,
+        has_cap_dac_override,
+        euid == 0,
+        crate::process::DEFAULT_RLIMIT_MSGQUEUE_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mq_open_arc_with_limits(
+    ipc_ns_id: u64,
+    name: &str,
+    oflag: u32,
+    mode: u32,
+    umask: u32,
+    attr: Option<MqAttr>,
+    ruid: u32,
+    euid: u32,
+    egid: u32,
+    has_cap_dac_override: bool,
+    has_cap_sys_resource: bool,
+    rlimit_msgqueue: u64,
+) -> Result<(u64, Arc<PosixMq>), SyscallError> {
     let clean = validate_mq_name(name)?;
     let accmode = oflag & O_ACCMODE_MQ;
     if accmode > O_RDWR_MQ {
@@ -3164,10 +3576,20 @@ pub fn mq_open_arc(
     }
 
     let (maxmsg, msgsize) = if let Some(a) = attr {
+        let max_allowed_msg = if has_cap_sys_resource {
+            MQ_HARD_MAXMSG
+        } else {
+            MQ_DEFAULT_MAXMSG
+        };
+        let max_allowed_size = if has_cap_sys_resource {
+            MQ_HARD_MSGSIZE
+        } else {
+            MQ_DEFAULT_MSGSIZE
+        };
         if a.mq_maxmsg <= 0
             || a.mq_msgsize <= 0
-            || (a.mq_maxmsg as usize) > MQ_HARD_MAXMSG
-            || (a.mq_msgsize as usize) > MQ_HARD_MSGSIZE
+            || (a.mq_maxmsg as usize) > max_allowed_msg
+            || (a.mq_msgsize as usize) > max_allowed_size
         {
             return Err(SyscallError::EINVAL);
         }
@@ -3175,6 +3597,7 @@ pub fn mq_open_arc(
     } else {
         (MQ_DEFAULT_MAXMSG, MQ_DEFAULT_MSGSIZE)
     };
+    let charge_bytes = mq_queue_charge_bytes(maxmsg, msgsize)?;
 
     let id = next_u64_id(&NEXT_MQ_ID)?;
     let effective_mode = (mode & !umask) & 0o777;
@@ -3190,7 +3613,9 @@ pub fn mq_open_arc(
             inner.mode = effective_mode;
             inner.maxmsg = maxmsg;
             inner.msgsize = msgsize;
-            inner.msgs.clear_retaining_capacity();
+            inner.charged_uid = ruid;
+            inner.charged_bytes = charge_bytes;
+            inner.msgs.clear();
             inner.notify = None;
             inner.waiting_receivers = 0;
             inner.unlinked = false;
@@ -3214,7 +3639,9 @@ pub fn mq_open_arc(
                     mode: effective_mode,
                     maxmsg,
                     msgsize,
-                    msgs: AdmittedVec::new(HeapClass::CoreProcess),
+                    charged_uid: ruid,
+                    charged_bytes: charge_bytes,
+                    msgs: PosixMqQueue::new(),
                     notify: None,
                     waiting_receivers: 0,
                     unlinked: false,
@@ -3242,7 +3669,9 @@ pub fn mq_open_arc(
                 mode: effective_mode,
                 maxmsg,
                 msgsize,
-                msgs: AdmittedVec::new(HeapClass::CoreProcess),
+                charged_uid: ruid,
+                charged_bytes: charge_bytes,
+                msgs: PosixMqQueue::new(),
                 notify: None,
                 waiting_receivers: 0,
                 unlinked: false,
@@ -3271,20 +3700,37 @@ pub fn mq_open_arc(
         recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
         return res;
     }
-    if table.len() >= MQ_MAX_QUEUES {
+    let queue_cap = if has_cap_sys_resource {
+        MQ_HARD_MAX_QUEUES
+    } else {
+        MQ_MAX_QUEUES
+    };
+    if let Err(err) = MQ_NS_COUNTS.lock().try_charge(ipc_ns_id, queue_cap) {
         drop(names);
         drop(table);
         recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
-        return Err(SyscallError::ENOSPC);
+        return Err(err);
+    }
+    if let Err(err) = MQ_USER_BYTES
+        .lock()
+        .try_charge(ruid, charge_bytes, rlimit_msgqueue)
+    {
+        MQ_NS_COUNTS.lock().uncharge(ipc_ns_id);
+        drop(names);
+        drop(table);
+        recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
+        return Err(err);
     }
     let ret_mq = Arc::clone(&mq);
     if table.try_insert(id, mq).is_err() {
+        MQ_USER_BYTES.lock().uncharge(ruid, charge_bytes);
+        MQ_NS_COUNTS.lock().uncharge(ipc_ns_id);
         drop(names);
         drop(table);
         return Err(SyscallError::ENOMEM);
     }
     if names.try_insert(lookup_key, id).is_err() {
-        let removed = table.remove_retaining_capacity(&id);
+        let removed = reap_mq_entry_locked(&mut table, id);
         drop(names);
         drop(table);
         drop(ret_mq);
@@ -3333,7 +3779,7 @@ pub fn mq_unlink(
             let reap_now = mq.open_handles.load(Ordering::Acquire) == 0;
             drop(inner);
             if reap_now {
-                reaped_mq = table.remove_retaining_capacity(&id);
+                reaped_mq = reap_mq_entry_locked(&mut table, id);
                 if crate::epoll::has_active_watches() {
                     detach_id = Some(id);
                 }
@@ -3386,7 +3832,7 @@ pub fn mq_release_handle_arc(id: u64, mq_opt: Option<Arc<PosixMq>>) {
                 mq.open_handles.load(Ordering::Acquire) == 0 && mq.inner.lock().unlinked
             });
             if can_reap {
-                reaped = table.remove_retaining_capacity(&id);
+                reaped = reap_mq_entry_locked(&mut table, id);
                 detach = crate::epoll::has_active_watches();
             }
         }
@@ -3465,21 +3911,8 @@ impl PosixMq {
             Ok(d) => d,
             Err(e) => return Some(Err(e)),
         };
-        let insert_pos = if inner.msgs.is_empty() {
-            0
-        } else {
-            inner
-                .msgs
-                .as_slice()
-                .iter()
-                .position(|m| m.prio < prio)
-                .unwrap_or(inner.msgs.len())
-        };
-        if inner.msgs.try_push(PosixMqMsg { prio, data }).is_err() {
-            return Some(Err(SyscallError::ENOMEM));
-        }
-        if insert_pos + 1 < inner.msgs.len() {
-            inner.msgs.as_mut_slice()[insert_pos..].rotate_right(1);
+        if let Err(err) = inner.msgs.push(prio, data) {
+            return Some(Err(err));
         }
         drop(inner);
         // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
@@ -3499,31 +3932,25 @@ impl PosixMq {
         if buf_len < inner.msgsize {
             return Some(Err(SyscallError::EMSGSIZE));
         }
-        if inner.msgs.is_empty() {
+        let Some((prio, msg_data)) = inner.msgs.peek_highest() else {
             return if nonblock {
                 Some(Err(SyscallError::EAGAIN))
             } else {
                 None
             };
-        }
-        let msg_ref = &inner.msgs.as_slice()[0];
-        let n = msg_ref.data.len();
+        };
+        let n = msg_data.len();
         if n > dst.len() || !Self::can_commit_inline(&self.tx_wait) {
             return None;
         }
-        let prio = msg_ref.prio;
         if n > 0 {
-            let src = msg_ref.data.as_slice();
+            let src = msg_data.as_slice();
             // SAFETY: `n <= dst.len()` and `n <= src.len()`.
             unsafe {
                 core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), n);
             }
         }
-        if inner.msgs.len() == 1 {
-            inner.msgs.clear_retaining_capacity();
-        } else {
-            let _ = inner.msgs.remove_retaining_capacity(0);
-        }
+        let _ = inner.msgs.pop_highest();
         drop(inner);
         // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
         self.rx_seq.fetch_add(1, Ordering::Release);
@@ -3559,17 +3986,8 @@ impl PosixMq {
                 Err(e) => return Some(Err(e)),
             };
             let was_empty = inner.msgs.is_empty();
-            let insert_pos = inner
-                .msgs
-                .as_slice()
-                .iter()
-                .position(|m| m.prio < prio)
-                .unwrap_or(inner.msgs.len());
-            if inner.msgs.try_push(PosixMqMsg { prio, data }).is_err() {
-                return Some(Err(SyscallError::ENOMEM));
-            }
-            if insert_pos + 1 < inner.msgs.len() {
-                inner.msgs.as_mut_slice()[insert_pos..].rotate_right(1);
+            if let Err(err) = inner.msgs.push(prio, data) {
+                return Some(Err(err));
             }
             if was_empty && inner.waiting_receivers == 0 {
                 if let Some(reg) = inner.notify.take() {
@@ -3607,7 +4025,7 @@ impl PosixMq {
             return Err(SyscallError::EINVAL);
         }
         let data = SmallIpcPayload::try_from_slice(payload)?;
-        let mut pending = Some(PosixMqMsg { prio, data });
+        let mut pending = Some(data);
 
         loop {
             let wait_epoch = self.tx_wait.wake_epoch();
@@ -3619,18 +4037,8 @@ impl PosixMq {
                 }
                 if inner.msgs.len() < inner.maxmsg {
                     let was_empty = inner.msgs.is_empty();
-                    let msg = pending.take().ok_or(SyscallError::EINVAL)?;
-                    // Insert in descending priority order (FIFO within equal priority).
-                    let insert_pos = inner
-                        .msgs
-                        .as_slice()
-                        .iter()
-                        .position(|m| m.prio < msg.prio)
-                        .unwrap_or(inner.msgs.len());
-                    inner.msgs.try_push(msg).map_err(|_| SyscallError::ENOMEM)?;
-                    if insert_pos + 1 < inner.msgs.len() {
-                        inner.msgs.as_mut_slice()[insert_pos..].rotate_right(1);
-                    }
+                    let data = pending.take().ok_or(SyscallError::EINVAL)?;
+                    inner.msgs.push(prio, data)?;
                     if was_empty && inner.waiting_receivers == 0 {
                         if let Some(reg) = inner.notify.take() {
                             let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(
@@ -3690,7 +4098,7 @@ impl PosixMq {
         if buf_len < inner.msgsize {
             return Some(Err(SyscallError::EMSGSIZE));
         }
-        if let Some(msg) = inner.msgs.remove_retaining_capacity(0) {
+        if let Some((prio, data)) = inner.msgs.pop_highest() {
             drop(inner);
             // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
             self.rx_seq.fetch_add(1, Ordering::Release);
@@ -3698,7 +4106,7 @@ impl PosixMq {
             if wait_key::has_active_waiters() {
                 wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
             }
-            return Some(Ok((msg.prio, msg.data)));
+            return Some(Ok((prio, data)));
         }
         if nonblock {
             Some(Err(SyscallError::EAGAIN))
@@ -3720,7 +4128,7 @@ impl PosixMq {
                 if buf_len < inner.msgsize {
                     return Err(SyscallError::EMSGSIZE);
                 }
-                if let Some(msg) = inner.msgs.remove_retaining_capacity(0) {
+                if let Some((prio, data)) = inner.msgs.pop_highest() {
                     drop(inner);
                     // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
                     self.rx_seq.fetch_add(1, Ordering::Release);
@@ -3728,7 +4136,7 @@ impl PosixMq {
                     if wait_key::has_active_waiters() {
                         wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
                     }
-                    return Ok((msg.prio, msg.data));
+                    return Ok((prio, data));
                 }
                 if nonblock {
                     return Err(SyscallError::EAGAIN);
@@ -3821,13 +4229,15 @@ impl PosixMq {
 }
 
 /// Cleanup of one namespace after its last strong reference. Keep only
-/// numeric cursors across scheduler turns. SysV IDs are never reused.
-/// Capture an upper bound per table to exclude unrelated later inserts.
+/// numeric cursors across scheduler turns. Scanning in descending ID order
+/// opposes `alloc_sysv_id`'s ascending sweep (preventing post-wrap lower-ID
+/// churn from refilling the scan window) while bounding both visited entries
+/// (`VISIT_BUDGET`) and matched removals (`CLEANUP_BATCH`) per turn under the
+/// registry read lock.
 pub(crate) struct NamespaceCleanup {
     ns: u64,
     phase: CleanupPhase,
-    after: i32,
-    through: Option<i32>,
+    before: Option<i32>,
 }
 
 #[derive(Clone, Copy)]
@@ -3839,6 +4249,7 @@ enum CleanupPhase {
 }
 
 const CLEANUP_BATCH: usize = 16;
+const CLEANUP_VISIT_BUDGET: usize = 64;
 
 impl NamespaceCleanup {
     pub(crate) fn new(ns: u64) -> Self {
@@ -3846,8 +4257,7 @@ impl NamespaceCleanup {
         Self {
             ns,
             phase: CleanupPhase::Shm,
-            after: 0,
-            through: None,
+            before: None,
         }
     }
 
@@ -3857,26 +4267,32 @@ impl NamespaceCleanup {
         belongs: impl Fn(&T) -> bool,
         remove: impl Fn(i32),
     ) -> bool {
-        use core::ops::Bound::{Excluded, Included};
+        use core::ops::Bound::{Excluded, Unbounded};
         let mut batch = [const { None }; CLEANUP_BATCH];
+        let mut matched = 0;
         let mut visited = 0;
+        let mut more = false;
         let table = registry.read();
-        let end = *self
-            .through
-            .get_or_insert_with(|| table.keys().next_back().copied().unwrap_or(0));
-        if self.after >= end {
-            return true;
-        }
-        for (&id, entry) in table
-            .range((Excluded(self.after), Included(end)))
-            .take(CLEANUP_BATCH)
-        {
+        let upper = match self.before {
+            Some(b) => Excluded(b),
+            None => Unbounded,
+        };
+        for (&id, entry) in table.range((Unbounded, upper)).rev() {
+            if visited >= CLEANUP_VISIT_BUDGET {
+                more = true;
+                break;
+            }
             if belongs(entry) {
+                if matched == CLEANUP_BATCH {
+                    more = true;
+                    break;
+                }
                 // Keep the object alive until after RMID has released the
                 // registry and key locks. Existing waiters see removal.
-                batch[visited] = Some((id, Arc::clone(entry)));
+                batch[matched] = Some((id, Arc::clone(entry)));
+                matched += 1;
             }
-            self.after = id;
+            self.before = Some(id);
             visited += 1;
         }
         drop(table);
@@ -3884,7 +4300,7 @@ impl NamespaceCleanup {
             remove(id);
             drop(pin);
         }
-        visited < CLEANUP_BATCH || self.after == end
+        !more
     }
 
     /// Return true only when every table has completed. RMID revalidates
@@ -3895,7 +4311,7 @@ impl NamespaceCleanup {
             CleanupPhase::Shm => (
                 self.sysv_batch(
                     &SHM_TABLE,
-                    |seg| seg.inner.lock().ipc_ns_id == ns,
+                    |seg| seg.ipc_ns_id == ns,
                     |id| {
                         let _ = shm_rmid(ns, id, 0, true);
                     },
@@ -3905,7 +4321,7 @@ impl NamespaceCleanup {
             CleanupPhase::Sem => (
                 self.sysv_batch(
                     &SEM_TABLE,
-                    |arr| arr.inner.lock().ipc_ns_id == ns,
+                    |arr| arr.ipc_ns_id == ns,
                     |id| {
                         let _ = sem_ctl_rmid(ns, id, 0, true);
                     },
@@ -3915,7 +4331,7 @@ impl NamespaceCleanup {
             CleanupPhase::Msg => (
                 self.sysv_batch(
                     &MSG_TABLE,
-                    |queue| queue.inner.lock().ipc_ns_id == ns,
+                    |queue| queue.ipc_ns_id == ns,
                     |id| {
                         let _ = msg_ctl_rmid(ns, id, 0, true);
                     },
@@ -3926,8 +4342,7 @@ impl NamespaceCleanup {
         };
         if done {
             self.phase = next;
-            self.after = 0;
-            self.through = None;
+            self.before = None;
         }
         false
     }
@@ -3958,7 +4373,7 @@ fn unlink_namespace_mqs(ns: u64) -> bool {
                 let reap = mq.open_handles.load(Ordering::Acquire) == 0;
                 drop(inner);
                 if reap {
-                    retired[count] = table.remove(&id);
+                    retired[count] = reap_mq_entry_locked(&mut table, id);
                 }
             }
             count += 1;
@@ -4156,8 +4571,15 @@ mod tests {
         .unwrap();
         let values = || sem_ctl_getall(ns, semid, 1000, 1000, false).unwrap();
         assert_eq!(values().as_slice(), &[2, 5]);
+        let sem_gen = SEM_TABLE
+            .read()
+            .get(&semid)
+            .unwrap()
+            .inner
+            .lock()
+            .generation;
         assert_eq!(
-            commit_sem_undo(42, semid, &mut [(0, 1), (1, -SEM_VMX)]),
+            commit_sem_undo(42, semid, sem_gen, &mut [(0, 1), (1, -SEM_VMX)]),
             Err(SyscallError::ERANGE)
         );
         exit_sem_undo(42);
@@ -4352,4 +4774,350 @@ mod tests {
         assert_eq!(MQ_HARD_MAXMSG, 65_536);
         assert_eq!(MQ_HARD_MSGSIZE, 16 * 1024 * 1024);
     }
+
+    #[test]
+    fn sysv_ids_wrap_recycle_and_skip_live_ids() {
+        mm::publish_heap_budgets();
+        let hint = AtomicU64::new(i32::MAX as u64 - 2);
+        let mut table: AdmittedMap<i32, u8> = AdmittedMap::new(HeapClass::CoreProcess);
+
+        // Pin ID 1 as a live entry so wrap-around must skip it.
+        table.try_insert(1, 0).unwrap();
+
+        let id0 = alloc_sysv_id(&hint, &table).unwrap();
+        let id1 = alloc_sysv_id(&hint, &table).unwrap();
+        let id2 = alloc_sysv_id(&hint, &table).unwrap();
+        assert_eq!(id0, i32::MAX - 2);
+        assert_eq!(id1, i32::MAX - 1);
+        assert_eq!(id2, i32::MAX);
+
+        // Next allocation wraps past i32::MAX -> 1 (occupied) -> 2.
+        let wrapped = alloc_sysv_id(&hint, &table).unwrap();
+        assert_eq!(wrapped, 2);
+
+        // Create/remove 100 iterations past wrap-around never exhaust the ID space.
+        for _ in 0..100 {
+            let id = alloc_sysv_id(&hint, &table).unwrap();
+            assert_ne!(id, 1);
+            table.try_insert(id, 0).unwrap();
+            table.remove(&id);
+        }
+    }
+
+    #[test]
+    fn shm_rmid_drops_segment_outside_shm_table_and_keys_locks() {
+        use core::sync::atomic::AtomicBool;
+
+        static DROP_SAW_BOTH_UNLOCKED: AtomicBool = AtomicBool::new(false);
+        static DROP_HOOK_RAN: AtomicBool = AtomicBool::new(false);
+
+        struct DropHookGuard;
+        impl Drop for DropHookGuard {
+            fn drop(&mut self) {
+                *SHM_SEGMENT_DROP_HOOK.lock() = None;
+            }
+        }
+
+        fn drop_probe() {
+            DROP_HOOK_RAN.store(true, Ordering::Release);
+            let mut ok = false;
+            // Generous spin budget outlasts any unrelated parallel test's
+            // microsecond read lock while still failing cleanly (no hang) if
+            // `shm_rmid` itself retained either write lock on this thread.
+            for _ in 0..1_000_000 {
+                if let Some(_t) = SHM_TABLE.try_write() {
+                    if let Some(_k) = SHM_KEYS.try_write() {
+                        ok = true;
+                        break;
+                    }
+                }
+                core::hint::spin_loop();
+            }
+            if ok {
+                DROP_SAW_BOTH_UNLOCKED.store(true, Ordering::Release);
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let ns = 88_439_12;
+        let id = shm_get(
+            ns,
+            IPC_PRIVATE,
+            4096,
+            IPC_CREAT | 0o600,
+            1,
+            1000,
+            1000,
+            false,
+        )
+        .expect("create shm segment");
+
+        DROP_HOOK_RAN.store(false, Ordering::Release);
+        DROP_SAW_BOTH_UNLOCKED.store(false, Ordering::Release);
+        *SHM_SEGMENT_DROP_HOOK.lock() = Some((id, drop_probe));
+        let _guard = DropHookGuard;
+
+        shm_rmid(ns, id, 1000, false).expect("shm_rmid");
+
+        drop(_guard);
+        assert!(
+            DROP_HOOK_RAN.load(Ordering::Acquire),
+            "ShmSegment::drop must run on final shm_rmid"
+        );
+        assert!(
+            DROP_SAW_BOTH_UNLOCKED.load(Ordering::Acquire),
+            "ShmSegment::drop must run strictly AFTER releasing SHM_TABLE.write() and SHM_KEYS.write()"
+        );
+    }
+
+    #[test]
+    fn reused_sem_id_ignores_stale_sem_undo_generation() {
+        mm::publish_heap_budgets();
+        let ns1 = 88_439_21;
+        let ns2 = 88_439_22;
+        let tgid = 88_439_99usize;
+        let sem1 = sem_get(ns1, IPC_PRIVATE, 1, IPC_CREAT | 0o600, 1000, 1000, false).unwrap();
+        let gen1 = SEM_TABLE.read().get(&sem1).unwrap().inner.lock().generation;
+        sem_ctl_single(ns1, sem1, 0, SETVAL, 5, 1, 1000, 1000, false).unwrap();
+        let op = [Sembuf {
+            sem_num: 0,
+            sem_op: -2,
+            sem_flg: SEM_UNDO | (IPC_NOWAIT as i16),
+        }];
+        sem_timedop(ns1, sem1, &op, None, tgid, 1000, 1000, false).unwrap();
+
+        // Snapshot `tgid`'s undo ledger BEFORE `IPC_RMID` and confirm it carries `gen1`.
+        let stolen_ledger = {
+            let mut tbl = SEM_UNDO_TABLE.lock();
+            tbl.remove(&tgid).expect("staged SEM_UNDO ledger")
+        };
+        assert_eq!(stolen_ledger.get(&(sem1, gen1, 0)), Some(&2));
+        sem_ctl_rmid(ns1, sem1, 1000, false).unwrap();
+
+        // Allocate a replacement semaphore in another namespace (may even recycle
+        // the `Arc<SemArray>` from `SEM_RECYCLE_POOL`) and verify its generation
+        // strictly advances.
+        let sem2 = sem_get(ns2, IPC_PRIVATE, 1, IPC_CREAT | 0o600, 1000, 1000, false).unwrap();
+        let gen2 = SEM_TABLE.read().get(&sem2).unwrap().inner.lock().generation;
+        assert_ne!(gen2, gen1);
+        sem_ctl_single(ns2, sem2, 0, SETVAL, 1, 1, 1000, 1000, false).unwrap();
+
+        // Simulate an exiting thread whose pre-RMID undo entry targets `sem2`'s
+        // numeric ID with the stale `gen1` generation: `exit_sem_undo_slow` must
+        // ignore it rather than mutating the replacement semaphore.
+        let mut stale_ledger = SemUndoLedger::new(HeapClass::CoreProcess);
+        stale_ledger.try_insert((sem2, gen1, 0), 2).unwrap();
+        {
+            let mut tbl = SEM_UNDO_TABLE.lock();
+            tbl.try_insert(tgid, stale_ledger).unwrap();
+            SEM_UNDO_ACTIVE.store(true, Ordering::Release);
+        }
+        exit_sem_undo_slow(tgid);
+        let val = sem_ctl_single(ns2, sem2, 0, GETVAL, 0, 1, 1000, 1000, false).unwrap();
+        assert_eq!(val, 1, "stale SEM_UNDO must not mutate recycled semid");
+        sem_ctl_rmid(ns2, sem2, 1000, false).unwrap();
+    }
+
+    #[test]
+    fn shared_anon_resident_pages_tracks_slots_in_o1() {
+        mm::publish_heap_budgets();
+        let region = crate::fork::SharedAnonRegion::try_new(0x2000_0000, 3 * 0x1000, 3)
+            .expect("shared anon region");
+        assert_eq!(region.resident_pages(), 0);
+        region.with_slot_mut(0, |slot| {
+            *slot = Some(crate::fork::SharedPage {
+                phys_addr: 0,
+                owner: 0,
+                secret_aliases: 0,
+                is_alias: false,
+            });
+        });
+        assert_eq!(region.resident_pages(), 1);
+        region.with_slot_mut(2, |slot| {
+            *slot = Some(crate::fork::SharedPage {
+                phys_addr: 0,
+                owner: 0,
+                secret_aliases: 0,
+                is_alias: false,
+            });
+        });
+        assert_eq!(region.resident_pages(), 2);
+        // Clear slots before drop so synthetic phys_addr 0 is never passed to FrameAllocator.
+        region.with_slot_mut(0, |slot| *slot = None);
+        region.with_slot_mut(2, |slot| *slot = None);
+        assert_eq!(region.resident_pages(), 0);
+    }
+
+    /// Regression test for #439 (`ipc-7`): SysV and POSIX MQ object limits are
+    /// scoped per IPC namespace, `mq_open` enforces `CAP_SYS_RESOURCE` above
+    /// default limits and per-user `RLIMIT_MSGQUEUE`, and `PosixMqQueue`
+    /// delivers highest-priority FIFO messages in O(log P).
+    #[test]
+    fn ipc_7_per_ns_limits_rlimit_msgqueue_cap_sys_resource_and_prio_fifo() {
+        // 1) Per-namespace counter isolation: filling ns_a does not block ns_b.
+        let mut ns_counts = NsCountMap::new();
+        for _ in 0..MQ_MAX_QUEUES {
+            ns_counts
+                .try_charge(101, MQ_MAX_QUEUES)
+                .expect("charge ns_a");
+        }
+        assert_eq!(
+            ns_counts.try_charge(101, MQ_MAX_QUEUES),
+            Err(SyscallError::ENOSPC)
+        );
+        ns_counts
+            .try_charge(102, MQ_MAX_QUEUES)
+            .expect("sibling namespace must remain unaffected");
+        assert_eq!(ns_counts.count(101), MQ_MAX_QUEUES);
+        assert_eq!(ns_counts.count(102), 1);
+
+        // Same isolation for SHM_MAX_SEGMENTS without allocating 4096 live segments.
+        let mut shm_counts = NsCountMap::new();
+        for _ in 0..SHM_MAX_SEGMENTS {
+            shm_counts
+                .try_charge(201, SHM_MAX_SEGMENTS)
+                .expect("charge shm ns_a");
+        }
+        assert_eq!(
+            shm_counts.try_charge(201, SHM_MAX_SEGMENTS),
+            Err(SyscallError::ENOSPC)
+        );
+        shm_counts
+            .try_charge(202, SHM_MAX_SEGMENTS)
+            .expect("sibling shm namespace must succeed");
+
+        // 2) Live mq_open: unprivileged caller cannot exceed MQ_DEFAULT_MAXMSG
+        //    or MQ_DEFAULT_MSGSIZE without CAP_SYS_RESOURCE, and RLIMIT_MSGQUEUE
+        //    blocks over-budget creation with EMFILE and uncharges on unlink/close.
+        let ns_a = 0x7101u64;
+        let ns_b = 0x7102u64;
+        let uid = 61_007u32;
+        let oversized_attr = MqAttr {
+            mq_flags: 0,
+            mq_maxmsg: (MQ_DEFAULT_MAXMSG + 1) as i64,
+            mq_msgsize: 64,
+            mq_curmsgs: 0,
+            _pad: [0; 4],
+        };
+        assert_eq!(
+            mq_open_arc_with_limits(
+                ns_a,
+                "ipc7_unpriv_oversized",
+                O_CREAT_MQ | O_EXCL_MQ | O_RDWR_MQ,
+                0o600,
+                0,
+                Some(oversized_attr),
+                uid,
+                uid,
+                uid,
+                false,
+                false,
+                crate::process::DEFAULT_RLIMIT_MSGQUEUE_BYTES,
+            )
+            .err(),
+            Some(SyscallError::EINVAL)
+        );
+
+        let small_attr = MqAttr {
+            mq_flags: 0,
+            mq_maxmsg: 4,
+            mq_msgsize: 64,
+            mq_curmsgs: 0,
+            _pad: [0; 4],
+        };
+        let single_charge = mq_queue_charge_bytes(4, 64).expect("charge bytes");
+        // Budget fits exactly one queue; second must fail with EMFILE.
+        let (id1, mq1) = mq_open_arc_with_limits(
+            ns_a,
+            "ipc7_rlim_1",
+            O_CREAT_MQ | O_EXCL_MQ | O_RDWR_MQ,
+            0o600,
+            0,
+            Some(small_attr),
+            uid,
+            uid,
+            uid,
+            false,
+            false,
+            single_charge,
+        )
+        .expect("first mq within RLIMIT_MSGQUEUE");
+        assert_eq!(MQ_USER_BYTES.lock().used_bytes(uid), single_charge);
+        assert_eq!(MQ_NS_COUNTS.lock().count(ns_a), 1);
+        assert_eq!(
+            mq_open_arc_with_limits(
+                ns_b,
+                "ipc7_rlim_2",
+                O_CREAT_MQ | O_EXCL_MQ | O_RDWR_MQ,
+                0o600,
+                0,
+                Some(small_attr),
+                uid,
+                uid,
+                uid,
+                false,
+                false,
+                single_charge,
+            )
+            .err(),
+            Some(SyscallError::EMFILE)
+        );
+
+        // Privileged CAP_SYS_RESOURCE succeeds with maxmsg > MQ_DEFAULT_MAXMSG.
+        let priv_attr = MqAttr {
+            mq_flags: 0,
+            mq_maxmsg: 16,
+            mq_msgsize: 64,
+            mq_curmsgs: 0,
+            _pad: [0; 4],
+        };
+        let (id_priv, mq_priv) = mq_open_arc_with_limits(
+            ns_b,
+            "ipc7_priv_queue",
+            O_CREAT_MQ | O_EXCL_MQ | O_RDWR_MQ,
+            0o600,
+            0,
+            Some(priv_attr),
+            uid + 1,
+            uid + 1,
+            uid + 1,
+            false,
+            true,
+            crate::process::DEFAULT_RLIMIT_MSGQUEUE_BYTES,
+        )
+        .expect("CAP_SYS_RESOURCE allows > MQ_DEFAULT_MAXMSG");
+
+        // 3) Per-priority FIFO ordering across mixed priorities on PosixMqQueue.
+        mq_priv.timedsend(b"p1_a", 1, true, None).unwrap();
+        mq_priv.timedsend(b"p5_a", 5, true, None).unwrap();
+        mq_priv.timedsend(b"p5_b", 5, true, None).unwrap();
+        mq_priv.timedsend(b"p9_a", 9, true, None).unwrap();
+        mq_priv.timedsend(b"p1_b", 1, true, None).unwrap();
+        let expected: &[(u32, &[u8])] = &[
+            (9, b"p9_a"),
+            (5, b"p5_a"),
+            (5, b"p5_b"),
+            (1, b"p1_a"),
+            (1, b"p1_b"),
+        ];
+        for &(exp_prio, exp_bytes) in expected {
+            let (prio, data) = mq_priv.timedreceive(64, true, None).unwrap();
+            assert_eq!((prio, data.as_slice()), (exp_prio, exp_bytes));
+        }
+        assert!(mq_priv.inner.lock().msgs.is_empty());
+
+        // Cleanup uncharges both MQ_NS_COUNTS and MQ_USER_BYTES to 0.
+        mq_unlink(ns_a, "ipc7_rlim_1", uid, false).unwrap();
+        mq_release_handle_arc(id1, Some(mq1));
+        mq_unlink(ns_b, "ipc7_priv_queue", uid + 1, false).unwrap();
+        mq_release_handle_arc(id_priv, Some(mq_priv));
+        assert_eq!(MQ_USER_BYTES.lock().used_bytes(uid), 0);
+        assert_eq!(MQ_USER_BYTES.lock().used_bytes(uid + 1), 0);
+        assert_eq!(MQ_NS_COUNTS.lock().count(ns_a), 0);
+        assert_eq!(MQ_NS_COUNTS.lock().count(ns_b), 0);
+    }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/ipc_mq_rlimit_uid.rs"]
+mod mq_rlimit_uid_regression_tests;

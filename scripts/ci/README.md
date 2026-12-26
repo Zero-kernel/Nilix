@@ -149,3 +149,61 @@ A truncated or corrupt stream, or a
 compressor that failed (its output is kept as `*.partial`), leaves the gate
 unable to read its trace, so it reports INCOMPLETE rather than passing. Read a
 retained trace with `zstd -dc tmp.XXXXXX.zst`.
+
+## Hosted test inventory
+
+`make test-hosted-subcrates` keeps the existing hosted-safe allowlists and
+default libtest parallelism. Each suite compiles a native test executable
+once, lists its full and selected test identities, and requires the actual
+JSON start/pass events and final passed/failed/ignored/measured/filtered
+counts to agree exactly. No hand-maintained libtest count is needed.
+The separate RuntimeTest source-discovery oracle and doctest/compile checks
+remain independent.
+
+Hosted Debug and Release on PRs compare with the exact event base SHA; pushes
+compare with the previous revision. The base is checked out in a temporary
+worktree, and its own suite definitions are used to compile/list tests without
+running them. This works with the legacy count-pinned script during migration.
+The baseline requires additional compilation but reuses common dependency
+artifacts across its suites in one private Cargo target directory, discarded
+before any candidate build. Candidate suites remain isolated. The final gate
+also requires the declared, executed and reported suite sets to agree exactly. The existing workflow uploads the per-suite lists, JSON verdicts,
+`hosted-inventory.json`, `hosted-baseline.json`,
+`hosted-baseline-status.json` and the unchanged `hosted-summary.tsv` with its
+other Hosted artifacts.
+
+When the exact baseline cannot be compiled, resolved or listed (for example,
+a test on main calls a removed API), discovery records the requested ref,
+profile and failure in `hosted-baseline-status.json`. The gate still runs
+candidate suites, doctests and compile checks under the same policy. If they
+all succeed, `hosted-inventory.json` is retained as candidate-only evidence.
+The final job **remains failed**: no exact baseline comparison occurred.
+Missing, incomplete or inconsistent baseline evidence cannot be silently
+accepted, and there is no automatic fallback to an older revision.
+
+For recovery, a maintainer should inspect the exact baseline logs, verify
+that the repair preserves test identities and scope, and check candidate
+Debug and Release receipts plus all other required jobs. If helpful, an
+explicit local `HOSTED_TEST_BASE_REF=<last-known-good-SHA>` comparison can
+provide supplementary evidence; it is not an exact-base CI pass.
+Any exceptional merge is a separate maintainer decision. The repair push
+may still fail against its broken predecessor; do not rerun that unchanged
+event expecting a different baseline. Verify a subsequent normal CI run
+whose exact base is the repaired revision. No retirement or automatic
+approval should be created merely because the baseline cannot compile.
+
+New tests are accepted automatically. Deleting a previously discovered test
+or filtering out a previously selected test fails the gate with the exact
+suite and test identity. For an intentional removal or rename, a reviewed PR
+can add a new key `suite::fully::qualified::test` (or profile-scoped
+`debug::suite::fully::qualified::test` / `release::suite::fully::qualified::test`
+for a test compiled only under one profile) and a nonempty reason to
+`scripts/tools/hosted_test_retirements.json` (a JSON object). A key only applies
+on the transition where it is newly introduced and actually missing; existing
+keys cannot waive future regressions. A newly added unnecessary waiver fails.
+There is no global "allow fewer tests" switch.
+
+Local runs and manual workflow dispatch still validate actual execution
+against discovery; set `HOSTED_TEST_BASE_REF=origin/main` (or an exact local
+commit SHA) to additionally compare a base. CI PR/push events with missing or
+invalid baseline information fail closed.

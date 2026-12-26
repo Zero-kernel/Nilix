@@ -43,6 +43,10 @@ use crate::wait_key::{self, WaitKey};
 
 /// Maximum simultaneously live `epoll` instances globally.
 pub const EPOLL_MAX_INSTANCES: usize = 4096;
+/// Maximum simultaneously live `epoll` instances per unprivileged host UID (1/4 share).
+pub const EPOLL_MAX_INSTANCES_PER_UID: usize = EPOLL_MAX_INSTANCES / 4;
+/// Global slots reserved for host root (UID 0) so colluding unprivileged UIDs cannot starve root.
+pub const EPOLL_ROOT_RESERVE_INSTANCES: usize = 256;
 /// Baseline maximum watched FDs per `epoll` instance on 1x (2 MiB) static heaps.
 pub const EPOLL_MAX_WATCHES: usize = 256;
 /// Scaled per-instance watch ceiling aligned with Linux `fs.epoll.max_user_watches`.
@@ -538,6 +542,7 @@ impl EpollInner {
 /// Core kernel object for one `epoll(7)` instance.
 pub struct EpollInstance {
     pub id: u64,
+    quota_host_uid: u32,
     refcount: AtomicUsize,
     /// Number of threads currently blocked inside `epoll_wait` on this instance
     /// (used by `EPOLLEXCLUSIVE` wake arbitration).
@@ -553,13 +558,14 @@ pub struct EpollInstance {
 }
 
 impl EpollInstance {
-    fn try_new_arc(id: u64) -> Result<Arc<Self>, SyscallError> {
+    fn try_new_arc(id: u64, quota_host_uid: u32) -> Result<Arc<Self>, SyscallError> {
         let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
         let reservation =
             try_reserve_heap(HeapClass::SocketObject, bytes).map_err(|_| SyscallError::ENOMEM)?;
         let charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
         Arc::try_new(Self {
             id,
+            quota_host_uid,
             refcount: AtomicUsize::new(1),
             waiters_count: AtomicUsize::new(0),
             notify_seq: AtomicU64::new(0),
@@ -846,12 +852,31 @@ impl EpollInstance {
 
         #[derive(Clone, Copy)]
         struct RollbackEntry {
+            idx_hint: usize,
             watch_id: u64,
             mod_gen: u64,
             prev_oneshot_disabled: bool,
             prev_et_armed: bool,
             prev_et_epoch: u64,
             prev_last_ready: u32,
+        }
+
+        // Watches are pushed with strictly increasing `watch_id` and every
+        // removal preserves order, so `watches` stays sorted by `watch_id`:
+        // O(1) via `idx_hint` fast path, O(log n) binary search on shift (#442).
+        #[inline]
+        fn find_watch_by_id_hint_mut(
+            watches: &mut [EpollWatch],
+            watch_id: u64,
+            idx_hint: usize,
+        ) -> Option<(usize, &mut EpollWatch)> {
+            if idx_hint < watches.len() && watches[idx_hint].watch_id == watch_id {
+                return Some((idx_hint, &mut watches[idx_hint]));
+            }
+            let pos = watches
+                .binary_search_by_key(&watch_id, |w| w.watch_id)
+                .ok()?;
+            Some((pos, &mut watches[pos]))
         }
 
         const EPOLL_STACK_WATCHES: usize = 4;
@@ -1052,6 +1077,7 @@ impl EpollInstance {
         // concurrent `epoll_wait` threads can never double-deliver `EPOLLONESHOT`
         // or the same `EPOLLET` edge. Save prior state for rollback on `EFAULT`.
         let zero_rb = RollbackEntry {
+            idx_hint: 0,
             watch_id: 0,
             mod_gen: 0,
             prev_oneshot_disabled: false,
@@ -1078,11 +1104,14 @@ impl EpollInstance {
                 return Err(SyscallError::EBADF);
             }
             for p in probed_slice {
-                let Some(w) = inner
-                    .watches
-                    .as_mut_slice()
-                    .iter_mut()
-                    .find(|w| w.watch_id == p.watch_id)
+                // Skip ready entries past `maxevents` BEFORE looking up the
+                // watch so `maxevents = 1` over N ready watches is O(1) (#442).
+                if p.masked != 0 && delivered_count >= cap {
+                    continue;
+                }
+
+                let Some((live_idx, w)) =
+                    find_watch_by_id_hint_mut(inner.watches.as_mut_slice(), p.watch_id, p.idx)
                 else {
                     continue;
                 };
@@ -1091,10 +1120,6 @@ impl EpollInstance {
                     if w.last_ready_bits != 0 {
                         w.last_ready_bits = 0;
                     }
-                    continue;
-                }
-
-                if delivered_count >= cap {
                     continue;
                 }
 
@@ -1118,6 +1143,7 @@ impl EpollInstance {
                 }
 
                 let rb = RollbackEntry {
+                    idx_hint: live_idx,
                     watch_id: w.watch_id,
                     mod_gen: w.mod_gen,
                     prev_oneshot_disabled: w.oneshot_disabled,
@@ -1171,17 +1197,18 @@ impl EpollInstance {
                 let mut inner = self.inner.lock();
                 if !inner.closed {
                     for rb in rb_slice {
-                        if let Some(w) = inner
-                            .watches
-                            .as_mut_slice()
-                            .iter_mut()
-                            .find(|w| w.watch_id == rb.watch_id && w.mod_gen == rb.mod_gen)
-                        {
-                            w.oneshot_disabled = rb.prev_oneshot_disabled;
-                            w.et_armed = rb.prev_et_armed;
-                            w.et_delivered_epoch = rb.prev_et_epoch;
-                            w.last_ready_bits = rb.prev_last_ready;
-                            restored_any = true;
+                        if let Some((_, w)) = find_watch_by_id_hint_mut(
+                            inner.watches.as_mut_slice(),
+                            rb.watch_id,
+                            rb.idx_hint,
+                        ) {
+                            if w.mod_gen == rb.mod_gen {
+                                w.oneshot_disabled = rb.prev_oneshot_disabled;
+                                w.et_armed = rb.prev_et_armed;
+                                w.et_delivered_epoch = rb.prev_et_epoch;
+                                w.last_ready_bits = rb.prev_last_ready;
+                                restored_any = true;
+                            }
                         }
                     }
                 }
@@ -1256,8 +1283,136 @@ impl EpollInstance {
 // Global Epoll Registry & Graph Validation
 // ============================================================================
 
-static EPOLL_TABLE: RwLock<AdmittedMap<u64, Arc<EpollInstance>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+/// Resolve a process's host-mapped effective UID using canonical lock order
+/// (`begin_authorization()` -> `proc.lock()`) and `host_effective_ids(&user_ns)`
+/// so neither credential write contention nor `unshare(CLONE_NEWUSER)` before
+/// `uid_map` setup can divert a task into the unmapped `u32::MAX` quota bucket.
+fn resolve_process_host_euid(proc_arc: &crate::process::ProcessArc) -> u32 {
+    let mut creds_arc = {
+        let proc = proc_arc.lock();
+        proc.shared_credentials()
+    };
+    loop {
+        let auth = creds_arc.begin_authorization();
+        let verified = {
+            let proc = proc_arc.lock();
+            let live_creds = proc.shared_credentials();
+            if Arc::ptr_eq(&live_creds, &creds_arc) {
+                Ok(Arc::clone(&proc.user_ns))
+            } else {
+                Err(live_creds)
+            }
+        };
+        match verified {
+            Ok(user_ns) => {
+                let creds = auth.read();
+                let (host_uid, _) = creds.host_effective_ids(&user_ns);
+                return host_uid.unwrap_or(u32::MAX);
+            }
+            Err(next_creds) => {
+                drop(auth);
+                creds_arc = next_creds;
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Resolve the calling task's host-mapped effective UID for per-user epoll
+/// instance quota accounting (`None` in an unmapped userns maps to non-root
+/// bucket `u32::MAX`; kernel/test contexts with no current task charge UID 0).
+#[inline]
+fn current_caller_host_uid() -> u32 {
+    let Some(pid) = crate::process::current_pid() else {
+        return 0;
+    };
+    let Some(proc_arc) = crate::process::get_process(pid) else {
+        return u32::MAX;
+    };
+    resolve_process_host_euid(&proc_arc)
+}
+
+#[inline]
+fn check_epoll_instance_quota(
+    total: usize,
+    uid_count: usize,
+    host_uid: u32,
+) -> Result<(), SyscallError> {
+    if total >= EPOLL_MAX_INSTANCES {
+        return Err(SyscallError::EMFILE);
+    }
+    if host_uid != 0 {
+        if uid_count >= EPOLL_MAX_INSTANCES_PER_UID {
+            return Err(SyscallError::EMFILE);
+        }
+        if total >= EPOLL_MAX_INSTANCES.saturating_sub(EPOLL_ROOT_RESERVE_INSTANCES) {
+            return Err(SyscallError::EMFILE);
+        }
+    }
+    Ok(())
+}
+
+struct EpollTable {
+    instances: AdmittedMap<u64, Arc<EpollInstance>>,
+    uid_counts: AdmittedMap<u32, usize>,
+}
+
+impl EpollTable {
+    const fn new() -> Self {
+        Self {
+            instances: AdmittedMap::new(HeapClass::SocketObject),
+            uid_counts: AdmittedMap::new(HeapClass::SocketObject),
+        }
+    }
+
+    #[cfg(test)]
+    fn uid_count(&self, host_uid: u32) -> usize {
+        self.uid_counts.get(&host_uid).copied().unwrap_or(0)
+    }
+
+    fn try_register(
+        &mut self,
+        id: u64,
+        ep: Arc<EpollInstance>,
+        host_uid: u32,
+    ) -> Result<(), SyscallError> {
+        let cur_uid = self.uid_counts.get(&host_uid).copied().unwrap_or(0);
+        check_epoll_instance_quota(self.instances.len(), cur_uid, host_uid)?;
+        if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
+            *slot = slot.checked_add(1).ok_or(SyscallError::EMFILE)?;
+        } else {
+            self.uid_counts
+                .try_insert(host_uid, 1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        if self.instances.try_insert(id, ep).is_err() {
+            if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
+                if *slot <= 1 {
+                    self.uid_counts.remove(&host_uid);
+                } else {
+                    *slot -= 1;
+                }
+            }
+            return Err(SyscallError::ENOMEM);
+        }
+        Ok(())
+    }
+
+    fn unregister(&mut self, id: u64) -> Option<Arc<EpollInstance>> {
+        let removed = self.instances.remove_retaining_capacity(&id)?;
+        let host_uid = removed.quota_host_uid;
+        if let Some(slot) = self.uid_counts.get_mut(&host_uid) {
+            if *slot <= 1 {
+                self.uid_counts.remove(&host_uid);
+            } else {
+                *slot -= 1;
+            }
+        }
+        Some(removed)
+    }
+}
+
+static EPOLL_TABLE: RwLock<EpollTable> = RwLock::new(EpollTable::new());
 
 /// Lock token serializing nested-epoll `EPOLL_CTL_ADD` acyclicity + depth
 /// checks with watch insertion so concurrent adds cannot race into a cycle or
@@ -1319,7 +1474,7 @@ fn drain_recycled_epolls_for_owner(owner_key: usize) -> usize {
 }
 
 #[inline]
-fn try_pop_recycled_epoll(id: u64) -> Option<Arc<EpollInstance>> {
+fn try_pop_recycled_epoll(id: u64, host_uid: u32) -> Option<Arc<EpollInstance>> {
     let owner_key = mm::heap_admission::current_owner_key();
     if owner_key == 0 {
         return None;
@@ -1337,6 +1492,7 @@ fn try_pop_recycled_epoll(id: u64) -> Option<Arc<EpollInstance>> {
     };
     if let Some(inst) = Arc::get_mut(&mut ep) {
         inst.id = id;
+        inst.quota_host_uid = host_uid;
         *inst.refcount.get_mut() = 1;
         *inst.waiters_count.get_mut() = 0;
         *inst.notify_seq.get_mut() = 0;
@@ -1391,27 +1547,29 @@ fn alloc_epoll_id() -> Result<u64, SyscallError> {
 
 /// Look up a live `EpollInstance` by ID.
 pub fn get_epoll_instance(id: u64) -> Option<Arc<EpollInstance>> {
-    EPOLL_TABLE.read().get(&id).cloned()
+    EPOLL_TABLE.read().instances.get(&id).cloned()
 }
 
-/// Create and register a new `EpollInstance`.
+/// Create and register a new `EpollInstance`, charged against the caller's host UID.
 pub fn create_epoll_instance() -> Result<Arc<EpollInstance>, SyscallError> {
+    create_epoll_instance_for_host_uid(current_caller_host_uid())
+}
+
+/// Create and register a new `EpollInstance` charged against `host_uid`.
+pub(crate) fn create_epoll_instance_for_host_uid(
+    host_uid: u32,
+) -> Result<Arc<EpollInstance>, SyscallError> {
     let id = alloc_epoll_id()?;
-    let ep = match try_pop_recycled_epoll(id) {
+    let ep = match try_pop_recycled_epoll(id, host_uid) {
         Some(recycled) => recycled,
-        None => EpollInstance::try_new_arc(id)?,
+        None => EpollInstance::try_new_arc(id, host_uid)?,
     };
 
     let mut table = EPOLL_TABLE.write();
-    if table.len() >= EPOLL_MAX_INSTANCES {
+    if let Err(err) = table.try_register(id, ep.clone(), host_uid) {
         drop(table);
         drop(ep);
-        return Err(SyscallError::EMFILE);
-    }
-    if table.try_insert(id, ep.clone()).is_err() {
-        drop(table);
-        drop(ep);
-        return Err(SyscallError::ENOMEM);
+        return Err(err);
     }
     let _ = ACTIVE_EPOLL_INSTANCES
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
@@ -1422,7 +1580,7 @@ pub fn create_epoll_instance() -> Result<Arc<EpollInstance>, SyscallError> {
 pub fn close_epoll_instance(id: u64) {
     let Some(ep) = ({
         let mut table = EPOLL_TABLE.write();
-        let removed = table.remove_retaining_capacity(&id);
+        let removed = table.unregister(id);
         if removed.is_some() {
             let prev = ACTIVE_EPOLL_INSTANCES.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "ACTIVE_EPOLL_INSTANCES underflow");
@@ -1514,7 +1672,7 @@ pub fn notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
 /// their deferred wake flag instead of silently dropping the wakeup.
 pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> Option<bool> {
     let table = EPOLL_TABLE.try_read()?;
-    let Some(ep) = table.get(&epoll_id).cloned() else {
+    let Some(ep) = table.instances.get(&epoll_id).cloned() else {
         return Some(false);
     };
     drop(table);
@@ -1549,17 +1707,17 @@ fn check_nested_epoll_acyclic_and_depth(
     //    allocation locks (read table count, reserve outside lock, re-read).
     let mut ids: AdmittedVec<u64> = AdmittedVec::new(HeapClass::BlockingIo);
     loop {
-        let needed = EPOLL_TABLE.read().len();
+        let needed = EPOLL_TABLE.read().instances.len();
         if ids.capacity() < needed {
             ids.try_reserve_exact(needed - ids.len())
                 .map_err(|_| SyscallError::ENOMEM)?;
         }
         ids.clear_retaining_capacity();
         let table = EPOLL_TABLE.read();
-        if table.len() > ids.capacity() {
+        if table.instances.len() > ids.capacity() {
             continue;
         }
-        for &id in table.keys() {
+        for &id in table.instances.keys() {
             ids.push_reserved(id).map_err(|_| SyscallError::ENOMEM)?;
         }
         break;
@@ -1896,76 +2054,90 @@ pub fn epoll_ctl_del_for_target(
     Ok(())
 }
 
-/// Detach all epoll watches bound to a specific `/dev/input/event0` open file
-/// description (`client_id`) when its final handle drops.
-///
-/// MUST be called strictly outside `Process` and `EVDEV_CLIENTS` locks.
-/// Visit every live epoll ID using fixed 64-entry stack chunks (`512 B`) via
-/// strictly ascending key cursor — zero heap allocation and zero stack bloat
-/// even with `EPOLL_MAX_INSTANCES = 4096`.
-fn for_each_epoll_id_chunked(mut f: impl FnMut(u64)) {
-    const CHUNK: usize = 64;
-    let mut cursor: Option<u64> = None;
+/// Drain all watches matching `predicate` from `ep` in O(watches) single-pass
+/// order-preserving batches (preserving `watch_id`-sorted order and dropping
+/// removed watches + unsubscribing strictly OUTSIDE `ep.inner` lock) (#442).
+fn detach_matching_watches_in_instance(
+    ep: &Arc<EpollInstance>,
+    mut predicate: impl FnMut(&EpollWatch) -> bool,
+) {
+    const DRAIN_BATCH: usize = 32;
     loop {
-        let mut ids = [0u64; CHUNK];
-        let mut n = 0usize;
+        let mut drained: [Option<EpollWatch>; DRAIN_BATCH] = [const { None }; DRAIN_BATCH];
+        let mut matched = 0usize;
+        let mut more = false;
         {
-            let table = EPOLL_TABLE.read();
-            for &id in table.keys() {
-                if let Some(prev) = cursor {
-                    if id <= prev {
+            let mut inner = ep.inner.lock();
+            let len = inner.watches.len();
+            if len == 0 {
+                break;
+            }
+            let slice = inner.watches.as_mut_slice();
+            let mut write = 0usize;
+            for read in 0..len {
+                if predicate(&slice[read]) {
+                    if matched < DRAIN_BATCH {
+                        matched += 1;
                         continue;
                     }
+                    more = true;
                 }
-                ids[n] = id;
-                n += 1;
-                if n == CHUNK {
-                    break;
+                if write != read {
+                    slice.swap(write, read);
                 }
+                write += 1;
+            }
+            // All `matched` watches now sit at the tail `[write..len)` while
+            // `[0..write)` retains its exact original `watch_id`-sorted order.
+            for slot in &mut drained[..matched] {
+                *slot = inner.watches.pop();
             }
         }
-        if n == 0 {
+        if matched == 0 {
             break;
         }
-        for &ep_id in &ids[..n] {
-            f(ep_id);
+        TOTAL_EPOLL_WATCHES.fetch_sub(matched, Ordering::AcqRel);
+        for slot in &mut drained[..matched] {
+            if let Some(w) = slot.take() {
+                let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
+                wait_key::unsubscribe_epoll(w.wait_key, ep.id, exclusive);
+                drop(w);
+            }
         }
-        cursor = Some(ids[n - 1]);
-        if n < CHUNK {
+        if !more {
             break;
         }
     }
 }
 
+/// Detach watches matching `predicate` across ONLY the epoll instances
+/// currently subscribed to `wait_key` in `WAIT_KEY_HUB`, avoiding any
+/// system-wide scan over unrelated epoll instances (#442 `kc-events-tty-4`).
+fn detach_watches_for_key_matching(
+    wait_key: WaitKey,
+    mut predicate: impl FnMut(&EpollWatch) -> bool,
+) {
+    wait_key::for_each_subscribed_epoll(wait_key, |ep_id, ep_opt| {
+        let Some(ep) = ep_opt.or_else(|| get_epoll_instance(ep_id)) else {
+            return;
+        };
+        detach_matching_watches_in_instance(&ep, &mut predicate);
+    });
+}
+
+/// Detach all epoll watches bound to a specific `/dev/input/event0` open file
+/// description (`client_id`) when its final handle drops.
+///
+/// MUST be called strictly outside `Process` and `EVDEV_CLIENTS` locks.
 pub fn detach_watches_for_evdev_client(client_id: u64) {
     if !has_active_watches() {
         return;
     }
 
-    for_each_epoll_id_chunked(|ep_id| {
-        let Some(ep) = get_epoll_instance(ep_id) else {
-            return;
-        };
-        loop {
-            let removed = {
-                let mut inner = ep.inner.lock();
-                if let Some(pos) = inner.watches.as_slice().iter().position(|w| {
-                    matches!(w.target, EpollTarget::Evdev { client_id: cid } if cid == client_id)
-                }) {
-                    inner.watches.remove(pos)
-                } else {
-                    None
-                }
-            };
-            let Some(w) = removed else {
-                break;
-            };
-            TOTAL_EPOLL_WATCHES.fetch_sub(1, Ordering::AcqRel);
-            let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
-            wait_key::unsubscribe_epoll(w.wait_key, ep_id, exclusive);
-            drop(w);
-        }
-    });
+    detach_watches_for_key_matching(
+        WaitKey::Evdev(0),
+        |w| matches!(w.target, EpollTarget::Evdev { client_id: cid } if cid == client_id),
+    );
 }
 
 /// Detach all epoll watches registered by `owner_tgid` for `(wait_key, write_end)`
@@ -1981,31 +2153,8 @@ pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, wr
         return;
     }
 
-    for_each_epoll_id_chunked(|ep_id| {
-        let Some(ep) = get_epoll_instance(ep_id) else {
-            return;
-        };
-        loop {
-            let removed = {
-                let mut inner = ep.inner.lock();
-                if let Some(pos) = inner.watches.as_slice().iter().position(|w| {
-                    w.owner_tgid == owner_tgid
-                        && w.wait_key == wait_key
-                        && w.target.is_write_end() == write_end
-                }) {
-                    inner.watches.remove(pos)
-                } else {
-                    None
-                }
-            };
-            let Some(w) = removed else {
-                break;
-            };
-            TOTAL_EPOLL_WATCHES.fetch_sub(1, Ordering::AcqRel);
-            let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
-            wait_key::unsubscribe_epoll(w.wait_key, ep_id, exclusive);
-            drop(w);
-        }
+    detach_watches_for_key_matching(wait_key, |w| {
+        w.owner_tgid == owner_tgid && w.wait_key == wait_key && w.target.is_write_end() == write_end
     });
 }
 
@@ -2020,30 +2169,8 @@ pub fn detach_watches_for_wait_key_end(wait_key: WaitKey, write_end: bool) {
         return;
     }
 
-    for_each_epoll_id_chunked(|ep_id| {
-        let Some(ep) = get_epoll_instance(ep_id) else {
-            return;
-        };
-        loop {
-            let removed =
-                {
-                    let mut inner = ep.inner.lock();
-                    if let Some(pos) = inner.watches.as_slice().iter().position(|w| {
-                        w.wait_key == wait_key && w.target.is_write_end() == write_end
-                    }) {
-                        inner.watches.remove(pos)
-                    } else {
-                        None
-                    }
-                };
-            let Some(w) = removed else {
-                break;
-            };
-            TOTAL_EPOLL_WATCHES.fetch_sub(1, Ordering::AcqRel);
-            let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
-            wait_key::unsubscribe_epoll(w.wait_key, ep_id, exclusive);
-            drop(w);
-        }
+    detach_watches_for_key_matching(wait_key, |w| {
+        w.wait_key == wait_key && w.target.is_write_end() == write_end
     });
 }
 
@@ -2057,33 +2184,7 @@ pub fn detach_watches_for_wait_key(wait_key: WaitKey) {
         return;
     }
 
-    for_each_epoll_id_chunked(|ep_id| {
-        let Some(ep) = get_epoll_instance(ep_id) else {
-            return;
-        };
-        loop {
-            let removed = {
-                let mut inner = ep.inner.lock();
-                if let Some(pos) = inner
-                    .watches
-                    .as_slice()
-                    .iter()
-                    .position(|w| w.wait_key == wait_key)
-                {
-                    inner.watches.remove(pos)
-                } else {
-                    None
-                }
-            };
-            let Some(w) = removed else {
-                break;
-            };
-            TOTAL_EPOLL_WATCHES.fetch_sub(1, Ordering::AcqRel);
-            let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
-            wait_key::unsubscribe_epoll(w.wait_key, ep_id, exclusive);
-            drop(w);
-        }
-    });
+    detach_watches_for_key_matching(wait_key, |w| w.wait_key == wait_key);
 }
 
 // ============================================================================
@@ -2633,4 +2734,239 @@ mod tests {
         drop(guard);
         close_epoll_instance(ep.id);
     }
+
+    #[test]
+    fn epoll_indexed_claim_rollback_and_targeted_close_detach() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1) Create an unrelated epoll instance and an active watched epoll instance.
+        let ep_unrelated = create_epoll_instance().expect("create unrelated epoll");
+        let ep_watched = create_epoll_instance().expect("create watched epoll");
+
+        let unrelated_key = WaitKey::EventFd(0x8888_0001);
+        let watched_key = WaitKey::EventFd(0x8888_0002);
+        let unwatched_key = WaitKey::EventFd(0x8888_0003);
+
+        epoll_ctl_add(
+            &ep_unrelated,
+            5,
+            unrelated_key,
+            10,
+            EpollTarget::EventFd {
+                eventfd_id: 0x8888_0001,
+            },
+            EPOLLIN,
+            5,
+        )
+        .expect("add unrelated watch");
+
+        // Add 40 watches (exceeding DRAIN_BATCH = 32) on `watched_key` interleaved
+        // with 4 keeper watches on a distinct key to verify multi-batch O(n) drain
+        // preserves exact watch_id-sorted order.
+        let keeper_key = WaitKey::EventFd(0x8888_0004);
+        for i in 0..40i32 {
+            epoll_ctl_add(
+                &ep_watched,
+                100 + i,
+                watched_key,
+                42,
+                EpollTarget::EventFd {
+                    eventfd_id: 0x8888_0002,
+                },
+                EPOLLIN | EPOLLONESHOT,
+                (100 + i) as u64,
+            )
+            .expect("add watched");
+            if i % 10 == 0 {
+                epoll_ctl_add(
+                    &ep_watched,
+                    200 + i,
+                    keeper_key,
+                    42,
+                    EpollTarget::EventFd {
+                        eventfd_id: 0x8888_0004,
+                    },
+                    EPOLLIN,
+                    (200 + i) as u64,
+                )
+                .expect("add keeper");
+            }
+        }
+
+        // Verify watch_ids are strictly increasing.
+        {
+            let inner = ep_watched.inner.lock();
+            for pair in inner.watches.as_slice().windows(2) {
+                assert!(pair[0].watch_id < pair[1].watch_id);
+            }
+        }
+
+        // 2) Hold `ep_unrelated.inner.lock()` on the CURRENT thread while calling
+        //    detach for BOTH an unwatched FD and `watched_key`. If detach still
+        //    scanned all epoll instances, acquiring `ep_unrelated.inner.lock()`
+        //    recursively here would deadlock immediately; returning cleanly proves
+        //    unrelated epoll instances are never touched.
+        {
+            let _unrelated_held = ep_unrelated.inner.lock();
+            detach_watches_for_closed_fd(42, unwatched_key, false);
+            detach_watches_for_closed_fd(42, watched_key, false);
+        }
+
+        // Only the 4 keeper watches remain on `ep_watched`, still strictly sorted
+        // by `watch_id`.
+        {
+            let inner = ep_watched.inner.lock();
+            assert_eq!(inner.watches.len(), 4);
+            for pair in inner.watches.as_slice().windows(2) {
+                assert!(pair[0].watch_id < pair[1].watch_id);
+            }
+            assert!(inner
+                .watches
+                .as_slice()
+                .iter()
+                .all(|w| w.wait_key == keeper_key));
+        }
+
+        // 3) Verify claim with maxevents = 1 and EFAULT rollback over many ready
+        //    watches (using real eventfds so readiness probes return EPOLLIN).
+        let efd = crate::event_fd::create_eventfd(1, false, false).expect("create ready eventfd");
+        let efd_id = efd.id;
+        let efd_key = WaitKey::EventFd(efd_id);
+        let ep_ready = create_epoll_instance().expect("create ready epoll");
+        for i in 0..40i32 {
+            epoll_ctl_add(
+                &ep_ready,
+                300 + i,
+                efd_key,
+                99,
+                EpollTarget::EventFd { eventfd_id: efd_id },
+                EPOLLIN | EPOLLONESHOT,
+                (300 + i) as u64,
+            )
+            .expect("add ready watch");
+        }
+
+        // maxevents = 1 delivers exactly 1 event and arms ONESHOT on only 1 watch.
+        let mut one = [ReadyEpollEvent { events: 0, data: 0 }; 1];
+        let n1 = ep_ready
+            .collect_ready_events(1, &mut one)
+            .expect("collect maxevents=1");
+        assert_eq!(n1, 1);
+        assert_eq!(one[0].data, 300);
+
+        // Simulated EFAULT during commit rolls back ONESHOT on all claimed watches.
+        let mut many = [ReadyEpollEvent { events: 0, data: 0 }; 16];
+        let err =
+            ep_ready.collect_ready_events_with_commit(16, &mut many, |_| Err(SyscallError::EFAULT));
+        assert_eq!(err, Err(SyscallError::EFAULT));
+
+        // After rollback, all remaining 39 watches (301..339) are still deliverable.
+        let mut all = [ReadyEpollEvent { events: 0, data: 0 }; 40];
+        let n_rest = ep_ready
+            .collect_ready_events(40, &mut all)
+            .expect("collect after rollback");
+        assert_eq!(n_rest, 39);
+
+        close_epoll_instance(ep_ready.id);
+        close_epoll_instance(ep_watched.id);
+        close_epoll_instance(ep_unrelated.id);
+        crate::event_fd::close_eventfd(efd_id);
+        drop(efd);
+    }
+
+    /// Regression test for #442 (`kc-events-tty-5`): per-host-UID epoll
+    /// instance quotas prevent one unprivileged UID (or unmapped userns UID)
+    /// from exhausting the global table, reserve headroom for host root, and
+    /// preserve accurate UID accounting across recycle-pool reuse and close.
+    #[test]
+    fn epoll_per_uid_instance_quota_and_root_reserve() {
+        // 1) Pure quota boundary checks (no mass SocketObject allocations).
+        assert_eq!(
+            check_epoll_instance_quota(
+                EPOLL_MAX_INSTANCES_PER_UID - 1,
+                EPOLL_MAX_INSTANCES_PER_UID - 1,
+                1000,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_epoll_instance_quota(
+                EPOLL_MAX_INSTANCES_PER_UID,
+                EPOLL_MAX_INSTANCES_PER_UID,
+                1000,
+            ),
+            Err(SyscallError::EMFILE)
+        );
+        // Unmapped userns sentinel UID (`u32::MAX`) is treated as non-root.
+        assert_eq!(
+            check_epoll_instance_quota(
+                EPOLL_MAX_INSTANCES_PER_UID,
+                EPOLL_MAX_INSTANCES_PER_UID,
+                u32::MAX,
+            ),
+            Err(SyscallError::EMFILE)
+        );
+        // Another unprivileged UID can still allocate when UID 1000 is at cap.
+        assert_eq!(
+            check_epoll_instance_quota(EPOLL_MAX_INSTANCES_PER_UID, 0, 1001),
+            Ok(())
+        );
+        // Root reserve blocks unprivileged UIDs once only root headroom remains,
+        // while host root (UID 0) can allocate up to EPOLL_MAX_INSTANCES - 1.
+        let unpriv_ceiling = EPOLL_MAX_INSTANCES - EPOLL_ROOT_RESERVE_INSTANCES;
+        assert_eq!(
+            check_epoll_instance_quota(unpriv_ceiling - 1, 0, 1002),
+            Ok(())
+        );
+        assert_eq!(
+            check_epoll_instance_quota(unpriv_ceiling, 0, 1002),
+            Err(SyscallError::EMFILE)
+        );
+        assert_eq!(check_epoll_instance_quota(unpriv_ceiling, 0, 0), Ok(()));
+        assert_eq!(
+            check_epoll_instance_quota(EPOLL_MAX_INSTANCES - 1, EPOLL_MAX_INSTANCES - 1, 0),
+            Ok(())
+        );
+        assert_eq!(
+            check_epoll_instance_quota(EPOLL_MAX_INSTANCES, EPOLL_MAX_INSTANCES, 0),
+            Err(SyscallError::EMFILE)
+        );
+
+        // 2) Live end-to-end accounting across distinct UIDs + recycle reuse.
+        let uid_a = 42_001;
+        let uid_b = 42_002;
+        let ep_a1 = create_epoll_instance_for_host_uid(uid_a).expect("create ep_a1");
+        let ep_a2 = create_epoll_instance_for_host_uid(uid_a).expect("create ep_a2");
+        let ep_b1 = create_epoll_instance_for_host_uid(uid_b).expect("create ep_b1");
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_a), 2);
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_b), 1);
+
+        // Close ep_a1 (may enter recycle pool) and create a new instance for uid_b.
+        let a1_id = ep_a1.id;
+        drop(ep_a1);
+        close_epoll_instance(a1_id);
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_a), 1);
+
+        let ep_b2 = create_epoll_instance_for_host_uid(uid_b).expect("create ep_b2");
+        assert_eq!(ep_b2.quota_host_uid, uid_b);
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_a), 1);
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_b), 2);
+
+        let a2_id = ep_a2.id;
+        let b1_id = ep_b1.id;
+        let b2_id = ep_b2.id;
+        drop(ep_a2);
+        drop(ep_b1);
+        drop(ep_b2);
+        close_epoll_instance(a2_id);
+        close_epoll_instance(b1_id);
+        close_epoll_instance(b2_id);
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_a), 0);
+        assert_eq!(EPOLL_TABLE.read().uid_count(uid_b), 0);
+    }
 }
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/epoll_uid_quota.rs"]
+mod uid_quota_regression_tests;

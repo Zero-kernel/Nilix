@@ -229,7 +229,7 @@ pub use socket::{
 pub use socket::{
     has_pending_port_uncharges_fast, register_cgroup_port_hooks, register_netns_device_hooks,
     register_socket_wait_hooks, resolve_default_ipv6_mcast_if, socket_table,
-    socket_wait_hooks_realtime_ns, BindCharge, CgroupPortHooks, InetDiagEntry,
+    socket_wait_hooks_realtime_ns, BindCharge, CgroupPortHooks, ConnectAbortOutcome, InetDiagEntry,
     LoopbackUdpFastError, NetNsDeviceHooks, PendingDatagram, RecvTransactionError,
     SerializedTcpPacket, SockPollReadiness, SocketArc, SocketArcAllocator, SocketDomain,
     SocketError, SocketLabel, SocketProtocol, SocketState, SocketStats, SocketTable, SocketType,

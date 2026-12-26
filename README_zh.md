@@ -56,7 +56,7 @@ QEMU/KVM 门禁和安全审计作为证据，而非口头宣称。
   主流 Linux namespace（含多段 `user_ns` 与 idmapped 挂载）与 cgroup v2、KPTI 双根 CR3 隔离、
   编译器 Retpoline（`-Z retpoline` 与最终 ELF 覆盖率门禁）、NX/W^X、SMEP/SMAP/UMIP、KASLR、
   hash/HMAC 审计，以及在 QEMU Q35 + EDU 上验证过的 Intel VT-d 路径。
-- **以证据代替宣称**：每个 profile **1,653** 个计数锁定的 hosted 单元测试、85 个已发现
+- **以证据代替宣称**：每个 profile 动态枚举并校验身份的 hosted 单元测试、85 个已发现
   `RuntimeTest`、基于 Debian 13 用户态的 7 维度 KVM Megatest、QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV
   门禁、11 个 libFuzzer 目标以及持续进行的对抗性 P0/P1/P2 内核审计。
 
@@ -71,7 +71,7 @@ QEMU/KVM 门禁和安全审计作为证据，而非口头宣称。
 | --- | --- |
 | **最新版本** | **Nilix OS 1.6.0**（Stable / Latest）：Fedora 风格 4-ISO UEFI 官方矩阵（`all-in-one`、`workstation-gnome`、`kde-plasma`、`server-cli`）与带签名的滚动 `nkpkg.tar.zst` 内核包 |
 | **近期内核进展** | `mremap(MREMAP_FIXED\|MREMAP_DONTUNMAP)`（#413）；`RENAME_WHITEOUT`（#415）；编译器 Retpoline（`-Z retpoline`）与最终 ELF 间接分支覆盖率门禁（#416）；`ptrace` 硬件调试寄存器断点与观察点（`DR0`–`DR3`/`DR6`/`DR7`）（#418）；多段 `uid_map`/`gid_map` 与 `mount_setattr(MOUNT_ATTR_IDMAP)` idmapped 挂载（#419）；POSIX 实时队列信号与按 UID `RLIMIT_SIGPENDING` 记账（#420）；Linux 7.x 默认值与上限对齐（#370–#373）；>256 MiB 按需分页 ELF exec 与分块页缓存 LRU（#374、#376）；嵌套信号投递、PTY/TTY 作业控制与 CPU itimer（#375、#377）；`io_uring` `EPOLL_CTL`/`MSG_RING`/xattr/`FTRUNCATE`/`BIND`/`LISTEN`（#402）；`ptrace` `TRACEFORK`/`VFORK`/`CLONE`/`VFORKDONE`/`EXIT`（#404）；`O_DIRECT`、`MAP_HUGETLB` 零池 `ENOMEM`、`RENAME_EXCHANGE`、`CLOCK_TAI`（#407）；稀疏 `tmpfs` 与 ext2/ext4 `PUNCH_HOLE`/`SEEK_DATA`/`SEEK_HOLE`（#401）；`O_TMPFILE`（#399）；`openat2` 与 `CLOCK_REALTIME` VFS 时间戳（#397–#398）；cgroup `rmdir` 记账迁移（#400） |
-| **验证矩阵** | debug/release 各 **1,653** 个计数锁定 hosted 单元测试；**85** 个 `RuntimeTest`；15 项 CI 工作流（含 32 vCPU SMP、musl、mitigation、IOMMU、KCOV fuzz、Retpoline ELF 覆盖率门禁、Linux ABI 布局 oracle 与 VFS 可失败分配静态检查）及独立的 7 维度 KVM Megatest 工作流 |
+| **验证矩阵** | debug/release 各自动态枚举并精确校验 hosted 单元测试身份；**85** 个 `RuntimeTest`；15 项 CI 工作流（含 32 vCPU SMP、musl、mitigation、IOMMU、KCOV fuzz、Retpoline ELF 覆盖率门禁、Linux ABI 布局 oracle 与 VFS 可失败分配静态检查）及独立的 7 维度 KVM Megatest 工作流 |
 | **尚未验收** | 物理裸机与物理 VT-d 硬件验收（[#261](https://github.com/Zero-kernel/Nilix/issues/261)）、更广泛的裸机 Wi-Fi/独显/ACPI 电源管理驱动、生产级 livepatch，以及 Ring 0 服务去特权化 |
 
 详情：[安全状态](https://github.com/Zero-kernel/Nilix-docs/blob/main/security-audit-status.md) ·
@@ -115,7 +115,7 @@ QEMU/KVM 门禁和安全审计作为证据，而非口头宣称。
 | 组件 | 已可用 | 仍缺失 / 尚未验收 |
 | --- | --- | --- |
 | 用户态与发行版 | 静态 musl 与动态 **GNU/glibc 2.41**（Debian 13 Trixie `amd64`）、Wayland 桌面（**GNOME Shell 48**、**KDE Plasma 6**、**Weston 14**）、Firefox ESR、BusyBox OCI 容器、Node.js、Rust、声明式 `nilixctl` 与滚动 `nkpkg` 包、内置急救盘的官方 4-ISO 发行矩阵 | 更广泛的应用与服务器生态、裸机安装器硬件覆盖、去特权化用户态人格服务 |
-| 测试与 fuzz | debug/release 各 1,653 个 hosted 单元测试、85 个 `RuntimeTest`、7 维度 KVM Megatest、QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV 门禁、11 个 libFuzzer 目标、Retpoline ELF 覆盖率门禁、ABI 布局 oracle、VFS 可失败分配 lint | 物理硬件实验室 CI、7 种 stress-v2 完整验收、持续物理性能/热基线 |
+| 测试与 fuzz | debug/release 各自动枚举 hosted 单元测试、85 个 `RuntimeTest`、7 维度 KVM Megatest、QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV 门禁、11 个 libFuzzer 目标、Retpoline ELF 覆盖率门禁、ABI 布局 oracle、VFS 可失败分配 lint | 物理硬件实验室 CI、7 种 stress-v2 完整验收、持续物理性能/热基线 |
 
 [完整 roadmap](https://github.com/Zero-kernel/Nilix-docs/blob/main/roadmap.md#4-kernel-composition) 记录了 **25 个内核库 crate**
 的职责与信任边界。[VT-d 支持矩阵](https://github.com/Zero-kernel/Nilix-docs/blob/main/vtd-support-matrix.md) 与
@@ -221,7 +221,7 @@ make boot-check             # 本地 QEMU 运行时自测门禁
 make test-strict            # 默认使用 x86-64-v3 做单核严格测试
 make test-strict-smp4 QEMU_CPU_PROFILE=baseline  # 在原有 CPU 模型上做四核严格测试
 make lint                   # 源码 lint、VFS 可失败分配检查与 Linux ABI 布局 oracle
-make test-hosted-subcrates  # 全部 1,653 个 hosted 内核子 crate 单元测试
+make test-hosted-subcrates  # 全部 hosted-safe 内核子 crate 单元测试
 make build-musl-test        # 独立 musl 镜像
 make musl-check             # 验证 x86-64-v3 和系统调用前后的 AVX2 寄存器值
 make musl-check QEMU_CPU_PROFILE=baseline  # 需要基础指令集版本的 musl
@@ -236,7 +236,7 @@ make musl-check QEMU_CPU_PROFILE=baseline  # 需要基础指令集版本的 musl
 
 ```sh
 bash scripts/ci/entrypoint.sh quality     # lint、ABI 布局 oracle、Python 测试脚本、Ext3 测试镜像
-bash scripts/ci/entrypoint.sh hosted      # 1,653 个 hosted 内核子 crate 单元测试
+bash scripts/ci/entrypoint.sh hosted      # hosted 内核子 crate 测试清单
 bash scripts/ci/entrypoint.sh build       # 内核镜像、Retpoline ELF 覆盖率门禁与 usercopy 异常表检查
 bash scripts/ci/entrypoint.sh runtime     # boot、runtime 与 4 CPU SMP guest
 bash scripts/ci/entrypoint.sh smp-32      # 32 vCPU SMP guest 门禁
@@ -255,7 +255,7 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI 门禁
 | 指标 | 数量 |
 | --- | --- |
 | 内核库 crate | **25** 个（`kernel/*/Cargo.toml`），另含 UEFI `bootloader` 与 `kernel` 主二进制 |
-| hosted 单元测试 | debug/release 各 **1,653** 个计数锁定测试，另有 `CpuLocal` doctest 与 3 组测试代码编译检查 |
+| hosted 单元测试 | debug/release 各自动态枚举并精确校验测试身份，另有 `CpuLocal` doctest 与 3 组测试代码编译检查 |
 | 发现的运行时测试 | **85** 个 `RuntimeTest` 实现（`NILIX_TEST_TOTAL=85`） |
 | KVM Megatest | 基于 Debian 13（glibc 2.41）用户态的 **7** 维度回归测试 |
 | stress-v2 场景 | **7** 种，每种 900 秒 |
@@ -263,7 +263,7 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI 门禁
 
 | 工作流 | 触发 | 覆盖 |
 | --- | --- | --- |
-| `CI` | 推送或 PR 到 `main`；手动 | REUSE 许可证、quality（lint、VFS 可失败分配检查、ABI 布局 oracle、测试脚本）、rustfmt/clippy、hosted debug/release（各 1,653 项）、fuzz 工具、内核构建（含 Retpoline ELF 覆盖率门禁）与 usercopy、QEMU boot/SMP、32 vCPU SMP、musl、mitigation、IOMMU、KCOV fuzz smoke；按改动精准选择任务并汇总为 `CI result` |
+| `CI` | 推送或 PR 到 `main`；手动 | REUSE 许可证、quality（lint、VFS 可失败分配检查、ABI 布局 oracle、测试脚本）、rustfmt/clippy、hosted debug/release（动态测试清单）、fuzz 工具、内核构建（含 Retpoline ELF 覆盖率门禁）与 usercopy、QEMU boot/SMP、32 vCPU SMP、musl、mitigation、IOMMU、KCOV fuzz smoke；按改动精准选择任务并汇总为 `CI result` |
 | `Megatest & Regression Gate` | 推送或 PR 到 `main`；每周日 05:00 UTC；手动 | 7 维度 KVM Megatest（Dims 1–7），覆盖真实 Debian 13 glibc 2.41 用户态、文件系统、网络、容器与回归 |
 | `Performance measurements` | PR（路径过滤）；手动 | 内核微基准性能跟踪 |
 | `Extended tests` | 每周日 03:00 UTC；手动 | Ubuntu 22.04/24.04、扩展 SMP、Ext3/JBD2、七种 900 秒压力场景、IOMMU 兼容性 |
