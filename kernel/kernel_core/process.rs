@@ -15371,6 +15371,10 @@ fn try_pop_recycled_pcb_for_fork(
         proc.files_released = false;
         proc.exit_code = None;
         proc.thread_group.init_job_control(pid);
+        if pid == 1 {
+            proc.thread_group.set_has_ctty(true);
+            console_tty_init_root_session(proc.thread_group.job());
+        }
         proc.group_fatal = false;
         proc.group_live = true;
         proc.wait_claimed.store(false, Ordering::Release);
@@ -28541,7 +28545,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             lsm::syscall_test::clear_task(pid);
             crate::fork::cow_test::clear(pid);
             crate::fork::shared_fault_test::clear(pid);
-            crate::fork::shared_release_test::clear(pid, generation);
         }
 
         // A fatal outcome ends the whole thread group. Publish
@@ -28896,6 +28899,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 }
             }
         }
+
+        #[cfg(feature = "syscall_test")]
+        crate::fork::shared_release_test::clear(pid, generation);
 
         // Detach from cgroup (decrement task count) AFTER early `exit_mm` has
         // released this task's user memory charges, and strictly BEFORE
@@ -29881,7 +29887,7 @@ fn publish_console_job(tty: &mut JobGroup, job: JobGroup) -> Option<(JobGroup, u
 
 fn console_tty_init_root_session(job: JobGroup) {
     with_irq_safe_lock(&CONSOLE_TTY, |tty| {
-        if tty.sid == 0 {
+        if tty.sid == 0 || (tty.sid == job.sid && !tty.same_session(job)) {
             let _ = publish_console_job(tty, job);
         }
     });
@@ -29918,20 +29924,21 @@ pub(crate) fn console_tty_attach(
     job: JobGroup,
     steal: bool,
     is_privileged: bool,
-) -> Result<(), crate::syscall::SyscallError> {
-    let drained = with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+) -> Result<Option<ProcessId>, crate::syscall::SyscallError> {
+    let (stolen_sid, drained) = with_irq_safe_lock(&CONSOLE_TTY, |tty| {
         if tty.same_session(job) {
-            return Ok(None);
+            return Ok((None, None));
         }
         if tty.sid != 0 && !(steal && is_privileged) {
             return Err(crate::syscall::SyscallError::EPERM);
         }
-        Ok(publish_console_job(tty, job))
+        let prev_sid = (tty.sid != 0).then_some(tty.sid);
+        Ok((prev_sid, publish_console_job(tty, job)))
     })?;
     if let Some((old_fg, bits, old_epoch)) = drained {
         crate::tty::deliver_latched_signals(old_fg, bits, old_epoch);
     }
-    Ok(())
+    Ok(stolen_sid)
 }
 
 pub(crate) fn console_tty_get_fg_pgid(
@@ -32531,6 +32538,8 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                 let watchdog_handle = proc.watchdog_handle.take();
                 let joined_cpuset = proc.ppid == 0;
                 let cpuset_id = proc.cpuset_id;
+                let release_console_job =
+                    (proc.tgid == proc.thread_group.sid()).then(|| proc.thread_group.job());
 
                 // Determine whether another live process shares this address space.
                 // If memory_space was already zeroed by the caller (to prevent
@@ -32561,6 +32570,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                     watchdog_handle,
                     joined_cpuset,
                     cpuset_id,
+                    release_console_job,
                 ))
             } else {
                 None
@@ -32584,8 +32594,12 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
         watchdog_handle,
         joined_cpuset,
         cpuset_id,
+        release_console_job,
     )) = cleanup_info
     {
+        if let Some(job) = release_console_job {
+            let _ = console_tty_release_session_for_hangup(job);
+        }
         // Observability: Unregister watchdog before releasing other resources.
         if let Some(handle) = watchdog_handle {
             if unregister_watchdog(&handle).is_err() {

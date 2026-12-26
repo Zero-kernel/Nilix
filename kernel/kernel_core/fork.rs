@@ -8500,6 +8500,13 @@ pub fn arm_shared_fault_busy_usercopy_probe() {
     FORCE_SHARED_USERCOPY_BUSY.store(true, Ordering::Release);
 }
 
+/// Return whether the one-shot forced-Busy usercopy probe is still armed.
+#[cfg(feature = "syscall_test")]
+#[inline]
+pub fn is_shared_fault_busy_usercopy_probe_armed() -> bool {
+    FORCE_SHARED_USERCOPY_BUSY.load(Ordering::Acquire)
+}
+
 /// Consume this CPU's one-shot hit after the shared-fault helper has returned.
 /// No logger or blocking lock may be used from the page-fault probe.
 #[cfg(feature = "syscall_test")]

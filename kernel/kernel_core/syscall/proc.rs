@@ -3873,6 +3873,45 @@ fn sys_clone_with_extra(
 ///   (WIFEXITED true, WEXITSTATUS = code). Signal deaths surface as this
 ///   kernel's unified 128+sig exit code, i.e. as an "exited" status — the
 ///   single-exit-code model predates signaled-death wstatus encoding.
+/// Resolve a caller-namespace PGID for `wait4(-pgid)` / `waitid(P_PGID, pgid)`.
+///
+/// A group leader that has already exited into `Zombie` is detached from live
+/// PID-namespace maps (`detach_pid_chain`), so `resolve_pid_in_namespace` returns
+/// `None` even while the zombie (or its group members) remains waitable. In the
+/// root PID namespace, local PGID equals global PGID directly; in nested
+/// namespaces, fall back to checking the caller's waitable children.
+fn resolve_wait_pgid_in_caller_ns(
+    caller: &ProcessArc,
+    owning_ns: Option<&crate::pid_namespace::PidNamespaceArc>,
+    local_pgid: ProcessId,
+) -> Result<ProcessId, SyscallError> {
+    let Some(ns) = owning_ns else {
+        return Ok(local_pgid);
+    };
+    if ns.is_root() {
+        return Ok(local_pgid);
+    }
+    if let Some(global) = crate::pid_namespace::resolve_pid_in_namespace(ns, local_pgid) {
+        return Ok(global);
+    }
+    let mut children = [0usize; 32];
+    let count = {
+        let p = caller.lock();
+        let n = p.children.len().min(children.len());
+        children[..n].copy_from_slice(&p.children[..n]);
+        n
+    };
+    for &cid in &children[..count] {
+        if let Some(child_arc) = get_process(cid) {
+            let child = child_arc.lock();
+            if child.wait_pid_in_namespace(ns) == Some(local_pgid) {
+                return Ok(child.thread_group.pgid());
+            }
+        }
+    }
+    Err(SyscallError::ECHILD)
+}
+
 pub(super) fn sys_wait4(
     pid_sel: i64,
     status: *mut i32,
@@ -3905,11 +3944,7 @@ pub(super) fn sys_wait4(
             .or_else(|| get_process(caller_pid))
             .ok_or(SyscallError::ESRCH)?;
         let owning_ns = crate::pid_namespace::owning_namespace(&caller.lock().pid_ns_chain);
-        let global_pgid = match owning_ns {
-            Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(&ns, local_pgid)
-                .ok_or(SyscallError::ECHILD)?,
-            None => local_pgid,
-        };
+        let global_pgid = resolve_wait_pgid_in_caller_ns(&caller, owning_ns.as_ref(), local_pgid)?;
         WaitTarget::Pgid(global_pgid)
     };
 
@@ -8812,11 +8847,7 @@ pub(super) fn sys_waitid(
         let global_pgid = if local_pgid == 0 {
             caller_pgid
         } else {
-            match owning_ns {
-                Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(&ns, local_pgid)
-                    .ok_or(SyscallError::ECHILD)?,
-                None => local_pgid,
-            }
+            resolve_wait_pgid_in_caller_ns(&caller, owning_ns.as_ref(), local_pgid)?
         };
         target = WaitTarget::Pgid(global_pgid);
     }

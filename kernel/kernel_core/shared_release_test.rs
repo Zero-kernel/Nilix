@@ -95,7 +95,7 @@ pub fn command(
     root: usize,
 ) -> Result<u64, ()> {
     with_probe(|p| {
-        if p.state == IDLE || epoch != p.epoch || root != p.root {
+        if p.state == IDLE || epoch != p.epoch {
             return Err(());
         }
         if op == 16 {
@@ -107,7 +107,10 @@ pub fn command(
             p.reaper_cpu = cpu;
             return Ok(0);
         }
-        if p.owner != (pid, generation) || cpu_local::current_cpu_id() != p.owner_cpu {
+        if root != p.root
+            || p.owner != (pid, generation)
+            || cpu_local::current_cpu_id() != p.owner_cpu
+        {
             return Err(());
         }
         match op {
