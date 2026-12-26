@@ -282,9 +282,12 @@ pub fn init() {
     CPUSET_INITIALIZED.store(true, Ordering::Release);
     bump_cpuset_generation();
 
-    // Register cpuset callbacks with kernel_core for fork/exit notifications
+    // Register cpuset callbacks with kernel_core for fork/exit notifications and cgroup cpuset kicks
     kernel_core::register_cpuset_task_joined(cpuset_task_joined_callback);
     kernel_core::register_cpuset_task_left(cpuset_task_left_callback);
+    kernel_core::register_cpuset_kick_cpus(
+        crate::enhanced_scheduler::Scheduler::kick_cpus_for_cpuset,
+    );
 
     klog_always!(
         "[CPUSET] Initialized: {} CPU(s) online",

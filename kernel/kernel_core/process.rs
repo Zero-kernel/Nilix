@@ -537,6 +537,10 @@ pub type CpusetTaskJoinedCallback = fn(u32);
 /// Parameter: cpuset_id (u32)
 pub type CpusetTaskLeftCallback = fn(u32);
 
+/// Cpuset: Callback to kick online CPUs excluded by a cgroup/cpuset mask update.
+/// Parameter: cpu_mask (u64) of CPUs to reschedule/evict.
+pub type CpusetKickCpusCallback = fn(u64);
+
 /// KPTI: Callback to update per-CPU GS-addressable CR3 pair
 ///
 /// Called during context switch to keep the syscall entry/exit assembly's
@@ -14100,6 +14104,7 @@ static FUTEX_EXEC: spin::Once<FutexExecCallback> = spin::Once::new();
 static CPUSET_TASK_JOINED: spin::Once<CpusetTaskJoinedCallback> = spin::Once::new();
 /// Cpuset: Task left callback (for process exit)
 static CPUSET_TASK_LEFT: spin::Once<CpusetTaskLeftCallback> = spin::Once::new();
+static CPUSET_KICK_CPUS: spin::Once<CpusetKickCpusCallback> = spin::Once::new();
 
 /// Issue #109 §4.2: lock-free cached physical address of the boot PML4 root.
 ///
@@ -27259,6 +27264,11 @@ pub fn register_cpuset_task_left(callback: CpusetTaskLeftCallback) {
     let _ = CPUSET_TASK_LEFT.call_once(|| callback);
 }
 
+/// Cpuset: Register callback to kick online CPUs removed from a cgroup/cpuset mask.
+pub fn register_cpuset_kick_cpus(callback: CpusetKickCpusCallback) {
+    let _ = CPUSET_KICK_CPUS.call_once(|| callback);
+}
+
 /// Cpuset: Notify that a task joined a cpuset
 ///
 /// Called when a new process is created via fork/clone.
@@ -27274,6 +27284,16 @@ pub fn notify_cpuset_task_joined(cpuset_id: u32) {
 pub fn notify_cpuset_task_left(cpuset_id: u32) {
     if let Some(cb) = CPUSET_TASK_LEFT.get().copied() {
         cb(cpuset_id);
+    }
+}
+
+/// Cpuset: Kick online CPUs excluded by a cgroup cpuset change or migration.
+pub fn notify_cpuset_kick_cpus(cpu_mask: u64) {
+    if cpu_mask == 0 {
+        return;
+    }
+    if let Some(cb) = CPUSET_KICK_CPUS.get().copied() {
+        cb(cpu_mask);
     }
 }
 
