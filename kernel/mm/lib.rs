@@ -135,9 +135,9 @@ pub use page_table::{
     MAX_DIRECT_MAP_LIMIT, MAX_KPATCH_EXEC_PAGES, PHYSICAL_MEMORY_OFFSET, TEXT_POKE_WINDOW_VA,
 };
 pub use resource_ledger::{
-    LedgerError, LedgerGuard, MultiOwnerLedgerGuard, OwnerKey, QuotaPolicy, ResourceClass,
-    ResourceLedger, ResourcePrincipal, StaticAtomicLedger, StaticLedgerGuard, TransferPolicy,
-    STATIC_SLOT_UNCHARGED, UNMAPPED_HOST_UID,
+    BoundedLedgerGuard, BoundedResourceLedger, LedgerError, LedgerGuard, MultiOwnerLedgerGuard,
+    OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger, ResourcePrincipal, StaticAtomicLedger,
+    StaticLedgerGuard, TransferPolicy, STATIC_SLOT_UNCHARGED, UNMAPPED_HOST_UID,
 };
 pub use rmap::{
     rmap_add, rmap_clone_from_parent_batch, rmap_collect_for_frame, rmap_collect_for_frame_checked,

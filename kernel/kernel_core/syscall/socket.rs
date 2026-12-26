@@ -4263,8 +4263,7 @@ pub(super) fn classify_rw_fd_fast_or_slow(
             caller_ns_id: cap::NamespaceId,
             ctx: lsm::ProcessCtx,
             cred: crate::unix_socket::UnixPeerCred,
-            ns_euid: u32,
-            ns_egid: u32,
+            eff_ids: crate::process::EffectiveHostIdSnapshot,
             non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
         },
         Netlink {
@@ -4397,8 +4396,7 @@ pub(super) fn classify_rw_fd_fast_or_slow(
             let caller_ns_id = proc.net_ns.id();
             let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
             let ctx = lsm_process_ctx_from_credentials(proc, &creds);
-            let ns_euid = creds.euid;
-            let ns_egid = creds.egid;
+            let eff_ids = creds.effective_host_id_snapshot();
             drop(creds);
             let cached_sock = unix_file.cached_sock_upgrade();
             let (cred, non_root_user_ns) = if !need_unix_cred {
@@ -4407,8 +4405,8 @@ pub(super) fn classify_rw_fd_fast_or_slow(
                 (
                     crate::unix_socket::UnixPeerCred {
                         host_tgid: proc.tgid,
-                        host_uid: Some(ns_euid),
-                        host_gid: Some(ns_egid),
+                        host_uid: Some(eff_ids.euid),
+                        host_gid: Some(eff_ids.egid),
                     },
                     None,
                 )
@@ -4430,8 +4428,7 @@ pub(super) fn classify_rw_fd_fast_or_slow(
                 caller_ns_id,
                 ctx,
                 cred,
-                ns_euid,
-                ns_egid,
+                eff_ids,
                 non_root_user_ns,
             }));
         }
@@ -4604,8 +4601,7 @@ pub(super) fn classify_rw_fd_fast_or_slow(
             caller_ns_id,
             ctx,
             mut cred,
-            ns_euid,
-            ns_egid,
+            eff_ids,
             non_root_user_ns,
         }) => {
             let sock = match cached_sock {
@@ -4617,8 +4613,9 @@ pub(super) fn classify_rw_fd_fast_or_slow(
             }
             let nonblock = (sock.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
             if let Some(user_ns) = non_root_user_ns {
-                cred.host_uid = user_ns.map_uid_from_ns(ns_euid);
-                cred.host_gid = user_ns.map_gid_from_ns(ns_egid);
+                let (host_uid, host_gid) = eff_ids.host_effective_ids(&user_ns);
+                cred.host_uid = host_uid;
+                cred.host_gid = host_gid;
             }
             slow_out.write(RwFdLookup::Socket(ResolvedSocketFd::Unix {
                 cap_id,
@@ -4734,8 +4731,7 @@ pub(super) fn classify_rw_fd_unified(
             caller_ns_id: cap::NamespaceId,
             ctx: lsm::ProcessCtx,
             cred: crate::unix_socket::UnixPeerCred,
-            ns_euid: u32,
-            ns_egid: u32,
+            eff_ids: crate::process::EffectiveHostIdSnapshot,
             non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
         },
         Netlink {
@@ -4878,8 +4874,7 @@ pub(super) fn classify_rw_fd_unified(
             let caller_ns_id = proc.net_ns.id();
             let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
             let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
-            let ns_euid = creds.euid;
-            let ns_egid = creds.egid;
+            let eff_ids = creds.effective_host_id_snapshot();
             drop(creds);
             let cached_sock = unix_file.cached_sock_upgrade();
             let (cred, non_root_user_ns) = if !need_unix_cred {
@@ -4888,8 +4883,8 @@ pub(super) fn classify_rw_fd_unified(
                 (
                     crate::unix_socket::UnixPeerCred {
                         host_tgid: proc.tgid,
-                        host_uid: Some(ns_euid),
-                        host_gid: Some(ns_egid),
+                        host_uid: Some(eff_ids.euid),
+                        host_gid: Some(eff_ids.egid),
                     },
                     None,
                 )
@@ -4911,8 +4906,7 @@ pub(super) fn classify_rw_fd_unified(
                 caller_ns_id,
                 ctx,
                 cred,
-                ns_euid,
-                ns_egid,
+                eff_ids,
                 non_root_user_ns,
             }))
         } else if let Some(nl_file) = any.downcast_ref::<NetlinkSocketFile>() {
@@ -5009,8 +5003,7 @@ pub(super) fn classify_rw_fd_unified(
             caller_ns_id,
             ctx,
             mut cred,
-            ns_euid,
-            ns_egid,
+            eff_ids,
             non_root_user_ns,
         } => {
             let sock = match cached_sock {
@@ -5022,8 +5015,9 @@ pub(super) fn classify_rw_fd_unified(
             }
             let nonblock = (sock.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
             if let Some(user_ns) = non_root_user_ns {
-                cred.host_uid = user_ns.map_uid_from_ns(ns_euid);
-                cred.host_gid = user_ns.map_gid_from_ns(ns_egid);
+                let (host_uid, host_gid) = eff_ids.host_effective_ids(&user_ns);
+                cred.host_uid = host_uid;
+                cred.host_gid = host_gid;
             }
             Ok(RwFdLookup::Socket(ResolvedSocketFd::Unix {
                 cap_id,
@@ -5146,8 +5140,7 @@ fn resolve_socket_fd_unified_inner(
             caller_ns_id: cap::NamespaceId,
             ctx: lsm::ProcessCtx,
             cred: crate::unix_socket::UnixPeerCred,
-            ns_euid: u32,
-            ns_egid: u32,
+            eff_ids: crate::process::EffectiveHostIdSnapshot,
             non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
         },
         Netlink {
@@ -5208,8 +5201,7 @@ fn resolve_socket_fd_unified_inner(
             let caller_ns_id = proc.net_ns.id();
             let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
             let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
-            let ns_euid = creds.euid;
-            let ns_egid = creds.egid;
+            let eff_ids = creds.effective_host_id_snapshot();
             drop(creds);
             let cached_sock = unix_file.cached_sock_upgrade();
             let (cred, non_root_user_ns) = if !need_unix_cred {
@@ -5218,8 +5210,8 @@ fn resolve_socket_fd_unified_inner(
                 (
                     crate::unix_socket::UnixPeerCred {
                         host_tgid: proc.tgid,
-                        host_uid: Some(ns_euid),
-                        host_gid: Some(ns_egid),
+                        host_uid: Some(eff_ids.euid),
+                        host_gid: Some(eff_ids.egid),
                     },
                     None,
                 )
@@ -5241,8 +5233,7 @@ fn resolve_socket_fd_unified_inner(
                 caller_ns_id,
                 ctx,
                 cred,
-                ns_euid,
-                ns_egid,
+                eff_ids,
                 non_root_user_ns,
             }
         } else if let Some(nl_file) = fd_obj.as_any().downcast_ref::<NetlinkSocketFile>() {
@@ -5318,8 +5309,7 @@ fn resolve_socket_fd_unified_inner(
             caller_ns_id,
             ctx,
             mut cred,
-            ns_euid,
-            ns_egid,
+            eff_ids,
             non_root_user_ns,
         } => {
             let sock = match cached_sock {
@@ -5331,8 +5321,9 @@ fn resolve_socket_fd_unified_inner(
             }
             let nonblock = (sock.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
             if let Some(user_ns) = non_root_user_ns {
-                cred.host_uid = user_ns.map_uid_from_ns(ns_euid);
-                cred.host_gid = user_ns.map_gid_from_ns(ns_egid);
+                let (host_uid, host_gid) = eff_ids.host_effective_ids(&user_ns);
+                cred.host_uid = host_uid;
+                cred.host_gid = host_gid;
             }
             Ok(SocketFdLookup::Resolved(ResolvedSocketFd::Unix {
                 cap_id,
@@ -11163,8 +11154,7 @@ pub(super) fn resolve_pinned_socket_from_desc(
             caller_ns_id: cap::NamespaceId,
             ctx: lsm::ProcessCtx,
             cred: crate::unix_socket::UnixPeerCred,
-            ns_euid: u32,
-            ns_egid: u32,
+            eff_ids: crate::process::EffectiveHostIdSnapshot,
             non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
         },
         Netlink {
@@ -11270,8 +11260,7 @@ pub(super) fn resolve_pinned_socket_from_desc(
                 let caller_ns_id = proc.net_ns.id();
                 let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
                 let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
-                let ns_euid = creds.euid;
-                let ns_egid = creds.egid;
+                let eff_ids = creds.effective_host_id_snapshot();
                 drop(creds);
                 let cached_sock = unix_file.cached_sock_upgrade();
                 let (cred, non_root_user_ns) = if !need_unix_cred {
@@ -11280,8 +11269,8 @@ pub(super) fn resolve_pinned_socket_from_desc(
                     (
                         crate::unix_socket::UnixPeerCred {
                             host_tgid: proc.tgid,
-                            host_uid: Some(ns_euid),
-                            host_gid: Some(ns_egid),
+                            host_uid: Some(eff_ids.euid),
+                            host_gid: Some(eff_ids.egid),
                         },
                         None,
                     )
@@ -11303,8 +11292,7 @@ pub(super) fn resolve_pinned_socket_from_desc(
                     caller_ns_id,
                     ctx,
                     cred,
-                    ns_euid,
-                    ns_egid,
+                    eff_ids,
                     non_root_user_ns,
                 })
             }
@@ -11342,8 +11330,7 @@ pub(super) fn resolve_pinned_socket_from_desc(
             caller_ns_id,
             ctx,
             mut cred,
-            ns_euid,
-            ns_egid,
+            eff_ids,
             non_root_user_ns,
         } => {
             let sock = match cached_sock {
@@ -11355,8 +11342,9 @@ pub(super) fn resolve_pinned_socket_from_desc(
             }
             let nonblock = (sock.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
             if let Some(user_ns) = non_root_user_ns {
-                cred.host_uid = user_ns.map_uid_from_ns(ns_euid);
-                cred.host_gid = user_ns.map_gid_from_ns(ns_egid);
+                let (host_uid, host_gid) = eff_ids.host_effective_ids(&user_ns);
+                cred.host_uid = host_uid;
+                cred.host_gid = host_gid;
             }
             Ok(Some(ResolvedSocketFd::Unix {
                 cap_id,

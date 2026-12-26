@@ -423,6 +423,20 @@ fn fanotify_uid_mark_count(host_uid: u32) -> usize {
 ///
 /// Lock order: `InotifyInstance::inner` / `FanotifyInstance::inner` ->
 /// `FS_NOTIFY_INDEX` (pure leaf lock; NEVER acquires any table or instance lock).
+enum PreparedFanotifyIndex {
+    None,
+    Inode(mm::PreparedAdmittedMapCapacity<(u64, u64, u64), ()>),
+    Mount(mm::PreparedAdmittedMapCapacity<(u64, u64), ()>),
+    Fs(mm::PreparedAdmittedMapCapacity<(u64, u64), ()>),
+}
+
+enum RetiredFanotifyIndex {
+    None,
+    Inode(mm::RetiredAdmittedMapCapacity<(u64, u64, u64), ()>),
+    Mount(mm::RetiredAdmittedMapCapacity<(u64, u64), ()>),
+    Fs(mm::RetiredAdmittedMapCapacity<(u64, u64), ()>),
+}
+
 struct FsNotifyIndex {
     inotify_by_inode: AdmittedMap<(u64, u64, u64), ()>,
     fanotify_by_inode: AdmittedMap<(u64, u64, u64), ()>,
@@ -440,32 +454,109 @@ impl FsNotifyIndex {
         }
     }
 
-    fn insert_inotify(&mut self, fs_id: u64, ino: u64, id: u64) -> Result<(), SyscallError> {
+    fn prepare_inotify(
+        &self,
+    ) -> Result<Option<mm::PreparedAdmittedMapCapacity<(u64, u64, u64), ()>>, SyscallError> {
         self.inotify_by_inode
-            .try_insert((fs_id, ino, id), ())
-            .map(|_| ())
+            .prepare_capacity_for(1)
             .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    fn publish_inotify(
+        &mut self,
+        fs_id: u64,
+        ino: u64,
+        id: u64,
+        prepared: Option<mm::PreparedAdmittedMapCapacity<(u64, u64, u64), ()>>,
+    ) -> Option<mm::RetiredAdmittedMapCapacity<(u64, u64, u64), ()>> {
+        let retired =
+            prepared.and_then(|p| self.inotify_by_inode.install_prepared_deferred(p).ok());
+        let _ = self
+            .inotify_by_inode
+            .insert_unique_reserved((fs_id, ino, id), ());
+        retired
     }
 
     fn remove_inotify(&mut self, fs_id: u64, ino: u64, id: u64) {
         let _ = self.inotify_by_inode.remove(&(fs_id, ino, id));
     }
 
-    fn insert_fanotify(&mut self, key: FanotifyMarkKey, id: u64) -> Result<(), SyscallError> {
+    fn prepare_fanotify(
+        &self,
+        key: FanotifyMarkKey,
+    ) -> Result<PreparedFanotifyIndex, SyscallError> {
         match key {
-            FanotifyMarkKey::Inode { fs_id, ino } => self
+            FanotifyMarkKey::Inode { .. } => self
                 .fanotify_by_inode
-                .try_insert((fs_id, ino, id), ())
-                .map(|_| ()),
-            FanotifyMarkKey::Mount { mount_id } => self
+                .prepare_capacity_for(1)
+                .map(|p| p.map_or(PreparedFanotifyIndex::None, PreparedFanotifyIndex::Inode)),
+            FanotifyMarkKey::Mount { .. } => self
                 .fanotify_by_mount
-                .try_insert((mount_id, id), ())
-                .map(|_| ()),
-            FanotifyMarkKey::Filesystem { fs_id } => {
-                self.fanotify_by_fs.try_insert((fs_id, id), ()).map(|_| ())
-            }
+                .prepare_capacity_for(1)
+                .map(|p| p.map_or(PreparedFanotifyIndex::None, PreparedFanotifyIndex::Mount)),
+            FanotifyMarkKey::Filesystem { .. } => self
+                .fanotify_by_fs
+                .prepare_capacity_for(1)
+                .map(|p| p.map_or(PreparedFanotifyIndex::None, PreparedFanotifyIndex::Fs)),
         }
         .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    fn publish_fanotify(
+        &mut self,
+        key: FanotifyMarkKey,
+        id: u64,
+        prepared: PreparedFanotifyIndex,
+    ) -> RetiredFanotifyIndex {
+        match (key, prepared) {
+            (FanotifyMarkKey::Inode { fs_id, ino }, PreparedFanotifyIndex::Inode(p)) => {
+                let retired = self
+                    .fanotify_by_inode
+                    .install_prepared_deferred(p)
+                    .ok()
+                    .map_or(RetiredFanotifyIndex::None, RetiredFanotifyIndex::Inode);
+                let _ = self
+                    .fanotify_by_inode
+                    .insert_unique_reserved((fs_id, ino, id), ());
+                retired
+            }
+            (FanotifyMarkKey::Inode { fs_id, ino }, _) => {
+                let _ = self
+                    .fanotify_by_inode
+                    .insert_unique_reserved((fs_id, ino, id), ());
+                RetiredFanotifyIndex::None
+            }
+            (FanotifyMarkKey::Mount { mount_id }, PreparedFanotifyIndex::Mount(p)) => {
+                let retired = self
+                    .fanotify_by_mount
+                    .install_prepared_deferred(p)
+                    .ok()
+                    .map_or(RetiredFanotifyIndex::None, RetiredFanotifyIndex::Mount);
+                let _ = self
+                    .fanotify_by_mount
+                    .insert_unique_reserved((mount_id, id), ());
+                retired
+            }
+            (FanotifyMarkKey::Mount { mount_id }, _) => {
+                let _ = self
+                    .fanotify_by_mount
+                    .insert_unique_reserved((mount_id, id), ());
+                RetiredFanotifyIndex::None
+            }
+            (FanotifyMarkKey::Filesystem { fs_id }, PreparedFanotifyIndex::Fs(p)) => {
+                let retired = self
+                    .fanotify_by_fs
+                    .install_prepared_deferred(p)
+                    .ok()
+                    .map_or(RetiredFanotifyIndex::None, RetiredFanotifyIndex::Fs);
+                let _ = self.fanotify_by_fs.insert_unique_reserved((fs_id, id), ());
+                retired
+            }
+            (FanotifyMarkKey::Filesystem { fs_id }, _) => {
+                let _ = self.fanotify_by_fs.insert_unique_reserved((fs_id, id), ());
+                RetiredFanotifyIndex::None
+            }
+        }
     }
 
     fn remove_fanotify(&mut self, key: FanotifyMarkKey, id: u64) {
@@ -1155,19 +1246,22 @@ impl InotifyInstance {
             .watches
             .prepare_capacity_for(1)
             .map_err(|_| SyscallError::ENOMEM)?;
-        FS_NOTIFY_INDEX
-            .write()
-            .insert_inotify(fs_id, ino, self.id)?;
-        let watch_quota =
-            match INOTIFY_WATCH_LEDGER.try_reserve_with(self.quota_principal, 1, || {
-                QuotaPolicy::per_owner_only(inotify_max_user_watches() as u64, true)
-            }) {
-                Ok(guard) => guard,
-                Err(err) => {
-                    FS_NOTIFY_INDEX.write().remove_inotify(fs_id, ino, self.id);
-                    return Err(map_notify_watch_err(err));
-                }
-            };
+        // Stage global watch-index capacity BEFORE committing the final quota
+        // reservation and publish into `FS_NOTIFY_INDEX` only after quota
+        // succeeds, so a quota refusal never leaves an enlarged global index
+        // charged to the failing caller.
+        let (watch_quota, retired_idx) = {
+            let mut idx = FS_NOTIFY_INDEX.write();
+            let prepared_idx = idx.prepare_inotify()?;
+            let watch_quota = INOTIFY_WATCH_LEDGER
+                .try_reserve_with(self.quota_principal, 1, || {
+                    QuotaPolicy::per_owner_only(inotify_max_user_watches() as u64, true)
+                })
+                .map_err(map_notify_watch_err)?;
+            let retired_idx = idx.publish_inotify(fs_id, ino, self.id, prepared_idx);
+            (watch_quota, retired_idx)
+        };
+        drop(retired_idx);
         if let Some(p) = prepared_by_inode {
             let _ = inner.by_inode.install_prepared_deferred(p);
         }
@@ -1852,15 +1946,16 @@ impl FanotifyInstance {
                     .marks
                     .prepare_capacity_for(1)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                FS_NOTIFY_INDEX.write().insert_fanotify(key, self.id)?;
-                let mark_quota =
-                    match FANOTIFY_MARK_LEDGER.try_reserve(self.quota_principal, 1, mark_policy) {
-                        Ok(guard) => guard,
-                        Err(err) => {
-                            FS_NOTIFY_INDEX.write().remove_fanotify(key, self.id);
-                            return Err(map_notify_watch_err(err));
-                        }
-                    };
+                let (mark_quota, retired_idx) = {
+                    let mut idx = FS_NOTIFY_INDEX.write();
+                    let prepared_idx = idx.prepare_fanotify(key)?;
+                    let mark_quota = FANOTIFY_MARK_LEDGER
+                        .try_reserve(self.quota_principal, 1, mark_policy)
+                        .map_err(map_notify_watch_err)?;
+                    let retired_idx = idx.publish_fanotify(key, self.id, prepared_idx);
+                    (mark_quota, retired_idx)
+                };
+                drop(retired_idx);
                 let entry = if is_ignored {
                     FanotifyMark {
                         mask: 0,

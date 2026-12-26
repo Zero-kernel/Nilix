@@ -1469,6 +1469,204 @@ impl<const SLOTS: usize> Drop for StaticLedgerGuard<'_, SLOTS> {
 }
 
 // ============================================================================
+// Bounded Kernel-Owned Resource Ledger (Zero Per-Caller Heap Charge)
+// ============================================================================
+
+struct BoundedLedgerInner<const SLOTS: usize> {
+    global: u64,
+    len: usize,
+    owners: [(OwnerKey, u64); SLOTS],
+}
+
+impl<const SLOTS: usize> BoundedLedgerInner<SLOTS> {
+    const fn new() -> Self {
+        Self {
+            global: 0,
+            len: 0,
+            owners: [(OwnerKey::KernelInternal, 0); SLOTS],
+        }
+    }
+
+    fn find_owner(&self, owner: OwnerKey) -> Option<usize> {
+        for idx in 0..self.len {
+            if self.owners[idx].0 == owner {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn owner_used(&self, owner: OwnerKey) -> u64 {
+        self.find_owner(owner).map_or(0, |idx| self.owners[idx].1)
+    }
+
+    fn dec_owner(&mut self, owner: OwnerKey, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        if let Some(idx) = self.find_owner(owner) {
+            debug_assert!(
+                self.owners[idx].1 >= amount,
+                "bounded resource ledger owner underflow: used={} release={}",
+                self.owners[idx].1,
+                amount
+            );
+            let next = self.owners[idx].1.saturating_sub(amount);
+            if next == 0 {
+                let last = self.len - 1;
+                self.owners[idx] = self.owners[last];
+                self.owners[last] = (OwnerKey::KernelInternal, 0);
+                self.len = last;
+            } else {
+                self.owners[idx].1 = next;
+            }
+        }
+    }
+}
+
+/// Bounded, kernel-owned shared S7 ledger storing active per-owner totals in
+/// fixed inline storage (`SLOTS` simultaneously active distinct owners).
+///
+/// Designed for byte/object ledgers whose admission runs BEFORE fallible
+/// external allocations (such as DRM physical page allocation), where table
+/// growth must NEVER charge the requesting task's `HeapOwner` if a later step
+/// fails and drops the guard. Owner slots are reclaimed immediately when an
+/// owner's live usage reaches `0`.
+pub struct BoundedResourceLedger<const SLOTS: usize> {
+    class: ResourceClass,
+    global_used: AtomicU64,
+    inner: Mutex<BoundedLedgerInner<SLOTS>>,
+}
+
+impl<const SLOTS: usize> BoundedResourceLedger<SLOTS> {
+    /// Construct a new empty bounded kernel-owned ledger.
+    pub const fn new(class: ResourceClass) -> Self {
+        Self {
+            class,
+            global_used: AtomicU64::new(0),
+            inner: Mutex::new(BoundedLedgerInner::new()),
+        }
+    }
+
+    #[inline]
+    pub const fn class(&self) -> ResourceClass {
+        self.class
+    }
+
+    #[inline]
+    pub fn global_used(&self) -> u64 {
+        self.global_used.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn owner_used(&self, owner: OwnerKey) -> u64 {
+        self.inner.lock().owner_used(owner)
+    }
+
+    #[inline]
+    pub fn tracked_owner_count(&self) -> usize {
+        self.inner.lock().len
+    }
+
+    /// Allocation-free quota preflight matching [`Self::try_reserve`].
+    pub fn check_reserve(
+        &self,
+        principal: ResourcePrincipal,
+        amount: u64,
+        policy: QuotaPolicy,
+    ) -> Result<(), LedgerError> {
+        let track_owner = policy.tracks_owner(principal);
+        let inner = self.inner.lock();
+        let cur_owner = if track_owner {
+            inner.owner_used(principal.owner)
+        } else {
+            0
+        };
+        ResourceLedger::check_policy_only(inner.global, cur_owner, principal, amount, policy)
+    }
+
+    /// Reserve `amount` units for `principal` under `policy` using fixed
+    /// kernel-owned storage (zero heap allocation, zero per-caller heap charge).
+    pub fn try_reserve<'a>(
+        &'a self,
+        principal: ResourcePrincipal,
+        amount: u64,
+        policy: QuotaPolicy,
+    ) -> Result<BoundedLedgerGuard<'a, SLOTS>, LedgerError> {
+        let track_owner = policy.tracks_owner(principal);
+        let mut inner = self.inner.lock();
+        let existing_idx = if track_owner {
+            inner.find_owner(principal.owner)
+        } else {
+            None
+        };
+        let cur_owner = existing_idx.map_or(0, |idx| inner.owners[idx].1);
+        ResourceLedger::check_policy_only(inner.global, cur_owner, principal, amount, policy)?;
+
+        let next_global = inner
+            .global
+            .checked_add(amount)
+            .ok_or(LedgerError::Overflow)?;
+
+        if track_owner && amount > 0 {
+            let next_owner = cur_owner.checked_add(amount).ok_or(LedgerError::Overflow)?;
+            if let Some(idx) = existing_idx {
+                inner.owners[idx].1 = next_owner;
+            } else {
+                if inner.len >= SLOTS {
+                    return Err(LedgerError::OutOfMemory);
+                }
+                let idx = inner.len;
+                inner.owners[idx] = (principal.owner, next_owner);
+                inner.len = idx + 1;
+            }
+        }
+
+        inner.global = next_global;
+        self.global_used.store(next_global, Ordering::Release);
+
+        Ok(BoundedLedgerGuard {
+            ledger: self,
+            owner: principal.owner,
+            amount,
+            charged_owner: track_owner,
+        })
+    }
+
+    fn release(&self, owner: OwnerKey, amount: u64, charged_owner: bool) {
+        let mut inner = self.inner.lock();
+        debug_assert!(
+            inner.global >= amount,
+            "bounded resource ledger global underflow on {:?}: used={} release={}",
+            self.class,
+            inner.global,
+            amount
+        );
+        inner.global = inner.global.saturating_sub(amount);
+        self.global_used.store(inner.global, Ordering::Release);
+        if charged_owner {
+            inner.dec_owner(owner, amount);
+        }
+    }
+}
+
+/// RAII charge token returned by [`BoundedResourceLedger::try_reserve`].
+#[must_use = "dropping a BoundedLedgerGuard immediately releases the reserved resource quota"]
+pub struct BoundedLedgerGuard<'a, const SLOTS: usize> {
+    ledger: &'a BoundedResourceLedger<SLOTS>,
+    owner: OwnerKey,
+    amount: u64,
+    charged_owner: bool,
+}
+
+impl<const SLOTS: usize> Drop for BoundedLedgerGuard<'_, SLOTS> {
+    fn drop(&mut self) {
+        self.ledger
+            .release(self.owner, self.amount, self.charged_owner);
+    }
+}
+
+// ============================================================================
 // Hosted Unit Tests (S7 Work Item 2)
 // ============================================================================
 
@@ -1889,5 +2087,39 @@ mod tests {
         for uid in 20_000u32..20_004u32 {
             assert_eq!(conc.uid_count(uid), 0);
         }
+    }
+
+    #[test]
+    fn s7_bounded_resource_ledger_reclaims_slots_without_heap_charge() {
+        let ledger = BoundedResourceLedger::<2>::new(ResourceClass::DrmBackingBytes);
+        let policy = QuotaPolicy::per_owner_only(8192, true);
+        let u1 = ResourcePrincipal::effective_host_uid(1001, true);
+        let u2 = ResourcePrincipal::effective_host_uid(1002, true);
+        let u3 = ResourcePrincipal::effective_host_uid(1003, true);
+
+        let g1 = ledger.try_reserve(u1, 4096, policy).expect("u1");
+        let g2 = ledger.try_reserve(u2, 4096, policy).expect("u2");
+        assert_eq!(ledger.tracked_owner_count(), 2);
+        assert_eq!(
+            ledger.try_reserve(u3, 4096, policy).err(),
+            Some(LedgerError::OutOfMemory)
+        );
+        // Per-owner cap still enforces OwnerQuotaExceeded before slot check.
+        assert_eq!(
+            ledger.try_reserve(u1, 8192, policy).err(),
+            Some(LedgerError::OwnerQuotaExceeded)
+        );
+        // Dropping u1 immediately reclaims its slot for u3.
+        drop(g1);
+        assert_eq!(ledger.owner_used(u1.owner), 0);
+        assert_eq!(ledger.tracked_owner_count(), 1);
+        let g3 = ledger
+            .try_reserve(u3, 4096, policy)
+            .expect("u3 reuses slot");
+        assert_eq!(ledger.owner_used(u3.owner), 4096);
+        assert_eq!(ledger.global_used(), 8192);
+        drop((g2, g3));
+        assert_eq!(ledger.global_used(), 0);
+        assert_eq!(ledger.tracked_owner_count(), 0);
     }
 }

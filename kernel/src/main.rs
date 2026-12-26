@@ -1910,12 +1910,14 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Register order-0 physical frame allocator for DRM dumb/PRIME buffers before
     // initializing `/dev/dri/card0` & `/dev/dri/renderD128` so Mesa/compositor
     // multi-megabyte surfaces bypass the bounded kernel heap.
-    // S7 (#685): enforce the per-host-UID 1/4 ceiling through the shared
-    // resource ledger, while leaving the global ceiling and 1/4 DRM master
-    // reserve to `DrmBackingQuota` (so a non-root compositor holding DRM master
-    // retains its reserved last quarter even when other UIDs occupy 3/4).
-    static DRM_BACKING_LEDGER: mm::ResourceLedger =
-        mm::ResourceLedger::new(mm::ResourceClass::DrmBackingBytes, mm::HeapClass::Vfs);
+    // S7 (#685): enforce the per-host-UID 1/4 ceiling through a bounded
+    // kernel-owned shared resource ledger (zero per-caller heap charge even if
+    // subsequent DRM physical page allocation returns `ENOMEM`), while leaving
+    // the global ceiling and 1/4 DRM master reserve to `DrmBackingQuota` (so a
+    // non-root compositor holding DRM master retains its reserved last quarter
+    // even when other UIDs occupy 3/4).
+    static DRM_BACKING_LEDGER: mm::BoundedResourceLedger<512> =
+        mm::BoundedResourceLedger::new(mm::ResourceClass::DrmBackingBytes);
     drivers::drm_virtio_gpu::register_page_allocator(
         drivers::drm_virtio_gpu::DrmPageAllocatorHooks {
             try_charge: |bytes| {
