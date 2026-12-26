@@ -109,6 +109,30 @@ impl<T> PreparedAdmittedVecCapacity<T> {
         Self::with_reservation(target, reserve_vec::<T>(class, target)?)
     }
 
+    fn try_new_with_scope(
+        class: HeapClass,
+        target: usize,
+    ) -> Result<Self, (AdmittedAllocError, crate::heap_admission::HeapRefusalScope)> {
+        let empty = crate::heap_admission::HeapRefusalScope::default();
+        let bytes =
+            vec_charge_bytes::<T>(target).map_err(|err| (AdmittedAllocError::from(err), empty))?;
+        let mut reservation = crate::heap_admission::try_reserve_with_scope(class, bytes)
+            .map_err(|(err, scope)| (AdmittedAllocError::from(err), scope))?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(target)
+            .map_err(|_| (AdmittedAllocError::AllocationFailed, empty))?;
+        let actual = vec_charge_bytes::<T>(values.capacity())
+            .map_err(|err| (AdmittedAllocError::from(err), empty))?;
+        reservation
+            .resize_with_scope(actual)
+            .map_err(|(err, scope)| (AdmittedAllocError::from(err), scope))?;
+        Ok(Self {
+            values,
+            reservation,
+        })
+    }
+
     fn with_reservation(
         target: usize,
         mut reservation: HeapReservation,
@@ -177,6 +201,11 @@ impl<T> AdmittedVec<T> {
     #[inline]
     pub fn charge_owner_key(&self) -> usize {
         self.charge.as_ref().map_or(0, HeapCharge::owner_key)
+    }
+
+    #[inline]
+    pub fn charge_host_uid(&self) -> Option<u32> {
+        self.charge.as_ref().and_then(HeapCharge::try_host_uid)
     }
 
     #[inline]
@@ -360,6 +389,25 @@ impl<T> AdmittedVec<T> {
         Ok(())
     }
 
+    /// Reserve exact capacity, propagating the refusing owner key and host UID
+    /// captured during admission on scoped limit refusals.
+    pub fn try_reserve_exact_with_scope(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), (AdmittedAllocError, crate::heap_admission::HeapRefusalScope)> {
+        let empty = crate::heap_admission::HeapRefusalScope::default();
+        let required = self.values.len().checked_add(additional).ok_or((
+            AdmittedAllocError::Admission(HeapAdmissionError::ArithmeticOverflow),
+            empty,
+        ))?;
+        if required > self.values.capacity() {
+            let prepared = PreparedAdmittedVecCapacity::try_new_with_scope(self.class, required)?;
+            self.install_prepared(prepared)
+                .map_err(|err| (err, empty))?;
+        }
+        Ok(())
+    }
+
     /// Allocation-free publication after capacity preparation.
     pub fn push_reserved(&mut self, value: T) -> Result<(), T> {
         if self.values.len() == self.values.capacity() {
@@ -457,6 +505,16 @@ impl AdmittedVec<u8> {
         if let Some(prepared) = out.prepare_exact_capacity(len)? {
             out.install_prepared(prepared)?;
         }
+        out.values.resize(len, 0);
+        Ok(out)
+    }
+
+    pub fn try_zeroed_with_scope(
+        class: HeapClass,
+        len: usize,
+    ) -> Result<Self, (AdmittedAllocError, crate::heap_admission::HeapRefusalScope)> {
+        let mut out = Self::new(class);
+        out.try_reserve_exact_with_scope(len)?;
         out.values.resize(len, 0);
         Ok(out)
     }
@@ -665,6 +723,11 @@ impl<T> AdmittedDeque<T> {
     #[inline]
     pub fn charge_owner_key(&self) -> usize {
         self.charge.as_ref().map_or(0, HeapCharge::owner_key)
+    }
+
+    #[inline]
+    pub fn charge_host_uid(&self) -> Option<u32> {
+        self.charge.as_ref().and_then(HeapCharge::try_host_uid)
     }
 
     #[inline]
@@ -1048,6 +1111,11 @@ impl<K: Ord, V> AdmittedMap<K, V> {
     #[inline]
     pub fn charge_owner_key(&self) -> usize {
         self.charge.as_ref().map_or(0, HeapCharge::owner_key)
+    }
+
+    #[inline]
+    pub fn charge_host_uid(&self) -> Option<u32> {
+        self.charge.as_ref().and_then(HeapCharge::try_host_uid)
     }
 
     #[inline]

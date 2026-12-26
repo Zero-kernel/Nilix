@@ -2115,8 +2115,10 @@ extern "C" fn debug_handler(
 
     let returning_to_user = (stack_frame.code_segment.0 & 0x3) == 3;
     if !returning_to_user {
+        let mut rip = stack_frame.instruction_pointer.as_u64();
         let mut rflags = stack_frame.cpu_flags.bits();
-        if kernel_core::probes::handle_kprobe_singlestep(&mut rflags) {
+        if kernel_core::probes::handle_kprobe_singlestep(&mut rip, &mut rflags) {
+            stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
             stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(rflags);
         } else {
             // Non-kprobe Ring-0 `#DB`: covers both Ring-0 `usercopy` hitting a
@@ -3283,7 +3285,7 @@ extern "C" fn page_fault_handler(
                         if reclaimed {
                             return;
                         }
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
                             fault_addr,
                             pid
@@ -3291,7 +3293,7 @@ extern "C" fn page_fault_handler(
                     } else if usercopy::is_in_usercopy() {
                         usercopy::mark_usercopy_needs_reclaim();
                     } else {
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory",
                             fault_addr,
                             pid
@@ -3303,7 +3305,7 @@ extern "C" fn page_fault_handler(
                     // correct, but the reason must be recorded: the previous
                     // code reported allocator exhaustion and refcount
                     // corruption as "not a COW page", making both invisible.
-                    klog_force!(
+                    klog_force_ratelimited!(
                         "R186-10: COW resolution failed at {:#x} (pid {}): {:?}",
                         fault_addr,
                         pid,
@@ -3355,7 +3357,7 @@ extern "C" fn page_fault_handler(
                         match res {
                             Ok(()) | Err(kernel_core::swap::SwapInError::Retry) => return,
                             Err(kernel_core::swap::SwapInError::Fatal) => {
-                                klog_force!(
+                                klog_force_ratelimited!(
                                     "MM: swap-in fault failed at {:#x} (pid {})",
                                     fault_addr,
                                     pid
@@ -3411,7 +3413,7 @@ extern "C" fn page_fault_handler(
                                 demand_file_sigbus = true;
                             }
                             Err(kernel_core::fork::ElfDemandFaultError::Fatal) => {
-                                klog_force!(
+                                klog_force_ratelimited!(
                                     "MM: demand ELF fault failed at {:#x} (pid {})",
                                     fault_addr,
                                     pid
@@ -3470,7 +3472,7 @@ extern "C" fn page_fault_handler(
                         if reclaimed {
                             return;
                         }
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
                             fault_addr,
                             pid
@@ -3478,7 +3480,7 @@ extern "C" fn page_fault_handler(
                     } else if usercopy::is_in_usercopy() {
                         usercopy::mark_usercopy_needs_reclaim();
                     } else {
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory",
                             fault_addr,
                             pid
@@ -3486,7 +3488,7 @@ extern "C" fn page_fault_handler(
                     }
                 }
                 kernel_core::fork::SharedFaultResult::Fatal(reason) => {
-                    klog_force!(
+                    klog_force_ratelimited!(
                         "MM: demand fault resolution failed at {:#x} (pid {}): {:?}",
                         fault_addr,
                         pid,
@@ -4593,18 +4595,32 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
         let timestamp_ms = if is_bsp {
             kernel_core::time::on_timer_tick_delta(delta_ticks);
             drivers::vga_buffer::serial_tx_kick_if_pending();
-
-            // Observability: Poll watchdogs for hung-task detection.
-            // Only BSP polls to avoid duplicate detections. The poll function
-            // internally fires the hung_task tracepoint for any timed-out tasks
-            // and increments the WatchdogTrips counter.
-            let now_ms = kernel_core::time::current_timestamp_ms();
-            let _tripped = poll_watchdogs(now_ms);
-            now_ms
+            kernel_core::time::current_timestamp_ms()
         } else {
             // APs also need a timestamp for profiling
             kernel_core::time::current_timestamp_ms()
         };
+
+        // Observability: Refresh per-CPU heartbeat ONLY when interrupting user
+        // mode (non-preemptible kernel loops with IF=1 must NOT self-refresh so
+        // soft lockups are detected by the online neighbour CPU; `execute_switch`,
+        // `cond_resched`, and `wait_kick` idle/halt record Ring-0 progress).
+        // Run the 1 Hz online-neighbour lockup check and globally rate-limited
+        // 1 Hz hung-task scan using hardware-backed monotonic ms on all CPUs.
+        let in_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
+        let mono_ms = kernel_core::time::monotonic_ns() / 1_000_000;
+        if in_user_mode {
+            trace::watchdog::cpu_heartbeat(cpu_id, mono_ms);
+        } else {
+            trace::watchdog::cpu_exit_idle_on_tick(cpu_id, mono_ms);
+        }
+        let _ = trace::watchdog::poll_neighbor_cpu_lockup(
+            cpu_id,
+            cpu_local::online_cpu_mask(),
+            mono_ms,
+            trace::watchdog::DEFAULT_CPU_LOCKUP_TIMEOUT_MS,
+        );
+        let _tripped = poll_watchdogs(mono_ms);
 
         // Observability: Sample RIP for PC profiler on all CPUs.
         // This captures the instruction pointer where the timer interrupted execution.
@@ -4627,7 +4643,6 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
         // 通过钩子调用调度器的时钟 tick 处理
         // 调度器会更新时间片并设置 NEED_RESCHED 标志（如需要）
         // All CPUs need scheduler ticks for time slice management
-        let in_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
         on_scheduler_tick_with_mode_and_delta(in_user_mode, delta_ticks);
     }
 

@@ -954,6 +954,11 @@ impl<F: FnMut() -> bool> HaltOps for KernelHalt<F> {
             }
         }
 
+        // Mark this CPU intentionally halted in `sti; hlt` so tickless idle or
+        // blocked-wait halt never false-trips the neighbour CPU lockup detector,
+        // then clear the idle bit and refresh the heartbeat immediately upon wake.
+        trace::watchdog::cpu_enter_idle(self.cpu, crate::time::monotonic_ns() / 1_000_000);
+
         // SAFETY: STI takes effect after the next instruction, so an
         // interrupt that became pending while they were masked ends the HLT
         // at once. Ring 0 only. Not `nomem`: the compiler must keep the
@@ -961,6 +966,8 @@ impl<F: FnMut() -> bool> HaltOps for KernelHalt<F> {
         unsafe {
             core::arch::asm!("sti", "hlt", options(nostack, preserves_flags));
         }
+
+        trace::watchdog::cpu_heartbeat(self.cpu, crate::time::monotonic_ns() / 1_000_000);
 
         if entered_eqs || entered_tickless {
             x86_64::instructions::interrupts::disable();

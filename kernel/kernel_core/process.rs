@@ -9803,6 +9803,12 @@ pub struct Process {
     /// 避免 SIGSTOP 覆盖 Blocked 状态导致丢失唤醒（H-34）。
     pub stopped: bool,
 
+    /// Address of the `ipc::WaitQueue` currently holding this task's queued
+    /// entry (`0` when not queued). Set on enqueue and cleared on dequeue under
+    /// the PCB lock so `finish_wait()` skips O(N) `cancel_wait()` scans on normal
+    /// wakeups while still detecting signal-readied stale entries in O(1).
+    pub waitq_addr: usize,
+
     /// 挂起的信号位图（1-64）
     pub pending_signals: PendingSignals,
 
@@ -11258,6 +11264,7 @@ impl Process {
                 exe_path: _,
                 state: _,
                 stopped: _,
+                waitq_addr: _,
                 pending_signals: _,
                 blocked: _,
                 sigactions: _,
@@ -11455,6 +11462,7 @@ impl Process {
         addr_of_mut!((*dst).exe_path).write(None);
         addr_of_mut!((*dst).state).write(ProcessState::Ready);
         addr_of_mut!((*dst).stopped).write(false); // Job-control stop flag starts cleared
+        addr_of_mut!((*dst).waitq_addr).write(0);
         addr_of_mut!((*dst).pending_signals).write(PendingSignals::new());
         // M0 item 5: signal-handler state born clean (no handlers, empty mask,
         // no live handler frame).
@@ -12631,6 +12639,13 @@ impl Process {
         ) || self.stopped;
         let starts_new_epoch = self.state != ProcessState::Ready || self.stopped || on_cpu;
         self.state = ProcessState::Ready;
+        if !(self.sleep_uninterruptible.load(Ordering::Acquire)
+            && self.active_sleep_deadline(now_tick).is_some())
+        {
+            if let Some(ref wd) = self.watchdog_handle {
+                let _ = trace::watchdog::try_pause_uninterruptible(wd);
+            }
+        }
         if waking_from_non_runnable && self.sched_policy == crate::sched_policy::SCHED_DEADLINE {
             self.dl.needs_cbs_wakeup = true;
         }
@@ -12660,6 +12675,9 @@ impl Process {
     #[inline]
     pub fn enter_running_at(&mut self, now_tick: u64) {
         self.state = ProcessState::Running;
+        if let Some(ref wd) = self.watchdog_handle {
+            let _ = trace::watchdog::try_pause_uninterruptible(wd);
+        }
         self.wait_ticks = 0;
         self.wait_age_tick = now_tick;
     }
@@ -15077,6 +15095,7 @@ fn try_pop_recycled_pcb_for_fork(
                 exe_path: _,
                 state: _,
                 stopped: _,
+                waitq_addr: _,
                 pending_signals: _,
                 blocked: _,
                 sigactions: _,
@@ -15275,6 +15294,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.exe_path = None;
         proc.state = ProcessState::Ready;
         proc.stopped = false;
+        proc.waitq_addr = 0;
         proc.pending_signals = PendingSignals::new();
         proc.blocked = 0;
         // sigactions already reset on park
@@ -16120,7 +16140,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
             // so `watchdog_handle` installs under the SAME PCB lock (avoiding an
             // extra post-publish `process.lock()` on every fork/clone). On any
             // publish failure, `cleanup_unpublished_process_resources` unregisters it.
-            let now_ms = time::current_timestamp_ms();
+            let now_ms = time::monotonic_ns() / 1_000_000;
             let cfg = WatchdogConfig {
                 task_id: pid as u64,
                 timeout_ms: WATCHDOG_TIMEOUT_MS,
@@ -16475,7 +16495,7 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
 
     // Observability: Register watchdog for hung-task detection.
     // Best-effort registration - failure is logged but doesn't fail process creation.
-    let now_ms = time::current_timestamp_ms();
+    let now_ms = time::monotonic_ns() / 1_000_000;
     let cfg = WatchdogConfig {
         task_id: pid as u64,
         timeout_ms: WATCHDOG_TIMEOUT_MS,
@@ -20628,10 +20648,13 @@ pub fn syscall_entry_prepare(
         proc.saved_frame_owner = 0;
     }
     let exec_handoff = matches!(decision, SyscallSafePoint::ExecHandoff);
-    let verdict = if exec_handoff {
-        SeccompVerdict::allow()
+    // Snapshot the immutable seccomp/pledge evaluation inputs under `proc.lock()`
+    // (O(1) `Arc::clone`, zero heap allocation) so filter interpretation runs
+    // strictly AFTER releasing both `proc.lock()` and `PROCESS_TABLE.read()`.
+    let seccomp_eval_job = if exec_handoff {
+        None
     } else {
-        evaluate_seccomp_locked(&proc, syscall_num, args)
+        capture_seccomp_eval_job_locked(&proc)
     };
     let tgid = proc.tgid;
     let (creds, creds_extra) = match proc.credentials.try_read() {
@@ -20870,6 +20893,10 @@ pub fn syscall_entry_prepare(
                 (c, ntgid, ntid, ext, line2)
             });
         drop(table);
+        let verdict = match seccomp_eval_job {
+            Some(job) => job.evaluate(syscall_num, args),
+            None => SeccompVerdict::allow(),
+        };
         let fast_cache = if syscall_needs_extended_entry_cache(syscall_num) {
             cache_payload.as_ref().map(|(_, _, _, ext, _)| *ext)
         } else {
@@ -20926,6 +20953,10 @@ pub fn syscall_entry_prepare(
         (c, ntgid, ntid, ext, line2)
     });
     drop(table);
+    let verdict = match seccomp_eval_job {
+        Some(job) => job.evaluate(syscall_num, args),
+        None => SeccompVerdict::allow(),
+    };
     if let Some((group, released)) = retarget {
         retarget_shared_signals_mask(pid, &group, released);
     }
@@ -21133,6 +21164,7 @@ pub(crate) fn request_process_exit_locked(
         proc.sleep_until_ns.store(0, Ordering::Release);
     }
     proc.pending_kill.store(true, Ordering::Release);
+    register_emergency_alloc_pid(proc.pid);
     bump_syscall_slow_event_seq();
 
     let transitioned = needs_ready || (proc.state == ProcessState::Ready && was_stopped);
@@ -21320,6 +21352,7 @@ fn ptrace_barrier_state(proc: &Process, pid: ProcessId, generation: u64) -> Stop
 pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<i32> {
     use x86_64::instructions::interrupts;
 
+    notify_job_stopped(pid);
     let entered_with_interrupts = interrupts::are_enabled();
     let mut attempted_schedule = false;
     loop {
@@ -21413,7 +21446,10 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
             StopBarrierState::Wait => {}
         }
         if attempted_schedule {
+            let cpu_id = cpu_local::current_cpu_id();
+            trace::watchdog::cpu_enter_idle(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             interrupts::enable_and_hlt();
+            trace::watchdog::cpu_heartbeat(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             attempted_schedule = false;
         } else {
             interrupts::enable();
@@ -21444,6 +21480,7 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
 pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, defer_fatal: bool) {
     use x86_64::instructions::interrupts;
 
+    notify_job_stopped(pid);
     let entered_with_interrupts = interrupts::are_enabled();
     let mut attempted_schedule = false;
     loop {
@@ -21562,7 +21599,10 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
             // A scheduler attempt may have returned on contention or no runnable
             // candidate. The atomic STI/HLT pair admits pending timer/IPI work;
             // every wake repeats the identity/fatal/stop observation.
+            let cpu_id = cpu_local::current_cpu_id();
+            trace::watchdog::cpu_enter_idle(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             interrupts::enable_and_hlt();
+            trace::watchdog::cpu_heartbeat(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             attempted_schedule = false;
         } else {
             interrupts::enable();
@@ -24720,6 +24760,84 @@ impl Process {
     }
 }
 
+/// Unlocked evaluation inputs snapshotted under `proc.lock()` so cBPF filter
+/// interpretation never holds `PROCESS_TABLE.read()` or `proc.lock()`.
+struct SeccompEvalJob {
+    pledge_state: Option<PledgeState>,
+    chain: Option<seccomp::SeccompChainSnapshot>,
+    log_violations: bool,
+    user_ip: u64,
+}
+
+#[cfg(test)]
+static SECCOMP_EVAL_TEST_HOOK: spin::Mutex<Option<fn()>> = spin::Mutex::new(None);
+
+#[inline]
+fn read_saved_user_ip_locked(proc: &Process) -> u64 {
+    let ptr = proc.saved_frame_ptr;
+    let lo = proc.kernel_stack.as_u64();
+    let hi = proc.kernel_stack_top.as_u64();
+    let frame_sz = core::mem::size_of::<crate::syscall::SyscallFrame>() as u64;
+    if ptr != 0
+        && proc.saved_frame_owner == proc.pid as u64
+        && (ptr & 0x7) == 0
+        && lo != 0
+        && hi > lo
+        && ptr >= lo
+        && ptr.checked_add(frame_sz).is_some_and(|end| end <= hi)
+    {
+        // SAFETY: `ptr` is aligned and bounded within the task's live kernel stack.
+        unsafe { (*(ptr as *const crate::syscall::SyscallFrame)).rcx }
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn capture_seccomp_eval_job_locked(proc: &Process) -> Option<SeccompEvalJob> {
+    if !ANY_SECCOMP_OR_PLEDGE_ACTIVE.load(Ordering::Acquire)
+        || !proc.has_seccomp_or_pledge.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let pledge_state = proc.pledge_state.clone();
+    let chain = proc.seccomp_state.snapshot_chain();
+    if pledge_state.is_none() && chain.is_none() {
+        return None;
+    }
+    let user_ip = if chain.is_some() {
+        read_saved_user_ip_locked(proc)
+    } else {
+        0
+    };
+    Some(SeccompEvalJob {
+        pledge_state,
+        chain,
+        log_violations: proc.seccomp_state.log_violations,
+        user_ip,
+    })
+}
+
+impl SeccompEvalJob {
+    fn evaluate(self, syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
+        #[cfg(test)]
+        if let Some(hook) = *SECCOMP_EVAL_TEST_HOOK.lock() {
+            hook();
+        }
+        if let Some(ref pledge) = self.pledge_state {
+            if !pledge.allows(syscall_nr, args) {
+                return SeccompVerdict::kill(0);
+            }
+        }
+        match self.chain {
+            Some(chain) => {
+                chain.evaluate_with_ip(syscall_nr, args, self.user_ip, self.log_violations)
+            }
+            None => SeccompVerdict::allow(),
+        }
+    }
+}
+
 /// Evaluate seccomp/pledge filters for an already-locked `Process`, gated by
 /// the fail-closed `Acquire`/`Release` atomic fast-path flags.
 #[inline]
@@ -24742,39 +24860,9 @@ pub(crate) fn evaluate_seccomp_locked(
     }
 
     // Then evaluate seccomp filters
-    if proc.seccomp_state.has_filters() {
-        let user_ip = {
-            let ptr = proc.saved_frame_ptr;
-            let lo = proc.kernel_stack.as_u64();
-            let hi = proc.kernel_stack_top.as_u64();
-            let frame_sz = core::mem::size_of::<crate::syscall::SyscallFrame>() as u64;
-            if ptr != 0
-                && proc.saved_frame_owner == proc.pid as u64
-                && (ptr & 0x7) == 0
-                && lo != 0
-                && hi > lo
-                && ptr >= lo
-                && ptr.checked_add(frame_sz).is_some_and(|end| end <= hi)
-            {
-                // SAFETY: `ptr` is aligned and bounded within the task's live kernel stack.
-                unsafe { (*(ptr as *const crate::syscall::SyscallFrame)).rcx }
-            } else {
-                0
-            }
-        };
-        let mut verdict = proc
-            .seccomp_state
-            .evaluate_with_ip(syscall_nr, args, user_ip);
-
-        // Honor log_violations flag
-        // When log_violations is set, convert Allow to Log for auditing
-        if proc.seccomp_state.log_violations {
-            if matches!(verdict.action, seccomp::SeccompAction::Allow) {
-                verdict.action = seccomp::SeccompAction::Log;
-            }
-        }
-
-        verdict
+    if let Some(chain) = proc.seccomp_state.snapshot_chain() {
+        let user_ip = read_saved_user_ip_locked(proc);
+        chain.evaluate_with_ip(syscall_nr, args, user_ip, proc.seccomp_state.log_violations)
     } else {
         SeccompVerdict::allow()
     }
@@ -24786,17 +24874,21 @@ pub fn evaluate_seccomp(syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
         None => return SeccompVerdict::kill(0),
     };
 
-    // Use get_process() instead of holding PROCESS_TABLE lock
-    // for the entire seccomp evaluation.  get_process() briefly locks the
-    // table to clone the Arc, then releases.  Only the per-process Mutex is
-    // held during the O(n) filter evaluation, removing PROCESS_TABLE as a
-    // global contention point on every syscall.
+    // Clone the immutable seccomp chain Arc under `proc.lock()`, then drop
+    // both `proc.lock()` and `PROCESS_TABLE` before interpreting the chain.
     let proc_arc = match get_process(pid) {
         Some(p) => p,
         None => return SeccompVerdict::kill(0),
     };
-    let proc = proc_arc.lock();
-    evaluate_seccomp_locked(&proc, syscall_nr, args)
+    let job = {
+        let proc = proc_arc.lock();
+        capture_seccomp_eval_job_locked(&proc)
+    };
+    drop(proc_arc);
+    match job {
+        Some(job) => job.evaluate(syscall_nr, args),
+        None => SeccompVerdict::allow(),
+    }
 }
 
 /// 检查当前进程是否启用了 seccomp
@@ -26224,6 +26316,109 @@ mod thread_group_tests {
     }
 
     #[test]
+    fn syscall_entry_prepare_evaluates_seccomp_after_dropping_table_and_pcb_locks() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize};
+
+        static PROBE_RAN: AtomicBool = AtomicBool::new(false);
+        static TABLE_UNLOCKED: AtomicBool = AtomicBool::new(false);
+        static PCB_UNLOCKED: AtomicBool = AtomicBool::new(false);
+        static TARGET_PID: AtomicUsize = AtomicUsize::new(0);
+
+        fn probe_locks() {
+            extern crate std;
+            let pid = TARGET_PID.load(Ordering::Acquire);
+            if pid == 0 {
+                return;
+            }
+            PROBE_RAN.store(true, Ordering::Release);
+            // Retry while yielding in case a parallel hosted test momentarily
+            // holds PROCESS_TABLE; if THIS thread held PROCESS_TABLE.read(),
+            // try_lock() would never succeed.
+            let mut got_table = false;
+            for _ in 0..4096 {
+                if let Some(table) = PROCESS_TABLE.try_lock() {
+                    got_table = true;
+                    if let Some(Some(arc)) = table.get(pid) {
+                        if arc.try_lock().is_some() {
+                            PCB_UNLOCKED.store(true, Ordering::Release);
+                        }
+                    }
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if got_table {
+                TABLE_UNLOCKED.store(true, Ordering::Release);
+            }
+        }
+
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let pid = {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= 200 {
+                let need = 201 - table.len();
+                table.try_reserve(need).expect("reserve table");
+                for _ in 0..need {
+                    table
+                        .push_reserved(None)
+                        .unwrap_or_else(|_| panic!("table slot"));
+                }
+            }
+            let free_pid = (150..table.len())
+                .find(|&i| table.get(i).is_some_and(Option::is_none))
+                .unwrap_or_else(|| {
+                    let next = table.len();
+                    table.try_push(None).unwrap_or_else(|_| panic!("push slot"));
+                    next
+                });
+            let proc_arc = pcb(free_pid, 1);
+            {
+                let mut proc = proc_arc.lock();
+                proc.seccomp_state
+                    .add_filter(seccomp::strict_filter())
+                    .expect("strict filter");
+                proc.sync_seccomp_or_pledge_flag();
+            }
+            *table.get_mut(free_pid).unwrap() = Some(proc_arc);
+            free_pid
+        };
+
+        PROBE_RAN.store(false, Ordering::Release);
+        TABLE_UNLOCKED.store(false, Ordering::Release);
+        PCB_UNLOCKED.store(false, Ordering::Release);
+        TARGET_PID.store(pid, Ordering::Release);
+        *SECCOMP_EVAL_TEST_HOOK.lock() = Some(probe_locks);
+
+        let result = syscall_entry_prepare(pid, 57, &[0; 6], None, false);
+
+        *SECCOMP_EVAL_TEST_HOOK.lock() = None;
+        TARGET_PID.store(0, Ordering::Release);
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if let Some(slot) = table.get_mut(pid) {
+                *slot = None;
+            }
+        }
+
+        match result {
+            SyscallEntryState::Ready { verdict, .. } => {
+                assert_eq!(verdict.action, seccomp::SeccompAction::Kill);
+            }
+            other => panic!("expected Ready with Kill verdict, got {:?}", other),
+        }
+        assert!(PROBE_RAN.load(Ordering::Acquire), "eval hook must run");
+        assert!(
+            TABLE_UNLOCKED.load(Ordering::Acquire),
+            "PROCESS_TABLE.read() must be dropped before evaluating seccomp filters"
+        );
+        assert!(
+            PCB_UNLOCKED.load(Ordering::Acquire),
+            "proc.lock() must be dropped before evaluating seccomp filters"
+        );
+    }
+
+    #[test]
     fn try_new_pcb_in_place_initializes_all_fields_identically() {
         mm::publish_heap_budgets();
         let name = ProcessNameSnapshot::from_parts("inplace-pcb-test", "");
@@ -27638,6 +27833,7 @@ fn claim_exit_locked(proc: &mut Process) -> bool {
         return false;
     }
     proc.pending_kill.store(false, Ordering::Release);
+    register_emergency_alloc_pid(proc.pid);
     clear_stopped_locked(proc);
     proc.ptrace_stopped = false;
     true
@@ -27763,7 +27959,10 @@ pub fn terminate_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
             }
             TerminalSwitchRetryAction::HaltUntilInterrupt => {
                 attempt = 0;
+                let cpu_id = cpu_local::current_cpu_id();
+                trace::watchdog::cpu_enter_idle(cpu_id, crate::time::monotonic_ns() / 1_000_000);
                 x86_64::instructions::interrupts::enable_and_hlt();
+                trace::watchdog::cpu_heartbeat(cpu_id, crate::time::monotonic_ns() / 1_000_000);
                 x86_64::instructions::interrupts::disable();
             }
         }
@@ -28821,6 +29020,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let claimed_exit = ClaimedGroupExit::from_leader_locked(&proc);
             debug_assert!(proc.state == ProcessState::Zombie);
             proc.teardown_done.store(true, Ordering::Release);
+            unregister_emergency_alloc_pid(pid);
             let self_exit_on_cpu =
                 current_pid() == Some(pid) && proc.on_cpu.load(Ordering::Acquire);
             break (
@@ -29832,6 +30032,9 @@ pub(crate) fn notify_job_parent_if_current(
     stopped: bool,
     event_sig: u8,
 ) {
+    if stopped {
+        notify_job_stopped(child_pid);
+    }
     let expected_group = expected.map(|orig| {
         let p = orig.lock();
         (p.tgid, p.thread_group.id())
@@ -30683,6 +30886,27 @@ pub(crate) fn propagate_group_job_control(
 /// Carry the already authorized transition to siblings even if the
 /// selected PID no longer names the same process. `expected_seq` aborts
 /// the walk if a newer stop/continue transition has already superseded it.
+static JOB_STOP_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Register a process-context hook invoked strictly outside PCB / `PROCESS_TABLE`
+/// locks whenever a task enters a job-control stop, allowing `ipc::Pipe` to
+/// hand off any in-flight `wake_one` write baton to the next runnable writer.
+pub fn register_job_stop_hook(hook: fn(ProcessId)) {
+    JOB_STOP_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// Notify the registered job-stop hook (if any) for `pid`. Must be called
+/// strictly outside PCB and `PROCESS_TABLE` locks.
+#[inline]
+pub fn notify_job_stopped(pid: ProcessId) {
+    let raw = JOB_STOP_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: `raw` was stored from a valid `fn(ProcessId)` function pointer.
+        let f: fn(ProcessId) = unsafe { core::mem::transmute(raw) };
+        f(pid);
+    }
+}
+
 pub(crate) fn propagate_pinned_job_control(
     selected: &ProcessArc,
     group: &Arc<ThreadGroup>,
@@ -30691,33 +30915,59 @@ pub(crate) fn propagate_pinned_job_control(
 ) -> bool {
     // Check membership only while the selected PCB is still locked at
     // the call site. A sole survivor here can be a different member.
-    let table = PROCESS_TABLE.read();
+    // Flush stopped-sibling notifications in stack batches outside
+    // `PROCESS_TABLE` so groups with >32 threads never drop a notification.
+    let mut stopped_siblings = [0usize; 32];
+    let mut cursor = 0usize;
     let mut kick = false;
-    for (member, slot) in table.iter().enumerate() {
-        let Some(arc) = slot else {
-            continue;
-        };
-        if Arc::ptr_eq(arc, selected) {
-            continue;
-        }
-        let mut proc = arc.lock();
-        if !Arc::ptr_eq(&proc.thread_group, group)
-            || matches!(
-                proc.state,
-                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
-            )
+    loop {
+        let mut stopped_count = 0usize;
+        let mut done = true;
         {
-            continue;
+            let table = PROCESS_TABLE.read();
+            for (member, slot) in table.iter().enumerate().skip(cursor) {
+                let Some(arc) = slot else {
+                    continue;
+                };
+                if Arc::ptr_eq(arc, selected) {
+                    continue;
+                }
+                let mut proc = arc.lock();
+                if !Arc::ptr_eq(&proc.thread_group, group)
+                    || matches!(
+                        proc.state,
+                        ProcessState::Provisioning
+                            | ProcessState::Zombie
+                            | ProcessState::Terminated
+                    )
+                {
+                    continue;
+                }
+                if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
+                    break;
+                }
+                if resume {
+                    let generation = proc.generation;
+                    kick |= resume_job_control_locked(&mut proc, member, generation);
+                } else {
+                    // A posted fatal exit wins over the stop (RF178-35 precedence).
+                    if try_mark_job_control_stopped_locked(&mut proc) {
+                        stopped_siblings[stopped_count] = member;
+                        stopped_count += 1;
+                        if stopped_count == stopped_siblings.len() {
+                            cursor = member + 1;
+                            done = false;
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
+        for &member in &stopped_siblings[..stopped_count] {
+            notify_job_stopped(member);
+        }
+        if done {
             break;
-        }
-        if resume {
-            let generation = proc.generation;
-            kick |= resume_job_control_locked(&mut proc, member, generation);
-        } else {
-            // A posted fatal exit wins over the stop (RF178-35 precedence).
-            let _ = try_mark_job_control_stopped_locked(&mut proc);
         }
     }
     kick
@@ -34834,12 +35084,80 @@ pub fn oom_timestamp() -> u64 {
     time::current_timestamp_ms()
 }
 
+/// Lock-free per-PID atomic bitmap covering the entire valid PID range
+/// (`1..=PID_MAX`) so [`current_task_is_emergency_alloc`] grants emergency
+/// reserve access to any number of simultaneous dying / OOM-killed tasks in
+/// O(1) without touching `PROCESS_TABLE` or `proc.lock()`.
+const EMERGENCY_ALLOC_BITMAP_WORDS: usize = (PID_MAX / 64) + 1;
+static EMERGENCY_ALLOC_PID_BITMAP: [AtomicU64; EMERGENCY_ALLOC_BITMAP_WORDS] =
+    [const { AtomicU64::new(0) }; EMERGENCY_ALLOC_BITMAP_WORDS];
+
+#[inline]
+pub(crate) fn register_emergency_alloc_pid(pid: ProcessId) {
+    if pid == 0 || pid > PID_MAX {
+        return;
+    }
+    let word = pid >> 6;
+    let bit = 1u64 << (pid & 63);
+    EMERGENCY_ALLOC_PID_BITMAP[word].fetch_or(bit, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn unregister_emergency_alloc_pid(pid: ProcessId) {
+    if pid == 0 || pid > PID_MAX {
+        return;
+    }
+    let word = pid >> 6;
+    let bit = 1u64 << (pid & 63);
+    EMERGENCY_ALLOC_PID_BITMAP[word].fetch_and(!bit, Ordering::Release);
+}
+
+/// Lock-free O(1) predicate returning `true` iff `pid` has a fatal exit or
+/// teardown in progress (safe to call while holding `PROCESS_TABLE`,
+/// `proc.lock()`, or any MM lock).
+#[inline]
+pub fn is_emergency_alloc_pid(pid: ProcessId) -> bool {
+    if pid == 0 || pid > PID_MAX {
+        return false;
+    }
+    let word = pid >> 6;
+    let bit = 1u64 << (pid & 63);
+    (EMERGENCY_ALLOC_PID_BITMAP[word].load(Ordering::Acquire) & bit) != 0
+}
+
+/// Lock-free predicate returning `true` iff the current task is an emergency
+/// memory-freeing context (`kswapd0`, `bdi-flush`, or a dying OOM victim with
+/// `pending_kill` / `teardown_claimed`) permitted to dip below `min_pages / 2`
+/// (`#455 mm-alloc-cache-3`).
+pub fn current_task_is_emergency_alloc() -> bool {
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    if crate::kswapd::is_kswapd_pid(pid)
+        || crate::bdi_flush::is_bdi_flush_pid(pid)
+        || is_pending_irq_kill(pid)
+        || is_emergency_alloc_pid(pid)
+    {
+        return true;
+    }
+    try_with_process_ref(pid, |arc| {
+        arc.try_lock().is_some_and(|p| {
+            p.pending_kill.load(Ordering::Acquire)
+                || p.teardown_claimed.load(Ordering::Acquire)
+                || p.thread_group.is_oom_killed()
+        })
+    })
+    .flatten()
+    .unwrap_or(false)
+}
+
 /// 注册 OOM killer 回调
 ///
 /// 在内核初始化时调用，将进程管理函数注册到 OOM killer
 pub fn register_oom_callbacks() {
     mm::register_oom_callbacks(oom_snapshot, oom_kill, oom_timestamp);
     mm::register_oom_cache_reclaim_callback(crate::kstack_flush::reclaim_cached_kstack_pages);
+    mm::register_emergency_alloc_hook(current_task_is_emergency_alloc);
     klog!(Info, "  OOM killer callbacks registered");
 }
 
@@ -36623,3 +36941,7 @@ mod cap_clone_reconcile_tests {
         drop(shared_cap_table);
     }
 }
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/oom_emergency_lockfree.rs"]
+mod oom_emergency_lockfree_regression_tests;

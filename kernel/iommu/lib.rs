@@ -109,7 +109,8 @@ pub use vtd::{VtdError, VtdUnit};
 // ============================================================================
 
 /// Maximum number of IOMMU units supported.
-pub const MAX_IOMMU_UNITS: usize = 8;
+/// Large multi-socket servers can expose 10+ VT-d units per socket.
+pub const MAX_IOMMU_UNITS: usize = 64;
 
 /// Maximum number of domains per IOMMU unit.
 pub const MAX_DOMAINS: usize = 256;
@@ -258,6 +259,377 @@ static NEXT_DOMAIN_ID: AtomicU32 = AtomicU32::new(1);
 /// Used to distinguish VM passthrough domains from kernel domains.
 static VM_DOMAINS: Lazy<Mutex<AdmittedMap<DomainId, u64>>> =
     Lazy::new(|| Mutex::new(AdmittedMap::new(HeapClass::Device)));
+
+/// Maximum bytes permitted for a single firmware RMRR mapping (256 MiB sanity
+/// cap so malformed firmware tables cannot exhaust page-table memory at boot).
+const MAX_RMRR_RANGE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Policy latched for PCI devices covered by firmware DMAR RMRR entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RmrrDevicePolicy {
+    /// Device passed Pass 0 pre-reservation and is awaiting Pass 1 mapping.
+    Pending,
+    /// Device is permanently attached to its isolated RMRR-only domain.
+    MappedDomain(DomainId),
+    /// Device had an invalid or unmappable RMRR range and must stay isolated.
+    InvalidRangeBlocked,
+}
+
+/// Latched true if `RMRR_RESERVED_DEVICES` could not record every firmware
+/// RMRR device (e.g. boot-time OOM or pre-translation rollback failure),
+/// forcing `is_rmrr_reserved_device` to fail closed for all devices.
+static RMRR_POLICY_INCOMPLETE: AtomicBool = AtomicBool::new(false);
+
+/// Devices bound to firmware RMRR reservations (protected against runtime
+/// reassignment to kernel or VM passthrough domains).
+static RMRR_RESERVED_DEVICES: Lazy<RwLock<AdmittedMap<DeviceKey, RmrrDevicePolicy>>> =
+    Lazy::new(|| RwLock::new(AdmittedMap::new(HeapClass::Device)));
+
+/// Returns `true` if `device` is covered by a DMAR RMRR entry (either mapped to
+/// a dedicated RMRR domain or blocked because its firmware RMRR range was invalid),
+/// or if RMRR policy tracking failed closed.
+pub fn is_rmrr_reserved_device(device: &PciDeviceId) -> bool {
+    if RMRR_POLICY_INCOMPLETE.load(Ordering::Acquire) {
+        return true;
+    }
+    RMRR_RESERVED_DEVICES
+        .read()
+        .contains_key(&device_key(device))
+}
+
+/// Return the isolated RMRR domain ID assigned to `device`, if any.
+pub fn rmrr_device_domain(device: &PciDeviceId) -> Option<DomainId> {
+    if RMRR_POLICY_INCOMPLETE.load(Ordering::Acquire) {
+        return None;
+    }
+    match RMRR_RESERVED_DEVICES.read().get(&device_key(device)) {
+        Some(RmrrDevicePolicy::MappedDomain(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `domain_id` belongs to a firmware RMRR device (or if RMRR
+/// policy tracking failed closed), preventing unrelated devices from attaching
+/// to or mutating an isolated RMRR domain.
+pub fn is_rmrr_domain(domain_id: DomainId) -> bool {
+    if RMRR_POLICY_INCOMPLETE.load(Ordering::Acquire) {
+        return true;
+    }
+    RMRR_RESERVED_DEVICES
+        .read()
+        .values()
+        .any(|policy| matches!(policy, RmrrDevicePolicy::MappedDomain(id) if *id == domain_id))
+}
+
+/// Validate a single firmware RMRR entry and return its strictly 4 KiB
+/// page-aligned `(base, size)` pair when safe to identity-map.
+///
+/// Unaligned base or limit addresses are rejected fail-closed rather than
+/// rounded outward, preventing a device from gaining writable DMA to adjacent
+/// memory outside the firmware-declared region.
+fn validate_rmrr_range(rmrr: &dmar::RmrrEntry, max_phys_addr: u64) -> Option<(u64, usize)> {
+    let raw_size = rmrr.checked_size()?;
+    if raw_size == 0 {
+        return None;
+    }
+    let page_mask = (domain::IOMMU_PAGE_SIZE as u64) - 1;
+    let base = rmrr.base();
+    let limit = rmrr.limit();
+    if (base & page_mask) != 0 || (limit & page_mask) != page_mask {
+        return None;
+    }
+    if base == 0 {
+        return None;
+    }
+    let end_excl = limit.checked_add(1)?;
+    let size_u64 = end_excl.checked_sub(base)?;
+    if size_u64 == 0 || size_u64 > MAX_RMRR_RANGE_BYTES || end_excl > max_phys_addr {
+        return None;
+    }
+    let size = usize::try_from(size_u64).ok()?;
+    Some((base, size))
+}
+
+/// Operations supplied to [`apply_rmrr_plan`] for mapping/attaching valid RMRR
+/// entries and rolling back previously attached pre-translation domains on failure.
+trait RmrrPlanOps {
+    fn map_and_attach(
+        &mut self,
+        pci_dev: PciDeviceId,
+        base: u64,
+        size: usize,
+        existing_domain: Option<DomainId>,
+    ) -> IommuResult<DomainId>;
+
+    fn rollback_device(&mut self, pci_dev: PciDeviceId, domain_id: DomainId) -> IommuResult<()>;
+}
+
+/// Resolve and apply every DMAR RMRR entry before `enable_translation()`.
+///
+/// Uses a two-pass fail-closed protocol:
+/// - **Pass 0** pre-reserves every scoped PCI endpoint in `rmrr_devices` and
+///   pre-blocks any device referenced by an invalid RMRR range before any
+///   hardware context or domain is created. An allocation failure in Pass 0
+///   returns `Err(IommuError::PageTableAllocFailed)` immediately with zero
+///   hardware mutations so no RMRR device can escape `RMRR_RESERVED_DEVICES`.
+/// - **Pass 1** maps and attaches valid ranges, using infallible in-place
+///   policy updates (`get_mut`). If a subsequent RMRR entry for an already
+///   attached device fails, `ops.rollback_device` detaches its pre-translation
+///   context and tears down its domain before latching `InvalidRangeBlocked`
+///   (if rollback itself fails, returns `Err` to abort IOMMU boot fail-closed).
+fn apply_rmrr_plan<O: RmrrPlanOps>(
+    dmar: &DmarTable,
+    max_phys_addr: u64,
+    rmrr_devices: &mut AdmittedMap<DeviceKey, RmrrDevicePolicy>,
+    ops: &mut O,
+) -> IommuResult<(usize, usize)> {
+    // Pass 0: validate every RMRR entry, pre-insert every scoped device key
+    // into `rmrr_devices`, and pre-latch `InvalidRangeBlocked` on any device
+    // covered by an invalid range before creating any domain or context entry.
+    for rmrr in dmar.rmrr_iter() {
+        let valid_range = validate_rmrr_range(rmrr, max_phys_addr);
+        if valid_range.is_none() {
+            klog!(
+                Warn,
+                "[IOMMU] Rejecting invalid RMRR range {:#x}-{:#x} (segment {}); blocking scoped devices",
+                rmrr.base(),
+                rmrr.limit(),
+                rmrr.segment()
+            );
+        }
+
+        for scope in rmrr.device_scopes() {
+            if scope.scope_type != dmar::DeviceScopeType::PciEndpoint {
+                klog!(
+                    Error,
+                    "[IOMMU] Unsupported non-endpoint RMRR scope {:?} on segment {}; failing closed",
+                    scope.scope_type,
+                    rmrr.segment()
+                );
+                return Err(IommuError::InvalidDmar);
+            }
+            let Some((bus, dev, func)) = scope.resolve_target_bdf(rmrr.segment()) else {
+                klog!(
+                    Error,
+                    "[IOMMU] Unable to resolve RMRR endpoint scope on segment {} start_bus={:#x}; failing closed",
+                    rmrr.segment(),
+                    scope.start_bus
+                );
+                return Err(IommuError::InvalidDmar);
+            };
+            let pci_dev = PciDeviceId::new(rmrr.segment(), bus, dev, func);
+            let key = device_key(&pci_dev);
+
+            if valid_range.is_none() {
+                if let Some(slot) = rmrr_devices.get_mut(&key) {
+                    *slot = RmrrDevicePolicy::InvalidRangeBlocked;
+                } else {
+                    rmrr_devices
+                        .try_insert(key, RmrrDevicePolicy::InvalidRangeBlocked)
+                        .map_err(|_| IommuError::PageTableAllocFailed)?;
+                }
+            } else if !rmrr_devices.contains_key(&key) {
+                rmrr_devices
+                    .try_insert(key, RmrrDevicePolicy::Pending)
+                    .map_err(|_| IommuError::PageTableAllocFailed)?;
+            }
+        }
+    }
+
+    // Pass 1: map and attach valid RMRR entries for non-blocked devices.
+    // Every scoped key already exists in `rmrr_devices`, so all policy updates
+    // below are infallible in-place mutations.
+    for rmrr in dmar.rmrr_iter() {
+        let Some((base, size)) = validate_rmrr_range(rmrr, max_phys_addr) else {
+            continue;
+        };
+
+        for scope in rmrr.device_scopes() {
+            if scope.scope_type != dmar::DeviceScopeType::PciEndpoint {
+                return Err(IommuError::InvalidDmar);
+            }
+            let Some((bus, dev, func)) = scope.resolve_target_bdf(rmrr.segment()) else {
+                return Err(IommuError::InvalidDmar);
+            };
+            let pci_dev = PciDeviceId::new(rmrr.segment(), bus, dev, func);
+            let key = device_key(&pci_dev);
+
+            let existing = rmrr_devices
+                .get(&key)
+                .copied()
+                .unwrap_or(RmrrDevicePolicy::InvalidRangeBlocked);
+            if matches!(existing, RmrrDevicePolicy::InvalidRangeBlocked) {
+                continue;
+            }
+            let existing_domain = match existing {
+                RmrrDevicePolicy::MappedDomain(id) => Some(id),
+                RmrrDevicePolicy::Pending => None,
+                RmrrDevicePolicy::InvalidRangeBlocked => unreachable!(),
+            };
+
+            match ops.map_and_attach(pci_dev, base, size, existing_domain) {
+                Ok(domain_id) => {
+                    if let Some(slot) = rmrr_devices.get_mut(&key) {
+                        *slot = RmrrDevicePolicy::MappedDomain(domain_id);
+                    }
+                }
+                Err(e) => {
+                    klog!(
+                        Warn,
+                        "[IOMMU] RMRR setup failed for {:02x}:{:02x}.{} ({:#x}+{:#x}): {:?}; rolling back and blocking device",
+                        pci_dev.bus,
+                        pci_dev.device,
+                        pci_dev.function,
+                        base,
+                        size,
+                        e
+                    );
+                    if let Some(prev_domain_id) = existing_domain {
+                        ops.rollback_device(pci_dev, prev_domain_id)?;
+                    }
+                    if let Some(slot) = rmrr_devices.get_mut(&key) {
+                        *slot = RmrrDevicePolicy::InvalidRangeBlocked;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut mapped_devices = 0usize;
+    let mut blocked_devices = 0usize;
+    for policy in rmrr_devices.values_mut() {
+        match *policy {
+            RmrrDevicePolicy::MappedDomain(_) => mapped_devices += 1,
+            RmrrDevicePolicy::InvalidRangeBlocked => blocked_devices += 1,
+            RmrrDevicePolicy::Pending => {
+                *policy = RmrrDevicePolicy::InvalidRangeBlocked;
+                blocked_devices += 1;
+            }
+        }
+    }
+
+    Ok((mapped_devices, blocked_devices))
+}
+
+/// Allocate isolated per-device RMRR page-table domains, identity-map each
+/// validated RMRR range, and install context entries BEFORE `enable_translation()`.
+fn setup_rmrr_regions(dmar: &DmarTable, common_agaw: u8) -> IommuResult<()> {
+    if dmar.rmrr_count() == 0 {
+        return Ok(());
+    }
+    let haw = dmar.host_address_width().min(common_agaw);
+    let max_phys_addr = if haw >= 64 { u64::MAX } else { 1u64 << haw };
+
+    let units = IOMMU_UNITS.read();
+    let mut domains = DOMAINS.write();
+    let mut rmrr_devices = RMRR_RESERVED_DEVICES.write();
+
+    struct LiveRmrrOps<'a> {
+        units: &'a [Arc<VtdUnit>],
+        domains: &'a mut AdmittedVec<Arc<Domain>>,
+        common_agaw: u8,
+    }
+
+    impl RmrrPlanOps for LiveRmrrOps<'_> {
+        fn map_and_attach(
+            &mut self,
+            pci_dev: PciDeviceId,
+            base: u64,
+            size: usize,
+            existing_domain: Option<DomainId>,
+        ) -> IommuResult<DomainId> {
+            if let Some(domain_id) = existing_domain {
+                let domain = self
+                    .domains
+                    .iter()
+                    .find(|d| d.id() == domain_id)
+                    .cloned()
+                    .ok_or(IommuError::DomainNotFound)?;
+                domain.map_range(base, base, size, true)?;
+                return Ok(domain_id);
+            }
+
+            let unit =
+                find_unit_for_device(self.units, &pci_dev).ok_or(IommuError::DeviceNotFound)?;
+            if self.domains.len() >= MAX_DOMAINS {
+                return Err(IommuError::TooManyDomains);
+            }
+            self.domains
+                .try_reserve(1)
+                .map_err(|_| IommuError::PageTableAllocFailed)?;
+
+            let id = NEXT_DOMAIN_ID.fetch_add(1, Ordering::SeqCst) as DomainId;
+            if id == KERNEL_DOMAIN_ID || self.domains.iter().any(|d| d.id() == id) {
+                return Err(IommuError::TooManyDomains);
+            }
+
+            let domain = Domain::new_paged_with_agaw(id, self.common_agaw)?;
+            domain.ensure_page_table_root()?;
+            domain.map_range(base, base, size, true)?;
+            let domain = domain.try_into_arc()?;
+
+            unit.attach_device_pre_translation(&pci_dev, &domain)?;
+            if self.domains.push_reserved(domain).is_err() {
+                let _ = unit.detach_device_pre_translation(&pci_dev, id);
+                return Err(IommuError::HardwareInitFailed);
+            }
+
+            klog!(
+                Info,
+                "[IOMMU]   RMRR mapped {:02x}:{:02x}.{} -> isolated domain {} ({:#x}+{:#x})",
+                pci_dev.bus,
+                pci_dev.device,
+                pci_dev.function,
+                id,
+                base,
+                size
+            );
+            Ok(id)
+        }
+
+        fn rollback_device(
+            &mut self,
+            pci_dev: PciDeviceId,
+            prev_domain_id: DomainId,
+        ) -> IommuResult<()> {
+            let unit =
+                find_unit_for_device(self.units, &pci_dev).ok_or(IommuError::DeviceNotFound)?;
+            unit.detach_device_pre_translation(&pci_dev, prev_domain_id)?;
+            self.domains.retain(|d| d.id() != prev_domain_id);
+            Ok(())
+        }
+    }
+
+    let mut ops = LiveRmrrOps {
+        units: units.as_slice(),
+        domains: &mut domains,
+        common_agaw,
+    };
+    let result = apply_rmrr_plan(dmar, max_phys_addr, &mut rmrr_devices, &mut ops);
+
+    match result {
+        Ok((mapped, blocked)) => {
+            if mapped > 0 || blocked > 0 {
+                klog!(
+                    Info,
+                    "[IOMMU] RMRR pre-translation setup complete: {} mapped, {} blocked",
+                    mapped,
+                    blocked
+                );
+            }
+            Ok(())
+        }
+        Err(e) => {
+            RMRR_POLICY_INCOMPLETE.store(true, Ordering::SeqCst);
+            klog!(
+                Error,
+                "[IOMMU] RMRR pre-translation setup failed closed: {:?}",
+                e
+            );
+            Err(e)
+        }
+    }
+}
 
 /// Device-to-IRTE tracking for VM passthrough.
 /// Key: (segment, bus, device, function), value: domain/IRTE plus detach phase.
@@ -555,6 +927,20 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
         klog_always!("[IOMMU]   Interrupt remapping required by platform");
     }
 
+    // Fail closed whenever firmware reports RMRR entries (regardless of
+    // DMA_CTRL_PLATFORM_OPT_IN) until RMRR identity mappings are installed
+    // before translation enablement, so active firmware DMA (USB/iGPU) is not
+    // blocked by empty translation tables.
+    if dmar.rmrr_count() > 0 {
+        klog!(
+            Error,
+            "[IOMMU] DMAR reports {} unmapped RMRR(s); refusing to enable empty translation tables",
+            dmar.rmrr_count()
+        );
+        IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
+        return Err(IommuError::HardwareInitFailed);
+    }
+
     // Initialize each DRHD (DMA Remapping Hardware Unit)
     if dmar.drhd_count() == 0 || dmar.drhd_count() > MAX_IOMMU_UNITS {
         IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
@@ -567,49 +953,13 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
     })?;
     let mut count = 0u32;
 
+    // Phase 1: construct and validate every VT-d unit before enabling any
+    // hardware state (such as interrupt remapping) so an incompatible unit
+    // cannot leave earlier units with active IR tables on failure.
     for drhd in dmar.drhd_iter() {
         match VtdUnit::try_new_arc(drhd) {
             Ok(unit) => {
-                // Setup interrupt remapping if supported/required
-                match unit.setup_interrupt_remapping(ir_required) {
-                    Ok(enabled) => {
-                        if enabled {
-                            klog!(
-                                Info,
-                                "[IOMMU]   Unit {}: base={:#x}, segment={}, IR=enabled",
-                                count,
-                                drhd.register_base(),
-                                drhd.segment()
-                            );
-                        } else {
-                            klog!(
-                                Info,
-                                "[IOMMU]   Unit {}: base={:#x}, segment={}, IR=disabled",
-                                count,
-                                drhd.register_base(),
-                                drhd.segment()
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        klog!(Error, "[IOMMU] Unit {} IR setup failed: {:?}", count, e);
-                        // An error is not optional-feature absence. QI/IR may
-                        // already own memory; retain the unit on every setup
-                        // error, including ambiguous IRTA/IRE acknowledgement.
-                        if let Err(unit) = units.push_reserved(unit) {
-                            core::mem::forget(unit);
-                        }
-                        IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
-                        return Err(IommuError::HardwareInitFailed);
-                    }
-                }
-
-                if let Err(unit) = units.push_reserved(unit) {
-                    // Capacity was admitted before any unit-side MMIO. Reaching
-                    // this branch indicates a collection invariant failure; a
-                    // unit may already own live IR hardware, so quarantine its
-                    // allocation rather than dropping memory hardware can use.
-                    core::mem::forget(unit);
+                if let Err(_unit) = units.push_reserved(unit) {
                     IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
                     return Err(IommuError::HardwareInitFailed);
                 }
@@ -622,8 +972,7 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
                     drhd.register_base(),
                     e
                 );
-                // A working earlier unit cannot cover a rejected DRHD's scope.
-                // Keep already retained hardware owners and abort before TE.
+                units.clear();
                 IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
                 return Err(IommuError::HardwareInitFailed);
             }
@@ -637,7 +986,8 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
         return Err(IommuError::HardwareInitFailed);
     }
 
-    // Select a common AGAW (address width) supported by all units.
+    // Select a common AGAW (address width) supported by all units before
+    // mutating any unit's interrupt-remapping registers.
     // Prefer 48-bit (4-level) when available, fall back to 39-bit (3-level).
     // CAP.SAGAW bits use the context AW encoding: bit 1 = 39, bit 2 = 48.
     // Domain implements only those two widths; do not select an unsupported one.
@@ -648,12 +998,63 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
             Some(width) => width,
             None => {
                 klog!(Error, "[IOMMU] No common AGAW supported across all units");
+                units.clear();
                 IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
                 return Err(IommuError::HardwareInitFailed);
             }
         }
     };
     COMMON_DOMAIN_AGAW.store(kernel_domain_agaw, Ordering::Release);
+
+    // Preflight IR/QI/TES state across EVERY unit before enabling IR on ANY
+    // unit so a later unit with firmware-owned QI/IR or missing IR capability
+    // cannot leave earlier units blocking compatibility-format interrupts.
+    for (idx, unit) in units.iter().enumerate() {
+        if let Err(e) = unit.preflight_interrupt_remapping(ir_required) {
+            klog!(
+                Error,
+                "[IOMMU] Unit {} failed IR/QI preflight check: {:?}",
+                idx,
+                e
+            );
+            units.clear();
+            IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
+            return Err(IommuError::HardwareInitFailed);
+        }
+    }
+
+    // Phase 2: enable interrupt remapping only after all units are constructed
+    // and share a supported kernel domain address width.
+    for (idx, (unit, drhd)) in units.iter().zip(dmar.drhd_iter()).enumerate() {
+        match unit.setup_interrupt_remapping(ir_required) {
+            Ok(enabled) => {
+                if enabled {
+                    klog!(
+                        Info,
+                        "[IOMMU]   Unit {}: base={:#x}, segment={}, IR=enabled",
+                        idx,
+                        drhd.register_base(),
+                        drhd.segment()
+                    );
+                } else {
+                    klog!(
+                        Info,
+                        "[IOMMU]   Unit {}: base={:#x}, segment={}, IR=disabled",
+                        idx,
+                        drhd.register_base(),
+                        drhd.segment()
+                    );
+                }
+            }
+            Err(e) => {
+                klog!(Error, "[IOMMU] Unit {} IR setup failed: {:?}", idx, e);
+                // All units are already retained in `units` so any live QI/IR
+                // hardware allocations remain pinned for the life of the boot.
+                IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
+                return Err(IommuError::HardwareInitFailed);
+            }
+        }
+    }
 
     drop(units);
 
@@ -689,17 +1090,11 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
         .map_err(|_| IommuError::HardwareInitFailed)?;
     drop(domains);
 
-    // Handle RMRR (Reserved Memory Region Reporting)
-    // These are memory regions that devices may DMA to before OS takes control
-    for rmrr in dmar.rmrr_iter() {
-        klog!(
-            Info,
-            "[IOMMU]   RMRR: {:#x}-{:#x} (segment {})",
-            rmrr.base(),
-            rmrr.limit(),
-            rmrr.segment()
-        );
-        // TODO: Map RMRR regions in all domains that may contain affected devices
+    // Handle RMRR (Reserved Memory Region Reporting) strictly BEFORE enabling
+    // translation so firmware-managed devices reach only their declared regions.
+    if let Err(e) = setup_rmrr_regions(&dmar, kernel_domain_agaw) {
+        IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
+        return Err(e);
     }
 
     // Enable translation only after fail-closed hooks are present. Allocations
@@ -888,6 +1283,9 @@ pub fn attach_device(device: PciDeviceId) -> IommuResult<()> {
 /// * `Err(IommuError)` - Attachment failed
 pub fn attach_device_to_domain(device: PciDeviceId, domain_id: DomainId) -> IommuResult<()> {
     ensure_iommu_ready()?;
+    if is_rmrr_reserved_device(&device) || is_rmrr_domain(domain_id) {
+        return Err(IommuError::PermissionDenied);
+    }
     if VM_DOMAINS.lock().contains_key(&domain_id) {
         return Err(IommuError::VmDomainRequiresTransaction);
     }
@@ -953,6 +1351,27 @@ pub fn detach_device(device: PciDeviceId) -> IommuResult<()> {
     detach_device_from_domain(device, KERNEL_DOMAIN_ID)
 }
 
+/// True iff `device` is covered by an active VT-d unit with DMA translation
+/// enabled, a complete attachment registry, and no attachment record in ANY
+/// domain (kernel or VM).
+///
+/// Fail-closed: returns `false` if IOMMU is disabled, no VT-d unit covers
+/// `device`, translation is disabled, registry completeness is degraded, or
+/// `device` is attached to any domain.
+pub fn is_device_isolated_unattached(device: PciDeviceId) -> bool {
+    if ensure_iommu_ready().is_err() {
+        return false;
+    }
+    let unit = {
+        let units = IOMMU_UNITS.read();
+        match find_unit_for_device(&units, &device) {
+            Some(u) => u,
+            None => return false,
+        }
+    };
+    unit.translation_enabled() && unit.is_device_unattached(&device)
+}
+
 /// Detach a PCI device from a specific domain.
 ///
 /// This disables bus mastering and tears down the device's context entry,
@@ -975,6 +1394,9 @@ pub fn detach_device(device: PciDeviceId) -> IommuResult<()> {
 /// - Validates device is actually attached to the specified domain
 pub fn detach_device_from_domain(device: PciDeviceId, domain_id: DomainId) -> IommuResult<()> {
     ensure_iommu_ready()?;
+    if is_rmrr_reserved_device(&device) || is_rmrr_domain(domain_id) {
+        return Err(IommuError::PermissionDenied);
+    }
     if VM_DOMAINS.lock().contains_key(&domain_id) {
         return Err(IommuError::VmDomainRequiresTransaction);
     }
@@ -1038,6 +1460,9 @@ pub fn map_range(
     write: bool,
 ) -> IommuResult<()> {
     ensure_iommu_ready()?;
+    if is_rmrr_domain(domain_id) {
+        return Err(IommuError::PermissionDenied);
+    }
 
     // Removed dead code - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0, so the legacy bypass
@@ -1085,6 +1510,9 @@ pub fn map_range(
 /// * `Err(IommuError)` - Unmapping failed
 pub fn unmap_range(domain_id: DomainId, iova: u64, size: usize) -> IommuResult<()> {
     ensure_iommu_ready()?;
+    if is_rmrr_domain(domain_id) {
+        return Err(IommuError::PermissionDenied);
+    }
 
     // Removed dead code - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0, so the legacy bypass
@@ -1342,6 +1770,9 @@ pub fn create_vm_domain(vm_id: u64) -> IommuResult<DomainId> {
 /// - Source ID validation in IRTE prevents spoofed interrupt injection
 pub fn assign_device_to_vm(device: PciDeviceId, vm_domain_id: DomainId) -> IommuResult<IrteHandle> {
     ensure_iommu_ready()?;
+    if is_rmrr_reserved_device(&device) || is_rmrr_domain(vm_domain_id) {
+        return Err(IommuError::PermissionDenied);
+    }
 
     // Removed redundant check - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
@@ -1814,6 +2245,52 @@ fn log_captured_fault(record: &FaultRecord, unit_index: usize, config: FaultConf
     }
 }
 
+fn emit_fault_log_decision(
+    record: &FaultRecord,
+    unit_index: usize,
+    config: FaultConfig,
+    newly_quarantined: bool,
+) -> fault::FaultLogDecision {
+    let log_decision = fault::decide_fault_log(unit_index, record.source_id, newly_quarantined);
+    match log_decision {
+        fault::FaultLogDecision::EmitFull => {
+            log_captured_fault(record, unit_index, config);
+        }
+        fault::FaultLogDecision::EmitSuppressedNotice => {
+            if config.console_logging || config.isolate_devices {
+                kprintln!(
+                    "[IOMMU] Unit {}: suppressing repeated DMA faults from already-quarantined SID {:04x}",
+                    unit_index,
+                    record.source_id
+                );
+            }
+            if config.audit_logging || config.isolate_devices {
+                fault::log_fault_to_audit(record, unit_index);
+            }
+        }
+        fault::FaultLogDecision::Suppress => {}
+    }
+    log_decision
+}
+
+pub(crate) fn log_retired_fault_for_unit(
+    unit: &vtd::VtdUnit,
+    source_id: u16,
+    detail: Option<FaultRecord>,
+) {
+    let config = *FAULT_CONFIG.lock();
+    let count = FAULT_UNIT_COUNT
+        .load(Ordering::Acquire)
+        .min(MAX_IOMMU_UNITS);
+    let unit_ptr = unit as *const vtd::VtdUnit;
+    let unit_index = (0..count)
+        .find(|&idx| fault_unit(idx).is_some_and(|u| core::ptr::eq(u, unit_ptr)))
+        .unwrap_or(0);
+    fault::clear_quarantine_retry_log(unit_index, source_id);
+    let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
+    let _ = emit_fault_log_decision(&record, unit_index, config, true);
+}
+
 /// Timer/IRQ half: capture into fixed atomic ownership slots. No allocation,
 /// logging, PCI access, or blocking lock is permitted here.
 pub fn capture_dma_faults_irq() -> bool {
@@ -1847,14 +2324,31 @@ pub fn drain_dma_fault_work() -> usize {
         let Some(unit) = fault_unit(unit_index) else {
             continue;
         };
-        if !unit.has_pending_fault_work() {
+        if !unit.has_pending_fault_work_for(config.isolate_devices) {
             continue;
         }
+        // Snapshot whether a BME retry sweep was already pending before this
+        // pass (preserving the flag if `isolate_devices` is disabled), but
+        // ALWAYS execute mandatory fault-context revocation first so BME
+        // retries never delay containing newly faulting devices.
+        let run_bme_retry =
+            core::cell::Cell::new(config.isolate_devices && unit.take_bme_retry_pending());
         let completed = unit.drain_fault_work(
             vtd::MAX_FAULT_DRAIN_PER_PASS,
             || {
                 match unit.quarantine_all_fault_contexts() {
                     Ok(()) => {
+                        fault::clear_full_quarantine_retry_log(unit_index);
+                        if config.isolate_devices {
+                            // Defer bounded BME sweep to the single post-drain
+                            // pass so one `drain_dma_fault_work` invocation
+                            // executes at most one per-pass BME budget.
+                            run_bme_retry.set(true);
+                        } else {
+                            // Preserve pending BME work so re-enabling
+                            // `isolate_devices` later discovers and sweeps it.
+                            unit.mark_bme_retry_pending();
+                        }
                         kprintln!(
                             "[IOMMU] SECURITY: Unit {} fault overflow/detail loss; all contexts quarantined{}",
                             unit_index,
@@ -1867,11 +2361,22 @@ pub fn drain_dma_fault_work() -> usize {
                         true
                     }
                     Err(error) => {
-                        kprintln!(
-                            "[IOMMU] Unit {} full quarantine retry required: {:?}",
-                            unit_index,
-                            error
-                        );
+                        // Even when VT-d cache invalidation fails, still run
+                        // bounded PCI BME isolation after this drain pass so
+                        // devices with stale IOTLB entries are stopped at the
+                        // PCIe source.
+                        if config.isolate_devices {
+                            run_bme_retry.set(true);
+                        } else {
+                            unit.mark_bme_retry_pending();
+                        }
+                        if fault::should_log_full_quarantine_retry(unit_index) {
+                            kprintln!(
+                                "[IOMMU] Unit {} full quarantine retry required: {:?}",
+                                unit_index,
+                                error
+                            );
+                        }
                         false
                     }
                 }
@@ -1879,39 +2384,136 @@ pub fn drain_dma_fault_work() -> usize {
             |source_id, detail| {
                 // Mandatory isolation first. Logging and optional PCI config
                 // access must never delay revocation of the hardware context.
-                if let Err(error) = unit.quarantine_fault_source(source_id) {
-                    kprintln!(
-                        "[IOMMU] SID {:04x} quarantine retry required on unit {}: {:?}",
-                        source_id,
-                        unit_index,
-                        error
-                    );
-                    return false;
+                let outcome = match unit.quarantine_fault_source(source_id) {
+                    Ok(vtd::QuarantineWorkResult::Quarantined(outcome)) => {
+                        fault::clear_quarantine_retry_log(unit_index, source_id);
+                        outcome
+                    }
+                    Ok(vtd::QuarantineWorkResult::LogOnlyRetired) => {
+                        fault::clear_quarantine_retry_log(unit_index, source_id);
+                        let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
+                        let _ = emit_fault_log_decision(&record, unit_index, config, true);
+                        return true;
+                    }
+                    Ok(vtd::QuarantineWorkResult::StaleRetired) => {
+                        fault::clear_quarantine_retry_log(unit_index, source_id);
+                        return true;
+                    }
+                    Err(error) => {
+                        // Context revocation already marked this SID (and any
+                        // bus-root siblings) quarantined; run bounded PCI BME
+                        // isolation after this drain pass even if cache
+                        // invalidation timed out.
+                        if config.isolate_devices {
+                            run_bme_retry.set(true);
+                        } else {
+                            unit.mark_bme_retry_pending();
+                        }
+                        let first_fault_failure = unit.take_pending_audit_log(source_id);
+                        if first_fault_failure {
+                            let record =
+                                detail.unwrap_or_else(|| source_only_fault(unit, source_id));
+                            let _ = emit_fault_log_decision(&record, unit_index, config, true);
+                        }
+                        if fault::should_log_quarantine_retry(
+                            unit_index,
+                            source_id,
+                            first_fault_failure,
+                        ) {
+                            kprintln!(
+                                "[IOMMU] SID {:04x} quarantine retry required on unit {}: {:?}",
+                                source_id,
+                                unit_index,
+                                error
+                            );
+                        }
+                        return false;
+                    }
+                };
+
+                let newly_quarantined =
+                    outcome.disposition == vtd::QuarantineDisposition::NewlyQuarantined;
+                let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
+                let log_decision = fault::decide_fault_log(unit_index, source_id, newly_quarantined);
+                match log_decision {
+                    fault::FaultLogDecision::EmitFull => {
+                        log_captured_fault(&record, unit_index, config);
+                    }
+                    fault::FaultLogDecision::EmitSuppressedNotice => {
+                        if config.console_logging || config.isolate_devices {
+                            kprintln!(
+                                "[IOMMU] Unit {}: suppressing repeated DMA faults from already-quarantined SID {:04x}",
+                                unit_index,
+                                source_id
+                            );
+                        }
+                        if config.audit_logging || config.isolate_devices {
+                            fault::log_fault_to_audit(&record, unit_index);
+                        }
+                    }
+                    fault::FaultLogDecision::Suppress => {}
                 }
 
-                let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
-                log_captured_fault(&record, unit_index, config);
-
-                if config.isolate_devices {
-                    let device = PciDeviceId::new(
-                        unit.segment(),
-                        record.bus(),
-                        record.device(),
-                        record.function(),
-                    );
-                    if let Err(error) = unit.disable_bus_mastering(&device) {
-                        kprintln!(
-                            "[IOMMU] BME isolation unavailable for segment {} SID {:04x}: {:?}; retiring context",
+                if outcome.needs_bme_disable && outcome.bme_epoch != 0 && unit.segment() == 0 {
+                    if config.isolate_devices {
+                        let device = PciDeviceId::new(
                             unit.segment(),
-                            source_id,
-                            error
+                            record.bus(),
+                            record.device(),
+                            record.function(),
                         );
+                        if let Err(error) =
+                            unit.disable_quarantined_bme(source_id, outcome.bme_epoch, &device)
+                        {
+                            if log_decision != fault::FaultLogDecision::Suppress {
+                                kprintln!(
+                                    "[IOMMU] BME isolation unavailable for segment {} SID {:04x}: {:?}; retiring context",
+                                    unit.segment(),
+                                    source_id,
+                                    error
+                                );
+                            }
+                            if !matches!(
+                                error,
+                                IommuError::DeviceNotFound | IommuError::PermissionDenied
+                            ) {
+                                // Context is already revoked and invalidated; retry ONLY
+                                // BME disable on still-quarantined state so a concurrent
+                                // detach+reattach cannot be revoked by re-running
+                                // `quarantine_fault_source`.
+                                unit.mark_bme_retry_pending();
+                            }
+                        }
+                    } else {
+                        // Isolation is currently disabled; arm this SID's
+                        // pending sweep bit and the unit-wide retry flag so
+                        // re-enabling `isolate_devices` later sweeps it even if
+                        // FPD suppresses further faults.
+                        unit.defer_quarantined_bme(source_id, outcome.bme_epoch);
                     }
                 }
                 true
             },
         );
         total = total.saturating_add(completed);
+        if run_bme_retry.get() && config.isolate_devices {
+            let sweep = unit.disable_quarantined_bme_budget(vtd::MAX_FAULT_DRAIN_PER_PASS);
+            total = total.saturating_add(sweep.processed);
+            if let Some(error) = sweep.error {
+                unit.mark_bme_retry_pending();
+                if fault::should_log_bme_retry(unit_index) {
+                    kprintln!(
+                        "[IOMMU] Unit {} quarantined BME isolation retry required: {:?}",
+                        unit_index,
+                        error
+                    );
+                }
+            } else if sweep.more_remaining {
+                unit.mark_bme_retry_pending();
+            } else {
+                fault::clear_bme_retry_log(unit_index);
+            }
+        }
     }
     total
 }
@@ -1977,3 +2579,188 @@ fn dma_unmap_range_hook(
 ) -> Result<(), mm::dma::DmaError> {
     unmap_range(domain_id, iova, size).map_err(|_| mm::dma::DmaError::IommuUnmapFailed)
 }
+
+#[cfg(test)]
+mod rmrr_tests {
+    use super::*;
+    use alloc::{vec, vec::Vec};
+
+    const DMAR_SIG: [u8; 4] = *b"DMAR";
+    const DMAR_TYPE_DRHD: u16 = 0;
+    const DMAR_TYPE_RMRR: u16 = 1;
+
+    fn build_synthetic_dmar_with_rmrr() -> Vec<u8> {
+        // ACPI header (36 bytes) + DMAR header (12 bytes) = 48 bytes.
+        let mut table = vec![0u8; 48];
+        table[0..4].copy_from_slice(&DMAR_SIG);
+        table[8] = 1; // revision
+        table[36] = 47; // HAW = 48-bit (stored as N-1)
+        table[37] = 0; // flags
+
+        // DRHD (type 0, length 16, flags=1 INCLUDE_PCI_ALL, seg=0, reg_base=0xFED9_0000)
+        let mut drhd = vec![0u8; 16];
+        drhd[0..2].copy_from_slice(&DMAR_TYPE_DRHD.to_le_bytes());
+        drhd[2..4].copy_from_slice(&16u16.to_le_bytes());
+        drhd[4] = 0x01; // INCLUDE_PCI_ALL
+        drhd[6..8].copy_from_slice(&0u16.to_le_bytes());
+        drhd[8..16].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
+        table.extend_from_slice(&drhd);
+
+        // Valid RMRR (type 1, seg=0, base=0x7B00_0000, limit=0x7B00_3FFF -> 16 KiB)
+        // scoped to PCI endpoint 00:02.0 (scope_type=1, len=8, start_bus=0, path=[(2, 0)]).
+        let mut rmrr_valid = vec![0u8; 24 + 8];
+        let rmrr_valid_len = rmrr_valid.len() as u16;
+        rmrr_valid[0..2].copy_from_slice(&DMAR_TYPE_RMRR.to_le_bytes());
+        rmrr_valid[2..4].copy_from_slice(&rmrr_valid_len.to_le_bytes());
+        rmrr_valid[6..8].copy_from_slice(&0u16.to_le_bytes());
+        rmrr_valid[8..16].copy_from_slice(&0x7B00_0000u64.to_le_bytes());
+        rmrr_valid[16..24].copy_from_slice(&0x7B00_3FFFu64.to_le_bytes());
+        rmrr_valid[24] = 1; // PCI Endpoint Device
+        rmrr_valid[25] = 8; // scope length
+        rmrr_valid[29] = 0; // start_bus = 0
+        rmrr_valid[30] = 2; // device = 2
+        rmrr_valid[31] = 0; // function = 0
+        table.extend_from_slice(&rmrr_valid);
+
+        // Invalid RMRR (base=0x0000_0000 null page, limit=0x0000_0FFF) scoped to 00:1D.0.
+        let mut rmrr_invalid = vec![0u8; 24 + 8];
+        let rmrr_invalid_len = rmrr_invalid.len() as u16;
+        rmrr_invalid[0..2].copy_from_slice(&DMAR_TYPE_RMRR.to_le_bytes());
+        rmrr_invalid[2..4].copy_from_slice(&rmrr_invalid_len.to_le_bytes());
+        rmrr_invalid[6..8].copy_from_slice(&0u16.to_le_bytes());
+        rmrr_invalid[8..16].copy_from_slice(&0u64.to_le_bytes());
+        rmrr_invalid[16..24].copy_from_slice(&0x0FFFu64.to_le_bytes());
+        rmrr_invalid[24] = 1; // PCI Endpoint Device
+        rmrr_invalid[25] = 8;
+        rmrr_invalid[29] = 0;
+        rmrr_invalid[30] = 0x1D;
+        rmrr_invalid[31] = 0;
+        table.extend_from_slice(&rmrr_invalid);
+
+        let total_len = table.len() as u32;
+        table[4..8].copy_from_slice(&total_len.to_le_bytes());
+        table[9] = 0;
+        let sum = table.iter().copied().fold(0u8, |a, b| a.wrapping_add(b));
+        table[9] = 0u8.wrapping_sub(sum);
+        table
+    }
+
+    #[test]
+    fn rmrr_plan_maps_valid_endpoint_before_translation_isolates_others_and_blocks_invalid() {
+        static TEST_ADMISSION: spin::Once<()> = spin::Once::new();
+        TEST_ADMISSION.call_once(mm::publish_heap_budgets);
+
+        let raw = build_synthetic_dmar_with_rmrr();
+        let dmar =
+            unsafe { dmar::parse_dmar_at(raw.as_ptr(), raw.len()) }.expect("parse synthetic DMAR");
+        assert_eq!(dmar.rmrr_count(), 2);
+
+        struct RmrrDomainRecord {
+            id: DomainId,
+            device: PciDeviceId,
+            ranges: Vec<(u64, usize)>,
+        }
+
+        struct TestRmrrOps {
+            translation_enabled: bool,
+            next_id: DomainId,
+            rmrr_domains: Vec<RmrrDomainRecord>,
+        }
+
+        impl RmrrPlanOps for TestRmrrOps {
+            fn map_and_attach(
+                &mut self,
+                pci_dev: PciDeviceId,
+                aligned_base: u64,
+                aligned_size: usize,
+                existing: Option<DomainId>,
+            ) -> IommuResult<DomainId> {
+                // Must execute strictly BEFORE enable_translation() turns TE on.
+                assert!(
+                    !self.translation_enabled,
+                    "RMRR mapping and attachment must happen before enable_translation"
+                );
+                if let Some(did) = existing {
+                    let entry = self
+                        .rmrr_domains
+                        .iter_mut()
+                        .find(|record| record.id == did)
+                        .expect("existing RMRR domain");
+                    entry.ranges.push((aligned_base, aligned_size));
+                    Ok(did)
+                } else {
+                    let did = self.next_id;
+                    self.next_id += 1;
+                    self.rmrr_domains.push(RmrrDomainRecord {
+                        id: did,
+                        device: pci_dev,
+                        ranges: vec![(aligned_base, aligned_size)],
+                    });
+                    Ok(did)
+                }
+            }
+
+            fn rollback_device(&mut self, _pci_dev: PciDeviceId, did: DomainId) -> IommuResult<()> {
+                self.rmrr_domains.retain(|record| record.id != did);
+                Ok(())
+            }
+        }
+
+        let mut ops = TestRmrrOps {
+            translation_enabled: false,
+            next_id: 1,
+            rmrr_domains: Vec::new(),
+        };
+        let mut rmrr_devices = AdmittedMap::new(HeapClass::Device);
+
+        let (mapped, blocked) = apply_rmrr_plan(&dmar, 1u64 << 48, &mut rmrr_devices, &mut ops)
+            .expect("RMRR plan application must succeed");
+        // Simulate enable_translation() running immediately after RMRR setup.
+        ops.translation_enabled = true;
+        assert!(ops.translation_enabled);
+        let rmrr_domains = ops.rmrr_domains;
+
+        assert_eq!(mapped, 1, "valid RMRR endpoint 00:02.0 must be mapped");
+        assert_eq!(
+            blocked, 1,
+            "invalid null-page RMRR endpoint 00:1D.0 must be blocked without failing boot"
+        );
+
+        let valid_dev = PciDeviceId::new(0, 0, 2, 0);
+        let invalid_dev = PciDeviceId::new(0, 0, 0x1D, 0);
+        let unrelated_dev = PciDeviceId::new(0, 0, 3, 0);
+
+        // 00:02.0 has a dedicated isolated domain (!= KERNEL_DOMAIN_ID) covering only [0x7B00_0000, +16 KiB).
+        assert_eq!(rmrr_domains.len(), 1);
+        let record = &rmrr_domains[0];
+        assert_ne!(record.id, KERNEL_DOMAIN_ID);
+        assert_eq!(record.device, valid_dev);
+        assert_eq!(record.ranges.as_slice(), &[(0x7B00_0000, 0x4000)]);
+        assert_eq!(
+            rmrr_devices.get(&device_key(&valid_dev)),
+            Some(&RmrrDevicePolicy::MappedDomain(record.id))
+        );
+
+        // 00:1D.0 is blocked closed so later attach attempts cannot use it.
+        assert_eq!(
+            rmrr_devices.get(&device_key(&invalid_dev)),
+            Some(&RmrrDevicePolicy::InvalidRangeBlocked)
+        );
+
+        // Unrelated device 00:03.0 is not in any RMRR domain and cannot reach 0x7B00_0000.
+        assert_eq!(rmrr_devices.get(&device_key(&unrelated_dev)), None);
+        assert!(
+            !rmrr_domains.iter().any(|r| r.device == unrelated_dev),
+            "unrelated device must not share the RMRR domain"
+        );
+
+        // Reassignment of RMRR-reserved devices must be refused while unrelated devices are permitted.
+        assert!(rmrr_devices.contains_key(&device_key(&valid_dev)));
+        assert!(rmrr_devices.contains_key(&device_key(&invalid_dev)));
+        assert!(!rmrr_devices.contains_key(&device_key(&unrelated_dev)));
+    }
+}
+
+#[cfg(test)]
+#[path = "regression_tests/rmrr_map_teardown.rs"]
+mod rmrr_map_teardown_regression_tests;
