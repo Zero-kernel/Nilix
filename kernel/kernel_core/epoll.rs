@@ -1349,18 +1349,35 @@ impl EpollTable {
         &mut self,
         id: u64,
         ep: Arc<EpollInstance>,
-        quota: LedgerGuard<'static>,
-    ) -> Result<(), SyscallError> {
+        principal: ResourcePrincipal,
+    ) -> Result<Option<mm::admitted::RetiredAdmittedMapCapacity<u64, RegisteredEpoll>>, SyscallError>
+    {
+        let prepared = self
+            .instances
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let quota = EPOLL_INSTANCE_LEDGER
+            .try_reserve(principal, 1, EPOLL_QUOTA_POLICY)
+            .map_err(map_epoll_ledger_err)?;
+        let retired = if let Some(p) = prepared {
+            Some(
+                self.instances
+                    .install_prepared_deferred(p)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            )
+        } else {
+            None
+        };
         self.instances
-            .try_insert(
+            .insert_unique_reserved(
                 id,
                 RegisteredEpoll {
                     inst: ep,
                     _quota: quota,
                 },
             )
-            .map(|_| ())
-            .map_err(|_| SyscallError::ENOMEM)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(retired)
     }
 
     fn unregister(&mut self, id: u64) -> Option<Arc<EpollInstance>> {
@@ -1532,8 +1549,8 @@ pub(crate) fn create_epoll_instance_for_principal(
     principal: ResourcePrincipal,
 ) -> Result<Arc<EpollInstance>, SyscallError> {
     let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
-    let quota = EPOLL_INSTANCE_LEDGER
-        .try_reserve(principal, 1, EPOLL_QUOTA_POLICY)
+    EPOLL_INSTANCE_LEDGER
+        .check_reserve(principal, 1, EPOLL_QUOTA_POLICY)
         .map_err(map_epoll_ledger_err)?;
     let id = alloc_epoll_id()?;
     let ep = match try_pop_recycled_epoll(id, host_uid) {
@@ -1541,12 +1558,18 @@ pub(crate) fn create_epoll_instance_for_principal(
         None => EpollInstance::try_new_arc(id, host_uid)?,
     };
 
-    let mut table = EPOLL_TABLE.write();
-    if let Err(err) = table.try_register(id, ep.clone(), quota) {
-        drop(table);
-        drop(ep);
-        return Err(err);
-    }
+    let retired = {
+        let mut table = EPOLL_TABLE.write();
+        match table.try_register(id, ep.clone(), principal) {
+            Ok(retired) => retired,
+            Err(err) => {
+                drop(table);
+                drop(ep);
+                return Err(err);
+            }
+        }
+    };
+    drop(retired);
     let _ = ACTIVE_EPOLL_INSTANCES
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
     Ok(ep)

@@ -173,21 +173,10 @@ fn current_host_peer_cred_and_principal(
 }
 
 /// Snapshot the calling process's canonical host credentials (`host_tgid`,
-/// host-mapped `euid`/`egid`). Drops the Process lock before taking
-/// `user_ns` map read locks.
+/// host-mapped `euid`/`egid`) using the same origin-aware credential and
+/// user-namespace snapshot as `SO_PEERCRED` and AF_UNIX quota accounting.
 fn current_host_peer_cred() -> Result<UnixPeerCred, SyscallError> {
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let (host_tgid, ns_euid, ns_egid, user_ns) = {
-        let proc = process.lock();
-        let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
-        (proc.tgid, creds.euid, creds.egid, proc.user_ns.clone())
-    };
-    Ok(UnixPeerCred {
-        host_tgid,
-        host_uid: user_ns.map_uid_from_ns(ns_euid),
-        host_gid: user_ns.map_gid_from_ns(ns_egid),
-    })
+    current_host_peer_cred_and_principal().map(|(cred, _)| cred)
 }
 
 /// Translate canonical host `UnixPeerCred` into the calling process's owning

@@ -149,18 +149,38 @@ impl<T, const MAX: usize> QuotaInstanceTable<T, MAX> {
         &mut self,
         id: u64,
         inst: Arc<T>,
-        quota: LedgerGuard<'static>,
-    ) -> Result<(), SyscallError> {
+        principal: ResourcePrincipal,
+    ) -> Result<
+        Option<mm::admitted::RetiredAdmittedMapCapacity<u64, RegisteredEventInstance<T>>>,
+        SyscallError,
+    > {
+        let prepared = self
+            .instances
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let quota = self
+            .ledger
+            .try_reserve(principal, 1, Self::POLICY)
+            .map_err(map_eventfd_ledger_err)?;
+        let retired = if let Some(p) = prepared {
+            Some(
+                self.instances
+                    .install_prepared_deferred(p)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            )
+        } else {
+            None
+        };
         self.instances
-            .try_insert(
+            .insert_unique_reserved(
                 id,
                 RegisteredEventInstance {
                     inst,
                     _quota: quota,
                 },
             )
-            .map(|_| ())
-            .map_err(|_| SyscallError::ENOMEM)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(retired)
     }
 
     fn unregister(&mut self, id: u64) -> Option<Arc<T>> {
@@ -846,8 +866,8 @@ fn create_eventfd_for_principal(
     principal: ResourcePrincipal,
 ) -> Result<Arc<EventFdInstance>, SyscallError> {
     let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
-    let quota = EVENTFD_LEDGER
-        .try_reserve(
+    EVENTFD_LEDGER
+        .check_reserve(
             principal,
             1,
             QuotaInstanceTable::<EventFdInstance, EVENTFD_MAX_INSTANCES>::POLICY,
@@ -878,10 +898,18 @@ fn create_eventfd_for_principal(
     } else {
         EventFdInstance::try_new_arc(id, initval, semaphore, nonblock, host_uid)?
     };
-    if let Err(err) = EVENTFD_TABLE.write().try_register(id, efd.clone(), quota) {
-        drop(efd);
-        return Err(err);
-    }
+    let retired = {
+        let mut table = EVENTFD_TABLE.write();
+        match table.try_register(id, efd.clone(), principal) {
+            Ok(retired) => retired,
+            Err(err) => {
+                drop(table);
+                drop(efd);
+                return Err(err);
+            }
+        }
+    };
+    drop(retired);
     Ok(efd)
 }
 
@@ -1338,8 +1366,8 @@ fn create_timerfd_for_principal(
         return Err(SyscallError::EINVAL);
     }
     let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
-    let quota = TIMERFD_LEDGER
-        .try_reserve(
+    TIMERFD_LEDGER
+        .check_reserve(
             principal,
             1,
             QuotaInstanceTable::<TimerFdInstance, TIMERFD_MAX_INSTANCES>::POLICY,
@@ -1369,10 +1397,18 @@ fn create_timerfd_for_principal(
     } else {
         TimerFdInstance::try_new_arc(id, clockid, nonblock, host_uid)?
     };
-    if let Err(err) = TIMERFD_TABLE.write().try_register(id, tfd.clone(), quota) {
-        drop(tfd);
-        return Err(err);
-    }
+    let retired = {
+        let mut table = TIMERFD_TABLE.write();
+        match table.try_register(id, tfd.clone(), principal) {
+            Ok(retired) => retired,
+            Err(err) => {
+                drop(table);
+                drop(tfd);
+                return Err(err);
+            }
+        }
+    };
+    drop(retired);
     Ok(tfd)
 }
 
@@ -2273,8 +2309,8 @@ fn create_signalfd_for_principal(
     principal: ResourcePrincipal,
 ) -> Result<Arc<SignalFdInstance>, SyscallError> {
     let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
-    let quota = SIGNALFD_LEDGER
-        .try_reserve(
+    SIGNALFD_LEDGER
+        .check_reserve(
             principal,
             1,
             QuotaInstanceTable::<SignalFdInstance, SIGNALFD_MAX_INSTANCES>::POLICY,
@@ -2300,14 +2336,18 @@ fn create_signalfd_for_principal(
     } else {
         SignalFdInstance::try_new_arc(id, raw_mask, nonblock, host_uid)?
     };
-    {
+    let retired = {
         let mut table = SIGNALFD_TABLE.write();
-        if let Err(err) = table.try_register(id, sfd.clone(), quota) {
-            drop(table);
-            drop(sfd);
-            return Err(err);
+        match table.try_register(id, sfd.clone(), principal) {
+            Ok(retired) => retired,
+            Err(err) => {
+                drop(table);
+                drop(sfd);
+                return Err(err);
+            }
         }
-    }
+    };
+    drop(retired);
     let _ =
         ACTIVE_SIGNALFDS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
     Ok(sfd)
@@ -2601,8 +2641,8 @@ fn create_pidfd_for_principal(
     principal: ResourcePrincipal,
 ) -> Result<Arc<PidFdInstance>, SyscallError> {
     let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
-    let quota = PIDFD_LEDGER
-        .try_reserve(
+    PIDFD_LEDGER
+        .check_reserve(
             principal,
             1,
             QuotaInstanceTable::<PidFdInstance, PIDFD_MAX_INSTANCES>::POLICY,
@@ -2612,10 +2652,18 @@ fn create_pidfd_for_principal(
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::ENFILE)?;
     let pfd = PidFdInstance::try_new_arc(id, target_tgid, target_generation, nonblock, host_uid)?;
-    if let Err(err) = PIDFD_TABLE.write().try_register(id, pfd.clone(), quota) {
-        drop(pfd);
-        return Err(err);
-    }
+    let retired = {
+        let mut table = PIDFD_TABLE.write();
+        match table.try_register(id, pfd.clone(), principal) {
+            Ok(retired) => retired,
+            Err(err) => {
+                drop(table);
+                drop(pfd);
+                return Err(err);
+            }
+        }
+    };
+    drop(retired);
     Ok(pfd)
 }
 

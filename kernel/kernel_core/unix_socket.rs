@@ -1632,18 +1632,27 @@ impl UnixSocketTable {
         id: u64,
         sock: Arc<UnixSocketState>,
     ) -> Result<(), SyscallError> {
+        UNIX_SOCKET_LEDGER
+            .check_reserve(sock.quota_principal, 1, UNIX_SOCKET_POLICY)
+            .map_err(map_unix_socket_ledger_err)?;
+        let prepared = self
+            .sockets
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
         let quota = UNIX_SOCKET_LEDGER
             .try_reserve(sock.quota_principal, 1, UNIX_SOCKET_POLICY)
             .map_err(map_unix_socket_ledger_err)?;
+        if let Some(p) = prepared {
+            let _ = self.sockets.install_prepared_deferred(p);
+        }
         self.sockets
-            .try_insert(
+            .insert_unique_reserved(
                 id,
                 RegisteredUnixSocket {
                     sock,
                     _quota: quota,
                 },
             )
-            .map(|_| ())
             .map_err(|_| SyscallError::ENOMEM)
     }
 
@@ -1654,16 +1663,23 @@ impl UnixSocketTable {
         id1: u64,
         sock1: Arc<UnixSocketState>,
     ) -> Result<(), SyscallError> {
+        UNIX_SOCKET_LEDGER
+            .check_reserve(sock0.quota_principal, 2, UNIX_SOCKET_POLICY)
+            .map_err(map_unix_socket_ledger_err)?;
+        let prepared = self
+            .sockets
+            .prepare_capacity_for(2)
+            .map_err(|_| SyscallError::ENOMEM)?;
         let mut quota0 = UNIX_SOCKET_LEDGER
             .try_reserve(sock0.quota_principal, 2, UNIX_SOCKET_POLICY)
             .map_err(map_unix_socket_ledger_err)?;
         let quota1 = quota0.split(1).ok_or(SyscallError::ENFILE)?;
-        self.sockets
-            .try_reserve(2)
-            .map_err(|_| SyscallError::ENOMEM)?;
+        if let Some(p) = prepared {
+            let _ = self.sockets.install_prepared_deferred(p);
+        }
         if self
             .sockets
-            .try_insert(
+            .insert_unique_reserved(
                 id0,
                 RegisteredUnixSocket {
                     sock: sock0,
@@ -1676,7 +1692,7 @@ impl UnixSocketTable {
         }
         if self
             .sockets
-            .try_insert(
+            .insert_unique_reserved(
                 id1,
                 RegisteredUnixSocket {
                     sock: sock1,

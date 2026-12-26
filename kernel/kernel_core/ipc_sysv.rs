@@ -598,25 +598,46 @@ pub fn shm_get(
             }
         }
     }
-    let ns_quota = SHM_NS_LEDGER
-        .try_reserve(
-            ResourcePrincipal::ipc_namespace(ipc_ns_id),
-            1,
-            QuotaPolicy::per_owner_only(SHM_MAX_SEGMENTS as u64, false),
-        )
+    let ns_principal = ResourcePrincipal::ipc_namespace(ipc_ns_id);
+    let ns_policy = QuotaPolicy::per_owner_only(SHM_MAX_SEGMENTS as u64, false);
+    SHM_NS_LEDGER
+        .check_reserve(ns_principal, 1, ns_policy)
         .map_err(map_ipc_ns_ledger_err)?;
     let id = alloc_sysv_id(&NEXT_SHM_ID, &table)?;
-    if table.ensure_capacity_for(1).is_err() {
-        drop(keys);
-        drop(table);
-        drop(seg);
-        return Err(SyscallError::ENOMEM);
+    let prepared_table = match table.prepare_capacity_for(1) {
+        Ok(p) => p,
+        Err(_) => {
+            drop(keys);
+            drop(table);
+            drop(seg);
+            return Err(SyscallError::ENOMEM);
+        }
+    };
+    let prepared_keys = if key != IPC_PRIVATE {
+        match keys.prepare_capacity_for(1) {
+            Ok(p) => p,
+            Err(_) => {
+                drop(prepared_table);
+                drop(keys);
+                drop(table);
+                drop(seg);
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+    } else {
+        None
+    };
+    let ns_quota = SHM_NS_LEDGER
+        .try_reserve(ns_principal, 1, ns_policy)
+        .map_err(map_ipc_ns_ledger_err)?;
+    if let Some(p) = prepared_table {
+        let _ = table.install_prepared_deferred(p);
     }
-    if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
-        drop(keys);
-        drop(table);
-        drop(seg);
-        return Err(SyscallError::ENOMEM);
+    if let Some(p) = prepared_keys {
+        let _ = keys.install_prepared_deferred(p);
+    }
+    if key != IPC_PRIVATE {
+        let _ = keys.insert_unique_reserved((ipc_ns_id, key), id);
     }
     if let Some(inst) = Arc::get_mut(&mut seg) {
         inst.id = id;
@@ -1200,17 +1221,24 @@ pub fn sem_get(
 
     if key == IPC_PRIVATE {
         let mut table = SEM_TABLE.write();
-        let ns_quota = SEM_NS_LEDGER
-            .try_reserve(
-                ResourcePrincipal::ipc_namespace(ipc_ns_id),
-                1,
-                QuotaPolicy::per_owner_only(SEM_MAX_ARRAYS as u64, false),
-            )
+        let ns_principal = ResourcePrincipal::ipc_namespace(ipc_ns_id);
+        let ns_policy = QuotaPolicy::per_owner_only(SEM_MAX_ARRAYS as u64, false);
+        SEM_NS_LEDGER
+            .check_reserve(ns_principal, 1, ns_policy)
             .map_err(map_ipc_ns_ledger_err)?;
         let id = alloc_sysv_id(&NEXT_SEM_ID, &table)?;
         let generation = NEXT_SEM_GEN
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| SyscallError::ENOSPC)?;
+        let prepared_table = table
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let ns_quota = SEM_NS_LEDGER
+            .try_reserve(ns_principal, 1, ns_policy)
+            .map_err(map_ipc_ns_ledger_err)?;
+        if let Some(p) = prepared_table {
+            let _ = table.install_prepared_deferred(p);
+        }
         if let Some(inst) = Arc::get_mut(&mut arr) {
             inst.id = id;
             let inner = inst.inner.get_mut();
@@ -1218,9 +1246,7 @@ pub fn sem_get(
             inner.perm.seq = id as u16;
             inner.ns_quota = Some(ns_quota);
         }
-        if table.try_insert(id, arr).is_err() {
-            return Err(SyscallError::ENOMEM);
-        }
+        let _ = table.insert_unique_reserved(id, arr);
         return Ok(id);
     }
 
@@ -1251,19 +1277,35 @@ pub fn sem_get(
             }
         }
     }
-    let ns_quota = SEM_NS_LEDGER
-        .try_reserve(
-            ResourcePrincipal::ipc_namespace(ipc_ns_id),
-            1,
-            QuotaPolicy::per_owner_only(SEM_MAX_ARRAYS as u64, false),
-        )
+    let ns_principal = ResourcePrincipal::ipc_namespace(ipc_ns_id);
+    let ns_policy = QuotaPolicy::per_owner_only(SEM_MAX_ARRAYS as u64, false);
+    SEM_NS_LEDGER
+        .check_reserve(ns_principal, 1, ns_policy)
         .map_err(map_ipc_ns_ledger_err)?;
     let id = alloc_sysv_id(&NEXT_SEM_ID, &table)?;
     let generation = NEXT_SEM_GEN
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
         .map_err(|_| SyscallError::ENOSPC)?;
-    if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
-        return Err(SyscallError::ENOMEM);
+    let prepared_table = table
+        .prepare_capacity_for(1)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let prepared_keys = if key != IPC_PRIVATE {
+        keys.prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?
+    } else {
+        None
+    };
+    let ns_quota = SEM_NS_LEDGER
+        .try_reserve(ns_principal, 1, ns_policy)
+        .map_err(map_ipc_ns_ledger_err)?;
+    if let Some(p) = prepared_table {
+        let _ = table.install_prepared_deferred(p);
+    }
+    if let Some(p) = prepared_keys {
+        let _ = keys.install_prepared_deferred(p);
+    }
+    if key != IPC_PRIVATE {
+        let _ = keys.insert_unique_reserved((ipc_ns_id, key), id);
     }
     if let Some(inst) = Arc::get_mut(&mut arr) {
         inst.id = id;
@@ -1272,12 +1314,7 @@ pub fn sem_get(
         inner.perm.seq = id as u16;
         inner.ns_quota = Some(ns_quota);
     }
-    if table.try_insert(id, arr).is_err() {
-        if key != IPC_PRIVATE {
-            keys.remove(&(ipc_ns_id, key));
-        }
-        return Err(SyscallError::ENOMEM);
-    }
+    let _ = table.insert_unique_reserved(id, arr);
     Ok(id)
 }
 
@@ -2352,23 +2389,28 @@ pub fn msg_get(
 
     if key == IPC_PRIVATE {
         let mut table = MSG_TABLE.write();
-        let ns_quota = MSG_NS_LEDGER
-            .try_reserve(
-                ResourcePrincipal::ipc_namespace(ipc_ns_id),
-                1,
-                QuotaPolicy::per_owner_only(MSG_MAX_QUEUES as u64, false),
-            )
+        let ns_principal = ResourcePrincipal::ipc_namespace(ipc_ns_id);
+        let ns_policy = QuotaPolicy::per_owner_only(MSG_MAX_QUEUES as u64, false);
+        MSG_NS_LEDGER
+            .check_reserve(ns_principal, 1, ns_policy)
             .map_err(map_ipc_ns_ledger_err)?;
         let id = alloc_sysv_id(&NEXT_MSG_ID, &table)?;
+        let prepared_table = table
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let ns_quota = MSG_NS_LEDGER
+            .try_reserve(ns_principal, 1, ns_policy)
+            .map_err(map_ipc_ns_ledger_err)?;
+        if let Some(p) = prepared_table {
+            let _ = table.install_prepared_deferred(p);
+        }
         if let Some(inst) = Arc::get_mut(&mut q) {
             inst.id = id;
             let inner = inst.inner.get_mut();
             inner.perm.seq = id as u16;
             inner.ns_quota = Some(ns_quota);
         }
-        if table.try_insert(id, q).is_err() {
-            return Err(SyscallError::ENOMEM);
-        }
+        let _ = table.insert_unique_reserved(id, q);
         return Ok(id);
     }
 
@@ -2396,16 +2438,32 @@ pub fn msg_get(
             }
         }
     }
-    let ns_quota = MSG_NS_LEDGER
-        .try_reserve(
-            ResourcePrincipal::ipc_namespace(ipc_ns_id),
-            1,
-            QuotaPolicy::per_owner_only(MSG_MAX_QUEUES as u64, false),
-        )
+    let ns_principal = ResourcePrincipal::ipc_namespace(ipc_ns_id);
+    let ns_policy = QuotaPolicy::per_owner_only(MSG_MAX_QUEUES as u64, false);
+    MSG_NS_LEDGER
+        .check_reserve(ns_principal, 1, ns_policy)
         .map_err(map_ipc_ns_ledger_err)?;
     let id = alloc_sysv_id(&NEXT_MSG_ID, &table)?;
-    if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
-        return Err(SyscallError::ENOMEM);
+    let prepared_table = table
+        .prepare_capacity_for(1)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let prepared_keys = if key != IPC_PRIVATE {
+        keys.prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?
+    } else {
+        None
+    };
+    let ns_quota = MSG_NS_LEDGER
+        .try_reserve(ns_principal, 1, ns_policy)
+        .map_err(map_ipc_ns_ledger_err)?;
+    if let Some(p) = prepared_table {
+        let _ = table.install_prepared_deferred(p);
+    }
+    if let Some(p) = prepared_keys {
+        let _ = keys.install_prepared_deferred(p);
+    }
+    if key != IPC_PRIVATE {
+        let _ = keys.insert_unique_reserved((ipc_ns_id, key), id);
     }
     if let Some(inst) = Arc::get_mut(&mut q) {
         inst.id = id;
@@ -2413,12 +2471,7 @@ pub fn msg_get(
         inner.perm.seq = id as u16;
         inner.ns_quota = Some(ns_quota);
     }
-    if table.try_insert(id, q).is_err() {
-        if key != IPC_PRIVATE {
-            keys.remove(&(ipc_ns_id, key));
-        }
-        return Err(SyscallError::ENOMEM);
-    }
+    let _ = table.insert_unique_reserved(id, q);
     Ok(id)
 }
 
@@ -3643,55 +3696,81 @@ pub fn mq_open_arc_with_limits(
     } else {
         MQ_MAX_QUEUES
     };
-    let ns_quota = match MQ_NS_LEDGER.try_reserve(
-        ResourcePrincipal::ipc_namespace(ipc_ns_id),
-        1,
-        QuotaPolicy::per_owner_only(queue_cap as u64, false),
-    ) {
+    let ns_principal = ResourcePrincipal::ipc_namespace(ipc_ns_id);
+    let ns_policy = QuotaPolicy::per_owner_only(queue_cap as u64, false);
+    let bytes_principal = ResourcePrincipal::real_host_uid(ruid, true);
+    let bytes_policy = QuotaPolicy::per_owner_only(rlimit_msgqueue, false);
+    if let Err(err) = MQ_NS_LEDGER.check_reserve(ns_principal, 1, ns_policy) {
+        drop(names);
+        drop(table);
+        recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
+        return Err(map_ipc_ns_ledger_err(err));
+    }
+    if let Err(err) =
+        MQ_USER_BYTES_LEDGER.check_reserve(bytes_principal, charge_bytes, bytes_policy)
+    {
+        drop(names);
+        drop(table);
+        recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
+        return Err(map_mq_rlimit_ledger_err(err));
+    }
+    let prepared_table = match table.prepare_capacity_for(1) {
+        Ok(p) => p,
+        Err(_) => {
+            drop(names);
+            drop(table);
+            recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
+            return Err(SyscallError::ENOMEM);
+        }
+    };
+    let prepared_names = match names.prepare_capacity_for(1) {
+        Ok(p) => p,
+        Err(_) => {
+            drop(prepared_table);
+            drop(names);
+            drop(table);
+            recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
+            return Err(SyscallError::ENOMEM);
+        }
+    };
+    let ns_quota = match MQ_NS_LEDGER.try_reserve(ns_principal, 1, ns_policy) {
         Ok(guard) => guard,
         Err(err) => {
+            drop(prepared_names);
+            drop(prepared_table);
             drop(names);
             drop(table);
             recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
             return Err(map_ipc_ns_ledger_err(err));
         }
     };
-    let bytes_quota = match MQ_USER_BYTES_LEDGER.try_reserve(
-        ResourcePrincipal::real_host_uid(ruid, true),
-        charge_bytes,
-        QuotaPolicy::per_owner_only(rlimit_msgqueue, false),
-    ) {
-        Ok(guard) => guard,
-        Err(err) => {
-            drop(ns_quota);
-            drop(names);
-            drop(table);
-            recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
-            return Err(map_mq_rlimit_ledger_err(err));
-        }
-    };
+    let bytes_quota =
+        match MQ_USER_BYTES_LEDGER.try_reserve(bytes_principal, charge_bytes, bytes_policy) {
+            Ok(guard) => guard,
+            Err(err) => {
+                drop(ns_quota);
+                drop(prepared_names);
+                drop(prepared_table);
+                drop(names);
+                drop(table);
+                recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
+                return Err(map_mq_rlimit_ledger_err(err));
+            }
+        };
     if let Some(inst) = Arc::get_mut(&mut mq) {
         let inner = inst.inner.get_mut();
         inner.ns_quota = Some(ns_quota);
         inner.bytes_quota = Some(bytes_quota);
     }
     let ret_mq = Arc::clone(&mq);
-    if table.try_insert(id, mq).is_err() {
-        drop(names);
-        drop(table);
-        drop(ret_mq);
-        return Err(SyscallError::ENOMEM);
+    if let Some(p) = prepared_table {
+        let _ = table.install_prepared_deferred(p);
     }
-    if names.try_insert(lookup_key, id).is_err() {
-        let removed = reap_mq_entry_locked(&mut table, id);
-        drop(names);
-        drop(table);
-        drop(ret_mq);
-        if let Some(m) = removed {
-            recycle_or_drop_sysv(&MQ_RECYCLE_POOL, m);
-        }
-        return Err(SyscallError::ENOMEM);
+    if let Some(p) = prepared_names {
+        let _ = names.install_prepared_deferred(p);
     }
+    let _ = table.insert_unique_reserved(id, mq);
+    let _ = names.insert_unique_reserved(lookup_key, id);
     Ok((id, ret_mq))
 }
 

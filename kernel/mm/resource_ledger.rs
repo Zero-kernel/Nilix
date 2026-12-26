@@ -529,8 +529,20 @@ impl ResourceLedger {
         amount: u64,
         policy: QuotaPolicy,
     ) -> Result<(), LedgerError> {
-        let track_owner = policy.tracks_owner(principal);
+        self.check_reserve_with(principal, amount, || policy)
+    }
+
+    /// Variant of [`Self::check_reserve`] that evaluates `policy_fn` while
+    /// holding this ledger's leaf lock.
+    pub fn check_reserve_with(
+        &self,
+        principal: ResourcePrincipal,
+        amount: u64,
+        policy_fn: impl FnOnce() -> QuotaPolicy,
+    ) -> Result<(), LedgerError> {
         let inner = self.inner.lock();
+        let policy = policy_fn();
+        let track_owner = policy.tracks_owner(principal);
         let cur_owner = if track_owner {
             inner.owners.get(&principal.owner).copied().unwrap_or(0)
         } else {
@@ -547,15 +559,32 @@ impl ResourceLedger {
         amount: u64,
         policy: QuotaPolicy,
     ) -> Result<LedgerGuard<'a>, LedgerError> {
+        self.try_reserve_with(principal, amount, || policy)
+    }
+
+    /// Variant of [`Self::try_reserve`] that evaluates `policy_fn` while holding
+    /// this ledger's leaf lock, so live sysctl limit reductions (synchronized via
+    /// [`Self::with_lock`]) are strictly linearized with concurrent
+    /// check-and-increment transactions.
+    pub fn try_reserve_with<'a>(
+        &'a self,
+        principal: ResourcePrincipal,
+        amount: u64,
+        policy_fn: impl FnOnce() -> QuotaPolicy,
+    ) -> Result<LedgerGuard<'a>, LedgerError> {
         // Declared BEFORE locking so any retired backing is dropped strictly
         // outside `self.inner.lock()`.
         let mut retired: Option<RetiredAdmittedMapCapacity<OwnerKey, u64>> = None;
 
         let generation = self.generation.load(Ordering::Acquire);
-        let track_owner = policy.tracks_owner(principal);
+        let track_owner: bool;
+        let transfer_policy: TransferPolicy;
 
         {
             let mut inner = self.inner.lock();
+            let policy = policy_fn();
+            track_owner = policy.tracks_owner(principal);
+            transfer_policy = policy.transfer_policy;
             let cur_owner = if track_owner {
                 inner.owners.get(&principal.owner).copied().unwrap_or(0)
             } else {
@@ -603,7 +632,7 @@ impl ResourceLedger {
             amount,
             generation,
             charged_owner: track_owner,
-            transfer_policy: policy.transfer_policy,
+            transfer_policy,
         })
     }
 

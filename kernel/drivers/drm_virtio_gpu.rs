@@ -337,6 +337,27 @@ impl DrmMemoryCharge {
             _receipt: Box::try_new(receipt).ok()?,
         })
     }
+
+    /// Pre-allocate heap storage for a [`DrmMemoryCharge`] receipt so callers
+    /// can commit shared quota-ledger reservations as the final infallible step.
+    pub fn try_reserve_slot<T: Send + Sync + 'static>() -> Option<DrmMemoryChargeSlot<T>> {
+        Some(DrmMemoryChargeSlot {
+            slot: Box::try_new_uninit().ok()?,
+        })
+    }
+}
+
+/// Pre-allocated receipt slot returned by [`DrmMemoryCharge::try_reserve_slot`].
+pub struct DrmMemoryChargeSlot<T: Send + Sync + 'static> {
+    slot: Box<core::mem::MaybeUninit<T>>,
+}
+
+impl<T: Send + Sync + 'static> DrmMemoryChargeSlot<T> {
+    /// Infallibly initialize the pre-allocated receipt slot into a [`DrmMemoryCharge`].
+    pub fn write(self, receipt: T) -> DrmMemoryCharge {
+        let boxed: Box<T> = Box::write(self.slot, receipt);
+        DrmMemoryCharge { _receipt: boxed }
+    }
 }
 
 /// Failure reason from [`DrmPageAllocatorHooks::try_charge`].

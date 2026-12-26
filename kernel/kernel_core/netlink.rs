@@ -758,19 +758,28 @@ impl<'a> NetlinkSocketTable<'a> {
         let host_uid = sock.quota_host_uid;
         let in_initial_user_ns = host_uid != UNMAPPED_HOST_UID && sock.user_ns.is_root();
         let principal = ResourcePrincipal::effective_host_uid(host_uid, in_initial_user_ns);
+        self.ledger
+            .check_reserve(principal, 1, NETLINK_SOCKET_POLICY)
+            .map_err(map_netlink_ledger_err)?;
+        let prepared = self
+            .sockets
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
         let quota = self
             .ledger
             .try_reserve(principal, 1, NETLINK_SOCKET_POLICY)
             .map_err(map_netlink_ledger_err)?;
+        if let Some(p) = prepared {
+            let _ = self.sockets.install_prepared_deferred(p);
+        }
         self.sockets
-            .try_insert(
+            .insert_unique_reserved(
                 id,
                 RegisteredNetlink {
                     sock,
                     _quota: quota,
                 },
             )
-            .map(|_| ())
             .map_err(|_| SyscallError::ENOMEM)
     }
 
