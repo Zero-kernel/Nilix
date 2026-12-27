@@ -4135,12 +4135,10 @@ pub(crate) fn prepare_child_ptrace_auto_attach(
 pub(crate) fn rollback_child_ptrace_auto_attach(
     child_arc: &ProcessArc,
     plan: Option<ClonePtracePlan>,
-) {
-    let Some(plan) = plan else {
-        return;
-    };
+) -> Option<ProcessId> {
+    let plan = plan?;
     if !plan.auto_attached {
-        return;
+        return None;
     }
     let detached = {
         let mut child = child_arc.lock();
@@ -4168,7 +4166,9 @@ pub(crate) fn rollback_child_ptrace_auto_attach(
                 tracer.ptrace_attached_count = tracer.ptrace_attached_count.saturating_sub(1);
             }
         }
+        return Some(plan.tracer_pid);
     }
+    None
 }
 
 /// Deliver a parent-side `PTRACE_EVENT_{FORK,VFORK,CLONE}` stop after the child

@@ -731,10 +731,29 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             }
         }
     }
-    // Snapshot the target cgroup's kill state BEFORE attaching the child so any
-    // concurrent `cgroup.kill` touching this cgroup (even before attach) is
-    // observed before the child is committed to the scheduler (#440 kc-cgroup-ns-3).
+    // Snapshot the target cgroup ancestry's kill state BEFORE attaching the child
+    // so any concurrent `cgroup.kill` touching this subtree (even before attach)
+    // is observed before the child is committed to the scheduler (#440 kc-cgroup-ns-3).
     let cgroup_kill_token = crate::cgroup::snapshot_kill_state(target_cgroup_id);
+    if cgroup_kill_token.is_missing() && clone_config.into_cgroup_id.is_some() {
+        parent.remove_child(child_pid);
+        drop(parent);
+        drop(scheduler_permit);
+        cleanup_partial_child(child_pid);
+        crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+        return Err(ForkError::CgroupNotFound);
+    }
+    if parent.pending_kill.load(Ordering::Acquire)
+        || cgroup_kill_token.is_active()
+        || cgroup_kill_token.is_missing()
+    {
+        parent.remove_child(child_pid);
+        drop(parent);
+        drop(scheduler_permit);
+        cleanup_partial_child(child_pid);
+        crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+        return Err(ForkError::CgroupKilled);
+    }
 
     // Attach child to cgroup BEFORE the expensive fork_inner() PT copy.
     // This eliminates the pids.max TOCTOU window where multiple concurrent forks
@@ -1083,7 +1102,8 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     if parent_pending_kill
         || crate::cgroup::kill_state_triggered(target_cgroup_id, cgroup_kill_token)
     {
-        crate::syscall::ptrace::rollback_child_ptrace_auto_attach(&child_process, ptrace_plan);
+        let rolled_back_tracer =
+            crate::syscall::ptrace::rollback_child_ptrace_auto_attach(&child_process, ptrace_plan);
         if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
             crate::event_fd::close_pidfd(pfd.id);
         }
@@ -1095,7 +1115,27 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         }
         crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
         drop(scheduler_permit);
-        cleanup_partial_child(child_pid);
+        // `cleanup_partial_child` atomically unlinks `child_pid` from its final
+        // live parent under `PROCESS_TABLE.lock()` before PID recycling can occur.
+        let final_ppid = cleanup_partial_child(child_pid);
+        if final_ppid != 0 {
+            crate::process::wake_parent_for_restored_wait_event(final_ppid, child_pid);
+        }
+        if actual_parent_pid != 0 && actual_parent_pid != final_ppid {
+            crate::process::wake_parent_for_restored_wait_event(actual_parent_pid, child_pid);
+        }
+        if parent_pid != 0 && parent_pid != final_ppid && parent_pid != actual_parent_pid {
+            crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+        }
+        if let Some(tracer_pid) = rolled_back_tracer {
+            if tracer_pid != 0
+                && tracer_pid != final_ppid
+                && tracer_pid != actual_parent_pid
+                && tracer_pid != parent_pid
+            {
+                crate::process::wake_parent_for_restored_wait_event(tracer_pid, child_pid);
+            }
+        }
         return Err(ForkError::CgroupKilled);
     }
 
@@ -1119,7 +1159,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     child_process.lock().files.lock().fds_charged_count = child_fd_count;
     charge_guard.commit();
     crate::process::notify_cpuset_task_joined(child_cpuset_id);
-    if crate::cgroup::kill_state_triggered(target_cgroup_id, cgroup_kill_token) {
+    if crate::cgroup::kill_committed_since(target_cgroup_id, cgroup_kill_token) {
         let _ = crate::signal::post_deferred_sigkill(child_pid);
     }
     scheduler_permit.commit();
@@ -3168,13 +3208,14 @@ fn fork_inner(
 }
 
 /// 清理失败的 fork 创建的部分子进程
-fn cleanup_partial_child(child_pid: ProcessId) {
+fn cleanup_partial_child(child_pid: ProcessId) -> ProcessId {
     use crate::process::PROCESS_TABLE;
 
     // 预先收集需要释放的资源，避免长时间持有 PROCESS_TABLE 锁
     // Also extract watchdog handle for unregistration
     // Also extract PID namespace chain for detachment outside lock
     let (
+        final_ppid,
         kstack,
         addr_space,
         user_addr_space,
@@ -3183,6 +3224,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
         fds_to_drop,
         process_to_drop,
     ): (
+        ProcessId,
         Option<(VirtAddr, PhysFrame<Size4KiB>, crate::rcu::RcuCallbackPermit)>,
         usize,
         usize,
@@ -3195,53 +3237,68 @@ fn cleanup_partial_child(child_pid: ProcessId) {
         if let Some(slot) = table.get_mut(child_pid) {
             if let Some(process) = slot.take() {
                 crate::process::note_process_table_remove_locked();
-                let mut proc = process.lock();
-                // Take the table contents under its own lock.
-                let extracted_fds = core::mem::replace(
-                    &mut proc.files.lock().fd_table,
-                    AdmittedMap::new(HeapClass::CoreProcess),
-                );
-                (
-                    if proc.kernel_stack.as_u64() != 0 {
-                        Some((
-                            proc.kernel_stack,
-                            proc.kernel_stack_phys
-                                .take()
-                                .expect("live kernel stack missing physical block identity"),
-                            proc.kernel_stack_rcu
-                                .take()
-                                .expect("live kernel stack missing RCU reclaim permit"),
-                        ))
-                    } else {
-                        None
-                    },
-                    proc.memory_space,
-                    proc.user_memory_space, // KPTI: capture for cleanup
-                    // Take watchdog handle to unregister outside lock
-                    proc.watchdog_handle.take(),
-                    // Capture PID namespace chain for detachment outside lock.
-                    // create_process() calls assign_pid_chain(), so the chain is populated
-                    // even for partially-constructed children. Without detachment, the
-                    // namespace PID slots leak and are never reclaimed.
-                    // Cleanup is itself an OOM path. Transfer the
-                    // already-owned chain instead of cloning/allocating while
-                    // rolling back a failed fork.
-                    core::mem::replace(
-                        &mut proc.pid_ns_chain,
-                        mm::AdmittedVec::new(HeapClass::CoreProcess),
-                    ),
-                    // Take the fd_table OUT so FileDescriptor
-                    // destructors run explicitly after PROCESS_TABLE is released.
-                    extracted_fds,
-                    // defense-in-depth: retain the whole PCB across the
-                    // table unlock. Process field destructors include namespace
-                    // Arcs whose final Drop may take lifecycle/parent locks; PID
-                    // publication takes those locks before PROCESS_TABLE, so the
-                    // final PCB drop must never occur under PROCESS_TABLE.
-                    Some(Arc::clone(&process)),
-                )
+                let extracted = {
+                    let mut proc = process.lock();
+                    let final_ppid = proc.ppid;
+                    // Take the table contents under its own lock.
+                    let extracted_fds = core::mem::replace(
+                        &mut proc.files.lock().fd_table,
+                        AdmittedMap::new(HeapClass::CoreProcess),
+                    );
+                    (
+                        final_ppid,
+                        if proc.kernel_stack.as_u64() != 0 {
+                            Some((
+                                proc.kernel_stack,
+                                proc.kernel_stack_phys
+                                    .take()
+                                    .expect("live kernel stack missing physical block identity"),
+                                proc.kernel_stack_rcu
+                                    .take()
+                                    .expect("live kernel stack missing RCU reclaim permit"),
+                            ))
+                        } else {
+                            None
+                        },
+                        proc.memory_space,
+                        proc.user_memory_space, // KPTI: capture for cleanup
+                        // Take watchdog handle to unregister outside lock
+                        proc.watchdog_handle.take(),
+                        // Capture PID namespace chain for detachment outside lock.
+                        // create_process() calls assign_pid_chain(), so the chain is populated
+                        // even for partially-constructed children. Without detachment, the
+                        // namespace PID slots leak and are never reclaimed.
+                        // Cleanup is itself an OOM path. Transfer the
+                        // already-owned chain instead of cloning/allocating while
+                        // rolling back a failed fork.
+                        core::mem::replace(
+                            &mut proc.pid_ns_chain,
+                            mm::AdmittedVec::new(HeapClass::CoreProcess),
+                        ),
+                        // Take the fd_table OUT so FileDescriptor
+                        // destructors run explicitly after PROCESS_TABLE is released.
+                        extracted_fds,
+                        // defense-in-depth: retain the whole PCB across the
+                        // table unlock. Process field destructors include namespace
+                        // Arcs whose final Drop may take lifecycle/parent locks; PID
+                        // publication takes those locks before PROCESS_TABLE, so the
+                        // final PCB drop must never occur under PROCESS_TABLE.
+                        Some(Arc::clone(&process)),
+                    )
+                };
+                // Atomically unlink `child_pid` from its final live parent while
+                // `PROCESS_TABLE.lock()` is still held: `slot.take()` prevents
+                // any further reparenting, and holding the table lock before
+                // namespace/PID release prevents PID recycling from colliding.
+                if extracted.0 != 0 {
+                    if let Some(parent_arc) = table.get(extracted.0).and_then(|s| s.as_ref()) {
+                        parent_arc.lock().remove_child(child_pid);
+                    }
+                }
+                extracted
             } else {
                 (
+                    0,
                     None,
                     0,
                     0,
@@ -3253,6 +3310,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
             }
         } else {
             (
+                0,
                 None,
                 0,
                 0,
@@ -3308,6 +3366,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
     drop(process_to_drop);
 
     kprintln!("Fork failed: cleaned up partial child PID {}", child_pid);
+    final_ppid
 }
 
 /// 实现写时复制(Copy-On-Write)的页表复制

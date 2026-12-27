@@ -3257,10 +3257,32 @@ fn sys_clone_with_extra(
     }
     let parent_cgroup_id = live_parent_cgroup_id;
 
-    // Snapshot target cgroup kill state BEFORE attaching the child so any
-    // concurrent `cgroup.kill` touching this cgroup is observed before
+    // Snapshot target cgroup ancestry kill state BEFORE attaching the child so any
+    // concurrent `cgroup.kill` touching this subtree is observed before
     // scheduler publication (#440 kc-cgroup-ns-3).
     let cgroup_kill_token = crate::cgroup::snapshot_kill_state(parent_cgroup_id);
+    if cgroup_kill_token.is_missing() && resolved_into_cgroup_id.is_some() {
+        if let Some(parent) = get_process(parent_pid) {
+            parent.lock().remove_child(child_pid);
+        }
+        cleanup_unscheduled_process(child_pid);
+        crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+        return Err(SyscallError::ENOENT);
+    }
+    if parent_arc
+        .lock()
+        .pending_kill
+        .load(core::sync::atomic::Ordering::Acquire)
+        || cgroup_kill_token.is_active()
+        || cgroup_kill_token.is_missing()
+    {
+        if let Some(parent) = get_process(parent_pid) {
+            parent.lock().remove_child(child_pid);
+        }
+        cleanup_unscheduled_process(child_pid);
+        crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+        return Err(SyscallError::EAGAIN);
+    }
 
     let cg_attach_res = if resolved_into_cgroup_id.is_some() {
         crate::cgroup::attach_task_strict(parent_cgroup_id, child_pid as u64)
@@ -3461,7 +3483,8 @@ fn sys_clone_with_extra(
     if parent_pending_kill
         || crate::cgroup::kill_state_triggered(parent_cgroup_id, cgroup_kill_token)
     {
-        super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+        let rolled_back_tracer =
+            super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
         if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
             crate::event_fd::close_pidfd(pfd.id);
         }
@@ -3474,6 +3497,12 @@ fn sys_clone_with_extra(
             parent.lock().remove_child(child_pid);
         }
         cleanup_unscheduled_process(child_pid);
+        crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+        if let Some(tracer_pid) = rolled_back_tracer {
+            if tracer_pid != 0 && tracer_pid != parent_pid {
+                crate::process::wake_parent_for_restored_wait_event(tracer_pid, child_pid);
+            }
+        }
         return Err(SyscallError::EAGAIN);
     }
 
@@ -3488,7 +3517,8 @@ fn sys_clone_with_extra(
         // NOTE: This is the ONLY remaining error path after copy_to_user.
         // On failure, we must manually rollback cgroup/cpuset/pidfd/ptrace/cleanup.
         if crate::cgroup::try_charge_fds(parent_cgroup_id, child_fd_count).is_err() {
-            super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+            let rolled_back_tracer =
+                super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
             if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
                 crate::event_fd::close_pidfd(pfd.id);
             }
@@ -3501,6 +3531,12 @@ fn sys_clone_with_extra(
                 parent.lock().remove_child(child_pid);
             }
             cleanup_unscheduled_process(child_pid);
+            crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+            if let Some(tracer_pid) = rolled_back_tracer {
+                if tracer_pid != 0 && tracer_pid != parent_pid {
+                    crate::process::wake_parent_for_restored_wait_event(tracer_pid, child_pid);
+                }
+            }
             return Err(SyscallError::EAGAIN);
         }
         child_arc.lock().files.lock().fds_charged_count = child_fd_count;
@@ -3550,7 +3586,7 @@ fn sys_clone_with_extra(
     }
 
     // Allocation-free publication of the already-reserved queue entry.
-    if crate::cgroup::kill_state_triggered(parent_cgroup_id, cgroup_kill_token) {
+    if crate::cgroup::kill_committed_since(parent_cgroup_id, cgroup_kill_token) {
         let _ = crate::signal::post_deferred_sigkill(child_pid);
     }
     scheduler_permit.commit();

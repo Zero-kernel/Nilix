@@ -3900,57 +3900,58 @@ impl CgroupNode {
     /// descendants (`cgroup.kill`, Linux 5.14+). Drops all cgroup locks before signaling
     /// and posts deferred fatal exit (never diverging inline while VFS locks are held).
     ///
-    /// Bumps `kill_seq` and holds `active_kills > 0` on every visited node from
-    /// before taking the task snapshot until after signaling completes so
-    /// concurrent `fork()`/`clone()` calls targeting this subtree cannot commit
-    /// a surviving child. Re-checks subtree membership before signaling each
-    /// snapshotted PID (using `node.has_task(tid)` first so newly-attached
-    /// `Provisioning` children are never skipped before `proc.cgroup_id` is set).
+    /// Two-phase origin protocol:
+    /// 1. Increments `self.active_kills` before traversal (automatically restored on
+    ///    any OOM/error exit) so ancestry-aware `fork()`/`clone()` pre-commit checks
+    ///    and both-endpoint `migrate_task()` checks block/roll back concurrently.
+    /// 2. Only after the entire subtree snapshot succeeds with zero remaining fallible
+    ///    operations, commits `self.kill_seq += 1` so an OOM-aborted kill never causes
+    ///    spurious post-commit `SIGKILL` delivery.
+    /// 3. Validates exact membership and publishes `post_deferred_sigkill_locked`
+    ///    atomically under `PROCESS_TABLE -> PCB -> target_node.processes` so PID
+    ///    recycling or rollback cannot misdirect `SIGKILL` outside the subtree.
     pub fn kill_subtree(&self) -> Result<usize, CgroupError> {
         if self.id == 0 {
             return Err(CgroupError::InvalidLimit);
         }
 
-        struct ActiveKillGuard {
-            nodes: AdmittedVec<CgroupArc>,
-        }
-        impl Drop for ActiveKillGuard {
+        struct OriginKillGuard<'a>(&'a CgroupNode);
+        impl Drop for OriginKillGuard<'_> {
             fn drop(&mut self) {
-                for node in self.nodes.as_slice() {
-                    node.active_kills.fetch_sub(1, Ordering::SeqCst);
-                }
+                self.0.active_kills.fetch_sub(1, Ordering::SeqCst);
             }
         }
 
+        self.active_kills
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
+            .map_err(|_| CgroupError::Busy)?;
+        let _origin_guard = OriginKillGuard(self);
+
         let mut nodes: AdmittedVec<CgroupId> = AdmittedVec::new(HeapClass::Cgroup);
+        let mut visited_nodes: AdmittedVec<CgroupArc> = AdmittedVec::new(HeapClass::Cgroup);
         let mut pids: AdmittedVec<(usize, TaskId)> = AdmittedVec::new(HeapClass::Cgroup);
-        let mut active_guard = ActiveKillGuard {
-            nodes: AdmittedVec::new(HeapClass::Cgroup),
-        };
         nodes
             .try_push(self.id)
             .map_err(|_| CgroupError::OutOfMemory)?;
         let mut visited = 0usize;
         while let Some(cid) = nodes.pop() {
             if visited >= MAX_CGROUPS {
-                break;
+                return Err(CgroupError::OutOfMemory);
             }
             visited += 1;
             let Some(node) = lookup_cgroup(cid) else {
                 continue;
             };
-            // Pre-reserve one slot in `active_guard.nodes` outside `node.processes.lock()`.
-            let next_active_len = active_guard
-                .nodes
+            // Pre-reserve one slot in `visited_nodes` outside `node.processes.lock()`.
+            let next_visited_len = visited_nodes
                 .len()
                 .checked_add(1)
                 .ok_or(CgroupError::OutOfMemory)?;
-            if active_guard.nodes.capacity() < next_active_len {
+            if visited_nodes.capacity() < next_visited_len {
                 let prepared =
-                    PreparedAdmittedVecCapacity::try_new(HeapClass::Cgroup, next_active_len)
+                    PreparedAdmittedVecCapacity::try_new(HeapClass::Cgroup, next_visited_len)
                         .map_err(|_| CgroupError::OutOfMemory)?;
-                active_guard
-                    .nodes
+                visited_nodes
                     .install_prepared(prepared)
                     .map_err(|_| CgroupError::OutOfMemory)?;
             }
@@ -3977,18 +3978,8 @@ impl CgroupNode {
                     drop(procs);
                     continue;
                 }
-                // Publish active kill + bump `kill_seq` while holding `node.processes.lock()`
-                // so every `attach_task()` is strictly ordered either before this
-                // snapshot (caught in `pids`) or after this bump (caught by fork's
-                // `kill_state_triggered` check).
-                let node_idx = active_guard.nodes.len();
-                node.active_kills
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
-                    .expect("CgroupNode active_kills overflow");
-                // lint-fetch-add: allow
-                node.kill_seq.fetch_add(1, Ordering::SeqCst);
-                active_guard
-                    .nodes
+                let node_idx = visited_nodes.len();
+                visited_nodes
                     .push_reserved(node.clone())
                     .map_err(|_| CgroupError::OutOfMemory)?;
                 for &tid in procs.iter() {
@@ -4004,14 +3995,38 @@ impl CgroupNode {
                 }
             }
         }
-        // Drop `nodes` before signaling. Signal all non-self tasks first, then the
-        // calling task (if inside the target subtree) last — always via deferred
-        // `post_deferred_sigkill` so callers holding VFS locks unwind cleanly before
-        // terminating at the syscall-return safe point.
+        // All fallible traversal and snapshot allocations succeeded: commit the
+        // origin kill generation strictly before signaling so post-commit fork
+        // checks only ever observe committed kills.
+        // lint-fetch-add: allow
+        self.kill_seq.fetch_add(1, Ordering::SeqCst);
+
         drop(nodes);
         let current_pid = crate::process::current_pid();
         let mut killed = 0usize;
-        let mut kill_self = false;
+        let mut kill_self: Option<(usize, TaskId)> = None;
+        let signal_member = |node_idx: usize, tid: TaskId| -> bool {
+            let Ok(pid) = usize::try_from(tid) else {
+                return false;
+            };
+            if pid == 0 {
+                return false;
+            }
+            let target_node = &visited_nodes.as_slice()[node_idx];
+            // Canonical lock order: PROCESS_TABLE -> PCB -> CgroupNode.processes.
+            // Validates membership and publishes fatal exit atomically against
+            // concurrent rollback, migration, and PID reuse.
+            let post = crate::process::with_process_ref(pid, |proc_arc| {
+                let mut proc = proc_arc.lock();
+                let members = target_node.processes.lock();
+                if !members.contains(&tid) {
+                    return crate::process::FatalExitPost::None;
+                }
+                crate::signal::post_deferred_sigkill_locked(&mut proc)
+            })
+            .unwrap_or(crate::process::FatalExitPost::None);
+            crate::signal::finish_deferred_sigkill(post)
+        };
         for &(node_idx, tid) in pids.as_slice() {
             let Ok(pid) = usize::try_from(tid) else {
                 continue;
@@ -4019,35 +4034,19 @@ impl CgroupNode {
             if pid == 0 {
                 continue;
             }
-            // Revalidate membership before signaling: check `target_node.has_task(tid)`
-            // first so `Provisioning` children attached before `proc.cgroup_id` is
-            // initialized are still signaled, while tasks that migrated out of this
-            // subtree (or exited and were recycled outside it) are skipped.
-            let target_node = &active_guard.nodes.as_slice()[node_idx];
-            let still_in_subtree = target_node.has_task(tid)
-                || crate::process::get_process(pid).is_some_and(|proc_arc| {
-                    let cg_id = proc_arc.lock().cgroup_id;
-                    cg_id != 0 && cgroup_is_descendant_of(cg_id, self.id)
-                });
-            if !still_in_subtree {
-                continue;
-            }
             if current_pid == Some(pid) {
-                kill_self = true;
+                kill_self = Some((node_idx, tid));
                 continue;
             }
-            if crate::signal::post_deferred_sigkill(pid) {
+            if signal_member(node_idx, tid) {
                 killed += 1;
             }
         }
-        if kill_self {
-            if let Some(self_pid) = current_pid {
-                if crate::signal::post_deferred_sigkill(self_pid) {
-                    killed += 1;
-                }
+        if let Some((node_idx, tid)) = kill_self {
+            if signal_member(node_idx, tid) {
+                killed += 1;
             }
         }
-        drop(active_guard);
         Ok(killed)
     }
 
@@ -4187,51 +4186,133 @@ pub fn lookup_cgroup(id: CgroupId) -> Option<CgroupArc> {
     CGROUP_REGISTRY.read().get(&id).cloned()
 }
 
-/// Snapshot of a cgroup's `cgroup.kill` generation captured before `fork()` /
-/// `clone()` attaches a child task.
+/// Allocation-free ancestry snapshot of `cgroup.kill` generations captured
+/// before `fork()` / `clone()` attaches a child task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CgroupKillToken {
-    kill_seq: u64,
-    active_kills: u32,
+    ancestors: [(CgroupId, u64); CGROUP_CHAIN_CAPACITY],
+    len: u8,
+    active: bool,
+    target_missing: bool,
 }
 
-/// Capture the `cgroup.kill` state of `id` BEFORE attaching a newly forked or
-/// cloned child task.
-#[inline]
+impl CgroupKillToken {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub fn is_missing(&self) -> bool {
+        self.target_missing
+    }
+}
+
+/// Capture the `cgroup.kill` state across `id` and all non-root ancestors
+/// under one `CGROUP_REGISTRY.read()` guard BEFORE attaching a child task.
+///
+/// Preserves the asymmetric `kill_seq` -> `active_kills` load order so a
+/// concurrent kill that starts and commits mid-snapshot cannot go unobserved.
 pub fn snapshot_kill_state(id: CgroupId) -> CgroupKillToken {
+    let mut token = CgroupKillToken {
+        ancestors: [(0, 0); CGROUP_CHAIN_CAPACITY],
+        len: 0,
+        active: false,
+        target_missing: false,
+    };
     if id == 0 {
-        return CgroupKillToken {
-            kill_seq: 0,
-            active_kills: 0,
+        return token;
+    }
+    let reg = CGROUP_REGISTRY.read();
+    let mut cur_id = id;
+    while cur_id != 0 {
+        let idx = token.len as usize;
+        if idx >= CGROUP_CHAIN_CAPACITY {
+            token.active = true;
+            return token;
+        }
+        let Some(node) = reg.get(&cur_id) else {
+            if cur_id == id {
+                token.target_missing = true;
+            } else {
+                token.active = true;
+            }
+            return token;
         };
+        // CRITICAL load order: read `kill_seq` BEFORE `active_kills`.
+        let seq = node.kill_seq.load(Ordering::SeqCst);
+        let active = node.active_kills.load(Ordering::SeqCst);
+        token.ancestors[idx] = (cur_id, seq);
+        token.len += 1;
+        if active != 0 {
+            token.active = true;
+        }
+        match node.parent_id {
+            Some(parent) => cur_id = parent,
+            None => break,
+        }
     }
-    match lookup_cgroup(id) {
-        Some(cg) => CgroupKillToken {
-            kill_seq: cg.kill_seq.load(Ordering::SeqCst),
-            active_kills: cg.active_kills.load(Ordering::SeqCst),
-        },
-        None => CgroupKillToken {
-            kill_seq: u64::MAX,
-            active_kills: 1,
-        },
-    }
+    token
 }
 
-/// Return `true` if a `cgroup.kill` overlapped with or ran during the
-/// `fork()` / `clone()` window that began with `token` on cgroup `id`.
-#[inline]
+/// Pre-commit check: return `true` if a tentative or committed `cgroup.kill`
+/// overlapped with the `fork()` / `clone()` window on `id` or any ancestor,
+/// or if any ancestor disappeared.
+///
+/// Preserves the reverse `active_kills` -> `kill_seq` load order.
 pub fn kill_state_triggered(id: CgroupId, token: CgroupKillToken) -> bool {
     if id == 0 {
         return false;
     }
-    if token.active_kills != 0 {
+    if token.active || token.target_missing {
         return true;
     }
-    let Some(cg) = lookup_cgroup(id) else {
-        return true;
-    };
-    cg.active_kills.load(Ordering::SeqCst) != 0
-        || cg.kill_seq.load(Ordering::SeqCst) != token.kill_seq
+    let reg = CGROUP_REGISTRY.read();
+    let mut cur_id = id;
+    let mut idx = 0usize;
+    while cur_id != 0 {
+        if idx >= token.len as usize {
+            return true;
+        }
+        let Some(node) = reg.get(&cur_id) else {
+            return true;
+        };
+        let (expected_id, expected_seq) = token.ancestors[idx];
+        if expected_id != cur_id {
+            return true;
+        }
+        // CRITICAL load order: read `active_kills` BEFORE `kill_seq`.
+        if node.active_kills.load(Ordering::SeqCst) != 0
+            || node.kill_seq.load(Ordering::SeqCst) != expected_seq
+        {
+            return true;
+        }
+        idx += 1;
+        match node.parent_id {
+            Some(parent) => cur_id = parent,
+            None => break,
+        }
+    }
+    idx != token.len as usize
+}
+
+/// Post-commit check: return `true` ONLY if a `cgroup.kill` actually committed
+/// (`kill_seq` advanced) on `id` or any snapshotted ancestor since `token`.
+/// Never fabricates a fatal signal on tentative `active_kills` (which may abort
+/// with OOM before signaling) or transient lookup failures.
+pub fn kill_committed_since(id: CgroupId, token: CgroupKillToken) -> bool {
+    if id == 0 {
+        return false;
+    }
+    let reg = CGROUP_REGISTRY.read();
+    for &(cid, expected_seq) in &token.ancestors[..token.len as usize] {
+        if let Some(node) = reg.get(&cid) {
+            if node.kill_seq.load(Ordering::SeqCst) != expected_seq {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Zero-`Arc::clone` task attach for root cgroup (`id == 0`) on fork/clone hot paths.
@@ -4908,6 +4989,19 @@ fn migrate_task_locked(
     if to_procs.contains(&task) {
         return LockedMigrationOutcome::Failed {
             error: CgroupError::TaskAlreadyAttached,
+            retired_target: None,
+        };
+    }
+    // Reject migration both out of and into any actively-killed subtree so a
+    // task cannot slip from an unvisited descendant into an already-snapshotted
+    // sibling or escape an active `cgroup.kill` pass.
+    if source_chain
+        .iter()
+        .chain(target_chain.iter())
+        .any(|node| node.active_kills() != 0)
+    {
+        return LockedMigrationOutcome::Failed {
+            error: CgroupError::Busy,
             retired_target: None,
         };
     }
@@ -11343,6 +11437,7 @@ mod cgroup_kill_race_tests {
 
     #[test]
     fn cgroup_kill_subtree_races_with_fork_window_and_signals_provisioning_child() {
+        let _hosted_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
 
@@ -11351,34 +11446,88 @@ mod cgroup_kill_race_tests {
             create_cgroup(parent_cg.id(), CgroupControllers::PIDS).expect("create child cgroup");
         let other_cg = create_cgroup(0, CgroupControllers::PIDS).expect("create unrelated cgroup");
 
-        // Case 1: Fork snapshots kill_state BEFORE attach (paused between
-        // create_process_arc and attach_task). A concurrent `cgroup.kill` on an
-        // ancestor bumps `kill_seq` on the entire subtree. When fork resumes and
-        // attaches, `kill_state_triggered` observes the kill so fork rolls back
-        // and leaves the cgroup empty.
+        // Case 1: Fork snapshots ancestry kill state BEFORE attach. A concurrent
+        // `cgroup.kill` on an ancestor commits `parent_cg.kill_seq`. Both
+        // `kill_state_triggered` and `kill_committed_since` observe the ancestor
+        // kill so fork rolls back cleanly and leaves the cgroup empty.
         let token = snapshot_kill_state(child_cg.id());
         assert!(!kill_state_triggered(child_cg.id(), token));
-        let seq_before = child_cg.kill_seq();
+        assert!(!kill_committed_since(child_cg.id(), token));
+        let seq_before = parent_cg.kill_seq();
         parent_cg.kill_subtree().expect("ancestor kill_subtree");
-        assert_eq!(child_cg.kill_seq(), seq_before + 1);
-        assert_eq!(child_cg.active_kills(), 0);
+        assert_eq!(parent_cg.kill_seq(), seq_before + 1);
         assert_eq!(parent_cg.active_kills(), 0);
+        assert_eq!(child_cg.active_kills(), 0);
 
         child_cg
             .attach_task(90_001)
             .expect("late attach after kill");
         assert!(
             kill_state_triggered(child_cg.id(), token),
-            "fork must detect concurrent cgroup.kill between snapshot and commit"
+            "fork must detect concurrent ancestor cgroup.kill between snapshot and commit"
         );
-        // Rollback detaches the child so the cgroup becomes empty.
+        assert!(
+            kill_committed_since(child_cg.id(), token),
+            "committed ancestor kill must be observed by post-commit check"
+        );
         child_cg.detach_task(90_001).expect("rollback detach");
         assert_eq!(child_cg.task_count(), 0);
 
-        // Case 2: A `Provisioning` child attached at fork.rs:620 BEFORE
-        // fork.rs:2621 initializes `proc.cgroup_id` (so `proc.cgroup_id` is
-        // still 0) MUST still be signaled by `kill_subtree()` because
-        // membership is checked via `node.has_task(tid)`.
+        // Case 2: Fresh clone AFTER kill completes succeeds cleanly.
+        let post_kill_token = snapshot_kill_state(child_cg.id());
+        assert!(!post_kill_token.is_active());
+        assert!(!kill_state_triggered(child_cg.id(), post_kill_token));
+        assert!(!kill_committed_since(child_cg.id(), post_kill_token));
+
+        // Case 3: Tentative active kill (e.g. before OOM abort) triggers pre-commit
+        // rollback, rejects migrations in/out, and catches newly mkdir'd descendants,
+        // while `kill_committed_since` remains false (no spurious post-commit SIGKILL).
+        let pre_oom_token = snapshot_kill_state(child_cg.id());
+        parent_cg
+            .active_kills
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
+            .expect("increment active_kills");
+        assert!(kill_state_triggered(child_cg.id(), pre_oom_token));
+        assert!(
+            !kill_committed_since(child_cg.id(), pre_oom_token),
+            "tentative active kill without committed kill_seq must not trigger post-commit SIGKILL"
+        );
+        let late_descendant = create_cgroup(parent_cg.id(), CgroupControllers::PIDS)
+            .expect("mkdir during active kill");
+        let late_token = snapshot_kill_state(late_descendant.id());
+        assert!(
+            late_token.is_active() && kill_state_triggered(late_descendant.id(), late_token),
+            "newly created descendant under active ancestor kill must be gated"
+        );
+        // Migrations both into and out of an actively killed subtree return Busy.
+        child_cg.attach_task(90_002).expect("seed source task");
+        assert_eq!(
+            migrate_task(90_002, child_cg.id(), other_cg.id()),
+            Err(CgroupError::Busy)
+        );
+        assert!(child_cg.has_task(90_002));
+        other_cg.attach_task(90_003).expect("seed external task");
+        assert_eq!(
+            migrate_task(90_003, other_cg.id(), late_descendant.id()),
+            Err(CgroupError::Busy)
+        );
+        assert!(other_cg.has_task(90_003));
+        // Simulating OOM abort: clear active_kills without bumping kill_seq.
+        parent_cg.active_kills.fetch_sub(1, Ordering::SeqCst);
+        assert!(!kill_state_triggered(child_cg.id(), pre_oom_token));
+        assert!(!kill_committed_since(child_cg.id(), pre_oom_token));
+        child_cg.detach_task(90_002).expect("detach 90_002");
+        other_cg.detach_task(90_003).expect("detach 90_003");
+        delete_cgroup(late_descendant.id()).expect("delete late_descendant");
+        let missing_token = snapshot_kill_state(late_descendant.id());
+        assert!(
+            missing_token.is_missing() && !missing_token.is_active(),
+            "deleted target cgroup must report target_missing (for CLONE_INTO_CGROUP ENOENT), not active kill"
+        );
+
+        // Case 4: A `Provisioning` child attached before `proc.cgroup_id` is set
+        // MUST still be signaled atomically via `node.processes` without premature
+        // `Ready` transition.
         {
             let fixture = Fixture::new();
             let (parent_pid, child_pid) = fixture.pids();
@@ -11390,7 +11539,6 @@ mod cgroup_kill_race_tests {
             {
                 let mut c = fixture.child.lock();
                 c.state = crate::process::ProcessState::Provisioning;
-                // Deliberately keep c.cgroup_id == 0 to mirror the fork.rs:620..2621 window.
                 c.set_cgroup_id(0);
             }
             child_cg
@@ -11409,7 +11557,6 @@ mod cgroup_kill_race_tests {
                 fixture.child.lock().pending_kill.load(Ordering::Acquire),
                 "Provisioning child in node.processes must receive pending_kill even before cgroup_id is set"
             );
-            // Provisioning child must NOT be prematurely promoted to Ready.
             assert_eq!(
                 fixture.child.lock().state,
                 crate::process::ProcessState::Provisioning
@@ -11419,7 +11566,7 @@ mod cgroup_kill_race_tests {
             child_cg.detach_task(child_pid as u64).ok();
         }
 
-        // Case 3: A task attached to an unrelated cgroup is untouched by
+        // Case 5: A task attached to an unrelated cgroup is untouched by
         // `parent_cg.kill_subtree()`.
         {
             let fixture = Fixture::new();
@@ -11443,6 +11590,7 @@ mod cgroup_kill_race_tests {
 
     #[test]
     fn cgroup_kill_subtree_concurrent_fork_attach_stress() {
+        let _hosted_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
 
@@ -11456,6 +11604,7 @@ mod cgroup_kill_race_tests {
         let barrier = StdArc::new(Barrier::new(5));
         let committed_tasks: StdArc<Mutex<alloc::vec::Vec<TaskId>>> =
             StdArc::new(Mutex::new(alloc::vec::Vec::new()));
+        let attached_count = StdArc::new(AtomicUsize::new(0));
         let rolled_back = StdArc::new(AtomicUsize::new(0));
 
         let mut handles = alloc::vec::Vec::new();
@@ -11463,6 +11612,7 @@ mod cgroup_kill_race_tests {
             let stop = StdArc::clone(&stop);
             let barrier = StdArc::clone(&barrier);
             let committed_tasks = StdArc::clone(&committed_tasks);
+            let attached_count = StdArc::clone(&attached_count);
             let rolled_back = StdArc::clone(&rolled_back);
             handles.push(thread::spawn(move || {
                 barrier.wait();
@@ -11477,6 +11627,8 @@ mod cgroup_kill_race_tests {
                     if attach_task_strict(child_id, fake_tid).is_err() {
                         continue;
                     }
+                    // lint-fetch-add: allow
+                    attached_count.fetch_add(1, Ordering::Relaxed);
                     thread::yield_now();
                     if kill_state_triggered(child_id, token) {
                         detach_task_by_id(child_id, fake_tid);
@@ -11504,22 +11656,28 @@ mod cgroup_kill_race_tests {
         }
 
         assert!(
-            child_cg.kill_seq() >= kill_calls,
-            "kill_seq must advance monotonically on every kill_subtree"
+            attached_count.load(Ordering::Acquire) > 0,
+            "workers must exercise real attachments during concurrent kills"
+        );
+        assert!(
+            parent_cg.kill_seq() >= kill_calls,
+            "origin kill_seq must advance monotonically on every kill_subtree"
         );
         assert_eq!(
-            child_cg.active_kills(),
+            parent_cg.active_kills(),
             0,
             "active_kills must return to 0 after all kills complete"
         );
-        assert_eq!(parent_cg.active_kills(), 0);
-        // Every remaining committed synthetic task detaches cleanly and the
-        // cgroup drains to empty so delete_cgroup succeeds.
+        assert_eq!(child_cg.active_kills(), 0);
+        // Every remaining committed synthetic task detaches cleanly and both
+        // leaf and ancestor pids.current drain to 0 so delete_cgroup succeeds.
         let leftover = core::mem::take(&mut *committed_tasks.lock());
         for tid in leftover {
             detach_task_by_id(child_id, tid);
         }
         assert_eq!(child_cg.task_count(), 0);
+        assert_eq!(child_cg.stats.pids_current.load(Ordering::Acquire), 0);
+        assert_eq!(parent_cg.stats.pids_current.load(Ordering::Acquire), 0);
         delete_cgroup(child_id).expect("delete stress child_cg");
         delete_cgroup(parent_cg.id()).expect("delete stress parent_cg");
     }
