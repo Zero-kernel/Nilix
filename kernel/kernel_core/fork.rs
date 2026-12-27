@@ -996,10 +996,14 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
                     continue;
                 };
                 let mut target = cand_arc.lock();
-                if matches!(
-                    target.state,
-                    crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
-                ) {
+                if target.procfs_unpublished
+                    || matches!(
+                        target.state,
+                        crate::process::ProcessState::Provisioning
+                            | crate::process::ProcessState::Zombie
+                            | crate::process::ProcessState::Terminated
+                    )
+                {
                     continue;
                 }
                 if target.try_add_child(child_pid).is_err() {
@@ -3093,6 +3097,11 @@ fn cleanup_partial_child(child_pid: ProcessId) {
             if let Some(process) = slot.take() {
                 crate::process::note_process_table_remove_locked();
                 let mut proc = process.lock();
+                // Mark Terminated and clear any emergency-alloc privilege under
+                // PROCESS_TABLE + PCB locks before the PID can be recycled,
+                // serializing against any concurrent init-death cascade.
+                proc.state = crate::process::ProcessState::Terminated;
+                crate::process::unregister_emergency_alloc_pid(child_pid);
                 // Take the table contents under its own lock.
                 let extracted_fds = core::mem::replace(
                     &mut proc.files.lock().fd_table,

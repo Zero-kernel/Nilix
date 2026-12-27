@@ -1857,9 +1857,12 @@ pub fn detach_pid_chain(chain: &[PidNamespaceMembership], global_pid: ProcessId)
     if chain.is_empty() {
         return;
     }
+    let mut cascade_namespaces: [Option<PidNamespaceArc>; PID_PATH_SLOTS] =
+        core::array::from_fn(|_| None);
+    let mut cascade_count = 0usize;
     // Both paths hold PID_MAPPING_TRANSACTION across removal and cursor
     // repair, so a concurrent fork cannot allocate against a missing init.
-    let detach = |membership: &PidNamespaceMembership| {
+    let mut detach = |membership: &PidNamespaceMembership| {
         let ns = &membership.ns;
         // Real init death latches shutdown in handle_namespace_init_death
         // before detach. A failed first fork skips that step.
@@ -1868,9 +1871,15 @@ pub fn detach_pid_chain(chain: &[PidNamespaceMembership], global_pid: ProcessId)
             if ns.member_count() == 1 {
                 // Removing the sole member will leave the namespace empty.
                 *ns.next_pid.lock() = 1;
-            } else {
-                // Block publication of other mapped children before clearing init.
-                ns.mark_shutting_down();
+            } else if ns.mark_shutting_down() {
+                // Block publication of other mapped children before clearing init,
+                // and run the init-death victim cascade once PID_MAPPING_TRANSACTION
+                // is released so already-published siblings and descendants cannot
+                // survive without a namespace init.
+                if cascade_count < cascade_namespaces.len() {
+                    cascade_namespaces[cascade_count] = Some(Arc::clone(ns));
+                    cascade_count += 1;
+                }
             }
         }
         // Clear before removal so a recycled global PID cannot become a stale reaper.
@@ -1883,19 +1892,22 @@ pub fn detach_pid_chain(chain: &[PidNamespaceMembership], global_pid: ProcessId)
             detach(&chain[0])
         };
         drop(retired);
-        return;
-    }
-    let transaction = PID_MAPPING_TRANSACTION.lock();
-    let mut retired: [Option<RetiredPidMappingCapacity>; PID_PATH_SLOTS] =
-        core::array::from_fn(|_| None);
-    for (index, membership) in chain.iter().enumerate() {
-        let removed_backing = detach(membership);
-        if index < retired.len() {
-            retired[index] = Some(removed_backing);
+    } else {
+        let transaction = PID_MAPPING_TRANSACTION.lock();
+        let mut retired: [Option<RetiredPidMappingCapacity>; PID_PATH_SLOTS] =
+            core::array::from_fn(|_| None);
+        for (index, membership) in chain.iter().enumerate() {
+            let removed_backing = detach(membership);
+            if index < retired.len() {
+                retired[index] = Some(removed_backing);
+            }
         }
+        drop(transaction);
+        drop(retired);
     }
-    drop(transaction);
-    drop(retired);
+    for ns in cascade_namespaces[..cascade_count].iter().flatten() {
+        crate::process::cascade_namespace_shutdown(global_pid, ns);
+    }
 }
 
 /// Translate a namespace-local PID to global PID.
@@ -2340,64 +2352,8 @@ impl crate::FileOps for PidNamespaceFd {
 }
 
 #[cfg(all(test, feature = "host_harness"))]
-mod init_detach_tests {
-    use super::*;
-
-    #[test]
-    fn failed_first_fork_retries_as_init() {
-        mm::publish_heap_budgets();
-        let ns = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).unwrap();
-        let pid = 0x190_3000;
-        let first = assign_pid_chain(ns.clone(), pid).unwrap();
-        assert!(ns.is_init(pid));
-
-        // Fork cleanup after PID assignment, before the child runs.
-        detach_pid_chain(&first, pid);
-        assert_eq!(ns.init_global_pid(), None);
-        assert_eq!(ns.member_count(), 0);
-        assert!(!ns.is_shutting_down());
-
-        let retry = assign_pid_chain(ns.clone(), pid + 1).unwrap();
-        assert_eq!(ns.lookup_global(1), Some(pid + 1));
-        assert!(ns.is_init(pid + 1));
-        detach_pid_chain(&retry, pid + 1);
-    }
-
-    #[test]
-    fn failed_init_with_another_member_closes_namespace() {
-        mm::publish_heap_budgets();
-        let ns = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).unwrap();
-        let pid = 0x190_3010;
-        let first = assign_pid_chain(ns.clone(), pid).unwrap();
-        let other = assign_pid_chain(ns.clone(), pid + 1).unwrap();
-
-        detach_pid_chain(&first, pid);
-        assert!(ns.is_shutting_down());
-        assert_eq!(ns.lookup_global(2), Some(pid + 1));
-        detach_pid_chain(&other, pid + 1);
-        assert_eq!(
-            assign_pid_chain(ns, pid + 2).err(),
-            Some(PidNamespaceError::NamespaceShuttingDown)
-        );
-    }
-
-    #[test]
-    fn last_init_exit_does_not_reopen_namespace() {
-        mm::publish_heap_budgets();
-        let ns = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).unwrap();
-        let pid = 0x190_3020;
-        let init = assign_pid_chain(ns.clone(), pid).unwrap();
-        // handle_namespace_init_death precedes detach on real exit.
-        assert!(ns.mark_shutting_down());
-        detach_pid_chain(&init, pid);
-        assert!(ns.is_shutting_down());
-        assert_eq!(ns.init_global_pid(), None);
-        assert_eq!(
-            assign_pid_chain(ns, pid + 1).err(),
-            Some(PidNamespaceError::NamespaceShuttingDown)
-        );
-    }
-}
+#[path = "regression_tests/pidns_init_rollback.rs"]
+mod init_detach_tests;
 
 #[cfg(test)]
 mod root_fast_path_tests {
