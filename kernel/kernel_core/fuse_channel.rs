@@ -7,9 +7,8 @@
 //! # Concurrency, Fallibility & Deadlock Safety
 //! - `FuseChannel::inner` spinlock is NEVER held across `PollWaitGuard::wait_with_timeout`,
 //!   `wait_key::notify_wait_key`, `epoll::detach_watches_for_wait_key`, or usercopy.
-//! - All maps and queues use allocation-fallible reservations (`FallibleOrderedMap`,
-//!   `VecDeque::try_reserve`, `Vec::try_reserve_exact`); `abort()` is allocation-free
-//!   (drains wakeups in fixed stack batches).
+//! - Device heap admission covers transport buffers, request objects and queue
+//!   backing. `abort()` is allocation-free (drains wakeups in fixed stack batches).
 //! - Concurrent readers on `/dev/fuse` (`dup` / `FUSE_DEV_IOC_CLONE`) atomically
 //!   claim requests/forgets under lock before usercopy and roll back on `EFAULT`.
 //! - Closing the last open `/dev/fuse` file description (or unmounting the FUSE
@@ -24,10 +23,9 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use mm::fallible_map::FallibleOrderedMap;
 use mm::{
-    allocation_charge_bytes, arc_charge_bytes, try_reserve_heap, vec_charge_bytes, HeapCharge,
-    HeapClass,
+    allocation_charge_bytes, arc_charge_bytes, try_reserve_heap, vec_charge_bytes, AdmittedDeque,
+    AdmittedMap, HeapCharge, HeapClass,
 };
 use spin::Mutex;
 
@@ -121,9 +119,46 @@ enum FuseInitState {
     Failed(i32),
 }
 
+/// Keep the charge with the allocation through copyout rollback and reply
+/// delivery. The VFS takes ownership of the plain Vec at the end of call_inner.
+#[derive(Default)]
+struct FuseBuffer {
+    bytes: Vec<u8>,
+    _charge: Option<HeapCharge>,
+}
+
+impl FuseBuffer {
+    fn try_copy(header: &[u8], payload: &[u8]) -> Result<Self, SyscallError> {
+        let len = header
+            .len()
+            .checked_add(payload.len())
+            .ok_or(SyscallError::EINVAL)?;
+        if len == 0 {
+            return Ok(Self::default());
+        }
+        let charge_bytes = |cap| vec_charge_bytes::<u8>(cap).map_err(|_| SyscallError::ENOMEM);
+        let mut reservation = try_reserve_heap(HeapClass::Device, charge_bytes(len)?)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        reservation
+            .resize(charge_bytes(bytes.capacity())?)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(payload);
+        Ok(Self {
+            bytes,
+            _charge: Some(charge),
+        })
+    }
+}
+
 enum RequestOutcome {
     Pending,
-    Completed(Result<Vec<u8>, i32>),
+    Completed(Result<FuseBuffer, i32>),
     Aborted,
 }
 
@@ -207,11 +242,63 @@ struct FusePendingRequest {
     has_cancel_release: bool,
     /// Wire request frame; drained once successfully copied out to userspace
     /// so in-flight requests do not retain up to 256 KiB buffers until reply.
-    bytes: Mutex<Vec<u8>>,
+    frame: Mutex<FuseBuffer>,
     fire_and_forget: bool,
     canceled: AtomicBool,
     cancel_release: Mutex<Option<CancelCleanup>>,
     outcome: Mutex<RequestOutcome>,
+    _charge: HeapCharge,
+}
+
+impl FusePendingRequest {
+    #[allow(clippy::too_many_arguments)]
+    fn try_new(
+        unique: u64,
+        opcode: u32,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+        payload: &[u8],
+        open_id: Option<u64>,
+        has_cancel_release: bool,
+        fire_and_forget: bool,
+    ) -> Result<Arc<Self>, SyscallError> {
+        let len = FUSE_IN_HEADER_LEN
+            .checked_add(payload.len())
+            .filter(|&l| l <= FUSE_MAX_PACKET_SIZE)
+            .ok_or(SyscallError::EINVAL)?;
+        let hdr = serialize_in_header(len as u32, opcode, unique, nodeid, uid, gid, pid);
+        let frame = FuseBuffer::try_copy(&hdr, payload)?;
+        let charge = try_reserve_heap(
+            HeapClass::Device,
+            arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?,
+        )
+        .and_then(|reservation| reservation.commit())
+        .map_err(|_| SyscallError::ENOMEM)?;
+        let secondary_nodeid =
+            if matches!(opcode, FUSE_LINK | FUSE_RENAME | FUSE_RENAME2) && payload.len() >= 8 {
+                let id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                (id != 0 && id != nodeid).then_some(id)
+            } else {
+                None
+            };
+        Arc::try_new(Self {
+            unique,
+            opcode,
+            nodeid,
+            secondary_nodeid,
+            open_id,
+            has_cancel_release,
+            frame: Mutex::new(frame),
+            fire_and_forget,
+            canceled: AtomicBool::new(false),
+            cancel_release: Mutex::new(None),
+            outcome: Mutex::new(RequestOutcome::Pending),
+            _charge: charge,
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -822,17 +909,17 @@ struct FuseChannelInner {
     dev_open_count: usize,
     init_state: FuseInitState,
     next_node_seq: u64,
-    pending_reqs: VecDeque<Arc<FusePendingRequest>>,
-    in_flight: FallibleOrderedMap<u64, Arc<FusePendingRequest>>,
+    pending_reqs: AdmittedDeque<Arc<FusePendingRequest>>,
+    in_flight: AdmittedMap<u64, Arc<FusePendingRequest>>,
     /// Exact O(log N) count of active (pending + in-flight) requests per
     /// `open_id`, pre-inserted fallibly in `call_inner` and decremented in place.
-    active_open_counts: FallibleOrderedMap<u64, usize>,
+    active_open_counts: AdmittedMap<u64, usize>,
     /// Exact O(log N) `(total_active_reqs, canceled_in_flight_reqs)` per
     /// `nodeid != 0`, pre-inserted fallibly in `call_inner` so `cancel_request`
     /// and `has_pending_release_for_node` are allocation-free O(log N).
-    node_inflight_barriers: FallibleOrderedMap<u64, (usize, usize)>,
+    node_inflight_barriers: AdmittedMap<u64, (usize, usize)>,
     /// Fire-and-forget / non-node canceled requests awaiting reply.
-    async_in_flight: FallibleOrderedMap<u64, ()>,
+    async_in_flight: AdmittedMap<u64, ()>,
     /// Global O(log N) index over ALL live `PendingReleaseNode`s (`ready`,
     /// `blocked`, and `in_flight`) keyed by `(nodeid, seq)` for O(log N)
     /// `has_pending_release_for_node`.
@@ -934,6 +1021,25 @@ impl FuseChannelInner {
         self.queued_reserved_forgets + self.in_flight_reserved_forgets + self.reserved_forgets
     }
 
+    fn queue_foreground(&mut self, req: &Arc<FusePendingRequest>) -> Result<(), i32> {
+        if self.aborted || !self.mounted {
+            return Err(-107); // -ENOTCONN
+        }
+        if self.pending_reqs.len() >= MAX_PENDING_REQUESTS {
+            return Err(-11); // -EAGAIN
+        }
+        self.pending_reqs
+            .try_push_back(req.clone())
+            .map_err(|_| -12)?;
+        if let Err(e) = self.track_request_admission(req.open_id, req.nodeid, req.secondary_nodeid)
+        {
+            self.pending_reqs.pop_back_retaining_capacity();
+            self.pending_reqs.reclaim_empty_capacity();
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn track_request_admission(
         &mut self,
         open_id: Option<u64>,
@@ -952,7 +1058,7 @@ impl FuseChannelInner {
             }
             incremented_open = true;
         }
-        let rollback_open = |counts: &mut FallibleOrderedMap<u64, usize>, oid: Option<u64>| {
+        let rollback_open = |counts: &mut AdmittedMap<u64, usize>, oid: Option<u64>| {
             if let Some(oid) = oid {
                 let remove_open = match counts.get_mut(&oid) {
                     Some(cnt) => {
@@ -1482,8 +1588,8 @@ pub struct FuseChannel {
 }
 
 static NEXT_FUSE_CONN_ID: AtomicU64 = AtomicU64::new(1);
-static FUSE_CHANNELS: Mutex<FallibleOrderedMap<u64, Weak<FuseChannel>>> =
-    Mutex::new(FallibleOrderedMap::new());
+static FUSE_CHANNELS: Mutex<AdmittedMap<u64, Weak<FuseChannel>>> =
+    Mutex::new(AdmittedMap::new(HeapClass::Device));
 
 fn allocate_conn_id() -> Result<u64, SyscallError> {
     NEXT_FUSE_CONN_ID
@@ -1557,11 +1663,11 @@ impl FuseChannel {
                 dev_open_count: 1,
                 init_state: FuseInitState::NotStarted,
                 next_node_seq: 1,
-                pending_reqs: VecDeque::new(),
-                in_flight: FallibleOrderedMap::new(),
-                active_open_counts: FallibleOrderedMap::new(),
-                node_inflight_barriers: FallibleOrderedMap::new(),
-                async_in_flight: FallibleOrderedMap::new(),
+                pending_reqs: AdmittedDeque::new(HeapClass::Device),
+                in_flight: AdmittedMap::new(HeapClass::Device),
+                active_open_counts: AdmittedMap::new(HeapClass::Device),
+                node_inflight_barriers: AdmittedMap::new(HeapClass::Device),
+                async_in_flight: AdmittedMap::new(HeapClass::Device),
                 release_by_nodeid: IntrusiveAvl::new(),
                 ready_releases: IntrusiveFifo::new(),
                 blocked_releases: IntrusiveAvl::new(),
@@ -1608,34 +1714,13 @@ impl FuseChannel {
     pub fn bind_mount(&self) -> Result<(), SyscallError> {
         let unique = self.alloc_unique()?;
 
-        let payload_len = 64usize;
-        let total_len = (FUSE_IN_HEADER_LEN + payload_len) as u32;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(total_len as usize)
-            .map_err(|_| SyscallError::ENOMEM)?;
-        let hdr = serialize_in_header(total_len, FUSE_INIT, unique, 0, 0, 0, 0);
-        bytes.extend_from_slice(&hdr);
         let mut init_in = [0u8; 64];
         init_in[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
         init_in[4..8].copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
         init_in[8..12].copy_from_slice(&FUSE_DEFAULT_MAX_READAHEAD.to_le_bytes());
-        bytes.extend_from_slice(&init_in);
-
-        let req = Arc::try_new(FusePendingRequest {
-            unique,
-            opcode: FUSE_INIT,
-            nodeid: 0,
-            secondary_nodeid: None,
-            open_id: None,
-            has_cancel_release: false,
-            bytes: Mutex::new(bytes),
-            fire_and_forget: false,
-            canceled: AtomicBool::new(false),
-            cancel_release: Mutex::new(None),
-            outcome: Mutex::new(RequestOutcome::Pending),
-        })
-        .map_err(|_| SyscallError::ENOMEM)?;
+        let req = FusePendingRequest::try_new(
+            unique, FUSE_INIT, 0, 0, 0, 0, &init_in, None, false, false,
+        )?;
 
         {
             let mut st = self.inner.lock();
@@ -1643,11 +1728,10 @@ impl FuseChannel {
                 return Err(SyscallError::EINVAL);
             }
             st.pending_reqs
-                .try_reserve(1)
+                .try_push_back(req)
                 .map_err(|_| SyscallError::ENOMEM)?;
             st.mounted = true;
             st.init_state = FuseInitState::InFlight(unique);
-            st.pending_reqs.push_back(req);
         }
         wait_key::notify_wait_key(WaitKey::FuseDev(self.conn_id));
         Ok(())
@@ -1686,7 +1770,7 @@ impl FuseChannel {
                     count += 1;
                 }
                 while count < BATCH {
-                    if let Some(req) = st.pending_reqs.pop_front() {
+                    if let Some(req) = st.pending_reqs.pop_front_retaining_capacity() {
                         if matches!(
                             req.cancel_release.lock().take(),
                             Some(CancelCleanup::EntryForget { .. })
@@ -1718,6 +1802,7 @@ impl FuseChannel {
                 if !st.pending_reqs.is_empty() || !st.in_flight.is_empty() {
                     more = true;
                 } else {
+                    st.pending_reqs.reclaim_empty_capacity();
                     st.active_open_counts.clear();
                     st.node_inflight_barriers.clear();
                     st.async_in_flight.clear();
@@ -1843,18 +1928,25 @@ impl FuseChannel {
     }
 
     /// Queue an asynchronous `FUSE_FORGET` notification (no reply expected).
-    pub fn queue_forget(&self, nodeid: u64, nlookup: u64) {
+    pub fn queue_forget(self: &Arc<Self>, nodeid: u64, nlookup: u64) {
         if nodeid == FUSE_ROOT_ID || nlookup == 0 {
             return;
         }
         let should_notify = {
             let mut st = self.inner.lock();
             if st.aborted || !st.mounted {
-                false
-            } else {
-                st.push_forget_coalesced(nodeid, nlookup, false, false)
-                    && !st.has_pending_release_for_node(nodeid)
+                return;
             }
+            if !st.push_forget_coalesced(nodeid, nlookup, false, false) {
+                // A distinct node overflowed the legacy ring. Use the same
+                // admitted nodes and release barriers as final inode drops.
+                drop(st);
+                if let Ok(node) = self.reserve_forget_node() {
+                    node.commit_forget(nodeid, nlookup);
+                }
+                return;
+            }
+            !st.has_pending_release_for_node(nodeid)
         };
         if should_notify {
             wait_key::notify_wait_key(WaitKey::FuseDev(self.conn_id));
@@ -1940,34 +2032,12 @@ impl FuseChannel {
             return;
         }
 
-        let total_len = match FUSE_IN_HEADER_LEN.checked_add(payload.len()) {
-            Some(l) if l <= FUSE_MAX_PACKET_SIZE => l as u32,
-            _ => return,
-        };
         let Ok(unique) = self.alloc_unique() else {
             return;
         };
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(total_len as usize).is_err() {
-            return;
-        }
-        let hdr = serialize_in_header(total_len, opcode, unique, nodeid, uid, gid, pid);
-        bytes.extend_from_slice(&hdr);
-        bytes.extend_from_slice(payload);
-
-        let Ok(req) = Arc::try_new(FusePendingRequest {
-            unique,
-            opcode,
-            nodeid,
-            secondary_nodeid: None,
-            open_id: None,
-            has_cancel_release: false,
-            bytes: Mutex::new(bytes),
-            fire_and_forget: true,
-            canceled: AtomicBool::new(false),
-            cancel_release: Mutex::new(None),
-            outcome: Mutex::new(RequestOutcome::Pending),
-        }) else {
+        let Ok(req) = FusePendingRequest::try_new(
+            unique, opcode, nodeid, uid, gid, pid, payload, None, false, true,
+        ) else {
             return;
         };
 
@@ -1975,11 +2045,8 @@ impl FuseChannel {
             let mut st = self.inner.lock();
             if st.aborted || !st.mounted || st.pending_reqs.len() >= MAX_PENDING_REQUESTS {
                 false
-            } else if st.pending_reqs.try_reserve(1).is_ok() {
-                st.pending_reqs.push_back(req);
-                true
             } else {
-                false
+                st.pending_reqs.try_push_back(req).is_ok()
             }
         };
         if notify {
@@ -2227,13 +2294,6 @@ impl FuseChannel {
             }
         }
 
-        let Some(total_len) = FUSE_IN_HEADER_LEN
-            .checked_add(payload.len())
-            .filter(|&l| l <= FUSE_MAX_PACKET_SIZE)
-        else {
-            release_unsubmitted_entry_forget(&mut cancel_release);
-            return Err(-22); // -EINVAL
-        };
         let unique = match self.alloc_unique() {
             Ok(u) => u,
             Err(_) => {
@@ -2242,78 +2302,33 @@ impl FuseChannel {
             }
         };
 
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(total_len).is_err() {
-            release_unsubmitted_entry_forget(&mut cancel_release);
-            return Err(-12);
-        }
-        let hdr = serialize_in_header(total_len as u32, opcode, unique, nodeid, uid, gid, pid);
-        bytes.extend_from_slice(&hdr);
-        bytes.extend_from_slice(payload);
-
-        let secondary_nodeid =
-            if matches!(opcode, FUSE_LINK | FUSE_RENAME | FUSE_RENAME2) && payload.len() >= 8 {
-                let id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                (id != 0 && id != nodeid).then_some(id)
-            } else {
-                None
-            };
-        let has_cancel_release = cancel_release.is_some();
-        let req = match Arc::try_new(FusePendingRequest {
+        let req = match FusePendingRequest::try_new(
             unique,
             opcode,
             nodeid,
-            secondary_nodeid,
+            uid,
+            gid,
+            pid,
+            payload,
             open_id,
-            has_cancel_release,
-            bytes: Mutex::new(bytes),
-            fire_and_forget: false,
-            canceled: AtomicBool::new(false),
-            cancel_release: Mutex::new(None),
-            outcome: Mutex::new(RequestOutcome::Pending),
-        }) {
+            cancel_release.is_some(),
+            false,
+        ) {
             Ok(r) => r,
-            Err(_) => {
+            Err(e) => {
                 release_unsubmitted_entry_forget(&mut cancel_release);
-                return Err(-12);
+                return Err(if e == SyscallError::EINVAL { -22 } else { -12 });
             }
         };
 
         {
             let mut st = self.inner.lock();
-            if st.aborted || !st.mounted {
-                if matches!(
-                    cancel_release.take(),
-                    Some(CancelCleanup::EntryForget { .. })
-                ) {
-                    st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
-                }
-                return Err(-107); // -ENOTCONN
-            }
-            if st.pending_reqs.len() >= MAX_PENDING_REQUESTS {
-                if matches!(
-                    cancel_release.take(),
-                    Some(CancelCleanup::EntryForget { .. })
-                ) {
-                    st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
-                }
-                return Err(-11); // -EAGAIN
-            }
-            if st.pending_reqs.try_reserve(1).is_err()
-                || st
-                    .track_request_admission(open_id, nodeid, secondary_nodeid)
-                    .is_err()
-            {
-                if matches!(
-                    cancel_release.take(),
-                    Some(CancelCleanup::EntryForget { .. })
-                ) {
-                    st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
-                }
-                return Err(-12);
+            if let Err(e) = st.queue_foreground(&req) {
+                drop(st);
+                release_unsubmitted_entry_forget(&mut cancel_release);
+                return Err(e);
             }
             *req.cancel_release.lock() = cancel_release.take();
-            st.pending_reqs.push_back(req.clone());
         }
 
         wait_key::notify_wait_key(WaitKey::FuseDev(self.conn_id));
@@ -2326,6 +2341,7 @@ impl FuseChannel {
             // and forget any newly granted lookup reference immediately.
             match core::mem::replace(&mut *req.outcome.lock(), RequestOutcome::Pending) {
                 RequestOutcome::Completed(Ok(reply)) => {
+                    let reply = &reply.bytes;
                     if let Some(spec) = req.cancel_release.lock().take() {
                         match spec {
                             CancelCleanup::Release {
@@ -2404,7 +2420,7 @@ impl FuseChannel {
                     RequestOutcome::Pending => {}
                     RequestOutcome::Completed(Ok(reply)) => {
                         let spec = req.cancel_release.lock().take();
-                        return Ok((reply, spec));
+                        return Ok((reply.bytes, spec));
                     }
                     RequestOutcome::Completed(Err(e)) => {
                         if matches!(
@@ -2462,7 +2478,8 @@ impl FuseChannel {
         let wake_dev = {
             let mut st = self.inner.lock();
             if let Some(pos) = st.pending_reqs.iter().position(|r| r.unique == unique) {
-                let removed = st.pending_reqs.remove(pos).unwrap();
+                let removed = st.pending_reqs.remove_retaining_capacity(pos).unwrap();
+                st.pending_reqs.reclaim_empty_capacity();
                 if matches!(
                     removed.cancel_release.lock().take(),
                     Some(CancelCleanup::EntryForget { .. })
@@ -2575,7 +2592,7 @@ impl FuseChannel {
                 Forget(PendingForget),
                 Request {
                     req: Arc<FusePendingRequest>,
-                    bytes: Vec<u8>,
+                    frame: FuseBuffer,
                 },
                 BufferTooSmall,
                 NoMem,
@@ -2639,11 +2656,11 @@ impl FuseChannel {
                         ClaimedItem::Forget(forget)
                     }
                 } else if let Some(front_req) = st.pending_reqs.front() {
-                    let needed = front_req.bytes.lock().len();
+                    let needed = front_req.frame.lock().bytes.len();
                     if dst.len() < needed {
                         ClaimedItem::BufferTooSmall
                     } else {
-                        let req = st.pending_reqs.pop_front().unwrap();
+                        let req = st.pending_reqs.pop_front_retaining_capacity().unwrap();
                         let track_res = if req.fire_and_forget {
                             if st.async_in_flight.len() < MAX_ASYNC_IN_FLIGHT {
                                 st.async_in_flight.try_insert(req.unique, ()).map(|_| ())
@@ -2655,11 +2672,14 @@ impl FuseChannel {
                         };
                         match track_res {
                             Ok(()) => {
-                                let bytes = core::mem::take(&mut *req.bytes.lock());
-                                ClaimedItem::Request { req, bytes }
+                                let frame = core::mem::take(&mut *req.frame.lock());
+                                st.pending_reqs.reclaim_empty_capacity();
+                                ClaimedItem::Request { req, frame }
                             }
                             Err(_) => {
-                                st.pending_reqs.push_front(req);
+                                st.pending_reqs
+                                    .push_front_reserved(req)
+                                    .unwrap_or_else(|_| unreachable!("just popped a request"));
                                 ClaimedItem::NoMem
                             }
                         }
@@ -2838,20 +2858,19 @@ impl FuseChannel {
                     }
                     return Ok(total_len);
                 }
-                ClaimedItem::Request { req, bytes } => {
-                    let len = bytes.len();
-                    dst[..len].copy_from_slice(&bytes);
+                ClaimedItem::Request { req, frame } => {
+                    let len = frame.bytes.len();
+                    dst[..len].copy_from_slice(&frame.bytes);
                     if let Err(err) = commit(&dst[..len]) {
                         // Copyout failed: restore request back to pending queue if not aborted/canceled.
-                        *req.bytes.lock() = bytes;
+                        *req.frame.lock() = frame;
                         let (notify_dev, notify_reply_unique) = {
                             let mut st = self.inner.lock();
                             if st.aborted {
                                 (false, None)
                             } else if req.fire_and_forget {
                                 let _ = st.async_in_flight.remove(&req.unique);
-                                if st.pending_reqs.try_reserve(1).is_ok() {
-                                    st.pending_reqs.push_front(req);
+                                if st.pending_reqs.try_push_front(req.clone()).is_ok() {
                                     (true, None)
                                 } else if matches!(st.init_state, FuseInitState::InFlight(u) if u == req.unique)
                                 {
@@ -2873,8 +2892,7 @@ impl FuseChannel {
                                     }
                                     let wake = st.untrack_request(&restored, true);
                                     (wake, None)
-                                } else if st.pending_reqs.try_reserve(1).is_ok() {
-                                    st.pending_reqs.push_front(restored);
+                                } else if st.pending_reqs.try_push_front(restored.clone()).is_ok() {
                                     (true, None)
                                 } else {
                                     if matches!(
@@ -2961,21 +2979,7 @@ impl FuseChannel {
 
         let payload_slice = &data[FUSE_OUT_HEADER_LEN..];
 
-        // Pre-allocate reply payload copy BEFORE removing the request from
-        // `in_flight` so an OOM cannot orphan a waiting VFS thread.
-        let prealloc_copy = if error == 0 && !payload_slice.is_empty() {
-            let mut copy = Vec::new();
-            copy.try_reserve_exact(payload_slice.len())
-                .map_err(|_| SyscallError::ENOMEM)?;
-            copy.extend_from_slice(payload_slice);
-            Some(copy)
-        } else {
-            None
-        };
-
-        // Atomically look up in-flight request AND update `init_state` (for
-        // `FUSE_INIT`) under a single `self.inner.lock()` acquisition so a
-        // concurrent `abort()` cannot interleave between lookup and init commit.
+        // Keep the request in flight until the copy succeeds so ENOMEM is retryable.
         enum ReplyHandled {
             Completed {
                 req: Arc<FusePendingRequest>,
@@ -3001,6 +3005,24 @@ impl FuseChannel {
             } else if st.async_in_flight.remove(&unique).is_some() {
                 ReplyHandled::ReleaseOrCanceled { wake_dev: false }
             } else {
+                let pending = st.in_flight.get(&unique).ok_or(SyscallError::ENOENT)?;
+                let copy = if error == 0
+                    && !payload_slice.is_empty()
+                    && pending.opcode != FUSE_INIT
+                    && !pending.canceled.load(Ordering::Acquire)
+                {
+                    // IDs are never reused. Recheck after the unlocked allocation
+                    // in case of abort, copyout rollback, or another writer.
+                    drop(st);
+                    let copy = FuseBuffer::try_copy(&[], payload_slice)?;
+                    st = self.inner.lock();
+                    if st.aborted {
+                        return Err(SyscallError::ENODEV);
+                    }
+                    copy
+                } else {
+                    FuseBuffer::default()
+                };
                 let Some(req) = st.in_flight.remove(&unique) else {
                     return Err(SyscallError::ENOENT);
                 };
@@ -3134,7 +3156,8 @@ impl FuseChannel {
                                 flags,
                             };
                             st.init_state = FuseInitState::Ready(params);
-                            *req.outcome.lock() = RequestOutcome::Completed(Ok(Vec::new()));
+                            *req.outcome.lock() =
+                                RequestOutcome::Completed(Ok(FuseBuffer::default()));
                         }
                     }
                     ReplyHandled::Completed {
@@ -3145,7 +3168,7 @@ impl FuseChannel {
                     let outcome = if error != 0 {
                         RequestOutcome::Completed(Err(error))
                     } else {
-                        RequestOutcome::Completed(Ok(prealloc_copy.unwrap_or_default()))
+                        RequestOutcome::Completed(Ok(copy))
                     };
                     *req.outcome.lock() = outcome;
                     let wake_dev = st.untrack_request(&req, false);
@@ -3578,8 +3601,7 @@ mod tests {
         assert!(ch.poll_status().err);
     }
 
-    #[test]
-    fn intrusive_avl_release_forget_ordering_and_async_release_barrier() {
+    fn mounted_endpoint() -> FuseDevEndpoint {
         let ep = FuseDevEndpoint::open_new().expect("new fuse endpoint");
         let ch = ep.channel().clone();
         ch.bind_mount().expect("bind mount");
@@ -3597,6 +3619,149 @@ mod tests {
         init_reply[20..24].copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
         ep.write(&init_reply).expect("reply FUSE_INIT");
 
+        ep
+    }
+
+    fn foreground(ch: &FuseChannel, payload: &[u8]) -> Arc<FusePendingRequest> {
+        FusePendingRequest::try_new(
+            ch.alloc_unique().unwrap(),
+            FUSE_WRITE,
+            42,
+            0,
+            0,
+            0,
+            payload,
+            None,
+            false,
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn device_charges_follow_frames_replies_abort_and_drop() {
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let usage = || mm::heap_class_snapshot(HeapClass::Device);
+        let before = usage();
+        let ep = mounted_endpoint();
+        let ch = ep.channel();
+        let baseline = usage();
+        let req = foreground(&ch, &[1; 4096]);
+        ch.inner.lock().queue_foreground(&req).unwrap();
+        let queued = usage();
+        assert!(queued.committed_bytes >= baseline.committed_bytes + 4096 + FUSE_IN_HEADER_LEN);
+        let mut buf = [0u8; 4096 + FUSE_IN_HEADER_LEN];
+        assert_eq!(
+            ep.read_with_commit(&mut buf, true, &mut |_| Err(SyscallError::EFAULT)),
+            Err(SyscallError::EFAULT)
+        );
+        assert_eq!(usage(), queued);
+        assert_eq!(ep.read(&mut buf, true), Ok(buf.len()));
+        assert!(usage().committed_bytes < queued.committed_bytes);
+        let len = buf.len() as u32;
+        buf[..4].copy_from_slice(&len.to_le_bytes());
+        buf[4..8].fill(0);
+        buf[FUSE_OUT_HEADER_LEN..].fill(7);
+        assert_eq!(ep.write(&buf), Ok(buf.len()));
+        assert!(
+            usage().committed_bytes >= baseline.committed_bytes + buf.len() - FUSE_OUT_HEADER_LEN
+        );
+        assert!(
+            matches!(&*req.outcome.lock(), RequestOutcome::Completed(Ok(reply)) if reply.bytes == buf[FUSE_OUT_HEADER_LEN..])
+        );
+        drop(req);
+        assert_eq!(usage(), baseline);
+
+        ch.enqueue_async(FUSE_DESTROY, FUSE_ROOT_ID, 0, 0, 0, &[0; 4096]);
+        assert!(usage().committed_bytes >= baseline.committed_bytes + 4096);
+        ch.abort();
+        assert_eq!(usage(), baseline);
+        drop(ep);
+        drop(ch);
+        assert_eq!(usage(), before);
+    }
+
+    #[test]
+    fn reply_id_precedes_admission_and_enomem_is_retryable() {
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ep = mounted_endpoint();
+        let ch = ep.channel();
+        let req = foreground(&ch, &[]);
+        ch.inner.lock().queue_foreground(&req).unwrap();
+        let mut buf = [0u8; 4096];
+        ep.read(&mut buf, true).unwrap();
+        let len = buf.len() as u32;
+        buf[..4].copy_from_slice(&len.to_le_bytes());
+        buf[4..8].fill(0);
+        buf[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+
+        let device = mm::heap_class_snapshot(HeapClass::Device);
+        let pressure = try_reserve_heap(
+            HeapClass::Device,
+            device.capacity_bytes - device.committed_bytes - device.reserved_bytes,
+        )
+        .unwrap();
+        assert_eq!(ep.write(&buf), Err(SyscallError::ENOENT));
+        buf[8..16].copy_from_slice(&req.unique.to_le_bytes());
+        assert_eq!(ep.write(&buf), Err(SyscallError::ENOMEM));
+        assert_eq!(ch.call(FUSE_GETATTR, 42, 0, 0, 0, &[]), Err(-12));
+        drop(pressure);
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Device), device);
+        assert_eq!(ep.write(&buf), Ok(buf.len()));
+        assert_eq!(ep.write(&buf), Err(SyscallError::ENOENT));
+    }
+
+    #[test]
+    fn forget_overflow_and_release_bypass_full_foreground_queue() {
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ep = mounted_endpoint();
+        let ch = ep.channel();
+        let mut buf = [0u8; 128];
+        for i in 0..MAX_PENDING_FORGETS {
+            ch.queue_forget(1000 + i as u64, 1);
+        }
+        for _ in 0..1024 {
+            ch.queue_forget(1000, 2);
+            ch.queue_forget(42, 3);
+        }
+        // The distinct overflow node uses the owned queue, drained first.
+        for (nodeid, count) in [(42, 3072), (1000, 2049)] {
+            assert_eq!(ep.read(&mut buf, true), Ok(FUSE_IN_HEADER_LEN + 8));
+            assert_eq!(
+                u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+                FUSE_FORGET
+            );
+            assert_eq!(u64::from_le_bytes(buf[16..24].try_into().unwrap()), nodeid);
+            assert_eq!(u64::from_le_bytes(buf[40..48].try_into().unwrap()), count);
+        }
+        for _ in 0..MAX_PENDING_REQUESTS {
+            ch.inner
+                .lock()
+                .queue_foreground(&foreground(&ch, &[]))
+                .unwrap();
+        }
+        assert_eq!(ch.call(FUSE_GETATTR, 42, 0, 0, 0, &[]), Err(-11));
+        ch.reserve_release_slot()
+            .unwrap()
+            .commit_release(FUSE_RELEASE, 42, 11, 0);
+        ch.enqueue_async(FUSE_RELEASEDIR, 43, 0, 0, 0, &[0; 24]);
+        for opcode in [FUSE_RELEASE, FUSE_RELEASEDIR] {
+            assert_eq!(ep.read(&mut buf, true), Ok(FUSE_IN_HEADER_LEN + 24));
+            assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), opcode);
+        }
+        assert_eq!(ch.inner.lock().pending_reqs.len(), MAX_PENDING_REQUESTS);
+    }
+
+    #[test]
+    fn intrusive_avl_release_forget_ordering_and_async_release_barrier() {
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ep = mounted_endpoint();
+        let ch = ep.channel();
+        let mut buf = [0u8; 256];
         // Enqueue 128 owned releases + owned forgets (including coalescing),
         // exercising AVL rotations, FIFO ordering, out-of-order reply removal,
         // and barrier-gated forget promotion.
