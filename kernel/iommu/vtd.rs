@@ -6774,6 +6774,28 @@ mod tests {
         assert!(!queue.has_work());
     }
 
+    // The hosted inventory uses the historical bug name. Exhausting raw
+    // detail slots must never escalate or lose the source-only audit record.
+    #[test]
+    fn detail_exhaustion_escalates_to_unit_overflow_quarantine() {
+        let queue = PendingFaultQueue::new();
+        let last = FAULT_DETAIL_SLOTS as u16;
+        for sid in 0..=last {
+            let (record, lo, hi) = test_fault(sid);
+            queue.publish(record, lo, hi);
+        }
+
+        assert!(!queue.take_overflow());
+        assert!(!queue.take_fresh_overflow());
+        assert!(queue.detail(last - 1).is_some());
+        assert!(queue.detail(last).is_none());
+        assert!(queue.claim_pending_attempt(last));
+        assert!(queue.take_fresh_fault(last));
+        assert!(queue.take_pending_audit_log(last));
+        queue.complete(last);
+        assert!(!queue.claim_pending_attempt(last));
+    }
+
     #[test]
     fn incomplete_registry_never_skips_global_retirement() {
         assert_eq!(

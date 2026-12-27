@@ -954,8 +954,10 @@ mod tests {
         assert!(published < cleared);
     }
 
+    // Keep the hosted inventory name. Only persistent PFO triggers the
+    // software overflow and mask, after bounded W1C/rescan attempts.
     #[test]
-    fn persistent_overflow_is_bounded_and_masked_after_rescans() {
+    fn overflow_is_published_and_masked_before_status_w1c() {
         let events = Rc::new(RefCell::new(alloc::vec::Vec::new()));
         let mut backend = FakeBackend {
             status: FSTS_PFO | FSTS_PPF,
@@ -982,6 +984,7 @@ mod tests {
             .position(|event| *event == Event::InterruptMasked)
             .expect("interrupt mask");
         assert!(published < masked);
+        assert_eq!(events[published - 1], Event::StatusCleared(FSTS_PFO));
         assert_eq!(summary.captured, 1);
         assert_eq!(
             events
@@ -992,8 +995,10 @@ mod tests {
         );
     }
 
+    // Keep the hosted inventory name. SID publication is now infallible.
+    // An unstable read retains the FRCD for retry without masking the unit.
     #[test]
-    fn unstable_record_is_retried_without_unit_quarantine() {
+    fn rejected_publication_retains_frcd_and_masks_capture() {
         let events = Rc::new(RefCell::new(alloc::vec::Vec::new()));
         let mut backend = FakeBackend {
             status: FSTS_PPF,
@@ -1005,6 +1010,17 @@ mod tests {
         assert!(!summary.overflow);
         assert!(summary.incomplete);
         assert!(events.borrow().is_empty());
+
+        backend.records.push(raw_fault(7));
+        let retry = capture_fault_records_with_backend(
+            &mut backend,
+            1,
+            |record, _, _| assert_eq!(record.source_id, 7),
+            || panic!(),
+        );
+        assert_eq!(retry.captured, 1);
+        assert!(!retry.incomplete && !retry.overflow);
+        assert_eq!(&*events.borrow(), &[Event::RecordCleared(0)]);
     }
 
     #[test]
