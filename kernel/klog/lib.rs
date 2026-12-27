@@ -758,6 +758,17 @@ pub fn ring_only_print(args: core::fmt::Arguments) {
     _klog_print(OutputMode::RingOnly, args);
 }
 
+/// Unconditional non-blocking log writer for both the dmesg ring buffer and console sink.
+///
+/// Serial output uses the non-blocking path that drops bytes on UART TX backpressure
+/// instead of spinning. Callers that manage their own rate limiting or IRQ state
+/// (such as user page-fault diagnostics) should call this public entry point rather
+/// than reaching into `#[doc(hidden)]` macro helpers.
+#[inline(never)]
+pub fn nonblocking_print(args: core::fmt::Arguments) {
+    _klog_print(OutputMode::NonBlocking, args);
+}
+
 // ============================================================================
 // Macros
 // ============================================================================
@@ -1019,6 +1030,20 @@ mod tests {
         klog!(Error, "hidden");
         assert_ring(b"");
         assert_eq!(TEST_CONSOLE_EMIT_BYTES.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn nonblocking_print_writes_ring_and_console() {
+        let _guard = setup();
+        syslog_console_off();
+        set_profile(KlogProfile::Secure);
+
+        nonblocking_print(format_args!("user fault\n"));
+        assert_ring(b"user fault\n");
+        assert_eq!(
+            TEST_CONSOLE_EMIT_BYTES.load(Ordering::Relaxed),
+            b"user fault\n".len()
+        );
     }
 
     #[test]
