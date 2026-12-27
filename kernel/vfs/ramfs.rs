@@ -4637,12 +4637,44 @@ impl Inode for RamFsInode {
                 }
                 // /dev/ptmx (5, 2): allocate a new PTY master endpoint.
                 (5, 2) => {
+                    let mut prepared = prepared;
+                    let binding = prepared.take_devpts_binding();
+                    let (fs, parent_mount, parent_inode, ptmx_inode, ptmx_track, bind_mount) =
+                        match binding {
+                            crate::traits::DevPtsOpenBinding::Instance {
+                                fs,
+                                parent_mount,
+                                parent_inode,
+                                ptmx_inode,
+                                ptmx_track,
+                                bind_mount,
+                            } => (
+                                fs,
+                                parent_mount,
+                                parent_inode,
+                                ptmx_inode,
+                                ptmx_track,
+                                bind_mount,
+                            ),
+                            crate::traits::DevPtsOpenBinding::Error(err) => return Err(err),
+                            crate::traits::DevPtsOpenBinding::SingleFileParent { .. }
+                            | crate::traits::DevPtsOpenBinding::Unbound => {
+                                return Err(FsError::NoSuchDevice)
+                            }
+                        };
                     let prepared = prepared.try_reserve_extra()?;
                     let (uid, gid) = crate::context::ptmx_owner(
                         kernel_core::current_pid().ok_or(FsError::PermDenied)?,
                     )?;
-                    let endpoint = kernel_core::pty::allocate_pty(uid, gid)
-                        .map_err(crate::devpts::syscall_to_fs_error)?;
+                    let endpoint = fs.allocate_master_external(
+                        uid,
+                        gid,
+                        parent_mount,
+                        parent_inode,
+                        ptmx_inode,
+                        ptmx_track,
+                        bind_mount,
+                    )?;
                     let inode: Arc<dyn Inode> = self;
                     prepared.finalize_pty(inode, flags, endpoint)
                 }
@@ -7031,6 +7063,8 @@ impl FileSystem for RamFs {
         };
         let mut parent_state = entries.write();
         let removed = commit_directory_remove(&mut parent_state, name, prepared);
+        let removed_ino = removed.ino();
+        crate::devpts::notify_external_ptmx_unlink(self.fs_id, parent.ino(), name, removed_ino);
         drop(parent_state);
 
         // The raw-map remove bypassed remove_child (which updates the parent dir timestamps);
@@ -7173,7 +7207,7 @@ impl FileSystem for RamFs {
             }
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut state));
             let source = commit_directory_remove(&mut state, old_name, old_compact);
-            if is_move {
+            let victim = if is_move {
                 commit_directory_insert(
                     dir_next_cookie,
                     &mut state,
@@ -7192,7 +7226,17 @@ impl FileSystem for RamFs {
                         .child,
                     source,
                 ))
-            }
+            };
+            crate::devpts::notify_external_ptmx_rename(
+                self.fs_id,
+                old_parent.ino(),
+                old_name,
+                new_parent.ino(),
+                new_name,
+                inode.ino(),
+                dest.as_ref().map(|d| d.ino()),
+            );
+            victim
         } else {
             let new_next_cookie = new_parent.dir_next_cookie().ok_or(FsError::NotDir)?;
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
@@ -7209,7 +7253,7 @@ impl FileSystem for RamFs {
             }
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut new_state));
             let source = commit_directory_remove(&mut old_state, old_name, old_compact);
-            if is_move {
+            let victim = if is_move {
                 commit_directory_insert(
                     new_next_cookie,
                     &mut new_state,
@@ -7228,7 +7272,17 @@ impl FileSystem for RamFs {
                         .child,
                     source,
                 ))
-            }
+            };
+            crate::devpts::notify_external_ptmx_rename(
+                self.fs_id,
+                old_parent.ino(),
+                old_name,
+                new_parent.ino(),
+                new_name,
+                inode.ino(),
+                dest.as_ref().map(|d| d.ino()),
+            );
+            victim
         };
         if inode_is_dir {
             *inode.parent.write() = parent_record;
@@ -7314,6 +7368,15 @@ impl FileSystem for RamFs {
                 .expect("validated RAMFS exchange entry B disappeared")
                 .child
                 .replace_target(prev_a);
+            crate::devpts::notify_external_ptmx_rename_exchange(
+                self.fs_id,
+                old_parent.ino(),
+                old_name,
+                inode_a.ino(),
+                new_parent.ino(),
+                new_name,
+                inode_b.ino(),
+            );
         } else {
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
                 let old = old_entries.write();
@@ -7333,6 +7396,15 @@ impl FileSystem for RamFs {
                 .get_mut(new_name)
                 .expect("validated RAMFS exchange entry B disappeared");
             core::mem::swap(&mut slot_a.child, &mut slot_b.child);
+            crate::devpts::notify_external_ptmx_rename_exchange(
+                self.fs_id,
+                old_parent.ino(),
+                old_name,
+                inode_a.ino(),
+                new_parent.ino(),
+                new_name,
+                inode_b.ino(),
+            );
         }
         if a_is_dir {
             *inode_a.parent.write() = parent_record_a;
@@ -7484,7 +7556,7 @@ impl FileSystem for RamFs {
                     .child,
                 whiteout_edge,
             );
-            if is_move {
+            let victim = if is_move {
                 commit_directory_insert(
                     dir_next_cookie,
                     &mut state,
@@ -7503,7 +7575,17 @@ impl FileSystem for RamFs {
                         .child,
                     source,
                 ))
-            }
+            };
+            crate::devpts::notify_external_ptmx_rename(
+                self.fs_id,
+                old_parent.ino(),
+                old_name,
+                new_parent.ino(),
+                new_name,
+                inode.ino(),
+                dest.as_ref().map(|d| d.ino()),
+            );
+            victim
         } else {
             let new_next_cookie = new_parent.dir_next_cookie().ok_or(FsError::NotDir)?;
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
@@ -7527,7 +7609,7 @@ impl FileSystem for RamFs {
                     .child,
                 whiteout_edge,
             );
-            if is_move {
+            let victim = if is_move {
                 commit_directory_insert(
                     new_next_cookie,
                     &mut new_state,
@@ -7546,7 +7628,17 @@ impl FileSystem for RamFs {
                         .child,
                     source,
                 ))
-            }
+            };
+            crate::devpts::notify_external_ptmx_rename(
+                self.fs_id,
+                old_parent.ino(),
+                old_name,
+                new_parent.ino(),
+                new_name,
+                inode.ino(),
+                dest.as_ref().map(|d| d.ino()),
+            );
+            victim
         };
         if inode_is_dir {
             *inode.parent.write() = parent_record;
