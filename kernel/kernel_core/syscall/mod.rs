@@ -520,6 +520,7 @@ pub enum SyscallError {
     ENOMSG = -42, // 无所需类型的消息
     EIDRM = -43,  // IPC 标识符已删除
     // Keyring service (Linux ENOKEY = 126, EKEYEXPIRED = 127, EKEYREVOKED = 128)
+    EDQUOT = -122,      // Key quota exceeded
     ENOKEY = -126,      // 所需密钥不可用
     EKEYEXPIRED = -127, // 密钥已过期
     EKEYREVOKED = -128, // 密钥已被撤销

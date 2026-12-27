@@ -2239,10 +2239,69 @@ const KEYCTL_READ: i32 = 11;
 const KEYCTL_SET_TIMEOUT: i32 = 15;
 const KEYCTL_INVALIDATE: i32 = 21;
 
+use mm::resource_ledger::{
+    LedgerError, LedgerGuard, QuotaPolicy, ResourceClass, ResourceLedger, ResourcePrincipal,
+    TransferPolicy, UNMAPPED_HOST_UID,
+};
+
 const KEYRING_MAX_KEYS: usize = 2048;
 const KEYRING_MAX_KEYS_PER_UID: usize = 128;
 const KEYRING_MAX_PAYLOAD: usize = 32 * 1024;
 const KEYRING_MAX_LINKS: usize = 128;
+
+// Keep one full UID share available to initial-userns root. A tenant's
+// entire user namespace subtree can use at most a quarter of the table.
+const KEYRING_ROOT_RESERVE: usize = KEYRING_MAX_KEYS_PER_UID;
+const KEYRING_MAX_KEYS_PER_TENANT: usize = KEYRING_MAX_KEYS / 4;
+const KEY_POLICY: QuotaPolicy = QuotaPolicy::global_with_root_reserve(
+    KEYRING_MAX_KEYS as u64,
+    KEYRING_ROOT_RESERVE as u64,
+    KEYRING_MAX_KEYS_PER_UID as u64,
+)
+.with_transfer_policy(TransferPolicy::Transferable);
+
+struct KeyQuotas {
+    owners: ResourceLedger,
+    tenants: ResourceLedger,
+}
+
+struct KeyCharge<'a> {
+    owner: LedgerGuard<'a>,
+    // CHOWN never moves a key out of its creating namespace.
+    _tenant: Option<LedgerGuard<'a>>,
+}
+
+impl KeyQuotas {
+    const fn new() -> Self {
+        Self {
+            owners: ResourceLedger::new(ResourceClass::Custom("keys"), mm::HeapClass::CoreProcess),
+            tenants: ResourceLedger::new(
+                ResourceClass::Custom("tenant_keys"),
+                mm::HeapClass::CoreProcess,
+            ),
+        }
+    }
+
+    fn reserve(&self, caller: KeyCaller) -> Result<KeyCharge<'_>, LedgerError> {
+        let owner = self.owners.try_reserve(caller.principal, 1, KEY_POLICY)?;
+        // Charge the top-level namespace's UID 0 bucket for *all* its
+        // descendants and UIDs. Failure drops the provisional host charge.
+        let tenant = caller
+            .tenant_id
+            .map(|id| {
+                self.tenants.try_reserve(
+                    ResourcePrincipal::user_ns_uid(id, 0, false),
+                    1,
+                    QuotaPolicy::per_owner_only(KEYRING_MAX_KEYS_PER_TENANT as u64, false),
+                )
+            })
+            .transpose()?;
+        Ok(KeyCharge {
+            owner,
+            _tenant: tenant,
+        })
+    }
+}
 
 static KEYRING_ANY_CREATED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -2276,13 +2335,12 @@ impl KeyKind {
     }
 }
 
-struct KernelKey {
+struct KernelKey<'a> {
     serial: i32,
     user_ns_id: u64,
     owner_uid: u32,
     owner_gid: u32,
-    /// Host-mapped UID used for per-UID quota accounting across user namespaces.
-    host_uid: u32,
+    charge: KeyCharge<'a>,
     perm: u32,
     kind: KeyKind,
     description: mm::AdmittedString,
@@ -2331,22 +2389,32 @@ impl KeyWorklist {
     }
 }
 
-struct KeyringStore {
-    keys: mm::AdmittedVec<KernelKey>,
+struct KeyringStore<'a> {
+    quotas: &'a KeyQuotas,
+    next_serial: AtomicI32,
+    wrapped: bool,
+    // Once serials recycle, exclude both active keys and inherited session
+    // bindings in the cursor's current block. One bit per serial.
+    occupied: [u64; KEY_WORDS],
+    keys: mm::AdmittedVec<KernelKey<'a>>,
     /// Special per-owner keyring bindings: `(user_ns_id, spec, owner_key) -> serial`.
     special_rings: mm::AdmittedVec<(u64, i32, u64, i32)>,
 }
 
-impl KeyringStore {
-    const fn new() -> Self {
+impl<'a> KeyringStore<'a> {
+    const fn new(quotas: &'a KeyQuotas) -> Self {
         Self {
+            quotas,
+            next_serial: AtomicI32::new(1),
+            wrapped: false,
+            occupied: [0; KEY_WORDS],
             keys: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             special_rings: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
         }
     }
 
-    // Serial allocation is checked, monotonic and performed under the
-    // store lock. Insertion appends and every deletion preserves order.
+    // Insertion preserves serial order even after wrap. Both lookup and
+    // the GC worklist rely on this invariant.
     fn index_of(&self, serial: i32) -> Option<usize> {
         self.keys
             .as_slice()
@@ -2354,11 +2422,11 @@ impl KeyringStore {
             .ok()
     }
 
-    fn find_key(&self, serial: i32) -> Option<&KernelKey> {
+    fn find_key(&self, serial: i32) -> Option<&KernelKey<'a>> {
         self.index_of(serial).map(|i| &self.keys.as_slice()[i])
     }
 
-    fn find_key_mut(&mut self, serial: i32) -> Option<&mut KernelKey> {
+    fn find_key_mut(&mut self, serial: i32) -> Option<&mut KernelKey<'a>> {
         let i = self.index_of(serial)?;
         Some(&mut self.keys.as_mut_slice()[i])
     }
@@ -2420,74 +2488,158 @@ impl KeyringStore {
         });
     }
 
-    fn count_keys_for_host_uid(&self, host_uid: u32) -> usize {
-        self.keys
-            .as_slice()
-            .iter()
-            .filter(|k| k.host_uid == host_uid)
-            .count()
-    }
-
-    /// Enforce both per-host-UID (`KEYRING_MAX_KEYS_PER_UID`) and global
-    /// (`KEYRING_MAX_KEYS`) quotas, running GC first if either limit is reached.
-    fn check_quota(&mut self, host_uid: u32) -> Result<(), SyscallError> {
-        if self.keys.len() >= KEYRING_MAX_KEYS
-            || self.count_keys_for_host_uid(host_uid) >= KEYRING_MAX_KEYS_PER_UID
-        {
+    fn reserve_key(&mut self, caller: KeyCaller) -> Result<KeyCharge<'a>, SyscallError> {
+        let mut result = self.quotas.reserve(caller);
+        if matches!(&result, Err(err) if err.is_quota()) {
             self.gc_dead_keys();
+            result = self.quotas.reserve(caller);
         }
-        if self.keys.len() >= KEYRING_MAX_KEYS
-            || self.count_keys_for_host_uid(host_uid) >= KEYRING_MAX_KEYS_PER_UID
-        {
-            return Err(SyscallError::ENOMEM);
-        }
-        Ok(())
+        // Preserve the existing creation ABI. CHOWN distinguishes EDQUOT below.
+        result.map_err(|_| SyscallError::ENOMEM)
     }
 
-    fn create_keyring(
+    #[cfg(test)]
+    fn set_next_serial(&mut self, serial: i32) {
+        assert!(serial > 0);
+        *self.next_serial.get_mut() = serial;
+    }
+
+    // Only needed after wrap. Snapshot each block instead of walking every
+    // PCB for each collision. A free serial cannot acquire a new binding
+    // ahead of the cursor: joins require a live key and fork only copies an
+    // existing binding. Conservatively retain occupied bits until block end.
+    fn snapshot_serial_block(&mut self, first: i32) {
+        self.occupied.fill(0);
+        let mut mark = |serial: i32| {
+            let offset = serial.wrapping_sub(first) as usize;
+            if offset < KEYRING_MAX_KEYS {
+                self.occupied[offset / 64] |= 1 << (offset % 64);
+            }
+        };
+        for key in self.keys.iter() {
+            mark(key.serial);
+        }
+        // Same order as join/exit: KEYRING_STORE -> PROCESS_TABLE -> one PCB.
+        // Keep publication frozen across both passes. A fork can copy from
+        // a parent into an already scanned child just before the parent exits.
+        // The second pass sees that child; it cannot publish a new child of
+        // its own while the table is read-locked.
+        let table = crate::process::PROCESS_TABLE.read();
+        for _ in 0..2 {
+            for process in table.iter().flatten() {
+                mark(process.lock().session_keyring);
+            }
+        }
+    }
+
+    fn allocate_serial(&mut self) -> Result<(i32, usize), SyscallError> {
+        // Allow one partially consumed (possibly stale) block plus every
+        // active key and one distinct inherited binding per PID.
+        let bound = KEYRING_MAX_KEYS + self.keys.len() + crate::process::PID_MAX;
+        for _ in 0..=bound {
+            let serial = *self.next_serial.get_mut();
+            let offset = (serial as usize - 1) % KEYRING_MAX_KEYS;
+            if self.wrapped && offset == 0 {
+                self.snapshot_serial_block(serial);
+            }
+            let occupied = self.wrapped && self.occupied[offset / 64] & (1 << (offset % 64)) != 0;
+            *self.next_serial.get_mut() = serial.checked_add(1).unwrap_or(1);
+            self.wrapped |= serial == i32::MAX;
+            if occupied {
+                continue;
+            }
+            if let Err(pos) = self
+                .keys
+                .as_slice()
+                .binary_search_by_key(&serial, |key| key.serial)
+            {
+                return Ok((serial, pos));
+            }
+        }
+        Err(SyscallError::ENOSPC)
+    }
+
+    fn insert_key(
         &mut self,
-        user_ns_id: u64,
-        uid: u32,
-        gid: u32,
-        host_uid: u32,
-        name: &str,
+        caller: KeyCaller,
+        charge: KeyCharge<'a>,
+        kind: KeyKind,
+        description: mm::AdmittedString,
+        payload: mm::AdmittedVec<u8>,
+        is_root: bool,
     ) -> Result<i32, SyscallError> {
-        self.check_quota(host_uid)?;
-        let desc = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, name)
-            .map_err(|_| SyscallError::ENOMEM)?;
         self.keys.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
-        let serial = next_key_serial()?;
-        KEYRING_ANY_CREATED.store(true, Ordering::Release);
+        let (serial, pos) = self.allocate_serial()?;
         self.keys
-            .try_push(KernelKey {
+            .push_reserved(KernelKey {
                 serial,
-                user_ns_id,
-                owner_uid: uid,
-                owner_gid: gid,
-                host_uid,
+                user_ns_id: caller.user_ns_id,
+                owner_uid: caller.uid,
+                owner_gid: caller.gid,
+                charge,
                 perm: 0x3f01_0000,
-                kind: KeyKind::Keyring,
-                description: desc,
-                payload: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                kind,
+                description,
+                payload,
                 links: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                is_root: true,
+                is_root,
                 revoked: false,
                 expiry_ns: None,
             })
             .map_err(|_| SyscallError::ENOMEM)?;
+        self.keys.as_mut_slice()[pos..].rotate_right(1);
+        KEYRING_ANY_CREATED.store(true, Ordering::Release);
         Ok(serial)
+    }
+
+    fn add_linked_key(
+        &mut self,
+        caller: KeyCaller,
+        ring_serial: i32,
+        kind: KeyKind,
+        description: mm::AdmittedString,
+        payload: mm::AdmittedVec<u8>,
+    ) -> Result<i32, SyscallError> {
+        let charge = self.reserve_key(caller)?;
+        let ring = self.find_key_mut(ring_serial).ok_or(SyscallError::ENOKEY)?;
+        if ring.links.len() >= KEYRING_MAX_LINKS {
+            return Err(SyscallError::ENOMEM);
+        }
+        ring.links
+            .try_reserve(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let serial = self.insert_key(caller, charge, kind, description, payload, false)?;
+        // Insertion can move the parent, but cannot change its link capacity.
+        self.find_key_mut(ring_serial)
+            .expect("parent ring locked")
+            .links
+            .push_reserved(serial)
+            .expect("reserved key link");
+        Ok(serial)
+    }
+
+    fn create_keyring(&mut self, caller: KeyCaller, name: &str) -> Result<i32, SyscallError> {
+        let charge = self.reserve_key(caller)?;
+        let desc = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, name)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        self.insert_key(
+            caller,
+            charge,
+            KeyKind::Keyring,
+            desc,
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            true,
+        )
     }
 
     fn ensure_special_ring(
         &mut self,
-        user_ns_id: u64,
+        caller: KeyCaller,
         spec: i32,
         owner_key: u64,
-        uid: u32,
-        gid: u32,
-        host_uid: u32,
         create: bool,
     ) -> Result<i32, SyscallError> {
+        let user_ns_id = caller.user_ns_id;
         if let Some(&(_, _, _, serial)) = self
             .special_rings
             .as_slice()
@@ -2503,33 +2655,21 @@ impl KeyringStore {
         if !create {
             return Err(SyscallError::ENOKEY);
         }
-        self.check_quota(host_uid)?;
-        self.keys.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+        let charge = self.reserve_key(caller)?;
         self.special_rings
             .try_reserve(1)
             .map_err(|_| SyscallError::ENOMEM)?;
         let desc = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, "_ring")
             .map_err(|_| SyscallError::ENOMEM)?;
-        let serial = next_key_serial()?;
-        KEYRING_ANY_CREATED.store(true, Ordering::Release);
         let persistent_root = matches!(spec, KEY_SPEC_USER_KEYRING | KEY_SPEC_USER_SESSION_KEYRING);
-        self.keys
-            .try_push(KernelKey {
-                serial,
-                user_ns_id,
-                owner_uid: uid,
-                owner_gid: gid,
-                host_uid,
-                perm: 0x3f01_0000,
-                kind: KeyKind::Keyring,
-                description: desc,
-                payload: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                links: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                is_root: persistent_root,
-                revoked: false,
-                expiry_ns: None,
-            })
-            .map_err(|_| SyscallError::ENOMEM)?;
+        let serial = self.insert_key(
+            caller,
+            charge,
+            KeyKind::Keyring,
+            desc,
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            persistent_root,
+        )?;
         // Replace any stale dead special-ring mapping for this key.
         if let Some(pos) = self
             .special_rings
@@ -2540,23 +2680,16 @@ impl KeyringStore {
             self.special_rings.as_mut_slice()[pos].3 = serial;
         } else {
             self.special_rings
-                .try_push((user_ns_id, spec, owner_key, serial))
-                .map_err(|_| SyscallError::ENOMEM)?;
+                .push_reserved((user_ns_id, spec, owner_key, serial))
+                .expect("reserved special keyring binding");
         }
         Ok(serial)
     }
 }
 
-static NEXT_KEY_SERIAL: AtomicI32 = AtomicI32::new(1);
-static KEYRING_STORE: spin::Mutex<KeyringStore> = spin::Mutex::new(KeyringStore::new());
-
-fn next_key_serial() -> Result<i32, SyscallError> {
-    NEXT_KEY_SERIAL
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            cur.checked_add(1).filter(|&v| v > 0)
-        })
-        .map_err(|_| SyscallError::ENOMEM)
-}
+static KEY_QUOTAS: KeyQuotas = KeyQuotas::new();
+static KEYRING_STORE: spin::Mutex<KeyringStore<'static>> =
+    spin::Mutex::new(KeyringStore::new(&KEY_QUOTAS));
 
 #[derive(Clone, Copy)]
 struct KeyCaller {
@@ -2565,30 +2698,41 @@ struct KeyCaller {
     user_ns_id: u64,
     uid: u32,
     gid: u32,
-    host_uid: u32,
+    principal: ResourcePrincipal,
+    tenant_id: Option<u64>,
     session_keyring: i32,
     is_admin: bool,
 }
 
-fn current_key_caller() -> Result<KeyCaller, SyscallError> {
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    crate::process::with_process_ref(pid, |process| -> Result<KeyCaller, SyscallError> {
-        let p = process.lock();
-        let c_arc = p.shared_credentials();
-        let c = c_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-        let host_uid = p.user_ns.map_uid_from_ns(c.euid).unwrap_or(c.euid);
-        Ok(KeyCaller {
+impl KeyCaller {
+    fn snapshot(pid: ProcessId, p: &crate::process::Process) -> Option<Self> {
+        // As in resource_owner::resolve_real_host_principal, preserve inherited
+        // UID origins and fail closed for unmapped IDs. Both syscall paths use
+        // one credential snapshot for access and charging, before store lock.
+        let c = p.try_credentials_read()?;
+        let (host_uid, _) = c.host_real_ids(&p.user_ns);
+        Some(Self {
             pid,
             tgid: p.tgid,
             user_ns_id: p.user_ns.id().raw(),
             uid: c.euid,
             gid: c.egid,
-            host_uid,
+            principal: ResourcePrincipal::real_host_uid(
+                host_uid.unwrap_or(UNMAPPED_HOST_UID),
+                p.user_ns.is_root(),
+            ),
+            tenant_id: p.user_ns.ancestor_at_level(1).map(|ns| ns.id().raw()),
             session_keyring: p.session_keyring,
             is_admin: p.user_ns.is_root() && c.has_cap(CAP_SYS_ADMIN),
         })
-    })
-    .ok_or(SyscallError::ESRCH)?
+    }
+}
+
+fn current_key_caller() -> Result<KeyCaller, SyscallError> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    crate::process::with_process_ref(pid, |process| KeyCaller::snapshot(pid, &process.lock()))
+        .ok_or(SyscallError::ESRCH)?
+        .ok_or(SyscallError::EAGAIN)
 }
 
 /// N-8: Reclaim thread, process, and unshared session keyrings when a process exits.
@@ -2674,27 +2818,11 @@ fn resolve_ring_serial(
 ) -> Result<(i32, Option<i32>), SyscallError> {
     match id {
         KEY_SPEC_THREAD_KEYRING => Ok((
-            store.ensure_special_ring(
-                caller.user_ns_id,
-                id,
-                caller.pid as u64,
-                caller.uid,
-                caller.gid,
-                caller.host_uid,
-                create,
-            )?,
+            store.ensure_special_ring(*caller, id, caller.pid as u64, create)?,
             None,
         )),
         KEY_SPEC_PROCESS_KEYRING => Ok((
-            store.ensure_special_ring(
-                caller.user_ns_id,
-                id,
-                caller.tgid as u64,
-                caller.uid,
-                caller.gid,
-                caller.host_uid,
-                create,
-            )?,
+            store.ensure_special_ring(*caller, id, caller.tgid as u64, create)?,
             None,
         )),
         KEY_SPEC_SESSION_KEYRING => {
@@ -2708,13 +2836,7 @@ fn resolve_ring_serial(
             if !create {
                 return Err(SyscallError::ENOKEY);
             }
-            let serial = store.create_keyring(
-                caller.user_ns_id,
-                caller.uid,
-                caller.gid,
-                caller.host_uid,
-                "_ses",
-            )?;
+            let serial = store.create_keyring(*caller, "_ses")?;
             caller.session_keyring = serial;
             // Publish under KEYRING_STORE so concurrent exit/join scans always
             // observe this binding before the lock is released.
@@ -2722,15 +2844,7 @@ fn resolve_ring_serial(
             Ok((serial, None))
         }
         KEY_SPEC_USER_KEYRING | KEY_SPEC_USER_SESSION_KEYRING => Ok((
-            store.ensure_special_ring(
-                caller.user_ns_id,
-                id,
-                caller.uid as u64,
-                caller.uid,
-                caller.gid,
-                caller.host_uid,
-                create,
-            )?,
+            store.ensure_special_ring(*caller, id, caller.uid as u64, create)?,
             None,
         )),
         pos if pos > 0 => Ok((pos, None)),
@@ -2795,18 +2909,13 @@ fn key_caller_fast_on_cpu(
     cap_sys_admin: bool,
 ) -> Option<KeyCaller> {
     crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
-        let host_uid = p.user_ns.map_uid_from_ns(euid).unwrap_or(euid);
-        KeyCaller {
-            pid,
-            tgid,
-            user_ns_id: p.user_ns.id().raw(),
-            uid: euid,
-            gid: egid,
-            host_uid,
-            session_keyring: p.session_keyring,
-            is_admin: p.user_ns.is_root() && cap_sys_admin,
-        }
-    })
+        let caller = KeyCaller::snapshot(pid, p)?;
+        (caller.tgid == tgid
+            && caller.uid == euid
+            && caller.gid == egid
+            && caller.is_admin == (p.user_ns.is_root() && cap_sys_admin))
+            .then_some(caller)
+    })?
 }
 
 /// Fast-leaf `add_key(248)` with zero heap allocations on in-place updates (`plen <= 512`).
@@ -2893,7 +3002,6 @@ pub(super) fn sys_add_key_fast_on_cpu(
                 }
             }
 
-            store.check_quota(caller.host_uid)?;
             let desc = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, desc_str)
                 .map_err(|_| SyscallError::ENOMEM)?;
             let payload = mm::AdmittedVec::try_copy_from_slice(
@@ -2901,45 +3009,7 @@ pub(super) fn sys_add_key_fast_on_cpu(
                 &payload_stack[..plen],
             )
             .map_err(|_| SyscallError::ENOMEM)?;
-            {
-                let ring = store
-                    .find_key_mut(ring_serial)
-                    .ok_or(SyscallError::ENOKEY)?;
-                if ring.links.len() >= KEYRING_MAX_LINKS {
-                    return Err(SyscallError::ENOMEM);
-                }
-                ring.links
-                    .try_reserve(1)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            }
-            store
-                .keys
-                .try_reserve(1)
-                .map_err(|_| SyscallError::ENOMEM)?;
-
-            let serial = next_key_serial()?;
-            KEYRING_ANY_CREATED.store(true, Ordering::Release);
-            store
-                .keys
-                .try_push(KernelKey {
-                    serial,
-                    user_ns_id: caller.user_ns_id,
-                    owner_uid: caller.uid,
-                    owner_gid: caller.gid,
-                    host_uid: caller.host_uid,
-                    perm: 0x3f01_0000,
-                    kind,
-                    description: desc,
-                    payload,
-                    links: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                    is_root: false,
-                    revoked: false,
-                    expiry_ns: None,
-                })
-                .map_err(|_| SyscallError::ENOMEM)?;
-            if let Some(ring) = store.find_key_mut(ring_serial) {
-                let _ = ring.links.try_push(serial);
-            }
+            let serial = store.add_linked_key(caller, ring_serial, kind, desc, payload)?;
             (serial as usize, new_ses)
         };
         if let Some(ses) = new_ses {
@@ -3014,50 +3084,7 @@ pub(super) fn sys_add_key(
             }
         }
 
-        // Enforce per-UID and global quotas (running GC if needed).
-        store.check_quota(caller.host_uid)?;
-
-        // Atomically verify link capacity AND reserve BOTH allocations before mutating the store.
-        {
-            let ring = store
-                .find_key_mut(ring_serial)
-                .ok_or(SyscallError::ENOKEY)?;
-            if ring.links.len() >= KEYRING_MAX_LINKS {
-                return Err(SyscallError::ENOMEM);
-            }
-            ring.links
-                .try_reserve(1)
-                .map_err(|_| SyscallError::ENOMEM)?;
-        }
-        store
-            .keys
-            .try_reserve(1)
-            .map_err(|_| SyscallError::ENOMEM)?;
-
-        let serial = next_key_serial()?;
-        KEYRING_ANY_CREATED.store(true, Ordering::Release);
-        store
-            .keys
-            .try_push(KernelKey {
-                serial,
-                user_ns_id: caller.user_ns_id,
-                owner_uid: caller.uid,
-                owner_gid: caller.gid,
-                host_uid: caller.host_uid,
-                perm: 0x3f01_0000,
-                kind,
-                description: desc,
-                payload,
-                links: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                is_root: false,
-                revoked: false,
-                expiry_ns: None,
-            })
-            .map_err(|_| SyscallError::ENOMEM)?;
-        if let Some(ring) = store.find_key_mut(ring_serial) {
-            // Space was reserved above, so publication and link stay atomic.
-            let _ = ring.links.try_push(serial);
-        }
+        let serial = store.add_linked_key(caller, ring_serial, kind, desc, payload)?;
         (serial as usize, new_ses)
     };
     if let Some(ses) = new_ses {
@@ -3280,6 +3307,45 @@ pub(super) fn sys_keyctl_fast_on_cpu(
     Some(Ok(total))
 }
 
+impl KernelKey<'_> {
+    fn chown(
+        &mut self,
+        caller: KeyCaller,
+        owner: Option<(u32, ResourcePrincipal)>,
+        group: Option<u32>,
+        ns_sys_admin: bool,
+        in_target_group: bool,
+    ) -> SyscallResult {
+        if KeyringStore::is_dead(self) {
+            return Err(SyscallError::EKEYREVOKED);
+        }
+        check_key_owner(self, caller)?;
+        let changed_owner = owner.filter(|&(uid, _)| uid != self.owner_uid);
+        if !ns_sys_admin
+            && (changed_owner.is_some()
+                || (group.is_some_and(|gid| gid != self.owner_gid) && !in_target_group))
+        {
+            return Err(SyscallError::EACCES);
+        }
+        if let Some((uid, principal)) = changed_owner {
+            // The tenant guard stays pinned. No fallible work remains after
+            // the ledger transaction, so owner, group and charge change together.
+            if let Err(err) = self.charge.owner.try_transfer(principal, KEY_POLICY) {
+                return match err {
+                    LedgerError::OutOfMemory => Err(SyscallError::ENOMEM),
+                    LedgerError::TransferNotAllowed => Err(SyscallError::EPERM),
+                    _ => Err(SyscallError::EDQUOT),
+                };
+            }
+            self.owner_uid = uid;
+        }
+        if let Some(gid) = group {
+            self.owner_gid = gid;
+        }
+        Ok(0)
+    }
+}
+
 /// keyctl(250) - manipulate kernel keys and keyrings.
 #[inline(never)]
 pub(super) fn sys_keyctl(
@@ -3339,23 +3405,11 @@ pub(super) fn sys_keyctl(
                             s
                         }
                         Some((_, Err(e))) => return Err(e),
-                        None => store.create_keyring(
-                            caller.user_ns_id,
-                            caller.uid,
-                            caller.gid,
-                            caller.host_uid,
-                            name.as_str(),
-                        )?,
+                        None => store.create_keyring(caller, name.as_str())?,
                     }
                 } else {
                     // NULL name: always create a fresh anonymous session keyring.
-                    store.create_keyring(
-                        caller.user_ns_id,
-                        caller.uid,
-                        caller.gid,
-                        caller.host_uid,
-                        "_ses",
-                    )?
+                    store.create_keyring(caller, "_ses")?
                 };
                 // Publish `proc.session_keyring` AND check/release the displaced
                 // session keyring atomically under KEYRING_STORE (lock order:
@@ -3422,66 +3476,53 @@ pub(super) fn sys_keyctl(
             }
             // Validate UID/GID mappings in caller's user namespace and snapshot
             // caller capabilities/groups BEFORE locking KEYRING_STORE.
-            let (ns_sys_admin, in_target_group, mapped_new_host_uid) =
-                crate::process::with_process_ref(
-                    caller.pid,
-                    |process| -> Result<(bool, bool, Option<u32>), SyscallError> {
-                        let p = process.lock();
-                        let mapped_uid = if new_uid != -1 {
-                            Some(
-                                p.user_ns
-                                    .map_uid_from_ns(new_uid as u32)
-                                    .ok_or(SyscallError::EINVAL)?,
-                            )
-                        } else {
-                            None
-                        };
-                        if new_gid != -1 && p.user_ns.map_gid_from_ns(new_gid as u32).is_none() {
-                            return Err(SyscallError::EINVAL);
-                        }
-                        let c_arc = p.shared_credentials();
-                        let c = c_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-                        let ns_admin = c.has_cap(CAP_SYS_ADMIN);
-                        let in_grp = new_gid == -1
-                            || (new_gid as u32) == c.egid
-                            || c.supplementary_groups
-                                .as_slice()
-                                .contains(&(new_gid as u32));
-                        Ok((ns_admin, in_grp, mapped_uid))
-                    },
-                )
-                .ok_or(SyscallError::ESRCH)??;
+            let (ns_sys_admin, in_target_group, owner) = crate::process::with_process_ref(
+                caller.pid,
+                |process| -> Result<_, SyscallError> {
+                    let p = process.lock();
+                    if p.user_ns.id().raw() != caller.user_ns_id {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    let owner = if new_uid != -1 {
+                        let uid = new_uid as u32;
+                        let host_uid =
+                            p.user_ns.map_uid_from_ns(uid).ok_or(SyscallError::EINVAL)?;
+                        Some((
+                            uid,
+                            ResourcePrincipal::real_host_uid(host_uid, p.user_ns.is_root()),
+                        ))
+                    } else {
+                        None
+                    };
+                    if new_gid != -1 && p.user_ns.map_gid_from_ns(new_gid as u32).is_none() {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let c_arc = p.shared_credentials();
+                    let c = c_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                    let ns_admin = c.has_cap(CAP_SYS_ADMIN);
+                    if c.euid != caller.uid || caller.is_admin != (p.user_ns.is_root() && ns_admin)
+                    {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    let in_grp = new_gid == -1
+                        || (new_gid as u32) == c.egid
+                        || c.supplementary_groups
+                            .as_slice()
+                            .contains(&(new_gid as u32));
+                    Ok((ns_admin, in_grp, owner))
+                },
+            )
+            .ok_or(SyscallError::ESRCH)??;
             let mut store = KEYRING_STORE.lock();
             let (serial, _) = resolve_ring_serial(&mut store, &mut caller, id, false)?;
             let key = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
-            if KeyringStore::is_dead(key) {
-                return Err(SyscallError::EKEYREVOKED);
-            }
-            check_key_owner(key, caller)?;
-            // Match Linux `security/keys/keyctl.c::keyctl_chown_key`:
-            // - Changing owner_uid to a different UID requires CAP_SYS_ADMIN.
-            // - Changing owner_gid to a different GID requires CAP_SYS_ADMIN or
-            //   membership in the target group.
-            if new_uid != -1 && (new_uid as u32) != key.owner_uid && !ns_sys_admin {
-                return Err(SyscallError::EACCES);
-            }
-            if new_gid != -1
-                && (new_gid as u32) != key.owner_gid
-                && !ns_sys_admin
-                && !in_target_group
-            {
-                return Err(SyscallError::EACCES);
-            }
-            if new_uid != -1 {
-                key.owner_uid = new_uid as u32;
-                if let Some(huid) = mapped_new_host_uid {
-                    key.host_uid = huid;
-                }
-            }
-            if new_gid != -1 {
-                key.owner_gid = new_gid as u32;
-            }
-            Ok(0)
+            key.chown(
+                caller,
+                owner,
+                (new_gid != -1).then_some(new_gid as u32),
+                ns_sys_admin,
+                in_target_group,
+            )
         }
         KEYCTL_SETPERM => {
             const KEY_PERM_VALID_MASK: u32 = 0x3f3f_3f3f;
@@ -3914,88 +3955,288 @@ mod numa_policy_tests {
         );
     }
 
+    fn key_caller(ns: u64, uid: u32) -> KeyCaller {
+        KeyCaller {
+            pid: 500,
+            tgid: 500,
+            user_ns_id: ns,
+            uid,
+            gid: uid,
+            principal: ResourcePrincipal::real_host_uid(uid, ns == 0),
+            tenant_id: (ns != 0).then_some(ns),
+            session_keyring: 0,
+            is_admin: ns == 0 && uid == 0,
+        }
+    }
+
+    #[test]
+    fn keyring_chown_transfers_only_after_destination_admission() {
+        mm::publish_heap_budgets();
+        let quotas = KeyQuotas::new();
+        let mut store = KeyringStore::new(&quotas);
+        let a = key_caller(7, 1000);
+        let b = key_caller(7, 2000);
+        let key = store.create_keyring(a, "source").unwrap();
+        for _ in 1..KEYRING_MAX_KEYS_PER_UID {
+            store.create_keyring(a, "a").unwrap();
+        }
+        assert_eq!(store.create_keyring(a, "full"), Err(SyscallError::ENOMEM));
+        // A different namespace does not grant the same host UID more keys.
+        assert!(store.create_keyring(key_caller(8, a.uid), "alias").is_err());
+        for _ in 0..KEYRING_MAX_KEYS_PER_UID {
+            store.create_keyring(b, "b").unwrap();
+        }
+        let limit = KEYRING_MAX_KEYS_PER_UID as u64;
+        let target = Some((b.uid, b.principal));
+        let source = store.find_key_mut(key).unwrap();
+        // A owns a full share. Requesting the existing owner is still a no-op.
+        assert_eq!(
+            source.chown(a, Some((a.uid, a.principal)), None, false, false),
+            Ok(0)
+        );
+        assert_eq!(quotas.owners.owner_used(a.principal.owner), limit);
+        assert_eq!(source.charge.owner.principal(), a.principal);
+        let result = source.chown(a, target, Some(b.gid), true, false);
+        assert_eq!(result, Err(SyscallError::EDQUOT));
+        assert_eq!((source.owner_uid, source.owner_gid), (a.uid, a.gid));
+        assert_eq!(source.charge.owner.principal(), a.principal);
+        assert_eq!(quotas.owners.owner_used(a.principal.owner), limit);
+        assert_eq!(quotas.owners.owner_used(b.principal.owner), limit);
+        assert_eq!(quotas.owners.global_used(), 2 * limit);
+        assert_eq!(quotas.tenants.global_used(), 2 * limit);
+
+        store.keys.pop().unwrap();
+        let source = store.find_key_mut(key).unwrap();
+        assert_eq!(source.chown(a, target, Some(b.gid), true, false), Ok(0));
+        assert_eq!((source.owner_uid, source.owner_gid), (b.uid, b.gid));
+        assert_eq!(quotas.owners.owner_used(a.principal.owner), limit - 1);
+        assert_eq!(quotas.owners.owner_used(b.principal.owner), limit);
+        assert_eq!(quotas.tenants.global_used(), 2 * limit - 1);
+        store.create_keyring(a, "freed").unwrap();
+        assert!(store.create_keyring(b, "full").is_err());
+        drop(store);
+        assert_eq!(quotas.owners.global_used(), 0);
+        assert_eq!(quotas.tenants.global_used(), 0);
+    }
+
+    #[test]
+    fn keyring_tenant_share_and_initial_root_reserve() {
+        mm::publish_heap_budgets();
+        let quotas = KeyQuotas::new();
+        let mut store = KeyringStore::new(&quotas);
+        // Precharge the ledger in batches to avoid exhausting the hosted
+        // CoreProcess heap while exercising the actual admission boundaries.
+        let tenant = ResourcePrincipal::user_ns_uid(7, 0, false);
+        let _used = quotas
+            .tenants
+            .try_reserve(
+                tenant,
+                KEYRING_MAX_KEYS_PER_TENANT as u64 - 1,
+                QuotaPolicy::per_owner_only(KEYRING_MAX_KEYS_PER_TENANT as u64, false),
+            )
+            .unwrap();
+        store.create_keyring(key_caller(7, 101), "last").unwrap();
+        let child = KeyCaller {
+            tenant_id: Some(7),
+            ..key_caller(9, 102)
+        };
+        assert!(store.create_keyring(child, "descendant").is_err());
+        assert_eq!(quotas.owners.owner_used(child.principal.owner), 0);
+        assert_eq!(quotas.owners.global_used(), 1);
+        store.create_keyring(key_caller(8, 102), "other").unwrap();
+        drop(store);
+        drop(_used);
+
+        let mut store = KeyringStore::new(&quotas);
+        let mut charges = alloc::vec::Vec::new();
+        for uid in 1..=((KEYRING_MAX_KEYS - KEYRING_ROOT_RESERVE) / KEYRING_MAX_KEYS_PER_UID) {
+            charges.push(
+                quotas
+                    .owners
+                    .try_reserve(
+                        ResourcePrincipal::real_host_uid(uid as u32, false),
+                        KEYRING_MAX_KEYS_PER_UID as u64,
+                        KEY_POLICY,
+                    )
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            quotas.owners.global_used(),
+            (KEYRING_MAX_KEYS - KEYRING_ROOT_RESERVE) as u64
+        );
+        assert!(store
+            .create_keyring(key_caller(0, 1000), "ordinary")
+            .is_err());
+        assert!(store
+            .create_keyring(key_caller(7, 0), "nested root")
+            .is_err());
+        let unmapped = KeyCaller {
+            principal: ResourcePrincipal::real_host_uid(UNMAPPED_HOST_UID, false),
+            ..key_caller(7, 0)
+        };
+        assert!(!unmapped.principal.eligible_for_root_reserve());
+        assert!(matches!(
+            quotas.reserve(unmapped),
+            Err(LedgerError::RootReserveProtected)
+        ));
+        let root = key_caller(0, 0);
+        for _ in 0..KEYRING_ROOT_RESERVE {
+            store.create_keyring(root, "root").unwrap();
+        }
+        assert_eq!(quotas.owners.global_used(), KEYRING_MAX_KEYS as u64);
+        assert!(store.create_keyring(root, "full").is_err());
+    }
+
+    #[test]
+    fn keyring_unmapped_uids_share_a_bounded_host_quota() {
+        mm::publish_heap_budgets();
+        let quotas = KeyQuotas::new();
+        let mut store = KeyringStore::new(&quotas);
+        let unmapped = ResourcePrincipal::real_host_uid(UNMAPPED_HOST_UID, false);
+        let caller = KeyCaller {
+            principal: unmapped,
+            ..key_caller(7, 0)
+        };
+        for _ in 0..KEYRING_MAX_KEYS_PER_UID {
+            store.create_keyring(caller, "unmapped").unwrap();
+        }
+        let other = KeyCaller {
+            principal: unmapped,
+            ..key_caller(8, 1000)
+        };
+        assert!(matches!(
+            quotas.reserve(other),
+            Err(LedgerError::OwnerQuotaExceeded)
+        ));
+        assert_eq!(
+            quotas.owners.owner_used(unmapped.owner),
+            KEYRING_MAX_KEYS_PER_UID as u64
+        );
+        store.create_keyring(key_caller(0, 0), "root").unwrap();
+    }
+
+    #[test]
+    fn keyring_serial_wrap_skips_inherited_session_after_gc() {
+        use crate::process::{Process, ProcessNameSnapshot, PROCESS_TABLE};
+
+        struct ReservedPid(ProcessId);
+        impl Drop for ReservedPid {
+            fn drop(&mut self) {
+                // Release the PCB only after dropping the process-table lock.
+                let removed = PROCESS_TABLE.write().get_mut(self.0).and_then(Option::take);
+                drop(removed);
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let quotas = KeyQuotas::new();
+        let mut store = KeyringStore::new(&quotas);
+        let parent = key_caller(0, 0);
+        for serial in 1..=8 {
+            assert_eq!(store.create_keyring(parent, "occupied"), Ok(serial));
+        }
+        let old = store.create_keyring(parent, "session").unwrap();
+
+        let [pid] = crate::process::reserve_test_pids();
+        let slot = ReservedPid(pid);
+        let child = Process::try_new_pcb(
+            pid,
+            parent.pid,
+            ProcessNameSnapshot::from_parts("key-inherit", ""),
+            120,
+        )
+        .unwrap();
+        child.lock().session_keyring = old;
+        PROCESS_TABLE.write()[pid] = Some(child.clone());
+
+        // Revocation + GC removes the key while the child keeps its inherited
+        // serial. Allocate as the same UID and namespace so DAC cannot mask an alias.
+        store.find_key_mut(old).unwrap().revoked = true;
+        store.gc_dead_keys();
+        assert!(store.find_key(old).is_none());
+        store.set_next_serial(i32::MAX);
+        assert_eq!(store.create_keyring(parent, "max"), Ok(i32::MAX));
+        let replacement = store.create_keyring(parent, "unrelated").unwrap();
+        let mut inherited = KeyCaller::snapshot(pid, &child.lock()).unwrap();
+        let resolved =
+            resolve_ring_serial(&mut store, &mut inherited, KEY_SPEC_SESSION_KEYRING, false);
+        assert!(crate::process::get_process(pid)
+            .is_some_and(|pcb| alloc::sync::Arc::ptr_eq(&pcb, &child)));
+        assert_eq!(inherited.session_keyring, old);
+        assert_eq!(replacement, old + 1);
+        assert_eq!(resolved, Err(SyscallError::ENOKEY));
+
+        // After the holder exits the serial is available on the next cycle.
+        drop(slot);
+        store.set_next_serial(i32::MAX);
+        assert_eq!(store.create_keyring(parent, "reusable"), Ok(old));
+    }
+
+    #[test]
+    fn keyring_serial_wrap_skips_live_keys_and_preserves_gc_order() {
+        mm::publish_heap_budgets();
+        let quotas = KeyQuotas::new();
+        let mut store = KeyringStore::new(&quotas);
+        let caller = key_caller(0, 1000);
+        assert_eq!(store.create_keyring(caller, "live"), Ok(1));
+        assert_eq!(store.create_keyring(caller, "second"), Ok(2));
+        assert_eq!(store.create_keyring(caller, "third"), Ok(3));
+        store.set_next_serial(i32::MAX - 1);
+        assert_eq!(store.create_keyring(caller, "high"), Ok(i32::MAX - 1));
+        assert_eq!(store.create_keyring(caller, "max"), Ok(i32::MAX));
+        let desc = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, "wrapped").unwrap();
+        let payload = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        assert_eq!(
+            store.add_linked_key(caller, i32::MAX, KeyKind::User, desc, payload),
+            Ok(4)
+        );
+        assert_eq!(store.create_keyring(caller, "next"), Ok(5));
+        store.gc_dead_keys();
+        for (serial, name) in [
+            (1, "live"),
+            (2, "second"),
+            (3, "third"),
+            (4, "wrapped"),
+            (5, "next"),
+            (i32::MAX - 1, "high"),
+            (i32::MAX, "max"),
+        ] {
+            assert_eq!(store.find_key(serial).unwrap().description.as_str(), name);
+        }
+        assert_eq!(store.find_key(i32::MAX).unwrap().links.as_slice(), &[4]);
+    }
+
     #[test]
     fn keyring_per_uid_quota_overwrite_perm_and_unreachable_gc() {
         mm::publish_heap_budgets();
-
-        let mut store = KeyringStore::new();
-        let owner = KeyCaller {
-            pid: 500,
-            tgid: 500,
-            user_ns_id: 0,
-            uid: 1000,
-            gid: 1000,
-            host_uid: 1000,
-            session_keyring: 0,
-            is_admin: false,
-        };
-        let other = KeyCaller {
-            pid: 501,
-            tgid: 501,
-            user_ns_id: 0,
-            uid: 2000,
-            gid: 2000,
-            host_uid: 2000,
-            session_keyring: 0,
-            is_admin: false,
-        };
+        let quotas = KeyQuotas::new();
+        let mut store = KeyringStore::new(&quotas);
+        let owner = key_caller(0, 1000);
+        let other = key_caller(0, 2000);
 
         // Create a root user keyring and link keys up to KEYRING_MAX_KEYS_PER_UID.
         let root_ring = store
-            .ensure_special_ring(
-                owner.user_ns_id,
-                KEY_SPEC_USER_KEYRING,
-                u64::from(owner.uid),
-                owner.uid,
-                owner.gid,
-                owner.host_uid,
-                true,
-            )
+            .ensure_special_ring(owner, KEY_SPEC_USER_KEYRING, u64::from(owner.uid), true)
             .expect("create user keyring");
         let mut last_serial = 0i32;
         for i in 1..KEYRING_MAX_KEYS_PER_UID {
-            store
-                .check_quota(owner.host_uid)
-                .expect("within per-uid quota");
-            let serial = next_key_serial().expect("serial");
             let name = alloc::format!("k{i}");
             let desc =
                 mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, &name).expect("desc");
             let payload =
                 mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, b"secret")
                     .expect("payload");
-            store
-                .keys
-                .try_push(KernelKey {
-                    serial,
-                    user_ns_id: owner.user_ns_id,
-                    owner_uid: owner.uid,
-                    owner_gid: owner.gid,
-                    host_uid: owner.host_uid,
-                    perm: 0x3f01_0000,
-                    kind: KeyKind::User,
-                    description: desc,
-                    payload,
-                    links: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                    is_root: false,
-                    revoked: false,
-                    expiry_ns: None,
-                })
-                .ok()
-                .expect("push key");
-            store
-                .find_key_mut(root_ring)
-                .unwrap()
-                .links
-                .try_push(serial)
-                .expect("link key");
-            last_serial = serial;
+            last_serial = store
+                .add_linked_key(owner, root_ring, KeyKind::User, desc, payload)
+                .expect("create linked key");
         }
 
-        // N-8: Next key for host_uid 1000 must fail with ENOMEM (per-UID quota),
-        // while a different host_uid (2000) is unaffected.
-        assert_eq!(store.check_quota(owner.host_uid), Err(SyscallError::ENOMEM));
-        assert!(store.check_quota(other.host_uid).is_ok());
+        assert_eq!(
+            store.create_keyring(owner, "full"),
+            Err(SyscallError::ENOMEM)
+        );
+        assert!(store.create_keyring(other, "other").is_ok());
 
         // N-10: Non-owner cannot overwrite owner's key (`check_key_access` -> EACCES).
         let existing = store.find_key(last_serial).expect("last key exists");
@@ -4014,7 +4255,7 @@ mod numa_policy_tests {
         // the newly unreachable tail without discarding the root.
         let mut rings = [0; 3];
         for serial in &mut rings {
-            *serial = store.create_keyring(0, 1000, 1000, 1000, "chain").unwrap();
+            *serial = store.create_keyring(owner, "chain").unwrap();
             store.find_key_mut(*serial).unwrap().is_root = false;
         }
         for (parent, child) in [
@@ -4039,32 +4280,16 @@ mod numa_policy_tests {
         assert!(store.find_key(rings[1]).is_none());
 
         // Host UID 1000 can allocate again after GC.
-        assert!(store.check_quota(owner.host_uid).is_ok());
+        assert!(store.reserve_key(owner).is_ok());
 
         // Review fix #3: A process keyring linked into KEY_SPEC_USER_KEYRING must
         // survive when its creating process drops its special_rings binding, while
         // an unlinked process keyring IS reclaimed on GC.
         let linked_proc_ring = store
-            .ensure_special_ring(
-                owner.user_ns_id,
-                KEY_SPEC_PROCESS_KEYRING,
-                9001,
-                owner.uid,
-                owner.gid,
-                owner.host_uid,
-                true,
-            )
+            .ensure_special_ring(owner, KEY_SPEC_PROCESS_KEYRING, 9001, true)
             .expect("linked proc ring");
         let unlinked_proc_ring = store
-            .ensure_special_ring(
-                owner.user_ns_id,
-                KEY_SPEC_PROCESS_KEYRING,
-                9002,
-                owner.uid,
-                owner.gid,
-                owner.host_uid,
-                true,
-            )
+            .ensure_special_ring(owner, KEY_SPEC_PROCESS_KEYRING, 9002, true)
             .expect("unlinked proc ring");
         store
             .find_key_mut(root_ring)
@@ -4089,13 +4314,7 @@ mod numa_policy_tests {
         // them while attached to a live process, and must be reclaimed once
         // detached if unlinked.
         let sess_ring = store
-            .create_keyring(
-                owner.user_ns_id,
-                owner.uid,
-                owner.gid,
-                owner.host_uid,
-                "_ses",
-            )
+            .create_keyring(owner, "_ses")
             .expect("session keyring");
         store.gc_dead_keys();
         assert!(
