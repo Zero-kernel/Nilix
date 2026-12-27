@@ -1090,10 +1090,62 @@ impl CgroupCtrlInode {
         Ok(cgroup)
     }
 
-    /// Read control file content
-    fn read_content(&self) -> Result<String, FsError> {
-        let cgroup = self.authorized_cgroup()?;
-        Ok(self.format_content(&cgroup))
+    fn caller_pid_namespace() -> Result<kernel_core::PidNamespaceArc, FsError> {
+        let pid = process::current_pid().ok_or(FsError::NotFound)?;
+        process::with_process_ref(pid, |caller| {
+            kernel_core::owning_namespace(&caller.lock().pid_ns_chain)
+        })
+        .flatten()
+        .ok_or(FsError::NotFound)
+    }
+
+    /// Snapshot direct members once. Never allocate or lock PID namespace maps
+    /// while holding the process table or a PCB lock.
+    fn format_members(&self) -> Result<AdmittedString, FsError> {
+        use core::fmt::Write;
+
+        let viewer = Self::caller_pid_namespace()?;
+        let mut ids = AdmittedVec::new(HeapClass::Cgroup);
+        let slots = process::PROCESS_TABLE.read().len();
+        ids.try_reserve_exact(slots).map_err(|_| FsError::NoMem)?;
+        {
+            let table = process::PROCESS_TABLE.read();
+            for task in table.iter().flatten() {
+                let task = task.lock();
+                if task.cgroup_id != self.cgroup_id
+                    || matches!(
+                        task.state,
+                        ProcessState::Provisioning
+                            | ProcessState::Zombie
+                            | ProcessState::Terminated
+                    )
+                {
+                    continue;
+                }
+                let id = if self.kind == CtrlKind::Procs {
+                    task.tgid
+                } else {
+                    task.pid
+                };
+                // A concurrent table expansion can exceed the reserved snapshot.
+                ids.push_reserved(id).map_err(|_| FsError::Again)?;
+            }
+        }
+
+        // Deduplicate before translation so each hidden group gets its own 0.
+        ids.sort_unstable();
+        let mut previous = None;
+        ids.retain(|&id| previous.replace(id) != Some(id));
+        for id in ids.iter_mut() {
+            *id = kernel_core::pid_in_namespace(&viewer, *id).unwrap_or(0);
+        }
+        ids.sort_unstable();
+
+        let mut out = AdmittedString::new(HeapClass::Cgroup);
+        for id in &ids {
+            writeln!(&mut out, "{id}").map_err(|_| FsError::NoMem)?;
+        }
+        Ok(out)
     }
 
     /// Format bounded control files directly into a fixed stack buffer without
@@ -1267,14 +1319,6 @@ impl CgroupCtrlInode {
                 let _ = core::fmt::write(
                     &mut w,
                     format_args!("{}\n", cgroup::nice_from_cpu_weight(weight)),
-                );
-                Some(w.len)
-            }
-            CtrlKind::Procs | CtrlKind::Threads => {
-                let stats = cgroup.get_stats();
-                let _ = core::fmt::write(
-                    &mut w,
-                    format_args!("# {} tasks attached\n", stats.pids_current),
                 );
                 Some(w.len)
             }
@@ -1569,14 +1613,25 @@ impl CgroupCtrlInode {
 
         match self.kind {
             CtrlKind::Procs | CtrlKind::Threads => {
-                // CF-1 FIX: Parse PID and properly migrate task between cgroups
-                let pid_num: u64 = data.parse().map_err(|_| FsError::Invalid)?;
-                let pid = usize::try_from(pid_num).map_err(|_| FsError::Invalid)?;
-
-                // Resolve current cgroup from the task struct
+                let local_pid: usize = data.parse().map_err(|_| FsError::Invalid)?;
+                let writer = Self::caller_pid_namespace()?;
+                let pid = if local_pid == 0 {
+                    process::current_pid()
+                } else {
+                    kernel_core::resolve_pid_in_namespace(&writer, local_pid)
+                }
+                .ok_or(FsError::NotFound)?;
                 let proc = process::get_process(pid).ok_or(FsError::NotFound)?;
                 let (old_cgroup_id, target_generation) = {
                     let proc_guard = proc.lock();
+                    // A global slot may have been recycled since the namespace lookup.
+                    if local_pid != 0
+                        && !proc_guard.pid_ns_chain.iter().any(|member| {
+                            Arc::ptr_eq(&member.ns, &writer) && member.pid == local_pid
+                        })
+                    {
+                        return Err(FsError::NotFound);
+                    }
                     // REVIEW FIX: inherited FD charges are not owned
                     // by the child until fork commits, so raw-PID migration
                     // must not observe or move this unpublished state.
@@ -1764,7 +1819,7 @@ impl CgroupCtrlInode {
                     });
                 }
 
-                if let Err(error) = cgroup::migrate_task(pid_num, from_id, self.cgroup_id) {
+                if let Err(error) = cgroup::migrate_task(pid as u64, from_id, self.cgroup_id) {
                     cgroup::uncharge_memory(self.cgroup_id, total_charged_bytes);
                     cgroup::uncharge_fds(self.cgroup_id, fd_count);
                     drop(proc_guard);
@@ -2188,32 +2243,20 @@ impl Inode for CgroupCtrlInode {
             return Err(FsError::PermDenied);
         }
         let cgroup = self.authorized_cgroup()?;
+        let mut copy = |bytes: &[u8]| {
+            let remaining = bytes.get(offset as usize..).unwrap_or_default();
+            let len = remaining.len().min(buf.len());
+            buf[..len].copy_from_slice(&remaining[..len]);
+            Ok(len)
+        };
+        if matches!(self.kind, CtrlKind::Procs | CtrlKind::Threads) {
+            return copy(self.format_members()?.as_bytes());
+        }
         let mut stack_buf = [0u8; 512];
         if let Some(len) = self.format_control_stack(&cgroup, &mut stack_buf) {
-            // Stack-formatted zero-allocation read path for all bounded control files.
-            let content_bytes = &stack_buf[..len];
-            if offset as usize >= content_bytes.len() {
-                return Ok(0);
-            }
-            let start = offset as usize;
-            let end = core::cmp::min(start + buf.len(), content_bytes.len());
-            let n = end - start;
-            buf[..n].copy_from_slice(&content_bytes[start..end]);
-            return Ok(n);
+            return copy(&stack_buf[..len]);
         }
-        let content = self.format_content(&cgroup);
-        let content_bytes = content.as_bytes();
-
-        if offset as usize >= content_bytes.len() {
-            return Ok(0);
-        }
-
-        let start = offset as usize;
-        let end = core::cmp::min(start + buf.len(), content_bytes.len());
-        let len = end - start;
-
-        buf[..len].copy_from_slice(&content_bytes[start..end]);
-        Ok(len)
+        copy(self.format_content(&cgroup).as_bytes())
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
@@ -2510,6 +2553,114 @@ pub fn run_cgroupfs_abi_self_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn cgroup_procs_uses_caller_pid_namespace() {
+        use kernel_core::pid_namespace::assign_pid_chain_with_requested;
+        use process::{Process, ProcessNameSnapshot, PROCESS_TABLE};
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        process::force_init_current_pid();
+        let saved_pid = process::current_pid();
+        let child =
+            kernel_core::PidNamespace::new_child(kernel_core::ROOT_PID_NAMESPACE.clone()).unwrap();
+        let source = cgroup::create_cgroup(0, CgroupControllers::all()).unwrap();
+        let dest = cgroup::create_cgroup(source.id(), CgroupControllers::all()).unwrap();
+        cgroup::delegate_cgroup(source.id(), Some(65534), true).unwrap();
+        let base = PROCESS_TABLE.read().len().max(64);
+        let unrelated = base;
+        let worker = base + 1;
+        let caller = base + 2;
+        let thread = base + 3;
+        {
+            let mut table = PROCESS_TABLE.lock();
+            let missing = thread + 1 - table.len();
+            table.try_reserve_exact(missing).unwrap();
+            while table.len() <= thread {
+                table.push_reserved(None).unwrap();
+            }
+        }
+        // The worker's local PID names an unrelated, equally migratable host task.
+        for (pid, ns, requested, group) in [
+            (caller, child.clone(), 1, &source),
+            (worker, child.clone(), unrelated, &source),
+            (
+                unrelated,
+                kernel_core::ROOT_PID_NAMESPACE.clone(),
+                unrelated,
+                &source,
+            ),
+            (thread, child.clone(), 2, &dest),
+        ] {
+            let task = Process::try_new_pcb(
+                pid,
+                0,
+                ProcessNameSnapshot::from_parts("cgroup-procs", ""),
+                120,
+            )
+            .unwrap();
+            let chain = assign_pid_chain_with_requested(ns, pid, &[requested]).unwrap();
+            {
+                let mut pcb = task.lock();
+                pcb.state = ProcessState::Ready;
+                pcb.pid_ns_chain = chain;
+                if pid == thread {
+                    pcb.tgid = worker;
+                }
+                pcb.set_cgroup_id(group.id());
+            }
+            group.attach_task(pid as u64).unwrap();
+            PROCESS_TABLE.lock()[pid] = Some(task);
+        }
+        process::set_current_pid(Some(caller));
+        let procs = |group: &CgroupArc| CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(group.id(), CtrlKind::Procs.index()),
+            cgroup_id: group.id(),
+            kind: CtrlKind::Procs,
+            _heap_charge: None,
+        };
+        let target = procs(&dest);
+        let local = format!("{unrelated}\n");
+        assert_eq!(target.write_at(0, local.as_bytes()), Ok(local.len()));
+        assert!(dest.has_task(worker as u64));
+        assert!(source.has_task(unrelated as u64));
+        assert_eq!(
+            process::get_process(worker).unwrap().lock().cgroup_id,
+            dest.id()
+        );
+        assert_eq!(
+            target.write_at(0, caller.to_string().as_bytes()),
+            Err(FsError::NotFound)
+        );
+
+        let mut buf = [0; 64];
+        let n = procs(&source).read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"0\n1\n");
+        let n = target.read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], local.as_bytes());
+        assert_eq!(target.write_at(0, b"0\n"), Ok(2));
+        let n = target.read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], format!("1\n{local}").as_bytes());
+        let n = target.read_at(2, &mut buf).unwrap();
+        assert_eq!(&buf[..n], local.as_bytes());
+
+        // The same inode is read relative to the new caller on each access.
+        process::set_current_pid(Some(unrelated));
+        let n = target.read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], format!("{worker}\n{caller}\n").as_bytes());
+
+        process::set_current_pid(saved_pid);
+        for pid in base..=thread {
+            let task = PROCESS_TABLE.lock()[pid].take().unwrap();
+            let pcb = task.lock();
+            kernel_core::detach_pid_chain(&pcb.pid_ns_chain, pid);
+            cgroup::detach_task_by_id(pcb.cgroup_id, pid as u64);
+        }
+        cgroup::delete_cgroup(dest.id()).unwrap();
+        cgroup::delete_cgroup(source.id()).unwrap();
+    }
 
     #[test]
     fn test_ctrl_kind_filename() {
