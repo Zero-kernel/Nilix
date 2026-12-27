@@ -532,8 +532,41 @@ static ACTIVE_EPOLL_SUBS: AtomicUsize = AtomicUsize::new(0);
 /// depth-1 propagation and avoids multi-KiB stack frontier arrays completely.
 static NESTED_EPOLL_SUBS: AtomicUsize = AtomicUsize::new(0);
 
+/// Serializes rare nested-epoll frontier overflow fallback traversals so each
+/// overflow pass owns a unique per-depth generation stride without heap allocation.
+static NESTED_OVERFLOW_LOCK: Mutex<()> = Mutex::new(());
+static NESTED_OVERFLOW_GEN: AtomicU64 = AtomicU64::new(0);
+
 /// Maximum nested epoll wake propagation depth (matches Linux `EP_MAX_NESTS`).
 pub const EPOLL_MAX_WAKE_DEPTH: usize = 5;
+
+const OVERFLOW_GEN_STRIDE: u64 = 8;
+const _: () = assert!(OVERFLOW_GEN_STRIDE as usize > EPOLL_MAX_WAKE_DEPTH + 1);
+
+#[inline]
+fn alloc_overflow_gen_base() -> u64 {
+    loop {
+        let prev = NESTED_OVERFLOW_GEN.fetch_add(OVERFLOW_GEN_STRIDE, Ordering::Relaxed);
+        let base = prev.wrapping_add(1);
+        if base != 0 && base <= u64::MAX - OVERFLOW_GEN_STRIDE {
+            return base;
+        }
+    }
+}
+
+/// Maintain ascending `(epoll_id, exclusive)` order on `overflow` subscriber
+/// vectors in-place (zero allocation) so chunked notification can advance by
+/// stable identity cursor rather than a mutable slice index.
+#[inline]
+fn sort_last_sub(slice: &mut [EpollSub]) {
+    let mut i = slice.len().saturating_sub(1);
+    while i > 0
+        && (slice[i].epoll_id, slice[i].exclusive) < (slice[i - 1].epoll_id, slice[i - 1].exclusive)
+    {
+        slice.swap(i, i - 1);
+        i -= 1;
+    }
+}
 
 /// Subscribe `epoll_id` to notifications on `key` (ID-only compatibility entry).
 pub fn subscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) -> Result<(), SyscallError> {
@@ -602,6 +635,7 @@ pub fn subscribe_epoll_with_weak(
             }
             if vec.len() < vec.capacity() {
                 vec.try_push(new_sub).map_err(|_| SyscallError::ENOMEM)?;
+                sort_last_sub(vec.as_mut_slice());
             } else {
                 let min_vec_cap = vec.len().saturating_add(1);
                 return Ok(FastPathOutcome::NeedOverflow {
@@ -700,6 +734,7 @@ pub fn subscribe_epoll_with_weak(
                     unused_vec = Some(vec);
                     Err(SyscallError::ENOMEM)
                 } else {
+                    sort_last_sub(vec.as_mut_slice());
                     match table.overflow.insert_unique_reserved(key, vec) {
                         Ok(()) => {
                             table.fast[idx] = None;
@@ -746,7 +781,12 @@ pub fn subscribe_epoll_with_weak(
                 Ok(())
             } else {
                 let pushed = if vec.len() < vec.capacity() {
-                    vec.try_push(new_sub).is_ok()
+                    if vec.try_push(new_sub).is_ok() {
+                        sort_last_sub(vec.as_mut_slice());
+                        true
+                    } else {
+                        false
+                    }
                 } else if unused_vec
                     .as_ref()
                     .is_some_and(|pv| pv.capacity() > vec.len())
@@ -763,6 +803,7 @@ pub fn subscribe_epoll_with_weak(
                         }
                     }
                     if copy_ok && replacement.try_push(new_sub).is_ok() {
+                        sort_last_sub(replacement.as_mut_slice());
                         core::mem::swap(vec, &mut replacement);
                         unused_vec = Some(replacement);
                         true
@@ -770,8 +811,11 @@ pub fn subscribe_epoll_with_weak(
                         unused_vec = Some(replacement);
                         false
                     }
+                } else if vec.try_push(new_sub).is_ok() {
+                    sort_last_sub(vec.as_mut_slice());
+                    true
                 } else {
-                    vec.try_push(new_sub).is_ok()
+                    false
                 };
                 if pushed {
                     let _ =
@@ -1225,15 +1269,19 @@ fn read_subscribers<const TRY: bool, R>(f: impl FnOnce(&EpollSubTable) -> R) -> 
 fn notify_subscribers<const TRY: bool>(
     key: WaitKey,
     track_nested: bool,
-    mut enqueue: impl FnMut(u64),
+    mut enqueue: impl FnMut(u64) -> bool,
 ) -> bool {
     let mut exclusive_woken = false;
-    let mut offset = 0;
+    let mut after: Option<(u64, bool)> = None;
     loop {
         let mut batch = [(0u64, false, false); SUB_CHUNK];
         let Some((len, more)) = read_subscribers::<TRY, _>(|table| {
             let subs = table.get_slice(&key).unwrap_or_default();
-            let remaining = subs.get(offset..).unwrap_or_default();
+            let start = match after {
+                None => 0,
+                Some(cursor) => subs.partition_point(|s| (s.epoll_id, s.exclusive) <= cursor),
+            };
+            let remaining = &subs[start..];
             for (dest, sub) in batch.iter_mut().zip(remaining) {
                 let has_parent =
                     track_nested && table.get_slice(&WaitKey::Epoll(sub.epoll_id)).is_some();
@@ -1259,57 +1307,106 @@ fn notify_subscribers<const TRY: bool>(
             exclusive_woken |= exclusive && woke;
             let ep_key = WaitKey::Epoll(id);
             bump_wait_key_epoch_irq(ep_key);
+            #[cfg(test)]
+            TEST_NOTIFY_ORDER.with(|log| {
+                if let Some(ref mut v) = *log.borrow_mut() {
+                    v.push(id);
+                }
+            });
             if !wake_poll_slots_for::<TRY>(ep_key) {
                 return false;
             }
-            if has_parent {
-                enqueue(id);
+            if has_parent && !enqueue(id) {
+                return false;
             }
         }
-        if !more {
+        if !more || len == 0 {
             return true;
         }
-        offset += len;
+        let last = batch[len - 1];
+        after = Some((last.0, last.1));
     }
 }
 
-/// A partial frontier cannot identify every parent. Walk all nested keys in
-/// ID order across both stores and wake their subscribers in fixed chunks.
-/// This also covers every higher ancestor, so one pass suffices. Unrelated
-/// parents may wake spuriously and recheck readiness.
+/// Propagate overflowed nested epoll wakes strictly level-by-level (matching
+/// normal BFS frontier order), visiting ONLY reachable descendants marked with
+/// `gen_base + depth` on their `EpollInstance::nested_wake_gen[depth & 1]`.
+///
+/// This guarantees:
+/// 1. For every edge `(child -> parent)`, `child`'s epoch advances at depth `d`
+///    strictly before `parent` is woken for that edge at depth `d + 1`, even
+///    when parent IDs are numerically smaller than child IDs (and in unequal-
+///    path-length diamonds, `parent` is woken again after deeper children
+///    advance so no `EPOLLET` edge can be missed).
+/// 2. Disconnected epoll graphs are never notified and never receive artificial
+///    epoch bumps.
+/// 3. Zero heap allocation and O(1) visits per epoll per level.
 #[inline(never)]
-fn notify_all_nested<const TRY: bool>() -> bool {
-    let mut start = 0;
-    loop {
-        let Some(next) = read_subscribers::<TRY, _>(|table| {
-            let lower = WaitKey::Epoll(start);
-            let upper = WaitKey::Epoll(u64::MAX);
-            let inline = table
-                .fast
-                .iter()
-                .flatten()
-                .map(|(key, _)| *key)
-                .filter(|key| (lower..=upper).contains(key));
-            let overflow = table
-                .overflow
-                .range(lower..=upper)
-                .next()
-                .map(|(key, _)| *key);
-            inline.chain(overflow).min()
-        }) else {
-            return false;
-        };
-        let Some(WaitKey::Epoll(id)) = next else {
-            return true;
-        };
-        if !notify_subscribers::<TRY>(WaitKey::Epoll(id), false, |_| {}) {
-            return false;
+fn notify_marked_nested_levels<const TRY: bool>(start_depth: usize, gen_base: u64) -> bool {
+    for depth in start_depth..=EPOLL_MAX_WAKE_DEPTH {
+        let cur_parity = depth & 1;
+        let cur_gen = gen_base + depth as u64;
+        let next_depth = depth + 1;
+        let next_parity = next_depth & 1;
+        let next_gen = gen_base + next_depth as u64;
+        let track_nested =
+            depth < EPOLL_MAX_WAKE_DEPTH && NESTED_EPOLL_SUBS.load(Ordering::SeqCst) > 0;
+        let mut any_next = false;
+        let mut start = 0u64;
+        loop {
+            let Some(next_key) = read_subscribers::<TRY, _>(|table| {
+                let lower = WaitKey::Epoll(start);
+                let upper = WaitKey::Epoll(u64::MAX);
+                let inline = table
+                    .fast
+                    .iter()
+                    .flatten()
+                    .map(|(key, _)| *key)
+                    .filter(|key| (lower..=upper).contains(key));
+                let overflow = table
+                    .overflow
+                    .range(lower..=upper)
+                    .next()
+                    .map(|(key, _)| *key);
+                inline.chain(overflow).min()
+            }) else {
+                return false;
+            };
+            let Some(WaitKey::Epoll(id)) = next_key else {
+                break;
+            };
+            let Some(marked) =
+                crate::epoll::epoll_has_nested_wake_gen::<TRY>(id, cur_parity, cur_gen)
+            else {
+                return false;
+            };
+            if marked {
+                if !notify_subscribers::<TRY>(WaitKey::Epoll(id), track_nested, |parent_id| {
+                    let Some(ok) = crate::epoll::mark_epoll_nested_wake_gen::<TRY>(
+                        parent_id,
+                        next_parity,
+                        next_gen,
+                    ) else {
+                        return false;
+                    };
+                    if ok {
+                        any_next = true;
+                    }
+                    true
+                }) {
+                    return false;
+                }
+            }
+            let Some(next_start) = id.checked_add(1) else {
+                break;
+            };
+            start = next_start;
         }
-        let Some(next_start) = id.checked_add(1) else {
-            return true;
-        };
-        start = next_start;
+        if !any_next {
+            break;
+        }
     }
+    true
 }
 
 #[inline(never)]
@@ -1317,26 +1414,68 @@ fn notify_wait_key_nested_slow<const TRY: bool, const N: usize>(key: WaitKey) ->
     let mut frontier = SmallEpollIdSet::<N>::new();
     for depth in 0..=EPOLL_MAX_WAKE_DEPTH {
         let mut next = SmallEpollIdSet::<N>::new();
-        let mut overflow = false;
+        let mut overflow_guard: Option<(spin::MutexGuard<'_, ()>, u64)> = None;
         let track_nested =
             depth < EPOLL_MAX_WAKE_DEPTH && NESTED_EPOLL_SUBS.load(Ordering::SeqCst) > 0;
+        let next_depth = depth + 1;
+        let next_parity = next_depth & 1;
         let keys = (depth == 0)
             .then_some(key)
             .into_iter()
             .chain(frontier.as_slice().iter().copied().map(WaitKey::Epoll));
         for current in keys {
             if !notify_subscribers::<TRY>(current, track_nested, |id| {
-                if !overflow && next.push_unique::<TRY>(id).is_err() {
-                    overflow = true;
+                if let Some((_, gen_base)) = overflow_guard.as_ref() {
+                    return crate::epoll::mark_epoll_nested_wake_gen::<TRY>(
+                        id,
+                        next_parity,
+                        *gen_base + next_depth as u64,
+                    )
+                    .is_some();
                 }
+                if next.push_unique::<TRY>(id).is_ok() {
+                    return true;
+                }
+                // Frontier overflow or OOM: acquire the overflow lock outside
+                // subscriber/epoll locks, reserve a unique per-depth generation
+                // stride, mark every already-queued ID plus `id`, and finish
+                // the current level before walking marked levels in strict order.
+                let guard = if TRY {
+                    let Some(g) = NESTED_OVERFLOW_LOCK.try_lock() else {
+                        return false;
+                    };
+                    g
+                } else {
+                    NESTED_OVERFLOW_LOCK.lock()
+                };
+                let gen_base = alloc_overflow_gen_base();
+                let next_gen = gen_base + next_depth as u64;
+                for &prev_id in next.as_slice() {
+                    if crate::epoll::mark_epoll_nested_wake_gen::<TRY>(
+                        prev_id,
+                        next_parity,
+                        next_gen,
+                    )
+                    .is_none()
+                    {
+                        return false;
+                    }
+                }
+                if crate::epoll::mark_epoll_nested_wake_gen::<TRY>(id, next_parity, next_gen)
+                    .is_none()
+                {
+                    return false;
+                }
+                overflow_guard = Some((guard, gen_base));
+                true
             }) {
                 return false;
             }
         }
-        // Finish the entire current level before replacing the next one.
+        // Finish the entire current level before advancing to `next_depth`.
         // Only lock contention may ask a deferred caller to re-arm.
-        if overflow {
-            return notify_all_nested::<TRY>();
+        if let Some((_guard, gen_base)) = overflow_guard {
+            return notify_marked_nested_levels::<TRY>(next_depth, gen_base);
         }
         if next.as_slice().is_empty() {
             break;
@@ -1352,6 +1491,8 @@ extern crate std;
 std::thread_local! {
     static POLL_LOCK_ATTEMPTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     static FAIL_FRONTIER_RESERVE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static TEST_NOTIFY_ORDER: core::cell::RefCell<Option<alloc::vec::Vec<u64>>> =
+        const { core::cell::RefCell::new(None) };
 }
 
 #[inline]
@@ -1723,3 +1864,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/wait_key_nested_epoll.rs"]
+mod nested_epoll_regression_tests;

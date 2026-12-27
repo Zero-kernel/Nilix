@@ -608,6 +608,10 @@ pub struct EpollInstance {
     /// strictly before scanning (`begin_scan`) without mutating shared state,
     /// eliminating lost-wakeup races between sibling `epoll_wait` threads.
     notify_seq: AtomicU64,
+    /// Alternating per-depth generation marks used only during nested-epoll
+    /// frontier overflow so fallback propagation visits strictly reachable
+    /// descendants level-by-level in child-before-parent order with zero heap.
+    nested_wake_gen: [AtomicU64; 2],
     wait_q: net::WaitQueue,
     inner: Mutex<EpollInner>,
     _arc_charge: HeapCharge,
@@ -625,6 +629,7 @@ impl EpollInstance {
             refcount: AtomicUsize::new(1),
             waiters_count: AtomicUsize::new(0),
             notify_seq: AtomicU64::new(0),
+            nested_wake_gen: [AtomicU64::new(0), AtomicU64::new(0)],
             wait_q: net::WaitQueue::new(HeapClass::SocketObject),
             inner: Mutex::new(EpollInner::new()),
             _arc_charge: charge,
@@ -1823,6 +1828,44 @@ pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> Option<bool>
     };
     drop(table);
     Some(notify_epoll_instance_ref(&ep, exclusive))
+}
+
+/// Mark `epoll_id` as reachable at overflow level parity `parity` for `gen`.
+/// Returns `None` only on `TRY` lock contention against `EPOLL_TABLE`,
+/// `Some(true)` if the live instance was marked, or `Some(false)` if closed.
+pub(crate) fn mark_epoll_nested_wake_gen<const TRY: bool>(
+    epoll_id: u64,
+    parity: usize,
+    gen: u64,
+) -> Option<bool> {
+    let table = if TRY {
+        EPOLL_TABLE.try_read()?
+    } else {
+        EPOLL_TABLE.read()
+    };
+    let Some(entry) = table.instances.get(&epoll_id) else {
+        return Some(false);
+    };
+    entry.inst.nested_wake_gen[parity & 1].store(gen, Ordering::Release);
+    Some(true)
+}
+
+/// Check whether `epoll_id` was marked reachable for overflow level parity
+/// `parity` and generation `gen`. Returns `None` only on `TRY` contention.
+pub(crate) fn epoll_has_nested_wake_gen<const TRY: bool>(
+    epoll_id: u64,
+    parity: usize,
+    gen: u64,
+) -> Option<bool> {
+    let table = if TRY {
+        EPOLL_TABLE.try_read()?
+    } else {
+        EPOLL_TABLE.read()
+    };
+    let Some(entry) = table.instances.get(&epoll_id) else {
+        return Some(false);
+    };
+    Some(entry.inst.nested_wake_gen[parity & 1].load(Ordering::Acquire) == gen)
 }
 
 /// Hard bound on total nested-epoll edges inspected during a cycle/depth check,
