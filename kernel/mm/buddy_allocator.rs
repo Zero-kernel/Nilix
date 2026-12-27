@@ -700,6 +700,11 @@ pub struct BuddyAllocator {
 
     /// Primary ACPI SRAT NUMA proximity domain owning `base_addr` (0 on single-node).
     numa_node: u16,
+
+    /// Clear sticky per-frame rmap overflow flags during validated non-PCP
+    /// frees. Enabled only for kernel zones published into `GLOBAL_BUDDY` so
+    /// standalone unit-test allocators never mutate global rmap metadata.
+    clear_rmap_on_free: bool,
 }
 
 impl BuddyAllocator {
@@ -861,6 +866,7 @@ impl BuddyAllocator {
             reserved_pages: 0,
             poisoned: false,
             numa_node: 0,
+            clear_rmap_on_free: false,
         };
 
         // Mark reserved pages BEFORE building the free lists so the free-list
@@ -1880,6 +1886,14 @@ impl BuddyAllocator {
 
         // Commit only after the entire merge chain and final destination are
         // proven. No operation below allocates or can return an error.
+        // Clear sticky per-frame rmap overflow state ONLY for the validated
+        // `[addr, addr + pages * 4096)` allocation being released (never for
+        // PCP-drain transfers already cleaned before entering PCP, and never
+        // for coalesced neighbor blocks) while still holding exclusive buddy
+        // ownership before exposing the frames for reallocation.
+        if !from_pcp && self.clear_rmap_on_free {
+            crate::rmap::rmap_clear_frame_overflow_on_free(addr.as_u64(), pages);
+        }
         for bit in merge_bits.iter().take(merge_count).flatten().copied() {
             self.free_map.commit_set(bit, false);
         }
@@ -2940,6 +2954,9 @@ struct PcpBuddyPool {
     /// Total managed pages mirrored under `self.buddy.lock()` for lock-free `sysinfo`.
     buddy_total_pages: AtomicUsize,
     poisoned: AtomicBool,
+    /// Enabled only for the global kernel pool (`GLOBAL_BUDDY`) so standalone
+    /// unit-test `PcpBuddyPool` instances never touch global rmap metadata.
+    clear_rmap_on_free: AtomicBool,
     stat_misses: AtomicU64,
     stat_refills: AtomicU64,
     stat_drains: AtomicU64,
@@ -2957,6 +2974,7 @@ impl PcpBuddyPool {
             buddy_free_pages: AtomicUsize::new(0),
             buddy_total_pages: AtomicUsize::new(0),
             poisoned: AtomicBool::new(false),
+            clear_rmap_on_free: AtomicBool::new(false),
             stat_misses: AtomicU64::new(0),
             stat_refills: AtomicU64::new(0),
             stat_drains: AtomicU64::new(0),
@@ -3849,6 +3867,12 @@ impl PcpBuddyPool {
                 {
                     continue;
                 }
+                // Frame is now exclusively owned (`PAGE_PCP_CACHED`) and not
+                // yet visible to PCP or buddy allocators: clear sticky rmap
+                // overflow state before scrubbing and publishing.
+                if self.clear_rmap_on_free.load(Ordering::Acquire) {
+                    crate::rmap::rmap_clear_frame_overflow_on_free(addr, 1);
+                }
                 // Invariant S2: zero before exposing to PCP or buddy.
                 scrub(frame);
                 claimed[claimed_len] = addr;
@@ -4580,6 +4604,13 @@ impl PcpBuddyPool {
             return Err(FreeError::NotAllocationStart);
         }
 
+        // Frame is now exclusively owned (`PAGE_PCP_CACHED`) and not yet
+        // visible to PCP or buddy allocators: clear sticky rmap overflow state
+        // before scrubbing and publishing.
+        if self.clear_rmap_on_free.load(Ordering::Acquire) {
+            crate::rmap::rmap_clear_frame_overflow_on_free(addr, 1);
+        }
+
         // Invariant S2: zero all 4096 bytes after claiming exclusive ownership
         // (`PAGE_PCP_CACHED`) and before exposing the frame to PCP or buddy.
         scrub(frame);
@@ -5150,6 +5181,9 @@ pub fn init_buddy_allocator_in(
 pub fn init_buddy_allocator_zones(
     allocators: &mut [Option<BuddyAllocator>],
 ) -> Result<(), BuddyInitError> {
+    if allocators.is_empty() || allocators.len() > MAX_BUDDY_ZONES {
+        return Err(BuddyInitError::EmptyRegion);
+    }
     let mut zone_count = 0usize;
     let mut total_pages = 0usize;
     let mut reserved_pages = 0usize;
@@ -5166,6 +5200,14 @@ pub fn init_buddy_allocator_zones(
         return Err(BuddyInitError::EmptyRegion);
     }
 
+    for slot in allocators.iter_mut() {
+        if let Some(a) = slot.as_mut() {
+            a.clear_rmap_on_free = true;
+        }
+    }
+    GLOBAL_BUDDY
+        .clear_rmap_on_free
+        .store(true, Ordering::Release);
     GLOBAL_BUDDY.publish_zones(allocators);
     let _ = configure_low_watermark(total_pages);
 
@@ -5209,7 +5251,7 @@ pub fn alloc_physical_pages_below(count: usize, max_phys_exclusive: u64) -> Opti
     }
 }
 
-fn publish_buddy_allocator(allocator: BuddyAllocator) -> Result<(), BuddyInitError> {
+fn publish_buddy_allocator(mut allocator: BuddyAllocator) -> Result<(), BuddyInitError> {
     // Snapshot stats before the allocator is moved under the lock.
     #[cfg(debug_assertions)]
     let base_addr = allocator.base_addr;
@@ -5217,6 +5259,10 @@ fn publish_buddy_allocator(allocator: BuddyAllocator) -> Result<(), BuddyInitErr
     let total_pages = allocator.total_pages;
     let reserved_pages = allocator.reserved_pages;
     let free_pages = allocator.free_pages;
+    allocator.clear_rmap_on_free = true;
+    GLOBAL_BUDDY
+        .clear_rmap_on_free
+        .store(true, Ordering::Release);
     GLOBAL_BUDDY.publish(allocator);
     let _ = configure_low_watermark(total_pages);
 
@@ -5655,20 +5701,15 @@ pub fn try_free_physical_pages(frame: PhysFrame, count: usize) -> Result<(), Fre
         return Err(FreeError::InvalidCount);
     }
     let order = pages.trailing_zeros() as usize;
-    let res = if order == 0 {
-        GLOBAL_BUDDY.try_free_order0_with_phys(
+    if order == 0 {
+        return GLOBAL_BUDDY.try_free_order0_with_phys(
             frame,
             current_pcp_cpu_id(),
             read_production_cow_refcount_phys,
             scrub_frame_phys,
-        )
-    } else {
-        GLOBAL_BUDDY.try_free_multi_with_phys(frame, order, read_production_cow_refcount_phys)
-    };
-    if res.is_ok() {
-        crate::rmap::rmap_clear_frame_overflow_on_free(frame.start_address().as_u64(), count);
+        );
     }
-    res
+    GLOBAL_BUDDY.try_free_multi_with_phys(frame, order, read_production_cow_refcount_phys)
 }
 
 /// Strictly non-blocking checked deallocation for interrupt-masked or
@@ -5688,15 +5729,11 @@ pub fn try_free_physical_pages_nonblocking(
         return Err(FreeError::InvalidCount);
     }
     let order = pages.trailing_zeros() as usize;
-    let res = GLOBAL_BUDDY.try_free_multi_nonblocking_with_phys(
+    GLOBAL_BUDDY.try_free_multi_nonblocking_with_phys(
         frame,
         order,
         read_production_cow_refcount_phys,
-    );
-    if res.is_ok() {
-        crate::rmap::rmap_clear_frame_overflow_on_free(frame.start_address().as_u64(), count);
-    }
-    res
+    )
 }
 
 pub fn free_physical_pages(frame: PhysFrame, count: usize) {
@@ -7132,5 +7169,182 @@ mod tests {
         assert_eq!(scan.candidate_count, 1);
         // Block 0 must bail on page 0 (1 inspected page) rather than scanning all 512 pages.
         assert_eq!(scan.scanned_pages, 1 + HUGE_PAGE_2M_PAGES);
+    }
+
+    #[test]
+    fn buddy_free_paths_clear_rmap_overflow_under_exclusive_ownership_only() {
+        const TEST_BASE: u64 = 0x8000_0000; // 2 MiB aligned, disjoint from rmap tests
+        const TOTAL_PAGES: usize = 1024; // 4 MiB = two 2 MiB blocks
+        const OVERFLOW_BITS: u64 = (1u64 << 61) | (1u64 << 62);
+        let backing: Vec<core::sync::atomic::AtomicU64> = (0..TOTAL_PAGES)
+            .map(|_| core::sync::atomic::AtomicU64::new(0))
+            .collect();
+
+        // 0. Rejected `init_buddy_allocator_zones` (> MAX_BUDDY_ZONES) must NOT
+        //    enable `clear_rmap_on_free` on any retained standalone allocator.
+        let mut too_many: [Option<BuddyAllocator>; MAX_BUDDY_ZONES + 1] =
+            core::array::from_fn(|i| {
+                Some(
+                    BuddyAllocator::new(
+                        PhysAddr::new(0x9000_0000 + (i as u64) * 0x0020_0000),
+                        64 * PAGE_SIZE,
+                    )
+                    .expect("zone alloc"),
+                )
+            });
+        assert_eq!(
+            init_buddy_allocator_zones(&mut too_many),
+            Err(BuddyInitError::EmptyRegion)
+        );
+        for slot in &too_many {
+            assert!(!slot.as_ref().unwrap().clear_rmap_on_free);
+        }
+
+        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, &backing, || {
+            let slot_for = |phys: u64| {
+                crate::memory::anon_mapcount_slot_for_phys(phys).expect("managed test slot")
+            };
+
+            // 1. Standalone allocator (clear_rmap_on_free == false) MUST NOT clear
+            //    global metadata even when physical addresses overlap.
+            let mut standalone =
+                BuddyAllocator::new(PhysAddr::new(TEST_BASE), TOTAL_PAGES * PAGE_SIZE)
+                    .expect("standalone buddy");
+            let s_frame = standalone.try_alloc_pages(0).expect("alloc standalone");
+            let s_phys = s_frame.start_address().as_u64();
+            slot_for(s_phys).store(OVERFLOW_BITS, Ordering::Release);
+            standalone
+                .try_free_pages(s_frame, 0)
+                .expect("free standalone");
+            assert_eq!(
+                slot_for(s_phys).load(Ordering::Acquire),
+                OVERFLOW_BITS,
+                "standalone allocator must not mutate global rmap metadata"
+            );
+            slot_for(s_phys).store(0, Ordering::Release);
+
+            // 2. Kernel-enabled PcpBuddyPool clears sticky overflow bits strictly
+            //    BEFORE scrubbing/exposing frames to PCP or buddy across order-0,
+            //    batch, multi-order, and nonblocking frees, while leaving rejected
+            //    or Busy frees untouched.
+            let mut kernel_alloc =
+                BuddyAllocator::new(PhysAddr::new(TEST_BASE), TOTAL_PAGES * PAGE_SIZE)
+                    .expect("kernel buddy");
+            kernel_alloc.clear_rmap_on_free = true;
+            let pool = PcpBuddyPool::new();
+            pool.clear_rmap_on_free.store(true, Ordering::Release);
+            pool.publish(kernel_alloc);
+
+            // 2a. Order-0 PCP free: metadata must ALREADY be cleared when scrub runs
+            //     (proving cleanup happens under exclusive ownership before PCP push).
+            let f0 = pool
+                .try_alloc_order0_with(0, 1, |_| {}, false)
+                .expect("alloc order-0");
+            let p0 = f0.start_address().as_u64();
+            slot_for(p0).store(OVERFLOW_BITS | 5, Ordering::Release);
+            // Refcount != 0 rejection must leave metadata byte-for-byte intact.
+            assert_eq!(
+                pool.try_free_order0_with_phys(f0, 0, |_, _| 1, |_| {}),
+                Err(FreeError::PageStillReferenced)
+            );
+            assert_eq!(slot_for(p0).load(Ordering::Acquire), OVERFLOW_BITS | 5);
+            // Successful free clears ONLY overflow bits before scrub runs.
+            let cleared_before_scrub = AtomicBool::new(false);
+            pool.try_free_order0_with_phys(
+                f0,
+                0,
+                |_, _| 0,
+                |scrubbed| {
+                    assert_eq!(scrubbed, f0);
+                    let word = slot_for(p0).load(Ordering::Acquire);
+                    cleared_before_scrub.store(
+                        (word & OVERFLOW_BITS) == 0 && (word & 0x3FFF_FFFF) == 5,
+                        Ordering::Release,
+                    );
+                },
+            )
+            .expect("order-0 free");
+            assert!(
+                cleared_before_scrub.load(Ordering::Acquire),
+                "overflow bits must be cleared before scrub/PCP publication"
+            );
+            slot_for(p0).store(0, Ordering::Release);
+
+            // 2b. Batch order-0 free: clears every claimed frame before scrub, skips rejected.
+            let fb0 = pool
+                .try_alloc_order0_with(0, 1, |_| {}, false)
+                .expect("batch f0");
+            let fb1 = pool
+                .try_alloc_order0_with(0, 1, |_| {}, false)
+                .expect("batch f1");
+            let pb0 = fb0.start_address().as_u64();
+            let pb1 = fb1.start_address().as_u64();
+            slot_for(pb0).store(OVERFLOW_BITS, Ordering::Release);
+            slot_for(pb1).store(OVERFLOW_BITS, Ordering::Release);
+            let batch_scrub_clean = AtomicBool::new(false);
+            pool.free_order0_batch_with_phys(
+                &[fb0, fb1],
+                0,
+                |phys, _| if phys == pb1 { 1 } else { 0 },
+                |scrubbed| {
+                    assert_eq!(scrubbed, fb0);
+                    batch_scrub_clean.store(
+                        (slot_for(pb0).load(Ordering::Acquire) & OVERFLOW_BITS) == 0,
+                        Ordering::Release,
+                    );
+                },
+            );
+            assert!(batch_scrub_clean.load(Ordering::Acquire));
+            assert_eq!(
+                slot_for(pb1).load(Ordering::Acquire),
+                OVERFLOW_BITS,
+                "rejected batch frame must preserve overflow metadata"
+            );
+            pool.try_free_order0_with_phys(fb1, 0, |_, _| 0, |_| {})
+                .expect("free fb1");
+            assert_eq!(slot_for(pb1).load(Ordering::Acquire), 0);
+
+            // 2c. Multi-order (order-2 = 4 pages) and nonblocking Busy rejection.
+            let f_ord2 = pool
+                .try_alloc_multi_with(2, 4, 1, false)
+                .expect("alloc order-2");
+            let p_ord2 = f_ord2.start_address().as_u64();
+            for i in 0..4u64 {
+                slot_for(p_ord2 + i * 4096).store(OVERFLOW_BITS, Ordering::Release);
+            }
+            {
+                let _hold = pool.buddy.lock();
+                assert_eq!(
+                    pool.try_free_multi_nonblocking_with_phys(f_ord2, 2, |_, _| 0),
+                    Err(FreeError::Busy)
+                );
+            }
+            for i in 0..4u64 {
+                assert_eq!(
+                    slot_for(p_ord2 + i * 4096).load(Ordering::Acquire),
+                    OVERFLOW_BITS,
+                    "Busy nonblocking free must not touch metadata"
+                );
+            }
+            pool.try_free_multi_nonblocking_with_phys(f_ord2, 2, |_, _| 0)
+                .expect("nonblocking order-2 free");
+            for i in 0..4u64 {
+                assert_eq!(slot_for(p_ord2 + i * 4096).load(Ordering::Acquire), 0);
+            }
+
+            // 2d. Order-9 (512-page 2 MiB) free clears head and all 511 tails.
+            let f_ord9 = pool
+                .try_alloc_multi_with(9, 512, 1, false)
+                .expect("alloc order-9");
+            let p_ord9 = f_ord9.start_address().as_u64();
+            for i in 0..512u64 {
+                slot_for(p_ord9 + i * 4096).store(OVERFLOW_BITS, Ordering::Release);
+            }
+            pool.try_free_multi_with_phys(f_ord9, 9, |_, _| 0)
+                .expect("order-9 free");
+            for i in 0..512u64 {
+                assert_eq!(slot_for(p_ord9 + i * 4096).load(Ordering::Acquire), 0);
+            }
+        });
     }
 }

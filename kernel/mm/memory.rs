@@ -1708,6 +1708,15 @@ fn cow_refcount_table_bytes(managed_pages: usize) -> usize {
         .expect("COW refcount table byte count overflow")
 }
 
+/// Bytes required for an O(1) AtomicU64 per-frame anonymous mapcount + rmap
+/// overflow metadata table covering `managed_pages`.
+#[inline]
+fn anon_mapcount_table_bytes(managed_pages: usize) -> usize {
+    managed_pages
+        .checked_mul(core::mem::size_of::<core::sync::atomic::AtomicU64>())
+        .expect("anon mapcount table byte count overflow")
+}
+
 /// Return the page-rounded intersection of a reservation with the managed
 /// physical window. This mirrors the buddy allocator's outward rounding: even a
 /// one-byte overlap with a frame withholds the whole frame.
@@ -1768,7 +1777,7 @@ const ANON_MAPCOUNT_METADATA_LABEL: &str = "anonymous mapcount metadata";
 const BUDDY_METADATA_LABEL: &str = "buddy allocator metadata";
 
 /// Choose a page-aligned physical placement for the per-frame anonymous
-/// mapcount table (`AtomicU32` per managed page) disjoint from all prior
+/// mapcount table (`AtomicU64` per managed page) disjoint from all prior
 /// boot reservations.
 fn place_anon_mapcount_metadata(
     pmm_base: u64,
@@ -1780,7 +1789,7 @@ fn place_anon_mapcount_metadata(
     place_boot_metadata(
         pmm_base,
         pmm_size,
-        cow_refcount_table_bytes(managed_pages),
+        anon_mapcount_table_bytes(managed_pages),
         reservations,
         ANON_MAPCOUNT_METADATA_LABEL,
     )
@@ -2026,7 +2035,7 @@ fn stage_anon_mapcount_zone(zone_idx: usize, zone_base: u64, meta_phys: u64, man
     assert!(managed_pages > 0);
     assert_eq!(ANON_MAPCOUNT_ZONE_COUNT.load(Ordering::Acquire), 0);
 
-    let meta_bytes = cow_refcount_table_bytes(managed_pages);
+    let meta_bytes = anon_mapcount_table_bytes(managed_pages);
     assert!(meta_phys
         .checked_add(meta_bytes as u64)
         .is_some_and(|end| end <= direct_map_limit()));
@@ -2195,7 +2204,7 @@ std::thread_local! {
 /// bounded rmap-table saturation so `/proc/vmstat` anonymous residency stays
 /// exact across arbitrary physical RAM sizes.
 #[inline]
-pub fn anon_mapcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::atomic::AtomicU32> {
+pub fn anon_mapcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::atomic::AtomicU64> {
     if phys & (PAGE_SIZE - 1) != 0 {
         return None;
     }
@@ -2206,7 +2215,7 @@ pub fn anon_mapcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::ato
             if idx < len && virt != 0 {
                 // SAFETY: `with_test_anon_mapcount_zone` clears this thread-local
                 // fixture via `Drop` before `backing` leaves scope on this thread.
-                return Some(unsafe { &*(virt as *const core::sync::atomic::AtomicU32).add(idx) });
+                return Some(unsafe { &*(virt as *const core::sync::atomic::AtomicU64).add(idx) });
             }
         }
         return None;
@@ -2223,7 +2232,7 @@ pub fn anon_mapcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::ato
                     return None;
                 }
                 // SAFETY: staged and zeroed before `ANON_MAPCOUNT_ZONE_COUNT` Release; idx < len.
-                return Some(unsafe { &*(virt as *const core::sync::atomic::AtomicU32).add(idx) });
+                return Some(unsafe { &*(virt as *const core::sync::atomic::AtomicU64).add(idx) });
             }
         }
     }
@@ -2239,7 +2248,7 @@ pub fn anon_mapcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::ato
 #[cfg(all(test, feature = "host_harness"))]
 pub(crate) fn with_test_anon_mapcount_zone<R>(
     zone_base: u64,
-    backing: &[core::sync::atomic::AtomicU32],
+    backing: &[core::sync::atomic::AtomicU64],
     f: impl FnOnce() -> R,
 ) -> R {
     struct LocalZoneResetGuard;
@@ -2268,7 +2277,7 @@ pub(crate) fn with_test_anon_mapcount_zone<R>(
 #[cfg(all(test, not(feature = "host_harness")))]
 pub(crate) fn with_test_anon_mapcount_zone<R>(
     zone_base: u64,
-    backing: &[core::sync::atomic::AtomicU32],
+    backing: &[core::sync::atomic::AtomicU64],
     f: impl FnOnce() -> R,
 ) -> R {
     static TEST_ANON_MAPCOUNT_LOCK: spin::Mutex<()> = spin::Mutex::new(());

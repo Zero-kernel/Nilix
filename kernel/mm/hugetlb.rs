@@ -173,6 +173,10 @@ impl HugePage2MBackend for BuddyHuge2MBackend {
     }
 
     unsafe fn zero_2m(&self, phys_base: u64) {
+        // Clear any sticky per-frame rmap overflow bits across all 512 subpages
+        // while this 2 MiB span is exclusively owned and before it is re-exposed
+        // to the HugeTLB free pool.
+        crate::rmap::rmap_clear_frame_overflow_on_free(phys_base, 512);
         zero_2m_phys_span(phys_base);
     }
 }
