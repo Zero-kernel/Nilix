@@ -745,8 +745,8 @@ pub(super) fn sys_memfd_create(name: *const u8, flags: u32) -> SyscallResult {
 ///
 /// Number of bytes read or errno
 /// Single-lock FD classifier for `pread64`/`pwrite64`: rejects `ConsoleFile`
-/// with `ESPIPE`, returns an inline `OwnedDirectRw` when supported, or falls
-/// back to the registered VFS callback.
+/// with `ESPIPE`, returns an inline `OwnedDirectRw` when supported, or pins the
+/// `FileDescriptor` for direct `pwrite_file` dispatch (never re-resolving `fd`).
 enum PositionedFd {
     Direct(crate::poll::OwnedDirectRw),
     Fallback(crate::process::FileDescriptor),
@@ -913,8 +913,7 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
 
 /// sys_pwrite64 - 向文件描述符在指定偏移量写入数据
 ///
-/// Positioned write (does not change fd offset).
-/// proper fix (supersedes the ENOSYS stopgap): wire to VFS_PWRITE_CALLBACK.
+/// Positioned write (does not change fd offset) via the pinned file description.
 ///
 /// # Arguments
 ///
@@ -1685,7 +1684,7 @@ fn pin_write_fd(fd: i32, entry_proc: Option<&ProcessArc>) -> Result<WriteFd, Sys
             &current
         }
     };
-    let owner = {
+    let (raw_socket, owner) = {
         let proc = process.lock();
         let file = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
         if let Some(target) = pin_buffered_write(&file)? {
@@ -1702,38 +1701,13 @@ fn pin_write_fd(fd: i32, entry_proc: Option<&ProcessArc>) -> Result<WriteFd, Sys
                 file.try_clone().map_err(|_| SyscallError::ENOMEM)?,
             ));
         }
-        if let Some(sf) = any.downcast_ref::<SocketFile>() {
-            // Capture the capability before a final close can revoke its slot.
-            let cap_id = sf.cap_id_val();
-            let entry = proc
-                .capability_lookup(cap_id)
-                .map_err(cap_error_to_syscall)?;
-            if !matches!(&entry.object, cap::CapObject::Socket(h) if h.socket_id == sf.socket_id) {
-                return Err(SyscallError::ENOTSOCK);
-            }
-            let socket = net::socket_table()
-                .get(sf.socket_id)
-                .ok_or(SyscallError::EBADF)?;
-            if socket.net_ns_id != proc.net_ns.id() {
-                return Err(SyscallError::EACCES);
-            }
-            let resolved = ResolvedSocketFd::Inet {
-                cap_id,
-                entry,
-                nonblock: socket.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK != 0,
-                socket,
-                ctx: lsm_process_ctx_from(&proc)?,
-            };
-            return Ok(WriteFd::Socket(
-                resolved,
-                file.try_clone().map_err(|_| SyscallError::ENOMEM)?,
-            ));
-        }
-        if any.is::<UnixSocketFile>()
-            || any.is::<NetlinkSocketFile>()
-            || any.is::<PacketSocketFile>()
-        {
-            file.try_clone().map_err(|_| SyscallError::ENOMEM)?
+        // Capture capability, credentials, and counted endpoint ownership under
+        // the SAME process/FD-table lock for ALL socket families (INET, AF_UNIX,
+        // Netlink, Packet) so a concurrent final close cannot revoke the
+        // capability between descriptor pinning and socket resolution.
+        if let Some(raw) = capture_pinned_socket_from_locked_proc(&proc, &file, true)? {
+            let owner = file.try_clone().map_err(|_| SyscallError::ENOMEM)?;
+            (raw, owner)
         } else {
             let valid = if let Some(t) = any.downcast_ref::<TimerFdFile>() {
                 proc.capability_with_entry(
@@ -1760,9 +1734,9 @@ fn pin_write_fd(fd: i32, entry_proc: Option<&ProcessArc>) -> Result<WriteFd, Sys
             };
         }
     };
-    // Single-message sockets resolve from the cloned description outside the
-    // process lock, including UNIX credential translation.
-    let resolved = resolve_pinned_socket_from_desc(&owner, true)?.ok_or(SyscallError::ENOTSOCK)?;
+    // Finalize socket table lookup and user-namespace credential translation
+    // strictly outside the process lock while `owner` keeps the endpoint live.
+    let resolved = finalize_pinned_socket(raw_socket)?;
     Ok(WriteFd::Socket(resolved, owner))
 }
 
@@ -1835,13 +1809,12 @@ fn write_segments(
             let chunk = (len - offset).min(limit);
             let n = match write(entry.iov_base.wrapping_add(offset), chunk) {
                 Ok(n) => n.min(chunk),
-                Err(e) if total == 0 => {
-                    // Only a failed syscall reports EPIPE and queues SIGPIPE.
-                    // Once a prefix succeeded, report that prefix instead.
+                Err(e) => {
+                    // Linux delivers SIGPIPE on EPIPE even after partial progress,
+                    // while returning the accepted prefix if `total > 0`.
                     deliver_sigpipe_if_epipe(e);
-                    return Err(e);
+                    return if total == 0 { Err(e) } else { Ok(total) };
                 }
-                Err(_) => return Ok(total),
             };
             total = total.checked_add(n).ok_or(SyscallError::EOVERFLOW)?;
             offset += n;
@@ -2333,12 +2306,36 @@ fn sys_write_inner(
             return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
         }
         WriteFd::Vsock(resolved, _owner) => {
-            return super::vsock_sock::sys_vsock_sendto(&resolved, buf, count, 0);
+            let res = super::vsock_sock::sys_vsock_sendto(&resolved, buf, count, 0);
+            if let Err(e) = res {
+                deliver_sigpipe_if_epipe(e);
+            }
+            return res;
         }
         WriteFd::EventFd(event) => return write_eventfd_segments(&event, &[entry], copy_from_user),
         WriteFd::Invalid => return Err(SyscallError::EINVAL),
     };
 
+    if let PinnedWrite::File(ref file) = target {
+        // Preserve single-frame FUSE replies (up to 256 KiB, e.g. 64 KiB + 16 B
+        // header) instead of splitting across 32 KiB chunks.
+        if let Some(fuse_ep) = file.fuse_dev_endpoint() {
+            let accmode = file.status_flags()? & 0x3;
+            let writable = accmode == 1 || accmode == 2;
+            if !writable {
+                return Err(SyscallError::EBADF);
+            }
+            if count < crate::fuse_channel::FUSE_OUT_HEADER_LEN
+                || count > crate::fuse_channel::FUSE_MAX_PACKET_SIZE
+            {
+                return Err(SyscallError::EINVAL);
+            }
+            let mut kbuf = mm::AdmittedVec::<u8>::try_zeroed(mm::HeapClass::Device, count)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            copy_from_user(kbuf.as_mut_slice(), buf)?;
+            return fuse_ep.write(kbuf.as_slice());
+        }
+    }
     if let PinnedWrite::Direct { rw: direct, .. } = &target {
         if let Some(align) = direct.direct_io_align() {
             if !(buf as usize).is_multiple_of(align) || !orig_count.is_multiple_of(align) {
@@ -2526,36 +2523,44 @@ fn sys_writev_with_flags(
     }
 
     match pin_write_fd(fd, None)? {
-        WriteFd::Buffered(PinnedWrite::Console(console)) => {
-            return sys_writev_console(console, &iov_array)
-        }
+        WriteFd::Buffered(PinnedWrite::Console(console)) => sys_writev_console(console, &iov_array),
         WriteFd::Buffered(PinnedWrite::Direct { rw: direct, _pipe }) => {
             if let Some(align) = direct.direct_io_align() {
                 validate_direct_io_iovecs(align, &iov_array, None)?;
             }
             let res = if total_req <= SMALL_IO_STACK_BUF {
                 writev_direct_small(&direct, &iov_array, total_req, rwf_flags)
+            } else if _pipe.is_some() && total_req <= 4096 {
+                // Preserve POSIX PIPE_BUF (4096 B) atomicity for anonymous-pipe
+                // `writev` by gathering all non-empty iovecs into one record.
+                for entry in iov_array.iter().filter(|v| v.iov_len != 0) {
+                    validate_user_ptr(entry.iov_base, entry.iov_len)?;
+                }
+                let record = IoScratchBuffer::try_from_user_iovecs(&iov_array, total_req)?;
+                write_direct_flags_checked(&direct, record.as_slice(), rwf_flags)
             } else {
                 writev_direct_stream(&direct, &iov_array, total_req, rwf_flags)
             };
             if direct.is_buffered_file() && matches!(res, Ok(n) if n > 0) {
                 crate::bdi_flush::balance_dirty_pages();
             }
-            return res;
+            res
         }
         WriteFd::Socket(
             ResolvedSocketFd::Unix {
                 cap_id,
+                entry,
                 sock,
                 nonblock,
-                ..
+                ctx,
+                cred,
             },
             _owner,
         ) => {
             // Preserve packet boundaries on AF_UNIX SOCK_DGRAM / SOCK_SEQPACKET
-            // (and coalesce cleanly on SOCK_STREAM) by gathering all iovecs into one
-            // AF_UNIX send instead of splitting per iovec segment.
-            return sys_unix_writev(cap_id, sock.id, nonblock, &iov_array);
+            // (and coalesce cleanly on SOCK_STREAM) using the already-pinned
+            // capability/credential snapshot without re-resolving the cap table.
+            sys_unix_writev_resolved(cap_id, &entry, &sock, nonblock, cred, &ctx, &iov_array)
         }
         WriteFd::Socket(
             ResolvedSocketFd::Netlink {
@@ -2597,12 +2602,7 @@ fn sys_writev_with_flags(
             }
             let caller_pid = netlink_sock::caller_ns_tgid();
             let caps = crate::netlink::NetlinkCallerCaps::from_current_process_for_socket(&sock);
-            return crate::netlink::handle_netlink_send_with_caps(
-                &sock,
-                kbuf.as_slice(),
-                caller_pid,
-                caps,
-            );
+            crate::netlink::handle_netlink_send_with_caps(&sock, kbuf.as_slice(), caller_pid, caps)
         }
         WriteFd::Socket(
             ResolvedSocketFd::Packet {
@@ -2638,7 +2638,7 @@ fn sys_writev_with_flags(
                 )?;
                 off += iov.iov_len;
             }
-            return packet_sock::send_packet_buffer(&sock, kbuf.as_slice(), core::ptr::null(), 0);
+            packet_sock::send_packet_buffer(&sock, kbuf.as_slice(), core::ptr::null(), 0)
         }
         WriteFd::Buffered(PinnedWrite::File(file)) => {
             // Standard libfuse daemons submit replies via `writev(fuse_fd, [hdr, payload])`.
@@ -2711,8 +2711,13 @@ fn sys_writev_with_flags(
             },
             _owner,
         ) => {
+            // Preserve datagram boundaries for connected UDP `writev` by
+            // gathering all iovecs into a single packet.
+            if socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp {
+                return send_connected_udp_writev(cap_id, &entry, &socket, &ctx, &iov_array);
+            }
             // sendto consumes its argument. Copy the checked capability snapshot
-            // and retain the same socket for every send, including UDP.
+            // and retain the same socket for every stream segment.
             write_segments(&iov_array, MAX_RW_SIZE, |ptr, len| {
                 let resolved = ResolvedSocketFd::Inet {
                     cap_id,
@@ -2725,8 +2730,8 @@ fn sys_writev_with_flags(
                     nonblock,
                     ctx,
                 };
-                // Defer SIGPIPE to write_segments so a later EPIPE only
-                // terminates the already successful prefix.
+                // Pass MSG_NOSIGNAL to inner sendto so write_segments owns
+                // centralized SIGPIPE delivery on EPIPE (both total==0 and total>0).
                 sys_sendto_resolved(
                     resolved,
                     ptr,
@@ -2894,10 +2899,10 @@ fn writev_direct_stream(
                     }
                     Err(e) => {
                         carry_len = 0;
+                        deliver_sigpipe_if_epipe(e);
                         if total_written > 0 {
                             break 'iovs;
                         }
-                        deliver_sigpipe_if_epipe(e);
                         return Err(e);
                     }
                 }
@@ -2912,8 +2917,8 @@ fn writev_direct_stream(
                     .ok_or(SyscallError::EOVERFLOW)?;
             }
             Err(e) => {
+                deliver_sigpipe_if_epipe(e);
                 if total_written == 0 {
-                    deliver_sigpipe_if_epipe(e);
                     return Err(e);
                 }
             }
@@ -11734,10 +11739,20 @@ mod vfs_abi_tests {
 
     #[test]
     fn writev_eventfd_final_close_waits_for_last_iovec() {
+        struct EventFdCleanupGuard(Option<u64>);
+        impl Drop for EventFdCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(id) = self.0.take() {
+                    crate::event_fd::close_eventfd(id);
+                }
+            }
+        }
+
         let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let process = write_test_process();
         let event = crate::event_fd::create_eventfd(0, false, true).unwrap();
+        let mut setup_cleanup = EventFdCleanupGuard(Some(event.id));
         let credentials = process.lock().shared_credentials();
         let auth = credentials.begin_authorization();
         let (cap_id, grant) = process
@@ -11753,6 +11768,8 @@ mod vfs_abi_tests {
             mm::HeapClass::SocketObject,
         )
         .unwrap();
+        // Ownership transferred to `EventFdFile`; disarm setup guard.
+        setup_cleanup.0 = None;
         let fd = process.lock().allocate_fd(file).unwrap();
         let WriteFd::EventFd(pinned) = pin_write_fd(fd, Some(&process)).unwrap() else {
             panic!("expected eventfd");
@@ -11819,6 +11836,230 @@ mod vfs_abi_tests {
         assert_eq!(
             write_segments(&iovs, WRITE_CHUNK_TRIGGER, |_, _| Err(SyscallError::EINTR)),
             Err(SyscallError::EINTR)
+        );
+    }
+
+    #[test]
+    fn write_segments_delivers_sigpipe_both_before_and_after_partial_progress() {
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let (pid, process) = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let slot_pid = table.len().max(64);
+            let proc_arc = crate::process::Process::try_new_pcb(
+                slot_pid,
+                1,
+                crate::process::ProcessNameSnapshot::from_parts("write-sigpipe", ""),
+                120,
+            )
+            .expect("fixture pcb");
+            if table.len() <= slot_pid {
+                let missing = slot_pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= slot_pid {
+                    table.push_reserved(None).expect("push slot");
+                }
+            }
+            table[slot_pid] = Some(proc_arc.clone());
+            (slot_pid, proc_arc)
+        };
+        let prev_pid = current_pid();
+        crate::process::set_current_pid(Some(pid));
+
+        struct ResetPid {
+            pid: crate::process::ProcessId,
+            prev: Option<crate::process::ProcessId>,
+        }
+        impl Drop for ResetPid {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                if let Some(slot) = table.get_mut(self.pid) {
+                    *slot = None;
+                }
+            }
+        }
+        let _reset = ResetPid {
+            pid,
+            prev: prev_pid,
+        };
+
+        let iovs = [Iovec {
+            iov_base: crate::usercopy::MMAP_MIN_ADDR as *const u8,
+            iov_len: 64 * 1024 + 1,
+        }];
+
+        // 1. Initial EPIPE (`total == 0`) returns Err(EPIPE) AND queues SIGPIPE.
+        assert_eq!(
+            write_segments(&iovs, WRITE_CHUNK_TRIGGER, |_, _| Err(SyscallError::EPIPE)),
+            Err(SyscallError::EPIPE)
+        );
+        assert!(
+            process
+                .lock()
+                .pending_signals
+                .is_pending(crate::signal::Signal::SIGPIPE),
+            "initial EPIPE must deliver SIGPIPE"
+        );
+
+        // 2. Subsequent EPIPE after partial progress (`total > 0`) preserves
+        //    the accepted prefix AND still delivers SIGPIPE (Linux fs/pipe.c).
+        //    Install a pristine PCB at `pid` so Part 1's queued SIGPIPE does
+        //    not trigger fatal-signal early exit between chunk 1 and chunk 2.
+        let process2 = crate::process::Process::try_new_pcb(
+            pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("write-sigpipe2", ""),
+            120,
+        )
+        .expect("fixture pcb 2");
+        crate::process::PROCESS_TABLE.lock()[pid] = Some(process2.clone());
+        let mut calls = 0usize;
+        assert_eq!(
+            write_segments(&iovs, WRITE_CHUNK_TRIGGER, |_, len| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(len)
+                } else {
+                    Err(SyscallError::EPIPE)
+                }
+            }),
+            Ok(32 * 1024)
+        );
+        assert_eq!(calls, 2);
+        assert!(
+            process2
+                .lock()
+                .pending_signals
+                .is_pending(crate::signal::Signal::SIGPIPE),
+            "EPIPE after partial progress must still deliver SIGPIPE"
+        );
+    }
+
+    #[test]
+    fn unix_socket_pin_preserves_capability_and_endpoint_across_final_close() {
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let process = write_test_process();
+        let (net_ns_id, creator_ctx) = {
+            let p = process.lock();
+            (p.net_ns.id(), lsm_process_ctx_from(&p).expect("lsm ctx"))
+        };
+        let (sock_a, sock_b) = crate::unix_socket::create_unix_socketpair(
+            crate::unix_socket::UnixSockType::Stream,
+            net_ns_id,
+            creator_ctx,
+            crate::unix_socket::UnixPeerCred::default(),
+        )
+        .expect("create unix socketpair");
+        let id_a = sock_a.id;
+        let id_b = sock_b.id;
+
+        struct UnixCleanup(Option<u64>, Option<u64>);
+        impl Drop for UnixCleanup {
+            fn drop(&mut self) {
+                if let Some(id) = self.0.take() {
+                    crate::unix_socket::close_unix_socket(id);
+                }
+                if let Some(id) = self.1.take() {
+                    crate::unix_socket::close_unix_socket(id);
+                }
+            }
+        }
+        let mut cleanup = UnixCleanup(Some(id_a), Some(id_b));
+
+        let credentials = process.lock().shared_credentials();
+        let auth = credentials.begin_authorization();
+        let (cap_id, grant) = process
+            .lock()
+            .allocate_capability_authorized_in_place(
+                auth,
+                cap::CapEntry::new(
+                    cap::CapObject::UnixSocket(cap::Socket::new(id_a, net_ns_id.raw())),
+                    cap::CapRights::READ | cap::CapRights::WRITE,
+                ),
+            )
+            .expect("alloc unix cap");
+        grant.audit();
+
+        let file = FileDescriptor::try_new(
+            UnixSocketFile::new_with_sock(cap_id, &sock_a),
+            mm::HeapClass::SocketObject,
+        )
+        .expect("unix fd");
+        cleanup.0 = None;
+        let fd = process.lock().allocate_fd(file).expect("alloc fd");
+
+        // Pin socket + capability + counted owner under the single FD-table lock.
+        let WriteFd::Socket(
+            ResolvedSocketFd::Unix {
+                cap_id: pinned_cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+                cred,
+            },
+            owner,
+        ) = pin_write_fd(fd, Some(&process)).expect("pin unix write fd")
+        else {
+            panic!("expected pinned AF_UNIX socket");
+        };
+
+        // Immediately perform final close on `fd` (which revokes `cap_id` at refcount 0)!
+        let removed = process.lock().remove_fd(fd).expect("remove fd");
+        drop(removed);
+        assert!(process.lock().get_fd(fd).is_none());
+        assert!(
+            process.lock().capability_lookup(cap_id).is_err(),
+            "capability must be revoked after final close"
+        );
+        // Logical endpoint must STILL be live because `owner` is held!
+        assert!(crate::unix_socket::get_unix_socket(id_a).is_some());
+
+        // Sending via the captured snapshot succeeds with zero second cap lookup!
+        let payload = b"pinned-unix-after-final-close";
+        let data = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::SocketPayload, payload)
+            .expect("payload");
+        let lsm_ctx = sock.lsm_ctx(Some(pinned_cap_id));
+        assert!(entry.rights.allows(cap::CapRights::WRITE));
+        lsm::hook_net_send(&ctx, &lsm_ctx, data.len()).expect("lsm send");
+        assert_eq!(
+            crate::unix_socket::send_unix_message(
+                &sock,
+                None,
+                data,
+                mm::AdmittedVec::new(mm::HeapClass::SocketPayload),
+                cred,
+                super::unix_sock::resolve_unix_timeout(&sock, nonblock, 0, true),
+            ),
+            Ok(payload.len())
+        );
+
+        // Peer receives the full message cleanly.
+        let staged =
+            crate::unix_socket::begin_unix_recv(&sock_b, 64, false, None).expect("peer recv");
+        assert_eq!(staged.chunk.data.as_slice(), payload);
+        crate::unix_socket::commit_unix_recv(&sock_b, staged);
+
+        // Dropping `owner` now performs the final logical close.
+        drop(owner);
+        drop(sock);
+        assert!(crate::unix_socket::get_unix_socket(id_a).is_none());
+    }
+
+    #[test]
+    fn fallback_pwrite_pinned_rejects_non_seekable_with_espipe() {
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let console = FileDescriptor::try_new(
+            crate::process::ConsoleFile { readable: false },
+            mm::HeapClass::Vfs,
+        )
+        .expect("console fd");
+        assert_eq!(
+            fallback_pwrite_pinned(&console, b"abc", 0),
+            Err(SyscallError::ESPIPE)
         );
     }
 
