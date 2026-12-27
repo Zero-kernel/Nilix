@@ -2981,7 +2981,7 @@ mod invariant_tests {
     }
 
     #[test]
-    fn kill_process_outranks_kill_thread() {
+    fn kill_process_outranks_kill_thread_and_large_cbpf_skips_fast_allow() {
         let kill_thread = [LinuxSockFilter {
             code: CBPF_RET_K,
             jt: 0,
@@ -3010,6 +3010,14 @@ mod invariant_tests {
             state.evaluate(39, &[0; 6]).action,
             SeccompAction::KillProcess
         );
+
+        // At full length, the first 32 paths consume the budget before getpid.
+        let mut prog = vec![cbpf(CBPF_LD_IMM, 0); LINUX_BPF_MAXINSNS - 1];
+        prog.push(cbpf(CBPF_RET_K, SECCOMP_RET_ALLOW));
+        let filter = SeccompFilter::new_linux_cbpf(&prog, SeccompFlags::empty()).unwrap();
+        assert!(filter.fast_allows(0));
+        assert!(!filter.fast_allows(39));
+        assert_eq!(filter.evaluate(39, &[0; 6]), SeccompAction::Allow);
     }
 
     #[test]
