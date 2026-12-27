@@ -429,6 +429,13 @@ pub unsafe fn execute_machine_kexec(
         //    (e.g. e1000, virtio, NVMe) cannot corrupt RAM during relocation.
         quiesce_pci_bus_masters();
 
+        // The kernel links iommu::shutdown under this C symbol. Keep DMA
+        // translation active until all bus masters and peer CPUs are stopped.
+        extern "C" {
+            fn nilix_iommu_shutdown();
+        }
+        nilix_iommu_shutdown();
+
         // 6. Disarm local LAPIC timer and mask legacy 8259 PIC IMRs.
         if crate::apic::lapic_initialized() {
             crate::apic::stop_lapic_timer();

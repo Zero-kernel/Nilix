@@ -361,8 +361,7 @@ impl FaultRegisterBackend for MmioFaultBackend {
 
 /// Capture bounded FRCD state without allocation or locks. Every accepted
 /// source/detail publication happens before the corresponding FRCD F-bit W1C,
-/// and FSTS is acknowledged only after all records selected by this pass have
-/// either been durably published or the unit has been interrupt-masked.
+/// and only PFO is acknowledged in FSTS (PPF and FRI are read-only).
 pub(crate) fn capture_fault_records_with_backend<B, P, O>(
     backend: &mut B,
     num_fault_regs: usize,
@@ -371,81 +370,52 @@ pub(crate) fn capture_fault_records_with_backend<B, P, O>(
 ) -> FaultCaptureSummary
 where
     B: FaultRegisterBackend,
-    P: FnMut(FaultRecord, u64, u64) -> bool,
+    P: FnMut(FaultRecord, u64, u64),
     O: FnMut(),
 {
-    let status = backend.read_status();
-    let status_overflow = status & FSTS_PFO != 0;
-    let pending = status & FSTS_PPF != 0;
-    if !status_overflow && !pending {
-        return FaultCaptureSummary::default();
+    // Hardware may have dropped records while PFO was set. Drain every
+    // identifiable SID, acknowledge PFO, then scan again even if PPF cleared.
+    // Only repeated overflow after the last acknowledgement warrants revoking
+    // unrelated contexts. Bound the total work even under continuous faults.
+    const PFO_RESCANS: usize = 2;
+    let mut summary = FaultCaptureSummary::default();
+    let mut status = backend.read_status();
+    if status & (FSTS_PFO | FSTS_PPF) == 0 {
+        return summary;
     }
-    if num_fault_regs == 0 {
-        publish_overflow();
-        backend.mask_interrupts();
-        return FaultCaptureSummary {
-            captured: 0,
-            overflow: true,
-            incomplete: true,
-        };
+    if !(1..=MAX_FAULT_RECORDS).contains(&num_fault_regs) {
+        summary.incomplete = true;
+        return summary;
     }
-
-    let mut summary = FaultCaptureSummary {
-        captured: 0,
-        overflow: status_overflow || num_fault_regs > MAX_FAULT_RECORDS,
-        incomplete: num_fault_regs > MAX_FAULT_RECORDS,
-    };
-    let mut interrupts_masked = false;
-    // Publish the sticky software quarantine before any record/status W1C.
-    // A PFO means source identities have already been lost in hardware.
-    if summary.overflow {
-        publish_overflow();
-        // Make the software quarantine globally visible before suppressing the
-        // hardware interrupt/status evidence.
-        fence(Ordering::SeqCst);
-        backend.mask_interrupts();
-        interrupts_masked = true;
-    }
-    let mut index = ((status & FSTS_FRI_MASK) >> FSTS_FRI_SHIFT) as usize % num_fault_regs;
-    let scan_count = num_fault_regs.min(MAX_FAULT_RECORDS);
-    for _ in 0..scan_count {
-        let Some((lo, hi)) = backend.read_record(index) else {
-            summary.overflow = true;
-            summary.incomplete = true;
-            publish_overflow();
-            break;
-        };
-        if let Some(record) = FaultRecord::from_raw(lo, hi) {
-            if !publish(record, lo, hi) {
-                summary.overflow = true;
+    for pass in 0..=PFO_RESCANS {
+        let mut index = ((status & FSTS_FRI_MASK) >> FSTS_FRI_SHIFT) as usize % num_fault_regs;
+        for _ in 0..num_fault_regs {
+            let Some((lo, hi)) = backend.read_record(index) else {
+                // Leave unstable evidence intact for the next capture.
                 summary.incomplete = true;
-                publish_overflow();
-                break;
+                index = (index + 1) % num_fault_regs;
+                continue;
+            };
+            if let Some(record) = FaultRecord::from_raw(lo, hi) {
+                publish(record, lo, hi);
+                fence(Ordering::SeqCst);
+                backend.clear_record(index);
+                summary.captured += 1;
             }
-            // Publication is Release-ordered by the pending queue. Only now is
-            // it safe to destroy the sole hardware copy of SID/details.
-            fence(Ordering::SeqCst);
-            backend.clear_record(index);
-            summary.captured += 1;
+            index = (index + 1) % num_fault_regs;
         }
-        index = (index + 1) % num_fault_regs;
-    }
-
-    if (summary.overflow || summary.incomplete) && !interrupts_masked {
-        publish_overflow();
+        if status & FSTS_PFO == 0 {
+            break;
+        }
         fence(Ordering::SeqCst);
-        backend.mask_interrupts();
-    }
-
-    // PPF and FRI are read-only, derived from the FRCD array; clearing each F
-    // bit above retires them. PFO is the only writable primary-fault status bit
-    // and may be acknowledged only after sticky software overflow publication.
-    let clear_mask = status & FSTS_PFO;
-    if clear_mask != 0 {
-        // Pair the queue's Release publications with a full store/MMIO barrier
-        // before any FSTS W1C can erase the hardware-side evidence.
-        fence(Ordering::SeqCst);
-        backend.clear_status(clear_mask);
+        backend.clear_status(FSTS_PFO);
+        status = backend.read_status();
+        if pass == PFO_RESCANS && status & FSTS_PFO != 0 {
+            summary.overflow = true;
+            publish_overflow();
+            fence(Ordering::SeqCst);
+            backend.mask_interrupts();
+        }
     }
     summary
 }
@@ -463,7 +433,7 @@ pub(crate) unsafe fn capture_fault_records_mmio<P, O>(
     publish_overflow: O,
 ) -> FaultCaptureSummary
 where
-    P: FnMut(FaultRecord, u64, u64) -> bool,
+    P: FnMut(FaultRecord, u64, u64),
     O: FnMut(),
 {
     let mut backend = MmioFaultBackend {
@@ -846,6 +816,7 @@ mod tests {
         }
 
         fn clear_record(&mut self, index: usize) {
+            self.records[index] = (0, 0);
             self.events.borrow_mut().push(Event::RecordCleared(index));
         }
 
@@ -965,7 +936,6 @@ mod tests {
                 publish_events
                     .borrow_mut()
                     .push(Event::Published(record.source_id));
-                true
             },
             move || {
                 overflow_events.borrow_mut().push(Event::OverflowPublished);
@@ -985,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn overflow_is_published_and_masked_before_status_w1c() {
+    fn persistent_overflow_is_bounded_and_masked_after_rescans() {
         let events = Rc::new(RefCell::new(alloc::vec::Vec::new()));
         let mut backend = FakeBackend {
             status: FSTS_PFO | FSTS_PPF,
@@ -996,7 +966,7 @@ mod tests {
         let summary = capture_fault_records_with_backend(
             &mut backend,
             1,
-            |_, _, _| true,
+            |_, _, _| {},
             move || {
                 overflow_events.borrow_mut().push(Event::OverflowPublished);
             },
@@ -1011,50 +981,30 @@ mod tests {
             .iter()
             .position(|event| *event == Event::InterruptMasked)
             .expect("interrupt mask");
-        let status_cleared = events
-            .iter()
-            .position(|event| matches!(event, Event::StatusCleared(_)))
-            .expect("status W1C");
         assert!(published < masked);
-        assert!(masked < status_cleared);
+        assert_eq!(summary.captured, 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == Event::StatusCleared(FSTS_PFO))
+                .count(),
+            3
+        );
     }
 
     #[test]
-    fn rejected_publication_retains_frcd_and_masks_capture() {
+    fn unstable_record_is_retried_without_unit_quarantine() {
         let events = Rc::new(RefCell::new(alloc::vec::Vec::new()));
         let mut backend = FakeBackend {
             status: FSTS_PPF,
-            records: vec![raw_fault(0x55aa)],
+            records: vec![],
             events: Rc::clone(&events),
         };
-        let overflow_events = Rc::clone(&events);
-        let summary = capture_fault_records_with_backend(
-            &mut backend,
-            1,
-            |_, _, _| false,
-            move || {
-                overflow_events.borrow_mut().push(Event::OverflowPublished);
-            },
-        );
-        assert!(summary.overflow);
+        let summary =
+            capture_fault_records_with_backend(&mut backend, 1, |_, _, _| panic!(), || panic!());
+        assert!(!summary.overflow);
         assert!(summary.incomplete);
-        assert_eq!(summary.captured, 0);
-
-        let events = events.borrow();
-        assert!(events.contains(&Event::OverflowPublished));
-        assert!(events.contains(&Event::InterruptMasked));
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, Event::RecordCleared(_))),
-            "failed publication must retain the sole hardware record"
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, Event::StatusCleared(_))),
-            "PPF/FRI evidence must survive an incomplete scan"
-        );
+        assert!(events.borrow().is_empty());
     }
 
     #[test]

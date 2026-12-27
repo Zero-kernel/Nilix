@@ -236,9 +236,9 @@ static IOMMU_UNIT_COUNT: AtomicU32 = AtomicU32::new(0);
 static IOMMU_UNITS: Lazy<RwLock<AdmittedVec<Arc<VtdUnit>>>> =
     Lazy::new(|| RwLock::new(AdmittedVec::new(HeapClass::Device)));
 
-/// IRQ readers cannot acquire the unit registry's blocking RwLock. Unit Arcs
-/// are retained for the kernel lifetime, so publish their stable pointee
-/// addresses once initialization is complete and never mutate this snapshot.
+/// IRQ and crash readers cannot acquire the registry's blocking RwLock.
+/// Publish stable addresses once permanently retained for shutdown, then
+/// release the count to IRQ readers only after translation succeeds.
 static FAULT_UNIT_PTRS: [AtomicPtr<VtdUnit>; MAX_IOMMU_UNITS] =
     [const { AtomicPtr::new(ptr::null_mut()) }; MAX_IOMMU_UNITS];
 static FAULT_UNIT_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -749,22 +749,32 @@ fn publish_fault_unit_snapshot(units: &[Arc<VtdUnit>]) -> IommuResult<usize> {
     if units.len() > MAX_IOMMU_UNITS || FAULT_UNIT_COUNT.load(Ordering::Acquire) != 0 {
         return Err(IommuError::HardwareInitFailed);
     }
-    let mut published = 0usize;
-    for unit in units.iter().filter(|unit| unit.translation_enabled()) {
-        let ptr = Arc::as_ptr(unit).cast_mut();
-        if ptr.is_null() {
-            return Err(IommuError::HardwareInitFailed);
-        }
-        FAULT_UNIT_PTRS[published].store(ptr, Ordering::Relaxed);
-        published += 1;
-    }
-    if published == 0 {
+    let published = units.len();
+    if published == 0 || units.iter().any(|unit| !unit.translation_enabled()) {
         return Err(IommuError::HardwareInitFailed);
     }
     // Release publishes every preceding pointer store. Readers acquire the
     // count before dereferencing any slot.
     FAULT_UNIT_COUNT.store(published, Ordering::Release);
     Ok(published)
+}
+
+/// Best-effort terminal shutdown for kexec, including partial initialization.
+/// The C symbol lets the architecture trampoline call this kernel-linked crate
+/// without introducing a dependency from arch.
+///
+/// # Safety
+/// Other CPUs must be halted, interrupts disabled and PCI DMA quiesced.
+/// The caller must not resume kernel execution or release the retained tables.
+#[export_name = "nilix_iommu_shutdown"]
+pub unsafe extern "C" fn shutdown() {
+    for slot in &FAULT_UNIT_PTRS {
+        // SAFETY: these pointers are published only once the units are pinned
+        // for the remainder of this boot. Avoid even lazy registry locks here.
+        if let Some(unit) = unsafe { slot.load(Ordering::Acquire).as_ref() } {
+            unit.shutdown();
+        }
+    }
 }
 
 #[inline]
@@ -1006,9 +1016,7 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
     };
     COMMON_DOMAIN_AGAW.store(kernel_domain_agaw, Ordering::Release);
 
-    // Preflight IR/QI/TES state across EVERY unit before enabling IR on ANY
-    // unit so a later unit with firmware-owned QI/IR or missing IR capability
-    // cannot leave earlier units blocking compatibility-format interrupts.
+    // Validate every unit before taking ownership of any inherited hardware.
     for (idx, unit) in units.iter().enumerate() {
         if let Err(e) = unit.preflight_interrupt_remapping(ir_required) {
             klog!(
@@ -1018,6 +1026,20 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
                 e
             );
             units.clear();
+            IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
+            return Err(IommuError::HardwareInitFailed);
+        }
+    }
+
+    // From here even failed init retains all units. Publish their addresses
+    // for crash shutdown before the first hardware mutation. IRQ readers
+    // still require FAULT_UNIT_COUNT and successful translation setup.
+    for (slot, unit) in FAULT_UNIT_PTRS.iter().zip(units.iter()) {
+        slot.store(Arc::as_ptr(unit).cast_mut(), Ordering::Release);
+    }
+    for (idx, unit) in units.iter().enumerate() {
+        if let Err(error) = unit.take_over() {
+            klog!(Error, "[IOMMU] Unit {} takeover failed: {:?}", idx, error);
             IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
             return Err(IommuError::HardwareInitFailed);
         }
@@ -1393,6 +1415,28 @@ pub fn is_device_isolated_unattached(device: PciDeviceId) -> bool {
 /// - Context cache and IOTLB are invalidated after detachment
 /// - Validates device is actually attached to the specified domain
 pub fn detach_device_from_domain(device: PciDeviceId, domain_id: DomainId) -> IommuResult<()> {
+    detach_from_domain(device, domain_id, false)
+}
+
+/// Retire a fault quarantine after the driver explicitly reset the device.
+/// On success the driver can use `attach_device_to_domain` again. This never
+/// grants DMA access or enables bus mastering.
+///
+/// # Safety
+/// The caller must own the device, have completed its reset, and keep DMA
+/// quiescent through detachment and subsequent attachment.
+pub unsafe fn detach_quarantined_after_reset(
+    device: PciDeviceId,
+    domain_id: DomainId,
+) -> IommuResult<()> {
+    detach_from_domain(device, domain_id, true)
+}
+
+fn detach_from_domain(
+    device: PciDeviceId,
+    domain_id: DomainId,
+    after_reset: bool,
+) -> IommuResult<()> {
     ensure_iommu_ready()?;
     if is_rmrr_reserved_device(&device) || is_rmrr_domain(domain_id) {
         return Err(IommuError::PermissionDenied);
@@ -1421,7 +1465,7 @@ pub fn detach_device_from_domain(device: PciDeviceId, domain_id: DomainId) -> Io
     }
 
     // Detach device from domain via the IOMMU unit
-    unit.detach_device(&device, domain_id)?;
+    unit.detach_device_internal(&device, domain_id, after_reset)?;
 
     kprintln!(
         "[IOMMU] Detached device {:02x}:{:02x}.{} from domain {}",
@@ -1487,10 +1531,10 @@ pub fn map_range(
 
     domain.map_range(iova, phys, size, write)?;
 
-    // Invalidate IOTLB for the affected range
+    // Domain::map_range rejects overlaps, including pending unmap tombstones.
     let units = IOMMU_UNITS.read();
     for unit in units.iter() {
-        unit.invalidate_iotlb_range_if_attached(domain_id, iova, size)?;
+        unit.sync_new_mapping_if_attached(domain_id, iova, size)?;
     }
 
     Ok(())
@@ -2350,7 +2394,7 @@ pub fn drain_dma_fault_work() -> usize {
                             unit.mark_bme_retry_pending();
                         }
                         kprintln!(
-                            "[IOMMU] SECURITY: Unit {} fault overflow/detail loss; all contexts quarantined{}",
+                            "[IOMMU] SECURITY: Unit {} persistent fault overflow; all contexts quarantined{}",
                             unit_index,
                             if unit.fault_interrupt_masked() {
                                 " (fault interrupt masked)"

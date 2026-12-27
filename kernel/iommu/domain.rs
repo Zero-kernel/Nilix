@@ -904,13 +904,8 @@ impl Domain {
         // return the physical frames to the allocator.
         newly_allocated_tables.clear();
 
-        // Memory fence to ensure all PTE writes are visible before
-        // returning. The caller (map_range in lib.rs) will issue IOTLB invalidation
-        // via MMIO writes. While x86 provides strong store ordering (stores are
-        // not reordered with other stores), an explicit fence provides:
-        // 1. Defense-in-depth for future non-x86 ports
-        // 2. Clear documentation of the ordering requirement
-        // 3. Ensures PTE writes complete before IOTLB invalidation MMIO
+        // Publish all PTE writes before the caller exposes the mapping to
+        // the device or performs any CAP.CM invalidation or CAP.RWBF flush.
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
         Ok(())

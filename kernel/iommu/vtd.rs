@@ -169,6 +169,41 @@ fn gsts_to_gcmd(gsts: u32) -> u32 {
     gcmd
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handoff {
+    Takeover,
+    Shutdown,
+}
+
+/// Clear enables cumulatively: a late acknowledgement after a timeout must
+/// never cause the next command to turn an earlier feature back on.
+fn quiesce_engines(
+    status: u32,
+    mode: Handoff,
+    mut queue_idle: impl FnMut() -> bool,
+    mut command: impl FnMut(u32, u32) -> Result<(), VtdError>,
+) -> Result<(), VtdError> {
+    let mut desired = gsts_to_gcmd(status);
+    for (enable, ack) in [
+        (GCMD_IRE, GSTS_IRES),
+        (GCMD_QIE, GSTS_QIES),
+        (GCMD_TE, GSTS_TES),
+    ] {
+        if desired & enable == 0 {
+            continue;
+        }
+        if enable == GCMD_QIE && !queue_idle() && mode == Handoff::Takeover {
+            return Err(VtdError::HardwareTimeout);
+        }
+        desired &= !enable;
+        let result = command(desired, ack);
+        if mode == Handoff::Takeover {
+            result?;
+        }
+    }
+    Ok(())
+}
+
 /// GCMD bit update performed by [`VtdUnit::write_gcmd_and_wait`].
 enum GcmdUpdate {
     Set(u32),
@@ -191,7 +226,7 @@ const CAP_ND_MASK: u64 = 0x7;
 /// Required Write Buffer Flushing (CAP.RWBF).
 const CAP_RWBF: u64 = 1 << 4;
 
-/// Caching Mode (CAP.CM): hardware may cache non-present context entries.
+/// Caching Mode (CAP.CM): hardware may cache non-present contexts and translations.
 const CAP_CM: u64 = 1 << 7;
 
 /// Maximum Guest Address Width (CAP.MGAW) - bits 37:32.
@@ -2150,7 +2185,7 @@ struct PendingFaultQueue {
     pending: [AtomicU64; FAULT_SOURCE_WORDS],
     details: [PendingFaultDetail; FAULT_DETAIL_SLOTS],
     overflow: AtomicBool,
-    /// Set only on a fresh hardware overflow / detail exhaustion (`mark_overflow`)
+    /// Set only on a persistent hardware overflow (`mark_overflow`)
     /// and cleared by `quarantine_all_fault_contexts`, distinguishing a brand-new
     /// overflow from a retry queued by `requeue_overflow_retry`.
     fresh_overflow: AtomicBool,
@@ -2277,7 +2312,7 @@ impl PendingFaultQueue {
         (source / 64, 1u64 << (source % 64))
     }
 
-    fn publish(&self, record: FaultRecord, lo: u64, hi: u64) -> bool {
+    fn publish(&self, record: FaultRecord, lo: u64, hi: u64) {
         let (word, bit) = Self::source_word(record.source_id);
         if let Some(w) = self.fresh_fault.get(word) {
             w.fetch_or(bit, Ordering::Release);
@@ -2291,13 +2326,13 @@ impl PendingFaultQueue {
             // or consuming additional detail slots.
             self.pending[word].fetch_or(bit, Ordering::Release);
             self.work_pending.store(true, Ordering::Release);
-            return true;
+            return;
         }
         if let Some(w) = self.pending_audit_log.get(word) {
             w.fetch_or(bit, Ordering::Release);
         }
 
-        let mut detail_published = false;
+        // Raw diagnostics are best effort. The bitmap always owns the SID.
         for slot in &self.details {
             if slot
                 .state
@@ -2312,18 +2347,11 @@ impl PendingFaultQueue {
                 slot.lo.store(lo, Ordering::Relaxed);
                 slot.hi.store(hi, Ordering::Relaxed);
                 slot.state.store(ready_state, Ordering::Release);
-                detail_published = true;
                 break;
             }
         }
-        if !detail_published {
-            // SID remains durable in the bitmaps. Process context can still
-            // quarantine it, but detail loss escalates the whole unit.
-            self.mark_overflow();
-        }
         self.pending[word].fetch_or(bit, Ordering::Release);
         self.work_pending.store(true, Ordering::Release);
-        detail_published
     }
 
     fn mark_overflow(&self) {
@@ -2643,6 +2671,18 @@ fn select_iotlb_invalidation(
     }
 }
 
+fn select_unmap_invalidation(
+    cap: u64,
+    domain_id: DomainId,
+    ranges: &[(u64, usize)],
+) -> Option<CacheInvalidation> {
+    match ranges {
+        [] => None,
+        &[(iova, size)] => Some(select_iotlb_invalidation(cap, domain_id, iova, size)),
+        _ => Some(CacheInvalidation::IotlbDomain(domain_id)),
+    }
+}
+
 struct QueuedInvalidationQueue {
     phys: u64,
     virt: *mut QiDescriptor,
@@ -2662,6 +2702,20 @@ impl Drop for QueuedInvalidationQueue {
             );
         }
     }
+}
+
+fn start_detach(
+    record: &mut AttachmentRecord,
+    after_reset: bool,
+) -> IommuResult<(AttachmentState, bool, bool)> {
+    let previous = record.state;
+    if after_reset && previous != AttachmentState::FaultQuarantined {
+        return Err(IommuError::DeviceNotAttached);
+    }
+    let (next, already_cleared) =
+        begin_detach_state(previous).ok_or(IommuError::HardwareInitFailed)?;
+    record.state = next;
+    Ok((previous, already_cleared, record.fpd_flush_pending))
 }
 
 fn begin_detach_state(state: AttachmentState) -> Option<(AttachmentState, bool)> {
@@ -2735,6 +2789,20 @@ fn translation_disable_action(
         TranslationDisableAction::ClearTe
     } else {
         TranslationDisableAction::AlreadyDisabled
+    }
+}
+
+fn sync_new_mapping(
+    cap: u64,
+    invalidate: impl FnOnce() -> IommuResult<()>,
+    flush_write_buffer: impl FnOnce() -> IommuResult<()>,
+) -> IommuResult<()> {
+    if cap & CAP_CM != 0 {
+        invalidate()
+    } else if cap & CAP_RWBF != 0 {
+        flush_write_buffer()
+    } else {
+        Ok(())
     }
 }
 
@@ -3313,14 +3381,15 @@ impl VtdUnit {
         if self.qi_poisoned.load(Ordering::Acquire) {
             return Err(IommuError::HardwareInitFailed);
         }
-        let enabled = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) } & GSTS_QIES != 0;
-        match (enabled, slot.as_mut()) {
-            (true, Some(queue)) => return self.submit_qi_locked(queue, request.descriptor()),
-            (false, None) if !self.requires_queued_invalidation() => {}
-            _ => {
-                self.qi_poisoned.store(true, Ordering::Release);
-                return Err(IommuError::HardwareInitFailed);
-            }
+        if let Some(queue) = slot.as_mut() {
+            // submit_qi_locked checks GSTS.QIES under these same locks.
+            return self.submit_qi_locked(queue, request.descriptor());
+        }
+        if self.requires_queued_invalidation()
+            || unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) } & GSTS_QIES != 0
+        {
+            self.qi_poisoned.store(true, Ordering::Release);
+            return Err(IommuError::HardwareInitFailed);
         }
         match request {
             CacheInvalidation::ContextDevice { .. } | CacheInvalidation::ContextGlobal => {
@@ -3491,6 +3560,90 @@ impl VtdUnit {
         self.ecap & ECAP_IR != 0
     }
 
+    /// Check platform requirements before changing any unit's hardware.
+    pub(crate) fn preflight_interrupt_remapping(&self, required: bool) -> Result<(), VtdError> {
+        if self.ir_poisoned.load(Ordering::Acquire) || self.qi_poisoned.load(Ordering::Acquire) {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        if (required && !self.supports_interrupt_remapping())
+            || ((self.supports_interrupt_remapping() || self.requires_queued_invalidation())
+                && !self.supports_qi())
+        {
+            return Err(VtdError::MissingCapability);
+        }
+        if self.supports_qi()
+            && unsafe { Self::read_reg32(self.reg_base, VTD_REG_FSTS) } & QI_ERROR_MASK != 0
+        {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        Ok(())
+    }
+
+    fn quiesce_hardware(&self, status: u32, mode: Handoff) -> Result<(), VtdError> {
+        quiesce_engines(
+            status,
+            mode,
+            || {
+                // Never interpret or write descriptors owned by the previous OS.
+                poll_until_budget(VTD_REG_POLL_LIMIT, || unsafe {
+                    (Self::read_reg64(self.reg_base, VTD_REG_IQH)
+                        == Self::read_reg64(self.reg_base, VTD_REG_IQT))
+                    .then_some(true)
+                })
+            },
+            |desired, ack| {
+                unsafe { Self::write_reg32(self.reg_base, VTD_REG_GCMD, desired) };
+                #[cfg(test)]
+                if self._register_mapping.mapped_bytes == 0 {
+                    // Hosted handoff fixture uses RAM instead of a mapped device.
+                    unsafe { Self::write_reg32(self.reg_base, VTD_REG_GSTS, desired) };
+                }
+                self.wait_status_clear(ack)
+            },
+        )
+    }
+
+    /// Boot only, before any table or queue is installed by this driver.
+    /// Subsequent setup replaces IQA/IRTA and enable_translation loads the
+    /// new root and globally flushes context and IOTLB caches before TE.
+    pub(crate) fn take_over(&self) -> Result<(), VtdError> {
+        let status = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
+        if gsts_to_gcmd(status) == 0 {
+            return Ok(());
+        }
+        // Never open a DMA bypass window for a still-running firmware device.
+        // Legacy PCI config access cannot verify nonzero segments.
+        if status & (GSTS_TES | GSTS_IRES) != 0 {
+            if self.segment != 0 {
+                return Err(VtdError::HardwareInitFailed);
+            }
+            for sid in 0..=u16::MAX {
+                let device = PciDeviceId::from_bdf(
+                    (sid >> 8) as u8,
+                    ((sid >> 3) & 31) as u8,
+                    (sid & 7) as u8,
+                );
+                if self.handles_device(&device) {
+                    match self.disable_bus_mastering_inner(&device, true) {
+                        Ok(_) | Err(IommuError::DeviceNotFound) => {}
+                        Err(_) => return Err(VtdError::HardwareInitFailed),
+                    }
+                }
+            }
+        }
+        self.quiesce_hardware(status, Handoff::Takeover)
+    }
+
+    pub(crate) fn shutdown(&self) {
+        // A halted CPU can own any of these. The terminal coordinator has
+        // exclusive hardware access even when a guard cannot be acquired.
+        let _table = self.table_lock.try_lock();
+        let _queue = self.qi_queue.try_lock();
+        let _cmd = self.cmd_lock.try_lock();
+        let status = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
+        let _ = self.quiesce_hardware(status, Handoff::Shutdown);
+    }
+
     /// Set up interrupt remapping for this VT-d unit.
     ///
     /// Interrupt remapping is critical for secure device passthrough as it prevents
@@ -3521,47 +3674,6 @@ impl VtdUnit {
     /// 3. Program IRTA register with table address
     /// 4. Set SIRTP and await IRTPS before enabling IRE
     /// 5. Poll GSTS.IRES until set (hardware acknowledgment)
-    /// Validate IR/QI/TES preconditions before mutating hardware on any unit,
-    /// so an incompatible later unit cannot leave earlier units with active
-    /// empty interrupt-remapping tables on initialization failure.
-    pub(crate) fn preflight_interrupt_remapping(&self, required: bool) -> Result<(), VtdError> {
-        if self.ir_poisoned.load(Ordering::Acquire) || self.qi_poisoned.load(Ordering::Acquire) {
-            return Err(VtdError::HardwareInitFailed);
-        }
-        let (gsts, fsts) = {
-            let _cmd_guard = self.cmd_lock.lock();
-            unsafe {
-                (
-                    Self::read_reg32(self.reg_base, VTD_REG_GSTS),
-                    Self::read_reg32(self.reg_base, VTD_REG_FSTS),
-                )
-            }
-        };
-        // Reject firmware-active translation or queued invalidation on EVERY
-        // unit before Phase 2 mutates any unit's IRTA/GCMD.IRE, and reject any
-        // pending QI fault bits that would poison the first global invalidation.
-        if gsts & (GSTS_TES | GSTS_QIES) != 0 {
-            return Err(VtdError::HardwareInitFailed);
-        }
-        if (self.ecap & ECAP_QI) != 0 && (fsts & QI_ERROR_MASK) != 0 {
-            return Err(VtdError::HardwareInitFailed);
-        }
-        if !self.supports_interrupt_remapping() {
-            return if required {
-                Err(VtdError::MissingCapability)
-            } else {
-                Ok(())
-            };
-        }
-        if self.ecap & ECAP_QI == 0 {
-            return Err(VtdError::MissingCapability);
-        }
-        if gsts & GSTS_IRES != 0 {
-            return Err(VtdError::HardwareInitFailed);
-        }
-        Ok(())
-    }
-
     pub fn setup_interrupt_remapping(&self, required: bool) -> Result<bool, VtdError> {
         // Serialize setup to avoid double-programming IRTA/GCMD
         // and dropping a live table while hardware is racing.
@@ -3628,6 +3740,8 @@ impl VtdUnit {
         // ambiguous: IRES may change later, so never issue a stale-status
         // rollback or free/overwrite the table. Publish it as quarantined and
         // permanently reject retries for this unit.
+        let mut slot = self.qi_queue.lock();
+        let queue = slot.as_mut().ok_or(VtdError::HardwareInitFailed)?;
         let _cmd_guard = self.cmd_lock.lock();
         let gsts = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
         if gsts & GSTS_IRES != 0 {
@@ -3641,6 +3755,17 @@ impl VtdUnit {
         core::sync::atomic::fence(Ordering::SeqCst);
         let enable_result = self
             .write_gcmd_and_wait_locked(GcmdUpdate::Set(GCMD_SIRTP), GcmdAck::Set(GSTS_IRTPS))
+            .and_then(|()| {
+                // An inherited interrupt-entry cache may refer to the old IRTA.
+                self.submit_qi_locked(
+                    queue,
+                    QiDescriptor {
+                        lo: QI_DESC_IEC_GLOBAL,
+                        hi: 0,
+                    },
+                )
+                .map_err(|_| VtdError::InvalidationFailed)
+            })
             .and_then(|()| {
                 self.write_gcmd_and_wait_locked(GcmdUpdate::Set(GCMD_IRE), GcmdAck::Set(GSTS_IRES))
             });
@@ -4287,8 +4412,8 @@ impl VtdUnit {
                     late_pre_attach = Some(rec);
                 }
             });
-            if summary.overflow || self.pending_faults.has_overflow() {
-                // A unit-wide hardware fault overflow arose before attach
+            if summary.incomplete || summary.overflow || self.pending_faults.has_overflow() {
+                // Fault capture was incomplete or overflow persisted before attach
                 // completed: revoke the just-published context and retire
                 // context/IOTLB caches immediately before failing closed.
                 let _ = apply_context_quarantine_entry(entry);
@@ -4447,6 +4572,15 @@ impl VtdUnit {
     /// - Validates device is actually attached to the specified domain
     /// - Fail-closed: returns error if any validation fails
     pub fn detach_device(&self, device: &PciDeviceId, domain_id: DomainId) -> IommuResult<()> {
+        self.detach_device_internal(device, domain_id, false)
+    }
+
+    pub(crate) fn detach_device_internal(
+        &self,
+        device: &PciDeviceId,
+        domain_id: DomainId,
+        after_reset: bool,
+    ) -> IommuResult<()> {
         let source_id = device.source_id();
 
         // Fail-closed: require root table and translation to be enabled
@@ -4477,11 +4611,9 @@ impl VtdUnit {
             if record.domain_id != domain_id {
                 return Err(IommuError::DeviceNotAttached);
             }
-            let previous = record.state;
-            let (next, already_cleared) =
-                begin_detach_state(previous).ok_or(IommuError::HardwareInitFailed)?;
-            record.state = next;
-            (previous, already_cleared, record.fpd_flush_pending)
+            // Validate recovery while holding both lifecycle locks. A stale
+            // reset request must never tear down a replacement Live context.
+            start_detach(record, after_reset)?
         };
 
         // Disable bus mastering BEFORE clearing the context entry
@@ -4732,7 +4864,9 @@ impl VtdUnit {
         // unattached tracking (including when fault overflow lost source IDs).
         let detach_fault_summary = self.capture_hardware_faults_claimed();
         let retired_pre_detach = self.pending_faults.retire_source_for_lifecycle(source_id);
-        let overflow_active = detach_fault_summary.overflow || self.pending_faults.has_overflow();
+        let overflow_active = detach_fault_summary.incomplete
+            || detach_fault_summary.overflow
+            || self.pending_faults.has_overflow();
 
         // Software ownership is forgotten only after hardware can no longer use
         // either the context or stale translations. Removal is allocation-free;
@@ -4830,6 +4964,14 @@ impl VtdUnit {
     /// Returns `Ok(true)` if BME was enabled and cleared (`1 -> 0`), or
     /// `Ok(false)` if BME was already clear (zero PCI config writes).
     pub(crate) fn disable_bus_mastering(&self, device: &PciDeviceId) -> IommuResult<bool> {
+        self.disable_bus_mastering_inner(device, false)
+    }
+
+    fn disable_bus_mastering_inner(
+        &self,
+        device: &PciDeviceId,
+        takeover: bool,
+    ) -> IommuResult<bool> {
         // Legacy PCI I/O only supports segment 0
         if device.segment != self.segment || device.segment != 0 {
             return Err(IommuError::PermissionDenied);
@@ -4846,6 +4988,15 @@ impl VtdUnit {
             let vendor = (vendor_device & 0xFFFF) as u16;
             if vendor == crate::PCI_VENDOR_INVALID {
                 return Err(IommuError::DeviceNotFound);
+            }
+
+            if takeover {
+                // Quiesce endpoints without disabling forwarding through host
+                // or PCI-to-PCI bridges needed by the next kernel's drivers.
+                let class = crate::pci_cfg_read32(device.bus, device.device, device.function, 0x08);
+                if matches!(class >> 16, 0x0600 | 0x0604) {
+                    return Ok(None);
+                }
             }
 
             // Read current command register; if BME is already clear, skip the
@@ -5480,6 +5631,38 @@ impl VtdUnit {
         result
     }
 
+    /// Only for absent-to-present leaf installs. Unmap and replacement
+    /// must retire positive translations even on non-caching-mode units.
+    pub(crate) fn sync_new_mapping_if_attached(
+        &self,
+        domain_id: DomainId,
+        iova: u64,
+        size: usize,
+    ) -> IommuResult<()> {
+        if !self.cache_healthy() {
+            return Err(IommuError::HardwareInitFailed);
+        }
+        sync_new_mapping(
+            self.cap,
+            || self.invalidate_iotlb_range_if_attached(domain_id, iova, size),
+            || {
+                let _table_guard = self.table_lock.lock();
+                if !self.cache_healthy() {
+                    return Err(IommuError::HardwareInitFailed);
+                }
+                let (complete, attached) = self.attachment_registry_state(domain_id);
+                if complete && !attached {
+                    return Ok(());
+                }
+                self.write_gcmd_and_wait(GcmdUpdate::Set(GCMD_WBF), GcmdAck::Clear(GSTS_WBFS))
+                    .map_err(|_| {
+                        self.cache_poisoned.store(true, Ordering::Release);
+                        IommuError::HardwareInitFailed
+                    })
+            },
+        )
+    }
+
     /// Atomically decide attachment participation and invalidate under the
     /// context lifecycle lock. A concurrent attach that has not published
     /// tracking yet must perform its own post-publication invalidation; one that
@@ -5532,14 +5715,24 @@ impl VtdUnit {
         iova: u64,
         size: usize,
     ) -> IommuResult<()> {
+        self.retire_iotlb_batch_if_attached(domain_id, &[(iova, size)])
+    }
+
+    /// Flush prepared unmaps with one domain invalidation for multiple ranges.
+    /// Callers must retain every tombstone until all relevant units succeed.
+    pub fn retire_iotlb_batch_if_attached(
+        &self,
+        domain_id: DomainId,
+        ranges: &[(u64, usize)],
+    ) -> IommuResult<()> {
+        let Some(request) = select_unmap_invalidation(self.cap, domain_id, ranges) else {
+            return Ok(());
+        };
         let _table_guard = self.table_lock.lock();
         let (complete, attached) = self.attachment_registry_state(domain_id);
         let result = match iotlb_retirement_scope(complete, attached) {
             IotlbRetirementScope::Skip => return Ok(()),
-            IotlbRetirementScope::Domain => {
-                let request = select_iotlb_invalidation(self.cap, domain_id, iova, size);
-                self.invalidate_cache_raw(request, false)
-            }
+            IotlbRetirementScope::Domain => self.invalidate_cache_raw(request, false),
             IotlbRetirementScope::Global => self.invalidate_global_caches_raw(),
         };
         if result.is_err() {
@@ -6029,7 +6222,7 @@ impl VtdUnit {
                 |record, lo, hi| {
                     if !should_mark_fault_fresh_after_attach(attached_source_id, &record) {
                         on_retired_pre_attach(record);
-                        return true;
+                        return;
                     }
                     self.pending_faults.publish(record, lo, hi)
                 },
@@ -6050,6 +6243,9 @@ impl VtdUnit {
             return true;
         }
         let summary = self.capture_hardware_faults_claimed();
+        if summary.incomplete {
+            self.pending_faults.request_recapture();
+        }
         self.pending_faults.release_capture();
         summary.captured != 0
             || summary.overflow
@@ -6147,7 +6343,7 @@ impl VtdUnit {
             unsafe { crate::fault::set_fault_interrupt_enabled(self.reg_base, enable) };
             Ok(())
         } else {
-            // Overflow/detail loss destroys source identity. Its mask is sticky
+            // Persistent PFO destroys source identity. Its mask is sticky
             // for the unit lifetime; re-enabling would recreate an IRQ storm
             // before full containment can be proven.
             Err(IommuError::PermissionDenied)
@@ -6362,6 +6558,52 @@ mod tests {
     }
 
     #[test]
+    fn new_mapping_obeys_caching_mode_and_write_buffer_requirements() {
+        for (cap, expected) in [
+            (0, (0, 0)),
+            (CAP_RWBF, (0, 1)),
+            (CAP_CM, (1, 0)),
+            (CAP_CM | CAP_RWBF, (1, 0)),
+        ] {
+            let mut invalidations = 0;
+            let mut flushes = 0;
+            sync_new_mapping(
+                cap,
+                || {
+                    invalidations += 1;
+                    Ok(())
+                },
+                || {
+                    flushes += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!((invalidations, flushes), expected);
+        }
+    }
+
+    #[test]
+    fn unmap_batches_retire_positive_entries_even_without_caching_mode() {
+        let ranges = [(0x1000, 4096), (0x9000, 4096)];
+        for cap in [CAP_PSI, CAP_PSI | CAP_CM] {
+            assert_eq!(select_unmap_invalidation(cap, 3, &[]), None);
+            assert_eq!(
+                select_unmap_invalidation(cap, 3, &ranges[..1]),
+                Some(CacheInvalidation::IotlbPage {
+                    domain_id: 3,
+                    iova: 0x1000,
+                    addr_mask: 0,
+                })
+            );
+            assert_eq!(
+                select_unmap_invalidation(cap, 3, &ranges),
+                Some(CacheInvalidation::IotlbDomain(3))
+            );
+        }
+    }
+
+    #[test]
     fn select_iotlb_invalidation_uses_psi_within_mamv_and_falls_back() {
         let cap_psi_mamv9 = CAP_PSI | (9u64 << CAP_MAMV_SHIFT);
         assert_eq!(
@@ -6409,8 +6651,8 @@ mod tests {
     fn repeated_fault_sid_coalesces_without_losing_pending_ownership() {
         let queue = PendingFaultQueue::new();
         let (record, lo, hi) = test_fault(0x4321);
-        assert!(queue.publish(record, lo, hi));
-        assert!(queue.publish(record, lo + 0x1000, hi));
+        queue.publish(record, lo, hi);
+        queue.publish(record, lo + 0x1000, hi);
         queue.begin_drain();
         let mut seen = 0usize;
         let completed = queue.drain_with(4, |source_id, detail| {
@@ -6463,7 +6705,7 @@ mod tests {
     fn failed_fault_consumer_retries_without_republication() {
         let queue = PendingFaultQueue::new();
         let (record, lo, hi) = test_fault(9);
-        assert!(queue.publish(record, lo, hi));
+        queue.publish(record, lo, hi);
 
         queue.begin_drain();
         assert_eq!(queue.drain_with(1, |_, _| false), 0);
@@ -6481,14 +6723,14 @@ mod tests {
         let queue = PendingFaultQueue::new();
         let (low, low_lo, low_hi) = test_fault(1);
         let (high, high_lo, high_hi) = test_fault(2);
-        assert!(queue.publish(low, low_lo, low_hi));
-        assert!(queue.publish(high, high_lo, high_hi));
+        queue.publish(low, low_lo, low_hi);
+        queue.publish(high, high_lo, high_hi);
 
         queue.begin_drain();
         assert_eq!(queue.drain_with(1, |source_id, _| source_id == 1), 1);
         queue.release_drain();
 
-        assert!(queue.publish(low, low_lo, low_hi));
+        queue.publish(low, low_lo, low_hi);
         let mut second = None;
         queue.begin_drain();
         assert_eq!(
@@ -6507,8 +6749,8 @@ mod tests {
         let queue = PendingFaultQueue::new();
         let (low, low_lo, low_hi) = test_fault(1);
         let (high, high_lo, high_hi) = test_fault(2);
-        assert!(queue.publish(low, low_lo, low_hi));
-        assert!(queue.publish(high, high_lo, high_hi));
+        queue.publish(low, low_lo, low_hi);
+        queue.publish(high, high_lo, high_hi);
 
         queue.begin_drain();
         assert_eq!(queue.drain_with(1, |source_id, _| source_id != 1), 0);
@@ -6530,23 +6772,6 @@ mod tests {
         assert_eq!(queue.drain_with(1, |source_id, _| source_id == 1), 1);
         queue.release_drain();
         assert!(!queue.has_work());
-    }
-
-    #[test]
-    fn detail_exhaustion_escalates_to_unit_overflow_quarantine() {
-        let queue = PendingFaultQueue::new();
-        for source_id in 0..FAULT_DETAIL_SLOTS as u16 {
-            let (record, lo, hi) = test_fault(source_id);
-            assert!(queue.publish(record, lo, hi));
-        }
-        let source_id = FAULT_DETAIL_SLOTS as u16;
-        let (record, lo, hi) = test_fault(source_id);
-        assert!(
-            !queue.publish(record, lo, hi),
-            "detail loss must prevent FRCD W1C and force capture masking"
-        );
-        assert!(queue.take_overflow());
-        assert!(queue.has_pending_sources());
     }
 
     #[test]
@@ -6835,3 +7060,7 @@ mod tests {
 #[cfg(test)]
 #[path = "regression_tests/quarantine_fpd.rs"]
 mod quarantine_fpd_regression_tests;
+
+#[cfg(test)]
+#[path = "regression_tests/handoff.rs"]
+mod handoff_tests;
