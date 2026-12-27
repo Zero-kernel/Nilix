@@ -141,6 +141,531 @@ impl FsWriteState {
     }
 }
 
+const LIFECYCLE_PHASE_SHIFT: u32 = 62;
+const LIFECYCLE_REBOOT_BIT: u64 = 1u64 << 61;
+const LIFECYCLE_OWNER_MASK: u64 = (1u64 << 61) - 1;
+const LIFECYCLE_PHASE_MASK: u64 = 3u64 << LIFECYCLE_PHASE_SHIFT;
+const LIFECYCLE_PHASE_ACTIVE: u64 = 0u64 << LIFECYCLE_PHASE_SHIFT;
+const LIFECYCLE_PHASE_FINALIZING: u64 = 1u64 << LIFECYCLE_PHASE_SHIFT;
+const LIFECYCLE_PHASE_FINALIZED: u64 = 2u64 << LIFECYCLE_PHASE_SHIFT;
+const LIFECYCLE_PHASE_PENDING: u64 = 3u64 << LIFECYCLE_PHASE_SHIFT;
+
+/// Unique heap-allocation identity for a live `Arc<dyn FileSystem>` object.
+#[inline]
+pub(crate) fn fs_identity(fs: &Arc<dyn FileSystem>) -> usize {
+    Arc::as_ptr(fs) as *const () as usize
+}
+
+/// Result of an atomic ordinary-unmount batch ownership claim on [`FsLifecycle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchClaim {
+    /// Other logical owners remain; `batch_owners` were atomically released.
+    NonFinal,
+    /// This transaction owns the sole remaining logical owners and transitioned
+    /// the lifecycle to `FINALIZING(batch_owners)`.
+    Finalizer,
+    /// A system-shutdown sweep is currently flushing this filesystem; caller
+    /// should release `topology::write()`, wait sleepably, and retry.
+    WaitReboot,
+}
+
+/// Result of attempting to claim a `PENDING` lifecycle for deferred finalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingClaim {
+    Claimed,
+    WaitBusy,
+    AlreadyDone,
+    StillActive,
+}
+
+/// Result of coordinating a reboot/halt flush with [`FsLifecycle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RebootSyncClaim {
+    ClaimedActive,
+    ClaimedPending,
+    Wait,
+    AlreadyFinalized,
+}
+
+/// Shared superblock-wide logical ownership and finalization coordinator for a
+/// single mounted filesystem instance.
+///
+/// Separate from [`FsWriteState`] (which tracks read-only/writer policy and may
+/// be split for detached read-only `open_tree` overrides), and independent of
+/// `Arc::strong_count(&fs)` so transient snapshots (`sync(2)`, writeback,
+/// diagnostics) never suppress final `shutdown_sync()`.
+pub(crate) struct FsLifecycle {
+    state: AtomicU64,
+    pending_counter: Option<Arc<AtomicUsize>>,
+    _charge: HeapCharge,
+}
+
+impl FsLifecycle {
+    pub(crate) fn try_new_with_owner(
+        pending_counter: Option<Arc<AtomicUsize>>,
+    ) -> Result<(Arc<Self>, FsOwnerGuard), FsError> {
+        let lc = Arc::try_new(Self {
+            state: AtomicU64::new(LIFECYCLE_PHASE_ACTIVE | 1),
+            pending_counter,
+            _charge: charge_arc::<Self>()?,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        let guard = FsOwnerGuard::new(Arc::clone(&lc));
+        Ok((lc, guard))
+    }
+
+    pub(crate) fn try_new_standalone_owner() -> Result<FsOwnerGuard, FsError> {
+        Self::try_new_with_owner(None).map(|(_, guard)| guard)
+    }
+
+    #[inline]
+    pub(crate) fn wait_key(&self) -> kernel_core::wait_key::WaitKey {
+        kernel_core::wait_key::WaitKey::FsShutdown((self as *const Self) as u64)
+    }
+
+    #[inline]
+    pub(crate) fn notify_waiters(&self) {
+        kernel_core::wait_key::notify_wait_key_direct(self.wait_key());
+    }
+
+    #[inline]
+    pub(crate) fn is_finalizing(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & LIFECYCLE_PHASE_MASK) == LIFECYCLE_PHASE_FINALIZING
+    }
+
+    #[inline]
+    pub(crate) fn is_finalized(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & LIFECYCLE_PHASE_MASK) == LIFECYCLE_PHASE_FINALIZED
+    }
+
+    #[inline]
+    pub(crate) fn is_pending(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & LIFECYCLE_PHASE_MASK) == LIFECYCLE_PHASE_PENDING
+    }
+
+    #[inline]
+    pub(crate) fn is_reboot_syncing(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & LIFECYCLE_REBOOT_BIT) != 0
+    }
+
+    /// Sleepably wait (with NO topology, view, or registry spinlocks held) while
+    /// `pred` holds on this lifecycle.
+    fn wait_while(&self, mut pred: impl FnMut(&Self) -> bool) {
+        if !pred(self) {
+            return;
+        }
+        let key = self.wait_key();
+        let guard = kernel_core::wait_key::PollWaitGuard::try_acquire(&[key]);
+        loop {
+            if let Some(ref g) = guard {
+                g.prepare_scan();
+            }
+            if !pred(self) {
+                return;
+            }
+            if let Some(ref g) = guard {
+                g.wait_or_yield();
+            } else {
+                #[cfg(target_os = "none")]
+                kernel_core::scheduler_hook::drain_and_force_reschedule();
+                #[cfg(not(target_os = "none"))]
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    pub(crate) fn wait_until_not_reboot_syncing(&self) {
+        self.wait_while(Self::is_reboot_syncing);
+    }
+
+    pub(crate) fn wait_until_not_finalizing_or_rebooting(&self) {
+        self.wait_while(|lc| lc.is_finalizing() || lc.is_reboot_syncing());
+    }
+
+    /// Acquire one additional logical owner (`MountState` or `PinnedMountNode`).
+    /// Fails with `FsError::Busy` if the lifecycle is no longer `ACTIVE`.
+    pub(crate) fn try_acquire_owner(self: &Arc<Self>) -> Result<FsOwnerGuard, FsError> {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & LIFECYCLE_PHASE_MASK;
+            if phase != LIFECYCLE_PHASE_ACTIVE {
+                return Err(FsError::Busy);
+            }
+            let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
+            let owners = cur & LIFECYCLE_OWNER_MASK;
+            let next_owners = owners.checked_add(1).ok_or(FsError::NoMem)?;
+            if (next_owners & !LIFECYCLE_OWNER_MASK) != 0 {
+                return Err(FsError::NoMem);
+            }
+            let next = LIFECYCLE_PHASE_ACTIVE | reboot_bit | next_owners;
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Ok(FsOwnerGuard::new(Arc::clone(self))),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically decide whether an ordinary unmount releasing `batch_owners`
+    /// (`> 0`) idle logical owners is non-final (other owners remain) or final
+    /// (sole remaining owners -> transitions to `FINALIZING(batch_owners)`).
+    pub(crate) fn try_claim_or_release_batch(
+        &self,
+        batch_owners: u64,
+    ) -> Result<BatchClaim, FsError> {
+        if batch_owners == 0 {
+            return Err(FsError::Invalid);
+        }
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & LIFECYCLE_PHASE_MASK;
+            if phase != LIFECYCLE_PHASE_ACTIVE {
+                return Err(FsError::Busy);
+            }
+            let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
+            let owners = cur & LIFECYCLE_OWNER_MASK;
+            if owners > batch_owners {
+                let next = LIFECYCLE_PHASE_ACTIVE | reboot_bit | (owners - batch_owners);
+                match self.state.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Ok(BatchClaim::NonFinal),
+                    Err(actual) => cur = actual,
+                }
+            } else if owners == batch_owners {
+                if reboot_bit != 0 {
+                    return Ok(BatchClaim::WaitReboot);
+                }
+                let next = LIFECYCLE_PHASE_FINALIZING | batch_owners;
+                match self.state.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Ok(BatchClaim::Finalizer),
+                    Err(actual) => cur = actual,
+                }
+            } else {
+                return Err(FsError::Invalid);
+            }
+        }
+    }
+
+    /// Revert a failed ordinary unmount from `FINALIZING(batch_owners)` back to
+    /// `ACTIVE(batch_owners)`. Caller must call [`Self::notify_waiters`] after
+    /// releasing topology and registry locks.
+    pub(crate) fn abort_finalizing(&self, batch_owners: u64) {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & LIFECYCLE_PHASE_MASK;
+            if phase != LIFECYCLE_PHASE_FINALIZING {
+                return;
+            }
+            let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
+            let next = LIFECYCLE_PHASE_ACTIVE | reboot_bit | (batch_owners & LIFECYCLE_OWNER_MASK);
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Commit terminal finalization (`FINALIZING(_) -> FINALIZED(0)`). Caller
+    /// must call [`Self::notify_waiters`] after releasing topology and registry locks.
+    pub(crate) fn complete_finalizing(&self) {
+        self.state
+            .store(LIFECYCLE_PHASE_FINALIZED, Ordering::Release);
+    }
+
+    /// Claim a `PENDING(0)` lifecycle for deferred finalization.
+    pub(crate) fn try_claim_pending(&self) -> PendingClaim {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & LIFECYCLE_PHASE_MASK;
+            let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
+            match phase {
+                LIFECYCLE_PHASE_PENDING => {
+                    if reboot_bit != 0 {
+                        return PendingClaim::WaitBusy;
+                    }
+                    match self.state.compare_exchange_weak(
+                        cur,
+                        LIFECYCLE_PHASE_FINALIZING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            if let Some(ref counter) = self.pending_counter {
+                                let _ = counter.fetch_update(
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                    |n| Some(n.saturating_sub(1)),
+                                );
+                            }
+                            return PendingClaim::Claimed;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+                LIFECYCLE_PHASE_FINALIZING => return PendingClaim::WaitBusy,
+                LIFECYCLE_PHASE_FINALIZED => return PendingClaim::AlreadyDone,
+                _ => return PendingClaim::StillActive,
+            }
+        }
+    }
+
+    /// Coordinate a system-shutdown/reboot flush with live or finalizing owners.
+    pub(crate) fn try_begin_reboot_sync(&self) -> RebootSyncClaim {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & LIFECYCLE_PHASE_MASK;
+            let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
+            if phase == LIFECYCLE_PHASE_FINALIZED {
+                return RebootSyncClaim::AlreadyFinalized;
+            }
+            if phase == LIFECYCLE_PHASE_FINALIZING || reboot_bit != 0 {
+                return RebootSyncClaim::Wait;
+            }
+            if phase == LIFECYCLE_PHASE_PENDING {
+                match self.state.compare_exchange_weak(
+                    cur,
+                    LIFECYCLE_PHASE_FINALIZING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        if let Some(ref counter) = self.pending_counter {
+                            let _ =
+                                counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                    Some(n.saturating_sub(1))
+                                });
+                        }
+                        return RebootSyncClaim::ClaimedPending;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            } else {
+                let next = cur | LIFECYCLE_REBOOT_BIT;
+                match self.state.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return RebootSyncClaim::ClaimedActive,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    /// Finish a reboot flush of an `ACTIVE` filesystem. Returns `true` if the
+    /// last logical owner dropped into `PENDING` while reboot was flushing.
+    pub(crate) fn finish_reboot_sync_active(&self) -> bool {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let next = cur & !LIFECYCLE_REBOOT_BIT;
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return (next & LIFECYCLE_PHASE_MASK) == LIFECYCLE_PHASE_PENDING,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Cancel an owner acquired during a failed mount construction before publication.
+    /// Returns `true` if this was the sole owner (`ACTIVE(1) -> FINALIZED(0)`),
+    /// signalling the caller to remove the unpublished entry from `fs_registry`.
+    pub(crate) fn cancel_unpublished_owner(&self) -> bool {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & LIFECYCLE_PHASE_MASK;
+            let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
+            let owners = cur & LIFECYCLE_OWNER_MASK;
+            if phase != LIFECYCLE_PHASE_ACTIVE || owners == 0 {
+                return false;
+            }
+            if owners > 1 {
+                let next = LIFECYCLE_PHASE_ACTIVE | reboot_bit | (owners - 1);
+                match self.state.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return false,
+                    Err(actual) => cur = actual,
+                }
+            } else {
+                let next = LIFECYCLE_PHASE_FINALIZED | reboot_bit;
+                match self.state.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    /// Cancel an unpublished brand-new mount lifecycle whose sole `FsOwnerGuard`
+    /// already dropped into `PENDING(0)` due to OOM during `Mount` allocation.
+    /// Transitions `PENDING(0) -> FINALIZED(0)` without running `shutdown_sync()`
+    /// and decrements `pending_counter`. Returns `true` if cancelled.
+    pub(crate) fn cancel_pending_unpublished(&self) -> bool {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & LIFECYCLE_PHASE_MASK;
+            let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
+            if phase != LIFECYCLE_PHASE_PENDING || reboot_bit != 0 {
+                return false;
+            }
+            let next = LIFECYCLE_PHASE_FINALIZED;
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    if let Some(ref counter) = self.pending_counter {
+                        let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            Some(n.saturating_sub(1))
+                        });
+                    }
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Allocation-free destructor release for an armed [`FsOwnerGuard`].
+    fn release_owner_on_drop(&self) {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & LIFECYCLE_PHASE_MASK;
+            let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
+            let owners = cur & LIFECYCLE_OWNER_MASK;
+            if phase != LIFECYCLE_PHASE_ACTIVE || owners == 0 {
+                return;
+            }
+            if owners > 1 {
+                let next = LIFECYCLE_PHASE_ACTIVE | reboot_bit | (owners - 1);
+                match self.state.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            } else if let Some(ref counter) = self.pending_counter {
+                // Increment `pending_counter` BEFORE publishing `PENDING(0)` so a
+                // concurrent claimant can never observe `PENDING(0)` and saturate
+                // the counter at 0 before the increment executes.
+                let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    Some(n.saturating_add(1))
+                });
+                let next = LIFECYCLE_PHASE_PENDING | reboot_bit;
+                match self.state.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        kernel_core::bdi_flush::note_pending_fs_shutdown();
+                        return;
+                    }
+                    Err(actual) => {
+                        let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            Some(n.saturating_sub(1))
+                        });
+                        cur = actual;
+                    }
+                }
+            } else {
+                let next = LIFECYCLE_PHASE_FINALIZED | reboot_bit;
+                match self.state.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+}
+
+/// RAII logical ownership token attached 1-to-1 to each [`MountState`] and each
+/// `PinnedMountNode`. Never implements infallible `Clone`; acquiring another
+/// logical owner must go through [`FsLifecycle::try_acquire_owner`].
+pub(crate) struct FsOwnerGuard {
+    lifecycle: Arc<FsLifecycle>,
+    released: AtomicBool,
+}
+
+impl FsOwnerGuard {
+    #[inline]
+    fn new(lifecycle: Arc<FsLifecycle>) -> Self {
+        Self {
+            lifecycle,
+            released: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lifecycle(&self) -> &Arc<FsLifecycle> {
+        &self.lifecycle
+    }
+
+    /// Disarm this token WITHOUT decrementing `lifecycle` — used only after an
+    /// atomic batch transition already accounted for this owner.
+    #[inline]
+    pub(crate) fn disarm(&self) {
+        self.released.store(true, Ordering::Release);
+    }
+
+    /// Cancel an unpublished owner acquired before mount publication failed.
+    /// Returns `(lifecycle, was_sole_owner)` so the caller can remove an
+    /// unpublished singleton entry from `Vfs::fs_registry`.
+    #[inline]
+    pub(crate) fn cancel_unpublished(self) -> (Arc<FsLifecycle>, bool) {
+        let was_armed = !self.released.swap(true, Ordering::AcqRel);
+        let sole = if was_armed {
+            self.lifecycle.cancel_unpublished_owner()
+        } else {
+            false
+        };
+        (Arc::clone(&self.lifecycle), sole)
+    }
+}
+
+impl Drop for FsOwnerGuard {
+    fn drop(&mut self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.lifecycle.release_owner_on_drop();
+        }
+    }
+}
+
 /// Admitted, shareable mount source string preserved across bind mounts,
 /// `MS_MOVE`, `pivot_root`, and mount-namespace clones for `/proc/mounts`.
 pub(crate) struct MountSource {
@@ -187,6 +712,11 @@ pub(crate) struct MountState {
     /// traversal from retained descriptors stops at the detached mount root instead
     /// of escaping through its former parent edge.
     pub detached: AtomicBool,
+    /// Set during Phase 1 of an ordinary two-phase unmount while `shutdown_sync()`
+    /// runs outside `topology::write()`. Keeps the mountpoint covered against
+    /// concurrent `rmdir`/replacement `mount` while rejecting new path crossings
+    /// and structural mutations with `FsError::Busy`.
+    pub unmounting: AtomicBool,
     /// Linux `MNT_LOCKED`: set on mounts cloned across a user-namespace privilege
     /// boundary so less-privileged user namespaces cannot unmount or non-recursively
     /// bind-bypass overmounts / masked paths inherited from an ancestor namespace.
@@ -203,6 +733,10 @@ pub(crate) struct MountState {
     pub writer_gate: AtomicU64,
     /// Superblock-wide read-only and writer gate shared across bind aliases.
     pub fs_state: Arc<FsWriteState>,
+    /// Logical filesystem ownership token keeping `FsLifecycle` alive across
+    /// `MS_MOVE`/`pivot_root` replacements until this mount instance and all its
+    /// open handles are released.
+    pub owner: FsOwnerGuard,
     /// Optional mount source name supplied to `mount(2)` (`None` falls back to `fs_type`).
     pub source: Option<Arc<MountSource>>,
     /// Immutable mount ID mapping attached via `mount_setattr(MOUNT_ATTR_IDMAP)`
@@ -239,6 +773,25 @@ impl MountState {
         source: Option<Arc<MountSource>>,
         idmap: Option<Arc<kernel_core::user_namespace::MountIdmap>>,
     ) -> Result<Arc<Self>, FsError> {
+        let owner = FsLifecycle::try_new_standalone_owner()?;
+        Self::try_new_with_fs_state_idmap_and_owner(
+            flags,
+            propagation,
+            fs_state,
+            source,
+            idmap,
+            owner,
+        )
+    }
+
+    pub(crate) fn try_new_with_fs_state_idmap_and_owner(
+        flags: u64,
+        propagation: u32,
+        fs_state: Arc<FsWriteState>,
+        source: Option<Arc<MountSource>>,
+        idmap: Option<Arc<kernel_core::user_namespace::MountIdmap>>,
+        owner: FsOwnerGuard,
+    ) -> Result<Arc<Self>, FsError> {
         let initial_gate = if (flags & MOUNT_FLAG_RDONLY) != 0 {
             WRITER_GATE_RDONLY
         } else {
@@ -255,11 +808,13 @@ impl MountState {
             peer_group: AtomicU64::new(peer_group),
             expire_marked: AtomicBool::new(false),
             detached: AtomicBool::new(false),
+            unmounting: AtomicBool::new(false),
             locked: AtomicBool::new(false),
             owner_ns_id: AtomicU64::new(0),
             owner_table: spin::Once::new(),
             writer_gate: AtomicU64::new(initial_gate),
             fs_state,
+            owner,
             source,
             idmap,
             _charge: charge_arc::<Self>()?,
@@ -317,6 +872,37 @@ impl Mount {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| FsError::NoSpace)?;
         Self::try_represent_with_attrs(id, fs, covered, flags, propagation, retirement)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new_with_root_fs_state_idmap_and_owner(
+        fs: Arc<dyn FileSystem>,
+        root: Arc<dyn Inode>,
+        covered: Option<&ResolvedPath>,
+        flags: u64,
+        propagation: u32,
+        fs_state: Arc<FsWriteState>,
+        source: Option<Arc<MountSource>>,
+        idmap: Option<Arc<kernel_core::user_namespace::MountIdmap>>,
+        owner: FsOwnerGuard,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let id = NEXT_MOUNT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| FsError::NoSpace)?;
+        Self::try_represent_with_root_fs_state_idmap_and_owner(
+            id,
+            fs,
+            root,
+            covered,
+            flags,
+            propagation,
+            fs_state,
+            source,
+            idmap,
+            owner,
+            retirement,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -415,6 +1001,31 @@ impl Mount {
     ) -> Result<Arc<Self>, FsError> {
         let state = MountState::try_new(flags, propagation)?;
         Self::try_represent_with_state(id, fs, covered, state, retirement)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_represent_with_root_fs_state_idmap_and_owner(
+        id: u64,
+        fs: Arc<dyn FileSystem>,
+        root: Arc<dyn Inode>,
+        covered: Option<&ResolvedPath>,
+        flags: u64,
+        propagation: u32,
+        fs_state: Arc<FsWriteState>,
+        source: Option<Arc<MountSource>>,
+        idmap: Option<Arc<kernel_core::user_namespace::MountIdmap>>,
+        owner: FsOwnerGuard,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let state = MountState::try_new_with_fs_state_idmap_and_owner(
+            flags,
+            propagation,
+            fs_state,
+            source,
+            idmap,
+            owner,
+        )?;
+        Self::try_represent_with_root_and_state(id, fs, root, covered, state, retirement)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -697,6 +1308,21 @@ impl Mount {
     #[inline]
     pub(crate) fn is_detached(&self) -> bool {
         self.state.detached.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_unmounting(&self, unmounting: bool) {
+        self.state.unmounting.store(unmounting, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_unmounting(&self) -> bool {
+        self.state.unmounting.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn lifecycle(&self) -> &Arc<FsLifecycle> {
+        self.state.owner.lifecycle()
     }
 
     #[inline]
@@ -1019,6 +1645,9 @@ impl MountView {
     /// namespace clone.
     pub(crate) fn canonical(&self, path: &ResolvedPath) -> Result<ResolvedPath, FsError> {
         let mount = self.mounts.get(&path.mount.id).unwrap_or(&path.mount);
+        if mount.is_unmounting() {
+            return Err(FsError::Busy);
+        }
         if !Arc::ptr_eq(&mount.fs, &path.mount.fs) || path.inode.fs_id() != mount.fs.fs_id() {
             return Err(FsError::CrossDev);
         }
@@ -1040,6 +1669,9 @@ impl MountView {
     ) -> Result<ResolvedPath, FsError> {
         if let Some(active) = self.mounts.get(&path.mount.id) {
             if Arc::ptr_eq(&active.state, &path.mount.state) {
+                if active.is_unmounting() {
+                    return Err(FsError::Busy);
+                }
                 if !Arc::ptr_eq(&active.fs, &path.mount.fs)
                     || path.inode.fs_id() != active.fs.fs_id()
                 {
@@ -1062,6 +1694,9 @@ impl MountView {
                 let owner_view = owner_table.view.read();
                 if let Some(active) = owner_view.mounts.get(&path.mount.id) {
                     if Arc::ptr_eq(&active.state, &path.mount.state) {
+                        if active.is_unmounting() {
+                            return Err(FsError::Busy);
+                        }
                         if !Arc::ptr_eq(&active.fs, &path.mount.fs)
                             || path.inode.fs_id() != active.fs.fs_id()
                         {
@@ -1075,6 +1710,9 @@ impl MountView {
                     }
                 }
             }
+        }
+        if path.mount.is_unmounting() {
+            return Err(FsError::Busy);
         }
         if path.inode.fs_id() != path.mount.fs.fs_id() {
             return Err(FsError::CrossDev);
@@ -1092,6 +1730,9 @@ impl MountView {
         put_old: &ResolvedPath,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Self, FsError> {
+        if self.mounts.values().any(|mount| mount.is_unmounting()) {
+            return Err(FsError::Busy);
+        }
         if self.transitions.len() >= MAX_ROOT_TRANSITIONS {
             return Err(FsError::NoMem);
         }
@@ -1213,6 +1854,9 @@ pub(crate) struct NamespaceMountTable {
     rcu_mount_count: AtomicUsize,
     rcu_covered_bloom: AtomicU64,
     rcu_has_transitions: AtomicBool,
+    /// Number of active two-phase ordinary unmounts currently reserving mounts
+    /// in this namespace while `shutdown_sync()` runs outside `topology::write()`.
+    unmounting_count: AtomicUsize,
     _charge: HeapCharge,
 }
 
@@ -1268,6 +1912,11 @@ impl NamespaceMountTable {
         let mut view = MountView::empty(ns_id);
         if let Some(parent) = parent {
             let source = parent.view.read();
+            if parent.is_unmounting_active()
+                || source.mounts.values().any(|mount| mount.is_unmounting())
+            {
+                return Err(FsError::Busy);
+            }
             view.mounts
                 .try_reserve(source.mounts.len())
                 .map_err(|_| FsError::NoMem)?;
@@ -1317,7 +1966,8 @@ impl NamespaceMountTable {
                     }
                     (Some(_), None) => return Err(FsError::Invalid),
                 };
-                let cloned = Mount::try_represent_with_root_fs_state_and_idmap(
+                let owner = src_mount.lifecycle().try_acquire_owner()?;
+                let cloned = Mount::try_represent_with_root_fs_state_idmap_and_owner(
                     cur_id,
                     src_mount.fs.clone(),
                     src_mount.root.clone(),
@@ -1327,6 +1977,7 @@ impl NamespaceMountTable {
                     Arc::clone(&src_mount.state.fs_state),
                     src_mount.state.source.clone(),
                     src_mount.state.idmap.clone(),
+                    owner,
                     retirement,
                 )?;
                 let src_pg = src_mount.peer_group();
@@ -1379,6 +2030,7 @@ impl NamespaceMountTable {
             rcu_mount_count: AtomicUsize::new(init_mount_count),
             rcu_covered_bloom: AtomicU64::new(init_covered_bloom),
             rcu_has_transitions: AtomicBool::new(init_has_transitions),
+            unmounting_count: AtomicUsize::new(0),
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)?;
@@ -1422,6 +2074,29 @@ impl NamespaceMountTable {
     #[inline]
     pub(crate) fn ns_id(&self) -> u64 {
         self.ns_id
+    }
+
+    #[inline]
+    pub(crate) fn is_unmounting_active(&self) -> bool {
+        self.unmounting_count.load(Ordering::Acquire) > 0
+    }
+
+    #[inline]
+    pub(crate) fn inc_unmounting(&self) {
+        let _ = self
+            .unmounting_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_add(1))
+            });
+    }
+
+    #[inline]
+    pub(crate) fn dec_unmounting(&self) {
+        let _ = self
+            .unmounting_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
     }
 
     #[inline]
@@ -2529,6 +3204,9 @@ fn cross_down_in_view(
         let Some(mount) = crossing else {
             return Ok(path);
         };
+        if mount.is_unmounting() {
+            return Err(FsError::Busy);
+        }
         if no_xdev {
             return Err(FsError::CrossDev);
         }
@@ -2682,6 +3360,9 @@ fn cross_down_with_locks(
             let Some(mount) = crossing_opt else {
                 return Ok(path);
             };
+            if mount.is_unmounting() {
+                return Err(FsError::Busy);
+            }
             if no_xdev {
                 return Err(FsError::CrossDev);
             }
@@ -2691,6 +3372,9 @@ fn cross_down_with_locks(
                 if !context.permits_dac_on_mount(&path.mount, &dac, false, false, true) {
                     return Err(FsError::PermDenied);
                 }
+            }
+            if mount.is_unmounting() {
+                return Err(FsError::Busy);
             }
             if clear_expire {
                 mount.clear_expire_mark();
@@ -2744,6 +3428,9 @@ fn cross_down_with_locks(
                 let Some((mount, owner_epoch)) = crossing_opt else {
                     return Ok(path);
                 };
+                if mount.is_unmounting() {
+                    return Err(FsError::Busy);
+                }
                 if no_xdev {
                     return Err(FsError::CrossDev);
                 }
@@ -2753,6 +3440,9 @@ fn cross_down_with_locks(
                     if !context.permits_dac_on_mount(&path.mount, &dac, false, false, true) {
                         return Err(FsError::PermDenied);
                     }
+                }
+                if mount.is_unmounting() {
+                    return Err(FsError::Busy);
                 }
                 if clear_expire {
                     mount.clear_expire_mark();
@@ -3606,6 +4296,9 @@ fn resolve_from_start_fast_tracked(
                     let Some(mount) = crossing else {
                         break;
                     };
+                    if mount.is_unmounting() {
+                        return Err(FsError::Busy);
+                    }
                     if current.inode.is_dir() && euid != 0 {
                         let dac = current.inode.dac_meta()?;
                         if !crate::manager::permission_bits_allow_strict(

@@ -37,6 +37,8 @@ static BDI_FLUSH_WAITQ: Once<net::WaitQueue> = Once::new();
 static BDI_FLUSH_HANDLE: Mutex<Option<KthreadHandle>> = Mutex::new(None);
 static BDI_FLUSH_RUNNING: AtomicBool = AtomicBool::new(false);
 static BDI_FLUSH_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static PENDING_FS_SHUTDOWN_HINT: AtomicBool = AtomicBool::new(false);
+static VFS_PENDING_SHUTDOWN_DRAIN_CALLBACK: Mutex<Option<fn()>> = Mutex::new(None);
 static BDI_FLUSH_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static BDI_FLUSH_GEN: AtomicUsize = AtomicUsize::new(0);
 static BDI_FLUSH_LAST_POLL_WAKE_MS: AtomicU64 = AtomicU64::new(0);
@@ -95,6 +97,34 @@ pub fn bdi_flush_stats() -> BdiFlushStats {
     }
 }
 
+/// Register the VFS deferred filesystem-shutdown drain callback executed by
+/// `bdi-flush` (and top-level safe housekeeping) independently of dirty-page
+/// writeback thresholds.
+pub fn register_vfs_pending_shutdown_drain_callback(cb: fn()) {
+    *VFS_PENDING_SHUTDOWN_DRAIN_CALLBACK.lock() = Some(cb);
+}
+
+/// Lock-free, allocation-free signal safe from arbitrary `Drop` contexts
+/// indicating that at least one filesystem entered `PENDING(0)` and requires
+/// process-context `shutdown_sync()`.
+#[inline]
+pub fn note_pending_fs_shutdown() {
+    PENDING_FS_SHUTDOWN_HINT.store(true, Ordering::Release);
+    BDI_FLUSH_WAKE_PENDING.store(true, Ordering::Release);
+}
+
+/// Drain any pending VFS deferred filesystem shutdowns in sleepable process
+/// context (called by `bdi-flush` and top-level safe housekeeping).
+fn maybe_drain_pending_fs_shutdowns() {
+    if !PENDING_FS_SHUTDOWN_HINT.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let cb = *VFS_PENDING_SHUTDOWN_DRAIN_CALLBACK.lock();
+    if let Some(drain) = cb {
+        drain();
+    }
+}
+
 /// Wake the `bdi-flush` background writeback thread asynchronously.
 /// Safe from any process context with no locks held.
 pub fn wakeup_bdi_flush() {
@@ -116,7 +146,10 @@ pub fn poll_or_wake_bdi_flush(now_ms: u64) -> usize {
     mm::page_cache::update_writeback_clock(now_ms);
     if is_bdi_flush_running() {
         let hint = mm::page_cache::take_bg_wake_hint();
-        if hint || BDI_FLUSH_WAKE_PENDING.load(Ordering::Acquire) {
+        if hint
+            || BDI_FLUSH_WAKE_PENDING.load(Ordering::Acquire)
+            || PENDING_FS_SHUTDOWN_HINT.load(Ordering::Acquire)
+        {
             BDI_FLUSH_LAST_POLL_WAKE_MS.store(now_ms, Ordering::Release);
             wakeup_bdi_flush();
             return 0;
@@ -132,6 +165,10 @@ pub fn poll_or_wake_bdi_flush(now_ms: u64) -> usize {
         }
         return 0;
     }
+    // `poll_or_wake_bdi_flush()` may be invoked from softirq context where
+    // sleeping is forbidden. Preserve `PENDING_FS_SHUTDOWN_HINT` intact so
+    // `bdi-flush` (once started) or sleepable `run_bdi_flush_pass` / reboot
+    // drains it safely in process context.
     mm::page_cache::maybe_run_background_writeback(now_ms)
 }
 
@@ -232,6 +269,7 @@ pub fn flush_dirty_for_reclaim() -> usize {
 /// `BDI_FLUSH_MAX_BATCHES_PER_WAKE` batches of `BDI_FLUSH_BATCH_PAGES` pages),
 /// yielding between batches so normal tasks are never starved.
 pub fn run_bdi_flush_pass(now_ms: u64) -> usize {
+    maybe_drain_pending_fs_shutdowns();
     mm::page_cache::update_writeback_clock(now_ms);
     if !mm::page_cache::needs_background_writeback(now_ms) {
         return 0;
@@ -292,8 +330,10 @@ fn bdi_flush_thread_fn(gen: usize) -> i32 {
     {
         let epoch = waitq.wake_epoch();
         let wake_requested = BDI_FLUSH_WAKE_PENDING.swap(false, Ordering::AcqRel);
+        let pending_fs = PENDING_FS_SHUTDOWN_HINT.load(Ordering::Acquire);
         let now_ms = crate::time::current_timestamp_ms();
         let due_now = wake_requested
+            || pending_fs
             || (!no_progress_backoff && mm::page_cache::needs_background_writeback(now_ms));
 
         if !due_now {

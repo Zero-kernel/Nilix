@@ -324,6 +324,11 @@ pub(crate) fn permission_bits_allow_dac(
     )
 }
 
+pub(crate) struct FsRegistryEntry {
+    pub(crate) fs: Arc<dyn FileSystem>,
+    pub(crate) lifecycle: Arc<crate::path::FsLifecycle>,
+}
+
 /// Global VFS registry; namespace identities own tables through their destruction hook.
 pub struct Vfs {
     mount_tables: RwLock<mm::AdmittedMap<NamespaceId, Arc<crate::path::NamespaceMountTable>>>,
@@ -340,6 +345,14 @@ pub struct Vfs {
     devpts: RwLock<Option<Arc<crate::devpts::DevPtsFs>>>,
     retirement: RwLock<Option<Arc<crate::topology::Retirement<crate::path::Mount>>>>,
     exec_handles: RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
+    /// Persistent per-filesystem-instance lifecycle registry keyed by
+    /// `fs_identity(&fs)`. Keeps each live or pending-shutdown filesystem
+    /// discoverable for finalization and reboot without contributing logical
+    /// ownership to `FsLifecycle`.
+    fs_registry: RwLock<mm::AdmittedMap<usize, FsRegistryEntry>>,
+    /// Lazily-allocated count of `PENDING(0)` entries in `fs_registry` awaiting
+    /// safe process-context `shutdown_sync()`.
+    pending_shutdown_count: RwLock<Option<Arc<core::sync::atomic::AtomicUsize>>>,
 }
 
 impl Vfs {
@@ -1259,6 +1272,9 @@ pub fn register_syscall_callbacks() {
         vfs_sync_file_range_callback,
     );
     kernel_core::syscall::register_vfs_shutdown_sync_callback(vfs_shutdown_sync_callback);
+    kernel_core::bdi_flush::register_vfs_pending_shutdown_drain_callback(|| {
+        VFS.drain_pending_fs_shutdowns();
+    });
     kernel_core::register_vfs_pread_callback(vfs_pread_callback); // proper fix
     kernel_core::register_vfs_pwrite_callback(vfs_pwrite_callback); // proper fix
     kernel_core::syscall::register_vfs_flock_callback(vfs_flock_callback);
@@ -1803,8 +1819,8 @@ pub fn register_syscall_callbacks() {
 /// parent namespace mounts could leak into the child.
 fn mount_ns_materialize_callback(
     ns: &alloc::sync::Arc<kernel_core::MountNamespace>,
-) -> Result<(), ()> {
-    VFS.materialize_namespace(ns).map_err(|_| ())
+) -> Result<(), SyscallError> {
+    VFS.materialize_namespace(ns).map_err(fs_error_to_syscall)
 }
 
 fn mount_ns_materialize_rollback_callback(ns: &alloc::sync::Arc<kernel_core::MountNamespace>) {
@@ -3233,6 +3249,9 @@ static WRITEBACK_FS_CURSOR: core::sync::atomic::AtomicUsize =
 /// pressure or periodic background thresholds. Uses non-blocking mount/inode
 /// snapshots when `nonblocking == true` so reclaim can never self-deadlock.
 fn vfs_writeback_dirty_callback(target_pages: usize, nonblocking: bool) -> usize {
+    if !nonblocking && VFS.has_pending_fs_shutdowns() {
+        VFS.drain_pending_fs_shutdowns();
+    }
     if target_pages == 0 {
         return 0;
     }
@@ -3273,27 +3292,11 @@ fn vfs_writeback_dirty_callback(target_pages: usize, nonblocking: bool) -> usize
     flushed
 }
 
-/// Best-effort flush of every mounted filesystem across all live mount
-/// namespaces during PID 1 shutdown so buffered writes (e.g. ext2 writeback)
-/// reach durable media before the guest halts.
+/// Best-effort flush of every live, detached, or pending-finalization filesystem
+/// across all namespaces during PID 1 / system shutdown so buffered writes
+/// (e.g. ext2 writeback) reach durable media before the guest halts.
 fn vfs_shutdown_sync_callback() {
-    let Ok(filesystems) = VFS.all_mounted_filesystems() else {
-        return;
-    };
-    for filesystem in filesystems.iter() {
-        match filesystem.shutdown_sync() {
-            Ok(()) | Err(FsError::NotSupported) => {}
-            Err(error) => {
-                klog!(
-                    Warn,
-                    "shutdown sync: {} fs {} failed: {:?}",
-                    filesystem.fs_type(),
-                    filesystem.fs_id(),
-                    error
-                );
-            }
-        }
-    }
+    VFS.shutdown_sync_all_filesystems();
 }
 
 const SYNC_FILE_RANGE_VALID_FLAGS: u32 = 1 | 2 | 4; // WAIT_BEFORE | WRITE | WAIT_AFTER

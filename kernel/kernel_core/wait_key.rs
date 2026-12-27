@@ -115,6 +115,8 @@ pub enum WaitKey {
     FilePos(u64),
     /// Striped sleepable disk-inode metadata lock contention wait key.
     DiskMeta(u64),
+    /// Filesystem lifecycle finalization completion wait key.
+    FsShutdown(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -160,6 +162,7 @@ impl WaitKey {
             Self::DrmClient(id) => (34, id),
             Self::FilePos(id) => (35, id),
             Self::DiskMeta(id) => (36, id),
+            Self::FsShutdown(id) => (37, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };

@@ -428,6 +428,13 @@ pub trait FileSystem: Send + Sync {
         self.sync()
     }
 
+    /// True if this filesystem instance has undergone irreversible terminal
+    /// teardown (e.g. an aborted/destroyed FUSE connection) and must not be
+    /// admitted into a fresh lifecycle generation.
+    fn is_shutdown(&self) -> bool {
+        false
+    }
+
     /// Best-effort bounded dirty-page writeback for memory-pressure reclaim and
     /// periodic background flushing.
     ///

@@ -10,6 +10,8 @@ use mm::HeapClass;
 use spin::Mutex;
 
 /// One node of a detached mount tree captured by `open_tree(OPEN_TREE_CLONE)`.
+type LifecycleSnapshotEntry = (Arc<dyn FileSystem>, Arc<path::FsLifecycle>);
+
 struct PinnedMountNode {
     parent_idx: Option<usize>,
     covered_inode: Option<Arc<dyn Inode>>,
@@ -19,6 +21,9 @@ struct PinnedMountNode {
     /// the backing filesystem root).
     root_inode: Arc<dyn Inode>,
     fs_state: Arc<crate::path::FsWriteState>,
+    /// Logical filesystem ownership token keeping `FsLifecycle` active while
+    /// this detached mount tree remains usable.
+    owner: crate::path::FsOwnerGuard,
     source: Option<Arc<crate::path::MountSource>>,
     flags: u64,
     propagation: u32,
@@ -575,6 +580,9 @@ fn probe_open_path_cache(
             && entry.gid == gid
             && &entry.path[..len] == bytes
         {
+            if entry.mount.is_unmounting() {
+                return None;
+            }
             return Some(ResolvedPath {
                 mount: Arc::clone(&entry.mount),
                 inode: Arc::clone(&entry.inode),
@@ -604,7 +612,7 @@ fn insert_open_path_cache(
         return;
     }
     let bytes = name.as_bytes();
-    if bytes.len() > OPEN_PATH_CACHE_MAX_LEN {
+    if bytes.len() > OPEN_PATH_CACHE_MAX_LEN || resolved.mount.is_unmounting() {
         return;
     }
     let mut path_buf = [0u8; OPEN_PATH_CACHE_MAX_LEN];
@@ -667,6 +675,311 @@ impl Vfs {
             devpts: RwLock::new(None),
             retirement: RwLock::new(None),
             exec_handles: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
+            fs_registry: RwLock::new(mm::AdmittedMap::new(HeapClass::Vfs)),
+            pending_shutdown_count: RwLock::new(None),
+        }
+    }
+
+    fn pending_shutdown_counter(&self) -> Result<Arc<core::sync::atomic::AtomicUsize>, FsError> {
+        if let Some(existing) = self.pending_shutdown_count.read().as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let prepared =
+            Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).map_err(|_| FsError::NoMem)?;
+        Ok(Arc::clone(
+            self.pending_shutdown_count.write().get_or_insert(prepared),
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_fs_shutdowns(&self) -> bool {
+        self.pending_shutdown_count
+            .read()
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire) > 0)
+    }
+
+    /// Acquire a logical filesystem owner token in `fs_registry` for a new
+    /// mount or detached `fsmount` node. Returns `(guard, created_new)` where
+    /// `created_new` is `true` only when a brand-new `FsRegistryEntry` was
+    /// inserted by this call.
+    fn acquire_fs_owner(
+        &self,
+        fs: &Arc<dyn FileSystem>,
+    ) -> Result<(path::FsOwnerGuard, bool), FsError> {
+        if fs.is_shutdown() {
+            return Err(FsError::Io);
+        }
+        let key = path::fs_identity(fs);
+        {
+            let registry = self.fs_registry.read();
+            if let Some(entry) = registry.get(&key) {
+                if Arc::ptr_eq(&entry.fs, fs) && !entry.lifecycle.is_finalized() {
+                    return entry.lifecycle.try_acquire_owner().map(|g| (g, false));
+                }
+            }
+        }
+        let counter = self.pending_shutdown_counter()?;
+        let (new_lc, new_guard) = path::FsLifecycle::try_new_with_owner(Some(counter))?;
+        let mut replaced_entry: Option<crate::manager::FsRegistryEntry> = None;
+        let result = {
+            let mut registry = self.fs_registry.write();
+            if let Some(entry) = registry.get(&key) {
+                if Arc::ptr_eq(&entry.fs, fs) {
+                    if !entry.lifecycle.is_finalized() {
+                        let _ = new_guard.cancel_unpublished();
+                        return entry.lifecycle.try_acquire_owner().map(|g| (g, false));
+                    }
+                    replaced_entry = registry.remove(&key);
+                } else {
+                    // Different allocation at same key should not happen while
+                    // `entry.fs` stays alive; fail closed defensively.
+                    let _ = new_guard.cancel_unpublished();
+                    return Err(FsError::Busy);
+                }
+            }
+            if fs.is_shutdown() {
+                let _ = new_guard.cancel_unpublished();
+                Err(FsError::Io)
+            } else if registry
+                .try_insert(
+                    key,
+                    crate::manager::FsRegistryEntry {
+                        fs: Arc::clone(fs),
+                        lifecycle: Arc::clone(&new_lc),
+                    },
+                )
+                .is_err()
+            {
+                let _ = new_guard.cancel_unpublished();
+                Err(FsError::NoMem)
+            } else {
+                Ok((new_guard, true))
+            }
+        };
+        drop(replaced_entry);
+        result
+    }
+
+    /// Remove a finalized entry from `fs_registry` and drop its strong
+    /// filesystem reference strictly outside the registry lock.
+    fn remove_finalized_registry_entry(
+        &self,
+        fs: &Arc<dyn FileSystem>,
+        lifecycle: &Arc<path::FsLifecycle>,
+    ) {
+        let key = path::fs_identity(fs);
+        let removed = {
+            let mut registry = self.fs_registry.write();
+            let matches = registry
+                .get(&key)
+                .is_some_and(|e| Arc::ptr_eq(&e.lifecycle, lifecycle));
+            if matches {
+                registry.remove(&key)
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+
+    /// Clean up a newly created, unpublished lifecycle whose sole `FsOwnerGuard`
+    /// dropped into `PENDING(0)` because `Mount` allocation failed before
+    /// publication. Does nothing if `created_new` is `false` (another live owner
+    /// existed) and never drops the final `Arc<dyn FileSystem>` (callers retain
+    /// an outer keepalive reference outside `topology::write()`).
+    fn cancel_unpublished_mount_failure(
+        &self,
+        fs: &Arc<dyn FileSystem>,
+        lifecycle: &Arc<path::FsLifecycle>,
+        created_new: bool,
+    ) {
+        if !created_new {
+            return;
+        }
+        if lifecycle.cancel_pending_unpublished() {
+            self.remove_finalized_registry_entry(fs, lifecycle);
+        }
+    }
+
+    /// Execute `shutdown_sync()` for a specific `PENDING(0)` lifecycle outside
+    /// all VFS locks, then retire and drop its registry entry.
+    fn finalize_pending_lifecycle(&self, lifecycle: &Arc<path::FsLifecycle>) {
+        if lifecycle.try_claim_pending() != path::PendingClaim::Claimed {
+            return;
+        }
+        let fs_opt = {
+            let registry = self.fs_registry.read();
+            let found = registry
+                .values()
+                .find(|entry| Arc::ptr_eq(&entry.lifecycle, lifecycle))
+                .map(|entry| Arc::clone(&entry.fs));
+            found
+        };
+        if let Some(fs) = fs_opt {
+            match fs.shutdown_sync() {
+                Ok(()) | Err(FsError::NotSupported) => {}
+                Err(error) => {
+                    klog!(
+                        Warn,
+                        "deferred shutdown sync: {} fs {} failed: {:?}",
+                        fs.fs_type(),
+                        fs.fs_id(),
+                        error
+                    );
+                }
+            }
+            lifecycle.complete_finalizing();
+            self.remove_finalized_registry_entry(&fs, lifecycle);
+            lifecycle.notify_waiters();
+            drop(fs);
+        } else {
+            lifecycle.complete_finalizing();
+            lifecycle.notify_waiters();
+        }
+    }
+
+    /// Drain all `PENDING(0)` filesystems in `fs_registry`, invoking
+    /// `shutdown_sync()` outside all VFS locks and releasing their registry
+    /// entries. Must only be called in sleepable process context with no
+    /// topology, mount-view, or registry locks held.
+    pub fn drain_pending_fs_shutdowns(&self) {
+        if !self.has_pending_fs_shutdowns() {
+            return;
+        }
+        loop {
+            let claimed = {
+                let registry = self.fs_registry.read();
+                let mut found: Option<(Arc<dyn FileSystem>, Arc<path::FsLifecycle>)> = None;
+                for entry in registry.values() {
+                    if entry.lifecycle.is_pending()
+                        && entry.lifecycle.try_claim_pending() == path::PendingClaim::Claimed
+                    {
+                        found = Some((Arc::clone(&entry.fs), Arc::clone(&entry.lifecycle)));
+                        break;
+                    }
+                }
+                found
+            };
+            let Some((fs, lifecycle)) = claimed else {
+                break;
+            };
+            match fs.shutdown_sync() {
+                Ok(()) | Err(FsError::NotSupported) => {}
+                Err(error) => {
+                    klog!(
+                        Warn,
+                        "deferred shutdown sync: {} fs {} failed: {:?}",
+                        fs.fs_type(),
+                        fs.fs_id(),
+                        error
+                    );
+                }
+            }
+            lifecycle.complete_finalizing();
+            self.remove_finalized_registry_entry(&fs, &lifecycle);
+            lifecycle.notify_waiters();
+            drop(fs);
+        }
+    }
+
+    /// Snapshot every filesystem currently tracked in `fs_registry` (mounted,
+    /// ordinary-unmounting, detached-busy, unattached `open_tree`, and pending
+    /// deferred shutdowns) together with its [`path::FsLifecycle`].
+    fn all_lifecycle_filesystems(
+        &self,
+    ) -> Result<mm::AdmittedVec<LifecycleSnapshotEntry>, FsError> {
+        let mut out = mm::AdmittedVec::new(HeapClass::Vfs);
+        let registry = self.fs_registry.read();
+        out.try_reserve_exact(registry.len())
+            .map_err(|_| FsError::NoMem)?;
+        for entry in registry.values() {
+            out.push_reserved((Arc::clone(&entry.fs), Arc::clone(&entry.lifecycle)))
+                .map_err(|_| FsError::NoMem)?;
+        }
+        Ok(out)
+    }
+
+    fn reboot_sync_one_entry(&self, fs: &Arc<dyn FileSystem>, lifecycle: &Arc<path::FsLifecycle>) {
+        loop {
+            match lifecycle.try_begin_reboot_sync() {
+                path::RebootSyncClaim::AlreadyFinalized => break,
+                path::RebootSyncClaim::Wait => {
+                    lifecycle.wait_until_not_finalizing_or_rebooting();
+                }
+                path::RebootSyncClaim::ClaimedPending => {
+                    match fs.shutdown_sync() {
+                        Ok(()) | Err(FsError::NotSupported) => {}
+                        Err(error) => {
+                            klog!(
+                                Warn,
+                                "shutdown sync: {} fs {} failed: {:?}",
+                                fs.fs_type(),
+                                fs.fs_id(),
+                                error
+                            );
+                        }
+                    }
+                    lifecycle.complete_finalizing();
+                    self.remove_finalized_registry_entry(fs, lifecycle);
+                    lifecycle.notify_waiters();
+                    break;
+                }
+                path::RebootSyncClaim::ClaimedActive => {
+                    match fs.shutdown_sync() {
+                        Ok(()) | Err(FsError::NotSupported) => {}
+                        Err(error) => {
+                            klog!(
+                                Warn,
+                                "shutdown sync: {} fs {} failed: {:?}",
+                                fs.fs_type(),
+                                fs.fs_id(),
+                                error
+                            );
+                        }
+                    }
+                    let became_pending = lifecycle.finish_reboot_sync_active();
+                    lifecycle.notify_waiters();
+                    if !became_pending {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lifecycle-aware system shutdown / reboot flush. Coordinates with any
+    /// in-progress ordinary or deferred `shutdown_sync()`, drains `PENDING`
+    /// entries, covers detached-but-still-open filesystems, and avoids issuing
+    /// concurrent or post-finalization `shutdown_sync()` calls.
+    pub(crate) fn shutdown_sync_all_filesystems(&self) {
+        if let Ok(entries) = self.all_lifecycle_filesystems() {
+            for (fs, lifecycle) in entries.iter() {
+                self.reboot_sync_one_entry(fs, lifecycle);
+            }
+            drop(entries);
+            return;
+        }
+        // Allocation-free OOM fallback: traverse `fs_registry` by strictly
+        // increasing key, releasing `fs_registry.read()` before each wait or
+        // `shutdown_sync()`, so active, detached, pending, and finalizing
+        // filesystems are all still coordinated and flushed.
+        let mut last_key: Option<usize> = None;
+        loop {
+            let next = {
+                let registry = self.fs_registry.read();
+                let found = registry
+                    .iter()
+                    .find(|(&k, _)| last_key.is_none_or(|prev| k > prev))
+                    .map(|(&k, entry)| (k, Arc::clone(&entry.fs), Arc::clone(&entry.lifecycle)));
+                found
+            };
+            let Some((key, fs, lifecycle)) = next else {
+                break;
+            };
+            last_key = Some(key);
+            self.reboot_sync_one_entry(&fs, &lifecycle);
+            drop(fs);
         }
     }
 
@@ -1403,6 +1716,7 @@ impl Vfs {
         fs: Arc<dyn FileSystem>,
         shared_fs_state: Option<Arc<crate::path::FsWriteState>>,
     ) -> Result<(), FsError> {
+        let _fs_keepalive = Arc::clone(&fs);
         let table = self.ensure_namespace_table(ns)?;
         let retirement = self.retirement()?;
         let topology = topology::write();
@@ -1572,6 +1886,9 @@ impl Vfs {
             {
                 return Err(FsError::NotFound);
             }
+            if covered.mount.is_unmounting() {
+                return Err(FsError::Busy);
+            }
             if root_override.is_some() {
                 if mount_root.is_dir() != covered.inode.is_dir() {
                     return Err(FsError::NotDir);
@@ -1609,8 +1926,11 @@ impl Vfs {
                 crate::path::FsWriteState::try_new((flags & crate::path::MOUNT_FLAG_RDONLY) != 0)?
             }
         };
-        let mount = Mount::try_new_with_root_fs_state_and_idmap(
-            fs,
+        view.mounts.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        let (owner, created_new) = self.acquire_fs_owner(&fs)?;
+        let owner_lc = Arc::clone(owner.lifecycle());
+        let mount = match Mount::try_new_with_root_fs_state_idmap_and_owner(
+            Arc::clone(&fs),
             mount_root,
             covered,
             flags,
@@ -1618,14 +1938,23 @@ impl Vfs {
             fs_state,
             source,
             idmap,
+            owner,
             retirement,
-        )?;
+        ) {
+            Ok(m) => m,
+            Err(err) => {
+                self.cancel_unpublished_mount_failure(&fs, &owner_lc, created_new);
+                return Err(err);
+            }
+        };
         mount.bind_owner_table(view.ns_id, owner_table);
         let id = mount.id;
         let ret = mount.clone();
-        view.mounts
-            .try_insert(id, mount)
-            .map_err(|_| FsError::NoMem)?;
+        if let Err((_, uninserted)) = view.mounts.insert_unique_reserved(id, mount) {
+            drop(uninserted);
+            self.cancel_unpublished_mount_failure(&fs, &owner_lc, created_new);
+            return Err(FsError::NoMem);
+        }
         if covered.is_none() {
             view.root = Some(id);
         }
@@ -1813,13 +2142,105 @@ impl Vfs {
         }
     }
 
-    /// Propagate an unmount performed under a `MOUNT_PROP_SHARED` parent mount
-    /// to every matching child mount attached under `SHARED`/`SLAVE` peers in
-    /// the same peer group across all active mount namespaces.
+    /// Collect matching peer mounts under a `MOUNT_PROP_SHARED` parent across
+    /// all active mount namespaces into `victims` BEFORE mutating any mount
+    /// table so ordinary unmounts can commit or cancel atomically and lazy
+    /// detaches never drop mounts under `topology::write()`.
     ///
     /// Caller MUST hold `topology::write()` and MUST NOT hold any `table.view` lock.
     #[allow(clippy::too_many_arguments)]
-    fn propagate_umount_to_peers(
+    fn collect_propagated_ordinary_umount_peers(
+        &self,
+        origin_ns_id: u64,
+        origin_mount_id: u64,
+        parent_pg: u64,
+        covered_fs_id: u64,
+        covered_ino: u64,
+        target_fs: &Arc<dyn FileSystem>,
+        target_root_ino: u64,
+        caller_is_root_userns: bool,
+        victims: &mut mm::AdmittedVec<(Arc<NamespaceMountTable>, u64)>,
+    ) -> Result<(), FsError> {
+        if parent_pg == 0 {
+            return Ok(());
+        }
+        let mut tables: mm::AdmittedVec<Arc<NamespaceMountTable>> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        {
+            let registry = self.mount_tables.read();
+            tables
+                .try_reserve(registry.len())
+                .map_err(|_| FsError::NoMem)?;
+            for tbl in registry.values() {
+                tables
+                    .push_reserved(Arc::clone(tbl))
+                    .map_err(|_| FsError::NoMem)?;
+            }
+        }
+        let target_fs_id = target_fs.fs_id();
+        for other_table in tables.iter() {
+            let other_view = other_table.view.read();
+            // Non-root user namespaces must NEVER propagate unmounts into host
+            // ROOT_MNT_NAMESPACE or sibling container mount namespaces.
+            if !caller_is_root_userns && other_view.ns_id != origin_ns_id {
+                continue;
+            }
+            for m in other_view.mounts.values() {
+                if Some(m.id) == other_view.root {
+                    continue;
+                }
+                if other_view.ns_id == origin_ns_id && m.id == origin_mount_id {
+                    continue;
+                }
+                if m.covered_fs_id != covered_fs_id
+                    || m.covered_ino != covered_ino
+                    || m.fs.fs_id() != target_fs_id
+                    || !Arc::ptr_eq(&m.fs, target_fs)
+                    || m.root_inode().ino() != target_root_ino
+                {
+                    continue;
+                }
+                let parent_matches = m.parent.as_ref().is_some_and(|p| {
+                    p.peer_group() == parent_pg
+                        && matches!(
+                            p.propagation(),
+                            crate::path::MOUNT_PROP_SHARED | crate::path::MOUNT_PROP_SLAVE
+                        )
+                });
+                if !parent_matches {
+                    continue;
+                }
+                // Check active unmount reservation BEFORE the busy check so a
+                // competing ordinary unmount transaction is never silently skipped.
+                if m.is_unmounting() {
+                    return Err(FsError::Busy);
+                }
+                let has_children = other_view
+                    .mounts
+                    .values()
+                    .any(|c| c.parent_id == m.id && c.id != m.id);
+                if has_children || Arc::strong_count(m) > 1 || Arc::strong_count(&m.state) > 1 {
+                    continue;
+                }
+                let already = victims
+                    .as_slice()
+                    .iter()
+                    .any(|(t, id)| t.ns_id() == other_view.ns_id && *id == m.id);
+                if !already {
+                    victims
+                        .try_push((Arc::clone(other_table), m.id))
+                        .map_err(|_| FsError::NoMem)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Collect matching peer subtrees for `MNT_DETACH` propagation into
+    /// `plan` (`(table, mount_id, mark_detached_root)`) BEFORE mutating any
+    /// mount table so removal is completely allocation-free under `topology::write()`.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_propagated_detach_peers(
         &self,
         origin_ns_id: u64,
         parent_pg: u64,
@@ -1827,31 +2248,27 @@ impl Vfs {
         covered_ino: u64,
         target_fs_id: u64,
         target_root_ino: u64,
-        detach: bool,
-        detached: &mut mm::AdmittedVec<Arc<Mount>>,
         caller_is_root_userns: bool,
-    ) {
+        plan: &mut mm::AdmittedVec<(Arc<NamespaceMountTable>, u64, bool)>,
+    ) -> Result<(), FsError> {
         if parent_pg == 0 {
-            return;
+            return Ok(());
         }
         let mut tables: mm::AdmittedVec<Arc<NamespaceMountTable>> =
             mm::AdmittedVec::new(mm::HeapClass::Vfs);
         {
             let registry = self.mount_tables.read();
-            if tables.try_reserve(registry.len()).is_err() {
-                return;
-            }
+            tables
+                .try_reserve(registry.len())
+                .map_err(|_| FsError::NoMem)?;
             for tbl in registry.values() {
-                if tables.try_push(Arc::clone(tbl)).is_err() {
-                    return;
-                }
+                tables
+                    .push_reserved(Arc::clone(tbl))
+                    .map_err(|_| FsError::NoMem)?;
             }
         }
-
         for other_table in tables.iter() {
-            let mut other_view = other_table.write_view();
-            // Non-root user namespaces must NEVER propagate unmounts into host
-            // ROOT_MNT_NAMESPACE or sibling container mount namespaces.
+            let other_view = other_table.view.read();
             if !caller_is_root_userns && other_view.ns_id != origin_ns_id {
                 continue;
             }
@@ -1877,46 +2294,38 @@ impl Vfs {
                 if !parent_matches {
                     continue;
                 }
-                if !detach {
-                    let has_children = other_view
-                        .mounts
-                        .values()
-                        .any(|c| c.parent_id == m.id && c.id != m.id);
-                    if has_children || Arc::strong_count(m) > 1 || Arc::strong_count(&m.state) > 1 {
-                        continue;
-                    }
+                if m.is_unmounting() {
+                    return Err(FsError::Busy);
                 }
-                if victim_ids.try_push(m.id).is_err() {
-                    break;
+                let already = plan
+                    .as_slice()
+                    .iter()
+                    .any(|(t, id, _)| t.ns_id() == other_view.ns_id && *id == m.id);
+                if !already {
+                    victim_ids.try_push(m.id).map_err(|_| FsError::NoMem)?;
                 }
-            }
-            if victim_ids.is_empty() {
-                continue;
             }
             for &vid in victim_ids.iter() {
-                let ids = if detach {
-                    match Self::collect_mount_subtree_ids(&other_view.mounts, vid) {
-                        Ok(sub) => sub,
-                        Err(_) => continue,
-                    }
-                } else {
-                    let mut one: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-                    if one.try_push(vid).is_err() {
-                        continue;
-                    }
-                    one
-                };
+                let ids = Self::collect_mount_subtree_ids(&other_view.mounts, vid)
+                    .map_err(|_| FsError::NoMem)?;
                 for &mid in ids.iter() {
-                    if let Some(m) = other_view.mounts.remove(&mid) {
-                        if detach && mid == vid {
-                            m.mark_detached();
+                    if let Some(m) = other_view.mounts.get(&mid) {
+                        if m.is_unmounting() {
+                            return Err(FsError::Busy);
                         }
-                        let _ = detached.try_push(m);
+                    }
+                    let already = plan
+                        .as_slice()
+                        .iter()
+                        .any(|(t, id, _)| t.ns_id() == other_view.ns_id && *id == mid);
+                    if !already {
+                        plan.try_push((Arc::clone(other_table), mid, mid == vid))
+                            .map_err(|_| FsError::NoMem)?;
                     }
                 }
             }
-            other_view.recompute_covered_bloom();
         }
+        Ok(())
     }
 
     pub fn mount(&self, name: &str, fs: Arc<dyn FileSystem>) -> Result<(), FsError> {
@@ -1930,6 +2339,7 @@ impl Vfs {
             .map_err(|_| FsError::PermDenied)?;
         lsm::hook_file_mount(&context.subject, 0, hash_path(name), 0, 0)
             .map_err(|_| FsError::PermDenied)?;
+        let _fs_keepalive = Arc::clone(&fs);
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let retirement = self.retirement()?;
         let topology = topology::write();
@@ -1966,99 +2376,168 @@ impl Vfs {
         lsm::hook_file_umount(&context.subject, hash_path(name), 0)
             .map_err(|_| FsError::PermDenied)?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let removed =
-            {
-                let _topology = topology::write();
-                let mut view = table.write_view();
-                context.revalidate()?;
-                let parent_blocking = target
-                    .mount
-                    .parent
-                    .as_ref()
-                    .is_some_and(|p| p.target().fs.is_userspace_blocking());
-                if !target_blocking && !parent_blocking {
-                    let current = path::resolve(
-                        &context,
-                        &view,
-                        name,
-                        ResolveFlags::empty(),
-                        FinalLink::Follow,
-                        false,
-                    )?
-                    .found()?;
-                    if !current.same(&target) {
-                        return Err(FsError::Again);
-                    }
-                }
-                if Some(target.mount.id) == view.root
-                    || target.inode.ino() != target.mount.root_inode().ino()
-                {
-                    return Err(FsError::Busy);
-                }
-                if view.mounts.values().any(|mount| {
-                    mount.parent.as_ref().map(|parent| parent.id) == Some(target.mount.id)
-                }) {
-                    return Err(FsError::Busy);
-                }
-                let target_mount_id = target.mount.id;
-                // Drop local `ResolvedPath` and `OperationContext` references
-                // before checking sole filesystem ownership outside `topology::write()`.
-                drop(target);
-                drop(context);
-                let removed = view
-                    .mounts
-                    .remove(&target_mount_id)
-                    .ok_or(FsError::NotFound)?;
-                view.recompute_covered_bloom();
-                removed
-            };
-        // Flush/shut down the filesystem ONLY after releasing `topology::write()`
-        // and ONLY when this removed mount is the sole remaining user of `fs`
-        // (no remaining bind aliases, other namespaces, or open handles; #464 vfs-core-6).
-        let sync_res = if Arc::strong_count(&removed) == 1
-            && Arc::strong_count(&removed.state) == 1
-            && Arc::strong_count(&removed.fs) == 1
-        {
-            match removed.fs.shutdown_sync() {
-                Ok(()) | Err(FsError::NotSupported) => Ok(()),
-                Err(error) => {
-                    Self::try_restore_failed_umount_mount(&table, removed);
-                    return Err(error);
-                }
-            }
-        } else {
-            Ok(())
-        };
-        drop(removed);
-        invalidate_exec_image_cache_all();
-        sync_res
-    }
 
-    /// Best-effort rollback when an ordinary (non-`MNT_DETACH`) `shutdown_sync()`
-    /// fails after releasing `topology::write()`: re-inserts `mount` into `table`
-    /// if its parent mount is still live and nothing has taken its mountpoint.
-    fn try_restore_failed_umount_mount(table: &Arc<NamespaceMountTable>, mount: Arc<Mount>) {
-        let _topology = topology::write();
-        let mut view = table.write_view();
-        if view.mounts.contains_key(&mount.id) {
-            return;
-        }
-        if let Some(ref parent) = mount.parent {
-            if !view.mounts.contains_key(&parent.id) {
-                return;
+        // Phase 1 (under `topology::write()`): validate target and atomically
+        // decide via `FsLifecycle` whether this removal is non-final (commit
+        // immediately) or final (reserve mount in place and flush unlocked).
+        let (target_mount_id, target_fs, target_lifecycle) = {
+            let mut target_opt = Some(target);
+            let mut context_opt = Some(context);
+            let mut validated_id: Option<u64> = None;
+            loop {
+                let wait_lc: Option<Arc<path::FsLifecycle>> = {
+                    let _topology = topology::write();
+                    let mut view = table.write_view();
+                    let target_mount_id = if let Some(mid) = validated_id {
+                        mid
+                    } else {
+                        let ctx = context_opt.as_ref().ok_or(FsError::Invalid)?;
+                        let tgt = target_opt.as_ref().ok_or(FsError::Invalid)?;
+                        ctx.revalidate()?;
+                        let parent_blocking = tgt
+                            .mount
+                            .parent
+                            .as_ref()
+                            .is_some_and(|p| p.target().fs.is_userspace_blocking());
+                        if !target_blocking && !parent_blocking {
+                            let current = path::resolve(
+                                ctx,
+                                &view,
+                                name,
+                                ResolveFlags::empty(),
+                                FinalLink::Follow,
+                                false,
+                            )?
+                            .found()?;
+                            if !current.same(tgt) {
+                                return Err(FsError::Again);
+                            }
+                        }
+                        if Some(tgt.mount.id) == view.root
+                            || tgt.inode.ino() != tgt.mount.root_inode().ino()
+                        {
+                            return Err(FsError::Busy);
+                        }
+                        if !view
+                            .mounts
+                            .get(&tgt.mount.id)
+                            .is_some_and(|m| Arc::ptr_eq(m, &tgt.mount))
+                        {
+                            return Err(FsError::NotFound);
+                        }
+                        if tgt.mount.is_unmounting() {
+                            return Err(FsError::Busy);
+                        }
+                        let mid = tgt.mount.id;
+                        // Release local `ResolvedPath` and `OperationContext` refs
+                        // before inspecting busy/idle refcounts.
+                        drop(target_opt.take());
+                        drop(context_opt.take());
+                        validated_id = Some(mid);
+                        mid
+                    };
+                    if view.mounts.values().any(|mount| {
+                        mount.parent.as_ref().map(|parent| parent.id) == Some(target_mount_id)
+                    }) {
+                        return Err(FsError::Busy);
+                    }
+                    let tm = view.mounts.get(&target_mount_id).ok_or(FsError::NotFound)?;
+                    if tm.is_unmounting() {
+                        return Err(FsError::Busy);
+                    }
+                    let is_idle = Arc::strong_count(tm) == 1 && Arc::strong_count(&tm.state) == 1;
+                    if !is_idle {
+                        // Internal helper preserves permissive removal for retained
+                        // cwd/FD handles: keep `owner` armed so deferred shutdown
+                        // runs once the last retained handle drops.
+                        let removed = view
+                            .mounts
+                            .remove(&target_mount_id)
+                            .ok_or(FsError::NotFound)?;
+                        view.recompute_covered_bloom();
+                        drop(view);
+                        drop(_topology);
+                        drop(removed);
+                        invalidate_exec_image_cache_all();
+                        return Ok(());
+                    }
+                    let target_fs = Arc::clone(&tm.fs);
+                    let target_lc = Arc::clone(tm.lifecycle());
+                    match target_lc.try_claim_or_release_batch(1)? {
+                        path::BatchClaim::WaitReboot => Some(target_lc),
+                        path::BatchClaim::NonFinal => {
+                            let removed = view
+                                .mounts
+                                .remove(&target_mount_id)
+                                .ok_or(FsError::NotFound)?;
+                            removed.state.owner.disarm();
+                            view.recompute_covered_bloom();
+                            drop(view);
+                            drop(_topology);
+                            drop(removed);
+                            drop(target_fs);
+                            invalidate_exec_image_cache_all();
+                            return Ok(());
+                        }
+                        path::BatchClaim::Finalizer => {
+                            tm.set_unmounting(true);
+                            table.inc_unmounting();
+                            break (target_mount_id, target_fs, target_lc);
+                        }
+                    }
+                };
+                if let Some(lc) = wait_lc {
+                    lc.wait_until_not_reboot_syncing();
+                }
             }
-        }
-        let already_covered = mount.parent_id != 0
-            && view.mounts.values().any(|existing| {
-                existing.parent_id == mount.parent_id
-                    && existing.covered_fs_id == mount.covered_fs_id
-                    && existing.covered_ino == mount.covered_ino
-            });
-        if already_covered {
-            return;
-        }
-        if view.mounts.try_insert(mount.id, mount).is_ok() {
-            view.recompute_covered_bloom();
+        };
+
+        // Phase 1.5: execute `shutdown_sync()` completely unlocked (no topology,
+        // mount-view, or lifecycle spinlocks held).
+        let sync_res = target_fs.shutdown_sync();
+
+        // Phase 2: reacquire `topology::write()` to commit removal on success
+        // or clear the reservation in place on failure (zero rollback allocation).
+        let removed_opt = {
+            let _topology = topology::write();
+            let mut view = table.write_view();
+            match sync_res {
+                Ok(()) | Err(FsError::NotSupported) => {
+                    let removed = view.mounts.remove(&target_mount_id);
+                    if let Some(ref m) = removed {
+                        m.set_unmounting(false);
+                        m.state.owner.disarm();
+                    }
+                    view.recompute_covered_bloom();
+                    drop(view);
+                    table.dec_unmounting();
+                    target_lifecycle.complete_finalizing();
+                    self.remove_finalized_registry_entry(&target_fs, &target_lifecycle);
+                    Ok(removed)
+                }
+                Err(error) => {
+                    if let Some(m) = view.mounts.get(&target_mount_id) {
+                        m.set_unmounting(false);
+                    }
+                    drop(view);
+                    table.dec_unmounting();
+                    target_lifecycle.abort_finalizing(1);
+                    Err(error)
+                }
+            }
+        };
+        target_lifecycle.notify_waiters();
+        match removed_opt {
+            Ok(removed) => {
+                drop(removed);
+                drop(target_fs);
+                invalidate_exec_image_cache_all();
+                Ok(())
+            }
+            Err(error) => {
+                drop(target_fs);
+                Err(error)
+            }
         }
     }
 
@@ -2345,6 +2824,9 @@ impl Vfs {
             if current.inode.ino() != current.mount.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
+            if current.mount.is_unmounting() {
+                return Err(SyscallError::EBUSY);
+            }
             if (remount_flags & MS_RDONLY) == 0 && current.mount.fs.is_inherently_readonly() {
                 return Err(SyscallError::EROFS);
             }
@@ -2452,6 +2934,9 @@ impl Vfs {
             }
             if current_src.mount.is_unbindable() {
                 return Err(SyscallError::EINVAL);
+            }
+            if current_src.mount.is_unmounting() || current_dst.mount.is_unmounting() {
+                return Err(SyscallError::EBUSY);
             }
             // Linux `mount(2)` ignores per-mount flags (including `MS_RDONLY`) on
             // the initial `MS_BIND`, inheriting the source mount's flags verbatim;
@@ -2571,6 +3056,10 @@ impl Vfs {
                                     }
                                 }
                             }
+                            if m.is_unmounting() {
+                                clone_err = Some(FsError::Busy);
+                                break 'bfs;
+                            }
                             if children.try_push(m.clone()).is_err() {
                                 clone_err = Some(FsError::NoMem);
                                 break 'bfs;
@@ -2688,11 +3177,19 @@ impl Vfs {
             if current.inode.ino() != current.mount.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
+            if current.mount.is_unmounting() {
+                return Err(SyscallError::EBUSY);
+            }
             if (flags & MS_REC) != 0 {
                 // Collect every affected mount ID via a single O(N log N)
                 // parent->children edge index BEFORE mutating any propagation
                 // mode so an allocation failure leaves the entire subtree unchanged.
                 let subtree_ids = Self::collect_mount_subtree_ids(&view.mounts, current.mount.id)?;
+                for &mid in subtree_ids.iter() {
+                    if view.mounts.get(&mid).is_some_and(|m| m.is_unmounting()) {
+                        return Err(SyscallError::EBUSY);
+                    }
+                }
                 for &mid in subtree_ids.iter() {
                     if let Some(m) = view.mounts.get(&mid) {
                         m.set_propagation(new_prop);
@@ -2780,6 +3277,9 @@ impl Vfs {
                 }
                 if !is_root_userns_priv && current_src.mount.is_locked() {
                     return Err(SyscallError::EINVAL);
+                }
+                if current_src.mount.is_unmounting() || current_dst.mount.is_unmounting() {
+                    return Err(SyscallError::EBUSY);
                 }
                 // Reject moving a mount onto itself or inside its own subtree.
                 let mut cursor = Some(current_dst.mount.clone());
@@ -3928,6 +4428,10 @@ impl Vfs {
             None => None,
         };
 
+        // Retain a strong keepalive reference outside `topology::write()` so
+        // any error unwinding during mount insertion never drops the final
+        // `Arc<dyn FileSystem>` (e.g. `Ext2Fs::drop`) under topology/view locks.
+        let _fs_keepalive = Arc::clone(&fs);
         let topology = topology::write();
         let mutation = topology.context(&context);
         mutation
@@ -4070,61 +4574,236 @@ impl Vfs {
         let table = self
             .ensure_namespace_table(context.mount_namespace())
             .map_err(crate::manager::fs_error_to_syscall)?;
-        let (target_mount_id, mut removed_mounts) = {
-            let _topology = topology::write();
-            let mut view = table.write_view();
-            context
-                .revalidate()
-                .map_err(crate::manager::fs_error_to_syscall)?;
-            let parent_is_blocking = target
-                .mount
-                .parent
-                .as_ref()
-                .is_some_and(|p| p.target().fs.is_userspace_blocking());
-            if !target_blocking && !parent_is_blocking {
-                let current = path::resolve_with_expire_policy(
-                    &context,
-                    &view,
-                    name,
-                    ResolveFlags::empty(),
-                    final_link,
-                    false,
-                    (flags & MNT_EXPIRE) == 0,
-                )
-                .and_then(|r| r.found())
-                .map_err(crate::manager::fs_error_to_syscall)?;
-                if !current.same(&target) {
-                    return Err(SyscallError::EAGAIN);
+
+        // Lazy unmount (`MNT_DETACH`): preallocate the complete origin + peer
+        // subtree plan before mutating any mount table, remove immediately under
+        // `topology::write()`, then drop mounts in reverse order outside locks
+        // and finalize any filesystems whose last logical owner just dropped.
+        if (flags & MNT_DETACH) != 0 {
+            let mut removed_mounts = {
+                let _topology = topology::write();
+                let mut view = table.write_view();
+                context
+                    .revalidate()
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                let parent_is_blocking = target
+                    .mount
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| p.target().fs.is_userspace_blocking());
+                if !target_blocking && !parent_is_blocking {
+                    let current = path::resolve_with_expire_policy(
+                        &context,
+                        &view,
+                        name,
+                        ResolveFlags::empty(),
+                        final_link,
+                        false,
+                        true,
+                    )
+                    .and_then(|r| r.found())
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                    if !current.same(&target) {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                }
+                if target.inode.ino() != target.mount.root_inode().ino() {
+                    return Err(SyscallError::EINVAL);
+                }
+                if !is_root_userns_priv && target.mount.is_locked() {
+                    return Err(SyscallError::EINVAL);
+                }
+                let target_mount_id = target.mount.id;
+                if Some(target_mount_id) == view.root {
+                    return Err(SyscallError::EBUSY);
+                }
+                if !view
+                    .mounts
+                    .get(&target_mount_id)
+                    .is_some_and(|m| Arc::ptr_eq(m, &target.mount))
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+                if target.mount.is_unmounting() {
+                    return Err(SyscallError::EBUSY);
+                }
+                let caller_is_root_userns = context.user_namespace().is_root();
+                let origin_ns_id = view.ns_id;
+                drop(target);
+                drop(context);
+
+                let to_remove = Self::collect_mount_subtree_ids(&view.mounts, target_mount_id)?;
+                for &mid in to_remove.iter() {
+                    if view.mounts.get(&mid).is_some_and(|m| m.is_unmounting()) {
+                        return Err(SyscallError::EBUSY);
+                    }
+                }
+                let umount_prop_info = view.mounts.get(&target_mount_id).and_then(|tm| {
+                    let p = tm.parent.as_ref()?;
+                    if p.propagation() == crate::path::MOUNT_PROP_SHARED && p.peer_group() != 0 {
+                        Some((
+                            p.peer_group(),
+                            tm.covered_fs_id,
+                            tm.covered_ino,
+                            tm.fs.fs_id(),
+                            tm.root_inode().ino(),
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let mut detach_plan: mm::AdmittedVec<(Arc<NamespaceMountTable>, u64, bool)> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                detach_plan
+                    .try_reserve(to_remove.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                for &mid in to_remove.iter() {
+                    detach_plan
+                        .push_reserved((Arc::clone(&table), mid, mid == target_mount_id))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+                drop(view);
+                if let Some((parent_pg, cov_fs, cov_ino, tgt_fs, tgt_root)) = umount_prop_info {
+                    self.collect_propagated_detach_peers(
+                        origin_ns_id,
+                        parent_pg,
+                        cov_fs,
+                        cov_ino,
+                        tgt_fs,
+                        tgt_root,
+                        caller_is_root_userns,
+                        &mut detach_plan,
+                    )
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                }
+                let mut detached: mm::AdmittedVec<Arc<Mount>> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                detached
+                    .try_reserve(detach_plan.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                for (vtable, mid, mark_root_detached) in detach_plan.as_slice() {
+                    let mut vview = vtable.write_view();
+                    if let Some(m) = vview.mounts.remove(mid) {
+                        if *mark_root_detached {
+                            // Disconnect the detached subtree root from its former
+                            // parent edge so `..` from retained descriptors stays at
+                            // the detached root instead of escaping above the mount.
+                            m.mark_detached();
+                        }
+                        vview.recompute_covered_bloom();
+                        let _ = detached.push_reserved(m);
+                    }
+                }
+                detached
+            };
+            // Drop detached mounts in reverse traversal order (descendants before
+            // ancestors) outside `topology::write()`. Each idle mount's `MountState`
+            // releases its `FsOwnerGuard`; when the final logical owner of a
+            // filesystem drops into `PENDING(0)`, finalize it immediately outside
+            // all locks (ignoring `MNT_DETACH` shutdown errors).
+            while let Some(m) = removed_mounts.pop() {
+                let lc = Arc::clone(m.lifecycle());
+                drop(m);
+                if lc.is_pending() {
+                    self.finalize_pending_lifecycle(&lc);
+                }
+                if lc.is_finalizing() {
+                    lc.wait_until_not_finalizing_or_rebooting();
                 }
             }
-            if target.inode.ino() != target.mount.root_inode().ino() {
-                return Err(SyscallError::EINVAL);
-            }
-            if !is_root_userns_priv && target.mount.is_locked() {
-                return Err(SyscallError::EINVAL);
-            }
-            let target_mount_id = target.mount.id;
-            if Some(target_mount_id) == view.root {
-                return Err(SyscallError::EBUSY);
-            }
-            if !view
-                .mounts
-                .get(&target_mount_id)
-                .is_some_and(|m| Arc::ptr_eq(m, &target.mount))
-            {
-                return Err(SyscallError::EINVAL);
-            }
-            // Release local `ResolvedPath` and `OperationContext` `Arc<Mount>`
-            // clones before checking live user refcount (`Arc::strong_count == 1`
-            // under `topology::write()`, with per-CPU `OPEN_PATH_CACHE` already
-            // cleared by `topology::write()`).
-            let caller_mount_ns = Arc::clone(context.mount_namespace());
-            let caller_is_root_userns = context.user_namespace().is_root();
-            let origin_ns_id = view.ns_id;
-            drop(target);
-            drop(context);
+            self.drain_pending_fs_shutdowns();
+            return Ok(());
+        }
 
-            let to_remove = if (flags & MNT_DETACH) == 0 {
+        // Ordinary unmount (including `MNT_EXPIRE` / `MNT_FORCE` without `MNT_DETACH`):
+        // Two-phase transaction keeping all affected mounts (origin + eligible
+        // `MS_SHARED` peers) installed and reserved while `shutdown_sync()` runs
+        // completely unlocked. Failure clears reservations in place with zero
+        // lost peers, zero mountpoint exposure, and zero rollback allocation.
+        let mut target_opt = Some(target);
+        let mut context_opt = Some(context);
+        let mut validated_id: Option<u64> = None;
+        let mut saved_caller_mount_ns: Option<Arc<MountNamespace>> = None;
+        let mut saved_caller_is_root_userns = false;
+
+        let (victims, distinct_tables, mut removed_mounts, target_fs, target_lifecycle) = loop {
+            let wait_lc: Option<Arc<path::FsLifecycle>> = {
+                let _topology = topology::write();
+                let view = table.view.read();
+                let (target_mount_id, caller_mount_ns, caller_is_root_userns, origin_ns_id) =
+                    if let Some(mid) = validated_id {
+                        (
+                            mid,
+                            Arc::clone(saved_caller_mount_ns.as_ref().ok_or(SyscallError::EINVAL)?),
+                            saved_caller_is_root_userns,
+                            view.ns_id,
+                        )
+                    } else {
+                        let ctx = context_opt.as_ref().ok_or(SyscallError::EINVAL)?;
+                        let tgt = target_opt.as_ref().ok_or(SyscallError::EINVAL)?;
+                        ctx.revalidate()
+                            .map_err(crate::manager::fs_error_to_syscall)?;
+                        let parent_is_blocking = tgt
+                            .mount
+                            .parent
+                            .as_ref()
+                            .is_some_and(|p| p.target().fs.is_userspace_blocking());
+                        if !target_blocking && !parent_is_blocking {
+                            let current = path::resolve_with_expire_policy(
+                                ctx,
+                                &view,
+                                name,
+                                ResolveFlags::empty(),
+                                final_link,
+                                false,
+                                (flags & MNT_EXPIRE) == 0,
+                            )
+                            .and_then(|r| r.found())
+                            .map_err(crate::manager::fs_error_to_syscall)?;
+                            if !current.same(tgt) {
+                                return Err(SyscallError::EAGAIN);
+                            }
+                        }
+                        if tgt.inode.ino() != tgt.mount.root_inode().ino() {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        if !is_root_userns_priv && tgt.mount.is_locked() {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        let target_mount_id = tgt.mount.id;
+                        if Some(target_mount_id) == view.root {
+                            return Err(SyscallError::EBUSY);
+                        }
+                        if !view
+                            .mounts
+                            .get(&target_mount_id)
+                            .is_some_and(|m| Arc::ptr_eq(m, &tgt.mount))
+                        {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        if tgt.mount.is_unmounting() {
+                            return Err(SyscallError::EBUSY);
+                        }
+                        let caller_mount_ns = Arc::clone(ctx.mount_namespace());
+                        let caller_is_root_userns = ctx.user_namespace().is_root();
+                        let origin_ns_id = view.ns_id;
+                        // Release local `ResolvedPath` and `OperationContext` `Arc<Mount>`
+                        // clones before checking live user refcount (`Arc::strong_count == 1`
+                        // under `topology::write()`, with per-CPU `OPEN_PATH_CACHE` already
+                        // cleared by `topology::write()`).
+                        drop(target_opt.take());
+                        drop(context_opt.take());
+                        validated_id = Some(target_mount_id);
+                        saved_caller_mount_ns = Some(Arc::clone(&caller_mount_ns));
+                        saved_caller_is_root_userns = caller_is_root_userns;
+                        (
+                            target_mount_id,
+                            caller_mount_ns,
+                            caller_is_root_userns,
+                            origin_ns_id,
+                        )
+                    };
+
                 if view.mounts.values().any(|m| {
                     m.parent.as_ref().map(|p| p.id) == Some(target_mount_id)
                         && m.id != target_mount_id
@@ -4134,25 +4813,19 @@ impl Vfs {
                     }
                     return Err(SyscallError::EBUSY);
                 }
-                let mut single: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-                single
-                    .try_push(target_mount_id)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                single
-            } else {
-                Self::collect_mount_subtree_ids(&view.mounts, target_mount_id)?
-            };
 
-            // Ordinary unmount (and MNT_EXPIRE) must reject mounts with active users
-            // (open file descriptions, process cwd/root, or live exec handles, including
-            // descriptors opened before MS_MOVE/pivot_root that still share `MountState`);
-            // detaching an in-use mount is reserved for `MNT_DETACH`.
-            if (flags & MNT_DETACH) == 0 {
+                // Ordinary unmount (and MNT_EXPIRE) must reject mounts with active users
+                // (open file descriptions, process cwd/root, or live exec handles, including
+                // descriptors opened before MS_MOVE/pivot_root that still share `MountState`);
+                // detaching an in-use mount is reserved for `MNT_DETACH`.
                 let mut is_busy = {
                     let target_mount = view
                         .mounts
                         .get(&target_mount_id)
                         .ok_or(SyscallError::EINVAL)?;
+                    if target_mount.is_unmounting() {
+                        return Err(SyscallError::EBUSY);
+                    }
                     Arc::strong_count(target_mount) > 1
                         || Arc::strong_count(&target_mount.state) > 1
                 };
@@ -4188,95 +4861,159 @@ impl Vfs {
                     // First MNT_EXPIRE probe on an idle mount: mark and return EAGAIN.
                     return Err(SyscallError::EAGAIN);
                 }
-            }
 
-            // Defer filesystem flush/shutdown until AFTER dropping the global
-            // topology write lock AND only run it when the popped mount holds
-            // the last reference to `m.fs` (#464 vfs-core-6). Running
-            // `shutdown_sync()` under `topology::write()` stalled all path
-            // lookups and shutting down a bind alias destroyed shared FUSE
-            // connections / synced shared ext2 mounts still mounted elsewhere.
-            let mut detached: mm::AdmittedVec<Arc<Mount>> =
-                mm::AdmittedVec::new(mm::HeapClass::Vfs);
-            detached
-                .try_reserve(to_remove.len())
-                .map_err(|_| SyscallError::ENOMEM)?;
-            let umount_prop_info = view.mounts.get(&target_mount_id).and_then(|tm| {
-                let p = tm.parent.as_ref()?;
-                if p.propagation() == crate::path::MOUNT_PROP_SHARED && p.peer_group() != 0 {
-                    Some((
-                        p.peer_group(),
-                        tm.covered_fs_id,
-                        tm.covered_ino,
-                        tm.fs.fs_id(),
-                        tm.root_inode().ino(),
-                    ))
-                } else {
-                    None
-                }
-            });
-            for &mid in to_remove.iter() {
-                if let Some(m) = view.mounts.remove(&mid) {
-                    if (flags & MNT_DETACH) != 0 && mid == target_mount_id {
-                        // Disconnect the detached subtree root from its former
-                        // parent edge so `..` from retained descriptors stays at
-                        // the detached root instead of escaping above the mount.
-                        m.mark_detached();
+                let target_fs = Arc::clone(&target_mount.fs);
+                let target_lifecycle = Arc::clone(target_mount.lifecycle());
+                let umount_prop_info = target_mount.parent.as_ref().and_then(|p| {
+                    if p.propagation() == crate::path::MOUNT_PROP_SHARED && p.peer_group() != 0 {
+                        Some((
+                            p.peer_group(),
+                            target_mount.covered_fs_id,
+                            target_mount.covered_ino,
+                            target_mount.root_inode().ino(),
+                        ))
+                    } else {
+                        None
                     }
-                    let _ = detached.try_push(m);
+                });
+                drop(view);
+
+                // Collect origin + all eligible idle shared peers BEFORE mutating
+                // any mount table or claiming the lifecycle transition.
+                let mut victims: mm::AdmittedVec<(Arc<NamespaceMountTable>, u64)> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                victims
+                    .try_push((Arc::clone(&table), target_mount_id))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                if let Some((parent_pg, cov_fs, cov_ino, tgt_root)) = umount_prop_info {
+                    self.collect_propagated_ordinary_umount_peers(
+                        origin_ns_id,
+                        target_mount_id,
+                        parent_pg,
+                        cov_fs,
+                        cov_ino,
+                        &target_fs,
+                        tgt_root,
+                        caller_is_root_userns,
+                        &mut victims,
+                    )
+                    .map_err(crate::manager::fs_error_to_syscall)?;
                 }
+
+                let mut distinct_tables: mm::AdmittedVec<Arc<NamespaceMountTable>> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                distinct_tables
+                    .try_reserve(victims.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                for (vtable, _) in victims.as_slice() {
+                    if !distinct_tables
+                        .as_slice()
+                        .iter()
+                        .any(|t| t.ns_id() == vtable.ns_id())
+                    {
+                        distinct_tables
+                            .push_reserved(Arc::clone(vtable))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                }
+
+                let mut removed_mounts: mm::AdmittedVec<Arc<Mount>> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                removed_mounts
+                    .try_reserve(victims.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+
+                let batch_owners = victims.len() as u64;
+                match target_lifecycle
+                    .try_claim_or_release_batch(batch_owners)
+                    .map_err(crate::manager::fs_error_to_syscall)?
+                {
+                    path::BatchClaim::WaitReboot => Some(target_lifecycle),
+                    path::BatchClaim::NonFinal => {
+                        for (vtable, mid) in victims.as_slice() {
+                            let mut vview = vtable.write_view();
+                            if let Some(m) = vview.mounts.remove(mid) {
+                                m.state.owner.disarm();
+                                vview.recompute_covered_bloom();
+                                let _ = removed_mounts.push_reserved(m);
+                            }
+                        }
+                        drop(_topology);
+                        drop(removed_mounts);
+                        drop(target_fs);
+                        return Ok(());
+                    }
+                    path::BatchClaim::Finalizer => {
+                        for (vtable, mid) in victims.as_slice() {
+                            let vview = vtable.view.read();
+                            if let Some(m) = vview.mounts.get(mid) {
+                                m.set_unmounting(true);
+                            }
+                        }
+                        for dt in distinct_tables.as_slice() {
+                            dt.inc_unmounting();
+                        }
+                        break (
+                            victims,
+                            distinct_tables,
+                            removed_mounts,
+                            target_fs,
+                            target_lifecycle,
+                        );
+                    }
+                }
+            };
+            if let Some(lc) = wait_lc {
+                lc.wait_until_not_reboot_syncing();
             }
-            view.recompute_covered_bloom();
-            drop(view);
-            if let Some((parent_pg, cov_fs, cov_ino, tgt_fs, tgt_root)) = umount_prop_info {
-                self.propagate_umount_to_peers(
-                    origin_ns_id,
-                    parent_pg,
-                    cov_fs,
-                    cov_ino,
-                    tgt_fs,
-                    tgt_root,
-                    (flags & MNT_DETACH) != 0,
-                    &mut detached,
-                    caller_is_root_userns,
-                );
-            }
-            (target_mount_id, detached)
         };
-        // Pop and drop removed mounts one by one outside `topology::write()`.
-        // Draining via `pop()` ensures that if multiple aliases of the same
-        // filesystem were removed together (e.g. `MNT_DETACH` subtree or
-        // `MS_SHARED` peer propagation), only the final popped mount observes
-        // `Arc::strong_count(&m.fs) == 1` and invokes `shutdown_sync()` once;
-        // if any bind alias, other namespace, or open handle still holds `m.fs`,
-        // `shutdown_sync()` is skipped entirely.
-        let mut sync_error: Option<FsError> = None;
-        while let Some(m) = removed_mounts.pop() {
-            if Arc::strong_count(&m) == 1
-                && Arc::strong_count(&m.state) == 1
-                && Arc::strong_count(&m.fs) == 1
-            {
-                match m.fs.shutdown_sync() {
-                    Ok(()) | Err(FsError::NotSupported) => {}
-                    Err(err) => {
-                        if (flags & MNT_DETACH) == 0 {
-                            if m.id == target_mount_id {
-                                Self::try_restore_failed_umount_mount(&table, m);
-                            }
-                            if sync_error.is_none() {
-                                sync_error = Some(err);
-                            }
-                            continue;
+
+        // Phase 1.5: flush/shut down the filesystem outside `topology::write()`,
+        // all mount-view locks, and all lifecycle registry locks.
+        let sync_res = target_fs.shutdown_sync();
+        let batch_owners = victims.len() as u64;
+
+        // Phase 2: commit all prepared removals allocation-free on success, or
+        // clear reservations in place on failure (preserving origin and all peers).
+        let final_res = {
+            let _topology = topology::write();
+            match sync_res {
+                Ok(()) | Err(FsError::NotSupported) => {
+                    for (vtable, mid) in victims.as_slice() {
+                        let mut vview = vtable.write_view();
+                        if let Some(m) = vview.mounts.remove(mid) {
+                            m.set_unmounting(false);
+                            m.state.owner.disarm();
+                            vview.recompute_covered_bloom();
+                            let _ = removed_mounts.push_reserved(m);
                         }
                     }
+                    for dt in distinct_tables.as_slice() {
+                        dt.dec_unmounting();
+                    }
+                    target_lifecycle.complete_finalizing();
+                    self.remove_finalized_registry_entry(&target_fs, &target_lifecycle);
+                    Ok(())
+                }
+                Err(err) => {
+                    for (vtable, mid) in victims.as_slice() {
+                        let vview = vtable.view.read();
+                        if let Some(m) = vview.mounts.get(mid) {
+                            m.set_unmounting(false);
+                        }
+                    }
+                    for dt in distinct_tables.as_slice() {
+                        dt.dec_unmounting();
+                    }
+                    target_lifecycle.abort_finalizing(batch_owners);
+                    Err(crate::manager::fs_error_to_syscall(err))
                 }
             }
-            drop(m);
-        }
-        if let Some(err) = sync_error {
-            return Err(crate::manager::fs_error_to_syscall(err));
-        }
-        Ok(())
+        };
+        target_lifecycle.notify_waiters();
+        drop(removed_mounts);
+        drop(target_fs);
+        final_res
     }
 
     /// Collect `root_id` and every transitive descendant mount ID in `mounts`
@@ -4810,6 +5547,9 @@ impl Vfs {
         let Some(active) = view.mounts.get(&pinned.id) else {
             return Ok(None);
         };
+        if active.is_unmounting() {
+            return Err(FsError::Busy);
+        }
         if active.is_idmapped()
             || !Arc::ptr_eq(&active.state, &pinned.state)
             || !Arc::ptr_eq(&active.fs, &pinned.fs)
@@ -4919,6 +5659,7 @@ impl Vfs {
             }
             let pinned = handle.pinned_mount()?;
             if pinned.is_detached()
+                || pinned.is_unmounting()
                 || pinned.is_idmapped()
                 || pinned.owner_ns_id() != table.ns_id()
                 || handle.inode().fs_id() != pinned.fs.fs_id()
@@ -9891,6 +10632,7 @@ impl Vfs {
                         fs: Arc<dyn FileSystem>,
                         root_inode: Arc<dyn Inode>,
                         fs_state: Arc<path::FsWriteState>,
+                        lifecycle: Arc<path::FsLifecycle>,
                         source: Option<Arc<path::MountSource>>,
                         flags: u64,
                         propagation: u32,
@@ -9927,6 +10669,7 @@ impl Vfs {
                             fs: Arc::clone(&root_node.fs),
                             root_inode: Arc::clone(&root_node.root_inode),
                             fs_state: Arc::clone(&root_node.fs_state),
+                            lifecycle: Arc::clone(root_node.owner.lifecycle()),
                             source: root_node.source.clone(),
                             flags: root_node.flags,
                             propagation: root_node.propagation,
@@ -9963,6 +10706,7 @@ impl Vfs {
                     fs,
                     root_inode_for_mount,
                     base_fs_state,
+                    base_lifecycle,
                     source,
                     base_flags,
                     propagation,
@@ -9973,6 +10717,7 @@ impl Vfs {
                         fs,
                         root_inode,
                         fs_state,
+                        lifecycle,
                         source,
                         flags,
                         propagation,
@@ -9982,6 +10727,7 @@ impl Vfs {
                         fs,
                         root_inode,
                         fs_state,
+                        lifecycle,
                         source,
                         flags,
                         propagation,
@@ -10158,74 +10904,110 @@ impl Vfs {
                             Some(path::MountSource::try_new(source_str.as_str())?)
                         };
                         let built_root = built_fs.root_inode();
+                        let (built_owner, created_new) =
+                            crate::manager::VFS.acquire_fs_owner(&built_fs)?;
+                        let built_owner_lc = Arc::clone(built_owner.lifecycle());
                         let mut nodes: mm::AdmittedVec<PinnedMountNode> =
                             mm::AdmittedVec::new(HeapClass::Vfs);
-                        nodes
+                        if nodes
                             .try_push(PinnedMountNode {
                                 parent_idx: None,
                                 covered_inode: None,
                                 fs: Arc::clone(&built_fs),
                                 root_inode: Arc::clone(&built_root),
                                 fs_state: Arc::clone(&built_fs_state),
+                                owner: built_owner,
                                 source: built_source.clone(),
                                 flags: ms_flags,
                                 propagation,
                                 locked: false,
                                 idmap: idmap.clone(),
                             })
-                            .map_err(|_| FsError::NoMem)?;
-                        let built_tree = Arc::try_new(PinnedMountTree {
+                            .is_err()
+                        {
+                            crate::manager::VFS.cancel_unpublished_mount_failure(
+                                &built_fs,
+                                &built_owner_lc,
+                                created_new,
+                            );
+                            return Err(FsError::NoMem);
+                        }
+                        let built_tree = match Arc::try_new(PinnedMountTree {
                             nodes: Mutex::new(nodes),
-                        })
-                        .map_err(|_| FsError::NoMem)?;
+                        }) {
+                            Ok(t) => t,
+                            Err(_) => {
+                                crate::manager::VFS.cancel_unpublished_mount_failure(
+                                    &built_fs,
+                                    &built_owner_lc,
+                                    created_new,
+                                );
+                                return Err(FsError::NoMem);
+                            }
+                        };
 
                         // Step 2: re-lock `MountTreeState` to publish only if still `None`
                         // and not concurrently attaching/attached via `move_mount`.
-                        let mut st = mt_state.lock();
-                        if st.attaching {
-                            return Err(FsError::Busy);
-                        }
-                        if st.attached && st.pinned_tree.is_none() {
-                            return Err(FsError::Invalid);
-                        }
-                        if let Some(ref existing) = st.pinned_tree {
-                            let tree = existing
-                                .downcast_ref::<PinnedMountTree>()
-                                .ok_or(FsError::NotDir)?;
-                            let nodes = tree.nodes.lock();
-                            let root_node = nodes.as_slice().first().ok_or(FsError::NotDir)?;
-                            (
-                                Arc::clone(&root_node.fs),
-                                Arc::clone(&root_node.root_inode),
-                                Arc::clone(&root_node.fs_state),
-                                root_node.source.clone(),
-                                root_node.flags,
-                                root_node.propagation,
-                                root_node.idmap.clone(),
-                                st.attr_override,
-                            )
-                        } else {
-                            let live_idmap = st.idmap.clone().or(idmap);
-                            let live_prop = st.propagation.unwrap_or(propagation);
-                            if let Some(root_node) =
-                                built_tree.nodes.lock().as_mut_slice().first_mut()
-                            {
-                                root_node.idmap = live_idmap.clone();
-                                root_node.propagation = live_prop;
+                        let mut discarded_tree: Option<Arc<PinnedMountTree>> = None;
+                        let published = {
+                            let mut st = mt_state.lock();
+                            if st.attaching {
+                                discarded_tree = Some(built_tree);
+                                Err(FsError::Busy)
+                            } else if st.attached && st.pinned_tree.is_none() {
+                                discarded_tree = Some(built_tree);
+                                Err(FsError::Invalid)
+                            } else if let Some(ref existing) = st.pinned_tree {
+                                discarded_tree = Some(built_tree);
+                                let tree = existing
+                                    .downcast_ref::<PinnedMountTree>()
+                                    .ok_or(FsError::NotDir)?;
+                                let nodes = tree.nodes.lock();
+                                let root_node = nodes.as_slice().first().ok_or(FsError::NotDir)?;
+                                Ok((
+                                    Arc::clone(&root_node.fs),
+                                    Arc::clone(&root_node.root_inode),
+                                    Arc::clone(&root_node.fs_state),
+                                    Arc::clone(root_node.owner.lifecycle()),
+                                    root_node.source.clone(),
+                                    root_node.flags,
+                                    root_node.propagation,
+                                    root_node.idmap.clone(),
+                                    st.attr_override,
+                                ))
+                            } else {
+                                let live_idmap = st.idmap.clone().or(idmap);
+                                let live_prop = st.propagation.unwrap_or(propagation);
+                                if let Some(root_node) =
+                                    built_tree.nodes.lock().as_mut_slice().first_mut()
+                                {
+                                    root_node.idmap = live_idmap.clone();
+                                    root_node.propagation = live_prop;
+                                }
+                                st.pinned_tree =
+                                    Some(built_tree as Arc<dyn core::any::Any + Send + Sync>);
+                                Ok((
+                                    Arc::clone(&built_fs),
+                                    built_root,
+                                    built_fs_state,
+                                    Arc::clone(&built_owner_lc),
+                                    built_source,
+                                    ms_flags,
+                                    live_prop,
+                                    live_idmap,
+                                    st.attr_override.or(attr_override),
+                                ))
                             }
-                            st.pinned_tree =
-                                Some(built_tree as Arc<dyn core::any::Any + Send + Sync>);
-                            (
-                                built_fs,
-                                built_root,
-                                built_fs_state,
-                                built_source,
-                                ms_flags,
-                                live_prop,
-                                live_idmap,
-                                st.attr_override.or(attr_override),
-                            )
+                        };
+                        if let Some(unused) = discarded_tree {
+                            drop(unused);
+                            crate::manager::VFS.cancel_unpublished_mount_failure(
+                                &built_fs,
+                                &built_owner_lc,
+                                created_new,
+                            );
                         }
+                        published?
                     }
                 };
 
@@ -10244,7 +11026,8 @@ impl Vfs {
                     base_fs_state
                 };
                 let retirement = Retirement::try_new(HeapClass::Vfs)?;
-                let mount = path::Mount::try_new_with_root_fs_state_and_idmap(
+                let synth_owner = base_lifecycle.try_acquire_owner()?;
+                let mount = path::Mount::try_new_with_root_fs_state_idmap_and_owner(
                     fs,
                     root_inode_for_mount,
                     None,
@@ -10253,6 +11036,7 @@ impl Vfs {
                     effective_fs_state,
                     source,
                     idmap,
+                    synth_owner,
                     &retirement,
                 )?;
                 let root_inode = Arc::clone(&mount.root);
@@ -13847,6 +14631,11 @@ impl Vfs {
                 .map_err(|_| FsError::NoMem)?;
             single
         };
+        for &mid in target_ids.as_slice() {
+            if view.mounts.get(&mid).is_some_and(|m| m.is_unmounting()) {
+                return Err(FsError::Busy);
+            }
+        }
         // Save previous (mid, flags, propagation) before each mutation so any
         // failure partway through a recursive subtree rolls back atomically.
         let mut applied: mm::AdmittedVec<(u64, u64, u32)> =
@@ -14508,6 +15297,9 @@ impl Vfs {
             if resolved.mount.is_unbindable() {
                 return Err(FsError::Invalid);
             }
+            if resolved.mount.is_unmounting() {
+                return Err(FsError::Busy);
+            }
 
             let mut nodes: mm::AdmittedVec<PinnedMountNode> =
                 mm::AdmittedVec::new(mm::HeapClass::Vfs);
@@ -14519,6 +15311,10 @@ impl Vfs {
                              m: &Arc<Mount>,
                              parent_idx: Option<usize>|
              -> Result<(), FsError> {
+                if m.is_unmounting() {
+                    return Err(FsError::Busy);
+                }
+                let owner = m.lifecycle().try_acquire_owner()?;
                 let idx = nodes.len();
                 nodes
                     .try_push(PinnedMountNode {
@@ -14531,6 +15327,7 @@ impl Vfs {
                         fs: m.fs.clone(),
                         root_inode: m.root_inode(),
                         fs_state: Arc::clone(&m.state.fs_state),
+                        owner,
                         source: m.state.source.clone(),
                         flags: m.flags(),
                         propagation: m.propagation(),
@@ -14686,6 +15483,9 @@ impl Vfs {
             return Err(SyscallError::EBUSY);
         }
 
+        if target.mount.is_unmounting() {
+            return Err(SyscallError::EBUSY);
+        }
         let nodes_guard = tree.nodes.lock();
         let mut created: mm::AdmittedVec<Arc<Mount>> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         created
@@ -14717,7 +15517,17 @@ impl Vfs {
             if let Some((ms_clr, ms_set)) = attr_override {
                 flags = (flags & !ms_clr) | ms_set;
             }
-            let mount = match Mount::try_new_with_root_fs_state_and_idmap(
+            let owner = match node.owner.lifecycle().try_acquire_owner() {
+                Ok(o) => o,
+                Err(e) => {
+                    for prev in created.as_slice() {
+                        let _ = view.mounts.remove(&prev.id);
+                    }
+                    view.recompute_covered_bloom();
+                    return Err(crate::manager::fs_error_to_syscall(e));
+                }
+            };
+            let mount = match Mount::try_new_with_root_fs_state_idmap_and_owner(
                 node.fs.clone(),
                 Arc::clone(&node.root_inode),
                 Some(&covered_rp),
@@ -14726,6 +15536,7 @@ impl Vfs {
                 Arc::clone(&node.fs_state),
                 node.source.clone(),
                 node.idmap.clone(),
+                owner,
                 &retirement,
             ) {
                 Ok(m) => m,
@@ -14937,8 +15748,16 @@ impl Vfs {
                 return Err(SyscallError::EBUSY);
             }
 
+            if current_src.mount.is_unmounting() || current_dst.mount.is_unmounting() {
+                return Err(SyscallError::EBUSY);
+            }
             // Collect the moved mount and its entire subtree in parent-first order.
             let subtree_ids = Self::collect_mount_subtree_ids(&view.mounts, current_src.mount.id)?;
+            for &mid in subtree_ids.as_slice() {
+                if view.mounts.get(&mid).is_some_and(|m| m.is_unmounting()) {
+                    return Err(SyscallError::EBUSY);
+                }
+            }
             let mut rebuilt: mm::AdmittedVec<(u64, Arc<Mount>)> =
                 mm::AdmittedVec::new(mm::HeapClass::Vfs);
             rebuilt
@@ -17291,6 +18110,7 @@ mod tests {
         );
         assert_eq!(descriptor.stat().unwrap().size, 4);
         drop(descriptor);
+        vfs.drain_pending_fs_shutdowns();
         assert!(weak.upgrade().is_none());
     }
 
@@ -17716,6 +18536,7 @@ mod tests {
             assert_eq!(handle.read(&mut output), Ok(0));
             assert_eq!(output, [0xa5; 8]);
             drop(descriptor);
+            VFS.drain_pending_fs_shutdowns();
             assert!(weak.upgrade().is_none());
             assert!(device.upgrade().is_none());
             // Negative control: an inode without its description owner cannot
@@ -17787,6 +18608,7 @@ mod tests {
             assert!(descriptor.stat().is_ok());
             VFS.remove_namespace_id(id); // rollback plus destruction is idempotent
             drop(descriptor);
+            VFS.drain_pending_fs_shutdowns();
             assert!(weak.upgrade().is_none());
         };
         cycle(); // Admit the bounded registry backing before steady-state measurement.
@@ -24631,5 +25453,1047 @@ mod tests {
             !topology_locked2.load(Ordering::Acquire),
             "umount_using shutdown_sync must not hold TOPOLOGY write lock"
         );
+    }
+
+    /// Reusable counting filesystem fixture for unmount lifecycle regression tests.
+    struct LifecycleCountingFs {
+        inner: Arc<RamFs>,
+        sync_calls: Arc<core::sync::atomic::AtomicUsize>,
+        shutdown_calls: Arc<core::sync::atomic::AtomicUsize>,
+        fail_next_shutdown: Arc<core::sync::atomic::AtomicBool>,
+        allow_overlay_upper: bool,
+        on_shutdown: Option<alloc::boxed::Box<dyn Fn() -> Result<(), FsError> + Send + Sync>>,
+    }
+
+    impl LifecycleCountingFs {
+        fn try_new(
+            allow_overlay_upper: bool,
+            on_shutdown: Option<alloc::boxed::Box<dyn Fn() -> Result<(), FsError> + Send + Sync>>,
+        ) -> (
+            Arc<Self>,
+            Arc<core::sync::atomic::AtomicUsize>,
+            Arc<core::sync::atomic::AtomicUsize>,
+            Arc<core::sync::atomic::AtomicBool>,
+        ) {
+            let sync_calls = Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).unwrap();
+            let shutdown_calls = Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).unwrap();
+            let fail_next_shutdown =
+                Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap();
+            let fs = Arc::try_new(Self {
+                inner: RamFs::try_new().expect("ramfs"),
+                sync_calls: Arc::clone(&sync_calls),
+                shutdown_calls: Arc::clone(&shutdown_calls),
+                fail_next_shutdown: Arc::clone(&fail_next_shutdown),
+                allow_overlay_upper,
+                on_shutdown,
+            })
+            .unwrap();
+            (fs, sync_calls, shutdown_calls, fail_next_shutdown)
+        }
+    }
+
+    impl FileSystem for LifecycleCountingFs {
+        fn fs_id(&self) -> u64 {
+            self.inner.fs_id()
+        }
+
+        fn fs_type(&self) -> &'static str {
+            self.inner.fs_type()
+        }
+
+        fn supports_overlay_upper(&self) -> bool {
+            self.allow_overlay_upper
+        }
+
+        fn root_inode(&self) -> Arc<dyn Inode> {
+            self.inner.root_inode()
+        }
+
+        fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+            self.inner.lookup(parent, name)
+        }
+
+        fn create(
+            &self,
+            parent: &Arc<dyn Inode>,
+            name: &str,
+            mode: FileMode,
+            context: &crate::topology::MutationContext<'_>,
+        ) -> Result<Arc<dyn Inode>, FsError> {
+            self.inner.create(parent, name, mode, context)
+        }
+
+        fn unlink(
+            &self,
+            parent: &Arc<dyn Inode>,
+            name: &str,
+            expected_ino: u64,
+            must_be_dir: Option<bool>,
+            context: &crate::topology::MutationContext<'_>,
+        ) -> Result<(), FsError> {
+            self.inner
+                .unlink(parent, name, expected_ino, must_be_dir, context)
+        }
+
+        fn rename(
+            &self,
+            old_parent: &Arc<dyn Inode>,
+            old_name: &str,
+            new_parent: &Arc<dyn Inode>,
+            new_name: &str,
+            noreplace: bool,
+            expected_src_ino: u64,
+            expected_dest_ino: Option<u64>,
+            context: &crate::topology::MutationContext<'_>,
+        ) -> Result<(), FsError> {
+            self.inner.rename(
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+                noreplace,
+                expected_src_ino,
+                expected_dest_ino,
+                context,
+            )
+        }
+
+        fn sync(&self) -> Result<(), FsError> {
+            // lint-fetch-add: allow
+            self.sync_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn shutdown_sync(&self) -> Result<(), FsError> {
+            // lint-fetch-add: allow
+            self.shutdown_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(ref cb) = self.on_shutdown {
+                cb()?;
+            }
+            if self.fail_next_shutdown.swap(false, Ordering::AcqRel) {
+                return Err(FsError::Io);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn umount_last_mount_with_transient_snapshots_still_runs_shutdown_sync_and_propagates_eio() {
+        use kernel_core::SyscallError;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+        let ns = Arc::clone(root_ctx().mount_namespace());
+
+        vfs.create_trusted("/snap", FileMode::directory(0o755))
+            .expect("mkdir /snap");
+
+        let (counting_fs, _sync_calls, shutdown_calls, fail_next) =
+            LifecycleCountingFs::try_new(false, None);
+        let sentinel = counting_fs
+            .create(
+                &counting_fs.root_inode(),
+                "sentinel",
+                FileMode::regular(0o644),
+                &topology::write().setup(0, 0),
+            )
+            .expect("create sentinel");
+        assert_eq!(sentinel.write_at(0, b"durable"), Ok(7));
+        drop(sentinel);
+
+        let fs_dyn: Arc<dyn FileSystem> = counting_fs;
+        vfs.mount_in_namespace(&ns, "/snap", fs_dyn)
+            .expect("mount /snap");
+
+        // Hold all three transient snapshot vectors simultaneously while unmounting
+        // the sole mount. None of these snapshots may suppress `shutdown_sync()`.
+        let snap_all = vfs.all_mounted_filesystems().expect("all_mounted");
+        let snap_try = vfs.try_all_mounted_filesystems().expect("try_all_mounted");
+        let snap_vis = vfs.visible_filesystems(&ns).expect("visible_filesystems");
+
+        fail_next.store(true, Ordering::Release);
+        assert_eq!(
+            vfs.umount2_syscall_with_context("/snap", 0, true, Some(root_ctx())),
+            Err(SyscallError::EIO),
+            "transient snapshots must not hide shutdown_sync EIO"
+        );
+        assert_eq!(shutdown_calls.load(Ordering::Acquire), 1);
+        assert!(
+            vfs.stat_trusted("/snap/sentinel").is_ok(),
+            "mount must remain reachable after failed shutdown_sync"
+        );
+
+        vfs.umount2_syscall_with_context("/snap", 0, true, Some(root_ctx()))
+            .expect("retry umount while snapshots still held");
+        assert_eq!(
+            shutdown_calls.load(Ordering::Acquire),
+            2,
+            "final umount must invoke shutdown_sync even with transient snapshots live"
+        );
+
+        drop((snap_all, snap_try, snap_vis));
+    }
+
+    #[test]
+    fn umount_concurrent_last_aliases_shutdown_exactly_once() {
+        extern crate std;
+        const MS_BIND: u64 = 4096;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        for iter in 0..8usize {
+            let vfs = Arc::try_new(fixture()).unwrap();
+            let ns = Arc::clone(context_at(&vfs, "/", "/", 0).mount_namespace());
+            vfs.create_trusted("/a", FileMode::directory(0o755))
+                .expect("mkdir /a");
+            vfs.create_trusted("/b", FileMode::directory(0o755))
+                .expect("mkdir /b");
+
+            let (counting_fs, _sync_calls, shutdown_calls, _fail_next) =
+                LifecycleCountingFs::try_new(
+                    false,
+                    Some(alloc::boxed::Box::new(|| {
+                        std::thread::yield_now();
+                        Ok(())
+                    })),
+                );
+            let fs_dyn: Arc<dyn FileSystem> = counting_fs;
+            vfs.mount_in_namespace(&ns, "/a", fs_dyn).expect("mount /a");
+            vfs.mount_syscall_with_context(
+                Some("/a"),
+                "/b",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(context_at(&vfs, "/", "/", 0)),
+            )
+            .expect("bind /a -> /b");
+
+            let barrier = Arc::try_new(std::sync::Barrier::new(2)).unwrap();
+            let vfs_a = Arc::clone(&vfs);
+            let bar_a = Arc::clone(&barrier);
+            let t_a = std::thread::spawn(move || {
+                let ctx = context_at(&vfs_a, "/", "/", 0);
+                bar_a.wait();
+                vfs_a.umount2_syscall_with_context("/a", 0, true, Some(ctx))
+            });
+
+            let vfs_b = Arc::clone(&vfs);
+            let bar_b = Arc::clone(&barrier);
+            let t_b = std::thread::spawn(move || {
+                let ctx = context_at(&vfs_b, "/", "/", 0);
+                bar_b.wait();
+                vfs_b.umount2_syscall_with_context("/b", 0, true, Some(ctx))
+            });
+
+            assert_eq!(t_a.join().unwrap(), Ok(()), "iter {iter}: umount /a");
+            assert_eq!(t_b.join().unwrap(), Ok(()), "iter {iter}: umount /b");
+            assert_eq!(
+                shutdown_calls.load(Ordering::Acquire),
+                1,
+                "iter {iter}: concurrent unmounts of the last two aliases must call shutdown_sync exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn umount_failed_shutdown_preserves_mountpoint_against_rmdir_replacement_and_ns_clone() {
+        use core::sync::atomic::AtomicBool;
+        use kernel_core::SyscallError;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = Arc::try_new(fixture()).unwrap();
+        let ns = Arc::clone(context_at(&vfs, "/", "/", 0).mount_namespace());
+
+        for dir in ["/src", "/unrelated", "/using_src"] {
+            vfs.create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+        vfs.create_trusted("/unrelated/ping", FileMode::regular(0o644))
+            .expect("create /unrelated/ping");
+
+        let reentered_ok = Arc::try_new(AtomicBool::new(false)).unwrap();
+        let rmdir_blocked = Arc::try_new(AtomicBool::new(false)).unwrap();
+        let replace_blocked = Arc::try_new(AtomicBool::new(false)).unwrap();
+        let entry_blocked = Arc::try_new(AtomicBool::new(false)).unwrap();
+        let clone_blocked = Arc::try_new(AtomicBool::new(false)).unwrap();
+        let probe_enabled = Arc::try_new(AtomicBool::new(true)).unwrap();
+
+        let cb_vfs = Arc::clone(&vfs);
+        let cb_ns = Arc::clone(&ns);
+        let cb_reentered = Arc::clone(&reentered_ok);
+        let cb_rmdir = Arc::clone(&rmdir_blocked);
+        let cb_replace = Arc::clone(&replace_blocked);
+        let cb_entry = Arc::clone(&entry_blocked);
+        let cb_clone = Arc::clone(&clone_blocked);
+        let cb_enabled = Arc::clone(&probe_enabled);
+
+        let (counting_fs, _sync_calls, shutdown_calls, fail_next) = LifecycleCountingFs::try_new(
+            false,
+            Some(alloc::boxed::Box::new(move || {
+                if !cb_enabled.swap(false, Ordering::AcqRel) {
+                    return Ok(());
+                }
+                // 1) Real VFS re-entry on an unrelated uncached path must succeed
+                //    (proves both TOPOLOGY and MountView write locks are released).
+                if cb_vfs.stat_trusted("/unrelated/ping").is_ok() {
+                    cb_reentered.store(true, Ordering::Release);
+                }
+                // 2) Concurrent `rmdir` of the mountpoint must be rejected with Busy.
+                if matches!(
+                    cb_vfs.unlink_trusted("/src", Some(true)),
+                    Err(FsError::Busy)
+                ) {
+                    cb_rmdir.store(true, Ordering::Release);
+                }
+                // 3) Concurrent replacement mount on the mountpoint must be rejected with Busy.
+                let replacement = RamFs::try_new().expect("replacement ramfs");
+                if matches!(
+                    cb_vfs.mount_in_namespace(&cb_ns, "/src", replacement),
+                    Err(FsError::Busy)
+                ) {
+                    cb_replace.store(true, Ordering::Release);
+                }
+                // 4) Concurrent lookup crossing into the reserved mount must be rejected with Busy.
+                if matches!(cb_vfs.stat_trusted("/src/sentinel"), Err(FsError::Busy)) {
+                    cb_entry.store(true, Ordering::Release);
+                }
+                // 5) Concurrent namespace materialization must be rejected with Busy.
+                let child = MountNamespace::new_child(Arc::clone(&cb_ns)).expect("child ns");
+                if matches!(cb_vfs.materialize_namespace(&child), Err(FsError::Busy)) {
+                    cb_clone.store(true, Ordering::Release);
+                }
+                Ok(())
+            })),
+        );
+        let sentinel = counting_fs
+            .create(
+                &counting_fs.root_inode(),
+                "sentinel",
+                FileMode::regular(0o644),
+                &topology::write().setup(0, 0),
+            )
+            .expect("create sentinel");
+        assert_eq!(sentinel.write_at(0, b"ok"), Ok(2));
+        drop(sentinel);
+
+        let fs_dyn: Arc<dyn FileSystem> = counting_fs;
+        vfs.mount_in_namespace(&ns, "/src", fs_dyn)
+            .expect("mount /src");
+        let original_mount_id = {
+            let ctx = context_at(&vfs, "/", "/", 0);
+            vfs.lookup_using("/src", ResolveFlags::empty(), FinalLink::Follow, &ctx)
+                .expect("lookup /src")
+                .mount
+                .id
+        };
+
+        fail_next.store(true, Ordering::Release);
+        assert_eq!(
+            vfs.umount2_syscall_with_context("/src", 0, true, Some(context_at(&vfs, "/", "/", 0))),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(shutdown_calls.load(Ordering::Acquire), 1);
+        assert!(reentered_ok.load(Ordering::Acquire), "VFS re-entry failed");
+        assert!(
+            rmdir_blocked.load(Ordering::Acquire),
+            "rmdir was not blocked"
+        );
+        assert!(
+            replace_blocked.load(Ordering::Acquire),
+            "replacement mount was not blocked"
+        );
+        assert!(
+            entry_blocked.load(Ordering::Acquire),
+            "crossing into unmounting mount was not blocked"
+        );
+        assert!(
+            clone_blocked.load(Ordering::Acquire),
+            "namespace clone during unmount reservation was not blocked"
+        );
+
+        // After EIO, the original mount and its contents remain intact with original ID.
+        let restored_mount_id = {
+            let ctx = context_at(&vfs, "/", "/", 0);
+            vfs.lookup_using("/src", ResolveFlags::empty(), FinalLink::Follow, &ctx)
+                .expect("lookup /src after EIO")
+                .mount
+                .id
+        };
+        assert_eq!(restored_mount_id, original_mount_id);
+        assert_eq!(vfs.stat_trusted("/src/sentinel").unwrap().size, 2);
+
+        vfs.umount2_syscall_with_context("/src", 0, true, Some(context_at(&vfs, "/", "/", 0)))
+            .expect("retry umount /src");
+        assert_eq!(shutdown_calls.load(Ordering::Acquire), 2);
+
+        // Also exercise `umount_using` (`umount_in_namespace`) failure rollback + retry.
+        let (fs2, _s2, calls2, fail2) = LifecycleCountingFs::try_new(false, None);
+        vfs.mount_in_namespace(&ns, "/using_src", fs2 as Arc<dyn FileSystem>)
+            .expect("mount /using_src");
+        fail2.store(true, Ordering::Release);
+        assert_eq!(vfs.umount_in_namespace(&ns, "/using_src"), Err(FsError::Io));
+        assert_eq!(calls2.load(Ordering::Acquire), 1);
+        vfs.umount_in_namespace(&ns, "/using_src")
+            .expect("retry umount_in_namespace");
+        assert_eq!(calls2.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn umount_shared_peers_shutdown_once_and_eio_preserves_all_peers() {
+        use kernel_core::SyscallError;
+        const MS_SHARED: u64 = 1 << 20;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+        let root_ns = Arc::clone(context_at(&vfs, "/", "/", 0).mount_namespace());
+
+        vfs.create_trusted("/shared", FileMode::directory(0o755))
+            .expect("mkdir /shared");
+        let shared_parent_fs = RamFs::try_new().expect("shared parent ramfs");
+        shared_parent_fs
+            .create(
+                &shared_parent_fs.root_inode(),
+                "sub",
+                FileMode::directory(0o755),
+                &topology::write().setup(0, 0),
+            )
+            .expect("mkdir sub");
+        vfs.mount_in_namespace(&root_ns, "/shared", shared_parent_fs)
+            .expect("mount /shared");
+        vfs.mount_syscall_with_context(
+            None,
+            "/shared",
+            None,
+            MS_SHARED,
+            None,
+            true,
+            Some(context_at(&vfs, "/", "/", 0)),
+        )
+        .expect("make /shared MS_SHARED");
+
+        // Clone a peer namespace inheriting the MS_SHARED `/shared` parent.
+        let peer_ns = MountNamespace::new_child(Arc::clone(&root_ns)).expect("peer ns");
+        vfs.materialize_namespace(&peer_ns)
+            .expect("materialize peer ns");
+
+        // Mount counting FS at `/shared/sub` in root_ns; propagate to peer_ns.
+        let (counting_fs, _sync_calls, shutdown_calls, fail_next) =
+            LifecycleCountingFs::try_new(false, None);
+        let sentinel = counting_fs
+            .create(
+                &counting_fs.root_inode(),
+                "peer_file",
+                FileMode::regular(0o644),
+                &topology::write().setup(0, 0),
+            )
+            .expect("create peer_file");
+        assert_eq!(sentinel.write_at(0, b"shared"), Ok(6));
+        drop(sentinel);
+
+        let fs_dyn: Arc<dyn FileSystem> = counting_fs;
+        {
+            let ctx = vfs.trusted_context(&root_ns).unwrap();
+            let table = vfs.ensure_namespace_table(&root_ns).unwrap();
+            let retirement = vfs.retirement().unwrap();
+            let topology = topology::write();
+            let mutation = topology.setup(0, 0);
+            mutation.defer(&retirement).unwrap();
+            let mut view = table.write_view();
+            let cov = path::resolve(
+                &ctx,
+                &view,
+                "/shared/sub",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+            )
+            .unwrap()
+            .found()
+            .unwrap();
+            let created = vfs
+                .insert_mount_with_root_fs_state_and_idmap(
+                    &table,
+                    &mut view,
+                    Some(&cov),
+                    fs_dyn,
+                    None,
+                    0,
+                    crate::path::MOUNT_PROP_SHARED,
+                    None,
+                    None,
+                    None,
+                    &retirement,
+                )
+                .unwrap();
+            let origin_ns_id = view.ns_id;
+            drop(view);
+            vfs.propagate_mount_to_peers(
+                origin_ns_id,
+                &cov.mount,
+                &cov.inode,
+                &created,
+                &retirement,
+                true,
+            );
+        }
+
+        // Verify both namespaces see `/shared/sub/peer_file`.
+        let peer_ctx = || vfs.trusted_context(&peer_ns).unwrap();
+        assert!(vfs.stat_trusted("/shared/sub/peer_file").is_ok());
+        assert!(vfs
+            .lookup_using(
+                "/shared/sub/peer_file",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &peer_ctx(),
+            )
+            .is_ok());
+
+        // 1) Inject EIO: ordinary umount in root_ns must return EIO AND preserve
+        //    BOTH origin and peer mounts!
+        fail_next.store(true, Ordering::Release);
+        assert_eq!(
+            vfs.umount2_syscall_with_context(
+                "/shared/sub",
+                0,
+                true,
+                Some(context_at(&vfs, "/", "/", 0)),
+            ),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(shutdown_calls.load(Ordering::Acquire), 1);
+        assert!(
+            vfs.stat_trusted("/shared/sub/peer_file").is_ok(),
+            "origin mount must stay mounted after EIO"
+        );
+        assert!(
+            vfs.lookup_using(
+                "/shared/sub/peer_file",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &peer_ctx(),
+            )
+            .is_ok(),
+            "propagated peer mount must NOT be lost after EIO"
+        );
+
+        // 2) Hold a busy FD on the peer mount: unmounting origin removes origin
+        //    ONLY, keeps peer mounted, and skips shutdown_sync!
+        let peer_fd = vfs
+            .open_with_resolve_using(
+                "/shared/sub/peer_file",
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                peer_ctx(),
+            )
+            .expect("open peer_file in peer_ns");
+        finish_open(peer_fd.as_ref()).expect("finish open");
+
+        vfs.umount2_syscall_with_context(
+            "/shared/sub",
+            0,
+            true,
+            Some(context_at(&vfs, "/", "/", 0)),
+        )
+        .expect("umount origin while peer is busy");
+        assert_eq!(
+            shutdown_calls.load(Ordering::Acquire),
+            1,
+            "busy surviving peer must suppress shutdown_sync"
+        );
+        assert!(vfs.stat_trusted("/shared/sub/peer_file").is_err());
+        assert!(vfs
+            .lookup_using(
+                "/shared/sub/peer_file",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &peer_ctx(),
+            )
+            .is_ok());
+
+        // 3) Close peer FD and unmount peer -> triggers final shutdown_sync once.
+        drop(peer_fd);
+        vfs.umount2_syscall_with_context("/shared/sub", 0, true, Some(peer_ctx()))
+            .expect("umount surviving peer");
+        assert_eq!(shutdown_calls.load(Ordering::Acquire), 2);
+        vfs.remove_namespace_id(peer_ns.id());
+    }
+
+    #[test]
+    fn umount_detach_nested_subtrees_and_busy_fd_deferred_shutdown() {
+        use kernel_core::SyscallError;
+        const MNT_DETACH: u32 = 2;
+        const MS_BIND: u64 = 4096;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+        let ns = Arc::clone(root_ctx().mount_namespace());
+
+        for dir in ["/parent", "/bind_parent", "/busy"] {
+            vfs.create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+
+        // Fixture A: nested distinct filesystems A(fs1) -> B(fs2) detached together.
+        // Shutdown must occur strictly child-first (fs2 then fs1), ignoring EIO.
+        let order = Arc::try_new(Mutex::new([0u8; 4])).unwrap();
+        let order_idx = Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).unwrap();
+
+        let o1 = Arc::clone(&order);
+        let i1 = Arc::clone(&order_idx);
+        let (fs1, _, calls1, _) = LifecycleCountingFs::try_new(
+            false,
+            Some(alloc::boxed::Box::new(move || {
+                // lint-fetch-add: allow
+                let idx = i1.fetch_add(1, Ordering::AcqRel);
+                if idx < 4 {
+                    o1.lock()[idx] = 1;
+                }
+                Ok(())
+            })),
+        );
+        fs1.create(
+            &fs1.root_inode(),
+            "child",
+            FileMode::directory(0o755),
+            &topology::write().setup(0, 0),
+        )
+        .expect("mkdir /parent/child");
+
+        let o2 = Arc::clone(&order);
+        let i2 = Arc::clone(&order_idx);
+        let (fs2, _, calls2, fail2) = LifecycleCountingFs::try_new(
+            false,
+            Some(alloc::boxed::Box::new(move || {
+                // lint-fetch-add: allow
+                let idx = i2.fetch_add(1, Ordering::AcqRel);
+                if idx < 4 {
+                    o2.lock()[idx] = 2;
+                }
+                Ok(())
+            })),
+        );
+        fail2.store(true, Ordering::Release); // MNT_DETACH must ignore EIO
+
+        vfs.mount_in_namespace(&ns, "/parent", fs1 as Arc<dyn FileSystem>)
+            .expect("mount /parent");
+        vfs.mount_in_namespace(&ns, "/parent/child", fs2 as Arc<dyn FileSystem>)
+            .expect("mount /parent/child");
+
+        vfs.umount2_syscall_with_context("/parent", MNT_DETACH, true, Some(root_ctx()))
+            .expect("MNT_DETACH nested distinct filesystems");
+        assert_eq!(calls2.load(Ordering::Acquire), 1);
+        assert_eq!(calls1.load(Ordering::Acquire), 1);
+        assert_eq!(
+            &order.lock()[..2],
+            &[2, 1],
+            "nested MNT_DETACH must shut down child filesystem before parent"
+        );
+
+        // Fixture B: bind alias mounted beneath its own parent -> detached together,
+        // shutdown_sync called exactly ONCE.
+        let (fs_self, _, calls_self, _) = LifecycleCountingFs::try_new(false, None);
+        fs_self
+            .create(
+                &fs_self.root_inode(),
+                "sub",
+                FileMode::directory(0o755),
+                &topology::write().setup(0, 0),
+            )
+            .expect("mkdir /bind_parent/sub");
+        vfs.mount_in_namespace(&ns, "/bind_parent", fs_self as Arc<dyn FileSystem>)
+            .expect("mount /bind_parent");
+        vfs.mount_syscall_with_context(
+            Some("/bind_parent"),
+            "/bind_parent/sub",
+            None,
+            MS_BIND,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("bind /bind_parent -> /bind_parent/sub");
+        vfs.umount2_syscall_with_context("/bind_parent", MNT_DETACH, true, Some(root_ctx()))
+            .expect("MNT_DETACH self-bound subtree");
+        assert_eq!(calls_self.load(Ordering::Acquire), 1);
+
+        // Fixture C: busy FD on MNT_DETACH defers shutdown until last FD closes + drain.
+        let (fs_busy, _, calls_busy, _) = LifecycleCountingFs::try_new(false, None);
+        let weak_busy = Arc::downgrade(&fs_busy);
+        let f = fs_busy
+            .create(
+                &fs_busy.root_inode(),
+                "held",
+                FileMode::regular(0o644),
+                &topology::write().setup(0, 0),
+            )
+            .expect("create held");
+        assert_eq!(f.write_at(0, b"alive"), Ok(5));
+        drop(f);
+        vfs.mount_in_namespace(&ns, "/busy", fs_busy as Arc<dyn FileSystem>)
+            .expect("mount /busy");
+
+        let fd = vfs
+            .open_with_resolve_using(
+                "/busy/held",
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_ctx(),
+            )
+            .expect("open /busy/held");
+        finish_open(fd.as_ref()).expect("finish open");
+
+        assert_eq!(
+            vfs.umount2_syscall_with_context("/busy", 0, true, Some(root_ctx())),
+            Err(SyscallError::EBUSY)
+        );
+        vfs.umount2_syscall_with_context("/busy", MNT_DETACH, true, Some(root_ctx()))
+            .expect("MNT_DETACH busy mount");
+        assert_eq!(
+            calls_busy.load(Ordering::Acquire),
+            0,
+            "busy MNT_DETACH must defer shutdown_sync while FD is open"
+        );
+        assert_eq!(fd.stat().expect("stat detached fd").size, 5);
+
+        drop(fd);
+        vfs.drain_pending_fs_shutdowns();
+        assert_eq!(
+            calls_busy.load(Ordering::Acquire),
+            1,
+            "closing last detached FD + drain must execute deferred shutdown_sync once"
+        );
+        assert!(
+            weak_busy.upgrade().is_none(),
+            "filesystem must be released after deferred shutdown completes"
+        );
+    }
+
+    #[test]
+    fn umount_expire_private_namespace_and_overlay_upper_sync() {
+        use kernel_core::SyscallError;
+        const MNT_EXPIRE: u32 = 4;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+        let root_ns = Arc::clone(root_ctx().mount_namespace());
+
+        for dir in ["/exp", "/priv", "/ovl_lower", "/ovl_upper", "/ovl_mnt"] {
+            vfs.create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+
+        // 1) MNT_EXPIRE: first probe marks & returns EAGAIN (0 calls), lookup resets
+        //    mark, two consecutive probes call shutdown_sync once.
+        let (fs_exp, _, calls_exp, _) = LifecycleCountingFs::try_new(false, None);
+        vfs.mount_in_namespace(&root_ns, "/exp", fs_exp as Arc<dyn FileSystem>)
+            .expect("mount /exp");
+        assert_eq!(
+            vfs.umount2_syscall_with_context("/exp", MNT_EXPIRE, true, Some(root_ctx())),
+            Err(SyscallError::EAGAIN)
+        );
+        assert_eq!(calls_exp.load(Ordering::Acquire), 0);
+        let _ = vfs.stat_trusted("/exp").expect("stat clears expire mark");
+        assert_eq!(
+            vfs.umount2_syscall_with_context("/exp", MNT_EXPIRE, true, Some(root_ctx())),
+            Err(SyscallError::EAGAIN)
+        );
+        assert_eq!(calls_exp.load(Ordering::Acquire), 0);
+        vfs.umount2_syscall_with_context("/exp", MNT_EXPIRE, true, Some(root_ctx()))
+            .expect("second consecutive MNT_EXPIRE unmounts");
+        assert_eq!(calls_exp.load(Ordering::Acquire), 1);
+
+        // 2) Private mount namespace clone: child unmount skips shutdown_sync,
+        //    parent remains usable, parent unmount calls shutdown_sync once.
+        let (fs_priv, _, calls_priv, _) = LifecycleCountingFs::try_new(false, None);
+        fs_priv
+            .create(
+                &fs_priv.root_inode(),
+                "keep",
+                FileMode::regular(0o644),
+                &topology::write().setup(0, 0),
+            )
+            .expect("create keep");
+        vfs.mount_in_namespace(&root_ns, "/priv", fs_priv as Arc<dyn FileSystem>)
+            .expect("mount /priv");
+        let child_ns = MountNamespace::new_child(Arc::clone(&root_ns)).expect("child ns");
+        vfs.materialize_namespace(&child_ns)
+            .expect("materialize child ns");
+        vfs.umount2_syscall_with_context(
+            "/priv",
+            0,
+            true,
+            Some(vfs.trusted_context(&child_ns).unwrap()),
+        )
+        .expect("umount /priv in child ns");
+        assert_eq!(calls_priv.load(Ordering::Acquire), 0);
+        assert!(vfs.stat_trusted("/priv/keep").is_ok());
+        vfs.umount2_syscall_with_context("/priv", 0, true, Some(root_ctx()))
+            .expect("umount /priv in root ns");
+        assert_eq!(calls_priv.load(Ordering::Acquire), 1);
+        vfs.remove_namespace_id(child_ns.id());
+
+        // 3) OverlayFS over a counting upper filesystem: unmounting the overlay
+        //    calls `upper.sync()` once and `upper.shutdown_sync()` ZERO times;
+        //    upper remains writable until upper itself is unmounted.
+        let (upper_fs, upper_sync_calls, upper_shutdown_calls, _) =
+            LifecycleCountingFs::try_new(true, None);
+        {
+            let topo = topology::write();
+            let setup = topo.setup(0, 0);
+            upper_fs
+                .create(
+                    &upper_fs.root_inode(),
+                    "upper",
+                    FileMode::directory(0o755),
+                    &setup,
+                )
+                .expect("mkdir upper");
+            upper_fs
+                .create(
+                    &upper_fs.root_inode(),
+                    "work",
+                    FileMode::directory(0o755),
+                    &setup,
+                )
+                .expect("mkdir work");
+        }
+        vfs.mount_in_namespace(&root_ns, "/ovl_upper", upper_fs as Arc<dyn FileSystem>)
+            .expect("mount /ovl_upper");
+        vfs.mount_syscall_with_context(
+            Some("overlay"),
+            "/ovl_mnt",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/ovl_lower,upperdir=/ovl_upper/upper,workdir=/ovl_upper/work"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount overlay");
+
+        vfs.umount2_syscall_with_context("/ovl_mnt", 0, true, Some(root_ctx()))
+            .expect("umount overlay");
+        assert_eq!(
+            upper_sync_calls.load(Ordering::Acquire),
+            1,
+            "overlay shutdown_sync must flush upper via sync()"
+        );
+        assert_eq!(
+            upper_shutdown_calls.load(Ordering::Acquire),
+            0,
+            "overlay shutdown_sync must NOT invoke shutdown_sync() on shared host upper"
+        );
+        vfs.create_trusted("/ovl_upper/still_alive", FileMode::regular(0o644))
+            .expect("upper host fs remains writable after overlay umount");
+        vfs.umount2_syscall_with_context("/ovl_upper", 0, true, Some(root_ctx()))
+            .expect("umount upper host fs");
+        assert_eq!(upper_shutdown_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn umount_reboot_coordination_waits_for_finalizing_and_flushes_detached_fs() {
+        extern crate std;
+        const MNT_DETACH: u32 = 2;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = Arc::try_new(fixture()).unwrap();
+        let ns = Arc::clone(context_at(&vfs, "/", "/", 0).mount_namespace());
+
+        for dir in ["/reb_final", "/reb_detach"] {
+            vfs.create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+
+        // Part 1: Reboot sweep starting while ordinary umount is paused inside
+        // `shutdown_sync()` must wait for completion and NOT issue a second call.
+        let entered = Arc::try_new(std::sync::Barrier::new(2)).unwrap();
+        let release = Arc::try_new(std::sync::Barrier::new(2)).unwrap();
+        let entered_cb = Arc::clone(&entered);
+        let release_cb = Arc::clone(&release);
+        let (fs1, _, calls1, _) = LifecycleCountingFs::try_new(
+            false,
+            Some(alloc::boxed::Box::new(move || {
+                entered_cb.wait();
+                release_cb.wait();
+                Ok(())
+            })),
+        );
+        vfs.mount_in_namespace(&ns, "/reb_final", fs1 as Arc<dyn FileSystem>)
+            .expect("mount /reb_final");
+
+        let vfs_umount = Arc::clone(&vfs);
+        let t_umount = std::thread::spawn(move || {
+            let ctx = context_at(&vfs_umount, "/", "/", 0);
+            vfs_umount.umount2_syscall_with_context("/reb_final", 0, true, Some(ctx))
+        });
+
+        // Wait until ordinary umount is actively inside `shutdown_sync()`.
+        entered.wait();
+
+        let reboot_done = Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap();
+        let reboot_done_t = Arc::clone(&reboot_done);
+        let vfs_reboot = Arc::clone(&vfs);
+        let t_reboot = std::thread::spawn(move || {
+            vfs_reboot.shutdown_sync_all_filesystems();
+            reboot_done_t.store(true, Ordering::Release);
+        });
+
+        // Give reboot thread a chance to observe FINALIZING and wait.
+        std::thread::yield_now();
+        assert!(
+            !reboot_done.load(Ordering::Acquire),
+            "reboot sweep must wait for in-flight finalizing unmount"
+        );
+
+        // Release the ordinary unmount and join both threads.
+        release.wait();
+        assert_eq!(t_umount.join().unwrap(), Ok(()));
+        t_reboot.join().unwrap();
+        assert!(reboot_done.load(Ordering::Acquire));
+        assert_eq!(
+            calls1.load(Ordering::Acquire),
+            1,
+            "reboot must not re-invoke shutdown_sync after finalizing unmount succeeded"
+        );
+
+        // Part 2: Lazily-detached filesystem kept alive solely by an open FD is
+        // still discovered and flushed by reboot's `shutdown_sync_all_filesystems()`.
+        let (fs2, _, calls2, _) = LifecycleCountingFs::try_new(false, None);
+        fs2.create(
+            &fs2.root_inode(),
+            "open_file",
+            FileMode::regular(0o644),
+            &topology::write().setup(0, 0),
+        )
+        .expect("create open_file");
+        vfs.mount_in_namespace(&ns, "/reb_detach", fs2 as Arc<dyn FileSystem>)
+            .expect("mount /reb_detach");
+        let fd = vfs
+            .open_with_resolve_using(
+                "/reb_detach/open_file",
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                context_at(&vfs, "/", "/", 0),
+            )
+            .expect("open /reb_detach/open_file");
+        finish_open(fd.as_ref()).expect("finish open");
+        vfs.umount2_syscall_with_context(
+            "/reb_detach",
+            MNT_DETACH,
+            true,
+            Some(context_at(&vfs, "/", "/", 0)),
+        )
+        .expect("detach /reb_detach");
+        assert_eq!(calls2.load(Ordering::Acquire), 0);
+
+        vfs.shutdown_sync_all_filesystems();
+        assert_eq!(
+            calls2.load(Ordering::Acquire),
+            1,
+            "reboot sweep must flush detached-but-open filesystems"
+        );
+        drop(fd);
+        vfs.drain_pending_fs_shutdowns();
+    }
+
+    #[test]
+    fn umount_fuse_bind_alias_preserves_live_channel_until_last_unmount() {
+        use kernel_core::fuse_channel::{
+            FuseDevEndpoint, FUSE_INIT, FUSE_IN_HEADER_LEN, FUSE_KERNEL_MINOR_VERSION,
+            FUSE_KERNEL_VERSION,
+        };
+        const MS_BIND: u64 = 4096;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+        let ns = Arc::clone(root_ctx().mount_namespace());
+
+        for dir in ["/fuse_src", "/fuse_bind"] {
+            vfs.create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+
+        let dev = FuseDevEndpoint::open_new().expect("open /dev/fuse");
+        let ch = dev.channel();
+        let fuse_fs =
+            crate::fuse::FuseFs::mount(ch.clone(), crate::fuse::FuseMountOptions::default())
+                .expect("mount fuse");
+
+        // Complete FUSE_INIT handshake so the channel is live.
+        let mut req_buf = alloc::vec![0u8; 4096];
+        let n = dev.read(&mut req_buf, true).expect("read FUSE_INIT");
+        assert!(n >= FUSE_IN_HEADER_LEN);
+        let opcode = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
+        let unique = u64::from_le_bytes(req_buf[8..16].try_into().unwrap());
+        assert_eq!(opcode, FUSE_INIT);
+        let mut init_out = [0u8; 64];
+        init_out[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+        init_out[4..8].copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+        init_out[8..12].copy_from_slice(&(65536u32).to_le_bytes());
+        init_out[20..24].copy_from_slice(&(32768u32).to_le_bytes());
+        let mut reply = alloc::vec![0u8; 16 + init_out.len()];
+        let reply_len = reply.len() as u32;
+        reply[0..4].copy_from_slice(&reply_len.to_le_bytes());
+        reply[4..8].copy_from_slice(&0i32.to_le_bytes());
+        reply[8..16].copy_from_slice(&unique.to_le_bytes());
+        reply[16..].copy_from_slice(&init_out);
+        dev.write(&reply).expect("write FUSE_INIT reply");
+
+        let fuse_fs_dyn: Arc<dyn FileSystem> = fuse_fs;
+        vfs.mount_in_namespace(&ns, "/fuse_src", Arc::clone(&fuse_fs_dyn))
+            .expect("mount /fuse_src");
+        vfs.mount_syscall_with_context(
+            Some("/fuse_src"),
+            "/fuse_bind",
+            None,
+            MS_BIND,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("bind /fuse_src -> /fuse_bind");
+
+        // Unmounting bind alias must NOT abort the shared FUSE channel.
+        vfs.umount2_syscall_with_context("/fuse_bind", 0, true, Some(root_ctx()))
+            .expect("umount /fuse_bind");
+        assert!(
+            !ch.is_aborted(),
+            "unmounting a FUSE bind alias must keep the shared FUSE channel live"
+        );
+
+        // Unmounting the final FUSE mount aborts the channel cleanly.
+        vfs.umount2_syscall_with_context("/fuse_src", 0, true, Some(root_ctx()))
+            .expect("umount /fuse_src");
+        assert!(
+            ch.is_aborted(),
+            "unmounting the last FUSE mount must invoke shutdown_sync and abort the channel"
+        );
+        // Attempting to remount an already-destroyed FUSE instance must fail closed.
+        assert_eq!(
+            vfs.mount_in_namespace(&ns, "/fuse_src", fuse_fs_dyn),
+            Err(FsError::Io),
+            "destroyed FUSE filesystem must not be admitted into a fresh mount lifecycle"
+        );
+        drop(dev);
     }
 }

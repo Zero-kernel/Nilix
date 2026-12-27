@@ -2844,13 +2844,7 @@ impl FileSystem for Fat32Fs {
     }
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
-        let mut st = self.state.lock();
-        let _ = self.flush_fsinfo_locked(&mut st);
-        drop(st);
-        if !self.opts.readonly && !self.dev.is_read_only() {
-            let _ = self.dev.flush();
-        }
-        Ok(())
+        self.sync()
     }
 }
 

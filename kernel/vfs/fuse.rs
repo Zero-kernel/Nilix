@@ -301,6 +301,7 @@ pub struct FuseFs {
     inodes: Mutex<FallibleOrderedMap<u64, Weak<FuseInode>>>,
     self_ref: Mutex<Option<Weak<FuseFs>>>,
     root: Mutex<Option<Arc<FuseInode>>>,
+    destroyed: core::sync::atomic::AtomicBool,
 }
 
 /// A VFS inode representing a remote node served by a FUSE daemon.
@@ -337,6 +338,7 @@ impl FuseFs {
             inodes: Mutex::new(FallibleOrderedMap::new()),
             self_ref: Mutex::new(None),
             root: Mutex::new(None),
+            destroyed: core::sync::atomic::AtomicBool::new(false),
         })
         .map_err(|_| FsError::NoMem)?;
         let _ = ACTIVE_FUSE_MOUNTS
@@ -921,10 +923,16 @@ impl FileSystem for FuseFs {
     }
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
-        self.channel
-            .enqueue_async(FUSE_DESTROY, FUSE_ROOT_ID, 0, 0, 0, &[]);
-        self.channel.abort();
+        if !self.destroyed.swap(true, Ordering::AcqRel) {
+            self.channel
+                .enqueue_async(FUSE_DESTROY, FUSE_ROOT_ID, 0, 0, 0, &[]);
+            self.channel.abort();
+        }
         Ok(())
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.destroyed.load(Ordering::Acquire) || self.channel.is_aborted()
     }
 }
 
