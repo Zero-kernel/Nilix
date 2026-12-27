@@ -9501,15 +9501,38 @@ impl SocketTable {
         key: TcpLookupKey,
         child: SocketArc,
     ) -> PublishCookieOutcome {
+        let mut ct_committed = false;
         self.publish_cookie_in(
             listener,
             key,
             child,
             &self.tcp_conns,
             Self::conns_retain_accounted,
+            None,
+            &mut ct_committed,
         )
     }
 
+    fn try_publish_cookie_child_with_ct_pin(
+        &self,
+        listener: &SocketArc,
+        key: TcpLookupKey,
+        child: SocketArc,
+        ct_pin: Option<crate::conntrack::TcpIngressHandshakePin<'static>>,
+        ct_committed: &mut bool,
+    ) -> PublishCookieOutcome {
+        self.publish_cookie_in(
+            listener,
+            key,
+            child,
+            &self.tcp_conns,
+            Self::conns_retain_accounted,
+            ct_pin,
+            ct_committed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn publish_cookie_in<K: Ord + Copy>(
         &self,
         listener: &SocketArc,
@@ -9517,7 +9540,11 @@ impl SocketTable {
         mut child: SocketArc,
         registry: &Mutex<AdmittedMap<K, SocketWeak>>,
         prune: impl FnOnce(&Self, &mut AdmittedMap<K, SocketWeak>),
+        mut ct_pin: Option<crate::conntrack::TcpIngressHandshakePin<'static>>,
+        ct_committed: &mut bool,
     ) -> PublishCookieOutcome {
+        #[cfg(not(feature = "conntrack"))]
+        let _ = (&mut ct_pin, &mut *ct_committed);
         let mut listen_guard = listener.listen.lock();
         let listener_active = listen_guard
             .as_ref()
@@ -9620,6 +9647,39 @@ impl SocketTable {
             self.dec_ns_conn(listener.net_ns_id);
             self.dec_ns_count(listener.net_ns_id);
             return PublishCookieOutcome::Rejected;
+        }
+
+        // Commit the pinned conntrack handshake BEFORE releasing `conns`,
+        // `sockets`, and `listen_guard` (and before waking accept waiters), so
+        // neither concurrent listener closure nor immediate `close()`/FIN on
+        // the newly accepted child can observe the socket before conntrack has
+        // published `Established + Complete`. If commitment ever fails, unwind
+        // publication transactionally before releasing any guard.
+        #[cfg(feature = "conntrack")]
+        if let Some(pin) = ct_pin.take() {
+            if pin.commit() {
+                *ct_committed = true;
+            } else {
+                conns.remove(&key);
+                let queued = listen_state.accept_queue.pop();
+                if !queued
+                    .as_ref()
+                    .is_some_and(|queued| Arc::ptr_eq(queued, &child))
+                {
+                    if let Some(queued) = queued {
+                        let _ = listen_state.accept_queue.push_reserved(queued);
+                    }
+                    panic!("R180-11 cookie child was not the accept-queue tail");
+                }
+                child.clear_accept_queue_listener();
+                child.counted_in_active.store(false, Ordering::Release);
+                dec_active_conn();
+                sockets.remove(&id);
+                self.rollback_unpublished_socket_id(id);
+                self.dec_ns_conn(listener.net_ns_id);
+                self.dec_ns_count(listener.net_ns_id);
+                return PublishCookieOutcome::Rejected;
+            }
         }
 
         // Lock-order fix (2026-10-21): the wake takes PROCESS_TABLE, and the
@@ -14627,6 +14687,37 @@ impl SocketTable {
         ingress_handshake_committed: &mut bool,
         ingress_closed: &mut Option<crate::conntrack::TcpCloseToken>,
     ) -> Option<WirePacket> {
+        let mut ct_handshake_committed = false;
+        self.process_tcp_segment_with_ct_binding(
+            net_ns_id,
+            src_ip,
+            dst_ip,
+            header,
+            payload,
+            options,
+            reply_binding,
+            ingress_handshake_committed,
+            ingress_closed,
+            &mut ct_handshake_committed,
+            crate::conntrack::CtIngressBinding::UnboundForTest,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_tcp_segment_with_ct_binding(
+        &self,
+        net_ns_id: NamespaceId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        header: &TcpHeader,
+        payload: &[u8],
+        options: &TcpOptions,
+        reply_binding: &mut Option<TcpReplyBinding>,
+        ingress_handshake_committed: &mut bool,
+        ingress_closed: &mut Option<crate::conntrack::TcpCloseToken>,
+        ct_handshake_committed: &mut bool,
+        ct_binding: crate::conntrack::CtIngressBinding,
+    ) -> Option<WirePacket> {
         let mut closed = None;
         let mut retransmit = None;
         let mut response = self.process_tcp_segment_inner(
@@ -14640,6 +14731,8 @@ impl SocketTable {
             ingress_handshake_committed,
             &mut closed,
             &mut retransmit,
+            ct_handshake_committed,
+            ct_binding,
         );
         // Virtual egress can synchronously return an ACK to this connection.
         // Finish after *all* input guards have gone away, including early exits.
@@ -14716,7 +14809,10 @@ impl SocketTable {
         src_ip: Ipv4Addr,
         dst_ip: Ipv4Addr,
         header: &TcpHeader,
+        ct_binding: crate::conntrack::CtIngressBinding,
     ) -> Option<WirePacket> {
+        #[cfg(not(feature = "conntrack"))]
+        let _ = ct_binding;
         // If we have a connection, validate RST before accepting
         if let Some(sock) =
             self.lookup_tcp_conn(net_ns_id, dst_ip, header.dst_port, src_ip, header.src_port)
@@ -14881,15 +14977,34 @@ impl SocketTable {
                     // The RST passed RFC 5961
                     // validation and closed the TCB; let conntrack retire
                     // the flow too (it ignores RST itself, R145-4), so a
-                    // reset connection no longer pins its slot.
+                    // reset connection no longer pins its slot. Bind to the
+                    // ingress-observed incarnation so a delayed RST cannot
+                    // clobber a replacement flow on the same 5-tuple; when
+                    // tracked ingress observed no committed flow (`None`), do
+                    // not fall back to tuple-only mutation.
                     #[cfg(feature = "conntrack")]
-                    crate::conntrack::ct_commit_tcp_ingress_reset(
-                        net_ns_id.0,
-                        src_ip,
-                        dst_ip,
-                        header.src_port,
-                        header.dst_port,
-                    );
+                    match ct_binding {
+                        crate::conntrack::CtIngressBinding::Tracked(Some(incarnation)) => {
+                            crate::conntrack::ct_commit_tcp_ingress_reset_for_incarnation(
+                                net_ns_id.0,
+                                src_ip,
+                                dst_ip,
+                                header.src_port,
+                                header.dst_port,
+                                incarnation,
+                            );
+                        }
+                        crate::conntrack::CtIngressBinding::Tracked(None) => {}
+                        crate::conntrack::CtIngressBinding::UnboundForTest => {
+                            crate::conntrack::ct_commit_tcp_ingress_reset(
+                                net_ns_id.0,
+                                src_ip,
+                                dst_ip,
+                                header.src_port,
+                                header.dst_port,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -15392,7 +15507,11 @@ impl SocketTable {
         header: &TcpHeader,
         payload: &[u8],
         ingress_handshake_committed: &mut bool,
+        ct_handshake_committed: &mut bool,
+        ct_binding: crate::conntrack::CtIngressBinding,
     ) -> Option<WirePacket> {
+        #[cfg(not(feature = "conntrack"))]
+        let _ = ct_binding;
         // Look up listener within the specified namespace (SO_REUSEPORT hashed)
         if let Some(listener) = self.lookup_tcp_listener_for_flow(
             net_ns_id,
@@ -15593,7 +15712,44 @@ impl SocketTable {
                     };
                 }
 
-                match self.try_publish_cookie_child(&listener, syn_key, child) {
+                // Before publishing a stateless SYN-cookie child to `accept()`,
+                // pin the exact observed conntrack incarnation so structural
+                // removal, eviction, sweep, drain, or expiry replacement cannot
+                // discard the entry between eligibility checking and final
+                // handshake commit. Tracked ingress without an observed
+                // incarnation fails closed immediately.
+                #[cfg(feature = "conntrack")]
+                let ct_pin = match ct_binding {
+                    crate::conntrack::CtIngressBinding::Tracked(Some(incarnation)) => {
+                        let Some(pin) = crate::conntrack::conntrack_table()
+                            .begin_tcp_ingress_handshake_commit(
+                                net_ns_id.0,
+                                src_ip,
+                                dst_ip,
+                                header.src_port,
+                                header.dst_port,
+                                incarnation,
+                            )
+                        else {
+                            return None;
+                        };
+                        Some(pin)
+                    }
+                    crate::conntrack::CtIngressBinding::Tracked(None) => return None,
+                    crate::conntrack::CtIngressBinding::UnboundForTest => None,
+                };
+                #[cfg(not(feature = "conntrack"))]
+                let ct_pin: Option<
+                    crate::conntrack::TcpIngressHandshakePin<'static>,
+                > = None;
+
+                match self.try_publish_cookie_child_with_ct_pin(
+                    &listener,
+                    syn_key,
+                    child,
+                    ct_pin,
+                    ct_handshake_committed,
+                ) {
                     PublishCookieOutcome::Published => {
                         *ingress_handshake_committed = true;
                         self.created.fetch_add(1, Ordering::Relaxed);
@@ -15631,10 +15787,13 @@ impl SocketTable {
         ingress_handshake_committed: &mut bool,
         ingress_closed: &mut Option<TcpIngressClose>,
         retransmit: &mut Option<AckRetransmitWork>,
+        ct_handshake_committed: &mut bool,
+        ct_binding: crate::conntrack::CtIngressBinding,
     ) -> Option<WirePacket> {
         *reply_binding = None;
         *ingress_handshake_committed = false;
         *ingress_closed = None;
+        *ct_handshake_committed = false;
         // Reject invalid TCP flag combinations per RFC 793 §3.4.
         // SYN+RST is always invalid (connection-setup contradicts abort).
         // SYN+FIN is suspicious and rejected by modern stacks. These malformed
@@ -15649,7 +15808,7 @@ impl SocketTable {
 
         // RFC 793/5961: Handle RST segments with sequence validation
         if header.flags & TCP_FLAG_RST != 0 {
-            return self.process_tcp_rst_segment(net_ns_id, src_ip, dst_ip, header);
+            return self.process_tcp_rst_segment(net_ns_id, src_ip, dst_ip, header, ct_binding);
         }
 
         // Capture the conntrack incarnation before looking up the socket.
@@ -15723,6 +15882,8 @@ impl SocketTable {
                             header,
                             payload,
                             ingress_handshake_committed,
+                            ct_handshake_committed,
+                            ct_binding,
                         );
                     }
 
@@ -17898,6 +18059,40 @@ impl SocketTable {
                 if tcp_state.control.passive_open {
                     let detached_tfo = tcp_state.control.tfo_detached_from_listener;
                     drop(guard);
+                    // Pin the exact observed conntrack incarnation BEFORE any
+                    // passive or detached-TFO ACK-bearing completion so
+                    // structural eviction, removal, drain, or competing egress
+                    // cannot invalidate conntrack, and commit the pin INSIDE
+                    // the handler before releasing socket/listener locks. Pure
+                    // retransmitted SYNs (`!is_ack`) do not commit handshakes.
+                    #[cfg(feature = "conntrack")]
+                    let mut ct_pin = if is_ack {
+                        match ct_binding {
+                            crate::conntrack::CtIngressBinding::Tracked(Some(incarnation)) => {
+                                let Some(pin) = crate::conntrack::conntrack_table()
+                                    .begin_tcp_ingress_handshake_commit(
+                                        net_ns_id.0,
+                                        src_ip,
+                                        dst_ip,
+                                        header.src_port,
+                                        header.dst_port,
+                                        incarnation,
+                                    )
+                                else {
+                                    return None;
+                                };
+                                Some(pin)
+                            }
+                            crate::conntrack::CtIngressBinding::Tracked(None) => return None,
+                            crate::conntrack::CtIngressBinding::UnboundForTest => None,
+                        }
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "conntrack"))]
+                    let mut ct_pin: Option<
+                        crate::conntrack::TcpIngressHandshakePin<'static>,
+                    > = None;
                     if detached_tfo {
                         return self.process_detached_tfo_final_ack(
                             &sock,
@@ -17908,6 +18103,8 @@ impl SocketTable {
                             options,
                             reply_binding,
                             ingress_handshake_committed,
+                            &mut ct_pin,
+                            ct_handshake_committed,
                         );
                     }
                     let res = self.process_passive_final_ack(
@@ -17921,6 +18118,8 @@ impl SocketTable {
                         syn_key,
                         reply_binding,
                         ingress_handshake_committed,
+                        &mut ct_pin,
+                        ct_handshake_committed,
                     );
                     if res.is_some() || *ingress_handshake_committed {
                         return res;
@@ -17943,6 +18142,8 @@ impl SocketTable {
                             options,
                             reply_binding,
                             ingress_handshake_committed,
+                            &mut ct_pin,
+                            ct_handshake_committed,
                         );
                     }
                     return None;
@@ -17998,6 +18199,30 @@ impl SocketTable {
                     return self.build_tcp_rst(dst_ip, src_ip, header, payload);
                 }
 
+                // Pin the observed conntrack incarnation BEFORE mutating the
+                // simultaneous-open socket to `Established` so conntrack cannot
+                // be evicted, removed, or locally reset before confirmation.
+                #[cfg(feature = "conntrack")]
+                let sim_ct_pin = match ct_binding {
+                    crate::conntrack::CtIngressBinding::Tracked(Some(incarnation)) => {
+                        let Some(pin) = crate::conntrack::conntrack_table()
+                            .begin_tcp_ingress_handshake_commit(
+                                net_ns_id.0,
+                                src_ip,
+                                dst_ip,
+                                header.src_port,
+                                header.dst_port,
+                                incarnation,
+                            )
+                        else {
+                            return None;
+                        };
+                        Some(pin)
+                    }
+                    crate::conntrack::CtIngressBinding::Tracked(None) => return None,
+                    crate::conntrack::CtIngressBinding::UnboundForTest => None,
+                };
+
                 // Handshake complete - transition to Established
                 let now_ms = self.time_wait_now();
                 if tcp_state.control.timestamps_enabled() {
@@ -18017,6 +18242,13 @@ impl SocketTable {
                 tcp_state.control.snd_wl1 = header.seq_num;
                 tcp_state.control.snd_wl2 = header.ack_num;
                 tcp_state.control.state = TcpState::Established;
+                // Commit the pinned conntrack handshake BEFORE releasing
+                // `guard` and waking waiters so immediate close/FIN on the
+                // newly established socket always observes `Established`.
+                #[cfg(feature = "conntrack")]
+                if let Some(pin) = sim_ct_pin {
+                    *ct_handshake_committed = pin.commit();
+                }
                 *ingress_handshake_committed = true;
 
                 // RFC 793 semantics - if window scaling was not negotiated,
@@ -18176,7 +18408,11 @@ impl SocketTable {
         syn_key: TcpLookupKey,
         reply_binding: &mut Option<TcpReplyBinding>,
         ingress_handshake_committed: &mut bool,
+        ct_pin: &mut Option<crate::conntrack::TcpIngressHandshakePin<'static>>,
+        ct_handshake_committed: &mut bool,
     ) -> Option<WirePacket> {
+        #[cfg(not(feature = "conntrack"))]
+        let _ = (ct_pin, ct_handshake_committed);
         let is_syn = header.flags & TCP_FLAG_SYN != 0;
         let is_ack = header.flags & TCP_FLAG_ACK != 0;
 
@@ -18527,6 +18763,15 @@ impl SocketTable {
             None
         };
 
+        // Commit the pinned conntrack handshake BEFORE releasing `child_guard`
+        // and `listen_guard` (and before waking accept/data waiters) so neither
+        // concurrent listener closure nor immediate close/FIN after `accept()`
+        // can observe the child before conntrack publishes `Established`.
+        #[cfg(feature = "conntrack")]
+        if let Some(pin) = ct_pin.take() {
+            *ct_handshake_committed = pin.commit();
+        }
+
         let wake_data = !payload.is_empty() || fin;
         drop(child_guard);
         drop(listen_guard);
@@ -18556,7 +18801,11 @@ impl SocketTable {
         options: &TcpOptions,
         reply_binding: &mut Option<TcpReplyBinding>,
         ingress_handshake_committed: &mut bool,
+        ct_pin: &mut Option<crate::conntrack::TcpIngressHandshakePin<'static>>,
+        ct_handshake_committed: &mut bool,
     ) -> Option<WirePacket> {
+        #[cfg(not(feature = "conntrack"))]
+        let _ = (ct_pin, ct_handshake_committed);
         let is_syn = header.flags & TCP_FLAG_SYN != 0;
         let is_ack = header.flags & TCP_FLAG_ACK != 0;
         // RFC 7413 §4.2.2: if the initial SYN-ACK was lost after early `accept()`,
@@ -18777,6 +19026,12 @@ impl SocketTable {
             } else {
                 TcpState::Established
             };
+        }
+        // Commit the pinned conntrack handshake BEFORE releasing `child_guard`
+        // and waking waiters so immediate close/FIN always observes `Established`.
+        #[cfg(feature = "conntrack")]
+        if let Some(pin) = ct_pin.take() {
+            *ct_handshake_committed = pin.commit();
         }
         let completed_tfo_syn = child.detached_tfo_syn.take();
         let wake_data = !payload.is_empty() || fin;
@@ -22896,12 +23151,15 @@ impl SocketTable {
         if let Some(tcp) = child.tcp.lock().as_mut() {
             tcp.owning_listener_id = Some(listener.id);
         }
+        let mut ct_committed = false;
         match self.publish_cookie_in(
             listener,
             key,
             child,
             &self.v6_tcp_conns,
             Self::v6_conns_retain_accounted,
+            None,
+            &mut ct_committed,
         ) {
             PublishCookieOutcome::Published => {
                 self.created.fetch_add(1, Ordering::Relaxed);
@@ -25361,6 +25619,7 @@ mod tests {
 
         let mut work = None;
         let duplicate = TcpHeader::new(41000, 31000, 10, 100, TCP_FLAG_ACK, 4096);
+        let mut ct_handshake_committed = false;
         table.process_tcp_segment_inner(
             ns,
             remote,
@@ -25372,6 +25631,8 @@ mod tests {
             &mut false,
             &mut None,
             &mut work,
+            &mut ct_handshake_committed,
+            crate::conntrack::CtIngressBinding::UnboundForTest,
         );
         work.expect("admitted fast retransmit").queue(|packet| {
             assert_eq!(crate::tcp::parse_tcp_header(packet).unwrap().seq_num, 100);
@@ -31804,6 +32065,7 @@ mod tests {
             urgent_ptr: 0,
         };
         let mut committed = false;
+        let mut ct_handshake_committed = false;
         let _ = table.process_tcp_syn_cookie_ack(
             ns,
             Ipv4Addr::LOCALHOST,
@@ -31811,6 +32073,8 @@ mod tests {
             &cookie_ack,
             &[],
             &mut committed,
+            &mut ct_handshake_committed,
+            crate::conntrack::CtIngressBinding::UnboundForTest,
         );
         assert!(committed, "SYN-cookie ACK must commit child");
         assert_eq!(test_get_half_open_count(), GLOBAL_MAX_HALF_OPEN);

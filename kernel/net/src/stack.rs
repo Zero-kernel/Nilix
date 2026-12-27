@@ -2049,7 +2049,7 @@ enum EgressFirewallDecision {
 }
 
 #[cfg(feature = "conntrack")]
-fn egress_ct_decision(
+fn egress_ct_decision_and_incarnation(
     net_ns_id: u64,
     proto: Ipv4Proto,
     src_ip: Ipv4Addr,
@@ -2057,7 +2057,10 @@ fn egress_ct_decision(
     src_port: Option<u16>,
     dst_port: Option<u16>,
     egress_class: PreparedEgressClass,
-) -> Option<crate::conntrack::CtDecision> {
+) -> (
+    Option<crate::conntrack::CtDecision>,
+    Option<core::num::NonZeroU64>,
+) {
     use crate::conntrack::{conntrack_table, CtDecision, FlowKey};
 
     let proto_u8 = match proto {
@@ -2075,8 +2078,9 @@ fn egress_ct_decision(
         dst_port.unwrap_or(0),
     );
     let entry = conntrack_table().lookup(&key);
+    let incarnation = entry.as_ref().map(|e| e.incarnation());
 
-    match egress_class {
+    let decision = match egress_class {
         PreparedEgressClass::IngressReply => Some(match entry {
             Some(_) => CtDecision::Established,
             None => CtDecision::Related,
@@ -2092,7 +2096,30 @@ fn egress_ct_decision(
                 CtDecision::New
             }
         }),
-    }
+    };
+    (decision, incarnation)
+}
+
+#[cfg(feature = "conntrack")]
+fn egress_ct_decision(
+    net_ns_id: u64,
+    proto: Ipv4Proto,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+    egress_class: PreparedEgressClass,
+) -> Option<crate::conntrack::CtDecision> {
+    egress_ct_decision_and_incarnation(
+        net_ns_id,
+        proto,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        egress_class,
+    )
+    .0
 }
 
 /// Evaluate a prepared frame against the egress firewall.
@@ -4441,22 +4468,20 @@ fn process_tcp(
     // On loopback RX, the TX side already committed this packet's conntrack
     // transition; query read-only to avoid double-updating the shared flow.
     #[cfg(feature = "conntrack")]
-    let (ct_decision, ct_exhausted) = if is_loopback {
-        (
-            egress_ct_decision(
-                net_ns_id.0,
-                Ipv4Proto::Tcp,
-                ip_hdr.src,
-                ip_hdr.dst,
-                Some(tcp_hdr.src_port),
-                Some(tcp_hdr.dst_port),
-                PreparedEgressClass::DeferredOutbound,
-            ),
-            false,
-        )
+    let (ct_decision, ct_incarnation, ct_exhausted) = if is_loopback {
+        let (decision, incarnation) = egress_ct_decision_and_incarnation(
+            net_ns_id.0,
+            Ipv4Proto::Tcp,
+            ip_hdr.src,
+            ip_hdr.dst,
+            Some(tcp_hdr.src_port),
+            Some(tcp_hdr.dst_port),
+            PreparedEgressClass::DeferredOutbound,
+        );
+        (decision, incarnation, false)
     } else {
-        use crate::conntrack::ct_process_tcp;
-        let r = ct_process_tcp(
+        use crate::conntrack::ct_process_tcp_with_incarnation;
+        let (r, incarnation) = ct_process_tcp_with_incarnation(
             // Include network namespace in conntrack key.
             net_ns_id.0,
             ip_hdr.src,
@@ -4467,10 +4492,14 @@ fn process_tcp(
             tcp_payload.len(),
             now_ms,
         );
-        (Some(r.decision), r.resource_exhausted)
+        (Some(r.decision), incarnation, r.resource_exhausted)
     };
     #[cfg(not(feature = "conntrack"))]
-    let (ct_decision, ct_exhausted): (Option<crate::conntrack::CtDecision>, bool) = (None, false);
+    let (ct_decision, ct_incarnation, ct_exhausted): (
+        Option<crate::conntrack::CtDecision>,
+        Option<core::num::NonZeroU64>,
+        bool,
+    ) = (None, None, false);
 
     // Conntrack admission failure is fail-closed before firewall.
     if ct_exhausted {
@@ -4538,7 +4567,8 @@ fn process_tcp(
     let mut reply_binding = None;
     let mut ingress_handshake_committed = false;
     let mut ingress_closed = None;
-    let response = socket_table().process_tcp_segment(
+    let mut ct_handshake_committed = false;
+    let response = socket_table().process_tcp_segment_with_ct_binding(
         net_ns_id,
         ip_hdr.src,
         ip_hdr.dst,
@@ -4548,17 +4578,23 @@ fn process_tcp(
         &mut reply_binding,
         &mut ingress_handshake_committed,
         &mut ingress_closed,
+        &mut ct_handshake_committed,
+        crate::conntrack::CtIngressBinding::Tracked(ct_incarnation),
     );
 
     #[cfg(feature = "conntrack")]
-    if ingress_handshake_committed {
-        if !crate::conntrack::ct_commit_tcp_ingress_handshake(
-            net_ns_id.0,
-            ip_hdr.src,
-            ip_hdr.dst,
-            tcp_hdr.src_port,
-            tcp_hdr.dst_port,
-        ) {
+    if ingress_handshake_committed && !ct_handshake_committed {
+        let committed = ct_incarnation.is_some_and(|incarnation| {
+            crate::conntrack::ct_commit_tcp_ingress_handshake_for_incarnation(
+                net_ns_id.0,
+                ip_hdr.src,
+                ip_hdr.dst,
+                tcp_hdr.src_port,
+                tcp_hdr.dst_port,
+                incarnation,
+            )
+        });
+        if !committed {
             return ProcessResult::Dropped(DropReason::ConntrackInvalid);
         }
     }
@@ -11357,11 +11393,10 @@ where
                 tcp.dst_port,
             );
             // An explicit firewall RST for an untracked packet is intentionally
-            // stateless. Every state-advancing TCP reply has an ingress-created
-            // flow and must use the transaction below.
-            // lookup hides pending egress, which is still tracked.
-            // Let the transaction return the owner for retry while it is busy;
-            // a stateless send here would skip the tracked flow's Close commit.
+            // stateless. Every tracked flow (including a creating reservation
+            // hidden from `lookup()`) must use the transaction below so a
+            // competing reservation returns retryable `QueueFull` instead of
+            // bypassing conntrack's `Close` transition.
             if !conntrack_table().contains_flow(&key) && tcp.flags & TCP_FLAG_RST != 0 {
                 let queued = queue();
                 return match queued {
@@ -16624,6 +16659,124 @@ mod tests {
                 CtProtoState::Tcp(TcpCtState::Close)
             );
             assert_eq!(ct_drain_ns(NS), 1);
+        }
+    }
+
+    #[cfg(feature = "conntrack")]
+    #[test]
+    fn prepared_rst_retries_a_creating_syn_hidden_from_lookup() {
+        use crate::conntrack::{
+            conntrack_table, ct_drain_ns, CtEgressResult, CtProtoState, FlowKey, L4Meta,
+            TcpCtState, IPPROTO_TCP,
+        };
+        use core::cell::Cell;
+
+        const NS: u64 = 0x7e57_1923_0002;
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let table = conntrack_table();
+        let local = Ipv4Addr::new(192, 0, 2, 194);
+        let peer = Ipv4Addr::new(192, 0, 2, 195);
+        let stats = NetStats::new();
+        ct_drain_ns(NS);
+
+        for outer_succeeds in [true, false] {
+            let key = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_193, 8080).0;
+            let rst = build_tcp_segment(
+                local,
+                peer,
+                40_193,
+                8080,
+                1,
+                0,
+                TCP_FLAG_RST | TCP_FLAG_ACK,
+                0,
+                &[],
+            );
+            let frame = try_prepare_tcp_reply_frame(
+                EthAddr::new(0x02, 0, 0, 0, 0, 195),
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                peer,
+                local,
+                rst,
+            )
+            .expect("RST frame");
+            let mut reply = PreparedReply::new(frame);
+            reply.authorize(NS, 1);
+            let rst_queued = Cell::new(false);
+            let mut retry = None;
+
+            let outer = table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_193,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN, 0),
+                1,
+                || {
+                    // Creating SYN has no committed state yet: lookup/has_live_flow
+                    // stay hidden, while contains_flow prevents stateless RST bypass.
+                    assert!(table.lookup(&key).is_none());
+                    assert!(table.contains_flow(&key));
+                    assert!(!table.has_live_flow(&key, 1));
+                    if let Err(PreparedReplyTxError::Retryable(TxError::QueueFull, owner)) =
+                        complete_prepared_reply_transaction(reply, 2, NS, &stats, false, || {
+                            rst_queued.set(true);
+                            Ok(())
+                        })
+                    {
+                        retry = Some(owner);
+                    }
+                    if outer_succeeds {
+                        Ok(())
+                    } else {
+                        Err(TxError::QueueFull)
+                    }
+                },
+            );
+            assert!(
+                !rst_queued.get(),
+                "creating SYN reservation must block stateless RST bypass"
+            );
+            let reply = retry.expect("contention must preserve prepared RST owner");
+            if outer_succeeds {
+                assert!(matches!(outer, CtEgressResult::Committed(_)));
+                assert_eq!(
+                    table.lookup(&key).unwrap().state,
+                    CtProtoState::Tcp(TcpCtState::SynSent)
+                );
+                assert!(complete_prepared_reply_transaction(
+                    reply,
+                    3,
+                    NS,
+                    &stats,
+                    false,
+                    || Ok(())
+                )
+                .is_ok());
+                assert_eq!(
+                    table.lookup(&key).unwrap().state,
+                    CtProtoState::Tcp(TcpCtState::Close)
+                );
+                assert_eq!(ct_drain_ns(NS), 1);
+            } else {
+                assert!(matches!(
+                    outer,
+                    CtEgressResult::QueueFailed(TxError::QueueFull)
+                ));
+                assert!(!table.contains_flow(&key));
+                assert!(complete_prepared_reply_transaction(
+                    reply,
+                    3,
+                    NS,
+                    &stats,
+                    false,
+                    || Ok(())
+                )
+                .is_ok());
+                assert!(!table.contains_flow(&key));
+            }
         }
     }
 

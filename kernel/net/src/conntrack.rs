@@ -20,6 +20,7 @@
 //! - Rate limits new connection creation
 //! - Bounded memory usage with configurable limits
 
+use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use mm::HeapClass;
 use spin::{Mutex, Once, RwLock};
@@ -31,6 +32,25 @@ use crate::admitted::{
 use crate::ipv4::Ipv4Addr;
 
 static NEXT_EGRESS_TOKEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_FLOW_INCARNATION: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_egress_token() -> Option<u64> {
+    NEXT_EGRESS_TOKEN
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            current.checked_add(1)
+        })
+        .ok()
+        .filter(|&token| token != 0)
+}
+
+fn alloc_flow_incarnation() -> Option<NonZeroU64> {
+    NEXT_FLOW_INCARNATION
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .ok()
+        .and_then(NonZeroU64::new)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TcpLocalHandshake {
@@ -44,7 +64,17 @@ enum TcpLocalHandshake {
 /// The generation comes from its first successfully queued handshake packet;
 /// a delayed final ACK must never retire a reused tuple or another namespace.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct TcpCloseToken(core::num::NonZeroU64);
+pub(crate) struct TcpCloseToken(NonZeroU64);
+
+/// Lifecycle phase of a provisional egress reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingPhase {
+    /// Reserved before the device queue callback has returned success.
+    Reserved,
+    /// The device queue callback accepted the packet; rollback can no longer
+    /// occur and finalization is guaranteed to follow.
+    Queued,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct PendingEgress {
@@ -53,19 +83,17 @@ struct PendingEgress {
     /// expired) flow that has no committed state yet; `false` when modifying
     /// an existing committed flow.
     creating: bool,
-    /// Committed state observed when the reservation was created.
-    base_state: CtProtoState,
+    /// Queue-acceptance phase; `Queued` is published after `queue()` returns
+    /// `Ok(())` for handshake-bearing reservations before `commit_owner()` runs.
+    phase: PendingPhase,
+    /// Immutable proposed protocol state computed at reservation time.
     new_state: CtProtoState,
     decision: CtDecision,
     state_dir: ConntrackDir,
-    proto: u8,
     l4: L4Meta,
-    payload_len: usize,
     now_ms: u64,
+    /// Immutable proposed handshake evidence computed at reservation time.
     tcp_handshake: TcpLocalHandshake,
-    /// Set by `commit_tcp_close` / `commit_tcp_ingress_reset` while pending so
-    /// finalize never resurrects a closed connection.
-    forced_close_override: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +113,124 @@ struct EgressReservation {
     dir: ConntrackDir,
     token: u64,
     created_entry: bool,
+    /// `true` when this non-creating reservation supplies initial passive
+    /// `SYN-ACK` evidence and must mark `PendingPhase::Queued` after `queue()`
+    /// succeeds so concurrent passive handshake completion can coordinate.
+    needs_queue_ack_phase: bool,
     victim: Option<DetachedEgressVictim>,
+}
+
+/// Binding mode connecting TCP ingress classification to delayed socket
+/// confirmations (handshake completion and validated RST).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CtIngressBinding {
+    /// Production ingress path bound to the exact conntrack incarnation
+    /// observed during packet classification. `None` means no committed flow
+    /// was observed, so tracked confirmation must fail closed and never fall
+    /// back to tuple-only mutation.
+    Tracked(Option<NonZeroU64>),
+    /// Direct socket-layer unit tests that exercise TCP state transitions
+    /// without running the stack's conntrack ingress path.
+    UnboundForTest,
+}
+
+/// RAII pin holding an entry's `pending_handshake_commit` reference across
+/// lock-free passive socket publication (e.g. SYN-cookie child acceptance).
+///
+/// While live, structural removal, LRU eviction, sweep, drain, and expiry
+/// replacement cannot discard this flow incarnation. Calling [`Self::commit`]
+/// publishes `Established + Complete` and releases the pin atomically;
+/// dropping without committing releases the pin cleanly.
+pub(crate) struct TcpIngressHandshakePin<'a> {
+    table: &'a ConntrackTable,
+    key: FlowKey,
+    incarnation: NonZeroU64,
+    armed: bool,
+}
+
+impl TcpIngressHandshakePin<'_> {
+    /// Atomically commit the passive handshake for this pinned incarnation and
+    /// release the structural pin.
+    pub(crate) fn commit(mut self) -> bool {
+        self.armed = false;
+        let entries = self.table.entries.read();
+        let Some(entry_lock) = entries.get(&self.key) else {
+            return false;
+        };
+        let mut entry = entry_lock.lock();
+        if entry.incarnation != self.incarnation {
+            return false;
+        }
+        entry.pending_handshake_commit = false;
+        let Some(pending_generation) =
+            ConntrackTable::entry_handshake_commit_token(&entry, Some(self.incarnation))
+        else {
+            return false;
+        };
+        entry.state = CtProtoState::Tcp(TcpCtState::Established);
+        entry.tcp_local_handshake = TcpLocalHandshake::Complete;
+        if entry.tcp_generation == 0 {
+            if let Some(token) = pending_generation {
+                entry.tcp_generation = token;
+            }
+        }
+        true
+    }
+}
+
+impl Drop for TcpIngressHandshakePin<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let entries = self.table.entries.read();
+        if let Some(entry_lock) = entries.get(&self.key) {
+            let mut entry = entry_lock.lock();
+            if entry.incarnation == self.incarnation {
+                entry.pending_handshake_commit = false;
+            }
+        }
+    }
+}
+
+/// RAII pin holding an entry's `in_flight_egress` count across the unlocked
+/// steady-state `queue()` callback so competing creations cannot temporarily
+/// detach the entry as a rollback victim and lose its accounting/timestamp.
+struct SteadyEgressPin<'a> {
+    table: &'a ConntrackTable,
+    key: FlowKey,
+    incarnation: NonZeroU64,
+    armed: bool,
+}
+
+impl Drop for SteadyEgressPin<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let entries = self.table.entries.read();
+        if let Some(entry_lock) = entries.get(&self.key) {
+            let mut entry = entry_lock.lock();
+            if entry.incarnation == self.incarnation {
+                entry.in_flight_egress = entry.in_flight_egress.saturating_sub(1);
+            }
+        }
+    }
+}
+
+struct SteadyEgress<'a> {
+    pin: SteadyEgressPin<'a>,
+    state_dir: ConntrackDir,
+    decision: CtDecision,
+    expected_state: CtProtoState,
+}
+
+enum ExistingEgressPlan<'a> {
+    Steady(SteadyEgress<'a>),
+    Reserved(EgressReservation),
+    Contended,
+    Rejected(CtUpdateResult),
+    NeedsCapacity,
 }
 
 /// Serializes conntrack creation through publication and egress settlement.
@@ -458,8 +603,36 @@ pub struct ConntrackEntry {
     /// the device acceptance boundary.
     tcp_local_handshake: TcpLocalHandshake,
     tcp_generation: u64,
-    /// Provisional egress transition. Ingress encountering this token fails
-    /// closed until the lock-free device callback resolves it.
+    /// Immutable per-incarnation flow identity. Prevents delayed steady-state
+    /// egress accounting or socket ingress confirmations from mutating a
+    /// replacement flow that reused the same 5-tuple.
+    incarnation: NonZeroU64,
+    /// Number of in-flight steady-state egress completions currently executing
+    /// their unlocked `queue()` callback on this incarnation. Prevents LRU
+    /// victim selection from temporarily detaching this flow as a rollback
+    /// victim and dropping its accounting/timestamp update.
+    in_flight_egress: u32,
+    /// Exclusive pin indicating an in-flight passive or simultaneous-open
+    /// handshake publication (e.g. SYN-cookie or passive child acceptance) is
+    /// underway for this incarnation. Prevents overlapping handshake commits,
+    /// structural removal, eviction, sweep, drain, expiry replacement, and
+    /// competing egress until the pin commits or cancels.
+    pending_handshake_commit: bool,
+    /// Provisional egress reservation.
+    ///
+    /// Three egress execution modes coexist:
+    /// 1. Creating reservation (`creating == true`): no committed state exists
+    ///    yet; `lookup()`, `has_live_flow()`, and ingress fail closed, while
+    ///    structural removal/eviction/sweep/drain are blocked.
+    /// 2. State-changing reservation on an existing flow (`creating == false`):
+    ///    committed state remains visible to `lookup()` and live ingress,
+    ///    concurrent steady-state egress proceeds lock-free, competing
+    ///    state-changing egress returns `Contended`, and structural removal /
+    ///    expiry replacement / eviction / sweep / drain remain blocked until
+    ///    settlement.
+    /// 3. Steady-state egress (`pending_egress == None`): unchanged state and
+    ///    handshake evidence; queues without installing a reservation and
+    ///    validates `incarnation` before updating stats.
     pending_egress: Option<PendingEgress>,
     /// Created by this host's egress (an outbound SYN, a DNS
     /// query), not by a remote peer. Victim selection takes these last.
@@ -467,19 +640,13 @@ pub struct ConntrackEntry {
 }
 
 impl ConntrackEntry {
-    /// Create a new entry.
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - Normalized flow key
-    /// * `state` - Initial protocol state
-    /// * `now_ms` - Current timestamp in milliseconds
-    /// * `initiator_dir` - Direction of the first packet (true initiator)
-    pub fn new(
+    /// Create a new entry with an explicit immutable incarnation identity.
+    fn new_with_incarnation(
         key: FlowKey,
         state: CtProtoState,
         now_ms: u64,
         initiator_dir: ConntrackDir,
+        incarnation: NonZeroU64,
     ) -> Self {
         Self {
             key,
@@ -494,9 +661,65 @@ impl ConntrackEntry {
             initiator_dir,
             tcp_local_handshake: TcpLocalHandshake::None,
             tcp_generation: 0,
+            incarnation,
+            in_flight_egress: 0,
+            pending_handshake_commit: false,
             pending_egress: None,
             local_origin: false,
         }
+    }
+
+    /// Create a new entry.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Normalized flow key
+    /// * `state` - Initial protocol state
+    /// * `now_ms` - Current timestamp in milliseconds
+    /// * `initiator_dir` - Direction of the first packet (true initiator)
+    pub fn new(
+        key: FlowKey,
+        state: CtProtoState,
+        now_ms: u64,
+        initiator_dir: ConntrackDir,
+    ) -> Self {
+        let incarnation = alloc_flow_incarnation().unwrap_or(NonZeroU64::MIN);
+        Self::new_with_incarnation(key, state, now_ms, initiator_dir, incarnation)
+    }
+
+    /// Immutable flow incarnation identifier.
+    #[inline]
+    pub(crate) fn incarnation(&self) -> NonZeroU64 {
+        self.incarnation
+    }
+
+    /// Whether this entry has publicly committed protocol state (i.e. is not a
+    /// provisional creating reservation awaiting device acceptance).
+    #[inline]
+    fn has_committed_state(&self) -> bool {
+        !self.pending_egress.is_some_and(|p| p.creating)
+    }
+
+    /// Whether this entry is structurally pinned against removal, sweep, drain,
+    /// eviction, or expiry replacement (active egress reservation or in-flight
+    /// passive handshake publication).
+    #[inline]
+    fn is_structurally_pinned(&self) -> bool {
+        self.pending_egress.is_some() || self.pending_handshake_commit
+    }
+
+    /// Whether this entry is pinned against LRU eviction / rollback victim
+    /// detachment (includes active steady-state egress completions).
+    #[inline]
+    fn is_eviction_pinned(&self) -> bool {
+        self.is_structurally_pinned() || self.in_flight_egress > 0
+    }
+
+    /// Whether this entry is expired and has no structural pin blocking
+    /// replacement or reclamation.
+    #[inline]
+    fn can_replace_expired(&self, now_ms: u64) -> bool {
+        !self.is_structurally_pinned() && self.is_expired(now_ms)
     }
 
     /// Check if the entry has expired.
@@ -528,8 +751,11 @@ impl ConntrackEntry {
     }
 
     /// Update statistics for a packet.
+    ///
+    /// `last_seen_ms` is updated monotonically (`max`) so out-of-order
+    /// concurrent SMP completions can never move the flow timestamp backwards.
     pub fn update_stats(&mut self, dir: ConntrackDir, bytes: usize, now_ms: u64) {
-        self.last_seen_ms = now_ms;
+        self.last_seen_ms = self.last_seen_ms.max(now_ms);
         match dir {
             ConntrackDir::Original => {
                 self.bytes_orig = self.bytes_orig.saturating_add(bytes as u64);
@@ -842,7 +1068,7 @@ impl ConntrackTable {
         let entries = self.entries.read();
         entries.get(key).and_then(|entry_lock| {
             let entry = entry_lock.lock();
-            (!entry.pending_egress.is_some_and(|p| p.creating)).then(|| entry.clone())
+            entry.has_committed_state().then(|| entry.clone())
         })
     }
 
@@ -857,7 +1083,7 @@ impl ConntrackTable {
         let entries = self.entries.read();
         entries.get(key).is_some_and(|entry_lock| {
             let entry = entry_lock.lock();
-            !entry.pending_egress.is_some_and(|p| p.creating) && !entry.is_expired(now_ms)
+            entry.has_committed_state() && !entry.is_expired(now_ms)
         })
     }
 
@@ -876,6 +1102,27 @@ impl ConntrackTable {
         l4: &L4Meta,
         now_ms: u64,
     ) -> CtUpdateResult {
+        self.update_on_packet_with_incarnation(
+            net_ns_id, proto, src_ip, dst_ip, src_port, dst_port, l4, now_ms,
+        )
+        .0
+    }
+
+    /// Update conntrack state on packet arrival and return the observed
+    /// immutable flow incarnation (if admitted on a committed flow) so delayed
+    /// socket confirmations (handshake completion / validated RST) remain bound
+    /// to this exact flow incarnation.
+    pub(crate) fn update_on_packet_with_incarnation(
+        &self,
+        net_ns_id: u64,
+        proto: u8,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        l4: &L4Meta,
+        now_ms: u64,
+    ) -> (CtUpdateResult, Option<NonZeroU64>) {
         let (key, dir) = FlowKey::from_packet(net_ns_id, proto, src_ip, dst_ip, src_port, dst_port);
 
         // Fast path: check existing entry with read lock
@@ -884,22 +1131,37 @@ impl ConntrackTable {
             if let Some(entry_lock) = entries.get(&key) {
                 let mut entry = entry_lock.lock();
 
-                if entry.pending_egress.is_some_and(|p| p.creating) {
-                    return CtUpdateResult {
-                        decision: CtDecision::Invalid,
-                        state: entry.state,
-                        dir,
-                        resource_exhausted: false,
-                    };
+                if !entry.has_committed_state() {
+                    return (
+                        CtUpdateResult {
+                            decision: CtDecision::Invalid,
+                            state: entry.state,
+                            dir,
+                            resource_exhausted: false,
+                        },
+                        None,
+                    );
                 }
 
-                // Treat expired entries as absent so late packets
-                // don't revive stale flows. Fall through to create_entry() which
-                // will remove the expired entry under write lock and create fresh state.
+                // Treat expired entries as absent so late packets don't revive
+                // stale flows — UNLESS an existing-flow egress reservation is
+                // still settling, in which case we must fail closed without
+                // structurally removing the reserved entry.
                 if entry.is_expired(now_ms) {
+                    if entry.is_structurally_pinned() {
+                        return (
+                            CtUpdateResult {
+                                decision: CtDecision::Invalid,
+                                state: entry.state,
+                                dir,
+                                resource_exhausted: false,
+                            },
+                            None,
+                        );
+                    }
                     drop(entry);
                     drop(entries);
-                    return self.create_entry(key, dir, proto, l4, now_ms);
+                    return self.create_entry_with_incarnation(key, dir, proto, l4, now_ms);
                 }
                 // Compute state machine direction based on true initiator.
                 // FlowKey normalization uses lexicographic ordering, but the state machine
@@ -916,31 +1178,38 @@ impl ConntrackTable {
                     self.stats
                         .invalid_transitions
                         .fetch_add(1, Ordering::Relaxed);
-                    return CtUpdateResult {
-                        decision,
-                        state: entry.state,
-                        dir,
-                        resource_exhausted: false,
-                    };
+                    return (
+                        CtUpdateResult {
+                            decision,
+                            state: entry.state,
+                            dir,
+                            resource_exhausted: false,
+                        },
+                        None,
+                    );
                 }
 
                 entry.state = new_state;
                 entry.update_stats(state_dir, l4.payload_len, now_ms);
+                let incarnation = entry.incarnation;
 
                 // Propagate actual decision from state machine
                 // instead of hardcoded Established. This prevents firewall
                 // bypass via SYN retransmission seeding a conntrack entry.
-                return CtUpdateResult {
-                    decision,
-                    state: new_state,
-                    dir,
-                    resource_exhausted: false,
-                };
+                return (
+                    CtUpdateResult {
+                        decision,
+                        state: new_state,
+                        dir,
+                        resource_exhausted: false,
+                    },
+                    Some(incarnation),
+                );
             }
         }
 
         // Slow path: create new entry with write lock
-        self.create_entry(key, dir, proto, l4, now_ms)
+        self.create_entry_with_incarnation(key, dir, proto, l4, now_ms)
     }
 
     /// Queue an outbound packet and publish its conntrack transition as one
@@ -977,12 +1246,218 @@ impl ConntrackTable {
         )
     }
 
-    /// REVIEW FIX: reserve a token under conntrack locks, release all
-    /// locks before the device callback, then commit the identity-bound socket
-    /// operation while the token remains provisional and finally publish the
-    /// conntrack transition. Ingress, sweep, drain, and eviction all fail closed
-    /// around a live token. No device or socket callback executes under a
-    /// conntrack spin lock.
+    /// Pure egress state + handshake + decision proposal shared by single-pass
+    /// planning and finalization recomputation.
+    fn egress_proposal(
+        &self,
+        entry: &ConntrackEntry,
+        state_dir: ConntrackDir,
+        proto: u8,
+        l4: &L4Meta,
+    ) -> (CtProtoState, TcpLocalHandshake, CtDecision) {
+        let tcp_handshake = self.egress_tcp_handshake(entry, state_dir, proto, l4);
+        let (mut new_state, decision) =
+            self.transition_state_with_handshake(entry, state_dir, proto, l4, tcp_handshake);
+        // An RST this host sends ends the connection. R145-4 ignores RST
+        // because ingress cannot validate it; our own is authoritative. Close
+        // makes the flow replaceable and short-lived instead of pinning a slot
+        // for the established timeout.
+        if decision != CtDecision::Invalid && proto == IPPROTO_TCP && l4.is_rst() {
+            new_state = CtProtoState::Tcp(TcpCtState::Close);
+        }
+        (new_state, tcp_handshake, decision)
+    }
+
+    /// Classify an existing entry (already locked) for egress, installing a
+    /// non-creating reservation in place when the packet changes protocol state
+    /// or handshake evidence.
+    fn classify_existing_egress<'a>(
+        &'a self,
+        entry: &mut ConntrackEntry,
+        key: FlowKey,
+        dir: ConntrackDir,
+        l4: &L4Meta,
+        now_ms: u64,
+    ) -> ExistingEgressPlan<'a> {
+        if !entry.has_committed_state() || entry.pending_handshake_commit {
+            return ExistingEgressPlan::Contended;
+        }
+        if entry.is_expired(now_ms) {
+            return if entry.is_eviction_pinned() {
+                ExistingEgressPlan::Contended
+            } else {
+                ExistingEgressPlan::NeedsCapacity
+            };
+        }
+        let state_dir = if dir == entry.initiator_dir {
+            ConntrackDir::Original
+        } else {
+            ConntrackDir::Reply
+        };
+        let (new_state, tcp_handshake, decision) =
+            self.egress_proposal(entry, state_dir, key.proto, l4);
+        if decision == CtDecision::Invalid {
+            self.stats
+                .invalid_transitions
+                .fetch_add(1, Ordering::Relaxed);
+            return ExistingEgressPlan::Rejected(CtUpdateResult {
+                decision,
+                state: entry.state,
+                dir,
+                resource_exhausted: false,
+            });
+        }
+        if new_state == entry.state && tcp_handshake == entry.tcp_local_handshake {
+            let Some(next_in_flight) = entry.in_flight_egress.checked_add(1) else {
+                return ExistingEgressPlan::Contended;
+            };
+            entry.in_flight_egress = next_in_flight;
+            return ExistingEgressPlan::Steady(SteadyEgress {
+                pin: SteadyEgressPin {
+                    table: self,
+                    key,
+                    incarnation: entry.incarnation,
+                    armed: true,
+                },
+                state_dir,
+                decision,
+                expected_state: new_state,
+            });
+        }
+        if entry.pending_egress.is_some() || entry.pending_handshake_commit {
+            return ExistingEgressPlan::Contended;
+        }
+        let Some(token) = alloc_egress_token() else {
+            return ExistingEgressPlan::Rejected(CtUpdateResult {
+                decision: CtDecision::Invalid,
+                state: CtProtoState::Other,
+                dir,
+                resource_exhausted: true,
+            });
+        };
+        // Both passive open (`SynSent + None -> SynRecv + SynAckQueued`) and
+        // simultaneous open (`SynRecv + SynQueued -> SynRecv + SynAckQueued`)
+        // supply new `SYN-ACK` evidence and must publish `PendingPhase::Queued`
+        // after `queue()` succeeds so concurrent final-ACK completion stays
+        // consistent with socket owner publication.
+        let needs_queue_ack_phase = key.proto == IPPROTO_TCP
+            && matches!(
+                entry.state,
+                CtProtoState::Tcp(TcpCtState::SynSent | TcpCtState::SynRecv)
+            )
+            && entry.tcp_local_handshake != TcpLocalHandshake::SynAckQueued
+            && entry.tcp_local_handshake != TcpLocalHandshake::Complete
+            && l4.is_syn()
+            && l4.is_ack()
+            && !l4.is_fin()
+            && !l4.is_rst()
+            && new_state == CtProtoState::Tcp(TcpCtState::SynRecv)
+            && tcp_handshake == TcpLocalHandshake::SynAckQueued;
+        entry.pending_egress = Some(PendingEgress {
+            token,
+            creating: false,
+            phase: PendingPhase::Reserved,
+            new_state,
+            decision,
+            state_dir,
+            l4: *l4,
+            now_ms,
+            tcp_handshake,
+        });
+        ExistingEgressPlan::Reserved(EgressReservation {
+            key,
+            dir,
+            token,
+            created_entry: false,
+            needs_queue_ack_phase,
+            victim: None,
+        })
+    }
+
+    fn complete_steady_egress<E, F, C>(
+        &self,
+        key: FlowKey,
+        dir: ConntrackDir,
+        l4: &L4Meta,
+        now_ms: u64,
+        mut steady: SteadyEgress<'_>,
+        queue: F,
+        commit_owner: C,
+    ) -> CtEgressResult<E>
+    where
+        F: FnOnce() -> Result<(), E>,
+        C: FnOnce() -> bool,
+    {
+        if let Err(error) = queue() {
+            // `steady.pin` drops here and releases `in_flight_egress`.
+            return CtEgressResult::QueueFailed(error);
+        }
+        let owner_committed = commit_owner();
+        let final_state = {
+            let entries = self.entries.read();
+            steady.pin.armed = false;
+            if let Some(entry_lock) = entries.get(&key) {
+                let mut entry = entry_lock.lock();
+                if entry.incarnation == steady.pin.incarnation {
+                    entry.in_flight_egress = entry.in_flight_egress.saturating_sub(1);
+                    if entry.has_committed_state() {
+                        entry.update_stats(steady.state_dir, l4.payload_len, now_ms);
+                        entry.state
+                    } else {
+                        steady.expected_state
+                    }
+                } else {
+                    steady.expected_state
+                }
+            } else {
+                steady.expected_state
+            }
+        };
+        let result = CtUpdateResult {
+            decision: steady.decision,
+            state: final_state,
+            dir,
+            resource_exhausted: false,
+        };
+        if owner_committed {
+            CtEgressResult::Committed(result)
+        } else {
+            CtEgressResult::QueuedOwnerStale(result)
+        }
+    }
+
+    fn mark_egress_reservation_queued(&self, reservation: &EgressReservation) -> bool {
+        let entries = self.entries.read();
+        let Some(entry_lock) = entries.get(&reservation.key) else {
+            return false;
+        };
+        let mut entry = entry_lock.lock();
+        let Some(pending) = entry.pending_egress.as_mut() else {
+            return false;
+        };
+        if pending.token != reservation.token {
+            return false;
+        }
+        pending.phase = PendingPhase::Queued;
+        true
+    }
+
+    /// Coordinate outbound packet transmission with conntrack state publication
+    /// without executing any device or socket callback under conntrack locks.
+    ///
+    /// Three execution modes are supported:
+    /// 1. Steady-state existing flow (no protocol-state or handshake change):
+    ///    classified under `entries.read()` without installing a reservation or
+    ///    allocating a global token; completion validates flow incarnation
+    ///    before applying accounting.
+    /// 2. State-changing existing flow: reserves a non-creating token directly
+    ///    under `entries.read()` + `entry.lock()`, keeping committed state
+    ///    visible to live ingress while blocking structural removal/replacement
+    ///    and competing state-changing egress (`Contended`).
+    /// 3. Creating or expired-replacement flow: acquires the capacity permit,
+    ///    prepares backing outside metadata locks, publishes a hidden
+    ///    (`creating == true`) reservation under `entries.write()`, and settles
+    ///    or rolls back after `queue()` / `commit_owner()`.
     pub(crate) fn update_on_egress_transaction_with_commit<E, F, C>(
         &self,
         net_ns_id: u64,
@@ -1000,688 +1475,611 @@ impl ConntrackTable {
         F: FnOnce() -> Result<(), E>,
         C: FnOnce() -> bool,
     {
-        let token =
-            match NEXT_EGRESS_TOKEN.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current.checked_add(1)
-            }) {
-                Ok(token) if token != 0 => token,
-                _ => {
-                    return CtEgressResult::Rejected(CtUpdateResult {
-                        decision: CtDecision::Invalid,
-                        state: CtProtoState::Other,
-                        dir: ConntrackDir::Original,
-                        resource_exhausted: true,
-                    });
-                }
-            };
-
         let (key, dir) = FlowKey::from_packet(net_ns_id, proto, src_ip, dst_ip, src_port, dst_port);
 
-        // Steady-state existing-flow fast path: when the flow already has a
-        // committed state (`!creating`), is not expired, and this egress packet
-        // causes NO protocol-state or TCP-handshake transition, avoid setting
-        // `pending_egress` or taking the global write lock so concurrent SMP
-        // egress and reply ingress on the same flow never collide as `Invalid`.
-        let steady_state = {
+        // Single-pass existing-flow classification & reservation under the map
+        // read lock: avoids global write locks, avoids token atomics on steady
+        // traffic, and eliminates the snapshot gap between read-side fast-path
+        // inspection and reservation installation.
+        let initial_plan = {
             let entries = self.entries.read();
             if let Some(entry_lock) = entries.get(&key) {
-                let entry = entry_lock.lock();
-                if entry.pending_egress.is_some_and(|p| p.creating) {
-                    return CtEgressResult::Contended;
-                }
-                if !entry.is_expired(now_ms) {
-                    let state_dir = if dir == entry.initiator_dir {
-                        ConntrackDir::Original
-                    } else {
-                        ConntrackDir::Reply
-                    };
-                    let tcp_handshake = self.egress_tcp_handshake(&entry, state_dir, proto, l4);
-                    let (mut new_state, decision) = self.transition_state_with_handshake(
-                        &entry,
-                        state_dir,
-                        proto,
-                        l4,
-                        tcp_handshake,
-                    );
-                    if proto == IPPROTO_TCP && l4.is_rst() {
-                        new_state = CtProtoState::Tcp(TcpCtState::Close);
-                    }
-                    if decision == CtDecision::Invalid {
-                        self.stats
-                            .invalid_transitions
-                            .fetch_add(1, Ordering::Relaxed);
-                        return CtEgressResult::Rejected(CtUpdateResult {
-                            decision,
-                            state: entry.state,
-                            dir,
-                            resource_exhausted: false,
-                        });
-                    }
-                    if new_state == entry.state && tcp_handshake == entry.tcp_local_handshake {
-                        Some((state_dir, decision, new_state))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+                let mut entry = entry_lock.lock();
+                self.classify_existing_egress(&mut entry, key, dir, l4, now_ms)
             } else {
-                None
+                ExistingEgressPlan::NeedsCapacity
             }
         };
-        if let Some((state_dir, decision, expected_state)) = steady_state {
-            if let Err(error) = queue() {
-                return CtEgressResult::QueueFailed(error);
+
+        let mut capacity_permit: Option<ConntrackCapacityPermit<'_>> = None;
+        let mut reservation = match initial_plan {
+            ExistingEgressPlan::Steady(steady) => {
+                return self.complete_steady_egress(
+                    key,
+                    dir,
+                    l4,
+                    now_ms,
+                    steady,
+                    queue,
+                    commit_owner,
+                );
             }
-            let owner_committed = commit_owner();
-            let final_state = {
-                let entries = self.entries.read();
-                if let Some(entry_lock) = entries.get(&key) {
-                    let mut entry = entry_lock.lock();
-                    entry.update_stats(state_dir, l4.payload_len, now_ms);
-                    entry.state
-                } else {
-                    expected_state
-                }
-            };
-            let result = CtUpdateResult {
-                decision,
-                state: final_state,
-                dir,
-                resource_exhausted: false,
-            };
-            return if owner_committed {
-                CtEgressResult::Committed(result)
-            } else {
-                CtEgressResult::QueuedOwnerStale(result)
-            };
-        }
-
-        // Existing flows need no collection growth and stay fully concurrent.
-        // An absent/expired flow, however, owns the preparation token from its
-        // first capacity snapshot through queue settlement so neither detached
-        // backing nor a rollback victim can be claimed by another creator.
-        let needs_capacity_transaction = {
-            let entries = self.entries.read();
-            entries
-                .get(&key)
-                .map(|entry_lock| entry_lock.lock().is_expired(now_ms))
-                .unwrap_or(true)
-        };
-        let capacity_permit = if needs_capacity_transaction {
-            match self.acquire_capacity_permit_bounded() {
-                Some(permit) => Some(permit),
-                None => {
-                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
-                }
-            }
-        } else {
-            None
-        };
-
-        let mut prepared_entries: Option<
-            PreparedAdmittedMapCapacity<FlowKey, Mutex<ConntrackEntry>>,
-        > = None;
-        let mut prepared_ns: Option<PreparedAdmittedMapCapacity<u64, NamespaceFlows>> = None;
-
-        if capacity_permit.is_some() {
-            let mut prepared = false;
-            for _ in 0..CT_CAPACITY_PREPARE_RETRIES {
-                let plans: Result<
-                    (Option<CapacityPlan>, Option<CapacityPlan>),
-                    AdmittedAllocError,
-                > = (|| {
-                    let mut entries = self.entries.write();
-                    let replacing_expired = entries
-                        .get(&key)
-                        .map(|entry_lock| {
-                            let entry = entry_lock.lock();
-                            entry.pending_egress.is_none() && entry.is_expired(now_ms)
-                        })
-                        .unwrap_or(false);
-                    let existing_live = entries
-                        .get(&key)
-                        .map(|entry_lock| {
-                            let entry = entry_lock.lock();
-                            entry.pending_egress.is_some() || !entry.is_expired(now_ms)
-                        })
-                        .unwrap_or(false);
-                    if existing_live {
-                        Ok((None, None))
-                    } else {
-                        let mut ns_counts = self.ns_entry_counts.lock();
-                        let ns_count = ns_counts
-                            .get(&key.net_ns_id)
-                            .map_or(0, NamespaceFlows::count);
-                        let first = NamespaceFlows::first(&ns_counts, key.net_ns_id);
-                        // See `admission_locked`.
-                        let admission = if replacing_expired {
-                            Admission::Replace(key)
-                        } else {
-                            Self::admission_locked(&entries, &ns_counts, key.net_ns_id, first.uid)
-                        };
-                        let victim_plan = match admission {
-                            Admission::Replace(victim) => Some(victim),
-                            Admission::Free | Admission::Full => None,
-                        };
-                        if admission == Admission::Full {
-                            Ok((None, None))
-                        } else {
-                            let victim_in_requester_ns =
-                                victim_plan.is_some_and(|victim| victim.net_ns_id == key.net_ns_id);
-                            if key.net_ns_id != CT_ROOT_NS
-                                && ns_count.saturating_sub(usize::from(victim_in_requester_ns))
-                                    >= ct_effective_max_entries_per_ns()
-                            {
-                                Ok((None, None))
-                            } else {
-                                let victim_frees_ns_row = victim_plan
-                                    .and_then(|victim| {
-                                        ns_counts
-                                            .get(&victim.net_ns_id)
-                                            .map(|count| count.flows == 1)
-                                    })
-                                    .unwrap_or(false);
-                                let entry_plan = if victim_plan.is_none() {
-                                    entries.capacity_plan_for(1)?
-                                } else {
-                                    None
-                                };
-                                let ns_plan = if !ns_counts.contains_key(&key.net_ns_id)
-                                    && !victim_frees_ns_row
-                                {
-                                    ns_counts.capacity_plan_for(1)?
-                                } else {
-                                    None
-                                };
-                                Ok((entry_plan, ns_plan))
-                            }
-                        }
-                    }
-                })();
-
-                let (entry_plan, ns_plan) = match plans {
-                    Ok(plans) => plans,
-                    Err(_) => {
+            ExistingEgressPlan::Reserved(reservation) => reservation,
+            ExistingEgressPlan::Contended => return CtEgressResult::Contended,
+            ExistingEgressPlan::Rejected(result) => return CtEgressResult::Rejected(result),
+            ExistingEgressPlan::NeedsCapacity => {
+                let permit = match self.acquire_capacity_permit_bounded() {
+                    Some(permit) => permit,
+                    None => {
                         self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
                         return CtEgressResult::Rejected(Self::resource_rejection(dir));
                     }
                 };
-                let need_entries = entry_plan.filter(|plan| {
-                    prepared_entries
-                        .as_ref()
-                        .map(|candidate| candidate.capacity() < plan.required())
-                        .unwrap_or(true)
-                });
-                let need_ns = ns_plan.filter(|plan| {
-                    prepared_ns
-                        .as_ref()
-                        .map(|candidate| candidate.capacity() < plan.required())
-                        .unwrap_or(true)
-                });
-                if need_entries.is_none() && need_ns.is_none() {
-                    prepared = true;
-                    break;
-                }
-                if let Some(plan) = need_entries {
-                    drop(prepared_entries.take());
-                    prepared_entries = match PreparedAdmittedMapCapacity::try_from_plan(plan) {
-                        Ok(candidate) => Some(candidate),
-                        Err(_) => {
-                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                            return CtEgressResult::Rejected(Self::resource_rejection(dir));
-                        }
-                    };
-                }
-                if let Some(plan) = need_ns {
-                    drop(prepared_ns.take());
-                    prepared_ns = match PreparedAdmittedMapCapacity::try_from_plan(plan) {
-                        Ok(candidate) => Some(candidate),
-                        Err(_) => {
-                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                            return CtEgressResult::Rejected(Self::resource_rejection(dir));
-                        }
-                    };
-                }
-            }
-            if !prepared {
-                self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                return CtEgressResult::Rejected(Self::resource_rejection(dir));
-            }
-        }
+                capacity_permit = Some(permit);
 
-        let mut retired_entries: Option<
-            RetiredAdmittedMapCapacity<FlowKey, Mutex<ConntrackEntry>>,
-        > = None;
-        let mut retired_ns: Option<RetiredAdmittedMapCapacity<u64, NamespaceFlows>> = None;
-        let mut reservation = {
-            let mut entries = self.entries.write();
+                let mut prepared_entries: Option<
+                    PreparedAdmittedMapCapacity<FlowKey, Mutex<ConntrackEntry>>,
+                > = None;
+                let mut prepared_ns: Option<PreparedAdmittedMapCapacity<u64, NamespaceFlows>> =
+                    None;
 
-            let mut existing_reservation = None;
-            let replacing_expired = if let Some(entry_lock) = entries.get(&key) {
-                let mut entry = entry_lock.lock();
-                if entry.pending_egress.is_some() {
-                    return CtEgressResult::Contended;
-                }
-                if !entry.is_expired(now_ms) {
-                    let state_dir = if dir == entry.initiator_dir {
-                        ConntrackDir::Original
-                    } else {
-                        ConntrackDir::Reply
-                    };
-                    let tcp_handshake = self.egress_tcp_handshake(&entry, state_dir, proto, l4);
-                    let (mut new_state, decision) = self.transition_state_with_handshake(
-                        &entry,
-                        state_dir,
-                        proto,
-                        l4,
-                        tcp_handshake,
-                    );
-                    // An RST this host sends ends the
-                    // connection. R145-4 ignores RST because ingress cannot
-                    // validate it; our own is authoritative. Close makes the
-                    // flow replaceable and short-lived instead of pinning a
-                    // slot for the established timeout.
-                    if proto == IPPROTO_TCP && l4.is_rst() {
-                        new_state = CtProtoState::Tcp(TcpCtState::Close);
-                    }
-                    if decision == CtDecision::Invalid {
-                        self.stats
-                            .invalid_transitions
-                            .fetch_add(1, Ordering::Relaxed);
-                        return CtEgressResult::Rejected(CtUpdateResult {
-                            decision,
-                            state: entry.state,
-                            dir,
-                            resource_exhausted: false,
-                        });
-                    }
-                    let base_state = entry.state;
-                    entry.pending_egress = Some(PendingEgress {
-                        token,
-                        creating: false,
-                        base_state,
-                        new_state,
-                        decision,
-                        state_dir,
-                        proto,
-                        l4: *l4,
-                        payload_len: l4.payload_len,
-                        now_ms,
-                        tcp_handshake,
-                        forced_close_override: false,
-                    });
-                    drop(entry);
-                    existing_reservation = Some(EgressReservation {
-                        key,
-                        dir,
-                        token,
-                        created_entry: false,
-                        victim: None,
-                    });
-                    false
-                } else {
-                    true
-                }
-            } else {
-                false
-            };
-
-            if let Some(existing_reservation) = existing_reservation {
-                drop(entries);
-                existing_reservation
-            } else {
-                let initial_state = match proto {
-                    IPPROTO_TCP if l4.is_syn() && !l4.is_ack() && !l4.is_fin() => {
-                        CtProtoState::Tcp(TcpCtState::SynSent)
-                    }
-                    IPPROTO_TCP => {
-                        self.stats
-                            .invalid_transitions
-                            .fetch_add(1, Ordering::Relaxed);
-                        return CtEgressResult::Rejected(CtUpdateResult {
-                            decision: CtDecision::Invalid,
-                            state: CtProtoState::Tcp(TcpCtState::None),
-                            dir,
-                            resource_exhausted: false,
-                        });
-                    }
-                    IPPROTO_UDP => CtProtoState::Udp(UdpCtState::Unreplied),
-                    IPPROTO_ICMP => CtProtoState::Icmp(IcmpCtState::EchoRequest),
-                    _ => CtProtoState::Other,
-                };
-                let tcp_handshake = if proto == IPPROTO_TCP {
-                    TcpLocalHandshake::SynQueued
-                } else {
-                    TcpLocalHandshake::None
-                };
-
-                let mut ns_counts = self.ns_entry_counts.lock();
-                let ns_count = ns_counts
-                    .get(&key.net_ns_id)
-                    .map_or(0, NamespaceFlows::count);
-                let first = NamespaceFlows::first(&ns_counts, key.net_ns_id);
-                // See `admission_locked`;
-                // with no replaceable flow in its scope the flow is rejected
-                // before the device queue.
-                let admission = if replacing_expired {
-                    Admission::Free
-                } else {
-                    Self::admission_locked(&entries, &ns_counts, key.net_ns_id, first.uid)
-                };
-                let victim_plan = match admission {
-                    Admission::Free if replacing_expired => Some((key, EgressVictimKind::Expired)),
-                    Admission::Free => None,
-                    Admission::Replace(victim_key) => Some((victim_key, EgressVictimKind::Evicted)),
-                    Admission::Full => {
-                        self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                        return CtEgressResult::Rejected(CtUpdateResult {
-                            decision: CtDecision::Invalid,
-                            state: CtProtoState::Other,
-                            dir,
-                            resource_exhausted: true,
-                        });
-                    }
-                };
-
-                let victim_in_requester_ns = victim_plan
-                    .map(|(victim_key, _)| victim_key.net_ns_id == key.net_ns_id)
-                    .unwrap_or(false);
-                let effective_ns_count =
-                    ns_count.saturating_sub(usize::from(victim_in_requester_ns));
-                if key.net_ns_id != CT_ROOT_NS
-                    && effective_ns_count >= ct_effective_max_entries_per_ns()
-                {
-                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                    return CtEgressResult::Rejected(CtUpdateResult {
-                        decision: CtDecision::Invalid,
-                        state: CtProtoState::Other,
-                        dir,
-                        resource_exhausted: true,
-                    });
-                }
-
-                if capacity_permit.is_none() {
-                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
-                }
-
-                if victim_plan.is_none() {
-                    let plan = match entries.capacity_plan_for(1) {
-                        Ok(plan) => plan,
-                        Err(_) => {
-                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                            return CtEgressResult::Rejected(Self::resource_rejection(dir));
-                        }
-                    };
-                    if let Some(plan) = plan {
-                        let Some(candidate) = prepared_entries.take() else {
-                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                            return CtEgressResult::Rejected(Self::resource_rejection(dir));
-                        };
-                        if candidate.capacity() < plan.required() {
-                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                            return CtEgressResult::Rejected(Self::resource_rejection(dir));
-                        }
-                        retired_entries =
-                            Some(match entries.install_prepared_deferred(candidate) {
-                                Ok(retired) => retired,
-                                Err(_) => {
-                                    // Prepared capacity is an optimization, not a
-                                    // correctness assertion.  A stale/rejected
-                                    // candidate must become a normal resource
-                                    // rejection instead of halting the kernel.
-                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                let mut prepared = false;
+                for _ in 0..CT_CAPACITY_PREPARE_RETRIES {
+                    let plans: Result<
+                        (Option<CapacityPlan>, Option<CapacityPlan>),
+                        AdmittedAllocError,
+                    > = (|| {
+                        let mut entries = self.entries.write();
+                        let replacing_expired = entries
+                            .get(&key)
+                            .map(|entry_lock| {
+                                let entry = entry_lock.lock();
+                                !entry.is_eviction_pinned() && entry.is_expired(now_ms)
+                            })
+                            .unwrap_or(false);
+                        let existing_live = entries
+                            .get(&key)
+                            .map(|entry_lock| {
+                                let entry = entry_lock.lock();
+                                entry.is_eviction_pinned() || !entry.is_expired(now_ms)
+                            })
+                            .unwrap_or(false);
+                        if existing_live {
+                            Ok((None, None))
+                        } else {
+                            let mut ns_counts = self.ns_entry_counts.lock();
+                            let ns_count = ns_counts
+                                .get(&key.net_ns_id)
+                                .map_or(0, NamespaceFlows::count);
+                            let first = NamespaceFlows::first(&ns_counts, key.net_ns_id);
+                            // See `admission_locked`.
+                            let admission = if replacing_expired {
+                                Admission::Replace(key)
+                            } else {
+                                Self::admission_locked(
+                                    &entries,
+                                    &ns_counts,
+                                    key.net_ns_id,
+                                    first.uid,
+                                )
+                            };
+                            let victim_plan = match admission {
+                                Admission::Replace(victim) => Some(victim),
+                                Admission::Free | Admission::Full => None,
+                            };
+                            if admission == Admission::Full {
+                                Ok((None, None))
+                            } else {
+                                let victim_in_requester_ns = victim_plan
+                                    .is_some_and(|victim| victim.net_ns_id == key.net_ns_id);
+                                if key.net_ns_id != CT_ROOT_NS
+                                    && ns_count.saturating_sub(usize::from(victim_in_requester_ns))
+                                        >= ct_effective_max_entries_per_ns()
+                                {
+                                    Ok((None, None))
+                                } else {
+                                    let victim_frees_ns_row = victim_plan
+                                        .and_then(|victim| {
+                                            ns_counts
+                                                .get(&victim.net_ns_id)
+                                                .map(|count| count.flows == 1)
+                                        })
+                                        .unwrap_or(false);
+                                    let entry_plan = if victim_plan.is_none() {
+                                        entries.capacity_plan_for(1)?
+                                    } else {
+                                        None
+                                    };
+                                    let ns_plan = if !ns_counts.contains_key(&key.net_ns_id)
+                                        && !victim_frees_ns_row
+                                    {
+                                        ns_counts.capacity_plan_for(1)?
+                                    } else {
+                                        None
+                                    };
+                                    Ok((entry_plan, ns_plan))
                                 }
-                            });
-                    }
-                }
+                            }
+                        }
+                    })();
 
-                let victim_frees_ns_row = victim_plan
-                    .and_then(|(victim_key, _)| {
-                        ns_counts
-                            .get(&victim_key.net_ns_id)
-                            .map(|count| count.flows == 1)
-                    })
-                    .unwrap_or(false);
-                if !ns_counts.contains_key(&key.net_ns_id) && !victim_frees_ns_row {
-                    let plan = match ns_counts.capacity_plan_for(1) {
-                        Ok(plan) => plan,
+                    let (entry_plan, ns_plan) = match plans {
+                        Ok(plans) => plans,
                         Err(_) => {
                             self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
                             return CtEgressResult::Rejected(Self::resource_rejection(dir));
                         }
                     };
-                    if let Some(plan) = plan {
-                        let Some(candidate) = prepared_ns.take() else {
-                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                            return CtEgressResult::Rejected(Self::resource_rejection(dir));
-                        };
-                        if candidate.capacity() < plan.required() {
-                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                            return CtEgressResult::Rejected(Self::resource_rejection(dir));
-                        }
-                        retired_ns = Some(match ns_counts.install_prepared_deferred(candidate) {
-                            Ok(retired) => retired,
+                    let need_entries = entry_plan.filter(|plan| {
+                        prepared_entries
+                            .as_ref()
+                            .map(|candidate| candidate.capacity() < plan.required())
+                            .unwrap_or(true)
+                    });
+                    let need_ns = ns_plan.filter(|plan| {
+                        prepared_ns
+                            .as_ref()
+                            .map(|candidate| candidate.capacity() < plan.required())
+                            .unwrap_or(true)
+                    });
+                    if need_entries.is_none() && need_ns.is_none() {
+                        prepared = true;
+                        break;
+                    }
+                    if let Some(plan) = need_entries {
+                        drop(prepared_entries.take());
+                        prepared_entries = match PreparedAdmittedMapCapacity::try_from_plan(plan) {
+                            Ok(candidate) => Some(candidate),
                             Err(_) => {
                                 self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
                                 return CtEgressResult::Rejected(Self::resource_rejection(dir));
                             }
-                        });
+                        };
+                    }
+                    if let Some(plan) = need_ns {
+                        drop(prepared_ns.take());
+                        prepared_ns = match PreparedAdmittedMapCapacity::try_from_plan(plan) {
+                            Ok(candidate) => Some(candidate),
+                            Err(_) => {
+                                self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                            }
+                        };
                     }
                 }
-
-                let victim = match victim_plan {
-                    Some((victim_key, kind)) => {
-                        let Some(entry) = entries.remove(&victim_key) else {
-                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                            return CtEgressResult::Rejected(Self::resource_rejection(dir));
-                        };
-                        Some(DetachedEgressVictim {
-                            key: victim_key,
-                            entry,
-                            kind,
-                        })
-                    }
-                    None => None,
-                };
-
-                let mut entry = ConntrackEntry::new(key, initial_state, now_ms, dir);
-                entry.local_origin = true;
-                entry.pending_egress = Some(PendingEgress {
-                    token,
-                    creating: true,
-                    base_state: initial_state,
-                    new_state: initial_state,
-                    decision: CtDecision::New,
-                    state_dir: ConntrackDir::Original,
-                    proto,
-                    l4: *l4,
-                    payload_len: l4.payload_len,
-                    now_ms,
-                    tcp_handshake,
-                    forced_close_override: false,
-                });
-                if entries
-                    .insert_unique_reserved(key, Mutex::new(entry))
-                    .is_err()
-                {
-                    // The victim's namespace charge has deliberately not been
-                    // changed yet.  Restore the detached entry and leave both
-                    // ledgers byte-for-byte as they were before this
-                    // replacement attempt.
-                    if let Some(victim) = victim {
-                        if entries
-                            .insert_unique_reserved(victim.key, victim.entry)
-                            .is_err()
-                        {
-                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                            return CtEgressResult::StateLost { queued: false };
-                        }
-                    }
+                if !prepared {
                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
                     return CtEgressResult::Rejected(Self::resource_rejection(dir));
                 }
 
-                // Publish namespace accounting as the second half of the
-                // replacement transaction.  The old implementation detached
-                // the victim and decremented its row first; if the new row
-                // publication then failed, removing the new entry leaked the
-                // victim and/or its charge.  Keep the victim charge intact
-                // until the new entry is present, and only use operations that
-                // have an explicit inverse on failure.
-                let requester_ns = key.net_ns_id;
-                let victim_ns = victim.as_ref().map(|item| item.key.net_ns_id);
-                let requester_before = ns_counts.get(&requester_ns).copied();
-                let victim_before = victim_ns.and_then(|ns| ns_counts.get(&ns).copied());
-                let same_namespace = victim_ns == Some(requester_ns);
+                let mut retired_entries: Option<
+                    RetiredAdmittedMapCapacity<FlowKey, Mutex<ConntrackEntry>>,
+                > = None;
+                let mut retired_ns: Option<RetiredAdmittedMapCapacity<u64, NamespaceFlows>> = None;
+                let recheck_plan = {
+                    let mut entries = self.entries.write();
 
-                let publication_ok = if same_namespace {
-                    // A same-namespace replacement preserves the count.  A
-                    // missing/zero row is an accounting corruption, not a
-                    // reason to publish an uncharged flow.
-                    requester_before.is_some_and(|count| count.flows > 0)
-                } else if let Some(victim_ns) = victim_ns {
-                    if let Some(victim_count) = victim_before.filter(|count| count.flows > 0) {
-                        if requester_before.is_none() && victim_count.flows == 1 {
-                            // The preflight intentionally skipped an allocation
-                            // because removing the victim row frees the map slot.
-                            ns_counts.remove(&victim_ns);
-                            if self.insert_ns_count_reserved(&mut ns_counts, requester_ns, first) {
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            let requester_ok = if let Some(count) = ns_counts.get_mut(&requester_ns)
-                            {
-                                count
-                                    .flows
-                                    .checked_add(1)
-                                    .map(|next| count.flows = next)
-                                    .is_some()
-                            } else if self.insert_ns_count_reserved(
-                                &mut ns_counts,
-                                requester_ns,
-                                first,
-                            ) {
-                                true
-                            } else {
-                                false
-                            };
-                            if !requester_ok {
-                                false
-                            } else if victim_count.flows == 1 {
-                                ns_counts.remove(&victim_ns);
-                                true
-                            } else if let Some(count) = ns_counts.get_mut(&victim_ns) {
-                                count.flows -= 1;
-                                true
-                            } else {
+                    let mut existing_plan = None;
+                    let replacing_expired = if let Some(entry_lock) = entries.get(&key) {
+                        let mut entry = entry_lock.lock();
+                        match self.classify_existing_egress(&mut entry, key, dir, l4, now_ms) {
+                            ExistingEgressPlan::NeedsCapacity => true,
+                            plan => {
+                                existing_plan = Some(plan);
                                 false
                             }
                         }
                     } else {
                         false
-                    }
-                } else if let Some(count) = ns_counts.get_mut(&requester_ns) {
-                    count
-                        .flows
-                        .checked_add(1)
-                        .map(|next| count.flows = next)
-                        .is_some()
-                } else if self.insert_ns_count_reserved(&mut ns_counts, requester_ns, first) {
-                    true
-                } else {
-                    false
-                };
+                    };
 
-                if !publication_ok {
-                    // Undo any namespace mutations first.  Every restoration
-                    // is checked; losing either row is an internal state-loss
-                    // event and must never be reported as a normal rejection.
-                    let requester_restore_ok = match requester_before {
-                        Some(before) => {
-                            if let Some(current) = ns_counts.get_mut(&requester_ns) {
-                                *current = before;
-                                true
-                            } else {
-                                ns_counts
-                                    .insert_unique_reserved(requester_ns, before)
-                                    .is_ok()
+                    if let Some(plan) = existing_plan {
+                        drop(entries);
+                        plan
+                    } else {
+                        let initial_state = match proto {
+                            IPPROTO_TCP
+                                if l4.is_syn() && !l4.is_ack() && !l4.is_fin() && !l4.is_rst() =>
+                            {
+                                CtProtoState::Tcp(TcpCtState::SynSent)
+                            }
+                            IPPROTO_TCP => {
+                                self.stats
+                                    .invalid_transitions
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return CtEgressResult::Rejected(CtUpdateResult {
+                                    decision: CtDecision::Invalid,
+                                    state: CtProtoState::Tcp(TcpCtState::None),
+                                    dir,
+                                    resource_exhausted: false,
+                                });
+                            }
+                            IPPROTO_UDP => CtProtoState::Udp(UdpCtState::Unreplied),
+                            IPPROTO_ICMP => CtProtoState::Icmp(IcmpCtState::EchoRequest),
+                            _ => CtProtoState::Other,
+                        };
+                        let tcp_handshake = if proto == IPPROTO_TCP {
+                            TcpLocalHandshake::SynQueued
+                        } else {
+                            TcpLocalHandshake::None
+                        };
+
+                        let mut ns_counts = self.ns_entry_counts.lock();
+                        let ns_count = ns_counts
+                            .get(&key.net_ns_id)
+                            .map_or(0, NamespaceFlows::count);
+                        let first = NamespaceFlows::first(&ns_counts, key.net_ns_id);
+                        // See `admission_locked`;
+                        // with no replaceable flow in its scope the flow is rejected
+                        // before the device queue.
+                        let admission = if replacing_expired {
+                            Admission::Free
+                        } else {
+                            Self::admission_locked(&entries, &ns_counts, key.net_ns_id, first.uid)
+                        };
+                        let victim_plan = match admission {
+                            Admission::Free if replacing_expired => {
+                                Some((key, EgressVictimKind::Expired))
+                            }
+                            Admission::Free => None,
+                            Admission::Replace(victim_key) => {
+                                Some((victim_key, EgressVictimKind::Evicted))
+                            }
+                            Admission::Full => {
+                                self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                return CtEgressResult::Rejected(CtUpdateResult {
+                                    decision: CtDecision::Invalid,
+                                    state: CtProtoState::Other,
+                                    dir,
+                                    resource_exhausted: true,
+                                });
+                            }
+                        };
+
+                        let victim_in_requester_ns = victim_plan
+                            .map(|(victim_key, _)| victim_key.net_ns_id == key.net_ns_id)
+                            .unwrap_or(false);
+                        let effective_ns_count =
+                            ns_count.saturating_sub(usize::from(victim_in_requester_ns));
+                        if key.net_ns_id != CT_ROOT_NS
+                            && effective_ns_count >= ct_effective_max_entries_per_ns()
+                        {
+                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                            return CtEgressResult::Rejected(CtUpdateResult {
+                                decision: CtDecision::Invalid,
+                                state: CtProtoState::Other,
+                                dir,
+                                resource_exhausted: true,
+                            });
+                        }
+
+                        // Allocate both immutable incarnation and reservation token
+                        // before installing prepared capacity or detaching any victim.
+                        let Some(incarnation) = alloc_flow_incarnation() else {
+                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                            return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                        };
+                        let Some(token) = alloc_egress_token() else {
+                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                            return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                        };
+
+                        if victim_plan.is_none() {
+                            let plan = match entries.capacity_plan_for(1) {
+                                Ok(plan) => plan,
+                                Err(_) => {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                                }
+                            };
+                            if let Some(plan) = plan {
+                                let Some(candidate) = prepared_entries.take() else {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                                };
+                                if candidate.capacity() < plan.required() {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                                }
+                                retired_entries =
+                                    Some(match entries.install_prepared_deferred(candidate) {
+                                        Ok(retired) => retired,
+                                        Err(_) => {
+                                            // Prepared capacity is an optimization, not a
+                                            // correctness assertion. A stale/rejected
+                                            // candidate must become a normal resource
+                                            // rejection instead of halting the kernel.
+                                            self.stats
+                                                .insert_failed
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            return CtEgressResult::Rejected(
+                                                Self::resource_rejection(dir),
+                                            );
+                                        }
+                                    });
                             }
                         }
-                        None => {
-                            ns_counts.remove(&requester_ns);
-                            true
+
+                        let victim_frees_ns_row = victim_plan
+                            .and_then(|(victim_key, _)| {
+                                ns_counts
+                                    .get(&victim_key.net_ns_id)
+                                    .map(|count| count.flows == 1)
+                            })
+                            .unwrap_or(false);
+                        if !ns_counts.contains_key(&key.net_ns_id) && !victim_frees_ns_row {
+                            let plan = match ns_counts.capacity_plan_for(1) {
+                                Ok(plan) => plan,
+                                Err(_) => {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                                }
+                            };
+                            if let Some(plan) = plan {
+                                let Some(candidate) = prepared_ns.take() else {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                                };
+                                if candidate.capacity() < plan.required() {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                                }
+                                retired_ns =
+                                    Some(match ns_counts.install_prepared_deferred(candidate) {
+                                        Ok(retired) => retired,
+                                        Err(_) => {
+                                            self.stats
+                                                .insert_failed
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            return CtEgressResult::Rejected(
+                                                Self::resource_rejection(dir),
+                                            );
+                                        }
+                                    });
+                            }
                         }
-                    };
-                    let victim_restore_ok = if let Some(victim_ns) = victim_ns {
-                        match victim_before {
-                            Some(before) => {
-                                if let Some(current) = ns_counts.get_mut(&victim_ns) {
-                                    *current = before;
-                                    true
-                                } else {
-                                    ns_counts.insert_unique_reserved(victim_ns, before).is_ok()
+
+                        let victim = match victim_plan {
+                            Some((victim_key, kind)) => {
+                                let Some(entry) = entries.remove(&victim_key) else {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                                };
+                                Some(DetachedEgressVictim {
+                                    key: victim_key,
+                                    entry,
+                                    kind,
+                                })
+                            }
+                            None => None,
+                        };
+
+                        let mut entry = ConntrackEntry::new_with_incarnation(
+                            key,
+                            initial_state,
+                            now_ms,
+                            dir,
+                            incarnation,
+                        );
+                        entry.local_origin = true;
+                        entry.pending_egress = Some(PendingEgress {
+                            token,
+                            creating: true,
+                            phase: PendingPhase::Reserved,
+                            new_state: initial_state,
+                            decision: CtDecision::New,
+                            state_dir: ConntrackDir::Original,
+                            l4: *l4,
+                            now_ms,
+                            tcp_handshake,
+                        });
+                        if entries
+                            .insert_unique_reserved(key, Mutex::new(entry))
+                            .is_err()
+                        {
+                            // The victim's namespace charge has deliberately not been
+                            // changed yet. Restore the detached entry and leave both
+                            // ledgers byte-for-byte as they were before this
+                            // replacement attempt.
+                            if let Some(victim) = victim {
+                                if entries
+                                    .insert_unique_reserved(victim.key, victim.entry)
+                                    .is_err()
+                                {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::StateLost { queued: false };
                                 }
                             }
-                            None => {
-                                ns_counts.remove(&victim_ns);
-                                true
-                            }
+                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                            return CtEgressResult::Rejected(Self::resource_rejection(dir));
                         }
-                    } else {
-                        true
-                    };
-                    let entry_restore_ok = entries.remove(&key).is_some();
-                    let victim_entry_restore_ok = if let Some(victim) = victim {
-                        entries
-                            .insert_unique_reserved(victim.key, victim.entry)
-                            .is_ok()
-                    } else {
-                        true
-                    };
-                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                    if requester_restore_ok
-                        && victim_restore_ok
-                        && entry_restore_ok
-                        && victim_entry_restore_ok
-                    {
+
+                        // Publish namespace accounting as the second half of the
+                        // replacement transaction. Keep the victim charge intact
+                        // until the new entry is present, and only use operations that
+                        // have an explicit inverse on failure.
+                        let requester_ns = key.net_ns_id;
+                        let victim_ns = victim.as_ref().map(|item| item.key.net_ns_id);
+                        let requester_before = ns_counts.get(&requester_ns).copied();
+                        let victim_before = victim_ns.and_then(|ns| ns_counts.get(&ns).copied());
+                        let same_namespace = victim_ns == Some(requester_ns);
+
+                        let publication_ok = if same_namespace {
+                            requester_before.is_some_and(|count| count.flows > 0)
+                        } else if let Some(victim_ns) = victim_ns {
+                            if let Some(victim_count) =
+                                victim_before.filter(|count| count.flows > 0)
+                            {
+                                if requester_before.is_none() && victim_count.flows == 1 {
+                                    ns_counts.remove(&victim_ns);
+                                    self.insert_ns_count_reserved(
+                                        &mut ns_counts,
+                                        requester_ns,
+                                        first,
+                                    )
+                                } else {
+                                    let requester_ok =
+                                        if let Some(count) = ns_counts.get_mut(&requester_ns) {
+                                            count
+                                                .flows
+                                                .checked_add(1)
+                                                .map(|next| count.flows = next)
+                                                .is_some()
+                                        } else {
+                                            self.insert_ns_count_reserved(
+                                                &mut ns_counts,
+                                                requester_ns,
+                                                first,
+                                            )
+                                        };
+                                    if !requester_ok {
+                                        false
+                                    } else if victim_count.flows == 1 {
+                                        ns_counts.remove(&victim_ns);
+                                        true
+                                    } else if let Some(count) = ns_counts.get_mut(&victim_ns) {
+                                        count.flows -= 1;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            }
+                        } else if let Some(count) = ns_counts.get_mut(&requester_ns) {
+                            count
+                                .flows
+                                .checked_add(1)
+                                .map(|next| count.flows = next)
+                                .is_some()
+                        } else {
+                            self.insert_ns_count_reserved(&mut ns_counts, requester_ns, first)
+                        };
+
+                        if !publication_ok {
+                            let requester_restore_ok = match requester_before {
+                                Some(before) => {
+                                    if let Some(current) = ns_counts.get_mut(&requester_ns) {
+                                        *current = before;
+                                        true
+                                    } else {
+                                        ns_counts
+                                            .insert_unique_reserved(requester_ns, before)
+                                            .is_ok()
+                                    }
+                                }
+                                None => {
+                                    ns_counts.remove(&requester_ns);
+                                    true
+                                }
+                            };
+                            let victim_restore_ok = if let Some(victim_ns) = victim_ns {
+                                match victim_before {
+                                    Some(before) => {
+                                        if let Some(current) = ns_counts.get_mut(&victim_ns) {
+                                            *current = before;
+                                            true
+                                        } else {
+                                            ns_counts
+                                                .insert_unique_reserved(victim_ns, before)
+                                                .is_ok()
+                                        }
+                                    }
+                                    None => {
+                                        ns_counts.remove(&victim_ns);
+                                        true
+                                    }
+                                }
+                            } else {
+                                true
+                            };
+                            let entry_restore_ok = entries.remove(&key).is_some();
+                            let victim_entry_restore_ok = if let Some(victim) = victim {
+                                entries
+                                    .insert_unique_reserved(victim.key, victim.entry)
+                                    .is_ok()
+                            } else {
+                                true
+                            };
+                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                            if requester_restore_ok
+                                && victim_restore_ok
+                                && entry_restore_ok
+                                && victim_entry_restore_ok
+                            {
+                                return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                            }
+                            return CtEgressResult::StateLost { queued: false };
+                        }
+                        drop(ns_counts);
+                        drop(entries);
+                        ExistingEgressPlan::Reserved(EgressReservation {
+                            key,
+                            dir,
+                            token,
+                            created_entry: true,
+                            needs_queue_ack_phase: false,
+                            victim,
+                        })
+                    }
+                };
+
+                // Physical frees are after both conntrack locks leave publication.
+                drop(retired_ns.take());
+                drop(retired_entries.take());
+                drop(prepared_ns.take());
+                drop(prepared_entries.take());
+
+                match recheck_plan {
+                    ExistingEgressPlan::Steady(steady) => {
+                        // A live flow appeared before the write recheck: release
+                        // the creation permit before running callbacks.
+                        drop(capacity_permit.take());
+                        return self.complete_steady_egress(
+                            key,
+                            dir,
+                            l4,
+                            now_ms,
+                            steady,
+                            queue,
+                            commit_owner,
+                        );
+                    }
+                    ExistingEgressPlan::Reserved(reservation) => {
+                        if !reservation.created_entry {
+                            // Existing-flow reservation needs no creation permit.
+                            drop(capacity_permit.take());
+                        }
+                        reservation
+                    }
+                    ExistingEgressPlan::Contended => return CtEgressResult::Contended,
+                    ExistingEgressPlan::Rejected(result) => {
+                        return CtEgressResult::Rejected(result);
+                    }
+                    ExistingEgressPlan::NeedsCapacity => {
+                        self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
                         return CtEgressResult::Rejected(Self::resource_rejection(dir));
                     }
-                    return CtEgressResult::StateLost { queued: false };
-                }
-                drop(ns_counts);
-                drop(entries);
-                EgressReservation {
-                    key,
-                    dir,
-                    token,
-                    created_entry: true,
-                    victim,
                 }
             }
         };
 
-        // Physical frees are after both conntrack locks leave publication.
-        // Retain the creation permit through queue settlement.
-        // Otherwise another creator can reuse the detached victim's key (or
-        // namespace-row slot), making a failed send's rollback lose its owner.
-        // The permit never holds a metadata lock or waits for another creator;
-        // RAII releases it on every failure return below.
-        drop(retired_ns.take());
-        drop(retired_entries.take());
-        drop(prepared_ns.take());
-        drop(prepared_entries.take());
-
+        // For creating reservations, `capacity_permit` remains held through
+        // queue settlement so no competing creator can reuse a detached
+        // victim's key or namespace-row slot before rollback completes.
         if let Err(error) = queue() {
             if !self.rollback_egress_reservation(&mut reservation) {
                 return CtEgressResult::StateLost { queued: false };
             }
             return CtEgressResult::QueueFailed(error);
+        }
+
+        // For passive SYN-ACK reservations, publish queue acceptance BEFORE
+        // `commit_owner()` enables socket acceptance so concurrent final-ACK
+        // processing can coordinate cleanly with this exact reservation.
+        if reservation.needs_queue_ack_phase && !self.mark_egress_reservation_queued(&reservation) {
+            return CtEgressResult::StateLost { queued: true };
         }
 
         let owner_committed = commit_owner();
@@ -1697,8 +2095,8 @@ impl ConntrackTable {
     }
 
     fn rollback_egress_reservation(&self, reservation: &mut EgressReservation) -> bool {
-        let mut entries = self.entries.write();
         if !reservation.created_entry {
+            let entries = self.entries.read();
             let Some(entry_lock) = entries.get(&reservation.key) else {
                 return false;
             };
@@ -1710,6 +2108,7 @@ impl ConntrackTable {
             return true;
         }
 
+        let mut entries = self.entries.write();
         let mut ns_counts = self.ns_entry_counts.lock();
         let token_matches = entries
             .get(&reservation.key)
@@ -1779,66 +2178,55 @@ impl ConntrackTable {
         &self,
         reservation: &mut EgressReservation,
     ) -> Option<CtUpdateResult> {
-        let entries = self.entries.write();
+        let entries = self.entries.read();
         let entry_lock = entries.get(&reservation.key)?;
         let mut entry = entry_lock.lock();
         let pending = entry.pending_egress?;
         if pending.token != reservation.token {
             return None;
         }
-        let final_state = if pending.forced_close_override || reservation.created_entry {
-            pending.new_state
-        } else if entry.state != pending.base_state {
-            // A concurrent ingress packet advanced `entry.state` while this
-            // state-changing egress was queued: recompute the transition
-            // against the current state (never resurrecting Close/TimeWait).
-            if matches!(
+        let proto = reservation.key.proto;
+        let (final_state, final_handshake) =
+            if !reservation.created_entry && proto == IPPROTO_TCP && pending.l4.is_rst() {
+                // Priority 1: An accepted local RST on an existing flow is
+                // authoritative and dominates graceful close / concurrent progress,
+                // while preserving committed handshake evidence.
+                (
+                    CtProtoState::Tcp(TcpCtState::Close),
+                    entry.tcp_local_handshake,
+                )
+            } else if matches!(
                 entry.state,
                 CtProtoState::Tcp(TcpCtState::Close | TcpCtState::TimeWait)
             ) {
-                entry.state
+                // Priority 2 & 3: Confirmed terminal state (Close or TimeWait)
+                // cannot be resurrected by delayed settlement; preserve committed
+                // handshake evidence.
+                (entry.state, entry.tcp_local_handshake)
+            } else if reservation.created_entry {
+                // Priority 4: Newly created (or expired-replacement) entry.
+                (pending.new_state, pending.tcp_handshake)
             } else {
-                let recomputed_hs = self.egress_tcp_handshake(
-                    &entry,
-                    pending.state_dir,
-                    pending.proto,
-                    &pending.l4,
-                );
-                let (mut next_state, next_decision) = self.transition_state_with_handshake(
-                    &entry,
-                    pending.state_dir,
-                    pending.proto,
-                    &pending.l4,
-                    recomputed_hs,
-                );
-                if pending.proto == IPPROTO_TCP && pending.l4.is_rst() {
-                    next_state = CtProtoState::Tcp(TcpCtState::Close);
-                }
+                // Priority 5 & 6: Recompute against the current committed state and
+                // handshake evidence so concurrent ingress/handshake confirmations
+                // remain coherent with the settled transition.
+                let (next_state, next_handshake, next_decision) =
+                    self.egress_proposal(&entry, pending.state_dir, proto, &pending.l4);
                 if next_decision == CtDecision::Invalid {
-                    entry.state
+                    (entry.state, entry.tcp_local_handshake)
                 } else {
-                    next_state
+                    (next_state, next_handshake)
                 }
-            }
-        } else {
-            pending.new_state
-        };
+            };
         entry.state = final_state;
-        entry.tcp_local_handshake = pending.tcp_handshake;
-        if entry.tcp_generation == 0 && pending.tcp_handshake != TcpLocalHandshake::None {
+        entry.tcp_local_handshake = final_handshake;
+        if entry.tcp_generation == 0 && final_handshake != TcpLocalHandshake::None {
             entry.tcp_generation = pending.token;
         }
-        entry.update_stats(pending.state_dir, pending.payload_len, pending.now_ms);
-        entry.pending_egress = None;
-        let result = CtUpdateResult {
-            decision: pending.decision,
-            state: final_state,
-            dir: reservation.dir,
-            resource_exhausted: false,
-        };
-        drop(entry);
-        drop(entries);
-
+        entry.update_stats(pending.state_dir, pending.l4.payload_len, pending.now_ms);
+        // Publish creation/replacement counters BEFORE releasing pending_egress
+        // so a concurrent remove()/drain_ns() cannot decrement current_entries
+        // before this entry's increment has occurred.
         if reservation.created_entry {
             self.stats.entries_created.fetch_add(1, Ordering::Relaxed);
             match reservation.victim.as_ref().map(|victim| victim.kind) {
@@ -1855,6 +2243,15 @@ impl ConntrackTable {
                 }
             }
         }
+        entry.pending_egress = None;
+        let result = CtUpdateResult {
+            decision: pending.decision,
+            state: final_state,
+            dir: reservation.dir,
+            resource_exhausted: false,
+        };
+        drop(entry);
+        drop(entries);
 
         // The detached victim may own nested heap allocations. Retire it only
         // after every conntrack/count lock has been released.
@@ -1862,31 +2259,34 @@ impl ConntrackTable {
         Some(result)
     }
 
-    /// Create a new conntrack entry.
-    fn create_entry(
+    /// Create a new conntrack entry and return its observed flow incarnation.
+    fn create_entry_with_incarnation(
         &self,
         key: FlowKey,
         dir: ConntrackDir,
         proto: u8,
         l4: &L4Meta,
         now_ms: u64,
-    ) -> CtUpdateResult {
+    ) -> (CtUpdateResult, Option<NonZeroU64>) {
         // Determine initial state first (before acquiring lock)
         let initial_state = match proto {
             IPPROTO_TCP => {
-                if l4.is_syn() && !l4.is_ack() && !l4.is_fin() {
+                if l4.is_syn() && !l4.is_ack() && !l4.is_fin() && !l4.is_rst() {
                     CtProtoState::Tcp(TcpCtState::SynSent)
                 } else {
                     // Non-SYN packet without existing entry - invalid
                     self.stats
                         .invalid_transitions
                         .fetch_add(1, Ordering::Relaxed);
-                    return CtUpdateResult {
-                        decision: CtDecision::Invalid,
-                        state: CtProtoState::Tcp(TcpCtState::None),
-                        dir,
-                        resource_exhausted: false,
-                    };
+                    return (
+                        CtUpdateResult {
+                            decision: CtDecision::Invalid,
+                            state: CtProtoState::Tcp(TcpCtState::None),
+                            dir,
+                            resource_exhausted: false,
+                        },
+                        None,
+                    );
                 }
             }
             IPPROTO_UDP => CtProtoState::Udp(UdpCtState::Unreplied),
@@ -1898,7 +2298,7 @@ impl ConntrackTable {
             Some(permit) => permit,
             None => {
                 self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                return Self::resource_rejection(dir);
+                return (Self::resource_rejection(dir), None);
             }
         };
 
@@ -1913,7 +2313,7 @@ impl ConntrackTable {
                     .get(&key)
                     .map(|entry_lock| {
                         let entry = entry_lock.lock();
-                        entry.pending_egress.is_some() || !entry.is_expired(now_ms)
+                        entry.is_structurally_pinned() || !entry.is_expired(now_ms)
                     })
                     .unwrap_or(false);
                 if existing_live {
@@ -1940,7 +2340,7 @@ impl ConntrackTable {
             Ok(plans) => plans,
             Err(_) => {
                 self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                return Self::resource_rejection(dir);
+                return (Self::resource_rejection(dir), None);
             }
         };
         let mut prepared_entries: Option<
@@ -1950,7 +2350,7 @@ impl ConntrackTable {
                 Ok(candidate) => Some(candidate),
                 Err(_) => {
                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                    return Self::resource_rejection(dir);
+                    return (Self::resource_rejection(dir), None);
                 }
             },
             None => None,
@@ -1961,7 +2361,7 @@ impl ConntrackTable {
                     Ok(candidate) => Some(candidate),
                     Err(_) => {
                         self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                        return Self::resource_rejection(dir);
+                        return (Self::resource_rejection(dir), None);
                     }
                 },
                 None => None,
@@ -1978,29 +2378,38 @@ impl ConntrackTable {
         // Entry was inserted concurrently. Reuse the packet's real
         // direction (`dir`) instead of calling update_on_packet with normalized
         // (ip_lo, ip_hi) which would re-normalize and lose direction information.
+        let mut replacing_expired = false;
         if let Some(entry_lock) = entries.get(&key) {
             let mut entry = entry_lock.lock();
 
-            if entry.pending_egress.is_some_and(|p| p.creating) {
-                return CtUpdateResult {
-                    decision: CtDecision::Invalid,
-                    state: entry.state,
-                    dir,
-                    resource_exhausted: false,
-                };
+            if !entry.has_committed_state() {
+                return (
+                    CtUpdateResult {
+                        decision: CtDecision::Invalid,
+                        state: entry.state,
+                        dir,
+                        resource_exhausted: false,
+                    },
+                    None,
+                );
             }
 
-            // If the existing entry is expired, remove it and fall
-            // through to create a fresh entry below.
+            // If the existing entry is expired, never destroy an active
+            // egress reservation; otherwise defer removal until after
+            // incarnation allocation succeeds.
             if entry.is_expired(now_ms) {
-                drop(entry);
-                if entries.remove(&key).is_some() {
-                    self.dec_ns_entry_count(key.net_ns_id);
-                    self.stats.timeout_deletes.fetch_add(1, Ordering::Relaxed);
-                    self.stats.entries_deleted.fetch_add(1, Ordering::Relaxed);
-                    self.stats.current_entries.fetch_sub(1, Ordering::Relaxed);
+                if entry.is_structurally_pinned() {
+                    return (
+                        CtUpdateResult {
+                            decision: CtDecision::Invalid,
+                            state: entry.state,
+                            dir,
+                            resource_exhausted: false,
+                        },
+                        None,
+                    );
                 }
-                // Fall through to create new entry below
+                replacing_expired = true;
             } else {
                 // Calculate state direction relative to initiator
                 let state_dir = if dir == entry.initiator_dir {
@@ -2015,26 +2424,47 @@ impl ConntrackTable {
                     self.stats
                         .invalid_transitions
                         .fetch_add(1, Ordering::Relaxed);
-                    return CtUpdateResult {
-                        decision,
-                        state: entry.state,
-                        dir,
-                        resource_exhausted: false,
-                    };
+                    return (
+                        CtUpdateResult {
+                            decision,
+                            state: entry.state,
+                            dir,
+                            resource_exhausted: false,
+                        },
+                        None,
+                    );
                 }
 
                 entry.state = new_state;
                 entry.update_stats(state_dir, l4.payload_len, now_ms);
+                let incarnation = entry.incarnation;
 
                 // Propagate actual decision from state machine
                 // (double-check path after write-lock acquisition).
-                return CtUpdateResult {
-                    decision,
-                    state: new_state,
-                    dir,
-                    resource_exhausted: false,
-                };
+                return (
+                    CtUpdateResult {
+                        decision,
+                        state: new_state,
+                        dir,
+                        resource_exhausted: false,
+                    },
+                    Some(incarnation),
+                );
             } // else (non-expired)
+        }
+
+        // Allocate immutable flow incarnation BEFORE any destructive structural
+        // mutation (expired-entry removal, capacity install, or victim eviction).
+        let Some(incarnation) = alloc_flow_incarnation() else {
+            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+            return (Self::resource_rejection(dir), None);
+        };
+
+        if replacing_expired && entries.remove(&key).is_some() {
+            self.dec_ns_entry_count(key.net_ns_id);
+            self.stats.timeout_deletes.fetch_add(1, Ordering::Relaxed);
+            self.stats.entries_deleted.fetch_add(1, Ordering::Relaxed);
+            self.stats.current_entries.fetch_sub(1, Ordering::Relaxed);
         }
 
         // Reserve every potentially-growing metadata
@@ -2050,12 +2480,15 @@ impl ConntrackTable {
             Admission::Replace(victim) => Some(victim),
             Admission::Full => {
                 self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                return CtUpdateResult {
-                    decision: CtDecision::Invalid,
-                    state: CtProtoState::Other,
-                    dir,
-                    resource_exhausted: true,
-                };
+                return (
+                    CtUpdateResult {
+                        decision: CtDecision::Invalid,
+                        state: CtProtoState::Other,
+                        dir,
+                        resource_exhausted: true,
+                    },
+                    None,
+                );
             }
         };
         let ns_row_exists = ns_counts.get(&key.net_ns_id).is_some();
@@ -2065,23 +2498,23 @@ impl ConntrackTable {
                 Ok(plan) => plan,
                 Err(_) => {
                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                    return Self::resource_rejection(dir);
+                    return (Self::resource_rejection(dir), None);
                 }
             };
             if let Some(plan) = plan {
                 let Some(candidate) = prepared_ns.take() else {
                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                    return Self::resource_rejection(dir);
+                    return (Self::resource_rejection(dir), None);
                 };
                 if candidate.capacity() < plan.required() {
                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                    return Self::resource_rejection(dir);
+                    return (Self::resource_rejection(dir), None);
                 }
                 retired_ns = Some(match ns_counts.install_prepared_deferred(candidate) {
                     Ok(retired) => retired,
                     Err(_) => {
                         self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                        return Self::resource_rejection(dir);
+                        return (Self::resource_rejection(dir), None);
                     }
                 });
             }
@@ -2089,7 +2522,7 @@ impl ConntrackTable {
 
         if victim.is_some() && !self.evict_victim_locked(&mut entries, &mut ns_counts, victim) {
             self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-            return Self::resource_rejection(dir);
+            return (Self::resource_rejection(dir), None);
         }
 
         let table_full = entries.len() >= ct_effective_max_entries();
@@ -2098,23 +2531,23 @@ impl ConntrackTable {
                 Ok(plan) => plan,
                 Err(_) => {
                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                    return Self::resource_rejection(dir);
+                    return (Self::resource_rejection(dir), None);
                 }
             };
             if let Some(plan) = plan {
                 let Some(candidate) = prepared_entries.take() else {
                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                    return Self::resource_rejection(dir);
+                    return (Self::resource_rejection(dir), None);
                 };
                 if candidate.capacity() < plan.required() {
                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                    return Self::resource_rejection(dir);
+                    return (Self::resource_rejection(dir), None);
                 }
                 retired_entries = Some(match entries.install_prepared_deferred(candidate) {
                     Ok(retired) => retired,
                     Err(_) => {
                         self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                        return Self::resource_rejection(dir);
+                        return (Self::resource_rejection(dir), None);
                     }
                 });
             }
@@ -2126,17 +2559,21 @@ impl ConntrackTable {
         // inconsistency, so fail closed.
         if table_full {
             self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-            return CtUpdateResult {
-                decision: CtDecision::Invalid,
-                state: CtProtoState::Other,
-                dir,
-                resource_exhausted: true,
-            };
+            return (
+                CtUpdateResult {
+                    decision: CtDecision::Invalid,
+                    state: CtProtoState::Other,
+                    dir,
+                    resource_exhausted: true,
+                },
+                None,
+            );
         }
 
         // Pass initiator_dir to track the true connection initiator.
         // The first packet's direction (dir) is the initiator direction.
-        let mut entry = ConntrackEntry::new(key, initial_state, now_ms, dir);
+        let mut entry =
+            ConntrackEntry::new_with_incarnation(key, initial_state, now_ms, dir, incarnation);
         // Use Original for stats since this is the first packet from initiator
         entry.update_stats(ConntrackDir::Original, l4.payload_len, now_ms);
 
@@ -2147,7 +2584,7 @@ impl ConntrackTable {
             .is_err()
         {
             self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-            return Self::resource_rejection(dir);
+            return (Self::resource_rejection(dir), None);
         }
 
         if let Some(count) = ns_counts.get_mut(&key.net_ns_id) {
@@ -2160,12 +2597,15 @@ impl ConntrackTable {
             // namespace charge.
             entries.remove(&key);
             self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-            return CtUpdateResult {
-                decision: CtDecision::Invalid,
-                state: CtProtoState::Other,
-                dir,
-                resource_exhausted: true,
-            };
+            return (
+                CtUpdateResult {
+                    decision: CtDecision::Invalid,
+                    state: CtProtoState::Other,
+                    dir,
+                    resource_exhausted: true,
+                },
+                None,
+            );
         }
 
         self.stats.entries_created.fetch_add(1, Ordering::Relaxed);
@@ -2179,12 +2619,15 @@ impl ConntrackTable {
         drop(prepared_entries.take());
         drop(capacity_permit);
 
-        CtUpdateResult {
-            decision: CtDecision::New,
-            state: initial_state,
-            dir,
-            resource_exhausted: false,
-        }
+        (
+            CtUpdateResult {
+                decision: CtDecision::New,
+                state: initial_state,
+                dir,
+                resource_exhausted: false,
+            },
+            Some(incarnation),
+        )
     }
 
     /// Compute state transition for untrusted ingress.
@@ -2236,8 +2679,11 @@ impl ConntrackTable {
         proto: u8,
         l4: &L4Meta,
     ) -> TcpLocalHandshake {
-        if proto != IPPROTO_TCP {
+        if proto != IPPROTO_TCP || l4.is_rst() {
             return entry.tcp_local_handshake;
+        }
+        if entry.tcp_local_handshake == TcpLocalHandshake::Complete {
+            return TcpLocalHandshake::Complete;
         }
         if l4.is_syn() && !l4.is_ack() {
             return match entry.tcp_local_handshake {
@@ -2419,6 +2865,89 @@ impl ConntrackTable {
         (CtProtoState::Icmp(new_state), decision)
     }
 
+    fn pending_supplies_queued_syn_ack(entry: &ConntrackEntry, pending: &PendingEgress) -> bool {
+        !pending.creating
+            && pending.phase == PendingPhase::Queued
+            && matches!(
+                entry.state,
+                CtProtoState::Tcp(TcpCtState::SynSent | TcpCtState::SynRecv)
+            )
+            && entry.tcp_local_handshake != TcpLocalHandshake::Complete
+            && pending.l4.is_syn()
+            && pending.l4.is_ack()
+            && !pending.l4.is_fin()
+            && !pending.l4.is_rst()
+            && pending.new_state == CtProtoState::Tcp(TcpCtState::SynRecv)
+            && pending.tcp_handshake == TcpLocalHandshake::SynAckQueued
+    }
+
+    fn entry_handshake_commit_token(
+        entry: &ConntrackEntry,
+        expected_incarnation: Option<NonZeroU64>,
+    ) -> Option<Option<u64>> {
+        if !entry.has_committed_state() {
+            return None;
+        }
+        if let Some(incarnation) = expected_incarnation {
+            if entry.incarnation != incarnation {
+                return None;
+            }
+        }
+        // Case 1: Committed SynRecv + SynAckQueued evidence is already present.
+        // Accept even if an unrelated non-creating reservation (such as a local
+        // RST) is pending so rollback of that reservation preserves completion.
+        if entry.state == CtProtoState::Tcp(TcpCtState::SynRecv)
+            && entry.tcp_local_handshake == TcpLocalHandshake::SynAckQueued
+        {
+            return Some(None);
+        }
+        // Case 2: The passive or simultaneous-open SYN-ACK reservation has been
+        // accepted by the device (`PendingPhase::Queued`) and is in
+        // `commit_owner()` / pre-finalization while the peer's final ACK
+        // arrived concurrently.
+        if let Some(pending) = entry.pending_egress.as_ref() {
+            if Self::pending_supplies_queued_syn_ack(entry, pending) {
+                return Some(Some(pending.token));
+            }
+        }
+        None
+    }
+
+    /// Pin an eligible flow incarnation for passive or simultaneous-open
+    /// handshake completion across lock-free socket publication.
+    ///
+    /// Rejects flows that already have a pending local RST (which would
+    /// supersede establishment with `Close`). While the returned RAII pin is
+    /// held, structural removal, eviction, sweep, drain, expiry replacement,
+    /// and competing state-changing egress (including local RST) cannot
+    /// invalidate or discard this flow incarnation.
+    pub(crate) fn begin_tcp_ingress_handshake_commit(
+        &self,
+        net_ns_id: u64,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        incarnation: NonZeroU64,
+    ) -> Option<TcpIngressHandshakePin<'_>> {
+        let (key, _) =
+            FlowKey::from_packet(net_ns_id, IPPROTO_TCP, src_ip, dst_ip, src_port, dst_port);
+        let entries = self.entries.read();
+        let entry_lock = entries.get(&key)?;
+        let mut entry = entry_lock.lock();
+        if entry.pending_handshake_commit || entry.pending_egress.is_some_and(|p| p.l4.is_rst()) {
+            return None;
+        }
+        Self::entry_handshake_commit_token(&entry, Some(incarnation))?;
+        entry.pending_handshake_commit = true;
+        Some(TcpIngressHandshakePin {
+            table: self,
+            key,
+            incarnation,
+            armed: true,
+        })
+    }
+
     /// Publish a peer final-ACK transition only after the exact socket child
     /// has completed its accept/payload transaction. `update_on_packet` already
     /// accounted the packet while leaving SYN-RECV classified as NEW.
@@ -2430,6 +2959,40 @@ impl ConntrackTable {
         src_port: u16,
         dst_port: u16,
     ) -> bool {
+        self.commit_tcp_ingress_handshake_inner(net_ns_id, src_ip, dst_ip, src_port, dst_port, None)
+    }
+
+    /// Incarnation-bound variant of [`Self::commit_tcp_ingress_handshake`].
+    /// Requires the exact `NonZeroU64` flow incarnation observed during ingress
+    /// classification and refuses to mutate any replacement flow.
+    pub(crate) fn commit_tcp_ingress_handshake_for_incarnation(
+        &self,
+        net_ns_id: u64,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        incarnation: NonZeroU64,
+    ) -> bool {
+        self.commit_tcp_ingress_handshake_inner(
+            net_ns_id,
+            src_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            Some(incarnation),
+        )
+    }
+
+    fn commit_tcp_ingress_handshake_inner(
+        &self,
+        net_ns_id: u64,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        expected_incarnation: Option<NonZeroU64>,
+    ) -> bool {
         let (key, _) =
             FlowKey::from_packet(net_ns_id, IPPROTO_TCP, src_ip, dst_ip, src_port, dst_port);
         let entries = self.entries.read();
@@ -2437,29 +3000,32 @@ impl ConntrackTable {
             return false;
         };
         let mut entry = entry_lock.lock();
-        if entry.pending_egress.is_some()
-            || entry.state != CtProtoState::Tcp(TcpCtState::SynRecv)
-            || entry.tcp_local_handshake != TcpLocalHandshake::SynAckQueued
-        {
+        let Some(pending_generation) =
+            Self::entry_handshake_commit_token(&entry, expected_incarnation)
+        else {
             return false;
-        }
+        };
         entry.state = CtProtoState::Tcp(TcpCtState::Established);
         entry.tcp_local_handshake = TcpLocalHandshake::Complete;
+        if entry.tcp_generation == 0 {
+            if let Some(token) = pending_generation {
+                entry.tcp_generation = token;
+            }
+        }
         true
     }
 
     pub(crate) fn tcp_close_token(&self, key: &FlowKey) -> Option<TcpCloseToken> {
         let entries = self.entries.read();
         let entry = entries.get(key)?.lock();
-        if entry.tcp_generation == 0
+        if !entry.has_committed_state()
+            || entry.tcp_generation == 0
             || entry.tcp_local_handshake != TcpLocalHandshake::Complete
             || !matches!(entry.state, CtProtoState::Tcp(_))
         {
             return None;
         }
-        Some(TcpCloseToken(core::num::NonZeroU64::new(
-            entry.tcp_generation,
-        )?))
+        Some(TcpCloseToken(NonZeroU64::new(entry.tcp_generation)?))
     }
 
     /// Only the socket can validate peer FIN sequence numbers and the ACK of
@@ -2471,17 +3037,13 @@ impl ConntrackTable {
             return false;
         };
         let mut entry = entry_lock.lock();
-        if entry.tcp_generation != token.0.get()
+        if !entry.has_committed_state()
+            || entry.tcp_generation != token.0.get()
             || entry.state == CtProtoState::Tcp(TcpCtState::Close)
         {
             return false;
         }
-        let closed = CtProtoState::Tcp(TcpCtState::TimeWait);
-        if let Some(pending) = entry.pending_egress.as_mut() {
-            pending.new_state = closed;
-            pending.forced_close_override = true;
-        }
-        entry.state = closed;
+        entry.state = CtProtoState::Tcp(TcpCtState::TimeWait);
         true
     }
 
@@ -2497,6 +3059,41 @@ impl ConntrackTable {
         src_port: u16,
         dst_port: u16,
     ) -> bool {
+        self.commit_tcp_ingress_reset_inner(net_ns_id, src_ip, dst_ip, src_port, dst_port, None)
+    }
+
+    /// Incarnation-bound variant of [`Self::commit_tcp_ingress_reset`].
+    /// Requires the exact `NonZeroU64` flow incarnation observed during ingress
+    /// classification and refuses to clobber a provisional creating entry or a
+    /// replacement flow that reused the same 5-tuple.
+    pub(crate) fn commit_tcp_ingress_reset_for_incarnation(
+        &self,
+        net_ns_id: u64,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        incarnation: NonZeroU64,
+    ) -> bool {
+        self.commit_tcp_ingress_reset_inner(
+            net_ns_id,
+            src_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            Some(incarnation),
+        )
+    }
+
+    fn commit_tcp_ingress_reset_inner(
+        &self,
+        net_ns_id: u64,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        expected_incarnation: Option<NonZeroU64>,
+    ) -> bool {
         let (key, _) =
             FlowKey::from_packet(net_ns_id, IPPROTO_TCP, src_ip, dst_ip, src_port, dst_port);
         let entries = self.entries.read();
@@ -2504,17 +3101,17 @@ impl ConntrackTable {
             return false;
         };
         let mut entry = entry_lock.lock();
-        if !matches!(entry.state, CtProtoState::Tcp(_)) {
+        if !entry.has_committed_state() || !matches!(entry.state, CtProtoState::Tcp(_)) {
             return false;
         }
-        let close = CtProtoState::Tcp(TcpCtState::Close);
-        // A segment of ours may be queued (`pending_egress`): its commit must
-        // not bring the connection back; a rollback leaves `state` as set here.
-        if let Some(pending) = entry.pending_egress.as_mut() {
-            pending.new_state = close;
-            pending.forced_close_override = true;
+        if let Some(incarnation) = expected_incarnation {
+            if entry.incarnation != incarnation {
+                return false;
+            }
         }
-        entry.state = close;
+        // Finalization preserves committed `Close` against any pending
+        // non-creating reservation, and rollback leaves `state` as set here.
+        entry.state = CtProtoState::Tcp(TcpCtState::Close);
         true
     }
 
@@ -2523,7 +3120,7 @@ impl ConntrackTable {
         let mut entries = self.entries.write();
         if entries
             .get(key)
-            .is_some_and(|entry_lock| entry_lock.lock().pending_egress.is_some())
+            .is_some_and(|entry_lock| entry_lock.lock().is_structurally_pinned())
         {
             return false;
         }
@@ -2656,7 +3253,7 @@ impl ConntrackTable {
         for (flow_key, entry_lock) in entries.range(FlowKey::ns_min(ns)..=FlowKey::ns_max(ns)) {
             let entry = entry_lock.lock();
             let udp_stream = matches!(entry.state, CtProtoState::Udp(_)) && !entry.replaceable();
-            if entry.pending_egress.is_some() || (!entry.replaceable() && !udp_stream) {
+            if entry.is_eviction_pinned() || (!entry.replaceable() && !udp_stream) {
                 continue;
             }
             let candidate = (
@@ -2708,7 +3305,7 @@ impl ConntrackTable {
             for (key, entry_lock) in entries.range(tail_range) {
                 last_seen = Some(*key);
                 let entry = entry_lock.lock();
-                if entry.pending_egress.is_none() && entry.is_expired(now_ms) {
+                if entry.can_replace_expired(now_ms) {
                     if to_remove.push_reserved(*key).is_err() {
                         hit_budget = true;
                         break;
@@ -2757,12 +3354,11 @@ impl ConntrackTable {
             let mut entries = self.entries.write();
             let mut actually_removed: u64 = 0;
             for key in &to_remove {
-                // Re-verify expiry and pending_egress under the write lock to prevent
-                // deleting a newly created/refreshed active flow (TOCTOU).
-                let removable = entries.get(key).is_some_and(|entry_lock| {
-                    let entry = entry_lock.lock();
-                    entry.pending_egress.is_none() && entry.is_expired(now_ms)
-                });
+                // Re-verify expiry and structural pins under the write lock to prevent
+                // deleting a newly created/refreshed or pinned active flow (TOCTOU).
+                let removable = entries
+                    .get(key)
+                    .is_some_and(|entry_lock| entry_lock.lock().can_replace_expired(now_ms));
                 if removable && entries.remove(key).is_some() {
                     actually_removed += 1;
                     // Decrement per-namespace entry count.
@@ -2813,7 +3409,7 @@ impl ConntrackTable {
             if key.net_ns_id != ns_id {
                 return true;
             }
-            if entry_lock.lock().pending_egress.is_some() {
+            if entry_lock.lock().is_structurally_pinned() {
                 provisional_remains = true;
                 return true;
             }
@@ -2828,9 +3424,6 @@ impl ConntrackTable {
         if !provisional_remains {
             ns_counts.remove(&ns_id);
         }
-        drop(ns_counts);
-        drop(entries);
-
         if removed > 0 {
             self.stats
                 .entries_deleted
@@ -2839,6 +3432,8 @@ impl ConntrackTable {
                 .current_entries
                 .fetch_sub(removed as u32, Ordering::Relaxed);
         }
+        drop(ns_counts);
+        drop(entries);
         removed as usize
     }
 
@@ -2868,7 +3463,7 @@ static CONNTRACK_TABLE: Once<ConntrackTable> = Once::new();
 // `HeapClass::Conntrack` admission ledger take this guard. The singleton's
 // production concurrency remains fully exercised and production code must
 // never acquire a test-serialization lock.
-#[cfg(all(test, feature = "conntrack"))]
+#[cfg(test)]
 pub(crate) static GLOBAL_CONNTRACK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Get the global conntrack table.
@@ -2892,8 +3487,34 @@ pub fn ct_process_tcp(
     payload_len: usize,
     now_ms: u64,
 ) -> CtUpdateResult {
+    ct_process_tcp_with_incarnation(
+        net_ns_id,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        tcp_flags,
+        payload_len,
+        now_ms,
+    )
+    .0
+}
+
+/// Process a TCP packet through conntrack and return its observed immutable
+/// flow incarnation for binding delayed socket handshake/reset confirmations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ct_process_tcp_with_incarnation(
+    net_ns_id: u64,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    tcp_flags: u8,
+    payload_len: usize,
+    now_ms: u64,
+) -> (CtUpdateResult, Option<NonZeroU64>) {
     let l4 = L4Meta::new(tcp_flags, payload_len);
-    conntrack_table().update_on_packet(
+    conntrack_table().update_on_packet_with_incarnation(
         net_ns_id,
         IPPROTO_TCP,
         src_ip,
@@ -2979,6 +3600,25 @@ pub fn ct_commit_tcp_ingress_handshake(
     conntrack_table().commit_tcp_ingress_handshake(net_ns_id, src_ip, dst_ip, src_port, dst_port)
 }
 
+/// Incarnation-bound peer final-ACK handshake completion.
+pub(crate) fn ct_commit_tcp_ingress_handshake_for_incarnation(
+    net_ns_id: u64,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    incarnation: NonZeroU64,
+) -> bool {
+    conntrack_table().commit_tcp_ingress_handshake_for_incarnation(
+        net_ns_id,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        incarnation,
+    )
+}
+
 /// Report an RST the socket layer accepted (RFC 5961).
 pub fn ct_commit_tcp_ingress_reset(
     net_ns_id: u64,
@@ -2988,6 +3628,25 @@ pub fn ct_commit_tcp_ingress_reset(
     dst_port: u16,
 ) -> bool {
     conntrack_table().commit_tcp_ingress_reset(net_ns_id, src_ip, dst_ip, src_port, dst_port)
+}
+
+/// Incarnation-bound validated ingress RST confirmation.
+pub(crate) fn ct_commit_tcp_ingress_reset_for_incarnation(
+    net_ns_id: u64,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    incarnation: NonZeroU64,
+) -> bool {
+    conntrack_table().commit_tcp_ingress_reset_for_incarnation(
+        net_ns_id,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        incarnation,
+    )
 }
 
 /// Process a UDP packet through conntrack.
@@ -3675,33 +4334,64 @@ mod tests {
         assert!(!table.commit_tcp_close(&key, stale));
         assert!(!table.lookup(&key).unwrap().replaceable());
         assert!(!table.commit_tcp_close(&other, table.tcp_close_token(&key).unwrap()));
-        let outcome = table.update_on_egress_transaction(
-            5,
-            IPPROTO_TCP,
-            local,
-            remote,
-            20_000,
-            443,
-            &L4Meta::new(0x10, 0),
-            4,
-            || {
-                // Egress can begin after ingress admission but before the
-                // socket captures its close token. Its generation stays valid.
-                let current = table.tcp_close_token(&key).unwrap();
-                assert!(table.commit_tcp_close(&key, current));
-                Err(QueueFault::Full)
-            },
-        );
-        assert!(matches!(
-            outcome,
-            CtEgressResult::QueueFailed(QueueFault::Full)
-        ));
-        assert_eq!(
-            table.lookup(&key).unwrap().state,
-            CtProtoState::Tcp(TcpCtState::TimeWait)
-        );
+        for (outer_flags, expect_pending) in [(0x10u8, false), (0x11u8, true)] {
+            for outer_succeeds in [true, false] {
+                let flow_port = 20_001 + u16::from(outer_flags) * 2 + u16::from(outer_succeeds);
+                let flow_key = establish_close_test_flow(&table, 5, flow_port);
+                let outcome = table.update_on_egress_transaction(
+                    5,
+                    IPPROTO_TCP,
+                    local,
+                    remote,
+                    flow_port,
+                    443,
+                    &L4Meta::new(outer_flags, 0),
+                    4,
+                    || {
+                        let has_pending = table
+                            .entries
+                            .read()
+                            .get(&flow_key)
+                            .unwrap()
+                            .lock()
+                            .pending_egress
+                            .is_some();
+                        assert_eq!(has_pending, expect_pending);
+                        // Egress can begin after ingress admission but before the
+                        // socket captures its close token. Its generation stays valid.
+                        let current = table.tcp_close_token(&flow_key).unwrap();
+                        assert!(table.commit_tcp_close(&flow_key, current));
+                        if outer_succeeds {
+                            Ok(())
+                        } else {
+                            Err(QueueFault::Full)
+                        }
+                    },
+                );
+                if outer_succeeds {
+                    assert!(matches!(outcome, CtEgressResult::Committed(_)));
+                } else {
+                    assert!(matches!(
+                        outcome,
+                        CtEgressResult::QueueFailed(QueueFault::Full)
+                    ));
+                }
+                assert_eq!(
+                    table.lookup(&flow_key).unwrap().state,
+                    CtProtoState::Tcp(TcpCtState::TimeWait)
+                );
+                assert!(table
+                    .entries
+                    .read()
+                    .get(&flow_key)
+                    .unwrap()
+                    .lock()
+                    .pending_egress
+                    .is_none());
+            }
+        }
         assert!(!table.lookup(&other).unwrap().replaceable());
-        assert_eq!(table.drain_ns(5), 1);
+        assert_eq!(table.drain_ns(5), 5);
         assert_eq!(table.drain_ns(6), 1);
     }
 
@@ -4253,48 +4943,67 @@ mod tests {
         ));
         assert_eq!(state(40_002), established);
         // A validated RST that lands while our own segment is queued wins over
-        // that segment's commit.
-        let ack = L4Meta::new(0x10, 0);
-        let reset_in_flight = Cell::new(false);
-        let outcome = table.update_on_egress_transaction(
-            5,
-            IPPROTO_TCP,
-            local,
-            remote,
-            40_002,
-            443,
-            &ack,
-            5,
-            || {
-                reset_in_flight.set(table.commit_tcp_ingress_reset(5, remote, local, 443, 40_002));
-                Ok::<(), QueueFault>(())
-            },
-        );
-        assert!(matches!(outcome, CtEgressResult::Committed(_)));
-        assert!(reset_in_flight.get());
-        assert_eq!(state(40_002), closed);
-        // When the queued segment then fails, its rollback keeps the reset.
-        establish(40_003);
-        let outcome = table.update_on_egress_transaction(
-            5,
-            IPPROTO_TCP,
-            local,
-            remote,
-            40_003,
-            443,
-            &ack,
-            6,
-            || {
-                assert!(table.commit_tcp_ingress_reset(5, remote, local, 443, 40_003));
-                Err(QueueFault::Full)
-            },
-        );
-        assert!(matches!(
-            outcome,
-            CtEgressResult::QueueFailed(QueueFault::Full)
-        ));
-        assert_eq!(state(40_003), closed);
-        assert_eq!(table.drain_ns(5), 4);
+        // both steady-state ACK completion and pending state-changing FIN+ACK
+        // finalization/rollback.
+        let mut next_port = 40_002u16;
+        for (outer_flags, expect_pending) in [(0x10u8, false), (0x11u8, true)] {
+            for outer_succeeds in [true, false] {
+                let port = next_port;
+                next_port += 1;
+                if port > 40_002 {
+                    establish(port);
+                }
+                let flow_key = FlowKey::from_packet(5, IPPROTO_TCP, local, remote, port, 443).0;
+                let reset_in_flight = Cell::new(false);
+                let outcome = table.update_on_egress_transaction(
+                    5,
+                    IPPROTO_TCP,
+                    local,
+                    remote,
+                    port,
+                    443,
+                    &L4Meta::new(outer_flags, 0),
+                    5,
+                    || {
+                        let has_pending = table
+                            .entries
+                            .read()
+                            .get(&flow_key)
+                            .unwrap()
+                            .lock()
+                            .pending_egress
+                            .is_some();
+                        assert_eq!(has_pending, expect_pending);
+                        reset_in_flight
+                            .set(table.commit_tcp_ingress_reset(5, remote, local, 443, port));
+                        if outer_succeeds {
+                            Ok::<(), QueueFault>(())
+                        } else {
+                            Err(QueueFault::Full)
+                        }
+                    },
+                );
+                if outer_succeeds {
+                    assert!(matches!(outcome, CtEgressResult::Committed(_)));
+                } else {
+                    assert!(matches!(
+                        outcome,
+                        CtEgressResult::QueueFailed(QueueFault::Full)
+                    ));
+                }
+                assert!(reset_in_flight.get());
+                assert_eq!(state(port), closed);
+                assert!(table
+                    .entries
+                    .read()
+                    .get(&flow_key)
+                    .unwrap()
+                    .lock()
+                    .pending_egress
+                    .is_none());
+            }
+        }
+        assert_eq!(table.drain_ns(5), 6);
     }
 
     #[test]
@@ -4810,6 +5519,13 @@ mod tests {
             outer,
             CtEgressResult::Committed(u) if u.decision == CtDecision::Established
         ));
+        let tcp_after = table.lookup(&key).expect("tcp flow must remain present");
+        assert_eq!(tcp_after.last_seen_ms, 1_052);
+        assert_eq!(tcp_after.packets_orig, 4);
+        assert_eq!(tcp_after.packets_reply, 2);
+        assert_eq!(tcp_after.bytes_orig, 128);
+        assert_eq!(tcp_after.bytes_reply, 64);
+        assert!(tcp_after.seen_reply);
 
         // 2. Establish a UDP flow and verify concurrent egress + reply ingress succeed.
         let udp_pkt = L4Meta::new(0, 32);
@@ -4866,6 +5582,16 @@ mod tests {
             udp_outer,
             CtEgressResult::Committed(u) if u.decision == CtDecision::Established
         ));
+        let (udp_key, _) = FlowKey::from_packet(ns, IPPROTO_UDP, src, dst, 50000, 53);
+        let udp_after = table
+            .lookup(&udp_key)
+            .expect("udp flow must remain present");
+        assert_eq!(udp_after.last_seen_ms, 2_022);
+        assert_eq!(udp_after.packets_orig, 3);
+        assert_eq!(udp_after.packets_reply, 2);
+        assert_eq!(udp_after.bytes_orig, 96);
+        assert_eq!(udp_after.bytes_reply, 64);
+        assert!(udp_after.seen_reply);
     }
 
     #[test]
@@ -4983,5 +5709,1236 @@ mod tests {
             fin_res,
             CtEgressResult::Committed(u) if u.state == CtProtoState::Tcp(TcpCtState::FinWait)
         ));
+        let after_fin = table.lookup(&key).expect("flow must stay present");
+        assert_eq!(after_fin.last_seen_ms, 1_031);
+        assert_eq!(after_fin.packets_orig, 3);
+        assert_eq!(after_fin.packets_reply, 2);
+        assert!(after_fin.pending_egress.is_none());
+    }
+
+    #[test]
+    fn expired_non_creating_reservation_survives_concurrent_ingress() {
+        let table = ConntrackTable::new();
+        let ns = 7u64;
+        let client = Ipv4Addr::new(10, 0, 2, 20);
+        let server = Ipv4Addr::new(10, 0, 2, 21);
+        let pkt = L4Meta::new(0, 16);
+
+        for (idx, outer_succeeds) in [true, false].into_iter().enumerate() {
+            let sport = 51_000 + idx as u16;
+            let (key, dir) = FlowKey::from_packet(ns, IPPROTO_UDP, client, server, sport, 53);
+            let created =
+                table.update_on_packet(ns, IPPROTO_UDP, client, server, sport, 53, &pkt, 1_000);
+            assert_eq!(created.decision, CtDecision::New);
+            let orig_incarnation = table.lookup(&key).unwrap().incarnation();
+
+            let expired_ts = 1_000 + CT_UDP_TIMEOUT_UNREPLIED_MS + 1;
+            let outcome = table.update_on_egress_transaction(
+                ns,
+                IPPROTO_UDP,
+                server,
+                client,
+                53,
+                sport,
+                &pkt,
+                1_000 + CT_UDP_TIMEOUT_UNREPLIED_MS - 1,
+                || {
+                    // Concurrent ingress past the old Unreplied expiry must fail
+                    // closed without destroying the pending non-creating entry.
+                    let racing_read = table.update_on_packet(
+                        ns,
+                        IPPROTO_UDP,
+                        client,
+                        server,
+                        sport,
+                        53,
+                        &pkt,
+                        expired_ts,
+                    );
+                    assert_eq!(racing_read.decision, CtDecision::Invalid);
+                    assert!(!racing_read.resource_exhausted);
+
+                    // Also exercise create_entry_with_incarnation's write-lock
+                    // recheck directly while the reservation is active.
+                    let (racing_write, inc) = table.create_entry_with_incarnation(
+                        key,
+                        dir,
+                        IPPROTO_UDP,
+                        &pkt,
+                        expired_ts,
+                    );
+                    assert_eq!(racing_write.decision, CtDecision::Invalid);
+                    assert!(!racing_write.resource_exhausted);
+                    assert!(inc.is_none());
+
+                    assert_eq!(table.lookup(&key).unwrap().incarnation(), orig_incarnation);
+                    if outer_succeeds {
+                        Ok::<(), QueueFault>(())
+                    } else {
+                        Err(QueueFault::Full)
+                    }
+                },
+            );
+
+            if outer_succeeds {
+                assert!(matches!(
+                    outcome,
+                    CtEgressResult::Committed(u)
+                        if u.state == CtProtoState::Udp(UdpCtState::Replied)
+                            && u.decision == CtDecision::Established
+                ));
+                let entry = table.lookup(&key).unwrap();
+                assert_eq!(entry.incarnation(), orig_incarnation);
+                assert_eq!(entry.state, CtProtoState::Udp(UdpCtState::Replied));
+                assert!(entry.pending_egress.is_none());
+            } else {
+                assert!(matches!(
+                    outcome,
+                    CtEgressResult::QueueFailed(QueueFault::Full)
+                ));
+                let entry = table.lookup(&key).unwrap();
+                assert_eq!(entry.incarnation(), orig_incarnation);
+                assert_eq!(entry.state, CtProtoState::Udp(UdpCtState::Unreplied));
+                assert!(entry.pending_egress.is_none());
+            }
+            assert_eq!(table.flow_count_for_test(ns), Some(1));
+            assert_eq!(table.drain_ns(ns), 1);
+            assert_eq!(table.len(), 0);
+        }
+    }
+
+    #[test]
+    fn steady_state_egress_never_mutates_replaced_flow_incarnation() {
+        let table = ConntrackTable::new();
+        let ns = 8u64;
+        let a = Ipv4Addr::new(10, 0, 2, 30);
+        let b = Ipv4Addr::new(10, 0, 2, 31);
+        let pkt = L4Meta::new(0, 77);
+        let small = L4Meta::new(0, 10);
+
+        // 1. Replace with reversed-initiator flow sharing the exact 5-tuple and
+        //    identical created_ms.
+        let (key, _) = FlowKey::from_packet(ns, IPPROTO_UDP, a, b, 52_000, 5353);
+        let u1 = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_UDP,
+            a,
+            b,
+            52_000,
+            5353,
+            &pkt,
+            1_000,
+            || Ok::<(), ()>(()),
+        );
+        assert!(matches!(u1, CtEgressResult::Committed(_)));
+        let u2 = table.update_on_packet(ns, IPPROTO_UDP, b, a, 5353, 52_000, &pkt, 1_001);
+        assert_eq!(u2.decision, CtDecision::Established);
+        let inc1 = table.lookup(&key).unwrap().incarnation();
+
+        let mut inc2 = None;
+        let outer = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_UDP,
+            a,
+            b,
+            52_000,
+            5353,
+            &pkt,
+            5_000,
+            || {
+                assert!(table.remove(&key));
+                let recreated =
+                    table.update_on_packet(ns, IPPROTO_UDP, b, a, 5353, 52_000, &small, 1_000);
+                assert_eq!(recreated.decision, CtDecision::New);
+                inc2 = Some(table.lookup(&key).unwrap().incarnation());
+                Ok::<(), ()>(())
+            },
+        );
+        assert!(matches!(
+            outer,
+            CtEgressResult::Committed(u)
+                if u.state == CtProtoState::Udp(UdpCtState::Replied)
+                    && u.decision == CtDecision::Established
+        ));
+        let inc2 = inc2.unwrap();
+        assert_ne!(inc1, inc2);
+        let replacement = table.lookup(&key).unwrap();
+        assert_eq!(replacement.incarnation(), inc2);
+        assert_eq!(replacement.state, CtProtoState::Udp(UdpCtState::Unreplied));
+        assert_eq!(replacement.packets_orig, 1);
+        assert_eq!(replacement.packets_reply, 0);
+        assert_eq!(replacement.bytes_orig, 10);
+        assert_eq!(replacement.bytes_reply, 0);
+        assert!(!replacement.seen_reply);
+        assert_eq!(replacement.last_seen_ms, 1_000);
+
+        // 2. Original entry removed without replacement during steady-state
+        //    egress: packet was accepted by the device and remains Committed.
+        let outer_removed = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_UDP,
+            b,
+            a,
+            5353,
+            52_000,
+            &small,
+            2_000,
+            || {
+                assert!(table.remove(&key));
+                Ok::<(), ()>(())
+            },
+        );
+        assert!(matches!(
+            outer_removed,
+            CtEgressResult::Committed(u)
+                if u.state == CtProtoState::Udp(UdpCtState::Unreplied)
+                    && u.decision == CtDecision::New
+        ));
+        assert!(!table.contains_flow(&key));
+    }
+
+    #[test]
+    fn passive_handshake_commit_coordinates_with_queued_syn_ack_and_pending_rst() {
+        let table = ConntrackTable::new();
+        let ns = 9u64;
+        let peer = Ipv4Addr::new(10, 0, 2, 40);
+        let local = Ipv4Addr::new(10, 0, 2, 41);
+        let syn = L4Meta::new(0x02, 0);
+        let syn_ack = L4Meta::new(0x12, 0);
+        let rst = L4Meta::new(0x04, 0);
+
+        // Subcase A: Pre-queue SYN-ACK (PendingPhase::Reserved) rejects early
+        // handshake commit; post-queue SYN-ACK (PendingPhase::Queued during
+        // commit_owner) accepts it and finalization preserves Established + Complete.
+        let (key_a, _) = FlowKey::from_packet(ns, IPPROTO_TCP, peer, local, 42_000, 8080);
+        let (seeded, inc_a) = table.update_on_packet_with_incarnation(
+            ns,
+            IPPROTO_TCP,
+            peer,
+            local,
+            42_000,
+            8080,
+            &syn,
+            100,
+        );
+        assert_eq!(seeded.decision, CtDecision::New);
+        let inc_a = inc_a.expect("seeded flow must carry incarnation");
+
+        let syn_ack_res = table.update_on_egress_transaction_with_commit(
+            ns,
+            IPPROTO_TCP,
+            local,
+            peer,
+            8080,
+            42_000,
+            &syn_ack,
+            101,
+            || {
+                // Still Reserved (before queue acceptance): must NOT commit or pin.
+                assert!(table
+                    .begin_tcp_ingress_handshake_commit(ns, peer, local, 42_000, 8080, inc_a)
+                    .is_none());
+                assert!(!table.commit_tcp_ingress_handshake_for_incarnation(
+                    ns, peer, local, 42_000, 8080, inc_a,
+                ));
+                Ok::<(), ()>(())
+            },
+            || {
+                // Now PendingPhase::Queued: concurrent peer final ACK can pin and commit.
+                let pin = table
+                    .begin_tcp_ingress_handshake_commit(ns, peer, local, 42_000, 8080, inc_a)
+                    .expect("queued SYN-ACK must allow handshake pin");
+                assert!(pin.commit());
+                // Duplicate confirmation must return false.
+                assert!(!table.commit_tcp_ingress_handshake_for_incarnation(
+                    ns, peer, local, 42_000, 8080, inc_a,
+                ));
+                true
+            },
+        );
+        assert!(matches!(
+            syn_ack_res,
+            CtEgressResult::Committed(u)
+                if u.state == CtProtoState::Tcp(TcpCtState::Established)
+        ));
+        let entry_a = table.lookup(&key_a).unwrap();
+        assert_eq!(entry_a.state, CtProtoState::Tcp(TcpCtState::Established));
+        assert_eq!(entry_a.tcp_local_handshake, TcpLocalHandshake::Complete);
+        assert!(table.tcp_close_token(&key_a).is_some());
+
+        // Subcase B: Committed SynRecv + SynAckQueued with competing pending
+        // local RST: if RST rolls back, Established + Complete survives; if RST
+        // succeeds, Close + Complete wins.
+        for (idx, rst_succeeds) in [false, true].into_iter().enumerate() {
+            let sport = 42_010 + idx as u16;
+            let (key_b, _) = FlowKey::from_packet(ns, IPPROTO_TCP, peer, local, sport, 8080);
+            let (_, inc_b) = table.update_on_packet_with_incarnation(
+                ns,
+                IPPROTO_TCP,
+                peer,
+                local,
+                sport,
+                8080,
+                &syn,
+                200,
+            );
+            let inc_b = inc_b.unwrap();
+            let sa = table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                local,
+                peer,
+                8080,
+                sport,
+                &syn_ack,
+                201,
+                || Ok::<(), ()>(()),
+            );
+            assert!(matches!(sa, CtEgressResult::Committed(_)));
+
+            let rst_res = table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                local,
+                peer,
+                8080,
+                sport,
+                &rst,
+                202,
+                || {
+                    assert!(table.commit_tcp_ingress_handshake_for_incarnation(
+                        ns, peer, local, sport, 8080, inc_b,
+                    ));
+                    if rst_succeeds {
+                        Ok::<(), QueueFault>(())
+                    } else {
+                        Err(QueueFault::Full)
+                    }
+                },
+            );
+            let entry_b = table.lookup(&key_b).unwrap();
+            assert_eq!(entry_b.tcp_local_handshake, TcpLocalHandshake::Complete);
+            if rst_succeeds {
+                assert!(matches!(rst_res, CtEgressResult::Committed(_)));
+                assert_eq!(entry_b.state, CtProtoState::Tcp(TcpCtState::Close));
+            } else {
+                assert!(matches!(
+                    rst_res,
+                    CtEgressResult::QueueFailed(QueueFault::Full)
+                ));
+                assert_eq!(entry_b.state, CtProtoState::Tcp(TcpCtState::Established));
+            }
+        }
+
+        // Subcase C: Stale incarnation cannot mutate a replacement flow, and
+        // commit_tcp_ingress_reset cannot clobber a creating SYN reservation.
+        let (key_c, _) = FlowKey::from_packet(ns, IPPROTO_TCP, peer, local, 42_020, 8080);
+        let (_, stale_inc) = table.update_on_packet_with_incarnation(
+            ns,
+            IPPROTO_TCP,
+            peer,
+            local,
+            42_020,
+            8080,
+            &syn,
+            300,
+        );
+        let stale_inc = stale_inc.unwrap();
+        assert!(table.remove(&key_c));
+        let (_, new_inc) = table.update_on_packet_with_incarnation(
+            ns,
+            IPPROTO_TCP,
+            peer,
+            local,
+            42_020,
+            8080,
+            &syn,
+            301,
+        );
+        assert_ne!(stale_inc, new_inc.unwrap());
+        let sa = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_TCP,
+            local,
+            peer,
+            8080,
+            42_020,
+            &syn_ack,
+            302,
+            || Ok::<(), ()>(()),
+        );
+        assert!(matches!(sa, CtEgressResult::Committed(_)));
+        assert!(!table.commit_tcp_ingress_handshake_for_incarnation(
+            ns, peer, local, 42_020, 8080, stale_inc,
+        ));
+        assert!(!table
+            .commit_tcp_ingress_reset_for_incarnation(ns, peer, local, 42_020, 8080, stale_inc,));
+        assert_eq!(
+            table.lookup(&key_c).unwrap().state,
+            CtProtoState::Tcp(TcpCtState::SynRecv)
+        );
+        assert!(table.remove(&key_c));
+
+        let creating_syn = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_TCP,
+            local,
+            peer,
+            8080,
+            42_020,
+            &syn,
+            305,
+            || {
+                assert!(!table.commit_tcp_ingress_reset(ns, peer, local, 42_020, 8080));
+                Ok::<(), ()>(())
+            },
+        );
+        assert!(matches!(
+            creating_syn,
+            CtEgressResult::Committed(u) if u.state == CtProtoState::Tcp(TcpCtState::SynSent)
+        ));
+        assert_eq!(table.drain_ns(ns), 4);
+    }
+
+    #[test]
+    fn finalization_recomputation_and_terminal_precedence_invariants() {
+        let table = ConntrackTable::new();
+        let ns = 10u64;
+        let client = Ipv4Addr::new(10, 0, 2, 50);
+        let server = Ipv4Addr::new(10, 0, 2, 51);
+        let syn = L4Meta::new(0x02, 0);
+        let syn_ack = L4Meta::new(0x12, 0);
+        let ack = L4Meta::new(0x10, 0);
+        let fin_ack = L4Meta::new(0x11, 0);
+        let rst = L4Meta::new(0x04, 0);
+        let rst_ack = L4Meta::new(0x14, 0);
+        let syn_rst = L4Meta::new(0x06, 0);
+
+        // 1. Initial SYN+RST rejected on both ingress and egress.
+        assert_eq!(
+            table
+                .update_on_packet(ns, IPPROTO_TCP, client, server, 43_000, 443, &syn_rst, 10)
+                .decision,
+            CtDecision::Invalid
+        );
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                client,
+                server,
+                43_000,
+                443,
+                &syn_rst,
+                11,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Rejected(u) if u.decision == CtDecision::Invalid
+        ));
+
+        // 2. Local RST+ACK on SynRecv (SynQueued) must NOT fabricate Complete
+        //    handshake evidence, and settles to Close.
+        let (key_rst, _) = FlowKey::from_packet(ns, IPPROTO_TCP, client, server, 43_001, 443);
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                client,
+                server,
+                43_001,
+                443,
+                &syn,
+                20,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        assert_eq!(
+            table
+                .update_on_packet(ns, IPPROTO_TCP, server, client, 443, 43_001, &syn_ack, 21)
+                .decision,
+            CtDecision::Related
+        );
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                client,
+                server,
+                43_001,
+                443,
+                &rst_ack,
+                22,
+                || {
+                    assert!(table
+                        .entries
+                        .read()
+                        .get(&key_rst)
+                        .unwrap()
+                        .lock()
+                        .pending_egress
+                        .is_some());
+                    Ok::<(), ()>(())
+                },
+            ),
+            CtEgressResult::Committed(u)
+                if u.state == CtProtoState::Tcp(TcpCtState::Close)
+                    && u.decision == CtDecision::Related
+        ));
+        let after_rst = table.lookup(&key_rst).unwrap();
+        assert_eq!(after_rst.tcp_local_handshake, TcpLocalHandshake::SynQueued);
+        assert!(table.tcp_close_token(&key_rst).is_none());
+
+        // Second RST on already-Close flow qualifies for steady-state fast path.
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                client,
+                server,
+                43_001,
+                443,
+                &rst,
+                23,
+                || {
+                    assert!(table
+                        .entries
+                        .read()
+                        .get(&key_rst)
+                        .unwrap()
+                        .lock()
+                        .pending_egress
+                        .is_none());
+                    Ok::<(), ()>(())
+                },
+            ),
+            CtEgressResult::Committed(u)
+                if u.state == CtProtoState::Tcp(TcpCtState::Close)
+                    && u.decision == CtDecision::Related
+        ));
+
+        // 3. Accepted local RST dominates concurrent commit_tcp_close (TimeWait)
+        //    and retransmitted SYN-ACK never regresses Complete.
+        let key_term = establish_close_test_flow(&table, ns, 43_002);
+        let (local, remote) = endpoints();
+        let token = table.tcp_close_token(&key_term).unwrap();
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                local,
+                remote,
+                43_002,
+                443,
+                &syn_ack,
+                30,
+                || {
+                    assert!(table
+                        .entries
+                        .read()
+                        .get(&key_term)
+                        .unwrap()
+                        .lock()
+                        .pending_egress
+                        .is_none());
+                    Ok::<(), ()>(())
+                },
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        assert!(table.tcp_close_token(&key_term).is_some());
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                local,
+                remote,
+                43_002,
+                443,
+                &rst,
+                31,
+                || {
+                    assert!(table.commit_tcp_close(&key_term, token));
+                    assert_eq!(
+                        table.lookup(&key_term).unwrap().state,
+                        CtProtoState::Tcp(TcpCtState::TimeWait)
+                    );
+                    Ok::<(), ()>(())
+                },
+            ),
+            CtEgressResult::Committed(u) if u.state == CtProtoState::Tcp(TcpCtState::Close)
+        ));
+        assert_eq!(
+            table.lookup(&key_term).unwrap().state,
+            CtProtoState::Tcp(TcpCtState::Close)
+        );
+
+        // 4. Recomputation on concurrent state advancement: Established -> FinWait,
+        //    then reply-direction FIN pending while peer ACK advances FinWait -> FinWait2.
+        let key_recomp = establish_close_test_flow(&table, ns, 43_003);
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                local,
+                remote,
+                43_003,
+                443,
+                &fin_ack,
+                40,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(u) if u.state == CtProtoState::Tcp(TcpCtState::FinWait)
+        ));
+        let fin_only = L4Meta::new(0x01, 0);
+        let recomp = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_TCP,
+            remote,
+            local,
+            443,
+            43_003,
+            &fin_only,
+            41,
+            || {
+                // Peer ACK advances FinWait -> FinWait2 while reply FIN is queued.
+                let ing =
+                    table.update_on_packet(ns, IPPROTO_TCP, remote, local, 443, 43_003, &ack, 42);
+                assert_eq!(ing.state, CtProtoState::Tcp(TcpCtState::FinWait2));
+                Ok::<(), ()>(())
+            },
+        );
+        // Recomputing reply FIN against FinWait2 advances cleanly to TimeWait
+        // (instead of stale LastAck from the FinWait base state).
+        assert!(matches!(
+            recomp,
+            CtEgressResult::Committed(u) if u.state == CtProtoState::Tcp(TcpCtState::TimeWait)
+        ));
+        assert_eq!(table.lookup(&key_recomp).unwrap().last_seen_ms, 42);
+        assert_eq!(table.drain_ns(ns), 3);
+    }
+
+    #[test]
+    fn udp_unreplied_burst_and_concurrent_first_reply() {
+        let table = ConntrackTable::new();
+        let ns = 11u64;
+        let src = Ipv4Addr::new(10, 0, 2, 60);
+        let dst = Ipv4Addr::new(10, 0, 2, 61);
+        let pkt = L4Meta::new(0, 40);
+        let (key, _) = FlowKey::from_packet(ns, IPPROTO_UDP, src, dst, 53_000, 53);
+
+        let u1 = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_UDP,
+            src,
+            dst,
+            53_000,
+            53,
+            &pkt,
+            500,
+            || Ok::<(), ()>(()),
+        );
+        assert!(matches!(
+            u1,
+            CtEgressResult::Committed(u)
+                if u.decision == CtDecision::New && u.state == CtProtoState::Udp(UdpCtState::Unreplied)
+        ));
+
+        // Second original-direction UDP datagram takes steady-state fast path
+        // (Unreplied -> Unreplied, New); concurrent first reply transitions to
+        // Replied while outer queue() runs.
+        let u2 = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_UDP,
+            src,
+            dst,
+            53_000,
+            53,
+            &pkt,
+            501,
+            || {
+                assert!(table
+                    .entries
+                    .read()
+                    .get(&key)
+                    .unwrap()
+                    .lock()
+                    .pending_egress
+                    .is_none());
+                let u3 = table.update_on_egress_transaction(
+                    ns,
+                    IPPROTO_UDP,
+                    src,
+                    dst,
+                    53_000,
+                    53,
+                    &pkt,
+                    502,
+                    || Ok::<(), ()>(()),
+                );
+                assert!(matches!(
+                    u3,
+                    CtEgressResult::Committed(u) if u.decision == CtDecision::New
+                ));
+                let first_reply =
+                    table.update_on_packet(ns, IPPROTO_UDP, dst, src, 53, 53_000, &pkt, 505);
+                assert_eq!(first_reply.decision, CtDecision::Established);
+                assert_eq!(first_reply.state, CtProtoState::Udp(UdpCtState::Replied));
+                Ok::<(), ()>(())
+            },
+        );
+        assert!(matches!(
+            u2,
+            CtEgressResult::Committed(u)
+                if u.decision == CtDecision::New && u.state == CtProtoState::Udp(UdpCtState::Replied)
+        ));
+        let entry = table.lookup(&key).unwrap();
+        assert_eq!(entry.state, CtProtoState::Udp(UdpCtState::Replied));
+        assert_eq!(entry.packets_orig, 3);
+        assert_eq!(entry.packets_reply, 1);
+        assert_eq!(entry.bytes_orig, 120);
+        assert_eq!(entry.bytes_reply, 40);
+        assert_eq!(entry.last_seen_ms, 505);
+        assert!(entry.seen_reply);
+    }
+
+    #[test]
+    fn smp_barrier_concurrent_egress_ingress_and_drain() {
+        extern crate std;
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let table = Arc::new(ConntrackTable::new());
+        let ns = 12u64;
+        let client = Ipv4Addr::new(10, 0, 2, 70);
+        let server = Ipv4Addr::new(10, 0, 2, 71);
+        let syn = L4Meta::new(0x02, 0);
+        let syn_ack = L4Meta::new(0x12, 0);
+        let ack = L4Meta::new(0x10, 0);
+        let data = L4Meta::new(0x10, 48);
+        let fin_ack = L4Meta::new(0x11, 0);
+
+        // Establish TCP flow for parallel steady-state + pending-FIN overlap.
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                client,
+                server,
+                44_000,
+                443,
+                &syn,
+                100,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        assert_eq!(
+            table
+                .update_on_packet(ns, IPPROTO_TCP, server, client, 443, 44_000, &syn_ack, 101)
+                .decision,
+            CtDecision::Related
+        );
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                client,
+                server,
+                44_000,
+                443,
+                &ack,
+                102,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(u) if u.decision == CtDecision::Established
+        ));
+
+        // Phase 1: Parallel steady-state egress on Thread A vs reply ingress +
+        // second egress on Thread B.
+        let b1 = Arc::new(Barrier::new(2));
+        let b2 = Arc::new(Barrier::new(2));
+        let worker = {
+            let table = Arc::clone(&table);
+            let b1 = Arc::clone(&b1);
+            let b2 = Arc::clone(&b2);
+            thread::spawn(move || {
+                b1.wait();
+                let ing = table.update_on_packet(
+                    ns,
+                    IPPROTO_TCP,
+                    server,
+                    client,
+                    443,
+                    44_000,
+                    &data,
+                    112,
+                );
+                let egr = table.update_on_egress_transaction(
+                    ns,
+                    IPPROTO_TCP,
+                    client,
+                    server,
+                    44_000,
+                    443,
+                    &data,
+                    113,
+                    || Ok::<(), ()>(()),
+                );
+                b2.wait();
+                (
+                    ing.decision,
+                    matches!(egr, CtEgressResult::Committed(u) if u.decision == CtDecision::Established),
+                )
+            })
+        };
+        let outer = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_TCP,
+            client,
+            server,
+            44_000,
+            443,
+            &data,
+            110,
+            || {
+                b1.wait();
+                b2.wait();
+                Ok::<(), ()>(())
+            },
+        );
+        let (worker_ing, worker_egr_ok) = worker.join().expect("worker 1");
+        assert!(matches!(
+            outer,
+            CtEgressResult::Committed(u) if u.decision == CtDecision::Established
+        ));
+        assert_eq!(worker_ing, CtDecision::Established);
+        assert!(worker_egr_ok);
+
+        // Phase 2: Parallel state-changing FIN on Thread A vs reply ACK +
+        // competing FIN (Contended) on Thread B.
+        let b3 = Arc::new(Barrier::new(2));
+        let b4 = Arc::new(Barrier::new(2));
+        let worker2 = {
+            let table = Arc::clone(&table);
+            let b3 = Arc::clone(&b3);
+            let b4 = Arc::clone(&b4);
+            thread::spawn(move || {
+                b3.wait();
+                let ing =
+                    table.update_on_packet(ns, IPPROTO_TCP, server, client, 443, 44_000, &ack, 122);
+                let contended = table.update_on_egress_transaction(
+                    ns,
+                    IPPROTO_TCP,
+                    client,
+                    server,
+                    44_000,
+                    443,
+                    &fin_ack,
+                    123,
+                    || Ok::<(), ()>(()),
+                );
+                b4.wait();
+                (ing.decision, matches!(contended, CtEgressResult::Contended))
+            })
+        };
+        let fin_outer = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_TCP,
+            client,
+            server,
+            44_000,
+            443,
+            &fin_ack,
+            120,
+            || {
+                b3.wait();
+                b4.wait();
+                Ok::<(), ()>(())
+            },
+        );
+        let (worker2_ing, worker2_contended) = worker2.join().expect("worker 2");
+        assert!(matches!(
+            fin_outer,
+            CtEgressResult::Committed(u) if u.state == CtProtoState::Tcp(TcpCtState::FinWait)
+        ));
+        assert_eq!(worker2_ing, CtDecision::Established);
+        assert!(worker2_contended);
+
+        let (key, _) = FlowKey::from_packet(ns, IPPROTO_TCP, client, server, 44_000, 443);
+        let final_entry = table.lookup(&key).unwrap();
+        assert_eq!(final_entry.last_seen_ms, 122);
+        assert_eq!(final_entry.packets_orig, 5);
+        assert_eq!(final_entry.packets_reply, 3);
+
+        // Drain the established flow FIRST so Phase 3 exercises `current_entries`
+        // starting strictly from 0 (any decrement-before-increment would underflow).
+        assert_eq!(table.drain_ns(ns), 1);
+        assert_eq!(table.len(), 0);
+
+        // Phase 3: Concurrent creation settlement vs drain_ns must never
+        // underflow current_entries.
+        let ns_drain = 13u64;
+        let udp = L4Meta::new(0, 12);
+        let b5 = Arc::new(Barrier::new(2));
+        let worker3 = {
+            let table = Arc::clone(&table);
+            let b5 = Arc::clone(&b5);
+            thread::spawn(move || {
+                b5.wait();
+                let mut total_drained = 0usize;
+                for _ in 0..64 {
+                    total_drained += table.drain_ns(ns_drain);
+                    let len = table.len();
+                    assert!(len <= CT_MAX_ENTRIES, "current_entries underflowed: {len}");
+                }
+                total_drained
+            })
+        };
+        let created = table.update_on_egress_transaction(
+            ns_drain,
+            IPPROTO_UDP,
+            client,
+            server,
+            54_000,
+            53,
+            &udp,
+            200,
+            || {
+                b5.wait();
+                Ok::<(), ()>(())
+            },
+        );
+        assert!(matches!(created, CtEgressResult::Committed(_)));
+        let drained = worker3.join().expect("worker 3");
+        let remaining = table.drain_ns(ns_drain);
+        assert_eq!(drained + remaining, 1);
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn simultaneous_open_syn_ack_coordinates_queued_handshake_commit() {
+        let table = ConntrackTable::new();
+        let ns = 14u64;
+        let local = Ipv4Addr::new(10, 0, 2, 80);
+        let peer = Ipv4Addr::new(10, 0, 2, 81);
+        let syn = L4Meta::new(0x02, 0);
+        let syn_ack = L4Meta::new(0x12, 0);
+        let (key, _) = FlowKey::from_packet(ns, IPPROTO_TCP, local, peer, 45_000, 45_001);
+
+        // 1. Local SYN -> SynSent + SynQueued.
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                local,
+                peer,
+                45_000,
+                45_001,
+                &syn,
+                100,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        // 2. Peer bare SYN -> simultaneous open SynRecv + SynQueued.
+        let (sim_syn, inc) = table.update_on_packet_with_incarnation(
+            ns,
+            IPPROTO_TCP,
+            peer,
+            local,
+            45_001,
+            45_000,
+            &syn,
+            101,
+        );
+        assert_eq!(sim_syn.state, CtProtoState::Tcp(TcpCtState::SynRecv));
+        let inc = inc.expect("simultaneous open must carry incarnation");
+
+        // 3. Local SYN-ACK transitions SynRecv + SynQueued -> SynRecv + SynAckQueued.
+        //    Before queue acceptance (`Reserved`), handshake commit is rejected;
+        //    inside `commit_owner()` (`Queued`), peer ACK commits Established + Complete.
+        let res = table.update_on_egress_transaction_with_commit(
+            ns,
+            IPPROTO_TCP,
+            local,
+            peer,
+            45_000,
+            45_001,
+            &syn_ack,
+            102,
+            || {
+                assert!(!table.commit_tcp_ingress_handshake_for_incarnation(
+                    ns, peer, local, 45_001, 45_000, inc,
+                ));
+                Ok::<(), ()>(())
+            },
+            || {
+                assert!(table.commit_tcp_ingress_handshake_for_incarnation(
+                    ns, peer, local, 45_001, 45_000, inc,
+                ));
+                true
+            },
+        );
+        assert!(matches!(
+            res,
+            CtEgressResult::Committed(u) if u.state == CtProtoState::Tcp(TcpCtState::Established)
+        ));
+        let entry = table.lookup(&key).unwrap();
+        assert_eq!(entry.state, CtProtoState::Tcp(TcpCtState::Established));
+        assert_eq!(entry.tcp_local_handshake, TcpLocalHandshake::Complete);
+        assert!(table.tcp_close_token(&key).is_some());
+    }
+
+    #[test]
+    fn handshake_pin_blocks_structural_removal_and_unpins_on_cancel_or_commit() {
+        let table = ConntrackTable::new();
+        let ns = 15u64;
+        let peer = Ipv4Addr::new(10, 0, 2, 90);
+        let local = Ipv4Addr::new(10, 0, 2, 91);
+        let syn = L4Meta::new(0x02, 0);
+        let syn_ack = L4Meta::new(0x12, 0);
+        let (key, _) = FlowKey::from_packet(ns, IPPROTO_TCP, peer, local, 46_000, 8080);
+
+        let (_, inc) = table.update_on_packet_with_incarnation(
+            ns,
+            IPPROTO_TCP,
+            peer,
+            local,
+            46_000,
+            8080,
+            &syn,
+            100,
+        );
+        let inc = inc.unwrap();
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                ns,
+                IPPROTO_TCP,
+                local,
+                peer,
+                8080,
+                46_000,
+                &syn_ack,
+                101,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+
+        // 1. Pin blocks remove(), drain_ns(), sweep(), and expired ingress replacement.
+        // 1. Pin is exclusive (rejects overlapping handshake pin on the same
+        //    incarnation) and blocks remove(), drain_ns(), sweep(), expired
+        //    ingress replacement, AND competing local RST/FIN egress.
+        let pin = table
+            .begin_tcp_ingress_handshake_commit(ns, peer, local, 46_000, 8080, inc)
+            .expect("eligible SynRecv entry must pin");
+        assert!(
+            table
+                .begin_tcp_ingress_handshake_commit(ns, peer, local, 46_000, 8080, inc)
+                .is_none(),
+            "overlapping handshake pin on the same incarnation must be rejected"
+        );
+        assert!(!table.remove(&key));
+        assert_eq!(table.drain_ns(ns), 0);
+        let expired_ts = 101 + CT_TCP_TIMEOUT_SYN_RECV_MS + 10;
+        assert_eq!(table.sweep(expired_ts, 64), 0);
+        let racing_expired =
+            table.update_on_packet(ns, IPPROTO_TCP, peer, local, 46_000, 8080, &syn, expired_ts);
+        assert_eq!(racing_expired.decision, CtDecision::Invalid);
+        let racing_rst = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_TCP,
+            local,
+            peer,
+            8080,
+            46_000,
+            &L4Meta::new(0x04, 0),
+            102,
+            || Ok::<(), ()>(()),
+        );
+        assert!(matches!(racing_rst, CtEgressResult::Contended));
+        // An immediate FIN while SynRecv is pinned for handshake commit must
+        // also contend instead of taking the steady-state fast path.
+        let racing_fin = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_TCP,
+            local,
+            peer,
+            8080,
+            46_000,
+            &L4Meta::new(0x11, 0),
+            102,
+            || Ok::<(), ()>(()),
+        );
+        assert!(matches!(racing_fin, CtEgressResult::Contended));
+        assert_eq!(table.lookup(&key).unwrap().incarnation(), inc);
+
+        // 2. Dropping without commit unpins cleanly (failed publication rollback).
+        drop(pin);
+
+        // 3. An already-pending local RST rejects acquiring a new handshake pin
+        //    so socket publication never races ahead of an aborting reset.
+        let rst_abort = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_TCP,
+            local,
+            peer,
+            8080,
+            46_000,
+            &L4Meta::new(0x04, 0),
+            103,
+            || {
+                assert!(table
+                    .begin_tcp_ingress_handshake_commit(ns, peer, local, 46_000, 8080, inc)
+                    .is_none());
+                Err(QueueFault::Full)
+            },
+        );
+        assert!(matches!(
+            rst_abort,
+            CtEgressResult::QueueFailed(QueueFault::Full)
+        ));
+
+        let pin2 = table
+            .begin_tcp_ingress_handshake_commit(ns, peer, local, 46_000, 8080, inc)
+            .expect("re-pinning after cancel/rollback must succeed");
+        assert!(pin2.commit());
+        let after = table.lookup(&key).unwrap();
+        assert_eq!(after.state, CtProtoState::Tcp(TcpCtState::Established));
+        assert_eq!(after.tcp_local_handshake, TcpLocalHandshake::Complete);
+        // After commit releases the pin, drain_ns can remove the flow.
+        assert_eq!(table.drain_ns(ns), 1);
+    }
+
+    #[test]
+    fn steady_state_in_flight_pin_prevents_victim_detachment_and_accounting_loss() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let table = ConntrackTable::new();
+        let ns = 16u64;
+        let (local, remote) = endpoints();
+        let udp = L4Meta::new(0, 32);
+
+        // Fill tenant ns to its exact fair share so any new flow in `ns` must
+        // evict the oldest replaceable flow (`port 30_000`, `last_seen_ms = 2`).
+        for idx in 0..CT_MAX_ENTRIES_PER_NS {
+            let port = 30_000 + idx as u16;
+            let seen = if idx == 0 { 2 } else { 10 + idx as u64 };
+            let r = table.update_on_packet(ns, IPPROTO_UDP, local, remote, port, 53, &udp, seen);
+            assert_eq!(r.decision, CtDecision::New);
+        }
+        let oldest_key = FlowKey::from_packet(ns, IPPROTO_UDP, local, remote, 30_000, 53).0;
+        let second_key = FlowKey::from_packet(ns, IPPROTO_UDP, local, remote, 30_001, 53).0;
+
+        // Start steady-state egress on the oldest UDP flow (`port 30_000`).
+        // While its queue() callback runs, a competing creation in `ns` fails
+        // to queue and rolls back; `port 30_000` must NOT be detached as its
+        // rollback victim (so its stats/timestamp refresh is never lost).
+        let outer = table.update_on_egress_transaction(
+            ns,
+            IPPROTO_UDP,
+            local,
+            remote,
+            30_000,
+            53,
+            &udp,
+            500,
+            || {
+                let competing = table.update_on_egress_transaction(
+                    ns,
+                    IPPROTO_UDP,
+                    local,
+                    remote,
+                    39_999,
+                    53,
+                    &udp,
+                    501,
+                    || {
+                        // Oldest flow stayed pinned in the map while the
+                        // second-oldest (`30_001`) was detached as victim.
+                        assert!(table.contains_flow(&oldest_key));
+                        assert!(!table.contains_flow(&second_key));
+                        Err(QueueFault::Full)
+                    },
+                );
+                assert!(matches!(
+                    competing,
+                    CtEgressResult::QueueFailed(QueueFault::Full)
+                ));
+                assert!(table.contains_flow(&second_key));
+                Ok::<(), QueueFault>(())
+            },
+        );
+        assert!(matches!(outer, CtEgressResult::Committed(_)));
+        let oldest = table.lookup(&oldest_key).unwrap();
+        assert_eq!(oldest.packets_orig, 2);
+        assert_eq!(oldest.bytes_orig, 64);
+        assert_eq!(oldest.last_seen_ms, 500);
+        assert_eq!(oldest.in_flight_egress, 0);
+        assert_eq!(table.drain_ns(ns), CT_MAX_ENTRIES_PER_NS);
+    }
+
+    #[test]
+    fn steady_state_in_flight_pin_blocks_expired_same_tuple_replacement() {
+        let table = ConntrackTable::new();
+        let ns = 17u64;
+        let (local, remote) = endpoints();
+        let udp = L4Meta::new(0, 24);
+        let expired_ts = 1_000 + CT_UDP_TIMEOUT_UNREPLIED_MS + 10;
+
+        for (idx, outer_succeeds) in [true, false].into_iter().enumerate() {
+            let port = 31_000 + idx as u16;
+            let (key, _) = FlowKey::from_packet(ns, IPPROTO_UDP, local, remote, port, 53);
+            let r = table.update_on_packet(ns, IPPROTO_UDP, local, remote, port, 53, &udp, 1_000);
+            assert_eq!(r.decision, CtDecision::New);
+
+            let outer = table.update_on_egress_transaction(
+                ns,
+                IPPROTO_UDP,
+                local,
+                remote,
+                port,
+                53,
+                &udp,
+                1_000 + CT_UDP_TIMEOUT_UNREPLIED_MS - 1,
+                || {
+                    // Attempting same-tuple expired egress replacement while a
+                    // steady-state egress holds `in_flight_egress > 0` must
+                    // return `Contended` (never detaching the flow or leaking
+                    // `in_flight_egress` on rollback).
+                    let racing = table.update_on_egress_transaction(
+                        ns,
+                        IPPROTO_UDP,
+                        local,
+                        remote,
+                        port,
+                        53,
+                        &udp,
+                        expired_ts,
+                        || Ok::<(), QueueFault>(()),
+                    );
+                    assert!(matches!(racing, CtEgressResult::Contended));
+                    if outer_succeeds {
+                        Ok::<(), QueueFault>(())
+                    } else {
+                        Err(QueueFault::Full)
+                    }
+                },
+            );
+            if outer_succeeds {
+                assert!(matches!(outer, CtEgressResult::Committed(_)));
+            } else {
+                assert!(matches!(
+                    outer,
+                    CtEgressResult::QueueFailed(QueueFault::Full)
+                ));
+            }
+            let entry = table.lookup(&key).unwrap();
+            assert_eq!(
+                entry.in_flight_egress, 0,
+                "in_flight_egress must never leak on success or failure"
+            );
+        }
+        assert_eq!(table.drain_ns(ns), 2);
     }
 }
