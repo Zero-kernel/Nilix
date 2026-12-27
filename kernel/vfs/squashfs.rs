@@ -1298,6 +1298,9 @@ enum SquashFsInodeKind {
     Special,
 }
 
+/// Maximum number of directory edges from root, independent of tree width.
+const SQUASHFS_MAX_DIR_DEPTH: usize = 4096;
+
 /// A live directory pins only its own immutable ancestry. No mount-wide
 /// history, references back to children, or on-disk export table required.
 struct DirParent {
@@ -2575,6 +2578,9 @@ impl FileSystem for SquashFs {
         if tok.inode_ref == self.sb.root_inode_ref {
             return Ok(Some(self.root_inode()));
         }
+        if matches!(tok.meta.kind, SquashFsInodeKind::Dir { .. }) && tok.parent.is_none() {
+            return Err(FsError::Invalid);
+        }
         let weak_self = self.self_ref.lock().clone().ok_or(FsError::Io)?;
         let node = Arc::try_new(SquashFsInode {
             fs: weak_self,
@@ -2628,12 +2634,10 @@ impl FileSystem for SquashFs {
                 return Err(FsError::Invalid);
             }
             let parent_link = if let SquashFsInodeKind::Dir { parent_inode, .. } = meta.kind {
-                if u64::from(parent_inode) != parent_sq.meta.ino
-                    || meta.ino == parent_sq.meta.ino
-                    || entry.inode_ref == self.sb.root_inode_ref
-                {
+                if u64::from(parent_inode) != parent_sq.meta.ino {
                     return Err(FsError::Invalid);
                 }
+                parent_sq.validate_dir_child(meta.ino, entry.inode_ref, self.sb.root_inode_ref)?;
                 let bytes = arc_charge_bytes::<DirParent>().map_err(|_| FsError::NoMem)?;
                 let charge = try_reserve_heap(HeapClass::Vfs, bytes)
                     .and_then(|r| r.commit())
@@ -2772,6 +2776,31 @@ impl FileSystem for SquashFs {
 }
 
 impl SquashFsInode {
+    /// VFS path equality uses ino, while SquashFS locates records by inode_ref.
+    /// Require both identities to be new on this path, including at the root.
+    fn validate_dir_child(
+        &self,
+        child_ino: u64,
+        child_ref: u64,
+        root_ref: u64,
+    ) -> Result<(), FsError> {
+        let mut ancestor = (self.meta.ino, self.inode_ref, self.parent.as_deref());
+        // The child's depth equals its number of ancestors. The real root
+        // must terminate the chain within that budget, before we allocate.
+        for _ in 0..SQUASHFS_MAX_DIR_DEPTH {
+            let (ino, inode_ref, parent) = ancestor;
+            if child_ino == ino || child_ref == inode_ref {
+                return Err(FsError::Invalid);
+            }
+            if inode_ref == root_ref && parent.is_none() {
+                return Ok(());
+            }
+            let link = parent.ok_or(FsError::Invalid)?;
+            ancestor = (link.meta.ino, link.inode_ref, link.parent.as_deref());
+        }
+        Err(FsError::Invalid)
+    }
+
     fn new_inode(
         &self,
         inode_ref: u64,
@@ -3177,6 +3206,8 @@ mod tests {
     struct MemBlockDev {
         name: String,
         data: Mutex<Vec<u8>>,
+        sector_size: u32,
+        short_read: bool,
         // (single-sector requests, multi-sector requests)
         reads: Mutex<(usize, usize)>,
     }
@@ -3189,6 +3220,8 @@ mod tests {
             Arc::new(Self {
                 name: String::from(name),
                 data: Mutex::new(data),
+                sector_size: 512,
+                short_read: false,
                 reads: Mutex::new((0, 0)),
             })
         }
@@ -3199,8 +3232,12 @@ mod tests {
             &self.name
         }
 
+        fn sector_size(&self) -> u32 {
+            self.sector_size
+        }
+
         fn capacity_sectors(&self) -> u64 {
-            (self.data.lock().len() / 512) as u64
+            (self.data.lock().len() / self.sector_size as usize) as u64
         }
 
         fn is_read_only(&self) -> bool {
@@ -3217,15 +3254,20 @@ mod tests {
         }
 
         fn read_sync(&self, lba: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
-            assert_eq!(buf.len() % 512, 0);
-            assert!(buf.len() / 512 <= self.max_sectors_per_bio() as usize);
-            if buf.len() == 512 {
+            let sector = self.sector_size as usize;
+            assert_eq!(buf.len() % sector, 0);
+            assert!(buf.len() / sector <= self.max_sectors_per_bio() as usize);
+            if buf.len() == sector {
                 self.reads.lock().0 += 1;
             } else {
                 self.reads.lock().1 += 1;
             }
-            let off = (lba as usize).checked_mul(512).ok_or(BlockError::Invalid)?;
+            let off = (lba as usize)
+                .checked_mul(sector)
+                .ok_or(BlockError::Invalid)?;
             let data = self.data.lock();
+            let len = buf.len() - usize::from(self.short_read);
+            let buf = &mut buf[..len];
             let end = off.checked_add(buf.len()).ok_or(BlockError::Invalid)?;
             if end > data.len() {
                 return Err(BlockError::Invalid);
@@ -3615,16 +3657,10 @@ mod tests {
     /// Breadth-first numbering with 32-byte basic directories. A nonzero
     /// fanout adds a second level and one final child at depth three.
     fn directory_image(width: usize, fanout: usize) -> Vec<u8> {
-        const BLOCK: usize = SQUASHFS_METADATA_SIZE;
-        let block_off = |pos: usize| ((pos / BLOCK) * (BLOCK + 2)) as u32;
         let last = 1 + width + width * fanout;
         let count = last + usize::from(fanout != 0);
-        let mut inodes = Vec::new();
-        let mut dirs = Vec::new();
-        inodes.try_reserve_exact(32 * count).unwrap();
-        dirs.try_reserve_exact(25 * count).unwrap();
-        for ino in 1..=count {
-            let (parent, mut child, children) = if ino == 1 {
+        directory_tree(count, |ino| {
+            if ino == 1 {
                 (1, 2, width)
             } else if ino <= width + 1 {
                 (1, width + 2 + (ino - 2) * fanout, fanout)
@@ -3636,7 +3672,20 @@ mod tests {
                 )
             } else {
                 (last, 0, 0)
-            };
+            }
+        })
+    }
+
+    /// Layout gives each inode's parent, first child and child count.
+    fn directory_tree(count: usize, layout: impl Fn(usize) -> (usize, usize, usize)) -> Vec<u8> {
+        const BLOCK: usize = SQUASHFS_METADATA_SIZE;
+        let block_off = |pos: usize| ((pos / BLOCK) * (BLOCK + 2)) as u32;
+        let mut inodes = Vec::new();
+        let mut dirs = Vec::new();
+        inodes.try_reserve_exact(32 * count).unwrap();
+        dirs.try_reserve_exact(25 * count).unwrap();
+        for ino in 1..=count {
+            let (parent, mut child, children) = layout(ino);
             let start = dirs.len();
             let end = child + children;
             while child < end {
@@ -3817,6 +3866,120 @@ mod tests {
             Err(FsError::Invalid)
         ));
         assert!(matches!(orphan.readdir(1), Err(FsError::Invalid)));
+        let bad_token = fs.encode_file_handle(&orphan).unwrap().unwrap();
+        assert!(matches!(
+            fs.decode_file_handle(orphan.ino(), bad_token.payload.as_ref()),
+            Err(FsError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn squashfs_rejects_repeated_directory_identities() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        for reused in [1u32, 2] {
+            // In 1/2/3/4, give the last record an ancestor's number in
+            // both the inode and directory header. Its parent is still 3.
+            let mut img = directory_image(1, 1);
+            let inodes = SQUASHFS_SUPER_LEN + 2;
+            let leaf_ino = inodes + 3 * 32 + 12;
+            let dirs = read_u64_le(&img, 72).unwrap() as usize + 2;
+            let offset = read_u16_le(&img, inodes + 2 * 32 + 26).unwrap() as usize;
+            let base = dirs + offset + 8;
+            img[leaf_ino..leaf_ino + 4].copy_from_slice(&reused.to_le_bytes());
+            img[base..base + 4].copy_from_slice(&reused.to_le_bytes());
+            let fs = SquashFs::mount(MemBlockDev::new("sqalias", img)).unwrap();
+            let first = fs.lookup(&fs.root_inode(), &dir_name(2)).unwrap();
+            let second = fs.lookup(&first, &dir_name(3)).unwrap();
+            assert!(matches!(
+                fs.lookup(&second, &dir_name(4)),
+                Err(FsError::Invalid)
+            ));
+
+            // Also exercise the reference check independently of the number.
+            let ancestor = first.as_any().downcast_ref::<SquashFsInode>().unwrap();
+            let parent = second.as_any().downcast_ref::<SquashFsInode>().unwrap();
+            assert_eq!(
+                parent.validate_dir_child(4, ancestor.inode_ref, fs.sb.root_inode_ref),
+                Err(FsError::Invalid)
+            );
+        }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn squashfs_limits_depth_per_path_at_the_exact_boundary() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let _restore = ScaleRestore(mm::admission_scale());
+        mm::heap_admission::set_scale_for_host_test(8);
+        let count = SQUASHFS_MAX_DIR_DEPTH + 2;
+        let img = directory_tree(count, |ino| {
+            ((ino - 1).max(1), ino + 1, usize::from(ino < count))
+        });
+        let fs = SquashFs::mount(MemBlockDev::new("sqdepth", img)).unwrap();
+        let mut dir = fs.root_inode();
+        for ino in 2..count {
+            dir = fs.lookup(&dir, &dir_name(ino)).unwrap();
+        }
+        assert_eq!(dir.ino(), (count - 1) as u64);
+        assert!(matches!(
+            fs.lookup(&dir, &dir_name(count)),
+            Err(FsError::Invalid)
+        ));
+        assert_eq!(fs.lookup(&dir, "..").unwrap().ino(), (count - 2) as u64);
+    }
+
+    #[test]
+    fn squashfs_shared_readdir_keeps_concurrent_offsets_independent() {
+        extern crate std;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SquashFs::mount(MemBlockDev::new("sqshared", directory_image(700, 0))).unwrap();
+        let root = fs.root_inode.lock().as_ref().unwrap().clone();
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            // Overlap scans across header groups and an 8 KiB metadata boundary.
+            for first in [2usize, 250, 616] {
+                let dir = Arc::clone(&root);
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for offset in first..first + 80 {
+                        let (next, entry) = dir.readdir(offset).unwrap().unwrap();
+                        assert_eq!((next, entry.ino), (offset + 1, offset as u64));
+                        assert_eq!(entry.name, dir_name(offset));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn squashfs_raw_4k_sectors_overflow_and_short_reads() {
+        const SECTOR: usize = 4096;
+        let mut data = Vec::new();
+        data.try_reserve_exact(5 * SECTOR).unwrap();
+        data.extend((0..5 * SECTOR).map(|i| (i ^ (i >> 12)) as u8));
+        let mut dev = MemBlockDev::new("sq4k", data);
+        let dev = Arc::get_mut(&mut dev).unwrap();
+        dev.sector_size = SECTOR as u32;
+        let cap = dev.geometry().unwrap().capacity_bytes();
+        let mut dst = [0u8; 3 * SECTOR];
+        read_raw_bytes(dev, SECTOR as u64, cap, 73, &mut dst).unwrap();
+        assert_eq!(dst, dev.data.lock()[73..73 + dst.len()]);
+        assert_eq!(*dev.reads.lock(), (2, 1));
+        assert_eq!(
+            read_raw_bytes(dev, SECTOR as u64, u64::MAX, u64::MAX - 1, &mut dst),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(*dev.reads.lock(), (2, 1));
+        dev.short_read = true;
+        for offset in [0, 73] {
+            assert_eq!(
+                read_raw_bytes(dev, SECTOR as u64, cap, offset, &mut dst),
+                Err(FsError::Io)
+            );
+        }
     }
 
     #[test]
