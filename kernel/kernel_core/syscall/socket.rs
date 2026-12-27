@@ -9996,46 +9996,9 @@ pub(super) fn sys_setsockopt(
             socket.set_multicast_loop(val != 0);
             Ok(0)
         }
-        (IPPROTO_IP, IPT_SO_SET_REPLACE) => {
-            if !crate::netlink::NetlinkCallerCaps::from_current_process().net_admin {
-                return Err(SyscallError::EPERM);
-            }
-            let total_len = optlen as usize;
-            if total_len < crate::netlink::IPT_REPLACE_HDR_LEN
-                || total_len
-                    > crate::netlink::IPT_REPLACE_HDR_LEN + crate::netlink::MAX_IPT_BLOB_BYTES
-            {
-                return Err(SyscallError::EINVAL);
-            }
-            validate_user_ptr(optval, total_len)?;
-            let mut hdr = [0u8; crate::netlink::IPT_REPLACE_HDR_LEN];
-            copy_from_user(&mut hdr, optval)?;
-            let entries_len = total_len - crate::netlink::IPT_REPLACE_HDR_LEN;
-            let mut entries = mm::AdmittedVec::new(mm::HeapClass::NetnsConfig);
-            entries
-                .try_reserve_exact(entries_len)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            for _ in 0..entries_len {
-                entries.push_reserved(0).map_err(|_| SyscallError::ENOMEM)?;
-            }
-            if entries_len > 0 {
-                let entries_ptr = (optval as usize)
-                    .checked_add(crate::netlink::IPT_REPLACE_HDR_LEN)
-                    .ok_or(SyscallError::EFAULT)? as *const u8;
-                copy_from_user(entries.as_mut_slice(), entries_ptr)?;
-            }
-            crate::netlink::ipt_set_replace(socket.net_ns_id.0, &hdr, entries.as_slice())?;
-            Ok(0)
-        }
-        (IPPROTO_IP, IPT_SO_SET_ADD_COUNTERS) => {
-            if !crate::netlink::NetlinkCallerCaps::from_current_process().net_admin {
-                return Err(SyscallError::EPERM);
-            }
-            if (optlen as usize) < 36 {
-                return Err(SyscallError::EINVAL);
-            }
-            validate_user_ptr(optval, optlen as usize)?;
-            Ok(0)
+        // No legacy iptables backend. Reject before checking CAP_NET_ADMIN or reading optval.
+        (IPPROTO_IP, IPT_SO_SET_REPLACE | IPT_SO_SET_ADD_COUNTERS) => {
+            Err(SyscallError::ENOPROTOOPT)
         }
         (IPPROTO_IP, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP) => {
             // struct ip_mreq (8 bytes) or struct ip_mreqn (12 bytes)
@@ -10750,87 +10713,14 @@ pub(super) fn sys_getsockopt(
             raw[4..8].copy_from_slice(&orig_ip.0);
             write_bytes(&raw)
         }
-        (IPPROTO_IP, IPT_SO_GET_INFO) => {
-            if !crate::netlink::NetlinkCallerCaps::from_current_process().net_admin {
-                return Err(SyscallError::EPERM);
-            }
-            if (provided_len as usize) < crate::netlink::IPT_GETINFO_LEN {
-                return Err(SyscallError::EINVAL);
-            }
-            if optval.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            validate_user_ptr_mut(optval, crate::netlink::IPT_GETINFO_LEN)?;
-            let mut info = [0u8; crate::netlink::IPT_GETINFO_LEN];
-            copy_from_user(&mut info, optval as *const u8)?;
-            crate::netlink::ipt_get_info(socket.net_ns_id.0, &mut info)?;
-            write_bytes(&info)
-        }
-        (IPPROTO_IP, IPT_SO_GET_ENTRIES) => {
-            if !crate::netlink::NetlinkCallerCaps::from_current_process().net_admin {
-                return Err(SyscallError::EPERM);
-            }
-            if (provided_len as usize) < crate::netlink::IPT_GET_ENTRIES_HDR_LEN {
-                return Err(SyscallError::EINVAL);
-            }
-            if optval.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            validate_user_ptr_mut(optval, provided_len as usize)?;
-            let mut hdr = [0u8; crate::netlink::IPT_GET_ENTRIES_HDR_LEN];
-            copy_from_user(&mut hdr, optval as *const u8)?;
-            let mut name_buf = [0u8; 32];
-            name_buf.copy_from_slice(&hdr[..32]);
-            let req_size = u32::from_ne_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]) as usize;
-            if req_size > crate::netlink::MAX_IPT_BLOB_BYTES
-                || (provided_len as usize) < crate::netlink::IPT_GET_ENTRIES_HDR_LEN + req_size
-            {
-                return Err(SyscallError::EINVAL);
-            }
-            let mut entries = mm::AdmittedVec::new(mm::HeapClass::NetnsConfig);
-            entries
-                .try_reserve_exact(req_size)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            for _ in 0..req_size {
-                entries.push_reserved(0).map_err(|_| SyscallError::ENOMEM)?;
-            }
-            let written = crate::netlink::ipt_get_entries(
-                socket.net_ns_id.0,
-                &name_buf,
-                req_size,
-                entries.as_mut_slice(),
-            )?;
-            if written > 0 {
-                let dst_ptr = (optval as usize)
-                    .checked_add(crate::netlink::IPT_GET_ENTRIES_HDR_LEN)
-                    .ok_or(SyscallError::EFAULT)? as *mut u8;
-                copy_to_user(dst_ptr, &entries.as_slice()[..written])?;
-            }
-            let out_total =
-                ((crate::netlink::IPT_GET_ENTRIES_HDR_LEN + written) as u32).to_ne_bytes();
-            copy_to_user(optlen as *mut u8, &out_total)?;
-            Ok(0)
-        }
-        (IPPROTO_IP, IPT_SO_GET_REVISION_MATCH | IPT_SO_GET_REVISION_TARGET) => {
-            if !crate::netlink::NetlinkCallerCaps::from_current_process().net_admin {
-                return Err(SyscallError::EPERM);
-            }
-            if (provided_len as usize) < 30 {
-                return Err(SyscallError::EINVAL);
-            }
-            if optval.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            validate_user_ptr(optval as *const u8, 30)?;
-            let mut rev_buf = [0u8; 30];
-            copy_from_user(&mut rev_buf, optval as *const u8)?;
-            crate::netlink::ipt_check_revision(
-                optname == IPT_SO_GET_REVISION_TARGET,
-                &rev_buf[..29],
-                rev_buf[29],
-            )?;
-            Ok(0)
-        }
+        // Linux without ip_tables has no table or revision handlers.
+        (
+            IPPROTO_IP,
+            IPT_SO_GET_INFO
+            | IPT_SO_GET_ENTRIES
+            | IPT_SO_GET_REVISION_MATCH
+            | IPT_SO_GET_REVISION_TARGET,
+        ) => Err(SyscallError::ENOPROTOOPT),
         (IPPROTO_IPV6, IPV6_V6ONLY) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
@@ -11910,6 +11800,56 @@ pub(super) fn encode_zerocopy_errqueue_cmsg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_iptables_setsockopt_rejects_before_accessing_optval() {
+        use crate::process::{self, Process, ProcessNameSnapshot, PROCESS_TABLE};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let [pid] = process::reserve_test_pids();
+        struct RestorePid(ProcessId, Option<ProcessId>);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                let removed = PROCESS_TABLE.lock()[self.0].take();
+                drop(removed);
+            }
+        }
+        let _restore = RestorePid(pid, current_pid());
+        let name = ProcessNameSnapshot::from_parts("ipt-sockopt", "");
+        let proc = Process::try_new_pcb(pid, 0, name, 120).expect("test process");
+        PROCESS_TABLE.lock()[pid] = Some(proc.clone());
+        process::set_current_pid(Some(pid));
+        let fd = sys_socket(AF_INET as i32, net::SocketType::SOCK_DGRAM as i32, 0)
+            .expect("IPv4 socket") as i32;
+
+        // No CAP_NET_ADMIN and no valid option buffer. Neither should be needed.
+        for option in [IPT_SO_SET_REPLACE, IPT_SO_SET_ADD_COUNTERS] {
+            for len in [0, 96] {
+                assert_eq!(
+                    sys_setsockopt(fd, IPPROTO_IP, option, core::ptr::null(), len, Some(&proc)),
+                    Err(SyscallError::ENOPROTOOPT),
+                    "setsockopt {option} with len {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_iptables_getsockopt_dispatch_returns_enoprotoopt_directly() {
+        // Hosted usercopy rejects the shared optlen read without a tracked user CR3.
+        // Follow the syscall dispatch parity tests and check the actual match arm.
+        let source = include_str!("socket.rs");
+        let (_, getter) = source.split_once("pub(super) fn sys_getsockopt(").unwrap();
+        let (body, _) = getter.split_once("\n}").unwrap();
+        let compact: alloc::string::String = body.split_whitespace().collect();
+        assert!(compact.contains(concat!(
+            "(IPPROTO_IP,IPT_SO_GET_INFO|IPT_SO_GET_ENTRIES|",
+            "IPT_SO_GET_REVISION_MATCH|IPT_SO_GET_REVISION_TARGET,)",
+            "=>Err(SyscallError::ENOPROTOOPT),"
+        )));
+    }
 
     #[test]
     fn zerocopy_errqueue_cmsg_matches_linux_x86_64_abi() {

@@ -1997,7 +1997,7 @@ pub fn handle_netlink_send_with_caps(
 }
 
 // ============================================================================
-// NETLINK_NETFILTER (`nf_tables`) & Legacy `iptables` Control-Plane Bridge
+// NETLINK_NETFILTER (`nf_tables`) Control-Plane Bridge
 // ============================================================================
 
 const MAX_NFT_NAMESPACES: usize = 64;
@@ -3125,207 +3125,52 @@ fn handle_nfnetlink_request(
     }
 }
 
-// ============================================================================
-// Legacy `iptables` (`SOL_IP` `IPT_SO_*`) Per-NetNS Table Store
-// ============================================================================
-
-/// Linux x86_64 `struct ipt_getinfo` byte size (32 + 4 + 20 + 20 + 4 + 4).
-pub const IPT_GETINFO_LEN: usize = 84;
-/// Linux x86_64 `struct ipt_get_entries` header size (32 + 4 + 4 pad).
-pub const IPT_GET_ENTRIES_HDR_LEN: usize = 40;
-/// Linux x86_64 `struct ipt_replace` header size (32 + 4*3 + 20 + 20 + 4 + 8).
-pub const IPT_REPLACE_HDR_LEN: usize = 96;
-/// Maximum accepted `ipt_replace.entries` blob size per table (64 KiB).
-pub const MAX_IPT_BLOB_BYTES: usize = 64 * 1024;
-
-struct IptTableBlob {
-    valid_hooks: u32,
-    hook_entry: [u32; 5],
-    underflow: [u32; 5],
-    num_entries: u32,
-    entries: AdmittedVec<u8>,
-}
-
-static IPT_TABLES: RwLock<AdmittedMap<(u64, u8), IptTableBlob>> =
-    RwLock::new(AdmittedMap::new(HeapClass::NetnsConfig));
-
-fn ipt_table_id(name: &str) -> Option<(u8, u32)> {
-    match name {
-        // filter: NF_INET_LOCAL_IN (1) | FORWARD (2) | LOCAL_OUT (3)
-        "filter" => Some((0, (1 << 1) | (1 << 2) | (1 << 3))),
-        // nat: PREROUTING (0) | INPUT (1) | OUTPUT (3) | POSTROUTING (4)
-        "nat" => Some((1, (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4))),
-        // mangle: all 5 hooks
-        "mangle" => Some((2, 0x1f)),
-        // raw: PREROUTING (0) | OUTPUT (3)
-        "raw" => Some((3, (1 << 0) | (1 << 3))),
-        _ => None,
-    }
-}
-
-fn cstr_from_fixed(buf: &[u8]) -> Result<&str, SyscallError> {
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    core::str::from_utf8(&buf[..end]).map_err(|_| SyscallError::EINVAL)
-}
-
-/// Populate `struct ipt_getinfo` (84 bytes) for `ns_id` from the table name in `buf[0..32]`.
-pub fn ipt_get_info(ns_id: u64, buf: &mut [u8; IPT_GETINFO_LEN]) -> Result<(), SyscallError> {
-    let name = cstr_from_fixed(&buf[..32])?;
-    let (tid, default_hooks) = ipt_table_id(name).ok_or(SyscallError::ENOENT)?;
-    let map = IPT_TABLES.read();
-    if let Some(blob) = map.get(&(ns_id, tid)) {
-        buf[32..36].copy_from_slice(&blob.valid_hooks.to_ne_bytes());
-        for i in 0..5 {
-            buf[36 + i * 4..40 + i * 4].copy_from_slice(&blob.hook_entry[i].to_ne_bytes());
-            buf[56 + i * 4..60 + i * 4].copy_from_slice(&blob.underflow[i].to_ne_bytes());
-        }
-        buf[76..80].copy_from_slice(&blob.num_entries.to_ne_bytes());
-        buf[80..84].copy_from_slice(&(blob.entries.len() as u32).to_ne_bytes());
-    } else {
-        buf[32..36].copy_from_slice(&default_hooks.to_ne_bytes());
-        buf[36..76].fill(0);
-        let default_entries = if tid == 1 {
-            net::nat::nat_rule_count(ns_id) as u32
-        } else {
-            net::firewall::try_firewall_table_for_ns(ns_id)
-                .map(|fw| fw.rule_count() as u32)
-                .unwrap_or(0)
-        };
-        buf[76..80].copy_from_slice(&default_entries.to_ne_bytes());
-        buf[80..84].copy_from_slice(&0u32.to_ne_bytes());
-    }
-    Ok(())
-}
-
-/// Copy the stored `entries` blob for table `name` in `ns_id` into `out_entries`.
-/// Returns the actual number of bytes written.
-pub fn ipt_get_entries(
-    ns_id: u64,
-    name_buf: &[u8; 32],
-    requested_size: usize,
-    out_entries: &mut [u8],
-) -> Result<usize, SyscallError> {
-    let name = cstr_from_fixed(name_buf)?;
-    let (tid, _) = ipt_table_id(name).ok_or(SyscallError::ENOENT)?;
-    let map = IPT_TABLES.read();
-    let Some(blob) = map.get(&(ns_id, tid)) else {
-        if requested_size == 0 {
-            return Ok(0);
-        }
-        return Err(SyscallError::EINVAL);
-    };
-    let len = blob.entries.len();
-    if requested_size != len || out_entries.len() < len {
-        return Err(SyscallError::EINVAL);
-    }
-    out_entries[..len].copy_from_slice(blob.entries.as_slice());
-    Ok(len)
-}
-
-/// Store a validated `struct ipt_replace` blob for `ns_id`.
-pub fn ipt_set_replace(
-    ns_id: u64,
-    hdr: &[u8; IPT_REPLACE_HDR_LEN],
-    entries: &[u8],
-) -> Result<(), SyscallError> {
-    let name = cstr_from_fixed(&hdr[..32])?;
-    let (tid, default_hooks) = ipt_table_id(name).ok_or(SyscallError::ENOENT)?;
-    let valid_hooks = u32::from_ne_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
-    let num_entries = u32::from_ne_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]);
-    let size = u32::from_ne_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]) as usize;
-    if size > MAX_IPT_BLOB_BYTES || entries.len() != size {
-        return Err(SyscallError::EINVAL);
-    }
-    let mut hook_entry = [0u32; 5];
-    let mut underflow = [0u32; 5];
-    for i in 0..5 {
-        hook_entry[i] = u32::from_ne_bytes([
-            hdr[44 + i * 4],
-            hdr[45 + i * 4],
-            hdr[46 + i * 4],
-            hdr[47 + i * 4],
-        ]);
-        underflow[i] = u32::from_ne_bytes([
-            hdr[64 + i * 4],
-            hdr[65 + i * 4],
-            hdr[66 + i * 4],
-            hdr[67 + i * 4],
-        ]);
-    }
-    let stored_entries = admitted_netns_bytes(entries)?;
-    let blob = IptTableBlob {
-        valid_hooks: if valid_hooks != 0 {
-            valid_hooks
-        } else {
-            default_hooks
-        },
-        hook_entry,
-        underflow,
-        num_entries,
-        entries: stored_entries,
-    };
-    let mut map = IPT_TABLES.write();
-    if map.get(&(ns_id, tid)).is_none() && map.len() >= MAX_NFT_NAMESPACES * 4 {
-        return Err(SyscallError::ENOSPC);
-    }
-    map.try_insert((ns_id, tid), blob)
-        .map_err(|_| SyscallError::ENOMEM)?;
-    Ok(())
-}
-
-/// Reclaim all per-namespace `nf_tables` and legacy `iptables` control-plane
-/// entries when a child `NetNamespace` is destroyed so `MAX_NFT_NAMESPACES`
-/// never leaks across container lifecycles.
+/// Reclaim per-namespace `nf_tables` state when a child network namespace is destroyed.
 pub(crate) fn netfilter_drain_ns(ns_id: u64) {
     let _ = NFT_STATE.write().remove(&ns_id);
     net::nftables::remove_ns(ns_id);
-    let mut ipt = IPT_TABLES.write();
-    for tid in 0u8..4 {
-        let _ = ipt.remove(&(ns_id, tid));
-    }
 }
 
-/// Check whether an iptables match/target revision is supported (`IPT_SO_GET_REVISION_*`).
-pub fn ipt_check_revision(
-    is_target: bool,
-    name_buf: &[u8],
-    revision: u8,
+// ============================================================================
+// Legacy `iptables` (`SOL_IP` `IPT_SO_*`) socket options
+// ============================================================================
+
+// Nilix cannot enforce legacy iptables entries. Match Linux without
+// CONFIG_IP_NF_IPTABLES: no registered sockopt handler means ENOPROTOOPT.
+// Never acknowledge a replacement or advertise tables or revisions to callers.
+
+/// Linux x86_64 `struct ipt_getinfo` byte size (32 + 4 + 20 + 20 + 4 + 4).
+pub const IPT_GETINFO_LEN: usize = 84;
+/// Linux x86_64 `struct ipt_replace` header size (32 + 4*3 + 20 + 20 + 4 + 8).
+pub const IPT_REPLACE_HDR_LEN: usize = 96;
+
+pub fn ipt_get_info(_ns_id: u64, _buf: &mut [u8; IPT_GETINFO_LEN]) -> Result<(), SyscallError> {
+    Err(SyscallError::ENOPROTOOPT)
+}
+
+pub fn ipt_get_entries(
+    _ns_id: u64,
+    _name_buf: &[u8; 32],
+    _requested_size: usize,
+    _out_entries: &mut [u8],
+) -> Result<usize, SyscallError> {
+    Err(SyscallError::ENOPROTOOPT)
+}
+
+pub fn ipt_set_replace(
+    _ns_id: u64,
+    _hdr: &[u8; IPT_REPLACE_HDR_LEN],
+    _entries: &[u8],
 ) -> Result<(), SyscallError> {
-    let name = cstr_from_fixed(name_buf)?;
-    let supported = if is_target {
-        matches!(
-            name,
-            "" | "standard"
-                | "ACCEPT"
-                | "DROP"
-                | "RETURN"
-                | "REJECT"
-                | "MASQUERADE"
-                | "DNAT"
-                | "SNAT"
-                | "REDIRECT"
-                | "MARK"
-                | "LOG"
-        ) && revision <= 2
-    } else {
-        matches!(
-            name,
-            "" | "tcp"
-                | "udp"
-                | "icmp"
-                | "comment"
-                | "conntrack"
-                | "state"
-                | "addrtype"
-                | "multiport"
-                | "mark"
-        ) && revision <= 3
-    };
-    if supported {
-        Ok(())
-    } else {
-        Err(SyscallError::ENOENT)
-    }
+    Err(SyscallError::ENOPROTOOPT)
+}
+
+pub fn ipt_check_revision(
+    _is_target: bool,
+    _name_buf: &[u8],
+    _revision: u8,
+) -> Result<(), SyscallError> {
+    Err(SyscallError::ENOPROTOOPT)
 }
 
 // ============================================================================
@@ -5960,7 +5805,7 @@ mod tests {
     }
 
     #[test]
-    fn netlink_netfilter_and_iptables_control_plane_roundtrip() {
+    fn netlink_netfilter_control_plane_roundtrip() {
         mm::publish_heap_budgets();
         let ns =
             crate::net_namespace::clone_net_namespace(crate::net_namespace::root_net_namespace())
@@ -6084,52 +5929,87 @@ mod tests {
             .expect("dump reply");
         assert_eq!(parse_nl_hdr(&dump_rep).unwrap().nlmsg_type, newrule_msg);
 
-        // 4. Legacy iptables IPT_SO_GET_INFO / IPT_SO_SET_REPLACE / IPT_SO_GET_ENTRIES round-trip.
+        // Legacy probes must not present the active nf_tables NAT rule as iptables.
         let mut info = [0u8; IPT_GETINFO_LEN];
-        info[..6].copy_from_slice(b"filter");
-        ipt_get_info(ns_id, &mut info).expect("default filter info");
-        let valid_hooks = u32::from_ne_bytes([info[32], info[33], info[34], info[35]]);
-        assert_eq!(valid_hooks, (1 << 1) | (1 << 2) | (1 << 3));
-
-        let mut repl_hdr = [0u8; IPT_REPLACE_HDR_LEN];
-        repl_hdr[..6].copy_from_slice(b"filter");
-        repl_hdr[32..36].copy_from_slice(&valid_hooks.to_ne_bytes());
-        repl_hdr[36..40].copy_from_slice(&3u32.to_ne_bytes());
-        let payload = [0xABu8; 64];
-        repl_hdr[40..44].copy_from_slice(&(payload.len() as u32).to_ne_bytes());
-        ipt_set_replace(ns_id, &repl_hdr, &payload).expect("ipt_set_replace");
-
-        let mut info2 = [0u8; IPT_GETINFO_LEN];
-        info2[..6].copy_from_slice(b"filter");
-        ipt_get_info(ns_id, &mut info2).expect("updated filter info");
+        info[..3].copy_from_slice(b"nat");
+        let original = info;
         assert_eq!(
-            u32::from_ne_bytes([info2[76], info2[77], info2[78], info2[79]]),
-            3
+            ipt_get_info(ns_id, &mut info),
+            Err(SyscallError::ENOPROTOOPT)
         );
-        assert_eq!(
-            u32::from_ne_bytes([info2[80], info2[81], info2[82], info2[83]]),
-            64
-        );
-
-        let mut name32 = [0u8; 32];
-        name32[..6].copy_from_slice(b"filter");
-        let mut out_entries = [0u8; 64];
-        let got = ipt_get_entries(ns_id, &name32, 64, &mut out_entries).expect("ipt_get_entries");
-        assert_eq!(got, 64);
-        assert_eq!(out_entries, payload);
-
-        assert!(ipt_check_revision(true, b"MASQUERADE\0", 0).is_ok());
-        assert!(ipt_check_revision(false, b"conntrack\0", 3).is_ok());
-        assert_eq!(
-            ipt_check_revision(true, b"NONEXISTENT\0", 0),
-            Err(SyscallError::ENOENT)
-        );
+        assert_eq!(info, original);
+        assert_eq!(net::nat::nat_rule_count(ns_id), 1);
 
         close_netlink_socket(nf_sock.id);
         net::nat::nat_drain_ns(ns_id);
         netfilter_drain_ns(ns_id);
         assert!(NFT_STATE.read().get(&ns_id).is_none());
-        assert!(IPT_TABLES.read().get(&(ns_id, 0)).is_none());
+    }
+
+    #[test]
+    fn legacy_iptables_rejects_empty_tables_and_revision_probes() {
+        let mut hdr = [0u8; IPT_REPLACE_HDR_LEN];
+        hdr[..6].copy_from_slice(b"filter");
+        let name = hdr[..32].try_into().unwrap();
+        assert_eq!(
+            ipt_set_replace(0, &hdr, &[]),
+            Err(SyscallError::ENOPROTOOPT)
+        );
+        assert_eq!(
+            ipt_get_entries(0, name, 0, &mut []),
+            Err(SyscallError::ENOPROTOOPT)
+        );
+        assert_eq!(
+            ipt_check_revision(true, b"MASQUERADE\0", 0),
+            Err(SyscallError::ENOPROTOOPT)
+        );
+        assert_eq!(
+            ipt_check_revision(false, b"conntrack\0", 3),
+            Err(SyscallError::ENOPROTOOPT)
+        );
+    }
+
+    #[test]
+    fn legacy_iptables_rejects_drop_without_readback() {
+        // Linux x86_64: one unconditional DROP policy per filter hook.
+        // Each ipt_entry is followed by an aligned xt_standard_target.
+        const ENTRY_LEN: usize = 112 + 40;
+        let mut entries = [0u8; 3 * ENTRY_LEN];
+        let mut hdr = [0u8; IPT_REPLACE_HDR_LEN];
+        hdr[..6].copy_from_slice(b"filter");
+        hdr[32..36].copy_from_slice(&0x0eu32.to_ne_bytes()); // INPUT, FORWARD, OUTPUT
+        hdr[36..40].copy_from_slice(&3u32.to_ne_bytes());
+        hdr[40..44].copy_from_slice(&(entries.len() as u32).to_ne_bytes());
+        // Three built-in policies and the terminal ERROR entry in the old table.
+        hdr[84..88].copy_from_slice(&4u32.to_ne_bytes()); // num_counters
+        for (i, entry) in entries.chunks_exact_mut(ENTRY_LEN).enumerate() {
+            let hook = i + 1;
+            let offset = ((i * ENTRY_LEN) as u32).to_ne_bytes();
+            for base in [44, 64] {
+                // hook_entry and underflow
+                let start = base + 4 * hook;
+                hdr[start..start + 4].copy_from_slice(&offset);
+            }
+            entry[88..90].copy_from_slice(&112u16.to_ne_bytes()); // target_offset
+            entry[90..92].copy_from_slice(&(ENTRY_LEN as u16).to_ne_bytes());
+            entry[112..114].copy_from_slice(&40u16.to_ne_bytes()); // target_size
+            entry[144..148].copy_from_slice(&(-1i32).to_ne_bytes()); // -NF_DROP - 1
+        }
+
+        assert_eq!(
+            ipt_set_replace(0, &hdr, &entries),
+            Err(SyscallError::ENOPROTOOPT)
+        );
+        let mut info = [0u8; IPT_GETINFO_LEN];
+        info[..6].copy_from_slice(b"filter");
+        assert_eq!(ipt_get_info(0, &mut info), Err(SyscallError::ENOPROTOOPT));
+        let mut out = [0xa5; 3 * ENTRY_LEN];
+        let name = hdr[..32].try_into().unwrap();
+        assert_eq!(
+            ipt_get_entries(0, name, entries.len(), &mut out),
+            Err(SyscallError::ENOPROTOOPT)
+        );
+        assert_eq!(out, [0xa5; 3 * ENTRY_LEN]);
     }
 
     #[test]
