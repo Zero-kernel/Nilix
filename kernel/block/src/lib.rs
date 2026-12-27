@@ -2404,7 +2404,7 @@ mod tests {
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-    static BIO_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static BIO_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn block_mmio_preflight_rejects_page_above_architectural_width() {

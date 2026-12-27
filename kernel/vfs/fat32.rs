@@ -2231,6 +2231,10 @@ impl FileSystem for Fat32Fs {
                     .is_some_and(|p| p.starts_with("loop"))
     }
 
+    fn visit_backing_block_devices(&self, visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {
+        visit(&self.dev);
+    }
+
     fn root_inode(&self) -> Arc<dyn Inode> {
         self.root_inode
             .lock()

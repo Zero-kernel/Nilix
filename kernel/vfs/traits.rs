@@ -119,6 +119,11 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Invoke `visit` for every backing block device owned by this filesystem
+    /// (used by DM/loop cycle detection to prevent recursive filesystem->loop->DM
+    /// reload deadlocks).
+    fn visit_backing_block_devices(&self, _visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {}
+
     /// Nesting depth if this filesystem is an OverlayFS mount (`0` for non-overlay
     /// filesystems, `1..=MAX_OVERLAY_STACK_DEPTH` for stacked overlays).
     fn overlay_stack_depth(&self) -> u8 {

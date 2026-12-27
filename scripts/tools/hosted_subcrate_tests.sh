@@ -182,7 +182,7 @@ run_suite mm 192 0 \
     --features host_harness \
     --lib --locked
 
-run_suite block 60 0 \
+run_suite block 73 0 \
     --manifest-path kernel/block/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
@@ -235,7 +235,7 @@ run_suite crypto 4 0 \
     --manifest-path kernel/crypto/Cargo.toml \
     --target x86_64-unknown-linux-gnu --lib --locked -- --nocapture
 
-run_suite vfs 296 0 \
+run_suite vfs 300 0 \
     --manifest-path kernel/vfs/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \

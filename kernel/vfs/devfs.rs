@@ -4888,7 +4888,7 @@ impl BlockDevInode {
                 block::BlockError::ReadOnly => FsError::ReadOnly,
                 block::BlockError::NoMem => FsError::NoMem,
                 block::BlockError::Invalid => FsError::Invalid,
-                block::BlockError::Busy => FsError::Busy,
+                block::BlockError::Busy | block::BlockError::Suspended => FsError::Busy,
                 _ => FsError::Io,
             });
         }
@@ -5041,7 +5041,7 @@ impl Inode for BlockDevInode {
                     if !Arc::ptr_eq(&live, &self.device) {
                         return Err(FsError::NoDevice);
                     }
-                    let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+                    let _rescan_guard = crate::loopdev::lock_block_rescan();
                     if block::dm::GLOBAL_DM_REGISTRY
                         .lock()
                         .is_device_referenced(disk_name)
@@ -5096,7 +5096,7 @@ impl Inode for BlockDevInode {
                     let inode: Arc<dyn Inode> = opened;
                     return Ok(prepared.finalize(inode, flags, true));
                 } else {
-                    let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+                    let _rescan_guard = crate::loopdev::lock_block_rescan();
                     {
                         let dm_reg = block::dm::GLOBAL_DM_REGISTRY.lock();
                         if dm_reg.is_device_referenced(self.device.name())
@@ -5138,7 +5138,7 @@ impl Inode for BlockDevInode {
                 }
             }
             if flags.is_writable() {
-                let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+                let _rescan_guard = crate::loopdev::lock_block_rescan();
                 let dev_key = Arc::as_ptr(&self.device) as *const () as usize;
                 let parent_key = self
                     .device
@@ -5215,7 +5215,7 @@ impl Inode for BlockDevInode {
             return res.map_err(|e| match e {
                 block::BlockError::NoMem => FsError::NoMem,
                 block::BlockError::Invalid => FsError::Invalid,
-                block::BlockError::Busy => FsError::Busy,
+                block::BlockError::Busy | block::BlockError::Suspended => FsError::Busy,
                 _ => FsError::Io,
             });
         }
@@ -5305,6 +5305,7 @@ pub(crate) fn fsync_block_dev_inode(inode: &dyn Inode) -> Option<Result<(), FsEr
             Err(block::BlockError::NoMem) => Err(FsError::NoMem),
             Err(block::BlockError::ReadOnly) => Err(FsError::ReadOnly),
             Err(block::BlockError::NotSupported) => Err(FsError::NotSupported),
+            Err(block::BlockError::Suspended) => Err(FsError::Busy),
             Err(_) => Err(FsError::Io),
         },
         block::DurabilityGuarantee::Unsupported => Err(FsError::NotSupported),

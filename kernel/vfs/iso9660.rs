@@ -73,7 +73,7 @@ fn map_block_err(err: BlockError) -> FsError {
     match err {
         BlockError::NoMem => FsError::NoMem,
         BlockError::Invalid => FsError::Invalid,
-        BlockError::Busy => FsError::Busy,
+        BlockError::Busy | BlockError::Suspended => FsError::Busy,
         BlockError::ReadOnly => FsError::ReadOnly,
         BlockError::NotSupported => FsError::NotSupported,
         _ => FsError::Io,
@@ -1177,6 +1177,10 @@ impl FileSystem for Iso9660Fs {
                     .dev
                     .parent_name()
                     .is_some_and(|p| p.starts_with("loop")))
+    }
+
+    fn visit_backing_block_devices(&self, visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {
+        visit(&self.dev);
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {

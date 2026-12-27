@@ -2739,6 +2739,15 @@ impl FileSystem for OverlayFs {
             || self.lowers.as_slice().iter().any(|l| l.fs.is_loop_backed())
     }
 
+    fn visit_backing_block_devices(&self, visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {
+        if let Some(ref u) = self.upper {
+            u.fs.visit_backing_block_devices(visit);
+        }
+        for l in self.lowers.as_slice() {
+            l.fs.visit_backing_block_devices(visit);
+        }
+    }
+
     fn overlay_stack_depth(&self) -> u8 {
         self.stack_depth
     }

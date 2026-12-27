@@ -8650,7 +8650,7 @@ impl BlockMountLease {
         key: usize,
         parent_key: usize,
     ) -> Result<Self, FsError> {
-        let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+        let _rescan_guard = crate::loopdev::lock_block_rescan();
         if dev.as_dm_device().is_none() {
             let dm_reg = block::dm::GLOBAL_DM_REGISTRY.lock();
             if dm_reg.is_device_referenced(dev.name())
@@ -19331,6 +19331,10 @@ impl FileSystem for Ext2Fs {
                     .dev
                     .parent_name()
                     .is_some_and(|p| p.starts_with("loop"))
+    }
+
+    fn visit_backing_block_devices(&self, visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {
+        visit(&self.dev);
     }
 
     /// `Ok` means the mount is healthy, every buffered dirty write has
