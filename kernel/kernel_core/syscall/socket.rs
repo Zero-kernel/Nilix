@@ -1248,8 +1248,7 @@ fn sleep_current_uninterruptible_step(
         fn arm(&self, wake_tick: u64) {
             let _ = crate::process::with_process_ref(self.pid, |proc_arc| {
                 let proc = proc_arc.lock();
-                proc.sleep_uninterruptible
-                    .store(true, core::sync::atomic::Ordering::Release);
+                proc.set_sleep_uninterruptible(true);
                 proc.sleep_until_tick
                     .store(wake_tick, core::sync::atomic::Ordering::Release);
             });
@@ -1261,8 +1260,7 @@ fn sleep_current_uninterruptible_step(
                 let proc = proc_arc.lock();
                 proc.sleep_until_tick
                     .store(0, core::sync::atomic::Ordering::Release);
-                proc.sleep_uninterruptible
-                    .store(false, core::sync::atomic::Ordering::Release);
+                proc.set_sleep_uninterruptible(false);
             });
         }
     }

@@ -4180,6 +4180,30 @@ impl Inode for OverlayInode {
         backing.read_at(offset, buf)
     }
 
+    fn is_io_throttled(&self, op: kernel_core::cgroup::IoDirection) -> bool {
+        match op {
+            kernel_core::cgroup::IoDirection::Read => self
+                .data_backing()
+                .ok()
+                .is_some_and(|b| b.is_io_throttled(op)),
+            kernel_core::cgroup::IoDirection::Write => {
+                {
+                    let guard = self.inner.read();
+                    if let Some(ref upper) = guard.upper {
+                        return upper.is_io_throttled(op);
+                    }
+                }
+                if let Ok(fs) = self.upgrade_fs() {
+                    fs.upper_layer()
+                        .ok()
+                        .is_some_and(|upper| upper.root.is_io_throttled(op))
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     fn direct_io_align(&self) -> Option<usize> {
         if self.file_type != FileType::Regular {
             return None;

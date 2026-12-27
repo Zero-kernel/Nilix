@@ -15167,6 +15167,10 @@ fn populate_absent_file_pages_in_range(
                     Ok(n) if n <= copy_len - done => {
                         done += n;
                     }
+                    Err(SyscallError::EINTR) => {
+                        mm::buddy_allocator::free_physical_pages(frame, 1);
+                        return Err(SyscallError::EINTR);
+                    }
                     _ => {
                         mm::buddy_allocator::free_physical_pages(frame, 1);
                         return Err(SyscallError::ENOMEM);
@@ -16044,6 +16048,9 @@ fn madvise_populate_range(
                             Err(ElfDemandFaultError::Retry) => {
                                 crate::scheduler_hook::force_reschedule();
                                 continue;
+                            }
+                            Err(ElfDemandFaultError::Interrupted) => {
+                                return Err(SyscallError::EINTR);
                             }
                             Err(ElfDemandFaultError::Fatal | ElfDemandFaultError::Bus) => {
                                 return Err(SyscallError::EFAULT);

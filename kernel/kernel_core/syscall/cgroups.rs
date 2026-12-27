@@ -637,14 +637,14 @@ pub(super) fn sys_cgroup_set_limit(
             limits.pids_max = Some(value);
         }
         CGROUP_LIMIT_IO_MAX_BPS => {
-            // value is bytes per second limit (0 means unlimited)
+            // value is bytes per second limit (u64::MAX means unlimited; 0 is rejected)
             if value == 0 {
                 return Err(SyscallError::EINVAL);
             }
             limits.io_max_bytes_per_sec = Some(value);
         }
         CGROUP_LIMIT_IO_MAX_IOPS => {
-            // value is IOPS limit (0 means unlimited)
+            // value is IOPS limit (u64::MAX means unlimited; 0 is rejected)
             if value == 0 {
                 return Err(SyscallError::EINVAL);
             }

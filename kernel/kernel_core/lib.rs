@@ -485,10 +485,12 @@ pub use user_namespace::{
 // Cgroup v2 support
 pub use cgroup::{
     account_cpu_time,
+    // IO throttling (io.max) enforcement
+    acquire_io_lease,
+    acquire_io_lease_current,
     cgroup_count,
     // CPU quota (cpu.max) enforcement
     charge_cpu_quota,
-    // IO throttling (io.max) enforcement
     charge_io,
     check_fork_allowed,
     check_memory_allowed,
@@ -506,9 +508,12 @@ pub use cgroup::{
     poll_throttle_replenishment,
     record_io_completion,
     root_cgroup,
+    try_acquire_io_lease_nonblocking,
     try_charge_memory,
     uncharge_memory,
     wait_for_io_window,
+    AsyncIoReservation,
+    AsyncIoStep,
     CgroupArc,
     CgroupArcAllocator,
     CgroupControllers,
@@ -520,8 +525,10 @@ pub use cgroup::{
     CgroupStatsSnapshot,
     CgroupWeak,
     CpuQuotaStatus,
+    IoChargeLease,
     IoDirection,
     IoThrottleStatus,
+    PreAdmittedIoScopeGuard,
     CGROUP_REGISTRY,
     MAX_CGROUPS,
     MAX_CGROUP_DEPTH,

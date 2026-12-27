@@ -4459,7 +4459,7 @@ impl Inode for ProcStatInode {
                     if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
                         continue;
                     }
-                    if p.sleep_uninterruptible.load(Ordering::Acquire) {
+                    if p.is_sleep_uninterruptible() {
                         procs_blocked = procs_blocked.saturating_add(1);
                     } else if matches!(p.state, ProcessState::Ready | ProcessState::Running)
                         && !p.is_sched_stopped()
@@ -10596,7 +10596,7 @@ fn generate_status(
             _ if process.ptrace_stopped => ('t', "tracing stop"),
             _ if process.stopped => ('T', "stopped"),
             ProcessState::Ready | ProcessState::Running if process.is_sleep_armed() => {
-                if process.sleep_uninterruptible.load(Ordering::Acquire) {
+                if process.is_sleep_uninterruptible() {
                     ('D', "disk sleep")
                 } else {
                     ('S', "sleeping")
@@ -10708,7 +10708,7 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             _ if process.ptrace_stopped => 't',
             _ if process.stopped => 'T',
             ProcessState::Ready | ProcessState::Running if process.is_sleep_armed() => {
-                if process.sleep_uninterruptible.load(Ordering::Acquire) {
+                if process.is_sleep_uninterruptible() {
                     'D'
                 } else {
                     'S'
@@ -13767,16 +13767,13 @@ mod thread_listing_tests {
         );
 
         // 3) uninterruptible sleep -> D (disk sleep)
-        proc_arc
-            .lock()
-            .sleep_uninterruptible
-            .store(true, Ordering::Release);
+        proc_arc.lock().set_sleep_uninterruptible(true);
         assert!(read_all(&status_inode).contains("State:\tD (disk sleep)\n"));
 
         // 4) disarmed -> R (running)
         {
             let g = proc_arc.lock();
-            g.sleep_uninterruptible.store(false, Ordering::Release);
+            g.set_sleep_uninterruptible(false);
             g.sleep_until_ns.store(0, Ordering::Release);
         }
         assert!(read_all(&status_inode).contains("State:\tR (running)\n"));

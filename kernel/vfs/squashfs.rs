@@ -1844,6 +1844,10 @@ impl Inode for SquashFsInode {
         self.fs_id
     }
 
+    fn is_io_throttled(&self, _op: kernel_core::cgroup::IoDirection) -> bool {
+        true
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
         let size = match self.meta.kind {

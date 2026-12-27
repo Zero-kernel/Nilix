@@ -1209,6 +1209,72 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Returns `true` when reads/writes on this open file description are
+    /// subject to cgroup `io.max` block/disk I/O throttling (e.g., disk-backed
+    /// filesystems and raw block devices). Non-disk descriptors (pipes, sockets,
+    /// ramfs/tmpfs/procfs) return `false`.
+    fn is_io_throttled(&self, _op: crate::cgroup::IoDirection) -> bool {
+        false
+    }
+
+    /// Pre-validate access flags, `O_DIRECT` alignment, and estimate readable
+    /// bytes (`offset == u64::MAX` snapshots the implicit OFD offset without
+    /// holding any lock across parking) for async `io_uring` `io-wq` admission.
+    fn io_uring_preflight(
+        &self,
+        _op: crate::cgroup::IoDirection,
+        _offset: u64,
+        len: usize,
+    ) -> Result<usize, SyscallError> {
+        Ok(len)
+    }
+
+    /// Vectorized `io_uring` preflight validating each non-zero iovec element
+    /// individually (preserving partial-vector prefix semantics, `O_DIRECT | O_APPEND`
+    /// EOF validation, and sequential implicit-offset advancement) before async
+    /// `io.max` throttle admission.
+    fn io_uring_preflight_iov(
+        &self,
+        op: crate::cgroup::IoDirection,
+        offset: u64,
+        iovecs: &[(usize, usize)],
+        max_elem_len: usize,
+    ) -> Result<usize, SyscallError> {
+        let mut total = 0usize;
+        let mut cur_off = offset;
+        let mut saw_non_zero = false;
+        for &(_, len) in iovecs {
+            if len == 0 {
+                continue;
+            }
+            saw_non_zero = true;
+            if len > max_elem_len {
+                if total == 0 {
+                    return Err(SyscallError::E2BIG);
+                }
+                break;
+            }
+            match self.io_uring_preflight(op, cur_off, len) {
+                Ok(est) => {
+                    let step = est.min(len);
+                    total = total.saturating_add(step);
+                    if cur_off != u64::MAX {
+                        cur_off = cur_off.saturating_add(step as u64);
+                    }
+                    if matches!(op, crate::cgroup::IoDirection::Read) && step < len {
+                        break;
+                    }
+                }
+                Err(_) if total > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if !saw_non_zero {
+            let _ = self.io_uring_preflight(op, offset, 0)?;
+        }
+        Ok(total)
+    }
+
     /// Lock-order-safe fast `lseek` under `Process` lock for leaf-only modes
     /// (`SEEK_SET`/`SEEK_CUR` or immediate `ESPIPE`), returning `None` when
     /// inode/VFS locks are required (`SEEK_END`) so `sys_lseek` drops `Process`
@@ -9948,10 +10014,12 @@ pub struct Process {
     /// (or an interrupting signal/kill/ptrace arrives).
     pub sleep_until_ns: AtomicU64,
 
-    /// When `true`, `sleep_until_tick` represents an uninterruptible kernel wait
-    /// fallback (e.g. when the global waiter table is full) that must not wake
-    /// early on pending signals, kills, or ptrace stops.
-    pub sleep_uninterruptible: AtomicBool,
+    /// Sleep interruptibility mode for an active `sleep_until_tick` / `sleep_until_ns`:
+    /// - `0` (`SLEEP_MODE_INTERRUPTIBLE`): normal interruptible sleep (wakes on signals)
+    /// - `1` (`SLEEP_MODE_KILLABLE`): killable sleep (e.g. cgroup `io.max` throttle;
+    ///   ignores ordinary caught signals, wakes on `SIGKILL`/`pending_kill`/`exec_handoff`/ptrace)
+    /// - `2` (`SLEEP_MODE_UNINTERRUPTIBLE`): uninterruptible kernel wait fallback
+    pub sleep_mode: core::sync::atomic::AtomicU8,
 
     /// Priority Inheritance: 未应用 PI 的动态优先级基线
     ///
@@ -11276,7 +11344,7 @@ impl Process {
                 dl: _,
                 sleep_until_tick: _,
                 sleep_until_ns: _,
-                sleep_uninterruptible: _,
+                sleep_mode: _,
                 oom_score_adj: _,
                 pdeathsig: _,
                 is_child_subreaper: _,
@@ -11500,7 +11568,7 @@ impl Process {
         addr_of_mut!((*dst).dl).write(crate::sched_policy::DeadlineEntity::default());
         addr_of_mut!((*dst).sleep_until_tick).write(AtomicU64::new(0));
         addr_of_mut!((*dst).sleep_until_ns).write(AtomicU64::new(0));
-        addr_of_mut!((*dst).sleep_uninterruptible).write(AtomicBool::new(false));
+        addr_of_mut!((*dst).sleep_mode).write(core::sync::atomic::AtomicU8::new(0));
         addr_of_mut!((*dst).oom_score_adj).write(0);
         addr_of_mut!((*dst).pdeathsig).write(0);
         addr_of_mut!((*dst).is_child_subreaper).write(false);
@@ -12241,8 +12309,19 @@ impl Process {
         } else {
             now_tick.saturating_add(1)
         };
-        if self.sleep_uninterruptible.load(Ordering::Acquire) {
-            return Some(effective_wake);
+        match self.sleep_mode.load(Ordering::Acquire) {
+            2 => return Some(effective_wake),
+            1 => {
+                if self.pending_kill.load(Ordering::Acquire)
+                    || (self.wait_pending_bits() & crate::signal::Signal::SIGKILL.bit()) != 0
+                    || self.ptrace_request_stop_sig != 0
+                    || self.exec_handoff.is_some()
+                {
+                    return None;
+                }
+                return Some(effective_wake);
+            }
+            _ => {}
         }
         if self.pending_kill.load(Ordering::Acquire)
             || self.ptrace_request_stop_sig != 0
@@ -12259,6 +12338,39 @@ impl Process {
     #[inline]
     pub fn is_sleeping_at(&self, now_tick: u64) -> bool {
         self.active_sleep_deadline(now_tick).is_some()
+    }
+
+    /// Returns `true` when in uninterruptible sleep mode (`sleep_mode == 2`).
+    #[inline]
+    pub fn is_sleep_uninterruptible(&self) -> bool {
+        self.sleep_mode.load(Ordering::Acquire) == 2
+    }
+
+    /// Set or clear uninterruptible sleep mode (`2` vs `0`).
+    #[inline]
+    pub fn set_sleep_uninterruptible(&self, uninterruptible: bool) {
+        self.sleep_mode
+            .store(if uninterruptible { 2 } else { 0 }, Ordering::Release);
+    }
+
+    /// Set or clear killable sleep mode (`1` vs `0`).
+    #[inline]
+    pub fn set_sleep_killable(&self, killable: bool) {
+        self.sleep_mode
+            .store(if killable { 1 } else { 0 }, Ordering::Release);
+    }
+
+    /// Clear any special sleep mode back to normal interruptible (`0`).
+    #[inline]
+    pub fn clear_sleep_mode(&self) {
+        self.sleep_mode.store(0, Ordering::Release);
+    }
+
+    /// Returns `true` if an active sleep ignores ordinary non-fatal signals
+    /// (either uninterruptible or killable sleep mode).
+    #[inline]
+    pub fn sleep_blocks_nonfatal_signal(&self) -> bool {
+        self.sleep_mode.load(Ordering::Acquire) != 0
     }
 
     /// Returns `true` whenever a sleep deadline guard (`sleep_until_tick` or
@@ -15039,7 +15151,7 @@ fn try_pop_recycled_pcb_for_fork(
                 dl: _,
                 sleep_until_tick: _,
                 sleep_until_ns: _,
-                sleep_uninterruptible: _,
+                sleep_mode: _,
                 oom_score_adj: _,
                 pdeathsig: _,
                 is_child_subreaper: _,
@@ -15235,7 +15347,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.dl.release_bandwidth();
         proc.sleep_until_tick.store(0, Ordering::Release);
         proc.sleep_until_ns.store(0, Ordering::Release);
-        proc.sleep_uninterruptible.store(false, Ordering::Release);
+        proc.clear_sleep_mode();
         proc.oom_score_adj = 0;
         proc.pdeathsig = 0;
         proc.is_child_subreaper = false;
@@ -20871,6 +20983,23 @@ pub fn try_exec_handoff_stub(pid: ProcessId) -> Option<u64> {
         .filter(|&stub_va| stub_va != 0)
 }
 
+/// Process-context (IF=1) version of [`try_exec_handoff_stub`] that acquires
+/// `PROCESS_TABLE` and the PCB lock without failing spuriously on contention.
+pub fn exec_handoff_stub(pid: ProcessId) -> Option<u64> {
+    if EXEC_HANDOFFS_PENDING.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let proc_arc = get_process(pid)?;
+    let proc = proc_arc.lock();
+    if proc.pending_kill.load(Ordering::Acquire) {
+        return None;
+    }
+    proc.exec_handoff
+        .as_ref()
+        .map(|handoff| handoff.stub_va)
+        .filter(|&stub_va| stub_va != 0)
+}
+
 /// Request that a remote process terminates itself at a safe point.
 ///
 /// Used by `exit_group()` to avoid cross-CPU UAF: sibling threads may be running
@@ -20977,7 +21106,7 @@ pub(crate) fn request_process_exit_locked(
     // selectable. Every consumer that can act on the request takes this PCB
     // guard, so it cannot observe the post-publication normalization half-done.
     proc.pending_exit_code.store(exit_code, Ordering::Relaxed);
-    if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
+    if !proc.is_sleep_uninterruptible() {
         proc.sleep_until_tick.store(0, Ordering::Release);
         proc.sleep_until_ns.store(0, Ordering::Release);
     }
@@ -21484,7 +21613,7 @@ pub fn resume_job_control_locked(
             && (crate::signal::should_abort_pending_block(proc)
                 || ((proc.wait_pending_bits() | proc.ptrace_pending_bits()) & proc.sigwait_mask)
                     != 0));
-    if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
+    if !proc.is_sleep_uninterruptible() {
         proc.sleep_until_tick.store(0, Ordering::Release);
         proc.sleep_until_ns.store(0, Ordering::Release);
     }
@@ -21525,7 +21654,7 @@ pub(crate) fn resume_ptrace_stop_locked(
             && (crate::signal::should_abort_pending_block(proc)
                 || ((proc.wait_pending_bits() | proc.ptrace_pending_bits()) & proc.sigwait_mask)
                     != 0));
-    if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
+    if !proc.is_sleep_uninterruptible() {
         proc.sleep_until_tick.store(0, Ordering::Release);
         proc.sleep_until_ns.store(0, Ordering::Release);
     }
@@ -21790,6 +21919,230 @@ pub fn current_cgroup_id_fast() -> crate::cgroup::CgroupId {
     let cpu = cpu_local::current_cpu_id();
     let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
     CURRENT_CGROUP_ID[idx].cgroup_id.load(Ordering::Relaxed)
+}
+
+/// Fixed-size PID-keyed table for task-local I/O cgroup overrides (used by
+/// asynchronous `io_uring` `io-wq` workers acting for a submitting owner).
+/// Keeps `Process` PCB size unchanged while remaining safe across sleep and
+/// cross-CPU migration because entries are keyed by worker `ProcessId`.
+const MAX_IO_CGROUP_OVERRIDES: usize = 64;
+static IO_CGROUP_OVERRIDE_ACTIVE: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+static IO_CGROUP_OVERRIDES: Mutex<[(ProcessId, crate::cgroup::CgroupId); MAX_IO_CGROUP_OVERRIDES]> =
+    Mutex::new([(0, 0); MAX_IO_CGROUP_OVERRIDES]);
+
+#[inline]
+pub(crate) fn io_task_slot_pid() -> Option<ProcessId> {
+    #[cfg(any(test, all(feature = "host_harness", not(target_os = "none"))))]
+    {
+        Some(current_pid().unwrap_or(ProcessId::MAX))
+    }
+    #[cfg(not(any(test, all(feature = "host_harness", not(target_os = "none")))))]
+    {
+        current_pid()
+    }
+}
+
+#[inline]
+fn lookup_io_cgroup_override(pid: ProcessId) -> Option<crate::cgroup::CgroupId> {
+    if IO_CGROUP_OVERRIDE_ACTIVE.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let table = IO_CGROUP_OVERRIDES.lock();
+    for &(slot_pid, cgid) in table.iter() {
+        if slot_pid == pid {
+            return Some(cgid);
+        }
+    }
+    None
+}
+
+/// Read the authoritative cgroup ID for I/O admission/accounting of the current
+/// task: honors any active task-local `IoCgroupOverrideGuard` (e.g. `io_uring`
+/// `io-wq` worker acting for a submitting owner) and otherwise reads `proc.cgroup_id`
+/// directly from the PCB so remote cgroup migrations are observed immediately.
+///
+/// Process-context ONLY (outside VFS/device/bucket locks).
+pub fn current_authoritative_io_cgroup_id() -> crate::cgroup::CgroupId {
+    if let Some(slot_pid) = io_task_slot_pid() {
+        if let Some(ov) = lookup_io_cgroup_override(slot_pid) {
+            return ov;
+        }
+    }
+    let Some(pid) = current_pid() else {
+        return current_cgroup_id_fast();
+    };
+    with_process_ref(pid, |proc_arc| proc_arc.lock().cgroup_id)
+        .unwrap_or_else(current_cgroup_id_fast)
+}
+
+/// Exception-return classification produced atomically under one PCB guard
+/// when a demand page fault aborts with `ElfDemandFaultError::Interrupted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemandFaultInterruptAction {
+    /// Pending cross-CPU process exit request consumed atomically with its
+    /// exact exit code (never misclassified as group-wide SIGKILL 137).
+    PendingExit(i32),
+    /// Raw `SIGKILL` pending bit is set (without a more specific pending exit).
+    Sigkill,
+    /// `exec_handoff` is active — redirect user RIP to the trampoline stub.
+    ExecHandoff(u64),
+    /// A ptrace stop request or traced signal is pending — deliver the stop
+    /// immediately at this exception safe point using the saved user frame.
+    PtraceStop,
+    /// Non-fatal interruption — return cleanly to exception exit.
+    ReturnToUser,
+}
+
+/// Atomically classify a demand-fault `Interrupted` outcome under ONE PCB guard
+/// so a pending process exit posted concurrently cannot race with raw `SIGKILL`
+/// and be misclassified as group-wide termination with code 137.
+pub fn classify_demand_fault_interrupt(pid: ProcessId) -> DemandFaultInterruptAction {
+    let Some(proc_arc) = get_process(pid) else {
+        return DemandFaultInterruptAction::ReturnToUser;
+    };
+    let proc = proc_arc.lock();
+    if proc.teardown_claimed.load(Ordering::Acquire)
+        || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+    {
+        proc.pending_kill.store(false, Ordering::Relaxed);
+        return DemandFaultInterruptAction::ReturnToUser;
+    }
+    if proc.pending_kill.swap(false, Ordering::AcqRel) {
+        return DemandFaultInterruptAction::PendingExit(
+            proc.pending_exit_code.load(Ordering::Acquire),
+        );
+    }
+    if (proc.wait_pending_bits() & crate::signal::Signal::SIGKILL.bit()) != 0 {
+        return DemandFaultInterruptAction::Sigkill;
+    }
+    if let Some(stub_va) = proc
+        .exec_handoff
+        .as_ref()
+        .map(|h| h.stub_va)
+        .filter(|&va| va != 0)
+    {
+        return DemandFaultInterruptAction::ExecHandoff(stub_va);
+    }
+    if proc.ptrace_request_stop_sig != 0
+        || (proc.tracer_pid.is_some() && (proc.wait_pending_bits() & !proc.blocked) != 0)
+    {
+        return DemandFaultInterruptAction::PtraceStop;
+    }
+    DemandFaultInterruptAction::ReturnToUser
+}
+
+/// Lock-free local-CPU context check: returns `true` ONLY when the current CPU
+/// has interrupts enabled, is preemptible, and is not in hard-IRQ or soft-progress
+/// context (never reads cross-CPU `nmi_active()`). Safe to call BEFORE any
+/// blocking `PROCESS_TABLE` / PCB lock acquisition.
+#[inline]
+pub fn current_context_is_basic_task_context() -> bool {
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        cpu_local::current_cpu_is_preemptible_task_context()
+    }
+}
+
+/// Returns `true` ONLY when the current execution context is a live, preemptible,
+/// interrupts-enabled task context that may safely block/reschedule in cgroup I/O
+/// throttling without stranding a zombie or deadlocking an IRQ/spinlock holder.
+pub fn current_task_can_sleep_for_io() -> bool {
+    if !current_context_is_basic_task_context() {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        let Some(pid) = current_pid() else {
+            return false;
+        };
+        with_process_ref(pid, |proc_arc| {
+            let proc = proc_arc.lock();
+            !matches!(
+                proc.state,
+                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+            ) && !proc.teardown_claimed.load(Ordering::Acquire)
+        })
+        .unwrap_or(false)
+    }
+}
+
+/// Nonblocking fatal-signal / abort check safe to invoke with local IRQs disabled.
+/// Returns `Some(true)` if a fatal exit, pending `SIGKILL`, `exec_handoff`, or
+/// ptrace stop request is pending, `Some(false)` if definitively clear, or `None`
+/// if `PROCESS_TABLE` / PCB lock was contended (caller should restore IRQs and retry).
+pub fn try_current_io_fatal_pending() -> Option<bool> {
+    let pid = current_pid()?;
+    let Some(Some(arc)) = try_get_process(pid) else {
+        return None;
+    };
+    let proc = arc.try_lock()?;
+    let fatal = wait_abort_locked(&proc)
+        || (proc.wait_pending_bits() & crate::signal::Signal::SIGKILL.bit()) != 0
+        || proc.ptrace_request_stop_sig != 0;
+    Some(fatal)
+}
+
+/// Nestable task-local RAII guard overriding the current task's I/O cgroup ID
+/// (safe across sleep and cross-CPU migration because entries are keyed by task PID).
+/// Fails closed with `SyscallError::EAGAIN` if the task has no PID or the fixed
+/// override table is full (never silently falls back to the worker's cgroup).
+pub struct IoCgroupOverrideGuard {
+    pid: ProcessId,
+    prev: Option<crate::cgroup::CgroupId>,
+}
+
+impl IoCgroupOverrideGuard {
+    pub fn try_enter(
+        cgroup_id: crate::cgroup::CgroupId,
+    ) -> Result<Self, crate::syscall::SyscallError> {
+        let pid = io_task_slot_pid().ok_or(crate::syscall::SyscallError::ESRCH)?;
+        let mut table = IO_CGROUP_OVERRIDES.lock();
+        for slot in table.iter_mut() {
+            if slot.0 == pid {
+                let prev = slot.1;
+                slot.1 = cgroup_id;
+                return Ok(Self {
+                    pid,
+                    prev: Some(prev),
+                });
+            }
+        }
+        for slot in table.iter_mut() {
+            if slot.0 == 0 {
+                *slot = (pid, cgroup_id);
+                // lint-fetch-add: allow (bounded active override count <= MAX_IO_CGROUP_OVERRIDES)
+                IO_CGROUP_OVERRIDE_ACTIVE.fetch_add(1, Ordering::AcqRel);
+                return Ok(Self { pid, prev: None });
+            }
+        }
+        Err(crate::syscall::SyscallError::EAGAIN)
+    }
+}
+
+impl Drop for IoCgroupOverrideGuard {
+    fn drop(&mut self) {
+        let mut table = IO_CGROUP_OVERRIDES.lock();
+        for slot in table.iter_mut() {
+            if slot.0 == self.pid {
+                if let Some(prev) = self.prev {
+                    slot.1 = prev;
+                } else {
+                    *slot = (0, 0);
+                    IO_CGROUP_OVERRIDE_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                }
+                break;
+            }
+        }
+    }
 }
 
 // ========== 进程凭证访问 (DAC支持) ==========
@@ -30646,13 +30999,18 @@ pub(crate) fn retarget_shared_signals_mask(
             proc.shared_chosen |= accepted;
             remaining &= !accepted;
             retargeted_any = true;
-            let is_sleeping =
-                proc.is_sleep_armed() && !proc.sleep_uninterruptible.load(Ordering::Acquire);
+            let sigkill_in_accepted = (accepted & crate::signal::Signal::SIGKILL.bit()) != 0;
+            let sleep_blocks = if sigkill_in_accepted {
+                proc.is_sleep_uninterruptible()
+            } else {
+                proc.sleep_blocks_nonfatal_signal()
+            };
+            let is_sleeping = proc.is_sleep_armed() && !sleep_blocks;
             if (proc.state == ProcessState::Blocked || is_sleeping)
                 && !proc.stopped
                 && !proc.ptrace_stopped
             {
-                if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
+                if !sleep_blocks {
                     proc.sleep_until_tick.store(0, Ordering::Release);
                     proc.sleep_until_ns.store(0, Ordering::Release);
                 }

@@ -1354,14 +1354,20 @@ pub fn register_syscall_callbacks() {
             if !st.mode.is_file() {
                 return Err(SyscallError::EACCES);
             }
-            Ok(fd)
+            if !st.size.is_multiple_of(64) {
+                return Err(SyscallError::EINVAL);
+            }
+            if st.ino == 0 {
+                return Err(SyscallError::EIO);
+            }
+            Ok((fd, kernel_core::acct::AcctStreamKey(st.dev, st.ino)))
         },
         append: |fd, buf| {
             let handle = fd
                 .as_any()
                 .downcast_ref::<crate::traits::FileHandle>()
                 .ok_or(SyscallError::EBADF)?;
-            handle.write(buf).map_err(fs_error_to_syscall)
+            handle.write_unthrottled(buf).map_err(fs_error_to_syscall)
         },
     });
     kernel_core::swap::register_vfs_swap_callbacks(kernel_core::swap::VfsSwapCallbacks {

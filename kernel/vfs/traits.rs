@@ -716,6 +716,15 @@ pub trait Inode: Send + Sync {
         false
     }
 
+    /// True when I/O to this inode is backed by a block device or disk
+    /// filesystem subject to cgroup v2 `io.max` throttling and `io.stat`
+    /// accounting. Defaults to `self.is_disk_backed()`; read-only disk
+    /// filesystems (`squashfs`, `iso9660`) and `overlayfs` override this to
+    /// reflect their actual storage backing.
+    fn is_io_throttled(&self, _op: kernel_core::cgroup::IoDirection) -> bool {
+        self.is_disk_backed()
+    }
+
     /// Write data at given offset (synchronous / direct inode mutation).
     ///
     /// Default implementation returns NotSupported. Regular files should override.
@@ -2784,61 +2793,77 @@ impl Drop for FileHandle {
     }
 }
 
-/// Returns `true` when `inode`/`owner` is backed by a block device or disk
-/// filesystem subject to cgroup v2 `io.max` throttling and `io.stat` accounting.
+/// Returns `true` when `inode` is backed by a block device or disk filesystem
+/// subject to cgroup v2 `io.max` throttling and `io.stat` accounting.
 #[inline]
 fn inode_is_block_io_throttled(
     inode: &Arc<dyn Inode>,
-    owner: &FileLifetime,
-    is_special: bool,
+    op: kernel_core::cgroup::IoDirection,
 ) -> bool {
-    if is_special {
-        return inode
-            .stat()
-            .map(|st| st.mode.file_type == FileType::BlockDevice)
-            .unwrap_or(false);
-    }
-    let fs_type = match owner {
-        FileLifetime::Mount(mount) => mount.fs.fs_type(),
-        FileLifetime::Filesystem(fs) => fs.fs_type(),
-    };
-    matches!(
-        fs_type,
-        "ext2" | "ext3" | "ext4" | "vfat" | "fat32" | "squashfs" | "iso9660" | "overlay"
-    )
+    inode.is_io_throttled(op) || crate::devfs::block_device_from_inode(inode.as_ref()).is_some()
 }
 
-/// Enforce cgroup v2 `io.max` BEFORE acquiring OFD/filesystem/device locks.
-/// Returns `Ok(Some(cgid))` when the I/O should be accounted on completion.
+/// Estimate the byte reservation needed for a read of `req_len` starting at
+/// `offset` on `inode`, avoiding unnecessary waits/charges on EOF or small
+/// regular files. Callers MUST bound the submitted read slice to the returned
+/// length so concurrent file growth can never transfer more bytes than reserved.
+#[inline]
+fn estimate_read_charge_bytes(
+    inode: &Arc<dyn Inode>,
+    offset: u64,
+    req_len: usize,
+    direct_align: Option<usize>,
+    is_special: bool,
+) -> usize {
+    if req_len == 0 || is_special {
+        return req_len;
+    }
+    let Ok(st) = inode.stat() else {
+        return req_len;
+    };
+    if st.mode.file_type != FileType::Regular {
+        return req_len;
+    }
+    let rem = st.size.saturating_sub(offset).min(req_len as u64) as usize;
+    if rem == 0 {
+        return 0;
+    }
+    if let Some(align) = direct_align.filter(|&a| a > 1) {
+        rem.div_ceil(align).saturating_mul(align).min(req_len)
+    } else {
+        rem
+    }
+}
+
+/// Acquire a cgroup v2 `io.max` RAII lease BEFORE acquiring OFD/filesystem/device
+/// locks. Dropping the returned lease without calling `cgroup_io_finish()`
+/// automatically refunds all debited tokens across the pinned ancestor chain.
 #[inline]
 fn cgroup_io_begin(
     inode: &Arc<dyn Inode>,
-    owner: &FileLifetime,
-    is_special: bool,
     bytes: usize,
     op: kernel_core::cgroup::IoDirection,
-) -> Result<Option<kernel_core::cgroup::CgroupId>, FsError> {
-    if bytes == 0 || !inode_is_block_io_throttled(inode, owner, is_special) {
+    allow_ptrace_stop: bool,
+) -> Result<Option<kernel_core::cgroup::IoChargeLease>, FsError> {
+    if bytes == 0
+        || kernel_core::cgroup::has_pre_admitted_io_scope()
+        || !inode_is_block_io_throttled(inode, op)
+    {
         return Ok(None);
     }
-    let cgid = kernel_core::process::current_cgroup_id_fast();
-    match kernel_core::cgroup::wait_for_io_window(cgid, bytes as u64, op) {
-        kernel_core::cgroup::IoThrottleStatus::Interrupted => Err(FsError::Interrupted),
-        _ => Ok(Some(cgid)),
+    match kernel_core::cgroup::acquire_io_lease_current(bytes as u64, op, allow_ptrace_stop) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(kernel_core::cgroup::IoThrottleStatus::Interrupted) => Err(FsError::Interrupted),
+        Err(_) => Err(FsError::Again),
     }
 }
 
-/// Account completed disk/block I/O bytes and IOPS outside filesystem/device locks.
+/// Settle a cgroup v2 `io.max` lease with actual transferred bytes outside
+/// filesystem/device locks (recording `io.stat` and refunding any unused prefix).
 #[inline]
-fn cgroup_io_finish(
-    cgid: Option<kernel_core::cgroup::CgroupId>,
-    bytes: usize,
-    op: kernel_core::cgroup::IoDirection,
-) {
-    if let Some(id) = cgid {
-        if bytes > 0 {
-            kernel_core::cgroup::record_io_completion(id, bytes as u64, op);
-        }
+fn cgroup_io_finish(lease: Option<kernel_core::cgroup::IoChargeLease>, bytes: usize) {
+    if let Some(lease) = lease {
+        lease.finish(bytes as u64);
     }
 }
 
@@ -3086,7 +3111,49 @@ impl FileHandle {
                 return Ok(count);
             }
         }
-        self.inode.read_at_with_commit(offset, buf, commit)
+        let charge_len =
+            if inode_is_block_io_throttled(&self.inode, kernel_core::cgroup::IoDirection::Read) {
+                estimate_read_charge_bytes(
+                    &self.inode,
+                    offset,
+                    buf.len(),
+                    None,
+                    self.is_special_cached(),
+                )
+            } else {
+                buf.len()
+            };
+        if charge_len == 0 && !buf.is_empty() {
+            return Ok(0);
+        }
+        let io_lease = cgroup_io_begin(
+            &self.inode,
+            charge_len,
+            kernel_core::cgroup::IoDirection::Read,
+            true,
+        )?;
+        let mut backing_bytes = 0usize;
+        let mut wrapped_commit = |bytes: &[u8]| {
+            backing_bytes = bytes.len();
+            commit(bytes)
+        };
+        let res =
+            self.inode
+                .read_at_with_commit(offset, &mut buf[..charge_len], &mut wrapped_commit);
+        drop(wrapped_commit);
+        match res {
+            Ok(n) => {
+                let actual = if backing_bytes > 0 { backing_bytes } else { n };
+                cgroup_io_finish(io_lease, actual);
+                Ok(n)
+            }
+            Err(e) => {
+                if backing_bytes > 0 {
+                    cgroup_io_finish(io_lease, backing_bytes);
+                }
+                Err(e)
+            }
+        }
     }
 
     fn try_clone_descriptor(&self) -> Result<FileDescriptor, ()> {
@@ -3187,40 +3254,95 @@ impl FileHandle {
             return Ok(n);
         }
 
-        let io_cgid = cgroup_io_begin(
-            &self.inode,
-            self.offset.owner(),
-            self.is_special_cached(),
-            buf.len(),
-            kernel_core::cgroup::IoDirection::Read,
-        )?;
         let flags = self.flags();
-        let _pos_guard = if self.seekable {
-            Some(self.offset.lock_pos())
+        let direct_align = if flags.is_direct() {
+            self.inode.direct_io_align()
         } else {
             None
         };
-        let read_start = *self.offset.lock();
-        let n = if flags.is_direct() {
-            if let Some(align) = self.inode.direct_io_align() {
+        let throttled =
+            inode_is_block_io_throttled(&self.inode, kernel_core::cgroup::IoDirection::Read);
+        let mut snap_off = *self.offset.lock();
+        if let Some(align) = direct_align {
+            if !buf.is_empty()
+                && (!buf.len().is_multiple_of(align) || !snap_off.is_multiple_of(align as u64))
+            {
+                return Err(FsError::Invalid);
+            }
+        }
+        let (read_start, n) = loop {
+            let charge_len = if throttled {
+                estimate_read_charge_bytes(
+                    &self.inode,
+                    snap_off,
+                    buf.len(),
+                    direct_align,
+                    self.is_special_cached(),
+                )
+            } else {
+                buf.len()
+            };
+            let io_lease = if charge_len > 0 {
+                cgroup_io_begin(
+                    &self.inode,
+                    charge_len,
+                    kernel_core::cgroup::IoDirection::Read,
+                    true,
+                )?
+            } else {
+                None
+            };
+            // Declare `_pos_guard` AFTER `io_lease` so `_pos_guard` always drops
+            // before `io_lease` on early error returns (never locking io_throttle under pos_lock).
+            let _pos_guard = if self.seekable {
+                Some(self.offset.lock_pos())
+            } else {
+                None
+            };
+            let read_start = *self.offset.lock();
+            if let Some(align) = direct_align {
                 if !buf.is_empty()
                     && (!read_start.is_multiple_of(align as u64)
                         || !buf.len().is_multiple_of(align))
                 {
                     return Err(FsError::Invalid);
                 }
-                self.inode.read_direct_at(read_start, buf)?
-            } else {
-                self.inode.read_at(read_start, buf)?
             }
-        } else {
-            self.inode.read_at(read_start, buf)?
+            if throttled && charge_len == 0 && !buf.is_empty() {
+                let live_est = estimate_read_charge_bytes(
+                    &self.inode,
+                    read_start,
+                    buf.len(),
+                    direct_align,
+                    self.is_special_cached(),
+                );
+                if live_est == 0 {
+                    drop(_pos_guard);
+                    return Ok(0);
+                }
+                drop(_pos_guard);
+                snap_off = read_start;
+                continue;
+            }
+            let slice = &mut buf[..charge_len];
+            let n = if let Some(align) = direct_align {
+                if !slice.is_empty()
+                    && (!read_start.is_multiple_of(align as u64)
+                        || !slice.len().is_multiple_of(align))
+                {
+                    return Err(FsError::Invalid);
+                }
+                self.inode.read_direct_at(read_start, slice)?
+            } else {
+                self.inode.read_at(read_start, slice)?
+            };
+            if self.seekable && n > 0 {
+                *self.offset.lock() = read_start.saturating_add(n as u64);
+            }
+            drop(_pos_guard);
+            cgroup_io_finish(io_lease, n);
+            break (read_start, n);
         };
-        if self.seekable && n > 0 {
-            *self.offset.lock() = read_start.saturating_add(n as u64);
-        }
-        drop(_pos_guard);
-        cgroup_io_finish(io_cgid, n, kernel_core::cgroup::IoDirection::Read);
         if n > 0 {
             if !flags.is_direct()
                 && self.seekable
@@ -3250,14 +3372,25 @@ impl FileHandle {
 
     /// Write to current offset (or end if append mode)
     pub fn write(&self, data: &[u8]) -> Result<usize, FsError> {
-        self.write_with_atomicity(data, true)
+        self.write_with_atomicity_and_throttle(data, true, true)
     }
 
     pub fn write_nonatomic(&self, data: &[u8]) -> Result<usize, FsError> {
-        self.write_with_atomicity(data, false)
+        self.write_with_atomicity_and_throttle(data, false, true)
     }
 
-    fn write_with_atomicity(&self, data: &[u8], atomic_small: bool) -> Result<usize, FsError> {
+    /// Internal kernel write path (e.g. BSD process accounting) that preserves
+    /// full `FileHandle` VFS semantics without entering cgroup `io.max` sleep.
+    pub fn write_unthrottled(&self, data: &[u8]) -> Result<usize, FsError> {
+        self.write_with_atomicity_and_throttle(data, true, false)
+    }
+
+    fn write_with_atomicity_and_throttle(
+        &self,
+        data: &[u8],
+        atomic_small: bool,
+        throttle: bool,
+    ) -> Result<usize, FsError> {
         let flags = self.flags();
         if !flags.is_writable() {
             return Err(FsError::BadFd);
@@ -3326,31 +3459,51 @@ impl FileHandle {
             return Ok(n);
         }
 
-        let io_cgid = cgroup_io_begin(
-            &self.inode,
-            self.offset.owner(),
-            self.is_special_cached(),
-            data.len(),
-            kernel_core::cgroup::IoDirection::Write,
-        )?;
+        let direct_align = if flags.is_direct() {
+            self.inode.direct_io_align()
+        } else {
+            None
+        };
+        let append = flags.is_append() && self.seekable;
+        if let Some(align) = direct_align {
+            if !data.is_empty() {
+                if !data.len().is_multiple_of(align) {
+                    return Err(FsError::Invalid);
+                }
+                if append {
+                    if let Ok(st) = self.inode.stat() {
+                        if !st.size.is_multiple_of(align as u64) {
+                            return Err(FsError::Invalid);
+                        }
+                    }
+                } else {
+                    let snap_off = *self.offset.lock();
+                    if !snap_off.is_multiple_of(align as u64) {
+                        return Err(FsError::Invalid);
+                    }
+                }
+            }
+        }
+        let io_lease = if throttle {
+            cgroup_io_begin(
+                &self.inode,
+                data.len(),
+                kernel_core::cgroup::IoDirection::Write,
+                true,
+            )?
+        } else {
+            None
+        };
 
         // O_APPEND uses inode-level atomic append primitive for seekable files.
         // Non-seekable character devices (e.g. /dev/console, /dev/null, /dev/tty)
         // have no EOF concept and fall through to `write_at` as in Linux.
-        if flags.is_append() && self.seekable {
+        if append {
             // Serialize concurrent writes on this shared OFD via the sleepable
             // `pos_lock` without holding the `SharedFileOffset` spinlock across
             // blocking disk/device I/O.
             let _pos_guard = self.offset.lock_pos();
-            let direct_align = if flags.is_direct() {
-                self.inode.direct_io_align()
-            } else {
-                None
-            };
-            let (n, final_offset) = if let Some(align) = direct_align {
-                if !data.is_empty() && !data.len().is_multiple_of(align) {
-                    return Err(FsError::Invalid);
-                }
+            let (n, final_offset) = if direct_align.is_some() {
                 self.inode.append_write_direct(data, sync)?
             } else if sync {
                 self.inode.append_write(data)?
@@ -3359,7 +3512,7 @@ impl FileHandle {
             };
             *self.offset.lock() = final_offset;
             drop(_pos_guard);
-            cgroup_io_finish(io_cgid, n, kernel_core::cgroup::IoDirection::Write);
+            cgroup_io_finish(io_lease, n);
             if n > 0 {
                 maybe_clear_setid_on_modify(&self.inode);
                 crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -3379,15 +3532,8 @@ impl FileHandle {
             None
         };
         let write_pos = *self.offset.lock();
-        let direct_align = if flags.is_direct() {
-            self.inode.direct_io_align()
-        } else {
-            None
-        };
         let n = if let Some(align) = direct_align {
-            if !data.is_empty()
-                && (!write_pos.is_multiple_of(align as u64) || !data.len().is_multiple_of(align))
-            {
+            if !data.is_empty() && !write_pos.is_multiple_of(align as u64) {
                 return Err(FsError::Invalid);
             }
             self.inode.write_direct_at(write_pos, data, sync)?
@@ -3400,7 +3546,7 @@ impl FileHandle {
             *self.offset.lock() = write_pos.saturating_add(n as u64);
         }
         drop(_pos_guard);
-        cgroup_io_finish(io_cgid, n, kernel_core::cgroup::IoDirection::Write);
+        cgroup_io_finish(io_lease, n);
         if n > 0 {
             maybe_clear_setid_on_modify(&self.inode);
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -3429,29 +3575,41 @@ impl FileHandle {
         if self.is_active_swap_inode() {
             return Err(FsError::Busy);
         }
-        let io_cgid = cgroup_io_begin(
-            &self.inode,
-            self.offset.owner(),
-            self.is_special_cached(),
-            data.len(),
-            kernel_core::cgroup::IoDirection::Write,
-        )?;
         let sync = flags.is_sync();
         let direct_align = if flags.is_direct() {
             self.inode.direct_io_align()
         } else {
             None
         };
+        if let Some(align) = direct_align {
+            if !data.is_empty() {
+                if !data.len().is_multiple_of(align) {
+                    return Err(FsError::Invalid);
+                }
+                if flags.is_append() {
+                    if let Ok(st) = self.inode.stat() {
+                        if !st.size.is_multiple_of(align as u64) {
+                            return Err(FsError::Invalid);
+                        }
+                    }
+                } else if !offset.is_multiple_of(align as u64) {
+                    return Err(FsError::Invalid);
+                }
+            }
+        }
+        let io_lease = cgroup_io_begin(
+            &self.inode,
+            data.len(),
+            kernel_core::cgroup::IoDirection::Write,
+            true,
+        )?;
         let res = if flags.is_append() {
             if let Some(fh) = self.fuse_open_fh() {
                 match crate::fuse::fuse_inode_append_write_fh(self.inode.as_ref(), fh, data) {
                     Some(r) => r.map(|(count, _)| count),
                     None => self.inode.append_write(data).map(|(count, _)| count),
                 }
-            } else if let Some(align) = direct_align {
-                if !data.is_empty() && !data.len().is_multiple_of(align) {
-                    return Err(FsError::Invalid);
-                }
+            } else if direct_align.is_some() {
                 self.inode
                     .append_write_direct(data, sync)
                     .map(|(count, _)| count)
@@ -3468,12 +3626,7 @@ impl FileHandle {
                 None if sync => self.inode.write_at(offset, data),
                 None => self.inode.write_buffered_at(offset, data),
             }
-        } else if let Some(align) = direct_align {
-            if !data.is_empty()
-                && (!offset.is_multiple_of(align as u64) || !data.len().is_multiple_of(align))
-            {
-                return Err(FsError::Invalid);
-            }
+        } else if direct_align.is_some() {
             self.inode.write_direct_at(offset, data, sync)
         } else if sync {
             self.inode.write_at(offset, data)
@@ -3481,7 +3634,7 @@ impl FileHandle {
             self.inode.write_buffered_at(offset, data)
         };
         if let Ok(n) = res {
-            cgroup_io_finish(io_cgid, n, kernel_core::cgroup::IoDirection::Write);
+            cgroup_io_finish(io_lease, n);
             if n > 0 {
                 maybe_clear_setid_on_modify(&self.inode);
                 crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -3731,12 +3884,35 @@ fn readahead_work_fn(_arg: usize) {
         let Some(job) = next else {
             break;
         };
-        let _ = job.inode.readahead_pages(
+        let ra_bytes = (job.nr_pages as u64).saturating_mul(mm::PAGE_SIZE as u64);
+        let ra_lease = if ra_bytes > 0
+            && inode_is_block_io_throttled(&job.inode, kernel_core::cgroup::IoDirection::Read)
+        {
+            match kernel_core::cgroup::try_acquire_io_lease_nonblocking(
+                job.owner_cgroup_id,
+                ra_bytes,
+                kernel_core::cgroup::IoDirection::Read,
+            ) {
+                Some(lease) => Some(lease),
+                // Speculative background readahead yields when the owner's cgroup
+                // is throttled instead of blocking `system_wq` or bypassing `io.max`.
+                None => continue,
+            }
+        } else {
+            None
+        };
+        let populated = job.inode.readahead_pages(
             job.start_page,
             job.nr_pages,
             job.async_marker_offset,
             job.owner_cgroup_id,
         );
+        if let Some(lease) = ra_lease {
+            let actual = (populated as u64)
+                .saturating_mul(mm::PAGE_SIZE as u64)
+                .min(lease.reserved_bytes());
+            lease.finish(actual);
+        }
     }
     READAHEAD_WORK_SCHEDULED.store(false, Ordering::Release);
     let more = READAHEAD_QUEUE.lock().len > 0;
@@ -3808,9 +3984,9 @@ fn trigger_adaptive_readahead(
         .lock()
         .plan_readahead(first_page, req_pages, hit_marker);
     if let Some(plan) = plan {
-        // Capture the requesting task's cgroup BEFORE handing off to `system_wq`
-        // so speculative cache pages are charged to the reader, not the worker.
-        let owner_cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        // Capture the requesting task's authoritative cgroup BEFORE handing off
+        // to `system_wq` so speculative cache pages and I/O are charged to the reader.
+        let owner_cgroup_id = kernel_core::process::current_authoritative_io_cgroup_id();
         let _ = enqueue_async_readahead(
             inode,
             plan.start,
@@ -3845,107 +4021,170 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !cur_flags.is_readable() {
             return Err(SyscallError::EBADF);
         }
-        let io_cgid = cgroup_io_begin(
-            &self.inode,
-            self.offset.owner(),
-            self.is_special,
-            buf.len(),
-            kernel_core::cgroup::IoDirection::Read,
-        )
-        .map_err(SyscallError::from)?;
-
-        // Exact transactional copyout-before-offset-advance contract
-        // matching `ipc::fd_read_callback`, serialized via the sleepable
-        // per-OFD `pos_lock` (never holding the `SharedFileOffset` spinlock
-        // across blocking I/O or faulting userspace `copyout`).
-        let _pos_guard = if self.seekable {
-            Some(self.offset.lock_pos())
-        } else {
-            None
-        };
-        let read_start = *self.offset.lock();
         let direct_align = if cur_flags.is_direct() {
             self.inode.direct_io_align()
         } else {
             None
         };
+        let throttled =
+            inode_is_block_io_throttled(&self.inode, kernel_core::cgroup::IoDirection::Read);
+        let mut snap_off = *self.offset.lock();
         if let Some(align) = direct_align {
             if !buf.is_empty()
-                && (!read_start.is_multiple_of(align as u64) || !buf.len().is_multiple_of(align))
+                && (!buf.len().is_multiple_of(align) || !snap_off.is_multiple_of(align as u64))
             {
                 return Err(SyscallError::EINVAL);
             }
         }
-        let mut commit_error = None;
-        let mut committed_len = None;
-        let mut committed_next_offset = None;
-        let staging_capacity = buf.len();
-        let mut commit = |bytes: &[u8]| {
-            if committed_len.is_some() {
-                return Err(FsError::Io);
+        let (read_start, count) = loop {
+            let charge_len = if throttled {
+                estimate_read_charge_bytes(
+                    &self.inode,
+                    snap_off,
+                    buf.len(),
+                    direct_align,
+                    self.is_special,
+                )
+            } else {
+                buf.len()
+            };
+            let io_lease = if charge_len > 0 {
+                cgroup_io_begin(
+                    &self.inode,
+                    charge_len,
+                    kernel_core::cgroup::IoDirection::Read,
+                    true,
+                )
+                .map_err(SyscallError::from)?
+            } else {
+                None
+            };
+
+            // Exact transactional copyout-before-offset-advance contract
+            // matching `ipc::fd_read_callback`, serialized via the sleepable
+            // per-OFD `pos_lock` (never holding the `SharedFileOffset` spinlock
+            // across blocking I/O or faulting userspace `copyout`).
+            // Declared AFTER `io_lease` so `_pos_guard` always drops first.
+            let _pos_guard = if self.seekable {
+                Some(self.offset.lock_pos())
+            } else {
+                None
+            };
+            let read_start = *self.offset.lock();
+            if let Some(align) = direct_align {
+                if !buf.is_empty()
+                    && (!read_start.is_multiple_of(align as u64)
+                        || !buf.len().is_multiple_of(align))
+                {
+                    return Err(SyscallError::EINVAL);
+                }
             }
-            if bytes.len() > staging_capacity {
-                commit_error = Some(SyscallError::EIO);
-                return Err(FsError::Io);
+            if throttled && charge_len == 0 && !buf.is_empty() {
+                let live_est = estimate_read_charge_bytes(
+                    &self.inode,
+                    read_start,
+                    buf.len(),
+                    direct_align,
+                    self.is_special,
+                );
+                if live_est == 0 {
+                    drop(_pos_guard);
+                    return Ok(0);
+                }
+                drop(_pos_guard);
+                snap_off = read_start;
+                continue;
             }
-            let advance = match u64::try_from(bytes.len()) {
-                Ok(advance) => advance,
-                Err(_) => {
-                    commit_error = Some(SyscallError::EOVERFLOW);
+            let slice = &mut buf[..charge_len];
+            if let Some(align) = direct_align {
+                if !slice.is_empty()
+                    && (!read_start.is_multiple_of(align as u64)
+                        || !slice.len().is_multiple_of(align))
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+            let mut commit_error = None;
+            let mut committed_len = None;
+            let mut backing_read_len = 0usize;
+            let mut committed_next_offset = None;
+            let staging_capacity = slice.len();
+            let mut commit = |bytes: &[u8]| {
+                if committed_len.is_some() {
                     return Err(FsError::Io);
                 }
-            };
-            let next_offset = match read_start.checked_add(advance) {
-                Some(next) => next,
-                None => {
-                    commit_error = Some(SyscallError::EOVERFLOW);
+                if bytes.len() > staging_capacity {
+                    commit_error = Some(SyscallError::EIO);
                     return Err(FsError::Io);
                 }
-            };
-            match copyout(bytes) {
-                Ok(()) => {
-                    committed_len = Some(bytes.len());
-                    committed_next_offset = Some(next_offset);
-                    Ok(())
-                }
-                Err(error) => {
-                    commit_error = Some(error);
-                    Err(FsError::Io)
-                }
-            }
-        };
-        let count_result = if direct_align.is_some() {
-            match self.inode.read_direct_at(read_start, buf) {
-                Ok(n) => {
-                    let n = n.min(buf.len());
-                    if n > 0 {
-                        commit(&buf[..n]).map(|()| n)
-                    } else {
-                        Ok(0)
+                backing_read_len = bytes.len();
+                let advance = match u64::try_from(bytes.len()) {
+                    Ok(advance) => advance,
+                    Err(_) => {
+                        commit_error = Some(SyscallError::EOVERFLOW);
+                        return Err(FsError::Io);
+                    }
+                };
+                let next_offset = match read_start.checked_add(advance) {
+                    Some(next) => next,
+                    None => {
+                        commit_error = Some(SyscallError::EOVERFLOW);
+                        return Err(FsError::Io);
+                    }
+                };
+                match copyout(bytes) {
+                    Ok(()) => {
+                        committed_len = Some(bytes.len());
+                        committed_next_offset = Some(next_offset);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        commit_error = Some(error);
+                        Err(FsError::Io)
                     }
                 }
-                Err(e) => Err(e),
+            };
+            let count_result = if direct_align.is_some() {
+                match self.inode.read_direct_at(read_start, slice) {
+                    Ok(n) => {
+                        let n = n.min(slice.len());
+                        if n > 0 {
+                            commit(&slice[..n]).map(|()| n)
+                        } else {
+                            Ok(0)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.inode
+                    .read_at_with_commit(read_start, slice, &mut commit)
+            };
+            drop(commit);
+            if let Some(error) = commit_error {
+                drop(_pos_guard);
+                // Backing read succeeded before copyout failed: retain the
+                // charge for transferred backing bytes (consistent with pread).
+                if backing_read_len > 0 {
+                    cgroup_io_finish(io_lease, backing_read_len);
+                }
+                return Err(error);
             }
-        } else {
-            self.inode.read_at_with_commit(read_start, buf, &mut commit)
-        };
-        drop(commit);
-        if let Some(error) = commit_error {
-            return Err(error);
-        }
-        let count = match (count_result, committed_len) {
-            (Ok(0), None) => 0,
-            (Ok(_), Some(committed)) | (Err(_), Some(committed)) => committed.min(buf.len()),
-            (Ok(_), None) => return Err(SyscallError::from(FsError::Io)),
-            (Err(error), None) => return Err(SyscallError::from(error)),
-        };
-        if self.seekable {
-            if let Some(next_offset) = committed_next_offset {
-                *self.offset.lock() = next_offset;
+            let count = match (count_result, committed_len) {
+                (Ok(0), None) => 0,
+                (Ok(_), Some(committed)) | (Err(_), Some(committed)) => committed.min(slice.len()),
+                (Ok(_), None) => return Err(SyscallError::from(FsError::Io)),
+                (Err(error), None) => return Err(SyscallError::from(error)),
+            };
+            if self.seekable {
+                if let Some(next_offset) = committed_next_offset {
+                    *self.offset.lock() = next_offset;
+                }
             }
-        }
-        drop(_pos_guard);
-        cgroup_io_finish(io_cgid, count, kernel_core::cgroup::IoDirection::Read);
+            drop(_pos_guard);
+            cgroup_io_finish(io_lease, count);
+            break (read_start, count);
+        };
         if count > 0 && direct_align.is_none() && self.seekable && !self.is_special && !self.is_dir
         {
             trigger_adaptive_readahead(&self.inode, &self.offset, read_start, count);
@@ -3966,109 +4205,170 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !cur_flags.is_readable() {
             return Err(SyscallError::EBADF);
         }
-        let io_cgid = cgroup_io_begin(
-            &self.inode,
-            self.offset.owner(),
-            self.is_special,
-            buf.len(),
-            kernel_core::cgroup::IoDirection::Read,
-        )
-        .map_err(SyscallError::from)?;
-        let _pos_guard = if self.seekable {
-            Some(self.offset.lock_pos())
-        } else {
-            None
-        };
-        let read_start = *self.offset.lock();
         let direct_align = if cur_flags.is_direct() {
             self.inode.direct_io_align()
         } else {
             None
         };
+        let throttled =
+            inode_is_block_io_throttled(&self.inode, kernel_core::cgroup::IoDirection::Read);
+        let mut snap_off = *self.offset.lock();
         if let Some(align) = direct_align {
             if !buf.is_empty()
-                && (!read_start.is_multiple_of(align as u64) || !buf.len().is_multiple_of(align))
+                && (!buf.len().is_multiple_of(align) || !snap_off.is_multiple_of(align as u64))
             {
                 return Err(SyscallError::EINVAL);
             }
         }
-        let mut commit_error = None;
-        let mut committed_len = None;
-        let mut committed_next_offset = None;
-        let staging_capacity = buf.len();
-        let mut commit = |bytes: &[u8]| {
-            if committed_len.is_some() {
-                return Err(FsError::Io);
+        let (read_start, count) = loop {
+            let charge_len = if throttled {
+                estimate_read_charge_bytes(
+                    &self.inode,
+                    snap_off,
+                    buf.len(),
+                    direct_align,
+                    self.is_special,
+                )
+            } else {
+                buf.len()
+            };
+            let io_lease = if charge_len > 0 {
+                cgroup_io_begin(
+                    &self.inode,
+                    charge_len,
+                    kernel_core::cgroup::IoDirection::Read,
+                    true,
+                )
+                .map_err(SyscallError::from)?
+            } else {
+                None
+            };
+            let _pos_guard = if self.seekable {
+                Some(self.offset.lock_pos())
+            } else {
+                None
+            };
+            let read_start = *self.offset.lock();
+            if let Some(align) = direct_align {
+                if !buf.is_empty()
+                    && (!read_start.is_multiple_of(align as u64)
+                        || !buf.len().is_multiple_of(align))
+                {
+                    return Err(SyscallError::EINVAL);
+                }
             }
-            if bytes.len() > staging_capacity {
-                commit_error = Some(SyscallError::EIO);
-                return Err(FsError::Io);
+            if throttled && charge_len == 0 && !buf.is_empty() {
+                let live_est = estimate_read_charge_bytes(
+                    &self.inode,
+                    read_start,
+                    buf.len(),
+                    direct_align,
+                    self.is_special,
+                );
+                if live_est == 0 {
+                    drop(_pos_guard);
+                    return Ok(0);
+                }
+                drop(_pos_guard);
+                snap_off = read_start;
+                continue;
             }
-            let advance = match u64::try_from(bytes.len()) {
-                Ok(advance) => advance,
-                Err(_) => {
-                    commit_error = Some(SyscallError::EOVERFLOW);
+            let slice = &mut buf[..charge_len];
+            if let Some(align) = direct_align {
+                if !slice.is_empty()
+                    && (!read_start.is_multiple_of(align as u64)
+                        || !slice.len().is_multiple_of(align))
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+            let mut commit_error = None;
+            let mut committed_len = None;
+            let mut backing_read_len = 0usize;
+            let mut committed_next_offset = None;
+            let staging_capacity = slice.len();
+            let mut commit = |bytes: &[u8]| {
+                if committed_len.is_some() {
                     return Err(FsError::Io);
                 }
-            };
-            let next_offset = match read_start.checked_add(advance) {
-                Some(next) => next,
-                None => {
-                    commit_error = Some(SyscallError::EOVERFLOW);
+                if bytes.len() > staging_capacity {
+                    commit_error = Some(SyscallError::EIO);
                     return Err(FsError::Io);
                 }
-            };
-            match copyout(bytes) {
-                Ok(()) => {
-                    committed_len = Some(bytes.len());
-                    committed_next_offset = Some(next_offset);
-                    Ok(())
-                }
-                Err(error) => {
-                    commit_error = Some(error);
-                    Err(FsError::Io)
-                }
-            }
-        };
-        let count_result = if direct_align.is_some() {
-            // SAFETY: zero-initialize before exposing `&mut [u8]` to direct reader.
-            unsafe {
-                core::ptr::write_bytes(buf.as_mut_ptr().cast::<u8>(), 0, buf.len());
-                let slice =
-                    core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len());
-                match self.inode.read_direct_at(read_start, slice) {
-                    Ok(n) => {
-                        let n = n.min(slice.len());
-                        if n > 0 {
-                            commit(&slice[..n]).map(|()| n)
-                        } else {
-                            Ok(0)
-                        }
+                backing_read_len = bytes.len();
+                let advance = match u64::try_from(bytes.len()) {
+                    Ok(advance) => advance,
+                    Err(_) => {
+                        commit_error = Some(SyscallError::EOVERFLOW);
+                        return Err(FsError::Io);
                     }
-                    Err(e) => Err(e),
+                };
+                let next_offset = match read_start.checked_add(advance) {
+                    Some(next) => next,
+                    None => {
+                        commit_error = Some(SyscallError::EOVERFLOW);
+                        return Err(FsError::Io);
+                    }
+                };
+                match copyout(bytes) {
+                    Ok(()) => {
+                        committed_len = Some(bytes.len());
+                        committed_next_offset = Some(next_offset);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        commit_error = Some(error);
+                        Err(FsError::Io)
+                    }
+                }
+            };
+            let count_result = if direct_align.is_some() {
+                // SAFETY: zero-initialize before exposing `&mut [u8]` to direct reader.
+                unsafe {
+                    core::ptr::write_bytes(slice.as_mut_ptr().cast::<u8>(), 0, slice.len());
+                    let raw_slice = core::slice::from_raw_parts_mut(
+                        slice.as_mut_ptr().cast::<u8>(),
+                        slice.len(),
+                    );
+                    match self.inode.read_direct_at(read_start, raw_slice) {
+                        Ok(n) => {
+                            let n = n.min(raw_slice.len());
+                            if n > 0 {
+                                commit(&raw_slice[..n]).map(|()| n)
+                            } else {
+                                Ok(0)
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            } else {
+                self.inode
+                    .read_at_uninit_with_commit(read_start, slice, &mut commit)
+            };
+            drop(commit);
+            if let Some(error) = commit_error {
+                drop(_pos_guard);
+                if backing_read_len > 0 {
+                    cgroup_io_finish(io_lease, backing_read_len);
+                }
+                return Err(error);
+            }
+            let count = match (count_result, committed_len) {
+                (Ok(0), None) => 0,
+                (Ok(_), Some(committed)) | (Err(_), Some(committed)) => committed.min(slice.len()),
+                (Ok(_), None) => return Err(SyscallError::from(FsError::Io)),
+                (Err(error), None) => return Err(SyscallError::from(error)),
+            };
+            if self.seekable {
+                if let Some(next_offset) = committed_next_offset {
+                    *self.offset.lock() = next_offset;
                 }
             }
-        } else {
-            self.inode
-                .read_at_uninit_with_commit(read_start, buf, &mut commit)
+            drop(_pos_guard);
+            cgroup_io_finish(io_lease, count);
+            break (read_start, count);
         };
-        drop(commit);
-        if let Some(error) = commit_error {
-            return Err(error);
-        }
-        let count = match (count_result, committed_len) {
-            (Ok(0), None) => 0,
-            (Ok(_), Some(committed)) | (Err(_), Some(committed)) => committed.min(buf.len()),
-            (Ok(_), None) => return Err(SyscallError::from(FsError::Io)),
-            (Err(error), None) => return Err(SyscallError::from(error)),
-        };
-        if self.seekable {
-            if let Some(next_offset) = committed_next_offset {
-                *self.offset.lock() = next_offset;
-            }
-        }
-        drop(_pos_guard);
-        cgroup_io_finish(io_cgid, count, kernel_core::cgroup::IoDirection::Read);
         if count > 0 {
             if direct_align.is_none() && self.seekable && !self.is_special && !self.is_dir {
                 trigger_adaptive_readahead(&self.inode, &self.offset, read_start, count);
@@ -4112,20 +4412,40 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if inode_is_write_blocked(self.inode.as_ref()) {
             return Err(SyscallError::EBUSY);
         }
-        let io_cgid = cgroup_io_begin(
-            &self.inode,
-            self.offset.owner(),
-            self.is_special,
-            buf.len(),
-            kernel_core::cgroup::IoDirection::Write,
-        )
-        .map_err(SyscallError::from)?;
         let sync = cur_flags.is_sync() || (rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0);
         let direct_align = if cur_flags.is_direct() {
             self.inode.direct_io_align()
         } else {
             None
         };
+        let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
+            && (rwf_flags & RWF_NOAPPEND == 0);
+        if let Some(align) = direct_align {
+            if !buf.is_empty() {
+                if !buf.len().is_multiple_of(align) {
+                    return Err(SyscallError::EINVAL);
+                }
+                if append && self.seekable {
+                    if let Ok(st) = self.inode.stat() {
+                        if !st.size.is_multiple_of(align as u64) {
+                            return Err(SyscallError::EINVAL);
+                        }
+                    }
+                } else {
+                    let snap_off = *self.offset.lock();
+                    if !snap_off.is_multiple_of(align as u64) {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
+            }
+        }
+        let io_lease = cgroup_io_begin(
+            &self.inode,
+            buf.len(),
+            kernel_core::cgroup::IoDirection::Write,
+            true,
+        )
+        .map_err(SyscallError::from)?;
         // match `FileHandle::write` — use inode-level
         // atomic `append_write*` for O_APPEND / RWF_APPEND (overridden by Linux 6.9+
         // RWF_NOAPPEND) and `write_buffered_at` for non-O_SYNC writes so ext2
@@ -4137,13 +4457,8 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         } else {
             None
         };
-        let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
-            && (rwf_flags & RWF_NOAPPEND == 0);
         if append && self.seekable {
-            let (written, final_offset) = if let Some(align) = direct_align {
-                if !buf.is_empty() && !buf.len().is_multiple_of(align) {
-                    return Err(SyscallError::EINVAL);
-                }
+            let (written, final_offset) = if direct_align.is_some() {
                 self.inode.append_write_direct(buf, sync)
             } else if sync {
                 self.inode.append_write(buf)
@@ -4155,7 +4470,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 *self.offset.lock() = final_offset;
             }
             drop(_pos_guard);
-            cgroup_io_finish(io_cgid, written, kernel_core::cgroup::IoDirection::Write);
+            cgroup_io_finish(io_lease, written);
             if written > 0 {
                 maybe_clear_setid_on_modify(&self.inode);
                 crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -4170,9 +4485,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         }
         let write_pos = *self.offset.lock();
         let written = if let Some(align) = direct_align {
-            if !buf.is_empty()
-                && (!write_pos.is_multiple_of(align as u64) || !buf.len().is_multiple_of(align))
-            {
+            if !buf.is_empty() && !write_pos.is_multiple_of(align as u64) {
                 return Err(SyscallError::EINVAL);
             }
             self.inode.write_direct_at(write_pos, buf, sync)
@@ -4186,7 +4499,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             *self.offset.lock() = write_pos.saturating_add(written as u64);
         }
         drop(_pos_guard);
-        cgroup_io_finish(io_cgid, written, kernel_core::cgroup::IoDirection::Write);
+        cgroup_io_finish(io_lease, written);
         if written > 0 {
             maybe_clear_setid_on_modify(&self.inode);
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -4212,37 +4525,54 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !self.seekable {
             return Err(SyscallError::ESPIPE);
         }
-        let io_cgid = cgroup_io_begin(
-            &self.inode,
-            self.offset.owner(),
-            self.is_special,
-            buf.len(),
-            kernel_core::cgroup::IoDirection::Read,
-        )
-        .map_err(SyscallError::from)?;
         let direct_align = if cur_flags.is_direct() {
             self.inode.direct_io_align()
         } else {
             None
         };
-        let count = if let Some(align) = direct_align {
+        if let Some(align) = direct_align {
             if !buf.is_empty()
                 && (!offset.is_multiple_of(align as u64) || !buf.len().is_multiple_of(align))
             {
                 return Err(SyscallError::EINVAL);
             }
+        }
+        let charge_len =
+            if inode_is_block_io_throttled(&self.inode, kernel_core::cgroup::IoDirection::Read) {
+                estimate_read_charge_bytes(
+                    &self.inode,
+                    offset,
+                    buf.len(),
+                    direct_align,
+                    self.is_special,
+                )
+            } else {
+                buf.len()
+            };
+        if charge_len == 0 && !buf.is_empty() {
+            return Ok(0);
+        }
+        let io_lease = cgroup_io_begin(
+            &self.inode,
+            charge_len,
+            kernel_core::cgroup::IoDirection::Read,
+            true,
+        )
+        .map_err(SyscallError::from)?;
+        let slice = &mut buf[..charge_len];
+        let count = if direct_align.is_some() {
             self.inode
-                .read_direct_at(offset, buf)
+                .read_direct_at(offset, slice)
                 .map_err(SyscallError::from)?
         } else {
             self.inode
-                .read_at(offset, buf)
+                .read_at(offset, slice)
                 .map_err(SyscallError::from)?
         };
-        if count > buf.len() {
+        if count > slice.len() {
             return Err(SyscallError::EIO);
         }
-        cgroup_io_finish(io_cgid, count, kernel_core::cgroup::IoDirection::Read);
+        cgroup_io_finish(io_lease, count);
         if count > 0 {
             if direct_align.is_none() && self.seekable && !self.is_special && !self.is_dir {
                 trigger_adaptive_readahead(&self.inode, &self.offset, offset, count);
@@ -4291,14 +4621,6 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if inode_is_write_blocked(self.inode.as_ref()) {
             return Err(SyscallError::EBUSY);
         }
-        let io_cgid = cgroup_io_begin(
-            &self.inode,
-            self.offset.owner(),
-            self.is_special,
-            data.len(),
-            kernel_core::cgroup::IoDirection::Write,
-        )
-        .map_err(SyscallError::from)?;
         let sync = cur_flags.is_sync() || (rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0);
         let direct_align = if cur_flags.is_direct() {
             self.inode.direct_io_align()
@@ -4308,23 +4630,38 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         // Linux 6.9+ RWF_NOAPPEND overrides O_APPEND for this positioned write.
         let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
             && (rwf_flags & RWF_NOAPPEND == 0);
-        let count = if append {
-            if let Some(align) = direct_align {
-                if !data.is_empty() && !data.len().is_multiple_of(align) {
+        if let Some(align) = direct_align {
+            if !data.is_empty() {
+                if !data.len().is_multiple_of(align) {
                     return Err(SyscallError::EINVAL);
                 }
+                if append {
+                    if let Ok(st) = self.inode.stat() {
+                        if !st.size.is_multiple_of(align as u64) {
+                            return Err(SyscallError::EINVAL);
+                        }
+                    }
+                } else if !offset.is_multiple_of(align as u64) {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+        }
+        let io_lease = cgroup_io_begin(
+            &self.inode,
+            data.len(),
+            kernel_core::cgroup::IoDirection::Write,
+            true,
+        )
+        .map_err(SyscallError::from)?;
+        let count = if append {
+            if direct_align.is_some() {
                 self.inode.append_write_direct(data, sync).map(|(c, _)| c)
             } else if sync {
                 self.inode.append_write(data).map(|(c, _)| c)
             } else {
                 self.inode.append_write_buffered(data).map(|(c, _)| c)
             }
-        } else if let Some(align) = direct_align {
-            if !data.is_empty()
-                && (!offset.is_multiple_of(align as u64) || !data.len().is_multiple_of(align))
-            {
-                return Err(SyscallError::EINVAL);
-            }
+        } else if direct_align.is_some() {
             self.inode.write_direct_at(offset, data, sync)
         } else if sync {
             self.inode.write_at(offset, data)
@@ -4335,7 +4672,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if count > data.len() {
             return Err(SyscallError::EIO);
         }
-        cgroup_io_finish(io_cgid, count, kernel_core::cgroup::IoDirection::Write);
+        cgroup_io_finish(io_lease, count);
         if count > 0 {
             maybe_clear_setid_on_modify(&self.inode);
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -4381,6 +4718,126 @@ impl FileOps for FileHandle {
                 is_special: self.is_special_cached(),
             },
         ))
+    }
+
+    fn is_io_throttled(&self, op: kernel_core::cgroup::IoDirection) -> bool {
+        inode_is_block_io_throttled(&self.inode, op)
+    }
+
+    fn io_uring_preflight(
+        &self,
+        op: kernel_core::cgroup::IoDirection,
+        offset: u64,
+        len: usize,
+    ) -> Result<usize, SyscallError> {
+        let single = [(0usize, len)];
+        self.io_uring_preflight_iov(op, offset, &single, usize::MAX)
+    }
+
+    fn io_uring_preflight_iov(
+        &self,
+        op: kernel_core::cgroup::IoDirection,
+        offset: u64,
+        iovecs: &[(usize, usize)],
+        max_elem_len: usize,
+    ) -> Result<usize, SyscallError> {
+        let flags = self.flags();
+        if flags.is_path() {
+            return Err(SyscallError::EBADF);
+        }
+        match op {
+            kernel_core::cgroup::IoDirection::Read => {
+                if !flags.is_readable() {
+                    return Err(SyscallError::EBADF);
+                }
+                if self.is_dir_cached() {
+                    return Err(SyscallError::EISDIR);
+                }
+            }
+            kernel_core::cgroup::IoDirection::Write => {
+                if !flags.is_writable() || self.is_dir_cached() {
+                    return Err(SyscallError::EBADF);
+                }
+            }
+        }
+        let direct_align = if flags.is_direct() {
+            self.inode.direct_io_align()
+        } else {
+            None
+        };
+        let append = matches!(op, kernel_core::cgroup::IoDirection::Write) && flags.is_append();
+        let mut effective_off = if offset == u64::MAX {
+            *self.offset.lock()
+        } else {
+            offset
+        };
+        // For O_DIRECT | O_APPEND writes, the write offset is ignored and the
+        // authoritative target position is EOF; pre-check live EOF alignment when
+        // there is any non-zero element so obviously misaligned appends fail
+        // before waiting on io.max (ext2 still re-validates atomically on write).
+        let mut append_eof_checked = false;
+        let mut total = 0usize;
+        for &(_, len) in iovecs {
+            if len == 0 {
+                continue;
+            }
+            if len > max_elem_len {
+                if total == 0 {
+                    return Err(SyscallError::E2BIG);
+                }
+                break;
+            }
+            if let Some(align) = direct_align {
+                if !len.is_multiple_of(align) {
+                    if total > 0 {
+                        break;
+                    }
+                    return Err(SyscallError::EINVAL);
+                }
+                if append {
+                    if !append_eof_checked {
+                        append_eof_checked = true;
+                        if let Ok(st) = self.inode.stat() {
+                            if !st.size.is_multiple_of(align as u64) {
+                                return Err(SyscallError::EINVAL);
+                            }
+                        }
+                    }
+                } else if !effective_off.is_multiple_of(align as u64) {
+                    if total > 0 {
+                        break;
+                    }
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+            match op {
+                kernel_core::cgroup::IoDirection::Read => {
+                    let step = estimate_read_charge_bytes(
+                        &self.inode,
+                        effective_off,
+                        len,
+                        direct_align,
+                        self.is_special_cached(),
+                    )
+                    .min(len);
+                    if step == 0 {
+                        break;
+                    }
+                    total = total.saturating_add(step);
+                    effective_off = effective_off.saturating_add(step as u64);
+                    if step < len {
+                        break;
+                    }
+                }
+                kernel_core::cgroup::IoDirection::Write => {
+                    total = total.saturating_add(len);
+                    if !append {
+                        effective_off = effective_off.saturating_add(len as u64);
+                    }
+                }
+            }
+        }
+        Ok(total)
     }
 
     fn try_fsync_fast(&self) -> Option<Result<(), SyscallError>> {
@@ -4600,6 +5057,9 @@ impl FileOps for FileHandle {
                 Ok(())
             }
             RA_ADVICE_WILLNEED => {
+                if !self.inode.supports_readahead() {
+                    return Ok(());
+                }
                 let page_size = mm::PAGE_SIZE as u64;
                 let start_page = offset / page_size;
                 let nr_pages = if len == 0 {
@@ -4611,10 +5071,39 @@ impl FileOps for FileHandle {
                         .saturating_add(1)
                         .min(u64::from(RA_MAX_PAGES)) as u32
                 };
-                let owner_cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
-                let _ = self
-                    .inode
-                    .readahead_pages(start_page, nr_pages, None, owner_cgroup_id);
+                let req_bytes = (nr_pages as usize).saturating_mul(mm::PAGE_SIZE);
+                let est_bytes = estimate_read_charge_bytes(
+                    &self.inode,
+                    start_page.saturating_mul(page_size),
+                    req_bytes,
+                    None,
+                    self.is_special_cached(),
+                );
+                if est_bytes == 0 {
+                    return Ok(());
+                }
+                // Bound page submission by the reserved page count so concurrent file
+                // growth during throttle wait cannot populate more pages than reserved.
+                let bounded_nr_pages = (est_bytes.div_ceil(mm::PAGE_SIZE) as u32).min(nr_pages);
+                let reserve_bytes = (bounded_nr_pages as usize).saturating_mul(mm::PAGE_SIZE);
+                let io_lease = cgroup_io_begin(
+                    &self.inode,
+                    reserve_bytes,
+                    kernel_core::cgroup::IoDirection::Read,
+                    true,
+                )
+                .map_err(SyscallError::from)?;
+                // Use the post-admission authoritative origin cgroup ID so page-cache
+                // memory attribution follows any task migration during throttle wait.
+                let owner_cgroup_id = io_lease
+                    .as_ref()
+                    .map(|l| l.origin_cgroup_id())
+                    .unwrap_or_else(kernel_core::process::current_authoritative_io_cgroup_id);
+                let populated =
+                    self.inode
+                        .readahead_pages(start_page, bounded_nr_pages, None, owner_cgroup_id);
+                let actual = populated.saturating_mul(mm::PAGE_SIZE).min(reserve_bytes);
+                cgroup_io_finish(io_lease, actual);
                 Ok(())
             }
             RA_ADVICE_DONTNEED => {
@@ -4655,7 +5144,7 @@ impl FileOps for FileHandle {
         if self.flags.is_path() || !self.flags().is_readable() {
             return Err(SyscallError::EBADF);
         }
-        if count == 0 {
+        if count == 0 || !self.inode.supports_readahead() {
             return Ok(());
         }
         let page_size = mm::PAGE_SIZE as u64;
@@ -4665,10 +5154,39 @@ impl FileOps for FileHandle {
             .saturating_sub(start_page)
             .saturating_add(1)
             .min(u64::from(mm::page_cache::RA_MAX_PAGES)) as u32;
-        let owner_cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
-        let _ = self
-            .inode
-            .readahead_pages(start_page, nr_pages, None, owner_cgroup_id);
+        let req_bytes = (nr_pages as usize).saturating_mul(mm::PAGE_SIZE);
+        let est_bytes = estimate_read_charge_bytes(
+            &self.inode,
+            start_page.saturating_mul(page_size),
+            req_bytes,
+            None,
+            self.is_special_cached(),
+        );
+        if est_bytes == 0 {
+            return Ok(());
+        }
+        // Bound page submission by the reserved page count so concurrent file
+        // growth during throttle wait cannot populate more pages than reserved.
+        let bounded_nr_pages = (est_bytes.div_ceil(mm::PAGE_SIZE) as u32).min(nr_pages);
+        let reserve_bytes = (bounded_nr_pages as usize).saturating_mul(mm::PAGE_SIZE);
+        let io_lease = cgroup_io_begin(
+            &self.inode,
+            reserve_bytes,
+            kernel_core::cgroup::IoDirection::Read,
+            true,
+        )
+        .map_err(SyscallError::from)?;
+        // Use the post-admission authoritative origin cgroup ID so page-cache
+        // memory attribution follows any task migration during throttle wait.
+        let owner_cgroup_id = io_lease
+            .as_ref()
+            .map(|l| l.origin_cgroup_id())
+            .unwrap_or_else(kernel_core::process::current_authoritative_io_cgroup_id);
+        let populated =
+            self.inode
+                .readahead_pages(start_page, bounded_nr_pages, None, owner_cgroup_id);
+        let actual = populated.saturating_mul(mm::PAGE_SIZE).min(reserve_bytes);
+        cgroup_io_finish(io_lease, actual);
         Ok(())
     }
 
@@ -5740,19 +6258,27 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
-        let io_cgid = cgroup_io_begin(
+        let charge_len =
+            if inode_is_block_io_throttled(&self.inode, kernel_core::cgroup::IoDirection::Read) {
+                estimate_read_charge_bytes(&self.inode, offset, buf.len(), None, false)
+            } else {
+                buf.len()
+            };
+        if charge_len == 0 && !buf.is_empty() {
+            return Ok(0);
+        }
+        let io_lease = cgroup_io_begin(
             &self.inode,
-            &self._owner,
-            false,
-            buf.len(),
+            charge_len,
             kernel_core::cgroup::IoDirection::Read,
+            false,
         )
         .map_err(SyscallError::from)?;
         let n = self
             .inode
-            .read_at(offset, buf)
+            .read_at(offset, &mut buf[..charge_len])
             .map_err(SyscallError::from)?;
-        cgroup_io_finish(io_cgid, n, kernel_core::cgroup::IoDirection::Read);
+        cgroup_io_finish(io_lease, n);
         Ok(n)
     }
 
@@ -5830,9 +6356,24 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
     }
 
     fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
-        self.inode
+        // Lock-safe boundary: all callers (`fault_shared_file_page` and
+        // `populate_file_shared_pages`) invoke this outside Process/MM/shared_fault locks.
+        // Under Nilix's aggregate logical-I/O contract, each shared-mapping page
+        // acquisition charges one full 4 KiB page matching `mmap_get_page`'s
+        // page-granular load/lookup unit.
+        let io_lease = cgroup_io_begin(
+            &self.inode,
+            mm::PAGE_SIZE,
+            kernel_core::cgroup::IoDirection::Read,
+            false,
+        )
+        .map_err(SyscallError::from)?;
+        let entry = self
+            .inode
             .mmap_get_page(page_index)
-            .map_err(SyscallError::from)
+            .map_err(SyscallError::from)?;
+        cgroup_io_finish(io_lease, mm::PAGE_SIZE);
+        Ok(entry)
     }
 
     fn sync_page(
@@ -5841,6 +6382,8 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
         page: &mm::PageCacheEntry,
         sync_to_disk: bool,
     ) -> Result<(), SyscallError> {
+        // NOTE: Do NOT insert a blocking cgroup io.max sleep here — `SharedFilePages::drop()`
+        // invokes `sync_page()` while holding `slot.lock()` during process exit / munmap.
         let res = self
             .inode
             .mmap_sync_page(page_index, page, sync_to_disk)
@@ -6762,5 +7305,909 @@ mod durability_tests {
         // Pad file size to 1024 (aligned): O_DIRECT | O_APPEND now succeeds.
         assert_eq!(fh.pwrite(516, &[0u8; 508]), Ok(508));
         assert_eq!(adfh.write(&aligned), Ok(512));
+    }
+
+    #[test]
+    // lint-fallible-fn: BOUNDED(test-only fixture)
+    fn vfs_io_max_eof_short_read_direct_align_and_unthrottled_write() {
+        use core::sync::atomic::AtomicUsize;
+
+        struct DiskMockInode {
+            data: spin::Mutex<alloc::vec::Vec<u8>>,
+            last_read_slice_len: AtomicUsize,
+        }
+        impl Inode for DiskMockInode {
+            fn ino(&self) -> u64 {
+                9001
+            }
+            fn fs_id(&self) -> u64 {
+                9001
+            }
+            fn is_disk_backed(&self) -> bool {
+                true
+            }
+            fn direct_io_align(&self) -> Option<usize> {
+                Some(512)
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                let len = self.data.lock().len() as u64;
+                Ok(Stat {
+                    dev: 9001,
+                    ino: 9001,
+                    mode: FileMode::regular(0o644),
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    size: len,
+                    blksize: 4096,
+                    blocks: len.div_ceil(512),
+                    atime: TimeSpec::new(0, 0),
+                    mtime: TimeSpec::new(0, 0),
+                    ctime: TimeSpec::new(0, 0),
+                })
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, true))
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+                self.last_read_slice_len.store(buf.len(), Ordering::SeqCst);
+                let data = self.data.lock();
+                let start = (offset as usize).min(data.len());
+                let avail = data.len() - start;
+                let n = avail.min(buf.len());
+                buf[..n].copy_from_slice(&data[start..start + n]);
+                Ok(n)
+            }
+            fn write_at(&self, offset: u64, src: &[u8]) -> Result<usize, FsError> {
+                let mut data = self.data.lock();
+                let end = (offset as usize).saturating_add(src.len());
+                if end > data.len() {
+                    // lint-fallible: BOUNDED(test-only fixture)
+                    data.resize(end, 0);
+                }
+                data[offset as usize..end].copy_from_slice(src);
+                Ok(src.len())
+            }
+            fn append_write(&self, src: &[u8]) -> Result<(usize, u64), FsError> {
+                let mut data = self.data.lock();
+                // lint-fallible: BOUNDED(test-only fixture)
+                data.extend_from_slice(src);
+                Ok((src.len(), data.len() as u64))
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+        }
+        struct DiskMockFs(Arc<dyn Inode>);
+        impl FileSystem for DiskMockFs {
+            fn fs_id(&self) -> u64 {
+                9001
+            }
+            fn fs_type(&self) -> &'static str {
+                "ext2"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                self.0.clone()
+            }
+            fn lookup(&self, _p: &Arc<dyn Inode>, _n: &str) -> Result<Arc<dyn Inode>, FsError> {
+                Err(FsError::NotFound)
+            }
+        }
+
+        let _serial = HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // lint-fallible: BOUNDED(test-only fixture)
+        let inode = Arc::new(DiskMockInode {
+            // lint-fallible: BOUNDED(test-only fixture)
+            data: spin::Mutex::new(alloc::vec![0xABu8; 10]),
+            last_read_slice_len: AtomicUsize::new(0),
+        });
+        // lint-fallible: BOUNDED(test-only fixture)
+        let fs: Arc<dyn FileSystem> = Arc::new(DiskMockFs(inode.clone()));
+        let prep = PreparedFileHandle::try_new()
+            .expect("prep")
+            .bind_filesystem(fs.clone());
+        let fd = inode
+            .clone()
+            .open(OpenFlags::new(OpenFlags::O_RDWR), prep)
+            .expect("open");
+        let fh = fd.as_any().downcast_ref::<FileHandle>().expect("fh");
+
+        let root = kernel_core::cgroup::root_cgroup();
+        let before = root.get_stats();
+
+        // 1. 32 KiB read on a 10-byte regular file must bound its reservation & slice to 10B.
+        // lint-fallible: BOUNDED(test-only fixture)
+        let mut big_buf = alloc::vec![0u8; 32 * 1024];
+        assert_eq!(fh.read(&mut big_buf), Ok(10));
+        assert_eq!(inode.last_read_slice_len.load(Ordering::SeqCst), 10);
+        let after_read = root.get_stats();
+        assert_eq!(after_read.io_read_bytes - before.io_read_bytes, 10);
+        assert_eq!(after_read.io_read_ios - before.io_read_ios, 1);
+
+        // 2. Subsequent EOF read must transfer 0 bytes and record 0 IOPS.
+        assert_eq!(fh.read(&mut big_buf), Ok(0));
+        let after_eof = root.get_stats();
+        assert_eq!(after_eof.io_read_bytes, after_read.io_read_bytes);
+        assert_eq!(after_eof.io_read_ios, after_read.io_read_ios);
+
+        // 3. DirectRw pread at EOF also records 0 bytes and 0 IOPS.
+        let direct = fh.direct_rw_arm().expect("direct");
+        assert_eq!(direct.pread(10, &mut big_buf), Ok(0));
+        let after_pread_eof = root.get_stats();
+        assert_eq!(after_pread_eof.io_read_bytes, after_read.io_read_bytes);
+        assert_eq!(after_pread_eof.io_read_ios, after_read.io_read_ios);
+
+        // 4. Unaligned O_DIRECT read/write rejected before charging/accounting.
+        let dprep = PreparedFileHandle::try_new()
+            .expect("dprep")
+            .bind_filesystem(fs);
+        let dfd = inode
+            .clone()
+            .open(
+                OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_DIRECT),
+                dprep,
+            )
+            .expect("open direct");
+        let dfh = dfd.as_any().downcast_ref::<FileHandle>().expect("dfh");
+        let mut unaligned = [0u8; 7];
+        assert_eq!(dfh.read(&mut unaligned), Err(FsError::Invalid));
+        assert_eq!(dfh.write(&unaligned), Err(FsError::Invalid));
+        assert_eq!(dfh.pwrite(1, &[0u8; 512]), Err(FsError::Invalid));
+        let after_direct_err = root.get_stats();
+        assert_eq!(after_direct_err.io_read_ios, after_read.io_read_ios);
+        assert_eq!(after_direct_err.io_write_ios, after_read.io_write_ios);
+
+        // 5. write_unthrottled writes data without charging io.stat.
+        assert_eq!(fh.write_unthrottled(b"acct"), Ok(4));
+        let after_unthrottled = root.get_stats();
+        assert_eq!(after_unthrottled.io_write_bytes, after_read.io_write_bytes);
+        assert_eq!(after_unthrottled.io_write_ios, after_read.io_write_ios);
+    }
+
+    #[test]
+    // lint-fallible-fn: BOUNDED(test-only fixture)
+    fn vfs_io_max_copyout_efault_accounts_backing_read_and_bounds_growth() {
+        use core::sync::atomic::AtomicUsize;
+
+        struct GrowingDiskInode {
+            data: spin::Mutex<alloc::vec::Vec<u8>>,
+            observed_buf_len: AtomicUsize,
+        }
+        impl Inode for GrowingDiskInode {
+            fn ino(&self) -> u64 {
+                9002
+            }
+            fn fs_id(&self) -> u64 {
+                9002
+            }
+            fn is_disk_backed(&self) -> bool {
+                true
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                let len = self.data.lock().len() as u64;
+                Ok(Stat {
+                    dev: 9002,
+                    ino: 9002,
+                    mode: FileMode::regular(0o644),
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    size: len,
+                    blksize: 4096,
+                    blocks: len.div_ceil(512),
+                    atime: TimeSpec::new(0, 0),
+                    mtime: TimeSpec::new(0, 0),
+                    ctime: TimeSpec::new(0, 0),
+                })
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, true))
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+                self.observed_buf_len.store(buf.len(), Ordering::SeqCst);
+                // Simulate concurrent growth to 64 bytes right before backing copy.
+                let mut data = self.data.lock();
+                if data.len() < 64 {
+                    // lint-fallible: BOUNDED(test-only fixture)
+                    data.resize(64, 0x55);
+                }
+                let start = (offset as usize).min(data.len());
+                let n = (data.len() - start).min(buf.len());
+                buf[..n].copy_from_slice(&data[start..start + n]);
+                Ok(n)
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+        }
+        struct GrowingDiskFs(Arc<dyn Inode>);
+        impl FileSystem for GrowingDiskFs {
+            fn fs_id(&self) -> u64 {
+                9002
+            }
+            fn fs_type(&self) -> &'static str {
+                "ext2"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                self.0.clone()
+            }
+            fn lookup(&self, _p: &Arc<dyn Inode>, _n: &str) -> Result<Arc<dyn Inode>, FsError> {
+                Err(FsError::NotFound)
+            }
+        }
+
+        let _serial = HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // lint-fallible: BOUNDED(test-only fixture)
+        let inode = Arc::new(GrowingDiskInode {
+            // lint-fallible: BOUNDED(test-only fixture)
+            data: spin::Mutex::new(alloc::vec![0x11u8; 10]),
+            observed_buf_len: AtomicUsize::new(0),
+        });
+        // lint-fallible: BOUNDED(test-only fixture)
+        let fs: Arc<dyn FileSystem> = Arc::new(GrowingDiskFs(inode.clone()));
+        let prep = PreparedFileHandle::try_new()
+            .expect("prep")
+            .bind_filesystem(fs);
+        let fd = inode
+            .clone()
+            .open(OpenFlags::new(OpenFlags::O_RDONLY), prep)
+            .expect("open");
+        let fh = fd.as_any().downcast_ref::<FileHandle>().expect("fh");
+        let direct = fh.direct_rw_arm().expect("direct");
+
+        let root = kernel_core::cgroup::root_cgroup();
+        let before = root.get_stats();
+
+        let mut buf = [0u8; 64];
+        let mut failing_copyout = |_chunk: &[u8]| Err(SyscallError::EFAULT);
+        let res = direct.read_with_commit(&mut buf, &mut failing_copyout);
+        assert_eq!(res, Err(SyscallError::EFAULT));
+        // Even though the inode grew to 64B, the submitted slice was strictly bounded
+        // by the 10-byte reservation so actual read never exceeded reserved bytes.
+        assert_eq!(inode.observed_buf_len.load(Ordering::SeqCst), 10);
+        // Backing read succeeded before copyout failed, so io.stat still records those 10 bytes.
+        let after = root.get_stats();
+        assert_eq!(after.io_read_bytes - before.io_read_bytes, 10);
+        assert_eq!(after.io_read_ios - before.io_read_ios, 1);
+    }
+
+    #[test]
+    // lint-fallible-fn: BOUNDED(test-only fixture)
+    fn vfs_io_max_readahead_unsupported_noop_and_bounded_growth() {
+        use core::sync::atomic::AtomicU32;
+
+        struct ReadaheadMockInode {
+            supports_ra: bool,
+            size: spin::Mutex<u64>,
+            observed_nr_pages: AtomicU32,
+        }
+        impl Inode for ReadaheadMockInode {
+            fn ino(&self) -> u64 {
+                9003
+            }
+            fn fs_id(&self) -> u64 {
+                9003
+            }
+            fn is_disk_backed(&self) -> bool {
+                true
+            }
+            fn supports_readahead(&self) -> bool {
+                self.supports_ra
+            }
+            fn readahead_pages(
+                &self,
+                _start_page: u64,
+                nr_pages: u32,
+                _async_marker_offset: Option<u32>,
+                _owner_cgroup_id: u64,
+            ) -> usize {
+                self.observed_nr_pages.store(nr_pages, Ordering::SeqCst);
+                // Simulate file growing concurrently to 64 KiB during readahead:
+                // caller must have bounded `nr_pages` to the 1-page reservation!
+                *self.size.lock() = 64 * 1024;
+                nr_pages as usize
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                let sz = *self.size.lock();
+                Ok(Stat {
+                    dev: 9003,
+                    ino: 9003,
+                    mode: FileMode::regular(0o644),
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    size: sz,
+                    blksize: 4096,
+                    blocks: sz.div_ceil(512),
+                    atime: TimeSpec::new(0, 0),
+                    mtime: TimeSpec::new(0, 0),
+                    ctime: TimeSpec::new(0, 0),
+                })
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, true))
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+        }
+        struct RaMockFs(Arc<dyn Inode>);
+        impl FileSystem for RaMockFs {
+            fn fs_id(&self) -> u64 {
+                9003
+            }
+            fn fs_type(&self) -> &'static str {
+                "ext2"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                self.0.clone()
+            }
+            fn lookup(&self, _p: &Arc<dyn Inode>, _n: &str) -> Result<Arc<dyn Inode>, FsError> {
+                Err(FsError::NotFound)
+            }
+        }
+
+        let _serial = HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let root = kernel_core::cgroup::root_cgroup();
+
+        // 1. Unsupported backend (`supports_readahead() == false`): explicit readahead
+        //    and POSIX_FADV_WILLNEED must return Ok(()) without waiting or charging io.stat.
+        // lint-fallible: BOUNDED(test-only fixture)
+        let unsup_inode = Arc::new(ReadaheadMockInode {
+            supports_ra: false,
+            size: spin::Mutex::new(64 * 1024),
+            observed_nr_pages: AtomicU32::new(0),
+        });
+        // lint-fallible: BOUNDED(test-only fixture)
+        let unsup_fs: Arc<dyn FileSystem> = Arc::new(RaMockFs(unsup_inode.clone()));
+        let unsup_fd = unsup_inode
+            .clone()
+            .open(
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                PreparedFileHandle::try_new()
+                    .expect("prep")
+                    .bind_filesystem(unsup_fs),
+            )
+            .expect("open unsup");
+        let unsup_fh = unsup_fd.as_any().downcast_ref::<FileHandle>().expect("fh");
+        let before_unsup = root.get_stats();
+        assert_eq!(unsup_fh.readahead(0, 64 * 1024), Ok(()));
+        assert_eq!(
+            unsup_fh.fadvise(0, 64 * 1024, mm::page_cache::RA_ADVICE_WILLNEED as i32),
+            Ok(())
+        );
+        assert_eq!(unsup_inode.observed_nr_pages.load(Ordering::SeqCst), 0);
+        let after_unsup = root.get_stats();
+        assert_eq!(after_unsup.io_read_bytes, before_unsup.io_read_bytes);
+        assert_eq!(after_unsup.io_read_ios, before_unsup.io_read_ios);
+
+        // 2. Supported backend starting at 1 page (4 KiB): requesting 64 KiB must bound
+        //    `readahead_pages` to `nr_pages = 1` even if file grows during the call.
+        // lint-fallible: BOUNDED(test-only fixture)
+        let sup_inode = Arc::new(ReadaheadMockInode {
+            supports_ra: true,
+            size: spin::Mutex::new(mm::PAGE_SIZE as u64),
+            observed_nr_pages: AtomicU32::new(0),
+        });
+        // lint-fallible: BOUNDED(test-only fixture)
+        let sup_fs: Arc<dyn FileSystem> = Arc::new(RaMockFs(sup_inode.clone()));
+        let sup_fd = sup_inode
+            .clone()
+            .open(
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                PreparedFileHandle::try_new()
+                    .expect("prep")
+                    .bind_filesystem(sup_fs),
+            )
+            .expect("open sup");
+        let sup_fh = sup_fd.as_any().downcast_ref::<FileHandle>().expect("fh");
+        let before_sup = root.get_stats();
+        assert_eq!(sup_fh.readahead(0, 64 * 1024), Ok(()));
+        assert_eq!(
+            sup_inode.observed_nr_pages.load(Ordering::SeqCst),
+            1,
+            "explicit readahead must pass bounded page count matching initial reservation"
+        );
+        let after_sup = root.get_stats();
+        assert_eq!(
+            after_sup.io_read_bytes - before_sup.io_read_bytes,
+            mm::PAGE_SIZE as u64
+        );
+        assert_eq!(after_sup.io_read_ios - before_sup.io_read_ios, 1);
+
+        // Reset size to 1 page and verify POSIX_FADV_WILLNEED enforces the same bound.
+        *sup_inode.size.lock() = mm::PAGE_SIZE as u64;
+        sup_inode.observed_nr_pages.store(0, Ordering::SeqCst);
+        assert_eq!(
+            sup_fh.fadvise(0, 64 * 1024, mm::page_cache::RA_ADVICE_WILLNEED as i32),
+            Ok(())
+        );
+        assert_eq!(sup_inode.observed_nr_pages.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    // lint-fallible-fn: BOUNDED(test-only fixture)
+    fn vfs_io_max_misaligned_implicit_o_direct_read_at_eof_returns_einval() {
+        struct DirectEofInode;
+        impl Inode for DirectEofInode {
+            fn ino(&self) -> u64 {
+                9004
+            }
+            fn fs_id(&self) -> u64 {
+                9004
+            }
+            fn is_disk_backed(&self) -> bool {
+                true
+            }
+            fn direct_io_align(&self) -> Option<usize> {
+                Some(512)
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                Ok(Stat {
+                    dev: 9004,
+                    ino: 9004,
+                    mode: FileMode::regular(0o644),
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    size: 10,
+                    blksize: 4096,
+                    blocks: 1,
+                    atime: TimeSpec::new(0, 0),
+                    mtime: TimeSpec::new(0, 0),
+                    ctime: TimeSpec::new(0, 0),
+                })
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, true))
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+        }
+        struct DirectEofFs(Arc<dyn Inode>);
+        impl FileSystem for DirectEofFs {
+            fn fs_id(&self) -> u64 {
+                9004
+            }
+            fn fs_type(&self) -> &'static str {
+                "ext2"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                self.0.clone()
+            }
+            fn lookup(&self, _p: &Arc<dyn Inode>, _n: &str) -> Result<Arc<dyn Inode>, FsError> {
+                Err(FsError::NotFound)
+            }
+        }
+
+        let _serial = HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // lint-fallible: BOUNDED(test-only fixture)
+        let inode = Arc::new(DirectEofInode);
+        // lint-fallible: BOUNDED(test-only fixture)
+        let fs: Arc<dyn FileSystem> = Arc::new(DirectEofFs(inode.clone()));
+        let fd = inode
+            .open(
+                OpenFlags::new(OpenFlags::O_RDONLY | OpenFlags::O_DIRECT),
+                PreparedFileHandle::try_new()
+                    .expect("prep")
+                    .bind_filesystem(fs),
+            )
+            .expect("open direct");
+        let fh = fd.as_any().downcast_ref::<FileHandle>().expect("fh");
+        // Move implicit OFD offset to 11 (past 10-byte EOF AND misaligned for 512B O_DIRECT).
+        assert_eq!(fh.seek(11, crate::types::SeekWhence::Set), Ok(11));
+
+        let mut buf = [0u8; 512];
+        assert_eq!(fh.read(&mut buf), Err(FsError::Invalid));
+
+        let direct = fh.direct_rw_arm().expect("direct");
+        let mut noop_copyout = |_chunk: &[u8]| Ok(());
+        assert_eq!(
+            direct.read_with_commit(&mut buf, &mut noop_copyout),
+            Err(SyscallError::EINVAL)
+        );
+        let mut uninit = [core::mem::MaybeUninit::<u8>::uninit(); 512];
+        assert_eq!(
+            direct.read_uninit_with_commit(&mut uninit, &mut noop_copyout),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(direct.pread(11, &mut buf), Err(SyscallError::EINVAL));
+        // `io_uring_preflight` must also reject misaligned implicit/explicit O_DIRECT
+        // reads and report 0 for aligned EOF reads BEFORE async throttle admission!
+        assert_eq!(
+            fh.io_uring_preflight(kernel_core::cgroup::IoDirection::Read, u64::MAX, 512),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            fh.io_uring_preflight(kernel_core::cgroup::IoDirection::Read, 11, 512),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(fh.seek(512, crate::types::SeekWhence::Set), Ok(512));
+        assert_eq!(
+            fh.io_uring_preflight(kernel_core::cgroup::IoDirection::Read, u64::MAX, 512),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    // lint-fallible-fn: BOUNDED(test-only fixture)
+    fn vfs_io_max_readahead_uses_admitted_origin_cgroup_for_page_cache() {
+        use core::sync::atomic::AtomicU64;
+
+        struct OwnerTrackingRaInode {
+            observed_owner_cgid: AtomicU64,
+        }
+        impl Inode for OwnerTrackingRaInode {
+            fn ino(&self) -> u64 {
+                9005
+            }
+            fn fs_id(&self) -> u64 {
+                9005
+            }
+            fn is_disk_backed(&self) -> bool {
+                true
+            }
+            fn supports_readahead(&self) -> bool {
+                true
+            }
+            fn readahead_pages(
+                &self,
+                _start_page: u64,
+                nr_pages: u32,
+                _async_marker_offset: Option<u32>,
+                owner_cgroup_id: u64,
+            ) -> usize {
+                self.observed_owner_cgid
+                    .store(owner_cgroup_id, Ordering::SeqCst);
+                nr_pages as usize
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                Ok(Stat {
+                    dev: 9005,
+                    ino: 9005,
+                    mode: FileMode::regular(0o644),
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    size: mm::PAGE_SIZE as u64,
+                    blksize: 4096,
+                    blocks: 8,
+                    atime: TimeSpec::new(0, 0),
+                    mtime: TimeSpec::new(0, 0),
+                    ctime: TimeSpec::new(0, 0),
+                })
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, true))
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+        }
+        struct OwnerTrackingFs(Arc<dyn Inode>);
+        impl FileSystem for OwnerTrackingFs {
+            fn fs_id(&self) -> u64 {
+                9005
+            }
+            fn fs_type(&self) -> &'static str {
+                "ext2"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                self.0.clone()
+            }
+            fn lookup(&self, _p: &Arc<dyn Inode>, _n: &str) -> Result<Arc<dyn Inode>, FsError> {
+                Err(FsError::NotFound)
+            }
+        }
+
+        let _serial = HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Create a child cgroup WITHOUT IO controller enabled (only memory):
+        // IoChargeLease::origin_cgroup_id() must STILL preserve its ID for page-cache charging!
+        let mem_only_cg =
+            kernel_core::cgroup::create_cgroup(0, kernel_core::cgroup::CgroupControllers::MEMORY)
+                .expect("mem-only cgroup");
+        let _override = kernel_core::process::IoCgroupOverrideGuard::try_enter(mem_only_cg.id())
+            .expect("override");
+
+        // lint-fallible: BOUNDED(test-only fixture)
+        let inode = Arc::new(OwnerTrackingRaInode {
+            observed_owner_cgid: AtomicU64::new(u64::MAX),
+        });
+        // lint-fallible: BOUNDED(test-only fixture)
+        let fs: Arc<dyn FileSystem> = Arc::new(OwnerTrackingFs(inode.clone()));
+        let fd = inode
+            .clone()
+            .open(
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                PreparedFileHandle::try_new()
+                    .expect("prep")
+                    .bind_filesystem(fs),
+            )
+            .expect("open");
+        let fh = fd.as_any().downcast_ref::<FileHandle>().expect("fh");
+        assert_eq!(fh.readahead(0, mm::PAGE_SIZE), Ok(()));
+        assert_eq!(
+            inode.observed_owner_cgid.load(Ordering::SeqCst),
+            mem_only_cg.id(),
+            "readahead must pass the admitted lease origin_cgroup_id to page-cache population"
+        );
+        drop(_override);
+        let _ = kernel_core::cgroup::delete_cgroup(mem_only_cg.id());
+    }
+
+    #[test]
+    // lint-fallible-fn: BOUNDED(test-only fixture)
+    fn vfs_io_max_direct_append_and_iovec_preflight_semantics() {
+        use core::sync::atomic::AtomicU64;
+
+        struct DirectAppendInode {
+            size: AtomicU64,
+        }
+        impl Inode for DirectAppendInode {
+            fn ino(&self) -> u64 {
+                9006
+            }
+            fn fs_id(&self) -> u64 {
+                9006
+            }
+            fn is_disk_backed(&self) -> bool {
+                true
+            }
+            fn direct_io_align(&self) -> Option<usize> {
+                Some(512)
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                Ok(Stat {
+                    dev: 9006,
+                    ino: 9006,
+                    mode: FileMode::regular(0o644),
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    size: self.size.load(Ordering::Acquire),
+                    blksize: 512,
+                    blocks: 2,
+                    atime: TimeSpec::new(0, 0),
+                    mtime: TimeSpec::new(0, 0),
+                    ctime: TimeSpec::new(0, 0),
+                })
+            }
+            fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+                Ok(0)
+            }
+            fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+                Ok(data.len())
+            }
+            fn truncate(&self, _len: u64) -> Result<(), FsError> {
+                Ok(())
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, true))
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+        }
+        struct DirectAppendFs(Arc<DirectAppendInode>);
+        impl FileSystem for DirectAppendFs {
+            fn fs_id(&self) -> u64 {
+                9006
+            }
+            fn fs_type(&self) -> &'static str {
+                "ext2"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                self.0.clone()
+            }
+            fn lookup(&self, _p: &Arc<dyn Inode>, _n: &str) -> Result<Arc<dyn Inode>, FsError> {
+                Err(FsError::NotFound)
+            }
+        }
+
+        let _serial = HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // lint-fallible: BOUNDED(test-only fixture)
+        let inode = Arc::new(DirectAppendInode {
+            size: AtomicU64::new(512),
+        });
+        // lint-fallible: BOUNDED(test-only fixture)
+        let fs: Arc<dyn FileSystem> = Arc::new(DirectAppendFs(inode.clone()));
+        let fd_append = inode
+            .clone()
+            .open(
+                OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_DIRECT | OpenFlags::O_APPEND),
+                PreparedFileHandle::try_new()
+                    .expect("prep")
+                    .bind_filesystem(fs.clone()),
+            )
+            .expect("open append");
+        let fh_append = fd_append.as_any().downcast_ref::<FileHandle>().expect("fh");
+        // Move implicit OFD offset to a misaligned position (11).
+        assert_eq!(fh_append.seek(11, crate::types::SeekWhence::Set), Ok(11));
+
+        // 1. Aligned EOF (512): O_DIRECT | O_APPEND ignores misaligned explicit AND implicit offsets!
+        assert_eq!(
+            fh_append.io_uring_preflight(kernel_core::cgroup::IoDirection::Write, 11, 512),
+            Ok(512)
+        );
+        assert_eq!(
+            fh_append.io_uring_preflight(kernel_core::cgroup::IoDirection::Write, u64::MAX, 512),
+            Ok(512)
+        );
+        // Misaligned length still rejected with EINVAL.
+        assert_eq!(
+            fh_append.io_uring_preflight(kernel_core::cgroup::IoDirection::Write, 0, 256),
+            Err(SyscallError::EINVAL)
+        );
+
+        // 2. Misaligned EOF (513): O_DIRECT | O_APPEND rejects BOTH aligned explicit & implicit offsets!
+        inode.size.store(513, Ordering::Release);
+        assert_eq!(
+            fh_append.io_uring_preflight(kernel_core::cgroup::IoDirection::Write, 0, 512),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            fh_append.io_uring_preflight(kernel_core::cgroup::IoDirection::Write, u64::MAX, 512),
+            Err(SyscallError::EINVAL)
+        );
+
+        // 3. Per-iovec validation for non-append O_DIRECT READV / WRITEV:
+        inode.size.store(1024, Ordering::Release);
+        let fd_direct = inode
+            .clone()
+            .open(
+                OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_DIRECT),
+                PreparedFileHandle::try_new()
+                    .expect("prep")
+                    .bind_filesystem(fs),
+            )
+            .expect("open direct");
+        let fh_direct = fd_direct.as_any().downcast_ref::<FileHandle>().expect("fh");
+        // Two 256B elements sum to 512B, but elem 0 is misaligned -> MUST reject with EINVAL!
+        assert_eq!(
+            fh_direct.io_uring_preflight_iov(
+                kernel_core::cgroup::IoDirection::Read,
+                0,
+                &[(0, 256), (0, 256)],
+                usize::MAX,
+            ),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            fh_direct.io_uring_preflight_iov(
+                kernel_core::cgroup::IoDirection::Write,
+                0,
+                &[(0, 256), (0, 256)],
+                usize::MAX,
+            ),
+            Err(SyscallError::EINVAL)
+        );
+        // Valid 512B prefix followed by misaligned 256B suffix -> admits valid 512B prefix only!
+        assert_eq!(
+            fh_direct.io_uring_preflight_iov(
+                kernel_core::cgroup::IoDirection::Read,
+                0,
+                &[(0, 512), (0, 256)],
+                usize::MAX,
+            ),
+            Ok(512)
+        );
+        assert_eq!(
+            fh_direct.io_uring_preflight_iov(
+                kernel_core::cgroup::IoDirection::Write,
+                0,
+                &[(0, 512), (0, 256)],
+                usize::MAX,
+            ),
+            Ok(512)
+        );
+
+        // 4. Synchronous direct read/write/append paths MUST reject misaligned implicit
+        //    offset or misaligned append EOF BEFORE entering cgroup io.max admission!
+        let cg_1bps =
+            kernel_core::cgroup::create_cgroup(0, kernel_core::cgroup::CgroupControllers::IO)
+                .expect("cg 1bps");
+        cg_1bps
+            .set_limit(kernel_core::cgroup::CgroupLimits {
+                io_max_bytes_per_sec: Some(1), // 1 B/s, burst 4B -> 512B would sleep ~508s!
+                ..Default::default()
+            })
+            .expect("set 1bps");
+        let _ov = kernel_core::process::IoCgroupOverrideGuard::try_enter(cg_1bps.id()).expect("ov");
+        let thr_before = cg_1bps.get_stats().io_throttle_events;
+
+        // Misaligned implicit offset (11) on non-append direct handle:
+        assert_eq!(fh_direct.seek(11, crate::types::SeekWhence::Set), Ok(11));
+        let mut rw_buf = [0u8; 512];
+        assert_eq!(fh_direct.read(&mut rw_buf), Err(FsError::Invalid));
+        assert_eq!(fh_direct.write(&rw_buf), Err(FsError::Invalid));
+        let direct_arm = fh_direct.direct_rw_arm().expect("direct_arm");
+        let mut noop_out = |_c: &[u8]| Ok(());
+        assert_eq!(
+            direct_arm.read_with_commit(&mut rw_buf, &mut noop_out),
+            Err(SyscallError::EINVAL)
+        );
+        let mut uninit = [core::mem::MaybeUninit::<u8>::uninit(); 512];
+        assert_eq!(
+            direct_arm.read_uninit_with_commit(&mut uninit, &mut noop_out),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(direct_arm.write(&rw_buf), Err(SyscallError::EINVAL));
+
+        // Misaligned EOF (513) on O_DIRECT | O_APPEND handle:
+        inode.size.store(513, Ordering::Release);
+        assert_eq!(fh_append.write(&rw_buf), Err(FsError::Invalid));
+        assert_eq!(fh_append.pwrite(0, &rw_buf), Err(FsError::Invalid));
+        let append_arm = fh_append.direct_rw_arm().expect("append_arm");
+        assert_eq!(append_arm.write(&rw_buf), Err(SyscallError::EINVAL));
+        assert_eq!(append_arm.pwrite(0, &rw_buf), Err(SyscallError::EINVAL));
+
+        assert_eq!(
+            cg_1bps.get_stats().io_throttle_events,
+            thr_before,
+            "invalid synchronous direct I/O must reject before entering io.max admission"
+        );
+        drop(_ov);
+        let _ = kernel_core::cgroup::delete_cgroup(cg_1bps.id());
     }
 }

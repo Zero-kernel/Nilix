@@ -2251,8 +2251,13 @@ extern "C" fn debug_handler(
     check_pending_kill_on_exception_return(stack_frame);
 }
 
+#[inline]
+fn is_valid_ptrace_return(rip: u64, rsp: u64) -> bool {
+    (rip | rsp) < kernel_core::USER_SPACE_TOP as u64
+}
+
 fn set_ptrace_return(frame: &mut InterruptStackFrameValue, rip: u64, rsp: u64) {
-    if (rip | rsp) >= kernel_core::USER_SPACE_TOP as u64 {
+    if !is_valid_ptrace_return(rip, rsp) {
         crate::syscall::syscall_bad_return(rip, rsp);
     }
     frame.instruction_pointer = x86_64::VirtAddr::new(rip);
@@ -3409,9 +3414,217 @@ extern "C" fn page_fault_handler(
                             is_write,
                             is_exec,
                         );
+                        if matches!(
+                            res,
+                            Err(kernel_core::fork::ElfDemandFaultError::Interrupted)
+                        ) {
+                            // Backing I/O throttle wait aborted due to pending fatal signal,
+                            // exec handoff, or ptrace stop. Classify atomically under one PCB
+                            // guard while IF=1 rather than racing separate exit/SIGKILL checks.
+                            use kernel_core::process::DemandFaultInterruptAction;
+                            match kernel_core::process::classify_demand_fault_interrupt(pid) {
+                                DemandFaultInterruptAction::PendingExit(exit_code) => {
+                                    crate::syscall::assert_kernel_gs_base();
+                                    kernel_core::process::terminate_self_and_halt(pid, exit_code);
+                                }
+                                DemandFaultInterruptAction::Sigkill => {
+                                    crate::syscall::assert_kernel_gs_base();
+                                    kernel_core::process::terminate_group_self_and_halt(
+                                        pid,
+                                        128 + 9,
+                                    );
+                                }
+                                DemandFaultInterruptAction::ExecHandoff(stub_va) => {
+                                    x86_64::instructions::interrupts::disable();
+                                    stack_frame.instruction_pointer =
+                                        x86_64::VirtAddr::new(stub_va);
+                                    let mut flags = stack_frame.cpu_flags;
+                                    flags.remove(
+                                        x86_64::registers::rflags::RFlags::TRAP_FLAG
+                                            | x86_64::registers::rflags::RFlags::ALIGNMENT_CHECK
+                                            | x86_64::registers::rflags::RFlags::DIRECTION_FLAG,
+                                    );
+                                    stack_frame.cpu_flags = flags;
+                                }
+                                DemandFaultInterruptAction::PtraceStop => {
+                                    // Deliver pending ptrace stop directly at this IF=1 user
+                                    // exception safe point using the saved user frame so the
+                                    // tracee never spin-faults on the unmapped instruction.
+                                    let mut frame = kernel_core::SyscallFrame {
+                                        rax: gprs.rax,
+                                        rcx: gprs.rcx,
+                                        rdx: gprs.rdx,
+                                        rbx: gprs.rbx,
+                                        rsp: stack_frame.stack_pointer.as_u64(),
+                                        rbp: gprs.rbp,
+                                        rsi: gprs.rsi,
+                                        rdi: gprs.rdi,
+                                        r8: gprs.r8,
+                                        r9: gprs.r9,
+                                        r10: gprs.r10,
+                                        r11: gprs.r11,
+                                        r12: gprs.r12,
+                                        r13: gprs.r13,
+                                        r14: gprs.r14,
+                                        r15: gprs.r15,
+                                    };
+                                    let mut rip = stack_frame.instruction_pointer.as_u64();
+                                    let mut rflags = stack_frame.cpu_flags.bits();
+                                    let mut ptrace_deliver_handler = false;
+                                    match kernel_core::syscall::handle_ptrace_irq_stop(
+                                        &mut frame,
+                                        &mut rip,
+                                        &mut rflags,
+                                    ) {
+                                        kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
+                                        outcome
+                                        @ (kernel_core::syscall::PtraceTrapOutcome::Resumed
+                                        | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler) =>
+                                        {
+                                            gprs.rax = frame.rax;
+                                            gprs.rcx = frame.rcx;
+                                            gprs.rdx = frame.rdx;
+                                            gprs.rbx = frame.rbx;
+                                            gprs.rbp = frame.rbp;
+                                            gprs.rsi = frame.rsi;
+                                            gprs.rdi = frame.rdi;
+                                            gprs.r8 = frame.r8;
+                                            gprs.r9 = frame.r9;
+                                            gprs.r10 = frame.r10;
+                                            gprs.r11 = frame.r11;
+                                            gprs.r12 = frame.r12;
+                                            gprs.r13 = frame.r13;
+                                            gprs.r14 = frame.r14;
+                                            gprs.r15 = frame.r15;
+                                            set_ptrace_return(stack_frame, rip, frame.rsp);
+                                            stack_frame.cpu_flags =
+                                                x86_64::registers::rflags::RFlags::from_bits_retain(
+                                                    (rflags & crate::syscall::RFLAGS_USER_MASK)
+                                                        | 0x202,
+                                                );
+                                            if matches!(
+                                                outcome,
+                                                kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler
+                                            ) {
+                                                ptrace_deliver_handler = true;
+                                            }
+                                        }
+                                        kernel_core::syscall::PtraceTrapOutcome::Fatal(
+                                            fpid,
+                                            code,
+                                        ) => {
+                                            crate::syscall::assert_kernel_gs_base();
+                                            kernel_core::process::terminate_self_and_halt(
+                                                fpid, code,
+                                            );
+                                        }
+                                    }
+                                    // Re-check for fatal exit / SIGKILL / exec handoff posted
+                                    // while stopped in the tracer.
+                                    match kernel_core::process::classify_demand_fault_interrupt(pid)
+                                    {
+                                        DemandFaultInterruptAction::PendingExit(exit_code) => {
+                                            crate::syscall::assert_kernel_gs_base();
+                                            kernel_core::process::terminate_self_and_halt(
+                                                pid, exit_code,
+                                            );
+                                        }
+                                        DemandFaultInterruptAction::Sigkill => {
+                                            crate::syscall::assert_kernel_gs_base();
+                                            kernel_core::process::terminate_group_self_and_halt(
+                                                pid,
+                                                128 + 9,
+                                            );
+                                        }
+                                        DemandFaultInterruptAction::ExecHandoff(stub_va) => {
+                                            x86_64::instructions::interrupts::disable();
+                                            stack_frame.instruction_pointer =
+                                                x86_64::VirtAddr::new(stub_va);
+                                            let mut flags = stack_frame.cpu_flags;
+                                            flags.remove(
+                                                x86_64::registers::rflags::RFlags::TRAP_FLAG
+                                                    | x86_64::registers::rflags::RFlags::ALIGNMENT_CHECK
+                                                    | x86_64::registers::rflags::RFlags::DIRECTION_FLAG,
+                                            );
+                                            stack_frame.cpu_flags = flags;
+                                            return;
+                                        }
+                                        DemandFaultInterruptAction::PtraceStop
+                                        | DemandFaultInterruptAction::ReturnToUser => {}
+                                    }
+                                    if ptrace_deliver_handler {
+                                        let mut fpu_state = AlignedFpuBuf::zeroed();
+                                        x86_64::instructions::interrupts::disable();
+                                        unsafe {
+                                            capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                                        }
+                                        x86_64::instructions::interrupts::enable();
+                                        let outcome =
+                                            kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
+                                                pid as u64,
+                                                stack_frame.instruction_pointer.as_u64(),
+                                                stack_frame.stack_pointer.as_u64(),
+                                                stack_frame.cpu_flags.bits(),
+                                                gprs.rax,
+                                                gprs.rbx,
+                                                gprs.rcx,
+                                                gprs.rdx,
+                                                gprs.rsi,
+                                                gprs.rdi,
+                                                gprs.rbp,
+                                                gprs.r8,
+                                                gprs.r9,
+                                                gprs.r10,
+                                                gprs.r11,
+                                                gprs.r12,
+                                                gprs.r13,
+                                                gprs.r14,
+                                                gprs.r15,
+                                                &fpu_state.0,
+                                                None,
+                                            );
+                                        x86_64::instructions::interrupts::disable();
+                                        match outcome {
+                                            kernel_core::syscall::ExceptionSignalOutcome::Redirected(
+                                                redir,
+                                            ) => {
+                                                gprs.rax = 0;
+                                                gprs.rdi = redir.rdi;
+                                                gprs.rsi = redir.rsi;
+                                                gprs.rdx = redir.rdx;
+                                                stack_frame.instruction_pointer =
+                                                    x86_64::VirtAddr::new(redir.handler_rip);
+                                                stack_frame.stack_pointer =
+                                                    x86_64::VirtAddr::new(redir.handler_rsp);
+                                                stack_frame.cpu_flags =
+                                                    x86_64::registers::rflags::RFlags::from_bits_truncate(
+                                                        redir.new_rflags,
+                                                    );
+                                            }
+                                            kernel_core::syscall::ExceptionSignalOutcome::Fatal(
+                                                code,
+                                            ) => {
+                                                crate::syscall::assert_kernel_gs_base();
+                                                kernel_core::process::terminate_group_self_and_halt(
+                                                    pid, code,
+                                                );
+                                            }
+                                            kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {}
+                                        }
+                                    } else {
+                                        x86_64::instructions::interrupts::disable();
+                                    }
+                                }
+                                DemandFaultInterruptAction::ReturnToUser => {
+                                    x86_64::instructions::interrupts::disable();
+                                }
+                            }
+                            return;
+                        }
                         x86_64::instructions::interrupts::disable();
                         match res {
                             Ok(_) | Err(kernel_core::fork::ElfDemandFaultError::Retry) => return,
+                            Err(kernel_core::fork::ElfDemandFaultError::Interrupted) => return,
                             Err(kernel_core::fork::ElfDemandFaultError::Bus) => {
                                 demand_file_sigbus = true;
                             }
@@ -5852,5 +6065,20 @@ mod spurious_idt_tests {
                 eoi_slave: true,
             }
         );
+    }
+
+    #[test]
+    fn ptrace_demand_fault_return_validation_rejects_kernel_and_noncanonical_addrs() {
+        let user_top = kernel_core::USER_SPACE_TOP as u64;
+        assert!(is_valid_ptrace_return(0x40_1000, 0x7fff_ff00_0000));
+        assert!(is_valid_ptrace_return(user_top - 1, user_top - 8));
+        // Kernel-space and noncanonical addresses must be rejected before VirtAddr::new().
+        assert!(!is_valid_ptrace_return(user_top, 0x7fff_ff00_0000));
+        assert!(!is_valid_ptrace_return(0x40_1000, user_top));
+        assert!(!is_valid_ptrace_return(
+            0x0000_8000_0000_0000,
+            0x7fff_ff00_0000
+        ));
+        assert!(!is_valid_ptrace_return(0x40_1000, 0xffff_8000_0000_0000));
     }
 }

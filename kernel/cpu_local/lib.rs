@@ -2171,6 +2171,31 @@ pub fn try_current_online_cpu_in_irq_context() -> Option<bool> {
     Some(PER_CPU_DATA.get_cpu(cpu_id)?.in_irq())
 }
 
+/// Return whether the current CPU is in a preemptible, interrupts-enabled task
+/// context suitable for blocking enforcement (strictly local-CPU: does NOT read
+/// the global cross-CPU `nmi_active()` counter, so an unrelated CPU's NMI
+/// cannot falsely reject a live task on this CPU).
+#[inline]
+pub fn current_cpu_is_preemptible_task_context() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    {
+        if !interrupts_enabled() {
+            return false;
+        }
+        let Some(cpu_id) = try_current_registered_online_cpu_id() else {
+            return false;
+        };
+        let Some(per_cpu) = PER_CPU_DATA.get_cpu(cpu_id) else {
+            return false;
+        };
+        !per_cpu.in_irq() && !per_cpu.in_soft_progress() && per_cpu.preemptible()
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    {
+        true
+    }
+}
+
 /// A non-sendable preemption pin for a registered, online CPU.
 ///
 /// The pin holds the validated per-CPU reference so dropping it never repeats

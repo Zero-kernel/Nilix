@@ -1987,7 +1987,7 @@ impl Scheduler {
                 {
                     proc.sleep_until_tick.store(0, Ordering::Release);
                     proc.sleep_until_ns.store(0, Ordering::Release);
-                    proc.sleep_uninterruptible.store(false, Ordering::Release);
+                    proc.clear_sleep_mode();
                     if proc.sched_policy == sched_policy::SCHED_DEADLINE {
                         proc.dl.needs_cbs_wakeup = true;
                     }
@@ -2151,7 +2151,7 @@ impl Scheduler {
             {
                 proc.sleep_until_tick.store(0, Ordering::Release);
                 proc.sleep_until_ns.store(0, Ordering::Release);
-                proc.sleep_uninterruptible.store(false, Ordering::Release);
+                proc.clear_sleep_mode();
                 if proc.sched_policy == sched_policy::SCHED_DEADLINE {
                     proc.dl.needs_cbs_wakeup = true;
                 }

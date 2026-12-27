@@ -1364,6 +1364,10 @@ impl Inode for Iso9660Inode {
         self.fs_id
     }
 
+    fn is_io_throttled(&self, _op: kernel_core::cgroup::IoDirection) -> bool {
+        true
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let size = if let Some(ref target) = self.meta.symlink_target {
             target.len() as u64

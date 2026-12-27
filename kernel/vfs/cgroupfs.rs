@@ -1431,11 +1431,11 @@ impl CgroupCtrlInode {
             }
             CtrlKind::IoMax => {
                 let mut parts = Vec::new();
-                if let Some(bps) = limits.io_max_bytes_per_sec {
+                if let Some(bps) = limits.io_max_bytes_per_sec.filter(|&v| v != u64::MAX) {
                     // lint-fallible: BOUNDED(<=2 io.max parts: static keys + u64 values)
                     parts.push(format!("rbps={} wbps={}", bps, bps));
                 }
-                if let Some(iops) = limits.io_max_iops_per_sec {
+                if let Some(iops) = limits.io_max_iops_per_sec.filter(|&v| v != u64::MAX) {
                     // lint-fallible: BOUNDED(<=2 io.max parts: static keys + u64 values)
                     parts.push(format!("riops={} wiops={}", iops, iops));
                 }
@@ -1909,31 +1909,7 @@ impl CgroupCtrlInode {
                 Ok(())
             }
             CtrlKind::IoMax => {
-                // CF-4 FIX: Parse "rbps=N wbps=N riops=N wiops=N" format with strict validation
-                let mut bps: Option<u64> = None;
-                let mut iops: Option<u64> = None;
-                let mut seen = false;
-
-                for part in data.split_whitespace() {
-                    if let Some(val) = part.strip_prefix("rbps=").or(part.strip_prefix("wbps=")) {
-                        bps = Some(val.parse().map_err(|_| FsError::Invalid)?);
-                        seen = true;
-                    } else if let Some(val) =
-                        part.strip_prefix("riops=").or(part.strip_prefix("wiops="))
-                    {
-                        iops = Some(val.parse().map_err(|_| FsError::Invalid)?);
-                        seen = true;
-                    } else {
-                        // CF-4 FIX: Reject unrecognized tokens
-                        return Err(FsError::Invalid);
-                    }
-                }
-
-                // CF-4 FIX: Require at least one valid token
-                if !seen {
-                    return Err(FsError::Invalid);
-                }
-
+                let (bps, iops) = parse_io_max_spec(data)?;
                 let limits = CgroupLimits {
                     io_max_bytes_per_sec: bps,
                     io_max_iops_per_sec: iops,
@@ -2538,6 +2514,74 @@ pub fn run_cgroupfs_abi_self_test() {
 // Tests
 // ============================================================================
 
+/// Parse cgroup v2 `io.max` key-value specification (`rbps=`, `wbps=`, `riops=`,
+/// `wiops=`, each accepting a `u64` or `"max"` -> `u64::MAX`). Rejects unknown
+/// keys, empty input, and conflicting directional values under aggregate limits.
+fn parse_io_max_spec(data: &str) -> Result<(Option<u64>, Option<u64>), FsError> {
+    let parse_io_val = |val: &str| -> Result<u64, FsError> {
+        if val == "max" {
+            Ok(u64::MAX)
+        } else {
+            val.parse().map_err(|_| FsError::Invalid)
+        }
+    };
+    let mut rbps: Option<u64> = None;
+    let mut wbps: Option<u64> = None;
+    let mut riops: Option<u64> = None;
+    let mut wiops: Option<u64> = None;
+    let mut seen = false;
+
+    for part in data.split_whitespace() {
+        if let Some(val) = part.strip_prefix("rbps=") {
+            let parsed = parse_io_val(val)?;
+            if rbps.is_some_and(|prev| prev != parsed) {
+                return Err(FsError::Invalid);
+            }
+            rbps = Some(parsed);
+            seen = true;
+        } else if let Some(val) = part.strip_prefix("wbps=") {
+            let parsed = parse_io_val(val)?;
+            if wbps.is_some_and(|prev| prev != parsed) {
+                return Err(FsError::Invalid);
+            }
+            wbps = Some(parsed);
+            seen = true;
+        } else if let Some(val) = part.strip_prefix("riops=") {
+            let parsed = parse_io_val(val)?;
+            if riops.is_some_and(|prev| prev != parsed) {
+                return Err(FsError::Invalid);
+            }
+            riops = Some(parsed);
+            seen = true;
+        } else if let Some(val) = part.strip_prefix("wiops=") {
+            let parsed = parse_io_val(val)?;
+            if wiops.is_some_and(|prev| prev != parsed) {
+                return Err(FsError::Invalid);
+            }
+            wiops = Some(parsed);
+            seen = true;
+        } else {
+            return Err(FsError::Invalid);
+        }
+    }
+
+    if !seen {
+        return Err(FsError::Invalid);
+    }
+
+    let bps = match (rbps, wbps) {
+        (Some(r), Some(w)) if r != w => return Err(FsError::Invalid),
+        (Some(v), _) | (_, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+    let iops = match (riops, wiops) {
+        (Some(r), Some(w)) if r != w => return Err(FsError::Invalid),
+        (Some(v), _) | (_, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+    Ok((bps, iops))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2683,5 +2727,35 @@ mod tests {
         assert!(parse_memory_reclaim_bytes("").is_err());
         assert!(parse_memory_reclaim_bytes("-4096").is_err());
         assert!(parse_memory_reclaim_bytes("12X").is_err());
+    }
+
+    #[test]
+    fn test_io_max_parse_accepts_max_and_rejects_conflicting_directions() {
+        assert_eq!(
+            parse_io_max_spec("rbps=4096 wbps=4096"),
+            Ok((Some(4096), None))
+        );
+        assert_eq!(
+            parse_io_max_spec("rbps=max riops=max"),
+            Ok((Some(u64::MAX), Some(u64::MAX)))
+        );
+        assert_eq!(
+            parse_io_max_spec("wbps=8192 wiops=16"),
+            Ok((Some(8192), Some(16)))
+        );
+        assert_eq!(
+            parse_io_max_spec("rbps=4096 wbps=8192"),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(
+            parse_io_max_spec("riops=10 wiops=20"),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(
+            parse_io_max_spec("rbps=4096 wbps=max"),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(parse_io_max_spec(""), Err(FsError::Invalid));
+        assert_eq!(parse_io_max_spec("bogus=1"), Err(FsError::Invalid));
     }
 }
