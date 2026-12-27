@@ -9,9 +9,9 @@
 //!
 //! | Profile | W^X | Spectre | kptr | Audit | Use Case |
 //! |---------|-----|---------|------|-------|----------|
-//! | Secure | strict | full | yes | 256 | Production, high-security |
-//! | Balanced | warn | full | yes | 128 | Development, general use |
-//! | Performance | off | partial | no | 64 | Benchmarking, low-latency |
+//! | Secure | strict | full | yes | 288 | Production, high-security |
+//! | Balanced | warn | full | yes | 224 | Development, general use |
+//! | Performance | off | partial | no | 160 | Benchmarking, low-latency |
 //!
 //! # FIPS Mode
 //!
@@ -88,9 +88,9 @@ impl HardeningProfile {
     /// Get recommended audit ring capacity for this profile.
     pub const fn audit_capacity(&self) -> usize {
         match self {
-            Self::Secure => 256,
-            Self::Balanced => 128,
-            Self::Performance => 64,
+            Self::Secure => audit::DEFAULT_CAPACITY,
+            Self::Balanced => 224,
+            Self::Performance => 160,
         }
     }
 
@@ -192,7 +192,7 @@ pub enum ProfileSource {
 /// | `kaslr_fail_closed` | true | false | false |
 /// | `kpti_fail_closed` | true | false | false |
 /// | `audit_fail_closed` | true | false | false |
-/// | `audit_ring_capacity` | 256 | 128 | 64 |
+/// | `audit_ring_capacity` | 288 | 224 | 160 |
 /// | `debug_interfaces_enabled` | false | true | true |
 /// | `spectre_mitigations` | true | true | false |
 /// | `kptr_guard` | true | true | false |
@@ -1137,6 +1137,22 @@ mod boot_profile_tests {
             audit::crypto::reset_sha_ni_state_for_test();
             security::fips::reset_fips_state_for_test();
             audit::crypto::reset_fips_state_for_test();
+        }
+    }
+
+    #[test]
+    fn larger_audit_profiles_fit_the_boot_heap_budget() {
+        for (profile, capacity) in [
+            (HardeningProfile::Secure, 288),
+            (HardeningProfile::Balanced, 224),
+            (HardeningProfile::Performance, 160),
+        ] {
+            let policy = PolicySurface::from_profile(profile, ProfileSource::Default);
+            assert_eq!(policy.audit_ring_capacity, capacity);
+            assert!(
+                capacity * core::mem::size_of::<Option<audit::AuditEvent>>()
+                    <= mm::AUDIT_RING_HARD_BYTES
+            );
         }
     }
 

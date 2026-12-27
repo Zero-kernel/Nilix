@@ -15,9 +15,9 @@
 //!    verification that no events were inserted, deleted, or modified between any
 //!    two points.
 //!
-//! 2. **Overflow Handling**: When the ring buffer is full, oldest events
-//!    are evicted. The `dropped` counter in each event tracks how many
-//!    events were lost before that record.
+//! 2. **Overflow Handling**: Routine traffic can only evict a routine head.
+//!    A protected head pins the contiguous chain against routine overflow.
+//!    Loss is reported in the next record and snapshot/statistics counters.
 //!
 //! 3. **Subject/Object Model**: Events capture WHO (subject: pid/uid/gid/cap)
 //!    did WHAT (kind: syscall/fs/ipc) to WHOM (object: path/endpoint/socket).
@@ -34,7 +34,7 @@
 //!
 //! ```rust,ignore
 //! // Initialize during kernel boot
-//! audit::init(256)?;
+//! audit::init(audit::DEFAULT_CAPACITY)?;
 //!
 //! // Emit events from syscall/VFS/IPC paths
 //! audit::emit(
@@ -93,9 +93,9 @@ pub fn finalize_boot_sha_ni() -> bool {
 
 /// Default ring buffer capacity (number of events).
 ///
-/// Boot-time default stays at 256 so 1x small-RAM machines remain strictly
-/// within the arbiter hard floor (`mm::AUDIT_RING_HARD_BYTES` = 64 KiB).
-pub const DEFAULT_CAPACITY: usize = 256;
+/// Keep the largest boot profile within mm::AUDIT_RING_HARD_BYTES even at 1x RAM.
+pub const DEFAULT_CAPACITY: usize = 288;
+const _: () = assert!(DEFAULT_CAPACITY * core::mem::size_of::<Option<AuditEvent>>() <= 64 * 1024);
 
 /// Maximum runtime capacity accepted by [`init`] / [`prepare_backlog_buffer`]
 /// (matches Linux `auditctl -b 8192`). Callers on RAM-constrained machines
@@ -508,7 +508,23 @@ pub struct AuditEvent {
     pub hash: [u8; 32],
 }
 
+/// Security helpers (including capability activity), boot policy, and all
+/// denials bypass both routine limits. Syscall dispatch normally maps EPERM
+/// and EACCES to Denied, but some paths report Error. Ordinary errors such
+/// as ESRCH from probing a nonexistent PID must not unlock the reserve.
+#[inline]
+fn is_routine(kind: AuditKind, outcome: AuditOutcome, errno: i32) -> bool {
+    !matches!(kind, AuditKind::Security | AuditKind::Internal)
+        && outcome != AuditOutcome::Denied
+        && !matches!(errno, -1 | -13 | 1 | 13)
+        && (outcome != AuditOutcome::Error || kind == AuditKind::Syscall)
+}
+
 impl AuditEvent {
+    fn is_routine(&self) -> bool {
+        is_routine(self.kind, self.outcome, self.errno)
+    }
+
     /// Create a new event (id, dropped, prev_hash, hash filled by ring buffer)
     fn new(
         timestamp: u64,
@@ -1405,6 +1421,8 @@ struct AuditRing {
     head: usize,
     /// Number of events currently stored
     len: usize,
+    /// Routine records sharing the dense chain with the protected partition.
+    routine_len: usize,
     /// Next event ID
     next_id: u64,
     /// Hash of the last event (chain head) - SHA-256
@@ -1447,6 +1465,7 @@ impl AuditRing {
             buf,
             head: 0,
             len: 0,
+            routine_len: 0,
             next_id: 0,
             prev_hash: ZERO_HASH,
             dropped_total: 0,          // Cumulative counter for stats()
@@ -1464,23 +1483,70 @@ impl AuditRing {
         let old_cap = self.buf.len();
         let keep = self.len.min(new_cap);
         let evicted = self.len.saturating_sub(keep);
+        self.routine_len = 0;
         if old_cap > 0 && keep > 0 {
             let start = (self.head + evicted) % old_cap;
             for i in 0..keep {
                 let src_idx = (start + i) % old_cap;
                 new_buf[i] = self.buf[src_idx].take();
+                if new_buf[i].as_ref().is_some_and(AuditEvent::is_routine) {
+                    self.routine_len += 1;
+                }
             }
         }
-        if evicted > 0 {
-            let evicted_u64 = evicted as u64;
-            self.dropped_total = self.dropped_total.saturating_add(evicted_u64);
-            self.dropped_since_snapshot = self.dropped_since_snapshot.saturating_add(evicted_u64);
-            self.dropped_pending = self.dropped_pending.saturating_add(evicted_u64);
-        }
+        self.record_loss(evicted as u64);
         self.head = 0;
         self.len = keep;
         self.content_version = self.content_version.wrapping_add(1);
         core::mem::replace(&mut self.buf, new_buf)
+    }
+
+    fn record_loss(&mut self, count: u64) {
+        self.dropped_total = self.dropped_total.saturating_add(count);
+        self.dropped_since_snapshot = self.dropped_since_snapshot.saturating_add(count);
+        self.dropped_pending = self.dropped_pending.saturating_add(count);
+    }
+
+    // Producer-side filtering has no event ID. Sample its aggregate before
+    // finalization (including quiet reads), without dirtying a global cache
+    // line on every uncontended drain when there was no loss.
+    fn collect_suppressed(&mut self) {
+        if SUPPRESSED_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            self.record_loss(SUPPRESSED_SYSCALLS.swap(0, Ordering::Relaxed));
+        }
+    }
+
+    /// Reserve one eighth for security records. Even on tiny rings, routine
+    /// traffic must never displace a protected head. Removing an interior
+    /// record would break already-exported HMAC links, so when pinned we drop
+    /// the incoming routine event before assigning it an ID or changing the
+    /// tail. Protected arrivals can always advance a full FIFO.
+    #[inline]
+    fn reserve_slot(&mut self, routine: bool) -> Option<usize> {
+        let cap = self.buf.len();
+        if cap == 0 {
+            return None;
+        }
+        if self.len == cap || (routine && self.routine_len >= cap - cap / 8) {
+            let head_routine = self.buf[self.head]
+                .as_ref()
+                .is_some_and(AuditEvent::is_routine);
+            self.record_loss(1);
+            if routine && !head_routine {
+                return None;
+            }
+            self.routine_len -= usize::from(head_routine);
+            if self.len < cap {
+                // Evicting at the routine limit, not overwriting this slot.
+                self.buf[self.head] = None;
+            }
+            self.head = (self.head + 1) % cap;
+            self.len -= 1;
+        }
+        let tail = (self.head + self.len) % cap;
+        self.len += 1;
+        self.routine_len += usize::from(routine);
+        Some(tail)
     }
 
     /// Set the HMAC key for audit log integrity
@@ -1578,23 +1644,13 @@ impl AuditRing {
         token: Option<&kernel_crypto::sha256::ShaNiBatchToken<'_>>,
         sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
     ) -> bool {
-        if self.buf.is_empty() {
-            return false;
-        }
         if !self.hmac_key.is_set() {
             self.push(event);
             return false;
         }
-
-        if self.len == self.buf.len() {
-            self.dropped_total = self.dropped_total.saturating_add(1);
-            self.dropped_since_snapshot = self.dropped_since_snapshot.saturating_add(1);
-            self.dropped_pending = self.dropped_pending.saturating_add(1);
-            self.head = (self.head + 1) % self.buf.len();
-            self.len -= 1;
-        }
-
-        let tail = (self.head + self.len) % self.buf.len();
+        let Some(tail) = self.reserve_slot(event.is_routine()) else {
+            return false;
+        };
         let slot = self.buf[tail].insert(event);
         let id = self.next_id;
         slot.id = id;
@@ -1619,7 +1675,6 @@ impl AuditRing {
         slot.hash = hash;
         self.prev_hash = hash;
 
-        self.len += 1;
         self.content_version = self.content_version.wrapping_add(1);
         used_sha_ni
     }
@@ -1636,31 +1691,14 @@ impl AuditRing {
         sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
         sw_scratch: &mut Option<kernel_crypto::sha256::SwHmacBatchScratch>,
     ) -> bool {
-        let cap = self.buf.len();
-        if cap == 0 {
-            return false;
-        }
         if !self.hmac_key.is_set() {
             self.push(pending.into_audit_event());
             return false;
         }
-
-        let tail = if self.len == cap {
-            self.dropped_total = self.dropped_total.saturating_add(1);
-            self.dropped_since_snapshot = self.dropped_since_snapshot.saturating_add(1);
-            self.dropped_pending = self.dropped_pending.saturating_add(1);
-            let old_head = self.head;
-            let next_head = old_head + 1;
-            self.head = if next_head == cap { 0 } else { next_head };
-            old_head
-        } else {
-            let sum = self.head + self.len;
-            self.len += 1;
-            if sum >= cap {
-                sum - cap
-            } else {
-                sum
-            }
+        let Some(tail) =
+            self.reserve_slot(is_routine(pending.kind, pending.outcome, pending.errno))
+        else {
+            return false;
         };
 
         let id = self.next_id;
@@ -1742,25 +1780,9 @@ impl AuditRing {
     /// of plain SHA-256. This provides cryptographic proof of integrity and
     /// authenticity that cannot be forged without the key.
     fn push(&mut self, event: AuditEvent) {
-        if self.buf.is_empty() {
+        let Some(tail) = self.reserve_slot(event.is_routine()) else {
             return;
-        }
-
-        // Evict oldest event if buffer is full (the evicted slot is immediately
-        // overwritten by `self.buf[tail] = Some(event)` below, so avoid a
-        // redundant 168-byte `None` store before overwriting the exact same slot).
-        if self.len == self.buf.len() {
-            // Increment all three counters on drop
-            self.dropped_total = self.dropped_total.saturating_add(1);
-            self.dropped_since_snapshot = self.dropped_since_snapshot.saturating_add(1);
-            self.dropped_pending = self.dropped_pending.saturating_add(1);
-            self.head = (self.head + 1) % self.buf.len();
-            self.len -= 1;
-        }
-
-        // Insert directly into the ring slot and fill chain metadata in place
-        // (avoids a second 168-byte move after computing the HMAC/SHA-256 digest).
-        let tail = (self.head + self.len) % self.buf.len();
+        };
         let slot = self.buf[tail].insert(event);
         slot.id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
@@ -1782,7 +1804,6 @@ impl AuditRing {
         slot.hash = hash;
         self.prev_hash = hash;
 
-        self.len += 1;
         self.content_version = self.content_version.wrapping_add(1);
     }
 
@@ -1833,6 +1854,7 @@ impl AuditRing {
         if drain_len != 0 {
             self.head = (self.head + drain_len) % self.buf.len();
             self.len = 0;
+            self.routine_len = 0;
             self.content_version = self.content_version.wrapping_add(1);
         }
 
@@ -2028,7 +2050,7 @@ pub struct AuditStats {
     pub total_events: u64,
     /// Events currently in buffer
     pub buffered_events: u64,
-    /// Events dropped due to overflow
+    /// Events lost to overflow, routine throttling, or coalescing
     pub dropped_events: u64,
     /// Buffer capacity
     pub capacity: u64,
@@ -2687,15 +2709,16 @@ fn ensure_hmac_key_authorized() -> Result<(), AuditError> {
 /// Syscall-exit audit filtering mode.
 ///
 /// Matches Linux `auditsc`/CIS/STIG best practices:
-/// - `SecurityRelevant` (default): audits every security-relevant syscall
+/// - `SecurityRelevant` (default): selects every security-relevant syscall
 ///   (exec/process creation, credentials/capabilities/sandbox/audit control,
 ///   mutating `prctl`, DAC ownership/mode changes, mount/namespace/system admin,
 ///   cross-subject signals) AND every `EPERM`/`EACCES` denial on ANY syscall,
 ///   while omitting routine read-only/data-plane traffic (`getpid`, `read`,
 ///   `clock_gettime`, etc.) that would otherwise flood and evict forensic
-///   records from the bounded 256-entry `AuditRing`.
-/// - `All`: records every dispatched syscall (one-way sticky once `audit::init`
+///   records from the bounded `AuditRing`.
+/// - `All`: selects every dispatched syscall (one-way sticky once `audit::init`
 ///   has completed, honoring `R35-AUDIT-1` no-downgrade semantics).
+/// Both modes apply routine flood control after selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SyscallAuditMode {
@@ -2765,6 +2788,7 @@ fn transition_syscall_audit_mode(
 /// Upgrading `SecurityRelevant -> All` is always permitted; downgrading
 /// `All -> SecurityRelevant` after `audit::init()` is rejected with
 /// `AuditError::AccessDenied` (matching `R35-AUDIT-1` no-downgrade semantics).
+/// Both modes apply routine flood control after selection.
 ///
 /// Serialization: all mode transitions lock `AUDIT_RING` (with IRQs disabled
 /// on bare-metal, the exact lock held by `audit::init()` when publishing
@@ -2795,8 +2819,8 @@ pub fn set_syscall_audit_mode(mode: SyscallAuditMode) -> Result<(), AuditError> 
 /// Always returns `true` for any `EPERM` (`-1`) or `EACCES` (`-13`) denial,
 /// all privilege/credential/sandbox/DAC/mount/namespace/admin/exec/process-creation,
 /// signal-sending, mutating `prctl`/`prlimit64`, and Zero-OS governance/patching/KCOV
-/// syscalls. Signal-sending syscalls are audited unconditionally so PID-namespace
-/// translation can never suppress a cross-process signal record.
+/// syscalls. Signal-sending syscalls always pass this selection step. The emitter
+/// handles successful self probes once all arguments and the subject are known.
 #[inline]
 pub const fn is_security_relevant_syscall(
     syscall_nr: u64,
@@ -2812,7 +2836,7 @@ pub const fn is_security_relevant_syscall(
         // Process creation, image execution, tracing, cross-process VM access, process-group/session/priority/sched/rlimit/pidfd_getfd changes
         56 | 57 | 58 | 59 | 101 | 109 | 112 | 141 | 142 | 144 | 160 | 310 | 311 | 314 | 322
         | 435 | 438 | 517 => true,
-        // Signal-sending syscalls (unconditional; avoids PID-namespace comparison bypass)
+        // Always select signal syscalls here, before outcome and subject are available.
         62 | 129 | 200 | 234 | 297 | 424 => true,
         // Mutating prlimit64 (arg2 = new_limit != NULL)
         302 => arg2 != 0,
@@ -3661,6 +3685,7 @@ fn drain_all_per_cpu_with_token_until_cutoff(
     clear_if_empty: bool,
     cutoff_seq: u64,
 ) -> (bool, usize, bool) {
+    ring.collect_suppressed();
     let mut active_mask = PENDING_CPU_MASK.load(Ordering::SeqCst);
     if active_mask == 0 || max_events == 0 {
         return (false, 0, true);
@@ -4094,6 +4119,8 @@ fn drain_all_per_cpu_locked_bounded_ex(
     max_events: usize,
     clear_if_empty: bool,
 ) -> (bool, usize, bool) {
+    // A quiet queue can still have coalesced repeats since the last drain.
+    ring.collect_suppressed();
     let active_mask = PENDING_CPU_MASK.load(Ordering::Acquire);
     if active_mask == 0 || max_events == 0 {
         return (false, 0, true);
@@ -4407,6 +4434,134 @@ pub fn is_active() -> bool {
     AUDIT_ACTIVE.load(Ordering::Acquire)
 }
 
+// Host UIDs share credit across CPUs, processes and user namespaces. Shard
+// the fixed table to bound IRQ-off work and avoid a global producer lock.
+// Reuse only fully replenished, idle entries: colliding UIDs cannot reset
+// each other's burst. A saturated shard sheds new routine traffic.
+const UID_SHARDS: usize = 16;
+const UID_WAYS: usize = 8;
+const UID_BURST: u64 = 32;
+const REFILL_MS: u64 = 32;
+const REPEAT_MS: u64 = 100;
+
+#[derive(Clone, Copy)]
+struct SyscallBucket {
+    tokens: u64,
+    refill_ms: u64,
+    last: PendingAuditEvent,
+}
+
+type UidShard = [Option<SyscallBucket>; UID_WAYS];
+static SYSCALL_BUCKETS: [Mutex<UidShard>; UID_SHARDS] =
+    [const { Mutex::new([None; UID_WAYS]) }; UID_SHARDS];
+static SUPPRESSED_SYSCALLS: AtomicU64 = AtomicU64::new(0);
+
+fn admit_in_shard(shard: &mut UidShard, event: PendingAuditEvent) -> bool {
+    let now = event.timestamp;
+    let mut reusable = None;
+    for (i, slot) in shard.iter_mut().enumerate() {
+        let Some(bucket) = slot else {
+            reusable = Some(i);
+            continue;
+        };
+        let elapsed = now.saturating_sub(bucket.refill_ms);
+        let last = &bucket.last;
+        if last.uid != event.uid {
+            if elapsed >= REFILL_MS * UID_BURST {
+                reusable = Some(i);
+            }
+            continue;
+        }
+        // Keep fractional credit, and never move the watermark backwards
+        // when samples arrive out of timestamp order on different CPUs.
+        let earned = elapsed / REFILL_MS;
+        bucket.refill_ms += earned * REFILL_MS;
+        bucket.tokens = (bucket.tokens + earned).min(UID_BURST);
+        if bucket.tokens == 0
+            || (now.saturating_sub(last.timestamp) < REPEAT_MS
+                && last.subject() == event.subject()
+                && last.object == event.object
+                && last.outcome == event.outcome
+                && last.errno == event.errno
+                && last.arg_count == event.arg_count
+                && last.args == event.args)
+        {
+            return false;
+        }
+        bucket.tokens -= 1;
+        bucket.last = PendingAuditEvent {
+            timestamp: last.timestamp.max(now),
+            ..event
+        };
+        return true;
+    }
+    let Some(i) = reusable else { return false };
+    shard[i] = Some(SyscallBucket {
+        tokens: UID_BURST - 1,
+        refill_ms: now,
+        last: event,
+    });
+    true
+}
+
+/// Called once before staging, never on retries. Only suppress explicit
+/// successful, positive self probes. In particular tgkill must match BOTH
+/// IDs: no inference about another thread from its group alone. The audit
+/// API supplies a numeric PID, not a PID namespace or separate TID/TGID.
+/// These comparisons cannot resolve namespace aliases.
+fn admit_syscall(
+    subject: AuditSubject,
+    object: AuditObject,
+    args: &[u64],
+    outcome: AuditOutcome,
+    errno: i32,
+    timestamp: u64,
+) -> bool {
+    if !is_routine(AuditKind::Syscall, outcome, errno) {
+        return true;
+    }
+    let pid = u64::from(subject.pid);
+    if outcome == AuditOutcome::Success
+        && errno == 0
+        && object == AuditObject::None
+        && (1..=i32::MAX as u64).contains(&pid)
+        && match args {
+            [62 | 200, target, 0, ..] => *target == pid,
+            [234, group, target, 0, ..] => *group == pid && *target == pid,
+            _ => false,
+        }
+    {
+        return false;
+    }
+
+    // TSC fallback timestamps are cycles, not milliseconds. Before timer
+    // registration a zero timestamp grants no refill.
+    let now = if timestamp == 0 {
+        AUDIT_TIMESTAMP_CB.get().map_or(0, |cb| cb())
+    } else {
+        timestamp
+    };
+    let event = PendingAuditEvent::from_parts(
+        now,
+        AuditKind::Syscall,
+        outcome,
+        subject,
+        object,
+        args,
+        errno,
+    );
+    let shard = &SYSCALL_BUCKETS[subject.uid as usize % UID_SHARDS];
+    let admitted = without_interrupts_if_bare_metal(|| admit_in_shard(&mut shard.lock(), event));
+    if !admitted {
+        // Fold coalesced repeats and throttling into the existing loss
+        // accounting at drain time, without rewriting signed history.
+        let _ = SUPPRESSED_SYSCALLS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_add(1))
+        });
+    }
+    admitted
+}
+
 /// Compatibility wrapper. A Tier-1 caller can migrate on a blocking fault.
 /// Only the executing CPU may publish to its single-producer ring.
 #[inline]
@@ -4436,12 +4591,8 @@ pub fn emit_syscall_fast_on_cpu(
     )
 }
 
-/// Fast-path syscall audit emission: writes the staged `PendingAuditEvent`
-/// directly into the current CPU's per-CPU ring slot under a single
-/// `without_interrupts` + `current_audit_cpu()` check, eliminating the
-/// redundant 128-byte stack copy and duplicate enable/CPU-id probes while
-/// preserving exact `R35-AUDIT-1` global `SeqCst` ordering and HMAC-SHA256
-/// chain semantics.
+/// After admission, stage directly on the executing CPU under a single
+/// IRQ guard, preserving global SeqCst acceptance order and the HMAC chain.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn emit_syscall_fast(
@@ -4522,6 +4673,17 @@ pub fn emit_syscall_fast_in_user_ns(
         (buf, n)
     };
 
+    if !admit_syscall(
+        subject,
+        AuditObject::None,
+        &arg_buf,
+        outcome,
+        errno,
+        timestamp,
+    ) {
+        return Ok(());
+    }
+
     let stage_fn = |c: usize| -> bool {
         if c >= MAX_AUDIT_CPUS {
             return false;
@@ -4576,17 +4738,16 @@ pub fn emit_syscall_fast_in_user_ns(
         return Ok(());
     }
 
-    // Slow path (buffer still full after draining all staged events): commit
-    // via `emit()`, which also drains strictly in bounded quantums.
-    emit(
+    // Admission already consumed a token. Commit without re-entering emit.
+    commit_direct(AuditEvent::new(
+        resolved_ts,
         AuditKind::Syscall,
         outcome,
         subject,
         AuditObject::None,
         &arg_buf[..arg_count as usize],
         errno,
-        resolved_ts,
-    )
+    ))
 }
 
 /// Emit an audit event
@@ -4623,6 +4784,12 @@ pub fn emit(
 
     if !AUDIT_INITIALIZED.load(Ordering::Acquire) {
         return Err(AuditError::Uninitialized);
+    }
+
+    if kind == AuditKind::Syscall
+        && !admit_syscall(subject, object, args, outcome, errno, timestamp)
+    {
+        return Ok(());
     }
 
     let resolved_ts = if timestamp == 0 {
@@ -4700,18 +4867,21 @@ pub fn emit(
         // All staged rings were drained and staging still could not accept this
         // event: commit directly via bounded-quantum `commit_event_bounded`
         // (never an unbounded `usize::MAX` IRQ-off drain).
-        let event = pending.into_audit_event();
-        let mut preser = PreSerializedKeyedEvent::build(&event);
-        let emitted = commit_event_bounded(event, &mut preser);
-        if emitted.is_ok() {
-            // Monotonic global emission counter, never an identity. lint-fetch-add: allow
-            AUDIT_TOTAL_EMITTED.fetch_add(1, Ordering::Relaxed);
-        }
-        return emitted;
+        return commit_direct(pending.into_audit_event());
     }
 
-    let event = AuditEvent::new(resolved_ts, kind, outcome, subject, object, args, errno);
+    commit_direct(AuditEvent::new(
+        resolved_ts,
+        kind,
+        outcome,
+        subject,
+        object,
+        args,
+        errno,
+    ))
+}
 
+fn commit_direct(event: AuditEvent) -> Result<(), AuditError> {
     // Pre-serialize and SHA-256-pad the event payload OUTSIDE `AUDIT_RING.lock()`
     // so the global lock critical section only patches chain metadata and runs
     // the 4 spill-free SHA-256 compressions.
@@ -6334,7 +6504,7 @@ mod tests {
         assert!(verify_chain_hmac(&drained_fast, &key));
     }
 
-    static PER_CPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static PER_CPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[cfg(not(target_os = "none"))]
     #[test]
@@ -6522,8 +6692,10 @@ mod tests {
 
         // Concurrently drain on the consumer thread while all 4 producers hammer
         // their lock-free SPSC slots, forcing repeated MARKED<->CLEARING<->UNMARKED
-        // and INFLIGHT interleavings.
-        let mut ring = AuditRing::with_capacity(expected_total + 64).expect("stress ring");
+        // and INFLIGHT interleavings. Allow for the one-eighth security
+        // reserve even if producers finish before the first drain.
+        let capacity = (expected_total * 8).div_ceil(7);
+        let mut ring = AuditRing::with_capacity(capacity).expect("stress ring");
         ring.set_key(&key).expect("set key");
         let mut batch = alloc::vec::Vec::with_capacity(expected_total + 64);
         let mut all_events = alloc::vec::Vec::with_capacity(expected_total);
@@ -6857,7 +7029,8 @@ mod tests {
                 ts,
             )
             .expect("emit_syscall_fast on CPU 4");
-            ts += 1;
+            // Keep this staging stress test below the per-UID rate limit.
+            ts += REFILL_MS;
         }
         let max_fast_quantum = TEST_MAX_EMIT_IRQ_OFF_DRAIN.load(Ordering::Relaxed);
         assert!(
@@ -6934,3 +7107,7 @@ mod tests {
 #[cfg(test)]
 #[path = "regression_tests/audit_host_uid_ns.rs"]
 mod audit_host_uid_ns_regression_tests;
+
+#[cfg(all(test, not(target_os = "none")))]
+#[path = "regression_tests/flood.rs"]
+mod flood_tests;
