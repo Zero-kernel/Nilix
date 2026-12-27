@@ -1467,6 +1467,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     #[cfg(feature = "iommu_init_probe")]
     iommu::run_init_failure_probe(rsdp_phys, pci_hw::raw_pci_dma_permitted);
 
+    kernel_core::tty::register_console_tx_hooks();
     kernel_core::register_soft_progress_callback(kernel_core::tty::drain_pending_tty_signals)
         .expect("Console TTY deferred signal callback slots exhausted");
     kernel_core::register_soft_progress_callback(pci_hw::poll_pci_hw_deferred)

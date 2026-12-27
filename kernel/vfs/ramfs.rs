@@ -4379,22 +4379,7 @@ impl RamFsInode {
                 (1, 3) | (1, 5) | (1, 8) | (1, 9) => Ok((data_in.len(), 0)),
                 (1, 7) => Err(FsError::NoSpace),
                 (5, 0) | (5, 1) => {
-                    if kernel_core::tty::has_tostop() {
-                        kernel_core::pty::check_console_write_job_control()
-                            .map_err(crate::devpts::syscall_to_fs_error)?;
-                    }
-                    let mut session = drivers::vga_buffer::ConsoleWrite::begin(
-                        kernel_core::current_pid().unwrap_or(0),
-                    );
-                    if let Ok(s) = core::str::from_utf8(data_in) {
-                        session.write_str(s);
-                    } else {
-                        let mut utf8 = [0u8; 4];
-                        for &b in data_in {
-                            session.write_str((b as char).encode_utf8(&mut utf8));
-                        }
-                    }
-                    Ok((data_in.len(), 0))
+                    crate::devfs::write_console_inode_bytes(data_in, false).map(|n| (n, 0))
                 }
                 _ => Err(FsError::NoDevice),
             },
@@ -4550,7 +4535,7 @@ impl Inode for RamFsInode {
 
     #[inline]
     fn stat_is_leaf_safe(&self) -> bool {
-        true
+        !self.is_console_device()
     }
 
     #[inline]
@@ -5281,7 +5266,7 @@ impl Inode for RamFsInode {
             }
             NodeKind::Dir { .. } => Err(FsError::IsDir),
             NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
-                (1, 3) | (5, 1) => Ok(0),
+                (1, 3) => Ok(0),
                 (1, 5) | (1, 7) => {
                     buf.fill(0);
                     Ok(buf.len())
@@ -5302,7 +5287,7 @@ impl Inode for RamFsInode {
                     }
                     Ok(buf.len())
                 }
-                (5, 0) => {
+                (5, 0) | (5, 1) => {
                     kernel_core::pty::check_console_job_control(true)
                         .map_err(crate::devpts::syscall_to_fs_error)?;
                     if !kernel_core::process::console_input_allowed() {
@@ -5323,6 +5308,18 @@ impl Inode for RamFsInode {
         buf: &mut [u8],
         commit: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
     ) -> Result<usize, FsError> {
+        if let NodeKind::CharDevice { rdev, .. } = &self.kind {
+            if matches!(crate::devfs::decode_linux_dev(*rdev), (5, 0) | (5, 1)) {
+                kernel_core::pty::check_console_job_control(true)
+                    .map_err(crate::devpts::syscall_to_fs_error)?;
+                if !kernel_core::process::console_input_allowed() {
+                    return Err(FsError::NotPermitted);
+                }
+                return drivers::keyboard::try_begin_read(None)
+                    .ok_or(FsError::Again)?
+                    .read_buf_with_commit(buf, commit);
+            }
+        }
         let count = RamFsInode::read_at(self, offset, buf)?;
         if count > 0 {
             commit(&buf[..count])?;
@@ -5412,7 +5409,7 @@ impl Inode for RamFsInode {
             }
             NodeKind::Dir { .. } => Err(FsError::IsDir),
             NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
-                (1, 3) | (5, 1) => Ok(0),
+                (1, 3) => Ok(0),
                 (1, 5) | (1, 7) => {
                     unsafe {
                         core::ptr::write_bytes(dst.as_mut_ptr().cast::<u8>(), 0, dst.len());
@@ -5447,7 +5444,7 @@ impl Inode for RamFsInode {
                     }
                     Ok(dst.len())
                 }
-                (5, 0) => {
+                (5, 0) | (5, 1) => {
                     kernel_core::pty::check_console_job_control(true)
                         .map_err(crate::devpts::syscall_to_fs_error)?;
                     if !kernel_core::process::console_input_allowed() {
@@ -5569,28 +5566,29 @@ impl Inode for RamFsInode {
             NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
                 (1, 3) | (1, 5) | (1, 8) | (1, 9) => Ok(data_in.len()),
                 (1, 7) => Err(FsError::NoSpace),
-                (5, 0) | (5, 1) => {
-                    if kernel_core::tty::has_tostop() {
-                        kernel_core::pty::check_console_write_job_control()
-                            .map_err(crate::devpts::syscall_to_fs_error)?;
-                    }
-                    let mut session = drivers::vga_buffer::ConsoleWrite::begin(
-                        kernel_core::current_pid().unwrap_or(0),
-                    );
-                    if let Ok(s) = core::str::from_utf8(data_in) {
-                        session.write_str(s);
-                    } else {
-                        let mut utf8 = [0u8; 4];
-                        for &b in data_in {
-                            session.write_str((b as char).encode_utf8(&mut utf8));
-                        }
-                    }
-                    Ok(data_in.len())
-                }
+                (5, 0) | (5, 1) => crate::devfs::write_console_inode_bytes(data_in, false),
                 _ => Err(FsError::NoDevice),
             },
             NodeKind::Fifo { .. } | NodeKind::Socket { .. } => Err(FsError::Seek),
         }
+    }
+
+    fn write_at_nonblock(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if let NodeKind::CharDevice { rdev, .. } = &self.kind {
+            if matches!(crate::devfs::decode_linux_dev(*rdev), (5, 0) | (5, 1)) {
+                return crate::devfs::write_console_inode_bytes(data, true);
+            }
+        }
+        self.write_at(offset, data)
+    }
+
+    #[inline]
+    fn is_console_device(&self) -> bool {
+        matches!(
+            &self.kind,
+            NodeKind::CharDevice { rdev, .. }
+                if matches!(crate::devfs::decode_linux_dev(*rdev), (5, 0) | (5, 1))
+        )
     }
 
     // Atomic append write with inode-level serialization
