@@ -1121,7 +1121,8 @@ fn attach_mock(registry: &mut AttachmentRegistry, sid: u16, entry: &mut ContextE
 #[test]
 fn pfo_and_detail_exhaustion_only_quarantine_recorded_sources() {
     mm::publish_heap_budgets();
-    for (count, pfo) in [(1, true), (33, true), (33, false)] {
+    let exhausted_count = FAULT_DETAIL_SLOTS + 1;
+    for (count, pfo) in [(1, true), (exhausted_count, true), (exhausted_count, false)] {
         let mut registry = AttachmentRegistry::new();
         let mut contexts = ContextTable::new();
         let queue = PendingFaultQueue::new();
@@ -1180,11 +1181,28 @@ fn reset_recovery_retires_quarantine_and_rejects_live_replacement() {
         clear_context_entry_for_detach(&mut entry, 5, cleared).unwrap(),
         DetachContextAction::ClearedFpd
     );
-    assert!(detach_completion_state(true, true).is_none());
+    // Simulate a transient invalidation failure during reset recovery: the
+    // record retains ResetClearedNeedsFlush provenance so a subsequent
+    // `detach_quarantined_after_reset` retry is accepted.
+    let failed_reset_state = detach_completion_state_for(false, true, true).unwrap();
+    assert_eq!(
+        failed_reset_state,
+        AttachmentState::Poisoned(ContextDisposition::ResetClearedNeedsFlush)
+    );
+    record.state = failed_reset_state;
+    let (retry_prev, retry_cleared, _) = start_detach(record, true).unwrap();
+    assert_eq!(retry_prev, failed_reset_state);
+    assert!(retry_cleared);
+    assert!(detach_completion_state_for(true, true, true).is_none());
     registry.records.remove_retaining_capacity(&sid).unwrap();
     attach_mock(&mut registry, sid, &mut entry);
     assert!(entry.is_present());
     let replacement = registry.records.get_mut(&sid).unwrap();
     assert!(start_detach(replacement, true).is_err());
     assert_eq!(replacement.state, AttachmentState::Live);
+    // A non-quarantined device whose ordinary detach failed must NOT be
+    // accepted by `after_reset` recovery.
+    replacement.state = detach_completion_state_for(false, true, false).unwrap();
+    assert!(start_detach(replacement, true).is_err());
+    assert!(start_detach(replacement, false).is_ok());
 }

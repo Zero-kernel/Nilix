@@ -38,7 +38,7 @@
 use alloc::sync::Arc;
 use core::mem::size_of;
 use core::ptr::{self, read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -132,6 +132,9 @@ const GCMD_IRE: u32 = 1 << 25;
 /// Set Interrupt Remapping Table Pointer (one-shot command).
 const GCMD_SIRTP: u32 = 1 << 24;
 
+/// Compatibility Format Interrupt (GCMD.CFI).
+const GCMD_CFI: u32 = 1 << 23;
+
 /// Translation Enable Status (GSTS.TES).
 const GSTS_TES: u32 = 1 << 31;
 
@@ -145,15 +148,25 @@ const GSTS_WBFS: u32 = 1 << 27;
 const GSTS_IRES: u32 = 1 << 25;
 const GSTS_IRTPS: u32 = 1 << 24;
 
+/// Compatibility Format Interrupt Status (GSTS.CFIS) — mirror of GCMD.CFI.
+const GSTS_CFIS: u32 = 1 << 23;
+
 /// Queued Invalidation Enable Status (GSTS.QIES) — mirror of GCMD.QIE.
 const GSTS_QIES: u32 = 1 << 26;
+
+/// Root Table Address Register Translation Table Mode (RTADDR.TTM, bits 11:10).
+/// `00b` = Legacy mode; `01b` = Scalable mode; `11b` = Abort DMA mode.
+const RTADDR_TTM_MASK: u64 = 0b11 << 10;
+
+/// Sentinel stored in `VtdUnit::qi_expected_tail` when no QI submission is in flight.
+const QI_NO_INFLIGHT_TAIL: u16 = u16::MAX;
 
 /// Map persistent GSTS feature status bits back to GCMD enables.
 ///
 /// GCMD is write-only; software must reconstruct the desired command from GSTS
-/// before OR-ing new bits, or previously enabled features (IRE) are cleared.
-/// One-shot commands such as SRTP and WBF must never be reconstructed from
-/// acknowledgement bits and silently resubmitted by a later GCMD update.
+/// before OR-ing new bits, or previously enabled features (IRE/CFI) are cleared.
+/// One-shot commands such as SRTP, WBF, and SIRTP must never be reconstructed
+/// from acknowledgement bits and silently resubmitted by a later GCMD update.
 #[inline]
 fn gsts_to_gcmd(gsts: u32) -> u32 {
     let mut gcmd = 0u32;
@@ -166,6 +179,9 @@ fn gsts_to_gcmd(gsts: u32) -> u32 {
     if gsts & GSTS_QIES != 0 {
         gcmd |= GCMD_QIE;
     }
+    if gsts & GSTS_CFIS != 0 {
+        gcmd |= GCMD_CFI;
+    }
     gcmd
 }
 
@@ -175,15 +191,24 @@ enum Handoff {
     Shutdown,
 }
 
-/// Clear enables cumulatively: a late acknowledgement after a timeout must
-/// never cause the next command to turn an earlier feature back on.
+/// Clear active GCMD enables one control field at a time (Intel VT-d §11.4.4.1).
+///
+/// Intel VT-d §6.9 requires each GCMD command to complete before the next is
+/// issued, so both takeover and shutdown stop issuing further GCMD writes to
+/// this unit on the first timeout and propagate the error to the caller.
 fn quiesce_engines(
     status: u32,
-    mode: Handoff,
+    _mode: Handoff,
     mut queue_idle: impl FnMut() -> bool,
     mut command: impl FnMut(u32, u32) -> Result<(), VtdError>,
 ) -> Result<(), VtdError> {
     let mut desired = gsts_to_gcmd(status);
+    // CFI only applies while interrupt remapping is enabled; clear it
+    // separately before disabling IRE so neither GCMD write modifies two fields.
+    if desired & (GCMD_IRE | GCMD_CFI) == (GCMD_IRE | GCMD_CFI) {
+        desired &= !GCMD_CFI;
+        command(desired, GSTS_CFIS)?;
+    }
     for (enable, ack) in [
         (GCMD_IRE, GSTS_IRES),
         (GCMD_QIE, GSTS_QIES),
@@ -192,14 +217,11 @@ fn quiesce_engines(
         if desired & enable == 0 {
             continue;
         }
-        if enable == GCMD_QIE && !queue_idle() && mode == Handoff::Takeover {
+        if enable == GCMD_QIE && !queue_idle() {
             return Err(VtdError::HardwareTimeout);
         }
         desired &= !enable;
-        let result = command(desired, ack);
-        if mode == Handoff::Takeover {
-            result?;
-        }
+        command(desired, ack)?;
     }
     Ok(())
 }
@@ -279,6 +301,10 @@ const IOTLB_IIRG_GLOBAL: u64 = 1 << 60;
 const IOTLB_IIRG_DOMAIN: u64 = 2 << 60;
 const IOTLB_IIRG_PAGE: u64 = 3 << 60;
 
+/// IOTLB Actual Invalidation Granularity (IAIG, bits 58:57).
+const IOTLB_IAIG_SHIFT: u64 = 57;
+const IOTLB_IAIG_MASK: u64 = 0x3;
+
 /// Drain Reads (DR).
 const IOTLB_DR: u64 = 1 << 49;
 
@@ -296,6 +322,39 @@ const CCMD_ICC: u64 = 1 << 63;
 const CCMD_CIRG_GLOBAL: u64 = 1 << 61;
 const CCMD_CIRG_DOMAIN: u64 = 2 << 61;
 const CCMD_CIRG_DEVICE: u64 = 3 << 61;
+
+/// Context Actual Invalidation Granularity (CAIG, bits 60:59).
+const CCMD_CAIG_SHIFT: u64 = 59;
+const CCMD_CAIG_MASK: u64 = 0x3;
+
+/// Validate hardware-reported Context Actual Invalidation Granularity (CAIG)
+/// against the requested context invalidation scope (Intel VT-d §11.4.6.1).
+/// `CAIG == 0` indicates hardware failed to perform the invalidation; coarser
+/// granularity (`1 = Global`, `2 = Domain`, `3 = Device`) satisfies narrower requests.
+#[inline]
+fn context_caig_satisfies(ccmd: u64, request: CacheInvalidation) -> bool {
+    let caig = (ccmd >> CCMD_CAIG_SHIFT) & CCMD_CAIG_MASK;
+    match request {
+        CacheInvalidation::ContextGlobal => caig == 1,
+        CacheInvalidation::ContextDevice { .. } => caig == 1 || caig == 2 || caig == 3,
+        _ => false,
+    }
+}
+
+/// Validate hardware-reported IOTLB Actual Invalidation Granularity (IAIG)
+/// against the requested IOTLB invalidation scope (Intel VT-d §11.4.6.2).
+/// `IAIG == 0` indicates hardware failed to perform the invalidation; coarser
+/// granularity (`1 = Global`, `2 = Domain`, `3 = Page`) satisfies narrower requests.
+#[inline]
+fn iotlb_iaig_satisfies(iotlb: u64, request: CacheInvalidation) -> bool {
+    let iaig = (iotlb >> IOTLB_IAIG_SHIFT) & IOTLB_IAIG_MASK;
+    match request {
+        CacheInvalidation::IotlbGlobal => iaig == 1,
+        CacheInvalidation::IotlbDomain(_) => iaig == 1 || iaig == 2,
+        CacheInvalidation::IotlbPage { .. } => iaig == 1 || iaig == 2 || iaig == 3,
+        _ => false,
+    }
+}
 
 const QI_DESCRIPTOR_BYTES: usize = 16;
 const QI_QUEUE_BYTES: usize = 4096;
@@ -750,6 +809,9 @@ enum ContextDisposition {
     PresentOrUnknown,
     /// The table entry is absent, but cache retirement was not acknowledged.
     ClearedNeedsFlush,
+    /// Same as `ClearedNeedsFlush`, originated specifically from a failed
+    /// `detach_quarantined_after_reset` so the driver may retry reset recovery.
+    ResetClearedNeedsFlush,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2709,7 +2771,13 @@ fn start_detach(
     after_reset: bool,
 ) -> IommuResult<(AttachmentState, bool, bool)> {
     let previous = record.state;
-    if after_reset && previous != AttachmentState::FaultQuarantined {
+    if after_reset
+        && !matches!(
+            previous,
+            AttachmentState::FaultQuarantined
+                | AttachmentState::Poisoned(ContextDisposition::ResetClearedNeedsFlush)
+        )
+    {
         return Err(IommuError::DeviceNotAttached);
     }
     let (next, already_cleared) =
@@ -2723,9 +2791,9 @@ fn begin_detach_state(state: AttachmentState) -> Option<(AttachmentState, bool)>
         AttachmentState::Live | AttachmentState::Poisoned(ContextDisposition::PresentOrUnknown) => {
             Some((AttachmentState::DetachingPresent, false))
         }
-        AttachmentState::Poisoned(ContextDisposition::ClearedNeedsFlush) => {
-            Some((AttachmentState::DetachingCleared, true))
-        }
+        AttachmentState::Poisoned(
+            ContextDisposition::ClearedNeedsFlush | ContextDisposition::ResetClearedNeedsFlush,
+        ) => Some((AttachmentState::DetachingCleared, true)),
         AttachmentState::FaultQuarantined => Some((AttachmentState::DetachingCleared, true)),
         AttachmentState::Preparing
         | AttachmentState::DetachingPresent
@@ -2741,14 +2809,27 @@ fn attach_completion_state(context_ok: bool, iotlb_ok: bool) -> AttachmentState 
     }
 }
 
-fn detach_completion_state(context_ok: bool, iotlb_ok: bool) -> Option<AttachmentState> {
+fn detach_completion_state_for(
+    context_ok: bool,
+    iotlb_ok: bool,
+    after_reset: bool,
+) -> Option<AttachmentState> {
     if context_ok && iotlb_ok {
         None
+    } else if after_reset {
+        Some(AttachmentState::Poisoned(
+            ContextDisposition::ResetClearedNeedsFlush,
+        ))
     } else {
         Some(AttachmentState::Poisoned(
             ContextDisposition::ClearedNeedsFlush,
         ))
     }
+}
+
+#[cfg(test)]
+fn detach_completion_state(context_ok: bool, iotlb_ok: bool) -> Option<AttachmentState> {
+    detach_completion_state_for(context_ok, iotlb_ok, false)
 }
 
 fn attachment_records_have_domain<'a>(
@@ -2906,6 +2987,12 @@ pub struct VtdUnit {
     /// Specific PCI endpoint / bridge scopes handled (if not include_pci_all).
     device_scopes: AdmittedVec<PciScopeMatch>,
 
+    /// True iff `include_pci_all` is set or every PCI-DMA scope in the DRHD
+    /// resolved cleanly during construction. When false, takeover refuses to
+    /// disable active translation because software cannot prove all scoped
+    /// endpoints had bus mastering cleared.
+    device_scopes_complete: bool,
+
     /// Hardware version.
     version: (u8, u8),
 
@@ -2945,6 +3032,13 @@ pub struct VtdUnit {
     /// ambiguity because hardware may continue fetching descriptors from it.
     qi_queue: Mutex<Option<QueuedInvalidationQueue>>,
     qi_poisoned: AtomicBool,
+    /// Lock-free QI wait-completion state read by terminal `shutdown()` when
+    /// `qi_queue` may be held by a halted peer CPU. `qi_status_ptr` is null
+    /// until this driver allocates and publishes its own queue.
+    qi_status_ptr: AtomicPtr<u32>,
+    qi_prev_tail: AtomicU16,
+    qi_expected_tail: AtomicU16,
+    qi_expected_marker: AtomicU32,
 
     /// Attached devices (source ID -> domain ID).
     ///
@@ -2984,6 +3078,14 @@ pub struct VtdUnit {
     /// command/acknowledgement transactions so one completion cannot satisfy a
     /// competing submitter and pending GCMD commands cannot clobber each other.
     cmd_lock: Mutex<()>,
+
+    /// Lock-free crash-visible GCMD transaction state (Intel VT-d §6.9).
+    /// `gcmd_in_flight` is true while a CPU is between writing `GCMD` and
+    /// observing its `GSTS` acknowledgement; `gcmd_ambiguous` latches true if
+    /// any GCMD acknowledgement timed out. Terminal `shutdown()` refuses to
+    /// issue new GCMD writes or report verified quiescence if either is set.
+    gcmd_in_flight: AtomicBool,
+    gcmd_ambiguous: AtomicBool,
 
     /// Whole-heap charge for the production `Arc<VtdUnit>` allocation.
     _arc_heap_charge: Option<HeapCharge>,
@@ -3050,12 +3152,15 @@ impl VtdUnit {
         let fault_offset = window.fault_offset;
 
         // Extract PCI device/bridge scopes (ignoring non-PCI IOAPIC/HPET scopes
-        // and walking multi-hop bridge hierarchies).
+        // and walking multi-hop bridge hierarchies). Track whether every
+        // PCI-DMA scope resolved cleanly so takeover never disables active
+        // translation over an unresolved hardware scope.
         let segment = drhd.segment();
         let mut device_scopes = AdmittedVec::new(HeapClass::Device);
         device_scopes
             .try_reserve_exact(drhd.device_scopes().len())
             .map_err(|_| VtdError::HardwareInitFailed)?;
+        let mut device_scopes_complete = true;
         for scope in drhd.device_scopes() {
             match scope.scope_type {
                 crate::dmar::DeviceScopeType::PciEndpoint => {
@@ -3067,6 +3172,8 @@ impl VtdUnit {
                                 function: func,
                             })
                             .map_err(|_| VtdError::HardwareInitFailed)?;
+                    } else {
+                        device_scopes_complete = false;
                     }
                 }
                 crate::dmar::DeviceScopeType::PciBridge => {
@@ -3084,7 +3191,12 @@ impl VtdUnit {
                                 subordinate_bus,
                             })
                             .map_err(|_| VtdError::HardwareInitFailed)?;
+                    } else {
+                        device_scopes_complete = false;
                     }
+                }
+                crate::dmar::DeviceScopeType::AcpiNamespace => {
+                    device_scopes_complete = false;
                 }
                 _ => {}
             }
@@ -3096,6 +3208,7 @@ impl VtdUnit {
             segment: drhd.segment(),
             include_pci_all: drhd.include_pci_all(),
             device_scopes,
+            device_scopes_complete: drhd.include_pci_all() || device_scopes_complete,
             version,
             cap,
             ecap,
@@ -3108,6 +3221,10 @@ impl VtdUnit {
             ir_poisoned: AtomicBool::new(false),
             qi_queue: Mutex::new(None),
             qi_poisoned: AtomicBool::new(false),
+            qi_status_ptr: AtomicPtr::new(ptr::null_mut()),
+            qi_prev_tail: AtomicU16::new(0),
+            qi_expected_tail: AtomicU16::new(QI_NO_INFLIGHT_TAIL),
+            qi_expected_marker: AtomicU32::new(0),
             attached_devices: Mutex::new(AttachmentRegistry::try_new()?),
             cache_poisoned: AtomicBool::new(false),
             iotlb_offset,
@@ -3116,6 +3233,8 @@ impl VtdUnit {
             bme_retry_pending: AtomicBool::new(false),
             bme_retry_cursor: core::sync::atomic::AtomicU32::new(0),
             cmd_lock: Mutex::new(()),
+            gcmd_in_flight: AtomicBool::new(false),
+            gcmd_ambiguous: AtomicBool::new(false),
             _arc_heap_charge: None,
         })
     }
@@ -3239,6 +3358,15 @@ impl VtdUnit {
             return Err(VtdError::HardwareInitFailed);
         }
 
+        // Intel VT-d §6.5.2: ensure any inherited register-based invalidation
+        // requests have completed before enabling Queued Invalidation.
+        if !self.requires_queued_invalidation()
+            && (self.wait_context_idle().is_err() || self.wait_iotlb_idle().is_err())
+        {
+            self.qi_poisoned.store(true, Ordering::Release);
+            return Err(VtdError::HardwareTimeout);
+        }
+
         let frame =
             buddy_allocator::alloc_physical_pages(2).ok_or(VtdError::InterruptRemapAllocFailed)?;
         let phys = frame.start_address().as_u64();
@@ -3249,18 +3377,28 @@ impl VtdUnit {
         let virt = phys_to_virt(frame.start_address());
         unsafe { ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, 2 * QI_QUEUE_BYTES) };
         self.flush_cache_if_needed(virt.as_ptr::<u8>(), 2 * QI_QUEUE_BYTES);
+        let status_ptr = (virt.as_u64() + QI_QUEUE_BYTES as u64) as *mut u32;
         *slot = Some(QueuedInvalidationQueue {
             phys,
             virt: virt.as_mut_ptr::<QiDescriptor>(),
             tail: 0,
-            status: (virt.as_u64() + QI_QUEUE_BYTES as u64) as *mut u32,
+            status: status_ptr,
             marker: 0,
         });
+        // Publish crash-readable QI status storage before enabling QIE so
+        // terminal shutdown can distinguish a driver-owned queue from an
+        // inherited queue and verify wait-descriptor completion lock-free.
+        self.qi_prev_tail.store(0, Ordering::Relaxed);
+        self.qi_expected_marker.store(0, Ordering::Relaxed);
+        self.qi_expected_tail
+            .store(QI_NO_INFLIGHT_TAIL, Ordering::Relaxed);
+        self.qi_status_ptr.store(status_ptr, Ordering::Release);
 
+        // Intel VT-d §6.5.2: initialize IQT to 0 before programming IQA, then enable QIE.
         core::sync::atomic::fence(Ordering::SeqCst);
         unsafe {
-            Self::write_reg64(self.reg_base, VTD_REG_IQA, phys);
             Self::write_reg64(self.reg_base, VTD_REG_IQT, 0);
+            Self::write_reg64(self.reg_base, VTD_REG_IQA, phys);
         }
         if let Err(error) =
             self.write_gcmd_and_wait_locked(GcmdUpdate::Set(GCMD_QIE), GcmdAck::Set(GSTS_QIES))
@@ -3324,6 +3462,11 @@ impl VtdUnit {
         let next = qi_next_tail(wait_tail).ok_or(IommuError::HardwareInitFailed)?;
         queue.marker = queue.marker.wrapping_add(1).max(1);
         let wait = QiDescriptor::wait(queue.phys + QI_QUEUE_BYTES as u64, queue.marker);
+        let prev_tail = queue.tail;
+        // Clear any prior in-flight expectation before zeroing status so a peer
+        // halted before writing IQT leaves shutdown seeing no in-flight marker.
+        self.qi_expected_tail
+            .store(QI_NO_INFLIGHT_TAIL, Ordering::Release);
         unsafe {
             write_volatile(queue.status, 0);
             write_volatile(queue.virt.add(index), request);
@@ -3335,6 +3478,10 @@ impl VtdUnit {
                 QI_DESCRIPTOR_BYTES,
             );
         }
+        self.qi_prev_tail.store(prev_tail, Ordering::Relaxed);
+        self.qi_expected_marker
+            .store(queue.marker, Ordering::Relaxed);
+        self.qi_expected_tail.store(next, Ordering::Release);
         core::sync::atomic::fence(Ordering::SeqCst);
         queue.tail = next;
         unsafe { Self::write_reg64(self.reg_base, VTD_REG_IQT, next as u64) };
@@ -3347,6 +3494,10 @@ impl VtdUnit {
             )
         });
         core::sync::atomic::fence(Ordering::SeqCst);
+        if completed {
+            self.qi_expected_tail
+                .store(QI_NO_INFLIGHT_TAIL, Ordering::Release);
+        }
         qi_complete_or_poison(&self.qi_poisoned, completed)
     }
 
@@ -3393,7 +3544,8 @@ impl VtdUnit {
         }
         match request {
             CacheInvalidation::ContextDevice { .. } | CacheInvalidation::ContextGlobal => {
-                self.wait_context_complete()?;
+                self.wait_context_idle()?;
+                self.wait_iotlb_idle()?;
                 let command = match request {
                     CacheInvalidation::ContextDevice {
                         domain_id,
@@ -3407,14 +3559,15 @@ impl VtdUnit {
                     _ => CCMD_ICC | CCMD_CIRG_GLOBAL,
                 };
                 unsafe { Self::write_reg64(self.reg_base, VTD_REG_CCMD, command) };
-                self.wait_context_complete()
+                self.wait_context_complete(request)
             }
             CacheInvalidation::IotlbPage {
                 domain_id,
                 iova,
                 addr_mask,
             } => {
-                self.wait_iotlb_complete()?;
+                self.wait_context_idle()?;
+                self.wait_iotlb_idle()?;
                 let iva = (iova & !0xFFF) | u64::from(addr_mask & 0x3F);
                 let command = IOTLB_IVT
                     | IOTLB_DR
@@ -3425,10 +3578,11 @@ impl VtdUnit {
                     Self::write_reg64(self.reg_base, self.iotlb_offset, iva);
                     Self::write_reg64(self.reg_base, self.iotlb_offset + 8, command);
                 }
-                self.wait_iotlb_complete()
+                self.wait_iotlb_complete(request)
             }
             CacheInvalidation::IotlbDomain(_) | CacheInvalidation::IotlbGlobal => {
-                self.wait_iotlb_complete()?;
+                self.wait_context_idle()?;
+                self.wait_iotlb_idle()?;
                 let command = IOTLB_IVT
                     | IOTLB_DR
                     | IOTLB_DW
@@ -3439,7 +3593,7 @@ impl VtdUnit {
                         _ => IOTLB_IIRG_GLOBAL,
                     };
                 unsafe { Self::write_reg64(self.reg_base, self.iotlb_offset + 8, command) };
-                self.wait_iotlb_complete()
+                self.wait_iotlb_complete(request)
             }
         }
     }
@@ -3579,69 +3733,287 @@ impl VtdUnit {
         Ok(())
     }
 
+    fn owned_qi_quiescent(&self) -> bool {
+        let status_ptr = self.qi_status_ptr.load(Ordering::Acquire);
+        if status_ptr.is_null() {
+            // Queue was not allocated by this driver (e.g. inherited active QI
+            // before takeover); completion of its final wait descriptor cannot
+            // be proven without owning its status storage (Intel VT-d §6.5.2).
+            return false;
+        }
+        let expected_tail = self.qi_expected_tail.load(Ordering::Acquire);
+        let prev_tail = self.qi_prev_tail.load(Ordering::Acquire);
+        let expected_marker = self.qi_expected_marker.load(Ordering::Acquire);
+        poll_until_budget(QI_COMPLETION_POLL_LIMIT, || unsafe {
+            if Self::read_reg32(self.reg_base, VTD_REG_FSTS) & QI_ERROR_MASK != 0 {
+                return Some(false);
+            }
+            let Some(iqh) = qi_decode_pointer(Self::read_reg64(self.reg_base, VTD_REG_IQH)) else {
+                return Some(false);
+            };
+            let Some(iqt) = qi_decode_pointer(Self::read_reg64(self.reg_base, VTD_REG_IQT)) else {
+                return Some(false);
+            };
+            let done = if expected_tail != QI_NO_INFLIGHT_TAIL {
+                if iqt == expected_tail {
+                    iqh == iqt && read_volatile(status_ptr) == expected_marker
+                } else if iqt == prev_tail {
+                    // Peer halted before writing IQT; prior submission already completed.
+                    iqh == iqt
+                } else {
+                    return Some(false);
+                }
+            } else {
+                iqh == iqt
+            };
+            if !done {
+                return None;
+            }
+            // Re-check QI error flags after observing completion so a late
+            // fault cannot slip past quiescence.
+            if Self::read_reg32(self.reg_base, VTD_REG_FSTS) & QI_ERROR_MASK != 0 {
+                return Some(false);
+            }
+            Some(true)
+        })
+    }
+
     fn quiesce_hardware(&self, status: u32, mode: Handoff) -> Result<(), VtdError> {
         quiesce_engines(
             status,
             mode,
-            || {
-                // Never interpret or write descriptors owned by the previous OS.
-                poll_until_budget(VTD_REG_POLL_LIMIT, || unsafe {
-                    (Self::read_reg64(self.reg_base, VTD_REG_IQH)
-                        == Self::read_reg64(self.reg_base, VTD_REG_IQT))
-                    .then_some(true)
-                })
+            || match mode {
+                // Intel VT-d §6.5.2 requires both an empty queue and completion
+                // of the final invalidation wait descriptor before disabling QI.
+                // Inherited active QI cannot prove wait completion without
+                // owning the previous OS's queue/status storage, so fail closed.
+                Handoff::Takeover => false,
+                Handoff::Shutdown => self.owned_qi_quiescent(),
             },
             |desired, ack| {
+                if self.gcmd_ambiguous.load(Ordering::Acquire) {
+                    return Err(VtdError::HardwareTimeout);
+                }
+                self.gcmd_in_flight.store(true, Ordering::Release);
+                core::sync::atomic::fence(Ordering::SeqCst);
                 unsafe { Self::write_reg32(self.reg_base, VTD_REG_GCMD, desired) };
                 #[cfg(test)]
                 if self._register_mapping.mapped_bytes == 0 {
                     // Hosted handoff fixture uses RAM instead of a mapped device.
                     unsafe { Self::write_reg32(self.reg_base, VTD_REG_GSTS, desired) };
                 }
-                self.wait_status_clear(ack)
+                let result = self.wait_status_clear(ack);
+                if result.is_err() {
+                    self.gcmd_ambiguous.store(true, Ordering::Release);
+                }
+                self.gcmd_in_flight.store(false, Ordering::Release);
+                result
             },
         )
     }
 
+    /// Program the legacy (`TTM = 00b`) root-table pointer via `RTADDR` and
+    /// `GCMD.SRTP`, waiting for `GSTS.RTPS`. Caller must hold `cmd_lock` (or
+    /// execute exclusively during single-threaded boot takeover) with `TE == 0`.
+    fn load_legacy_root_pointer_locked(&self, root_phys: u64) -> Result<(), VtdError> {
+        if self.root_pointer_poisoned.load(Ordering::Acquire) {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        unsafe {
+            Self::write_reg64(self.reg_base, VTD_REG_RTADDR, root_phys);
+        }
+        if let Err(error) =
+            self.write_gcmd_and_wait_locked(GcmdUpdate::Set(GCMD_SRTP), GcmdAck::Set(GSTS_RTPS))
+        {
+            self.root_pointer_poisoned.store(true, Ordering::Release);
+            return Err(error);
+        }
+        self.root_pointer_loaded.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Drain and clear any primary fault records and `FSTS.PFO` left over from
+    /// firmware or a previous kexec'd kernel while delivery is masked and
+    /// `TE == 0`, without publishing them into the new kernel's quarantine queue.
+    fn drain_inherited_primary_faults(&self) -> Result<(), VtdError> {
+        let mut overflow = false;
+        let summary = unsafe {
+            crate::fault::capture_fault_records_mmio(
+                self.reg_base,
+                self.fault_offset,
+                self.num_fault_regs(),
+                |_, _, _| {},
+                || overflow = true,
+            )
+        };
+        let fsts = unsafe { Self::read_reg32(self.reg_base, VTD_REG_FSTS) };
+        if summary.incomplete
+            || summary.overflow
+            || overflow
+            || (fsts & (crate::fault::FSTS_PFO | crate::fault::FSTS_PPF)) != 0
+        {
+            return Err(VtdError::HardwareInitFailed);
+        }
+        Ok(())
+    }
+
+    fn handles_any_function_on_slot(&self, bus: u8, dev: u8) -> bool {
+        if self.segment != 0 {
+            return false;
+        }
+        if self.include_pci_all {
+            return true;
+        }
+        (0..8u8).any(|func| self.handles_device(&PciDeviceId::from_bdf(bus, dev, func)))
+    }
+
+    fn pci_slot_max_functions(bus: u8, dev: u8) -> Option<u8> {
+        let probe = || -> Option<u8> {
+            let _pci_lock = crate::PCI_CONFIG_LOCK.lock();
+            let id0 = crate::pci_cfg_read32(bus, dev, 0, 0x00);
+            if (id0 & 0xFFFF) as u16 == crate::PCI_VENDOR_INVALID {
+                return None;
+            }
+            let hdr0 = crate::pci_cfg_read32(bus, dev, 0, 0x0C);
+            if ((hdr0 >> 16) & 0x80) != 0 {
+                Some(8)
+            } else {
+                Some(1)
+            }
+        };
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::without_interrupts(probe)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            probe()
+        }
+    }
+
     /// Boot only, before any table or queue is installed by this driver.
-    /// Subsequent setup replaces IQA/IRTA and enable_translation loads the
-    /// new root and globally flushes context and IOTLB caches before TE.
+    /// Quiesces inherited hardware engines, switches any inherited scalable or
+    /// abort-DMA `RTADDR.TTM` back to legacy mode before 128-bit QI setup, and
+    /// clears inherited primary fault records before runtime publication.
     pub(crate) fn take_over(&self) -> Result<(), VtdError> {
         let status = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
-        if gsts_to_gcmd(status) == 0 {
-            return Ok(());
+        // Intel VT-d §6.5.2: inherited active QI cannot prove completion of its
+        // final wait descriptor without owning the previous OS's queue memory.
+        if status & GSTS_QIES != 0 {
+            return Err(VtdError::HardwareInitFailed);
         }
         // Never open a DMA bypass window for a still-running firmware device.
-        // Legacy PCI config access cannot verify nonzero segments.
+        // Legacy PCI config access cannot verify nonzero segments, and
+        // unresolved DRHD PCI scopes cannot prove complete endpoint quiescence.
         if status & (GSTS_TES | GSTS_IRES) != 0 {
-            if self.segment != 0 {
+            if self.segment != 0 || (!self.include_pci_all && !self.device_scopes_complete) {
                 return Err(VtdError::HardwareInitFailed);
             }
-            for sid in 0..=u16::MAX {
-                let device = PciDeviceId::from_bdf(
-                    (sid >> 8) as u8,
-                    ((sid >> 3) & 31) as u8,
-                    (sid & 7) as u8,
-                );
-                if self.handles_device(&device) {
-                    match self.disable_bus_mastering_inner(&device, true) {
-                        Ok(_) | Err(IommuError::DeviceNotFound) => {}
-                        Err(_) => return Err(VtdError::HardwareInitFailed),
+            for bus in 0..=255u8 {
+                for dev in 0..32u8 {
+                    if !self.handles_any_function_on_slot(bus, dev) {
+                        continue;
+                    }
+                    let Some(max_func) = Self::pci_slot_max_functions(bus, dev) else {
+                        continue;
+                    };
+                    for func in 0..max_func {
+                        let device = PciDeviceId::from_bdf(bus, dev, func);
+                        if self.handles_device(&device) {
+                            match self.disable_bus_mastering_inner(&device, true) {
+                                Ok(_) | Err(IommuError::DeviceNotFound) => {}
+                                Err(_) => return Err(VtdError::HardwareInitFailed),
+                            }
+                        }
                     }
                 }
             }
         }
-        self.quiesce_hardware(status, Handoff::Takeover)
+        // Intel VT-d §6.9: ensure any inherited write-buffer flush or
+        // register-based invalidation completes before issuing GCMD updates.
+        if status & GSTS_WBFS != 0 {
+            self.wait_status_clear(GSTS_WBFS)?;
+        }
+        if !self.requires_queued_invalidation()
+            && (self.wait_context_idle().is_err() || self.wait_iotlb_idle().is_err())
+        {
+            return Err(VtdError::HardwareTimeout);
+        }
+        if gsts_to_gcmd(status) != 0 {
+            self.quiesce_hardware(status, Handoff::Takeover)?;
+        }
+
+        // Intel VT-d Table 26: 128-bit QI descriptors (IQA.DW = 0) are invalid
+        // while RTADDR.TTM selects Scalable (01b) or Abort-DMA (11b) mode, even
+        // when TE/IRE/QIE are already disabled. Re-establish a legacy (00b)
+        // root pointer via SRTP before setup_interrupt_remapping() submits QI.
+        let rtaddr = unsafe { Self::read_reg64(self.reg_base, VTD_REG_RTADDR) };
+        if (rtaddr & RTADDR_TTM_MASK) != 0 {
+            self.init_root_table()?;
+            let root_phys = self.root_table_phys.load(Ordering::Acquire);
+            if root_phys == 0 || root_phys >= max_direct_map_phys() {
+                return Err(VtdError::RootTableAllocFailed);
+            }
+            let _cmd_guard = self.cmd_lock.lock();
+            self.load_legacy_root_pointer_locked(root_phys)?;
+        }
+
+        // Retire inherited FRCD records and PFO while delivery is masked and
+        // translation is disabled so stale faults from a prior kernel never
+        // quarantine devices in this boot.
+        self.drain_inherited_primary_faults()?;
+        Ok(())
     }
 
-    pub(crate) fn shutdown(&self) {
+    /// Terminal kexec shutdown for one VT-d unit.
+    ///
+    /// Returns `true` iff fault delivery is masked, any in-flight invalidation
+    /// completed, and all active engines (`CFIS`/`IRES`/`QIES`/`TES`) were
+    /// acknowledged clear. Returns `false` on any timeout, unquiesced nonzero
+    /// segment, or unverified inherited QI so the caller refuses relocation.
+    pub(crate) fn shutdown(&self) -> bool {
+        // Always mask fault interrupt delivery first (idempotent, lock-free).
+        unsafe { crate::fault::set_fault_interrupt_enabled(self.reg_base, false) };
+
         // A halted CPU can own any of these. The terminal coordinator has
         // exclusive hardware access even when a guard cannot be acquired.
         let _table = self.table_lock.try_lock();
         let _queue = self.qi_queue.try_lock();
         let _cmd = self.cmd_lock.try_lock();
+
+        // Intel VT-d §6.9: if a peer CPU was halted mid-GCMD transaction or a
+        // prior GCMD timed out ambiguously, hardware may still apply a delayed
+        // enable or reject subsequent GCMD writes. Fail closed without writing GCMD.
+        if self.gcmd_in_flight.load(Ordering::Acquire)
+            || self.gcmd_ambiguous.load(Ordering::Acquire)
+        {
+            return false;
+        }
+
         let status = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
-        let _ = self.quiesce_hardware(status, Handoff::Shutdown);
+        // Legacy PCI config quiescence only covers segment 0; never disable
+        // translation or IR on a nonzero segment whose DMA was not quiesced.
+        if self.segment != 0 && (status & (GSTS_TES | GSTS_IRES)) != 0 {
+            return false;
+        }
+        // Wait for any in-flight write-buffer flush before issuing GCMD writes.
+        if status & GSTS_WBFS != 0 && self.wait_status_clear(GSTS_WBFS).is_err() {
+            return false;
+        }
+        // On legacy register-invalidation hardware with QI disabled, wait for
+        // any in-flight register invalidation started by a halted peer CPU.
+        if !self.requires_queued_invalidation()
+            && (status & GSTS_QIES) == 0
+            && (self.wait_context_idle().is_err() || self.wait_iotlb_idle().is_err())
+        {
+            return false;
+        }
+
+        if self.quiesce_hardware(status, Handoff::Shutdown).is_err() {
+            return false;
+        }
+        let final_status = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
+        (final_status & (GSTS_TES | GSTS_IRES | GSTS_QIES)) == 0
     }
 
     /// Set up interrupt remapping for this VT-d unit.
@@ -3672,8 +4044,10 @@ impl VtdUnit {
     /// 1. Check ECAP.IR for hardware support
     /// 2. Allocate interrupt remapping table (256 entries default)
     /// 3. Program IRTA register with table address
-    /// 4. Set SIRTP and await IRTPS before enabling IRE
-    /// 5. Poll GSTS.IRES until set (hardware acknowledgment)
+    /// 4. Set SIRTP and await IRTPS
+    /// 5. Submit global Interrupt Entry Cache (IEC) invalidation via QI
+    ///    (returns `Err(VtdError::InvalidationFailed)` if IEC fails)
+    /// 6. Set IRE and poll GSTS.IRES until set (hardware acknowledgment)
     pub fn setup_interrupt_remapping(&self, required: bool) -> Result<bool, VtdError> {
         // Serialize setup to avoid double-programming IRTA/GCMD
         // and dropping a live table while hardware is racing.
@@ -4185,8 +4559,11 @@ impl VtdUnit {
         // closed so the pre-existing overflow quarantines the unit rather than
         // allowing a new attachment to publish and immediately get revoked.
         if pipeline_guard.is_some() {
-            let _ = self.capture_hardware_faults_claimed();
-            if self.pending_faults.has_overflow() {
+            let summary = self.capture_hardware_faults_claimed();
+            if summary.incomplete {
+                self.pending_faults.request_recapture();
+            }
+            if summary.incomplete || summary.overflow || self.pending_faults.has_overflow() {
                 return Err(IommuError::HardwareInitFailed);
             }
         }
@@ -4258,9 +4635,8 @@ impl VtdUnit {
             return Ok(());
         }
 
-        // Run both invalidations even if the first one fails. They use distinct
-        // hardware command registers; attempting the second can still reduce
-        // exposure, while any missing acknowledgement poisons the attachment.
+        // Execute all context-cache invalidations strictly BEFORE IOTLB
+        // invalidations (Intel VT-d §§6.2.2.1 & 6.5.2.1).
         let mut context_result = self.invalidate_context_device_raw(domain.id(), device);
         if (had_fpd
             || was_unattached_quarantined
@@ -4289,33 +4665,35 @@ impl VtdUnit {
             }
             context_result = context_result.and(fpd_res);
         }
-        let mut iotlb_result = self.invalidate_iotlb_domain_raw(domain.id());
-        let pending_inv_res = match unattached_pending_inv {
+        let pending_ctx_res = match unattached_pending_inv {
             QuarantineInvalidation::None => Ok(()),
-            QuarantineInvalidation::ContextGlobalOnly => {
+            QuarantineInvalidation::ContextGlobalOnly | QuarantineInvalidation::GlobalBoth => {
                 let r = self.invalidate_context_global_raw();
                 context_result = context_result.and(r);
                 r
             }
             QuarantineInvalidation::DeviceContextAndGlobalIotlb(q_did) => {
-                let mut r = Ok(());
                 if q_did != domain.id() {
                     let cr = self.invalidate_context_device_raw(q_did, device);
                     context_result = context_result.and(cr);
-                    r = r.and(cr);
+                    cr
+                } else {
+                    Ok(())
                 }
-                let ir = self.invalidate_iotlb_global_raw();
-                iotlb_result = iotlb_result.and(ir);
-                r.and(ir)
-            }
-            QuarantineInvalidation::GlobalBoth => {
-                let cr = self.invalidate_context_global_raw();
-                let ir = self.invalidate_iotlb_global_raw();
-                context_result = context_result.and(cr);
-                iotlb_result = iotlb_result.and(ir);
-                cr.and(ir)
             }
         };
+        let mut iotlb_result = self.invalidate_iotlb_domain_raw(domain.id());
+        let pending_iotlb_res = match unattached_pending_inv {
+            QuarantineInvalidation::None => Ok(()),
+            QuarantineInvalidation::ContextGlobalOnly
+            | QuarantineInvalidation::DeviceContextAndGlobalIotlb(_)
+            | QuarantineInvalidation::GlobalBoth => {
+                let ir = self.invalidate_iotlb_global_raw();
+                iotlb_result = iotlb_result.and(ir);
+                ir
+            }
+        };
+        let pending_inv_res = pending_ctx_res.and(pending_iotlb_res);
         if unattached_pending_inv != QuarantineInvalidation::None && pending_inv_res.is_ok() {
             let mut devices = self.attached_devices.lock();
             if let Some(record) = devices.records.get_mut(&source_id) {
@@ -4799,9 +5177,9 @@ impl VtdUnit {
         self.set_attachment_state(source_id, domain_id, AttachmentState::DetachingCleared)?;
 
         // Cache commands are retryable after a prior timeout once the command
-        // register becomes idle. Run both and retain ClearedNeedsFlush on any
-        // ambiguous acknowledgement, including any wider quarantine invalidation
-        // that previously failed (such as GlobalBoth after ownership mismatch).
+        // register becomes idle. Execute all context-cache invalidations before
+        // IOTLB invalidations (Intel VT-d §§6.2.2.1 & 6.5.2.1) and retain the
+        // cleared disposition on any ambiguous acknowledgement.
         let mut context_result = self.invalidate_context_device_raw(domain_id, device);
         if need_fpd_flush && domain_id != 0 {
             // Quarantine wrote `hi = 0` (`did = 0`) with `FPD = 1`; retire any
@@ -4810,10 +5188,9 @@ impl VtdUnit {
             let fpd_res = self.invalidate_context_device_raw(0, device);
             context_result = context_result.and(fpd_res);
         }
-        let mut iotlb_result = self.invalidate_iotlb_domain_raw(domain_id);
         match pending_q_inv {
             QuarantineInvalidation::None => {}
-            QuarantineInvalidation::ContextGlobalOnly => {
+            QuarantineInvalidation::ContextGlobalOnly | QuarantineInvalidation::GlobalBoth => {
                 context_result = context_result.and(self.invalidate_context_global_raw());
             }
             QuarantineInvalidation::DeviceContextAndGlobalIotlb(q_did) => {
@@ -4821,15 +5198,19 @@ impl VtdUnit {
                     context_result =
                         context_result.and(self.invalidate_context_device_raw(q_did, device));
                 }
-                iotlb_result = iotlb_result.and(self.invalidate_iotlb_global_raw());
             }
-            QuarantineInvalidation::GlobalBoth => {
-                context_result = context_result.and(self.invalidate_context_global_raw());
+        }
+        let mut iotlb_result = self.invalidate_iotlb_domain_raw(domain_id);
+        match pending_q_inv {
+            QuarantineInvalidation::None => {}
+            QuarantineInvalidation::ContextGlobalOnly
+            | QuarantineInvalidation::DeviceContextAndGlobalIotlb(_)
+            | QuarantineInvalidation::GlobalBoth => {
                 iotlb_result = iotlb_result.and(self.invalidate_iotlb_global_raw());
             }
         }
         if let Some(AttachmentState::Poisoned(disposition)) =
-            detach_completion_state(context_result.is_ok(), iotlb_result.is_ok())
+            detach_completion_state_for(context_result.is_ok(), iotlb_result.is_ok(), after_reset)
         {
             self.poison_attachment(source_id, domain_id, disposition);
             self.preserve_detach_bme_retry_on_poison(
@@ -4844,7 +5225,11 @@ impl VtdUnit {
                 permanent_bme_error,
             );
             if pending_q_inv != QuarantineInvalidation::None
-                || matches!(disposition, ContextDisposition::ClearedNeedsFlush)
+                || matches!(
+                    disposition,
+                    ContextDisposition::ClearedNeedsFlush
+                        | ContextDisposition::ResetClearedNeedsFlush
+                )
             {
                 self.pending_faults.retry(source_id);
             }
@@ -5406,13 +5791,15 @@ impl VtdUnit {
             plan_fault_quarantine_with_fresh(&mut registry, source_id, outcome, fresh_hw_fault);
         let result = match plan.invalidation {
             QuarantineInvalidation::None => Ok(()),
-            QuarantineInvalidation::ContextGlobalOnly => self.invalidate_context_global_raw(),
+            // Intel VT-d §§6.2.2.1 & 6.5.2.1 require serial context-cache
+            // invalidation followed by IOTLB invalidation of matching scope;
+            // skip the second command if the first times out.
+            QuarantineInvalidation::ContextGlobalOnly | QuarantineInvalidation::GlobalBoth => self
+                .invalidate_context_global_raw()
+                .and_then(|()| self.invalidate_iotlb_global_raw()),
             QuarantineInvalidation::DeviceContextAndGlobalIotlb(did) => self
                 .invalidate_context_device_raw(did, &device)
-                .and(self.invalidate_iotlb_global_raw()),
-            QuarantineInvalidation::GlobalBoth => self
-                .invalidate_context_global_raw()
-                .and(self.invalidate_iotlb_global_raw()),
+                .and_then(|()| self.invalidate_iotlb_global_raw()),
         };
         let suppress_audit = !has_pending_audit_log && outcome.prev_domain.is_none();
         let mark_logged = has_pending_audit_log || fresh_hw_fault || outcome.prev_domain.is_some();
@@ -5809,8 +6196,8 @@ impl VtdUnit {
         self.invalidate_cache_raw(CacheInvalidation::ContextGlobal, false)
     }
 
-    /// Wait for context cache invalidation to complete.
-    fn wait_context_complete(&self) -> IommuResult<()> {
+    /// Wait for the context-command register to become idle (`CCMD.ICC == 0`).
+    fn wait_context_idle(&self) -> IommuResult<()> {
         if poll_until_budget(VTD_REG_POLL_LIMIT, || {
             let val = unsafe { Self::read_reg64(self.reg_base, VTD_REG_CCMD) };
             if val & CCMD_ICC == 0 {
@@ -5819,6 +6206,26 @@ impl VtdUnit {
                 None
             }
         }) {
+            Ok(())
+        } else {
+            Err(IommuError::HardwareInitFailed)
+        }
+    }
+
+    /// Wait for a submitted context-cache invalidation to complete and verify
+    /// that hardware-reported `CCMD.CAIG` satisfied `request` (VT-d §11.4.6.1).
+    fn wait_context_complete(&self, request: CacheInvalidation) -> IommuResult<()> {
+        let mut observed = 0u64;
+        if poll_until_budget(VTD_REG_POLL_LIMIT, || {
+            let val = unsafe { Self::read_reg64(self.reg_base, VTD_REG_CCMD) };
+            if val & CCMD_ICC == 0 {
+                observed = val;
+                Some(true)
+            } else {
+                None
+            }
+        }) && context_caig_satisfies(observed, request)
+        {
             Ok(())
         } else {
             Err(IommuError::HardwareInitFailed)
@@ -5903,16 +6310,7 @@ impl VtdUnit {
         if !self.root_pointer_loaded.load(Ordering::Acquire) {
             let _cmd_guard = self.cmd_lock.lock();
             if !self.root_pointer_loaded.load(Ordering::Acquire) {
-                unsafe {
-                    Self::write_reg64(self.reg_base, VTD_REG_RTADDR, root_phys);
-                }
-                if let Err(error) = self
-                    .write_gcmd_and_wait_locked(GcmdUpdate::Set(GCMD_SRTP), GcmdAck::Set(GSTS_RTPS))
-                {
-                    self.root_pointer_poisoned.store(true, Ordering::Release);
-                    return Err(error);
-                }
-                self.root_pointer_loaded.store(true, Ordering::Release);
+                self.load_legacy_root_pointer_locked(root_phys)?;
             }
         }
 
@@ -6023,6 +6421,9 @@ impl VtdUnit {
             return Err(error);
         }
 
+        // Intel VT-d §6.6 requires a fresh Set Root Table Pointer (SRTP)
+        // operation before re-enabling translation after TE was disabled.
+        self.root_pointer_loaded.store(false, Ordering::Release);
         self.translation_enabled.store(false, Ordering::Release);
         Ok(())
     }
@@ -6038,28 +6439,51 @@ impl VtdUnit {
     /// GCMD transaction body for callers that already hold `cmd_lock` across
     /// adjacent state publication (notably IRE quarantine).
     fn write_gcmd_and_wait_locked(&self, update: GcmdUpdate, ack: GcmdAck) -> Result<(), VtdError> {
+        if self.gcmd_ambiguous.load(Ordering::Acquire) {
+            return Err(VtdError::HardwareTimeout);
+        }
         let gsts = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
         let gcmd = match update {
             GcmdUpdate::Set(bits) => gsts_to_gcmd(gsts) | bits,
             GcmdUpdate::Clear(bits) => gsts_to_gcmd(gsts) & !bits,
         };
+        self.gcmd_in_flight.store(true, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
         unsafe {
             Self::write_reg32(self.reg_base, VTD_REG_GCMD, gcmd);
         }
 
+        #[cfg(test)]
+        if self._register_mapping.mapped_bytes == 0 {
+            // Hosted handoff fixture uses RAM instead of a mapped device:
+            // reflect persistent GCMD bits plus one-shot SRTP ack into GSTS.
+            let mut next_gsts = gcmd & (GCMD_TE | GCMD_IRE | GCMD_QIE | GCMD_CFI);
+            if gcmd & GCMD_SRTP != 0 {
+                next_gsts |= GSTS_RTPS;
+            }
+            unsafe { Self::write_reg32(self.reg_base, VTD_REG_GSTS, next_gsts) };
+        }
+
         #[cfg(feature = "init_probe")]
         if init_probes::reject_ack(self.reg_base, &update, &ack) {
+            self.gcmd_ambiguous.store(true, Ordering::Release);
+            self.gcmd_in_flight.store(false, Ordering::Release);
             return Err(VtdError::HardwareTimeout);
         }
 
-        match ack {
+        let result = match ack {
             GcmdAck::Set(bit) => self.wait_status(bit),
             GcmdAck::Clear(bit) => self.wait_status_clear(bit),
+        };
+        if result.is_err() {
+            self.gcmd_ambiguous.store(true, Ordering::Release);
         }
+        self.gcmd_in_flight.store(false, Ordering::Release);
+        result
     }
 
-    /// Wait for IOTLB invalidation to complete.
-    fn wait_iotlb_complete(&self) -> IommuResult<()> {
+    /// Wait for the IOTLB command register to become idle (`IOTLB.IVT == 0`).
+    fn wait_iotlb_idle(&self) -> IommuResult<()> {
         if poll_until_budget(VTD_REG_POLL_LIMIT, || {
             let val = unsafe { Self::read_reg64(self.reg_base, self.iotlb_offset + 8) };
             if val & IOTLB_IVT == 0 {
@@ -6068,6 +6492,26 @@ impl VtdUnit {
                 None
             }
         }) {
+            Ok(())
+        } else {
+            Err(IommuError::HardwareInitFailed)
+        }
+    }
+
+    /// Wait for a submitted IOTLB invalidation to complete and verify that
+    /// hardware-reported `IOTLB.IAIG` satisfied `request` (VT-d §11.4.6.2).
+    fn wait_iotlb_complete(&self, request: CacheInvalidation) -> IommuResult<()> {
+        let mut observed = 0u64;
+        if poll_until_budget(VTD_REG_POLL_LIMIT, || {
+            let val = unsafe { Self::read_reg64(self.reg_base, self.iotlb_offset + 8) };
+            if val & IOTLB_IVT == 0 {
+                observed = val;
+                Some(true)
+            } else {
+                None
+            }
+        }) && iotlb_iaig_satisfies(observed, request)
+        {
             Ok(())
         } else {
             Err(IommuError::HardwareInitFailed)
@@ -6552,9 +6996,47 @@ mod tests {
         let wait = QiDescriptor::wait(0x1234_5000, 7);
         assert_eq!((wait.lo, wait.hi), (0x0000_0007_0000_0065, 0x1234_5000));
         assert_eq!(
-            gsts_to_gcmd(GSTS_IRTPS | GSTS_IRES | GSTS_QIES),
-            GCMD_IRE | GCMD_QIE
+            gsts_to_gcmd(GSTS_IRTPS | GSTS_IRES | GSTS_QIES | GSTS_CFIS),
+            GCMD_IRE | GCMD_QIE | GCMD_CFI
         );
+        // CAIG/IAIG register completion granularity checks (VT-d §§11.4.6.1–2).
+        assert!(!context_caig_satisfies(0, CacheInvalidation::ContextGlobal));
+        assert!(context_caig_satisfies(
+            1u64 << CCMD_CAIG_SHIFT,
+            CacheInvalidation::ContextGlobal
+        ));
+        assert!(!context_caig_satisfies(
+            3u64 << CCMD_CAIG_SHIFT,
+            CacheInvalidation::ContextGlobal
+        ));
+        assert!(context_caig_satisfies(
+            1u64 << CCMD_CAIG_SHIFT,
+            CacheInvalidation::ContextDevice {
+                domain_id: 1,
+                source_id: 0x10
+            }
+        ));
+        assert!(!iotlb_iaig_satisfies(0, CacheInvalidation::IotlbDomain(1)));
+        assert!(iotlb_iaig_satisfies(
+            1u64 << IOTLB_IAIG_SHIFT,
+            CacheInvalidation::IotlbDomain(1)
+        ));
+        assert!(iotlb_iaig_satisfies(
+            2u64 << IOTLB_IAIG_SHIFT,
+            CacheInvalidation::IotlbDomain(1)
+        ));
+        assert!(!iotlb_iaig_satisfies(
+            3u64 << IOTLB_IAIG_SHIFT,
+            CacheInvalidation::IotlbDomain(1)
+        ));
+        assert!(iotlb_iaig_satisfies(
+            3u64 << IOTLB_IAIG_SHIFT,
+            CacheInvalidation::IotlbPage {
+                domain_id: 1,
+                iova: 0x1000,
+                addr_mask: 0
+            }
+        ));
     }
 
     #[test]

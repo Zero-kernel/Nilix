@@ -240,6 +240,10 @@ static IOMMU_UNITS: Lazy<RwLock<AdmittedVec<Arc<VtdUnit>>>> =
 /// after issuing hardware commands. IRQ readers must only see ready units.
 static SHUTDOWN_UNIT_PTRS: [AtomicPtr<VtdUnit>; MAX_IOMMU_UNITS] =
     [const { AtomicPtr::new(ptr::null_mut()) }; MAX_IOMMU_UNITS];
+/// Set once every discovered DMAR unit has been published to `SHUTDOWN_UNIT_PTRS`.
+/// If initialization fails or crashes after DMAR discovery and before this flag
+/// is set, `shutdown()` fails closed rather than claiming verified quiescence.
+static SHUTDOWN_UNITS_COMPLETE: AtomicBool = AtomicBool::new(false);
 
 /// IRQ readers cannot acquire the unit registry's blocking RwLock. Unit Arcs
 /// are retained for the kernel lifetime, so publish their stable pointee
@@ -773,24 +777,38 @@ fn publish_shutdown_units(units: &[Arc<VtdUnit>]) {
     for (slot, unit) in SHUTDOWN_UNIT_PTRS.iter().zip(units) {
         slot.store(Arc::as_ptr(unit).cast_mut(), Ordering::Release);
     }
+    SHUTDOWN_UNITS_COMPLETE.store(true, Ordering::Release);
 }
 
 /// Best-effort terminal shutdown for kexec, including partial initialization.
 /// The C symbol lets the architecture trampoline call this kernel-linked crate
 /// without introducing a dependency from arch.
 ///
+/// Returns `true` iff every registered VT-d unit was verified quiesced (all
+/// active engines disabled, owned QI wait completed, and segment DMA quiesced).
+/// Attempts every unit without short-circuiting so a failure on one unit does
+/// not leave other units active. If IOMMU initialization failed or is still in
+/// progress without a complete shutdown registry, returns `false` fail-closed.
+///
 /// # Safety
 /// Other CPUs must be halted, interrupts disabled and PCI DMA quiesced.
 /// The caller must not resume kernel execution or release the retained tables.
 #[export_name = "nilix_iommu_shutdown"]
-pub unsafe extern "C" fn shutdown() {
+pub unsafe extern "C" fn shutdown() -> bool {
+    let complete = SHUTDOWN_UNITS_COMPLETE.load(Ordering::Acquire);
+    let mut all_quiesced = complete
+        || (!IOMMU_INIT_FAILED.load(Ordering::Acquire)
+            && !IOMMU_INIT_IN_PROGRESS.load(Ordering::Acquire));
     for slot in &SHUTDOWN_UNIT_PTRS {
         // SAFETY: these pointers are published only once the units are pinned
         // for the remainder of this boot. Avoid even lazy registry locks here.
         if let Some(unit) = unsafe { slot.load(Ordering::Acquire).as_ref() } {
-            unit.shutdown();
+            if !unit.shutdown() {
+                all_quiesced = false;
+            }
         }
     }
+    all_quiesced
 }
 
 #[inline]
@@ -1432,8 +1450,12 @@ pub fn detach_device_from_domain(device: PciDeviceId, domain_id: DomainId) -> Io
 }
 
 /// Retire a fault quarantine after the driver explicitly reset the device.
-/// On success the driver can use `attach_device_to_domain` again. This never
-/// grants DMA access or enables bus mastering.
+/// On success the driver can use `attach_device_to_domain` again. If a
+/// register-based invalidation times out during reset detach, a retry can
+/// still retire the attachment tombstone while unit-wide `cache_poisoned`
+/// keeps the unit fail-closed against new attachments; a Queued Invalidation
+/// timeout latches `qi_poisoned` permanently and keeps the tombstone retained.
+/// This never grants DMA access or enables bus mastering.
 ///
 /// # Safety
 /// The caller must own the device, have completed its reset, and keep DMA
@@ -1582,7 +1604,7 @@ pub fn unmap_range(domain_id: DomainId, iova: u64, size: usize) -> IommuResult<(
         .cloned()
         .ok_or(IommuError::DomainNotFound)?;
 
-    domain.prepare_unmap(iova, size)?;
+    let generation = domain.prepare_unmap(iova, size)?;
 
     // Tombstone and accounting remain owned until every relevant unit confirms
     // stale translations are retired. Failure is retryable without allocation.
@@ -1590,7 +1612,7 @@ pub fn unmap_range(domain_id: DomainId, iova: u64, size: usize) -> IommuResult<(
     for unit in units.iter() {
         unit.retire_iotlb_range_if_attached(domain_id, iova, size)?;
     }
-    domain.commit_unmap(iova, size)?;
+    domain.commit_unmap(iova, size, generation)?;
 
     Ok(())
 }
@@ -2285,44 +2307,73 @@ fn source_only_fault(unit: &VtdUnit, source_id: u16) -> FaultRecord {
     }
 }
 
-fn log_captured_fault(record: &FaultRecord, unit_index: usize, config: FaultConfig) {
-    if config.console_logging || config.isolate_devices {
-        fault::log_fault_to_console(record, unit_index);
-    } else if record.fault_reason.is_security_relevant() {
-        kprintln!(
-            "[IOMMU] SECURITY: Unit {} fault from {:04x} addr~={:#x} reason={:?}",
-            unit_index,
-            record.source_id,
-            record.fault_address & !0xfff,
-            record.fault_reason
-        );
-    }
-    if config.audit_logging || config.isolate_devices {
-        fault::log_fault_to_audit(record, unit_index);
+fn log_captured_fault(
+    unit: &VtdUnit,
+    source_id: u16,
+    detail: Option<&FaultRecord>,
+    unit_index: usize,
+    config: FaultConfig,
+) {
+    if let Some(record) = detail {
+        if config.console_logging || config.isolate_devices {
+            fault::log_fault_to_console(record, unit_index);
+        } else if record.fault_reason.is_security_relevant() {
+            kprintln!(
+                "[IOMMU] SECURITY: Unit {} fault from {:04x} addr~={:#x} reason={:?}",
+                unit_index,
+                record.source_id,
+                record.fault_address & !0xfff,
+                record.fault_reason
+            );
+        }
+        if config.audit_logging || config.isolate_devices {
+            fault::log_fault_to_audit(record, unit_index);
+        }
+    } else {
+        if config.console_logging || config.isolate_devices {
+            fault::log_source_only_fault_to_console(source_id, unit_index);
+        } else {
+            kprintln!(
+                "[IOMMU] SECURITY: Unit {} fault from {:04x} (raw fault details unavailable)",
+                unit_index,
+                source_id
+            );
+        }
+        if config.audit_logging || config.isolate_devices {
+            let synthetic = source_only_fault(unit, source_id);
+            fault::log_fault_to_audit(&synthetic, unit_index);
+        }
     }
 }
 
 fn emit_fault_log_decision(
-    record: &FaultRecord,
+    unit: &VtdUnit,
+    source_id: u16,
+    detail: Option<&FaultRecord>,
     unit_index: usize,
     config: FaultConfig,
     newly_quarantined: bool,
 ) -> fault::FaultLogDecision {
-    let log_decision = fault::decide_fault_log(unit_index, record.source_id, newly_quarantined);
+    let log_decision = fault::decide_fault_log(unit_index, source_id, newly_quarantined);
     match log_decision {
         fault::FaultLogDecision::EmitFull => {
-            log_captured_fault(record, unit_index, config);
+            log_captured_fault(unit, source_id, detail, unit_index, config);
         }
         fault::FaultLogDecision::EmitSuppressedNotice => {
             if config.console_logging || config.isolate_devices {
                 kprintln!(
                     "[IOMMU] Unit {}: suppressing repeated DMA faults from already-quarantined SID {:04x}",
                     unit_index,
-                    record.source_id
+                    source_id
                 );
             }
             if config.audit_logging || config.isolate_devices {
-                fault::log_fault_to_audit(record, unit_index);
+                if let Some(record) = detail {
+                    fault::log_fault_to_audit(record, unit_index);
+                } else {
+                    let synthetic = source_only_fault(unit, source_id);
+                    fault::log_fault_to_audit(&synthetic, unit_index);
+                }
             }
         }
         fault::FaultLogDecision::Suppress => {}
@@ -2344,8 +2395,7 @@ pub(crate) fn log_retired_fault_for_unit(
         .find(|&idx| fault_unit(idx).is_some_and(|u| core::ptr::eq(u, unit_ptr)))
         .unwrap_or(0);
     fault::clear_quarantine_retry_log(unit_index, source_id);
-    let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
-    let _ = emit_fault_log_decision(&record, unit_index, config, true);
+    let _ = emit_fault_log_decision(unit, source_id, detail.as_ref(), unit_index, config, true);
 }
 
 /// Timer/IRQ half: capture into fixed atomic ownership slots. No allocation,
@@ -2448,8 +2498,14 @@ pub fn drain_dma_fault_work() -> usize {
                     }
                     Ok(vtd::QuarantineWorkResult::LogOnlyRetired) => {
                         fault::clear_quarantine_retry_log(unit_index, source_id);
-                        let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
-                        let _ = emit_fault_log_decision(&record, unit_index, config, true);
+                        let _ = emit_fault_log_decision(
+                            unit,
+                            source_id,
+                            detail.as_ref(),
+                            unit_index,
+                            config,
+                            true,
+                        );
                         return true;
                     }
                     Ok(vtd::QuarantineWorkResult::StaleRetired) => {
@@ -2468,9 +2524,14 @@ pub fn drain_dma_fault_work() -> usize {
                         }
                         let first_fault_failure = unit.take_pending_audit_log(source_id);
                         if first_fault_failure {
-                            let record =
-                                detail.unwrap_or_else(|| source_only_fault(unit, source_id));
-                            let _ = emit_fault_log_decision(&record, unit_index, config, true);
+                            let _ = emit_fault_log_decision(
+                                unit,
+                                source_id,
+                                detail.as_ref(),
+                                unit_index,
+                                config,
+                                true,
+                            );
                         }
                         if fault::should_log_quarantine_retry(
                             unit_index,
@@ -2490,34 +2551,22 @@ pub fn drain_dma_fault_work() -> usize {
 
                 let newly_quarantined =
                     outcome.disposition == vtd::QuarantineDisposition::NewlyQuarantined;
-                let record = detail.unwrap_or_else(|| source_only_fault(unit, source_id));
-                let log_decision = fault::decide_fault_log(unit_index, source_id, newly_quarantined);
-                match log_decision {
-                    fault::FaultLogDecision::EmitFull => {
-                        log_captured_fault(&record, unit_index, config);
-                    }
-                    fault::FaultLogDecision::EmitSuppressedNotice => {
-                        if config.console_logging || config.isolate_devices {
-                            kprintln!(
-                                "[IOMMU] Unit {}: suppressing repeated DMA faults from already-quarantined SID {:04x}",
-                                unit_index,
-                                source_id
-                            );
-                        }
-                        if config.audit_logging || config.isolate_devices {
-                            fault::log_fault_to_audit(&record, unit_index);
-                        }
-                    }
-                    fault::FaultLogDecision::Suppress => {}
-                }
+                let log_decision = emit_fault_log_decision(
+                    unit,
+                    source_id,
+                    detail.as_ref(),
+                    unit_index,
+                    config,
+                    newly_quarantined,
+                );
 
                 if outcome.needs_bme_disable && outcome.bme_epoch != 0 && unit.segment() == 0 {
                     if config.isolate_devices {
                         let device = PciDeviceId::new(
                             unit.segment(),
-                            record.bus(),
-                            record.device(),
-                            record.function(),
+                            (source_id >> 8) as u8,
+                            ((source_id >> 3) & 0x1F) as u8,
+                            (source_id & 0x7) as u8,
                         );
                         if let Err(error) =
                             unit.disable_quarantined_bme(source_id, outcome.bme_epoch, &device)
