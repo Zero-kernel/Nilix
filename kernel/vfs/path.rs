@@ -294,6 +294,11 @@ pub(crate) struct Mount {
     pub covered_ino: u64,
     /// Live per-namespace mount policy and writer/busy refcount state.
     pub state: Arc<MountState>,
+    /// Intrusive singly-linked list slot for zero-allocation deferred mount
+    /// teardown outside `topology` (populated at most once when removed from
+    /// its active `MountView` under `topology::write()`, drained strictly
+    /// outside `topology`).
+    pub(crate) detach_next: spin::Mutex<Option<Arc<Mount>>>,
     _charge: HeapCharge,
 }
 
@@ -530,6 +535,7 @@ impl Mount {
             covered_fs_id,
             covered_ino,
             state,
+            detach_next: spin::Mutex::new(None),
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)
