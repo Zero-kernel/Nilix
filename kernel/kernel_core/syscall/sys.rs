@@ -3645,6 +3645,7 @@ pub(super) fn sys_kpatch_enable_all() -> Result<usize, SyscallError> {
         match result {
             -1 => Err(SyscallError::EPERM),
             -2 => Err(SyscallError::ENOENT),
+            -12 => Err(SyscallError::ENOMEM),
             -13 => Err(SyscallError::EACCES),
             -16 => Err(SyscallError::EBUSY),
             -22 => Err(SyscallError::EINVAL),
@@ -3679,6 +3680,7 @@ pub(super) fn sys_kpatch_disable_all() -> Result<usize, SyscallError> {
         match result {
             -1 => Err(SyscallError::EPERM),
             -2 => Err(SyscallError::ENOENT),
+            -12 => Err(SyscallError::ENOMEM),
             -16 => Err(SyscallError::EBUSY),
             -22 => Err(SyscallError::EINVAL),
             -38 => Err(SyscallError::ENOSYS),
