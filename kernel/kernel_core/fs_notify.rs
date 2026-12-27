@@ -18,9 +18,12 @@ use mm::{
 };
 use spin::{Mutex, RwLock};
 
-use crate::pid_namespace::{owning_namespace, pid_in_namespace, PidNamespaceArc};
+use crate::pid_namespace::{pid_in_namespace, PidNamespaceArc, MAX_PID_NS_LEVEL};
 use crate::poll::PollStatus;
-use crate::process::{current_pid, get_process, try_get_process, FileDescriptor, ProcessId};
+use crate::process::{
+    current_pid, get_process, try_get_process_bounded, try_lock_process_bounded, FileDescriptor,
+    ProcessArc, ProcessId,
+};
 use crate::syscall::{get_vfs_xattr_notify_callbacks, FdPublicationReservation, SyscallError};
 use crate::wait_key::{self, WaitKey};
 
@@ -95,12 +98,23 @@ pub const FAN_UNLIMITED_QUEUE: u32 = 0x0000_0010;
 pub const FAN_UNLIMITED_MARKS: u32 = 0x0000_0020;
 pub const FAN_ENABLE_AUDIT: u32 = 0x0000_0040;
 pub const FAN_REPORT_PIDFD: u32 = 0x0000_0080;
-pub const FAN_REPORT_TID: u32 = 0x0000_0200;
-pub const FAN_REPORT_FID: u32 = 0x0000_0200 << 0; // Linux: FAN_REPORT_FID = 0x0000_0200, FAN_REPORT_DIR_FID = 0x0000_0400, FAN_REPORT_NAME = 0x0000_0800, FAN_REPORT_TID = 0x0000_0100
 pub const FAN_REPORT_TID_BIT: u32 = 0x0000_0100;
 pub const FAN_REPORT_FID_BIT: u32 = 0x0000_0200;
 pub const FAN_REPORT_DIR_FID_BIT: u32 = 0x0000_0400;
 pub const FAN_REPORT_NAME_BIT: u32 = 0x0000_0800;
+pub const FAN_REPORT_TID: u32 = FAN_REPORT_TID_BIT;
+pub const FAN_REPORT_FID: u32 = FAN_REPORT_FID_BIT;
+/// Linux `FANOTIFY_ADMIN_INIT_FLAGS`: flags that require `CAP_SYS_ADMIN` in
+/// the initial user namespace.
+pub const FAN_ADMIN_INIT_FLAGS: u32 = FAN_UNLIMITED_QUEUE
+    | FAN_UNLIMITED_MARKS
+    | FAN_ENABLE_AUDIT
+    | FAN_REPORT_TID_BIT
+    | FAN_REPORT_PIDFD;
+/// Linux `FANOTIFY_INIT_ALL_EVENT_F_FLAGS` (`O_ACCMODE | O_APPEND | O_NONBLOCK |
+/// O_DSYNC | O_LARGEFILE | O_NOATIME | O_CLOEXEC | O_SYNC`).
+pub const FAN_VALID_EVENT_F_FLAGS: u32 =
+    0o3 | 0o2000 | 0o4000 | 0o10000 | 0o100_000 | 0o1_000_000 | 0o2_000_000 | 0o4_010_000;
 pub const FAN_VALID_INIT_FLAGS: u32 = FAN_CLOEXEC
     | FAN_NONBLOCK
     | FAN_ALL_CLASS_BITS
@@ -112,6 +126,14 @@ pub const FAN_VALID_INIT_FLAGS: u32 = FAN_CLOEXEC
     | FAN_REPORT_FID_BIT
     | FAN_REPORT_DIR_FID_BIT
     | FAN_REPORT_NAME_BIT;
+
+const _: () = {
+    assert!(FAN_REPORT_PIDFD == 0x0000_0080);
+    assert!(FAN_REPORT_TID == 0x0000_0100);
+    assert!(FAN_REPORT_FID == 0x0000_0200);
+    assert!(FAN_REPORT_DIR_FID_BIT == 0x0000_0400);
+    assert!(FAN_REPORT_NAME_BIT == 0x0000_0800);
+};
 
 pub const FAN_MARK_ADD: u32 = 0x0000_0001;
 pub const FAN_MARK_REMOVE: u32 = 0x0000_0002;
@@ -1584,10 +1606,105 @@ struct FanotifyMark {
     _quota: LedgerGuard<'static>,
 }
 
-#[derive(Clone)]
+const FANOTIFY_PID_PATH_SLOTS: usize = MAX_PID_NS_LEVEL as usize + 1;
+const FANOTIFY_EMITTER_LOCK_SPINS: usize = 2048;
+
+/// Exit- and PID-reuse-safe snapshot of an event PID across its PID namespace
+/// ancestry (`(pid_ns_id, ns_pid)` from root to leaf).
+///
+/// Mirrors Linux's retained `struct pid *` on queued fanotify events so
+/// `fanotify_read` translates into the **reader's** active PID namespace even
+/// after the emitting task exits and its numeric PID is recycled.
+enum FanotifyEventNsPids {
+    Empty,
+    /// Zero-allocation inline storage covering root (`len == 1`) and 1-level
+    /// containers (`len == 2`).
+    Inline {
+        entries: [(u64, u32); 2],
+        len: u8,
+    },
+    /// Deeply nested namespaces (`3..=FANOTIFY_PID_PATH_SLOTS`), charged to the
+    /// listener's `arc_charge` so OOM cleanly degrades to `FAN_Q_OVERFLOW`.
+    Deep(AdmittedVec<(u64, u32)>),
+}
+
+impl FanotifyEventNsPids {
+    fn try_from_chain(
+        owner: &HeapCharge,
+        ns_ids: &[u64; FANOTIFY_PID_PATH_SLOTS],
+        pids: &[u32; FANOTIFY_PID_PATH_SLOTS],
+        len: usize,
+    ) -> Option<Self> {
+        let len = len.min(FANOTIFY_PID_PATH_SLOTS);
+        match len {
+            0 => Some(Self::Empty),
+            1 => Some(Self::Inline {
+                entries: [(ns_ids[0], pids[0]), (0, 0)],
+                len: 1,
+            }),
+            2 => Some(Self::Inline {
+                entries: [(ns_ids[0], pids[0]), (ns_ids[1], pids[1])],
+                len: 2,
+            }),
+            _ => {
+                let mut vec = AdmittedVec::new(HeapClass::CoreProcess);
+                vec.try_reserve_for(len, owner).ok()?;
+                for i in 0..len {
+                    vec.push_reserved((ns_ids[i], pids[i])).ok()?;
+                }
+                Some(Self::Deep(vec))
+            }
+        }
+    }
+
+    fn pid_in(&self, ns_id: u64) -> Option<u32> {
+        let slice: &[(u64, u32)] = match self {
+            Self::Empty => &[],
+            Self::Inline { entries, len } => &entries[..(*len as usize).min(2)],
+            Self::Deep(vec) => vec.as_slice(),
+        };
+        slice
+            .iter()
+            .find(|&&(id, _)| id == ns_id)
+            .map(|&(_, pid)| pid)
+            .filter(|&pid| pid != 0 && pid <= i32::MAX as u32)
+    }
+}
+
+struct FanotifyEventIdentity {
+    tgid: ProcessId,
+    group_id: u64,
+    ns_pids: FanotifyEventNsPids,
+}
+
+impl FanotifyEventIdentity {
+    fn try_from_emitter(
+        owner: &HeapCharge,
+        emitter: FanotifyEmitter,
+        report_tid: bool,
+    ) -> Option<Self> {
+        let pids = if report_tid {
+            &emitter.tid_pids
+        } else {
+            &emitter.tgid_pids
+        };
+        let ns_pids = FanotifyEventNsPids::try_from_chain(
+            owner,
+            &emitter.ns_ids,
+            pids,
+            emitter.len as usize,
+        )?;
+        Some(Self {
+            tgid: emitter.tgid,
+            group_id: emitter.group_id,
+            ns_pids,
+        })
+    }
+}
+
 struct FanotifyEvent {
     mask: u64,
-    pid: i32,
+    emitter: Option<FanotifyEventIdentity>,
     fs_id: u64,
     ino: u64,
     /// Captured VFS target (`Arc<vfs::FanotifyObjectRef>`) for FD-reporting groups.
@@ -1604,7 +1721,23 @@ impl FanotifyEvent {
         }
     }
 
-    fn encode_into(&self, dst: &mut [u8], fd: i32, fid_mode: bool) -> usize {
+    /// Resolve `fanotify_event_metadata.pid` relative to the **reading** task's
+    /// active PID namespace and (for unprivileged groups) thread-group identity,
+    /// matching Linux `copy_event_to_user()` (`pid_vnr` + `FANOTIFY_UNPRIV` check).
+    fn resolve_pid(&self, reader: Option<FanotifyReader>, unprivileged: bool) -> i32 {
+        if self.mask == FAN_Q_OVERFLOW {
+            return 0;
+        }
+        let (Some(reader), Some(emitter)) = (reader, self.emitter.as_ref()) else {
+            return 0;
+        };
+        if unprivileged && (reader.tgid != emitter.tgid || reader.group_id != emitter.group_id) {
+            return 0;
+        }
+        emitter.ns_pids.pid_in(reader.pid_ns_id).unwrap_or(0) as i32
+    }
+
+    fn encode_into(&self, dst: &mut [u8], fd: i32, pid: i32, fid_mode: bool) -> usize {
         let with_fid = fid_mode && self.mask != FAN_Q_OVERFLOW;
         let event_len = if with_fid {
             FANOTIFY_FID_RECORD_SIZE
@@ -1618,7 +1751,7 @@ impl FanotifyEvent {
         dst[6..8].copy_from_slice(&(FANOTIFY_METADATA_SIZE as u16).to_ne_bytes());
         dst[8..16].copy_from_slice(&self.mask.to_ne_bytes());
         dst[16..20].copy_from_slice(&fd.to_ne_bytes());
-        dst[20..24].copy_from_slice(&self.pid.to_ne_bytes());
+        dst[20..24].copy_from_slice(&pid.to_ne_bytes());
         if with_fid {
             let fid = &mut dst[FANOTIFY_METADATA_SIZE..FANOTIFY_FID_RECORD_SIZE];
             fid.fill(0);
@@ -1646,41 +1779,105 @@ struct FanotifyInner {
     closed: bool,
 }
 
-struct FanotifyCreator {
+#[derive(Clone, Copy)]
+struct FanotifyReader {
     tgid: ProcessId,
     group_id: u64,
-    pid_ns: PidNamespaceArc,
+    pid_ns_id: u64,
 }
 
-impl FanotifyCreator {
-    fn current() -> Option<Self> {
-        let task = get_process(current_pid()?)?;
+impl FanotifyReader {
+    fn from_process(task: &ProcessArc) -> Option<Self> {
         let proc = task.lock();
+        let pid_ns_id = proc.pid_ns_chain.last()?.ns.id().raw();
         Some(Self {
             tgid: proc.tgid,
             group_id: proc.thread_group.id(),
-            pid_ns: owning_namespace(&proc.pid_ns_chain)?,
+            pid_ns_id,
         })
     }
 }
 
 #[derive(Clone, Copy)]
 struct FanotifyEmitter {
-    tid: ProcessId,
     tgid: ProcessId,
     group_id: u64,
+    ns_ids: [u64; FANOTIFY_PID_PATH_SLOTS],
+    tid_pids: [u32; FANOTIFY_PID_PATH_SLOTS],
+    tgid_pids: [u32; FANOTIFY_PID_PATH_SLOTS],
+    len: u8,
 }
 
 impl FanotifyEmitter {
+    #[inline]
+    fn sanitize_pid(pid: ProcessId) -> u32 {
+        u32::try_from(pid)
+            .ok()
+            .filter(|&p| p != 0 && p <= i32::MAX as u32)
+            .unwrap_or(0)
+    }
+
+    #[inline(never)]
     fn current() -> Option<Self> {
-        // VFS callbacks may run under locks. Never wait for a PCB to disclose a PID.
         let tid = current_pid()?;
-        let task = try_get_process(tid)??;
-        let proc = task.try_lock()?;
+        let task = try_get_process_bounded(tid, FANOTIFY_EMITTER_LOCK_SPINS)??;
+        Self::from_process(&task, tid)
+    }
+
+    #[inline(never)]
+    fn from_process(task: &ProcessArc, tid: ProcessId) -> Option<Self> {
+        let (tgid, group_id, len, ns_ids, tid_pids, non_root_leader_ns) = {
+            let proc = try_lock_process_bounded(task, FANOTIFY_EMITTER_LOCK_SPINS)?;
+            let tgid = proc.tgid;
+            let group_id = proc.thread_group.id();
+            let chain_len = proc.pid_ns_chain.len();
+            if chain_len == 0 || chain_len > FANOTIFY_PID_PATH_SLOTS {
+                return None;
+            }
+            let mut ns_ids = [0u64; FANOTIFY_PID_PATH_SLOTS];
+            let mut tid_pids = [0u32; FANOTIFY_PID_PATH_SLOTS];
+            let need_leader_lookup =
+                tid != tgid && !(chain_len == 1 && proc.pid_ns_chain[0].ns.is_root());
+            let mut non_root_leader_ns: [Option<PidNamespaceArc>; FANOTIFY_PID_PATH_SLOTS] =
+                core::array::from_fn(|_| None);
+            for (i, m) in proc.pid_ns_chain.iter().enumerate() {
+                ns_ids[i] = m.ns.id().raw();
+                tid_pids[i] = Self::sanitize_pid(m.pid);
+                if need_leader_lookup && !m.ns.is_root() {
+                    non_root_leader_ns[i] = Some(Arc::clone(&m.ns));
+                }
+            }
+            (
+                tgid,
+                group_id,
+                chain_len as u8,
+                ns_ids,
+                tid_pids,
+                non_root_leader_ns,
+            )
+        };
+
+        // Resolve non-leader TGID namespace mappings outside the PCB lock.
+        let mut tgid_pids = [0u32; FANOTIFY_PID_PATH_SLOTS];
+        if tid == tgid {
+            tgid_pids = tid_pids;
+        } else {
+            for i in 0..len as usize {
+                let resolved = if let Some(ref ns) = non_root_leader_ns[i] {
+                    pid_in_namespace(ns, tgid)
+                } else {
+                    Some(tgid)
+                };
+                tgid_pids[i] = resolved.map_or(0, Self::sanitize_pid);
+            }
+        }
         Some(Self {
-            tid,
-            tgid: proc.tgid,
-            group_id: proc.thread_group.id(),
+            tgid,
+            group_id,
+            ns_ids,
+            tid_pids,
+            tgid_pids,
+            len,
         })
     }
 }
@@ -1691,9 +1888,9 @@ pub struct FanotifyInstance {
     pub flags: u32,
     pub event_f_flags: u32,
     /// True if created without `CAP_SYS_ADMIN` in root user_ns (unprivileged
-    /// `FAN_CLASS_NOTIF | FAN_REPORT_FID` group). Restricts marks to inode-only.
+    /// `FAN_CLASS_NOTIF | FAN_REPORT_FID` group). Restricts marks to inode-only
+    /// and restricts reported PIDs to the reading task's own thread group.
     pub unprivileged: bool,
-    creator: Option<FanotifyCreator>,
     nonblock: AtomicBool,
     refcount: AtomicUsize,
     rx_seq: AtomicU64,
@@ -1705,6 +1902,50 @@ pub struct FanotifyInstance {
 static NEXT_FANOTIFY_ID: AtomicU64 = AtomicU64::new(1);
 static FANOTIFY_TABLE: RwLock<NotifyInstanceTable<FanotifyInstance>> =
     RwLock::new(NotifyInstanceTable::new(&FANOTIFY_INSTANCE_LEDGER));
+
+/// Validate `fanotify_init(2)` flags, `event_f_flags`, and privilege
+/// requirements against Linux `FANOTIFY_ADMIN_INIT_FLAGS` semantics.
+pub(crate) fn validate_fanotify_init_flags(
+    flags: u32,
+    event_f_flags: u32,
+    unprivileged: bool,
+) -> Result<(), SyscallError> {
+    if (flags & !FAN_VALID_INIT_FLAGS) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let class = flags & FAN_ALL_CLASS_BITS;
+    if class != FAN_CLASS_NOTIF && class != FAN_CLASS_CONTENT && class != FAN_CLASS_PRE_CONTENT {
+        return Err(SyscallError::EINVAL);
+    }
+    if (event_f_flags & !FAN_VALID_EVENT_F_FLAGS) != 0 || (event_f_flags & 0o3) == 0o3 {
+        return Err(SyscallError::EINVAL);
+    }
+    let fid_flags = flags & (FAN_REPORT_FID_BIT | FAN_REPORT_DIR_FID_BIT | FAN_REPORT_NAME_BIT);
+    if (flags & FAN_REPORT_NAME_BIT) != 0 && (flags & FAN_REPORT_DIR_FID_BIT) == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (flags & FAN_REPORT_PIDFD) != 0 && (flags & FAN_REPORT_TID_BIT) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if class != FAN_CLASS_NOTIF && fid_flags != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if unprivileged {
+        if class != FAN_CLASS_NOTIF
+            || (flags & FAN_ADMIN_INIT_FLAGS) != 0
+            || (flags & FAN_REPORT_FID_BIT) == 0
+        {
+            return Err(SyscallError::EPERM);
+        }
+        // Only plain `FAN_EVENT_INFO_TYPE_FID` wire records are encoded today;
+        // do not accept unprivileged DFID/NAME modes that would emit the wrong
+        // record type.
+        if (flags & (FAN_REPORT_DIR_FID_BIT | FAN_REPORT_NAME_BIT)) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+    Ok(())
+}
 
 pub fn create_fanotify(
     flags: u32,
@@ -1739,29 +1980,7 @@ pub(crate) fn create_fanotify_for_principal(
     unprivileged: bool,
     principal: ResourcePrincipal,
 ) -> Result<u64, SyscallError> {
-    create_fanotify_with_creator(
-        flags,
-        event_f_flags,
-        unprivileged,
-        principal,
-        FanotifyCreator::current(),
-    )
-}
-
-fn create_fanotify_with_creator(
-    flags: u32,
-    event_f_flags: u32,
-    unprivileged: bool,
-    principal: ResourcePrincipal,
-    creator: Option<FanotifyCreator>,
-) -> Result<u64, SyscallError> {
-    if (flags & !FAN_VALID_INIT_FLAGS) != 0 {
-        return Err(SyscallError::EINVAL);
-    }
-    let class = flags & FAN_ALL_CLASS_BITS;
-    if class != FAN_CLASS_NOTIF && class != FAN_CLASS_CONTENT && class != FAN_CLASS_PRE_CONTENT {
-        return Err(SyscallError::EINVAL);
-    }
+    validate_fanotify_init_flags(flags, event_f_flags, unprivileged)?;
     FANOTIFY_INSTANCE_LEDGER
         .check_reserve(principal, 1, instance_quota_policy(FANOTIFY_MAX_INSTANCES))
         .map_err(map_notify_instance_err)?;
@@ -1777,7 +1996,6 @@ fn create_fanotify_with_creator(
         flags,
         event_f_flags,
         unprivileged,
-        creator,
         nonblock: AtomicBool::new((flags & FAN_NONBLOCK) != 0),
         refcount: AtomicUsize::new(1),
         rx_seq: AtomicU64::new(0),
@@ -2079,24 +2297,6 @@ impl FanotifyInstance {
         }
     }
 
-    fn event_pid(&self, emitter: Option<FanotifyEmitter>) -> i32 {
-        let (Some(creator), Some(emitter)) = (&self.creator, emitter) else {
-            return 0;
-        };
-        // A passed group fd can outlive its creator and the numeric TGID can be reused.
-        if self.unprivileged
-            && (creator.tgid != emitter.tgid || creator.group_id != emitter.group_id)
-        {
-            return 0;
-        }
-        let pid = if self.flags & FAN_REPORT_TID_BIT != 0 {
-            emitter.tid
-        } else {
-            emitter.tgid
-        };
-        pid_in_namespace(&creator.pid_ns, pid).unwrap_or(0) as i32
-    }
-
     fn handle_fs_event(
         &self,
         fs_id: u64,
@@ -2106,10 +2306,9 @@ impl FanotifyInstance {
         emitter: Option<FanotifyEmitter>,
         object: Option<&Arc<dyn Any + Send + Sync>>,
     ) -> bool {
-        // Resolve before taking the queue lock and before the emitter can exit.
-        let pid = self.event_pid(emitter);
         let mut fired = false;
         let fid_mode = self.is_fid_mode();
+        let report_tid = (self.flags & FAN_REPORT_TID_BIT) != 0;
         {
             let mut inner = self.inner.lock();
             if inner.closed || inner.marks.is_empty() {
@@ -2141,9 +2340,17 @@ impl FanotifyInstance {
                     &self.arc_charge,
                     FANOTIFY_MAX_EVENTS,
                     || {
+                        let event_emitter = match emitter {
+                            Some(e) => Some(FanotifyEventIdentity::try_from_emitter(
+                                &self.arc_charge,
+                                e,
+                                report_tid,
+                            )?),
+                            None => None,
+                        };
                         Some(FanotifyEvent {
                             mask: fan_mask,
-                            pid,
+                            emitter: event_emitter,
                             fs_id,
                             ino: target_ino,
                             object: if fid_mode { None } else { object.cloned() },
@@ -2151,7 +2358,7 @@ impl FanotifyInstance {
                     },
                     || FanotifyEvent {
                         mask: FAN_Q_OVERFLOW,
-                        pid: 0,
+                        emitter: None,
                         fs_id: 0,
                         ino: 0,
                         object: None,
@@ -2175,15 +2382,73 @@ impl FanotifyInstance {
     where
         F: FnMut(&[u8]) -> Result<(), SyscallError>,
     {
-        self.read_with_commit_mode(max_len, false, commit_fn)
+        self.read_with_commit_for_process(max_len, false, None, commit_fn)
     }
 
     /// A shared io-wq worker must never park on an empty event queue.
     /// Override blocking for this attempt only, preserving shared file flags.
+    #[allow(dead_code)]
     pub(crate) fn read_with_commit_mode<F>(
         &self,
         max_len: usize,
         nowait: bool,
+        commit_fn: F,
+    ) -> Result<usize, SyscallError>
+    where
+        F: FnMut(&[u8]) -> Result<(), SyscallError>,
+    {
+        self.read_with_commit_for_process(max_len, nowait, None, commit_fn)
+    }
+
+    /// Read fanotify events on behalf of `reader_proc` (or the current task when
+    /// `None`), translating event PIDs into that reader's active PID namespace
+    /// and publishing FD-mode event descriptors into that reader's FD table.
+    pub(crate) fn read_with_commit_for_process<F>(
+        &self,
+        max_len: usize,
+        nowait: bool,
+        reader_proc: Option<ProcessArc>,
+        commit_fn: F,
+    ) -> Result<usize, SyscallError>
+    where
+        F: FnMut(&[u8]) -> Result<(), SyscallError>,
+    {
+        let mut batch_files = None;
+        self.read_with_commit_inner(
+            max_len,
+            nowait,
+            reader_proc,
+            None,
+            &mut batch_files,
+            commit_fn,
+        )
+    }
+
+    /// Multi-invocation sibling of [`Self::read_with_commit_for_process`] for
+    /// `IORING_OP_READV`: shares `batch_files` across every iovec in the same
+    /// request so a concurrent `unshare(CLONE_FILES)` cannot split one READV
+    /// across two FD tables or emit duplicate FD numbers.
+    pub(crate) fn read_with_commit_for_process_in_files<F>(
+        &self,
+        max_len: usize,
+        nowait: bool,
+        reader_proc: Option<ProcessArc>,
+        batch_files: &mut Option<Arc<crate::process::FilesTable>>,
+        commit_fn: F,
+    ) -> Result<usize, SyscallError>
+    where
+        F: FnMut(&[u8]) -> Result<(), SyscallError>,
+    {
+        self.read_with_commit_inner(max_len, nowait, reader_proc, None, batch_files, commit_fn)
+    }
+
+    fn read_with_commit_inner<F>(
+        &self,
+        max_len: usize,
+        nowait: bool,
+        explicit_reader_proc: Option<ProcessArc>,
+        explicit_reader: Option<FanotifyReader>,
+        batch_files: &mut Option<Arc<crate::process::FilesTable>>,
         mut commit_fn: F,
     ) -> Result<usize, SyscallError>
     where
@@ -2232,6 +2497,13 @@ impl FanotifyInstance {
             }
 
             if !drained.is_empty() {
+                let proc_opt = explicit_reader_proc
+                    .as_ref()
+                    .map(Arc::clone)
+                    .or_else(|| current_pid().and_then(get_process));
+                let reader = explicit_reader
+                    .or_else(|| proc_opt.as_ref().and_then(FanotifyReader::from_process));
+
                 // For FD-reporting groups, reserve FD slots and materialize
                 // non-notifying read-only FileDescriptors BEFORE copying out.
                 // Reservations auto-cancel on Drop if `commit_fn` fails.
@@ -2242,7 +2514,6 @@ impl FanotifyInstance {
                 let mut first_err: Option<SyscallError> = None;
 
                 if !fid_mode {
-                    let proc_opt = current_pid().and_then(get_process);
                     let cb_opt = get_vfs_xattr_notify_callbacks().ok();
                     for ev in drained.as_slice() {
                         if staged_fds.try_reserve(1).is_err() {
@@ -2257,11 +2528,25 @@ impl FanotifyInstance {
                         if let (Some(ref obj), Some(proc_arc), Some(cb)) =
                             (ev.object.as_ref(), proc_opt.as_ref(), cb_opt)
                         {
-                            let reservation = match FdPublicationReservation::try_new(
-                                Arc::clone(proc_arc),
-                                cloexec,
-                            ) {
-                                Ok(r) => r,
+                            let reservation = match batch_files.as_ref() {
+                                Some(expected_files) => {
+                                    FdPublicationReservation::try_new_same_table(
+                                        Arc::clone(proc_arc),
+                                        expected_files,
+                                        cloexec,
+                                    )
+                                }
+                                None => {
+                                    FdPublicationReservation::try_new(Arc::clone(proc_arc), cloexec)
+                                }
+                            };
+                            let reservation = match reservation {
+                                Ok(r) => {
+                                    if batch_files.is_none() {
+                                        *batch_files = Some(Arc::clone(r.files()));
+                                    }
+                                    r
+                                }
                                 Err(e) => {
                                     first_err = Some(e);
                                     break;
@@ -2323,7 +2608,8 @@ impl FanotifyInstance {
                             .map(|(r, _)| r.fd())
                             .unwrap_or(FAN_NOFD)
                     };
-                    off += ev.encode_into(&mut wire.as_mut_slice()[off..], fd, fid_mode);
+                    let pid = ev.resolve_pid(reader, self.unprivileged);
+                    off += ev.encode_into(&mut wire.as_mut_slice()[off..], fd, pid, fid_mode);
                 }
 
                 if let Err(err) = commit_fn(&wire.as_slice()[..off]) {
@@ -2343,10 +2629,14 @@ impl FanotifyInstance {
                     .lock()
                     .queue
                     .commit(drained.len(), delivered_overflow);
-                // Copyout succeeded: publish all reserved FDs into the process.
+                // Copyout succeeded: publish all reserved FDs into the reader's
+                // pinned FilesTable (dropping any descriptor outside locks if
+                // concurrent exit teardown already closed that table).
                 while let Some(entry) = staged_fds.pop() {
                     if let Some((reservation, desc)) = entry {
-                        let _ = reservation.install(desc);
+                        if let Err(uninstalled) = reservation.install(desc) {
+                            drop(uninstalled);
+                        }
                     }
                 }
                 return Ok(off);
@@ -2471,17 +2761,12 @@ fn emit_vfs_event_slow(
 mod tests {
     use super::*;
 
-    fn pid_test_group(unprivileged: bool, ns: PidNamespaceArc) -> Arc<FanotifyInstance> {
-        let id = create_fanotify_with_creator(
-            FAN_CLASS_NOTIF | FAN_REPORT_FID_BIT | FAN_NONBLOCK,
+    fn pid_test_group(flags: u32, unprivileged: bool) -> Arc<FanotifyInstance> {
+        let id = create_fanotify_for_principal(
+            flags,
             0,
             unprivileged,
             ResourcePrincipal::effective_host_uid(51_012, true),
-            Some(FanotifyCreator {
-                tgid: 4100,
-                group_id: 7,
-                pid_ns: ns,
-            }),
         )
         .unwrap();
         let group = get_fanotify(id).unwrap();
@@ -2491,67 +2776,330 @@ mod tests {
         group
     }
 
-    fn read_event_pid(group: &FanotifyInstance, emitter: FanotifyEmitter) -> i32 {
-        assert!(group.handle_fs_event(88_012, 0, 10, FAN_MODIFY, Some(emitter), None));
+    fn make_emitter(tgid: ProcessId, group_id: u64, chain: &[(u64, u32, u32)]) -> FanotifyEmitter {
+        let mut ns_ids = [0u64; FANOTIFY_PID_PATH_SLOTS];
+        let mut tid_pids = [0u32; FANOTIFY_PID_PATH_SLOTS];
+        let mut tgid_pids = [0u32; FANOTIFY_PID_PATH_SLOTS];
+        for (i, &(ns_id, tid_pid, tgid_pid)) in chain.iter().enumerate() {
+            ns_ids[i] = ns_id;
+            tid_pids[i] = tid_pid;
+            tgid_pids[i] = tgid_pid;
+        }
+        FanotifyEmitter {
+            tgid,
+            group_id,
+            ns_ids,
+            tid_pids,
+            tgid_pids,
+            len: chain.len() as u8,
+        }
+    }
+
+    fn read_event_pid(
+        group: &FanotifyInstance,
+        emitter: Option<FanotifyEmitter>,
+        reader: Option<FanotifyReader>,
+    ) -> i32 {
+        assert!(group.handle_fs_event(88_012, 0, 10, FAN_MODIFY, emitter, None));
         let mut pid = None;
+        let mut batch_files = None;
         group
-            .read_with_commit(FANOTIFY_FID_RECORD_SIZE, |buf| {
-                pid = Some(i32::from_ne_bytes(buf[20..24].try_into().unwrap()));
-                Ok(())
-            })
+            .read_with_commit_inner(
+                FANOTIFY_FID_RECORD_SIZE,
+                true,
+                None,
+                reader,
+                &mut batch_files,
+                |buf| {
+                    pid = Some(i32::from_ne_bytes(buf[20..24].try_into().unwrap()));
+                    Ok(())
+                },
+            )
             .unwrap();
         pid.unwrap()
     }
 
     #[test]
-    fn fanotify_unprivileged_only_reports_creator_thread_group() {
+    fn fanotify_unprivileged_filters_by_reader_thread_group_and_tgid_reuse() {
         use crate::pid_namespace::{PidNamespace, ROOT_PID_NAMESPACE};
 
         let ns = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).unwrap();
-        let own = ns.alloc_pid(4100).unwrap();
-        ns.alloc_pid(4101).unwrap();
-        ns.alloc_pid(4200).unwrap();
-        let group = pid_test_group(true, ns);
-        let sibling = FanotifyEmitter {
-            tid: 4101,
+        let ns_id = ns.id().raw();
+        let own = ns.alloc_pid(4100).unwrap() as u32;
+        let own_sib = ns.alloc_pid(4101).unwrap() as u32;
+        let other_ns_pid = ns.alloc_pid(4200).unwrap() as u32;
+
+        let group = pid_test_group(FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK, true);
+        let reader_a = FanotifyReader {
             tgid: 4100,
             group_id: 7,
+            pid_ns_id: ns_id,
         };
-        let other = FanotifyEmitter {
-            tid: 4200,
+        let reader_b = FanotifyReader {
             tgid: 4200,
             group_id: 8,
+            pid_ns_id: ns_id,
         };
-        let reused = FanotifyEmitter {
-            group_id: 9,
-            ..sibling
-        };
-        assert_eq!(read_event_pid(&group, other), 0);
-        assert_eq!(read_event_pid(&group, sibling), own as i32);
-        assert_eq!(read_event_pid(&group, reused), 0);
+        let sibling_a = make_emitter(4100, 7, &[(0, 4101, 4100), (ns_id, own_sib, own)]);
+        let emitter_b = make_emitter(
+            4200,
+            8,
+            &[(0, 4200, 4200), (ns_id, other_ns_pid, other_ns_pid)],
+        );
+        let reused_a = make_emitter(4100, 9, &[(0, 4101, 4100), (ns_id, own_sib, own)]);
+
+        // Reader A sees its own sibling thread's TGID, suppresses unrelated B and
+        // reused-TGID process (different group_id).
+        assert_eq!(read_event_pid(&group, Some(emitter_b), Some(reader_a)), 0);
+        assert_eq!(
+            read_event_pid(&group, Some(sibling_a), Some(reader_a)),
+            own as i32
+        );
+        assert_eq!(read_event_pid(&group, Some(reused_a), Some(reader_a)), 0);
+
+        // Passed-fd semantics (Linux copy_event_to_user): when reader B reads the
+        // same unprivileged group, A's event is anonymized (0) and B sees B's PID.
+        assert_eq!(read_event_pid(&group, Some(sibling_a), Some(reader_b)), 0);
+        assert_eq!(
+            read_event_pid(&group, Some(emitter_b), Some(reader_b)),
+            other_ns_pid as i32
+        );
+
+        // Missing emitter or missing reader always fails closed to 0.
+        assert_eq!(read_event_pid(&group, None, Some(reader_a)), 0);
+        assert_eq!(read_event_pid(&group, Some(sibling_a), None), 0);
         close_fanotify(group.id);
     }
 
     #[test]
-    fn fanotify_privileged_reports_only_namespace_visible_pids() {
+    fn fanotify_privileged_translates_by_reader_namespace_and_tid_mode() {
         use crate::pid_namespace::{PidNamespace, ROOT_PID_NAMESPACE};
 
-        let ns = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).unwrap();
-        ns.alloc_pid(4100).unwrap();
-        let local = ns.alloc_pid(4200).unwrap();
-        let group = pid_test_group(false, ns);
-        let visible = FanotifyEmitter {
-            tid: 4200,
+        let ns_a = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).unwrap();
+        let ns_b = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).unwrap();
+        let ns_deep = PidNamespace::new_child(Arc::clone(&ns_a)).unwrap();
+        let ns_a_id = ns_a.id().raw();
+        let ns_b_id = ns_b.id().raw();
+        let ns_deep_id = ns_deep.id().raw();
+
+        let root_reader = FanotifyReader {
+            tgid: 100,
+            group_id: 1,
+            pid_ns_id: 0,
+        };
+        let reader_a = FanotifyReader {
+            tgid: 4100,
+            group_id: 2,
+            pid_ns_id: ns_a_id,
+        };
+        let reader_b = FanotifyReader {
             tgid: 4200,
-            group_id: 8,
+            group_id: 3,
+            pid_ns_id: ns_b_id,
         };
-        let outside = FanotifyEmitter {
-            tid: 4300,
+        let reader_deep = FanotifyReader {
             tgid: 4300,
-            group_id: 9,
+            group_id: 4,
+            pid_ns_id: ns_deep_id,
         };
-        assert_eq!(read_event_pid(&group, visible), local as i32);
-        assert_eq!(read_event_pid(&group, outside), 0);
+
+        // 3-level nested emitter exercises FanotifyEventNsPids::Deep as well as
+        // ancestor / same / sibling / descendant visibility.
+        let deep_emitter = make_emitter(
+            4300,
+            4,
+            &[(0, 4301, 4300), (ns_a_id, 21, 20), (ns_deep_id, 2, 1)],
+        );
+        let root_emitter = make_emitter(500, 5, &[(0, 501, 500)]);
+
+        // Default TGID mode.
+        let tgid_group = pid_test_group(FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK, false);
+        // Same namespace sees local TGID.
+        assert_eq!(
+            read_event_pid(&tgid_group, Some(deep_emitter), Some(reader_deep)),
+            1
+        );
+        // Ancestor namespaces see ancestor-mapped TGIDs.
+        assert_eq!(
+            read_event_pid(&tgid_group, Some(deep_emitter), Some(reader_a)),
+            20
+        );
+        assert_eq!(
+            read_event_pid(&tgid_group, Some(deep_emitter), Some(root_reader)),
+            4300
+        );
+        // Sibling namespace cannot see deep_emitter -> 0.
+        assert_eq!(
+            read_event_pid(&tgid_group, Some(deep_emitter), Some(reader_b)),
+            0
+        );
+        // Descendant container reading a privileged group created on host cannot
+        // see root_emitter -> 0 (no host PID leak).
+        assert_eq!(
+            read_event_pid(&tgid_group, Some(root_emitter), Some(reader_a)),
+            0
+        );
+        assert_eq!(
+            read_event_pid(&tgid_group, Some(root_emitter), Some(root_reader)),
+            500
+        );
+        close_fanotify(tgid_group.id);
+
+        // Privileged FAN_REPORT_TID mode reports worker TIDs in reader's PID namespace.
+        let tid_group = pid_test_group(
+            FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_REPORT_TID | FAN_NONBLOCK,
+            false,
+        );
+        assert_eq!(
+            read_event_pid(&tid_group, Some(deep_emitter), Some(reader_deep)),
+            2
+        );
+        assert_eq!(
+            read_event_pid(&tid_group, Some(deep_emitter), Some(reader_a)),
+            21
+        );
+        assert_eq!(
+            read_event_pid(&tid_group, Some(deep_emitter), Some(root_reader)),
+            4301
+        );
+        assert_eq!(
+            read_event_pid(&tid_group, Some(deep_emitter), Some(reader_b)),
+            0
+        );
+        close_fanotify(tid_group.id);
+    }
+
+    #[test]
+    fn fanotify_init_flag_and_privilege_validation() {
+        assert_eq!(FAN_REPORT_TID, 0x0000_0100);
+        assert_eq!(FAN_REPORT_FID, 0x0000_0200);
+
+        // Unprivileged allowed mode (plain FID).
+        assert_eq!(
+            validate_fanotify_init_flags(FAN_CLASS_NOTIF | FAN_REPORT_FID, 0, true),
+            Ok(())
+        );
+        assert_eq!(
+            validate_fanotify_init_flags(
+                FAN_CLASS_NOTIF | FAN_REPORT_FID,
+                O_CLOEXEC_FLAG | O_NONBLOCK_FLAG,
+                true
+            ),
+            Ok(())
+        );
+
+        // Unprivileged admin flags and non-FID / content classes rejected with EPERM.
+        for bad_unpriv in [
+            FAN_CLASS_NOTIF,
+            FAN_CLASS_CONTENT,
+            FAN_CLASS_NOTIF | FAN_REPORT_DIR_FID_BIT,
+            FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_REPORT_TID,
+            FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_REPORT_PIDFD,
+            FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_UNLIMITED_QUEUE,
+            FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_UNLIMITED_MARKS,
+            FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_ENABLE_AUDIT,
+        ] {
+            assert_eq!(
+                validate_fanotify_init_flags(bad_unpriv, 0, true),
+                Err(SyscallError::EPERM),
+                "unprivileged flags {bad_unpriv:#x} must return EPERM"
+            );
+        }
+
+        // Unprivileged unsupported DFID+FID combo and structural invalid flags -> EINVAL
+        // (including FAN_REPORT_NAME without FAN_REPORT_DIR_FID even when unprivileged).
+        for (bad_combo, unpriv) in [
+            (FAN_CLASS_NOTIF | FAN_REPORT_NAME_BIT, true),
+            (
+                FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_REPORT_DIR_FID_BIT,
+                true,
+            ),
+            (FAN_CLASS_NOTIF | FAN_REPORT_PIDFD | FAN_REPORT_TID, false),
+            (FAN_CLASS_NOTIF | FAN_REPORT_NAME_BIT, false),
+            (FAN_CLASS_CONTENT | FAN_REPORT_FID, false),
+            (FAN_CLASS_PRE_CONTENT | FAN_REPORT_DIR_FID_BIT, false),
+            (FAN_CLASS_CONTENT | FAN_CLASS_PRE_CONTENT, false),
+        ] {
+            assert_eq!(
+                validate_fanotify_init_flags(bad_combo, 0, unpriv),
+                Err(SyscallError::EINVAL),
+                "invalid flags {bad_combo:#x} (unpriv={unpriv}) must return EINVAL"
+            );
+        }
+
+        // Invalid event_f_flags rejected with EINVAL.
+        assert_eq!(
+            validate_fanotify_init_flags(FAN_CLASS_NOTIF | FAN_REPORT_FID, 0o3, false),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_fanotify_init_flags(FAN_CLASS_NOTIF | FAN_REPORT_FID, 0x8000_0000, false),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Privileged TID reporting is accepted.
+        assert_eq!(
+            validate_fanotify_init_flags(FAN_CLASS_NOTIF | FAN_REPORT_TID, 0, false),
+            Ok(())
+        );
+        assert_eq!(
+            validate_fanotify_init_flags(
+                FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_REPORT_TID,
+                0,
+                false
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn fanotify_overflow_reports_zero_pid_and_nofd() {
+        let group = pid_test_group(FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK, false);
+        let reader = FanotifyReader {
+            tgid: 100,
+            group_id: 1,
+            pid_ns_id: 0,
+        };
+        {
+            let mut inner = group.inner.lock();
+            assert!(inner.queue.publish(
+                &group.arc_charge,
+                FANOTIFY_MAX_EVENTS,
+                || None,
+                || FanotifyEvent {
+                    mask: FAN_Q_OVERFLOW,
+                    emitter: None,
+                    fs_id: 0,
+                    ino: 0,
+                    object: None,
+                },
+            ));
+        }
+        let mut raw = [0u8; FANOTIFY_METADATA_SIZE];
+        let mut batch_files = None;
+        let n = group
+            .read_with_commit_inner(
+                raw.len(),
+                true,
+                None,
+                Some(reader),
+                &mut batch_files,
+                |buf| {
+                    raw.copy_from_slice(buf);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(n, FANOTIFY_METADATA_SIZE);
+        assert_eq!(
+            u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+            FAN_Q_OVERFLOW
+        );
+        assert_eq!(
+            i32::from_ne_bytes(raw[16..20].try_into().unwrap()),
+            FAN_NOFD
+        );
+        assert_eq!(i32::from_ne_bytes(raw[20..24].try_into().unwrap()), 0);
         close_fanotify(group.id);
     }
 

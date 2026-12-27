@@ -467,6 +467,12 @@ impl<T: ?Sized> OwnerCpuRwLock<T> {
         self.try_lock()
     }
 
+    /// Whether the calling CPU currently holds the exclusive write lock.
+    #[inline]
+    pub fn writer_held_by_current_cpu(&self) -> bool {
+        self.writer_lock.held_by_current_cpu()
+    }
+
     /// Whether the calling CPU currently holds either the write lock or an
     /// admitted read guard.
     #[inline]

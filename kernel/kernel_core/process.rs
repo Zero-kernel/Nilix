@@ -6955,6 +6955,9 @@ impl FdState {
         cloexec: bool,
         limit: i32,
     ) -> Option<i32> {
+        if self.owners == 0 {
+            return None;
+        }
         let fd = self.next_available_fd_from(min_fd, limit)?;
         self.prepare_fd_reservation_storage_for(fd, cloexec).ok()?;
         crate::cgroup::try_charge_fds(self.charge_cgroup, 1).ok()?;
@@ -6972,7 +6975,7 @@ impl FdState {
         Some(fd)
     }
 
-    fn commit_reserved_fd(&mut self, fd: i32, desc: FileDescriptor) {
+    pub(crate) fn commit_reserved_fd(&mut self, fd: i32, desc: FileDescriptor) {
         assert!(
             self.fd_is_reserved(fd) && !self.fd_table.contains_key(&fd),
             "R180-23: invalid or occupied FD reservation at commit"
@@ -7012,9 +7015,24 @@ impl FdState {
         self.fds_charged_count = next_installed_count;
     }
 
+    /// Fallibly publish into a reserved slot, returning `Err(desc)` if the
+    /// owning table was already torn down (`owners == 0`) or its reservation
+    /// was cleared concurrently (e.g. async `io-wq` completion racing exit).
+    pub(crate) fn try_commit_reserved_fd(
+        &mut self,
+        fd: i32,
+        desc: FileDescriptor,
+    ) -> Result<(), FileDescriptor> {
+        if self.owners == 0 || !self.fd_is_reserved(fd) || self.fd_table.contains_key(&fd) {
+            return Err(desc);
+        }
+        self.commit_reserved_fd(fd, desc);
+        Ok(())
+    }
+
     /// Cancel one reservation and return its files.max credit. Idempotent false
     /// on stale/mismatched tokens so a double-cancel cannot undercharge.
-    fn cancel_fd_reservation(&mut self, fd: i32) -> bool {
+    pub(crate) fn cancel_fd_reservation(&mut self, fd: i32) -> bool {
         if !self.fd_is_reserved(fd) || self.fd_reservations_charged_count == 0 {
             return false;
         }
@@ -7046,7 +7064,7 @@ impl FdState {
     ///
     /// 关闭文件描述符时使用，描述符的 Drop 会自动处理资源清理
     /// 同时清除 CLOEXEC 标记
-    fn remove_fd(&mut self, fd: i32, cap_table: &CapTable) -> Option<FileDescriptor> {
+    pub(crate) fn remove_fd(&mut self, fd: i32, cap_table: &CapTable) -> Option<FileDescriptor> {
         if fd < 0 || self.fd_is_reserved(fd) {
             return None;
         }
@@ -7295,6 +7313,11 @@ impl FdState {
             .checked_sub(1)
             .expect("GAP-5: fd table owner count underflow");
         self.owners == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_owner_for_test(&mut self) -> bool {
+        self.release_owner()
     }
 
     /// Tasks currently holding this table.
@@ -11768,6 +11791,9 @@ impl Process {
     /// at or above `min_fd`, including 0..2 when explicitly requested, while
     /// skipping every in-flight reservation bit.
     pub fn reserve_fd_from_with_cloexec(&mut self, min_fd: i32, cloexec: bool) -> Option<i32> {
+        if self.files_released {
+            return None;
+        }
         let limit = self.effective_fd_limit();
         self.files
             .lock()
@@ -11801,6 +11827,15 @@ impl Process {
     /// different hierarchy from the one originally charged.
     pub fn total_fd_charge_count(&self) -> u64 {
         self.files.lock().total_fd_charge_count()
+    }
+
+    /// True if this process's FD table cannot safely have its cgroup ownership
+    /// re-pointed right now (either still shared via `CLONE_FILES` or holding an
+    /// in-flight `FdPublicationReservation` whose cancel/commit may run from a
+    /// departed sibling or async worker).
+    pub fn has_unmovable_fd_reservations(&self) -> bool {
+        let files = self.files.lock();
+        files.owners() > 1 || files.fd_reservations_charged_count != 0
     }
 
     /// Re-point cgroup membership. The caller has already moved every movable
@@ -25368,6 +25403,53 @@ pub fn with_process_ref<R>(pid: ProcessId, f: impl FnOnce(&ProcessArc) -> R) -> 
 pub fn try_get_process(pid: ProcessId) -> Option<Option<ProcessArc>> {
     let table = PROCESS_TABLE.try_read()?;
     Some(table.get(pid).and_then(|slot| slot.clone()))
+}
+
+/// Bounded contention-tolerant `PROCESS_TABLE` lookup for lock-sensitive VFS
+/// notification paths: waits out brief remote writer contention (e.g. concurrent
+/// reap on another CPU) while failing closed immediately if this CPU already
+/// holds the exclusive table write lock (preventing self-deadlock).
+pub(crate) fn try_get_process_bounded(
+    pid: ProcessId,
+    max_spins: usize,
+) -> Option<Option<ProcessArc>> {
+    if let Some(res) = try_get_process(pid) {
+        return Some(res);
+    }
+    for _ in 0..max_spins {
+        #[cfg(target_os = "none")]
+        if PROCESS_TABLE.writer_held_by_current_cpu() {
+            return None;
+        }
+        crate::owner_lock::spin_wait_for_owner();
+        if let Some(res) = try_get_process(pid) {
+            return Some(res);
+        }
+    }
+    None
+}
+
+/// Bounded contention-tolerant PCB lock for lock-sensitive VFS notification
+/// paths: waits out brief remote-CPU PCB contention while bailing immediately
+/// on bare-metal if the calling CPU already holds `task`.
+pub(crate) fn try_lock_process_bounded<'a>(
+    task: &'a ProcessArc,
+    max_spins: usize,
+) -> Option<crate::owner_lock::OwnerCpuMutexGuard<'a, Process>> {
+    if let Some(guard) = task.try_lock() {
+        return Some(guard);
+    }
+    for _ in 0..max_spins {
+        #[cfg(target_os = "none")]
+        if task.held_by_current_cpu() {
+            return None;
+        }
+        crate::owner_lock::spin_wait_for_owner();
+        if let Some(guard) = task.try_lock() {
+            return Some(guard);
+        }
+    }
+    None
 }
 
 /// Non-blocking `PROCESS_TABLE.try_read()` lookup that borrows `&ProcessArc`

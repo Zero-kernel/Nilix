@@ -457,6 +457,9 @@ pub(super) fn sys_cgroup_attach(
     if from_id == cgroup_id {
         return Ok(0);
     }
+    if proc.has_unmovable_fd_reservations() {
+        return Err(SyscallError::EAGAIN);
+    }
 
     let total_charged_bytes = crate::process::compute_cgroup_charged_bytes(&proc);
     let fd_count = proc.total_fd_charge_count();

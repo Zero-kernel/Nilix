@@ -1732,6 +1732,9 @@ impl CgroupCtrlInode {
                 if from_id == self.cgroup_id {
                     return Ok(());
                 }
+                if proc_guard.has_unmovable_fd_reservations() {
+                    return Err(FsError::Busy);
+                }
 
                 let total_charged_bytes = process::compute_cgroup_charged_bytes(&proc_guard);
                 let fd_count = proc_guard.total_fd_charge_count();

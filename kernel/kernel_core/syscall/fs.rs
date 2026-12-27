@@ -3481,11 +3481,15 @@ pub(super) fn sys_creat(
 }
 
 /// RAII ownership of one FD number plus its hierarchical
-/// files.max charge while open/socket/accept performs work before publication.
-/// Every failed preflight or side effect pays the reservation back exactly.
+/// files.max charge while open/socket/accept/fanotify performs work before
+/// publication. Pins both `process` (to serialize accounting with cgroup
+/// migration under `Process -> FilesTable` lock order) and the exact
+/// `FilesTable` where the slot was reserved (so concurrent `unshare(CLONE_FILES)`
+/// or exit teardown cannot misroute or panic on an in-flight async reservation).
 #[must_use = "dropping an uncommitted FD reservation cancels its files.max admission"]
 pub(crate) struct FdPublicationReservation {
     pub(super) process: crate::process::ProcessArc,
+    pub(super) files: Arc<crate::process::FilesTable>,
     pub(super) fd: i32,
     pub(super) active: bool,
 }
@@ -3496,12 +3500,17 @@ impl FdPublicationReservation {
         self.fd
     }
 
+    #[inline]
+    pub(crate) fn files(&self) -> &Arc<crate::process::FilesTable> {
+        &self.files
+    }
+
     pub(super) fn commit_with_guard(
         mut self,
-        process: &mut crate::process::Process,
+        _process: &mut crate::process::Process,
         descriptor: FileDescriptor,
     ) -> i32 {
-        process.commit_reserved_fd(self.fd, descriptor);
+        self.files.lock().commit_reserved_fd(self.fd, descriptor);
         self.active = false;
         self.fd
     }
@@ -3514,8 +3523,10 @@ impl FdPublicationReservation {
         let fd = proc_guard
             .reserve_fd_with_cloexec(cloexec)
             .ok_or(SyscallError::EMFILE)?;
+        let files = Arc::clone(&proc_guard.files);
         Ok(Self {
             process,
+            files,
             fd,
             active: true,
         })
@@ -3525,63 +3536,84 @@ impl FdPublicationReservation {
         process: crate::process::ProcessArc,
         cloexec: bool,
     ) -> Result<Self, SyscallError> {
-        let fd = process
-            .lock()
-            .reserve_fd_with_cloexec(cloexec)
-            .ok_or(SyscallError::EMFILE)?;
+        let (files, fd) = {
+            let mut proc_guard = process.lock();
+            let fd = proc_guard
+                .reserve_fd_with_cloexec(cloexec)
+                .ok_or(SyscallError::EMFILE)?;
+            (Arc::clone(&proc_guard.files), fd)
+        };
         Ok(Self {
             process,
+            files,
             fd,
             active: true,
         })
     }
 
-    /// Publish through a Process guard the caller ALREADY holds.
-    ///
-    /// `install` below acquires `self.process` internally.
-    /// A caller holding that same guard therefore spins forever on the
-    /// non-reentrant mutex — the R186-1 CRITICAL, which every successful
-    /// `open`/`openat` hit. This variant borrows the live guard so a second
-    /// acquisition is impossible by construction.
-    ///
-    /// The error leg settles the reservation THROUGH THE CALLER'S GUARD and
-    /// disarms `active`. That is load-bearing, not tidiness: allowing `Drop` to
-    /// run here would re-enter `self.process.lock()` while the caller still owns
-    /// it, reproducing the very deadlock this method exists to remove.
-    ///
-    /// The returned `FileDescriptor` must be dropped only after the caller
-    /// releases the guard (R170-6: `FileHandle::drop` may re-enter the VFS).
-    pub(crate) fn install_with_guard(
-        mut self,
-        proc: &mut crate::process::Process,
-        desc: crate::process::FileDescriptor,
-    ) -> Result<i32, crate::process::FileDescriptor> {
-        match proc.install_reserved_fd(self.fd, desc) {
-            Ok(()) => {
-                self.active = false;
-                Ok(self.fd)
+    /// Reserve another FD slot only if `process` still points at `expected_files`
+    /// (preventing a multi-event fanotify read batch from splitting descriptors
+    /// across two FD tables or emitting duplicate FD numbers across a concurrent
+    /// `unshare(CLONE_FILES)`).
+    pub(crate) fn try_new_same_table(
+        process: crate::process::ProcessArc,
+        expected_files: &Arc<crate::process::FilesTable>,
+        cloexec: bool,
+    ) -> Result<Self, SyscallError> {
+        let (files, fd) = {
+            let mut proc_guard = process.lock();
+            if !Arc::ptr_eq(&proc_guard.files, expected_files) {
+                return Err(SyscallError::EAGAIN);
             }
-            Err(desc) => {
-                if !proc.cancel_fd_reservation(self.fd) {
-                    klog!(
-                        Error,
-                        "R186-1: FD publication rollback rejected under caller guard"
-                    );
-                }
-                self.active = false;
-                Err(desc)
-            }
-        }
+            let fd = proc_guard
+                .reserve_fd_with_cloexec(cloexec)
+                .ok_or(SyscallError::EMFILE)?;
+            (Arc::clone(&proc_guard.files), fd)
+        };
+        Ok(Self {
+            process,
+            files,
+            fd,
+            active: true,
+        })
     }
 
-    /// Publish for callers that hold NO Process guard. This is the only place a
-    /// reservation may acquire the Process lock itself; anyone already holding it
-    /// must use [`Self::install_with_guard`].
+    /// Publish directly into the pinned `FilesTable` while the caller already
+    /// holds its Process guard (respecting `Process -> FilesTable` lock order
+    /// and serializing with cgroup charge migration).
+    ///
+    /// The returned `FileDescriptor` on error must be dropped only after the
+    /// caller releases its Process guard (R170-6: `FileHandle::drop` may
+    /// re-enter the VFS).
+    pub(crate) fn install_with_guard(
+        mut self,
+        _proc: &mut crate::process::Process,
+        desc: crate::process::FileDescriptor,
+    ) -> Result<i32, crate::process::FileDescriptor> {
+        let res = {
+            let mut files = self.files.lock();
+            match files.try_commit_reserved_fd(self.fd, desc) {
+                Ok(()) => Ok(self.fd),
+                Err(desc) => {
+                    if files.owners() > 0 {
+                        let _ = files.cancel_fd_reservation(self.fd);
+                    }
+                    Err(desc)
+                }
+            }
+        };
+        self.active = false;
+        res
+    }
+
+    /// Publish for callers that hold NO Process guard. Acquires `Process ->
+    /// FilesTable` to serialize with cgroup migration and releases both locks
+    /// before returning any rejected descriptor.
     pub(crate) fn install(
         self,
         desc: crate::process::FileDescriptor,
     ) -> Result<i32, crate::process::FileDescriptor> {
-        let process = self.process.clone();
+        let process = Arc::clone(&self.process);
         let mut guard = process.lock();
         self.install_with_guard(&mut guard, desc)
     }
@@ -3590,8 +3622,9 @@ impl FdPublicationReservation {
 impl Drop for FdPublicationReservation {
     fn drop(&mut self) {
         if self.active {
-            let cancelled = self.process.lock().cancel_fd_reservation(self.fd);
-            if !cancelled {
+            let _proc_guard = self.process.lock();
+            let mut files = self.files.lock();
+            if files.owners() > 0 && !files.cancel_fd_reservation(self.fd) {
                 klog!(
                     Error,
                     "R180-23/RF180-37: stale or corrupt FD publication reservation rollback"
