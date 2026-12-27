@@ -3960,6 +3960,13 @@ pub struct MmState {
     /// Cleared in children on `fork()` (POSIX non-inheritance) and reset on `exec()`.
     pub locked_vm_bytes: u64,
 
+    /// Mandatory `RLIMIT_MEMLOCK` charge owned by live `memfd_secret(447)` backings
+    /// materialized by this address space. Lazily allocated on first secretmem
+    /// allocation so normal processes pay zero heap cost, released lock-free by
+    /// `SecretMemlockCharge::drop` when the last backing reference disappears, and
+    /// unaffected by `munlock()`/`munlockall()`/`mprotect(PROT_NONE)`.
+    pub secret_locked_vm_bytes: Option<Arc<core::sync::atomic::AtomicU64>>,
+
     /// Active `mlockall()` flags (`MCL_CURRENT` / `MCL_FUTURE` / `MCL_ONFAULT`).
     /// Cleared on `munlockall()`, `fork()`, and `exec()`.
     pub mlockall_flags: u8,
@@ -4546,6 +4553,34 @@ impl MmState {
     }
 
     /// Return `true` if `page_base` belongs to a direct-map-unmapped
+    /// Current mandatory `memfd_secret(447)` locked bytes charged to this address space.
+    #[inline]
+    pub fn secret_locked_vm_bytes(&self) -> u64 {
+        self.secret_locked_vm_bytes
+            .as_ref()
+            .map_or(0, |c| c.load(Ordering::Acquire))
+    }
+
+    /// Combined `RLIMIT_MEMLOCK` usage: voluntary `mlock()`/`mlockall()` bytes plus
+    /// mandatory live `memfd_secret(447)` backing bytes.
+    #[inline]
+    pub fn total_locked_vm_bytes(&self) -> u64 {
+        self.locked_vm_bytes
+            .saturating_add(self.secret_locked_vm_bytes())
+    }
+
+    /// Lazily initialize and return the atomic counter backing `secret_locked_vm_bytes`.
+    pub fn ensure_secret_locked_counter(
+        &mut self,
+    ) -> Result<Arc<core::sync::atomic::AtomicU64>, ()> {
+        if let Some(ref counter) = self.secret_locked_vm_bytes {
+            return Ok(Arc::clone(counter));
+        }
+        let counter = Arc::try_new(core::sync::atomic::AtomicU64::new(0)).map_err(|_| ())?;
+        self.secret_locked_vm_bytes = Some(Arc::clone(&counter));
+        Ok(counter)
+    }
+
     /// `memfd_secret(447)` region (must never be read/written via `phys_to_virt`
     /// by `ptrace`, `process_vm_readv`/`writev`, or coredump).
     #[inline]
@@ -5510,6 +5545,7 @@ impl MmState {
             private_file_resident_pages: 0,
             shared_fault_resident_pages: 0,
             locked_vm_bytes: 0,
+            secret_locked_vm_bytes: None,
             mlockall_flags: 0,
             membarrier_state: 0,
             dumpable: true,
@@ -32917,6 +32953,7 @@ fn detach_sole_owner_mm_for_exit(
     mm.private_file_resident_pages = 0;
     mm.shared_fault_resident_pages = 0;
     mm.locked_vm_bytes = 0;
+    mm.secret_locked_vm_bytes = None;
     mm.mlockall_flags = 0;
     mm.membarrier_state = 0;
     mm.pt_inherited_bytes = 0;
@@ -33067,6 +33104,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
         mm.private_file_resident_pages = 0;
         mm.shared_fault_resident_pages = 0;
         mm.locked_vm_bytes = 0;
+        mm.secret_locked_vm_bytes = None;
         mm.mlockall_flags = 0;
         mm.membarrier_state = 0;
         mm.pt_inherited_bytes = 0;

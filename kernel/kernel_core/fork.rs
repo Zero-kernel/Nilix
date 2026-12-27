@@ -2619,7 +2619,11 @@ fn fork_prepare_child_state(
                 0
             },
             // POSIX mlock(2): memory locks are not inherited across fork().
+            // Inherited `memfd_secret` VMAs share existing physical frames already
+            // charged to the allocating `MmState`'s `secret_locked_vm_bytes` counter,
+            // so the child starts with 0 newly allocated secretmem backings.
             locked_vm_bytes: 0,
+            secret_locked_vm_bytes: None,
             mlockall_flags: 0,
             membarrier_state: parent_mm.membarrier_state,
             dumpable: parent_mm.dumpable,
@@ -7237,6 +7241,53 @@ pub(crate) fn reparent_shared_anon_cgroup_pages(
     reparented_bytes
 }
 
+/// RAII `RLIMIT_MEMLOCK` charge owned by a live `memfd_secret(447)` backing.
+///
+/// Bound to the allocating `MmState`'s `secret_locked_vm_bytes` atomic counter
+/// before any physical frame is allocated, and released lock-free in `Drop` when
+/// the last mapping and file descriptor referencing the backing are destroyed.
+#[derive(Debug)]
+pub struct SecretMemlockCharge {
+    counter: Arc<core::sync::atomic::AtomicU64>,
+    bytes: u64,
+}
+
+impl SecretMemlockCharge {
+    /// Atomically charge `bytes` to `counter` and arm an RAII refund receipt.
+    pub fn try_new(counter: Arc<core::sync::atomic::AtomicU64>, bytes: u64) -> Result<Self, ()> {
+        if bytes > 0 {
+            counter
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    cur.checked_add(bytes)
+                })
+                .map_err(|_| ())?;
+        }
+        Ok(Self { counter, bytes })
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn is_same_counter(&self, other: &Arc<core::sync::atomic::AtomicU64>) -> bool {
+        Arc::ptr_eq(&self.counter, other)
+    }
+}
+
+impl Drop for SecretMemlockCharge {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let _ = self
+                .counter
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(self.bytes))
+                });
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SharedAnonPages {
     futex_space_id: usize,
@@ -7250,12 +7301,13 @@ pub struct SharedAnonPages {
     pages: Mutex<Vec<Option<SharedPage>>>,
     #[cfg(feature = "host_harness")]
     hosted_buf: Option<Mutex<Vec<u8>>>,
+    memlock_charge: Option<SecretMemlockCharge>,
     _metadata_charge: mm::HeapCharge,
 }
 
 impl SharedAnonPages {
     pub fn try_new(length: usize) -> Result<Arc<Self>, ()> {
-        Self::try_new_inner(length, false)
+        Self::try_new_inner(length, false, None)
     }
 
     #[cfg(feature = "host_harness")]
@@ -7275,6 +7327,7 @@ impl SharedAnonPages {
             resident_count: core::sync::atomic::AtomicUsize::new(0),
             pages: Mutex::new(Vec::new()),
             hosted_buf: Some(Mutex::new(alloc::vec![0u8; page_count * 0x1000])),
+            memlock_charge: None,
             _metadata_charge: charge,
         })
         .map_err(|_| ())?;
@@ -7285,10 +7338,21 @@ impl SharedAnonPages {
     }
 
     pub fn try_new_secret(length: usize) -> Result<Arc<Self>, ()> {
-        Self::try_new_inner(length, true)
+        Self::try_new_inner(length, true, None)
     }
 
-    fn try_new_inner(length: usize, is_secret: bool) -> Result<Arc<Self>, ()> {
+    pub fn try_new_secret_charged(
+        length: usize,
+        memlock_charge: SecretMemlockCharge,
+    ) -> Result<Arc<Self>, ()> {
+        Self::try_new_inner(length, true, Some(memlock_charge))
+    }
+
+    fn try_new_inner(
+        length: usize,
+        is_secret: bool,
+        memlock_charge: Option<SecretMemlockCharge>,
+    ) -> Result<Arc<Self>, ()> {
         let page_count = length.checked_div(0x1000).ok_or(())?;
         if page_count == 0 || page_count > 1 << 20 {
             return Err(());
@@ -7329,6 +7393,7 @@ impl SharedAnonPages {
             pages: Mutex::new(pages),
             #[cfg(feature = "host_harness")]
             hosted_buf: None,
+            memlock_charge,
             _metadata_charge: charge,
         })
         .map_err(|_| ())?;
@@ -7348,6 +7413,16 @@ impl SharedAnonPages {
         self.is_secret
     }
 
+    /// Return the mandatory `RLIMIT_MEMLOCK` byte charge owned by this backing
+    /// if it is currently charged to `counter`.
+    #[inline]
+    pub fn memlock_bytes_for_counter(&self, counter: &Arc<core::sync::atomic::AtomicU64>) -> u64 {
+        match self.memlock_charge.as_ref() {
+            Some(charge) if charge.is_same_counter(counter) => charge.bytes(),
+            _ => 0,
+        }
+    }
+
     #[inline]
     pub fn page_count(&self) -> usize {
         self.page_count
@@ -7363,7 +7438,9 @@ impl SharedAnonPages {
     ///
     /// Processes frames in chunks of [`mm::page_table::SECRETMEM_DIRECT_MAP_CHUNK_PAGES`]
     /// so each chunk issues ONE global TLB shootdown rather than one per 4 KiB
-    /// page, releasing `self.pages` and calling `cond_resched()` between chunks.
+    /// page, using ONE aggregate `FaultMemoryCharge` per chunk (keeping kernel
+    /// stack usage < 4 KiB) and calling `cond_resched()` between chunks with
+    /// zero spinlocks held.
     pub fn ensure_all_secret_pages_allocated(
         &self,
         owner: crate::cgroup::CgroupId,
@@ -7391,18 +7468,19 @@ impl SharedAnonPages {
             }
 
             if missing_len > 0 {
-                let mut frames =
-                    [PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(0)); CHUNK];
+                // Single aggregate cgroup receipt for the entire chunk (~1 KiB on
+                // stack instead of `[Option<FaultMemoryCharge>; CHUNK]` > 132 KiB).
+                let chunk_bytes = (missing_len as u64).checked_mul(0x1000).ok_or(())?;
+                let mut chunk_charge =
+                    crate::cgroup::FaultMemoryCharge::try_new(owner, chunk_bytes)
+                        .map_err(|_| ())?;
+
                 let mut phys_addrs = [PhysAddr::new(0); CHUNK];
                 let mut alias_masks = [0u8; CHUNK];
-                let mut charges: [Option<crate::cgroup::FaultMemoryCharge>; CHUNK] =
-                    [const { None }; CHUNK];
                 let mut alloc_len = 0usize;
 
                 let alloc_ok = (|| -> Result<(), ()> {
                     for i in 0..missing_len {
-                        let charge = crate::cgroup::FaultMemoryCharge::try_new(owner, 0x1000)
-                            .map_err(|_| ())?;
                         let frame = allocator.allocate_frame().ok_or(())?;
                         let phys = frame.start_address();
                         let phys_usize = phys.as_u64() as usize;
@@ -7420,19 +7498,18 @@ impl SharedAnonPages {
                             };
                             page_slice.fill(0);
                         }
-                        frames[i] = frame;
                         phys_addrs[i] = phys;
-                        charges[i] = Some(charge);
                         alloc_len += 1;
                     }
                     Ok(())
                 })();
 
                 if alloc_ok.is_err() {
-                    for i in 0..alloc_len {
-                        let _ = PAGE_REF_COUNT.release(phys_addrs[i].as_u64() as usize);
-                        allocator.deallocate_frame(frames[i]);
+                    for &phys in &phys_addrs[..alloc_len] {
+                        let _ = PAGE_REF_COUNT.release(phys.as_u64() as usize);
+                        allocator.deallocate_frame(PhysFrame::containing_address(phys));
                     }
+                    // `chunk_charge` drops armed and refunds all `chunk_bytes`.
                     return Err(());
                 }
 
@@ -7443,18 +7520,15 @@ impl SharedAnonPages {
                 )
                 .is_err()
                 {
-                    for i in 0..alloc_len {
-                        let _ = PAGE_REF_COUNT.release(phys_addrs[i].as_u64() as usize);
-                        allocator.deallocate_frame(frames[i]);
+                    for &phys in &phys_addrs[..alloc_len] {
+                        let _ = PAGE_REF_COUNT.release(phys.as_u64() as usize);
+                        allocator.deallocate_frame(PhysFrame::containing_address(phys));
                     }
                     return Err(());
                 }
 
-                // Install the chunk into `self.pages`, rolling back any racing duplicates.
-                let mut dup_phys = [PhysAddr::new(0); CHUNK];
-                let mut dup_masks = [0u8; CHUNK];
-                let mut dup_frames =
-                    [PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(0)); CHUNK];
+                // Install the chunk into `self.pages`, compacting any racing
+                // duplicates in place into `phys_addrs[..dup_len]` / `alias_masks[..dup_len]`.
                 let mut dup_len = 0usize;
                 {
                     let mut pages = self.pages.lock();
@@ -7470,28 +7544,30 @@ impl SharedAnonPages {
                             // Bounded by `page_count <= 1 << 20`; paired symmetrically with teardown.
                             // lint-fetch-add: allow
                             self.resident_count.fetch_add(1, Ordering::Release);
-                            if let Some(charge) = charges[i].take() {
-                                charge.commit();
-                            }
                         } else {
-                            dup_phys[dup_len] = phys_addrs[i];
-                            dup_masks[dup_len] = alias_masks[i];
-                            dup_frames[dup_len] = frames[i];
+                            phys_addrs[dup_len] = phys_addrs[i];
+                            alias_masks[dup_len] = alias_masks[i];
                             dup_len += 1;
                         }
                     }
                 }
                 if dup_len > 0 {
+                    let _ = chunk_charge.refund((dup_len as u64).saturating_mul(0x1000));
+                }
+                chunk_charge.commit();
+
+                if dup_len > 0 {
                     let mut ok = [false; CHUNK];
                     let _ = mm::page_table::remap_direct_map_pages(
-                        &dup_phys[..dup_len],
-                        &dup_masks[..dup_len],
+                        &phys_addrs[..dup_len],
+                        &alias_masks[..dup_len],
                         &mut ok[..dup_len],
                     );
                     for i in 0..dup_len {
-                        let _ = PAGE_REF_COUNT.release(dup_phys[i].as_u64() as usize);
+                        let _ = PAGE_REF_COUNT.release(phys_addrs[i].as_u64() as usize);
                         if ok[i] {
-                            allocator.deallocate_frame(dup_frames[i]);
+                            allocator
+                                .deallocate_frame(PhysFrame::containing_address(phys_addrs[i]));
                         }
                     }
                 }
@@ -7503,6 +7579,78 @@ impl SharedAnonPages {
             }
         }
         Ok(())
+    }
+
+    /// Remap, zero-scrub, uncharge, and release all materialized secretmem frames
+    /// in bounded chunks of [`mm::page_table::SECRETMEM_DIRECT_MAP_CHUNK_PAGES`].
+    ///
+    /// `allow_resched` MUST ONLY be `true` when invoked from explicit preemptible
+    /// teardown paths holding zero spinlocks; [`Drop`] always passes `false`.
+    pub(crate) fn drain_secret_pages(&self, allow_resched: bool) {
+        if !self.is_secret {
+            return;
+        }
+        const CHUNK: usize = mm::page_table::SECRETMEM_DIRECT_MAP_CHUNK_PAGES;
+        let mut allocator = FrameAllocator::new();
+        let mut cursor = 0usize;
+        while cursor < self.page_count {
+            let chunk_end = (cursor + CHUNK).min(self.page_count);
+            let mut phys_batch = [PhysAddr::new(0); CHUNK];
+            let mut mask_batch = [0u8; CHUNK];
+            let mut batch_len = 0usize;
+            {
+                let mut pages = self.pages.lock();
+                for slot in pages[cursor..chunk_end].iter_mut() {
+                    let Some(page) = slot.take() else { continue };
+                    let did_free = PAGE_REF_COUNT
+                        .release(page.phys_addr)
+                        .should_free_unmapped();
+                    if did_free {
+                        phys_batch[batch_len] = PhysAddr::new(page.phys_addr as u64);
+                        mask_batch[batch_len] = page.secret_aliases;
+                        batch_len += 1;
+                    }
+                    if !page.is_alias {
+                        crate::cgroup::uncharge_memory(page.owner, 0x1000);
+                    }
+                }
+            }
+            if batch_len > 0 {
+                let mut ok_batch = [false; CHUNK];
+                let restored = mm::page_table::remap_direct_map_pages(
+                    &phys_batch[..batch_len],
+                    &mask_batch[..batch_len],
+                    &mut ok_batch[..batch_len],
+                );
+                if restored > 0 {
+                    for i in 0..batch_len {
+                        if !ok_batch[i] {
+                            continue;
+                        }
+                        #[cfg(target_os = "none")]
+                        unsafe {
+                            let ptr =
+                                mm::page_table::phys_to_virt(phys_batch[i]).as_mut_ptr::<u8>();
+                            for off in 0..4096usize {
+                                core::ptr::write_volatile(ptr.add(off), 0);
+                            }
+                        }
+                    }
+                    #[cfg(target_os = "none")]
+                    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                    for i in 0..batch_len {
+                        if ok_batch[i] {
+                            allocator
+                                .deallocate_frame(PhysFrame::containing_address(phys_batch[i]));
+                        }
+                    }
+                }
+            }
+            cursor = chunk_end;
+            if allow_resched && cursor < self.page_count {
+                crate::scheduler_hook::cond_resched();
+            }
+        }
     }
 
     /// Eagerly materialize and zero-fill every backing page of a
@@ -7799,76 +7947,81 @@ impl Drop for SharedAnonPages {
             // Batch secretmem direct-map remap + TLB shootdown in bounded chunks so
             // freeing a 64 MiB secret region issues ~128 flushes instead of 16,384,
             // scrubbing and freeing frames strictly AFTER each batch flush completes.
-            const CHUNK: usize = mm::page_table::SECRETMEM_DIRECT_MAP_CHUNK_PAGES;
-            let mut cursor = 0usize;
-            while cursor < self.page_count {
-                let chunk_end = (cursor + CHUNK).min(self.page_count);
-                let mut phys_batch = [PhysAddr::new(0); CHUNK];
-                let mut mask_batch = [0u8; CHUNK];
-                let mut frame_batch =
-                    [PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(0)); CHUNK];
-                let mut batch_len = 0usize;
-                {
-                    let mut pages = self.pages.lock();
-                    for slot in pages[cursor..chunk_end].iter_mut() {
-                        let Some(page) = slot.take() else { continue };
-                        let did_free = PAGE_REF_COUNT
-                            .release(page.phys_addr)
-                            .should_free_unmapped();
-                        if did_free {
-                            let phys = PhysAddr::new(page.phys_addr as u64);
-                            phys_batch[batch_len] = phys;
-                            mask_batch[batch_len] = page.secret_aliases;
-                            frame_batch[batch_len] = PhysFrame::containing_address(phys);
-                            batch_len += 1;
-                        }
-                        if !page.is_alias {
-                            crate::cgroup::uncharge_memory(page.owner, 0x1000);
-                        }
-                        #[cfg(feature = "syscall_test")]
-                        if let Some(epoch) = release_epoch {
-                            released += 1;
-                            freed += usize::from(did_free);
-                            if released == 1 {
-                                shared_release_test::midpoint(epoch, did_free);
+            // Never call `cond_resched()` inside `Drop` because arbitrary drop paths
+            // cannot prove zero spinlocks are held; explicit preemptible callers run
+            // `drain_secret_pages(true)` beforehand so `Drop` observes empty slots.
+            #[cfg(feature = "syscall_test")]
+            {
+                const CHUNK: usize = mm::page_table::SECRETMEM_DIRECT_MAP_CHUNK_PAGES;
+                let mut cursor = 0usize;
+                while cursor < self.page_count {
+                    let chunk_end = (cursor + CHUNK).min(self.page_count);
+                    let mut phys_batch = [PhysAddr::new(0); CHUNK];
+                    let mut mask_batch = [0u8; CHUNK];
+                    let mut batch_len = 0usize;
+                    {
+                        let mut pages = self.pages.lock();
+                        for slot in pages[cursor..chunk_end].iter_mut() {
+                            let Some(page) = slot.take() else { continue };
+                            let did_free = PAGE_REF_COUNT
+                                .release(page.phys_addr)
+                                .should_free_unmapped();
+                            if did_free {
+                                phys_batch[batch_len] = PhysAddr::new(page.phys_addr as u64);
+                                mask_batch[batch_len] = page.secret_aliases;
+                                batch_len += 1;
                             }
-                        }
-                    }
-                }
-                if batch_len > 0 {
-                    let mut ok_batch = [false; CHUNK];
-                    let restored = mm::page_table::remap_direct_map_pages(
-                        &phys_batch[..batch_len],
-                        &mask_batch[..batch_len],
-                        &mut ok_batch[..batch_len],
-                    );
-                    if restored > 0 {
-                        for i in 0..batch_len {
-                            if !ok_batch[i] {
-                                continue;
+                            if !page.is_alias {
+                                crate::cgroup::uncharge_memory(page.owner, 0x1000);
                             }
-                            #[cfg(target_os = "none")]
-                            unsafe {
-                                let ptr =
-                                    mm::page_table::phys_to_virt(phys_batch[i]).as_mut_ptr::<u8>();
-                                for off in 0..4096usize {
-                                    core::ptr::write_volatile(ptr.add(off), 0);
+                            if let Some(epoch) = release_epoch {
+                                released += 1;
+                                freed += usize::from(did_free);
+                                if released == 1 {
+                                    shared_release_test::midpoint(epoch, did_free);
                                 }
                             }
                         }
-                        #[cfg(target_os = "none")]
-                        core::sync::atomic::compiler_fence(Ordering::SeqCst);
-                        for i in 0..batch_len {
-                            if ok_batch[i] {
-                                allocator.deallocate_frame(frame_batch[i]);
+                    }
+                    if batch_len > 0 {
+                        let mut ok_batch = [false; CHUNK];
+                        let restored = mm::page_table::remap_direct_map_pages(
+                            &phys_batch[..batch_len],
+                            &mask_batch[..batch_len],
+                            &mut ok_batch[..batch_len],
+                        );
+                        if restored > 0 {
+                            for i in 0..batch_len {
+                                if !ok_batch[i] {
+                                    continue;
+                                }
+                                #[cfg(target_os = "none")]
+                                unsafe {
+                                    let ptr = mm::page_table::phys_to_virt(phys_batch[i])
+                                        .as_mut_ptr::<u8>();
+                                    for off in 0..4096usize {
+                                        core::ptr::write_volatile(ptr.add(off), 0);
+                                    }
+                                }
+                            }
+                            #[cfg(target_os = "none")]
+                            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                            for i in 0..batch_len {
+                                if ok_batch[i] {
+                                    allocator.deallocate_frame(PhysFrame::containing_address(
+                                        phys_batch[i],
+                                    ));
+                                }
                             }
                         }
                     }
+                    cursor = chunk_end;
                 }
-                cursor = chunk_end;
-                if cursor < self.page_count {
-                    crate::scheduler_hook::cond_resched();
-                }
+            }
+            #[cfg(not(feature = "syscall_test"))]
+            {
+                let _ = &mut allocator;
+                self.drain_secret_pages(false);
             }
         } else {
             let mut pages = self.pages.lock();
@@ -8083,6 +8236,37 @@ impl SharedAnonRegion {
     #[inline]
     pub fn is_secret(&self) -> bool {
         self.backing.is_secret()
+    }
+
+    /// Return the mandatory `RLIMIT_MEMLOCK` byte charge owned by this region's
+    /// backing if it is charged to `counter` and this region holds the sole
+    /// strong reference to both the region and its backing.
+    #[inline]
+    pub(crate) fn sole_owner_secret_memlock_bytes(
+        self: &Arc<Self>,
+        counter: &Arc<core::sync::atomic::AtomicU64>,
+    ) -> u64 {
+        if self.backing.is_secret()
+            && Arc::strong_count(self) == 1
+            && Arc::strong_count(&self.backing) == 1
+        {
+            self.backing.memlock_bytes_for_counter(counter)
+        } else {
+            0
+        }
+    }
+
+    /// Preemptible teardown helper for callers holding zero spinlocks (e.g.
+    /// `sys_munmap` / `MAP_FIXED` eviction): when this region holds the sole
+    /// strong reference to a secretmem backing, drain its frames with
+    /// `cond_resched()` between chunks before dropping the `Arc`.
+    pub(crate) fn drop_preemptible(region: Arc<Self>) {
+        if let Some(inner) = Arc::into_inner(region) {
+            if inner.backing.is_secret() && Arc::strong_count(&inner.backing) == 1 {
+                inner.backing.drain_secret_pages(true);
+            }
+            drop(inner);
+        }
     }
 
     #[inline]
