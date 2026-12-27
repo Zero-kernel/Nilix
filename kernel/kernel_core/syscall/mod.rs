@@ -786,10 +786,10 @@ pub fn try_dispatch_tier0_leaf(
 
 /// Ultra-compact zero-spill, zero-call Tier-0 inline fast path.
 ///
-/// Checks ALL 6 global fast-path blockers (GS identity, LSM permissive, audit
-/// mode != All, deferred work == 0, port uncharges == 0, pending IRETQ == 0) in
-/// ONE single 64-bit load (`cpu_local::syscall_fast_blockers() == 0`) on the
-/// exact same cache line as `slow_event_seq`.
+/// Checks all global fast-path blockers (GS identity, LSM permissive, audit
+/// mode != All, deferred work == 0, port uncharges == 0) in ONE single 64-bit
+/// load (`cpu_local::syscall_fast_blockers() == 0`), then validates per-CPU
+/// periodic tick, IRETQ overlay, resched flags, and combined slow-event epoch.
 #[cfg(not(feature = "kcov"))]
 #[inline(always)]
 pub fn try_dispatch_tier0_leaf(

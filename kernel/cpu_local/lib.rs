@@ -1650,9 +1650,11 @@ pub const SYSCALL_BLOCKER_ENTRY_MASK: u64 = SYSCALL_BLOCKER_NOT_GS_IDENTITY
 pub const TG_SLOW_EVENT_SLOT_NONE: u16 = u16::MAX;
 
 /// Number of cache-line-isolated per-thread-group slow-event sequence buckets.
-/// Each distinct thread group hashes `(tg_id & (TG_SLOW_EVENT_SLOTS - 1))` to
-/// its own 64-byte cache line so tenant-local mutations (`brk`, `sigprocmask`,
-/// `ppoll`, `setrlimit`, `ptrace`, signals) never invalidate other tenants.
+/// Each thread group hashes `(tg_id & (TG_SLOW_EVENT_SLOTS - 1))` to one of
+/// 1024 64-byte cache lines so tenant-local mutations (`brk`, `sigprocmask`,
+/// `ppoll`, `setrlimit`, `ptrace`, signals) avoid invalidating foreign tenants
+/// except on rare modulo-1024 bucket collisions (which conservatively cause
+/// extra invalidations without losing correctness).
 pub const TG_SLOW_EVENT_SLOTS: usize = 1024;
 
 #[cfg(not(feature = "host_harness"))]
@@ -1693,10 +1695,11 @@ pub fn syscall_fast_blockers() -> u64 {
 
 #[inline(always)]
 pub fn set_syscall_fast_blocker(bits: u64) {
-    // Test-before-RMW: keep the cache line in Shared state when already armed.
-    if (GLOBAL_SYSCALL_BLOCKERS.0.load(Ordering::Acquire) & bits) != bits {
-        GLOBAL_SYSCALL_BLOCKERS.0.fetch_or(bits, Ordering::SeqCst);
-    }
+    // Unconditional SeqCst RMW preserves the release-sequence publication edge
+    // between subsystem producers (`notify_deferred_work`, port uncharges) and
+    // concurrent `claim_deferred_work_bits` / `clear_syscall_fast_blocker`
+    // consumers even when `bits` is already armed from an earlier event.
+    GLOBAL_SYSCALL_BLOCKERS.0.fetch_or(bits, Ordering::SeqCst);
 }
 
 #[inline(always)]
@@ -1756,6 +1759,12 @@ pub fn bump_syscall_slow_event_seq() {
     GLOBAL_SYSCALL_SLOW_EVENT_SEQ
         .0
         .fetch_add(1, Ordering::SeqCst);
+}
+
+#[inline(always)]
+pub fn tg_syscall_slow_event_seq(slot: u16) -> u64 {
+    let idx = (slot as usize) & (TG_SLOW_EVENT_SLOTS - 1);
+    TG_SLOW_EVENT_SEQ[idx].0.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -2950,5 +2959,81 @@ mod host_harness_tests {
 
         cpu0.set_tg_slow_event_slot(prev0);
         cpu1.set_tg_slow_event_slot(prev1);
+    }
+
+    #[test]
+    fn deferred_blocker_publication_survives_already_armed_bit_claim_race() {
+        extern crate std;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let _serial = TOPOLOGY_TEST_LOCK.lock();
+        // Use a dedicated deferred bit outside boot NOT_READY (bit 31).
+        const TEST_BIT: u32 = 1 << 20;
+        let _ = super::claim_deferred_work_bits(TEST_BIT);
+
+        let payload = Arc::new(AtomicUsize::new(0));
+        let iterations: usize = 20_000;
+
+        let p_prod = Arc::clone(&payload);
+        let prod = std::thread::spawn(move || {
+            for i in 1..=iterations {
+                // Pre-arm `TEST_BIT` before publishing `i`, then re-publish
+                // with `set_syscall_fast_blocker`: if re-arming an already-set
+                // bit skipped the SeqCst RMW, a concurrent `claim_deferred_work_bits`
+                // could clear `TEST_BIT` before observing `i`, stranding the
+                // final update with no trailing producer to wake the consumer.
+                super::set_syscall_fast_blocker(TEST_BIT as u64);
+                p_prod.store(i, Ordering::Release);
+                super::set_syscall_fast_blocker(TEST_BIT as u64);
+            }
+        });
+
+        let mut observed = 0usize;
+        while observed < iterations {
+            let claimed = super::claim_deferred_work_bits(TEST_BIT);
+            if (claimed & TEST_BIT) != 0 {
+                let v = payload.load(Ordering::Acquire);
+                if v > observed {
+                    observed = v;
+                }
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        prod.join().unwrap();
+        let _ = super::claim_deferred_work_bits(TEST_BIT);
+        assert_eq!(observed, iterations);
+    }
+
+    #[test]
+    fn colliding_thread_group_buckets_invalidate_conservatively() {
+        let _serial = TOPOLOGY_TEST_LOCK.lock();
+        let cpu_a = super::PerCpuData::new();
+        let cpu_b = super::PerCpuData::new();
+        let slot = 37u16;
+        let colliding = (slot as usize + super::TG_SLOW_EVENT_SLOTS) as u16;
+        cpu_a.set_tg_slow_event_slot(slot);
+        cpu_b.set_tg_slow_event_slot(slot);
+        let tg_before = super::tg_syscall_slow_event_seq(slot);
+        let seq_a_before = super::syscall_slow_event_seq_on_cpu(&cpu_a);
+        let seq_b_before = super::syscall_slow_event_seq_on_cpu(&cpu_b);
+
+        super::bump_tg_syscall_slow_event_seq(colliding);
+        assert_eq!(
+            super::tg_syscall_slow_event_seq(slot),
+            tg_before.wrapping_add(1),
+            "modulo-1024 colliding bucket must conservatively advance both observers"
+        );
+        assert_eq!(
+            super::syscall_slow_event_seq_on_cpu(&cpu_a),
+            seq_a_before.wrapping_add(1)
+        );
+        assert_eq!(
+            super::syscall_slow_event_seq_on_cpu(&cpu_b),
+            seq_b_before.wrapping_add(1)
+        );
     }
 }

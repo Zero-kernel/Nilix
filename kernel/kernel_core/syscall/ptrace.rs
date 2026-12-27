@@ -696,11 +696,18 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
 /// `IRETQ` instead of `SYSRETQ` whenever `RCX`/`R11` diverged from `RIP`/`RFLAGS`,
 /// even if a reschedule (`sched_yield`/preemption) cleared the per-CPU frame slot.
 pub fn take_current_syscall_iretq() -> Option<(u64, u64, u64)> {
-    cpu_local::current_cpu().set_syscall_iretq_pending(false);
-    let pid = current_pid()?;
-    let proc_arc = get_process(pid)?;
+    let Some(pid) = current_pid() else {
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
+        return None;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
+        return None;
+    };
     let mut proc = proc_arc.lock();
-    proc.ptrace_irq_rip_rflags.take_syscall()
+    let taken = proc.ptrace_irq_rip_rflags.take_syscall();
+    cpu_local::current_cpu().set_syscall_iretq_pending(false);
+    taken
 }
 
 /// Translate a sender's global PID (`sender_global_tgid`) into the tracee's
@@ -8162,23 +8169,36 @@ mod ptrace_tests {
         frame.rcx = 0x40_1000;
         frame.r11 = RFLAGS_BASE;
         proc.ptrace_irq_rip_rflags.clear();
-        let blockers_before = cpu_local::syscall_fast_blockers();
-        let mut poke_rcx = read_tracee_regs(&proc).expect("read syscall regs");
-        poke_rcx.words[11] = 0x1111_2222_3333_4444; // POKEUSER(RCX, ...)
-        write_tracee_regs(&mut proc, &poke_rcx).expect("POKEUSER RCX at syscall stop");
-        let after_rcx = read_tracee_regs(&proc).expect("PEEKUSER after RCX edit");
-        assert_eq!(after_rcx.words[11], 0x1111_2222_3333_4444, "RCX preserved");
-        assert_eq!(after_rcx.words[16], 0x40_1000, "RIP unchanged");
-        assert!(proc.ptrace_irq_rip_rflags.is_syscall());
-        assert_eq!(
-            cpu_local::syscall_fast_blockers(),
-            blockers_before,
-            "off-CPU tracee IRETQ overlay must not dirty GLOBAL_SYSCALL_BLOCKERS"
-        );
-        assert!(
-            !crate::process::has_pending_syscall_iretq(),
-            "off-CPU tracee IRETQ overlay must not set current CPU's syscall_iretq_pending"
-        );
+        let after_rcx = {
+            let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            cpu_local::current_cpu().set_syscall_iretq_pending(false);
+            let blockers_before = cpu_local::syscall_fast_blockers();
+            let mut poke_rcx = read_tracee_regs(&proc).expect("read syscall regs");
+            poke_rcx.words[11] = 0x1111_2222_3333_4444; // POKEUSER(RCX, ...)
+            write_tracee_regs(&mut proc, &poke_rcx).expect("POKEUSER RCX at syscall stop");
+            let after_rcx = read_tracee_regs(&proc).expect("PEEKUSER after RCX edit");
+            assert_eq!(after_rcx.words[11], 0x1111_2222_3333_4444, "RCX preserved");
+            assert_eq!(after_rcx.words[16], 0x40_1000, "RIP unchanged");
+            assert!(proc.ptrace_irq_rip_rflags.is_syscall());
+            assert_eq!(
+                cpu_local::syscall_fast_blockers(),
+                blockers_before,
+                "off-CPU tracee IRETQ overlay must not dirty GLOBAL_SYSCALL_BLOCKERS"
+            );
+            assert!(
+                !crate::process::has_pending_syscall_iretq(),
+                "off-CPU tracee IRETQ overlay must not set current CPU's syscall_iretq_pending"
+            );
+            // When the tracee resumes immediately on its CPU without a context switch,
+            // `sync_current_cpu_iretq_pending_locked` must arm `has_pending_syscall_iretq`.
+            crate::process::sync_current_cpu_iretq_pending_locked(&proc);
+            assert!(
+                crate::process::has_pending_syscall_iretq(),
+                "immediate ptrace resume must arm current CPU's syscall_iretq_pending"
+            );
+            cpu_local::current_cpu().set_syscall_iretq_pending(false);
+            after_rcx
+        };
         let mut poke_r11 = after_rcx;
         poke_r11.words[6] = 0x5555_6666_7777_8888; // POKEUSER(R11, ...)
         write_tracee_regs(&mut proc, &poke_r11).expect("POKEUSER R11 at syscall stop");

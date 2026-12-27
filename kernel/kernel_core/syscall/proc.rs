@@ -2781,6 +2781,14 @@ fn sys_clone_with_extra(
                 let displaced_mm = core::mem::replace(&mut child.mm, live_mm);
                 let freed = crate::process::drop_displaced(displaced_mm);
                 child.release_displaced_charge(freed);
+                // Sharing `parent.mm` with a separate thread group (`CLONE_VM`
+                // without `CLONE_THREAD`) transitions `Arc::strong_count(&mm)`
+                // past 1: invalidate `parent`'s cached private-MM `brk(0)` now
+                // so future child `brk()` bumps to the child's group cannot
+                // leave the parent returning a stale break.
+                if (flags & CLONE_THREAD) == 0 {
+                    parent.bump_task_slow_event_seq();
+                }
             }
             drop(parent);
             (overlay, forced_tf, child)

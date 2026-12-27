@@ -3408,6 +3408,7 @@ fn send_signal_inner_with_arc(
                     }
                 }
                 proc.pending_signals.set(signal);
+                proc.bump_task_slow_event_seq();
                 // A thread-directed (or immediate self-delivered) instance is
                 // this task's own, not a claimed group signal to hand back.
                 proc.group_claimed &= !signal.bit();

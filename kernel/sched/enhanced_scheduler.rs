@@ -5945,9 +5945,12 @@ impl Scheduler {
         CURRENT_GENERATION[local_cpu].store(next_generation, Ordering::Release);
         drop(current_guard);
         mm::heap_admission::set_current_owner(Some(next_heap_owner));
-        process::set_current_pid(Some(next_pid));
-        process::set_current_tg_slow_event_slot(next_tg_slow_event_slot);
-        cpu_local::current_cpu().set_syscall_iretq_pending(next_has_syscall_iretq);
+        process::set_current_task_context(
+            next_pid,
+            next_generation,
+            next_tg_slow_event_slot,
+            next_has_syscall_iretq,
+        );
         process::set_current_cgroup_id_fast(next_cgroup_id);
         kernel_core::syscall::publish_syscall_frame_binding(0, next_pid as u64);
         process::note_context_switch(local_cpu);

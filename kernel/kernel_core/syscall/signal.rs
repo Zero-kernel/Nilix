@@ -347,6 +347,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
             frame.r11 = crate::signal_frame::sanitize_user_rflags(ctx.rflags);
         }
         proc.ptrace_irq_rip_rflags.clear();
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
         let mut newmask = old_blocked | sa_mask;
         if sa_flags & crate::signal::SA_NODEFER == 0 {
             newmask |= signal.bit();
@@ -3707,6 +3708,7 @@ fn finish_signal_handler(
                 frame.r11 = crate::signal_frame::sanitize_user_rflags(ctx.rflags);
             }
             proc.ptrace_irq_rip_rflags.clear();
+            cpu_local::current_cpu().set_syscall_iretq_pending(false);
             if consume_pending {
                 if from_ptrace_inject {
                     if proc.ptrace_injected_sig == Some(sig) {

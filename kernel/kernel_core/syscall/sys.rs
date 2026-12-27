@@ -2324,14 +2324,12 @@ pub(super) fn sys_sched_setparam(pid: i32, param: *const i32) -> SyscallResult {
         if changed && sched_policy_is_rt(t.sched_policy) {
             t.eevdf.rt_enqueue_seq = 0;
         }
+        if changed {
+            t.bump_task_slow_event_seq();
+        }
         changed
     };
     if changed {
-        if let Some(p_arc) = crate::process::get_process(target_pid) {
-            p_arc.lock().bump_task_slow_event_seq();
-        } else {
-            crate::process::bump_syscall_slow_event_seq();
-        }
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)
@@ -2411,14 +2409,12 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
                 t.eevdf.needs_vruntime_place = true;
             }
         }
+        if changed {
+            t.bump_task_slow_event_seq();
+        }
         changed
     };
     if changed {
-        if let Some(p_arc) = crate::process::get_process(target_pid) {
-            p_arc.lock().bump_task_slow_event_seq();
-        } else {
-            crate::process::bump_syscall_slow_event_seq();
-        }
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)
@@ -3039,15 +3035,12 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
                 t.eevdf.needs_vruntime_place = true;
             }
         }
-        (old_nice != new_nice, policy_or_prio_changed)
-    };
-    if nice_changed.0 || nice_changed.1 {
-        if let Some(p_arc) = crate::process::get_process(target_pid) {
-            p_arc.lock().bump_task_slow_event_seq();
-        } else {
-            crate::process::bump_syscall_slow_event_seq();
+        let nice_changed = (old_nice != new_nice, policy_or_prio_changed);
+        if nice_changed.0 || nice_changed.1 {
+            t.bump_task_slow_event_seq();
         }
-    }
+        nice_changed
+    };
     if nice_changed.1 {
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
