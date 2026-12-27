@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use core::any::Any;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use kernel_core::pty::{self, DEVPTS_MAJOR, MAX_PTYS, PTMX_MAJOR, PTMX_MINOR};
 use kernel_core::FileDescriptor;
 use mm::{arc_charge_bytes, try_reserve_heap, AdmittedVec, HeapCharge, HeapClass};
@@ -30,6 +31,14 @@ pub struct DevPtsOptions {
     pub ptmxmode: u16,
     /// Per-instance PTY cap (`max=`, default `MAX_PTYS`).
     pub max_ptys: usize,
+    /// Host UID owning the `<devpts>` root directory (defaults to mounter userns root).
+    pub root_uid: u32,
+    /// Host GID owning the `<devpts>` root directory (defaults to mounter userns root).
+    pub root_gid: u32,
+    /// Host UID owning `<devpts>/ptmx` (initialized to `root_uid`, mutable via `chown`).
+    pub ptmx_uid: u32,
+    /// Host GID owning `<devpts>/ptmx` (initialized to `root_gid`, mutable via `chown`).
+    pub ptmx_gid: u32,
 }
 
 impl Default for DevPtsOptions {
@@ -40,6 +49,10 @@ impl Default for DevPtsOptions {
             mode: 0o600,
             ptmxmode: 0o000,
             max_ptys: MAX_PTYS,
+            root_uid: 0,
+            root_gid: 0,
+            ptmx_uid: 0,
+            ptmx_gid: 0,
         }
     }
 }
@@ -47,10 +60,276 @@ impl Default for DevPtsOptions {
 static PRIMARY_DEVPTS: spin::Mutex<Weak<DevPtsFs>> = spin::Mutex::new(Weak::new());
 static DEVPTS_INSTANCES: spin::Mutex<AdmittedVec<Weak<DevPtsFs>>> =
     spin::Mutex::new(AdmittedVec::new(HeapClass::Vfs));
+static EXTERNAL_PTMX_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static EXTERNAL_PTMX_TRACKERS: spin::Mutex<AdmittedVec<Weak<spin::Mutex<ExternalPtmxLeafState>>>> =
+    spin::Mutex::new(AdmittedVec::new(HeapClass::Vfs));
 
-/// Return the boot/primary `DevPtsFs` instance if still live.
-pub(crate) fn primary_devpts() -> Option<Arc<DevPtsFs>> {
-    PRIMARY_DEVPTS.lock().upgrade()
+struct ExternalPtmxLeafState {
+    fs_id: u64,
+    parent_ino: u64,
+    ptmx_ino: u64,
+    leaf: Option<crate::traits::PinnedLeafName>,
+    generation: u64,
+    invalidated: bool,
+}
+
+struct ExternalPtmxLeafTrackInner {
+    state: Option<Arc<spin::Mutex<ExternalPtmxLeafState>>>,
+    registered: AtomicBool,
+    _heap_charge: HeapCharge,
+}
+
+#[derive(Clone)]
+pub(crate) struct ExternalPtmxLeafTrack {
+    inner: Arc<ExternalPtmxLeafTrackInner>,
+}
+
+impl ExternalPtmxLeafTrack {
+    pub(crate) fn current_leaf_with_gen(&self) -> Option<(u64, crate::traits::PinnedLeafName)> {
+        let st = self.inner.state.as_ref()?.lock();
+        if st.invalidated {
+            return None;
+        }
+        Some((st.generation, st.leaf?))
+    }
+}
+
+/// Verify that `track`'s live leaf still resolves to `ptmx` under `parent_inode`.
+/// Retries if a concurrent same-directory rename updated `track` between reading
+/// the leaf snapshot and running `fs.lookup()`.
+pub(crate) fn verify_tracked_ptmx_leaf(
+    track: &ExternalPtmxLeafTrack,
+    locks: &mut crate::path::ViewLock<'_>,
+    blocking: bool,
+    fs: &Arc<dyn FileSystem>,
+    parent_inode: &Arc<dyn Inode>,
+    ptmx: &Arc<dyn Inode>,
+) -> Result<(), FsError> {
+    for _ in 0..8 {
+        let Some((gen, leaf)) = track.current_leaf_with_gen() else {
+            return Err(FsError::NoSuchDevice);
+        };
+        let Some(leaf_str) = leaf.as_str() else {
+            return Err(FsError::NoSuchDevice);
+        };
+        match locks.with_released_if(blocking, || fs.lookup(parent_inode, leaf_str)) {
+            Ok(cur) if cur.ino() == ptmx.ino() && cur.fs_id() == ptmx.fs_id() => {
+                match track.current_leaf_with_gen() {
+                    Some((gen2, _)) if gen2 == gen => return Ok(()),
+                    Some(_) => continue,
+                    None => return Err(FsError::NoSuchDevice),
+                }
+            }
+            Ok(_) | Err(FsError::NotFound) => {
+                if track
+                    .current_leaf_with_gen()
+                    .is_some_and(|(gen2, _)| gen2 != gen)
+                {
+                    continue;
+                }
+                return Err(FsError::NoSuchDevice);
+            }
+            Err(err @ (FsError::PermDenied | FsError::NoMem | FsError::Io)) => return Err(err),
+            Err(_) => return Err(FsError::NoSuchDevice),
+        }
+    }
+    Err(FsError::NoSuchDevice)
+}
+
+impl Drop for ExternalPtmxLeafTrackInner {
+    fn drop(&mut self) {
+        let dropped = self.state.take();
+        if !self.registered.load(Ordering::Acquire) {
+            drop(dropped);
+            return;
+        }
+        // Hold `EXTERNAL_PTMX_TRACKERS` while dropping the final strong `Arc`
+        // so no concurrent notifier can upgrade it, then purge the dead `Weak`
+        // before `_heap_charge` releases its admitted accounting.
+        let mut trackers = EXTERNAL_PTMX_TRACKERS.lock();
+        drop(dropped);
+        trackers.retain(|w| w.strong_count() > 0);
+        EXTERNAL_PTMX_ACTIVE.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn register_external_ptmx_tracker(
+    fs_id: u64,
+    parent_ino: u64,
+    ptmx_ino: u64,
+    leaf: Option<crate::traits::PinnedLeafName>,
+) -> Result<ExternalPtmxLeafTrack, FsError> {
+    let state_bytes =
+        arc_charge_bytes::<spin::Mutex<ExternalPtmxLeafState>>().map_err(|_| FsError::NoMem)?;
+    let inner_bytes =
+        arc_charge_bytes::<ExternalPtmxLeafTrackInner>().map_err(|_| FsError::NoMem)?;
+    let charge_bytes = state_bytes.checked_add(inner_bytes).ok_or(FsError::NoMem)?;
+    let reservation = try_reserve_heap(HeapClass::Vfs, charge_bytes).map_err(|_| FsError::NoMem)?;
+    let charge = reservation.commit().map_err(|_| FsError::NoMem)?;
+    let state = Arc::try_new(spin::Mutex::new(ExternalPtmxLeafState {
+        fs_id,
+        parent_ino,
+        ptmx_ino,
+        leaf,
+        generation: 0,
+        invalidated: leaf.is_none(),
+    }))
+    .map_err(|_| FsError::NoMem)?;
+    let weak_state = Arc::downgrade(&state);
+    // Allocate `inner` BEFORE taking `EXTERNAL_PTMX_TRACKERS` so an allocation
+    // failure drops `ExternalPtmxLeafTrackInner` with `registered == false`
+    // and never re-enters `EXTERNAL_PTMX_TRACKERS.lock()`.
+    let inner = Arc::try_new(ExternalPtmxLeafTrackInner {
+        state: Some(state),
+        registered: AtomicBool::new(false),
+        _heap_charge: charge,
+    })
+    .map_err(|_| FsError::NoMem)?;
+    {
+        let mut trackers = EXTERNAL_PTMX_TRACKERS.lock();
+        trackers.retain(|w| w.strong_count() > 0);
+        trackers.try_push(weak_state).map_err(|_| FsError::NoMem)?;
+        if EXTERNAL_PTMX_ACTIVE
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |v| v.checked_add(1))
+            .is_err()
+        {
+            let _ = trackers.pop();
+            return Err(FsError::NoMem);
+        }
+        inner.registered.store(true, Ordering::Release);
+    }
+    Ok(ExternalPtmxLeafTrack { inner })
+}
+
+/// Update tracked external `ptmx` open descriptors when an entry is unlinked.
+pub(crate) fn notify_external_ptmx_unlink(
+    fs_id: u64,
+    parent_ino: u64,
+    name: &str,
+    unlinked_ino: u64,
+) {
+    if EXTERNAL_PTMX_ACTIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut trackers = EXTERNAL_PTMX_TRACKERS.lock();
+    trackers.retain(|w| {
+        let Some(arc) = w.upgrade() else {
+            return false;
+        };
+        let mut st = arc.lock();
+        if !st.invalidated
+            && st.fs_id == fs_id
+            && st.parent_ino == parent_ino
+            && st.ptmx_ino == unlinked_ino
+            && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(name)
+        {
+            st.invalidated = true;
+            st.leaf = None;
+        }
+        true
+    });
+}
+
+/// Update tracked external `ptmx` open descriptors when an entry is renamed (and
+/// invalidate any tracked entry overwritten as the rename destination victim).
+pub(crate) fn notify_external_ptmx_rename(
+    fs_id: u64,
+    old_parent_ino: u64,
+    old_name: &str,
+    new_parent_ino: u64,
+    new_name: &str,
+    moved_ino: u64,
+    victim_ino: Option<u64>,
+) {
+    if EXTERNAL_PTMX_ACTIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut trackers = EXTERNAL_PTMX_TRACKERS.lock();
+    trackers.retain(|w| {
+        let Some(arc) = w.upgrade() else {
+            return false;
+        };
+        let mut st = arc.lock();
+        if !st.invalidated && st.fs_id == fs_id {
+            if victim_ino == Some(st.ptmx_ino)
+                && st.parent_ino == new_parent_ino
+                && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(new_name)
+            {
+                st.invalidated = true;
+                st.leaf = None;
+            } else if st.parent_ino == old_parent_ino
+                && st.ptmx_ino == moved_ino
+                && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(old_name)
+            {
+                if old_parent_ino == new_parent_ino {
+                    st.leaf = crate::traits::PinnedLeafName::from_path(new_name);
+                    st.generation = st.generation.wrapping_add(1);
+                    if st.leaf.is_none() {
+                        st.invalidated = true;
+                    }
+                } else {
+                    st.invalidated = true;
+                    st.leaf = None;
+                }
+            }
+        }
+        true
+    });
+}
+
+/// Update tracked external `ptmx` open descriptors when two entries are atomically
+/// swapped via `RENAME_EXCHANGE`.
+pub(crate) fn notify_external_ptmx_rename_exchange(
+    fs_id: u64,
+    parent_a: u64,
+    name_a: &str,
+    ino_a: u64,
+    parent_b: u64,
+    name_b: &str,
+    ino_b: u64,
+) {
+    if EXTERNAL_PTMX_ACTIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut trackers = EXTERNAL_PTMX_TRACKERS.lock();
+    trackers.retain(|w| {
+        let Some(arc) = w.upgrade() else {
+            return false;
+        };
+        let mut st = arc.lock();
+        if !st.invalidated && st.fs_id == fs_id {
+            if st.parent_ino == parent_a
+                && st.ptmx_ino == ino_a
+                && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(name_a)
+            {
+                if parent_a == parent_b {
+                    st.leaf = crate::traits::PinnedLeafName::from_path(name_b);
+                    st.generation = st.generation.wrapping_add(1);
+                    if st.leaf.is_none() {
+                        st.invalidated = true;
+                    }
+                } else {
+                    st.invalidated = true;
+                    st.leaf = None;
+                }
+            } else if st.parent_ino == parent_b
+                && st.ptmx_ino == ino_b
+                && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(name_b)
+            {
+                if parent_a == parent_b {
+                    st.leaf = crate::traits::PinnedLeafName::from_path(name_a);
+                    st.generation = st.generation.wrapping_add(1);
+                    if st.leaf.is_none() {
+                        st.invalidated = true;
+                    }
+                } else {
+                    st.invalidated = true;
+                    st.leaf = None;
+                }
+            }
+        }
+        true
+    });
 }
 
 /// Look up a live `DevPtsFs` instance by its `fs_id`.
@@ -70,45 +349,107 @@ pub(crate) fn find_devpts_instance(fs_id: u64) -> Option<Arc<DevPtsFs>> {
     found
 }
 
+/// How a PTY master was opened, governing how `TIOCGPTPEER` obtains and
+/// revalidates the `devpts` mount (Linux `devpts_mntget()` semantics).
+enum DevPtsPeerSource {
+    /// Master was opened directly on `<devpts>/ptmx` of a full `devpts` mount.
+    /// `master_fd` itself holds the strong `Arc<Mount>`, so storing a `Weak`
+    /// avoids artificially extending mount busyness while still letting
+    /// `TIOCGPTPEER` pin the mount across `MNT_DETACH` and master close.
+    DirectMount(Weak<crate::path::Mount>),
+    /// Master was opened via an external `ptmx` (`/dev/ptmx`, RamFS `5:2`, or
+    /// a single-file bind mount of `<devpts>/ptmx`). Holds NO strong `Arc<Mount>`
+    /// on the sibling `devpts` mount (so ordinary `umount` succeeds while only
+    /// the master is open), and revalidates sibling `"pts"` at `TIOCGPTPEER`
+    /// time against the PTY's `devpts_instance`.
+    ExternalSibling {
+        parent_mount: crate::path::MountIdentityRef,
+        parent_inode: Arc<dyn Inode>,
+        ptmx_inode: Option<Arc<dyn Inode>>,
+        ptmx_track: Option<ExternalPtmxLeafTrack>,
+        bind_mount: Option<(crate::path::MountIdentityRef, u64)>,
+    },
+    /// Direct unit-test allocation without a VFS mount.
+    Unmounted,
+}
+
+/// Pinned `devpts` superblock and peer-mount resolution metadata stored on each `PtyPair`.
+struct DevPtsPeerOwner {
+    fs: Arc<DevPtsFs>,
+    source: DevPtsPeerSource,
+    _heap_charge: HeapCharge,
+}
+
 /// `devpts` virtual filesystem exposing `/dev/pts/<N>` slave nodes and `/dev/pts/ptmx`.
 pub struct DevPtsFs {
     fs_id: u64,
-    options: DevPtsOptions,
+    owner_user_ns: Arc<kernel_core::user_namespace::UserNamespace>,
+    options: Arc<spin::RwLock<DevPtsOptions>>,
+    self_weak: spin::Once<Weak<DevPtsFs>>,
     root: Arc<DevPtsRootInode>,
 }
 
 impl DevPtsFs {
-    /// Fallibly allocate a new `devpts` filesystem instance with explicit mount options.
-    pub fn try_new_with_options(options: DevPtsOptions) -> Result<Arc<Self>, FsError> {
-        let options = DevPtsOptions {
+    fn normalize_options(options: DevPtsOptions) -> DevPtsOptions {
+        DevPtsOptions {
             uid: options.uid,
             gid: options.gid,
-            mode: options.mode & 0o777,
-            ptmxmode: options.ptmxmode & 0o777,
+            mode: options.mode & 0o7777,
+            ptmxmode: options.ptmxmode & 0o7777,
             max_ptys: options.max_ptys,
-        };
+            root_uid: options.root_uid,
+            root_gid: options.root_gid,
+            ptmx_uid: options.ptmx_uid,
+            ptmx_gid: options.ptmx_gid,
+        }
+    }
+
+    /// Fallibly allocate a new `devpts` filesystem instance with explicit mount options
+    /// owned by the root user namespace.
+    pub fn try_new_with_options(options: DevPtsOptions) -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_options_in_user_ns(
+            options,
+            kernel_core::user_namespace::root_user_namespace(),
+        )
+    }
+
+    /// Fallibly allocate a new `devpts` filesystem instance with explicit mount options
+    /// owned by `owner_user_ns` (Linux `sb->s_user_ns`).
+    pub fn try_new_with_options_in_user_ns(
+        options: DevPtsOptions,
+        owner_user_ns: Arc<kernel_core::user_namespace::UserNamespace>,
+    ) -> Result<Arc<Self>, FsError> {
+        let options = Self::normalize_options(options);
         let fs_id = crate::identity::allocate_fs_id()?;
+        let opts_charge_bytes =
+            arc_charge_bytes::<spin::RwLock<DevPtsOptions>>().map_err(|_| FsError::NoMem)?;
         let root_charge_bytes =
             arc_charge_bytes::<DevPtsRootInode>().map_err(|_| FsError::NoMem)?;
         let fs_charge_bytes = arc_charge_bytes::<Self>().map_err(|_| FsError::NoMem)?;
-        let total = root_charge_bytes
-            .checked_add(fs_charge_bytes)
+        let total = opts_charge_bytes
+            .checked_add(root_charge_bytes)
+            .and_then(|v| v.checked_add(fs_charge_bytes))
             .ok_or(FsError::NoMem)?;
         let reservation = try_reserve_heap(HeapClass::Vfs, total).map_err(|_| FsError::NoMem)?;
         let charge = reservation.commit().map_err(|_| FsError::NoMem)?;
+        let shared_options =
+            Arc::try_new(spin::RwLock::new(options)).map_err(|_| FsError::NoMem)?;
         let root = Arc::try_new(DevPtsRootInode {
             fs_id,
             ino: 1,
-            options,
+            options: Arc::clone(&shared_options),
             _heap_charge: charge,
         })
         .map_err(|_| FsError::NoMem)?;
         let fs = Arc::try_new(Self {
             fs_id,
-            options,
+            owner_user_ns,
+            options: shared_options,
+            self_weak: spin::Once::new(),
             root,
         })
         .map_err(|_| FsError::NoMem)?;
+        fs.self_weak.call_once(|| Arc::downgrade(&fs));
         {
             let mut instances = DEVPTS_INSTANCES.lock();
             instances.retain(|w| w.strong_count() > 0);
@@ -135,22 +476,116 @@ impl DevPtsFs {
 
     /// Return this instance's configured mount options.
     pub fn options(&self) -> DevPtsOptions {
-        self.options
+        *self.options.read()
+    }
+
+    /// Return the owning user namespace (`sb->s_user_ns`) of this `devpts` instance.
+    pub fn owner_user_ns(&self) -> &Arc<kernel_core::user_namespace::UserNamespace> {
+        &self.owner_user_ns
+    }
+
+    /// Atomically replace this instance's live mount options (used by `MS_REMOUNT`).
+    pub fn update_options(&self, options: DevPtsOptions) {
+        *self.options.write() = Self::normalize_options(options);
+    }
+
+    #[inline]
+    fn upgrade_self(&self) -> Option<Arc<DevPtsFs>> {
+        self.self_weak.get().and_then(Weak::upgrade)
     }
 
     /// Allocate a PTY master endpoint scoped to this `devpts` instance, applying
-    /// `uid=`, `gid=`, `mode=`, and `max=` mount options.
+    /// `uid=`, `gid=`, `mode=`, and `max=` mount options and pinning this
+    /// `DevPtsFs` instance for the PTY pair's lifetime.
     pub fn allocate_master(
         &self,
         caller_uid: u32,
         caller_gid: u32,
     ) -> Result<pty::PtyEndpoint, FsError> {
+        self.allocate_master_with_source(caller_uid, caller_gid, DevPtsPeerSource::Unmounted)
+    }
+
+    /// Allocate a PTY master endpoint opened directly on a full `devpts` mount's `ptmx`.
+    pub(crate) fn allocate_master_direct_mount(
+        &self,
+        caller_uid: u32,
+        caller_gid: u32,
+        mount: Option<Arc<crate::path::Mount>>,
+    ) -> Result<pty::PtyEndpoint, FsError> {
+        let source = match mount {
+            Some(m) => DevPtsPeerSource::DirectMount(Arc::downgrade(&m)),
+            None => DevPtsPeerSource::Unmounted,
+        };
+        self.allocate_master_with_source(caller_uid, caller_gid, source)
+    }
+
+    /// Allocate a PTY master endpoint opened via an external `ptmx` or single-file
+    /// bind mount, retaining only weak parent-mount metadata so ordinary unmount
+    /// of the sibling `devpts` mount is not blocked by the master descriptor.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn allocate_master_external(
+        &self,
+        caller_uid: u32,
+        caller_gid: u32,
+        parent_mount: crate::path::MountIdentityRef,
+        parent_inode: Arc<dyn Inode>,
+        ptmx_inode: Option<Arc<dyn Inode>>,
+        ptmx_track: Option<ExternalPtmxLeafTrack>,
+        bind_mount: Option<(crate::path::MountIdentityRef, u64)>,
+    ) -> Result<pty::PtyEndpoint, FsError> {
+        self.allocate_master_with_source(
+            caller_uid,
+            caller_gid,
+            DevPtsPeerSource::ExternalSibling {
+                parent_mount,
+                parent_inode,
+                ptmx_inode,
+                ptmx_track,
+                bind_mount,
+            },
+        )
+    }
+
+    /// Allocate a PTY master endpoint whose `TIOCGPTPEER` always fails closed with `ENODEV`
+    /// (e.g., single-file bind-mounted `ptmx` without a valid sibling parent directory).
+    pub(crate) fn allocate_master_no_peer(
+        &self,
+        caller_uid: u32,
+        caller_gid: u32,
+    ) -> Result<pty::PtyEndpoint, FsError> {
+        self.allocate_master_with_source(
+            caller_uid,
+            caller_gid,
+            DevPtsPeerSource::DirectMount(Weak::new()),
+        )
+    }
+
+    fn allocate_master_with_source(
+        &self,
+        caller_uid: u32,
+        caller_gid: u32,
+        source: DevPtsPeerSource,
+    ) -> Result<pty::PtyEndpoint, FsError> {
+        let fs = self.upgrade_self().ok_or(FsError::NoSuchDevice)?;
+        let owner_charge_bytes =
+            arc_charge_bytes::<DevPtsPeerOwner>().map_err(|_| FsError::NoMem)?;
+        let owner_reservation =
+            try_reserve_heap(HeapClass::Vfs, owner_charge_bytes).map_err(|_| FsError::NoMem)?;
+        let owner_charge = owner_reservation.commit().map_err(|_| FsError::NoMem)?;
+        let peer_owner = Arc::try_new(DevPtsPeerOwner {
+            fs,
+            source,
+            _heap_charge: owner_charge,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        let opts = *self.options.read();
         pty::allocate_pty_with_options(pty::PtyAllocOptions {
             devpts_instance: self.fs_id,
-            owner_uid: self.options.uid.unwrap_or(caller_uid),
-            owner_gid: self.options.gid.unwrap_or(caller_gid),
-            mode: self.options.mode,
-            max_ptys: self.options.max_ptys,
+            owner_uid: opts.uid.unwrap_or(caller_uid),
+            owner_gid: opts.gid.unwrap_or(caller_gid),
+            mode: opts.mode,
+            max_ptys: opts.max_ptys,
+            owner: Some(peer_owner as Arc<dyn Any + Send + Sync>),
         })
         .map_err(syscall_to_fs_error)
     }
@@ -164,6 +599,185 @@ impl Drop for DevPtsFs {
     }
 }
 
+/// Revalidate sibling `"pts"` under `(parent_mount, parent_inode)` at `TIOCGPTPEER`
+/// time, returning the live topmost `devpts` mount iff its superblock `fs_id` matches
+/// `expected_fs_id` (Linux `devpts_mntget()` / `path_pts()` semantics).
+fn revalidate_sibling_devpts_mount(
+    parent_mount: &crate::path::MountIdentityRef,
+    parent_inode: &Arc<dyn Inode>,
+    ptmx_inode: Option<&Arc<dyn Inode>>,
+    ptmx_track: Option<&ExternalPtmxLeafTrack>,
+    bind_mount: Option<&(crate::path::MountIdentityRef, u64)>,
+    expected_fs_id: u64,
+) -> Result<Arc<crate::path::Mount>, kernel_core::syscall::SyscallError> {
+    use kernel_core::syscall::SyscallError;
+    let (_pm_state, owner_table) = parent_mount.upgrade_table().ok_or(SyscallError::ENODEV)?;
+    let mut locks = crate::path::ViewLock::new_releasable(&owner_table);
+    let (active_pm, pts_inode) = {
+        let mut resolved = None;
+        for _ in 0..4 {
+            let epoch_before = locks.view().epoch;
+            let active_pm = parent_mount
+                .resolve_live(locks.view(), false)
+                .ok_or(SyscallError::ENODEV)?;
+            let blocking = active_pm.fs.is_userspace_blocking();
+            // Verify the opened `ptmx` entry/bind-mount still resides under `parent_inode`
+            // (rejecting stale pre-rename parents even with sibling hard links, and rejecting
+            // single-file bind mounts moved via `MS_MOVE` to another directory on the same mount).
+            let mut blocking_bind_cov: Option<Arc<dyn Inode>> = None;
+            if let Some((bm_ref, expected_covered_ino)) = bind_mount {
+                let live_bm = bm_ref
+                    .resolve_live(locks.view(), true)
+                    .ok_or(SyscallError::ENODEV)?;
+                let base_bm = crate::path::base_single_file_bind_mount(locks.view(), &live_bm)
+                    .ok_or(SyscallError::ENODEV)?;
+                if base_bm.parent_id != active_pm.id || base_bm.covered_ino != *expected_covered_ino
+                {
+                    return Err(SyscallError::ENODEV);
+                }
+                let Some(cov) = base_bm.covered.as_ref() else {
+                    return Err(SyscallError::ENODEV);
+                };
+                let Some(track) = ptmx_track else {
+                    return Err(SyscallError::ENODEV);
+                };
+                if blocking {
+                    blocking_bind_cov = Some(Arc::clone(cov));
+                }
+                let leaf_res = verify_tracked_ptmx_leaf(
+                    track,
+                    &mut locks,
+                    blocking,
+                    &active_pm.fs,
+                    parent_inode,
+                    cov,
+                );
+                if blocking && locks.view().epoch != epoch_before {
+                    continue;
+                }
+                leaf_res.map_err(|err| match err {
+                    FsError::PermDenied => SyscallError::EACCES,
+                    FsError::NoMem => SyscallError::ENOMEM,
+                    FsError::Io => SyscallError::EIO,
+                    _ => SyscallError::ENODEV,
+                })?;
+            } else if let Some(ptmx) = ptmx_inode {
+                let Some(track) = ptmx_track else {
+                    return Err(SyscallError::ENODEV);
+                };
+                let leaf_res = verify_tracked_ptmx_leaf(
+                    track,
+                    &mut locks,
+                    blocking,
+                    &active_pm.fs,
+                    parent_inode,
+                    ptmx,
+                );
+                if blocking && locks.view().epoch != epoch_before {
+                    continue;
+                }
+                leaf_res.map_err(|err| match err {
+                    FsError::PermDenied => SyscallError::EACCES,
+                    FsError::NoMem => SyscallError::ENOMEM,
+                    FsError::Io => SyscallError::EIO,
+                    _ => SyscallError::ENODEV,
+                })?;
+            }
+            let pts_res =
+                locks.with_released_if(blocking, || active_pm.fs.lookup(parent_inode, "pts"));
+            if blocking && locks.view().epoch != epoch_before {
+                continue;
+            }
+            let pts_inode = pts_res.map_err(|err| match err {
+                FsError::NotFound => SyscallError::ENOENT,
+                FsError::PermDenied => SyscallError::EACCES,
+                FsError::NoMem => SyscallError::ENOMEM,
+                FsError::Io => SyscallError::EIO,
+                _ => SyscallError::ENODEV,
+            })?;
+            if blocking {
+                if let Some(ref cov) = blocking_bind_cov {
+                    let Some(track) = ptmx_track else {
+                        return Err(SyscallError::ENODEV);
+                    };
+                    let recheck = verify_tracked_ptmx_leaf(
+                        track,
+                        &mut locks,
+                        true,
+                        &active_pm.fs,
+                        parent_inode,
+                        cov,
+                    );
+                    if locks.view().epoch != epoch_before {
+                        continue;
+                    }
+                    recheck.map_err(|err| match err {
+                        FsError::PermDenied => SyscallError::EACCES,
+                        FsError::NoMem => SyscallError::ENOMEM,
+                        FsError::Io => SyscallError::EIO,
+                        _ => SyscallError::ENODEV,
+                    })?;
+                } else if let (Some(ptmx), Some(track)) = (ptmx_inode, ptmx_track) {
+                    let recheck = verify_tracked_ptmx_leaf(
+                        track,
+                        &mut locks,
+                        true,
+                        &active_pm.fs,
+                        parent_inode,
+                        ptmx,
+                    );
+                    if locks.view().epoch != epoch_before {
+                        continue;
+                    }
+                    recheck.map_err(|err| match err {
+                        FsError::PermDenied => SyscallError::EACCES,
+                        FsError::NoMem => SyscallError::ENOMEM,
+                        FsError::Io => SyscallError::EIO,
+                        _ => SyscallError::ENODEV,
+                    })?;
+                }
+            }
+            resolved = Some((active_pm, pts_inode));
+            break;
+        }
+        resolved.ok_or(SyscallError::ENODEV)?
+    };
+    if pts_inode.is_symlink() {
+        return Err(SyscallError::ENODEV);
+    }
+    let mut cur_mount = active_pm;
+    let mut cur_inode = pts_inode;
+    for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
+        let cur_mount_id = cur_mount.id;
+        let cur_fs_id = cur_inode.fs_id();
+        let cur_ino = cur_inode.ino();
+        let next = locks
+            .view()
+            .mounts
+            .values()
+            .find(|m| {
+                m.parent_id == cur_mount_id
+                    && m.covered_fs_id == cur_fs_id
+                    && m.covered_ino == cur_ino
+                    && m.covered.is_some()
+            })
+            .cloned();
+        let Some(child) = next else {
+            break;
+        };
+        cur_inode = child.root_inode();
+        cur_mount = child;
+    }
+    if cur_mount.fs.fs_type() != "devpts"
+        || cur_mount.fs.fs_id() != expected_fs_id
+        || !cur_inode.is_dir()
+        || cur_inode.ino() != cur_mount.fs.root_inode().ino()
+    {
+        return Err(SyscallError::ENODEV);
+    }
+    Ok(cur_mount)
+}
+
 /// Open a PTY slave descriptor directly from `(devpts_instance, index, generation, raw_flags)`
 /// for `ioctl(master_fd, TIOCGPTPEER, flags)` without resolving `/dev/pts/<N>`.
 pub fn open_slave_peer(
@@ -173,30 +787,72 @@ pub fn open_slave_peer(
     raw_flags: u32,
 ) -> Result<FileDescriptor, kernel_core::syscall::SyscallError> {
     use kernel_core::syscall::SyscallError;
-    let devpts = if devpts_instance != pty::DEFAULT_DEVPTS_INSTANCE {
-        find_devpts_instance(devpts_instance)
+    let pair = pty::get_pty_by_generation(generation)
+        .filter(|p| p.devpts_instance() == devpts_instance && p.index() == index);
+    let (fs, mount) = if let Some(po) = pair
+        .as_ref()
+        .and_then(|p| p.owner())
+        .and_then(|o| o.downcast_ref::<DevPtsPeerOwner>())
+    {
+        let mount = match &po.source {
+            DevPtsPeerSource::DirectMount(weak_mount) => {
+                let m = weak_mount.upgrade().ok_or(SyscallError::ENODEV)?;
+                if m.fs.fs_id() != devpts_instance {
+                    return Err(SyscallError::ENODEV);
+                }
+                Some(m)
+            }
+            DevPtsPeerSource::ExternalSibling {
+                parent_mount,
+                parent_inode,
+                ptmx_inode,
+                ptmx_track,
+                bind_mount,
+            } => {
+                let m = revalidate_sibling_devpts_mount(
+                    parent_mount,
+                    parent_inode,
+                    ptmx_inode.as_ref(),
+                    ptmx_track.as_ref(),
+                    bind_mount.as_ref(),
+                    devpts_instance,
+                )?;
+                Some(m)
+            }
+            DevPtsPeerSource::Unmounted => None,
+        };
+        (Arc::clone(&po.fs), mount)
     } else {
-        PRIMARY_DEVPTS.lock().upgrade()
+        let devpts = if devpts_instance != pty::DEFAULT_DEVPTS_INSTANCE {
+            find_devpts_instance(devpts_instance)
+        } else {
+            PRIMARY_DEVPTS.lock().upgrade()
+        };
+        (devpts.ok_or(SyscallError::ENODEV)?, None)
     };
     let charge_bytes = arc_charge_bytes::<DevPtsSlaveInode>().map_err(|_| SyscallError::ENOMEM)?;
     let reservation =
         try_reserve_heap(HeapClass::Vfs, charge_bytes).map_err(|_| SyscallError::ENOMEM)?;
     let charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
     let inode = Arc::try_new(DevPtsSlaveInode {
-        fs_id: devpts_instance,
+        fs_id: fs.fs_id(),
+        pty_instance: devpts_instance,
         index,
         generation,
+        pair,
         _heap_charge: charge,
     })
     .map_err(|_| SyscallError::ENOMEM)?;
-    let mut prepared = PreparedFileHandle::try_new().map_err(|_| SyscallError::ENOMEM)?;
-    if let Some(fs) = devpts {
-        prepared = prepared.bind_filesystem(fs);
-    }
+    let prepared = PreparedFileHandle::try_new().map_err(|_| SyscallError::ENOMEM)?;
+    let prepared = match mount {
+        Some(mount) => prepared.bind_mount_only_owned(mount),
+        None => prepared.bind_filesystem(fs),
+    };
     let open_flags = OpenFlags::new(raw_flags);
     inode.open(open_flags, prepared).map_err(|e| match e {
         FsError::NoMem => SyscallError::ENOMEM,
-        FsError::NotFound => SyscallError::ENODEV,
+        FsError::NotFound | FsError::NoSuchDevice => SyscallError::ENODEV,
+        FsError::NoDevice => SyscallError::ENXIO,
         FsError::PermDenied => SyscallError::EACCES,
         FsError::NotPermitted => SyscallError::EPERM,
         FsError::Io => SyscallError::EIO,
@@ -231,25 +887,29 @@ impl FileSystem for DevPtsFs {
             let reservation =
                 try_reserve_heap(HeapClass::Vfs, charge_bytes).map_err(|_| FsError::NoMem)?;
             let charge = reservation.commit().map_err(|_| FsError::NoMem)?;
+            let fs_weak = self.self_weak.get().cloned().unwrap_or_default();
             let inode = Arc::try_new(DevPtsPtmxInode {
                 fs_id: self.fs_id,
-                options: self.options,
+                fs_weak,
+                options: Arc::clone(&self.options),
                 _heap_charge: charge,
             })
             .map_err(|_| FsError::NoMem)?;
             return Ok(inode as Arc<dyn Inode>);
         }
         let index = parse_canonical_pty_index(name).ok_or(FsError::NotFound)?;
-        let info =
-            pty::lookup_active_pty_in_instance(self.fs_id, index).ok_or(FsError::NotFound)?;
+        let (pair, info) =
+            pty::lookup_active_pty_pair_in_instance(self.fs_id, index).ok_or(FsError::NotFound)?;
         let charge_bytes = arc_charge_bytes::<DevPtsSlaveInode>().map_err(|_| FsError::NoMem)?;
         let reservation =
             try_reserve_heap(HeapClass::Vfs, charge_bytes).map_err(|_| FsError::NoMem)?;
         let charge = reservation.commit().map_err(|_| FsError::NoMem)?;
         let inode = Arc::try_new(DevPtsSlaveInode {
             fs_id: self.fs_id,
+            pty_instance: self.fs_id,
             index: info.index,
             generation: info.generation,
+            pair: Some(pair),
             _heap_charge: charge,
         })
         .map_err(|_| FsError::NoMem)?;
@@ -286,7 +946,7 @@ fn make_dev(major: u32, minor: u32) -> u32 {
 struct DevPtsRootInode {
     fs_id: u64,
     ino: u64,
-    options: DevPtsOptions,
+    options: Arc<spin::RwLock<DevPtsOptions>>,
     _heap_charge: HeapCharge,
 }
 
@@ -300,13 +960,14 @@ impl Inode for DevPtsRootInode {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
+        let opts = *self.options.read();
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino,
             mode: FileMode::directory(0o755),
             nlink: 2,
-            uid: 0,
-            gid: 0,
+            uid: opts.root_uid,
+            gid: opts.root_gid,
             rdev: 0,
             size: 0,
             blksize: 4096,
@@ -334,24 +995,22 @@ impl Inode for DevPtsRootInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        let pty_offset = if self.options.ptmxmode != 0 {
-            if offset == 0 {
-                let mut name = String::new();
-                name.try_reserve(4).map_err(|_| FsError::NoMem)?;
-                let _ = write!(&mut name, "ptmx");
-                return Ok(Some((
-                    1,
-                    DirEntry {
-                        name,
-                        ino: DEVPTS_PTMX_INO,
-                        file_type: FileType::CharDevice,
-                    },
-                )));
-            }
-            offset - 1
-        } else {
-            offset
-        };
+        // Linux `devpts` always creates `<devpts>/ptmx` in the root directory
+        // regardless of `ptmxmode=` (even when `ptmxmode=0000`).
+        if offset == 0 {
+            let mut name = String::new();
+            name.try_reserve(4).map_err(|_| FsError::NoMem)?;
+            let _ = write!(&mut name, "ptmx");
+            return Ok(Some((
+                1,
+                DirEntry {
+                    name,
+                    ino: DEVPTS_PTMX_INO,
+                    file_type: FileType::CharDevice,
+                },
+            )));
+        }
+        let pty_offset = offset - 1;
         let Some(index) = pty::nth_active_pty_in_instance(self.fs_id, pty_offset) else {
             return Ok(None);
         };
@@ -380,7 +1039,8 @@ impl Inode for DevPtsRootInode {
 /// Per-instance PTY master multiplexer character device node (`<devpts>/ptmx`, 5:2).
 pub(crate) struct DevPtsPtmxInode {
     fs_id: u64,
-    options: DevPtsOptions,
+    fs_weak: Weak<DevPtsFs>,
+    options: Arc<spin::RwLock<DevPtsOptions>>,
     _heap_charge: HeapCharge,
 }
 
@@ -394,13 +1054,14 @@ impl Inode for DevPtsPtmxInode {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
+        let opts = *self.options.read();
         Ok(Stat {
             dev: self.fs_id,
             ino: DEVPTS_PTMX_INO,
-            mode: FileMode::char_device(self.options.ptmxmode),
+            mode: FileMode::char_device(opts.ptmxmode),
             nlink: 1,
-            uid: 0,
-            gid: 0,
+            uid: opts.ptmx_uid,
+            gid: opts.ptmx_gid,
             rdev: make_dev(PTMX_MAJOR, PTMX_MINOR),
             size: 0,
             blksize: 4096,
@@ -411,26 +1072,75 @@ impl Inode for DevPtsPtmxInode {
         })
     }
 
+    fn setattr(&self, attr: &SetAttr, _context: &MutationContext<'_>) -> Result<(), FsError> {
+        if attr.atime.is_some() || attr.mtime.is_some() {
+            return Err(FsError::NotSupported);
+        }
+        let mut opts = self.options.write();
+        if let Some(m) = attr.mode {
+            opts.ptmxmode = m & 0o7777;
+        }
+        if let Some(u) = attr.uid {
+            opts.ptmx_uid = u;
+        }
+        if let Some(g) = attr.gid {
+            opts.ptmx_gid = g;
+        }
+        if attr.clear_setid && (attr.uid.is_some() || attr.gid.is_some()) {
+            opts.ptmxmode &= !0o6000;
+        }
+        Ok(())
+    }
+
     fn open(
         self: Arc<Self>,
         flags: OpenFlags,
-        prepared: PreparedFileHandle,
+        mut prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
         if flags.is_path() {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
+        let binding = prepared.take_devpts_binding();
+        if matches!(
+            binding,
+            crate::traits::DevPtsOpenBinding::Error(FsError::Again)
+        ) {
+            return Err(FsError::Again);
+        }
+        let mount = prepared.bound_mount();
         let prepared = prepared.try_reserve_extra()?;
         let (uid, gid) =
             crate::context::ptmx_owner(kernel_core::current_pid().ok_or(FsError::PermDenied)?)?;
-        let endpoint = pty::allocate_pty_with_options(pty::PtyAllocOptions {
-            devpts_instance: self.fs_id,
-            owner_uid: self.options.uid.unwrap_or(uid),
-            owner_gid: self.options.gid.unwrap_or(gid),
-            mode: self.options.mode,
-            max_ptys: self.options.max_ptys,
-        })
-        .map_err(syscall_to_fs_error)?;
+        let is_single_file_bind = mount.as_ref().is_some_and(|m| {
+            !m.root_inode().is_dir() || m.root_inode().ino() != m.fs.root_inode().ino()
+        });
+        // Linux `devpts_acquire()`: a single-file bind mount of `<devpts>/ptmx`
+        // ALWAYS allocates in its own `DevPtsFs` instance (`self.fs_weak`);
+        // sibling `"pts"` is only revalidated against this instance on `TIOCGPTPEER`.
+        let fs = self.fs_weak.upgrade().ok_or(FsError::NoSuchDevice)?;
+        let endpoint = if is_single_file_bind {
+            match binding {
+                crate::traits::DevPtsOpenBinding::SingleFileParent {
+                    parent_mount,
+                    parent_inode,
+                    bind_mount,
+                    covered_ino,
+                    covered_track,
+                } => fs.allocate_master_external(
+                    uid,
+                    gid,
+                    parent_mount,
+                    parent_inode,
+                    None,
+                    Some(covered_track),
+                    Some((bind_mount, covered_ino)),
+                )?,
+                _ => fs.allocate_master_no_peer(uid, gid)?,
+            }
+        } else {
+            fs.allocate_master_direct_mount(uid, gid, mount)?
+        };
         let inode: Arc<dyn Inode> = self;
         prepared.finalize_pty(inode, flags, endpoint)
     }
@@ -455,8 +1165,13 @@ impl Inode for DevPtsPtmxInode {
 /// Dynamic slave character device inode (`/dev/pts/<index>`).
 pub(crate) struct DevPtsSlaveInode {
     fs_id: u64,
+    pty_instance: u64,
     index: u32,
     generation: u64,
+    /// Shared reference to the underlying `PtyPair` so `O_PATH` descriptors
+    /// always observe live `chmod`/`chown` mutations made via any path and
+    /// retain the final ownership/mode with `nlink = 0` after master close.
+    pair: Option<Arc<pty::PtyPair>>,
     _heap_charge: HeapCharge,
 }
 
@@ -474,15 +1189,30 @@ impl Inode for DevPtsSlaveInode {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
-        let (uid, gid, mode) = match pty::lookup_active_pty_in_instance(self.fs_id, self.index) {
-            Some(info) if info.generation == self.generation => (info.uid, info.gid, info.mode),
-            _ => (0, 0, 0o600),
+        let (uid, gid, mode, nlink) = if let Some(ref pair) = self.pair {
+            let (info, master_open) = pair.stat_snapshot();
+            (
+                info.uid,
+                info.gid,
+                info.mode,
+                if master_open { 1 } else { 0 },
+            )
+        } else {
+            match pty::lookup_pty_stat_in_instance(self.pty_instance, self.index, self.generation) {
+                Some((info, master_open)) => (
+                    info.uid,
+                    info.gid,
+                    info.mode,
+                    if master_open { 1 } else { 0 },
+                ),
+                None => (0, 0, 0o600, 0),
+            }
         };
         Ok(Stat {
             dev: self.fs_id,
             ino: 2 + self.index as u64,
             mode: FileMode::char_device(mode),
-            nlink: 1,
+            nlink,
             uid,
             gid,
             rdev: make_dev(DEVPTS_MAJOR, self.index),
@@ -500,7 +1230,7 @@ impl Inode for DevPtsSlaveInode {
             return Err(FsError::NotSupported);
         }
         pty::set_slave_attrs_in_instance(
-            self.fs_id,
+            self.pty_instance,
             self.index,
             self.generation,
             attr.mode,
@@ -521,7 +1251,7 @@ impl Inode for DevPtsSlaveInode {
             return Ok(prepared.finalize(inode, flags, false));
         }
         let prepared = prepared.try_reserve_extra()?;
-        let endpoint = pty::open_slave_in_instance(self.fs_id, self.index, self.generation)
+        let endpoint = pty::open_slave_in_instance(self.pty_instance, self.index, self.generation)
             .map_err(syscall_to_fs_error)?;
         let inode: Arc<dyn Inode> = self;
         prepared.finalize_pty(inode, flags, endpoint)
@@ -552,6 +1282,7 @@ pub(crate) fn syscall_to_fs_error(err: kernel_core::syscall::SyscallError) -> Fs
         SyscallError::ENOMEM => FsError::NoMem,
         SyscallError::ENOSPC => FsError::NoSpace,
         SyscallError::ENXIO => FsError::NoDevice,
+        SyscallError::ENODEV => FsError::NoSuchDevice,
         SyscallError::EACCES => FsError::PermDenied,
         SyscallError::EPERM => FsError::NotPermitted,
         SyscallError::EINVAL => FsError::Invalid,
@@ -687,6 +1418,7 @@ mod tests {
             mode: 0o620,
             ptmxmode: 0o666,
             max_ptys: 2,
+            ..DevPtsOptions::default()
         })
         .expect("container devpts");
         let plain_newinstance = DevPtsFs::try_new().expect("plain newinstance devpts");
@@ -696,11 +1428,17 @@ mod tests {
         assert_eq!(boot_master.index(), 0);
         assert!(boot_pts.lookup(&boot_pts.root_inode(), "0").is_ok());
 
-        // Plain newinstance (ptmxmode=0) has an empty readdir and cannot see boot PTY 0.
-        assert!(plain_newinstance
+        // Plain newinstance (ptmxmode=0) lists only `ptmx` and cannot see boot PTY 0.
+        let (plain_next, plain_first) = plain_newinstance
             .root_inode()
             .readdir(0)
             .expect("readdir")
+            .expect("ptmx entry always present");
+        assert_eq!(plain_first.name, "ptmx");
+        assert!(plain_newinstance
+            .root_inode()
+            .readdir(plain_next)
+            .expect("readdir after ptmx")
             .is_none());
         assert_eq!(
             plain_newinstance

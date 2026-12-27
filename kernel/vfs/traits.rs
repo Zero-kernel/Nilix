@@ -2494,13 +2494,31 @@ fn release_shared_offset_weak(ptr: NonNull<SharedFileOffsetInner>) {
 /// directing PTY allocation to the sibling `pts` `devpts` mount in the caller's
 /// mount namespace (Linux 4.7+ `devpts_mntget()` semantics).
 pub(crate) enum DevPtsOpenBinding {
-    /// Not opened via `Vfs::open` (e.g. direct unit-test `Inode::open` call);
-    /// fall back to primary `devpts` or default instance.
+    /// Not opened via `Vfs::open` (e.g., direct unit-test `Inode::open` call);
+    /// fails closed with `ENODEV` for external `ptmx` nodes.
     Unbound,
-    /// Sibling `pts` resolved to this specific `DevPtsFs` instance.
-    Instance(Arc<crate::devpts::DevPtsFs>),
-    /// Opened via `Vfs::open`, but no `devpts` filesystem is mounted at sibling `pts`.
-    Missing,
+    /// Sibling `pts` resolved to this specific `DevPtsFs` instance from `(parent_mount, parent_inode)`.
+    Instance {
+        fs: Arc<crate::devpts::DevPtsFs>,
+        parent_mount: crate::path::MountIdentityRef,
+        parent_inode: Arc<dyn Inode>,
+        ptmx_inode: Option<Arc<dyn Inode>>,
+        ptmx_track: Option<crate::devpts::ExternalPtmxLeafTrack>,
+        bind_mount: Option<(crate::path::MountIdentityRef, u64)>,
+    },
+    /// Single-file bind mount of `<devpts>/ptmx`: allocation still uses the bound
+    /// `DevPtsFs` instance itself (Linux `devpts_acquire()`), while `TIOCGPTPEER`
+    /// revalidates sibling `"pts"` under `(parent_mount, parent_inode)` against it.
+    SingleFileParent {
+        parent_mount: crate::path::MountIdentityRef,
+        parent_inode: Arc<dyn Inode>,
+        bind_mount: crate::path::MountIdentityRef,
+        covered_ino: u64,
+        covered_track: crate::devpts::ExternalPtmxLeafTrack,
+    },
+    /// Opened via `Vfs::open`, but sibling `pts` lookup/validation failed with this error
+    /// (`ENOENT` when missing, `ENODEV` when unsuitable/swapped/unbound).
+    Error(FsError),
 }
 
 /// Fully allocated open-file-description storage.
@@ -2624,6 +2642,13 @@ impl PreparedFileHandle {
 
     pub(crate) fn take_devpts_binding(&mut self) -> DevPtsOpenBinding {
         core::mem::replace(&mut self.devpts_binding, DevPtsOpenBinding::Unbound)
+    }
+
+    pub(crate) fn bound_mount(&self) -> Option<Arc<crate::path::Mount>> {
+        match self.owner.as_ref() {
+            Some(FileLifetime::Mount(mount)) => Some(Arc::clone(mount)),
+            _ => None,
+        }
     }
 
     pub fn bind_filesystem(mut self, filesystem: Arc<dyn FileSystem>) -> Self {

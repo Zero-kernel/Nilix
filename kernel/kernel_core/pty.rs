@@ -157,13 +157,15 @@ pub struct PtyEndpointRef {
 pub const DEFAULT_DEVPTS_INSTANCE: u64 = 0;
 
 /// Per-instance options applied when allocating a PTY master.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PtyAllocOptions {
     pub devpts_instance: u64,
     pub owner_uid: u32,
     pub owner_gid: u32,
     pub mode: u16,
     pub max_ptys: usize,
+    /// Optional strong reference to the owning `DevPtsFs` instance kept alive
+    /// for the PTY pair's lifetime so `TIOCGPTPEER` never loses its filesystem owner.
+    pub owner: Option<Arc<dyn core::any::Any + Send + Sync>>,
 }
 
 /// Metadata snapshot for a live PTY slave node in `devpts`.
@@ -867,6 +869,8 @@ pub struct PtyPair {
     slot: u32,
     /// Owning `devpts` filesystem instance ID (`DevPtsFs::fs_id`, or `DEFAULT_DEVPTS_INSTANCE`).
     devpts_instance: u64,
+    /// Keeps the owning `DevPtsFs` alive while any master/slave endpoint exists.
+    _owner: Option<Arc<dyn core::any::Any + Send + Sync>>,
     /// Per-instance PTY number (`0..max_ptys`), reported by `TIOCGPTN` and `/dev/pts/<N>`.
     index: u32,
     generation: u64,
@@ -892,6 +896,28 @@ impl PtyPair {
     #[inline]
     pub fn devpts_instance(&self) -> u64 {
         self.devpts_instance
+    }
+
+    pub fn owner(&self) -> Option<&Arc<dyn core::any::Any + Send + Sync>> {
+        self._owner.as_ref()
+    }
+
+    /// Return the live `(uid, gid, mode)` metadata snapshot and whether at least
+    /// one master descriptor is still open (so `O_PATH` slave inodes see live
+    /// `chmod`/`chown` updates and `nlink = 0` after master close even after the
+    /// registry slot is reclaimed).
+    pub fn stat_snapshot(&self) -> (PtySlaveInfo, bool) {
+        let st = self.inner.lock();
+        (
+            PtySlaveInfo {
+                index: self.index,
+                generation: self.generation,
+                uid: st.owner_uid,
+                gid: st.owner_gid,
+                mode: st.mode,
+            },
+            st.master_open_count > 0,
+        )
     }
 
     #[inline]
@@ -1988,7 +2014,7 @@ pub fn allocate_pty_with_options(opts: PtyAllocOptions) -> Result<PtyEndpoint, S
         winsize: WinSize::DEFAULT,
         owner_uid: opts.owner_uid,
         owner_gid: opts.owner_gid,
-        mode: opts.mode & 0o777,
+        mode: opts.mode & 0o7777,
         discipline,
     };
 
@@ -2000,18 +2026,13 @@ pub fn allocate_pty_with_options(opts: PtyAllocOptions) -> Result<PtyEndpoint, S
         .ok_or(SyscallError::ENOSPC)?;
 
     let mut used_indices = [0u64; MAX_PTYS.div_ceil(64)];
-    let mut instance_count = 0usize;
     for slot in reg.iter().flatten() {
         if slot.devpts_instance == opts.devpts_instance {
-            instance_count += 1;
             let idx = slot.index as usize;
             if idx < MAX_PTYS {
                 used_indices[idx / 64] |= 1u64 << (idx % 64);
             }
         }
-    }
-    if instance_count >= effective_max {
-        return Err(SyscallError::ENOSPC);
     }
 
     let mut pts_index = None;
@@ -2026,6 +2047,7 @@ pub fn allocate_pty_with_options(opts: PtyAllocOptions) -> Result<PtyEndpoint, S
     let pair = Arc::try_new(PtyPair {
         slot: free_slot as u32,
         devpts_instance: opts.devpts_instance,
+        _owner: opts.owner,
         index: pts_index,
         generation,
         inner: Mutex::new(state),
@@ -2058,6 +2080,7 @@ pub fn allocate_pty(owner_uid: u32, owner_gid: u32) -> Result<PtyEndpoint, Sysca
         owner_gid,
         mode: 0o600,
         max_ptys: MAX_PTYS,
+        owner: None,
     })
 }
 
@@ -2147,8 +2170,13 @@ pub fn get_pty_by_generation(generation: u64) -> Option<Arc<PtyPair>> {
     None
 }
 
-/// Look up live `devpts` metadata for `<devpts_instance>/<index>`.
-pub fn lookup_active_pty_in_instance(devpts_instance: u64, index: u32) -> Option<PtySlaveInfo> {
+/// Atomically acquire the live `Arc<PtyPair>` and metadata for `<devpts_instance>/<index>`
+/// under a single active-master check (`master_open_count > 0`), preventing any race
+/// between directory lookup and pair retention on `O_PATH` slave opens.
+pub fn lookup_active_pty_pair_in_instance(
+    devpts_instance: u64,
+    index: u32,
+) -> Option<(Arc<PtyPair>, PtySlaveInfo)> {
     let pair = {
         let reg = PTY_REGISTRY.lock();
         reg.iter()
@@ -2157,16 +2185,61 @@ pub fn lookup_active_pty_in_instance(devpts_instance: u64, index: u32) -> Option
             .cloned()?
     };
     let st = pair.inner.lock();
-    if st.master_open_count == 0 && st.slave_open_count == 0 {
+    if st.master_open_count == 0 {
         return None;
     }
-    Some(PtySlaveInfo {
+    let info = PtySlaveInfo {
         index: pair.index,
         generation: pair.generation,
         uid: st.owner_uid,
         gid: st.owner_gid,
         mode: st.mode,
-    })
+    };
+    drop(st);
+    Some((pair, info))
+}
+
+/// Look up live `devpts` directory metadata for `<devpts_instance>/<index>`.
+/// Matches Linux `devpts_pty_kill()`: once the last master descriptor closes
+/// (`master_open_count == 0`), the directory entry disappears immediately even
+/// if an already-open slave descriptor survives.
+pub fn lookup_active_pty_in_instance(devpts_instance: u64, index: u32) -> Option<PtySlaveInfo> {
+    lookup_active_pty_pair_in_instance(devpts_instance, index).map(|(_, info)| info)
+}
+
+/// Look up slave metadata for an open inode by `(devpts_instance, index, expected_generation)`,
+/// returning `(info, master_open)` so `fstat(slave_fd)` still sees the real owner/mode with
+/// `nlink = 0` after the last master descriptor closes.
+pub fn lookup_pty_stat_in_instance(
+    devpts_instance: u64,
+    index: u32,
+    expected_generation: u64,
+) -> Option<(PtySlaveInfo, bool)> {
+    let pair = {
+        let reg = PTY_REGISTRY.lock();
+        reg.iter()
+            .flatten()
+            .find(|arc| {
+                arc.generation == expected_generation
+                    && arc.devpts_instance == devpts_instance
+                    && arc.index == index
+            })
+            .cloned()?
+    };
+    let st = pair.inner.lock();
+    if st.master_open_count == 0 && st.slave_open_count == 0 {
+        return None;
+    }
+    Some((
+        PtySlaveInfo {
+            index: pair.index,
+            generation: pair.generation,
+            uid: st.owner_uid,
+            gid: st.owner_gid,
+            mode: st.mode,
+        },
+        st.master_open_count > 0,
+    ))
 }
 
 /// Look up live `devpts` metadata on the default instance (legacy/test entrypoint).
@@ -2242,7 +2315,7 @@ pub fn nth_active_pty_in_instance(devpts_instance: u64, offset: usize) -> Option
     {
         let reg = PTY_REGISTRY.lock();
         for slot in reg.iter().flatten() {
-            if slot.devpts_instance == devpts_instance {
+            if slot.devpts_instance == devpts_instance && slot.inner.lock().master_open_count > 0 {
                 let idx = slot.index as usize;
                 if idx < MAX_PTYS {
                     present[idx / 64] |= 1u64 << (idx % 64);
@@ -2271,11 +2344,16 @@ pub fn nth_active_pty(offset: usize) -> Option<u32> {
     nth_active_pty_in_instance(DEFAULT_DEVPTS_INSTANCE, offset)
 }
 
-/// Allocation-free snapshot of active PTY indices into caller-provided buffer.
+/// Allocation-free snapshot of active PTY indices on the default instance into caller-provided buffer.
 pub fn list_active_ptys(out: &mut [u32]) -> usize {
     let reg = PTY_REGISTRY.lock();
     let mut count = 0usize;
     for slot in reg.iter().flatten() {
+        if slot.devpts_instance != DEFAULT_DEVPTS_INSTANCE
+            || slot.inner.lock().master_open_count == 0
+        {
+            continue;
+        }
         if count < out.len() {
             out[count] = slot.index;
             count += 1;
@@ -3221,6 +3299,7 @@ mod tests {
             owner_gid: 200,
             mode: 0o620,
             max_ptys: 2,
+            owner: None,
         })
         .expect("a0");
         assert_eq!(m_a0.index(), 0);
@@ -3236,6 +3315,7 @@ mod tests {
             owner_gid: 400,
             mode: 0o600,
             max_ptys: 1,
+            owner: None,
         })
         .expect("b0");
         assert_eq!(m_b0.index(), 0);
@@ -3250,6 +3330,7 @@ mod tests {
                 owner_gid: 400,
                 mode: 0o600,
                 max_ptys: 1,
+                owner: None,
             })
             .err(),
             Some(SyscallError::ENOSPC)
