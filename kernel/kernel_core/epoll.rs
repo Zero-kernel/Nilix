@@ -2086,6 +2086,99 @@ pub fn detach_watches_for_wait_key(wait_key: WaitKey) {
     });
 }
 
+/// Non-blocking softirq-safe recovery for `PERF_RETIRE_WAKE_OVERFLOW`:
+/// scans active epoll instances and notifies ONLY `WaitKey::PerfEvent(_)`
+/// watches whose underlying event is already terminal (`hup == true`) and
+/// whose `EPOLLHUP` has not yet been delivered (`(last_ready_bits & EPOLLHUP) == 0`).
+/// Live unrelated perf events with unread samples are never touched, avoiding
+/// spurious `EPOLLET` notifications. Returns `false` if any lock was contended.
+pub fn try_notify_retired_perf_watches() -> bool {
+    if !has_active_watches() {
+        return true;
+    }
+    const CHUNK: usize = 32;
+    let mut cursor: Option<u64> = None;
+    loop {
+        let mut ids = [0u64; CHUNK];
+        let mut n = 0usize;
+        {
+            let Some(table) = EPOLL_TABLE.try_read() else {
+                return false;
+            };
+            for &id in table.keys() {
+                if let Some(prev) = cursor {
+                    if id <= prev {
+                        continue;
+                    }
+                }
+                ids[n] = id;
+                n += 1;
+                if n == CHUNK {
+                    break;
+                }
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        for &ep_id in &ids[..n] {
+            let ep = {
+                let Some(table) = EPOLL_TABLE.try_read() else {
+                    return false;
+                };
+                table.get(&ep_id).cloned()
+            };
+            let Some(ep) = ep else {
+                continue;
+            };
+            let mut start_idx = 0usize;
+            loop {
+                let mut keys = [WaitKey::ConsoleOut; 16];
+                let mut kn = 0usize;
+                let mut next_idx = start_idx;
+                let mut more = false;
+                {
+                    let Some(inner) = ep.inner.try_lock() else {
+                        return false;
+                    };
+                    let slice = inner.watches.as_slice();
+                    for (offset, w) in slice.get(start_idx..).unwrap_or(&[]).iter().enumerate() {
+                        next_idx = start_idx + offset + 1;
+                        if matches!(w.wait_key, WaitKey::PerfEvent(_))
+                            && (w.last_ready_bits & EPOLLHUP) == 0
+                        {
+                            if let EpollTarget::Dyn { ref probe, .. } = w.target {
+                                if probe.poll_status_read().hup {
+                                    keys[kn] = w.wait_key;
+                                    kn += 1;
+                                    if kn == keys.len() {
+                                        more = next_idx < slice.len();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for &wk in keys.iter().take(kn) {
+                    if !wait_key::try_notify_wait_key(wk) {
+                        return false;
+                    }
+                }
+                if !more {
+                    break;
+                }
+                start_idx = next_idx;
+            }
+        }
+        cursor = Some(ids[n - 1]);
+        if n < CHUNK {
+            break;
+        }
+    }
+    true
+}
+
 // ============================================================================
 // Hosted Unit Tests
 // ============================================================================

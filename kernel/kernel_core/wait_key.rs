@@ -111,6 +111,8 @@ pub enum WaitKey {
     FilePos(u64),
     /// Striped sleepable disk-inode metadata lock contention wait key.
     DiskMeta(u64),
+    /// Linux `perf_event_open(2)` FD readiness (sample available or retirement `POLLHUP`).
+    PerfEvent(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -156,6 +158,7 @@ impl WaitKey {
             Self::DrmClient(id) => (34, id),
             Self::FilePos(id) => (35, id),
             Self::DiskMeta(id) => (36, id),
+            Self::PerfEvent(id) => (37, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };
@@ -319,6 +322,11 @@ static IO_URING_WAIT_KEY_HOOK: AtomicUsize = AtomicUsize::new(0);
 #[inline]
 pub fn register_io_uring_wait_key_hook(hook: fn(WaitKey)) {
     IO_URING_WAIT_KEY_HOOK.store(hook as usize, Ordering::Release);
+}
+
+#[inline]
+pub fn has_active_io_uring_polls() -> bool {
+    ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0
 }
 
 #[inline]
@@ -1318,6 +1326,47 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
     }
 
     try_notify_wait_key_nested_slow(key)
+}
+
+/// Non-blocking level-triggered `poll`/`select` recovery for
+/// `PERF_RETIRE_WAKE_OVERFLOW`: wakes every active `poll`/`select` waiter
+/// watching any `WaitKey::PerfEvent(_)` without bumping shared epoch slots
+/// (so unrelated `EPOLLET` watches never observe a spurious edge transition).
+/// Returns `false` if `POLL_SLOTS_META` was contended so the caller retries.
+pub fn try_wake_all_perf_poll_slots() -> bool {
+    if ACTIVE_POLL_WAITERS.load(Ordering::SeqCst) == 0 {
+        return true;
+    }
+    let mut masks = [0u64; POLL_WAIT_POOL_WORDS];
+    let ok = with_irq_disabled(|| {
+        let Some(meta) = POLL_SLOTS_META.try_lock() else {
+            return false;
+        };
+        for (idx, entry) in meta.iter().enumerate() {
+            if !entry.occupied {
+                continue;
+            }
+            let matched = entry.watch_all
+                || entry.keys[..entry.key_count as usize]
+                    .iter()
+                    .any(|k| matches!(k, WaitKey::PerfEvent(_)));
+            if matched {
+                masks[idx / 64] |= 1u64 << (idx % 64);
+            }
+        }
+        true
+    });
+    if !ok {
+        return false;
+    }
+    for (word_idx, mut mask) in masks.into_iter().enumerate() {
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            POLL_WAIT_QUEUES[word_idx * 64 + bit].wake_all();
+        }
+    }
+    true
 }
 
 #[inline(never)]

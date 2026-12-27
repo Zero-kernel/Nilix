@@ -326,10 +326,23 @@ pub(super) fn sys_epoll_ctl_fast_on_cpu(
             if op != EPOLL_CTL_ADD {
                 if let Some(target_fd_obj) = files.get_fd_direct(target_fd) {
                     if let Some((wk, write_end)) = target_fd_obj.try_poll_wait_key_fast() {
-                        return Ok((expected_id, cached_ep, Some((wk, write_end)), None));
+                        return Ok((expected_id, cached_ep, Some((wk, write_end)), None, None));
                     }
                 }
             }
+            // Pin `PerfEventFdOwner` strongly across `epoll_ctl_add` so a
+            // concurrent final `close(perf_fd)` cannot complete
+            // `detach_watches_for_wait_key()` before the new watch is inserted;
+            // the installed watch probe itself remains weak.
+            let perf_owner_pin = if op == EPOLL_CTL_ADD {
+                files.get_fd_direct(target_fd).and_then(|f| {
+                    f.as_any()
+                        .downcast_ref::<crate::syscall::uring_security::PerfEventFile>()
+                        .map(|pf| Arc::clone(&pf.owner))
+                })
+            } else {
+                None
+            };
             let target_info = classify_epoll_target_from_files(
                 tgid,
                 cap::NamespaceId(net_ns_id),
@@ -337,10 +350,16 @@ pub(super) fn sys_epoll_ctl_fast_on_cpu(
                 cap_table,
                 target_fd,
             )?;
-            Ok((expected_id, cached_ep, None, Some(target_info)))
+            Ok((
+                expected_id,
+                cached_ep,
+                None,
+                Some(target_info),
+                perf_owner_pin,
+            ))
         })
     };
-    let (epoll_id, cached_ep, fast_key, full_target) = match resolved {
+    let (epoll_id, cached_ep, fast_key, full_target, perf_owner_pin) = match resolved {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -355,8 +374,11 @@ pub(super) fn sys_epoll_ctl_fast_on_cpu(
         EPOLL_CTL_ADD => {
             let (owner_tgid, wait_key, target) = full_target.expect("ADD full target");
             let (events, data) = user_event.expect("ADD parsed event");
-            epoll::epoll_ctl_add(&ep, target_fd, wait_key, owner_tgid, target, events, data)
-                .map(|()| 0)
+            let r =
+                epoll::epoll_ctl_add(&ep, target_fd, wait_key, owner_tgid, target, events, data)
+                    .map(|()| 0);
+            drop(perf_owner_pin);
+            r
         }
         EPOLL_CTL_MOD => {
             let (events, data) = user_event.expect("MOD parsed event");
@@ -875,11 +897,25 @@ fn sys_epoll_ctl_inner(
         if epfd == target_fd {
             return Err(SyscallError::EINVAL);
         }
+        // Pin `PerfEventFdOwner` strongly across `epoll_ctl_add` so a
+        // concurrent final `close(perf_fd)` cannot complete
+        // `detach_watches_for_wait_key()` before the new watch is inserted;
+        // the installed watch probe itself remains weak. Drop the `FdRef`
+        // guard before `classify_epoll_target_locked` re-acquires `proc.files`.
+        let perf_owner_pin = if op == EPOLL_CTL_ADD {
+            proc.get_fd(target_fd).and_then(|f| {
+                f.as_any()
+                    .downcast_ref::<crate::syscall::uring_security::PerfEventFile>()
+                    .map(|pf| Arc::clone(&pf.owner))
+            })
+        } else {
+            None
+        };
         let target_info = classify_epoll_target_locked(proc, target_fd)?;
-        Ok((expected_id, cached_ep, target_info))
+        Ok((expected_id, cached_ep, target_info, perf_owner_pin))
     };
 
-    let (epoll_id, cached_ep, (owner_tgid, wait_key, target)) = match entry_proc {
+    let (epoll_id, cached_ep, (owner_tgid, wait_key, target), perf_owner_pin) = match entry_proc {
         Some(p) => {
             let proc = p.lock();
             resolve_both_locked(&proc)?
@@ -898,7 +934,10 @@ fn sys_epoll_ctl_inner(
     match op {
         EPOLL_CTL_ADD => {
             let (events, data) = user_event.expect("ADD parsed event");
-            epoll::epoll_ctl_add(&ep, target_fd, wait_key, owner_tgid, target, events, data)?;
+            let r =
+                epoll::epoll_ctl_add(&ep, target_fd, wait_key, owner_tgid, target, events, data);
+            drop(perf_owner_pin);
+            r?;
             Ok(0)
         }
         EPOLL_CTL_MOD => {

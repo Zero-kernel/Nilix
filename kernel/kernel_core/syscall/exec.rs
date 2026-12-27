@@ -1606,15 +1606,25 @@ pub(super) fn exec_from_bytes(
     // under `PROCESS_TABLE.lock()` (`PROCESS_TABLE -> PCB` canonical order),
     // establishing an exact single-owner decision `owns_old_space` for releasing
     // `old_space` / `old_user_space`. No fallible operations follow this point.
-    let (old_space, old_user_space, owns_old_space, owned_old_mm, retired_exec_gen) =
-        crate::process::commit_exec_memory_space_swap(
-            process_pid,
-            &process,
-            new_memory_space,
-            new_user_memory_space,
-            stack_creds.at_secure,
-            detached_mm_to_publish,
-        );
+    debug_assert!(
+        pending_exec_creds.is_none() || stack_creds.at_secure,
+        "setuid/setgid exec transition must always set AT_SECURE"
+    );
+    let (
+        old_space,
+        old_user_space,
+        owns_old_space,
+        owned_old_mm,
+        retired_exec_gen,
+        mut exec_perf_detach,
+    ) = crate::process::commit_exec_memory_space_swap(
+        process_pid,
+        &process,
+        new_memory_space,
+        new_user_memory_space,
+        stack_creds.at_secure,
+        detached_mm_to_publish,
+    );
 
     // 更新进程 PCB
     let (
@@ -1626,8 +1636,6 @@ pub(super) fn exec_from_bytes(
         old_uffd_ranges,
         exec_tgid,
         exec_group_id,
-        exec_proc_gen,
-        exec_dumpable,
         displaced_exe_path,
         displaced_environ,
         displaced_cmdline,
@@ -2100,8 +2108,6 @@ pub(super) fn exec_from_bytes(
         };
         let vfork_parent_to_wake = proc.vfork_parent.take();
         let exec_group_id = proc.thread_group.id();
-        let exec_proc_gen = proc.generation;
-        let exec_dumpable = proc.mm.lock().dumpable;
 
         (
             cloexec_cgroup_id,
@@ -2112,8 +2118,6 @@ pub(super) fn exec_from_bytes(
             old_uffd_ranges,
             exec_tgid,
             exec_group_id,
-            exec_proc_gen,
-            exec_dumpable,
             displaced_exe_path,
             displaced_environ,
             displaced_cmdline,
@@ -2139,13 +2143,11 @@ pub(super) fn exec_from_bytes(
         old_mm_ptr_for_uring,
         old_mm_exec_gen_for_uring,
     );
-    // Detach any unprivileged perf_event samplers targeting this task before
-    // publishing a setuid/setgid or nondumpable post-exec image.
-    super::uring_security::detach_perf_events_for_exec(
-        process_pid,
-        exec_proc_gen,
-        pending_exec_creds.is_some() || stack_creds.at_secure || !exec_dumpable,
-    );
+    // Detach any unprivileged perf_event samplers/counters targeting this task
+    // before committing post-exec credentials on a setuid/setgid or AT_SECURE
+    // image transition. Ledgers and revocation generation were captured
+    // atomically inside `commit_exec_memory_space_swap`.
+    super::uring_security::detach_unpriv_perf_events_for_exec(&mut exec_perf_detach);
     // P-1: Disarm any POSIX mq_notify registrations owned by this process
     // before committing post-exec credentials so an unprivileged pre-exec
     // registration cannot deliver signals across a setuid/execve boundary.
@@ -2195,6 +2197,10 @@ pub(super) fn exec_from_bytes(
         crate::probes::cleanup_pending_uprobe_step_for_tid(tid);
     }
     crate::probes::cleanup_uprobes_for_exec(exec_tgid, old_space as u64, !owns_old_space);
+    // Retire all image-bound uprobe perf_event descriptors drained at image
+    // commit now that old-AS `int3` instructions have been disarmed (and
+    // restored in a surviving vfork parent AS when `!owns_old_space`).
+    super::uring_security::detach_uprobe_perf_events_for_exec(exec_perf_detach);
 
     // Drop the closed CLOEXEC
     // FileDescriptors and uncharge the per-cgroup FD budget OUTSIDE the Process

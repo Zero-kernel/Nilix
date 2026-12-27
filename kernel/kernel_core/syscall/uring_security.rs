@@ -1911,6 +1911,269 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
     }
 }
 
+/// Non-blocking, softirq-safe counterpart to `io_uring_on_wait_key_notify` so
+/// deferred `WaitKey::PerfEvent` notifications (from IRQ sampling or softirq
+/// teardown) mark matching `io_uring` `POLL_ADD` / multishot requests and queue
+/// poll recheck without spinning on process-context locks. Returns `false` if
+/// any lock was contended or an active workqueue rejected enqueue so softirq
+/// retries.
+fn try_notify_io_uring_wait_key(key: crate::wait_key::WaitKey) -> bool {
+    if !crate::wait_key::has_active_io_uring_polls() {
+        return true;
+    }
+    let mut last_rid: u64 = 0;
+    loop {
+        let mut ring_ids = [0u64; 16];
+        let mut count = 0usize;
+        {
+            let Some(subs) = IO_URING_POLL_SUBS.try_lock() else {
+                return false;
+            };
+            if let Some(vec) = subs.get(&key) {
+                for &(rid, _) in vec.as_slice().iter().filter(|&&(id, _)| id > last_rid) {
+                    ring_ids[count] = rid;
+                    count += 1;
+                    if count == ring_ids.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        last_rid = ring_ids[count - 1];
+        for &rid in &ring_ids[..count] {
+            let state = {
+                let Some(rings) = IO_URING_RINGS.try_lock() else {
+                    return false;
+                };
+                rings.get(&rid).and_then(|w| w.upgrade())
+            };
+            let Some(state) = state else {
+                continue;
+            };
+            let mut has_owner_multishot = false;
+            {
+                let Some(mut reqs) = state.async_reqs.try_lock() else {
+                    return false;
+                };
+                for req in reqs.as_mut_slice() {
+                    match req.kind {
+                        AsyncReqKind::IoWq {
+                            wait_key: Some(wk),
+                            ref mut notify_pending,
+                            ..
+                        }
+                        | AsyncReqKind::Poll {
+                            wait_key: Some(wk),
+                            ref mut notify_pending,
+                            ..
+                        } if wk == key => {
+                            *notify_pending = true;
+                        }
+                        AsyncReqKind::MultishotAccept {
+                            wait_key: Some(wk),
+                            ref mut notify_pending,
+                            ..
+                        }
+                        | AsyncReqKind::MultishotRecv {
+                            wait_key: Some(wk),
+                            ref mut notify_pending,
+                            ..
+                        } if wk == key => {
+                            *notify_pending = true;
+                            has_owner_multishot = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if has_owner_multishot {
+                if !crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::IoUring(
+                    state.id,
+                )) {
+                    return false;
+                }
+                state.wake_sqpoll();
+            }
+            if state
+                .poll_recheck_queued
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let mut wq_present = false;
+                let mut queued = false;
+                if let Some(wq) = io_uring_ctrl_wq() {
+                    wq_present = true;
+                    queued = wq
+                        .queue_work(io_uring_poll_recheck_work, rid as usize)
+                        .is_ok();
+                }
+                if !queued {
+                    if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
+                        wq_present = true;
+                        queued = sys_wq
+                            .queue_work(io_uring_poll_recheck_work, rid as usize)
+                            .is_ok();
+                    }
+                }
+                if !queued {
+                    state.poll_recheck_queued.store(false, Ordering::Release);
+                    if wq_present {
+                        return false;
+                    }
+                    let _ = crate::wait_key::try_notify_wait_key(
+                        crate::wait_key::WaitKey::IoUring(rid),
+                    );
+                }
+            }
+        }
+        if count < ring_ids.len() {
+            break;
+        }
+    }
+    true
+}
+
+/// Non-blocking recovery for `PERF_RETIRE_WAKE_OVERFLOW` on `io_uring`:
+/// inspects only `WaitKey::PerfEvent(_)` subscriptions whose underlying perf
+/// event is already terminal (`POLLHUP != 0`), leaving unrelated live perf
+/// events untouched so they never emit duplicate multishot `IORING_CQE_F_MORE`
+/// completions.
+fn try_notify_retired_io_uring_perf_events() -> bool {
+    if !crate::wait_key::has_active_io_uring_polls() {
+        return true;
+    }
+    let mut next_id = 0u64;
+    loop {
+        let mut batch = [0u64; 16];
+        let mut count = 0usize;
+        {
+            let Some(subs) = IO_URING_POLL_SUBS.try_lock() else {
+                return false;
+            };
+            for (k, _) in subs.range(
+                crate::wait_key::WaitKey::PerfEvent(next_id)
+                    ..=crate::wait_key::WaitKey::PerfEvent(u64::MAX),
+            ) {
+                if let crate::wait_key::WaitKey::PerfEvent(id) = *k {
+                    batch[count] = id;
+                    count += 1;
+                    if count == batch.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        for &id in batch.iter().take(count) {
+            let key = crate::wait_key::WaitKey::PerfEvent(id);
+            let mut last_rid: u64 = 0;
+            loop {
+                let mut ring_ids = [0u64; 16];
+                let mut rcnt = 0usize;
+                {
+                    let Some(subs) = IO_URING_POLL_SUBS.try_lock() else {
+                        return false;
+                    };
+                    if let Some(vec) = subs.get(&key) {
+                        for &(rid, _) in vec.as_slice().iter().filter(|&&(rid, _)| rid > last_rid) {
+                            ring_ids[rcnt] = rid;
+                            rcnt += 1;
+                            if rcnt == ring_ids.len() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if rcnt == 0 {
+                    break;
+                }
+                last_rid = ring_ids[rcnt - 1];
+                for &rid in &ring_ids[..rcnt] {
+                    let state = {
+                        let Some(rings) = IO_URING_RINGS.try_lock() else {
+                            return false;
+                        };
+                        rings.get(&rid).and_then(|w| w.upgrade())
+                    };
+                    let Some(state) = state else {
+                        continue;
+                    };
+                    let mut matched_hup = false;
+                    {
+                        let Some(mut reqs) = state.async_reqs.try_lock() else {
+                            return false;
+                        };
+                        for req in reqs.as_mut_slice() {
+                            if let AsyncReqKind::Poll {
+                                wait_key: Some(wk),
+                                ref kind,
+                                ref mut notify_pending,
+                                ..
+                            } = req.kind
+                            {
+                                if wk == key
+                                    && (super::poll::poll_probe(kind) & crate::poll::POLLHUP) != 0
+                                {
+                                    *notify_pending = true;
+                                    matched_hup = true;
+                                }
+                            }
+                        }
+                    }
+                    if matched_hup
+                        && state
+                            .poll_recheck_queued
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        let mut wq_present = false;
+                        let mut queued = false;
+                        if let Some(wq) = io_uring_ctrl_wq() {
+                            wq_present = true;
+                            queued = wq
+                                .queue_work(io_uring_poll_recheck_work, rid as usize)
+                                .is_ok();
+                        }
+                        if !queued {
+                            if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
+                                wq_present = true;
+                                queued = sys_wq
+                                    .queue_work(io_uring_poll_recheck_work, rid as usize)
+                                    .is_ok();
+                            }
+                        }
+                        if !queued {
+                            state.poll_recheck_queued.store(false, Ordering::Release);
+                            if wq_present {
+                                return false;
+                            }
+                            let _ = crate::wait_key::try_notify_wait_key(
+                                crate::wait_key::WaitKey::IoUring(rid),
+                            );
+                        }
+                    }
+                }
+                if rcnt < ring_ids.len() {
+                    break;
+                }
+            }
+        }
+        let Some(next) = batch[count - 1].checked_add(1) else {
+            break;
+        };
+        next_id = next;
+        if count < batch.len() {
+            break;
+        }
+    }
+    true
+}
+
 fn io_uring_poll_recheck_work(ring_id: usize) {
     let rid = ring_id as u64;
     let state = {
@@ -11766,18 +12029,456 @@ fn perf_without_irqs<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// Serializes process-context sampler registration so concurrent `mmap` and
-/// `PERF_EVENT_IOC_SET_BPF` calls on the same `perf_fd` cannot observe a
-/// false-positive `registered == true` under `ENOSPC` (P2-1).
+/// Maximum live/tracked weak perf_event entries across all three buckets of a
+/// single target `(pid, generation)` (after pruning expired entries).
+const MAX_TASK_PERF_EVENTS: usize = 1024;
+/// Maximum distinct `(pid, generation)` tasks tracked simultaneously in the
+/// per-task perf-event ledger (bounds global `TASK_PERF_LEDGER` memory).
+const MAX_TASK_PERF_LEDGER_TASKS: usize = 1024;
+
+#[derive(Clone, Debug)]
+struct TaskPerfEntry {
+    event_id: u64,
+    rev_gen: u64,
+    exec_gen: u64,
+    weak: alloc::sync::Weak<PerfEventState>,
+}
+
+struct TaskPerfBucket {
+    unpriv: mm::AdmittedVec<TaskPerfEntry>,
+    privileged: mm::AdmittedVec<TaskPerfEntry>,
+    uprobes: mm::AdmittedVec<TaskPerfEntry>,
+}
+
+impl TaskPerfBucket {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            unpriv: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            privileged: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            uprobes: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        }
+    }
+
+    #[inline]
+    fn total_len(&self) -> usize {
+        self.unpriv
+            .len()
+            .saturating_add(self.privileged.len())
+            .saturating_add(self.uprobes.len())
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.total_len() == 0
+    }
+}
+
+/// Lock-free count of `(pid, generation)` buckets currently live in
+/// `TASK_PERF_LEDGER`. Paired with `SeqCst` against `teardown_claimed` and
+/// `perf_exec_revocation_gen` so tasks without perf events pay zero lock
+/// overhead on `execve` and `terminate_process`.
+static ACTIVE_TASK_PERF_LEDGER_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Global out-of-PCB per-task perf-event ledger keyed by `(ProcessId, generation)`.
+///
+/// Lock-ordering invariant:
+/// - `TASK_PERF_LEDGER` may call `PROCESS_TABLE -> PCB` ONLY inside
+///   `attach_task_perf_event` to re-validate target eligibility.
+/// - `detach_*`, `probe_live_target`, `terminate_process`, and
+///   `commit_exec_memory_space_swap` NEVER acquire `TASK_PERF_LEDGER` while
+///   holding `PROCESS_TABLE` or any `PCB` lock.
+/// - `Weak` drops, `Arc` upgrades, and `PerfEventState::retire()` ALWAYS run
+///   strictly outside `TASK_PERF_LEDGER`.
+static TASK_PERF_LEDGER: spin::Mutex<
+    mm::AdmittedMap<(ProcessId, u64), alloc::boxed::Box<TaskPerfBucket>>,
+> = spin::Mutex::new(mm::AdmittedMap::new(mm::HeapClass::CoreProcess));
+
+/// Perf-event snapshot and authoritative CPU-time cutoff atomically captured
+/// inside `commit_exec_memory_space_swap()` for unlocked post-commit teardown.
+#[derive(Clone, Copy)]
+pub(crate) struct ExecPerfDetach {
+    pub(crate) pid: ProcessId,
+    pub(crate) generation: u64,
+    pub(crate) old_exec_gen: u64,
+    pub(crate) new_revocation_gen: u64,
+    pub(crate) exec_cpu_ns: u64,
+    pub(crate) revoked_unpriv: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PerfLedgerBucket {
+    Unpriv,
+    Privileged,
+    Uprobe,
+}
+
+#[inline]
+fn perf_can_sleep_for_probe_removal() -> bool {
+    if crate::softirq::in_softirq() {
+        return false;
+    }
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    {
+        x86_64::instructions::interrupts::are_enabled()
+    }
+    #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+    {
+        true
+    }
+}
+
+/// Preallocated `.bss` queue for deferring potentially blocking kprobe/uprobe
+/// removals when `PerfEventState::retire()` executes in non-sleepable context
+/// (e.g., `softirq_tasklet_handler -> drain_deferred_irq_terminates -> terminate_process`).
+/// Sized to `MAX_INT3_KPROBES + MAX_INT3_UPROBES` (128) so every live dynamic
+/// `int3` probe slot in the kernel has guaranteed capacity without heap
+/// allocation or bit packing.
+const MAX_DEFERRED_PERF_PROBES: usize =
+    crate::probes::MAX_INT3_KPROBES + crate::probes::MAX_INT3_UPROBES;
+
+struct DeferredProbeRemovalQueue<const N: usize> {
+    entries: [(u32, u64); N],
+}
+
+impl<const N: usize> DeferredProbeRemovalQueue<N> {
+    const fn new() -> Self {
+        Self {
+            entries: [(0, 0); N],
+        }
+    }
+
+    fn enqueue(&mut self, ev_type: u32, probe_slot: u64) -> bool {
+        if probe_slot == 0 {
+            return true;
+        }
+        for entry in self.entries.iter() {
+            if entry.0 == ev_type && entry.1 == probe_slot {
+                return true;
+            }
+        }
+        for entry in self.entries.iter_mut() {
+            if entry.1 == 0 {
+                *entry = (ev_type, probe_slot);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn take_all(&mut self) -> [(u32, u64); N] {
+        let out = self.entries;
+        self.entries = [(0, 0); N];
+        out
+    }
+}
+
+static DEFERRED_PERF_PROBE_PENDING: AtomicBool = AtomicBool::new(false);
+static DEFERRED_PERF_PROBE_WORK_RETRY: AtomicBool = AtomicBool::new(false);
+static DEFERRED_PERF_PROBE_REMOVALS: spin::Mutex<
+    DeferredProbeRemovalQueue<MAX_DEFERRED_PERF_PROBES>,
+> = spin::Mutex::new(DeferredProbeRemovalQueue::new());
+
+/// Zero-overflow per-sampler-slot `.bss` wake bitmasks for hard IRQ / `#BP`
+/// sample notifications (1 bit per `ACTIVE_PERF_SAMPLERS` slot — 64 slots fit
+/// in a single `AtomicU64`). Poll/epoll and `io_uring` tracks are independent
+/// so lock contention on one subsystem never replays an already-delivered
+/// notification on the other.
+const _: () = assert!(MAX_ACTIVE_PERF_SAMPLERS <= 64);
+static PERF_SAMPLER_POLL_WAKE_MASK: AtomicU64 = AtomicU64::new(0);
+static PERF_SAMPLER_URING_WAKE_MASK: AtomicU64 = AtomicU64::new(0);
+static PERF_SAMPLER_WAKE_EVENT_IDS: [AtomicU64; MAX_ACTIVE_PERF_SAMPLERS] =
+    [const { AtomicU64::new(0) }; MAX_ACTIVE_PERF_SAMPLERS];
+
+/// Dedicated `.bss` queues for softirq retirement (`POLLHUP`) wakes that hit
+/// lock contention, tracked independently for poll/epoll vs `io_uring`.
+/// Overflow recovery scans ONLY terminal (`POLLHUP`) watches, leaving
+/// unrelated live events untouched.
+const PERF_RETIRE_WAKE_SLOTS: usize = 64;
+static PERF_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static PERF_RETIRE_POLL_WAKE_OVERFLOW: AtomicBool = AtomicBool::new(false);
+static PERF_RETIRE_URING_WAKE_OVERFLOW: AtomicBool = AtomicBool::new(false);
+static PERF_RETIRE_POLL_WAKE_IDS: [AtomicU64; PERF_RETIRE_WAKE_SLOTS] =
+    [const { AtomicU64::new(0) }; PERF_RETIRE_WAKE_SLOTS];
+static PERF_RETIRE_URING_WAKE_IDS: [AtomicU64; PERF_RETIRE_WAKE_SLOTS] =
+    [const { AtomicU64::new(0) }; PERF_RETIRE_WAKE_SLOTS];
+
+/// IRQ-safe `WaitKey::PerfEvent` sample wake for `ACTIVE_PERF_SAMPLERS[slot_idx]`.
+/// Records the exact event ID in its dedicated per-slot cell and sets bit
+/// `slot_idx` in the independent poll/epoll and `io_uring` bitmasks
+/// (mathematically zero overflow).
+#[inline]
+fn notify_perf_sampler_wake_irq(slot_idx: usize, event_id: u64) {
+    if event_id == 0 || slot_idx >= MAX_ACTIVE_PERF_SAMPLERS {
+        return;
+    }
+    crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::PerfEvent(event_id));
+    PERF_SAMPLER_WAKE_EVENT_IDS[slot_idx].store(event_id, Ordering::Release);
+    let bit = 1u64 << slot_idx;
+    PERF_SAMPLER_POLL_WAKE_MASK.fetch_or(bit, Ordering::AcqRel);
+    if crate::wait_key::has_active_io_uring_polls() {
+        PERF_SAMPLER_URING_WAKE_MASK.fetch_or(bit, Ordering::AcqRel);
+    }
+    PERF_WAKE_PENDING.store(true, Ordering::Release);
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
+    crate::request_resched_from_irq();
+}
+
+#[inline]
+fn enqueue_perf_retire_wake_into(
+    event_id: u64,
+    queue: &[AtomicU64; PERF_RETIRE_WAKE_SLOTS],
+    overflow: &AtomicBool,
+) {
+    let start = (event_id as usize) % PERF_RETIRE_WAKE_SLOTS;
+    let mut queued = false;
+    for off in 0..PERF_RETIRE_WAKE_SLOTS {
+        let slot = &queue[(start + off) % PERF_RETIRE_WAKE_SLOTS];
+        let cur = slot.load(Ordering::Acquire);
+        if cur == event_id {
+            queued = true;
+            break;
+        }
+        if cur == 0 {
+            match slot.compare_exchange(0, event_id, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    queued = true;
+                    break;
+                }
+                Err(existing) if existing == event_id => {
+                    queued = true;
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    if !queued {
+        overflow.store(true, Ordering::Release);
+    }
+    PERF_WAKE_PENDING.store(true, Ordering::Release);
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
+    crate::request_resched_from_irq();
+}
+
+/// Notify `poll(2)`, `epoll_wait(2)`, and `io_uring` `POLL_ADD` waiters of a
+/// `perf_event` retirement (`POLLHUP`) strictly outside all spinlocks.
+/// In non-sleepable context, poll/epoll and `io_uring` notifications are
+/// attempted and retried independently so contention on one never replays the
+/// other.
+#[inline]
+fn notify_perf_waiter_retire(event_id: u64) {
+    if event_id == 0 {
+        return;
+    }
+    let key = crate::wait_key::WaitKey::PerfEvent(event_id);
+    if perf_can_sleep_for_probe_removal() {
+        crate::wait_key::notify_wait_key(key);
+    } else {
+        if !crate::wait_key::try_notify_wait_key(key) {
+            enqueue_perf_retire_wake_into(
+                event_id,
+                &PERF_RETIRE_POLL_WAKE_IDS,
+                &PERF_RETIRE_POLL_WAKE_OVERFLOW,
+            );
+        }
+        if !try_notify_io_uring_wait_key(key) {
+            enqueue_perf_retire_wake_into(
+                event_id,
+                &PERF_RETIRE_URING_WAKE_IDS,
+                &PERF_RETIRE_URING_WAKE_OVERFLOW,
+            );
+        }
+    }
+}
+
+/// Drain deferred `perf_event` IRQ wakes (poll/epoll and `io_uring`
+/// independently) and retry any backlogged deferred probe-removal workqueue
+/// scheduling from `SoftirqVec::IrqPoll`.
+pub(crate) fn drain_deferred_perf_wakes() {
+    // Claim the retry flag atomically BEFORE calling `schedule_work` so a
+    // concurrent scheduling failure published afterwards is never overwritten.
+    if DEFERRED_PERF_PROBE_WORK_RETRY.swap(false, Ordering::AcqRel)
+        && DEFERRED_PERF_PROBE_PENDING.load(Ordering::Acquire)
+        && crate::workqueue::schedule_work(drain_deferred_perf_probe_removals_work, 0).is_err()
+    {
+        DEFERRED_PERF_PROBE_WORK_RETRY.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+        );
+    }
+    if !PERF_WAKE_PENDING.load(Ordering::Acquire)
+        || !PERF_WAKE_PENDING.swap(false, Ordering::AcqRel)
+    {
+        return;
+    }
+    let mut requeue = false;
+
+    // 1a. Drain exact per-slot live sampler wakes for poll/epoll (zero overflow).
+    let mut poll_mask = PERF_SAMPLER_POLL_WAKE_MASK.swap(0, Ordering::AcqRel);
+    while poll_mask != 0 {
+        let slot_idx = poll_mask.trailing_zeros() as usize;
+        poll_mask &= poll_mask - 1;
+        let id = PERF_SAMPLER_WAKE_EVENT_IDS[slot_idx].load(Ordering::Acquire);
+        if id != 0 && !crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::PerfEvent(id))
+        {
+            PERF_SAMPLER_POLL_WAKE_MASK.fetch_or(1u64 << slot_idx, Ordering::AcqRel);
+            requeue = true;
+        }
+    }
+
+    // 1b. Drain exact per-slot live sampler wakes for `io_uring` independently.
+    let mut uring_mask = PERF_SAMPLER_URING_WAKE_MASK.swap(0, Ordering::AcqRel);
+    while uring_mask != 0 {
+        let slot_idx = uring_mask.trailing_zeros() as usize;
+        uring_mask &= uring_mask - 1;
+        let id = PERF_SAMPLER_WAKE_EVENT_IDS[slot_idx].load(Ordering::Acquire);
+        if id != 0 && !try_notify_io_uring_wait_key(crate::wait_key::WaitKey::PerfEvent(id)) {
+            PERF_SAMPLER_URING_WAKE_MASK.fetch_or(1u64 << slot_idx, Ordering::AcqRel);
+            requeue = true;
+        }
+    }
+
+    // 2a. Drain contended softirq retirement (`POLLHUP`) wakes for poll/epoll.
+    for slot in PERF_RETIRE_POLL_WAKE_IDS.iter() {
+        let id = slot.swap(0, Ordering::AcqRel);
+        if id == 0 {
+            continue;
+        }
+        if !crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::PerfEvent(id)) {
+            if slot
+                .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                PERF_RETIRE_POLL_WAKE_OVERFLOW.store(true, Ordering::Release);
+            }
+            requeue = true;
+        }
+    }
+
+    // 2b. Drain contended softirq retirement (`POLLHUP`) wakes for `io_uring`.
+    for slot in PERF_RETIRE_URING_WAKE_IDS.iter() {
+        let id = slot.swap(0, Ordering::AcqRel);
+        if id == 0 {
+            continue;
+        }
+        if !try_notify_io_uring_wait_key(crate::wait_key::WaitKey::PerfEvent(id)) {
+            if slot
+                .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                PERF_RETIRE_URING_WAKE_OVERFLOW.store(true, Ordering::Release);
+            }
+            requeue = true;
+        }
+    }
+
+    // 3a. Poll/epoll retirement overflow recovery (strictly terminal `POLLHUP`).
+    if PERF_RETIRE_POLL_WAKE_OVERFLOW.swap(false, Ordering::AcqRel) {
+        let poll_ok = crate::wait_key::try_wake_all_perf_poll_slots();
+        let epoll_ok = crate::epoll::try_notify_retired_perf_watches();
+        if !poll_ok || !epoll_ok {
+            PERF_RETIRE_POLL_WAKE_OVERFLOW.store(true, Ordering::Release);
+            requeue = true;
+        }
+    }
+
+    // 3b. `io_uring` retirement overflow recovery (strictly terminal `POLLHUP`).
+    if PERF_RETIRE_URING_WAKE_OVERFLOW.swap(false, Ordering::AcqRel) {
+        if !try_notify_retired_io_uring_perf_events() {
+            PERF_RETIRE_URING_WAKE_OVERFLOW.store(true, Ordering::Release);
+            requeue = true;
+        }
+    }
+
+    if requeue {
+        PERF_WAKE_PENDING.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+        );
+    }
+}
+
+fn remove_probe_slot_direct(ev_type: u32, probe_slot: u64) {
+    if probe_slot == 0 {
+        return;
+    }
+    match ev_type {
+        PERF_TYPE_KPROBE => {
+            let _ = crate::probes::remove_int3_kprobe(probe_slot);
+        }
+        PERF_TYPE_UPROBE => {
+            let _ = crate::probes::remove_int3_uprobe(probe_slot);
+        }
+        _ => {}
+    }
+}
+
+fn enqueue_deferred_probe_removal(ev_type: u32, probe_slot: u64) -> bool {
+    if probe_slot == 0 {
+        return true;
+    }
+    let stored = perf_without_irqs(|| {
+        let mut q = DEFERRED_PERF_PROBE_REMOVALS.lock();
+        let ok = q.enqueue(ev_type, probe_slot);
+        if ok {
+            DEFERRED_PERF_PROBE_PENDING.store(true, Ordering::Release);
+        }
+        ok
+    });
+    if stored
+        && crate::workqueue::schedule_work(drain_deferred_perf_probe_removals_work, 0).is_err()
+    {
+        DEFERRED_PERF_PROBE_WORK_RETRY.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+        );
+    }
+    stored
+}
+
+fn drain_deferred_perf_probe_removals() {
+    if !DEFERRED_PERF_PROBE_PENDING.load(Ordering::Acquire) || !perf_can_sleep_for_probe_removal() {
+        return;
+    }
+    let batch = perf_without_irqs(|| {
+        let mut q = DEFERRED_PERF_PROBE_REMOVALS.lock();
+        let out = q.take_all();
+        DEFERRED_PERF_PROBE_PENDING.store(false, Ordering::Release);
+        DEFERRED_PERF_PROBE_WORK_RETRY.store(false, Ordering::Release);
+        out
+    });
+    for (ev_type, slot_id) in batch {
+        if slot_id != 0 {
+            remove_probe_slot_direct(ev_type, slot_id);
+        }
+    }
+}
+
+fn drain_deferred_perf_probe_removals_work(_arg: usize) {
+    drain_deferred_perf_probe_removals();
+}
+
+/// Serializes process-context sampler registration AND unregistration so
+/// concurrent `mmap`, `PERF_EVENT_IOC_SET_BPF`, and `retire()` calls establish
+/// a single linear order: once `unregister_active_perf_sampler` completes after
+/// `target_dead = true`, no subsequent `register_active_perf_sampler` can
+/// insert the event. Never held across PMU/probe teardown or final `Arc` drops.
 static ACTIVE_PERF_REGISTER_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
-fn register_active_perf_sampler(state: &Arc<PerfEventState>) -> Result<(), SyscallError> {
+/// Register `state` into the bounded 64-slot IRQ-safe sampler table.
+/// Returns:
+/// - `Ok(true)` if the sampler is active in `ACTIVE_PERF_SAMPLERS`,
+/// - `Ok(false)` if `state` is already terminal (`target_dead == true`),
+/// - `Err(ENOSPC)` if all 64 active sampler slots are occupied.
+fn register_active_perf_sampler(state: &Arc<PerfEventState>) -> Result<bool, SyscallError> {
     let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
     if state.target_dead.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(false);
     }
     if state.registered.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(true);
     }
     let cloned = Arc::clone(state);
     let inserted = perf_without_irqs(|| {
@@ -11799,132 +12500,722 @@ fn register_active_perf_sampler(state: &Arc<PerfEventState>) -> Result<(), Sysca
         return Err(SyscallError::ENOSPC);
     }
     state.registered.store(true, Ordering::Release);
-    Ok(())
+    Ok(true)
 }
 
-fn unregister_active_perf_sampler(id: u64) {
-    let mut removed: Option<Arc<PerfEventState>> = None;
-    perf_without_irqs(|| {
-        for slot in ACTIVE_PERF_SAMPLERS.iter() {
-            let mut g = slot.lock();
-            if g.as_ref().is_some_and(|s| s.id == id) {
-                removed = g.take();
-                let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |c| Some(c.saturating_sub(1)),
-                );
-                break;
-            }
+/// Unconditionally serialize against `ACTIVE_PERF_REGISTER_LOCK`, check and
+/// clear `state.registered` INSIDE the lock, unlink the sampler slot under
+/// `perf_without_irqs`, release `ACTIVE_PERF_REGISTER_LOCK`, and drop the
+/// removed `Arc` strictly outside all locks.
+fn unregister_active_perf_sampler(state: &PerfEventState) {
+    let removed: Option<Arc<PerfEventState>> = {
+        let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
+        if !state.registered.swap(false, Ordering::AcqRel) {
+            return;
         }
-    });
-    // Drop strictly outside both the slot lock and `without_interrupts`.
-    drop(removed);
-}
-
-/// Disarm hardware PMU / probe resources for a detached `PerfEventState`
-/// strictly outside `ACTIVE_PERF_SAMPLERS` slot locks and IRQ-disabled sections.
-fn disarm_detached_perf_event(st: &PerfEventState) {
-    let armed_cpu = st.hw_pmu_cpu.swap(-1, Ordering::AcqRel);
-    if armed_cpu >= 0 {
-        if let Some(cb) = PMU_HW_CALLBACKS.get() {
-            (cb.disarm)(armed_cpu as usize);
-        }
-    }
-    let probe_slot = st.probe_slot_id.swap(0, Ordering::AcqRel);
-    if probe_slot != 0 {
-        match st.ev_type {
-            PERF_TYPE_KPROBE => {
-                let _ = crate::probes::remove_int3_kprobe(probe_slot);
-            }
-            PERF_TYPE_UPROBE => {
-                let _ = crate::probes::remove_int3_uprobe(probe_slot);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn detach_matching_perf_samplers(mut should_detach: impl FnMut(&PerfEventState) -> bool) -> usize {
-    let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
-    let mut detached: [Option<Arc<PerfEventState>>; MAX_ACTIVE_PERF_SAMPLERS] =
-        core::array::from_fn(|_| None);
-    let mut count = 0usize;
-    perf_without_irqs(|| {
-        for slot in ACTIVE_PERF_SAMPLERS.iter() {
-            let mut g = slot.lock();
-            if let Some(ref st) = *g {
-                if should_detach(st) {
-                    st.target_dead.store(true, Ordering::Release);
-                    st.enabled.store(false, Ordering::Release);
-                    st.registered.store(false, Ordering::Release);
-                    let removed = g.take();
-                    if count < detached.len() {
-                        detached[count] = removed;
-                        count += 1;
-                    }
+        let mut taken: Option<Arc<PerfEventState>> = None;
+        perf_without_irqs(|| {
+            for slot in ACTIVE_PERF_SAMPLERS.iter() {
+                let mut g = slot.lock();
+                if g.as_ref().is_some_and(|s| s.id == state.id) {
+                    taken = g.take();
                     let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
                         Ordering::AcqRel,
                         Ordering::Acquire,
                         |c| Some(c.saturating_sub(1)),
                     );
+                    break;
                 }
             }
-        }
-    });
+        });
+        taken
+    };
+    // Drop strictly outside both `ACTIVE_PERF_REGISTER_LOCK` and `without_interrupts`.
+    drop(removed);
+}
+
+/// Collect matching samplers from `ACTIVE_PERF_SAMPLERS` into a bounded stack
+/// array strictly under `ACTIVE_PERF_REGISTER_LOCK` + `perf_without_irqs`,
+/// release ALL locks FIRST, and then run unified `retire()` on each collected
+/// sampler (defense-in-depth for synthetic/unregistered-ledger samplers).
+fn detach_matching_active_samplers(
+    mut should_detach: impl FnMut(&PerfEventState) -> bool,
+    authoritative_task_cpu_ns: Option<u64>,
+) -> usize {
+    if ACTIVE_PERF_SAMPLERS_COUNT.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let mut detached: [Option<Arc<PerfEventState>>; MAX_ACTIVE_PERF_SAMPLERS] =
+        core::array::from_fn(|_| None);
+    let mut count = 0usize;
+    {
+        let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
+        perf_without_irqs(|| {
+            for slot in ACTIVE_PERF_SAMPLERS.iter() {
+                let mut g = slot.lock();
+                if let Some(ref st) = *g {
+                    if should_detach(st) {
+                        st.target_dead.store(true, Ordering::Release);
+                        st.enabled.store(false, Ordering::Release);
+                        st.registered.store(false, Ordering::Release);
+                        let removed = g.take();
+                        if count < detached.len() {
+                            detached[count] = removed;
+                            count += 1;
+                        }
+                        let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |c| Some(c.saturating_sub(1)),
+                        );
+                    }
+                }
+            }
+        });
+    }
+    // `ACTIVE_PERF_REGISTER_LOCK` and slot locks are released before retirement
+    // and final `Arc` destruction.
     for st in detached.iter().take(count).flatten() {
-        disarm_detached_perf_event(st);
+        st.retire_inner(authoritative_task_cpu_ns, false);
     }
     drop(detached);
     count
 }
 
-/// Detach unprivileged per-task perf samplers when the target commits a
-/// privileged (`setuid`/`setgid`) or nondumpable (`AT_SECURE`) `execve`,
-/// preventing pre-exec holders from reading post-exec RIPs or counters.
-pub(super) fn detach_perf_events_for_exec(
+fn retire_entry_slice(entries: &[TaskPerfEntry], authoritative_task_cpu_ns: Option<u64>) {
+    for entry in entries {
+        if let Some(st) = entry.weak.upgrade() {
+            st.retire_inner(authoritative_task_cpu_ns, false);
+        }
+    }
+}
+
+/// Remove a retired/closed event from `TASK_PERF_LEDGER[(pid, generation)]`,
+/// pruning any expired `Weak` entries in the same bucket and immediately
+/// reclaiming the `TaskPerfBucket` (plus empty map backing) once it becomes
+/// empty. Zero heap alloc/dealloc and zero `Weak`/`Box` drops under the lock.
+fn unlink_task_perf_event(pid: ProcessId, generation: u64, event_id: u64) {
+    if ACTIVE_TASK_PERF_LEDGER_COUNT.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    const BATCH: usize = 64;
+    loop {
+        let mut removed_entries: [Option<TaskPerfEntry>; BATCH] = core::array::from_fn(|_| None);
+        let mut count = 0usize;
+        let mut more = false;
+        let (removed_bucket, retired_map_cap) = {
+            let mut ledger = TASK_PERF_LEDGER.lock();
+            let mut bucket_empty = false;
+            if let Some(bucket) = ledger.get_mut(&(pid, generation)) {
+                for vec in [
+                    &mut bucket.unpriv,
+                    &mut bucket.privileged,
+                    &mut bucket.uprobes,
+                ] {
+                    let mut idx = 0usize;
+                    while idx < vec.len() {
+                        let e = &vec.as_slice()[idx];
+                        if e.event_id == event_id || e.weak.strong_count() == 0 {
+                            if count == BATCH {
+                                more = true;
+                                break;
+                            }
+                            if let Some(dead) = vec.remove_retaining_capacity(idx) {
+                                removed_entries[count] = Some(dead);
+                                count += 1;
+                            }
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    if more {
+                        break;
+                    }
+                }
+                bucket_empty = !more && bucket.is_empty();
+            }
+            if bucket_empty {
+                let b = ledger.remove_retaining_capacity(&(pid, generation));
+                if b.is_some() {
+                    let _ = ACTIVE_TASK_PERF_LEDGER_COUNT.fetch_update(
+                        Ordering::SeqCst,
+                        Ordering::Acquire,
+                        |c| Some(c.saturating_sub(1)),
+                    );
+                }
+                (b, ledger.take_empty_capacity())
+            } else {
+                (None, None)
+            }
+        };
+        drop(removed_entries);
+        drop(removed_bucket);
+        drop(retired_map_cap);
+        if !more {
+            break;
+        }
+    }
+}
+
+/// Drain matching entries from a single bucket in `TASK_PERF_LEDGER[(pid, gen)]`
+/// without heap allocation/deallocation under the ledger lock, releasing the
+/// lock before calling `retire()` or dropping any `Weak` references / empty
+/// buckets / retired map backing.
+fn drain_task_perf_bucket_matching(
     pid: ProcessId,
     generation: u64,
-    privileged_or_nondumpable: bool,
+    bucket_kind: PerfLedgerBucket,
+    mut should_retire: impl FnMut(&TaskPerfEntry) -> bool,
+    authoritative_task_cpu_ns: Option<u64>,
 ) {
-    if !privileged_or_nondumpable {
-        return;
+    const BATCH: usize = 64;
+    loop {
+        let mut batch: [Option<TaskPerfEntry>; BATCH] = core::array::from_fn(|_| None);
+        let mut count = 0usize;
+        let mut more = false;
+        let (removed_bucket, retired_map_cap) = {
+            let mut ledger = TASK_PERF_LEDGER.lock();
+            let mut bucket_empty = false;
+            if let Some(bucket) = ledger.get_mut(&(pid, generation)) {
+                let vec = match bucket_kind {
+                    PerfLedgerBucket::Unpriv => &mut bucket.unpriv,
+                    PerfLedgerBucket::Privileged => &mut bucket.privileged,
+                    PerfLedgerBucket::Uprobe => &mut bucket.uprobes,
+                };
+                let mut idx = 0usize;
+                while idx < vec.len() {
+                    if should_retire(&vec.as_slice()[idx]) {
+                        if count == BATCH {
+                            more = true;
+                            break;
+                        }
+                        if let Some(entry) = vec.remove_retaining_capacity(idx) {
+                            batch[count] = Some(entry);
+                            count += 1;
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+                bucket_empty = !more && bucket.is_empty();
+            }
+            if bucket_empty {
+                let b = ledger.remove_retaining_capacity(&(pid, generation));
+                if b.is_some() {
+                    let _ = ACTIVE_TASK_PERF_LEDGER_COUNT.fetch_update(
+                        Ordering::SeqCst,
+                        Ordering::Acquire,
+                        |c| Some(c.saturating_sub(1)),
+                    );
+                }
+                (b, ledger.take_empty_capacity())
+            } else {
+                (None, None)
+            }
+        };
+        for entry in batch.iter().take(count).flatten() {
+            if let Some(st) = entry.weak.upgrade() {
+                st.retire_inner(authoritative_task_cpu_ns, false);
+            }
+        }
+        drop(batch);
+        drop(removed_bucket);
+        drop(retired_map_cap);
+        if !more {
+            break;
+        }
     }
-    if ACTIVE_PERF_SAMPLERS_COUNT.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let _ = detach_matching_perf_samplers(|st| {
-        !st.opener_has_perfmon
-            && st.target_pid == Some(pid)
-            && st.target_generation.is_none_or(|g| g == generation)
-    });
 }
 
-/// Detach and mark dead all perf samplers targeting an exiting task so no
-/// event can continue sampling an unrelated process that later reuses `pid`.
-pub(crate) fn detach_perf_events_for_exit(pid: ProcessId, generation: u64) {
-    if ACTIVE_PERF_SAMPLERS_COUNT.load(Ordering::Acquire) == 0 {
+/// Detach unprivileged per-task perf events (both counting-only and active
+/// samplers) when the target commits a privileged (`setuid`/`setgid`) or
+/// nondumpable (`AT_SECURE`) `execve`, using the revocation generation and
+/// CPU-time cutoff captured atomically inside `commit_exec_memory_space_swap()`.
+pub(super) fn detach_unpriv_perf_events_for_exec(detach: &mut ExecPerfDetach) {
+    if !detach.revoked_unpriv {
         return;
     }
-    let _ = detach_matching_perf_samplers(|st| {
-        st.target_pid == Some(pid) && st.target_generation.is_none_or(|g| g == generation)
-    });
+    let pid = detach.pid;
+    let generation = detach.generation;
+    let new_rev_gen = detach.new_revocation_gen;
+    let exec_cpu_ns = detach.exec_cpu_ns;
+    if ACTIVE_TASK_PERF_LEDGER_COUNT.load(Ordering::SeqCst) > 0 {
+        drain_task_perf_bucket_matching(
+            pid,
+            generation,
+            PerfLedgerBucket::Unpriv,
+            |e| e.rev_gen != new_rev_gen,
+            Some(exec_cpu_ns),
+        );
+    }
+    let _ = detach_matching_active_samplers(
+        |st| {
+            !st.opener_has_perfmon
+                && st.target_pid == Some(pid)
+                && st.target_generation.is_none_or(|g| g == generation)
+                && st.target_revocation_gen.is_none_or(|r| r != new_rev_gen)
+        },
+        Some(exec_cpu_ns),
+    );
 }
 
-/// Best-effort IRQ-safe lookup of `(generation, mm_exec_gen, dumpable)` for `pid`.
-/// Uses `try_with_process_ref` + `try_lock` so zero `Arc` clones/drops occur in IRQ.
-fn try_live_perf_target_identity(pid: ProcessId) -> Option<(u64, u64, bool)> {
+/// Retire all image-bound `PERF_TYPE_UPROBE` perf events from the old address
+/// space (runs on BOTH ordinary and privileged execs after
+/// `cleanup_uprobes_for_exec` has disarmed old-AS `int3` instructions).
+pub(super) fn detach_uprobe_perf_events_for_exec(detach: ExecPerfDetach) {
+    let pid = detach.pid;
+    let generation = detach.generation;
+    let old_exec_gen = detach.old_exec_gen;
+    let exec_cpu_ns = detach.exec_cpu_ns;
+    if ACTIVE_TASK_PERF_LEDGER_COUNT.load(Ordering::SeqCst) > 0 {
+        drain_task_perf_bucket_matching(
+            pid,
+            generation,
+            PerfLedgerBucket::Uprobe,
+            |e| e.exec_gen == old_exec_gen,
+            Some(exec_cpu_ns),
+        );
+    }
+    let _ = detach_matching_active_samplers(
+        |st| {
+            st.ev_type == PERF_TYPE_UPROBE
+                && st.target_pid == Some(pid)
+                && st.target_generation.is_none_or(|g| g == generation)
+                && st.target_exec_gen.is_none_or(|eg| eg == old_exec_gen)
+        },
+        Some(exec_cpu_ns),
+    );
+}
+
+/// Detach and permanently retire all perf events (counting-only and active
+/// samplers, unprivileged, privileged, and uprobes) targeting an exiting task
+/// (leader or non-leader thread) so no event can continue sampling or reading
+/// counters for an unrelated process that later reuses `pid`.
+pub(crate) fn detach_perf_events_for_exit(pid: ProcessId, generation: u64, final_cpu_ns: u64) {
+    if ACTIVE_TASK_PERF_LEDGER_COUNT.load(Ordering::SeqCst) > 0 {
+        let (removed_bucket, retired_map_cap) = {
+            let mut ledger = TASK_PERF_LEDGER.lock();
+            let removed = ledger.remove_retaining_capacity(&(pid, generation));
+            if removed.is_some() {
+                let _ = ACTIVE_TASK_PERF_LEDGER_COUNT.fetch_update(
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                    |c| Some(c.saturating_sub(1)),
+                );
+            }
+            (removed, ledger.take_empty_capacity())
+        };
+        drop(retired_map_cap);
+        if let Some(bucket) = removed_bucket {
+            retire_entry_slice(bucket.unpriv.as_slice(), Some(final_cpu_ns));
+            retire_entry_slice(bucket.privileged.as_slice(), Some(final_cpu_ns));
+            retire_entry_slice(bucket.uprobes.as_slice(), Some(final_cpu_ns));
+            drop(bucket);
+        }
+    }
+    let _ = detach_matching_active_samplers(
+        |st| st.target_pid == Some(pid) && st.target_generation.is_none_or(|g| g == generation),
+        Some(final_cpu_ns),
+    );
+}
+
+/// Attach `Weak<PerfEventState>` into `TASK_PERF_LEDGER[(tpid, generation)]`,
+/// validating task eligibility, generation, revocation generation, and (for
+/// uprobes) `mm_exec_gen` under `TASK_PERF_LEDGER -> PROCESS_TABLE -> PCB`.
+/// All heap allocations (`Box`, `AdmittedMap` backing, `AdmittedVec` backing)
+/// and `Weak` / `Box` / retired-capacity drops execute strictly outside locks.
+fn attach_task_perf_event(
+    tpid: ProcessId,
+    state: &Arc<PerfEventState>,
+) -> Result<(), SyscallError> {
+    let Some(target_gen) = state.target_generation else {
+        return Err(SyscallError::EINVAL);
+    };
+    let bucket_kind = if state.ev_type == PERF_TYPE_UPROBE {
+        PerfLedgerBucket::Uprobe
+    } else if state.opener_has_perfmon {
+        PerfLedgerBucket::Privileged
+    } else {
+        PerfLedgerBucket::Unpriv
+    };
+    let entry = TaskPerfEntry {
+        event_id: state.id,
+        rev_gen: state.target_revocation_gen.unwrap_or(0),
+        exec_gen: state.target_exec_gen.unwrap_or(0),
+        weak: Arc::downgrade(state),
+    };
+    let mut prepared_box: Option<alloc::boxed::Box<TaskPerfBucket>> = None;
+    let mut prepared_map: Option<
+        mm::PreparedAdmittedMapCapacity<(ProcessId, u64), alloc::boxed::Box<TaskPerfBucket>>,
+    > = None;
+    let mut prepared_vec: Option<mm::PreparedAdmittedVecCapacity<TaskPerfEntry>> = None;
+
+    const PRUNE_BATCH: usize = 64;
+    const SWEEP_BUCKETS: usize = 32;
+    fn prune_expired_bucket(
+        vec: &mut mm::AdmittedVec<TaskPerfEntry>,
+        pruned: &mut [Option<TaskPerfEntry>; PRUNE_BATCH],
+        pruned_cnt: &mut usize,
+    ) {
+        let mut idx = 0usize;
+        while idx < vec.len() && *pruned_cnt < pruned.len() {
+            if vec.as_slice()[idx].weak.strong_count() == 0 {
+                if let Some(dead) = vec.remove_retaining_capacity(idx) {
+                    pruned[*pruned_cnt] = Some(dead);
+                    *pruned_cnt += 1;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn sweep_empty_ledger_buckets_locked(
+        ledger: &mut mm::AdmittedMap<(ProcessId, u64), alloc::boxed::Box<TaskPerfBucket>>,
+        pruned: &mut [Option<TaskPerfEntry>; PRUNE_BATCH],
+        pruned_cnt: &mut usize,
+        removed_buckets: &mut [Option<alloc::boxed::Box<TaskPerfBucket>>; SWEEP_BUCKETS],
+        removed_cnt: &mut usize,
+    ) {
+        let mut empty_keys: [Option<(ProcessId, u64)>; SWEEP_BUCKETS] = [None; SWEEP_BUCKETS];
+        let mut empty_cnt = 0usize;
+        for (key, bucket) in ledger.iter_mut() {
+            prune_expired_bucket(&mut bucket.unpriv, pruned, pruned_cnt);
+            prune_expired_bucket(&mut bucket.privileged, pruned, pruned_cnt);
+            prune_expired_bucket(&mut bucket.uprobes, pruned, pruned_cnt);
+            if bucket.is_empty() && empty_cnt < empty_keys.len() {
+                empty_keys[empty_cnt] = Some(*key);
+                empty_cnt += 1;
+            }
+            if *pruned_cnt >= pruned.len() || empty_cnt >= empty_keys.len() {
+                break;
+            }
+        }
+        for key in empty_keys.iter().take(empty_cnt).flatten() {
+            if let Some(b) = ledger.remove_retaining_capacity(key) {
+                let _ = ACTIVE_TASK_PERF_LEDGER_COUNT.fetch_update(
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                    |c| Some(c.saturating_sub(1)),
+                );
+                if *removed_cnt < removed_buckets.len() {
+                    removed_buckets[*removed_cnt] = Some(b);
+                    *removed_cnt += 1;
+                }
+            }
+        }
+    }
+
+    let validate_target = || -> Result<(), SyscallError> {
+        crate::process::with_process_ref(tpid, |p| {
+            let proc = p.lock();
+            if !proc.is_perf_target_eligible() || proc.generation != target_gen {
+                return Err(SyscallError::ESRCH);
+            }
+            if !state.opener_has_perfmon
+                && state
+                    .target_revocation_gen
+                    .is_some_and(|r| proc.thread_group.perf_exec_revocation_gen() != r)
+            {
+                return Err(SyscallError::EACCES);
+            }
+            if state.ev_type == PERF_TYPE_UPROBE
+                && state
+                    .target_exec_gen
+                    .is_some_and(|eg| proc.mm.exec_gen() != eg)
+            {
+                return Err(SyscallError::ESRCH);
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(SyscallError::ESRCH))
+    };
+
+    loop {
+        let mut pruned: [Option<TaskPerfEntry>; PRUNE_BATCH] = core::array::from_fn(|_| None);
+        let mut pruned_cnt = 0usize;
+        let mut removed_buckets: [Option<alloc::boxed::Box<TaskPerfBucket>>; SWEEP_BUCKETS] =
+            core::array::from_fn(|_| None);
+        let mut removed_cnt = 0usize;
+        let (need_box, need_map_cap, need_vec_cap, retired_map_cap, retired_vec_cap, done) = {
+            let mut ledger = TASK_PERF_LEDGER.lock();
+            if !ledger.contains_key(&(tpid, target_gen)) {
+                if ledger.len() >= MAX_TASK_PERF_LEDGER_TASKS {
+                    sweep_empty_ledger_buckets_locked(
+                        &mut ledger,
+                        &mut pruned,
+                        &mut pruned_cnt,
+                        &mut removed_buckets,
+                        &mut removed_cnt,
+                    );
+                    if ledger.len() >= MAX_TASK_PERF_LEDGER_TASKS {
+                        if removed_cnt > 0 || pruned_cnt > 0 {
+                            (
+                                false,
+                                0usize,
+                                0usize,
+                                ledger.take_empty_capacity(),
+                                None,
+                                None,
+                            )
+                        } else {
+                            (
+                                false,
+                                0usize,
+                                0usize,
+                                None,
+                                None,
+                                Some(Err(SyscallError::ENOSPC)),
+                            )
+                        }
+                    } else {
+                        (
+                            false,
+                            0usize,
+                            0usize,
+                            ledger.take_empty_capacity(),
+                            None,
+                            None,
+                        )
+                    }
+                } else {
+                    let req_map = ledger.len() + 1;
+                    let map_ready = ledger.capacity() >= req_map
+                        || prepared_map
+                            .as_ref()
+                            .is_some_and(|p| p.capacity() >= req_map);
+                    let vec_ready = prepared_vec.as_ref().is_some_and(|p| p.capacity() >= 1);
+                    if prepared_box.is_some() && map_ready && vec_ready {
+                        let mut retired_map = None;
+                        if ledger.capacity() < req_map {
+                            let prep = prepared_map.take().unwrap();
+                            match ledger.install_prepared_deferred(prep) {
+                                Ok(old) => retired_map = Some(old),
+                                Err(_) => {
+                                    return Err(SyscallError::ENOMEM);
+                                }
+                            }
+                        }
+                        // Dekker ordering: increment `ACTIVE_TASK_PERF_LEDGER_COUNT`
+                        // (SeqCst) BEFORE checking `teardown_claimed` / `perf_exec_revocation_gen`
+                        // so concurrent exit/exec cannot skip the ledger lookup.
+                        let _ = ACTIVE_TASK_PERF_LEDGER_COUNT.fetch_update(
+                            Ordering::SeqCst,
+                            Ordering::Acquire,
+                            |c| c.checked_add(1),
+                        );
+                        match validate_target() {
+                            Err(e) => {
+                                let _ = ACTIVE_TASK_PERF_LEDGER_COUNT.fetch_update(
+                                    Ordering::SeqCst,
+                                    Ordering::Acquire,
+                                    |c| Some(c.saturating_sub(1)),
+                                );
+                                (false, 0usize, 0usize, retired_map, None, Some(Err(e)))
+                            }
+                            Ok(()) => {
+                                let mut fresh_box = prepared_box.take().unwrap();
+                                let prep_vec = prepared_vec.take().unwrap();
+                                let target_vec = match bucket_kind {
+                                    PerfLedgerBucket::Unpriv => &mut fresh_box.unpriv,
+                                    PerfLedgerBucket::Privileged => &mut fresh_box.privileged,
+                                    PerfLedgerBucket::Uprobe => &mut fresh_box.uprobes,
+                                };
+                                match target_vec.install_prepared_deferred(prep_vec) {
+                                    Ok(old_vec) => {
+                                        let _ = target_vec.push_reserved(entry.clone());
+                                        match ledger
+                                            .insert_unique_reserved((tpid, target_gen), fresh_box)
+                                        {
+                                            Ok(()) => (
+                                                false,
+                                                0usize,
+                                                0usize,
+                                                retired_map,
+                                                Some(old_vec),
+                                                Some(Ok(())),
+                                            ),
+                                            Err((_, returned_box)) => {
+                                                let _ = ACTIVE_TASK_PERF_LEDGER_COUNT.fetch_update(
+                                                    Ordering::SeqCst,
+                                                    Ordering::Acquire,
+                                                    |c| Some(c.saturating_sub(1)),
+                                                );
+                                                prepared_box = Some(returned_box);
+                                                (
+                                                    false,
+                                                    0usize,
+                                                    0usize,
+                                                    retired_map,
+                                                    Some(old_vec),
+                                                    Some(Err(SyscallError::ENOMEM)),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        let _ = ACTIVE_TASK_PERF_LEDGER_COUNT.fetch_update(
+                                            Ordering::SeqCst,
+                                            Ordering::Acquire,
+                                            |c| Some(c.saturating_sub(1)),
+                                        );
+                                        prepared_box = Some(fresh_box);
+                                        (
+                                            false,
+                                            0usize,
+                                            0usize,
+                                            retired_map,
+                                            None,
+                                            Some(Err(SyscallError::ENOMEM)),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        (
+                            prepared_box.is_none(),
+                            if map_ready { 0usize } else { req_map },
+                            if vec_ready { 0usize } else { 1usize },
+                            None,
+                            None,
+                            None,
+                        )
+                    }
+                }
+            } else {
+                let bucket = ledger.get_mut(&(tpid, target_gen)).unwrap();
+                prune_expired_bucket(&mut bucket.unpriv, &mut pruned, &mut pruned_cnt);
+                prune_expired_bucket(&mut bucket.privileged, &mut pruned, &mut pruned_cnt);
+                prune_expired_bucket(&mut bucket.uprobes, &mut pruned, &mut pruned_cnt);
+                if bucket.total_len() >= MAX_TASK_PERF_EVENTS {
+                    (
+                        false,
+                        0usize,
+                        0usize,
+                        None,
+                        None,
+                        Some(Err(SyscallError::ENOSPC)),
+                    )
+                } else {
+                    let target_vec = match bucket_kind {
+                        PerfLedgerBucket::Unpriv => &mut bucket.unpriv,
+                        PerfLedgerBucket::Privileged => &mut bucket.privileged,
+                        PerfLedgerBucket::Uprobe => &mut bucket.uprobes,
+                    };
+                    let required = target_vec.len() + 1;
+                    if target_vec.capacity() < required {
+                        if prepared_vec
+                            .as_ref()
+                            .is_some_and(|p| p.capacity() >= required)
+                        {
+                            match validate_target() {
+                                Err(e) => (false, 0usize, 0usize, None, None, Some(Err(e))),
+                                Ok(()) => {
+                                    let prep = prepared_vec.take().unwrap();
+                                    match target_vec.install_prepared_deferred(prep) {
+                                        Ok(old) => {
+                                            let _ = target_vec.push_reserved(entry.clone());
+                                            (false, 0usize, 0usize, None, Some(old), Some(Ok(())))
+                                        }
+                                        Err(_) => (
+                                            false,
+                                            0usize,
+                                            0usize,
+                                            None,
+                                            None,
+                                            Some(Err(SyscallError::ENOMEM)),
+                                        ),
+                                    }
+                                }
+                            }
+                        } else {
+                            (false, 0usize, required, None, None, None)
+                        }
+                    } else {
+                        match validate_target() {
+                            Err(e) => (false, 0usize, 0usize, None, None, Some(Err(e))),
+                            Ok(()) => {
+                                let _ = target_vec.push_reserved(entry.clone());
+                                (false, 0usize, 0usize, None, None, Some(Ok(())))
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        drop(pruned);
+        drop(removed_buckets);
+        drop(retired_map_cap);
+        drop(retired_vec_cap);
+        if let Some(res) = done {
+            drop(prepared_vec);
+            drop(prepared_map);
+            drop(prepared_box);
+            return res;
+        }
+        if need_box && prepared_box.is_none() {
+            prepared_box = Some(
+                alloc::boxed::Box::try_new(TaskPerfBucket::new())
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            );
+        }
+        if need_map_cap > 0
+            && !prepared_map
+                .as_ref()
+                .is_some_and(|p| p.capacity() >= need_map_cap)
+        {
+            drop(prepared_map.take());
+            let target_map = need_map_cap
+                .next_power_of_two()
+                .clamp(4, MAX_TASK_PERF_LEDGER_TASKS);
+            prepared_map = Some(
+                mm::PreparedAdmittedMapCapacity::try_new(mm::HeapClass::CoreProcess, target_map)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            );
+        }
+        if need_vec_cap > 0
+            && !prepared_vec
+                .as_ref()
+                .is_some_and(|p| p.capacity() >= need_vec_cap)
+        {
+            drop(prepared_vec.take());
+            let target_cap = need_vec_cap.next_power_of_two().min(MAX_TASK_PERF_EVENTS);
+            prepared_vec = Some(
+                mm::PreparedAdmittedVecCapacity::try_new(mm::HeapClass::CoreProcess, target_cap)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            );
+        }
+    }
+}
+
+/// Best-effort IRQ-safe lookup of `(generation, perf_exec_revocation_gen, mm_exec_gen)`
+/// for `pid`. Uses `try_with_process_ref` + `PCB.try_lock()` and lock-free
+/// atomics (no `mm.try_lock()`, zero `Arc` clones/drops in IRQ).
+fn try_live_perf_target_identity(pid: ProcessId) -> Option<(u64, u64, u64)> {
     crate::process::try_with_process_ref(pid, |proc_arc| {
         let proc = proc_arc.try_lock()?;
-        if matches!(
-            proc.state,
-            crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
-        ) {
+        if !proc.is_perf_target_eligible() {
             return None;
         }
-        let dumpable = proc.mm.try_lock().map(|m| m.dumpable).unwrap_or(false);
-        Some((proc.generation, proc.mm.exec_gen(), dumpable))
+        Some((
+            proc.generation,
+            proc.thread_group.perf_exec_revocation_gen(),
+            proc.mm.exec_gen(),
+        ))
     })??
+}
+
+#[inline]
+fn lookup_cached_perf_identity(
+    pid: u64,
+    cached: &mut Option<Option<(u64, u64, u64)>>,
+) -> Option<(u64, u64, u64)> {
+    *cached.get_or_insert_with(|| {
+        (pid != 0)
+            .then(|| try_live_perf_target_identity(pid as ProcessId))
+            .flatten()
+    })
 }
 
 /// IRQ-safe timer-tick sampling callback called from `arch::interrupts::timer_interrupt_handler`.
@@ -11934,38 +13225,41 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
         return;
     }
     let is_user_ip = rip < 0x0000_8000_0000_0000;
-    let mut cached_identity: Option<Option<(u64, u64, bool)>> = None;
-    for slot in ACTIVE_PERF_SAMPLERS.iter() {
+    let mut cached_identity: Option<Option<(u64, u64, u64)>> = None;
+    for (slot_idx, slot) in ACTIVE_PERF_SAMPLERS.iter().enumerate() {
         let Some(g) = slot.try_lock() else {
             continue;
         };
         let Some(ref st) = *g else {
             continue;
         };
-        if !st.enabled.load(Ordering::Acquire) {
+        if !st.enabled.load(Ordering::Acquire) || st.target_dead.load(Ordering::Acquire) {
             continue;
         }
+        // Suppress timer fallback whenever hardware PMU is armed (>= 0) or
+        // currently arming (-2).
         if matches!(
             st.ev_type,
             PERF_TYPE_TRACEPOINT | PERF_TYPE_KPROBE | PERF_TYPE_UPROBE
-        ) || st.hw_pmu_cpu.load(Ordering::Acquire) >= 0
+        ) || st.hw_pmu_cpu.load(Ordering::Acquire) != -1
         {
             continue;
         }
         if (is_user_ip && st.exclude_user) || (!is_user_ip && st.exclude_kernel) {
             continue;
         }
-        let live_id = if st.target_pid.is_some() && st.target_generation.is_some() {
-            *cached_identity.get_or_insert_with(|| {
-                (pid != 0)
-                    .then(|| try_live_perf_target_identity(pid as ProcessId))
-                    .flatten()
-            })
-        } else {
-            None
-        };
-        if !st.matches_target_identity(pid, live_id) {
-            continue;
+        if let Some(tpid) = st.target_pid {
+            if tpid as u64 != pid {
+                continue;
+            }
+            let live_id = if st.target_generation.is_some() {
+                lookup_cached_perf_identity(pid, &mut cached_identity)
+            } else {
+                None
+            };
+            if !st.matches_target_identity(pid, live_id) {
+                continue;
+            }
         }
         if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
             continue;
@@ -12000,7 +13294,7 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
         }
         if emit_sample && !st.paused_output.load(Ordering::Acquire) {
             if let Some(ring) = st.ring.get() {
-                let _ = ring.try_write_sample(
+                if ring.try_write_sample(
                     st.sample_type,
                     st.id,
                     rip,
@@ -12009,7 +13303,9 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
                     timestamp_ns,
                     cpu,
                     period,
-                );
+                ) {
+                    notify_perf_sampler_wake_irq(slot_idx, st.id);
+                }
             }
         }
     }
@@ -12022,31 +13318,36 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
         return;
     }
     let is_user_ip = rip < 0x0000_8000_0000_0000;
-    let mut cached_identity: Option<Option<(u64, u64, bool)>> = None;
-    for slot in ACTIVE_PERF_SAMPLERS.iter() {
+    let mut cached_identity: Option<Option<(u64, u64, u64)>> = None;
+    for (slot_idx, slot) in ACTIVE_PERF_SAMPLERS.iter().enumerate() {
         let Some(g) = slot.try_lock() else {
             continue;
         };
         let Some(ref st) = *g else {
             continue;
         };
-        if !st.enabled.load(Ordering::Acquire) || st.ev_type != PERF_TYPE_HARDWARE {
+        if !st.enabled.load(Ordering::Acquire)
+            || st.target_dead.load(Ordering::Acquire)
+            || st.ev_type != PERF_TYPE_HARDWARE
+            || st.hw_pmu_cpu.load(Ordering::Acquire) != cpu as i32
+        {
             continue;
         }
         if (is_user_ip && st.exclude_user) || (!is_user_ip && st.exclude_kernel) {
             continue;
         }
-        let live_id = if st.target_pid.is_some() && st.target_generation.is_some() {
-            *cached_identity.get_or_insert_with(|| {
-                (pid != 0)
-                    .then(|| try_live_perf_target_identity(pid as ProcessId))
-                    .flatten()
-            })
-        } else {
-            None
-        };
-        if !st.matches_target_identity(pid, live_id) {
-            continue;
+        if let Some(tpid) = st.target_pid {
+            if tpid as u64 != pid {
+                continue;
+            }
+            let live_id = if st.target_generation.is_some() {
+                lookup_cached_perf_identity(pid, &mut cached_identity)
+            } else {
+                None
+            };
+            if !st.matches_target_identity(pid, live_id) {
+                continue;
+            }
         }
         if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
             continue;
@@ -12072,7 +13373,7 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
         }
         if emit_sample && !st.paused_output.load(Ordering::Acquire) {
             if let Some(ring) = st.ring.get() {
-                let _ = ring.try_write_sample(
+                if ring.try_write_sample(
                     st.sample_type,
                     st.id,
                     rip,
@@ -12081,7 +13382,9 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
                     timestamp_ns,
                     cpu,
                     period,
-                );
+                ) {
+                    notify_perf_sampler_wake_irq(slot_idx, st.id);
+                }
             }
         }
     }
@@ -12094,8 +13397,8 @@ fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
         return;
     }
     let pid = current_pid().unwrap_or(0) as u64;
-    let mut cached_identity: Option<Option<(u64, u64, bool)>> = None;
-    for slot in ACTIVE_PERF_SAMPLERS.iter() {
+    let mut cached_identity: Option<Option<(u64, u64, u64)>> = None;
+    for (slot_idx, slot) in ACTIVE_PERF_SAMPLERS.iter().enumerate() {
         let Some(g) = slot.try_lock() else {
             continue;
         };
@@ -12103,22 +13406,24 @@ fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
             continue;
         };
         if !st.enabled.load(Ordering::Acquire)
+            || st.target_dead.load(Ordering::Acquire)
             || st.ev_type != PERF_TYPE_TRACEPOINT
             || st.config != trace_id as u64
         {
             continue;
         }
-        let live_id = if st.target_pid.is_some() && st.target_generation.is_some() {
-            *cached_identity.get_or_insert_with(|| {
-                (pid != 0)
-                    .then(|| try_live_perf_target_identity(pid as ProcessId))
-                    .flatten()
-            })
-        } else {
-            None
-        };
-        if !st.matches_target_identity(pid, live_id) {
-            continue;
+        if let Some(tpid) = st.target_pid {
+            if tpid as u64 != pid {
+                continue;
+            }
+            let live_id = if st.target_generation.is_some() {
+                lookup_cached_perf_identity(pid, &mut cached_identity)
+            } else {
+                None
+            };
+            if !st.matches_target_identity(pid, live_id) {
+                continue;
+            }
         }
         if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
             continue;
@@ -12145,7 +13450,7 @@ fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
         if emit_sample && !st.paused_output.load(Ordering::Acquire) {
             if let Some(ring) = st.ring.get() {
                 let period = st.sample_period.load(Ordering::Acquire).max(1);
-                let _ = ring.try_write_sample(
+                if ring.try_write_sample(
                     st.sample_type,
                     st.id,
                     0,
@@ -12154,7 +13459,9 @@ fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
                     timestamp_ns,
                     cpu,
                     period,
-                );
+                ) {
+                    notify_perf_sampler_wake_irq(slot_idx, st.id);
+                }
             }
         }
     }
@@ -12186,7 +13493,7 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
     };
     let timestamp_ns = crate::time::monotonic_ns();
     let bpf_ctx = regs.to_bpf_ctx();
-    for slot in ACTIVE_PERF_SAMPLERS.iter() {
+    for (slot_idx, slot) in ACTIVE_PERF_SAMPLERS.iter().enumerate() {
         let Some(g) = slot.try_lock() else {
             continue;
         };
@@ -12232,7 +13539,7 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
         if emit_sample && !st.paused_output.load(Ordering::Acquire) {
             if let Some(ring) = st.ring.get() {
                 let period = st.sample_period.load(Ordering::Acquire).max(1);
-                let _ = ring.try_write_sample(
+                if ring.try_write_sample(
                     st.sample_type,
                     st.id,
                     addr,
@@ -12241,10 +13548,84 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
                     timestamp_ns,
                     cpu,
                     period,
-                );
+                ) {
+                    notify_perf_sampler_wake_irq(slot_idx, st.id);
+                }
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PerfEventPhase {
+    Live,
+    Retiring,
+    Retired,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HwPmuState {
+    Disarmed,
+    Arming,
+    Armed(usize),
+}
+
+/// Process-context accounting, PMU arming, and lifecycle phase serialized under
+/// `PerfEventState::lifecycle`. Strictly a pure leaf spinlock: never calls into
+/// `PROCESS_TABLE`, `PCB`, `ACTIVE_PERF_REGISTER_LOCK`, `probes`, `PMU`, or
+/// drops `Arc`s while held.
+struct PerfEventLifecycle {
+    phase: PerfEventPhase,
+    revision: u64,
+    enabled: bool,
+    base_enabled_ns: u64,
+    accumulated_enabled_ns: u64,
+    base_cpu_clock_ns: u64,
+    accumulated_cpu_clock_ns: u64,
+    base_task_ns: u64,
+    accumulated_task_ns: u64,
+    last_observed_task_ns: u64,
+    base_raw_counter: u64,
+    accumulated_raw_counter: u64,
+    hw_pmu: HwPmuState,
+    tp_subscribed: bool,
+}
+
+impl PerfEventLifecycle {
+    #[inline]
+    fn new(
+        enabled: bool,
+        init_now: u64,
+        init_task_ns: u64,
+        init_raw: u64,
+        tp_subscribed: bool,
+    ) -> Self {
+        Self {
+            phase: PerfEventPhase::Live,
+            revision: 0,
+            enabled,
+            base_enabled_ns: init_now,
+            accumulated_enabled_ns: 0,
+            base_cpu_clock_ns: init_now,
+            accumulated_cpu_clock_ns: 0,
+            base_task_ns: init_task_ns,
+            accumulated_task_ns: 0,
+            last_observed_task_ns: init_task_ns,
+            base_raw_counter: init_raw,
+            accumulated_raw_counter: 0,
+            hw_pmu: HwPmuState::Disarmed,
+            tp_subscribed,
+        }
+    }
+}
+
+enum TargetProbe {
+    /// System-wide event (`target_pid == None`) or live eligible matching target.
+    Live(u64),
+    /// Target exited, was recycled, or crossed a revoking boundary.
+    /// Carries the authoritative final task CPU ns when available (from a
+    /// matching-generation PCB or `perf_exec_revocation_cpu_ns`).
+    Dead(Option<u64>),
 }
 
 pub struct PerfEventState {
@@ -12255,12 +13636,16 @@ pub struct PerfEventState {
     /// Process generation of `target_pid` captured at `perf_event_open`, so a
     /// recycled PID can never be sampled or queried by an earlier event FD.
     pub target_generation: Option<u64>,
-    /// Target `mm_exec_gen` captured at `perf_event_open`.
+    /// Target `perf_exec_revocation_gen` captured at `perf_event_open` so a
+    /// privileged/AT_SECURE exec permanently revokes unprivileged events
+    /// independently of later `PR_SET_DUMPABLE` changes.
+    pub target_revocation_gen: Option<u64>,
+    /// Target `mm_exec_gen` captured at `perf_event_open` for image-bound
+    /// `PERF_TYPE_UPROBE` events.
     pub target_exec_gen: Option<u64>,
     /// Whether the opener held root `CAP_PERFMON` or `CAP_SYS_ADMIN` at open time.
     pub opener_has_perfmon: bool,
-    /// Permanently latched `true` once the target exits or undergoes a
-    /// privileged/nondumpable `exec` that revokes an unprivileged event.
+    /// Lock-free mirror latched `true` once `lifecycle.phase != Live`.
     pub target_dead: AtomicBool,
     pub target_cpu: i32,
     pub read_format: u64,
@@ -12269,19 +13654,17 @@ pub struct PerfEventState {
     pub sample_period: AtomicU64,
     pub sample_type: u64,
     pub sample_ticks: AtomicU64,
+    /// Lock-free mirror of `lifecycle.enabled` for IRQ-context samplers.
     pub enabled: AtomicBool,
+    /// Guarded strictly by `ACTIVE_PERF_REGISTER_LOCK`.
     pub registered: AtomicBool,
-    /// Hardware PMU arm state: `-1` = disarmed, `-2` = arming in progress, `>= 0` = armed CPU ID.
+    /// Lock-free mirror of `lifecycle.hw_pmu`: `-1` = disarmed, `-2` = arming, `>= 0` = armed CPU ID.
     pub hw_pmu_cpu: AtomicI32,
-    pub base_ns: AtomicU64,
-    pub accumulated_ns: AtomicU64,
-    pub base_task_ns: AtomicU64,
-    pub accumulated_task_ns: AtomicU64,
-    pub base_raw_counter: AtomicU64,
-    pub accumulated_raw_counter: AtomicU64,
     pub tp_hits: AtomicU64,
     /// Armed `int3` kprobe/uprobe slot ID (`0` when not backed by a dynamic `int3` probe).
     pub probe_slot_id: AtomicU64,
+    /// Pure-leaf process-context lifecycle and accounting lock.
+    lifecycle: spin::Mutex<PerfEventLifecycle>,
     pub ring: spin::Once<PerfRingBacking>,
     pub attached_bpf: spin::Mutex<Option<Arc<BpfProgState>>>,
     pub is_group_leader: bool,
@@ -12291,7 +13674,7 @@ pub struct PerfEventState {
 }
 
 /// Process-context owner of a `perf_event` FD: when the final user FD closes,
-/// unregisters the strong sampler slot and disarms any hardware PMU counter strictly
+/// delegates to the unified `PerfEventState::retire()` authority strictly
 /// outside IRQ context so `PerfEventState::drop` can never execute inside a hard IRQ.
 pub struct PerfEventFdOwner {
     pub state: Arc<PerfEventState>,
@@ -12299,41 +13682,32 @@ pub struct PerfEventFdOwner {
 
 impl Drop for PerfEventFdOwner {
     fn drop(&mut self) {
-        if self.state.registered.swap(false, Ordering::AcqRel) {
-            unregister_active_perf_sampler(self.state.id);
-        }
-        let armed_cpu = self.state.hw_pmu_cpu.swap(-1, Ordering::AcqRel);
-        if armed_cpu >= 0 {
-            if let Some(cb) = PMU_HW_CALLBACKS.get() {
-                (cb.disarm)(armed_cpu as usize);
-            }
-        }
-        let probe_slot = self.state.probe_slot_id.swap(0, Ordering::AcqRel);
-        if probe_slot != 0 {
-            match self.state.ev_type {
-                PERF_TYPE_KPROBE => {
-                    let _ = crate::probes::remove_int3_kprobe(probe_slot);
-                }
-                PERF_TYPE_UPROBE => {
-                    let _ = crate::probes::remove_int3_uprobe(probe_slot);
-                }
-                _ => {}
-            }
-        }
-        if self.state.ev_type == PERF_TYPE_TRACEPOINT {
-            if let Ok(tp_id) = u32::try_from(self.state.config) {
-                if let Some(tp) = trace::lookup_tracepoint(trace::TraceId::new(tp_id)) {
-                    tp.release_perf_subscriber();
-                }
-            }
-        }
+        self.state.retire_inner(None, true);
+        // Detach any surviving epoll watches when the final FD owner is
+        // destroyed (matching Linux `eventpoll_release_file()`), while target
+        // retirement with an open FD retains watches to deliver `POLLHUP`.
+        crate::epoll::detach_watches_for_wait_key(crate::wait_key::WaitKey::PerfEvent(
+            self.state.id,
+        ));
+    }
+}
+
+impl Drop for PerfEventState {
+    fn drop(&mut self) {
+        let _ = self.try_cleanup_probe_slot();
     }
 }
 
 impl PerfEventState {
-    /// Verify whether a live sample for `pid` with `(generation, exec_gen, dumpable)`
-    /// still belongs to this event's target identity and privilege boundary.
-    fn matches_target_identity(&self, pid: u64, live: Option<(u64, u64, bool)>) -> bool {
+    #[inline]
+    fn is_dead(&self) -> bool {
+        self.target_dead.load(Ordering::Acquire)
+    }
+
+    /// Verify whether a live sample for `pid` with
+    /// `(generation, perf_exec_revocation_gen, mm_exec_gen)` still belongs to
+    /// this event's target identity and privilege/image boundary.
+    fn matches_target_identity(&self, pid: u64, live: Option<(u64, u64, u64)>) -> bool {
         if self.target_dead.load(Ordering::Acquire) {
             return false;
         }
@@ -12344,15 +13718,22 @@ impl PerfEventState {
             return false;
         }
         if let Some(expected_gen) = self.target_generation {
-            let Some((live_gen, live_exec_gen, live_dumpable)) = live else {
+            let Some((live_gen, live_rev_gen, live_exec_gen)) = live else {
                 return false;
             };
             if live_gen != expected_gen {
                 return false;
             }
             if !self.opener_has_perfmon {
+                if let Some(expected_rev_gen) = self.target_revocation_gen {
+                    if live_rev_gen != expected_rev_gen {
+                        return false;
+                    }
+                }
+            }
+            if self.ev_type == PERF_TYPE_UPROBE {
                 if let Some(expected_exec_gen) = self.target_exec_gen {
-                    if live_exec_gen != expected_exec_gen && !live_dumpable {
+                    if live_exec_gen != expected_exec_gen {
                         return false;
                     }
                 }
@@ -12361,47 +13742,197 @@ impl PerfEventState {
         true
     }
 
-    fn sample_task_clock_ns(&self) -> u64 {
+    /// Process-context validation of this event's target identity.
+    /// Must NEVER be called while holding `self.lifecycle`.
+    fn probe_live_target(&self) -> TargetProbe {
         if self.target_dead.load(Ordering::Acquire) {
-            return self.base_task_ns.load(Ordering::Acquire);
+            return TargetProbe::Dead(None);
         }
         let Some(tpid) = self.target_pid else {
-            return crate::time::monotonic_ns();
+            return TargetProbe::Live(crate::time::monotonic_ns());
         };
-        let live = crate::process::with_process_ref(tpid, |p| {
+        crate::process::with_process_ref(tpid, |p| {
             let proc = p.lock();
-            if matches!(
-                proc.state,
-                crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
-            ) {
-                return None;
-            }
             if let Some(expected_gen) = self.target_generation {
                 if proc.generation != expected_gen {
-                    return None;
+                    // PID was recycled to a newer task: never read its CPU time.
+                    return TargetProbe::Dead(None);
                 }
                 if !self.opener_has_perfmon {
+                    if let Some(expected_rev_gen) = self.target_revocation_gen {
+                        if proc.thread_group.perf_exec_revocation_gen() != expected_rev_gen {
+                            // Authoritative pre-exec cutoff was published on
+                            // `ThreadGroup` atomically with `perf_exec_revocation_gen`.
+                            return TargetProbe::Dead(Some(
+                                proc.thread_group.perf_exec_revocation_cpu_ns(),
+                            ));
+                        }
+                    }
+                }
+                if self.ev_type == PERF_TYPE_UPROBE {
                     if let Some(expected_exec_gen) = self.target_exec_gen {
-                        let live_exec_gen = proc.mm.exec_gen();
-                        if live_exec_gen != expected_exec_gen && !proc.mm.lock().dumpable {
-                            return None;
+                        if proc.mm.exec_gen() != expected_exec_gen {
+                            return TargetProbe::Dead(Some(
+                                proc.cpu_time.saturating_mul(1_000_000),
+                            ));
                         }
                     }
                 }
             }
-            Some(proc.cpu_time.saturating_mul(1_000_000))
+            if !proc.is_perf_target_eligible() {
+                return TargetProbe::Dead(Some(proc.cpu_time.saturating_mul(1_000_000)));
+            }
+            TargetProbe::Live(proc.cpu_time.saturating_mul(1_000_000))
         })
-        .flatten();
-        match live {
-            Some(ns) => ns,
-            None => {
-                // Target exited, PID was recycled, or target transitioned to a
-                // nondumpable privileged image: freeze future reads.
-                self.target_dead.store(true, Ordering::Release);
-                self.enabled.store(false, Ordering::Release);
-                self.base_task_ns.load(Ordering::Acquire)
+        .unwrap_or(TargetProbe::Dead(None))
+    }
+
+    /// Clean up any attached `int3` kprobe/uprobe slot. Only clears
+    /// `probe_slot_id` once direct removal or durable deferral succeeds so a
+    /// full non-sleepable deferral queue never permanently loses the slot ID.
+    /// Returns `true` when `probe_slot_id` is now disarmed (or durably queued).
+    fn try_cleanup_probe_slot(&self) -> bool {
+        let probe_slot = self.probe_slot_id.load(Ordering::Acquire);
+        if probe_slot == 0 {
+            return true;
+        }
+        if perf_can_sleep_for_probe_removal() {
+            if self
+                .probe_slot_id
+                .compare_exchange(probe_slot, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                remove_probe_slot_direct(self.ev_type, probe_slot);
+            }
+            true
+        } else if enqueue_deferred_probe_removal(self.ev_type, probe_slot) {
+            let _ = self.probe_slot_id.compare_exchange(
+                probe_slot,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unified, idempotent retirement authority for target exit, privileged
+    /// exec, image-bound uprobe exec, lazy invalidation, and final FD close.
+    fn retire(&self, authoritative_task_cpu_ns: Option<u64>) {
+        self.retire_inner(authoritative_task_cpu_ns, true);
+    }
+
+    /// Unified, idempotent retirement authority.
+    ///
+    /// Guarantees:
+    /// - Final counter intervals and elapsed times are folded exactly once.
+    /// - `target_dead = true` and `enabled = false` are permanently latched.
+    /// - Sampler unregistration is serialized under `ACTIVE_PERF_REGISTER_LOCK`.
+    /// - PMU disarm, kprobe/uprobe removal, tracepoint subscriber release,
+    ///   attached BPF drop, ledger unlinking, and `WaitKey::PerfEvent` `POLLHUP`
+    ///   notification all execute strictly outside every spinlock.
+    /// - Probe removal is deferred to a preallocated `.bss` queue when called
+    ///   from non-sleepable context; if that queue is saturated, `probe_slot_id`
+    ///   is preserved for a subsequent sleepable retry or `Drop`.
+    fn retire_inner(&self, authoritative_task_cpu_ns: Option<u64>, unlink_from_ledger: bool) {
+        drain_deferred_perf_probe_removals();
+
+        let now = crate::time::monotonic_ns();
+        let raw = self.sample_raw_counter();
+
+        let (armed_cpu, release_tp) = {
+            let mut lc = self.lifecycle.lock();
+            if lc.phase != PerfEventPhase::Live {
+                drop(lc);
+                if self.try_cleanup_probe_slot() {
+                    let mut lc2 = self.lifecycle.lock();
+                    if lc2.phase == PerfEventPhase::Retiring
+                        && lc2.hw_pmu == HwPmuState::Disarmed
+                        && !self.registered.load(Ordering::Acquire)
+                        && self.probe_slot_id.load(Ordering::Acquire) == 0
+                    {
+                        lc2.phase = PerfEventPhase::Retired;
+                    }
+                }
+                if unlink_from_ledger {
+                    if let (Some(pid), Some(gen)) = (self.target_pid, self.target_generation) {
+                        unlink_task_perf_event(pid, gen, self.id);
+                    }
+                }
+                return;
+            }
+            lc.phase = PerfEventPhase::Retiring;
+            lc.revision = lc.revision.wrapping_add(1);
+            if lc.enabled {
+                let dt = now.saturating_sub(lc.base_enabled_ns);
+                lc.accumulated_enabled_ns = lc.accumulated_enabled_ns.saturating_add(dt);
+                let dc = now.saturating_sub(lc.base_cpu_clock_ns);
+                lc.accumulated_cpu_clock_ns = lc.accumulated_cpu_clock_ns.saturating_add(dc);
+                let final_task = authoritative_task_cpu_ns
+                    .unwrap_or_else(|| lc.last_observed_task_ns.max(lc.base_task_ns));
+                lc.last_observed_task_ns = lc.last_observed_task_ns.max(final_task);
+                let dtask = final_task.saturating_sub(lc.base_task_ns);
+                lc.accumulated_task_ns = lc.accumulated_task_ns.saturating_add(dtask);
+                let draw = raw.saturating_sub(lc.base_raw_counter);
+                lc.accumulated_raw_counter = lc.accumulated_raw_counter.saturating_add(draw);
+                lc.enabled = false;
+            }
+            self.target_dead.store(true, Ordering::Release);
+            self.enabled.store(false, Ordering::Release);
+            let armed_cpu = match lc.hw_pmu {
+                HwPmuState::Armed(cpu) => {
+                    lc.hw_pmu = HwPmuState::Disarmed;
+                    self.hw_pmu_cpu.store(-1, Ordering::Release);
+                    Some(cpu)
+                }
+                HwPmuState::Arming | HwPmuState::Disarmed => None,
+            };
+            let release_tp = core::mem::take(&mut lc.tp_subscribed);
+            (armed_cpu, release_tp)
+        };
+
+        // Unconditionally synchronize with `register_active_perf_sampler` under
+        // `ACTIVE_PERF_REGISTER_LOCK` so no concurrent registration can survive.
+        unregister_active_perf_sampler(self);
+
+        let detached_bpf = self.attached_bpf.lock().take();
+
+        if let Some(cpu) = armed_cpu {
+            if let Some(cb) = PMU_HW_CALLBACKS.get() {
+                (cb.disarm)(cpu);
             }
         }
+        if release_tp && self.ev_type == PERF_TYPE_TRACEPOINT {
+            if let Ok(tp_id) = u32::try_from(self.config) {
+                if let Some(tp) = trace::lookup_tracepoint(trace::TraceId::new(tp_id)) {
+                    tp.release_perf_subscriber();
+                }
+            }
+        }
+        drop(detached_bpf);
+
+        let probe_cleared = self.try_cleanup_probe_slot();
+
+        {
+            let mut lc = self.lifecycle.lock();
+            if lc.phase == PerfEventPhase::Retiring
+                && lc.hw_pmu == HwPmuState::Disarmed
+                && probe_cleared
+            {
+                lc.phase = PerfEventPhase::Retired;
+            }
+        }
+
+        if unlink_from_ledger {
+            if let (Some(pid), Some(gen)) = (self.target_pid, self.target_generation) {
+                unlink_task_perf_event(pid, gen, self.id);
+            }
+        }
+
+        // Wake blocked `poll(2)` / `epoll_wait(2)` callers observing `POLLHUP`.
+        notify_perf_waiter_retire(self.id);
     }
 
     fn sample_raw_counter(&self) -> u64 {
@@ -12452,93 +13983,169 @@ impl PerfEventState {
         }
     }
 
-    fn current_value(&self) -> (u64, u64) {
-        let now = crate::time::monotonic_ns();
-        let enabled_ns = if self.enabled.load(Ordering::Acquire) {
-            self.accumulated_ns
-                .load(Ordering::Acquire)
-                .saturating_add(now.saturating_sub(self.base_ns.load(Ordering::Acquire)))
-        } else {
-            self.accumulated_ns.load(Ordering::Acquire)
-        };
+    #[inline]
+    fn value_from_frozen(&self, lc: &PerfEventLifecycle) -> (u64, u64) {
         let value = match self.ev_type {
             PERF_TYPE_SOFTWARE => match self.config {
-                PERF_COUNT_SW_CPU_CLOCK => enabled_ns,
-                PERF_COUNT_SW_TASK_CLOCK => {
-                    if self.enabled.load(Ordering::Acquire) {
-                        let cur = self.sample_task_clock_ns();
-                        self.accumulated_task_ns
-                            .load(Ordering::Acquire)
-                            .saturating_add(
-                                cur.saturating_sub(self.base_task_ns.load(Ordering::Acquire)),
-                            )
-                    } else {
-                        self.accumulated_task_ns.load(Ordering::Acquire)
-                    }
-                }
+                PERF_COUNT_SW_CPU_CLOCK => lc.accumulated_cpu_clock_ns,
+                PERF_COUNT_SW_TASK_CLOCK => lc.accumulated_task_ns,
                 PERF_COUNT_SW_DUMMY => 0,
-                _ => {
-                    if self.enabled.load(Ordering::Acquire) {
-                        let cur = self.sample_raw_counter();
-                        self.accumulated_raw_counter
-                            .load(Ordering::Acquire)
-                            .saturating_add(
-                                cur.saturating_sub(self.base_raw_counter.load(Ordering::Acquire)),
-                            )
-                    } else {
-                        self.accumulated_raw_counter.load(Ordering::Acquire)
-                    }
-                }
+                _ => lc.accumulated_raw_counter,
             },
-            PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE => {
-                if self.enabled.load(Ordering::Acquire) {
-                    let cur = self.sample_raw_counter();
-                    self.accumulated_raw_counter
-                        .load(Ordering::Acquire)
-                        .saturating_add(
-                            cur.saturating_sub(self.base_raw_counter.load(Ordering::Acquire)),
-                        )
-                } else {
-                    self.accumulated_raw_counter.load(Ordering::Acquire)
-                }
-            }
+            PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE => lc.accumulated_raw_counter,
             PERF_TYPE_TRACEPOINT | PERF_TYPE_KPROBE | PERF_TYPE_UPROBE => {
                 self.tp_hits.load(Ordering::Acquire)
             }
             _ => 0,
         };
-        (value, enabled_ns)
+        (value, lc.accumulated_enabled_ns)
     }
 
-    fn enable(&self) {
-        if self.target_dead.load(Ordering::Acquire) {
-            return;
+    fn current_value(&self) -> (u64, u64) {
+        const MAX_RETRIES: usize = 8;
+        for _ in 0..MAX_RETRIES {
+            let rev = {
+                let lc = self.lifecycle.lock();
+                if lc.phase != PerfEventPhase::Live || !lc.enabled {
+                    return self.value_from_frozen(&lc);
+                }
+                lc.revision
+            };
+            let task_ns = match self.probe_live_target() {
+                TargetProbe::Live(ns) => ns,
+                TargetProbe::Dead(final_cpu_ns) => {
+                    self.retire(final_cpu_ns);
+                    let lc = self.lifecycle.lock();
+                    return self.value_from_frozen(&lc);
+                }
+            };
+            let now = crate::time::monotonic_ns();
+            let raw = self.sample_raw_counter();
+            let mut lc = self.lifecycle.lock();
+            if lc.phase != PerfEventPhase::Live || !lc.enabled {
+                return self.value_from_frozen(&lc);
+            }
+            if lc.revision != rev {
+                continue;
+            }
+            lc.last_observed_task_ns = lc.last_observed_task_ns.max(task_ns);
+            let enabled_ns = lc
+                .accumulated_enabled_ns
+                .saturating_add(now.saturating_sub(lc.base_enabled_ns));
+            let value = match self.ev_type {
+                PERF_TYPE_SOFTWARE => match self.config {
+                    PERF_COUNT_SW_CPU_CLOCK => lc
+                        .accumulated_cpu_clock_ns
+                        .saturating_add(now.saturating_sub(lc.base_cpu_clock_ns)),
+                    PERF_COUNT_SW_TASK_CLOCK => lc
+                        .accumulated_task_ns
+                        .saturating_add(task_ns.saturating_sub(lc.base_task_ns)),
+                    PERF_COUNT_SW_DUMMY => 0,
+                    _ => lc
+                        .accumulated_raw_counter
+                        .saturating_add(raw.saturating_sub(lc.base_raw_counter)),
+                },
+                PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE => lc
+                    .accumulated_raw_counter
+                    .saturating_add(raw.saturating_sub(lc.base_raw_counter)),
+                PERF_TYPE_TRACEPOINT | PERF_TYPE_KPROBE | PERF_TYPE_UPROBE => {
+                    self.tp_hits.load(Ordering::Acquire)
+                }
+                _ => 0,
+            };
+            return (value, enabled_ns);
         }
-        if !self.enabled.swap(true, Ordering::AcqRel) {
-            self.base_ns
-                .store(crate::time::monotonic_ns(), Ordering::Release);
-            self.base_task_ns
-                .store(self.sample_task_clock_ns(), Ordering::Release);
-            self.base_raw_counter
-                .store(self.sample_raw_counter(), Ordering::Release);
-        }
+        // Retry exhaustion under extreme contention: return a consistent
+        // accumulated snapshot without committing an unvalidated sample.
+        let lc = self.lifecycle.lock();
+        self.value_from_frozen(&lc)
     }
 
-    fn disable(&self) {
-        if self.enabled.swap(false, Ordering::AcqRel) {
-            let delta =
-                crate::time::monotonic_ns().saturating_sub(self.base_ns.load(Ordering::Acquire));
-            self.accumulated_ns.fetch_add(delta, Ordering::AcqRel);
-            let tdelta = self
-                .sample_task_clock_ns()
-                .saturating_sub(self.base_task_ns.load(Ordering::Acquire));
-            self.accumulated_task_ns.fetch_add(tdelta, Ordering::AcqRel);
-            let rdelta = self
-                .sample_raw_counter()
-                .saturating_sub(self.base_raw_counter.load(Ordering::Acquire));
-            self.accumulated_raw_counter
-                .fetch_add(rdelta, Ordering::AcqRel);
+    fn enable(&self) -> Result<(), SyscallError> {
+        const MAX_RETRIES: usize = 16;
+        for _ in 0..MAX_RETRIES {
+            let rev = {
+                let lc = self.lifecycle.lock();
+                if lc.phase != PerfEventPhase::Live || lc.enabled {
+                    return Ok(());
+                }
+                lc.revision
+            };
+            let task_ns = match self.probe_live_target() {
+                TargetProbe::Live(ns) => ns,
+                TargetProbe::Dead(final_cpu_ns) => {
+                    self.retire(final_cpu_ns);
+                    return Ok(());
+                }
+            };
+            let now = crate::time::monotonic_ns();
+            let raw = self.sample_raw_counter();
+            let mut lc = self.lifecycle.lock();
+            if lc.phase != PerfEventPhase::Live || lc.enabled {
+                return Ok(());
+            }
+            if lc.revision != rev {
+                drop(lc);
+                core::hint::spin_loop();
+                continue;
+            }
+            lc.base_enabled_ns = now;
+            lc.base_cpu_clock_ns = now;
+            lc.base_task_ns = task_ns;
+            lc.last_observed_task_ns = lc.last_observed_task_ns.max(task_ns);
+            lc.base_raw_counter = raw;
+            lc.enabled = true;
+            lc.revision = lc.revision.wrapping_add(1);
+            // Publish `enabled` strictly after baselines are initialized.
+            self.enabled.store(true, Ordering::Release);
+            return Ok(());
         }
+        Err(SyscallError::EAGAIN)
+    }
+
+    fn disable(&self) -> Result<(), SyscallError> {
+        const MAX_RETRIES: usize = 16;
+        for _ in 0..MAX_RETRIES {
+            let rev = {
+                let lc = self.lifecycle.lock();
+                if lc.phase != PerfEventPhase::Live || !lc.enabled {
+                    return Ok(());
+                }
+                lc.revision
+            };
+            let task_ns = match self.probe_live_target() {
+                TargetProbe::Live(ns) => ns,
+                TargetProbe::Dead(final_cpu_ns) => {
+                    self.retire(final_cpu_ns);
+                    return Ok(());
+                }
+            };
+            let now = crate::time::monotonic_ns();
+            let raw = self.sample_raw_counter();
+            let mut lc = self.lifecycle.lock();
+            if lc.phase != PerfEventPhase::Live || !lc.enabled {
+                return Ok(());
+            }
+            if lc.revision != rev {
+                drop(lc);
+                core::hint::spin_loop();
+                continue;
+            }
+            let dt = now.saturating_sub(lc.base_enabled_ns);
+            lc.accumulated_enabled_ns = lc.accumulated_enabled_ns.saturating_add(dt);
+            let dc = now.saturating_sub(lc.base_cpu_clock_ns);
+            lc.accumulated_cpu_clock_ns = lc.accumulated_cpu_clock_ns.saturating_add(dc);
+            let dtask = task_ns.saturating_sub(lc.base_task_ns);
+            lc.accumulated_task_ns = lc.accumulated_task_ns.saturating_add(dtask);
+            lc.last_observed_task_ns = lc.last_observed_task_ns.max(task_ns);
+            let draw = raw.saturating_sub(lc.base_raw_counter);
+            lc.accumulated_raw_counter = lc.accumulated_raw_counter.saturating_add(draw);
+            lc.enabled = false;
+            lc.revision = lc.revision.wrapping_add(1);
+            self.enabled.store(false, Ordering::Release);
+            return Ok(());
+        }
+        Err(SyscallError::EAGAIN)
     }
 
     fn resolve_group_leader(&self) -> Option<Arc<PerfEventState>> {
@@ -12585,20 +14192,22 @@ impl PerfEventState {
         (out, count)
     }
 
-    fn apply_group_op(&self, op: impl Fn(&PerfEventState)) {
+    fn apply_group_op(
+        &self,
+        op: impl Fn(&PerfEventState) -> Result<(), SyscallError>,
+    ) -> Result<(), SyscallError> {
         if !self.is_group_leader {
             if let Some(leader) = self.resolve_group_leader() {
-                leader.apply_group_op(op);
-                return;
+                return leader.apply_group_op(op);
             }
-            op(self);
-            return;
+            return op(self);
         }
-        op(self);
+        op(self)?;
         let (members, count) = self.live_group_members();
         for member in members.iter().take(count).flatten() {
-            op(member);
+            op(member)?;
         }
+        Ok(())
     }
 
     fn add_group_member(&self, member: &Arc<PerfEventState>) -> Result<(), SyscallError> {
@@ -12681,17 +14290,82 @@ impl PerfEventState {
         }
     }
 
-    fn reset(&self) {
-        self.accumulated_ns.store(0, Ordering::Release);
-        self.base_ns
-            .store(crate::time::monotonic_ns(), Ordering::Release);
-        self.accumulated_task_ns.store(0, Ordering::Release);
-        self.base_task_ns
-            .store(self.sample_task_clock_ns(), Ordering::Release);
-        self.accumulated_raw_counter.store(0, Ordering::Release);
-        self.base_raw_counter
-            .store(self.sample_raw_counter(), Ordering::Release);
-        self.tp_hits.store(0, Ordering::Release);
+    fn reset(&self) -> Result<(), SyscallError> {
+        // Linux `PERF_EVENT_IOC_RESET` resets counter values while preserving
+        // `time_enabled`/`time_running` (`accumulated_enabled_ns`) and without
+        // reviving a permanently retired (`target_dead`) event.
+        const MAX_RETRIES: usize = 16;
+        for _ in 0..MAX_RETRIES {
+            let (rev, enabled) = {
+                let mut lc = self.lifecycle.lock();
+                if lc.phase != PerfEventPhase::Live {
+                    lc.accumulated_cpu_clock_ns = 0;
+                    lc.accumulated_task_ns = 0;
+                    lc.accumulated_raw_counter = 0;
+                    lc.revision = lc.revision.wrapping_add(1);
+                    self.tp_hits.store(0, Ordering::Release);
+                    self.sample_ticks.store(0, Ordering::Release);
+                    return Ok(());
+                }
+                if !lc.enabled {
+                    lc.accumulated_cpu_clock_ns = 0;
+                    lc.accumulated_task_ns = 0;
+                    lc.accumulated_raw_counter = 0;
+                    lc.revision = lc.revision.wrapping_add(1);
+                    self.tp_hits.store(0, Ordering::Release);
+                    self.sample_ticks.store(0, Ordering::Release);
+                    return Ok(());
+                }
+                (lc.revision, lc.enabled)
+            };
+            debug_assert!(enabled);
+            let task_ns = match self.probe_live_target() {
+                TargetProbe::Live(ns) => ns,
+                TargetProbe::Dead(final_cpu_ns) => {
+                    self.retire(final_cpu_ns);
+                    let mut lc = self.lifecycle.lock();
+                    lc.accumulated_cpu_clock_ns = 0;
+                    lc.accumulated_task_ns = 0;
+                    lc.accumulated_raw_counter = 0;
+                    lc.revision = lc.revision.wrapping_add(1);
+                    self.tp_hits.store(0, Ordering::Release);
+                    self.sample_ticks.store(0, Ordering::Release);
+                    return Ok(());
+                }
+            };
+            let now = crate::time::monotonic_ns();
+            let raw = self.sample_raw_counter();
+            let mut lc = self.lifecycle.lock();
+            if lc.phase != PerfEventPhase::Live {
+                lc.accumulated_cpu_clock_ns = 0;
+                lc.accumulated_task_ns = 0;
+                lc.accumulated_raw_counter = 0;
+                lc.revision = lc.revision.wrapping_add(1);
+                self.tp_hits.store(0, Ordering::Release);
+                self.sample_ticks.store(0, Ordering::Release);
+                return Ok(());
+            }
+            if lc.revision != rev {
+                drop(lc);
+                core::hint::spin_loop();
+                continue;
+            }
+            let dt = now.saturating_sub(lc.base_enabled_ns);
+            lc.accumulated_enabled_ns = lc.accumulated_enabled_ns.saturating_add(dt);
+            lc.base_enabled_ns = now;
+            lc.accumulated_cpu_clock_ns = 0;
+            lc.base_cpu_clock_ns = now;
+            lc.accumulated_task_ns = 0;
+            lc.base_task_ns = task_ns;
+            lc.last_observed_task_ns = lc.last_observed_task_ns.max(task_ns);
+            lc.accumulated_raw_counter = 0;
+            lc.base_raw_counter = raw;
+            lc.revision = lc.revision.wrapping_add(1);
+            self.tp_hits.store(0, Ordering::Release);
+            self.sample_ticks.store(0, Ordering::Release);
+            return Ok(());
+        }
+        Err(SyscallError::EAGAIN)
     }
 }
 
@@ -12708,29 +14382,68 @@ pub(super) fn extract_perf_event_for_mmap(
 }
 
 /// Arm hardware PMU overflow sampling on a `PERF_TYPE_HARDWARE` event if a
-/// positive sample period is configured and no CPU counter is armed yet.
+/// positive sample period is configured, the event is live, and no CPU counter
+/// is armed yet. Coordinates `Disarmed -> Arming -> Armed(cpu)` strictly under
+/// `state.lifecycle` so concurrent retirement never leaks an armed PMU reference.
 fn arm_hw_pmu_if_needed(state: &Arc<PerfEventState>) {
     if state.ev_type != PERF_TYPE_HARDWARE {
         return;
     }
     let period = state.sample_period.load(Ordering::Acquire);
-    if period > 0
-        && state
-            .hw_pmu_cpu
-            .compare_exchange(-1, -2, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+    if period == 0 {
+        return;
+    }
     {
-        let armed_cpu = PMU_HW_CALLBACKS.get().and_then(|cb| {
-            (cb.arm)(
-                state.config,
-                period,
-                state.exclude_user,
-                state.exclude_kernel,
-            )
-        });
-        match armed_cpu {
-            Some(cpu) => state.hw_pmu_cpu.store(cpu as i32, Ordering::Release),
-            None => state.hw_pmu_cpu.store(-1, Ordering::Release),
+        let mut lc = state.lifecycle.lock();
+        if lc.phase != PerfEventPhase::Live || lc.hw_pmu != HwPmuState::Disarmed {
+            return;
+        }
+        lc.hw_pmu = HwPmuState::Arming;
+        state.hw_pmu_cpu.store(-2, Ordering::Release);
+    }
+    let armed_cpu = PMU_HW_CALLBACKS.get().and_then(|cb| {
+        (cb.arm)(
+            state.config,
+            period,
+            state.exclude_user,
+            state.exclude_kernel,
+        )
+    });
+    let disarm_after_cancel = {
+        let mut lc = state.lifecycle.lock();
+        match (armed_cpu, lc.phase == PerfEventPhase::Live) {
+            (Some(cpu), true) => {
+                lc.hw_pmu = HwPmuState::Armed(cpu);
+                state.hw_pmu_cpu.store(cpu as i32, Ordering::Release);
+                None
+            }
+            (Some(cpu), false) => {
+                lc.hw_pmu = HwPmuState::Disarmed;
+                state.hw_pmu_cpu.store(-1, Ordering::Release);
+                if lc.phase == PerfEventPhase::Retiring
+                    && !state.registered.load(Ordering::Acquire)
+                    && state.probe_slot_id.load(Ordering::Acquire) == 0
+                {
+                    lc.phase = PerfEventPhase::Retired;
+                }
+                Some(cpu)
+            }
+            (None, _) => {
+                lc.hw_pmu = HwPmuState::Disarmed;
+                state.hw_pmu_cpu.store(-1, Ordering::Release);
+                if lc.phase == PerfEventPhase::Retiring
+                    && !state.registered.load(Ordering::Acquire)
+                    && state.probe_slot_id.load(Ordering::Acquire) == 0
+                {
+                    lc.phase = PerfEventPhase::Retired;
+                }
+                None
+            }
+        }
+    };
+    if let Some(cpu) = disarm_after_cancel {
+        if let Some(cb) = PMU_HW_CALLBACKS.get() {
+            (cb.disarm)(cpu);
         }
     }
 }
@@ -12764,8 +14477,11 @@ pub(super) fn init_perf_event_mmap_backing(
     if backing.data_pages != data_pages {
         return Err(SyscallError::EINVAL);
     }
-    register_active_perf_sampler(state)?;
-    arm_hw_pmu_if_needed(state);
+    // Only arm hardware PMU when the event actually registered as a live sampler;
+    // an already-retired event retains readable ring pages without reactivating HW PMU.
+    if register_active_perf_sampler(state)? {
+        arm_hw_pmu_if_needed(state);
+    }
     Ok(Arc::clone(&backing.pages))
 }
 
@@ -12797,19 +14513,27 @@ impl crate::process::FileOps for PerfEventFile {
         Ok(default_anon_stat(self.owner.state.id, 0o100600))
     }
 
+    fn try_poll_wait_key_fast(&self) -> Option<(crate::wait_key::WaitKey, bool)> {
+        Some((
+            crate::wait_key::WaitKey::PerfEvent(self.owner.state.id),
+            false,
+        ))
+    }
+
     fn try_poll_ready_fast(&self, events: u16) -> Option<u16> {
-        let ready = if self
-            .owner
-            .state
+        let st = &self.owner.state;
+        let mut ready = 0i16;
+        if st
             .ring
             .get()
             .is_some_and(PerfRingBacking::has_unread_samples)
         {
-            (crate::poll::POLLIN | crate::poll::POLLRDNORM) as u16
-        } else {
-            0
-        };
-        Some(ready & events)
+            ready |= crate::poll::POLLIN | crate::poll::POLLRDNORM;
+        }
+        if st.target_dead.load(Ordering::Acquire) {
+            ready |= crate::poll::POLLHUP;
+        }
+        Some(crate::poll::mask_revents(events as i16, ready) as u16)
     }
 
     fn poll_arm(&self) -> crate::poll::PollArm {
@@ -12822,7 +14546,7 @@ impl crate::process::FileOps for PerfEventFile {
                         .get()
                         .is_some_and(PerfRingBacking::has_unread_samples),
                     writable: false,
-                    hup: false,
+                    hup: state.target_dead.load(Ordering::Acquire),
                     err: false,
                     rdhup: false,
                 }
@@ -12863,7 +14587,7 @@ impl crate::process::FileOps for PerfEventFile {
         crate::poll::PollArm::Dyn {
             probe,
             write_end: false,
-            wait_key: None,
+            wait_key: Some(crate::wait_key::WaitKey::PerfEvent(self.owner.state.id)),
         }
     }
 
@@ -12874,7 +14598,8 @@ impl crate::process::FileOps for PerfEventFile {
             buf: &mut [u8],
             commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
         ) -> Result<usize, SyscallError> {
-            let st = &*(ptr as *const PerfEventState);
+            let owner = &*(ptr as *const PerfEventFdOwner);
+            let st = &owner.state;
             if (st.read_format & PERF_FORMAT_GROUP) != 0 {
                 let leader_arc = st.resolve_group_leader();
                 let leader: &PerfEventState = leader_arc.as_deref().unwrap_or(st);
@@ -12958,9 +14683,12 @@ impl crate::process::FileOps for PerfEventFile {
             Some(Err(SyscallError::EINVAL))
         }
         unsafe fn drop_owner(ptr: *const (), _is_write: bool) {
-            drop(Arc::from_raw(ptr as *const PerfEventState));
+            drop(Arc::from_raw(ptr as *const PerfEventFdOwner));
         }
-        let raw = Arc::into_raw(Arc::clone(&self.owner.state)) as *const ();
+        // Keep `Arc<PerfEventFdOwner>` alive for the full read so a concurrent
+        // `close(perf_fd)` cannot invoke `PerfEventFdOwner::drop -> retire(None)`
+        // mid-read.
+        let raw = Arc::into_raw(Arc::clone(&self.owner)) as *const ();
         Some(unsafe {
             crate::poll::OwnedDirectRw::from_raw_owned(
                 raw,
@@ -13069,14 +14797,15 @@ pub(super) fn sys_perf_event_open(
         return Err(SyscallError::EACCES);
     }
 
+    drain_deferred_perf_probe_removals();
     let no_group = (flags & PERF_FLAG_FD_NO_GROUP) != 0;
     let group_leader = if group_fd >= 0 {
-        let leader = crate::process::with_process_ref(caller_pid, |process| {
+        let leader_owner = crate::process::with_process_ref(caller_pid, |process| {
             let proc = process.lock();
             proc.get_fd(group_fd).and_then(|f| {
                 f.as_any()
                     .downcast_ref::<PerfEventFile>()
-                    .map(|pf| Arc::clone(&pf.owner.state))
+                    .map(|pf| Arc::clone(&pf.owner))
             })
         })
         .flatten()
@@ -13084,10 +14813,13 @@ pub(super) fn sys_perf_event_open(
         if no_group {
             None
         } else {
-            if !leader.is_group_leader {
+            if !leader_owner.state.is_group_leader {
                 return Err(SyscallError::EINVAL);
             }
-            Some(leader)
+            if leader_owner.state.is_dead() {
+                return Err(SyscallError::ENODEV);
+            }
+            Some(leader_owner)
         }
     } else {
         None
@@ -13125,6 +14857,46 @@ pub(super) fn sys_perf_event_open(
     } else {
         None
     };
+
+    let init_now = crate::time::monotonic_ns();
+    let (target_generation, target_revocation_gen, target_exec_gen, init_task_ns) =
+        if let Some(tpid) = target_pid {
+            let (gen, rev_gen, exec_gen, cpu_ns) = crate::process::with_process_ref(tpid, |p| {
+                let proc = p.lock();
+                if !proc.is_perf_target_eligible() {
+                    return None;
+                }
+                Some((
+                    proc.generation,
+                    proc.thread_group.perf_exec_revocation_gen(),
+                    proc.mm.exec_gen(),
+                    proc.cpu_time.saturating_mul(1_000_000),
+                ))
+            })
+            .flatten()
+            .ok_or(SyscallError::ESRCH)?;
+            (
+                Some(gen),
+                Some(rev_gen),
+                (ev_type == PERF_TYPE_UPROBE).then_some(exec_gen),
+                cpu_ns,
+            )
+        } else {
+            (None, None, None, init_now)
+        };
+
+    if let Some(ref leader_owner) = group_leader {
+        let leader = &leader_owner.state;
+        if leader.is_dead() {
+            return Err(SyscallError::ENODEV);
+        }
+        if leader.target_pid != target_pid
+            || leader.target_generation != target_generation
+            || leader.target_cpu != cpu
+        {
+            return Err(SyscallError::EINVAL);
+        }
+    }
 
     let mut kprobe_install_spec: Option<(
         alloc::string::String,
@@ -13229,27 +15001,6 @@ pub(super) fn sys_perf_event_open(
         }
         _ => return Err(SyscallError::ENOENT),
     }
-    let (target_generation, target_exec_gen, init_task_ns) = if let Some(tpid) = target_pid {
-        let (gen, exec_gen, cpu_ns) = crate::process::with_process_ref(tpid, |p| {
-            let proc = p.lock();
-            if matches!(
-                proc.state,
-                crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
-            ) {
-                return None;
-            }
-            Some((
-                proc.generation,
-                proc.mm.exec_gen(),
-                proc.cpu_time.saturating_mul(1_000_000),
-            ))
-        })
-        .flatten()
-        .ok_or(SyscallError::ESRCH)?;
-        (Some(gen), Some(exec_gen), cpu_ns)
-    } else {
-        (None, None, 0)
-    };
 
     let init_raw = match ev_type {
         PERF_TYPE_HARDWARE => {
@@ -13333,6 +15084,7 @@ pub(super) fn sys_perf_event_open(
         config,
         target_pid,
         target_generation,
+        target_revocation_gen,
         target_exec_gen,
         opener_has_perfmon,
         target_dead: AtomicBool::new(false),
@@ -13346,18 +15098,19 @@ pub(super) fn sys_perf_event_open(
         enabled: AtomicBool::new(!disabled),
         registered: AtomicBool::new(false),
         hw_pmu_cpu: AtomicI32::new(-1),
-        base_ns: AtomicU64::new(crate::time::monotonic_ns()),
-        accumulated_ns: AtomicU64::new(0),
-        base_task_ns: AtomicU64::new(init_task_ns),
-        accumulated_task_ns: AtomicU64::new(0),
-        base_raw_counter: AtomicU64::new(init_raw),
-        accumulated_raw_counter: AtomicU64::new(0),
         tp_hits: AtomicU64::new(0),
         probe_slot_id: AtomicU64::new(armed_probe_slot_id),
+        lifecycle: spin::Mutex::new(PerfEventLifecycle::new(
+            !disabled,
+            init_now,
+            init_task_ns,
+            init_raw,
+            tp_ref.is_some(),
+        )),
         ring: spin::Once::new(),
         attached_bpf: spin::Mutex::new(None),
         is_group_leader: group_leader.is_none(),
-        group_leader: group_leader.as_ref().map(Arc::downgrade),
+        group_leader: group_leader.as_ref().map(|o| Arc::downgrade(&o.state)),
         paused_output: AtomicBool::new(false),
         group_members: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
     }) {
@@ -13368,9 +15121,9 @@ pub(super) fn sys_perf_event_open(
         }
     };
 
-    // Wrap in `PerfEventFdOwner` immediately so any subsequent error (group add,
-    // sampler registration, FD table install) disarms `armed_probe_slot_id`,
-    // releases the tracepoint subscriber, and unregisters cleanly.
+    // Wrap in `PerfEventFdOwner` immediately so any subsequent error (target
+    // ledger attach, group add, sampler registration, FD table install) disarms
+    // `armed_probe_slot_id`, releases the tracepoint subscriber, and unregisters cleanly.
     // Note (P1-3): If `Arc::try_new` itself fails with OOM, `PerfEventFdOwner::drop`
     // has ALREADY run inside `Arc::try_new` and released both `probe_slot_id` and
     // `Tracepoint::perf_subscribers`, so we must NOT call `rollback_open` again.
@@ -13378,14 +15131,28 @@ pub(super) fn sys_perf_event_open(
         Ok(o) => o,
         Err(_) => return Err(SyscallError::ENOMEM),
     };
-    if let Some(ref leader) = group_leader {
-        leader.add_group_member(&owner.state)?;
+    // Linearization point for per-task event lifetime: re-validate target
+    // eligibility/generation/revocation/image under target PCB lock and publish
+    // into `proc.perf_events` so exit/exec retirement sees every counting-only
+    // and sampling event from this point forward.
+    if let Some(tpid) = target_pid {
+        attach_task_perf_event(tpid, &owner.state)?;
+    }
+    if let Some(ref leader_owner) = group_leader {
+        if leader_owner.state.is_dead() {
+            return Err(SyscallError::ENODEV);
+        }
+        leader_owner.state.add_group_member(&owner.state)?;
     }
     if matches!(
         ev_type,
         PERF_TYPE_TRACEPOINT | PERF_TYPE_KPROBE | PERF_TYPE_UPROBE
     ) {
-        register_active_perf_sampler(&owner.state)?;
+        if !register_active_perf_sampler(&owner.state)? {
+            return Err(SyscallError::ENODEV);
+        }
+    } else if owner.state.is_dead() {
+        return Err(SyscallError::ENODEV);
     }
     install_anon_security_fd(PerfEventFile { owner }, (flags & PERF_FLAG_FD_CLOEXEC) != 0)
 }
@@ -13432,34 +15199,34 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                     if (arg & !PERF_IOC_FLAG_GROUP) != 0 {
                         return Some(Err(SyscallError::EINVAL));
                     }
-                    if (arg & PERF_IOC_FLAG_GROUP) != 0 {
-                        st.apply_group_op(PerfEventState::enable);
+                    let res = if (arg & PERF_IOC_FLAG_GROUP) != 0 {
+                        st.apply_group_op(PerfEventState::enable)
                     } else {
-                        st.enable();
-                    }
-                    Ok(0)
+                        st.enable()
+                    };
+                    res.map(|()| 0)
                 }
                 PERF_EVENT_IOC_DISABLE => {
                     if (arg & !PERF_IOC_FLAG_GROUP) != 0 {
                         return Some(Err(SyscallError::EINVAL));
                     }
-                    if (arg & PERF_IOC_FLAG_GROUP) != 0 {
-                        st.apply_group_op(PerfEventState::disable);
+                    let res = if (arg & PERF_IOC_FLAG_GROUP) != 0 {
+                        st.apply_group_op(PerfEventState::disable)
                     } else {
-                        st.disable();
-                    }
-                    Ok(0)
+                        st.disable()
+                    };
+                    res.map(|()| 0)
                 }
                 PERF_EVENT_IOC_RESET => {
                     if (arg & !PERF_IOC_FLAG_GROUP) != 0 {
                         return Some(Err(SyscallError::EINVAL));
                     }
-                    if (arg & PERF_IOC_FLAG_GROUP) != 0 {
-                        st.apply_group_op(PerfEventState::reset);
+                    let res = if (arg & PERF_IOC_FLAG_GROUP) != 0 {
+                        st.apply_group_op(PerfEventState::reset)
                     } else {
-                        st.reset();
-                    }
-                    Ok(0)
+                        st.reset()
+                    };
+                    res.map(|()| 0)
                 }
                 PERF_EVENT_IOC_PAUSE_OUTPUT => {
                     st.paused_output.store(arg != 0, Ordering::Release);
@@ -13506,9 +15273,14 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                             };
                             if !compatible {
                                 Err(SyscallError::EINVAL)
+                            } else if st.is_dead() {
+                                Err(SyscallError::ENODEV)
                             } else {
                                 {
                                     let mut guard = st.attached_bpf.lock();
+                                    if st.is_dead() {
+                                        return Some(Err(SyscallError::ENODEV));
+                                    }
                                     if guard.is_some() {
                                         return Some(Err(SyscallError::EEXIST));
                                     }
@@ -13520,14 +15292,27 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                                     st.ev_type,
                                     PERF_TYPE_HARDWARE | PERF_TYPE_SOFTWARE | PERF_TYPE_HW_CACHE
                                 ) {
-                                    if let Err(e) = register_active_perf_sampler(st) {
-                                        // Round-6 P2-1: Drop `Arc<BpfProgState>` outside `attached_bpf`
-                                        // spinlock so `BpfJitImage::drop` never runs under lock.
-                                        let rollback = st.attached_bpf.lock().take();
-                                        drop(rollback);
-                                        return Some(Err(e));
+                                    match register_active_perf_sampler(st) {
+                                        Ok(true) => {
+                                            arm_hw_pmu_if_needed(st);
+                                        }
+                                        Ok(false) => {
+                                            let rollback = st.attached_bpf.lock().take();
+                                            drop(rollback);
+                                            return Some(Err(SyscallError::ENODEV));
+                                        }
+                                        Err(e) => {
+                                            // Round-6 P2-1: Drop `Arc<BpfProgState>` outside `attached_bpf`
+                                            // spinlock so `BpfJitImage::drop` never runs under lock.
+                                            let rollback = st.attached_bpf.lock().take();
+                                            drop(rollback);
+                                            return Some(Err(e));
+                                        }
                                     }
-                                    arm_hw_pmu_if_needed(st);
+                                } else if st.is_dead() {
+                                    let rollback = st.attached_bpf.lock().take();
+                                    drop(rollback);
+                                    return Some(Err(SyscallError::ENODEV));
                                 }
                                 Ok(0)
                             }
@@ -21417,6 +23202,7 @@ mod uring_wave4_tests {
                     config: PERF_COUNT_SW_CPU_CLOCK,
                     target_pid: None,
                     target_generation: None,
+                    target_revocation_gen: None,
                     target_exec_gen: None,
                     opener_has_perfmon: true,
                     target_dead: AtomicBool::new(false),
@@ -21430,14 +23216,9 @@ mod uring_wave4_tests {
                     enabled: AtomicBool::new(false),
                     registered: AtomicBool::new(false),
                     hw_pmu_cpu: AtomicI32::new(-1),
-                    base_ns: AtomicU64::new(0),
-                    accumulated_ns: AtomicU64::new(0),
-                    base_task_ns: AtomicU64::new(0),
-                    accumulated_task_ns: AtomicU64::new(0),
-                    base_raw_counter: AtomicU64::new(0),
-                    accumulated_raw_counter: AtomicU64::new(0),
                     tp_hits: AtomicU64::new(0),
                     probe_slot_id: AtomicU64::new(0),
+                    lifecycle: spin::Mutex::new(PerfEventLifecycle::new(false, 0, 0, 0, false)),
                     ring: spin::Once::new(),
                     attached_bpf: spin::Mutex::new(None),
                     is_group_leader: is_leader,
@@ -21455,16 +23236,22 @@ mod uring_wave4_tests {
         leader.add_group_member(&child).expect("attach member 1");
         leader.add_group_member(&child2).expect("attach member 2");
         assert_eq!(child.add_group_member(&leader), Err(SyscallError::EINVAL));
-        leader.apply_group_op(PerfEventState::enable);
+        leader
+            .apply_group_op(PerfEventState::enable)
+            .expect("enable group");
         assert!(leader.enabled.load(Ordering::Acquire));
         assert!(child.enabled.load(Ordering::Acquire));
         assert!(child2.enabled.load(Ordering::Acquire));
         // Invoking a group op on a non-leader member must resolve the leader and toggle the whole group.
-        child.apply_group_op(PerfEventState::disable);
+        child
+            .apply_group_op(PerfEventState::disable)
+            .expect("disable group");
         assert!(!leader.enabled.load(Ordering::Acquire));
         assert!(!child.enabled.load(Ordering::Acquire));
         assert!(!child2.enabled.load(Ordering::Acquire));
-        child2.apply_group_op(PerfEventState::enable);
+        child2
+            .apply_group_op(PerfEventState::enable)
+            .expect("re-enable group");
         assert!(leader.enabled.load(Ordering::Acquire));
         assert!(child.enabled.load(Ordering::Acquire));
         assert!(child2.enabled.load(Ordering::Acquire));
@@ -22005,6 +23792,7 @@ mod uring_wave4_tests {
             config: 0,
             target_pid: None,
             target_generation: None,
+            target_revocation_gen: None,
             target_exec_gen: None,
             opener_has_perfmon: true,
             target_dead: AtomicBool::new(false),
@@ -22018,14 +23806,9 @@ mod uring_wave4_tests {
             enabled: AtomicBool::new(true),
             registered: AtomicBool::new(false),
             hw_pmu_cpu: AtomicI32::new(-1),
-            base_ns: AtomicU64::new(0),
-            accumulated_ns: AtomicU64::new(0),
-            base_task_ns: AtomicU64::new(0),
-            accumulated_task_ns: AtomicU64::new(0),
-            base_raw_counter: AtomicU64::new(0),
-            accumulated_raw_counter: AtomicU64::new(0),
             tp_hits: AtomicU64::new(0),
             probe_slot_id: AtomicU64::new(kp_slot),
+            lifecycle: spin::Mutex::new(PerfEventLifecycle::new(true, 0, 0, 0, false)),
             ring: spin::Once::new(),
             attached_bpf: spin::Mutex::new(Some(make_prog(8001, BPF_PROG_TYPE_KPROBE))),
             is_group_leader: true,
@@ -22083,6 +23866,7 @@ mod uring_wave4_tests {
             config: 0,
             target_pid: Some(7777),
             target_generation: None,
+            target_revocation_gen: None,
             target_exec_gen: None,
             opener_has_perfmon: true,
             target_dead: AtomicBool::new(false),
@@ -22096,14 +23880,9 @@ mod uring_wave4_tests {
             enabled: AtomicBool::new(true),
             registered: AtomicBool::new(false),
             hw_pmu_cpu: AtomicI32::new(-1),
-            base_ns: AtomicU64::new(0),
-            accumulated_ns: AtomicU64::new(0),
-            base_task_ns: AtomicU64::new(0),
-            accumulated_task_ns: AtomicU64::new(0),
-            base_raw_counter: AtomicU64::new(0),
-            accumulated_raw_counter: AtomicU64::new(0),
             tp_hits: AtomicU64::new(0),
             probe_slot_id: AtomicU64::new(up_slot),
+            lifecycle: spin::Mutex::new(PerfEventLifecycle::new(true, 0, 0, 0, false)),
             ring: spin::Once::new(),
             attached_bpf: spin::Mutex::new(Some(make_prog(8002, BPF_PROG_TYPE_KPROBE))),
             is_group_leader: true,
@@ -22150,6 +23929,7 @@ mod uring_wave4_tests {
             config: 0x333,
             target_pid: None,
             target_generation: None,
+            target_revocation_gen: None,
             target_exec_gen: None,
             opener_has_perfmon: true,
             target_dead: AtomicBool::new(false),
@@ -22163,14 +23943,9 @@ mod uring_wave4_tests {
             enabled: AtomicBool::new(true),
             registered: AtomicBool::new(false),
             hw_pmu_cpu: AtomicI32::new(-1),
-            base_ns: AtomicU64::new(0),
-            accumulated_ns: AtomicU64::new(0),
-            base_task_ns: AtomicU64::new(0),
-            accumulated_task_ns: AtomicU64::new(0),
-            base_raw_counter: AtomicU64::new(0),
-            accumulated_raw_counter: AtomicU64::new(0),
             tp_hits: AtomicU64::new(0),
             probe_slot_id: AtomicU64::new(0),
+            lifecycle: spin::Mutex::new(PerfEventLifecycle::new(true, 0, 0, 0, false)),
             ring: spin::Once::new(),
             attached_bpf: spin::Mutex::new(Some(make_prog(8003, BPF_PROG_TYPE_TRACEPOINT))),
             is_group_leader: true,
@@ -24258,19 +26033,26 @@ mod uring_wave4_tests {
         drop(btf2);
     }
 
-    fn make_test_perf_event(
+    fn make_test_perf_event_full(
         id: u64,
+        ev_type: u32,
+        config: u64,
         target_pid: Option<ProcessId>,
         target_generation: Option<u64>,
+        target_revocation_gen: Option<u64>,
         target_exec_gen: Option<u64>,
         opener_has_perfmon: bool,
+        enabled: bool,
+        init_task_ns: u64,
     ) -> Arc<PerfEventState> {
+        let init_now = crate::time::monotonic_ns();
         Arc::try_new(PerfEventState {
             id,
-            ev_type: PERF_TYPE_SOFTWARE,
-            config: PERF_COUNT_SW_CPU_CLOCK,
+            ev_type,
+            config,
             target_pid,
             target_generation,
+            target_revocation_gen,
             target_exec_gen,
             opener_has_perfmon,
             target_dead: AtomicBool::new(false),
@@ -24281,17 +26063,18 @@ mod uring_wave4_tests {
             sample_period: AtomicU64::new(1),
             sample_type: PERF_SAMPLE_IP | PERF_SAMPLE_TIME,
             sample_ticks: AtomicU64::new(0),
-            enabled: AtomicBool::new(true),
+            enabled: AtomicBool::new(enabled),
             registered: AtomicBool::new(false),
             hw_pmu_cpu: AtomicI32::new(-1),
-            base_ns: AtomicU64::new(0),
-            accumulated_ns: AtomicU64::new(0),
-            base_task_ns: AtomicU64::new(0),
-            accumulated_task_ns: AtomicU64::new(0),
-            base_raw_counter: AtomicU64::new(0),
-            accumulated_raw_counter: AtomicU64::new(0),
             tp_hits: AtomicU64::new(0),
             probe_slot_id: AtomicU64::new(0),
+            lifecycle: spin::Mutex::new(PerfEventLifecycle::new(
+                enabled,
+                init_now,
+                init_task_ns,
+                0,
+                false,
+            )),
             ring: spin::Once::new(),
             attached_bpf: spin::Mutex::new(None),
             is_group_leader: true,
@@ -24307,45 +26090,176 @@ mod uring_wave4_tests {
         mm::publish_heap_budgets();
         let pid: ProcessId = 9101;
         let gen: u64 = 42;
+        let rev_gen: u64 = 0;
         let exec_gen: u64 = 7;
 
-        let unpriv = make_test_perf_event(99101, Some(pid), Some(gen), Some(exec_gen), false);
-        let priv_ev = make_test_perf_event(99102, Some(pid), Some(gen), Some(exec_gen), true);
+        // Include both a registered sampler AND a counting-only (unregistered)
+        // unprivileged event, plus a privileged event and an image-bound uprobe.
+        let unpriv_sampler = make_test_perf_event_full(
+            99101,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            Some(pid),
+            Some(gen),
+            Some(rev_gen),
+            None,
+            false,
+            true,
+            10_000_000,
+        );
+        let unpriv_counting = make_test_perf_event_full(
+            99111,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            Some(pid),
+            Some(gen),
+            Some(rev_gen),
+            None,
+            false,
+            true,
+            10_000_000,
+        );
+        let priv_ev = make_test_perf_event_full(
+            99102,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            Some(pid),
+            Some(gen),
+            Some(rev_gen),
+            None,
+            true,
+            true,
+            10_000_000,
+        );
+        let uprobe_ev = make_test_perf_event_full(
+            99112,
+            PERF_TYPE_UPROBE,
+            0,
+            Some(pid),
+            Some(gen),
+            Some(rev_gen),
+            Some(exec_gen),
+            true,
+            true,
+            10_000_000,
+        );
 
-        register_active_perf_sampler(&unpriv).expect("register unpriv");
-        register_active_perf_sampler(&priv_ev).expect("register priv");
+        assert_eq!(register_active_perf_sampler(&unpriv_sampler), Ok(true));
+        assert_eq!(register_active_perf_sampler(&priv_ev), Ok(true));
+        assert_eq!(register_active_perf_sampler(&uprobe_ev), Ok(true));
+        assert!(!unpriv_counting.registered.load(Ordering::Acquire));
 
-        // Pre-exec matching identity succeeds for both.
-        assert!(unpriv.matches_target_identity(pid as u64, Some((gen, exec_gen, true))));
-        assert!(priv_ev.matches_target_identity(pid as u64, Some((gen, exec_gen, true))));
+        // Pre-exec matching identity succeeds for all.
+        assert!(unpriv_sampler.matches_target_identity(pid as u64, Some((gen, rev_gen, exec_gen))));
+        assert!(priv_ev.matches_target_identity(pid as u64, Some((gen, rev_gen, exec_gen))));
+        assert!(uprobe_ev.matches_target_identity(pid as u64, Some((gen, rev_gen, exec_gen))));
 
-        // Ordinary (dumpable) exec leaves both attached and matching.
-        detach_perf_events_for_exec(pid, gen, false);
-        assert!(unpriv.registered.load(Ordering::Acquire));
-        assert!(!unpriv.target_dead.load(Ordering::Acquire));
-        assert!(unpriv.matches_target_identity(pid as u64, Some((gen, exec_gen + 1, true))));
+        // Register synthetic ledger bucket so counting-only and uprobe events
+        // are covered via `TASK_PERF_LEDGER` as well as `ACTIVE_PERF_SAMPLERS`.
+        {
+            let mut bucket = alloc::boxed::Box::try_new(TaskPerfBucket::new()).expect("bucket");
+            bucket
+                .unpriv
+                .try_push(TaskPerfEntry {
+                    event_id: unpriv_sampler.id,
+                    rev_gen,
+                    exec_gen: 0,
+                    weak: Arc::downgrade(&unpriv_sampler),
+                })
+                .expect("push sampler");
+            bucket
+                .unpriv
+                .try_push(TaskPerfEntry {
+                    event_id: unpriv_counting.id,
+                    rev_gen,
+                    exec_gen: 0,
+                    weak: Arc::downgrade(&unpriv_counting),
+                })
+                .expect("push counting");
+            bucket
+                .uprobes
+                .try_push(TaskPerfEntry {
+                    event_id: uprobe_ev.id,
+                    rev_gen,
+                    exec_gen,
+                    weak: Arc::downgrade(&uprobe_ev),
+                })
+                .expect("push uprobe");
+            TASK_PERF_LEDGER
+                .lock()
+                .try_insert((pid, gen), bucket)
+                .expect("insert bucket");
+            let _ = ACTIVE_TASK_PERF_LEDGER_COUNT.fetch_update(
+                Ordering::SeqCst,
+                Ordering::Acquire,
+                |c| c.checked_add(1),
+            );
+        }
 
-        // Even before detach runs, a nondumpable post-exec identity is rejected
-        // for the unprivileged opener while allowed for CAP_PERFMON.
-        assert!(!unpriv.matches_target_identity(pid as u64, Some((gen, exec_gen + 1, false))));
-        assert!(priv_ev.matches_target_identity(pid as u64, Some((gen, exec_gen + 1, false))));
+        // Ordinary (non-AT_SECURE) exec bumps `exec_gen` but leaves `rev_gen`
+        // unchanged: software events survive while old-image uprobes retire.
+        let mut ord_detach = ExecPerfDetach {
+            pid,
+            generation: gen,
+            old_exec_gen: exec_gen,
+            new_revocation_gen: rev_gen,
+            exec_cpu_ns: 25_000_000,
+            revoked_unpriv: false,
+        };
+        detach_unpriv_perf_events_for_exec(&mut ord_detach);
+        assert!(unpriv_sampler.registered.load(Ordering::Acquire));
+        assert!(!unpriv_sampler.target_dead.load(Ordering::Acquire));
+        assert!(!unpriv_counting.target_dead.load(Ordering::Acquire));
+        assert!(
+            unpriv_sampler.matches_target_identity(pid as u64, Some((gen, rev_gen, exec_gen + 1)))
+        );
+        // Old-image uprobe mismatches new `exec_gen` even before detach runs,
+        // and retires cleanly via `detach_uprobe_perf_events_for_exec`.
+        assert!(!uprobe_ev.matches_target_identity(pid as u64, Some((gen, rev_gen, exec_gen + 1))));
+        detach_uprobe_perf_events_for_exec(ord_detach);
+        assert!(uprobe_ev.target_dead.load(Ordering::Acquire));
+        assert!(!uprobe_ev.registered.load(Ordering::Acquire));
 
-        // Privileged / nondumpable exec detaches and kills the unprivileged
-        // event, cannot be re-enabled, while preserving the CAP_PERFMON event.
-        detach_perf_events_for_exec(pid, gen, true);
-        assert!(unpriv.target_dead.load(Ordering::Acquire));
-        assert!(!unpriv.enabled.load(Ordering::Acquire));
-        assert!(!unpriv.registered.load(Ordering::Acquire));
-        unpriv.enable();
-        assert!(!unpriv.enabled.load(Ordering::Acquire));
-        register_active_perf_sampler(&unpriv).expect("dead register no-op");
-        assert!(!unpriv.registered.load(Ordering::Acquire));
+        // Even before detach runs, an incremented `rev_gen` rejects unprivileged
+        // samples while preserving CAP_PERFMON.
+        assert!(!unpriv_sampler
+            .matches_target_identity(pid as u64, Some((gen, rev_gen + 1, exec_gen + 2))));
+        assert!(priv_ev.matches_target_identity(pid as u64, Some((gen, rev_gen + 1, exec_gen + 2))));
 
+        // Privileged / AT_SECURE exec retires BOTH registered and counting-only
+        // unprivileged events, freezing their final task_clock interval monotonically.
+        let mut priv_detach = ExecPerfDetach {
+            pid,
+            generation: gen,
+            old_exec_gen: exec_gen + 1,
+            new_revocation_gen: rev_gen + 1,
+            exec_cpu_ns: 45_000_000,
+            revoked_unpriv: true,
+        };
+        detach_unpriv_perf_events_for_exec(&mut priv_detach);
+        // Empty bucket is reclaimed automatically once all entries drain.
+        assert!(!TASK_PERF_LEDGER.lock().contains_key(&(pid, gen)));
+        for ev in [&unpriv_sampler, &unpriv_counting] {
+            assert!(ev.target_dead.load(Ordering::Acquire));
+            assert!(!ev.enabled.load(Ordering::Acquire));
+            assert!(!ev.registered.load(Ordering::Acquire));
+            // Authoritative pre-exec delta (45ms - 10ms = 35ms) is preserved!
+            let (val, _en) = ev.current_value();
+            assert_eq!(val, 35_000_000);
+            // Dead state is permanent: enable() and register cannot revive it.
+            assert_eq!(ev.enable(), Ok(()));
+            assert!(!ev.enabled.load(Ordering::Acquire));
+            assert_eq!(register_active_perf_sampler(ev), Ok(false));
+            assert!(!ev.registered.load(Ordering::Acquire));
+        }
+
+        // CAP_PERFMON non-uprobe event remains live and registered.
         assert!(!priv_ev.target_dead.load(Ordering::Acquire));
         assert!(priv_ev.enabled.load(Ordering::Acquire));
         assert!(priv_ev.registered.load(Ordering::Acquire));
 
-        unregister_active_perf_sampler(priv_ev.id);
+        let priv_owner = PerfEventFdOwner { state: priv_ev };
+        drop(priv_owner);
     }
 
     #[test]
@@ -24355,25 +26269,936 @@ mod uring_wave4_tests {
         let old_gen: u64 = 100;
         let reused_gen: u64 = 101;
 
-        let ev_unpriv = make_test_perf_event(99103, Some(pid), Some(old_gen), Some(1), false);
-        let ev_priv = make_test_perf_event(99104, Some(pid), Some(old_gen), Some(1), true);
-        register_active_perf_sampler(&ev_unpriv).expect("register unpriv");
-        register_active_perf_sampler(&ev_priv).expect("register priv");
+        let ev_unpriv = make_test_perf_event_full(
+            99103,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            Some(pid),
+            Some(old_gen),
+            Some(0),
+            None,
+            false,
+            true,
+            5_000_000,
+        );
+        let ev_priv = make_test_perf_event_full(
+            99104,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            Some(pid),
+            Some(old_gen),
+            Some(0),
+            None,
+            true,
+            true,
+            5_000_000,
+        );
+        let ev_counting = make_test_perf_event_full(
+            99105,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            Some(pid),
+            Some(old_gen),
+            Some(0),
+            None,
+            false,
+            true,
+            5_000_000,
+        );
+        assert_eq!(register_active_perf_sampler(&ev_unpriv), Ok(true));
+        assert_eq!(register_active_perf_sampler(&ev_priv), Ok(true));
 
         // A recycled PID with a new process generation must NEVER match, even
         // for a CAP_PERFMON opener and even before exit detachment runs.
-        assert!(!ev_unpriv.matches_target_identity(pid as u64, Some((reused_gen, 1, true))));
-        assert!(!ev_priv.matches_target_identity(pid as u64, Some((reused_gen, 1, true))));
+        assert!(!ev_unpriv.matches_target_identity(pid as u64, Some((reused_gen, 0, 1))));
+        assert!(!ev_priv.matches_target_identity(pid as u64, Some((reused_gen, 0, 1))));
         assert!(!ev_unpriv.matches_target_identity(pid as u64, None));
 
-        // Task exit detaches BOTH unprivileged and privileged events targeting
-        // `(pid, old_gen)`.
-        detach_perf_events_for_exit(pid, old_gen);
-        for ev in [&ev_unpriv, &ev_priv] {
+        // Task exit detaches BOTH registered and counting-only events targeting
+        // `(pid, old_gen)` and commits final monotonic counter values.
+        {
+            let mut bucket = alloc::boxed::Box::try_new(TaskPerfBucket::new()).expect("bucket");
+            bucket
+                .unpriv
+                .try_push(TaskPerfEntry {
+                    event_id: ev_unpriv.id,
+                    rev_gen: 0,
+                    exec_gen: 0,
+                    weak: Arc::downgrade(&ev_unpriv),
+                })
+                .expect("push unpriv");
+            bucket
+                .unpriv
+                .try_push(TaskPerfEntry {
+                    event_id: ev_counting.id,
+                    rev_gen: 0,
+                    exec_gen: 0,
+                    weak: Arc::downgrade(&ev_counting),
+                })
+                .expect("push counting");
+            bucket
+                .privileged
+                .try_push(TaskPerfEntry {
+                    event_id: ev_priv.id,
+                    rev_gen: 0,
+                    exec_gen: 0,
+                    weak: Arc::downgrade(&ev_priv),
+                })
+                .expect("push priv");
+            TASK_PERF_LEDGER
+                .lock()
+                .try_insert((pid, old_gen), bucket)
+                .expect("insert exit bucket");
+            let _ = ACTIVE_TASK_PERF_LEDGER_COUNT.fetch_update(
+                Ordering::SeqCst,
+                Ordering::Acquire,
+                |c| c.checked_add(1),
+            );
+        }
+        detach_perf_events_for_exit(pid, old_gen, 30_000_000);
+        for ev in [&ev_unpriv, &ev_priv, &ev_counting] {
             assert!(ev.target_dead.load(Ordering::Acquire));
             assert!(!ev.enabled.load(Ordering::Acquire));
             assert!(!ev.registered.load(Ordering::Acquire));
-            assert!(!ev.matches_target_identity(pid as u64, Some((old_gen, 1, true))));
+            assert!(!ev.matches_target_identity(pid as u64, Some((old_gen, 0, 1))));
         }
+        assert_eq!(ev_unpriv.current_value().0, 25_000_000);
+        assert_eq!(ev_counting.current_value().0, 25_000_000);
+    }
+
+    static PERF_WAKE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+    #[test]
+    fn perf_event_poll_hup_and_reset_semantics() {
+        use crate::process::FileOps;
+        let _wake_guard = PERF_WAKE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let st = make_test_perf_event_full(
+            99120,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            0,
+        );
+        // Seed non-zero accumulated enabled time & counter to verify RESET
+        // preserves `time_enabled` while zeroing counter values.
+        {
+            let mut lc = st.lifecycle.lock();
+            lc.accumulated_enabled_ns = 123_456;
+            lc.accumulated_cpu_clock_ns = 123_456;
+        }
+        assert_eq!(st.reset(), Ok(()));
+        let (val_after_reset, en_after_reset) = st.current_value();
+        assert!(
+            en_after_reset >= 123_456,
+            "PERF_EVENT_IOC_RESET must preserve time_enabled"
+        );
+        assert!(val_after_reset < en_after_reset);
+
+        let owner = Arc::try_new(PerfEventFdOwner {
+            state: Arc::clone(&st),
+        })
+        .expect("owner");
+        let file = PerfEventFile {
+            owner: Arc::clone(&owner),
+        };
+        // Live event with empty ring reports no POLLHUP and exposes WaitKey::PerfEvent.
+        assert_eq!(file.try_poll_ready_fast(0), Some(0));
+        assert_eq!(
+            file.try_poll_ready_fast(crate::poll::POLLIN as u16),
+            Some(0)
+        );
+        let expected_key = crate::wait_key::WaitKey::PerfEvent(st.id);
+        let epoch_before = crate::wait_key::current_epoch(expected_key);
+        if let crate::poll::PollArm::Dyn {
+            probe, wait_key, ..
+        } = file.poll_arm()
+        {
+            assert_eq!(wait_key, Some(expected_key));
+            let status = probe.poll_status_read();
+            assert!(!status.readable);
+            assert!(!status.hup);
+        } else {
+            panic!("expected Dyn PollArm");
+        }
+
+        // IRQ sample wake sets the per-slot bitmask and bumps WaitKey::PerfEvent epoch, then drains cleanly.
+        notify_perf_sampler_wake_irq(0, st.id);
+        assert!(PERF_WAKE_PENDING.load(Ordering::Acquire));
+        let epoch_after_irq = crate::wait_key::current_epoch(expected_key);
+        assert!(epoch_after_irq > epoch_before);
+        drain_deferred_perf_wakes();
+
+        // Retiring the event publishes POLLHUP even when caller requested events == 0
+        // and notifies WaitKey::PerfEvent so blocked poll/epoll wakes immediately.
+        let epoch_before_retire = crate::wait_key::current_epoch(expected_key);
+        st.retire(None);
+        assert!(crate::wait_key::current_epoch(expected_key) > epoch_before_retire);
+        assert_eq!(
+            file.try_poll_ready_fast(0),
+            Some(crate::poll::POLLHUP as u16)
+        );
+        assert_eq!(
+            file.try_poll_ready_fast(crate::poll::POLLIN as u16),
+            Some(crate::poll::POLLHUP as u16)
+        );
+        if let crate::poll::PollArm::Dyn { probe, .. } = file.poll_arm() {
+            let status = probe.poll_status_read();
+            assert!(!status.readable);
+            assert!(status.hup);
+        } else {
+            panic!("expected Dyn PollArm");
+        }
+
+        // Resetting a retired event zeroes counters without reviving enabled/live state.
+        assert_eq!(st.reset(), Ok(()));
+        assert!(st.target_dead.load(Ordering::Acquire));
+        assert!(!st.enabled.load(Ordering::Acquire));
+        assert_eq!(st.current_value().0, 0);
+        assert!(st.current_value().1 >= 123_456);
+        drop(file);
+        drop(owner);
+    }
+
+    #[test]
+    fn perf_event_real_process_lifecycle_and_ledger_pruning() {
+        mm::publish_heap_budgets();
+        let proc_arc = crate::process::Process::try_new_pcb(
+            0,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("perf_life_test", ""),
+            10,
+        )
+        .expect("create target PCB");
+        let pid = crate::process::insert_test_pcb_slot(Arc::clone(&proc_arc));
+        struct TestSlotGuard(ProcessId);
+        impl Drop for TestSlotGuard {
+            fn drop(&mut self) {
+                crate::process::replace_test_pcb_slot(self.0, None);
+            }
+        }
+        let _guard = TestSlotGuard(pid);
+        let (target_gen, target_rev, target_exec) = {
+            let mut p = proc_arc.lock();
+            p.cpu_time = 20; // 20 ms
+            (
+                p.generation,
+                p.thread_group.perf_exec_revocation_gen(),
+                p.mm.exec_gen(),
+            )
+        };
+
+        // 1. Repeated open/close prunes expired weak entries so ledger stays bounded.
+        for i in 0..8u64 {
+            let tmp = make_test_perf_event_full(
+                99200 + i,
+                PERF_TYPE_SOFTWARE,
+                PERF_COUNT_SW_TASK_CLOCK,
+                Some(pid),
+                Some(target_gen),
+                Some(target_rev),
+                None,
+                false,
+                true,
+                20_000_000,
+            );
+            attach_task_perf_event(pid, &tmp).expect("attach transient");
+            drop(tmp);
+        }
+        let live_unpriv = make_test_perf_event_full(
+            99250,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            Some(pid),
+            Some(target_gen),
+            Some(target_rev),
+            None,
+            false,
+            true,
+            20_000_000,
+        );
+        let live_unpriv_no_preread = make_test_perf_event_full(
+            99249,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            Some(pid),
+            Some(target_gen),
+            Some(target_rev),
+            None,
+            false,
+            true,
+            20_000_000,
+        );
+        let live_priv = make_test_perf_event_full(
+            99251,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            Some(pid),
+            Some(target_gen),
+            Some(target_rev),
+            None,
+            true,
+            true,
+            20_000_000,
+        );
+        let live_uprobe = make_test_perf_event_full(
+            99252,
+            PERF_TYPE_UPROBE,
+            0,
+            Some(pid),
+            Some(target_gen),
+            Some(target_rev),
+            Some(target_exec),
+            true,
+            true,
+            20_000_000,
+        );
+        attach_task_perf_event(pid, &live_unpriv).expect("attach live_unpriv");
+        attach_task_perf_event(pid, &live_unpriv_no_preread).expect("attach no_preread");
+        attach_task_perf_event(pid, &live_priv).expect("attach live_priv");
+        attach_task_perf_event(pid, &live_uprobe).expect("attach live_uprobe");
+        assert_eq!(
+            TASK_PERF_LEDGER
+                .lock()
+                .get(&(pid, target_gen))
+                .map_or(0, |b| b.total_len()),
+            4,
+            "expired Weak entries must be pruned on admission"
+        );
+
+        // 2. Advance CPU time and verify live reads observe it, then run real
+        // `commit_exec_memory_space_swap(..., at_secure=true)`: even BEFORE
+        // `detach_unpriv_perf_events_for_exec` runs — AND even for an event
+        // that never had a pre-exec `current_value()` read — lazy `current_value()`
+        // MUST freeze at the authoritative exec cutoff (35ms -> delta 15ms),
+        // NEVER 0 and NEVER post-exec CPU time (80ms).
+        {
+            let mut p = proc_arc.lock();
+            p.cpu_time = 35; // 35 ms at exec commit
+        }
+        assert_eq!(live_unpriv.current_value().0, 15_000_000);
+        let (_, _, _, _, _, mut exec_detach) =
+            crate::process::commit_exec_memory_space_swap(pid, &proc_arc, 0, 0, true, None);
+        {
+            let mut p = proc_arc.lock();
+            p.cpu_time = 80; // post-exec CPU time must never leak to pre-exec unpriv event
+        }
+        // Lazy read triggers authoritative retirement at 35ms (delta = 15ms)
+        // for BOTH pre-read and never-pre-read unprivileged events.
+        assert_eq!(live_unpriv.current_value().0, 15_000_000);
+        assert!(live_unpriv.target_dead.load(Ordering::Acquire));
+        assert_eq!(live_unpriv_no_preread.current_value().0, 15_000_000);
+        assert!(live_unpriv_no_preread.target_dead.load(Ordering::Acquire));
+        detach_unpriv_perf_events_for_exec(&mut exec_detach);
+        detach_uprobe_perf_events_for_exec(exec_detach);
+        assert!(live_uprobe.target_dead.load(Ordering::Acquire));
+        // Privileged non-uprobe event continues observing post-exec CPU time (80ms - 20ms = 60ms).
+        assert_eq!(live_priv.current_value().0, 60_000_000);
+        assert!(!live_priv.target_dead.load(Ordering::Acquire));
+
+        // 3. Stale revocation_gen admission is rejected with EACCES.
+        let stale_unpriv = make_test_perf_event_full(
+            99253,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            Some(pid),
+            Some(target_gen),
+            Some(target_rev),
+            None,
+            false,
+            true,
+            20_000_000,
+        );
+        assert_eq!(
+            attach_task_perf_event(pid, &stale_unpriv),
+            Err(SyscallError::EACCES)
+        );
+
+        // 4. `Provisioning` rejects new attachments with ESRCH.
+        {
+            let mut p = proc_arc.lock();
+            p.state = crate::process::ProcessState::Provisioning;
+        }
+        let prov_ev = make_test_perf_event_full(
+            99254,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            Some(pid),
+            Some(target_gen),
+            Some(target_rev + 1),
+            None,
+            true,
+            true,
+            0,
+        );
+        assert_eq!(
+            attach_task_perf_event(pid, &prov_ev),
+            Err(SyscallError::ESRCH)
+        );
+        {
+            let mut p = proc_arc.lock();
+            p.state = crate::process::ProcessState::Ready;
+        }
+
+        // 5. Real `terminate_process` drains the ledger and retires surviving events.
+        {
+            let mut p = proc_arc.lock();
+            p.cpu_time = 95;
+        }
+        crate::process::terminate_process(pid, 0);
+        assert!(live_priv.target_dead.load(Ordering::Acquire));
+        assert_eq!(live_priv.current_value().0, 75_000_000);
+        assert!(!TASK_PERF_LEDGER.lock().contains_key(&(pid, target_gen)));
+
+        // 6. Recycled PID slot with a brand-new PCB (new generation) never matches
+        // an event bound to the old generation — neither in IRQ nor in `current_value()`.
+        let reused_arc = crate::process::Process::try_new_pcb(
+            0,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("perf_reused", ""),
+            10,
+        )
+        .expect("reused PCB");
+        reused_arc.lock().cpu_time = 500;
+        crate::process::replace_test_pcb_slot(pid, Some(Arc::clone(&reused_arc)));
+        let orphan_ev = make_test_perf_event_full(
+            99255,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            Some(pid),
+            Some(target_gen),
+            Some(0),
+            None,
+            true,
+            true,
+            20_000_000,
+        );
+        let live_id = try_live_perf_target_identity(pid);
+        assert!(!orphan_ev.matches_target_identity(pid as u64, live_id));
+        // Reading the orphan event against the recycled PID must NOT leak 500ms!
+        assert_eq!(orphan_ev.current_value().0, 0);
+        assert!(orphan_ev.target_dead.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn perf_event_deferred_probe_queue_preserves_full_64bit_slot_ids() {
+        // Test capacity, deduplication, and full 64-bit preservation on an
+        // isolated local queue so parallel tests calling `retire_inner()`
+        // cannot race with the saturation assertion.
+        let mut local = DeferredProbeRemovalQueue::<4>::new();
+        let sentinel_slot: u64 = 0x8000_0001_2345_6789;
+        assert!(local.enqueue(PERF_TYPE_KPROBE, sentinel_slot));
+        // Duplicate enqueue deduplicates cleanly.
+        assert!(local.enqueue(PERF_TYPE_KPROBE, sentinel_slot));
+        for i in 1..4u64 {
+            assert!(local.enqueue(PERF_TYPE_KPROBE, sentinel_slot + i));
+        }
+        assert!(!local.enqueue(PERF_TYPE_KPROBE, sentinel_slot + 4));
+        let drained = local.take_all();
+        assert_eq!(drained[0], (PERF_TYPE_KPROBE, sentinel_slot));
+        assert_eq!(drained[3], (PERF_TYPE_KPROBE, sentinel_slot + 3));
+        assert!(local.enqueue(PERF_TYPE_UPROBE, sentinel_slot + 4));
+
+        // Verify the global `.bss` queue has capacity for every possible live
+        // dynamic kprobe + uprobe slot in the kernel and drains cleanly.
+        assert_eq!(
+            MAX_DEFERRED_PERF_PROBES,
+            crate::probes::MAX_INT3_KPROBES + crate::probes::MAX_INT3_UPROBES
+        );
+        assert!(enqueue_deferred_probe_removal(
+            PERF_TYPE_KPROBE,
+            sentinel_slot
+        ));
+        drain_deferred_perf_probe_removals();
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn perf_event_io_uring_multishot_poll_overflow_and_epoll_watch_detach() {
+        use crate::process::FileOps;
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        let _wake_guard = PERF_WAKE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Counting-only perf event (never registered in `ACTIVE_PERF_SAMPLERS`)
+        // to prove deferred + overflow wakes do NOT depend on sampler slots.
+        let st = make_test_perf_event_full(
+            99601,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            0,
+        );
+        let owner = Arc::try_new(PerfEventFdOwner {
+            state: Arc::clone(&st),
+        })
+        .expect("owner");
+        let file = PerfEventFile {
+            owner: Arc::clone(&owner),
+        };
+        let key = crate::wait_key::WaitKey::PerfEvent(st.id);
+
+        // 1. Register an io_uring multishot POLL_ADD watching `WaitKey::PerfEvent`.
+        let ring_id = 99_601u64;
+        let ring_state = make_test_io_uring_state(ring_id, 8, 16);
+        crate::wait_key::inc_active_io_uring_polls();
+        assert!(register_uring_poll_sub(key, ring_id));
+        let crate::poll::PollArm::Dyn { probe, .. } = file.poll_arm() else {
+            panic!("expected Dyn PollArm");
+        };
+        let kind_arc = Arc::try_new(super::poll::FdKind::Dyn {
+            probe,
+            write_end: false,
+            wait_key: Some(key),
+        })
+        .expect("kind arc");
+        // lint-fetch-add: allow (test inflight SQE count)
+        ring_state.inflight_sqes.fetch_add(1, Ordering::AcqRel);
+        ring_state
+            .async_reqs
+            .lock()
+            .try_push(AsyncReqEntry {
+                req_id: 99601,
+                user_data: 0xfeed_601,
+                kind: AsyncReqKind::Poll {
+                    fd: 42,
+                    fixed: false,
+                    watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
+                    multishot: true,
+                    notify_pending: false,
+                    kind: kind_arc,
+                    file: None,
+                    wait_key: Some(key),
+                },
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .expect("push poll req");
+
+        // 1a. Direct softirq deferred notification sets `notify_pending = true`
+        // (sample readiness path). Retry briefly if a concurrent test holds
+        // `IO_URING_POLL_SUBS`.
+        let mut notified = false;
+        for _ in 0..64 {
+            if try_notify_io_uring_wait_key(key) {
+                notified = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        assert!(notified);
+        {
+            let mut reqs = ring_state.async_reqs.lock();
+            let AsyncReqKind::Poll {
+                ref mut notify_pending,
+                ..
+            } = reqs.as_mut_slice()[0].kind
+            else {
+                panic!("expected Poll req");
+            };
+            assert!(
+                *notify_pending,
+                "deferred perf wake must mark io_uring multishot POLL_ADD notify_pending"
+            );
+            *notify_pending = false;
+        }
+        ring_state
+            .poll_recheck_queued
+            .store(false, Ordering::Release);
+
+        // 1b. Attach an epoll watch for `WaitKey::PerfEvent(st.id)` and verify
+        // retiring the event retains the watch (delivering `POLLHUP`) while
+        // overflow recovery STILL reaches both epoll and io_uring even for a
+        // retired, unregistered counting-only event.
+        let ep = crate::epoll::create_epoll_instance().expect("epoll");
+        let ep_id = ep.id;
+        let ep_target = match file.poll_arm() {
+            crate::poll::PollArm::Dyn {
+                probe, write_end, ..
+            } => crate::epoll::EpollTarget::Dyn { probe, write_end },
+            _ => panic!("expected Dyn PollArm"),
+        };
+        crate::epoll::epoll_ctl_add(
+            &ep,
+            42,
+            key,
+            0,
+            ep_target,
+            crate::poll::POLLIN as u32,
+            0xbeef_601,
+        )
+        .expect("epoll_ctl add perf");
+        let ep_epoch_before =
+            crate::wait_key::current_epoch(crate::wait_key::WaitKey::Epoll(ep_id));
+
+        // 1c. Also attach an UNRELATED LIVE perf event to BOTH io_uring multishot
+        // POLL_ADD and epoll (EPOLLET) to verify that `PERF_RETIRE_WAKE_OVERFLOW`
+        // recovery wakes ONLY retired (`POLLHUP`) events and never generates
+        // duplicate readiness notifications on unrelated live events.
+        let live_other = make_test_perf_event_full(
+            99602,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            0,
+        );
+        let live_other_owner = Arc::try_new(PerfEventFdOwner {
+            state: Arc::clone(&live_other),
+        })
+        .expect("live_other owner");
+        let live_other_file = PerfEventFile {
+            owner: Arc::clone(&live_other_owner),
+        };
+        let live_other_key = crate::wait_key::WaitKey::PerfEvent(live_other.id);
+        crate::wait_key::inc_active_io_uring_polls();
+        assert!(register_uring_poll_sub(live_other_key, ring_id));
+        let crate::poll::PollArm::Dyn {
+            probe: live_probe, ..
+        } = live_other_file.poll_arm()
+        else {
+            panic!("expected Dyn PollArm");
+        };
+        let live_kind_arc = Arc::try_new(super::poll::FdKind::Dyn {
+            probe: live_probe,
+            write_end: false,
+            wait_key: Some(live_other_key),
+        })
+        .expect("live kind arc");
+        // lint-fetch-add: allow (test inflight SQE count)
+        ring_state.inflight_sqes.fetch_add(1, Ordering::AcqRel);
+        ring_state
+            .async_reqs
+            .lock()
+            .try_push(AsyncReqEntry {
+                req_id: 99602,
+                user_data: 0xfeed_602,
+                kind: AsyncReqKind::Poll {
+                    fd: 43,
+                    fixed: false,
+                    watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
+                    multishot: true,
+                    notify_pending: false,
+                    kind: live_kind_arc,
+                    file: None,
+                    wait_key: Some(live_other_key),
+                },
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .expect("push live poll req");
+        let live_ep = crate::epoll::create_epoll_instance().expect("live epoll");
+        let live_ep_id = live_ep.id;
+        let live_ep_target = match live_other_file.poll_arm() {
+            crate::poll::PollArm::Dyn {
+                probe, write_end, ..
+            } => crate::epoll::EpollTarget::Dyn { probe, write_end },
+            _ => panic!("expected Dyn PollArm"),
+        };
+        crate::epoll::epoll_ctl_add(
+            &live_ep,
+            43,
+            live_other_key,
+            0,
+            live_ep_target,
+            (crate::poll::POLLIN as u32) | crate::epoll::EPOLLET,
+            0xbeef_602,
+        )
+        .expect("epoll_ctl add live perf");
+        let live_ep_epoch_before =
+            crate::wait_key::current_epoch(crate::wait_key::WaitKey::Epoll(live_ep_id));
+        let live_key_epoch_before = crate::wait_key::current_epoch(live_other_key);
+
+        // Retire target while FD owner stays open; clear notify_pending and
+        // force retirement wake-ring overflow recovery to prove recovery reaches
+        // retired events without spuriously waking unrelated live events.
+        st.retire(None);
+        {
+            let mut reqs = ring_state.async_reqs.lock();
+            if let AsyncReqKind::Poll {
+                ref mut notify_pending,
+                ..
+            } = reqs.as_mut_slice()[0].kind
+            {
+                *notify_pending = false;
+            }
+        }
+        ring_state
+            .poll_recheck_queued
+            .store(false, Ordering::Release);
+        PERF_RETIRE_POLL_WAKE_OVERFLOW.store(true, Ordering::Release);
+        PERF_RETIRE_URING_WAKE_OVERFLOW.store(true, Ordering::Release);
+        PERF_WAKE_PENDING.store(true, Ordering::Release);
+        // Retry draining if a concurrent test momentarily held `IO_URING_POLL_SUBS`
+        // or `EPOLL_TABLE` causing softirq `try_lock` to defer cleanly.
+        for _ in 0..64 {
+            drain_deferred_perf_wakes();
+            if !PERF_WAKE_PENDING.load(Ordering::Acquire) {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+
+        {
+            let reqs = ring_state.async_reqs.lock();
+            let AsyncReqKind::Poll { notify_pending, .. } = reqs.as_slice()[0].kind else {
+                panic!("expected Poll req");
+            };
+            assert!(
+                notify_pending,
+                "overflow recovery must wake io_uring POLL_ADD even for retired unregistered events"
+            );
+            let AsyncReqKind::Poll {
+                notify_pending: live_pending,
+                ..
+            } = reqs.as_slice()[1].kind
+            else {
+                panic!("expected live Poll req");
+            };
+            assert!(
+                !live_pending,
+                "retirement overflow recovery must NOT mark unrelated live perf io_uring polls"
+            );
+        }
+        assert_eq!(
+            crate::wait_key::current_epoch(crate::wait_key::WaitKey::Epoll(live_ep_id)),
+            live_ep_epoch_before,
+            "retirement overflow recovery must NOT wake unrelated live perf EPOLLET instances"
+        );
+        assert_eq!(
+            crate::wait_key::current_epoch(live_other_key),
+            live_key_epoch_before,
+            "retirement overflow recovery must NOT bump epoch of unrelated live perf events"
+        );
+        // Running `check_async_polls` delivers `POLLHUP` CQE on the retired multishot POLL_ADD.
+        let _ = check_async_polls(&ring_state);
+        let cqe = pop_test_cqe(&ring_state).expect("expected POLLHUP CQE");
+        assert_eq!(cqe.0, 0xfeed_601);
+        assert_ne!(cqe.1 & (crate::poll::POLLHUP as i32), 0);
+        assert_eq!(
+            pop_test_cqe(&ring_state),
+            None,
+            "unrelated live perf multishot POLL_ADD must NOT emit a spurious CQE"
+        );
+        assert!(
+            crate::wait_key::current_epoch(crate::wait_key::WaitKey::Epoll(ep_id))
+                > ep_epoch_before,
+            "epoll watch must receive POLLHUP while perf FD remains open"
+        );
+        // Watch is still registered while FD remains open (modifying it succeeds).
+        assert_eq!(
+            crate::epoll::epoll_ctl_mod_for_target(
+                &ep,
+                42,
+                key,
+                false,
+                None,
+                crate::poll::POLLIN as u32,
+                0xbeef_601,
+            ),
+            Ok(())
+        );
+
+        // 2. Dropping the final `PerfEventFdOwner` detaches the epoll watch.
+        drop(file);
+        drop(owner);
+        assert_eq!(
+            crate::epoll::epoll_ctl_del(&ep, 42, key, false),
+            Err(SyscallError::ENOENT),
+            "final PerfEventFdOwner drop must detach surviving epoll watches"
+        );
+
+        // Clean up test ring & epoll instances.
+        drop(live_other_file);
+        drop(live_other_owner);
+        let remaining = ring_state.async_reqs.lock().len();
+        ring_state.async_reqs.lock().clear();
+        unregister_uring_poll_sub(key, ring_id);
+        unregister_uring_poll_sub(live_other_key, ring_id);
+        for _ in 0..remaining {
+            crate::wait_key::dec_active_io_uring_polls();
+        }
+        let _ = IO_URING_RINGS.lock().remove(&ring_id);
+        crate::epoll::close_epoll_instance(ep_id);
+        crate::epoll::close_epoll_instance(live_ep_id);
+    }
+
+    #[test]
+    fn perf_event_empty_ledger_bucket_reclaimed_on_fd_close() {
+        mm::publish_heap_budgets();
+        let proc_arc = crate::process::Process::try_new_pcb(
+            0,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("perf_reclaim_test", ""),
+            10,
+        )
+        .expect("create PCB");
+        let pid = crate::process::insert_test_pcb_slot(Arc::clone(&proc_arc));
+        struct SlotGuard(ProcessId);
+        impl Drop for SlotGuard {
+            fn drop(&mut self) {
+                crate::process::replace_test_pcb_slot(self.0, None);
+            }
+        }
+        let _guard = SlotGuard(pid);
+        let gen = proc_arc.lock().generation;
+
+        let ev = make_test_perf_event_full(
+            99501,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            Some(pid),
+            Some(gen),
+            Some(0),
+            None,
+            false,
+            true,
+            0,
+        );
+        attach_task_perf_event(pid, &ev).expect("attach");
+        assert!(TASK_PERF_LEDGER.lock().contains_key(&(pid, gen)));
+
+        // Closing the final FD owner on a still-running task must immediately
+        // unlink the event and reclaim the now-empty `TaskPerfBucket`.
+        let owner = PerfEventFdOwner { state: ev };
+        drop(owner);
+        assert!(
+            !TASK_PERF_LEDGER.lock().contains_key(&(pid, gen)),
+            "empty TaskPerfBucket must be reclaimed when final perf FD closes"
+        );
+    }
+
+    #[test]
+    fn perf_event_dead_hardware_event_cannot_rearm_or_attach_bpf() {
+        mm::publish_heap_budgets();
+        let hw = make_test_perf_event_full(
+            99301,
+            PERF_TYPE_HARDWARE,
+            PERF_COUNT_HW_CPU_CYCLES,
+            Some(9109),
+            Some(555),
+            Some(0),
+            None,
+            true,
+            true,
+            0,
+        );
+        hw.retire(None);
+        assert!(hw.target_dead.load(Ordering::Acquire));
+        assert_eq!(register_active_perf_sampler(&hw), Ok(false));
+        assert!(!hw.registered.load(Ordering::Acquire));
+        // Even if PMU arming is invoked on a dead event, it stays disarmed.
+        arm_hw_pmu_if_needed(&hw);
+        assert_eq!(hw.hw_pmu_cpu.load(Ordering::Acquire), -1);
+    }
+
+    #[test]
+    fn perf_event_non_last_thread_exit_retires_only_exiting_thread() {
+        mm::publish_heap_budgets();
+        let leader_arc = crate::process::Process::try_new_pcb(
+            0,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("perf_tg_leader", ""),
+            10,
+        )
+        .expect("create leader PCB");
+        let worker_arc = crate::process::Process::try_new_pcb(
+            0,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("perf_tg_worker", ""),
+            10,
+        )
+        .expect("create worker PCB");
+        let leader_pid = crate::process::insert_test_pcb_slot(Arc::clone(&leader_arc));
+        let worker_pid = crate::process::insert_test_pcb_slot(Arc::clone(&worker_arc));
+        struct TwoSlotGuard(ProcessId, ProcessId);
+        impl Drop for TwoSlotGuard {
+            fn drop(&mut self) {
+                crate::process::replace_test_pcb_slot(self.0, None);
+                crate::process::replace_test_pcb_slot(self.1, None);
+            }
+        }
+        let _guard = TwoSlotGuard(leader_pid, worker_pid);
+
+        // Join `worker_pid` into `leader_pid`'s ThreadGroup so worker exit has
+        // `last_live == false` while leader remains alive.
+        let (leader_gen, worker_gen) = {
+            let leader = leader_arc.lock();
+            let tg = Arc::clone(&leader.thread_group);
+            let lgen = leader.generation;
+            drop(leader);
+            let mut worker = worker_arc.lock();
+            let _ = worker.thread_group.leave_live();
+            tg.join_locked();
+            worker.thread_group = tg;
+            worker.tgid = leader_pid;
+            worker.is_thread = true;
+            worker.cpu_time = 40;
+            (lgen, worker.generation)
+        };
+
+        let leader_ev = make_test_perf_event_full(
+            99401,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            Some(leader_pid),
+            Some(leader_gen),
+            Some(0),
+            None,
+            false,
+            true,
+            0,
+        );
+        let worker_ev = make_test_perf_event_full(
+            99402,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_TASK_CLOCK,
+            Some(worker_pid),
+            Some(worker_gen),
+            Some(0),
+            None,
+            false,
+            true,
+            10_000_000,
+        );
+        attach_task_perf_event(leader_pid, &leader_ev).expect("attach leader ev");
+        attach_task_perf_event(worker_pid, &worker_ev).expect("attach worker ev");
+        assert_eq!(register_active_perf_sampler(&leader_ev), Ok(true));
+        assert_eq!(register_active_perf_sampler(&worker_ev), Ok(true));
+
+        // Exiting the non-leader worker (`last_live == false`) MUST immediately
+        // retire `worker_ev`, free its sampler slot, and freeze its final count
+        // (40ms - 10ms = 30ms), while leaving `leader_ev` live and registered.
+        crate::process::terminate_process(worker_pid, 0);
+        assert!(worker_ev.target_dead.load(Ordering::Acquire));
+        assert!(!worker_ev.enabled.load(Ordering::Acquire));
+        assert!(!worker_ev.registered.load(Ordering::Acquire));
+        assert_eq!(worker_ev.current_value().0, 30_000_000);
+
+        assert!(!leader_ev.target_dead.load(Ordering::Acquire));
+        assert!(leader_ev.enabled.load(Ordering::Acquire));
+        assert!(leader_ev.registered.load(Ordering::Acquire));
+
+        // Now exit the leader (`last_live == true`) and confirm `leader_ev` retires too.
+        crate::process::terminate_process(leader_pid, 0);
+        assert!(leader_ev.target_dead.load(Ordering::Acquire));
+        assert!(!leader_ev.registered.load(Ordering::Acquire));
     }
 }
