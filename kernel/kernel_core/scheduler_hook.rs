@@ -322,6 +322,20 @@ pub fn register_soft_progress_callback(
     x86_64::instructions::interrupts::without_interrupts(|| SOFT_PROGRESS_CBS.lock().register(cb))
 }
 
+/// Hosted test helper: register a soft-progress callback without executing
+/// privileged `cli`/`sti`, and allow restoring `PROCESS_DEFERRED_WORK_READY`.
+#[cfg(test)]
+pub(crate) fn register_soft_progress_callback_for_test(
+    cb: SoftProgressCallback,
+) -> Result<(), CallbackRegistrationError> {
+    SOFT_PROGRESS_CBS.lock().register(cb)
+}
+
+#[cfg(test)]
+pub(crate) fn set_process_deferred_work_ready_for_test(ready: bool) {
+    PROCESS_DEFERRED_WORK_READY.store(ready, Ordering::Release);
+}
+
 /// Request process-safe deferred work from IRQ context.
 #[inline]
 pub fn request_soft_progress_from_irq() {

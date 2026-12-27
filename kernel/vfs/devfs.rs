@@ -803,6 +803,25 @@ impl ConsoleDevInode {
     }
 }
 
+/// Shared console write helper for `/dev/console`, `/dev/tty`, and ramfs `(5,0)/(5,1)`
+/// character device nodes. Uses the interruptible/nonblocking `ConsoleWrite` path
+/// and reports exact accepted input bytes without over-reporting buffered data.
+pub(crate) fn write_console_inode_bytes(data: &[u8], nonblock: bool) -> Result<usize, FsError> {
+    if kernel_core::tty::has_tostop() {
+        kernel_core::pty::check_console_write_job_control()
+            .map_err(crate::devpts::syscall_to_fs_error)?;
+    }
+    let mut session = drivers::vga_buffer::ConsoleWrite::begin_opt_nonblock(
+        kernel_core::current_pid().unwrap_or(0),
+        nonblock,
+    );
+    session.write_latin1_or_utf8_bytes(data);
+    session.finish_checked().map_err(|stop| match stop {
+        drivers::vga_buffer::ConsoleStop::Interrupted => FsError::Interrupted,
+        drivers::vga_buffer::ConsoleStop::WouldBlock => FsError::Again,
+    })
+}
+
 impl Inode for ConsoleDevInode {
     fn ino(&self) -> u64 {
         self.ino
@@ -865,25 +884,16 @@ impl Inode for ConsoleDevInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        if kernel_core::tty::has_tostop() {
-            kernel_core::pty::check_console_write_job_control()
-                .map_err(crate::devpts::syscall_to_fs_error)?;
-        }
-        // Write to the console. R190-13: user console data is TTY output and
-        // reaches the serial console byte-exact (kernel diagnostics are
-        // sanitized by `print!`). TD-SERIAL-1: one console write session.
-        let mut session =
-            drivers::vga_buffer::ConsoleWrite::begin(kernel_core::current_pid().unwrap_or(0));
-        if let Ok(s) = core::str::from_utf8(data) {
-            session.write_str(s);
-        } else {
-            // Write raw bytes
-            let mut utf8 = [0u8; 4];
-            for &b in data {
-                session.write_str((b as char).encode_utf8(&mut utf8));
-            }
-        }
-        Ok(data.len())
+        write_console_inode_bytes(data, false)
+    }
+
+    fn write_at_nonblock(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        write_console_inode_bytes(data, true)
+    }
+
+    #[inline]
+    fn is_console_device(&self) -> bool {
+        true
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -993,21 +1003,16 @@ impl Inode for TtyDevInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        if kernel_core::tty::has_tostop() {
-            kernel_core::pty::check_console_write_job_control()
-                .map_err(crate::devpts::syscall_to_fs_error)?;
-        }
-        let mut session =
-            drivers::vga_buffer::ConsoleWrite::begin(kernel_core::current_pid().unwrap_or(0));
-        if let Ok(s) = core::str::from_utf8(data) {
-            session.write_str(s);
-        } else {
-            let mut utf8 = [0u8; 4];
-            for &b in data {
-                session.write_str((b as char).encode_utf8(&mut utf8));
-            }
-        }
-        Ok(data.len())
+        write_console_inode_bytes(data, false)
+    }
+
+    fn write_at_nonblock(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        write_console_inode_bytes(data, true)
+    }
+
+    #[inline]
+    fn is_console_device(&self) -> bool {
+        true
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1119,7 +1124,7 @@ impl Inode for UrandomDevInode {
 // ============================================================================
 
 /// `/dev/ptmx` (5:2) PTY master multiplexer character device inode.
-struct PtmxDevInode {
+pub(crate) struct PtmxDevInode {
     fs_id: u64,
     ino: u64,
 }
@@ -1160,17 +1165,45 @@ impl Inode for PtmxDevInode {
     fn open(
         self: Arc<Self>,
         flags: OpenFlags,
-        prepared: PreparedFileHandle,
+        mut prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
         if flags.is_path() {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
+        let binding = prepared.take_devpts_binding();
+        let (fs, parent_mount, parent_inode, ptmx_inode, ptmx_track, bind_mount) = match binding {
+            crate::traits::DevPtsOpenBinding::Instance {
+                fs,
+                parent_mount,
+                parent_inode,
+                ptmx_inode,
+                ptmx_track,
+                bind_mount,
+            } => (
+                fs,
+                parent_mount,
+                parent_inode,
+                ptmx_inode,
+                ptmx_track,
+                bind_mount,
+            ),
+            crate::traits::DevPtsOpenBinding::Error(err) => return Err(err),
+            crate::traits::DevPtsOpenBinding::SingleFileParent { .. }
+            | crate::traits::DevPtsOpenBinding::Unbound => return Err(FsError::NoSuchDevice),
+        };
         let prepared = prepared.try_reserve_extra()?;
         let (uid, gid) =
             crate::context::ptmx_owner(kernel_core::current_pid().ok_or(FsError::PermDenied)?)?;
-        let endpoint =
-            kernel_core::pty::allocate_pty(uid, gid).map_err(crate::devpts::syscall_to_fs_error)?;
+        let endpoint = fs.allocate_master_external(
+            uid,
+            gid,
+            parent_mount,
+            parent_inode,
+            ptmx_inode,
+            ptmx_track,
+            bind_mount,
+        )?;
         let inode: Arc<dyn Inode> = self;
         prepared.finalize_pty(inode, flags, endpoint)
     }
@@ -3899,6 +3932,7 @@ pub(crate) enum DevFdMagicTarget {
         mount: Arc<crate::path::Mount>,
         inode: Arc<dyn Inode>,
         parent_dir: Option<Arc<dyn Inode>>,
+        parent_leaf: Option<crate::traits::PinnedLeafName>,
     },
     /// Special/non-mounted FD target (anonymous pipe, PTY, tun/tap, `/dev/fuse`, evdev, etc.)
     /// represented by a non-symlink devfs target inode.
@@ -3962,6 +3996,9 @@ impl DevFdEntryInode {
                         mount: Arc::clone(mount),
                         inode: Arc::clone(&src_fh.inode),
                         parent_dir: src_fh.pinned_parent().cloned(),
+                        parent_leaf: src_fh
+                            .pinned_leaf()
+                            .and_then(crate::traits::PinnedLeafName::from_path),
                     });
                 }
                 // Anonymous unmounted regular files (e.g. `memfd_create`) must stay

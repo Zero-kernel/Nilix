@@ -8906,6 +8906,7 @@ mod tests {
     /// Local heap-backed page-table arena (`tables[0]` unused so valid frames
     /// start at physical `0x1000`, `tables[1]` is the PML4 root).
     struct HostedPtArena {
+        _lru_serial: spin::MutexGuard<'static, ()>,
         tables: Box<[PageTable; 10]>,
     }
 
@@ -8930,6 +8931,7 @@ mod tests {
     impl HostedPtArena {
         fn new() -> Self {
             Self {
+                _lru_serial: crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock(),
                 tables: Box::new([const { PageTable::new() }; 10]),
             }
         }

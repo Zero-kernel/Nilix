@@ -513,6 +513,7 @@ pub(super) fn sys_cgroup_attach(
 
     proc.set_cgroup_id(cgroup_id);
     drop(proc);
+    cgroup::notify_task_migrated_cpuset(cgroup_id, crate::process::current_pid() == Some(pid));
     let _ = audit::emit_cgroup_governance_event(
         get_audit_subject(),
         audit::AuditCgroupGovernanceOp::Attach,
@@ -678,7 +679,13 @@ pub(super) fn sys_cgroup_set_limit(
     match cgroup_node.set_limit(limits) {
         Ok(()) => {
             let _ = audit::emit_cgroup_governance_event(
-                AuditSubject::new(auth.pid as u32, auth.ns_euid, auth.ns_egid, None),
+                AuditSubject::new_in_user_ns(
+                    auth.pid as u32,
+                    auth.host_euid.unwrap_or(AuditSubject::OVERFLOW_ID),
+                    auth.host_egid.unwrap_or(AuditSubject::OVERFLOW_ID),
+                    None,
+                    auth.user_ns_id,
+                ),
                 audit::AuditCgroupGovernanceOp::SetLimit,
                 cgroup_id,
                 old_value,

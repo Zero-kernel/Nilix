@@ -23,6 +23,7 @@ class GuestEvidenceTests(unittest.TestCase):
             (run / "serial.log").write_text(
                 f"NILIX_SYZ_V2_BEGIN {identity}\n"
                 f"NILIX_SYZ_V2_PASS {identity} slots={slots} tag={'c' * 64}\n"
+                "CI-EXIT pid=1 code=0 stage=teardown-complete\n"
             )
             (run / "authenticated-returns.json").write_text(json.dumps({
                 "sequence": f"{index:016x}", "run": "a" * 32, "program": "b" * 64,
@@ -98,6 +99,25 @@ class GuestEvidenceTests(unittest.TestCase):
         path.write_text(path.read_text() + "KERNEL PANIC\n")
         with self.assertRaises(RuntimeError):
             check_guest_evidence(self.root, self.output)
+
+    def test_missing_or_conflicting_ci_exit_cannot_pass(self):
+        path = self.root / "nilix-syz-v2-1/serial.log"
+        original = path.read_text()
+        clean = "CI-EXIT pid=1 code=0 stage=teardown-complete\n"
+        for label, mutated in [
+            ("missing", original.replace(clean, "")),
+            ("unterminated", original.replace(clean, clean.rstrip("\n"))),
+            ("conflicting_unterminated_nonzero", original + "CI-EXIT pid=1 code=7 stage=teardown-complete"),
+            ("conflicting_truncated", original + "CI-EXIT"),
+            ("duplicate_clean", original + clean),
+            ("precedes_pass", clean + original.replace(clean, "")),
+        ]:
+            path.write_text(mutated)
+            try:
+                with self.subTest(case=label), self.assertRaises(RuntimeError):
+                    check_guest_evidence(self.root, self.output)
+            finally:
+                path.write_text(original)
 
     def test_missing_result_cannot_pass(self):
         (self.root / "nilix-syz-v2-1/syz-result.host.bin").unlink()

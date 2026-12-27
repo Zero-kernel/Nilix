@@ -3151,6 +3151,9 @@ impl ProcPidFdSymlink {
                         mount: Arc::clone(mount),
                         inode: Arc::clone(&src_fh.inode),
                         parent_dir: src_fh.pinned_parent().cloned(),
+                        parent_leaf: src_fh
+                            .pinned_leaf()
+                            .and_then(crate::traits::PinnedLeafName::from_path),
                     });
                 }
                 // Anonymous unmounted regular files (e.g. `memfd_create`) must stay
