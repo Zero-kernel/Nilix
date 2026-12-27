@@ -302,8 +302,8 @@ fn softirq_timer_handler() {
 
 fn softirq_net_tx_handler() {
     let drained = crate::time::drain_net_tx_paced();
-    if drained > 0
-        && net::fq_tx_next_wakeup_ns().is_some_and(|wake_ns| wake_ns <= crate::time::monotonic_ns())
+    if net::fq_tx_next_wakeup_ns().is_some_and(|wake_ns| wake_ns <= crate::time::monotonic_ns())
+        && (drained > 0 || net::fq_tx_resched_pending())
     {
         raise_softirq(SoftirqVec::NetTx);
     }

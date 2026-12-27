@@ -709,7 +709,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         {
             softirq_mask |= SoftirqVec::Timer.bit();
         }
-        if periodic || net::has_pending_port_uncharges_fast() {
+        if periodic || net::has_pending_port_uncharges_fast() || net::fq_tx_resched_pending() {
             softirq_mask |= SoftirqVec::NetTx.bit();
         }
         if periodic {

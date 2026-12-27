@@ -11865,8 +11865,7 @@ pub fn transmit_tcp_batch_paced_opts(
     if segments.is_empty() {
         return Ok(());
     }
-    let is_local_or_virtual = pacing_rate_bps == 0
-        || dst_ip.is_loopback()
+    let is_local_or_virtual_route = dst_ip.is_loopback()
         || is_local_virtual_ip(net_ns_id, dst_ip)
         || tx_net_config(net_ns_id)
             .ok()
@@ -11882,17 +11881,49 @@ pub fn transmit_tcp_batch_paced_opts(
                     | crate::route::RouteLookupV4::Gateway { ifindex, .. },
             ) if crate::is_virtual_ifindex(ifindex)
         );
-    if is_local_or_virtual {
+    if is_local_or_virtual_route
+        || (pacing_rate_bps == 0 && !crate::qdisc::fq_needs_zero_rate_check())
+    {
         return transmit_tcp_batch_opts(src_ip, dst_ip, segments.as_slice(), mss, net_ns_id, ttl);
     }
     let cfg = tx_net_config(net_ns_id)?;
+    let effective_src = src_ip.unwrap_or(cfg.our_ip);
+    if pacing_rate_bps == 0 {
+        let mut any_live_or_inflight = false;
+        for seg in segments.as_slice() {
+            let (src_port, dst_port) = if seg.len() >= 4 {
+                let s = seg.as_slice();
+                (
+                    u16::from_be_bytes([s[0], s[1]]),
+                    u16::from_be_bytes([s[2], s[3]]),
+                )
+            } else {
+                (0, 0)
+            };
+            let flow_hash =
+                crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
+            if crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash) {
+                any_live_or_inflight = true;
+                break;
+            }
+        }
+        if !any_live_or_inflight {
+            return transmit_tcp_batch_opts(
+                src_ip,
+                dst_ip,
+                segments.as_slice(),
+                mss,
+                net_ns_id,
+                ttl,
+            );
+        }
+    }
     let dev_auth = resolve_authorized_tx_device_for_src_mac(
         net_ns_id,
         (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
     )?;
     let tx_device_pin = Some(dev_auth.device_pin());
     drop(dev_auth);
-    let effective_src = src_ip.unwrap_or(cfg.our_ip);
     let seg_count = segments.len();
     for seg in segments {
         let (src_port, dst_port) = if seg.len() >= 4 {
@@ -11925,7 +11956,8 @@ pub fn transmit_tcp_batch_paced_opts(
                 crate::qdisc::FqEnqueueError::FlowTableFull
                     | crate::qdisc::FqEnqueueError::GlobalLimit
                     | crate::qdisc::FqEnqueueError::NoMemory
-            ) {
+            ) && !crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash)
+            {
                 let _ = transmit_tcp_segment_opts_pinned(
                     rejected.src_ip,
                     rejected.dst_ip,
@@ -11956,8 +11988,7 @@ pub fn transmit_tcp_paced_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
-    let is_local_or_virtual = pacing_rate_bps == 0
-        || dst_ip.is_loopback()
+    let is_local_or_virtual_route = dst_ip.is_loopback()
         || is_local_virtual_ip(net_ns_id, dst_ip)
         || tx_net_config(net_ns_id)
             .ok()
@@ -11973,16 +12004,12 @@ pub fn transmit_tcp_paced_opts(
                     | crate::route::RouteLookupV4::Gateway { ifindex, .. },
             ) if crate::is_virtual_ifindex(ifindex)
         );
-    if is_local_or_virtual {
+    if is_local_or_virtual_route
+        || (pacing_rate_bps == 0 && !crate::qdisc::fq_needs_zero_rate_check())
+    {
         return transmit_tcp_segment_opts(src_ip, dst_ip, segment.as_slice(), net_ns_id, ttl);
     }
     let cfg = tx_net_config(net_ns_id)?;
-    let dev_auth = resolve_authorized_tx_device_for_src_mac(
-        net_ns_id,
-        (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
-    )?;
-    let tx_device_pin = Some(dev_auth.device_pin());
-    drop(dev_auth);
     let (src_port, dst_port) = if segment.len() >= 4 {
         let s = segment.as_slice();
         (
@@ -11995,6 +12022,16 @@ pub fn transmit_tcp_paced_opts(
     let effective_src = src_ip.unwrap_or(cfg.our_ip);
     let flow_hash =
         crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
+    if pacing_rate_bps == 0 && !crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash)
+    {
+        return transmit_tcp_segment_opts(src_ip, dst_ip, segment.as_slice(), net_ns_id, ttl);
+    }
+    let dev_auth = resolve_authorized_tx_device_for_src_mac(
+        net_ns_id,
+        (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
+    )?;
+    let tx_device_pin = Some(dev_auth.device_pin());
+    drop(dev_auth);
     let item = crate::qdisc::FqTxTcpSegment {
         src_ip,
         dst_ip,
@@ -12017,7 +12054,8 @@ pub fn transmit_tcp_paced_opts(
                 crate::qdisc::FqEnqueueError::FlowTableFull
                     | crate::qdisc::FqEnqueueError::GlobalLimit
                     | crate::qdisc::FqEnqueueError::NoMemory
-            ) {
+            ) && !crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash)
+            {
                 transmit_tcp_segment_opts_pinned(
                     rejected.src_ip,
                     rejected.dst_ip,
@@ -16178,10 +16216,9 @@ pub fn handle_timer_tick(now_ms: u64) -> usize {
     let fragments = cleanup_expired_fragments(now_ms);
     let flows = crate::conntrack::ct_sweep(now_ms);
     let nat_expired = crate::nat::nat_sweep(now_ms);
-    let fq_reclaimed = crate::qdisc::fq_gc_idle_flows(
-        now_ms.saturating_mul(1_000_000),
-        crate::qdisc::FQ_TIMER_GC_BUDGET,
-    );
+    let fq_now_ns = crate::socket::socket_wait_hooks_monotonic_ns()
+        .unwrap_or_else(|| now_ms.saturating_mul(1_000_000));
+    let fq_reclaimed = crate::qdisc::fq_gc_idle_flows(fq_now_ns, crate::qdisc::FQ_TIMER_GC_BUDGET);
     fragments + flows + nat_expired + fq_reclaimed
 }
 
