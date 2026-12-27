@@ -2747,17 +2747,30 @@ const fn sqe_audit_args(sqe: &IoUringSqe) -> [u64; 6] {
     }
 }
 
-fn resolve_io_uring_audit_subject(owner_ctx: Option<&IoUringOwnerCtx>) -> (u32, u32, u32) {
+fn resolve_io_uring_audit_subject(owner_ctx: Option<&IoUringOwnerCtx>) -> (u32, u32, u32, u64) {
     // Always preserve the submission-time credentials snapshotted on
     // `owner_ctx` rather than substituting completion-time credentials if the
     // process changed UID/GID or user namespace between submit and completion.
+    let extract = |owner: &IoUringOwnerCtx| -> (u32, u32, u32, u64) {
+        let ns_id = if owner.user_ns.is_root() {
+            audit::AuditSubject::ROOT_USER_NS_ID
+        } else {
+            owner.user_ns.id().raw()
+        };
+        (owner.audit_tgid, owner.audit_euid, owner.audit_egid, ns_id)
+    };
     if let Some(owner) = owner_ctx {
-        return (owner.audit_tgid, owner.audit_euid, owner.audit_egid);
+        return extract(owner);
     }
     if let Some(live) = IoUringOwnerCtx::capture_current() {
-        return (live.audit_tgid, live.audit_euid, live.audit_egid);
+        return extract(&live);
     }
-    (0, 0, 0)
+    (
+        0,
+        audit::AuditSubject::UNKNOWN_ID,
+        audit::AuditSubject::UNKNOWN_ID,
+        audit::AuditSubject::ROOT_USER_NS_ID,
+    )
 }
 
 #[cfg(all(test, feature = "host_harness"))]
@@ -2835,7 +2848,7 @@ fn audit_io_uring_sqe_result(
     } else {
         audit::AuditOutcome::Success
     };
-    let (tgid, euid, egid) = resolve_io_uring_audit_subject(owner_ctx);
+    let (tgid, euid, egid, user_ns_id) = resolve_io_uring_audit_subject(owner_ctx);
     #[cfg(all(test, feature = "host_harness"))]
     {
         if let Some(mut log) = TEST_IO_URING_AUDIT_EVENTS.try_lock() {
@@ -2850,7 +2863,7 @@ fn audit_io_uring_sqe_result(
             });
         }
     }
-    let _ = audit::emit_syscall_fast(
+    let _ = audit::emit_syscall_fast_in_user_ns(
         syscall_nr,
         args,
         false,
@@ -2859,6 +2872,7 @@ fn audit_io_uring_sqe_result(
         tgid,
         euid,
         egid,
+        user_ns_id,
         crate::time::get_ticks(),
     );
 }
