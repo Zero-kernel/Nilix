@@ -110,6 +110,11 @@ run_suite drivers \
     --features cpu_local/host_harness \
     --lib --locked
 
+run_suite klog \
+    --manifest-path kernel/klog/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
+    --lib --locked
+
 # The syscall_test-only guest-oracle policy and missing-subject probe.
 run_suite lsm-syscall-test \
     --manifest-path kernel/lsm/Cargo.toml \
