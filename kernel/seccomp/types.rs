@@ -717,7 +717,7 @@ impl SeccompFilter {
         owned.extend_from_slice(prog);
         let owned = Arc::try_new(owned).map_err(|_| SeccompError::OutOfMemory)?;
 
-        let fast_allow = compute_fast_allow(prog);
+        let fast_allow = compute_fast_allow(prog, default_action);
         let id = compute_filter_id(prog);
         let charge = reservation
             .commit()
@@ -886,7 +886,8 @@ impl SeccompFilter {
     }
 }
 
-/// Runtime and install-time evaluation share all instruction semantics.
+/// Single source of truth for seccomp BPF evaluation (no fast_allow).
+///
 /// The install-time guard can stop before executing an unprovable step.
 fn interpret_program(
     prog: &[SeccompInsn],
@@ -1446,9 +1447,12 @@ struct CbpfTaint {
 
 impl CbpfTaint {
     fn can_execute(&mut self, insn: LinuxSockFilter) -> bool {
+        if insn.code == CBPF_LD_W_ABS && insn.k >= 8 {
+            self.a = true;
+            return true;
+        }
         match insn.code {
-            CBPF_LD_W_ABS => self.a = !matches!(insn.k, 0 | 4),
-            CBPF_LD_IMM | CBPF_LD_W_LEN => self.a = false,
+            CBPF_LD_W_ABS | CBPF_LD_IMM | CBPF_LD_W_LEN => self.a = false,
             CBPF_LDX_IMM | CBPF_LDX_W_LEN => self.x = false,
             CBPF_MISC_TAX => self.x = self.a,
             CBPF_MISC_TXA => self.a = self.x,
@@ -1484,12 +1488,22 @@ impl CbpfTaint {
 }
 
 fn compute_fast_allow_linux_cbpf(prog: &[LinuxSockFilter]) -> FastAllowSet {
-    FastAllowSet::compute(|nr, steps| {
+    let mut set = FastAllowSet::empty();
+    let mut steps = 0..FAST_ALLOW_STEP_BUDGET;
+    // Kani substitutes one arbitrary nr in each of the two bitmap loops.
+    for nr in 0u64..512 {
+        if steps.is_empty() {
+            break;
+        }
         let mut taint = CbpfTaint::default();
-        run_linux_cbpf(prog, nr, &[0; 6], 0, |insn| {
+        let action = run_linux_cbpf(prog, nr, &[0; 6], 0, |insn| {
             steps.next().is_some() && taint.can_execute(insn)
-        })
-    })
+        });
+        if action == SeccompAction::Allow {
+            set.set(nr as usize);
+        }
+    }
+    set
 }
 
 /// Domain-separated FNV-1a ID for Linux cBPF filters (never collides with native filter IDs).
@@ -1522,6 +1536,9 @@ fn compute_linux_cbpf_filter_id(prog: &[LinuxSockFilter]) -> u64 {
 // ============================================================================
 
 /// Bitmap for fast syscall allow checks.
+///
+/// INV-SEC-01: set a bit only for an explicit, input-independent Allow.
+/// An inconclusive path or exhausted budget leaves the runtime check intact.
 #[derive(Debug, Clone)]
 pub struct FastAllowSet {
     /// 512 bits = 8 u64s
@@ -1529,24 +1546,6 @@ pub struct FastAllowSet {
 }
 
 impl FastAllowSet {
-    /// INV-SEC-01: set a bit only for an explicit, input-independent Allow.
-    /// An inconclusive path or exhausted budget leaves the runtime check intact.
-    fn compute(
-        mut evaluate: impl FnMut(u64, &mut core::ops::Range<usize>) -> SeccompAction,
-    ) -> Self {
-        let mut set = Self::empty();
-        let mut steps = 0..FAST_ALLOW_STEP_BUDGET;
-        for nr in 0..512 {
-            if steps.is_empty() {
-                break;
-            }
-            if evaluate(nr, &mut steps) == SeccompAction::Allow {
-                set.set(nr as usize);
-            }
-        }
-        set
-    }
-
     /// Create an empty set.
     pub const fn empty() -> Self {
         Self { bits: [0; 8] }
@@ -2074,28 +2073,54 @@ fn validate_program_with_limit(prog: &[SeccompInsn], max_insns: usize) -> Result
     Ok(())
 }
 
+fn program_reads_args(prog: &[SeccompInsn]) -> bool {
+    prog.iter().any(|i| matches!(i, SeccompInsn::LdArg(_)))
+}
+
 /// Follow the actual native dispatch path, including earlier overlapping
 /// rules. Only a fresh constant or syscall load clears argument taint.
-fn compute_fast_allow(prog: &[SeccompInsn]) -> FastAllowSet {
+fn compute_fast_allow(prog: &[SeccompInsn], default_action: SeccompAction) -> FastAllowSet {
     use SeccompInsn::*;
 
-    FastAllowSet::compute(|nr, steps| {
-        let mut tainted = false;
-        run_program(prog, SeccompAction::Kill, nr, &[0; 6], |insn| {
+    let mut set = FastAllowSet::empty();
+    if !matches!(prog.last(), Some(Ret(_))) {
+        return set;
+    }
+    // Argument-free programs need only the step counter. Otherwise track
+    // the accumulator on each path, starting with the known initial zero.
+    let initial_taint = if prog.is_empty() || program_reads_args(prog) {
+        Some(false)
+    } else {
+        None
+    };
+    let mut steps = 0..FAST_ALLOW_STEP_BUDGET;
+    for nr in 0u64..512 {
+        if steps.is_empty() {
+            break;
+        }
+        let mut taint = initial_taint;
+        let action = run_program(prog, default_action, nr, &[0; 6], |insn| {
             if steps.next().is_none() {
                 return false;
             }
+            let Some(tainted) = &mut taint else {
+                return true;
+            };
             match insn {
-                LdSyscallNr | LdConst(_) => tainted = false,
-                LdArg(_) => tainted = true,
+                LdSyscallNr | LdConst(_) => *tainted = false,
+                LdArg(_) => *tainted = true,
                 And(_) | Or(_) | Shr(_) | Jmp(_) | Ret(_) => {}
                 JmpEq(..) | JmpNe(..) | JmpLt(..) | JmpLe(..) | JmpGt(..) | JmpGe(..) => {
-                    return !tainted;
+                    return !*tainted;
                 }
             }
             true
-        })
-    })
+        });
+        if action == SeccompAction::Allow {
+            set.set(nr as usize);
+        }
+    }
+    set
 }
 
 /// Compute filter ID from program.
