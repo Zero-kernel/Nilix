@@ -3126,51 +3126,12 @@ fn handle_nfnetlink_request(
 }
 
 /// Reclaim per-namespace `nf_tables` state when a child network namespace is destroyed.
+///
+/// Legacy `ip_tables` (`SOL_IP` `IPT_SO_*`) options have no kernel table store and are
+/// rejected fail-closed with `ENOPROTOOPT` at `setsockopt`/`getsockopt` dispatch.
 pub(crate) fn netfilter_drain_ns(ns_id: u64) {
     let _ = NFT_STATE.write().remove(&ns_id);
     net::nftables::remove_ns(ns_id);
-}
-
-// ============================================================================
-// Legacy `iptables` (`SOL_IP` `IPT_SO_*`) socket options
-// ============================================================================
-
-// Nilix cannot enforce legacy iptables entries. Match Linux without
-// CONFIG_IP_NF_IPTABLES: no registered sockopt handler means ENOPROTOOPT.
-// Never acknowledge a replacement or advertise tables or revisions to callers.
-
-/// Linux x86_64 `struct ipt_getinfo` byte size (32 + 4 + 20 + 20 + 4 + 4).
-pub const IPT_GETINFO_LEN: usize = 84;
-/// Linux x86_64 `struct ipt_replace` header size (32 + 4*3 + 20 + 20 + 4 + 8).
-pub const IPT_REPLACE_HDR_LEN: usize = 96;
-
-pub fn ipt_get_info(_ns_id: u64, _buf: &mut [u8; IPT_GETINFO_LEN]) -> Result<(), SyscallError> {
-    Err(SyscallError::ENOPROTOOPT)
-}
-
-pub fn ipt_get_entries(
-    _ns_id: u64,
-    _name_buf: &[u8; 32],
-    _requested_size: usize,
-    _out_entries: &mut [u8],
-) -> Result<usize, SyscallError> {
-    Err(SyscallError::ENOPROTOOPT)
-}
-
-pub fn ipt_set_replace(
-    _ns_id: u64,
-    _hdr: &[u8; IPT_REPLACE_HDR_LEN],
-    _entries: &[u8],
-) -> Result<(), SyscallError> {
-    Err(SyscallError::ENOPROTOOPT)
-}
-
-pub fn ipt_check_revision(
-    _is_target: bool,
-    _name_buf: &[u8],
-    _revision: u8,
-) -> Result<(), SyscallError> {
-    Err(SyscallError::ENOPROTOOPT)
 }
 
 // ============================================================================
@@ -5805,7 +5766,7 @@ mod tests {
     }
 
     #[test]
-    fn netlink_netfilter_control_plane_roundtrip() {
+    fn netlink_netfilter_and_iptables_control_plane_roundtrip() {
         mm::publish_heap_budgets();
         let ns =
             crate::net_namespace::clone_net_namespace(crate::net_namespace::root_net_namespace())
@@ -5839,7 +5800,7 @@ mod tests {
         ]);
         assert_eq!(errno, SyscallError::EPERM as i32);
 
-        // 2. Privileged batch: create table "nat", chain "postrouting", rule with nilix: masquerade directive.
+        // 2. Privileged batch: create table "nat", base hook chain "postrouting", rule with nilix: masquerade directive.
         let mut batch = NlMsgBuilder::new();
         let b0 = batch
             .begin_msg(NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST | NLM_F_ACK, 2, 0)
@@ -5862,6 +5823,14 @@ mod tests {
         batch.put_attr_strz(NFTA_CHAIN_TABLE, "nat").unwrap();
         batch.put_attr_strz(NFTA_CHAIN_NAME, "postrouting").unwrap();
         batch.put_attr_strz(NFTA_CHAIN_TYPE, "nat").unwrap();
+        let mut hook_buf = [0u8; 16];
+        hook_buf[0..2].copy_from_slice(&8u16.to_ne_bytes());
+        hook_buf[2..4].copy_from_slice(&NFTA_HOOK_HOOKNUM.to_ne_bytes());
+        hook_buf[4..8].copy_from_slice(&net::nftables::NF_INET_POST_ROUTING.to_be_bytes());
+        hook_buf[8..10].copy_from_slice(&8u16.to_ne_bytes());
+        hook_buf[10..12].copy_from_slice(&NFTA_HOOK_PRIORITY.to_ne_bytes());
+        hook_buf[12..16].copy_from_slice(&100i32.to_be_bytes());
+        batch.put_attr(NFTA_CHAIN_HOOK | 0x8000, &hook_buf).unwrap();
         batch.finish_msg(b2).unwrap();
 
         let newrule_msg = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_NEWRULE as u16);
@@ -5898,6 +5867,7 @@ mod tests {
             assert_eq!(err, 0, "expected ACK 0");
         }
         assert_eq!(net::nat::nat_rule_count(ns_id), 1);
+        assert!(net::nftables::has_active_hooks_for_ns(ns_id));
 
         // 3. Dump rules via NFT_MSG_GETRULE | NLM_F_DUMP (requires CAP_NET_ADMIN).
         let getrule_msg = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_GETRULE as u16);
@@ -5929,87 +5899,21 @@ mod tests {
             .expect("dump reply");
         assert_eq!(parse_nl_hdr(&dump_rep).unwrap().nlmsg_type, newrule_msg);
 
-        // Legacy probes must not present the active nf_tables NAT rule as iptables.
-        let mut info = [0u8; IPT_GETINFO_LEN];
-        info[..3].copy_from_slice(b"nat");
-        let original = info;
-        assert_eq!(
-            ipt_get_info(ns_id, &mut info),
-            Err(SyscallError::ENOPROTOOPT)
-        );
-        assert_eq!(info, original);
+        // 4. Legacy iptables getsockopt probes on a socket in the same child netns must fail
+        //    closed with ENOPROTOOPT without affecting active nf_tables or NAT rules.
+        crate::syscall::probe_legacy_iptables_getsockopt_in_ns(ns_id)
+            .expect("legacy iptables probes rejected with ENOPROTOOPT");
         assert_eq!(net::nat::nat_rule_count(ns_id), 1);
+        assert!(net::nftables::has_active_hooks_for_ns(ns_id));
 
+        // 5. Dropping the final child NetNamespace reference must reclaim nf_tables control-plane,
+        //    datapath hooks, and NAT state via NetNamespace::drop.
         close_netlink_socket(nf_sock.id);
-        net::nat::nat_drain_ns(ns_id);
-        netfilter_drain_ns(ns_id);
+        drop(nf_sock);
+        drop(ns);
         assert!(NFT_STATE.read().get(&ns_id).is_none());
-    }
-
-    #[test]
-    fn legacy_iptables_rejects_empty_tables_and_revision_probes() {
-        let mut hdr = [0u8; IPT_REPLACE_HDR_LEN];
-        hdr[..6].copy_from_slice(b"filter");
-        let name = hdr[..32].try_into().unwrap();
-        assert_eq!(
-            ipt_set_replace(0, &hdr, &[]),
-            Err(SyscallError::ENOPROTOOPT)
-        );
-        assert_eq!(
-            ipt_get_entries(0, name, 0, &mut []),
-            Err(SyscallError::ENOPROTOOPT)
-        );
-        assert_eq!(
-            ipt_check_revision(true, b"MASQUERADE\0", 0),
-            Err(SyscallError::ENOPROTOOPT)
-        );
-        assert_eq!(
-            ipt_check_revision(false, b"conntrack\0", 3),
-            Err(SyscallError::ENOPROTOOPT)
-        );
-    }
-
-    #[test]
-    fn legacy_iptables_rejects_drop_without_readback() {
-        // Linux x86_64: one unconditional DROP policy per filter hook.
-        // Each ipt_entry is followed by an aligned xt_standard_target.
-        const ENTRY_LEN: usize = 112 + 40;
-        let mut entries = [0u8; 3 * ENTRY_LEN];
-        let mut hdr = [0u8; IPT_REPLACE_HDR_LEN];
-        hdr[..6].copy_from_slice(b"filter");
-        hdr[32..36].copy_from_slice(&0x0eu32.to_ne_bytes()); // INPUT, FORWARD, OUTPUT
-        hdr[36..40].copy_from_slice(&3u32.to_ne_bytes());
-        hdr[40..44].copy_from_slice(&(entries.len() as u32).to_ne_bytes());
-        // Three built-in policies and the terminal ERROR entry in the old table.
-        hdr[84..88].copy_from_slice(&4u32.to_ne_bytes()); // num_counters
-        for (i, entry) in entries.chunks_exact_mut(ENTRY_LEN).enumerate() {
-            let hook = i + 1;
-            let offset = ((i * ENTRY_LEN) as u32).to_ne_bytes();
-            for base in [44, 64] {
-                // hook_entry and underflow
-                let start = base + 4 * hook;
-                hdr[start..start + 4].copy_from_slice(&offset);
-            }
-            entry[88..90].copy_from_slice(&112u16.to_ne_bytes()); // target_offset
-            entry[90..92].copy_from_slice(&(ENTRY_LEN as u16).to_ne_bytes());
-            entry[112..114].copy_from_slice(&40u16.to_ne_bytes()); // target_size
-            entry[144..148].copy_from_slice(&(-1i32).to_ne_bytes()); // -NF_DROP - 1
-        }
-
-        assert_eq!(
-            ipt_set_replace(0, &hdr, &entries),
-            Err(SyscallError::ENOPROTOOPT)
-        );
-        let mut info = [0u8; IPT_GETINFO_LEN];
-        info[..6].copy_from_slice(b"filter");
-        assert_eq!(ipt_get_info(0, &mut info), Err(SyscallError::ENOPROTOOPT));
-        let mut out = [0xa5; 3 * ENTRY_LEN];
-        let name = hdr[..32].try_into().unwrap();
-        assert_eq!(
-            ipt_get_entries(0, name, entries.len(), &mut out),
-            Err(SyscallError::ENOPROTOOPT)
-        );
-        assert_eq!(out, [0xa5; 3 * ENTRY_LEN]);
+        assert!(!net::nftables::has_active_hooks_for_ns(ns_id));
+        assert_eq!(net::nat::nat_rule_count(ns_id), 0);
     }
 
     #[test]

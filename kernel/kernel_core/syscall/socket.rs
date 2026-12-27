@@ -9217,30 +9217,9 @@ pub(super) fn sys_getpeername(
     Ok(0)
 }
 
-/// Fast Tier-1 `setsockopt(2)` for Inet sockets (`SOL_SOCKET` / `IPPROTO_TCP`
-/// common options) when LSM is in permissive no-op mode. Resolves the `SocketFile`
-/// and validates its capability in a single `with_files_and_cap_ptrs_locked` pass,
-/// avoiding the multi-lock Netlink/Packet/Vsock probes on the hot path.
-/// Returns `None` to fall back to `sys_setsockopt` for non-Inet sockets, active
-/// LSM mediation, or uncommon options.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sys_setsockopt_fast_on_cpu(
-    cpu: usize,
-    pid: ProcessId,
-    files_ptr: usize,
-    cap_ptr: usize,
-    net_ns_id: cap::NamespaceId,
-    fd: i32,
-    level: i32,
-    optname: i32,
-    optval: *const u8,
-    optlen: u32,
-) -> Option<SyscallResult> {
-    if files_ptr == 0 || cap_ptr == 0 || fd < 0 || !lsm::is_permissive_noop() {
-        return None;
-    }
-    let is_fast_opt = matches!(
+#[inline]
+fn is_fast_setsockopt_option(level: i32, optname: i32) -> bool {
+    matches!(
         (level, optname),
         (
             SOL_SOCKET,
@@ -9268,8 +9247,33 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
                 | TCP_FASTOPEN
                 | TCP_FASTOPEN_CONNECT
         )
-    );
-    if !is_fast_opt {
+    )
+}
+
+/// Fast Tier-1 `setsockopt(2)` for Inet sockets (`SOL_SOCKET` / `IPPROTO_TCP`
+/// common options) when LSM is in permissive no-op mode. Resolves the `SocketFile`
+/// and validates its capability in a single `with_files_and_cap_ptrs_locked` pass,
+/// avoiding the multi-lock Netlink/Packet/Vsock probes on the hot path.
+/// Returns `None` to fall back to `sys_setsockopt` for non-Inet sockets, active
+/// LSM mediation, or uncommon options.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_setsockopt_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
+    fd: i32,
+    level: i32,
+    optname: i32,
+    optval: *const u8,
+    optlen: u32,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || cap_ptr == 0 || fd < 0 || !lsm::is_permissive_noop() {
+        return None;
+    }
+    if !is_fast_setsockopt_option(level, optname) {
         return None;
     }
 
@@ -10268,28 +10272,9 @@ pub(super) fn sys_setsockopt(
     }
 }
 
-/// Fast Tier-1 `getsockopt(2)` for Inet sockets (`SOL_SOCKET` / `IPPROTO_TCP`
-/// pure-read options). Resolves the `SocketFile` and validates its capability in
-/// a single `with_files_and_cap_ptrs_locked` pass, and copies out `(optval, optlen)`
-/// in a single `copy_to_user_segs_on_cpu` scope.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sys_getsockopt_fast_on_cpu(
-    cpu: usize,
-    pid: ProcessId,
-    files_ptr: usize,
-    cap_ptr: usize,
-    net_ns_id: cap::NamespaceId,
-    fd: i32,
-    level: i32,
-    optname: i32,
-    optval: *mut u8,
-    optlen: *mut u32,
-) -> Option<SyscallResult> {
-    if files_ptr == 0 || cap_ptr == 0 || fd < 0 || optlen.is_null() {
-        return None;
-    }
-    let is_fast_opt = matches!(
+#[inline]
+fn is_fast_getsockopt_option(level: i32, optname: i32) -> bool {
+    matches!(
         (level, optname),
         (
             SOL_SOCKET,
@@ -10317,8 +10302,31 @@ pub(super) fn sys_getsockopt_fast_on_cpu(
                 | TCP_DEFER_ACCEPT
                 | TCP_WINDOW_CLAMP
         )
-    );
-    if !is_fast_opt {
+    )
+}
+
+/// Fast Tier-1 `getsockopt(2)` for Inet sockets (`SOL_SOCKET` / `IPPROTO_TCP`
+/// pure-read options). Resolves the `SocketFile` and validates its capability in
+/// a single `with_files_and_cap_ptrs_locked` pass, and copies out `(optval, optlen)`
+/// in a single `copy_to_user_segs_on_cpu` scope.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_getsockopt_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
+    fd: i32,
+    level: i32,
+    optname: i32,
+    optval: *mut u8,
+    optlen: *mut u32,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || cap_ptr == 0 || fd < 0 || optlen.is_null() {
+        return None;
+    }
+    if !is_fast_getsockopt_option(level, optname) {
         return None;
     }
 
@@ -10446,113 +10454,79 @@ pub(super) fn sys_getsockopt_fast_on_cpu(
     Some(res)
 }
 
-/// sys_getsockopt - Get options on a socket (syscall 55).
-pub(super) fn sys_getsockopt(
-    fd: i32,
-    level: i32,
-    optname: i32,
-    optval: *mut u8,
-    optlen: *mut u32,
-    entry_proc: Option<&ProcessArc>,
-) -> SyscallResult {
-    if let Some((cap_id, netlink_id, _)) = try_netlink_handle_from_fd(fd)? {
-        let (_entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
-        return sys_netlink_getsockopt(sock, level, optname, optval, optlen);
-    }
-    if let Some((cap_id, packet_id, _)) = try_packet_handle_from_fd(fd)? {
-        let (_entry, sock) = resolve_packet_socket(cap_id, packet_id)?;
-        return sys_packet_getsockopt(sock, level, optname, optval, optlen);
-    }
-    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
-        return super::vsock_sock::sys_vsock_getsockopt(&vsock, level, optname, optval, optlen);
-    }
-    let socket = match resolve_socket_meta_fd(fd, entry_proc, false)? {
-        ResolvedSocketMeta::Unix { socket, .. } => {
-            return sys_unix_getsockopt_resolved(socket, level, optname, optval, optlen);
-        }
-        ResolvedSocketMeta::Inet { socket, .. } => socket,
-    };
-
-    if optlen.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-
-    validate_user_ptr_mut(optlen as *mut u8, 4)?;
-    let mut len_bytes = [0u8; 4];
-    copy_from_user(&mut len_bytes, optlen as *const u8)?;
-    let provided_len = u32::from_ne_bytes(len_bytes);
+/// Validate the signed `optlen` value read from userspace on `getsockopt(2)`.
+#[inline]
+pub(super) fn validate_getsockopt_optlen(provided_len: u32) -> Result<u32, SyscallError> {
     if (provided_len as i32) < 0 {
         return Err(SyscallError::EINVAL);
     }
+    Ok(provided_len)
+}
 
-    let write_bytes = |data: &[u8]| -> SyscallResult {
-        let write_len = core::cmp::min(provided_len as usize, data.len());
-        if write_len > 0 {
-            if optval.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            validate_user_ptr_mut(optval, write_len)?;
-            copy_to_user(optval, &data[..write_len])?;
-        }
-        let out_len = (write_len as u32).to_ne_bytes();
-        copy_to_user(optlen as *mut u8, &out_len)?;
-        Ok(0)
-    };
-
-    let write_i32 = |v: i32| -> SyscallResult { write_bytes(&v.to_ne_bytes()) };
+/// Dispatch an Inet `getsockopt(2)` option after descriptor resolution and
+/// `optlen` validation, writing any response payload through `write_bytes`.
+pub(super) fn dispatch_inet_getsockopt<F>(
+    socket: &net::SocketState,
+    level: i32,
+    optname: i32,
+    provided_len: u32,
+    mut write_bytes: F,
+) -> SyscallResult
+where
+    F: FnMut(&[u8]) -> SyscallResult,
+{
+    macro_rules! write_i32 {
+        ($val:expr) => {{
+            let v: i32 = $val;
+            write_bytes(&v.to_ne_bytes())
+        }};
+    }
 
     match (level, optname) {
-        (SOL_SOCKET, SO_REUSEADDR) => write_i32(i32::from(socket.reuseaddr())),
-        (SOL_SOCKET, SO_REUSEPORT) => write_i32(i32::from(socket.reuseport())),
-        (SOL_SOCKET, SO_KEEPALIVE) => write_i32(i32::from(socket.keepalive())),
-        (SOL_SOCKET, SO_ZEROCOPY) => write_i32(i32::from(socket.zerocopy())),
-        (SOL_SOCKET, SO_TIMESTAMP) => write_i32(i32::from(socket.so_timestamp())),
-        (SOL_SOCKET, SO_TIMESTAMPNS) => write_i32(i32::from(socket.so_timestampns())),
-        (SOL_SOCKET, SO_RCVBUF) => write_i32(socket.rcvbuf() as i32),
-        (SOL_SOCKET, SO_SNDBUF) => write_i32(socket.sndbuf() as i32),
+        (SOL_SOCKET, SO_REUSEADDR) => write_i32!(i32::from(socket.reuseaddr())),
+        (SOL_SOCKET, SO_REUSEPORT) => write_i32!(i32::from(socket.reuseport())),
+        (SOL_SOCKET, SO_KEEPALIVE) => write_i32!(i32::from(socket.keepalive())),
+        (SOL_SOCKET, SO_ZEROCOPY) => write_i32!(i32::from(socket.zerocopy())),
+        (SOL_SOCKET, SO_TIMESTAMP) => write_i32!(i32::from(socket.so_timestamp())),
+        (SOL_SOCKET, SO_TIMESTAMPNS) => write_i32!(i32::from(socket.so_timestampns())),
+        (SOL_SOCKET, SO_RCVBUF) => write_i32!(socket.rcvbuf() as i32),
+        (SOL_SOCKET, SO_SNDBUF) => write_i32!(socket.sndbuf() as i32),
         (SOL_SOCKET, SO_TYPE) => {
             let raw_ty = match socket.ty {
                 net::SocketType::Stream => 1,
                 net::SocketType::Dgram => 2,
             };
-            write_i32(raw_ty)
+            write_i32!(raw_ty)
         }
-        (SOL_SOCKET, SO_ERROR) => write_i32(socket.take_pending_error()),
-        (SOL_SOCKET, SO_ACCEPTCONN) => write_i32(i32::from(socket.is_listening())),
+        (SOL_SOCKET, SO_ERROR) => write_i32!(socket.take_pending_error()),
+        (SOL_SOCKET, SO_ACCEPTCONN) => write_i32!(i32::from(socket.is_listening())),
         (SOL_SOCKET, SO_DOMAIN) => {
             let raw_dom = match socket.domain {
                 net::SocketDomain::Inet4 => AF_INET as i32,
                 net::SocketDomain::Inet6 => AF_INET6 as i32,
             };
-            write_i32(raw_dom)
+            write_i32!(raw_dom)
         }
         (SOL_SOCKET, SO_PROTOCOL) => {
             let raw_proto = match socket.proto {
                 net::SocketProtocol::Tcp => IPPROTO_TCP,
                 net::SocketProtocol::Udp => net::SocketProtocol::IPPROTO_UDP as i32,
             };
-            write_i32(raw_proto)
+            write_i32!(raw_proto)
         }
         (SOL_SOCKET, SO_BINDTODEVICE) => {
             let (name_buf, len) = socket.bind_device();
             if len == 0 {
-                copy_to_user(optlen as *mut u8, &0u32.to_ne_bytes())?;
-                return Ok(0);
+                return write_bytes(&[]);
             }
             let needed = len + 1;
             if (provided_len as usize) < needed {
                 return Err(SyscallError::EINVAL);
             }
-            if optval.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
             let mut out = [0u8; 17];
             out[..len].copy_from_slice(&name_buf[..len]);
             out[len] = 0;
-            validate_user_ptr_mut(optval, needed)?;
-            copy_to_user(optval, &out[..needed])?;
-            copy_to_user(optlen as *mut u8, &(needed as u32).to_ne_bytes())?;
-            Ok(0)
+            write_bytes(&out[..needed])
         }
         (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
             let us = if optname == SO_RCVTIMEO {
@@ -10571,61 +10545,61 @@ pub(super) fn sys_getsockopt(
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(i32::from(socket.nodelay()))
+            write_i32!(i32::from(socket.nodelay()))
         }
         (IPPROTO_TCP, TCP_MAXSEG) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.tcp_maxseg() as i32)
+            write_i32!(socket.tcp_maxseg() as i32)
         }
         (IPPROTO_TCP, TCP_CORK) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(i32::from(socket.tcp_cork()))
+            write_i32!(i32::from(socket.tcp_cork()))
         }
         (IPPROTO_TCP, TCP_KEEPIDLE) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.tcp_keepidle() as i32)
+            write_i32!(socket.tcp_keepidle() as i32)
         }
         (IPPROTO_TCP, TCP_KEEPINTVL) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.tcp_keepintvl() as i32)
+            write_i32!(socket.tcp_keepintvl() as i32)
         }
         (IPPROTO_TCP, TCP_KEEPCNT) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.tcp_keepcnt() as i32)
+            write_i32!(socket.tcp_keepcnt() as i32)
         }
         (IPPROTO_TCP, TCP_SYNCNT) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.tcp_syncnt() as i32)
+            write_i32!(socket.tcp_syncnt() as i32)
         }
         (IPPROTO_TCP, TCP_LINGER2) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.tcp_linger2())
+            write_i32!(socket.tcp_linger2())
         }
         (IPPROTO_TCP, TCP_DEFER_ACCEPT) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.tcp_defer_accept() as i32)
+            write_i32!(socket.tcp_defer_accept() as i32)
         }
         (IPPROTO_TCP, TCP_WINDOW_CLAMP) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.tcp_window_clamp() as i32)
+            write_i32!(socket.tcp_window_clamp() as i32)
         }
         (IPPROTO_TCP, TCP_INFO) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
@@ -10638,13 +10612,13 @@ pub(super) fn sys_getsockopt(
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(i32::from(socket.tcp_quickack()))
+            write_i32!(i32::from(socket.tcp_quickack()))
         }
         (IPPROTO_TCP, TCP_USER_TIMEOUT) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.tcp_user_timeout() as i32)
+            write_i32!(socket.tcp_user_timeout() as i32)
         }
         (IPPROTO_TCP, TCP_CONGESTION) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
@@ -10661,23 +10635,23 @@ pub(super) fn sys_getsockopt(
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.tcp_fastopen_qlen() as i32)
+            write_i32!(socket.tcp_fastopen_qlen() as i32)
         }
         (IPPROTO_TCP, TCP_FASTOPEN_CONNECT) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(i32::from(socket.tcp_fastopen_connect()))
+            write_i32!(i32::from(socket.tcp_fastopen_connect()))
         }
-        (IPPROTO_IP, IP_TOS) => write_i32(socket.ip_tos() as i32),
-        (IPPROTO_IP, IP_TTL) => write_i32(socket.ip_ttl() as i32),
-        (IPPROTO_IP, IP_PKTINFO) => write_i32(i32::from(socket.ip_pktinfo())),
-        (IPPROTO_IP, IP_RECVTTL) => write_i32(i32::from(socket.ip_recvttl())),
-        (IPPROTO_IP, IP_RECVTOS) => write_i32(i32::from(socket.ip_recvtos())),
-        (IPPROTO_IP, IP_RECVERR) => write_i32(i32::from(socket.ip_recverr())),
+        (IPPROTO_IP, IP_TOS) => write_i32!(socket.ip_tos() as i32),
+        (IPPROTO_IP, IP_TTL) => write_i32!(socket.ip_ttl() as i32),
+        (IPPROTO_IP, IP_PKTINFO) => write_i32!(i32::from(socket.ip_pktinfo())),
+        (IPPROTO_IP, IP_RECVTTL) => write_i32!(i32::from(socket.ip_recvttl())),
+        (IPPROTO_IP, IP_RECVTOS) => write_i32!(i32::from(socket.ip_recvtos())),
+        (IPPROTO_IP, IP_RECVERR) => write_i32!(i32::from(socket.ip_recverr())),
         (IPPROTO_IP, IP_MULTICAST_IF) => write_bytes(&socket.multicast_if().0),
-        (IPPROTO_IP, IP_MULTICAST_TTL) => write_i32(socket.multicast_ttl() as i32),
-        (IPPROTO_IP, IP_MULTICAST_LOOP) => write_i32(i32::from(socket.multicast_loop())),
+        (IPPROTO_IP, IP_MULTICAST_TTL) => write_i32!(socket.multicast_ttl() as i32),
+        (IPPROTO_IP, IP_MULTICAST_LOOP) => write_i32!(i32::from(socket.multicast_loop())),
         (IPPROTO_IP, SO_ORIGINAL_DST) => {
             if socket.domain != net::SocketDomain::Inet4 {
                 return Err(SyscallError::ENOPROTOOPT);
@@ -10725,71 +10699,157 @@ pub(super) fn sys_getsockopt(
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(i32::from(socket.ipv6_v6only()))
+            write_i32!(i32::from(socket.ipv6_v6only()))
         }
         (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.ipv6_unicast_hops() as i32)
+            write_i32!(socket.ipv6_unicast_hops() as i32)
         }
         (IPPROTO_IPV6, IPV6_TCLASS) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.ipv6_tclass() as i32)
+            write_i32!(socket.ipv6_tclass() as i32)
         }
         (IPPROTO_IPV6, IPV6_RECVPKTINFO) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(i32::from(socket.ipv6_recvpktinfo()))
+            write_i32!(i32::from(socket.ipv6_recvpktinfo()))
         }
         (IPPROTO_IPV6, IPV6_RECVHOPLIMIT) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(i32::from(socket.ipv6_recvhoplimit()))
+            write_i32!(i32::from(socket.ipv6_recvhoplimit()))
         }
         (IPPROTO_IPV6, IPV6_RECVTCLASS) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(i32::from(socket.ipv6_recvtclass()))
+            write_i32!(i32::from(socket.ipv6_recvtclass()))
         }
         (IPPROTO_IPV6, IPV6_RECVERR) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(i32::from(socket.ipv6_recverr()))
+            write_i32!(i32::from(socket.ipv6_recverr()))
         }
         (IPPROTO_IPV6, IPV6_MULTICAST_IF) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.ipv6_multicast_if() as i32)
+            write_i32!(socket.ipv6_multicast_if() as i32)
         }
         (IPPROTO_IPV6, IPV6_MULTICAST_HOPS) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(socket.ipv6_multicast_hops() as i32)
+            write_i32!(socket.ipv6_multicast_hops() as i32)
         }
         (IPPROTO_IPV6, IPV6_MULTICAST_LOOP) => {
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(i32::from(socket.ipv6_multicast_loop()))
+            write_i32!(i32::from(socket.ipv6_multicast_loop()))
         }
         (SOL_UDP, UDP_SEGMENT) => {
             // SOL_UDP (17) / UDP_SEGMENT (103)
             if socket.proto != net::SocketProtocol::Udp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(i32::from(socket.udp_gso_size()))
+            write_i32!(i32::from(socket.udp_gso_size()))
         }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn probe_legacy_iptables_getsockopt_in_ns(ns_id: u64) -> Result<(), SyscallError> {
+    struct CloseSock(u64);
+    impl Drop for CloseSock {
+        fn drop(&mut self) {
+            net::socket_table().close(self.0);
+        }
+    }
+
+    let label = net::SocketLabel {
+        creator: lsm::ProcessCtx::new(0, 0, 0, 0, 0, 0),
+        secmark: 0,
+    };
+    let sock = net::socket_table()
+        .create_udp_socket(label, cap::NamespaceId(ns_id))
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let _close = CloseSock(sock.id);
+    for opt in [
+        IPT_SO_GET_INFO,
+        IPT_SO_GET_ENTRIES,
+        IPT_SO_GET_REVISION_MATCH,
+        IPT_SO_GET_REVISION_TARGET,
+    ] {
+        let res = dispatch_inet_getsockopt(&sock, IPPROTO_IP, opt, 96, |_| {
+            panic!("legacy iptables getsockopt {opt} must not write output buffer");
+        });
+        assert_eq!(
+            res,
+            Err(SyscallError::ENOPROTOOPT),
+            "legacy iptables getsockopt {opt} in ns {ns_id} must fail closed"
+        );
+    }
+    Ok(())
+}
+
+/// sys_getsockopt - Get options on a socket (syscall 55).
+pub(super) fn sys_getsockopt(
+    fd: i32,
+    level: i32,
+    optname: i32,
+    optval: *mut u8,
+    optlen: *mut u32,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    if let Some((cap_id, netlink_id, _)) = try_netlink_handle_from_fd(fd)? {
+        let (_entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
+        return sys_netlink_getsockopt(sock, level, optname, optval, optlen);
+    }
+    if let Some((cap_id, packet_id, _)) = try_packet_handle_from_fd(fd)? {
+        let (_entry, sock) = resolve_packet_socket(cap_id, packet_id)?;
+        return sys_packet_getsockopt(sock, level, optname, optval, optlen);
+    }
+    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        return super::vsock_sock::sys_vsock_getsockopt(&vsock, level, optname, optval, optlen);
+    }
+    let socket = match resolve_socket_meta_fd(fd, entry_proc, false)? {
+        ResolvedSocketMeta::Unix { socket, .. } => {
+            return sys_unix_getsockopt_resolved(socket, level, optname, optval, optlen);
+        }
+        ResolvedSocketMeta::Inet { socket, .. } => socket,
+    };
+
+    if optlen.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+
+    validate_user_ptr_mut(optlen as *mut u8, 4)?;
+    let mut len_bytes = [0u8; 4];
+    copy_from_user(&mut len_bytes, optlen as *const u8)?;
+    let provided_len = validate_getsockopt_optlen(u32::from_ne_bytes(len_bytes))?;
+
+    dispatch_inet_getsockopt(&socket, level, optname, provided_len, |data| {
+        let write_len = core::cmp::min(provided_len as usize, data.len());
+        if write_len > 0 {
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            validate_user_ptr_mut(optval, write_len)?;
+            copy_to_user(optval, &data[..write_len])?;
+        }
+        let out_len = (write_len as u32).to_ne_bytes();
+        copy_to_user(optlen as *mut u8, &out_len)?;
+        Ok(0)
+    })
 }
 
 /// sys_shutdown - Shutdown TCP connection (syscall 48).
@@ -11802,6 +11862,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
     fn legacy_iptables_setsockopt_rejects_before_accessing_optval() {
         use crate::process::{self, Process, ProcessNameSnapshot, PROCESS_TABLE};
 
@@ -11821,34 +11882,484 @@ mod tests {
         let proc = Process::try_new_pcb(pid, 0, name, 120).expect("test process");
         PROCESS_TABLE.lock()[pid] = Some(proc.clone());
         process::set_current_pid(Some(pid));
-        let fd = sys_socket(AF_INET as i32, net::SocketType::SOCK_DGRAM as i32, 0)
-            .expect("IPv4 socket") as i32;
 
-        // No CAP_NET_ADMIN and no valid option buffer. Neither should be needed.
-        for option in [IPT_SO_SET_REPLACE, IPT_SO_SET_ADD_COUNTERS] {
-            for len in [0, 96] {
+        // Verify unprivileged default fixture has neither CAP_NET_ADMIN nor CAP_NET_RAW.
+        assert!(!crate::net_namespace::current_has_net_admin());
+        assert!(!crate::net_namespace::current_has_net_raw());
+
+        // Invalid descriptor fails before option dispatch.
+        assert_eq!(
+            sys_setsockopt(
+                999,
+                IPPROTO_IP,
+                IPT_SO_SET_REPLACE,
+                core::ptr::null(),
+                96,
+                Some(&proc)
+            ),
+            Err(SyscallError::EBADF)
+        );
+
+        let inet_specs = [
+            (AF_INET as i32, net::SocketType::SOCK_DGRAM as i32, "v4-udp"),
+            (
+                AF_INET as i32,
+                net::SocketType::SOCK_STREAM as i32,
+                "v4-tcp",
+            ),
+            (
+                AF_INET6 as i32,
+                net::SocketType::SOCK_DGRAM as i32,
+                "v6-udp",
+            ),
+            (
+                AF_INET6 as i32,
+                net::SocketType::SOCK_STREAM as i32,
+                "v6-tcp",
+            ),
+        ];
+
+        // Construct a realistic Linux x86_64 DROP ipt_replace payload (header + 3 entries).
+        const IPT_REPLACE_HDR_LEN: usize = 96;
+        const ENTRY_LEN: usize = 112 + 40;
+        let mut drop_payload = [0u8; IPT_REPLACE_HDR_LEN + 3 * ENTRY_LEN];
+        drop_payload[..6].copy_from_slice(b"filter");
+        drop_payload[32..36].copy_from_slice(&0x0eu32.to_ne_bytes()); // INPUT, FORWARD, OUTPUT
+        drop_payload[36..40].copy_from_slice(&3u32.to_ne_bytes());
+        drop_payload[40..44].copy_from_slice(&((3 * ENTRY_LEN) as u32).to_ne_bytes());
+        drop_payload[84..88].copy_from_slice(&4u32.to_ne_bytes()); // num_counters
+        for (i, entry) in drop_payload[IPT_REPLACE_HDR_LEN..]
+            .chunks_exact_mut(ENTRY_LEN)
+            .enumerate()
+        {
+            entry[88..90].copy_from_slice(&112u16.to_ne_bytes());
+            entry[90..92].copy_from_slice(&(ENTRY_LEN as u16).to_ne_bytes());
+            entry[112..114].copy_from_slice(&40u16.to_ne_bytes());
+            entry[144..148].copy_from_slice(&(-1i32).to_ne_bytes()); // -NF_DROP - 1
+        }
+
+        let mut fds = alloc::vec::Vec::new();
+        for (domain, ty, label) in inet_specs {
+            let fd = sys_socket(domain, ty, 0).expect(label) as i32;
+            let sock_id = resolve_socket_meta_fd(fd, Some(&proc), false)
+                .map(|m| match m {
+                    ResolvedSocketMeta::Inet { socket, .. } => socket.id,
+                    ResolvedSocketMeta::Unix { .. } => unreachable!(),
+                })
+                .expect("resolved inet socket");
+            fds.push((fd, sock_id));
+
+            for option in [IPT_SO_SET_REPLACE, IPT_SO_SET_ADD_COUNTERS] {
+                // Negative signed optlen must fail with EINVAL ahead of option dispatch.
                 assert_eq!(
-                    sys_setsockopt(fd, IPPROTO_IP, option, core::ptr::null(), len, Some(&proc)),
-                    Err(SyscallError::ENOPROTOOPT),
-                    "setsockopt {option} with len {len}"
+                    sys_setsockopt(
+                        fd,
+                        IPPROTO_IP,
+                        option,
+                        core::ptr::null(),
+                        u32::MAX,
+                        Some(&proc),
+                    ),
+                    Err(SyscallError::EINVAL),
+                    "{label}: negative optlen for {option}"
                 );
+                // Unprivileged caller + null/non-null payload -> ENOPROTOOPT without CAP_NET_ADMIN or usercopy.
+                for (ptr, len) in [
+                    (core::ptr::null(), 0u32),
+                    (core::ptr::null(), 1u32),
+                    (core::ptr::null(), 96u32),
+                    (drop_payload.as_ptr(), drop_payload.len() as u32),
+                ] {
+                    assert_eq!(
+                        sys_setsockopt(fd, IPPROTO_IP, option, ptr, len, Some(&proc)),
+                        Err(SyscallError::ENOPROTOOPT),
+                        "{label}: unpriv setsockopt {option} len {len}"
+                    );
+                }
             }
+        }
+
+        // Grant CAP_NET_ADMIN + CAP_NET_RAW to test privileged INET and raw IPv4 (`iptables-legacy`) sockets.
+        proc.lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|c| {
+                c.cap_effective = (1u64 << process::CAP_NET_ADMIN) | (1u64 << process::CAP_NET_RAW);
+                c.cap_permitted = c.cap_effective;
+            });
+        assert!(crate::net_namespace::current_has_net_admin());
+        assert!(crate::net_namespace::current_has_net_raw());
+
+        // Privileged INET socket still rejects DROP replacement with ENOPROTOOPT.
+        for option in [IPT_SO_SET_REPLACE, IPT_SO_SET_ADD_COUNTERS] {
+            assert_eq!(
+                sys_setsockopt(
+                    fds[0].0,
+                    IPPROTO_IP,
+                    option,
+                    drop_payload.as_ptr(),
+                    drop_payload.len() as u32,
+                    Some(&proc),
+                ),
+                Err(SyscallError::ENOPROTOOPT),
+                "priv inet setsockopt {option}"
+            );
+        }
+
+        // Raw IPv4 socket (`socket(AF_INET, SOCK_RAW, IPPROTO_RAW)`), the exact socket type `iptables-legacy` uses.
+        let raw_fd = sys_socket(
+            AF_INET as i32,
+            3, /* SOCK_RAW */
+            net::packet_sock::IPPROTO_RAW as i32,
+        )
+        .expect("raw IPv4 socket") as i32;
+        let (_, raw_sock_id, _) = try_packet_handle_from_fd(raw_fd)
+            .expect("raw handle lookup")
+            .expect("raw socket fd");
+
+        // Test raw socket both with CAP_NET_ADMIN and after dropping CAP_NET_ADMIN.
+        for has_admin in [true, false] {
+            if !has_admin {
+                proc.lock()
+                    .shared_credentials()
+                    .hosted_mutate_credentials(|c| {
+                        c.cap_effective = 1u64 << process::CAP_NET_RAW;
+                        c.cap_permitted = c.cap_effective;
+                    });
+                assert!(!crate::net_namespace::current_has_net_admin());
+            }
+            for option in [IPT_SO_SET_REPLACE, IPT_SO_SET_ADD_COUNTERS] {
+                assert_eq!(
+                    sys_setsockopt(
+                        raw_fd,
+                        IPPROTO_IP,
+                        option,
+                        core::ptr::null(),
+                        u32::MAX,
+                        Some(&proc),
+                    ),
+                    Err(SyscallError::EINVAL),
+                    "raw IPv4 negative optlen for {option} (admin={has_admin})"
+                );
+                for (ptr, len) in [
+                    (core::ptr::null(), 0u32),
+                    (core::ptr::null(), 1u32),
+                    (core::ptr::null(), 96u32),
+                    (drop_payload.as_ptr(), drop_payload.len() as u32),
+                ] {
+                    assert_eq!(
+                        sys_setsockopt(raw_fd, IPPROTO_IP, option, ptr, len, Some(&proc)),
+                        Err(SyscallError::ENOPROTOOPT),
+                        "raw IPv4 setsockopt {option} len {len} (admin={has_admin})"
+                    );
+                }
+            }
+        }
+
+        // Fast-path setsockopt whitelist must unconditionally exclude legacy IP options while
+        // still matching genuine fast-path options.
+        assert!(is_fast_setsockopt_option(SOL_SOCKET, SO_REUSEADDR));
+        assert!(is_fast_setsockopt_option(IPPROTO_TCP, TCP_NODELAY));
+        for option in [IPT_SO_SET_REPLACE, IPT_SO_SET_ADD_COUNTERS] {
+            assert!(
+                !is_fast_setsockopt_option(IPPROTO_IP, option),
+                "fast setsockopt whitelist must defer legacy option {option}"
+            );
+        }
+
+        // Explicit FD teardown outside the process lock and registry verification.
+        let raw_desc = proc.lock().remove_fd(raw_fd);
+        drop(raw_desc);
+        assert!(crate::packet_sock::get_packet_socket(raw_sock_id).is_none());
+
+        for (fd, sock_id) in fds {
+            let desc = proc.lock().remove_fd(fd);
+            drop(desc);
+            assert!(net::socket_table().get(sock_id).is_none());
         }
     }
 
     #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
     fn legacy_iptables_getsockopt_dispatch_returns_enoprotoopt_directly() {
-        // Hosted usercopy rejects the shared optlen read without a tracked user CR3.
-        // Follow the syscall dispatch parity tests and check the actual match arm.
-        let source = include_str!("socket.rs");
-        let (_, getter) = source.split_once("pub(super) fn sys_getsockopt(").unwrap();
-        let (body, _) = getter.split_once("\n}").unwrap();
-        let compact: alloc::string::String = body.split_whitespace().collect();
-        assert!(compact.contains(concat!(
-            "(IPPROTO_IP,IPT_SO_GET_INFO|IPT_SO_GET_ENTRIES|",
-            "IPT_SO_GET_REVISION_MATCH|IPT_SO_GET_REVISION_TARGET,)",
-            "=>Err(SyscallError::ENOPROTOOPT),"
-        )));
+        use crate::process::{self, Process, ProcessNameSnapshot, PROCESS_TABLE};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let [pid] = process::reserve_test_pids();
+        struct RestorePid(ProcessId, Option<ProcessId>);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                let removed = PROCESS_TABLE.lock()[self.0].take();
+                drop(removed);
+            }
+        }
+        let _restore = RestorePid(pid, current_pid());
+        let name = ProcessNameSnapshot::from_parts("ipt-getsockopt", "");
+        let proc = Process::try_new_pcb(pid, 0, name, 120).expect("test process");
+        PROCESS_TABLE.lock()[pid] = Some(proc.clone());
+        process::set_current_pid(Some(pid));
+
+        // Grant CAP_NET_RAW + CAP_NET_ADMIN so we can also open a raw IPv4 socket.
+        proc.lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|c| {
+                c.cap_effective = (1u64 << process::CAP_NET_ADMIN) | (1u64 << process::CAP_NET_RAW);
+                c.cap_permitted = c.cap_effective;
+            });
+
+        // Shared signed-length validator rejects negative optlen with EINVAL.
+        assert_eq!(
+            validate_getsockopt_optlen(u32::MAX),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_getsockopt_optlen(i32::MIN as u32),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(validate_getsockopt_optlen(0), Ok(0));
+        assert_eq!(validate_getsockopt_optlen(84), Ok(84));
+
+        // Invalid descriptor fails with EBADF at syscall entry.
+        assert_eq!(
+            sys_getsockopt(
+                999,
+                IPPROTO_IP,
+                IPT_SO_GET_INFO,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                Some(&proc),
+            ),
+            Err(SyscallError::EBADF)
+        );
+
+        let v4_udp_fd = sys_socket(AF_INET as i32, net::SocketType::SOCK_DGRAM as i32, 0)
+            .expect("v4 udp") as i32;
+        let v4_tcp_fd = sys_socket(AF_INET as i32, net::SocketType::SOCK_STREAM as i32, 0)
+            .expect("v4 tcp") as i32;
+        let v6_udp_fd = sys_socket(AF_INET6 as i32, net::SocketType::SOCK_DGRAM as i32, 0)
+            .expect("v6 udp") as i32;
+        let v6_tcp_fd = sys_socket(AF_INET6 as i32, net::SocketType::SOCK_STREAM as i32, 0)
+            .expect("v6 tcp") as i32;
+        let raw_fd = sys_socket(
+            AF_INET as i32,
+            3, /* SOCK_RAW */
+            net::packet_sock::IPPROTO_RAW as i32,
+        )
+        .expect("v4 raw") as i32;
+
+        // Syscall wrappers reject null optlen with EFAULT for INET (v4/v6 UDP/TCP) and raw IPv4 sockets.
+        for fd in [v4_udp_fd, v4_tcp_fd, v6_udp_fd, v6_tcp_fd, raw_fd] {
+            for option in [
+                IPT_SO_GET_INFO,
+                IPT_SO_GET_ENTRIES,
+                IPT_SO_GET_REVISION_MATCH,
+                IPT_SO_GET_REVISION_TARGET,
+            ] {
+                assert_eq!(
+                    sys_getsockopt(
+                        fd,
+                        IPPROTO_IP,
+                        option,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        Some(&proc),
+                    ),
+                    Err(SyscallError::EFAULT),
+                    "null optlen on fd {fd} option {option}"
+                );
+            }
+        }
+
+        // Exercise real production `dispatch_inet_getsockopt` on IPv4/IPv6 UDP and TCP sockets.
+        let v4_udp = match resolve_socket_meta_fd(v4_udp_fd, Some(&proc), false).expect("v4 udp") {
+            ResolvedSocketMeta::Inet { socket, .. } => socket,
+            ResolvedSocketMeta::Unix { .. } => unreachable!(),
+        };
+        let v4_tcp = match resolve_socket_meta_fd(v4_tcp_fd, Some(&proc), false).expect("v4 tcp") {
+            ResolvedSocketMeta::Inet { socket, .. } => socket,
+            ResolvedSocketMeta::Unix { .. } => unreachable!(),
+        };
+        let v6_udp = match resolve_socket_meta_fd(v6_udp_fd, Some(&proc), false).expect("v6 udp") {
+            ResolvedSocketMeta::Inet { socket, .. } => socket,
+            ResolvedSocketMeta::Unix { .. } => unreachable!(),
+        };
+        let v6_tcp = match resolve_socket_meta_fd(v6_tcp_fd, Some(&proc), false).expect("v6 tcp") {
+            ResolvedSocketMeta::Inet { socket, .. } => socket,
+            ResolvedSocketMeta::Unix { .. } => unreachable!(),
+        };
+
+        for (label, sock) in [
+            ("v4-udp", &v4_udp),
+            ("v4-tcp", &v4_tcp),
+            ("v6-udp", &v6_udp),
+            ("v6-tcp", &v6_tcp),
+        ] {
+            for option in [
+                IPT_SO_GET_INFO,
+                IPT_SO_GET_ENTRIES,
+                IPT_SO_GET_REVISION_MATCH,
+                IPT_SO_GET_REVISION_TARGET,
+            ] {
+                for len in [0u32, 30, 84, 96] {
+                    assert_eq!(
+                        dispatch_inet_getsockopt(sock, IPPROTO_IP, option, len, |_| {
+                            panic!("{label}: unsupported option {option} must not touch optval");
+                        }),
+                        Err(SyscallError::ENOPROTOOPT),
+                        "{label}: getsockopt {option} len {len}"
+                    );
+                }
+            }
+        }
+
+        // Positive controls on INET getter dispatch:
+        // 1. SO_ORIGINAL_DST remains active (ENOENT on unconnected IPv4 TCP socket, ENOPROTOOPT on IPv6).
+        assert_eq!(
+            dispatch_inet_getsockopt(
+                &v4_tcp,
+                IPPROTO_IP,
+                SO_ORIGINAL_DST,
+                core::mem::size_of::<SockAddrIn>() as u32,
+                |_| panic!("unconnected SO_ORIGINAL_DST must not write"),
+            ),
+            Err(SyscallError::ENOENT)
+        );
+        for (label, sock) in [("v6-udp", &v6_udp), ("v6-tcp", &v6_tcp)] {
+            assert_eq!(
+                dispatch_inet_getsockopt(
+                    sock,
+                    IPPROTO_IP,
+                    SO_ORIGINAL_DST,
+                    core::mem::size_of::<SockAddrIn>() as u32,
+                    |_| panic!("{label} SO_ORIGINAL_DST must not write"),
+                ),
+                Err(SyscallError::ENOPROTOOPT)
+            );
+            // 2. IPPROTO_IPV6 options 66 (IPV6_RECVTCLASS) and 67 (IPV6_TCLASS) share numeric values
+            //    with IPT_SO_GET_REVISION_MATCH/TARGET and must keep working on IPv6 sockets.
+            for option in [IPV6_RECVTCLASS, IPV6_TCLASS] {
+                let mut wrote = alloc::vec::Vec::new();
+                assert_eq!(
+                    dispatch_inet_getsockopt(sock, IPPROTO_IPV6, option, 4, |data| {
+                        wrote.extend_from_slice(data);
+                        Ok(0)
+                    }),
+                    Ok(0),
+                    "{label}: IPPROTO_IPV6 option {option} must remain supported"
+                );
+                assert_eq!(wrote.len(), 4);
+            }
+        }
+
+        // Exercise real production `dispatch_packet_getsockopt` on raw IPv4 (`AF_INET, SOCK_RAW, IPPROTO_RAW`).
+        let (raw_cap_id, raw_sock_id, _) = try_packet_handle_from_fd(raw_fd)
+            .expect("raw handle")
+            .expect("raw fd");
+        let (_entry, raw_sock) = resolve_packet_socket(raw_cap_id, raw_sock_id).expect("raw sock");
+        for option in [
+            IPT_SO_GET_INFO,
+            IPT_SO_GET_ENTRIES,
+            IPT_SO_GET_REVISION_MATCH,
+            IPT_SO_GET_REVISION_TARGET,
+        ] {
+            for optval_is_null in [true, false] {
+                for len in [0usize, 30, 84, 96] {
+                    assert_eq!(
+                        dispatch_packet_getsockopt(
+                            &raw_sock,
+                            IPPROTO_IP,
+                            option,
+                            len,
+                            optval_is_null,
+                            |_| {
+                                panic!(
+                                    "raw IPv4: unsupported option {option} must not touch optval"
+                                );
+                            },
+                        ),
+                        Err(SyscallError::ENOPROTOOPT),
+                        "raw IPv4 getsockopt {option} len {len} null={optval_is_null}"
+                    );
+                }
+            }
+        }
+        // Positive controls on raw IPv4 getter dispatch: IP_HDRINCL (defaults true for IPPROTO_RAW)
+        // preserves null-optval EFAULT precedence ahead of short-buffer EINVAL and writes exact bytes.
+        assert_eq!(
+            dispatch_packet_getsockopt(
+                &raw_sock,
+                IPPROTO_IP,
+                net::packet_sock::IP_HDRINCL,
+                2,
+                true,
+                |_| panic!("null optval IP_HDRINCL must not write"),
+            ),
+            Err(SyscallError::EFAULT)
+        );
+        assert_eq!(
+            dispatch_packet_getsockopt(
+                &raw_sock,
+                IPPROTO_IP,
+                net::packet_sock::IP_HDRINCL,
+                2,
+                false,
+                |_| panic!("short IP_HDRINCL buffer must not write"),
+            ),
+            Err(SyscallError::EINVAL)
+        );
+        let mut hdrincl_bytes = alloc::vec::Vec::new();
+        assert_eq!(
+            dispatch_packet_getsockopt(
+                &raw_sock,
+                IPPROTO_IP,
+                net::packet_sock::IP_HDRINCL,
+                4,
+                false,
+                |d| {
+                    hdrincl_bytes.extend_from_slice(d);
+                    Ok(0)
+                },
+            ),
+            Ok(0)
+        );
+        assert_eq!(hdrincl_bytes, 1i32.to_ne_bytes());
+
+        // Fast-path getsockopt whitelist must unconditionally exclude legacy IP options while
+        // still matching genuine fast-path options.
+        assert!(is_fast_getsockopt_option(SOL_SOCKET, SO_REUSEADDR));
+        assert!(is_fast_getsockopt_option(IPPROTO_TCP, TCP_NODELAY));
+        for option in [
+            IPT_SO_GET_INFO,
+            IPT_SO_GET_ENTRIES,
+            IPT_SO_GET_REVISION_MATCH,
+            IPT_SO_GET_REVISION_TARGET,
+        ] {
+            assert!(
+                !is_fast_getsockopt_option(IPPROTO_IP, option),
+                "fast getsockopt whitelist must defer legacy option {option}"
+            );
+        }
+
+        // Explicit teardown and socket-registry verification.
+        let v4_udp_id = v4_udp.id;
+        let v4_tcp_id = v4_tcp.id;
+        let v6_udp_id = v6_udp.id;
+        let v6_tcp_id = v6_tcp.id;
+        drop(v4_udp);
+        drop(v4_tcp);
+        drop(v6_udp);
+        drop(v6_tcp);
+        drop(raw_sock);
+        for fd in [v4_udp_fd, v4_tcp_fd, v6_udp_fd, v6_tcp_fd, raw_fd] {
+            let desc = proc.lock().remove_fd(fd);
+            drop(desc);
+        }
+        assert!(net::socket_table().get(v4_udp_id).is_none());
+        assert!(net::socket_table().get(v4_tcp_id).is_none());
+        assert!(net::socket_table().get(v6_udp_id).is_none());
+        assert!(net::socket_table().get(v6_tcp_id).is_none());
+        assert!(crate::packet_sock::get_packet_socket(raw_sock_id).is_none());
     }
 
     #[test]
