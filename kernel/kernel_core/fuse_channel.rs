@@ -2009,7 +2009,6 @@ impl FuseChannel {
     /// Returns `Err(SyscallError::ENOMEM)` if the legacy ring is saturated for a
     /// distinct node and allocating an overflow `PendingForgetNode` fails, so
     /// callers never lose lookup references silently.
-    #[must_use]
     pub fn queue_forget(self: &Arc<Self>, nodeid: u64, nlookup: u64) -> Result<(), SyscallError> {
         if nodeid == FUSE_ROOT_ID || nlookup == 0 {
             return Ok(());
