@@ -1603,36 +1603,185 @@ fn write_direct_buffered(
 }
 
 enum PinnedWrite {
-    Direct(crate::poll::OwnedDirectRw),
-    File(crate::process::FileDescriptor),
+    Direct {
+        rw: crate::poll::OwnedDirectRw,
+        // The raw pipe arm owns the allocation, but only PipeHandle::duplicate
+        // keeps the logical writer count nonzero between calls to write().
+        _pipe: Option<FileDescriptor>,
+    },
+    File(FileDescriptor),
     Console(crate::process::ConsoleFile),
 }
 
-fn pin_write_file(
-    file: &crate::process::FileDescriptor,
-) -> Result<crate::process::FileDescriptor, SyscallError> {
-    // Other carries no handle. Revalidate the kind under the table guard
-    // before cloning, so a racing direct file cannot bypass O_DIRECT checks.
-    if !file.supports_write_file() || file.direct_rw_arm().is_some() {
-        return Err(SyscallError::EBADF);
-    }
-    file.try_clone_box().map_err(|_| SyscallError::ENOMEM)
+struct PinnedEventFd {
+    _owner: FileDescriptor,
+    event: Arc<crate::event_fd::EventFdInstance>,
+    rights: cap::CapRights,
 }
 
-fn pin_write_fallback(
-    fd: i32,
-    entry_proc: Option<&ProcessArc>,
-) -> Result<crate::process::FileDescriptor, SyscallError> {
-    let pin = |p: &ProcessArc| {
-        let proc = p.lock();
-        let file = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-        pin_write_file(&file)
-    };
-    match entry_proc {
-        Some(p) => pin(p),
-        None => crate::process::with_process_ref(current_pid().ok_or(SyscallError::ESRCH)?, pin)
-            .ok_or(SyscallError::ESRCH)?,
+enum WriteFd {
+    Buffered(PinnedWrite),
+    Socket(ResolvedSocketFd, FileDescriptor),
+    Vsock(super::vsock_sock::ResolvedVsockFd, FileDescriptor),
+    EventFd(PinnedEventFd),
+    Invalid,
+}
+
+fn pin_buffered_write(file: &FileDescriptor) -> Result<Option<PinnedWrite>, SyscallError> {
+    if let Some(rw) = file.direct_rw_arm() {
+        let pipe = if file.pipe_id().is_some() {
+            Some(file.try_clone().map_err(|_| SyscallError::ENOMEM)?)
+        } else {
+            None
+        };
+        return Ok(Some(PinnedWrite::Direct { rw, _pipe: pipe }));
     }
+    if file.supports_write_file() {
+        return Ok(Some(PinnedWrite::File(
+            file.try_clone().map_err(|_| SyscallError::ENOMEM)?,
+        )));
+    }
+    Ok(file
+        .as_any()
+        .downcast_ref::<crate::process::ConsoleFile>()
+        .copied()
+        .map(PinnedWrite::Console))
+}
+
+fn pin_eventfd_write(
+    proc: &crate::process::Process,
+    file: &FileDescriptor,
+    efd: &EventFdFile,
+) -> Result<PinnedEventFd, SyscallError> {
+    let rights = proc
+        .capability_with_entry(efd.cap_id_val(), |entry| {
+            if !matches!(entry.object, cap::CapObject::EventFd(id) if id == efd.eventfd_id) {
+                return Err(SyscallError::EBADF);
+            }
+            Ok(entry.rights)
+        })
+        .map_err(|_| SyscallError::EBADF)??;
+    let event = efd
+        .upgrade_cached()
+        .or_else(|| crate::event_fd::get_eventfd(efd.eventfd_id))
+        .ok_or(SyscallError::EBADF)?;
+    Ok(PinnedEventFd {
+        _owner: file.try_clone().map_err(|_| SyscallError::ENOMEM)?,
+        event,
+        rights,
+    })
+}
+
+/// Capture the arm and its counted owner under the same fd-table guard.
+/// A cloned descriptor pins endpoint lifetime without installing a new fd
+/// or granting a capability. Drop it outside all table locks, after I/O.
+fn pin_write_fd(fd: i32, entry_proc: Option<&ProcessArc>) -> Result<WriteFd, SyscallError> {
+    let current;
+    let process = match entry_proc {
+        Some(p) => p,
+        None => {
+            current = get_process(current_pid().ok_or(SyscallError::ESRCH)?)
+                .ok_or(SyscallError::ESRCH)?;
+            &current
+        }
+    };
+    let owner = {
+        let proc = process.lock();
+        let file = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        if let Some(target) = pin_buffered_write(&file)? {
+            return Ok(WriteFd::Buffered(target));
+        }
+        let any = file.as_any();
+        if let Some(efd) = any.downcast_ref::<EventFdFile>() {
+            return pin_eventfd_write(&proc, &file, efd).map(WriteFd::EventFd);
+        }
+        if let Some(vf) = any.downcast_ref::<super::vsock_sock::VsockSocketFile>() {
+            let resolved = super::vsock_sock::resolve_vsock_from_locked_proc(&proc, vf)?;
+            return Ok(WriteFd::Vsock(
+                resolved,
+                file.try_clone().map_err(|_| SyscallError::ENOMEM)?,
+            ));
+        }
+        if let Some(sf) = any.downcast_ref::<SocketFile>() {
+            // Capture the capability before a final close can revoke its slot.
+            let cap_id = sf.cap_id_val();
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            if !matches!(&entry.object, cap::CapObject::Socket(h) if h.socket_id == sf.socket_id) {
+                return Err(SyscallError::ENOTSOCK);
+            }
+            let socket = net::socket_table()
+                .get(sf.socket_id)
+                .ok_or(SyscallError::EBADF)?;
+            if socket.net_ns_id != proc.net_ns.id() {
+                return Err(SyscallError::EACCES);
+            }
+            let resolved = ResolvedSocketFd::Inet {
+                cap_id,
+                entry,
+                nonblock: socket.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK != 0,
+                socket,
+                ctx: lsm_process_ctx_from(&proc)?,
+            };
+            return Ok(WriteFd::Socket(
+                resolved,
+                file.try_clone().map_err(|_| SyscallError::ENOMEM)?,
+            ));
+        }
+        if any.is::<UnixSocketFile>()
+            || any.is::<NetlinkSocketFile>()
+            || any.is::<PacketSocketFile>()
+        {
+            file.try_clone().map_err(|_| SyscallError::ENOMEM)?
+        } else {
+            let valid = if let Some(t) = any.downcast_ref::<TimerFdFile>() {
+                proc.capability_with_entry(
+                    t.cap_id_val(),
+                    |e| matches!(e.object, cap::CapObject::TimerFd(id) if id == t.timerfd_id),
+                )
+            } else if let Some(s) = any.downcast_ref::<SignalFdFile>() {
+                proc.capability_with_entry(
+                    s.cap_id_val(),
+                    |e| matches!(e.object, cap::CapObject::SignalFd(id) if id == s.signalfd_id),
+                )
+            } else if let Some(p) = any.downcast_ref::<PidFdFile>() {
+                proc.capability_with_entry(
+                    p.cap_id_val(),
+                    |e| matches!(e.object, cap::CapObject::PidFd(id) if id == p.pidfd_id),
+                )
+            } else {
+                return Err(SyscallError::EBADF);
+            };
+            return if matches!(valid, Ok(true)) {
+                Ok(WriteFd::Invalid)
+            } else {
+                Err(SyscallError::EBADF)
+            };
+        }
+    };
+    // Single-message sockets resolve from the cloned description outside the
+    // process lock, including UNIX credential translation.
+    let resolved = resolve_pinned_socket_from_desc(&owner, true)?.ok_or(SyscallError::ENOTSOCK)?;
+    Ok(WriteFd::Socket(resolved, owner))
+}
+
+fn write_eventfd_segments(
+    pinned: &PinnedEventFd,
+    iovs: &[Iovec],
+    mut copy: impl FnMut(&mut [u8], *const u8) -> Result<(), SyscallError>,
+) -> SyscallResult {
+    write_segments(iovs, MAX_RW_SIZE, |ptr, len| {
+        if !pinned.rights.contains(cap::CapRights::WRITE) {
+            return Err(SyscallError::EACCES);
+        }
+        if len < 8 {
+            return Err(SyscallError::EINVAL);
+        }
+        let mut value = [0; 8];
+        copy(&mut value, ptr)?;
+        pinned.event.write(&value)
+    })
 }
 
 fn write_console_chunk(console: &crate::process::ConsoleFile, data: &[u8]) -> SyscallResult {
@@ -1686,7 +1835,12 @@ fn write_segments(
             let chunk = (len - offset).min(limit);
             let n = match write(entry.iov_base.wrapping_add(offset), chunk) {
                 Ok(n) => n.min(chunk),
-                Err(e) if total == 0 => return Err(e),
+                Err(e) if total == 0 => {
+                    // Only a failed syscall reports EPIPE and queues SIGPIPE.
+                    // Once a prefix succeeded, report that prefix instead.
+                    deliver_sigpipe_if_epipe(e);
+                    return Err(e);
+                }
                 Err(_) => return Ok(total),
             };
             total = total.checked_add(n).ok_or(SyscallError::EOVERFLOW)?;
@@ -1740,10 +1894,9 @@ fn write_pinned_buffers(
         // O_NONBLOCK at each write. Never synthesize offsets between chunks.
         let (n, buffered) = match target {
             PinnedWrite::Console(console) => return write_console_chunk(console, data),
-            PinnedWrite::Direct(direct) => (
-                write_direct_checked(direct, data)?,
-                direct.is_buffered_file(),
-            ),
+            PinnedWrite::Direct { rw: direct, .. } => {
+                (direct.write(data)?, direct.is_buffered_file())
+            }
             PinnedWrite::File(file) => {
                 if file.is_vfs_dir() == Some(true) {
                     return Err(SyscallError::EISDIR);
@@ -1753,9 +1906,7 @@ fn write_pinned_buffers(
                 } else {
                     file.write_file(data)
                 };
-                let n = result
-                    .ok_or(SyscallError::EBADF)?
-                    .inspect_err(|&e| deliver_sigpipe_if_epipe(e))?;
+                let n = result.ok_or(SyscallError::EBADF)??;
                 (n, atomic_limit == 0)
             }
         };
@@ -2148,148 +2299,72 @@ fn sys_write_inner(
 
     // Preserve unclamped count so O_DIRECT rejects unaligned sizes > MAX_RW_SIZE.
     let orig_count = count;
-    // Clamp oversized write counts BEFORE descriptor classification so sockets
-    // retain short-I/O classification instead of falling through to `Other`.
     let count = count.min(MAX_RW_SIZE);
 
-    // Single-lock compact classification: pipes, regular files, and eventfd
-    // stay on the 40-byte `FastRwLookup` fast path; sockets, consoles, and
-    // other descriptors populate `slow_slot` under the same `Process` lock.
-    let mut slow_slot = core::mem::MaybeUninit::<RwFdLookup>::uninit();
-    if let Some(fast) = classify_rw_fd_fast_or_slow(
-        fd,
-        count,
-        WRITE_CHUNK_TRIGGER,
-        entry_proc,
-        true,
-        &mut slow_slot,
-    )? {
-        validate_user_ptr(buf, count)?;
-        match fast {
-            FastRwLookup::Direct(direct) => {
-                #[cfg(feature = "kcov")]
-                {
-                    coverage::trace_pc(1013);
-                }
-                if let Some(align) = direct.direct_io_align() {
-                    if orig_count > 0
-                        && (!(buf as usize).is_multiple_of(align)
-                            || !orig_count.is_multiple_of(align))
-                    {
-                        return Err(SyscallError::EINVAL);
-                    }
-                }
-                if count <= 64 {
-                    let mut small = [core::mem::MaybeUninit::<u8>::uninit(); 64];
-                    crate::usercopy::copy_from_user_uninit(&mut small[..count], buf)
-                        .map_err(|_| SyscallError::EFAULT)?;
-                    // SAFETY: `copy_from_user_uninit` initialized all `count` bytes above.
-                    // lint-repr-c-copy: allow (initialized u8 byte slice)
-                    let slice =
-                        unsafe { core::slice::from_raw_parts(small.as_ptr().cast::<u8>(), count) };
-                    let n = write_direct_checked(&direct, slice)?.min(count);
-                    if n > 0 && direct.is_buffered_file() {
-                        crate::bdi_flush::balance_dirty_pages();
-                    }
-                    return Ok(n);
-                }
-                return write_direct_buffered(&direct, buf, count);
-            }
-            FastRwLookup::EventFd { id, rights, cached } => {
-                if !rights.contains(cap::CapRights::WRITE) {
-                    return Err(SyscallError::EACCES);
-                }
-                if count < 8 {
-                    return Err(SyscallError::EINVAL);
-                }
-                let mut val_bytes = [0u8; 8];
-                copy_from_user(&mut val_bytes, buf)?;
-                let efd = match cached {
-                    Some(arc) => arc,
-                    None => crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?,
-                };
-                return efd.write(&val_bytes);
-            }
-            FastRwLookup::TimerFd { .. } | FastRwLookup::SignalFd { .. } => {
-                return Err(SyscallError::EINVAL);
-            }
-        }
-    }
-
-    // SAFETY: `classify_rw_fd_fast_or_slow` initialized `slow_slot` whenever it returns `Ok(None)`.
-    let fd_kind = unsafe { slow_slot.assume_init() };
-
-    // X-2 安全修复：限制大小并提前验证
-    let count = match count {
-        0 => {
-            // Linux: write(fd, buf, 0) on eventfd/timerfd/signalfd enforces
-            // capability validity + WRITE rights first, then returns EINVAL
-            // (minimum buffer size is 8B; timerfd/signalfd are not writable).
-            match fd_kind {
-                RwFdLookup::EventFd { rights, .. } => {
-                    if !rights.contains(cap::CapRights::WRITE) {
-                        return Err(SyscallError::EACCES);
-                    }
-                    return Err(SyscallError::EINVAL);
-                }
-                RwFdLookup::TimerFd { .. } | RwFdLookup::SignalFd { .. } | RwFdLookup::PidFd => {
-                    return Err(SyscallError::EINVAL);
-                }
-                _ => return Ok(0),
-            }
-        }
-        c if c > MAX_RW_SIZE => MAX_RW_SIZE,
-        c => c,
-    };
-
-    // 预先验证用户缓冲区，避免在分配后发现指针无效
-    validate_user_ptr(buf, count)?;
-
-    let target = match fd_kind {
-        RwFdLookup::Console(c) => PinnedWrite::Console(c),
-        RwFdLookup::Socket(resolved) => {
-            // POSIX: write() on a socket fd is equivalent to send(fd, buf, count, 0).
-            return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
-        }
-        RwFdLookup::Vsock(resolved) => {
-            return super::vsock_sock::sys_vsock_sendto(&resolved, buf, count, 0);
-        }
-        RwFdLookup::Direct(direct) => PinnedWrite::Direct(direct),
-        RwFdLookup::EventFd { id, rights, cached } => {
-            if !rights.contains(cap::CapRights::WRITE) {
-                return Err(SyscallError::EACCES);
-            }
-            if count < 8 {
-                return Err(SyscallError::EINVAL);
-            }
-            let mut val_bytes = [0u8; 8];
-            copy_from_user(&mut val_bytes, buf)?;
-            let efd = match cached {
-                Some(arc) => arc,
-                None => crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?,
-            };
-            return efd.write(&val_bytes);
-        }
-        RwFdLookup::TimerFd { .. } | RwFdLookup::SignalFd { .. } | RwFdLookup::PidFd => {
+    if count == 0 {
+        // No transfer to pin. Keep the existing zero-length fd and rights checks.
+        let mut slot = core::mem::MaybeUninit::uninit();
+        let fast =
+            classify_rw_fd_fast_or_slow(fd, 0, WRITE_CHUNK_TRIGGER, entry_proc, true, &mut slot)?;
+        if fast.is_some() {
             return Err(SyscallError::EINVAL);
         }
-        RwFdLookup::Other { .. } => PinnedWrite::File(pin_write_fallback(fd, entry_proc)?),
-    };
-
-    if let PinnedWrite::Direct(ref direct) = target {
-        if let Some(align) = direct.direct_io_align() {
-            if orig_count > 0
-                && (!(buf as usize).is_multiple_of(align) || !orig_count.is_multiple_of(align))
-            {
-                return Err(SyscallError::EINVAL);
+        // SAFETY: Ok(None) guarantees the classifier initialized slot.
+        return match unsafe { slot.assume_init() } {
+            RwFdLookup::EventFd { rights, .. } if !rights.contains(cap::CapRights::WRITE) => {
+                Err(SyscallError::EACCES)
             }
-        }
+            RwFdLookup::EventFd { .. }
+            | RwFdLookup::TimerFd { .. }
+            | RwFdLookup::SignalFd { .. }
+            | RwFdLookup::PidFd => Err(SyscallError::EINVAL),
+            _ => Ok(0),
+        };
     }
-
+    let pinned = pin_write_fd(fd, entry_proc)?;
+    validate_user_ptr(buf, count)?;
     let entry = Iovec {
         iov_base: buf,
         iov_len: count,
     };
+    let target = match pinned {
+        WriteFd::Buffered(target) => target,
+        WriteFd::Socket(resolved, _owner) => {
+            return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
+        }
+        WriteFd::Vsock(resolved, _owner) => {
+            return super::vsock_sock::sys_vsock_sendto(&resolved, buf, count, 0);
+        }
+        WriteFd::EventFd(event) => return write_eventfd_segments(&event, &[entry], copy_from_user),
+        WriteFd::Invalid => return Err(SyscallError::EINVAL),
+    };
+
+    if let PinnedWrite::Direct { rw: direct, .. } = &target {
+        if let Some(align) = direct.direct_io_align() {
+            if !(buf as usize).is_multiple_of(align) || !orig_count.is_multiple_of(align) {
+                return Err(SyscallError::EINVAL);
+            }
+        }
+        if count <= WRITE_CHUNK_TRIGGER {
+            #[cfg(feature = "kcov")]
+            coverage::trace_pc(1013);
+            if count <= 64 {
+                let mut small = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+                crate::usercopy::copy_from_user_uninit(&mut small[..count], buf)
+                    .map_err(|_| SyscallError::EFAULT)?;
+                // SAFETY: `copy_from_user_uninit` initialized all `count` bytes above.
+                // lint-repr-c-copy: allow (initialized u8 byte slice)
+                let slice =
+                    unsafe { core::slice::from_raw_parts(small.as_ptr().cast::<u8>(), count) };
+                let n = write_direct_checked(direct, slice)?.min(count);
+                if n > 0 && direct.is_buffered_file() {
+                    crate::bdi_flush::balance_dirty_pages();
+                }
+                return Ok(n);
+            }
+            return write_direct_buffered(direct, buf, count);
+        }
+    }
     write_pinned_buffers(&target, &[entry], 0, IoScratchBuffer::try_from_user)
 }
 
@@ -2450,11 +2525,11 @@ fn sys_writev_with_flags(
         return Ok(0);
     }
 
-    // Single-lock FD classification (Console vs Direct file/pipe vs Socket/Other).
-    let fd_kind = classify_rw_fd_unified(fd, total_req.min(MAX_RW_SIZE), None, true)?;
-    match fd_kind {
-        RwFdLookup::Console(console) => return sys_writev_console(console, &iov_array),
-        RwFdLookup::Direct(direct) => {
+    match pin_write_fd(fd, None)? {
+        WriteFd::Buffered(PinnedWrite::Console(console)) => {
+            return sys_writev_console(console, &iov_array)
+        }
+        WriteFd::Buffered(PinnedWrite::Direct { rw: direct, _pipe }) => {
             if let Some(align) = direct.direct_io_align() {
                 validate_direct_io_iovecs(align, &iov_array, None)?;
             }
@@ -2468,24 +2543,30 @@ fn sys_writev_with_flags(
             }
             return res;
         }
-        RwFdLookup::Socket(ResolvedSocketFd::Unix {
-            cap_id,
-            sock,
-            nonblock,
-            ..
-        }) => {
+        WriteFd::Socket(
+            ResolvedSocketFd::Unix {
+                cap_id,
+                sock,
+                nonblock,
+                ..
+            },
+            _owner,
+        ) => {
             // Preserve packet boundaries on AF_UNIX SOCK_DGRAM / SOCK_SEQPACKET
             // (and coalesce cleanly on SOCK_STREAM) by gathering all iovecs into one
             // AF_UNIX send instead of splitting per iovec segment.
             return sys_unix_writev(cap_id, sock.id, nonblock, &iov_array);
         }
-        RwFdLookup::Socket(ResolvedSocketFd::Netlink {
-            cap_id,
-            entry,
-            sock,
-            ctx,
-            ..
-        }) => {
+        WriteFd::Socket(
+            ResolvedSocketFd::Netlink {
+                cap_id,
+                entry,
+                sock,
+                ctx,
+                ..
+            },
+            _owner,
+        ) => {
             // Gather all iovecs into one atomic Netlink message (prevents splitting
             // `[nlmsghdr, payload, nlattrs]` across separate `handle_netlink_send` calls).
             if !entry.rights.allows(cap::CapRights::WRITE) {
@@ -2523,13 +2604,16 @@ fn sys_writev_with_flags(
                 caps,
             );
         }
-        RwFdLookup::Socket(ResolvedSocketFd::Packet {
-            cap_id,
-            entry,
-            sock,
-            ctx,
-            ..
-        }) => {
+        WriteFd::Socket(
+            ResolvedSocketFd::Packet {
+                cap_id,
+                entry,
+                sock,
+                ctx,
+                ..
+            },
+            _owner,
+        ) => {
             if !entry.rights.allows(cap::CapRights::WRITE) {
                 return Err(SyscallError::EACCES);
             }
@@ -2556,11 +2640,10 @@ fn sys_writev_with_flags(
             }
             return packet_sock::send_packet_buffer(&sock, kbuf.as_slice(), core::ptr::null(), 0);
         }
-        RwFdLookup::Other { .. } => {
+        WriteFd::Buffered(PinnedWrite::File(file)) => {
             // Standard libfuse daemons submit replies via `writev(fuse_fd, [hdr, payload])`.
             // Gather all iovecs into one contiguous FUSE reply frame so `write_reply`
             // receives header + payload atomically instead of splitting per iovec.
-            let file = pin_write_fallback(fd, None)?;
             if let Some(fuse_ep) = file.fuse_dev_endpoint() {
                 let accmode = file.status_flags()? & 0x3;
                 let writable = accmode == 1 || accmode == 2;
@@ -2618,13 +2701,16 @@ fn sys_writev_with_flags(
                 IoScratchBuffer::try_from_user,
             )
         }
-        RwFdLookup::Socket(ResolvedSocketFd::Inet {
-            cap_id,
-            entry,
-            socket,
-            nonblock,
-            ctx,
-        }) => {
+        WriteFd::Socket(
+            ResolvedSocketFd::Inet {
+                cap_id,
+                entry,
+                socket,
+                nonblock,
+                ctx,
+            },
+            _owner,
+        ) => {
             // sendto consumes its argument. Copy the checked capability snapshot
             // and retain the same socket for every send, including UDP.
             write_segments(&iov_array, MAX_RW_SIZE, |ptr, len| {
@@ -2639,33 +2725,23 @@ fn sys_writev_with_flags(
                     nonblock,
                     ctx,
                 };
-                sys_sendto_resolved(resolved, ptr, len, 0, core::ptr::null(), 0)
+                // Defer SIGPIPE to write_segments so a later EPIPE only
+                // terminates the already successful prefix.
+                sys_sendto_resolved(
+                    resolved,
+                    ptr,
+                    len,
+                    MSG_NOSIGNAL as i32,
+                    core::ptr::null(),
+                    0,
+                )
             })
         }
-        RwFdLookup::Vsock(resolved) => write_segments(&iov_array, MAX_RW_SIZE, |ptr, len| {
+        WriteFd::Vsock(resolved, _owner) => write_segments(&iov_array, MAX_RW_SIZE, |ptr, len| {
             super::vsock_sock::sys_vsock_sendto(&resolved, ptr, len, 0)
         }),
-        RwFdLookup::EventFd { id, rights, cached } => {
-            let mut pinned = cached;
-            write_segments(&iov_array, MAX_RW_SIZE, |ptr, len| {
-                if !rights.contains(cap::CapRights::WRITE) {
-                    return Err(SyscallError::EACCES);
-                }
-                if len < 8 {
-                    return Err(SyscallError::EINVAL);
-                }
-                let mut value = [0; 8];
-                copy_from_user(&mut value, ptr)?;
-                let event = match pinned.as_ref() {
-                    Some(event) => event,
-                    None => {
-                        pinned.insert(crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?)
-                    }
-                };
-                event.write(&value)
-            })
-        }
-        RwFdLookup::TimerFd { .. } | RwFdLookup::SignalFd { .. } | RwFdLookup::PidFd => {
+        WriteFd::EventFd(event) => write_eventfd_segments(&event, &iov_array, copy_from_user),
+        WriteFd::Invalid => {
             write_segments(&iov_array, MAX_RW_SIZE, |_, _| Err(SyscallError::EINVAL))
         }
     }
@@ -2802,7 +2878,7 @@ fn writev_direct_stream(
                 }
             }
             if flush_len > 0 {
-                match write_direct_flags_checked(direct, &buf.as_slice()[..flush_len], rwf_flags) {
+                match direct.write_flags(&buf.as_slice()[..flush_len], rwf_flags) {
                     Ok(w) => {
                         let w = w.min(flush_len);
                         total_written = total_written
@@ -2821,6 +2897,7 @@ fn writev_direct_stream(
                         if total_written > 0 {
                             break 'iovs;
                         }
+                        deliver_sigpipe_if_epipe(e);
                         return Err(e);
                     }
                 }
@@ -2828,7 +2905,7 @@ fn writev_direct_stream(
         }
     }
     if carry_len > 0 {
-        match write_direct_flags_checked(direct, &utf8_carry[..carry_len], rwf_flags) {
+        match direct.write_flags(&utf8_carry[..carry_len], rwf_flags) {
             Ok(w) => {
                 total_written = total_written
                     .checked_add(w.min(carry_len))
@@ -2836,6 +2913,7 @@ fn writev_direct_stream(
             }
             Err(e) => {
                 if total_written == 0 {
+                    deliver_sigpipe_if_epipe(e);
                     return Err(e);
                 }
             }
@@ -10034,7 +10112,6 @@ fn sys_write_fast_staged(
             efd_id: u64,
             wake: Option<Arc<crate::event_fd::EventFdInstance>>,
         },
-        EventFd(Result<Arc<crate::event_fd::EventFdInstance>, SyscallError>),
     }
     const POLLOUT: u16 = 0x0004;
     const POLLERR: u16 = 0x0008;
@@ -10054,6 +10131,11 @@ fn sys_write_fast_staged(
             }
             if let Some(rev) = fd_ref.try_poll_ready_fast(POLLOUT) {
                 if (rev & POLLOUT) != 0 && (rev & POLLERR) == 0 {
+                    // If the in-lock pipe operation deferred, use the counted
+                    // slow path. A raw pipe arm alone cannot prevent EOF.
+                    if fd_ref.pipe_id().is_some() {
+                        return None;
+                    }
                     return fd_ref.direct_rw_arm().map(WriteFastStep::PipeReady);
                 }
                 return None;
@@ -10087,9 +10169,8 @@ fn sys_write_fast_staged(
                             Err(e) => Some(WriteFastStep::Done(Err(e))),
                         };
                     }
-                    return Some(WriteFastStep::EventFd(
-                        crate::event_fd::get_eventfd(efd_id).ok_or(SyscallError::EBADF),
-                    ));
+                    // Uncached eventfds also need a counted owner outside this lock.
+                    return None;
                 }
             }
             None
@@ -10117,13 +10198,6 @@ fn sys_write_fast_staged(
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::EventFd(efd_id));
             }
             Some(Ok(8))
-        }
-        WriteFastStep::EventFd(efd_res) => {
-            let efd = match efd_res {
-                Ok(e) => e,
-                Err(e) => return Some(Err(e)),
-            };
-            efd.try_write_nonblock(bytes)
         }
     }
 }
@@ -11513,7 +11587,8 @@ mod vfs_abi_tests {
     #[derive(Clone)]
     struct WriteProbe {
         data: Arc<spin::Mutex<Vec<u8>>>,
-        direct: bool,
+        // Only descriptor clones carry this token, like PipeHandle writers.
+        writer: Option<Arc<()>>,
     }
 
     impl crate::process::FileOps for WriteProbe {
@@ -11534,16 +11609,23 @@ mod vfs_abi_tests {
         }
 
         fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
-            self.direct
-                .then(|| crate::poll::OwnedDirectRw::from_inline_ops(self.clone()))
+            self.writer.as_ref()?;
+            Some(crate::poll::OwnedDirectRw::from_inline_ops(Self {
+                data: self.data.clone(),
+                writer: None,
+            }))
+        }
+
+        fn pipe_id(&self) -> Option<u64> {
+            self.writer.as_ref().map(|_| 1)
         }
 
         fn supports_write_file(&self) -> bool {
-            !self.direct
+            self.writer.is_none()
         }
 
         fn write_file(&self, data: &[u8]) -> Option<SyscallResult> {
-            assert!(!self.direct);
+            assert!(self.writer.is_none());
             Some(crate::poll::DirectRwInline::write(self, data))
         }
     }
@@ -11563,29 +11645,33 @@ mod vfs_abi_tests {
         }
     }
 
+    fn write_test_process() -> ProcessArc {
+        crate::process::Process::try_new_pcb(
+            53_444,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("write-pin", ""),
+            120,
+        )
+        .expect("fixture pcb")
+    }
+
     fn check_write_rebind(direct: bool, lengths: &[usize], first_write: usize) {
         use crate::process::FileOps;
         let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
-        let table = crate::process::FilesTable::new();
+        let process = write_test_process();
         let probe = || WriteProbe {
             data: Arc::new(spin::Mutex::new(Vec::new())),
-            direct,
+            writer: direct.then(|| Arc::new(())),
         };
         let original = probe();
         let replacement = probe();
-        table
-            .lock()
-            .fd_table
-            .try_insert(7, original.clone_box().unwrap())
-            .unwrap();
-        let target = {
-            let files = table.lock();
-            let file = files.get_fd_direct(7).unwrap();
-            match file.direct_rw_arm() {
-                Some(handle) => PinnedWrite::Direct(handle),
-                None => PinnedWrite::File(pin_write_file(file).unwrap()),
-            }
+        let writer = original.writer.as_ref().map(Arc::downgrade);
+        let original_data = original.data.clone();
+        let file = FileDescriptor::try_new(original, mm::HeapClass::Vfs).unwrap();
+        let fd = process.lock().allocate_fd(file).unwrap();
+        let WriteFd::Buffered(target) = pin_write_fd(fd, Some(&process)).unwrap() else {
+            panic!("expected buffered target");
         };
 
         // Model usercopy with distinct bytes at each offset. Rebind the real
@@ -11610,21 +11696,30 @@ mod vfs_abi_tests {
             let start = ptr as usize - input.as_ptr() as usize;
             if start != 0 && !rebound {
                 assert_eq!(start, first_write);
-                assert_eq!(original.data.lock().len(), first_write);
+                assert_eq!(original_data.lock().len(), first_write);
                 let new = replacement.clone_box().unwrap();
-                let old = table.lock().fd_table.try_insert(7, new).unwrap().unwrap();
+                let old = process.lock().replace_fd_charged(fd, new).unwrap().unwrap();
                 drop(old);
                 rebound = true;
+            }
+            if let Some(writer) = &writer {
+                assert!(writer.upgrade().is_some(), "premature pipe EOF");
             }
             let mut tmp = IoScratchBuffer::try_zeroed(len)?;
             tmp.as_mut_slice()
                 .copy_from_slice(&input[start..start + len]);
             Ok(tmp)
         });
+        drop(target);
+        if let Some(writer) = writer {
+            assert!(writer.upgrade().is_none(), "leaked pipe writer");
+        }
+        let removed = process.lock().remove_fd(fd).unwrap();
+        drop(removed);
         assert!(rebound);
         assert_eq!(result, Ok(input.len()));
         assert!(replacement.data.lock().is_empty());
-        assert_eq!(*original.data.lock(), input);
+        assert_eq!(*original_data.lock(), input);
     }
 
     #[test]
@@ -11638,12 +11733,77 @@ mod vfs_abi_tests {
     }
 
     #[test]
+    fn writev_eventfd_final_close_waits_for_last_iovec() {
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let process = write_test_process();
+        let event = crate::event_fd::create_eventfd(0, false, true).unwrap();
+        let credentials = process.lock().shared_credentials();
+        let auth = credentials.begin_authorization();
+        let (cap_id, grant) = process
+            .lock()
+            .allocate_capability_authorized_in_place(
+                auth,
+                cap::CapEntry::new(cap::CapObject::EventFd(event.id), cap::CapRights::WRITE),
+            )
+            .unwrap();
+        grant.audit();
+        let file = FileDescriptor::try_new(
+            EventFdFile::new_with_cached(cap_id, event.id, Some(event.clone())),
+            mm::HeapClass::SocketObject,
+        )
+        .unwrap();
+        let fd = process.lock().allocate_fd(file).unwrap();
+        let WriteFd::EventFd(pinned) = pin_write_fd(fd, Some(&process)).unwrap() else {
+            panic!("expected eventfd");
+        };
+        let values = [2u64.to_ne_bytes(), 3u64.to_ne_bytes()];
+        let iovs = values.each_ref().map(|value| Iovec {
+            iov_base: value.as_ptr(),
+            iov_len: value.len(),
+        });
+        let mut index = 0;
+        let result = write_eventfd_segments(&pinned, &iovs, |dst, src| {
+            if index == 1 {
+                // Close the last published descriptor after the first write.
+                // The observer Arc alone cannot stop close_eventfd.
+                let removed = process.lock().remove_fd(fd).unwrap();
+                drop(removed);
+                assert!(process.lock().get_fd(fd).is_none());
+                assert!(crate::event_fd::get_eventfd(event.id).is_some());
+            }
+            assert_eq!(src, values[index].as_ptr());
+            dst.copy_from_slice(&values[index]);
+            index += 1;
+            Ok(())
+        });
+        assert_eq!(result, Ok(16));
+        let mut count = [0; 8];
+        event
+            .read_with_commit(8, &mut |bytes| {
+                count.copy_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(u64::from_ne_bytes(count), 5);
+        drop(pinned);
+        assert!(crate::event_fd::get_eventfd(event.id).is_none());
+        assert_eq!(event.write(&values[0]), Err(SyscallError::EBADF));
+    }
+
+    #[test]
     fn write_segments_stops_on_short_write_or_error() {
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let iovs = [Iovec {
             iov_base: crate::usercopy::MMAP_MIN_ADDR as *const u8,
             iov_len: 64 * 1024 + 1,
         }];
-        for (second, accepted) in [(Ok(7), 7), (Ok(0), 0), (Err(SyscallError::EAGAIN), 0)] {
+        for (second, accepted) in [
+            (Ok(7), 7),
+            (Ok(0), 0),
+            (Err(SyscallError::EAGAIN), 0),
+            (Err(SyscallError::EPIPE), 0),
+        ] {
             let mut calls = 0;
             let result = write_segments(&iovs, WRITE_CHUNK_TRIGGER, |_, len| {
                 calls += 1;
