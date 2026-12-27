@@ -2329,6 +2329,28 @@ pub fn cow_refcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::atom
     None
 }
 
+/// Publish a single hosted-test COW refcount zone covering
+/// `[zone_base, zone_base + pages * PAGE_SIZE)` if no boot zone exists yet.
+#[cfg(feature = "host_harness")]
+pub fn init_hosted_cow_refcount_zone_once(zone_base: u64, pages: usize) {
+    static INIT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+    let _guard = INIT_LOCK.lock();
+    if COW_ZONE_COUNT.load(Ordering::Acquire) > 0 {
+        return;
+    }
+    let mut backing = alloc::vec::Vec::with_capacity(pages);
+    for _ in 0..pages {
+        backing.push(core::sync::atomic::AtomicU32::new(0));
+    }
+    let leaked: &'static [core::sync::atomic::AtomicU32] = backing.leak();
+    COW_ZONES[0].base.store(zone_base, Ordering::Relaxed);
+    COW_ZONES[0].pages.store(pages, Ordering::Relaxed);
+    COW_ZONES[0]
+        .virt
+        .store(leaked.as_ptr() as usize, Ordering::Relaxed);
+    COW_ZONE_COUNT.store(1, Ordering::Release);
+}
+
 /// Bounded accumulator for the buddy allocator's physical reservation
 /// set. Ranges that do not intersect the managed window `[pmm_base, pmm_end)`
 /// are dropped early (they would be clamped away by the buddy anyway), keeping

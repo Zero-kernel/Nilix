@@ -1496,6 +1496,21 @@ pub trait MmapFileBacking: Send + Sync {
         None
     }
 
+    /// Whether read-only `MAP_SHARED` mappings > 2 MiB may use private
+    /// demand-paged `read_at` copies instead of `SharedFilePages`.
+    /// Device/dma-buf backings that require shared page-cache coherence and
+    /// backing lifetime pinning return `false`.
+    fn allows_ro_demand_paging(&self) -> bool {
+        true
+    }
+
+    /// Optional per-`SharedFilePages` backing pin set (e.g. DRM card mappings
+    /// that pin `CachedPrime` handles for the exact lifetime of a populated
+    /// `SharedFilePages` instance and release them immediately on rollback).
+    fn try_new_shared_pin_set(&self) -> Result<Option<Arc<dyn SharedFilePinSet>>, SyscallError> {
+        Ok(None)
+    }
+
     /// Notify backing inode when a `MAP_SHARED` mapping attaches/detaches.
     fn on_shared_mmap_attach(&self) {}
     fn on_shared_mmap_detach(&self) {}
@@ -1524,6 +1539,40 @@ pub trait MmapFileBacking: Send + Sync {
     fn rollback_shared_mmap_writable(&self) {}
 }
 
+/// Per-`SharedFilePages` lifetime pin set for device backings (such as DRM card
+/// mappings) whose underlying objects must stay pinned for the exact lifetime of
+/// a populated `SharedFilePages` instance and release immediately on rollback.
+pub trait SharedFilePinSet: Send + Sync {
+    fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError>;
+
+    fn sync_page(
+        &self,
+        page_index: u64,
+        page: &mm::PageCacheEntry,
+        sync_to_disk: bool,
+    ) -> Result<(), SyscallError>;
+
+    /// Clone any pins from `source` overlapping `[start_page, end_page)` into
+    /// `self` so `mremap` shrink/grow/relocate preserves live backing pins
+    /// across closed GEM handles while releasing unmapped subranges.
+    fn inherit_pins_for_range(
+        &self,
+        source: &dyn SharedFilePinSet,
+        start_page: u64,
+        end_page: u64,
+    ) -> Result<(), SyscallError>;
+
+    /// Pin any underlying backing objects intersecting `[start_page, start_page + page_count)`
+    /// without populating page-cache entries or PTEs (used for initial `PROT_NONE`
+    /// `MAP_SHARED` reservations so closing a GEM handle before `mprotect` cannot
+    /// tear down the mapped backing).
+    fn pin_range(&self, _start_page: u64, _page_count: usize) -> Result<(), SyscallError> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any;
+}
+
 /// Pinned `PageCacheEntry` slots owned by a `MAP_SHARED` file mapping.
 ///
 /// Each initialized slot carries one `PAGE_REF_COUNT` owner pin acquired via
@@ -1548,9 +1597,11 @@ struct WritableUpgradeState {
 
 pub struct SharedFilePages {
     pub backing: Arc<dyn MmapFileBacking>,
+    pub(crate) pin_set: Option<Arc<dyn SharedFilePinSet>>,
     pub writable: AtomicBool,
     writable_upgrade_state: spin::Mutex<WritableUpgradeState>,
     pub base_file_page: u64,
+    reserved_pages: usize,
     pub(crate) fault_on_access: bool,
     pub(crate) registered_cache_id: core::sync::atomic::AtomicU64,
     pub(crate) pages: Vec<spin::Mutex<Option<Arc<mm::PageCacheEntry>>>>,
@@ -1568,19 +1619,110 @@ impl SharedFilePages {
             .try_reserve_exact(page_count)
             .map_err(|_| SyscallError::ENOMEM)?;
         pages.resize_with(page_count, || spin::Mutex::new(None));
+        let pin_set = backing.try_new_shared_pin_set()?;
         backing.try_on_shared_mmap_attach(writable)?;
         Ok(Self {
             fault_on_access: backing.shared_fault_lock().is_some(),
             registered_cache_id: core::sync::atomic::AtomicU64::new(0),
             backing,
+            pin_set,
             writable: AtomicBool::new(writable),
             writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
                 committed: writable,
                 pending_claims: 0,
             }),
             base_file_page,
+            reserved_pages: page_count,
             pages,
         })
+    }
+
+    /// Create a pin-only `SharedFilePages` reservation (with zero page slots)
+    /// for a `PROT_NONE` `MAP_SHARED` mapping whose backing provides a
+    /// [`SharedFilePinSet`]. Returns `Ok(None)` for regular backings that do
+    /// not require explicit pin sets.
+    pub fn try_new_pinned_reservation(
+        backing: Arc<dyn MmapFileBacking>,
+        base_file_page: u64,
+        page_count: usize,
+    ) -> Result<Option<Arc<Self>>, SyscallError> {
+        let Some(pin_set) = backing.try_new_shared_pin_set()? else {
+            return Ok(None);
+        };
+        pin_set.pin_range(base_file_page, page_count)?;
+        backing.try_on_shared_mmap_attach(false)?;
+        let sfp = Arc::try_new(Self {
+            fault_on_access: backing.shared_fault_lock().is_some(),
+            registered_cache_id: core::sync::atomic::AtomicU64::new(0),
+            backing,
+            pin_set: Some(pin_set),
+            writable: AtomicBool::new(false),
+            writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
+                committed: false,
+                pending_claims: 0,
+            }),
+            base_file_page,
+            reserved_pages: page_count,
+            pages: Vec::new(),
+        })
+        .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(Some(sfp))
+    }
+
+    /// Return `true` while an `mprotect` call holds an uncommitted provisional
+    /// `RO -> RW` upgrade on this `SharedFilePages`.
+    pub fn has_pending_writable_upgrade(&self) -> bool {
+        let state = self.writable_upgrade_state.lock();
+        !state.committed && state.pending_claims > 0
+    }
+
+    pub fn get_or_load_page(
+        &self,
+        page_index: u64,
+    ) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
+        if let Some(ref pin_set) = self.pin_set {
+            return pin_set.get_or_load_page(page_index);
+        }
+        self.backing.get_or_load_page(page_index)
+    }
+
+    pub fn sync_page(
+        &self,
+        page_index: u64,
+        page: &mm::PageCacheEntry,
+        sync_to_disk: bool,
+    ) -> Result<(), SyscallError> {
+        if let Some(ref pin_set) = self.pin_set {
+            return pin_set.sync_page(page_index, page, sync_to_disk);
+        }
+        self.backing.sync_page(page_index, page, sync_to_disk)
+    }
+
+    pub fn inherit_pins_from(
+        &self,
+        source: &Self,
+        start_page: u64,
+        end_page: u64,
+    ) -> Result<(), SyscallError> {
+        if let (Some(dst), Some(src)) = (self.pin_set.as_deref(), source.pin_set.as_deref()) {
+            dst.inherit_pins_for_range(src, start_page, end_page)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn has_pin_set(&self) -> bool {
+        self.pin_set.is_some()
+    }
+
+    #[cfg(feature = "host_harness")]
+    pub fn insert_initial_slot_for_test(&self, idx: usize, page: Arc<mm::PageCacheEntry>) {
+        self.insert_initial_slot(idx, page);
+    }
+
+    #[cfg(feature = "host_harness")]
+    pub fn page_count_for_test(&self) -> usize {
+        self.pages.len()
     }
 
     #[inline]
@@ -1902,7 +2044,7 @@ impl SharedFilePages {
             let slot_idx = (page_idx - region_start) as usize;
             if let Some(page) = self.slot_get(slot_idx) {
                 if force_all || page.is_dirty() {
-                    self.backing.sync_page(page_idx, &page, sync_to_disk)?;
+                    self.sync_page(page_idx, &page, sync_to_disk)?;
                 }
             }
             if slot_idx & 63 == 63 {
@@ -1930,13 +2072,27 @@ impl SharedFilePages {
         for page_idx in from..to {
             let slot_idx = (page_idx - region_start) as usize;
             if let Some(page) = self.slot_get(slot_idx) {
-                let virt =
-                    mm::page_table::phys_to_virt(x86_64::PhysAddr::new(page.physical_address()));
-                unsafe {
-                    core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, 0x1000);
+                {
+                    let _io = page.lock_io();
+                    #[cfg(not(any(test, feature = "host_harness")))]
+                    {
+                        let virt = mm::page_table::phys_to_virt(x86_64::PhysAddr::new(
+                            page.physical_address(),
+                        ));
+                        let ptr = virt.as_mut_ptr::<core::sync::atomic::AtomicU64>();
+                        for q in 0..(0x1000 / core::mem::size_of::<u64>()) {
+                            // SAFETY: 4 KiB page frames are 8-byte aligned; relaxed
+                            // atomic stores avoid data races against concurrent
+                            // userspace MAP_SHARED writes while `_io` serializes
+                            // against kernel flush/sync/direct-I/O paths.
+                            unsafe {
+                                (*ptr.add(q)).store(0, Ordering::Relaxed);
+                            }
+                        }
+                    }
                 }
                 mm::PAGE_CACHE.mark_dirty(&page);
-                self.backing.sync_page(page_idx, &page, false)?;
+                self.sync_page(page_idx, &page, false)?;
             }
         }
         Ok(())
@@ -1949,28 +2105,47 @@ impl SharedFilePages {
         start_file_page: u64,
         page_count: usize,
     ) -> Result<Arc<Self>, SyscallError> {
+        let pin_only = self.pages.is_empty() && self.pin_set.is_some();
+        let logical_len = if pin_only {
+            self.reserved_pages
+        } else {
+            self.pages.len()
+        };
         let start_slot = start_file_page
             .checked_sub(self.base_file_page)
             .ok_or(SyscallError::EINVAL)? as usize;
-        if start_slot > self.pages.len() {
+        if start_slot > logical_len {
             return Err(SyscallError::EINVAL);
         }
-        let avail = self.pages.len() - start_slot;
-        let count = page_count.min(avail);
-        let writable = self.writable.load(Ordering::Acquire);
-        let next = Arc::try_new(Self::try_new(
+        let avail = logical_len - start_slot;
+        let logical_count = page_count.min(avail);
+        let slot_count = if pin_only { 0 } else { logical_count };
+        let writable = {
+            let state = self.writable_upgrade_state.lock();
+            if !state.committed && state.pending_claims > 0 {
+                return Err(SyscallError::EAGAIN);
+            }
+            state.committed
+        };
+        let mut inner = Self::try_new(
             Arc::clone(&self.backing),
             writable,
             start_file_page,
-            count,
-        )?)
-        .map_err(|_| SyscallError::ENOMEM)?;
+            slot_count,
+        )?;
+        inner.reserved_pages = logical_count;
+        let next = Arc::try_new(inner).map_err(|_| SyscallError::ENOMEM)?;
         let _fault_guard = if self.fault_on_access {
             self.backing.shared_fault_lock().map(|l| l.lock())
         } else {
             None
         };
-        for idx in 0..count {
+        next.inherit_pins_from(
+            self,
+            start_file_page,
+            start_file_page.saturating_add(logical_count as u64),
+        )?;
+        for idx in 0..slot_count {
             if let Some(page) = self.slot_get(start_slot + idx) {
                 if next.fault_on_access {
                     crate::fork::register_fault_shared_pages(&next, page.inode_id)
@@ -1992,29 +2167,93 @@ impl SharedFilePages {
         self.try_clone_subrange(self.base_file_page, prefix_pages)
     }
 
-    /// Build a new `SharedFilePages` concatenating `self.pages` followed by
-    /// `tail.pages` (acquiring one extra `PAGE_REF_COUNT` owner pin per frame).
-    pub fn try_concat(&self, tail: &Self) -> Result<Arc<Self>, SyscallError> {
-        let total = self
-            .pages
-            .len()
+    /// Build a new `SharedFilePages` concatenating `self`'s `[start_file_page, start_file_page + prefix_pages)`
+    /// subrange followed by `tail.pages` (acquiring one extra `PAGE_REF_COUNT` owner pin per frame).
+    pub fn try_concat_subrange(
+        &self,
+        start_file_page: u64,
+        prefix_pages: usize,
+        tail: &Self,
+    ) -> Result<Arc<Self>, SyscallError> {
+        if !Arc::ptr_eq(&self.backing, &tail.backing) {
+            return Err(SyscallError::EINVAL);
+        }
+        let self_pin_only = self.pages.is_empty() && self.pin_set.is_some();
+        let tail_pin_only = tail.pages.is_empty() && tail.pin_set.is_some();
+        let self_logical_len = if self_pin_only {
+            self.reserved_pages
+        } else {
+            self.pages.len()
+        };
+        let tail_logical_len = if tail_pin_only {
+            tail.reserved_pages
+        } else {
+            tail.pages.len()
+        };
+        let start_slot = start_file_page
+            .checked_sub(self.base_file_page)
+            .ok_or(SyscallError::EINVAL)? as usize;
+        if start_slot > self_logical_len {
+            return Err(SyscallError::EINVAL);
+        }
+        let avail = self_logical_len - start_slot;
+        if prefix_pages > avail {
+            return Err(SyscallError::EINVAL);
+        }
+        let logical_prefix = prefix_pages;
+        let expected_tail_base = start_file_page
+            .checked_add(logical_prefix as u64)
+            .ok_or(SyscallError::EINVAL)?;
+        if tail.base_file_page != expected_tail_base {
+            return Err(SyscallError::EINVAL);
+        }
+        if (self_pin_only && logical_prefix > 0 && !tail.pages.is_empty())
+            || (tail_pin_only && tail_logical_len > 0 && !self.pages.is_empty())
+        {
+            return Err(SyscallError::EINVAL);
+        }
+        let logical_total = logical_prefix
+            .checked_add(tail_logical_len)
+            .ok_or(SyscallError::ENOMEM)?;
+        let prefix_count = if self_pin_only { 0 } else { logical_prefix };
+        let total_slots = prefix_count
             .checked_add(tail.pages.len())
             .ok_or(SyscallError::ENOMEM)?;
-        let writable = self.writable.load(Ordering::Acquire);
-        let next = Arc::try_new(Self::try_new(
+        if tail.has_pending_writable_upgrade() {
+            return Err(SyscallError::EAGAIN);
+        }
+        let writable = {
+            let state = self.writable_upgrade_state.lock();
+            if !state.committed && state.pending_claims > 0 {
+                return Err(SyscallError::EAGAIN);
+            }
+            state.committed
+        };
+        let mut inner = Self::try_new(
             Arc::clone(&self.backing),
             writable,
-            self.base_file_page,
-            total,
-        )?)
-        .map_err(|_| SyscallError::ENOMEM)?;
+            start_file_page,
+            total_slots,
+        )?;
+        inner.reserved_pages = logical_total;
+        let next = Arc::try_new(inner).map_err(|_| SyscallError::ENOMEM)?;
         let _fault_guard = if self.fault_on_access {
             self.backing.shared_fault_lock().map(|l| l.lock())
         } else {
             None
         };
-        for idx in 0..self.pages.len() {
-            if let Some(page) = self.slot_get(idx) {
+        next.inherit_pins_from(
+            self,
+            start_file_page,
+            start_file_page.saturating_add(logical_prefix as u64),
+        )?;
+        next.inherit_pins_from(
+            tail,
+            tail.base_file_page,
+            tail.base_file_page.saturating_add(tail_logical_len as u64),
+        )?;
+        for idx in 0..prefix_count {
+            if let Some(page) = self.slot_get(start_slot + idx) {
                 if next.fault_on_access {
                     crate::fork::register_fault_shared_pages(&next, page.inode_id)
                         .map_err(|_| SyscallError::ENOMEM)?;
@@ -2026,7 +2265,7 @@ impl SharedFilePages {
                 *next.pages[idx].lock() = Some(page);
             }
         }
-        let base_off = self.pages.len();
+        let base_off = prefix_count;
         for idx in 0..tail.pages.len() {
             if let Some(page) = tail.slot_get(idx) {
                 if next.fault_on_access {
@@ -2042,6 +2281,12 @@ impl SharedFilePages {
         }
         Ok(next)
     }
+
+    /// Build a new `SharedFilePages` concatenating `self.pages` followed by
+    /// `tail.pages` (acquiring one extra `PAGE_REF_COUNT` owner pin per frame).
+    pub fn try_concat(&self, tail: &Self) -> Result<Arc<Self>, SyscallError> {
+        self.try_concat_subrange(self.base_file_page, self.reserved_pages, tail)
+    }
 }
 
 impl Drop for SharedFilePages {
@@ -2056,7 +2301,7 @@ impl Drop for SharedFilePages {
                 if let Some(ref page) = *slot.lock() {
                     if page.is_dirty() {
                         let page_idx = self.base_file_page.saturating_add(idx as u64);
-                        let _ = self.backing.sync_page(page_idx, page, false);
+                        let _ = self.sync_page(page_idx, page, false);
                     }
                 }
                 if idx & 63 == 63 {
@@ -2072,6 +2317,9 @@ impl Drop for SharedFilePages {
             }
         }
         self.backing.on_shared_mmap_detach_with_mode(was_writable);
+        // Release per-mapping pins strictly AFTER all `PageCacheEntry` refs
+        // have dropped so final DRM PRIME teardown can evict every page.
+        drop(self.pin_set.take());
     }
 }
 

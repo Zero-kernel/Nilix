@@ -4628,6 +4628,13 @@ impl GlobalPageCache {
         debug_assert!(result.is_ok(), "page-cache slot accounting underflow");
     }
 
+    /// Return `true` iff a cache entry currently exists for `(inode_id, index)`
+    /// without cloning or dropping an `Arc<PageCacheEntry>` or touching LRU state.
+    pub fn contains_page(&self, inode_id: InodeId, index: PageIndex) -> bool {
+        let bucket = self.index.bucket_for((inode_id, index)).read();
+        bucket.contains_key(&(inode_id, index))
+    }
+
     /// Find a page in the cache
     ///
     /// Removed redundant page.get() call. The Arc clone already

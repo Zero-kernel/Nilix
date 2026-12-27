@@ -4959,7 +4959,7 @@ fn fault_shared_file_page(
             if index >= backing.file_size().map_err(|_| Bus)?.div_ceil(4096) {
                 return Err(Bus);
             }
-            backing.get_or_load_page(index).map_err(|_| Bus)?
+            pages.get_or_load_page(index).map_err(|_| Bus)?
         }
     };
     let _guard = backing
