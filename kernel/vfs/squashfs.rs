@@ -1325,6 +1325,7 @@ struct SquashFsExportHandle {
     inode_ref: u64,
     parent: Option<Arc<DirParent>>,
     meta: ParsedInode,
+    _charge: HeapCharge,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1397,6 +1398,7 @@ pub struct SquashFsInode {
     /// Cached `(blk_idx, phys_off, block_sizes_cursor)` avoiding O(N^2)
     /// block-list re-walks across sequential reads on large files.
     last_blk_pos: Mutex<Option<(usize, u64, MetaCursor)>>,
+    _charge: HeapCharge,
 }
 
 impl SquashFs {
@@ -1461,16 +1463,13 @@ impl SquashFs {
         if !matches!(root_meta.kind, SquashFsInodeKind::Dir { .. }) {
             return Err(FsError::Invalid);
         }
-        let root_arc = Arc::try_new(SquashFsInode {
-            fs: Arc::downgrade(&fs),
+        let root_arc = SquashFsInode::try_new_admitted(
+            Arc::downgrade(&fs),
             fs_id,
-            inode_ref: sb.root_inode_ref,
-            parent: None,
-            last_dir_pos: Mutex::new(None),
-            meta: root_meta,
-            last_blk_pos: Mutex::new(None),
-        })
-        .map_err(|_| FsError::NoMem)?;
+            sb.root_inode_ref,
+            root_meta,
+            None,
+        )?;
         *fs.root_inode.lock() = Some(root_arc);
 
         Ok(fs)
@@ -2551,11 +2550,16 @@ impl FileSystem for SquashFs {
         let Some(sq) = inode.as_any().downcast_ref::<SquashFsInode>() else {
             return Ok(None);
         };
+        let bytes = arc_charge_bytes::<SquashFsExportHandle>().map_err(|_| FsError::NoMem)?;
+        let charge = try_reserve_heap(HeapClass::Vfs, bytes)
+            .and_then(|r| r.commit())
+            .map_err(|_| FsError::NoMem)?;
         let payload: Arc<dyn Any + Send + Sync> = Arc::try_new(SquashFsExportHandle {
             fs_id: self.fs_id,
             inode_ref: sq.inode_ref,
             parent: sq.parent.clone(),
             meta: sq.meta,
+            _charge: charge,
         })
         .map_err(|_| FsError::NoMem)?;
         Ok(Some(crate::traits::ExportHandleToken {
@@ -2582,16 +2586,13 @@ impl FileSystem for SquashFs {
             return Err(FsError::Invalid);
         }
         let weak_self = self.self_ref.lock().clone().ok_or(FsError::Io)?;
-        let node = Arc::try_new(SquashFsInode {
-            fs: weak_self,
-            fs_id: self.fs_id,
-            inode_ref: tok.inode_ref,
-            parent: tok.parent.clone(),
-            last_dir_pos: Mutex::new(None),
-            meta: tok.meta,
-            last_blk_pos: Mutex::new(None),
-        })
-        .map_err(|_| FsError::NoMem)?;
+        let node = SquashFsInode::try_new_admitted(
+            weak_self,
+            self.fs_id,
+            tok.inode_ref,
+            tok.meta,
+            tok.parent.clone(),
+        )?;
         Ok(Some(node as Arc<dyn Inode>))
     }
 
@@ -2801,23 +2802,38 @@ impl SquashFsInode {
         Err(FsError::Invalid)
     }
 
+    fn try_new_admitted(
+        fs: Weak<SquashFs>,
+        fs_id: u64,
+        inode_ref: u64,
+        meta: ParsedInode,
+        parent: Option<Arc<DirParent>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let bytes = arc_charge_bytes::<Self>().map_err(|_| FsError::NoMem)?;
+        let charge = try_reserve_heap(HeapClass::Vfs, bytes)
+            .and_then(|r| r.commit())
+            .map_err(|_| FsError::NoMem)?;
+        Arc::try_new(Self {
+            fs,
+            fs_id,
+            inode_ref,
+            parent,
+            meta,
+            last_dir_pos: Mutex::new(None),
+            last_blk_pos: Mutex::new(None),
+            _charge: charge,
+        })
+        .map_err(|_| FsError::NoMem)
+    }
+
     fn new_inode(
         &self,
         inode_ref: u64,
         meta: ParsedInode,
         parent: Option<Arc<DirParent>>,
     ) -> Result<Arc<dyn Inode>, FsError> {
-        Arc::try_new(Self {
-            fs: self.fs.clone(),
-            fs_id: self.fs_id,
-            inode_ref,
-            parent,
-            meta,
-            last_dir_pos: Mutex::new(None),
-            last_blk_pos: Mutex::new(None),
-        })
-        .map(|node| node as Arc<dyn Inode>)
-        .map_err(|_| FsError::NoMem)
+        Self::try_new_admitted(self.fs.clone(), self.fs_id, inode_ref, meta, parent)
+            .map(|node| node as Arc<dyn Inode>)
     }
 
     /// Cookies remain entry indices (including the two synthetic entries).
@@ -4418,5 +4434,265 @@ mod tests {
         drop(hello);
         drop(sroot);
         drop(small_fs);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn squashfs_dir_view_and_handle_admission_and_independent_opens_linear() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let img = directory_image(128, 0);
+        let fs = SquashFs::mount(MemBlockDev::new("sqadmit", img)).expect("mount squashfs");
+        let root = fs.root_inode();
+        let inode_bytes = arc_charge_bytes::<SquashFsInode>().expect("inode arc charge bytes");
+        let handle_bytes =
+            arc_charge_bytes::<SquashFsExportHandle>().expect("handle arc charge bytes");
+
+        // 1. Directory `open()`, `open_dir_scan()`, and `encode_file_handle()` all
+        //    charge `HeapClass::Vfs` and restore exact usage on drop.
+        let before = mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes;
+        let scan = root.open_dir_scan(&root).expect("open_dir_scan");
+        assert_eq!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes,
+            before + inode_bytes
+        );
+        let prepared = PreparedFileHandle::try_new()
+            .expect("prepare open")
+            .bind_filesystem(fs.clone());
+        let after_prep = mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes;
+        let fd = root
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                prepared,
+            )
+            .expect("open directory");
+        assert_eq!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes,
+            after_prep + inode_bytes
+        );
+        let tok = fs
+            .encode_file_handle(&root)
+            .expect("encode")
+            .expect("handle token");
+        assert_eq!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes,
+            after_prep + inode_bytes + handle_bytes
+        );
+        // Cross-mount token decode must cleanly reject with Ok(None).
+        let other_fs = SquashFs::mount(MemBlockDev::new("sqother", directory_image(0, 0)))
+            .expect("mount empty squashfs");
+        assert!(other_fs
+            .decode_file_handle(root.ino(), tok.payload.as_ref())
+            .expect("cross-mount decode")
+            .is_none());
+        // Empty directory getdents64 yields `.` and `..` then EOF.
+        let mut empty_buf = [core::mem::MaybeUninit::new(0u8); 128];
+        let empty_root = other_fs.root_inode();
+        let (ebytes, enext) = empty_root
+            .readdir_dirent64_batch(0, &mut empty_buf)
+            .expect("empty getdents64 supported")
+            .expect("empty getdents64");
+        assert!(ebytes > 0 && enext == 2);
+        assert_eq!(
+            empty_root
+                .readdir_dirent64_batch(enext, &mut empty_buf)
+                .expect("empty eof supported")
+                .expect("empty eof"),
+            (0, 2)
+        );
+        drop(empty_root);
+        drop(other_fs);
+        drop(tok);
+        drop(fd);
+        drop(scan);
+        assert_eq!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes,
+            before
+        );
+
+        // 2. Exhausting `HeapClass::Vfs` (after draining reclaimable caches) fails
+        //    `open()` and `open_dir_scan()` cleanly with `FsError::NoMem` without
+        //    leaking any accounting.
+        let _ = shrink_squashfs_caches(usize::MAX);
+        let mut pins: Vec<HeapCharge> = Vec::new();
+        loop {
+            let snap = mm::heap_admission::class_snapshot(HeapClass::Vfs);
+            let rem = snap
+                .capacity_bytes
+                .saturating_sub(snap.committed_bytes + snap.reserved_bytes);
+            if rem == 0 {
+                // Trigger any remaining shrinker callbacks once more; if they
+                // freed nothing we are truly at the hard class limit.
+                match try_reserve_heap(HeapClass::Vfs, 1) {
+                    Ok(r) => pins.push(r.commit().expect("commit 1b")),
+                    Err(_) => break,
+                }
+            } else if let Ok(r) = try_reserve_heap(HeapClass::Vfs, rem) {
+                pins.push(r.commit().expect("commit rem"));
+            } else {
+                break;
+            }
+        }
+        assert!(matches!(root.open_dir_scan(&root), Err(FsError::NoMem)));
+        pins.clear();
+        let before_open_fail = mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes;
+
+        let prep_before_pin = PreparedFileHandle::try_new()
+            .expect("prep before pin")
+            .bind_filesystem(fs.clone());
+        loop {
+            let snap = mm::heap_admission::class_snapshot(HeapClass::Vfs);
+            let rem = snap
+                .capacity_bytes
+                .saturating_sub(snap.committed_bytes + snap.reserved_bytes);
+            if rem == 0 {
+                match try_reserve_heap(HeapClass::Vfs, 1) {
+                    Ok(r) => pins.push(r.commit().expect("commit 1b 2")),
+                    Err(_) => break,
+                }
+            } else if let Ok(r) = try_reserve_heap(HeapClass::Vfs, rem) {
+                pins.push(r.commit().expect("commit rem 2"));
+            } else {
+                break;
+            }
+        }
+        assert!(matches!(
+            root.clone().open(
+                OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                prep_before_pin,
+            ),
+            Err(FsError::NoMem)
+        ));
+        // Failed `open()` dropped `prep_before_pin` cleanly; releasing `pins`
+        // restores exact pre-open usage.
+        pins.clear();
+        assert_eq!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes,
+            before_open_fail,
+            "failed open must restore exact pre-open VFS heap usage"
+        );
+
+        // 3. Two independent `open()` directory views interleaved across all 128
+        //    entries each advance linearly without evicting each other's cursors.
+        let fd_a = root
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                PreparedFileHandle::try_new()
+                    .expect("prep a")
+                    .bind_filesystem(fs.clone()),
+            )
+            .expect("open a");
+        let fd_b = root
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                PreparedFileHandle::try_new()
+                    .expect("prep b")
+                    .bind_filesystem(fs.clone()),
+            )
+            .expect("open b");
+        let dir_a = fd_a
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("fh a")
+            .inode();
+        let dir_b = fd_b
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("fh b")
+            .inode();
+        fs.parsed_records.store(0, Ordering::SeqCst);
+        let mut off_a = 0usize;
+        let mut off_b = 0usize;
+        let mut count_a = 0usize;
+        let mut count_b = 0usize;
+        loop {
+            let step_a = dir_a.readdir(off_a).expect("readdir a");
+            let step_b = dir_b.readdir(off_b).expect("readdir b");
+            if let Some((next, _)) = step_a {
+                off_a = next;
+                count_a += 1;
+            }
+            if let Some((next, _)) = step_b {
+                off_b = next;
+                count_b += 1;
+            }
+            if step_a.is_none() && step_b.is_none() {
+                break;
+            }
+        }
+        assert_eq!(count_a, 130);
+        assert_eq!(count_b, 130);
+        // Each open parses each of the 128 real entries exactly once (256 total),
+        // rather than quadratic O(N^2) re-scans.
+        assert_eq!(fs.parsed_records.load(Ordering::SeqCst), 256);
+        drop(dir_a);
+        drop(dir_b);
+        drop(fd_a);
+        drop(fd_b);
+
+        // 4. Registering a reconstructible SquashFS export handle in the VFS
+        //    handle registry must NOT retain a redundant `Weak<dyn Inode>` shell
+        //    past strong-reference release, must still reconstruct on lookup,
+        //    and must release its token charge cleanly on eviction.
+        let child = fs.lookup(&root, &dir_name(2)).expect("lookup dir 2");
+        let child_ino = child.ino();
+        let child_tok = fs
+            .encode_file_handle(&child)
+            .expect("encode child")
+            .expect("child token");
+        let parent_tok = fs
+            .encode_file_handle(&root)
+            .expect("encode root")
+            .expect("root token");
+        let retirement = crate::topology::Retirement::<crate::path::Mount>::try_new(HeapClass::Vfs)
+            .expect("retirement");
+        let mount =
+            crate::path::Mount::try_new(fs.clone() as Arc<dyn FileSystem>, None, &retirement)
+                .expect("mount");
+        let before_reg = mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes;
+        let handle_gen = crate::manager::register_exported_file_handle(
+            fs.fs_id(),
+            child_ino,
+            Arc::clone(&child),
+            Some(child_tok),
+            Arc::clone(&mount),
+            Some(Arc::clone(&root)),
+            Some(parent_tok),
+        )
+        .expect("register exported handle");
+        // No Weak<dyn Inode> shell should have been retained for token-backed SquashFS!
+        assert_eq!(
+            Arc::weak_count(&child),
+            0,
+            "token-backed SquashFS export must not pin a Weak<dyn Inode> shell"
+        );
+        // Dropping the strong child immediately frees both its allocation and its
+        // HeapClass::Vfs inode charge while leaving the registered token (and its
+        // shared DirParent) reconstructible until eviction.
+        let before_drop_child = mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes;
+        drop(child);
+        assert_eq!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes,
+            before_drop_child - inode_bytes
+        );
+        let (reloaded, _, reloaded_parent) =
+            crate::manager::lookup_exported_file_handle(fs.fs_id(), child_ino, handle_gen)
+                .expect("reconstruct SquashFS handle after strong drop");
+        assert_eq!(reloaded.ino(), child_ino);
+        assert_eq!(reloaded_parent.expect("reloaded parent").ino(), root.ino());
+        drop(reloaded);
+        crate::manager::evict_exported_file_handle_unlinked(fs.fs_id(), child_ino);
+        assert!(
+            crate::manager::lookup_exported_file_handle(fs.fs_id(), child_ino, handle_gen)
+                .is_none()
+        );
+        assert!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes <= before_reg,
+            "evicting exported SquashFS handle must release token and registry charges"
+        );
     }
 }
