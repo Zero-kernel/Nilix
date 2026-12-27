@@ -71,7 +71,7 @@ pub(super) fn runtime_max_arg_count() -> usize {
 mod abi;
 mod aio_legacy_compat;
 mod cgroups;
-pub(crate) use compat_keyring_numa::cleanup_process_keyrings;
+pub(crate) use compat_keyring_numa::{cleanup_process_keyrings, retire_user_ns_keyrings};
 mod compat_keyring_numa;
 mod epoll;
 mod event_fd;

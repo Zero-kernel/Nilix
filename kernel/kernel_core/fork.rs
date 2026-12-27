@@ -2825,7 +2825,12 @@ fn fork_prepare_child_state(
         parent.numa_interleave_cursor.load(Ordering::Relaxed),
         Ordering::Relaxed,
     );
-    child.session_keyring = parent.session_keyring;
+    child.session_keyring =
+        if clone_config.new_user_ns.is_some() || !Arc::ptr_eq(&child.user_ns, &parent.user_ns) {
+            0
+        } else {
+            parent.session_keyring
+        };
     child.spec_ctrl_flags.store(
         parent.spec_ctrl_flags.load(Ordering::Acquire),
         Ordering::Release,

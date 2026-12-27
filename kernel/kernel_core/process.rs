@@ -17514,16 +17514,24 @@ pub fn any_live_process_uses_session_keyring(session_serial: i32, exclude_pid: P
     if session_serial <= 0 {
         return false;
     }
+    // Keep new PCB publication frozen across two passes while holding
+    // `PROCESS_TABLE.read()`. A previously published child PCB at a lower
+    // slot can inherit `session_keyring` from a parent at a higher slot right
+    // before the parent clears its binding during exit; the second pass is
+    // guaranteed to observe the child and no new child can be published while
+    // the read lock is held.
     let table = PROCESS_TABLE.read();
-    for slot in table.iter() {
-        if let Some(p_arc) = slot {
-            let p = p_arc.lock();
-            if p.pid != exclude_pid
-                && p.session_keyring == session_serial
-                && p.state != ProcessState::Zombie
-                && p.state != ProcessState::Terminated
-            {
-                return true;
+    for _ in 0..2 {
+        for slot in table.iter() {
+            if let Some(p_arc) = slot {
+                let p = p_arc.lock();
+                if p.pid != exclude_pid
+                    && p.session_keyring == session_serial
+                    && p.state != ProcessState::Zombie
+                    && p.state != ProcessState::Terminated
+                {
+                    return true;
+                }
             }
         }
     }
@@ -36885,7 +36893,10 @@ mod process_hotpath_tests {
         assert_eq!(subject.uid, 1000);
         assert_eq!(subject.gid, 1000);
         assert_eq!(subject.user_ns_id, child_ns_id);
-        assert_eq!(audit_ids_for_pid(pid), Some((1000, 1000, child_ns_id)));
+        assert_eq!(
+            crate::retry_hosted_contention(|| audit_ids_for_pid(pid)),
+            (1000, 1000, child_ns_id)
+        );
 
         // Syscall entry preparation must also carry host-mapped (1000, 1000, child_ns_id).
         match syscall_entry_prepare(pid, 257, &[0; 6], None, false) {
