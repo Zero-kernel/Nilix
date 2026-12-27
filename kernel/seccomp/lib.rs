@@ -354,7 +354,29 @@ pub fn notify_violation(
     verdict: &SeccompVerdict,
     timestamp: u64,
 ) {
-    let subject = AuditSubject::new(pid, uid, gid, None);
+    notify_violation_in_user_ns(
+        pid,
+        uid,
+        gid,
+        AuditSubject::ROOT_USER_NS_ID,
+        syscall_nr,
+        verdict,
+        timestamp,
+    );
+}
+
+/// Emit a seccomp violation audit event with host-mapped `(uid, gid)` and
+/// the caller's `user_ns_id`.
+pub fn notify_violation_in_user_ns(
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    user_ns_id: u64,
+    syscall_nr: u64,
+    verdict: &SeccompVerdict,
+    timestamp: u64,
+) {
+    let subject = AuditSubject::new_in_user_ns(pid, uid, gid, None, user_ns_id);
     let audit_action = action_to_audit(&verdict.action);
 
     // Extract errno from action if applicable

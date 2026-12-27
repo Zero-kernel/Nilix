@@ -2187,23 +2187,25 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 
             // Register OOM killer audit callback for tamper-evident event recording.
             // OOM kill events are now fed into the hash-chained audit ring buffer.
-            mm::register_oom_audit_callback(|pid, uid, needed, rss, adj, timestamp| {
-                let pid32 = pid.min(u32::MAX as u64) as u32;
-                let _ = audit::emit(
-                    audit::AuditKind::Internal,
-                    audit::AuditOutcome::Info,
-                    audit::AuditSubject::new(pid32, uid, 0, None),
-                    audit::AuditObject::Process {
-                        pid: pid32,
-                        signal: Some(9),
-                    }, // SIGKILL
-                    // Preserve the complete process identity in the payload;
-                    // the fixed AuditSubject/Process ABI carries only u32.
-                    &[needed, rss, adj as u64, pid],
-                    0,
-                    timestamp,
-                );
-            });
+            mm::register_oom_audit_callback(
+                |pid, uid, gid, user_ns_id, needed, rss, adj, timestamp| {
+                    let pid32 = pid.min(u32::MAX as u64) as u32;
+                    let _ = audit::emit(
+                        audit::AuditKind::Internal,
+                        audit::AuditOutcome::Info,
+                        audit::AuditSubject::new_in_user_ns(pid32, uid, gid, None, user_ns_id),
+                        audit::AuditObject::Process {
+                            pid: pid32,
+                            signal: Some(9),
+                        }, // SIGKILL
+                        // Preserve the complete process identity in the payload;
+                        // the fixed AuditSubject/Process ABI carries only u32.
+                        &[needed, rss, adj as u64, pid],
+                        0,
+                        timestamp,
+                    );
+                },
+            );
             klog_always!("      ✓ OOM killer audit callback registered (R106-8)");
 
             // Register livepatch audit callback for tamper-evident lifecycle recording.

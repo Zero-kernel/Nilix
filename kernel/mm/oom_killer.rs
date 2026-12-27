@@ -22,10 +22,12 @@ pub struct OomProcessInfo {
     pub generation: u64,
     /// Thread group ID (leader PID)
     pub tgid: ProcessId,
-    /// User ID
+    /// Host-mapped effective User ID
     pub uid: u32,
-    /// Group ID
+    /// Host-mapped effective Group ID
     pub gid: u32,
+    /// User namespace ID (`0` = root/initial user namespace)
+    pub user_ns_id: u64,
     /// Resident set size in pages
     pub rss_pages: u64,
     /// Nice value (-20 to 19)
@@ -95,8 +97,8 @@ type SnapshotFn = fn() -> OomSelection;
 type KillFn = fn(ProcessId, u64, i32) -> bool;
 type TimestampFn = fn() -> u64;
 /// Callback for emitting tamper-evident audit events.
-/// Args: (pid: u64, uid: u32, nr_pages_needed: u64, rss_pages: u64, oom_score_adj: i64, timestamp: u64)
-type AuditEmitFn = fn(u64, u32, u64, u64, i64, u64);
+/// Args: (pid: u64, uid: u32, gid: u32, user_ns_id: u64, nr_pages_needed: u64, rss_pages: u64, oom_score_adj: i64, timestamp: u64)
+type AuditEmitFn = fn(u64, u32, u32, u64, u64, u64, i64, u64);
 /// Result of a strictly non-blocking transient frame-cache reclaim attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheReclaimResult {
@@ -472,6 +474,8 @@ fn emit_audit(
         emit(
             victim.pid as u64,
             victim.uid,
+            victim.gid,
+            victim.user_ns_id,
             needed as u64,
             victim.rss_pages,
             victim.oom_score_adj as i64,
@@ -517,6 +521,7 @@ mod tests {
             tgid: 2,
             uid: 1000,
             gid: 1000,
+            user_ns_id: 0,
             rss_pages: 10,
             nice: 0,
             oom_score_adj: 0,

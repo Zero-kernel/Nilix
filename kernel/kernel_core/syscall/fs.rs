@@ -11171,6 +11171,7 @@ pub(super) fn sys_open_at_fast_on_cpu(
         cap_ptr,
         rlim_nofile_cur,
         audit_uid_gid,
+        audit::AuditSubject::ROOT_USER_NS_ID,
         cloexec,
         cap_entry,
         |cap_id| {
@@ -11741,15 +11742,7 @@ mod vfs_abi_tests {
         let ns_a = cap::NamespaceId(9911);
         let ns_b = cap::NamespaceId(9912);
         let cred = crate::unix_socket::UnixPeerCred::default();
-        let ctx = lsm::ProcessCtx {
-            pid: 1,
-            tgid: 1,
-            uid: 1000,
-            gid: 1000,
-            euid: 1000,
-            egid: 1000,
-            cap: None,
-        };
+        let ctx = lsm::ProcessCtx::new(1, 1, 1000, 1000, 1000, 1000);
         let (sa, sb) = crate::unix_socket::create_unix_socketpair(
             crate::unix_socket::UnixSockType::Stream,
             ns_a,
