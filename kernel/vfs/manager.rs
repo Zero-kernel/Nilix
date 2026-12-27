@@ -518,6 +518,7 @@ pub(crate) fn fs_error_to_syscall(err: FsError) -> SyscallError {
         FsError::Invalid | FsError::Seek => SyscallError::EINVAL,
         FsError::Again => SyscallError::EAGAIN,
         FsError::NoDevice => SyscallError::ENXIO,
+        FsError::NoSuchDevice => SyscallError::ENODEV,
         FsError::Interrupted => SyscallError::EINTR,
         FsError::OpNotSupp => SyscallError::EOPNOTSUPP,
         FsError::Range => SyscallError::ERANGE,

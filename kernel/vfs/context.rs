@@ -119,6 +119,15 @@ pub(crate) struct ActiveOpCredsGuard {
 }
 
 impl ActiveOpCredsGuard {
+    #[cfg(test)]
+    pub(crate) fn register_for_test(
+        pid: kernel_core::ProcessId,
+        fsuid: Option<u32>,
+        fsgid: Option<u32>,
+    ) -> Result<Self, FsError> {
+        Self::register(pid, fsuid, fsgid)
+    }
+
     fn register(
         pid: kernel_core::ProcessId,
         fsuid: Option<u32>,

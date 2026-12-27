@@ -1124,7 +1124,7 @@ impl Inode for UrandomDevInode {
 // ============================================================================
 
 /// `/dev/ptmx` (5:2) PTY master multiplexer character device inode.
-struct PtmxDevInode {
+pub(crate) struct PtmxDevInode {
     fs_id: u64,
     ino: u64,
 }
@@ -1165,17 +1165,45 @@ impl Inode for PtmxDevInode {
     fn open(
         self: Arc<Self>,
         flags: OpenFlags,
-        prepared: PreparedFileHandle,
+        mut prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
         if flags.is_path() {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
+        let binding = prepared.take_devpts_binding();
+        let (fs, parent_mount, parent_inode, ptmx_inode, ptmx_track, bind_mount) = match binding {
+            crate::traits::DevPtsOpenBinding::Instance {
+                fs,
+                parent_mount,
+                parent_inode,
+                ptmx_inode,
+                ptmx_track,
+                bind_mount,
+            } => (
+                fs,
+                parent_mount,
+                parent_inode,
+                ptmx_inode,
+                ptmx_track,
+                bind_mount,
+            ),
+            crate::traits::DevPtsOpenBinding::Error(err) => return Err(err),
+            crate::traits::DevPtsOpenBinding::SingleFileParent { .. }
+            | crate::traits::DevPtsOpenBinding::Unbound => return Err(FsError::NoSuchDevice),
+        };
         let prepared = prepared.try_reserve_extra()?;
         let (uid, gid) =
             crate::context::ptmx_owner(kernel_core::current_pid().ok_or(FsError::PermDenied)?)?;
-        let endpoint =
-            kernel_core::pty::allocate_pty(uid, gid).map_err(crate::devpts::syscall_to_fs_error)?;
+        let endpoint = fs.allocate_master_external(
+            uid,
+            gid,
+            parent_mount,
+            parent_inode,
+            ptmx_inode,
+            ptmx_track,
+            bind_mount,
+        )?;
         let inode: Arc<dyn Inode> = self;
         prepared.finalize_pty(inode, flags, endpoint)
     }
@@ -3904,6 +3932,7 @@ pub(crate) enum DevFdMagicTarget {
         mount: Arc<crate::path::Mount>,
         inode: Arc<dyn Inode>,
         parent_dir: Option<Arc<dyn Inode>>,
+        parent_leaf: Option<crate::traits::PinnedLeafName>,
     },
     /// Special/non-mounted FD target (anonymous pipe, PTY, tun/tap, `/dev/fuse`, evdev, etc.)
     /// represented by a non-symlink devfs target inode.
@@ -3967,6 +3996,9 @@ impl DevFdEntryInode {
                         mount: Arc::clone(mount),
                         inode: Arc::clone(&src_fh.inode),
                         parent_dir: src_fh.pinned_parent().cloned(),
+                        parent_leaf: src_fh
+                            .pinned_leaf()
+                            .and_then(crate::traits::PinnedLeafName::from_path),
                     });
                 }
                 // Anonymous unmounted regular files (e.g. `memfd_create`) must stay

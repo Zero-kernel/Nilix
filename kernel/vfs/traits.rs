@@ -2507,6 +2507,37 @@ fn release_shared_offset_weak(ptr: NonNull<SharedFileOffsetInner>) {
     try_push_recycled_shared_offset(ptr);
 }
 
+/// Binding resolved during `Vfs::open` for external `/dev/ptmx` (5:2) nodes,
+/// directing PTY allocation to the sibling `pts` `devpts` mount in the caller's
+/// mount namespace (Linux 4.7+ `devpts_mntget()` semantics).
+pub(crate) enum DevPtsOpenBinding {
+    /// Not opened via `Vfs::open` (e.g., direct unit-test `Inode::open` call);
+    /// fails closed with `ENODEV` for external `ptmx` nodes.
+    Unbound,
+    /// Sibling `pts` resolved to this specific `DevPtsFs` instance from `(parent_mount, parent_inode)`.
+    Instance {
+        fs: Arc<crate::devpts::DevPtsFs>,
+        parent_mount: crate::path::MountIdentityRef,
+        parent_inode: Arc<dyn Inode>,
+        ptmx_inode: Option<Arc<dyn Inode>>,
+        ptmx_track: Option<crate::devpts::ExternalPtmxLeafTrack>,
+        bind_mount: Option<(crate::path::MountIdentityRef, u64)>,
+    },
+    /// Single-file bind mount of `<devpts>/ptmx`: allocation still uses the bound
+    /// `DevPtsFs` instance itself (Linux `devpts_acquire()`), while `TIOCGPTPEER`
+    /// revalidates sibling `"pts"` under `(parent_mount, parent_inode)` against it.
+    SingleFileParent {
+        parent_mount: crate::path::MountIdentityRef,
+        parent_inode: Arc<dyn Inode>,
+        bind_mount: crate::path::MountIdentityRef,
+        covered_ino: u64,
+        covered_track: crate::devpts::ExternalPtmxLeafTrack,
+    },
+    /// Opened via `Vfs::open`, but sibling `pts` lookup/validation failed with this error
+    /// (`ENOENT` when missing, `ENODEV` when unsuitable/swapped/unbound).
+    Error(FsError),
+}
+
 /// Fully allocated open-file-description storage.
 ///
 /// Construct this before path lookup/create. `finalize` performs no allocation,
@@ -2519,6 +2550,7 @@ pub struct PreparedFileHandle {
     extra: Option<OwnedSharedFileExtra>,
     writer_guard: Option<crate::path::MountWriterGuard>,
     inode_write_guard: Option<InodeWriteGuard>,
+    devpts_binding: DevPtsOpenBinding,
     landlock_allow_truncate: bool,
 }
 
@@ -2555,6 +2587,7 @@ impl PreparedFileHandle {
             extra: None,
             writer_guard: None,
             inode_write_guard: None,
+            devpts_binding: DevPtsOpenBinding::Unbound,
             landlock_allow_truncate: true,
         })
     }
@@ -2617,6 +2650,22 @@ impl PreparedFileHandle {
     ) -> Self {
         self.inode_write_guard = inode_write_guard;
         self
+    }
+
+    pub(crate) fn with_devpts_binding(mut self, binding: DevPtsOpenBinding) -> Self {
+        self.devpts_binding = binding;
+        self
+    }
+
+    pub(crate) fn take_devpts_binding(&mut self) -> DevPtsOpenBinding {
+        core::mem::replace(&mut self.devpts_binding, DevPtsOpenBinding::Unbound)
+    }
+
+    pub(crate) fn bound_mount(&self) -> Option<Arc<crate::path::Mount>> {
+        match self.owner.as_ref() {
+            Some(FileLifetime::Mount(mount)) => Some(Arc::clone(mount)),
+            _ => None,
+        }
     }
 
     pub fn bind_filesystem(mut self, filesystem: Arc<dyn FileSystem>) -> Self {
