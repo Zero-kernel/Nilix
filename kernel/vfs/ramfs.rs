@@ -2910,6 +2910,10 @@ pub struct RamFsInode {
     /// Monotonic mutation sequence bumped under `state.write()` so lockless tmpfs
     /// swap-out aborts cleanly if a concurrent write/truncate raced.
     swap_write_seq: AtomicU64,
+    /// Monotonic page-discard sequence bumped under `state.write()` whenever
+    /// backing pages are removed by truncate, punch-hole, or provisional fault
+    /// rollback so chunked `fallocate` detects discard-and-replace races.
+    discard_seq: AtomicU32,
     /// Stable registry positions, published only after successful insertion.
     swap_slot: AtomicU32,
     cgroup_slot: AtomicU32,
@@ -3104,7 +3108,7 @@ impl RamFsInode {
     }
 
     /// Preflight the full remaining range. QuotaGuard still reserves each
-    /// chunk atomically against concurrent users of the mount.
+    /// chunk atomically against concurrent users of the mount and global cap.
     fn check_allocation_limits(
         &self,
         file: &FileState,
@@ -3123,10 +3127,17 @@ impl RamFsInode {
         {
             return Err(FsError::NoSpace);
         }
+        let needed = missing
+            .checked_mul(RAMFS_PAGE_SIZE)
+            .ok_or(FsError::NoSpace)?;
+        if TOTAL_BYTES_USED
+            .load(Ordering::Acquire)
+            .checked_add(needed)
+            .is_none_or(|total| total > runtime_max_total_bytes())
+        {
+            return Err(FsError::NoSpace);
+        }
         if let Some(ref quota) = self.mount_quota {
-            let needed = missing
-                .checked_mul(RAMFS_PAGE_SIZE)
-                .ok_or(FsError::NoSpace)?;
             if quota
                 .used_bytes
                 .load(Ordering::Acquire)
@@ -3139,11 +3150,11 @@ impl RamFsInode {
         Ok(())
     }
 
-    fn check_fallocate_seals(&self, growing: bool) -> Result<(), FsError> {
+    fn check_fallocate_seals(&self, beyond_eof: bool) -> Result<(), FsError> {
         if let Some(ref seal_lock) = self.memfd_seals {
             let seals = seal_lock.lock().seals;
             if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
-                || (growing && seals & F_SEAL_GROW != 0)
+                || (beyond_eof && seals & F_SEAL_GROW != 0)
             {
                 return Err(FsError::NotPermitted);
             }
@@ -3151,8 +3162,20 @@ impl RamFsInode {
         Ok(())
     }
 
-    fn update_fallocate_meta(&self, size: u64) {
+    fn check_fatal_signal() -> Result<(), FsError> {
+        if let Some(pid) = kernel_core::current_pid() {
+            if kernel_core::signal::pending_fatal_signal(pid).is_some() {
+                return Err(FsError::Interrupted);
+            }
+        }
+        Ok(())
+    }
+
+    fn update_fallocate_meta(&self, size: u64, allocated_pages: Option<u64>) {
         let mut meta = self.meta.write();
+        if let Some(pages) = allocated_pages {
+            self.allocated_pages.store(pages, Ordering::Release);
+        }
         meta.size = size;
         let now = TimeSpec::now();
         meta.mtime = now;
@@ -3163,6 +3186,8 @@ impl RamFsInode {
     /// Commit at most CHUNK_PAGES pages per lock hold. Until the last chunk,
     /// newly allocated pages are charged like KEEP_SIZE preallocations. They
     /// remain usable on retry even if interrupted or sealed between chunks.
+    /// When `zero_range` is set, Phase 1 finishes all fallible page allocations
+    /// before Phase 2 zeroes any existing data.
     fn preallocate<const CHUNK_PAGES: u64>(
         &self,
         state_lock: &RwLock<FileState>,
@@ -3171,65 +3196,151 @@ impl RamFsInode {
         zero_range: bool,
         mut between_chunks: impl FnMut() -> Result<(), FsError>,
     ) -> Result<(), FsError> {
+        const {
+            assert!(CHUNK_PAGES > 0);
+        }
         let page_size = RAMFS_PAGE_SIZE as u64;
         let first = range.start / page_size;
         let end = range.end.div_ceil(page_size);
-        let mut start = range.start;
+        let multi_chunk = end.saturating_sub(first) > CHUNK_PAGES;
+        let mut start_pg = first;
+        let mut seen_discard_seq: Option<u32> = None;
+        let mut allocated_any = false;
+
+        // Phase 1: Chunked page allocation. Never modifies existing file bytes.
         loop {
-            let start_pg = start / page_size;
             let end_pg = (start_pg + CHUNK_PAGES).min(end);
-            let chunk_end = (end_pg * page_size).min(range.end);
+            let is_last = end_pg == end;
             let cgroup = kernel_core::process::current_cgroup_id().unwrap_or(0);
             if cgroup != 0 {
                 self.ensure_registered_for_cgroup_reparent()?;
             }
 
+            let mut state = state_lock.write();
+            // Linux `shmem_fallocate` enforces `F_SEAL_GROW` whenever the
+            // requested end exceeds current `i_size`, even with `KEEP_SIZE`.
+            self.check_fallocate_seals(range.end > state.len())?;
+
+            if let Some(expected_seq) = seen_discard_seq {
+                if self.discard_seq.load(Ordering::Acquire) != expected_seq
+                    || state.allocated_pages_in_range(first, start_pg) != start_pg - first
+                {
+                    return Err(FsError::Again);
+                }
+            }
+
+            let remaining_present = state.allocated_pages_in_range(start_pg, end);
+            if remaining_present == end - start_pg {
+                if !zero_range {
+                    state.claim_for_write()?;
+                    self.claim_provisional_fault_range(first, end);
+                    let grow = !keep_size && range.end > state.len();
+                    if grow {
+                        state.len = range.end;
+                        self.update_fallocate_meta(state.len(), None);
+                    }
+                    return Ok(());
+                }
+                seen_discard_seq = Some(self.discard_seq.load(Ordering::Acquire));
+                drop(state);
+                break;
+            }
+
+            if !is_last {
+                self.check_allocation_limits(&state, start_pg, end)?;
+            }
+            let chunk_present = state.allocated_pages_in_range(start_pg, end_pg);
+            let need_alloc = chunk_present < (end_pg - start_pg);
+            let before = state.allocated_pages();
+            // Defer ownership adoption on an already-populated non-final chunk
+            // so a later chunk's admission failure leaves the prior owner intact.
+            if need_alloc || (is_last && !zero_range) {
+                state.ensure_pages_allocated(
+                    start_pg,
+                    end_pg,
+                    self.mount_quota.as_deref(),
+                    cgroup,
+                )?;
+            }
+            // Claim provisional shared-fault pages across the entire validated
+            // prefix plus this chunk so a failing fault cannot undo earlier work.
+            self.claim_provisional_fault_range(first, end_pg);
+            let grew_pages = state.allocated_pages() != before;
+            allocated_any |= grew_pages;
+            let grow = !zero_range && !keep_size && is_last && range.end > state.len();
+            if grow {
+                state.len = range.end;
+            }
+            if grew_pages || grow {
+                self.update_fallocate_meta(
+                    state.len(),
+                    grew_pages.then_some(state.allocated_pages() as u64),
+                );
+            }
+            let cur_discard_seq = self.discard_seq.load(Ordering::Acquire);
+            drop(state);
+            if grew_pages {
+                self.ensure_registered_for_swap();
+            }
+            seen_discard_seq = Some(cur_discard_seq);
+            if is_last {
+                break;
+            }
+            between_chunks()?;
+            start_pg = end_pg;
+        }
+
+        if !zero_range {
+            return Ok(());
+        }
+        if multi_chunk && allocated_any {
+            between_chunks()?;
+        }
+
+        // Phase 2: All target pages are allocated; zero in bounded chunks.
+        let mut start = range.start;
+        loop {
+            let chunk_start_pg = start / page_size;
+            let chunk_end_pg = (chunk_start_pg + CHUNK_PAGES).min(end);
+            let chunk_end = (chunk_end_pg * page_size).min(range.end);
+            let is_last = chunk_end_pg == end;
+
             let mut state = loop {
                 let guard = state_lock.write();
-                self.check_fallocate_seals(!keep_size && range.end > guard.len())?;
-                if zero_range && self.swapped_pages.load(Ordering::Acquire) > 0 {
+                self.check_fallocate_seals(range.end > guard.len())?;
+                if self.swapped_pages.load(Ordering::Acquire) > 0 {
                     // KEEP_SIZE may have left swapped pages beyond EOF.
-                    if let Some(idx) = guard.first_swapped_in_range(start_pg, end_pg) {
+                    if let Some(idx) = guard.first_swapped_in_range(chunk_start_pg, chunk_end_pg) {
                         drop(guard);
                         self.swap_in_single_page(idx)?;
+                        between_chunks()?;
                         continue;
                     }
                 }
                 break guard;
             };
 
-            // A truncate or punch while unlocked may have discarded our prefix.
-            if state.allocated_pages_in_range(first, start_pg) != start_pg - first {
-                return Err(FsError::Again);
+            if let Some(expected_seq) = seen_discard_seq {
+                if self.discard_seq.load(Ordering::Acquire) != expected_seq
+                    || state.allocated_pages_in_range(first, end) != end - first
+                {
+                    return Err(FsError::Again);
+                }
             }
-            if end_pg < end {
-                self.check_allocation_limits(&state, start_pg, end)?;
-            }
-            let before = state.allocated_pages();
-            state.ensure_pages_allocated(start_pg, end_pg, self.mount_quota.as_deref(), cgroup)?;
-            self.claim_provisional_fault_range(start_pg, end_pg);
-            let grew_pages = state.allocated_pages() != before;
-            if grew_pages {
-                self.allocated_pages
-                    .store(state.allocated_pages() as u64, Ordering::Release);
-            }
-            let grow = !keep_size && end_pg == end && range.end > state.len();
+            state.claim_for_write()?;
+            self.claim_provisional_fault_range(first, end);
+            let grow = !keep_size && is_last && range.end > state.len();
             if grow {
                 state.len = range.end;
             }
-            if zero_range {
-                self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
-                state.zero_existing(start, chunk_end);
-                self.zero_page_cache_range(start, chunk_end, false);
-            }
-            if grew_pages || grow || zero_range {
-                self.update_fallocate_meta(state.len());
-            }
+            self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
+            state.zero_existing(start, chunk_end);
+            self.zero_page_cache_range(start, chunk_end, false);
+            self.update_fallocate_meta(state.len(), None);
+            let cur_discard_seq = self.discard_seq.load(Ordering::Acquire);
             drop(state);
-            if grew_pages {
-                self.ensure_registered_for_swap();
-            }
-            if end_pg == end {
+            seen_discard_seq = Some(cur_discard_seq);
+            if is_last {
                 return Ok(());
             }
             between_chunks()?;
@@ -3267,6 +3378,7 @@ impl RamFsInode {
             let page_start = page_index * mm::PAGE_SIZE as u64;
             let from = (start_u64.max(page_start) - page_start) as usize;
             let to = (end_u64.min(page_start + mm::PAGE_SIZE as u64) - page_start) as usize;
+            let snap_gen = page.dirty_generation();
             if page.is_uptodate() {
                 #[cfg(not(any(test, feature = "host_harness")))]
                 {
@@ -3277,11 +3389,12 @@ impl RamFsInode {
                     }
                 }
             }
-            // Clear dirty when the entire page was zeroed or when a shrink
-            // discards the page from offset 0 (no retained prefix below EOF);
-            // preserve dirty bytes in `[0..from)` for partial-page shrinks.
+            // Clear dirty only if no concurrent MAP_SHARED dirty-bit harvest
+            // advanced the page's dirty generation after we started zeroing.
             if from == 0 && (to == mm::PAGE_SIZE || clear_discarded_tail) {
-                mm::PAGE_CACHE.clear_dirty(&page);
+                if let Some(gen) = snap_gen {
+                    let _ = mm::PAGE_CACHE.clear_dirty_if_gen(&page, gen);
+                }
             }
         }
     }
@@ -3356,6 +3469,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
+            discard_seq: AtomicU32::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             allocated_pages: AtomicU64::new(0),
@@ -3422,6 +3536,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
+            discard_seq: AtomicU32::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             allocated_pages: AtomicU64::new(0),
@@ -3475,6 +3590,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
+            discard_seq: AtomicU32::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             allocated_pages: AtomicU64::new(0),
@@ -3813,6 +3929,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
+            discard_seq: AtomicU32::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             allocated_pages: AtomicU64::new(0),
@@ -3866,6 +3983,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
+            discard_seq: AtomicU32::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             allocated_pages: AtomicU64::new(0),
@@ -3916,6 +4034,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
+            discard_seq: AtomicU32::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             allocated_pages: AtomicU64::new(0),
@@ -3977,6 +4096,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
+            discard_seq: AtomicU32::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             allocated_pages: AtomicU64::new(0),
@@ -4045,6 +4165,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
+            discard_seq: AtomicU32::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             allocated_pages: AtomicU64::new(0),
@@ -5783,9 +5904,14 @@ impl Inode for RamFsInode {
                 }
 
                 self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
+                let pages_before = state.allocated_pages();
                 let dropped_swapped = state.truncate_len(len, self.mount_quota.as_deref())?;
+                let pages_after = state.allocated_pages();
+                if pages_after < pages_before {
+                    self.discard_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs discard race sequence)
+                }
                 self.allocated_pages
-                    .store(state.allocated_pages() as u64, Ordering::Release);
+                    .store(pages_after as u64, Ordering::Release);
                 if dropped_swapped > 0 {
                     let dropped = u32::try_from(dropped_swapped).unwrap_or(u32::MAX);
                     self.swapped_pages.fetch_sub(dropped, Ordering::AcqRel);
@@ -5830,13 +5956,13 @@ impl Inode for RamFsInode {
             FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE;
 
         if (mode & !FALLOC_FL_SUPPORTED) != 0 {
-            return Err(FsError::NotSupported);
+            return Err(FsError::OpNotSupp);
         }
         let keep_size = (mode & FALLOC_FL_KEEP_SIZE) != 0;
         let punch_hole = (mode & FALLOC_FL_PUNCH_HOLE) != 0;
         let zero_range = (mode & FALLOC_FL_ZERO_RANGE) != 0;
         if punch_hole && (!keep_size || zero_range) {
-            return Err(FsError::NotSupported);
+            return Err(FsError::OpNotSupp);
         }
         if len == 0 {
             return Err(FsError::Invalid);
@@ -5849,6 +5975,7 @@ impl Inode for RamFsInode {
                     return Err(FsError::Invalid);
                 }
                 if !punch_hole {
+                    Self::check_fatal_signal()?;
                     return self.preallocate::<512>(
                         state_lock,
                         offset..end_u64,
@@ -5856,12 +5983,7 @@ impl Inode for RamFsInode {
                         zero_range,
                         || {
                             kernel_core::scheduler_hook::cond_resched();
-                            if let Some(pid) = kernel_core::current_pid() {
-                                if kernel_core::signal::pending_fatal_signal(pid).is_some() {
-                                    return Err(FsError::Interrupted);
-                                }
-                            }
-                            Ok(())
+                            Self::check_fatal_signal()
                         },
                     );
                 }
@@ -5892,17 +6014,23 @@ impl Inode for RamFsInode {
                     break guard;
                 };
                 self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
+                let pages_before = state.allocated_pages();
                 let (punched, dropped_swapped) =
                     state.punch_hole(offset, end_u64, self.mount_quota.as_deref());
-                self.allocated_pages
-                    .store(state.allocated_pages() as u64, Ordering::Release);
+                let pages_after = state.allocated_pages();
+                if pages_after < pages_before {
+                    self.discard_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs discard race sequence)
+                }
                 if dropped_swapped > 0 {
                     let dropped = u32::try_from(dropped_swapped).unwrap_or(u32::MAX);
                     self.swapped_pages.fetch_sub(dropped, Ordering::AcqRel);
                 }
                 self.zero_page_cache_range(offset, end_u64, false);
                 if punched {
-                    self.update_fallocate_meta(state.len());
+                    self.update_fallocate_meta(state.len(), Some(pages_after as u64));
+                } else {
+                    self.allocated_pages
+                        .store(pages_after as u64, Ordering::Release);
                 }
                 drop(state);
                 self.release_discarded_mmap_pages(punch_first, punch_end);
@@ -6122,9 +6250,14 @@ impl Inode for RamFsInode {
             return;
         }
         self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
+        let pages_before = file.allocated_pages();
         let (_, dropped_swapped) = file.punch_hole(offset, end, self.mount_quota.as_deref());
+        let pages_after = file.allocated_pages();
+        if pages_after < pages_before {
+            self.discard_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs discard race sequence)
+        }
         self.allocated_pages
-            .store(file.allocated_pages() as u64, Ordering::Release);
+            .store(pages_after as u64, Ordering::Release);
         if dropped_swapped > 0 {
             let dropped = u32::try_from(dropped_swapped).unwrap_or(u32::MAX);
             self.swapped_pages.fetch_sub(dropped, Ordering::AcqRel);
@@ -9535,6 +9668,209 @@ mod tests {
             file.preallocate::<TEST_CHUNK>(state, 0..end, false, false, || file.truncate(0));
         assert_eq!(result, Err(FsError::Again));
         assert_fallocate_usage(&file, 0, 0, baseline);
+    }
+
+    #[test]
+    fn fallocate_zero_range_failure_preserves_existing_data() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let baseline = ramfs_bytes_used();
+        let end = 2 * TEST_CHUNK * TEST_PAGE;
+        let quota = TmpfsQuota::try_new(end as usize, 2).unwrap();
+        let file = RamFsInode::new_file_with_quota(1, 1, 0o600, 0, 0, Some(&quota)).unwrap();
+        let other = RamFsInode::new_file_with_quota(1, 2, 0o600, 0, 0, Some(&quota)).unwrap();
+        // Populate chunk 0 with non-zero user data; leave chunk 1 sparse.
+        let payload = [0xABu8; 4096];
+        for pg in 0..TEST_CHUNK {
+            file.write_at(pg * TEST_PAGE, &payload).unwrap();
+        }
+        let orig_size = TEST_CHUNK * TEST_PAGE;
+        let state = test_file_state(&file);
+
+        // Interrupt between Phase-1 chunks: existing chunk-0 bytes must survive.
+        let res = file
+            .preallocate::<TEST_CHUNK>(state, 0..end, false, true, || Err(FsError::Interrupted));
+        assert_eq!(res, Err(FsError::Interrupted));
+        let mut buf = [0u8; 4096];
+        file.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, payload);
+        assert_fallocate_usage(&file, TEST_CHUNK, orig_size, baseline);
+
+        // Concurrent quota exhaustion before Phase-1 chunk 1: data still survives.
+        let res = file.preallocate::<TEST_CHUNK>(state, 0..end, false, true, || {
+            other.fallocate(0, 0, TEST_PAGE)
+        });
+        assert_eq!(res, Err(FsError::NoSpace));
+        drop(other);
+        file.read_at((TEST_CHUNK - 1) * TEST_PAGE, &mut buf)
+            .unwrap();
+        assert_eq!(buf, payload);
+        assert_fallocate_usage(&file, TEST_CHUNK, orig_size, baseline);
+
+        // Once quota is available, ZERO_RANGE allocates chunk 1, zeroes all, and grows EOF.
+        file.preallocate::<TEST_CHUNK>(state, 0..end, false, true, || Ok(()))
+            .unwrap();
+        file.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0u8; 4096]);
+        assert_fallocate_usage(&file, 2 * TEST_CHUNK, end, baseline);
+
+        // Phase-2 interruption on a fully populated file: chunk 0 is zeroed,
+        // chunk 1 keeps its data, EOF/quota remain consistent, and set-ID
+        // clearing strips S_ISUID/S_ISGID on the committed partial zero.
+        for pg in 0..(2 * TEST_CHUNK) {
+            file.write_at(pg * TEST_PAGE, &payload).unwrap();
+        }
+        let dyn_inode: Arc<dyn Inode> = file.clone();
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            dyn_inode
+                .setattr(
+                    &SetAttr {
+                        mode: Some(0o6755),
+                        ..Default::default()
+                    },
+                    &ctx,
+                )
+                .unwrap();
+        }
+        assert_eq!(dyn_inode.stat().unwrap().mode.perm, 0o6755);
+        let res = file
+            .preallocate::<TEST_CHUNK>(state, 0..end, false, true, || Err(FsError::Interrupted));
+        assert_eq!(res, Err(FsError::Interrupted));
+        let post = crate::manager::finish_fallocate_post_op(
+            &dyn_inode,
+            dyn_inode.ino(),
+            false,
+            true,
+            false,
+            res.map_err(Into::into),
+        );
+        assert_eq!(post, Err(kernel_core::SyscallError::EINTR));
+        assert_eq!(dyn_inode.stat().unwrap().mode.perm, 0o0755);
+
+        // Late Phase-2 NoSpace (e.g. ownership re-adoption failure) must also
+        // strip set-ID bits via the manager post-op path.
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            dyn_inode
+                .setattr(
+                    &SetAttr {
+                        mode: Some(0o6755),
+                        ..Default::default()
+                    },
+                    &ctx,
+                )
+                .unwrap();
+        }
+        let res =
+            file.preallocate::<TEST_CHUNK>(state, 0..end, false, true, || Err(FsError::NoSpace));
+        assert_eq!(res, Err(FsError::NoSpace));
+        let post = crate::manager::finish_fallocate_post_op(
+            &dyn_inode,
+            dyn_inode.ino(),
+            false,
+            true,
+            false,
+            res.map_err(Into::into),
+        );
+        assert_eq!(post, Err(kernel_core::SyscallError::ENOSPC));
+        assert_eq!(dyn_inode.stat().unwrap().mode.perm, 0o0755);
+        file.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0u8; 4096]);
+        file.read_at(TEST_CHUNK * TEST_PAGE, &mut buf).unwrap();
+        assert_eq!(buf, payload);
+        assert_fallocate_usage(&file, 2 * TEST_CHUNK, end, baseline);
+        drop((dyn_inode, file));
+        assert_eq!(ramfs_bytes_used(), baseline);
+    }
+
+    #[test]
+    fn fallocate_detects_discard_replace_and_claims_prefix_provisional_faults() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let baseline = ramfs_bytes_used();
+        let end = (TEST_CHUNK + 1) * TEST_PAGE;
+        let quota = TmpfsQuota::try_new((2 * TEST_CHUNK * TEST_PAGE) as usize, 1).unwrap();
+        let file = RamFsInode::new_file_with_quota(1, 1, 0o600, 0, 0, Some(&quota)).unwrap();
+        file.truncate(end).unwrap();
+        let state = test_file_state(&file);
+
+        // Case 1: Between chunks, punch page `TEST_CHUNK - 1` and recreate it
+        // provisionally via `mmap_prepare_fault`. Even though the prefix page
+        // count matches `TEST_CHUNK`, `discard_seq` must reject the race.
+        let result = file.preallocate::<TEST_CHUNK>(state, 0..end, true, false, || {
+            file.fallocate(0x03, (TEST_CHUNK - 1) * TEST_PAGE, TEST_PAGE)?;
+            assert_eq!(file.mmap_prepare_fault(TEST_CHUNK - 1), Ok(true));
+            Ok(())
+        });
+        assert_eq!(result, Err(FsError::Again));
+        file.mmap_finish_fault(TEST_CHUNK - 1, false);
+        file.truncate(0).unwrap();
+        assert_fallocate_usage(&file, 0, 0, baseline);
+
+        // Case 2: A pre-existing provisional fault in chunk 0 must be claimed
+        // across `[first, end_pg)` so a later fault rollback cannot punch a hole
+        // after `preallocate` returns `Ok(())`.
+        file.truncate(end).unwrap();
+        assert_eq!(file.mmap_prepare_fault(0), Ok(true));
+        file.preallocate::<TEST_CHUNK>(state, 0..end, true, false, || Ok(()))
+            .unwrap();
+        file.mmap_finish_fault(0, false);
+        assert_fallocate_usage(&file, TEST_CHUNK + 1, end, baseline);
+        drop(file);
+        assert_eq!(ramfs_bytes_used(), baseline);
+    }
+
+    #[test]
+    fn fallocate_keep_size_respects_grow_seal_and_unsupported_modes_return_opnotsupp() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let baseline = ramfs_bytes_used();
+        let file = RamFsInode::new_memfd(1, 1, true, false, 0, 0).unwrap();
+        // Unsupported flags return OpNotSupp (EOPNOTSUPP), not NotSupported (ENOSYS).
+        assert_eq!(file.fallocate(0x08, 0, TEST_PAGE), Err(FsError::OpNotSupp));
+        assert_eq!(file.fallocate(0x02, 0, TEST_PAGE), Err(FsError::OpNotSupp));
+        assert_eq!(file.fallocate(0x13, 0, TEST_PAGE), Err(FsError::OpNotSupp));
+
+        file.truncate(TEST_PAGE).unwrap();
+        file.add_seals(F_SEAL_GROW).unwrap();
+        // In-bounds KEEP_SIZE is permitted under F_SEAL_GROW.
+        assert_eq!(file.fallocate(0x01, 0, TEST_PAGE), Ok(()));
+        // Extending past i_size even with KEEP_SIZE is rejected by F_SEAL_GROW.
+        assert_eq!(
+            file.fallocate(0x01, 0, 2 * TEST_PAGE),
+            Err(FsError::NotPermitted)
+        );
+        drop(file);
+        assert_eq!(ramfs_bytes_used(), baseline);
+    }
+
+    #[test]
+    fn fallocate_preflight_checks_global_ramfs_quota_before_first_chunk() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let baseline = ramfs_bytes_used();
+        // Reserve almost the entire global ramfs quota so the mount quota has
+        // plenty of room, chunk 0 alone would fit, but the full 2-chunk request
+        // exceeds the global ramfs byte cap.
+        let one_chunk = (TEST_CHUNK * TEST_PAGE) as usize;
+        let max_total = runtime_max_total_bytes();
+        let reserve = max_total - baseline - one_chunk;
+        let global_guard = QuotaGuard::try_new(reserve, None).unwrap();
+        let mount_quota = TmpfsQuota::try_new(4 * one_chunk, 1).unwrap();
+        let file = RamFsInode::new_file_with_quota(1, 1, 0o600, 0, 0, Some(&mount_quota)).unwrap();
+        let state = test_file_state(&file);
+        let result =
+            file.preallocate::<TEST_CHUNK>(state, 0..(2 * one_chunk as u64), false, false, || {
+                Ok(())
+            });
+        assert_eq!(result, Err(FsError::NoSpace));
+        assert_eq!(mount_quota.used_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(state.read().allocated_pages(), 0);
+        drop((file, global_guard));
+        assert_eq!(ramfs_bytes_used(), baseline);
     }
 
     #[test]
