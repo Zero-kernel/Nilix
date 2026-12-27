@@ -516,9 +516,9 @@ pub const MAX_LINUX_FILTER_CHAIN_DEPTH: usize = 64;
 /// Maximum number of stacked native filters per process (matches Linux depth cap).
 pub const MAX_NATIVE_FILTER_CHAIN_DEPTH: usize = 64;
 
-/// Maximum Linux cBPF program length eligible for install-time `FastAllowSet`
-/// precomputation (bounds install-time CPU cost to `<= 512 * 256` steps).
-const MAX_FAST_ALLOW_CBPF_INSNS: usize = 256;
+/// Shared across all syscall numbers for one filter. Charge only executed
+/// instructions so long programs with short dispatch paths remain eligible.
+const FAST_ALLOW_STEP_BUDGET: usize = 512 * 256;
 
 /// Linux `AUDIT_ARCH_X86_64` value stored at `seccomp_data.arch` (offset 4).
 pub const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
@@ -717,7 +717,7 @@ impl SeccompFilter {
         owned.extend_from_slice(prog);
         let owned = Arc::try_new(owned).map_err(|_| SeccompError::OutOfMemory)?;
 
-        let fast_allow = compute_fast_allow(prog, default_action);
+        let fast_allow = compute_fast_allow(prog);
         let id = compute_filter_id(prog);
         let charge = reservation
             .commit()
@@ -856,9 +856,8 @@ impl SeccompFilter {
 
     /// Evaluate this filter against a syscall.
     ///
-    /// The fast_allow bit is set only when the full interpreter proves
-    /// `Allow` for every arg vector (or for zeros when the program never reads
-    /// args/ip). The bit is never a second, looser policy.
+    /// A fast_allow bit proves that the executed path returns Allow for
+    /// every argument vector and instruction pointer (INV-SEC-01).
     pub fn evaluate(&self, syscall_nr: u64, args: &[u64; 6]) -> SeccompAction {
         self.evaluate_with_ip(syscall_nr, args, 0)
     }
@@ -887,21 +886,33 @@ impl SeccompFilter {
     }
 }
 
-/// Single source of truth for seccomp BPF evaluation (no fast_allow).
-///
-/// Extracted from `SeccompFilter::evaluate` so install-time
-/// `compute_fast_allow` and runtime evaluation cannot diverge.
+/// Runtime and install-time evaluation share all instruction semantics.
+/// The install-time guard can stop before executing an unprovable step.
 fn interpret_program(
     prog: &[SeccompInsn],
     default_action: SeccompAction,
     syscall_nr: u64,
     args: &[u64; 6],
 ) -> SeccompAction {
+    run_program(prog, default_action, syscall_nr, args, |_| true)
+}
+
+fn run_program(
+    prog: &[SeccompInsn],
+    default_action: SeccompAction,
+    syscall_nr: u64,
+    args: &[u64; 6],
+    mut can_execute: impl FnMut(SeccompInsn) -> bool,
+) -> SeccompAction {
     let mut acc: u64 = 0;
     let mut pc: usize = 0;
 
     while pc < prog.len() {
-        match prog[pc] {
+        let insn = prog[pc];
+        if !can_execute(insn) {
+            return SeccompAction::Kill;
+        }
+        match insn {
             SeccompInsn::LdSyscallNr => {
                 acc = syscall_nr;
                 pc += 1;
@@ -986,12 +997,6 @@ fn interpret_program(
     }
 
     default_action
-}
-
-/// True if any instruction reads syscall args (breaks arg-independence).
-#[inline]
-fn program_reads_args(prog: &[SeccompInsn]) -> bool {
-    prog.iter().any(|i| matches!(i, SeccompInsn::LdArg(_)))
 }
 
 // ============================================================================
@@ -1148,6 +1153,16 @@ fn interpret_linux_cbpf(
     args: &[u64; 6],
     ip: u64,
 ) -> SeccompAction {
+    run_linux_cbpf(prog, syscall_nr, args, ip, |_| true)
+}
+
+fn run_linux_cbpf(
+    prog: &[LinuxSockFilter],
+    syscall_nr: u64,
+    args: &[u64; 6],
+    ip: u64,
+    mut can_execute: impl FnMut(LinuxSockFilter) -> bool,
+) -> SeccompAction {
     let mut a: u32 = 0;
     let mut x: u32 = 0;
     let mut mem = [0u32; 16];
@@ -1155,6 +1170,9 @@ fn interpret_linux_cbpf(
 
     while pc < prog.len() {
         let insn = prog[pc];
+        if !can_execute(insn) {
+            return SeccompAction::Kill;
+        }
         match insn.code {
             CBPF_LD_W_ABS => {
                 let Some(word) = load_seccomp_data_word(insn.k, syscall_nr, args, ip) else {
@@ -1416,30 +1434,62 @@ fn interpret_linux_cbpf(
     SeccompAction::Kill
 }
 
-/// Compute `FastAllowSet` for a Linux cBPF program.
-///
-/// Preserves INV-SEC-01: sets bit `nr` iff the program never loads `seccomp_data`
-/// offsets `>= 8` (`instruction_pointer` or `args[0..6]`) AND evaluates to `Allow`.
-fn compute_fast_allow_linux_cbpf(prog: &[LinuxSockFilter]) -> FastAllowSet {
-    let mut set = FastAllowSet::empty();
-    if prog.is_empty()
-        || prog.len() > MAX_FAST_ALLOW_CBPF_INSNS
-        || prog
-            .iter()
-            .any(|insn| insn.code == CBPF_LD_W_ABS && insn.k >= 8)
-    {
-        return set;
-    }
-    let zero = [0u64; 6];
-    for nr in 0u64..512 {
-        if matches!(
-            interpret_linux_cbpf(prog, nr, &zero, 0),
-            SeccompAction::Allow
-        ) {
-            set.set(nr as usize);
+/// Shadow the interpreter's zero-initialized registers and scratch words.
+/// Unknown values have placeholder bits in the interpreter. Never let those
+/// bits decide control flow, including an implicit kill on division by zero.
+#[derive(Default)]
+struct CbpfTaint {
+    a: bool,
+    x: bool,
+    mem: [bool; 16],
+}
+
+impl CbpfTaint {
+    fn can_execute(&mut self, insn: LinuxSockFilter) -> bool {
+        match insn.code {
+            CBPF_LD_W_ABS => self.a = !matches!(insn.k, 0 | 4),
+            CBPF_LD_IMM | CBPF_LD_W_LEN => self.a = false,
+            CBPF_LDX_IMM | CBPF_LDX_W_LEN => self.x = false,
+            CBPF_MISC_TAX => self.x = self.a,
+            CBPF_MISC_TXA => self.a = self.x,
+            CBPF_ST | CBPF_STX | CBPF_LD_MEM | CBPF_LDX_MEM => {
+                let Some(slot) = self.mem.get_mut(insn.k as usize) else {
+                    return false;
+                };
+                match insn.code {
+                    CBPF_ST => *slot = self.a,
+                    CBPF_STX => *slot = self.x,
+                    CBPF_LD_MEM => self.a = *slot,
+                    _ => self.x = *slot,
+                }
+            }
+            CBPF_ALU_DIV_X | CBPF_ALU_MOD_X if self.x => return false,
+            CBPF_ALU_ADD_X | CBPF_ALU_SUB_X | CBPF_ALU_MUL_X | CBPF_ALU_DIV_X | CBPF_ALU_OR_X
+            | CBPF_ALU_AND_X | CBPF_ALU_LSH_X | CBPF_ALU_RSH_X | CBPF_ALU_MOD_X
+            | CBPF_ALU_XOR_X => self.a |= self.x,
+            CBPF_ALU_ADD_K | CBPF_ALU_SUB_K | CBPF_ALU_MUL_K | CBPF_ALU_DIV_K | CBPF_ALU_OR_K
+            | CBPF_ALU_AND_K | CBPF_ALU_LSH_K | CBPF_ALU_RSH_K | CBPF_ALU_NEG | CBPF_ALU_MOD_K
+            | CBPF_ALU_XOR_K => {}
+            CBPF_JMP_JEQ_K | CBPF_JMP_JGT_K | CBPF_JMP_JGE_K | CBPF_JMP_JSET_K | CBPF_RET_A => {
+                return !self.a
+            }
+            CBPF_JMP_JEQ_X | CBPF_JMP_JGT_X | CBPF_JMP_JGE_X | CBPF_JMP_JSET_X => {
+                return !self.a && !self.x;
+            }
+            CBPF_JMP_JA | CBPF_RET_K => {}
+            _ => return false,
         }
+        true
     }
-    set
+}
+
+fn compute_fast_allow_linux_cbpf(prog: &[LinuxSockFilter]) -> FastAllowSet {
+    FastAllowSet::compute(|nr, steps| {
+        let mut taint = CbpfTaint::default();
+        run_linux_cbpf(prog, nr, &[0; 6], 0, |insn| {
+            steps.next().is_some() && taint.can_execute(insn)
+        })
+    })
 }
 
 /// Domain-separated FNV-1a ID for Linux cBPF filters (never collides with native filter IDs).
@@ -1479,6 +1529,24 @@ pub struct FastAllowSet {
 }
 
 impl FastAllowSet {
+    /// INV-SEC-01: set a bit only for an explicit, input-independent Allow.
+    /// An inconclusive path or exhausted budget leaves the runtime check intact.
+    fn compute(
+        mut evaluate: impl FnMut(u64, &mut core::ops::Range<usize>) -> SeccompAction,
+    ) -> Self {
+        let mut set = Self::empty();
+        let mut steps = 0..FAST_ALLOW_STEP_BUDGET;
+        for nr in 0..512 {
+            if steps.is_empty() {
+                break;
+            }
+            if evaluate(nr, &mut steps) == SeccompAction::Allow {
+                set.set(nr as usize);
+            }
+        }
+        set
+    }
+
     /// Create an empty set.
     pub const fn empty() -> Self {
         Self { bits: [0; 8] }
@@ -2006,39 +2074,28 @@ fn validate_program_with_limit(prog: &[SeccompInsn], max_insns: usize) -> Result
     Ok(())
 }
 
-/// Compute fast_allow bitmap from program.
-///
-/// # R180-2 FIX (class-eliminating semantic equivalence)
-///
-/// INV-SEC-01: `fast_allow.get(n)` ⇒ `∀args. interpret(n, args) == Allow`.
-///
-/// Prior walker set a bit when *any* false-branch-chain `JmpEq(n)` true target
-/// was `Ret(Allow)`, even if an earlier same-`n` arm returned `Kill`. That made
-/// the fast path a second, looser policy (sandbox bypass).
-///
-/// Construction:
-/// 1. If the program contains any `LdArg`, return empty (cannot cheaply prove
-///    ∀args; Safety > Efficiency).
-/// 2. Else, by ISA arg-independence, `interpret(n, zeros)` is the action for
-///    all args; set bit `n` iff that action is exactly `Allow`.
-///
-/// Pledge/strict generators emit pure nr whitelists (no `LdArg`), so every
-/// Allowed `nr < 512` still receives a bit and keeps the hot-path optimization.
-fn compute_fast_allow(prog: &[SeccompInsn], default_action: SeccompAction) -> FastAllowSet {
-    let mut set = FastAllowSet::empty();
-    if prog.is_empty() || program_reads_args(prog) {
-        return set;
-    }
-    let zero = [0u64; 6];
-    for nr in 0u64..512 {
-        if matches!(
-            interpret_program(prog, default_action, nr, &zero),
-            SeccompAction::Allow
-        ) {
-            set.set(nr as usize);
-        }
-    }
-    set
+/// Follow the actual native dispatch path, including earlier overlapping
+/// rules. Only a fresh constant or syscall load clears argument taint.
+fn compute_fast_allow(prog: &[SeccompInsn]) -> FastAllowSet {
+    use SeccompInsn::*;
+
+    FastAllowSet::compute(|nr, steps| {
+        let mut tainted = false;
+        run_program(prog, SeccompAction::Kill, nr, &[0; 6], |insn| {
+            if steps.next().is_none() {
+                return false;
+            }
+            match insn {
+                LdSyscallNr | LdConst(_) => tainted = false,
+                LdArg(_) => tainted = true,
+                And(_) | Or(_) | Shr(_) | Jmp(_) | Ret(_) => {}
+                JmpEq(..) | JmpNe(..) | JmpLt(..) | JmpLe(..) | JmpGt(..) | JmpGe(..) => {
+                    return !tainted;
+                }
+            }
+            true
+        })
+    })
 }
 
 /// Compute filter ID from program.
@@ -2379,6 +2436,138 @@ mod invariant_tests {
         );
     }
 
+    fn cbpf(code: u16, k: u32) -> LinuxSockFilter {
+        LinuxSockFilter {
+            code,
+            jt: 0,
+            jf: 0,
+            k,
+        }
+    }
+
+    fn check_personality_filter(filter: &SeccompFilter) {
+        for nr in [0, 1, 39] {
+            assert!(filter.fast_allows(nr));
+        }
+        assert!(!filter.fast_allows(135));
+
+        for nr in 0..512 {
+            let mut always_allow = true;
+            for value in [0, 1, 1 << 32, u64::MAX, 0x1234_5678_9abc_def0] {
+                let args = [value, !value, 2, 3, 4, 5];
+                // Bypass the bitmap so a false positive cannot mask itself.
+                let full = match &filter.prog {
+                    SeccompProgram::Native(prog) => {
+                        interpret_program(prog, filter.default_action, nr, &args)
+                    }
+                    SeccompProgram::LinuxCbpf(prog) => interpret_linux_cbpf(prog, nr, &args, value),
+                };
+                always_allow &= full == SeccompAction::Allow;
+                assert_eq!(
+                    filter.evaluate_with_ip(nr, &args, value),
+                    full,
+                    "nr={nr}, arg0={value}"
+                );
+            }
+            assert_eq!(always_allow, nr != 135);
+            assert_eq!(filter.fast_allows(nr), always_allow, "nr={nr}");
+        }
+    }
+
+    #[test]
+    fn native_fast_allow_skips_only_personality() {
+        use SeccompInsn::*;
+        let prog = [
+            LdSyscallNr,
+            JmpEq(135, 0, 2),
+            LdArg(0),
+            JmpEq(0, 0, 1),
+            Ret(SeccompAction::Allow),
+            Ret(SeccompAction::Kill),
+        ];
+        let filter =
+            SeccompFilter::new_from_slice(&prog, SeccompAction::Kill, SeccompFlags::empty())
+                .unwrap();
+        check_personality_filter(&filter);
+    }
+
+    #[test]
+    fn linux_cbpf_fast_allow_skips_only_personality_even_in_long_filters() {
+        for padding in [0, 300] {
+            let mut prog = vec![
+                cbpf(CBPF_LD_W_ABS, 4),
+                LinuxSockFilter {
+                    jt: 1,
+                    ..cbpf(CBPF_JMP_JEQ_K, AUDIT_ARCH_X86_64)
+                },
+                cbpf(CBPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+                cbpf(CBPF_LD_W_ABS, 0),
+                LinuxSockFilter {
+                    jt: 1,
+                    ..cbpf(CBPF_JMP_JEQ_K, 135)
+                },
+                cbpf(CBPF_JMP_JA, padding + 2),
+            ];
+            prog.extend(vec![cbpf(CBPF_LD_IMM, 0); padding as usize]);
+            prog.extend([
+                cbpf(CBPF_LD_W_ABS, 16),
+                LinuxSockFilter {
+                    jf: 1,
+                    ..cbpf(CBPF_JMP_JEQ_K, 0)
+                },
+                cbpf(CBPF_RET_K, SECCOMP_RET_ALLOW),
+                cbpf(CBPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+            ]);
+            let filter = SeccompFilter::new_linux_cbpf(&prog, SeccompFlags::empty()).unwrap();
+            check_personality_filter(&filter);
+        }
+    }
+
+    #[test]
+    fn linux_cbpf_fast_allow_tracks_unknowns_through_registers_and_scratch() {
+        let allow = cbpf(CBPF_RET_K, SECCOMP_RET_ALLOW);
+        let prefix = [
+            cbpf(CBPF_LD_W_ABS, 12), // high word of instruction pointer
+            cbpf(CBPF_MISC_TAX, 0),
+            cbpf(CBPF_STX, 15),
+            cbpf(CBPF_LDX_IMM, 0),
+            cbpf(CBPF_LD_MEM, 15),
+            cbpf(CBPF_ST, 0),
+            cbpf(CBPF_LDX_MEM, 0),
+            cbpf(CBPF_LD_IMM, SECCOMP_RET_ALLOW),
+        ];
+        let fast = |suffix: &[LinuxSockFilter]| {
+            let prog = [prefix.as_slice(), suffix].concat();
+            validate_linux_cbpf(&prog).unwrap();
+            compute_fast_allow_linux_cbpf(&prog).get(39)
+        };
+        let ret_a = cbpf(CBPF_RET_A, 0);
+        assert!(!fast(&[cbpf(CBPF_ALU_ADD_X, 0), ret_a]));
+        assert!(!fast(&[
+            cbpf(CBPF_MISC_TXA, 0),
+            cbpf(CBPF_ALU_OR_K, SECCOMP_RET_ALLOW),
+            ret_a
+        ]));
+        assert!(!fast(&[cbpf(CBPF_JMP_JEQ_X, 0), allow]));
+        for op in [CBPF_ALU_DIV_X, CBPF_ALU_MOD_X] {
+            // The placeholder divisor is nonzero but the true value may be zero.
+            assert!(!fast(&[
+                cbpf(CBPF_MISC_TXA, 0),
+                cbpf(CBPF_ALU_ADD_K, 1),
+                cbpf(CBPF_MISC_TAX, 0),
+                cbpf(op, 0),
+                allow
+            ]));
+        }
+        // Unused taint and overwritten values cannot affect this return.
+        assert!(fast(&[ret_a]));
+        assert!(fast(&[
+            cbpf(CBPF_ALU_ADD_X, 0),
+            cbpf(CBPF_LD_IMM, SECCOMP_RET_ALLOW),
+            ret_a
+        ]));
+    }
+
     #[test]
     fn linux_cbpf_supports_openssh_style_high_args_jset_alu_and_scratch() {
         // Exercises arch check, syscall dispatch, 64-bit arg hi/lo word checks,
@@ -2502,10 +2691,7 @@ mod invariant_tests {
         ];
 
         let filter = SeccompFilter::new_linux_cbpf(&prog, SeccompFlags::empty()).unwrap();
-        assert!(
-            !filter.fast_allows(1),
-            "program reading args must not populate fast_allow"
-        );
+        assert!(!filter.fast_allows(1), "write branches on args[2]");
         assert_eq!(
             filter.evaluate(1, &[1, 0, 128, 0, 0, 0]),
             SeccompAction::Allow
@@ -2518,6 +2704,7 @@ mod invariant_tests {
             filter.evaluate(1, &[1, 0, 0x8000_0000, 0, 0, 0]),
             SeccompAction::Errno(1)
         );
+        assert!(filter.fast_allows(39));
         assert_eq!(filter.evaluate(39, &[0; 6]), SeccompAction::Allow);
         assert_eq!(filter.evaluate(59, &[0; 6]), SeccompAction::KillProcess);
     }
@@ -2769,7 +2956,7 @@ mod invariant_tests {
     }
 
     #[test]
-    fn kill_process_outranks_kill_thread_and_large_cbpf_skips_fast_allow() {
+    fn kill_process_outranks_kill_thread() {
         let kill_thread = [LinuxSockFilter {
             code: CBPF_RET_K,
             jt: 0,
@@ -2798,27 +2985,18 @@ mod invariant_tests {
             state.evaluate(39, &[0; 6]).action,
             SeccompAction::KillProcess
         );
+    }
 
-        // Programs > MAX_FAST_ALLOW_CBPF_INSNS (256) skip install-time 512x
-        // precomputation (bounded CPU cost) while still evaluating accurately.
-        let mut long_prog = Vec::with_capacity(300);
-        for _ in 0..299 {
-            long_prog.push(LinuxSockFilter {
-                code: CBPF_LD_IMM,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            });
+    #[test]
+    fn linux_cbpf_fast_allow_stops_at_shared_step_budget() {
+        let mut prog = vec![cbpf(CBPF_LD_IMM, 0); 299];
+        prog.push(cbpf(CBPF_RET_K, SECCOMP_RET_ALLOW));
+        let filter = SeccompFilter::new_linux_cbpf(&prog, SeccompFlags::empty()).unwrap();
+        let completed = FAST_ALLOW_STEP_BUDGET / prog.len();
+        for nr in 0..512 {
+            assert_eq!(filter.fast_allows(nr), (nr as usize) < completed);
+            assert_eq!(filter.evaluate(nr, &[0; 6]), SeccompAction::Allow);
         }
-        long_prog.push(LinuxSockFilter {
-            code: CBPF_RET_K,
-            jt: 0,
-            jf: 0,
-            k: SECCOMP_RET_ALLOW,
-        });
-        let f = SeccompFilter::new_linux_cbpf(&long_prog, SeccompFlags::empty()).unwrap();
-        assert!(!f.fast_allows(39));
-        assert_eq!(f.evaluate(39, &[0; 6]), SeccompAction::Allow);
     }
 
     #[test]
