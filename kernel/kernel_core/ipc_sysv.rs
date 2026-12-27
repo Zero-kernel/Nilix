@@ -2275,6 +2275,7 @@ pub fn sem_info(ipc_ns_id: u64, stats: bool) -> (usize, SemInfo) {
             (SEM_MAX_ARRAYS * SEM_MAX_NSEMS) as i32,
         )
     };
+    const SEM_USZ: i32 = 20;
     let info = SemInfo {
         semmap: SEM_MAX_NSEMS as i32,
         semmni: SEM_MAX_ARRAYS as i32,
@@ -2283,9 +2284,9 @@ pub fn sem_info(ipc_ns_id: u64, stats: bool) -> (usize, SemInfo) {
         semmsl: SEM_MAX_NSEMS as i32,
         semopm: SEM_MAX_OPS as i32,
         semume: SEM_MAX_OPS as i32,
-        semusz: used_arrays,
+        semusz: if stats { used_arrays } else { SEM_USZ },
         semvmx: SEM_VMX,
-        semaem: total_sems,
+        semaem: if stats { total_sems } else { SEM_VMX },
     };
     (max_index, info)
 }
@@ -4563,7 +4564,10 @@ mod tests {
             assert_eq!(sem_max, max_index);
             assert_eq!(shm_max, max_index);
             assert_eq!(msg_info(ns, false).0, max_index);
-            assert_eq!(sem_info(ns, false).0, max_index);
+            let (sem_limits_max, sem_limits) = sem_info(ns, false);
+            assert_eq!(sem_limits_max, max_index);
+            assert_eq!(sem_limits.semusz, 20);
+            assert_eq!(sem_limits.semaem, SEM_VMX);
             assert_eq!(shm_info_limits(ns).0, max_index);
             assert_eq!(msg.msgpool, count);
             assert_eq!(sem.semusz, count);

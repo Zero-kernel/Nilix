@@ -695,6 +695,7 @@ impl Vfs {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn notify_exec_handles_renamed(
         &self,
         old_parent: &ResolvedPath,
@@ -702,13 +703,23 @@ impl Vfs {
         new_parent: &ResolvedPath,
         new_name: &crate::path::ExecEntryName,
         moved_inode: &Arc<dyn Inode>,
+        replaced_dest: Option<&Arc<dyn Inode>>,
+        single_link_aliases: bool,
     ) {
         let mut handles = self.exec_handles.write();
         handles.retain(|w| {
             let Some(handle) = w.upgrade() else {
                 return false;
             };
-            handle.apply_rename(old_parent, old_name, new_parent, new_name, moved_inode);
+            handle.apply_rename(
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+                moved_inode,
+                replaced_dest,
+                single_link_aliases,
+            );
             true
         });
     }
@@ -6485,6 +6496,7 @@ impl Vfs {
         let same_inode_noop = dest
             .as_ref()
             .is_some_and(|d| d.fs_id() == source.fs_id() && d.ino() == source.ino());
+        let single_link_aliases = old_parent.mount.fs.uses_single_link_entry_aliases();
         if !same_inode_noop {
             if let Some(dest_inode) = &dest {
                 crate::manager::evict_exported_file_handle_on_unlink(
@@ -6500,6 +6512,28 @@ impl Vfs {
                     &new_parent,
                     &prepared,
                     &source,
+                    dest.as_ref(),
+                    single_link_aliases,
+                );
+            }
+        } else if single_link_aliases
+            && old_name != new_name
+            && (old_name.eq_ignore_ascii_case(new_name)
+                || old_parent
+                    .mount
+                    .fs
+                    .lookup(&old_parent.inode, old_name)
+                    .is_err())
+        {
+            if let Some(prepared) = prepared_exec_name {
+                self.notify_exec_handles_renamed(
+                    &old_parent,
+                    old_name,
+                    &new_parent,
+                    &prepared,
+                    &source,
+                    None,
+                    true,
                 );
             }
         }
@@ -8445,7 +8479,7 @@ impl Vfs {
         self.observe_locks(context, |locks| {
             let root = path::handle_path(&context.fs.root, locks.view())?;
             let target = path::handle_path(&handle, locks.view())?;
-            path::render_directory_locks(&target, &root, locks)
+            path::render_directory_proc_locks(&target, &root, locks)
         })
     }
 
@@ -8858,6 +8892,7 @@ impl Vfs {
                     let old_parent_ino = old_parent.inode.ino();
                     let new_parent_ino = new_parent.inode.ino();
                     let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
+                    let single_link_aliases = old_parent.mount.fs.uses_single_link_entry_aliases();
                     if !same_inode_noop {
                         if let Some(dest_inode) = &dest {
                             crate::manager::evict_exported_file_handle_on_unlink(
@@ -8872,6 +8907,8 @@ impl Vfs {
                             &new_parent,
                             &prepared_exec_name,
                             &source,
+                            dest.as_ref(),
+                            single_link_aliases,
                         );
                         let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
                         let dir_bit = if src_is_dir {
@@ -8908,6 +8945,24 @@ impl Vfs {
                             0,
                             None,
                             obj,
+                        );
+                    } else if single_link_aliases
+                        && old_name != new_name
+                        && (old_name.eq_ignore_ascii_case(&new_name)
+                            || old_parent
+                                .mount
+                                .fs
+                                .lookup(&old_parent.inode, &old_name)
+                                .is_err())
+                    {
+                        self.notify_exec_handles_renamed(
+                            &old_parent,
+                            &old_name,
+                            &new_parent,
+                            &prepared_exec_name,
+                            &source,
+                            None,
+                            true,
                         );
                     }
                     return Ok(());
@@ -9056,6 +9111,7 @@ impl Vfs {
             let old_parent_ino = current_old.inode.ino();
             let new_parent_ino = current_new.inode.ino();
             let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
+            let single_link_aliases = current_old.mount.fs.uses_single_link_entry_aliases();
             if !same_inode_noop {
                 if let Some(dest_inode) = &current_dest {
                     crate::manager::evict_exported_file_handle_on_unlink(
@@ -9070,6 +9126,26 @@ impl Vfs {
                     &current_new,
                     &prepared_exec_name,
                     &current_source,
+                    current_dest.as_ref(),
+                    single_link_aliases,
+                );
+            } else if single_link_aliases
+                && current_old_name != current_new_name
+                && (current_old_name.eq_ignore_ascii_case(&current_new_name)
+                    || current_old
+                        .mount
+                        .fs
+                        .lookup(&current_old.inode, &current_old_name)
+                        .is_err())
+            {
+                self.notify_exec_handles_renamed(
+                    &current_old,
+                    &current_old_name,
+                    &current_new,
+                    &prepared_exec_name,
+                    &current_source,
+                    None,
+                    true,
                 );
             }
             drop(view);
@@ -12981,6 +13057,7 @@ impl Vfs {
                     let old_parent_ino = old_parent.inode.ino();
                     let new_parent_ino = new_parent.inode.ino();
                     let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
+                    let single_link_aliases = old_parent.mount.fs.uses_single_link_entry_aliases();
                     if !same_inode_noop {
                         if let Some(dest_inode) = &dest {
                             crate::manager::evict_exported_file_handle_on_unlink(
@@ -12995,6 +13072,8 @@ impl Vfs {
                             &new_parent,
                             &prepared_exec_name,
                             &source,
+                            dest.as_ref(),
+                            single_link_aliases,
                         );
                         let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
                         let dir_bit = if src_is_dir {
@@ -13031,6 +13110,24 @@ impl Vfs {
                             0,
                             None,
                             obj,
+                        );
+                    } else if single_link_aliases
+                        && old_name != new_name
+                        && (old_name.eq_ignore_ascii_case(&new_name)
+                            || old_parent
+                                .mount
+                                .fs
+                                .lookup(&old_parent.inode, &old_name)
+                                .is_err())
+                    {
+                        self.notify_exec_handles_renamed(
+                            &old_parent,
+                            &old_name,
+                            &new_parent,
+                            &prepared_exec_name,
+                            &source,
+                            None,
+                            true,
                         );
                     }
                     return Ok(());
@@ -13197,6 +13294,7 @@ impl Vfs {
             let old_parent_ino = current_old.inode.ino();
             let new_parent_ino = current_new.inode.ino();
             let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
+            let single_link_aliases = current_old.mount.fs.uses_single_link_entry_aliases();
             if !same_inode_noop {
                 if let Some(dest_inode) = &current_dest {
                     crate::manager::evict_exported_file_handle_on_unlink(
@@ -13211,6 +13309,26 @@ impl Vfs {
                     &current_new,
                     &prepared_exec_name,
                     &current_source,
+                    current_dest.as_ref(),
+                    single_link_aliases,
+                );
+            } else if single_link_aliases
+                && current_old_name != current_new_name
+                && (current_old_name.eq_ignore_ascii_case(&current_new_name)
+                    || current_old
+                        .mount
+                        .fs
+                        .lookup(&current_old.inode, &current_old_name)
+                        .is_err())
+            {
+                self.notify_exec_handles_renamed(
+                    &current_old,
+                    &current_old_name,
+                    &current_new,
+                    &prepared_exec_name,
+                    &current_source,
+                    None,
+                    true,
                 );
             }
             drop(view);
@@ -19188,6 +19306,12 @@ mod tests {
         vfs.rename_trusted("/bin/work", "/bin/moved", false)
             .unwrap();
         assert_eq!(vfs.readlink(&cwd_path).unwrap(), "/bin/moved");
+        // Removing and recreating the directory must report the original handle
+        // with the Linux ` (deleted)` suffix instead of ENOENT.
+        vfs.unlink_trusted("/bin/moved", Some(true)).unwrap();
+        vfs.create_trusted("/bin/moved", FileMode::directory(0o755))
+            .unwrap();
+        assert_eq!(vfs.readlink(&cwd_path).unwrap(), "/bin/moved (deleted)");
         let _ = target_arc.lock().fs.replace(old_target);
         let _ = caller_arc.lock().fs.replace(old_caller);
 
@@ -25545,6 +25669,184 @@ mod tests {
             )
             .err(),
             Some(SyscallError::ESTALE)
+        );
+    }
+
+    #[test]
+    fn fat32_alias_rename_preserves_exec_handle_tracking() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        vfs.create_trusted("/fat", FileMode::directory(0o755))
+            .unwrap();
+        let img = crate::fat32::format_fat32_buffer(2048, 2);
+        let dev = crate::fat32::tests::MemBlockDevice::test_new("fat32-exec-alias", img);
+        let fat_fs = crate::Fat32Fs::mount(dev).expect("mount fat32");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/fat", fat_fs)
+            .expect("mount /fat");
+
+        vfs.create_trusted("/fat/LongProgram.exe", FileMode::regular(0o755))
+            .unwrap();
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+        let fat_dir = vfs
+            .lookup_using(
+                "/fat",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap();
+        let prog = vfs
+            .lookup_using(
+                "/fat/LongProgram.exe",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap();
+        let exec_handle = crate::path::ExecFileHandle::try_new(
+            prog,
+            Some((
+                fat_dir.clone(),
+                crate::path::ExecEntryName::try_new("LongProgram.exe").unwrap(),
+            )),
+        )
+        .unwrap();
+        vfs.register_exec_handle(&exec_handle).unwrap();
+
+        // Renaming through the 8.3 short alias must move the tracked exec handle
+        // instead of marking `/proc/<pid>/exe` deleted.
+        vfs.rename_trusted("/fat/LONGPR~1.EXE", "/fat/new.exe", false)
+            .expect("rename via short alias");
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&exec_handle, "/fat/LongProgram.exe", &root_ctx())
+                .unwrap(),
+            "/fat/new.exe"
+        );
+
+        // Overwriting an active executable via its short alias must mark it deleted.
+        vfs.create_trusted("/fat/SecondLongProgram.exe", FileMode::regular(0o755))
+            .unwrap();
+        let victim = vfs
+            .lookup_using(
+                "/fat/SecondLongProgram.exe",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap();
+        let victim_handle = crate::path::ExecFileHandle::try_new(
+            victim,
+            Some((
+                fat_dir,
+                crate::path::ExecEntryName::try_new("SecondLongProgram.exe").unwrap(),
+            )),
+        )
+        .unwrap();
+        vfs.register_exec_handle(&victim_handle).unwrap();
+        vfs.rename_trusted("/fat/new.exe", "/fat/SECOND~1.EXE", false)
+            .expect("overwrite via short alias");
+        assert!(
+            victim_handle.location().unwrap().unlinked,
+            "alias-based overwrite must mark victim ExecFileHandle unlinked directly"
+        );
+        assert_eq!(
+            vfs.render_exec_handle_path_using(
+                &victim_handle,
+                "/fat/SecondLongProgram.exe",
+                &root_ctx()
+            )
+            .unwrap(),
+            "/fat/SecondLongProgram.exe (deleted)"
+        );
+
+        // Case-only FAT32 rename from mixed-case LFN (opened via short alias)
+        // to pure 8.3 uppercase removes the ~1 alias; exec handle must update
+        // to the new spelling instead of reporting "(deleted)".
+        vfs.create_trusted("/fat/Foo.exe", FileMode::regular(0o755))
+            .unwrap();
+        let foo_prog = vfs
+            .lookup_using(
+                "/fat/FOO~1.EXE",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap();
+        let foo_dir = vfs
+            .lookup_using(
+                "/fat",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap();
+        let foo_handle = crate::path::ExecFileHandle::try_new(
+            foo_prog,
+            Some((
+                foo_dir,
+                crate::path::ExecEntryName::try_new("FOO~1.EXE").unwrap(),
+            )),
+        )
+        .unwrap();
+        vfs.register_exec_handle(&foo_handle).unwrap();
+        vfs.rename_trusted("/fat/FOO~1.EXE", "/fat/FOO.EXE", false)
+            .expect("case-only rename via alias");
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&foo_handle, "/fat/FOO~1.EXE", &root_ctx())
+                .unwrap(),
+            "/fat/FOO.EXE"
+        );
+
+        // No-op rename of a long filename onto its own short alias must NOT
+        // rewrite `/proc/<pid>/exe` away from the preserved LFN.
+        vfs.create_trusted("/fat/KeepLongName.exe", FileMode::regular(0o755))
+            .unwrap();
+        let keep_prog = vfs
+            .lookup_using(
+                "/fat/KeepLongName.exe",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap();
+        let keep_dir = vfs
+            .lookup_using(
+                "/fat",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap();
+        let keep_handle = crate::path::ExecFileHandle::try_new(
+            keep_prog,
+            Some((
+                keep_dir,
+                crate::path::ExecEntryName::try_new("KeepLongName.exe").unwrap(),
+            )),
+        )
+        .unwrap();
+        vfs.register_exec_handle(&keep_handle).unwrap();
+        vfs.rename_trusted("/fat/KeepLongName.exe", "/fat/KEEPLO~1.EXE", false)
+            .expect("same-entry alias no-op rename");
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&keep_handle, "/fat/KeepLongName.exe", &root_ctx())
+                .unwrap(),
+            "/fat/KeepLongName.exe"
+        );
+
+        // Deleted FAT32 directory preserves its last pathname component under
+        // `/proc/<pid>/cwd` rendering instead of collapsing to `/fat (deleted)`.
+        vfs.create_trusted("/fat/work", FileMode::directory(0o755))
+            .unwrap();
+        let fat_work_ctx = context_at(&vfs, "/", "/fat/work", 0);
+        vfs.unlink_trusted("/fat/work", Some(true)).unwrap();
+        let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+        let mut locks = crate::path::ViewLock::new_releasable(&table);
+        let root_p = crate::path::handle_path(&fat_work_ctx.fs.root, locks.view()).unwrap();
+        let cwd_p = crate::path::handle_path(&fat_work_ctx.fs.cwd, locks.view()).unwrap();
+        assert_eq!(
+            crate::path::render_directory_proc_locks(&cwd_p, &root_p, &mut locks).unwrap(),
+            "/fat/work (deleted)"
         );
     }
 }

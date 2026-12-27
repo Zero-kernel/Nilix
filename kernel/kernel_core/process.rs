@@ -8214,6 +8214,10 @@ pub struct ThreadGroup {
     /// A leaf lock: only copy or replace the complete job snapshot here.
     /// Never acquire a PCB, table or terminal lock while holding this lock.
     job: JobSlot,
+    /// Preserved namespace-local PGID identities captured from the process-group
+    /// leader's PID-namespace chain so `wait4(-pgid)` / `waitid(P_PGID, pgid)`
+    /// remain resolvable in nested PID namespaces after the leader exits or is reaped.
+    pgid_ns_identity: Mutex<crate::pid_namespace::PgidNsIdentity>,
     /// True once this process has called `execve(2)` (POSIX `setpgid` EACCES gate).
     has_execed: AtomicBool,
     /// Controlling terminal binding: `0` = none, `1` = console, `>= 2` = PTY generation.
@@ -8303,6 +8307,7 @@ impl ThreadGroup {
             child_events: AtomicU64::new(0),
             child_waiters: core::sync::atomic::AtomicU32::new(0),
             job,
+            pgid_ns_identity: Mutex::new(crate::pid_namespace::PgidNsIdentity::empty()),
             has_execed: AtomicBool::new(false),
             ctty: AtomicU64::new(0),
             job_wait_state: AtomicU64::new(0),
@@ -8344,7 +8349,10 @@ impl ThreadGroup {
         self.live.store(1, Ordering::Release);
         self.child_events.store(0, Ordering::Release);
         self.child_waiters.store(0, Ordering::Release);
+        let mut id = self.pgid_ns_identity.lock();
         self.job.with_job(|job| *job = JobGroup::NONE);
+        *id = crate::pid_namespace::PgidNsIdentity::empty();
+        drop(id);
         self.has_execed.store(false, Ordering::Release);
         self.ctty.store(0, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
@@ -8803,17 +8811,23 @@ impl ThreadGroup {
     /// Initialize default PGID/SID to `tgid` if not yet bound (boot/init/standalone PCB).
     #[inline]
     pub(crate) fn init_job_control(&self, tgid: ProcessId) {
+        let mut id = self.pgid_ns_identity.lock();
         self.job.with_job(|job| {
             if job.pgid == 0 {
                 *job = JobGroup::new_session(tgid);
+                *id = crate::pid_namespace::PgidNsIdentity::empty();
             }
         });
     }
 
     /// Snapshot the parent before locking the child, even on a shared TG.
     pub(crate) fn inherit_job_control(&self, parent: &ThreadGroup) {
-        let inherited = parent.job();
-        self.job.with_job(|job| *job = inherited);
+        let (inherited, inherited_pgid_ns) = parent.job_and_pgid_ns_identity();
+        {
+            let mut id = self.pgid_ns_identity.lock();
+            self.job.with_job(|job| *job = inherited);
+            *id = inherited_pgid_ns;
+        }
         self.ctty.store(parent.ctty_raw(), Ordering::Release);
         self.has_execed.store(false, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
@@ -8824,8 +8838,45 @@ impl ThreadGroup {
         self.job.with_job(|job| *job)
     }
 
+    /// Coherently snapshot `(JobGroup, PgidNsIdentity)` under `pgid_ns_identity`
+    /// so concurrent `setsid`/`setpgid` transitions can never split the global
+    /// PGID from its preserved namespace-local PGID chain.
+    #[inline]
+    pub(crate) fn job_and_pgid_ns_identity(
+        &self,
+    ) -> (JobGroup, crate::pid_namespace::PgidNsIdentity) {
+        let id = self.pgid_ns_identity.lock();
+        let job = self.job.with_job(|job| *job);
+        (job, id.clone())
+    }
+
+    #[inline]
+    pub(crate) fn pgid_in_namespace(
+        &self,
+        namespace: &crate::pid_namespace::PidNamespaceArc,
+    ) -> Option<ProcessId> {
+        self.pgid_ns_identity.lock().pid_in(namespace.id().raw())
+    }
+
     pub(crate) fn set_job(&self, next: JobGroup) {
-        self.job.with_job(|job| *job = next);
+        {
+            let mut id = self.pgid_ns_identity.lock();
+            self.job.with_job(|job| *job = next);
+            *id = crate::pid_namespace::PgidNsIdentity::empty();
+        }
+        bump_syscall_slow_event_seq();
+    }
+
+    pub(crate) fn set_job_with_pgid_identity(
+        &self,
+        next: JobGroup,
+        identity: crate::pid_namespace::PgidNsIdentity,
+    ) {
+        {
+            let mut id = self.pgid_ns_identity.lock();
+            self.job.with_job(|job| *job = next);
+            *id = identity;
+        }
         bump_syscall_slow_event_seq();
     }
 
@@ -10787,6 +10838,60 @@ impl Process {
             .find(|member| member.ns.id().raw() == id)
             .map(|member| member.pid)
             .or_else(|| self.exit_pid_identity.pid_in(id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_exit_pid_identity_for_test(
+        &mut self,
+        identity: crate::pid_namespace::ExitPidIdentity,
+    ) {
+        self.exit_pid_identity = identity;
+    }
+
+    /// Capture this process's compact non-root `(namespace_id, local_pid)` chain
+    /// for preserving process-group identities across leader exit and reap.
+    /// Propagates allocation failure at nesting depth >= 2 so `setsid`/`setpgid`
+    /// never silently drop ancestor PGID mappings.
+    pub(crate) fn try_capture_pid_ns_identity(
+        &self,
+    ) -> Result<crate::pid_namespace::PgidNsIdentity, crate::syscall::SyscallError> {
+        let exit_id = if !self.pid_ns_chain.is_empty() {
+            crate::pid_namespace::ExitPidIdentity::capture(
+                self.pid_ns_chain
+                    .iter()
+                    .map(|member| (member.ns.id().raw(), member.pid)),
+            )
+        } else {
+            self.exit_pid_identity
+        };
+        crate::pid_namespace::PgidNsIdentity::try_from_exit_identity(exit_id)
+            .map_err(|_| crate::syscall::SyscallError::ENOMEM)
+    }
+
+    /// Return whether this process belongs to caller-namespace-local process
+    /// group `local_pgid` for `wait4(-pgid)` / `waitid(P_PGID, pgid)`.
+    pub(crate) fn matches_wait_local_pgid(
+        &self,
+        namespace: &crate::pid_namespace::PidNamespaceArc,
+        local_pgid: ProcessId,
+    ) -> bool {
+        if namespace.is_root() {
+            return self.thread_group.pgid() == local_pgid;
+        }
+        if let Some(saved) = self.thread_group.pgid_in_namespace(namespace) {
+            return saved == local_pgid;
+        }
+        let global_pgid = self.thread_group.pgid();
+        if crate::pid_namespace::resolve_pid_in_namespace(namespace, local_pgid)
+            == Some(global_pgid)
+        {
+            return true;
+        }
+        // Fallback for leaders whose job identity predates setpgid/setsid
+        // capture: only match if this task is the process-group leader itself.
+        self.tgid == global_pgid
+            && self.pid == self.tgid
+            && self.wait_pid_in_namespace(namespace) == Some(local_pgid)
     }
 
     /// 创建新进程
@@ -23878,6 +23983,37 @@ pub(crate) fn clear_session_ctty(sid: ProcessId, expected_ctty: u64) {
     }
 }
 
+/// Clear `ThreadGroup::CTTY_CONSOLE` on every live process belonging to `owner`'s
+/// exact session, aborting if that session concurrently re-attached to `CONSOLE_TTY`
+/// (e.g. a sibling thread called `TIOCSCTTY` right after `TIOCNOTTY`).
+///
+/// Must be called strictly outside `CONSOLE_TTY` and `PROCESS_TABLE` locks.
+pub(crate) fn clear_session_console_ctty(owner: JobGroup) {
+    if owner.sid == 0 {
+        return;
+    }
+    let table = PROCESS_TABLE.read();
+    for slot in table.iter().flatten() {
+        let proc = slot.lock();
+        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+            continue;
+        }
+        if proc.thread_group.job().same_session(owner) {
+            let cleared = with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+                if tty.same_session(owner) {
+                    return false;
+                }
+                proc.thread_group
+                    .clear_ctty_if_matches(ThreadGroup::CTTY_CONSOLE);
+                true
+            });
+            if !cleared {
+                return;
+            }
+        }
+    }
+}
+
 /// Returns the host-mapped `fsuid` of the current process, or `None` if no
 /// process is running or its `fsuid` is unmapped in its user namespace.
 ///
@@ -28193,6 +28329,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             ProcessId,
             u64,
             ProcessId,
+            crate::pid_namespace::PgidNsIdentity,
             crate::pid_namespace::ExitPidIdentity,
             Arc<crate::user_namespace::UserNamespace>,
             u8,
@@ -28459,10 +28596,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 } else {
                     (self_u, self_s, proc.thread_group.exit_maxrss_kb())
                 };
+                let (job_snap, pgid_ns_snap) = proc.thread_group.job_and_pgid_ns_identity();
                 (
                     tpid,
                     tgen,
-                    proc.thread_group.pgid(),
+                    job_snap.pgid,
+                    pgid_ns_snap,
                     proc.exit_pid_identity,
                     Arc::clone(&proc.user_ns),
                     proc.term_sig,
@@ -28670,9 +28809,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // if the exiting process was the controlling session leader.
             own_group.clear_job_wait_events();
             if tgid == own_group.sid() {
+                let own_job = own_group.job();
                 if let Some((old_fg, drained_bits)) =
-                    console_tty_release_session_for_hangup(own_group.job())
+                    console_tty_release_session_for_hangup(own_job)
                 {
+                    clear_session_console_ctty(own_job);
                     // Wake any blocked console readers after detaching ownership.
                     crate::syscall::helpers::wake_all_stdin_waiters_on_handoff();
                     // POSIX: send SIGHUP + SIGCONT to the detached foreground
@@ -28932,6 +29073,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             tpid,
             tgen,
             child_pgid,
+            child_pgid_ns_identity,
             child_exit_pid_identity,
             tracee_user_ns,
             term_sig,
@@ -28993,6 +29135,17 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                         let view_pid = child_exit_pid_identity
                             .pid_in(tracer_ns.id().raw())
                             .unwrap_or(pid);
+                        let view_pgid = child_pgid_ns_identity
+                            .pid_in(tracer_ns.id().raw())
+                            .or_else(|| {
+                                if tracer_ns.is_root() {
+                                    Some(child_pgid)
+                                } else {
+                                    crate::pid_namespace::pid_in_namespace(&tracer_ns, child_pgid)
+                                }
+                            })
+                            .or_else(|| (tgid == child_pgid && pid == tgid).then_some(view_pid))
+                            .unwrap_or(0);
                         let view_uid = host_uid
                             .and_then(|kuid| tracer.user_ns.map_uid_to_ns(kuid))
                             .unwrap_or(65534);
@@ -29006,6 +29159,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                             tracee_generation: generation,
                             view_pid,
                             pgid: child_pgid,
+                            view_pgid,
                             exit_code,
                             term_sig,
                             core_dumped,
@@ -30596,6 +30750,8 @@ pub struct PtraceExitReport {
     pub tracee_generation: u64,
     pub view_pid: ProcessId,
     pub pgid: ProcessId,
+    /// Process-group ID translated into the tracer's PID namespace (0 if outside).
+    pub view_pgid: ProcessId,
     pub exit_code: i32,
     /// Non-zero signal number when the tracee was killed by a signal (so `wait4`
     /// reports `WIFSIGNALED` and `waitid` reports `CLD_KILLED`).
@@ -32539,7 +32695,8 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                 let joined_cpuset = proc.ppid == 0;
                 let cpuset_id = proc.cpuset_id;
                 let release_console_job =
-                    (proc.tgid == proc.thread_group.sid()).then(|| proc.thread_group.job());
+                    (remaining == 0 && proc.tgid == pid && proc.tgid == proc.thread_group.sid())
+                        .then(|| proc.thread_group.job());
 
                 // Determine whether another live process shares this address space.
                 // If memory_space was already zeroed by the caller (to prevent

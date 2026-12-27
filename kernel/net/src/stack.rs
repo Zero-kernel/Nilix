@@ -1520,7 +1520,9 @@ fn xdp_execute_redirect_pinned(
             if enqueue_loopback_item(target_cpu, item) {
                 // lint-fetch-add: allow (monotonic XDP cpumap redirect telemetry counter)
                 XDP_REDIRECT_STATS.cpu_ok.fetch_add(1, Ordering::Relaxed);
-                kick_net_rx_softirq(target_cpu);
+                // Explicit CPUMAP steering must wake `target_cpu` rather than
+                // draining its backlog inline on the originating CPU.
+                kick_net_rx_softirq(target_cpu, false);
                 true
             } else {
                 // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
@@ -8535,8 +8537,14 @@ fn drain_softnet_cpu(cpu: usize, budget: usize) -> usize {
 /// (mirrors Linux `local_bh_enable() -> __do_softirq()`). Nested, IRQ-disabled,
 /// or hard-IRQ callers return immediately without recursing, deferring delivery
 /// to the enclosing softirq drain or kernel `soft_progress` loop.
+///
+/// `allow_migration_inline_without_rps` permits draining `cpu` inline when
+/// `cpu != exec_cpu` and RPS is disabled (`rps_cpu_mask() == 0`), which occurs
+/// for local loopback TX if the sender migrated between `rps_select_cpu` and
+/// here. Explicitly CPU-directed callers (such as XDP CPUMAP redirects) pass
+/// `false` so remote steering is never defeated by inline draining.
 #[inline(never)]
-fn kick_net_rx_softirq(cpu: usize) {
+fn kick_net_rx_softirq(cpu: usize, allow_migration_inline_without_rps: bool) {
     let exec_cpu = current_softnet_cpu();
     if cpu_local::current_cpu().in_irq()
         || !interrupts_enabled()
@@ -8549,12 +8557,10 @@ fn kick_net_rx_softirq(cpu: usize) {
         raise_net_rx_softirq_on_cpu(cpu);
         return;
     }
-    if cpu != exec_cpu && rps_cpu_mask() != 0 {
-        // Remote RPS steering: wake the target CPU's NET_RX softirq / ksoftirqd
-        // instead of draining its backlog inline on the sending CPU. When RPS
-        // is disabled (`rps_cpu_mask() == 0`), `cpu != exec_cpu` only happens
-        // if the sender migrated between `rps_select_cpu` and here; drain `cpu`
-        // inline so loopback delivery stays synchronous across migration.
+    if cpu != exec_cpu && (!allow_migration_inline_without_rps || rps_cpu_mask() != 0) {
+        // Remote steering (explicit XDP CPUMAP or active RPS): wake the target
+        // CPU's NET_RX softirq / ksoftirqd instead of draining its backlog
+        // inline on the originating CPU.
         raise_net_rx_softirq_on_cpu(cpu);
         return;
     }
@@ -8867,7 +8873,7 @@ fn deliver_loopback_v6_chain_on_if_inner(
     ) {
         return Err(TxError::QueueFull);
     }
-    kick_net_rx_softirq(cpu);
+    kick_net_rx_softirq(cpu, true);
 
     Ok(0)
 }
@@ -9394,7 +9400,7 @@ fn transmit_loopback(
             _ => {
                 let reservation = reserve_softnet_slot(cpu)?;
                 reservation.publish(pending_item);
-                kick_net_rx_softirq(cpu);
+                kick_net_rx_softirq(cpu, true);
                 return Ok(());
             }
         };
@@ -9408,7 +9414,7 @@ fn transmit_loopback(
                 } else if !enqueue_loopback_item(cpu, pending_item) {
                     return Err(TxError::QueueFull);
                 }
-                kick_net_rx_softirq(cpu);
+                kick_net_rx_softirq(cpu, true);
                 return Ok(());
             }
             CtEgressResult::Rejected(_) => return Err(TxError::InvalidBuffer),
@@ -9443,7 +9449,7 @@ fn transmit_loopback(
             let reservation = reserve_softnet_slot(cpu)?;
             reservation.publish(pending_item);
         }
-        kick_net_rx_softirq(cpu);
+        kick_net_rx_softirq(cpu, true);
         Ok(())
     }
 }
@@ -17887,7 +17893,7 @@ mod tests {
                 pkt,
             },
         ));
-        kick_net_rx_softirq(test_cpu);
+        kick_net_rx_softirq(test_cpu, true);
 
         // Nested kick must NOT recurse or consume the queued item.
         assert!(
@@ -18369,8 +18375,12 @@ mod tests {
         frame[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
         frame[12..14].copy_from_slice(&ETHERTYPE_ARP.to_be_bytes());
 
-        // 1. CPUMAP redirect enqueues onto target CPU's SOFTNET_DATA and drains with allow_xdp=false.
+        // 1. CPUMAP redirect enqueues onto target CPU's SOFTNET_DATA and stays
+        //    queued on that remote CPU (even with RPS disabled) until drained.
         let target_cpu = 1usize % cpu_local::MAX_CPUS;
+        let saved_rps = rps_cpu_mask();
+        rps_set_cpu_mask(0);
+        while pop_loopback_item(target_cpu).is_some() {}
         assert!(xdp_execute_redirect(
             crate::socket::XdpRedirectTarget::Cpu(target_cpu),
             NamespaceId::new(1),
@@ -18381,7 +18391,16 @@ mod tests {
             100,
         ));
         assert!(xdp_redirect_stats().cpu_ok.load(Ordering::Relaxed) > before_cpu);
-        let _ = drain_softnet_cpu(target_cpu, 8);
+        if target_cpu != current_softnet_cpu() {
+            assert!(
+                SOFTNET_DATA[target_cpu].pending.load(Ordering::Acquire),
+                "remote XDP CPUMAP redirect must remain queued on target CPU when RPS is disabled"
+            );
+            assert!(drain_softnet_cpu(target_cpu, 8) >= 1);
+        } else {
+            let _ = drain_softnet_cpu(target_cpu, 8);
+        }
+        rps_set_cpu_mask(saved_rps);
 
         // 2. Out-of-range CPU and empty redirect target fail closed and increment drops.
         assert!(!xdp_execute_redirect(

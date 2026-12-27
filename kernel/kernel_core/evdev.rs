@@ -747,6 +747,13 @@ pub fn push_ps2_scancode_irq(scancode: u8) {
     else {
         return;
     };
+    push_key_event_irq(keycode, value != 0);
+}
+
+/// IRQ-safe entry point for direct Linux `KEY_*` events (e.g. USB HID keyboards)
+/// without mutating the PS/2 `0xE0`/`0xE1` prefix state machine.
+pub fn push_key_event_irq(keycode: u16, pressed: bool) {
+    let value = if pressed { 1 } else { 0 };
     let now_ns = crate::time::realtime_ns();
     let tv_sec = (now_ns / 1_000_000_000) as i64;
     let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;

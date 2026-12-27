@@ -617,6 +617,28 @@ fn hid_console_scancode(usage: u8) -> Option<u8> {
     })
 }
 
+/// Map USB HID Usage Page 0x07 keyboard usage code (including synthetic
+/// modifier usages `0xE0..=0xE7` emitted by [`dispatch_hid_keyboard_report_for`])
+/// into a Linux `KEY_*` input event code for `/dev/input/event0`.
+pub fn hid_usage_to_linux_keycode(usage: u8) -> Option<u16> {
+    if let Some(scancode) = hid_console_scancode(usage) {
+        // Linux input-event-codes.h matches non-extended PS/2 Set 1 make codes 1:1.
+        return Some(u16::from(scancode));
+    }
+    Some(match usage {
+        0x39 => 58,  // KEY_CAPSLOCK (Set 1: 0x3A)
+        0xE0 => 29,  // KEY_LEFTCTRL (Set 1: 0x1D)
+        0xE1 => 42,  // KEY_LEFTSHIFT (Set 1: 0x2A)
+        0xE2 => 56,  // KEY_LEFTALT (Set 1: 0x38)
+        0xE3 => 125, // KEY_LEFTMETA (Set 1: E0 5B)
+        0xE4 => 97,  // KEY_RIGHTCTRL (Set 1: E0 1D)
+        0xE5 => 54,  // KEY_RIGHTSHIFT (Set 1: 0x36)
+        0xE6 => 100, // KEY_RIGHTALT (Set 1: E0 38)
+        0xE7 => 126, // KEY_RIGHTMETA (Set 1: E0 5C)
+        _ => return None,
+    })
+}
+
 /// Diff a USB HID Boot Keyboard report for a specific `(slot_id, dci)` endpoint
 /// against its previous state while preserving aggregate pressed keys across
 /// multiple concurrently attached USB keyboards. Runs with zero heap allocation
@@ -692,7 +714,9 @@ pub fn dispatch_hid_keyboard_report_for(
         if usage == 0 || prev_ep_keys.contains(&usage) {
             continue;
         }
-        if let Some(scancode) = hid_console_scancode(usage) {
+        if usage == 0x39 {
+            crate::keyboard::toggle_usb_caps_lock();
+        } else if let Some(scancode) = hid_console_scancode(usage) {
             crate::keyboard::push_usb_key(scancode, shift, ctrl);
         }
         if !prev_agg_keys[..prev_agg_len].contains(&usage) {
@@ -958,6 +982,36 @@ mod tests {
             assert_eq!(keyboard::read_char(), Some(b'!'));
             disconnect_hid_keyboard_slot(7);
             assert_eq!(KEY_EVENTS.load(Ordering::Relaxed), 8);
+
+            // USB Caps Lock (0x39) respects K_OFF suppression, and toggles
+            // console uppercase state for letters once translation is active.
+            keyboard::set_console_kb_mode(keyboard::KB_MODE_OFF);
+            dispatch_hid_keyboard_report_for(ep, &[0, 0, 0x39, 0, 0, 0, 0, 0]).unwrap();
+            dispatch_hid_keyboard_report_for(ep, &[0; 8]).unwrap();
+            keyboard::set_console_kb_mode(keyboard::KB_MODE_XLATE);
+            dispatch_hid_keyboard_report_for(ep, &[0, 0, 0x04, 0, 0, 0, 0, 0]).unwrap();
+            assert_eq!(keyboard::read_char(), Some(b'a'));
+            dispatch_hid_keyboard_report_for(ep, &[0; 8]).unwrap();
+
+            dispatch_hid_keyboard_report_for(ep, &[0, 0, 0x39, 0, 0, 0, 0, 0]).unwrap();
+            dispatch_hid_keyboard_report_for(ep, &[0; 8]).unwrap();
+            dispatch_hid_keyboard_report_for(ep, &[0, 0, 0x04, 0, 0, 0, 0, 0]).unwrap();
+            assert_eq!(keyboard::read_char(), Some(b'A'));
+            dispatch_hid_keyboard_report_for(ep, &[0; 8]).unwrap();
+            // Toggle Caps Lock back off so global console state is restored.
+            dispatch_hid_keyboard_report_for(ep, &[0, 0, 0x39, 0, 0, 0, 0, 0]).unwrap();
+            dispatch_hid_keyboard_report_for(ep, &[0; 8]).unwrap();
+            dispatch_hid_keyboard_report_for(ep, &[0, 0, 0x04, 0, 0, 0, 0, 0]).unwrap();
+            assert_eq!(keyboard::read_char(), Some(b'a'));
+            disconnect_hid_keyboard_slot(7);
+
+            // Production evdev mapping covers punctuation, Caps Lock, and right Ctrl/Alt.
+            assert_eq!(hid_usage_to_linux_keycode(0x2D), Some(0x0C)); // Minus
+            assert_eq!(hid_usage_to_linux_keycode(0x38), Some(0x35)); // Slash
+            assert_eq!(hid_usage_to_linux_keycode(0x39), Some(58)); // KEY_CAPSLOCK
+            assert_eq!(hid_usage_to_linux_keycode(0xE4), Some(97)); // KEY_RIGHTCTRL
+            assert_eq!(hid_usage_to_linux_keycode(0xE6), Some(100)); // KEY_RIGHTALT
+
             XHCI_HID_KEY_FWD.store(0, Ordering::Release);
             keyboard::set_console_kb_mode(saved);
         }

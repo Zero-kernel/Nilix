@@ -519,6 +519,17 @@ pub(crate) fn push_usb_key(scancode: u8, shift: bool, ctrl: bool) {
     }
 }
 
+/// Toggle the shared console Caps Lock state on a USB HID Caps Lock key-down
+/// transition, respecting `K_OFF` translation suppression.
+#[inline]
+pub(crate) fn toggle_usb_caps_lock() {
+    with_buffer(|buffer| {
+        if !is_console_translation_off() {
+            buffer.caps_lock = !buffer.caps_lock;
+        }
+    });
+}
+
 /// Push a raw ASCII character directly into the keyboard buffer
 ///
 /// This function is called from the serial IRQ handler (IRQ 4)

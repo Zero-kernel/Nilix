@@ -1288,7 +1288,7 @@ pub(super) fn check_setpriority_permission(
 /// Sum `(user_ticks, sys_ticks)` across all live tasks belonging to `tgid` PLUS
 /// already-reaped sibling ticks in `group`, under a single `PROCESS_TABLE.lock()`
 /// hold so an exiting worker reaped by `cleanup_zombie_inner` is counted once.
-fn thread_group_user_sys_ticks_total(
+pub(super) fn thread_group_user_sys_ticks_total(
     tgid: ProcessId,
     group: &crate::process::ThreadGroup,
 ) -> (u64, u64) {

@@ -663,6 +663,21 @@ impl SyncRequestData<'_> {
 unsafe impl Send for VirtioBlkDevice {}
 unsafe impl Sync for VirtioBlkDevice {}
 
+/// Verify that geometry read after device reset still matches the published
+/// `(geometry, physical_block_size)` before restoring `DRIVER_OK`.
+fn validate_reset_geometry(
+    expected: (BlockGeometry, u32),
+    observed: Result<(BlockGeometry, u32), BlockError>,
+) -> Result<(), BlockError> {
+    if observed == Ok(expected) {
+        return Ok(());
+    }
+    Err(match observed {
+        Err(BlockError::NotSupported) => BlockError::NotSupported,
+        _ => BlockError::Offline,
+    })
+}
+
 impl VirtioBlkDevice {
     /// Probe for a virtio-blk device using MMIO transport.
     ///
@@ -1505,6 +1520,7 @@ impl VirtioBlkDevice {
                 || (reset_device_features & blk_features::VIRTIO_BLK_F_RO)
                     != (driver_features & blk_features::VIRTIO_BLK_F_RO)
             {
+                let status = self.transport.status();
                 self.transport.set_status(status | VIRTIO_STATUS_FAILED);
                 klog!(
                     Error,
@@ -1535,16 +1551,16 @@ impl VirtioBlkDevice {
             let reset_geometry = read_geometry(driver_features, |offset, buf| {
                 self.transport.read_config_bytes(offset, buf)
             });
-            if reset_geometry != Ok((self.geometry, self.physical_block_size)) {
-                self.transport.set_status(VIRTIO_STATUS_FAILED);
+            if let Err(err) =
+                validate_reset_geometry((self.geometry, self.physical_block_size), reset_geometry)
+            {
+                let status = self.transport.status();
+                self.transport.set_status(status | VIRTIO_STATUS_FAILED);
                 klog!(
                     Error,
                     "[virtio-blk] geometry changed or became invalid across reset"
                 );
-                return Err(match reset_geometry {
-                    Err(BlockError::NotSupported) => BlockError::NotSupported,
-                    _ => BlockError::Offline,
-                });
+                return Err(err);
             }
 
             // Validate queue size is still compatible.
@@ -2863,9 +2879,22 @@ mod tests {
         assert_eq!(geometry.capacity_sectors(), 128);
         assert_eq!(geometry.virtio_header_sector(1, 512), Ok(1));
 
-        // Reset must notice even a change confined to the physical size.
+        // Reset must reject even a change confined to the physical block size.
         config[24] = 0;
-        assert_eq!(config_geometry(features, &config), Ok((geometry, 512)));
+        let changed = config_geometry(features, &config);
+        assert_eq!(changed, Ok((geometry, 512)));
+        assert_eq!(
+            validate_reset_geometry((geometry, physical), changed),
+            Err(BlockError::Offline)
+        );
+        assert_eq!(
+            validate_reset_geometry((geometry, physical), Ok((geometry, physical))),
+            Ok(())
+        );
+        assert_eq!(
+            validate_reset_geometry((geometry, physical), Err(BlockError::NotSupported)),
+            Err(BlockError::NotSupported)
+        );
         config[20..24].copy_from_slice(&4096u32.to_le_bytes());
         config[24] = 1;
         let (large, physical) = config_geometry(features, &config).unwrap();

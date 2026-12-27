@@ -335,6 +335,10 @@ struct Fat32InodeMeta {
     mtime: TimeSpec,
     ctime: TimeSpec,
     unlinked: bool,
+    /// Preserved last display name for an unlinked directory so `/proc/<pid>/cwd`
+    /// renders `<parent>/<name> (deleted)` instead of dropping the final component.
+    /// Stored behind `Arc<String>` so `Fat32InodeMeta::clone()` never allocates.
+    deleted_name: Option<Arc<String>>,
     /// Last resolved cluster + Floyd cycle-detection state for O(1) sequential access.
     cluster_cursor: Option<ClusterCursor>,
     /// Cached `(tail_cluster_index, tail_disk_cluster)` for extends and block counts.
@@ -1085,25 +1089,57 @@ fn build_dir_entry_slots(
     existing: &[ParsedDirEntry],
     ignore_short_slots: &[usize],
 ) -> Result<Vec<[u8; 32]>, FsError> {
-    if let Some((short, nt_res)) = try_encode_pure_short_name(name) {
-        if !short_name_in_use(&short, existing, ignore_short_slots) {
-            let mut slots = Vec::new();
-            slots.try_reserve_exact(1).map_err(|_| FsError::NoMem)?;
-            slots.push(encode_short_slot(
-                &short,
-                attr,
-                nt_res,
-                first_cluster,
-                size,
-                ctime,
-                mtime,
-                atime,
-            ));
-            return Ok(slots);
+    build_dir_entry_slots_with_short(
+        name,
+        attr,
+        first_cluster,
+        size,
+        ctime,
+        mtime,
+        atime,
+        existing,
+        ignore_short_slots,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dir_entry_slots_with_short(
+    name: &str,
+    attr: u8,
+    first_cluster: u32,
+    size: u32,
+    ctime: TimeSpec,
+    mtime: TimeSpec,
+    atime: TimeSpec,
+    existing: &[ParsedDirEntry],
+    ignore_short_slots: &[usize],
+    preserved_short: Option<[u8; 11]>,
+) -> Result<Vec<[u8; 32]>, FsError> {
+    if preserved_short.is_none() {
+        if let Some((short, nt_res)) = try_encode_pure_short_name(name) {
+            if !short_name_in_use(&short, existing, ignore_short_slots) {
+                let mut slots = Vec::new();
+                slots.try_reserve_exact(1).map_err(|_| FsError::NoMem)?;
+                slots.push(encode_short_slot(
+                    &short,
+                    attr,
+                    nt_res,
+                    first_cluster,
+                    size,
+                    ctime,
+                    mtime,
+                    atime,
+                ));
+                return Ok(slots);
+            }
         }
     }
 
-    let short = generate_unique_short_name(name, existing, ignore_short_slots)?;
+    let short = match preserved_short {
+        Some(short) => short,
+        None => generate_unique_short_name(name, existing, ignore_short_slots)?,
+    };
     let cksum = short_name_checksum(&short);
 
     let mut utf16 = Vec::new();
@@ -1355,6 +1391,7 @@ impl Fat32Fs {
                     mtime: now,
                     ctime: now,
                     unlinked: false,
+                    deleted_name: None,
                     cluster_cursor: None,
                     tail_cluster: None,
                     parent_slot_cluster: None,
@@ -2241,19 +2278,35 @@ impl Fat32Fs {
                 let new_cluster = match self.alloc_cluster(st, true) {
                     Ok(c) => c,
                     Err(e) => {
-                        let _ = self.write_fat_entry(prev_tail, FAT32_EOC_WRITE);
                         if let Some(first_c) = first_new {
-                            let _ = self.free_chain(st, first_c);
+                            // Confirm `prev_tail -> EOC` on FAT0 before freeing
+                            // newly linked clusters so a double failure cannot
+                            // leave the directory chain pointing at free clusters.
+                            if self
+                                .write_fat_entry_report_fat0(prev_tail, FAT32_EOC_WRITE)
+                                .0
+                            {
+                                let _ = self.free_chain(st, first_c);
+                            }
                         }
                         return Err(e);
                     }
                 };
                 let last = *chain.last().ok_or(FsError::Io)?;
-                if let Err(e) = self.write_fat_entry(last, new_cluster) {
-                    let _ = self.free_chain(st, new_cluster);
-                    let _ = self.write_fat_entry(prev_tail, FAT32_EOC_WRITE);
-                    if let Some(first_c) = first_new {
-                        let _ = self.free_chain(st, first_c);
+                let (fat0_linked, link_res) = self.write_fat_entry_report_fat0(last, new_cluster);
+                if let Err(e) = link_res {
+                    let safe_to_free = self
+                        .write_fat_entry_report_fat0(prev_tail, FAT32_EOC_WRITE)
+                        .0;
+                    if safe_to_free {
+                        if let Some(first_c) = first_new {
+                            let _ = self.free_chain(st, first_c);
+                            if !fat0_linked {
+                                let _ = self.free_chain(st, new_cluster);
+                            }
+                        } else {
+                            let _ = self.free_chain(st, new_cluster);
+                        }
                     }
                     return Err(e);
                 }
@@ -2275,8 +2328,12 @@ impl Fat32Fs {
                     let _ = self.write_dir_slot(&chain, start_slot + j, &dead);
                 }
                 if let Some(first_c) = first_new {
-                    let _ = self.write_fat_entry(prev_tail, FAT32_EOC_WRITE);
-                    let _ = self.free_chain(st, first_c);
+                    if self
+                        .write_fat_entry_report_fat0(prev_tail, FAT32_EOC_WRITE)
+                        .0
+                    {
+                        let _ = self.free_chain(st, first_c);
+                    }
                 }
                 return Err(e);
             }
@@ -2430,6 +2487,7 @@ impl Fat32Fs {
             mtime: entry.mtime,
             ctime: entry.ctime,
             unlinked: false,
+            deleted_name: None,
             cluster_cursor: None,
             tail_cluster: None,
             parent_slot_cluster: None,
@@ -2525,6 +2583,7 @@ impl Fat32Fs {
                 mtime: info.mtime,
                 ctime: info.ctime,
                 unlinked: false,
+                deleted_name: None,
                 cluster_cursor: None,
                 tail_cluster: None,
                 parent_slot_cluster: None,
@@ -3424,6 +3483,10 @@ impl FileSystem for Fat32Fs {
         true
     }
 
+    fn uses_single_link_entry_aliases(&self) -> bool {
+        true
+    }
+
     fn is_inherently_readonly(&self) -> bool {
         self.opts.readonly || self.dev.is_read_only()
     }
@@ -3505,11 +3568,17 @@ impl FileSystem for Fat32Fs {
         // Complete all fallible work before acquiring the parent Arc.
         // A failed directory read or name copy must not drop the final
         // reference while the filesystem state lock is held.
-        let name = if meta.unlinked {
-            None
+        let (attached, name) = if meta.unlinked {
+            (
+                false,
+                meta.deleted_name
+                    .as_deref()
+                    .map(|s| try_clone_str(s.as_str()))
+                    .transpose()?,
+            )
         } else {
             let parent_entries = self.scan_directory(meta.parent_cluster)?;
-            parent_entries
+            let found = parent_entries
                 .iter()
                 .find(|e| e.short_slot == meta.short_slot && e.first_cluster == meta.first_cluster)
                 .or_else(|| {
@@ -3518,13 +3587,14 @@ impl FileSystem for Fat32Fs {
                     })
                 })
                 .map(|entry| try_clone_str(&entry.name))
-                .transpose()?
+                .transpose()?;
+            (found.is_some(), found)
         };
         let parent_inode =
             self.resolve_dir_inode_by_cluster_locked(&mut st, meta.parent_cluster)?;
         Ok(Some(DirectoryParent {
             inode: parent_inode,
-            attached: name.is_some(),
+            attached,
             name: name.unwrap_or_default(),
         }))
     }
@@ -3707,8 +3777,18 @@ impl FileSystem for Fat32Fs {
             .get(&live_ino)
             .is_some_and(|w| w.strong_count() > 0);
         if still_live {
+            let saved_name = if is_dir {
+                try_clone_str(&entry.name)
+                    .ok()
+                    .and_then(|s| Arc::try_new(s).ok())
+            } else {
+                None
+            };
             if let Some(meta) = st.metas.get_mut(&live_ino) {
                 meta.unlinked = true;
+                if saved_name.is_some() {
+                    meta.deleted_name = saved_name;
+                }
             }
         } else {
             st.inodes.remove(&live_ino);
@@ -3783,10 +3863,8 @@ impl FileSystem for Fat32Fs {
         let new_entries: &[ParsedDirEntry] = new_entries_owned
             .as_deref()
             .unwrap_or(old_entries.as_slice());
-        let dst_info = new_entries
-            .iter()
-            .find(|e| e.matches_name(new_name))
-            .map(|e| (e.first_slot, e.short_slot, e.attr, e.first_cluster));
+        let dst_entry = new_entries.iter().find(|e| e.matches_name(new_name));
+        let dst_info = dst_entry.map(|e| (e.first_slot, e.short_slot, e.attr, e.first_cluster));
 
         // Revalidate expected destination inode.
         match (dst_info, expected_dest_ino) {
@@ -3904,10 +3982,19 @@ impl FileSystem for Fat32Fs {
             ignore_len += 1;
         }
 
+        // When replacing another entry via its 8.3 short alias, preserve that
+        // destination's LFN display name and 8.3 short-name binding (Linux vfat).
+        let (target_name, preserved_short) = match (replacing_dst, dst_entry) {
+            (Some(_), Some(dst)) if !fat_name_eq(&dst.name, new_name) => {
+                (dst.name.as_str(), Some(dst.short_name))
+            }
+            _ => (new_name, None),
+        };
+
         // Insert the new destination entry FIRST so an ENOSPC/NoMem/Io failure
         // leaves BOTH the source and any existing destination completely intact.
-        let slots = build_dir_entry_slots(
-            new_name,
+        let slots = build_dir_entry_slots_with_short(
+            target_name,
             cur_attr,
             cur_cluster,
             cur_size,
@@ -3916,6 +4003,7 @@ impl FileSystem for Fat32Fs {
             atime,
             new_entries,
             &ignore_slots[..ignore_len],
+            preserved_short,
         )?;
         let (new_first_slot, new_short_slot) =
             self.insert_dir_slots(&mut st, new_parent.ino(), &slots)?;
@@ -3945,8 +4033,18 @@ impl FileSystem for Fat32Fs {
                 .get(&dst_ino)
                 .is_some_and(|w| w.strong_count() > 0);
             if dst_live {
+                let saved_name = if dst_is_dir {
+                    dst_entry
+                        .and_then(|e| try_clone_str(&e.name).ok())
+                        .and_then(|s| Arc::try_new(s).ok())
+                } else {
+                    None
+                };
                 if let Some(meta) = st.metas.get_mut(&dst_ino) {
                     meta.unlinked = true;
+                    if saved_name.is_some() {
+                        meta.deleted_name = saved_name;
+                    }
                 }
             } else {
                 st.inodes.remove(&dst_ino);
@@ -4464,21 +4562,21 @@ pub(crate) fn format_fat32_buffer(total_sectors: u32, sectors_per_cluster: u8) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::topology;
     use alloc::vec;
     use block::Bio;
     use core::sync::atomic::AtomicBool;
 
-    struct MemBlockDevice {
+    pub(crate) struct MemBlockDevice {
         name: &'static str,
         data: Mutex<Vec<u8>>,
         readonly: AtomicBool,
     }
 
     impl MemBlockDevice {
-        fn test_new(name: &'static str, data: Vec<u8>) -> Arc<Self> {
+        pub(crate) fn test_new(name: &'static str, data: Vec<u8>) -> Arc<Self> {
             Arc::new(Self {
                 name,
                 data: Mutex::new(data),
@@ -4646,6 +4744,55 @@ mod tests {
         assert_eq!(alias2.stat().unwrap().blocks, 4);
         lfn2.truncate(0).unwrap();
         assert_eq!(alias2.stat().unwrap().blocks, 0);
+
+        // Replacing another file via its 8.3 short alias must preserve the
+        // destination's long filename and short alias across remount.
+        let (guard2, _) = test_mutation_ctx();
+        let ctx2 = guard2.setup(0, 0);
+        let temp = fs2
+            .create(&root2, "TEMP.TXT", FileMode::regular(0o644), &ctx2)
+            .expect("create TEMP.TXT");
+        assert_eq!(temp.write_at(0, b"replaced").unwrap(), 8);
+        let temp_ino = temp.ino();
+        let lfn2_ino = lfn2.ino();
+        drop(temp);
+        drop(lfn2);
+        drop(alias2);
+        fs2.rename(
+            &root2,
+            "TEMP.TXT",
+            &root2,
+            "VERYLO~1.TXT",
+            false,
+            temp_ino,
+            Some(lfn2_ino),
+            &ctx2,
+        )
+        .expect("replace via destination short alias");
+        let after_lfn = fs2
+            .lookup(&root2, long_name)
+            .expect("LFN preserved after alias replace");
+        let after_alias = fs2
+            .lookup(&root2, "VERYLO~1.TXT")
+            .expect("alias preserved after alias replace");
+        assert_eq!(after_lfn.ino(), after_alias.ino());
+        let mut repl_buf = [0u8; 16];
+        assert_eq!(after_lfn.read_at(0, &mut repl_buf).unwrap(), 8);
+        assert_eq!(&repl_buf[..8], b"replaced");
+        drop(after_lfn);
+        drop(after_alias);
+        drop(root2);
+        drop(fs2);
+
+        let fs3 = Fat32Fs::mount(dev).expect("remount 3");
+        let root3 = fs3.root_inode();
+        let remount_lfn = fs3.lookup(&root3, long_name).expect("LFN survives remount");
+        let remount_alias = fs3
+            .lookup(&root3, "VERYLO~1.TXT")
+            .expect("alias survives remount");
+        assert_eq!(remount_lfn.ino(), remount_alias.ino());
+        assert_eq!(remount_lfn.read_at(0, &mut repl_buf).unwrap(), 8);
+        assert_eq!(&repl_buf[..8], b"replaced");
     }
 
     #[test]

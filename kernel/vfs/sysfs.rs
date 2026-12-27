@@ -1057,6 +1057,20 @@ impl SysFsInode {
     }
 }
 
+fn cpu_unit_ino(cpu_id: usize) -> Result<u64, FsError> {
+    let mut sb = StackBuf::new();
+    let _ = write!(sb, "cpu{}", cpu_id);
+    let name = core::str::from_utf8(sb.as_slice()).map_err(|_| FsError::Invalid)?;
+    Ok(dynamic_ino(11, "cpu", name))
+}
+
+fn cpu_sub_ino(tag: u64, cpu_id: usize, name: &str) -> Result<u64, FsError> {
+    let mut sb = StackBuf::new();
+    let _ = write!(sb, "cpu{}", cpu_id);
+    let cpu_name = core::str::from_utf8(sb.as_slice()).map_err(|_| FsError::Invalid)?;
+    Ok(dynamic_ino(tag, cpu_name, name))
+}
+
 impl FileSystem for SysFs {
     fn sync(&self) -> Result<(), FsError> {
         Ok(())
@@ -1362,7 +1376,7 @@ impl FileSystem for SysFs {
             SysFsKind::CpuFreqDir(cpu_id) => (
                 alloc_sysfs_inode(
                     self.fs_id,
-                    dynamic_ino(11, "cpu", if *cpu_id == 0 { "cpu0" } else { "cpuN" }),
+                    cpu_unit_ino(*cpu_id)?,
                     SysFsKind::CpuUnitDir(*cpu_id),
                 )?,
                 "cpufreq",
@@ -2081,7 +2095,7 @@ impl FileSystem for SysFs {
                         {
                             return Ok(alloc_sysfs_inode(
                                 self.fs_id,
-                                dynamic_ino(11, "cpu", name),
+                                cpu_unit_ino(cpu_id)?,
                                 SysFsKind::CpuUnitDir(cpu_id),
                             )? as Arc<dyn Inode>);
                         }
@@ -2102,7 +2116,7 @@ impl FileSystem for SysFs {
             SysFsKind::CpuUnitDir(cpu_id) => match name {
                 "online" => alloc_sysfs_inode(
                     self.fs_id,
-                    dynamic_ino(15, "cpu_online", if *cpu_id == 0 { "0" } else { "N" }),
+                    cpu_sub_ino(15, *cpu_id, "online")?,
                     SysFsKind::CpuSubAttrFile {
                         cpu_id: *cpu_id,
                         attr: CpuSubAttr::Online,
@@ -2110,7 +2124,7 @@ impl FileSystem for SysFs {
                 )?,
                 "cpufreq" => alloc_sysfs_inode(
                     self.fs_id,
-                    dynamic_ino(16, "cpufreq", if *cpu_id == 0 { "0" } else { "N" }),
+                    cpu_sub_ino(16, *cpu_id, "cpufreq")?,
                     SysFsKind::CpuFreqDir(*cpu_id),
                 )?,
                 _ => return Err(FsError::NotFound),
@@ -2124,7 +2138,7 @@ impl FileSystem for SysFs {
                 };
                 alloc_sysfs_inode(
                     self.fs_id,
-                    dynamic_ino(17, "cpufreq", name),
+                    cpu_sub_ino(17, *cpu_id, name)?,
                     SysFsKind::CpuSubAttrFile {
                         cpu_id: *cpu_id,
                         attr,
@@ -3148,23 +3162,19 @@ impl Inode for SysFsInode {
                 )))
             }
             SysFsKind::CpuUnitDir(cpu_id) => {
-                const ENTRIES: &[(&str, FileType)] = &[
-                    ("cpufreq", FileType::Directory),
-                    ("online", FileType::Regular),
+                const ENTRIES: &[(&str, FileType, u64)] = &[
+                    ("cpufreq", FileType::Directory, 16),
+                    ("online", FileType::Regular, 15),
                 ];
-                let Some(&(name, ftype)) = ENTRIES.get(offset) else {
+                let Some(&(name, ftype, tag)) = ENTRIES.get(offset) else {
                     return Ok(None);
                 };
                 Ok(Some((
                     offset + 1,
-                    dir_entry(
-                        name,
-                        dynamic_ino(15, if *cpu_id == 0 { "cpu0" } else { "cpuN" }, name),
-                        ftype,
-                    )?,
+                    dir_entry(name, cpu_sub_ino(tag, *cpu_id, name)?, ftype)?,
                 )))
             }
-            SysFsKind::CpuFreqDir(_) => {
+            SysFsKind::CpuFreqDir(cpu_id) => {
                 const ENTRIES: &[&str] = &[
                     "scaling_available_governors",
                     "scaling_cur_freq",
@@ -3175,7 +3185,7 @@ impl Inode for SysFsInode {
                 };
                 Ok(Some((
                     offset + 1,
-                    dir_entry(name, dynamic_ino(17, "cpufreq", name), FileType::Regular)?,
+                    dir_entry(name, cpu_sub_ino(17, *cpu_id, name)?, FileType::Regular)?,
                 )))
             }
             SysFsKind::DevicesSystemNodeDir => {
@@ -3775,5 +3785,67 @@ mod tests {
             }
             assert!(process_has_root_audit_read_cap(&pcb.lock()));
         }
+    }
+
+    #[test]
+    fn sysfs_cpu_subdirectories_have_unique_consistent_inodes() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SysFs::try_new().expect("create sysfs");
+
+        let cpu0 = alloc_sysfs_inode(fs.fs_id, cpu_unit_ino(0).unwrap(), SysFsKind::CpuUnitDir(0))
+            .unwrap() as Arc<dyn Inode>;
+        let cpu1 = alloc_sysfs_inode(fs.fs_id, cpu_unit_ino(1).unwrap(), SysFsKind::CpuUnitDir(1))
+            .unwrap() as Arc<dyn Inode>;
+        let cpu2 = alloc_sysfs_inode(fs.fs_id, cpu_unit_ino(2).unwrap(), SysFsKind::CpuUnitDir(2))
+            .unwrap() as Arc<dyn Inode>;
+        assert_ne!(cpu0.ino(), cpu1.ino());
+        assert_ne!(cpu1.ino(), cpu2.ino());
+
+        let online1 = fs.lookup(&cpu1, "online").unwrap();
+        let online2 = fs.lookup(&cpu2, "online").unwrap();
+        assert_ne!(online1.ino(), online2.ino());
+
+        let cpufreq1 = fs.lookup(&cpu1, "cpufreq").unwrap();
+        let cpufreq2 = fs.lookup(&cpu2, "cpufreq").unwrap();
+        assert_ne!(cpufreq1.ino(), cpufreq2.ino());
+
+        let gov1 = fs.lookup(&cpufreq1, "scaling_governor").unwrap();
+        let gov2 = fs.lookup(&cpufreq2, "scaling_governor").unwrap();
+        assert_ne!(gov1.ino(), gov2.ino());
+
+        // directory_parent of cpu1/cpufreq must match lookup inode of cpu1.
+        let parent1 = fs
+            .directory_parent(&cpufreq1)
+            .unwrap()
+            .expect("cpu1/cpufreq parent");
+        assert_eq!(parent1.inode.ino(), cpu1.ino());
+
+        // readdir inode numbers must match lookup inode numbers.
+        let mut off = 0;
+        let mut saw_online = false;
+        let mut saw_cpufreq = false;
+        while let Some((next, ent)) = cpu1.readdir(off).unwrap() {
+            off = next;
+            if ent.name == "online" {
+                assert_eq!(ent.ino, online1.ino());
+                saw_online = true;
+            } else if ent.name == "cpufreq" {
+                assert_eq!(ent.ino, cpufreq1.ino());
+                saw_cpufreq = true;
+            }
+        }
+        assert!(saw_online && saw_cpufreq);
+
+        let mut off = 0;
+        let mut saw_gov = false;
+        while let Some((next, ent)) = cpufreq1.readdir(off).unwrap() {
+            off = next;
+            if ent.name == "scaling_governor" {
+                assert_eq!(ent.ino, gov1.ino());
+                saw_gov = true;
+            }
+        }
+        assert!(saw_gov);
     }
 }

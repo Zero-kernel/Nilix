@@ -333,18 +333,29 @@ pub(super) fn read_clock_ns(clockid: i32) -> Result<u64, SyscallError> {
         CLOCK_PROCESS_CPUTIME_ID => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let (self_ticks, tgid, multi_thread) = {
+            let (self_ticks, tgid, single_member, exited_u, exited_s, group) = {
                 let proc = proc_arc.lock();
-                (proc.cpu_time, proc.tgid, proc.thread_group.members() > 1)
+                // Read `members()` BEFORE `exited_member_ticks()` (matching
+                // `sys_getrusage`) so a concurrent reaper that records worker
+                // ticks and then decrements `members` to 1 can never cause the
+                // single-member fast path to observe stale exited totals.
+                let single_member = proc.thread_group.members() <= 1;
+                let (eu, es) = proc.thread_group.exited_member_ticks();
+                (
+                    proc.cpu_time,
+                    proc.tgid,
+                    single_member,
+                    eu,
+                    es,
+                    Arc::clone(&proc.thread_group),
+                )
             };
-            let mut total_ticks = self_ticks;
-            if multi_thread {
-                if let Ok(siblings) = crate::process::collect_thread_group_siblings(tgid, pid) {
-                    for s in siblings.as_slice() {
-                        total_ticks = total_ticks.saturating_add(s.lock().cpu_time);
-                    }
-                }
-            }
+            let total_ticks = if single_member {
+                self_ticks.saturating_add(exited_u).saturating_add(exited_s)
+            } else {
+                let (u, s) = super::sys::thread_group_user_sys_ticks_total(tgid, &group);
+                u.saturating_add(s)
+            };
             Ok(total_ticks.saturating_mul(1_000_000))
         }
         CLOCK_THREAD_CPUTIME_ID => {
@@ -1667,5 +1678,60 @@ mod timer_tests {
         // Process exit cleanup removes ITIMER_REAL too.
         cleanup_all_timers_for_process(tgid);
         assert_eq!(get_real_itimer(tgid), (0, 0));
+    }
+
+    #[test]
+    fn process_cputime_clock_retains_exited_worker_ticks() {
+        mm::publish_heap_budgets();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let (pid, proc_arc) = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let slot = (6400..6500)
+                .find(|&p| table.get(p).is_none_or(Option::is_none))
+                .expect("unused process slot");
+            let p = crate::process::Process::try_new_pcb(
+                slot,
+                0,
+                crate::process::ProcessNameSnapshot::from_parts("cputime-test", ""),
+                120,
+            )
+            .expect("pcb");
+            if table.len() <= slot {
+                let missing = slot + 1 - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() <= slot {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            table[slot] = Some(p.clone());
+            (slot, p)
+        };
+        struct Cleanup {
+            prev: Option<ProcessId>,
+            pid: ProcessId,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.pid) {
+                    *s = None;
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            prev: current_pid(),
+            pid,
+        };
+        crate::process::set_current_pid(Some(pid));
+
+        {
+            let mut p = proc_arc.lock();
+            p.cpu_time = 12;
+            p.sys_ticks = 4;
+            p.thread_group.record_exited_member_ticks(70, 30);
+        }
+        assert_eq!(read_clock_ns(CLOCK_PROCESS_CPUTIME_ID), Ok(112_000_000));
+        assert_eq!(read_clock_ns(CLOCK_THREAD_CPUTIME_ID), Ok(12_000_000));
     }
 }

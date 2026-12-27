@@ -2671,8 +2671,13 @@ struct ProcPidStatInode {
 
 impl Inode for ProcPidStatInode {
     fn ino(&self) -> u64 {
-        // Namespace-local PID for inode number
-        30000 + self.identity.display_pid as u64
+        // Distinguish process-wide `/proc/<pid>/stat` from per-task
+        // `/proc/<pid>/task/<tid>/stat`, which expose different CPU counters
+        // for the thread-group leader.
+        match self.scope {
+            ProcStatScope::Pid => 30000 + self.identity.display_pid as u64,
+            ProcStatScope::Task => task_stat_ino(self.identity.display_pid),
+        }
     }
 
     fn fs_id(&self) -> u64 {
@@ -3943,9 +3948,15 @@ impl Inode for ProcPidLimitsInode {
 /// directory never shares an inode number with a pid directory or file.
 const TASK_DIR_INO_BASE: u64 = 1 << 48;
 const TASK_TID_DIR_INO_BASE: u64 = 2 << 48;
+// Bands 3..=9 are reserved by TIMENS_OFFSETS..=LIMITS_INO_BASE.
+const TASK_STAT_INO_BASE: u64 = 10 << 48;
 
 fn task_dir_ino(group_display: u32) -> u64 {
     TASK_DIR_INO_BASE | u64::from(group_display)
+}
+
+fn task_stat_ino(tid_display: u32) -> u64 {
+    TASK_STAT_INO_BASE | u64::from(tid_display)
 }
 
 /// Task ids are below `PID_MAX` (2^15), so 24 bits per id keep the pair
@@ -4156,7 +4167,14 @@ impl Inode for ProcTaskTidDirInode {
         if validate_proc_identity_for_id_map(&self.task).is_none() {
             return Err(FsError::PermDenied);
         }
-        pid_dir_readdir(self.ino(), &TASK_TID_DIR_ENTRIES, offset)
+        let Some((next, mut entry)) = pid_dir_readdir(self.ino(), &TASK_TID_DIR_ENTRIES, offset)?
+        else {
+            return Ok(None);
+        };
+        if entry.name == "stat" {
+            entry.ino = task_stat_ino(self.task.display_pid);
+        }
+        Ok(Some((next, entry)))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -14234,7 +14252,19 @@ mod thread_listing_tests {
         assert_eq!((times.next(), times.next()), (Some("18"), Some("12")));
         let tasks = proc_fs.lookup(&dir, "task").unwrap();
         let own = proc_fs.lookup(&tasks, &format!("{pid}")).unwrap();
-        let own_stat = read_all(&proc_fs.lookup(&own, "stat").unwrap());
+        let own_stat_inode = proc_fs.lookup(&own, "stat").unwrap();
+        let timens_inode = proc_fs.lookup(&dir, "timens_offsets").unwrap();
+        assert_ne!(
+            stat_inode.ino(),
+            own_stat_inode.ino(),
+            "/proc/<pid>/stat and /proc/<pid>/task/<pid>/stat must have distinct inodes"
+        );
+        assert_ne!(
+            own_stat_inode.ino(),
+            timens_inode.ino(),
+            "/proc/<pid>/task/<pid>/stat must not collide with /proc/<pid>/timens_offsets"
+        );
+        let own_stat = read_all(&own_stat_inode);
         let mut times = own_stat.split_whitespace().skip(13);
         assert_eq!((times.next(), times.next()), (Some("15"), Some("10")));
 

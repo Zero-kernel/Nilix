@@ -18,6 +18,8 @@ QEMU_ESP ?= esp
 CARGO_OUTPUT := $(if $(CARGO_TARGET_DIR),$(if $(filter /%,$(firstword $(CARGO_TARGET_DIR))),,$(CURDIR)/)$(CARGO_TARGET_DIR))
 USERSPACE_TARGET := $(or $(CARGO_OUTPUT),$(CURDIR)/userspace/target)
 SYSTEM_TARGET := $(or $(CARGO_OUTPUT),$(CURDIR)/userspace/system/target)
+USERSPACE_TARGET_ABS := $(if $(filter /%,$(firstword $(USERSPACE_TARGET))),,$(CURDIR)/)$(USERSPACE_TARGET)
+SYSTEM_TARGET_ABS := $(if $(filter /%,$(firstword $(SYSTEM_TARGET))),,$(CURDIR)/)$(SYSTEM_TARGET)
 ESP_DIR = $(shell pwd)/esp/EFI/BOOT
 KERNEL_LD = $(shell pwd)/kernel/kernel.ld
 MUSL_TARGET_DIR := kernel-target/musl
@@ -107,8 +109,8 @@ retpoline-check:
 build-shell:
 	@echo "=== 构建 Shell 用户程序 ==="
 	cd userspace && \
-	cargo build --release --target-dir "$(USERSPACE_TARGET)" --bin shell --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
-	cp "$(USERSPACE_TARGET)/x86_64-unknown-none/release/shell" kernel/src/shell.elf
+	cargo build --release --target-dir "$(USERSPACE_TARGET_ABS)" --bin shell --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+	cp "$(USERSPACE_TARGET_ABS)/x86_64-unknown-none/release/shell" kernel/src/shell.elf
 
 	@echo "=== 构建 Bootloader (UEFI) ==="
 	cd bootloader && \
@@ -136,8 +138,8 @@ build-shell:
 build-syscall-test:
 	@echo "=== 构建 Syscall Test 用户程序 ==="
 	cd userspace && \
-	cargo build --release --target-dir "$(USERSPACE_TARGET)" --bin syscall_test --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
-	cp "$(USERSPACE_TARGET)/x86_64-unknown-none/release/syscall_test" kernel/src/syscall_test.elf
+	cargo build --release --target-dir "$(USERSPACE_TARGET_ABS)" --bin syscall_test --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+	cp "$(USERSPACE_TARGET_ABS)/x86_64-unknown-none/release/syscall_test" kernel/src/syscall_test.elf
 
 	@echo "=== 构建 Bootloader (UEFI) ==="
 	cd bootloader && \
@@ -623,9 +625,9 @@ boot-rollback-gate:
 kernel-rolling-gate:
 	@echo "=== Building UEFI Bootloader (KASLR) & Host nilixctl ==="
 	cd bootloader && CARGO_TARGET_DIR=../bootloader-target cargo build --release --target x86_64-unknown-uefi --features kaslr
-	cd userspace/system && cargo build --release --target-dir "$(SYSTEM_TARGET)" --target x86_64-unknown-linux-gnu --bin nilixctl
+	cd userspace/system && cargo build --release --target-dir "$(SYSTEM_TARGET_ABS)" --target x86_64-unknown-linux-gnu --bin nilixctl
 	@echo "=== Running Nilix P1 Rolling Kernel QEMU/OVMF Gate ==="
-	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/boot/kernel_rolling_gate.py --nilixctl "$(SYSTEM_TARGET)/x86_64-unknown-linux-gnu/release/nilixctl"
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/boot/kernel_rolling_gate.py --nilixctl "$(SYSTEM_TARGET_ABS)/x86_64-unknown-linux-gnu/release/nilixctl"
 
 # P2 Declarative userspace block registry validation (substrates, blocks, overlays, presets).
 distro-validate:
@@ -634,9 +636,9 @@ distro-validate:
 # P3 Declarative userspace block convergence & profile rollback gate (host nilixctl + distro/).
 declarative-blocks-gate:
 	@echo "=== Building Host nilixctl ==="
-	cd userspace/system && cargo build --release --target-dir "$(SYSTEM_TARGET)" --target x86_64-unknown-linux-gnu --bin nilixctl
+	cd userspace/system && cargo build --release --target-dir "$(SYSTEM_TARGET_ABS)" --target x86_64-unknown-linux-gnu --bin nilixctl
 	@echo "=== Running Nilix P3 Declarative Blocks & Profile Rollback Gate ==="
-	python3 scripts/gates/boot/declarative_blocks_gate.py --nilixctl "$(SYSTEM_TARGET)/x86_64-unknown-linux-gnu/release/nilixctl"
+	python3 scripts/gates/boot/declarative_blocks_gate.py --nilixctl "$(SYSTEM_TARGET_ABS)/x86_64-unknown-linux-gnu/release/nilixctl"
 
 # N4.6 (#68): Reproducible PERF-BASELINE microbenchmark suite & regression gate.
 PERF_BASELINE_ACCEL ?= kvm
@@ -978,13 +980,17 @@ test-strict-smp4: build
 # so the mounted-image probe exercises real JBD2 transactions.
 # Both offline fsck and the guest's journal upgrade modify the image. Prepare
 # and boot a private fixture, including when no source image exists yet.
+# Non-recursive Make invocation helper so `make -n` dry-runs do not execute
+# recipes that prepare temporary disk fixtures via `ensure-ext3-image`.
+ENSURE_EXT3_MAKE := $(MAKE) --no-print-directory
+
 define run_ext3_gate
 test_dir=$$(mktemp -d "$(CURDIR)/.r180-ext3-test.XXXXXX") || exit 1; \
 	test_image="$$test_dir/disk-ext2.img"; \
 	trap 'rm -f "$$test_image"; rmdir "$$test_dir"' 0; \
 	trap 'exit 129' 1; trap 'exit 130' 2; trap 'exit 131' 3; trap 'exit 143' 15; \
 	if [ -f disk-ext2.img ]; then cp disk-ext2.img "$$test_image" || exit 1; fi; \
-	$(MAKE) --no-print-directory -C "$$test_dir" -f "$(CURDIR)/Makefile" ensure-ext3-image || exit 1; \
+	$(ENSURE_EXT3_MAKE) -C "$$test_dir" -f "$(CURDIR)/Makefile" ensure-ext3-image || exit 1; \
 	OVMF_PATH="$(OVMF_PATH)" KERNEL_TEST_DISK="$$test_image" bash scripts/gates/boot/kernel_test.sh esp
 endef
 
@@ -1347,12 +1353,20 @@ test-comprehensive: build build-musl-test build-stress
 	@echo "6. Extended SMP validation..."
 	@bash scripts/gates/boot/extended_smp_test.sh esp || exit 1
 	@echo ""
-	@echo "7. Ext3/JBD2 production gate..."
-	@$(run_ext3_gate)
-	@echo ""
-	@echo "8. Stress test suite..."
-	@bash scripts/tests/stress_test_test.sh || exit 1
-	@STRESS_DURATION=900 bash scripts/gates/stress/stress_test.sh "$(STRESS_ESP)" || exit 1
+	@comp_dir=$$(mktemp -d "$(CURDIR)/.r180-comprehensive-disk.XXXXXX") || exit 1; \
+	base_image="$$comp_dir/disk-ext2.img"; \
+	ext3_image="$$comp_dir/ext3-gate.img"; \
+	trap 'rm -f "$$ext3_image" "$$base_image"; rmdir "$$comp_dir"' 0; \
+	trap 'exit 129' 1; trap 'exit 130' 2; trap 'exit 131' 3; trap 'exit 143' 15; \
+	if [ -f disk-ext2.img ]; then cp disk-ext2.img "$$base_image" || exit 1; fi; \
+	$(ENSURE_EXT3_MAKE) -C "$$comp_dir" -f "$(CURDIR)/Makefile" ensure-ext3-image || exit 1; \
+	cp "$$base_image" "$$ext3_image" || exit 1; \
+	echo "7. Ext3/JBD2 production gate..."; \
+	OVMF_PATH="$(OVMF_PATH)" KERNEL_TEST_DISK="$$ext3_image" bash scripts/gates/boot/kernel_test.sh esp || exit 1; \
+	echo ""; \
+	echo "8. Stress test suite..."; \
+	bash scripts/tests/stress_test_test.sh || exit 1; \
+	STRESS_DURATION=900 STRESS_DISK_IMAGE="$$base_image" bash scripts/gates/stress/stress_test.sh "$(STRESS_ESP)" || exit 1
 	@echo ""
 	@echo "9. Performance regression gate..."
 	@$(MAKE) test-perf
