@@ -1550,6 +1550,7 @@ pub(super) fn exec_from_bytes(
             return Err(SyscallError::ENOMEM);
         }
     }
+    let new_elf_unfaulted_bytes = load_result.demand_virtual_bytes();
     let new_elf_segments = if load_result.loaded_segments.is_empty() {
         None
     } else {
@@ -1572,6 +1573,7 @@ pub(super) fn exec_from_bytes(
             mm.pt_ledger_authoritative = true;
             mm.apply_exec_access(stack_creds.at_secure, &exec_user_ns);
             mm.elf_charged_bytes = load_result.charged_bytes;
+            mm.elf_unfaulted_bytes = new_elf_unfaulted_bytes;
             let _ = mm.sample_hiwater_rss();
             mm.elf_segments = new_elf_segments.clone();
             mm.elf_demand_segments = new_elf_demand_segments.clone();
@@ -1729,6 +1731,7 @@ pub(super) fn exec_from_bytes(
                     cgroup::uncharge_memory(cgroup_id, old_mm.elf_charged_bytes);
                     old_mm.elf_charged_bytes = 0;
                 }
+                old_mm.elf_unfaulted_bytes = 0;
                 if old_mm.pt_charged_bytes > 0 {
                     cgroup::uncharge_memory(cgroup_id, old_mm.pt_charged_bytes);
                     old_mm.pt_charged_bytes = 0;
@@ -1843,6 +1846,7 @@ pub(super) fn exec_from_bytes(
             mm.mremap_lazy_uncharged_reserve_bytes = 0;
             mm.exec_pending_bytes = 0;
             mm.elf_charged_bytes = load_result.charged_bytes;
+            mm.elf_unfaulted_bytes = new_elf_unfaulted_bytes;
             mm.elf_segments = new_elf_segments;
             old_elf_demand_segments =
                 core::mem::replace(&mut mm.elf_demand_segments, new_elf_demand_segments);

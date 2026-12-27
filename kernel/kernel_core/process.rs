@@ -3986,6 +3986,12 @@ pub struct MmState {
     /// and the initial user stack. Uncharged on last-exit or subsequent exec.
     pub elf_charged_bytes: u64,
 
+    /// Unfaulted virtual bytes covered by `elf_demand_segments` (file-backed
+    /// demand ELF segments and demand-zero anonymous BSS tails). Never charged
+    /// to cgroup memory; decremented by 4 KiB as each demand ELF page faults in
+    /// so `elf_as_bytes()` stays invariant for `RLIMIT_AS` checks.
+    pub elf_unfaulted_bytes: u64,
+
     /// Cgroup MEMORY-controller bytes charged for the INTERMEDIATE
     /// page-table frames (PT/PD/PDPT) that `map_to` allocated to back this
     /// address space's anonymous `mmap()` mappings. Page-table memory is kernel
@@ -4361,6 +4367,15 @@ impl MmState {
             }
         }
         false
+    }
+
+    /// Total virtual address-space bytes attributed to loaded ELF segments
+    /// (both resident/charged pages and unfaulted demand-paged/BSS tails) plus
+    /// committed user stack, for `RLIMIT_AS` admission checks.
+    #[inline]
+    pub fn elf_as_bytes(&self) -> u64 {
+        self.elf_charged_bytes
+            .saturating_add(self.elf_unfaulted_bytes)
     }
 
     /// Find an unmapped, `align`-aligned half-open gap `[base, base + len)`
@@ -5515,6 +5530,7 @@ impl MmState {
             dumpable: true,
             user_ns: crate::user_namespace::root_user_namespace(),
             elf_charged_bytes: 0,
+            elf_unfaulted_bytes: 0,
             pt_charged_bytes: 0,
             // Fresh AS — empty ledger, no inherited
             // basis, authoritative (INVARIANT I' holds: 0 == 0 + 0).
@@ -13577,6 +13593,7 @@ impl Process {
             mm.record_pt_charge(&load_result.pt_frames);
         }
         mm.elf_charged_bytes = load_result.charged_bytes;
+        mm.elf_unfaulted_bytes = 0;
         mm.elf_segments = elf_segments;
         mm.stack_floor_committed = load_result.stack_floor as usize;
         mm.stack_top = load_result.stack_top as usize;
@@ -33122,6 +33139,7 @@ fn detach_sole_owner_mm_for_exit(
         total_uncharge = total_uncharge.saturating_add(elf_bytes);
         mm.elf_charged_bytes = 0;
     }
+    mm.elf_unfaulted_bytes = 0;
 
     let pt_bytes = mm.pt_charged_bytes;
     if pt_bytes > 0 {
@@ -33254,6 +33272,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
             total_uncharge = total_uncharge.saturating_add(elf_bytes);
             mm.elf_charged_bytes = 0;
         }
+        mm.elf_unfaulted_bytes = 0;
 
         // Uncharge the page-table-frame kmem (PT/PD/PDPT frames charged
         // by sys_mmap). The intermediate tables are freed below by

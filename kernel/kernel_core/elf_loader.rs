@@ -1319,6 +1319,15 @@ impl ElfLoadResult {
             None => self.entry,
         }
     }
+
+    /// Total virtual bytes covered by unfaulted `demand_segments` (file-backed
+    /// demand ELF segments and demand-zero anonymous BSS tails).
+    #[inline]
+    pub fn demand_virtual_bytes(&self) -> u64 {
+        self.demand_segments.iter().fold(0u64, |acc, seg| {
+            acc.saturating_add(seg.page_end.saturating_sub(seg.page_base) as u64)
+        })
+    }
 }
 
 // Boot image accounting installs only loaded_segments. Only execve commits
@@ -1490,11 +1499,12 @@ fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
                 )?;
                 *demand_segment_pages = demand_segment_pages.saturating_add(seg_pages);
             } else {
-                let (seg_charged, seg_pages, seg_pt) = load_segment_tracked(
+                let (seg_charged, seg_pages, bss_demand_pages, seg_pt) = load_segment_tracked(
                     source,
                     &ph,
                     load_bias,
                     *eager_segment_pages,
+                    *demand_segment_pages,
                     match bss_mode {
                         BssMode::DemandZero => Some(demand_segments),
                         BssMode::Eager => None,
@@ -1503,6 +1513,7 @@ fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
                     cgroup_id,
                 )?;
                 *eager_segment_pages = eager_segment_pages.saturating_add(seg_pages);
+                *demand_segment_pages = demand_segment_pages.saturating_add(bss_demand_pages);
                 charged_bytes = charged_bytes.saturating_add(seg_charged);
                 pt_frames_acc
                     .try_reserve(seg_pt.len())
@@ -1944,11 +1955,11 @@ fn register_demand_segment<S: ElfImageSource + ?Sized>(
     let filesz = usize::try_from(ph.p_filesz).map_err(|_| ElfLoadError::InvalidSegment)?;
     let offset = usize::try_from(ph.p_offset).map_err(|_| ElfLoadError::OutOfBounds)?;
 
-    if memsz == 0 {
-        return Ok(0);
-    }
     if filesz > memsz {
         return Err(ElfLoadError::OutOfBounds);
+    }
+    if memsz == 0 {
+        return Ok(0);
     }
     let end = vaddr.checked_add(memsz).ok_or(ElfLoadError::OutOfBounds)?;
     if vaddr < crate::usercopy::MMAP_MIN_ADDR {
@@ -2029,6 +2040,7 @@ struct EagerSegment {
     page_base: usize,
     segment_pages: usize,
     eager_pages: usize,
+    demand_bss_pages: usize,
     page_offset: usize,
     offset: usize,
     filesz: usize,
@@ -2080,6 +2092,7 @@ fn plan_eager_segment<S: ElfImageSource + ?Sized>(
     ph: &Elf64Phdr,
     load_bias: usize,
     accumulated_pages: usize,
+    accumulated_demand_pages: usize,
     demand_bss: Option<&mut Vec<DemandElfSegment>>,
 ) -> Result<EagerSegment, ElfLoadError> {
     let raw_vaddr = usize::try_from(ph.p_vaddr).map_err(|_| ElfLoadError::InvalidSegment)?;
@@ -2125,6 +2138,7 @@ fn plan_eager_segment<S: ElfImageSource + ?Sized>(
     // span. Only resident pages are charged now. ELF faults charge the rest.
     check_segment_page_budget(page_count, accumulated_pages)?;
     let mut eager_pages = page_count;
+    let mut demand_bss_pages = 0usize;
     if let Some(segments) = demand_bss {
         // An unaligned pure BSS segment has no boundary page to populate.
         eager_pages = if filesz == 0 {
@@ -2133,6 +2147,8 @@ fn plan_eager_segment<S: ElfImageSource + ?Sized>(
             (page_offset + filesz).div_ceil(PAGE_SIZE)
         };
         if eager_pages < page_count {
+            let bss_pages = page_count - eager_pages;
+            check_demand_segment_page_budget(bss_pages, accumulated_demand_pages)?;
             let start = page_base + eager_pages * PAGE_SIZE;
             let page_end = page_base + page_count * PAGE_SIZE;
             segments
@@ -2142,46 +2158,67 @@ fn plan_eager_segment<S: ElfImageSource + ?Sized>(
             segments.push(DemandElfSegment::new(
                 start, page_end, start, 0, 0, true, writable, executable, backing,
             ));
+            demand_bss_pages = bss_pages;
         }
     }
     Ok(EagerSegment {
         page_base,
         segment_pages: page_count,
         eager_pages,
+        demand_bss_pages,
         page_offset,
         offset,
         filesz,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_segment_tracked<S: ElfImageSource + ?Sized>(
     source: &S,
     ph: &Elf64Phdr,
     load_bias: usize,
     accumulated_pages: usize,
-    demand_bss: Option<&mut Vec<DemandElfSegment>>,
+    accumulated_demand_pages: usize,
+    mut demand_bss: Option<&mut Vec<DemandElfSegment>>,
     tracked: &mut Vec<MappedRange>,
     cgroup_id: cgroup::CgroupId,
-) -> Result<(u64, usize, Vec<PhysFrame<Size4KiB>>), ElfLoadError> {
-    if ph.p_memsz == 0 {
-        return Ok((0, 0, Vec::new()));
+) -> Result<(u64, usize, usize, Vec<PhysFrame<Size4KiB>>), ElfLoadError> {
+    if ph.p_filesz > ph.p_memsz {
+        return Err(ElfLoadError::OutOfBounds);
     }
-    let plan = plan_eager_segment(source, ph, load_bias, accumulated_pages, demand_bss)?;
+    if ph.p_memsz == 0 {
+        return Ok((0, 0, 0, Vec::new()));
+    }
+    let demand_before = demand_bss.as_ref().map_or(0, |v| v.len());
+    let plan = plan_eager_segment(
+        source,
+        ph,
+        load_bias,
+        accumulated_pages,
+        accumulated_demand_pages,
+        demand_bss.as_deref_mut(),
+    )?;
     let page_base = plan.page_base;
     let page_count = plan.eager_pages;
     if page_count == 0 {
-        return Ok((0, plan.segment_pages, Vec::new()));
+        return Ok((0, plan.segment_pages, plan.demand_bss_pages, Vec::new()));
     }
     let writable = ph.is_write();
     let executable = ph.is_execute();
 
     // Reserve the single O(1) rollback slot before pre-charging or mapping.
     if tracked.try_reserve(1).is_err() {
+        if let Some(d) = demand_bss {
+            d.truncate(demand_before);
+        }
         return Err(ElfLoadError::OutOfMemory);
     }
 
     let charge_bytes = (page_count * PAGE_SIZE) as u64;
     if cgroup::try_charge_memory(cgroup_id, charge_bytes).is_err() {
+        if let Some(d) = demand_bss {
+            d.truncate(demand_before);
+        }
         klog_ratelimited!(
             Error,
             "ELF loader: cgroup memory limit exceeded for segment (need {} bytes)",
@@ -2219,6 +2256,9 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
     let chunk_cap = cmp::min(page_count, ELF_MAP_CHUNK_PAGES);
     let mut prepared: Vec<(PhysFrame<Size4KiB>, PageTableFlags, u8, bool)> = Vec::new();
     if prepared.try_reserve_exact(chunk_cap).is_err() {
+        if let Some(d) = demand_bss {
+            d.truncate(demand_before);
+        }
         cgroup::uncharge_memory(cgroup_id, charge_bytes);
         return Err(ElfLoadError::OutOfMemory);
     }
@@ -2348,6 +2388,9 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
     }
 
     if let Err(e) = map_result {
+        if let Some(d) = demand_bss {
+            d.truncate(demand_before);
+        }
         let unmapped_bytes = charge_bytes.saturating_sub((mapped_in_segment * PAGE_SIZE) as u64);
         if unmapped_bytes > 0 {
             cgroup::uncharge_memory(cgroup_id, unmapped_bytes);
@@ -2358,6 +2401,7 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
     Ok((
         charge_bytes,
         plan.segment_pages,
+        plan.demand_bss_pages,
         frame_alloc.take_pt_frames(),
     ))
 }
@@ -2797,6 +2841,11 @@ pub fn print_elf_info(image: &[u8]) {
 mod tests {
     use super::*;
 
+    /// Serializes hosted tests that construct live `DemandElfSegment` values
+    /// against tests asserting exact `ACTIVE_DEMAND_ELF_SEGMENTS` deltas under
+    /// default parallel `cargo test`.
+    static DEMAND_ELF_COUNTER_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     fn build_synthetic_elf64(
         file_len: usize,
         p_vaddr: u64,
@@ -2874,6 +2923,7 @@ mod tests {
 
     #[test]
     fn exec_eager_pages_stop_at_file_end_and_leave_large_bss_demand_zero() {
+        let _counter_guard = DEMAND_ELF_COUNTER_TEST_LOCK.lock();
         let memsz = 128 * 1024 * 1024 + 1;
         for filesz in [PAGE_SIZE, PAGE_SIZE + 37] {
             let mut image =
@@ -2888,9 +2938,10 @@ mod tests {
                 .unwrap()
                 .get(0);
             let mut demand = Vec::new();
-            let plan = plan_eager_segment(source, &ph, 0, 0, Some(&mut demand)).unwrap();
+            let plan = plan_eager_segment(source, &ph, 0, 0, 0, Some(&mut demand)).unwrap();
             let eager = filesz.div_ceil(PAGE_SIZE);
             assert_eq!(plan.segment_pages, (memsz as usize).div_ceil(PAGE_SIZE));
+            assert_eq!(plan.demand_bss_pages, plan.segment_pages - eager);
             assert_eq!(plan.pages().len(), eager);
             // Stand in for the buddy's pre-zeroed frames, one per eager page.
             let mut frames = Vec::new();
@@ -2920,6 +2971,7 @@ mod tests {
 
     #[test]
     fn exec_unaligned_pure_bss_has_no_eager_frames_or_charge() {
+        let _counter_guard = DEMAND_ELF_COUNTER_TEST_LOCK.lock();
         let mut ph = Elf64Phdr {
             p_type: ELF64_PT_LOAD,
             p_flags: 4 | ELF64_PF_X,
@@ -2931,10 +2983,11 @@ mod tests {
         let mut demand = Vec::new();
         let mut tracked = Vec::new();
         let source: &[u8] = &[];
-        let (charged, pages, pt) = load_segment_tracked(
+        let (charged, pages, bss_pages, pt) = load_segment_tracked(
             source,
             &ph,
             USER_BASE,
+            0,
             0,
             Some(&mut demand),
             &mut tracked,
@@ -2943,6 +2996,7 @@ mod tests {
         .unwrap();
         assert_eq!(charged, 0);
         assert_eq!(pages, 64 * 1024 * 1024 / PAGE_SIZE + 1);
+        assert_eq!(bss_pages, pages);
         assert!(tracked.is_empty() && pt.is_empty());
         assert_eq!(demand.len(), 1);
         let bss = &demand[0];
@@ -2952,24 +3006,166 @@ mod tests {
         assert!(bss.prot_read && !bss.prot_write && bss.prot_exec);
 
         // Boot does not install demand descriptors. Its entire span stays eager.
-        let boot = plan_eager_segment(source, &ph, USER_BASE, 0, None).unwrap();
+        let boot = plan_eager_segment(source, &ph, USER_BASE, 0, 0, None).unwrap();
         assert_eq!(boot.pages().len(), pages);
+        assert_eq!(boot.demand_bss_pages, 0);
         assert!(matches!(
             plan_eager_segment(
                 source,
                 &ph,
                 USER_BASE,
                 MAX_ELF_TOTAL_PAGES,
+                0,
+                Some(&mut demand)
+            ),
+            Err(ElfLoadError::SegmentOutOfRange)
+        ));
+        // Exhausted aggregate demand budget must reject additional anonymous BSS tails
+        // without pushing a stale descriptor.
+        assert!(matches!(
+            plan_eager_segment(
+                source,
+                &ph,
+                USER_BASE,
+                0,
+                MAX_DEMAND_ELF_TOTAL_PAGES,
                 Some(&mut demand)
             ),
             Err(ElfLoadError::SegmentOutOfRange)
         ));
         ph.p_flags |= ELF64_PF_W;
         assert!(matches!(
-            plan_eager_segment(source, &ph, USER_BASE, 0, Some(&mut demand)),
+            plan_eager_segment(source, &ph, USER_BASE, 0, 0, Some(&mut demand)),
             Err(ElfLoadError::WritableExecutableSegment)
         ));
         assert_eq!(demand.len(), 1);
+    }
+
+    #[test]
+    fn elf_bss_boundary_edge_cases_and_rlimit_as_invariance() {
+        let _counter_guard = DEMAND_ELF_COUNTER_TEST_LOCK.lock();
+
+        // 1. memsz == 0 with nonzero filesz must fail closed in both eager and demand paths.
+        let bad_zero_memsz = Elf64Phdr {
+            p_type: ELF64_PT_LOAD,
+            p_flags: 4,
+            p_offset: 0,
+            p_vaddr: USER_BASE as u64,
+            p_filesz: 16,
+            p_memsz: 0,
+        };
+        let mut demand = Vec::new();
+        let mut tracked = Vec::new();
+        let dummy_img = alloc::vec![0x5Au8; PAGE_SIZE];
+        assert!(matches!(
+            load_segment_tracked(
+                dummy_img.as_slice(),
+                &bad_zero_memsz,
+                0,
+                0,
+                0,
+                Some(&mut demand),
+                &mut tracked,
+                0,
+            ),
+            Err(ElfLoadError::OutOfBounds)
+        ));
+        let anon_backing: Arc<dyn crate::process::MmapFileBacking> = Arc::new(AnonymousBss);
+        assert!(matches!(
+            register_demand_segment(
+                dummy_img.as_slice(),
+                &anon_backing,
+                &bad_zero_memsz,
+                0,
+                0,
+                &mut demand,
+            ),
+            Err(ElfLoadError::OutOfBounds)
+        ));
+        assert!(demand.is_empty());
+
+        // 2. Unaligned file-containing segment ending before, on, and after a page boundary.
+        let p_vaddr = (USER_BASE + 0x321) as u64;
+        let offset_in_page = 0x321usize;
+        let memsz = 4 * PAGE_SIZE;
+        let src: Vec<u8> = (0..(5 * PAGE_SIZE))
+            .map(|i| ((i * 17 + 3) & 0xff) as u8)
+            .collect();
+        for filesz in [
+            PAGE_SIZE - offset_in_page - 1,
+            PAGE_SIZE - offset_in_page,
+            PAGE_SIZE - offset_in_page + 1,
+            memsz,
+        ] {
+            let ph = Elf64Phdr {
+                p_type: ELF64_PT_LOAD,
+                p_flags: 4 | ELF64_PF_W,
+                p_offset: 0x321,
+                p_vaddr,
+                p_filesz: filesz as u64,
+                p_memsz: memsz as u64,
+            };
+            let mut seg_demand = Vec::new();
+            let plan =
+                plan_eager_segment(src.as_slice(), &ph, 0, 0, 0, Some(&mut seg_demand)).unwrap();
+            let expected_total = (offset_in_page + memsz).div_ceil(PAGE_SIZE);
+            let expected_eager = (offset_in_page + filesz).div_ceil(PAGE_SIZE);
+            assert_eq!(plan.segment_pages, expected_total);
+            assert_eq!(plan.eager_pages, expected_eager);
+            assert_eq!(plan.demand_bss_pages, expected_total - expected_eager);
+
+            let mut materialized = Vec::new();
+            for copy in plan.pages() {
+                let mut frame = [0u8; PAGE_SIZE];
+                copy.copy_into(src.as_slice(), &mut frame).unwrap();
+                materialized.extend_from_slice(&frame);
+            }
+            assert!(materialized[..offset_in_page].iter().all(|&b| b == 0));
+            assert_eq!(
+                &materialized[offset_in_page..offset_in_page + filesz],
+                &src[0x321..0x321 + filesz]
+            );
+            assert!(materialized[offset_in_page + filesz..]
+                .iter()
+                .all(|&b| b == 0));
+
+            if expected_eager < expected_total {
+                assert_eq!(seg_demand.len(), 1);
+                let bss = &seg_demand[0];
+                assert_eq!(bss.page_base, USER_BASE + expected_eager * PAGE_SIZE);
+                assert_eq!(bss.page_end, USER_BASE + expected_total * PAGE_SIZE);
+            } else {
+                assert!(seg_demand.is_empty());
+            }
+        }
+
+        // 3. MmState RLIMIT_AS accounting stays invariant across untouched BSS -> fault-in,
+        //    and has_elf_segment_overlap covers unfaulted interpreter BSS.
+        let mut mm = crate::process::MmState::new(0x1000_0000);
+        let eager_bytes = (2 * PAGE_SIZE) as u64;
+        let bss_bytes = (16 * PAGE_SIZE) as u64;
+        let bss_start = INTERP_LOAD_BASE + 2 * PAGE_SIZE;
+        let bss_end = bss_start + bss_bytes as usize;
+        mm.elf_charged_bytes = eager_bytes;
+        mm.elf_unfaulted_bytes = bss_bytes;
+        mm.elf_demand_segments = Some(Arc::new(alloc::vec![DemandElfSegment::new(
+            bss_start,
+            bss_end,
+            bss_start,
+            0,
+            0,
+            true,
+            true,
+            false,
+            Arc::new(AnonymousBss),
+        )]));
+        assert_eq!(mm.elf_as_bytes(), eager_bytes + bss_bytes);
+        assert!(mm.has_elf_segment_overlap(bss_start, bss_start + PAGE_SIZE));
+        assert!(!mm.has_elf_segment_overlap(bss_end, bss_end + PAGE_SIZE));
+        // Simulate faulting in one demand BSS page.
+        mm.elf_charged_bytes += PAGE_SIZE as u64;
+        mm.elf_unfaulted_bytes -= PAGE_SIZE as u64;
+        assert_eq!(mm.elf_as_bytes(), eager_bytes + bss_bytes);
     }
 
     #[test]
@@ -3197,6 +3393,7 @@ mod tests {
         ));
 
         // Verify DemandElfSegment active counter lifecycle
+        let _counter_guard = DEMAND_ELF_COUNTER_TEST_LOCK.lock();
         let before = ACTIVE_DEMAND_ELF_SEGMENTS.load(core::sync::atomic::Ordering::Relaxed);
         {
             let seg = DemandElfSegment::new(

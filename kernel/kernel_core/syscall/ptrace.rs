@@ -829,6 +829,7 @@ fn peek_tracee_word(
     enum PeekStep {
         Advanced(usize),
         NeedsSwapIn(usize, u64),
+        NeedsElfDemand(ProcessId, u64, usize, u64),
         Err(SyscallError),
     }
 
@@ -976,6 +977,29 @@ fn peek_tracee_word(
                         if let Err(e) = res {
                             break 'step PeekStep::Err(e);
                         }
+                    } else if let Some(seg) =
+                        mm_guard.elf_demand_segments.as_deref().and_then(|segs| {
+                            segs.iter()
+                                .find(|s| page_base >= s.page_base && page_base < s.page_end)
+                        })
+                    {
+                        if crate::elf_loader::compute_elf_page_slice(
+                            seg.seg_vaddr,
+                            seg.file_offset,
+                            seg.filesz,
+                            page_base,
+                        )
+                        .is_none()
+                        {
+                            out[copied..copied + chunk].fill(0);
+                        } else {
+                            break 'step PeekStep::NeedsElfDemand(
+                                proc.pid,
+                                proc.generation,
+                                page_base,
+                                mm_guard.mm_exec_gen,
+                            );
+                        }
                     } else {
                         let is_lazy_zero =
                             mm_guard
@@ -1008,6 +1032,23 @@ fn peek_tracee_word(
                         crate::force_reschedule();
                     }
                     Err(crate::swap::SwapInError::Fatal) => return Err(SyscallError::EIO),
+                }
+            }
+            PeekStep::NeedsElfDemand(target_pid, target_gen, page_base, exec_gen) => {
+                match crate::fork::handle_elf_demand_page_fault_checked(
+                    target_pid, target_gen, page_base, exec_gen, false, false,
+                ) {
+                    Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::Retry) => {
+                        if wait_should_abort(caller_pid) {
+                            return Err(SyscallError::EINTR);
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(
+                        crate::fork::ElfDemandFaultError::Bus
+                        | crate::fork::ElfDemandFaultError::Fatal,
+                    ) => return Err(SyscallError::EIO),
                 }
             }
             PeekStep::Err(e) => return Err(e),
@@ -1092,6 +1133,7 @@ fn poke_tracee_word(
     enum ChunkOutcome {
         Advanced(usize),
         NeedsSwapIn(usize, u64),
+        NeedsElfDemand(ProcessId, u64, usize, u64),
         NeedsHugeSplit(usize, alloc::sync::Arc<crate::process::MmLock>),
         Retry,
         Err(SyscallError),
@@ -1422,6 +1464,16 @@ fn poke_tracee_word(
                                     }
                                 })
                             }
+                        } else if mm_guard.elf_demand_segments.as_deref().is_some_and(|segs| {
+                            segs.iter()
+                                .any(|s| page_base >= s.page_base && page_base < s.page_end)
+                        }) {
+                            ChunkOutcome::NeedsElfDemand(
+                                proc.pid,
+                                proc.generation,
+                                page_base,
+                                mm_guard.mm_exec_gen,
+                            )
                         } else {
                             // (b) Materialize a valid demand-paged private anonymous VMA
                             // (`MMAP_REGION_FLAG_LAZY_ANON`, non-PROT_NONE, non-transient),
@@ -1627,6 +1679,23 @@ fn poke_tracee_word(
                         crate::force_reschedule();
                     }
                     Err(crate::swap::SwapInError::Fatal) => break Err(SyscallError::EIO),
+                }
+            }
+            ChunkOutcome::NeedsElfDemand(target_pid, target_gen, page_base, exec_gen) => {
+                match crate::fork::handle_elf_demand_page_fault_checked(
+                    target_pid, target_gen, page_base, exec_gen, false, false,
+                ) {
+                    Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::Retry) => {
+                        if wait_should_abort(caller_pid) {
+                            break Err(SyscallError::EINTR);
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(
+                        crate::fork::ElfDemandFaultError::Bus
+                        | crate::fork::ElfDemandFaultError::Fatal,
+                    ) => break Err(SyscallError::EIO),
                 }
             }
             ChunkOutcome::NeedsHugeSplit(page_base, mm_arc) => {
@@ -6228,6 +6297,7 @@ fn read_remote_vm_chunk(
     enum ReadStep {
         Advanced(usize),
         NeedsSwapIn(usize, u64),
+        NeedsElfDemand(ProcessId, u64, usize, u64),
         Err(SyscallError),
     }
 
@@ -6372,6 +6442,29 @@ fn read_remote_vm_chunk(
                         if let Err(e) = res {
                             break 'step ReadStep::Err(e);
                         }
+                    } else if let Some(seg) =
+                        mm_guard.elf_demand_segments.as_deref().and_then(|segs| {
+                            segs.iter()
+                                .find(|s| page_base >= s.page_base && page_base < s.page_end)
+                        })
+                    {
+                        if crate::elf_loader::compute_elf_page_slice(
+                            seg.seg_vaddr,
+                            seg.file_offset,
+                            seg.filesz,
+                            page_base,
+                        )
+                        .is_none()
+                        {
+                            out[copied..copied + chunk].fill(0);
+                        } else {
+                            break 'step ReadStep::NeedsElfDemand(
+                                proc.pid,
+                                proc.generation,
+                                page_base,
+                                mm_guard.mm_exec_gen,
+                            );
+                        }
                     } else {
                         let is_lazy_zero =
                             mm_guard
@@ -6410,6 +6503,35 @@ fn read_remote_vm_chunk(
                         crate::force_reschedule();
                     }
                     Err(crate::swap::SwapInError::Fatal) => {
+                        return if copied > 0 {
+                            Ok(copied)
+                        } else {
+                            Err(SyscallError::EFAULT)
+                        };
+                    }
+                }
+            }
+            ReadStep::NeedsElfDemand(target_pid, target_gen, page_base, exec_gen) => {
+                match crate::fork::handle_elf_demand_page_fault_checked(
+                    target_pid, target_gen, page_base, exec_gen, false, false,
+                ) {
+                    Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::Retry) => {
+                        if let Some(pid) = current_pid() {
+                            if wait_should_abort(pid) {
+                                return if copied > 0 {
+                                    Ok(copied)
+                                } else {
+                                    Err(SyscallError::EINTR)
+                                };
+                            }
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(
+                        crate::fork::ElfDemandFaultError::Bus
+                        | crate::fork::ElfDemandFaultError::Fatal,
+                    ) => {
                         return if copied > 0 {
                             Ok(copied)
                         } else {
@@ -6567,6 +6689,7 @@ fn write_remote_vm_chunk(
         enum StepRes {
             Advanced(usize),
             NeedsSwapIn(usize, u64),
+            NeedsElfDemand(ProcessId, u64, usize, u64, bool),
             NeedsHugeSplit(usize, alloc::sync::Arc<crate::process::MmLock>),
             Retry,
             Err(SyscallError),
@@ -6867,6 +6990,22 @@ fn write_remote_vm_chunk(
                                 }
                             })
                         }
+                    } else if let Some(seg) =
+                        mm_guard.elf_demand_segments.as_deref().and_then(|segs| {
+                            segs.iter()
+                                .find(|s| page_base >= s.page_base && page_base < s.page_end)
+                        })
+                    {
+                        if !seg.prot_write && !force_write {
+                            break 'step StepRes::Err(SyscallError::EFAULT);
+                        }
+                        StepRes::NeedsElfDemand(
+                            proc.pid,
+                            proc.generation,
+                            page_base,
+                            mm_guard.mm_exec_gen,
+                            !force_write,
+                        )
                     } else {
                         let lazy_vma =
                             mm_guard
@@ -7064,6 +7203,36 @@ fn write_remote_vm_chunk(
                         crate::force_reschedule();
                     }
                     Err(crate::swap::SwapInError::Fatal) => {
+                        loop_outcome = if written > 0 {
+                            Ok(written)
+                        } else {
+                            Err(SyscallError::EFAULT)
+                        };
+                        break;
+                    }
+                }
+            }
+            StepRes::NeedsElfDemand(target_pid, target_gen, page_base, exec_gen, req_write) => {
+                cow_batch.flush();
+                match crate::fork::handle_elf_demand_page_fault_checked(
+                    target_pid, target_gen, page_base, exec_gen, req_write, false,
+                ) {
+                    Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::Retry) => {
+                        if wait_should_abort(caller_pid) {
+                            loop_outcome = if written > 0 {
+                                Ok(written)
+                            } else {
+                                Err(SyscallError::EINTR)
+                            };
+                            break;
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(
+                        crate::fork::ElfDemandFaultError::Bus
+                        | crate::fork::ElfDemandFaultError::Fatal,
+                    ) => {
                         loop_outcome = if written > 0 {
                             Ok(written)
                         } else {

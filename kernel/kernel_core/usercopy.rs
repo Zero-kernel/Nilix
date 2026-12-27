@@ -1782,6 +1782,30 @@ fn try_fault_in_user_range(pid: usize, base: usize, len: usize, is_write: bool) 
 }
 
 #[inline]
+fn try_fault_in_user_range_with_last_fault(
+    pid: usize,
+    base: usize,
+    len: usize,
+    is_write: bool,
+) -> usize {
+    let Some(slot) = fault_in_usercopy_slot(pid) else {
+        return 0;
+    };
+    // Consume per-CPU fault metadata BEFORE any blocking call (`usercopy.rs:1722`)
+    // so migration or another usercopy cannot overwrite it if a sibling resolved
+    // the faulting page before our range scan.
+    let fault_va = slot.last_fault_addr.swap(0, Ordering::Relaxed);
+    let swapped = try_fault_in_user_range(pid, base, len, is_write);
+    if swapped > 0 {
+        return swapped;
+    }
+    if fault_va >= MMAP_MIN_ADDR && fault_va < USER_SPACE_TOP {
+        return try_fault_in_user_range(pid, fault_va & !0xfff, 4096, is_write);
+    }
+    0
+}
+
+#[inline]
 fn retry_last_usercopy_fault(pid: usize, is_write: bool) -> bool {
     let Some(slot) = fault_in_usercopy_slot(pid) else {
         return false;
@@ -2037,7 +2061,8 @@ pub fn copy_from_user_safe_on_cpu(
     if fault_in_usercopy_slot(pid).is_some() {
         let mut swapped_total = 0usize;
         while swapped_total < 1024 {
-            let swapped = try_fault_in_user_range(pid, src as usize, dst.len(), false);
+            let swapped =
+                try_fault_in_user_range_with_last_fault(pid, src as usize, dst.len(), false);
             if swapped == 0 {
                 break;
             }
@@ -2172,7 +2197,8 @@ pub fn copy_from_user_uninit_on_cpu(
     if fault_in_usercopy_slot(pid).is_some() {
         let mut swapped_total = 0usize;
         while swapped_total < 1024 {
-            let swapped = try_fault_in_user_range(pid, src as usize, dst.len(), false);
+            let swapped =
+                try_fault_in_user_range_with_last_fault(pid, src as usize, dst.len(), false);
             if swapped == 0 {
                 break;
             }
@@ -2290,21 +2316,18 @@ pub fn check_empty_path_and_copy_to_user_on_cpu(
     if !validate_user_range(path_addr, 1) {
         return Err(());
     }
-    let scope = UserCopyScope::enter_fast_for_pid(Some(pid), path_addr, 1, false).ok_or(())?;
-    let mut first = 0u8;
-    if unsafe { call_get_u8(&mut first, path_addr as *const u8) } != 0 {
-        return Err(());
-    }
-    if first != 0 {
-        return Ok(false);
-    }
     let dst_base = dst as usize;
     let len = src.len();
-    if !validate_user_range(dst_base, len) {
-        return Err(());
+    enum FastFault {
+        Read,
+        Write,
+        InvalidRange,
     }
-    if len > 0 {
-        scope.set_range(dst_base, len);
+    let copy_dst_only = || -> Result<(), ()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let _scope = UserCopyScope::enter_fast_for_pid(Some(pid), dst_base, len, false).ok_or(())?;
         if len <= USERCOPY_SMALL_FAST_MAX {
             if unsafe { __zero_os_usercopy_copy_small(dst_base as *mut u8, src.as_ptr(), len) } != 0
             {
@@ -2317,8 +2340,78 @@ pub fn check_empty_path_and_copy_to_user_on_cpu(
                 return Err(());
             }
         }
+        Ok(())
+    };
+    let attempt_fused = || -> Result<bool, FastFault> {
+        let scope = UserCopyScope::enter_fast_for_pid(Some(pid), path_addr, 1, false)
+            .ok_or(FastFault::InvalidRange)?;
+        let mut first = 0u8;
+        if unsafe { call_get_u8(&mut first, path_addr as *const u8) } != 0 {
+            return Err(FastFault::Read);
+        }
+        if first != 0 {
+            return Ok(false);
+        }
+        if !validate_user_range(dst_base, len) {
+            return Err(FastFault::InvalidRange);
+        }
+        if len > 0 {
+            scope.set_range(dst_base, len);
+            if len <= USERCOPY_SMALL_FAST_MAX {
+                if unsafe { __zero_os_usercopy_copy_small(dst_base as *mut u8, src.as_ptr(), len) }
+                    != 0
+                {
+                    return Err(FastFault::Write);
+                }
+            } else {
+                let remaining = unsafe {
+                    __zero_os_usercopy_copy_bytes(dst_base as *mut u8, src.as_ptr(), len)
+                };
+                if remaining != 0 {
+                    return Err(FastFault::Write);
+                }
+            }
+        }
+        Ok(true)
+    };
+    let mut err = match attempt_fused() {
+        Ok(v) => return Ok(v),
+        Err(FastFault::InvalidRange) => return Err(()),
+        Err(e) => e,
+    };
+    // Retry reading `path[0]` before any destination write occurs.
+    if matches!(err, FastFault::Read) {
+        for _ in 0..2 {
+            if !retry_last_usercopy_fault(pid, false) {
+                return Err(());
+            }
+            match attempt_fused() {
+                Ok(v) => return Ok(v),
+                Err(FastFault::InvalidRange) => return Err(()),
+                Err(FastFault::Read) => {}
+                Err(FastFault::Write) => {
+                    err = FastFault::Write;
+                    break;
+                }
+            }
+        }
     }
-    Ok(true)
+    if !matches!(err, FastFault::Write) {
+        return Err(());
+    }
+    // Once `path[0] == 0` has been observed and destination copying began,
+    // preserve that decision and retry ONLY the destination copy so a partial
+    // write overlapping `path` can never flip the result to `Ok(false)`.
+    let max_write_retries = (len / 4096).saturating_add(4).min(64);
+    for _ in 0..max_write_retries {
+        if !retry_last_usercopy_fault(pid, true) {
+            break;
+        }
+        if copy_dst_only().is_ok() {
+            return Ok(true);
+        }
+    }
+    Err(())
 }
 
 /// Fault-tolerant copy from kernel buffer to user space
@@ -2362,7 +2455,8 @@ pub fn copy_to_user_safe_on_cpu(
     if fault_in_usercopy_slot(pid).is_some() {
         let mut swapped_total = 0usize;
         while swapped_total < 1024 {
-            let swapped = try_fault_in_user_range(pid, dst as usize, src.len(), true);
+            let swapped =
+                try_fault_in_user_range_with_last_fault(pid, dst as usize, src.len(), true);
             if swapped == 0 {
                 break;
             }
