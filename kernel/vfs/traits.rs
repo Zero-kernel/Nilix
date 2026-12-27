@@ -112,6 +112,13 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether regular files on this filesystem support BSD process accounting
+    /// (`acct(2)`) atomic record appends without depending on a userspace
+    /// daemon or synthetic pseudo-filesystem control node.
+    fn supports_acct_target(&self) -> bool {
+        false
+    }
+
     /// Returns true if this filesystem is mounted on a loop block device (or a
     /// partition of a loop block device), used to reject recursive loop-on-loop
     /// attachment.

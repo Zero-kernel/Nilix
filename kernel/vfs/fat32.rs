@@ -2222,6 +2222,10 @@ impl FileSystem for Fat32Fs {
         self.opts.readonly || self.dev.is_read_only()
     }
 
+    fn supports_acct_target(&self) -> bool {
+        !self.is_inherently_readonly()
+    }
+
     fn is_loop_backed(&self) -> bool {
         self.dev.dev_major() == block::LOOP_DEV_MAJOR
             || self.dev.dev_major() == block::BLOCK_EXT_MAJOR

@@ -959,6 +959,7 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
             Ok(0)
         }
         LINUX_REBOOT_CMD_RESTART | LINUX_REBOOT_CMD_RESTART2 => {
+            crate::acct::shutdown_acct();
             super::invoke_vfs_shutdown_sync();
             #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
             {
@@ -984,6 +985,7 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
             Ok(0)
         }
         LINUX_REBOOT_CMD_POWER_OFF | LINUX_REBOOT_CMD_HALT => {
+            crate::acct::shutdown_acct();
             super::invoke_vfs_shutdown_sync();
             #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
             {
@@ -1023,12 +1025,13 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
                     bytes
                 );
             }
-            // Finish all fallible preparation before invoking VFS/FUSE shutdown
-            // sync so an ENOMEM/EINVAL error leaves live mounts intact.
-            crate::kexec::machine_kexec_with_pre_handoff(
-                false,
-                Some(super::invoke_vfs_shutdown_sync),
-            )?;
+            fn kexec_pre_handoff_sync() {
+                crate::acct::shutdown_acct();
+                super::invoke_vfs_shutdown_sync();
+            }
+            // Finish all fallible preparation before invoking accounting + VFS
+            // shutdown sync so an ENOMEM/EINVAL error leaves live mounts intact.
+            crate::kexec::machine_kexec_with_pre_handoff(false, Some(kexec_pre_handoff_sync))?;
             Ok(0)
         }
         LINUX_REBOOT_CMD_SW_SUSPEND => Err(SyscallError::EOPNOTSUPP),

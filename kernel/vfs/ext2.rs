@@ -19333,6 +19333,10 @@ impl FileSystem for Ext2Fs {
                     .is_some_and(|p| p.starts_with("loop"))
     }
 
+    fn supports_acct_target(&self) -> bool {
+        !self.dev.is_read_only()
+    }
+
     /// `Ok` means the mount is healthy, every buffered dirty write has
     /// been persisted via ordered-data JBD2 transactions, and a device barrier
     /// that the device can stand behind completed after this call began.

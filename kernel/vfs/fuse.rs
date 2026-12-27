@@ -1611,18 +1611,71 @@ mod tests {
     }
 
     #[test]
-    fn test_acct_rejects_userspace_backed_fuse_inode() {
+    fn test_acct_rejects_userspace_backed_and_non_regular_targets() {
         let _lock = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let dev = FuseDevEndpoint::open_new().expect("open /dev/fuse");
-        let fs = FuseFs::mount(dev.channel(), FuseMountOptions::default()).expect("mount fuse");
-        let fuse_file = fs.get_or_create_inode(7, FileType::Regular).expect("inode");
+        let fuse_fs =
+            FuseFs::mount(dev.channel(), FuseMountOptions::default()).expect("mount fuse");
+        let fuse_file = fuse_fs
+            .get_or_create_inode(7, FileType::Regular)
+            .expect("fuse inode");
         assert!(crate::manager::is_userspace_backed_inode(
             fuse_file.as_ref()
         ));
+
+        let acct_flags =
+            OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_APPEND | OpenFlags::O_NONBLOCK);
+        let fuse_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared fuse handle")
+            .bind_filesystem(Arc::clone(&fuse_fs) as Arc<dyn FileSystem>)
+            .finalize(Arc::clone(&fuse_file) as Arc<dyn Inode>, acct_flags, true);
+        let fuse_handle = fuse_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("file handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(fuse_handle),
+            Err(SyscallError::EACCES)
+        );
+
+        // OverlayFS stacked over a FUSE lower layer must propagate
+        // `is_userspace_blocking()` and be rejected by `validate_acct_file_handle`.
+        let mut lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        lowers
+            .try_push(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&fuse_fs) as Arc<dyn FileSystem>,
+                fuse_fs.root_inode(),
+            ))
+            .ok()
+            .expect("push lower");
+        let ovl_fs =
+            crate::overlayfs::OverlayFs::try_new(lowers, None, None).expect("overlay over fuse");
+        assert!(ovl_fs.is_userspace_blocking());
+        assert!(crate::manager::is_userspace_backed_inode(
+            ovl_fs.root_inode().as_ref()
+        ));
+        let ovl_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared ovl handle")
+            .bind_filesystem(Arc::clone(&ovl_fs) as Arc<dyn FileSystem>)
+            .finalize(ovl_fs.root_inode(), acct_flags, false);
+        let ovl_handle = ovl_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("ovl handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ovl_handle),
+            Err(SyscallError::EACCES)
+        );
+        drop(ovl_fd);
+        drop(ovl_fs);
+        drop(fuse_fd);
         drop(fuse_file);
+        drop(fuse_fs);
         drop(dev);
 
+        // Kernel-backed ramfs regular file is accepted; directory -> EISDIR; FIFO -> EACCES
+        // (and nonblocking write-only FIFO open fails with NoDevice instead of blocking).
         let ramfs = crate::ramfs::RamFs::try_new().expect("ramfs");
         let ram_root = ramfs.root_inode();
         let ram_file = ramfs
@@ -1636,5 +1689,131 @@ mod tests {
         assert!(!crate::manager::is_userspace_backed_inode(
             ram_file.as_ref()
         ));
+        let ram_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared ram handle")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>)
+            .finalize(Arc::clone(&ram_file), acct_flags, true);
+        let ram_handle = ram_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("ram handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ram_handle),
+            Ok(())
+        );
+
+        let dir_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared dir handle")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>)
+            .finalize(Arc::clone(&ram_root), acct_flags, false);
+        let dir_handle = dir_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("dir handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(dir_handle),
+            Err(SyscallError::EISDIR)
+        );
+
+        let fifo_inode = ramfs
+            .create(
+                &ram_root,
+                "pacct.fifo",
+                FileMode::fifo(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("ramfs fifo");
+        // Readerless FIFO open with O_NONBLOCK must return NoDevice (ENXIO), never block.
+        let fifo_prepared = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared fifo open")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>);
+        assert!(matches!(
+            Arc::clone(&fifo_inode).open(acct_flags, fifo_prepared),
+            Err(FsError::NoDevice)
+        ));
+        // Even if a FIFO handle is already open (e.g. a reader exists), acct rejects it.
+        let fifo_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared fifo handle")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>)
+            .finalize(fifo_inode, acct_flags, false);
+        let fifo_handle = fifo_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("fifo handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(fifo_handle),
+            Err(SyscallError::EACCES)
+        );
+
+        // Pseudo-filesystems that expose writable regular control files (e.g.
+        // cgroupfs) do not implement `supports_acct_target()` and are rejected.
+        let cgroupfs = crate::cgroupfs::CgroupFs::new();
+        let cg_procs = cgroupfs
+            .lookup(&cgroupfs.root_inode(), "cgroup.procs")
+            .expect("cgroup.procs");
+        assert!(!cgroupfs.supports_acct_target());
+        let cg_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared cgroup handle")
+            .bind_filesystem(cgroupfs as Arc<dyn FileSystem>)
+            .finalize(cg_procs, acct_flags, true);
+        let cg_handle = cg_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("cgroup handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(cg_handle),
+            Err(SyscallError::EACCES)
+        );
+
+        // Any misaligned accounting file (e.g. left at 32 bytes by a prior
+        // partial write, across one or multiple files, or via same-inode
+        // rotation before append) is rejected by BOTH open validation AND
+        // append until restored to a 64-byte boundary.
+        let ram_file2 = ramfs
+            .create(
+                &ram_root,
+                "pacct2",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("ramfs file 2");
+        let ram_fd2 = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared ram handle 2")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>)
+            .finalize(Arc::clone(&ram_file2), acct_flags, true);
+        let ram_handle2 = ram_fd2
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("ram handle 2");
+
+        let _ = ram_file.write_at(0, &[0xAB; 32]).expect("partial write 1");
+        let _ = ram_file2.write_at(0, &[0xCD; 17]).expect("partial write 2");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ram_handle),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ram_handle2),
+            Err(SyscallError::EIO)
+        );
+        // Even an already-validated handle (racing same-inode rotation) refuses
+        // to append onto a misaligned file.
+        assert_eq!(
+            crate::manager::append_acct_record_to_handle(ram_handle, &[0x55; 64]),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(ram_file.stat().expect("stat").size, 32);
+
+        // Truncating back to a 64-byte boundary restores both validation and append.
+        ram_file.truncate(0).expect("truncate realign");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ram_handle),
+            Ok(())
+        );
+        assert_eq!(
+            crate::manager::append_acct_record_to_handle(ram_handle, &[0x55; 64]),
+            Ok(64)
+        );
+        assert_eq!(ram_file.stat().expect("stat after append").size, 64);
     }
 }

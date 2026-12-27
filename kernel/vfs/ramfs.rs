@@ -6221,6 +6221,10 @@ impl FileSystem for RamFs {
         true
     }
 
+    fn supports_acct_target(&self) -> bool {
+        true
+    }
+
     fn statfs(&self) -> Result<FsStat, FsError> {
         let (total_blocks, free_blocks, f_files, f_ffree) = if let Some(ref q) = self.mount_quota {
             let total = (q.max_bytes.div_ceil(4096)) as u64;

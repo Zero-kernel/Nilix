@@ -163,6 +163,7 @@ impl OverlayLayer {
 pub struct OverlayFs {
     fs_id: u64,
     stack_depth: u8,
+    userspace_blocking: bool,
     config: OverlayConfig,
     upper: Option<OverlayLayer>,
     work: Option<OverlayLayer>,
@@ -317,42 +318,13 @@ pub struct OverlayInode {
 
 impl OverlayInode {
     /// True if any backing layer of this overlay mount is a userspace-blocking
-    /// filesystem (FUSE, virtiofs, etc.), inspected recursively up to `depth`.
+    /// filesystem (FUSE, virtiofs, etc.). Fails closed (`true`) if the parent
+    /// `OverlayFs` has already been torn down.
     pub(crate) fn is_userspace_backed(&self) -> bool {
-        fn layer_is_userspace_backed(fs: &dyn FileSystem, depth: usize) -> bool {
-            if fs.is_userspace_blocking() || matches!(fs.fs_type(), "fuse" | "virtiofs") {
-                return true;
-            }
-            if depth == 0 {
-                return false;
-            }
-            if let Some(ovl) = fs.root_inode().as_any().downcast_ref::<OverlayInode>() {
-                if let Some(ovl_fs) = ovl.fs.get().and_then(|w| w.upgrade()) {
-                    return ovl_fs
-                        .upper
-                        .as_ref()
-                        .is_some_and(|l| layer_is_userspace_backed(l.fs.as_ref(), depth - 1))
-                        || ovl_fs
-                            .lowers
-                            .as_slice()
-                            .iter()
-                            .any(|l| layer_is_userspace_backed(l.fs.as_ref(), depth - 1));
-                }
-            }
-            false
-        }
-
         let Some(fs) = self.fs.get().and_then(|w| w.upgrade()) else {
-            return false;
+            return true;
         };
-        fs.upper
-            .as_ref()
-            .is_some_and(|l| layer_is_userspace_backed(l.fs.as_ref(), 4))
-            || fs
-                .lowers
-                .as_slice()
-                .iter()
-                .any(|l| layer_is_userspace_backed(l.fs.as_ref(), 4))
+        fs.is_userspace_blocking()
     }
 }
 
@@ -808,9 +780,17 @@ impl OverlayFs {
         .map_err(|_| FsError::NoMem)?;
         root.self_weak.call_once(|| Arc::downgrade(&root));
 
+        let layer_is_userspace_blocking = |layer: &OverlayLayer| {
+            layer.fs.is_userspace_blocking() || matches!(layer.fs.fs_type(), "fuse" | "virtiofs")
+        };
+        let userspace_blocking = upper.as_ref().is_some_and(layer_is_userspace_blocking)
+            || work.as_ref().is_some_and(layer_is_userspace_blocking)
+            || lowers.as_slice().iter().any(layer_is_userspace_blocking);
+
         let fs = Arc::try_new(Self {
             fs_id,
             stack_depth,
+            userspace_blocking,
             config,
             upper,
             work,
@@ -2773,6 +2753,18 @@ impl FileSystem for OverlayFs {
 
     fn is_inherently_readonly(&self) -> bool {
         self.upper.is_none()
+    }
+
+    fn is_userspace_blocking(&self) -> bool {
+        self.userspace_blocking
+    }
+
+    fn supports_acct_target(&self) -> bool {
+        !self.userspace_blocking
+            && self
+                .upper
+                .as_ref()
+                .is_some_and(|u| u.fs.supports_acct_target())
     }
 
     fn is_loop_backed(&self) -> bool {
