@@ -13046,7 +13046,7 @@ impl Drop for PerfEventFdOwner {
                     let _ = crate::probes::remove_int3_kprobe(probe_slot);
                 }
                 PERF_TYPE_UPROBE => {
-                    let _ = crate::probes::remove_int3_uprobe(probe_slot);
+                    crate::probes::remove_int3_uprobe_or_defer(probe_slot);
                 }
                 _ => {}
             }
@@ -23202,13 +23202,18 @@ mod uring_wave4_tests {
             ..Default::default()
         };
         let mut urflags = crate::probes::RFLAGS_IF | 0x2;
+        let xol_va = crate::probes::handle_uprobe_breakpoint(7777, base + 13, &uregs, &mut urflags)
+            .expect("uprobe #BP returns XOL address");
+        assert_ne!(xol_va, base + 12);
+        // `0xCC` stays armed in user `.text` during out-of-line execution.
         assert_eq!(
-            crate::probes::handle_uprobe_breakpoint(7777, base + 13, &uregs, &mut urflags),
-            Some(base + 12)
+            unsafe { core::ptr::read_volatile((base + 12) as *const u8) },
+            crate::probes::INT3_OPCODE
         );
+        // `48 90` (2-byte REX.W NOP) + trailing `0xCC`: `#BP` at `xol_va + 3` resumes at `base + 14`.
         assert_eq!(
-            crate::probes::handle_uprobe_singlestep(7777, &mut urflags),
-            crate::probes::UprobeStepOutcome::Handled
+            crate::probes::handle_uprobe_breakpoint(7777, xol_va + 3, &uregs, &mut urflags),
+            Some(base + 14)
         );
         assert_eq!(up_state.tp_hits.load(Ordering::Acquire), 1);
         assert!(crate::ebpf::BpfMapRuntime::lookup_copy(
