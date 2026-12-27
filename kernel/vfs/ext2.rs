@@ -29720,15 +29720,7 @@ mod ext2_fastpath_tests {
             fs.create(&root, name, FileMode::socket(0o700), &topology.setup(0, 0))
                 .unwrap()
         };
-        let task = |pid| lsm::ProcessCtx {
-            pid,
-            tgid: pid,
-            uid: 1000,
-            gid: 1000,
-            euid: 1000,
-            egid: 1000,
-            cap: None,
-        };
+        let task = |pid| lsm::ProcessCtx::new(pid, pid, 1000, 1000, 1000, 1000);
         let cred = |pid| UnixPeerCred {
             host_tgid: pid,
             host_uid: Some(1000),
