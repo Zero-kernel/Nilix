@@ -1273,8 +1273,11 @@ impl Drop for FuseInode {
             }
             if let Some(forget_node) = self.final_forget.take() {
                 forget_node.commit_forget(self.nodeid, nlookup);
-            } else {
-                fs.channel.queue_forget(self.nodeid, nlookup);
+            } else if fs.channel.queue_forget(self.nodeid, nlookup).is_err() {
+                debug_assert!(
+                    false,
+                    "non-root FuseInode dropped without pre-allocated final_forget"
+                );
             }
         }
     }
