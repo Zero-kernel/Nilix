@@ -55,6 +55,18 @@ SECTIONS {
         PROVIDE(rodata_end = .);
     }
 
+    /* Static PIE: keep relocation targets in a writable PT_LOAD until the
+     * bootloader has applied .rela.dyn. The kernel seals these pages RO+NX
+     * before SMP. Capture them before the broad .data.* wildcard below. */
+    . = ALIGN(4096);
+    .data.rel.ro : AT(KERNEL_PHYS_BASE + (ADDR(.data.rel.ro) - KERNEL_TEXT_BASE)) ALIGN(4096) {
+        PROVIDE(data_rel_ro_start = .);
+        *(.data.rel.ro .data.rel.ro.*)
+        *(.got .got.plt)
+        . = ALIGN(4096);
+        PROVIDE(data_rel_ro_end = .);
+    }
+
     /* Full KPTI entry-island initialized data (SYSCALL_PERCPU, PER_CPU_TSS,
      * PER_CPU_GDT, IDT_STORAGE). Placed before `.data` so `*(.data.kpti*)` is
      * captured before `*(.data .data.*)` and starts on its own 4 KiB page. */
