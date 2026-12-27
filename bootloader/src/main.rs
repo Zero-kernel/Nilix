@@ -14,10 +14,12 @@ use alloc::vec::Vec;
 use boot_config::{
     apply_boot_tries_policy_with_limit, apply_components_to_cmdline_checked,
     clamp_cmdline_tokens_checked, effective_tries_for, parse_boot_config, try_append_cmdline_token,
-    BootComponent, BootRole, BootTriesState, ParsedBootConfig, MAX_BOOT_CFG_SIZE, MAX_BOOT_ENTRIES,
-    MAX_BOOT_TRIES_SIZE, MAX_CMDLINE_BYTES,
+    BootComponent, BootRole, BootTriesState, FallbackPolicy, ParsedBootConfig, KERNEL_PAGE_CLAIMED,
+    KERNEL_PAGE_EXECUTABLE, KERNEL_PAGE_SIZE, KERNEL_PAGE_WRITABLE, MAX_BOOT_CFG_SIZE,
+    MAX_BOOT_ENTRIES, MAX_BOOT_TRIES_SIZE, MAX_CMDLINE_BYTES, RECOVERY_CMDLINE,
 };
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, Ordering};
 use log::{error, info, warn};
 use sha256::{constant_time_eq, format_hex_prefix, Sha256};
 use uefi::prelude::*;
@@ -32,6 +34,7 @@ use uefi::table::boot::{
     AllocateType, BootServices, EventType, MemoryType, ScopedProtocol, TimerTrigger, Tpl,
 };
 use uefi::table::cfg::{ACPI2_GUID, ACPI_GUID};
+use uefi::table::runtime::ResetType;
 use uefi::CStr16;
 use uefi::Identify;
 use xmas_elf::program::Type;
@@ -834,6 +837,7 @@ pub(crate) struct BootEntry {
     pub(crate) tries: Option<u8>,
     pub(crate) effective_tries: Option<u8>,
     pub(crate) cmdline: String,
+    inherited_policy: Option<FallbackPolicy>,
     /// Optional foreign `SimpleFileSystem` handle (e.g. an installed local-disk
     /// ESP detected when booting from Live ISO/USB media). `None` loads from
     /// the current boot volume.
@@ -875,6 +879,7 @@ impl BootConfig {
                     tries: e.tries,
                     effective_tries,
                     cmdline: e.cmdline,
+                    inherited_policy: e.inherited_policy,
                     fs_handle: None,
                     fallback_entry: None,
                     volume_entry_ids: Vec::new(),
@@ -1094,7 +1099,10 @@ fn synthesize_emergency_fallback_config(
             initramfs_sha256: None,
             tries: None,
             effective_tries: None,
-            cmdline: "console=ttyS0 selftest=0 nilix.mode=recovery".to_string(),
+            // No parseable selection survives here. Firmware LoadOptions
+            // still apply at handoff and in the automatic digest check.
+            cmdline: RECOVERY_CMDLINE.to_string(),
+            inherited_policy: Some(FallbackPolicy::default()),
             fs_handle: None,
             fallback_entry: None,
             volume_entry_ids: Vec::new(),
@@ -1362,6 +1370,7 @@ fn discover_installed_os_entry(
                 tries: kg.tries,
                 effective_tries: kg.effective_tries,
                 cmdline: kg.cmdline.clone(),
+                inherited_policy: kg.inherited_policy,
                 fs_handle: Some(fs_handle),
                 fallback_entry: None,
                 volume_entry_ids: Vec::new(),
@@ -1378,6 +1387,7 @@ fn discover_installed_os_entry(
             tries: entry.tries,
             effective_tries: entry.effective_tries,
             cmdline: entry.cmdline.clone(),
+            inherited_policy: entry.inherited_policy,
             fs_handle: Some(fs_handle),
             fallback_entry,
             volume_entry_ids,
@@ -2199,13 +2209,18 @@ fn try_load_initramfs_from_volume(
     Ok((phys_addr, file_size as u64))
 }
 
+struct VerifiedKernel {
+    data: Vec<u8>,
+    page_permissions: Vec<u8>,
+}
+
 /// Non-panicking kernel file reader with optional SHA-256 digest and ELF header
 /// verification so corrupt/tampered generations cleanly roll back.
 fn load_and_verify_kernel_bytes(
     root_dir: &mut Directory,
     rel_path: &str,
     expected_sha256: Option<[u8; 32]>,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<VerifiedKernel, &'static str> {
     let data = match read_bounded_file(root_dir, rel_path, KERNEL_MAX_FILE_SIZE) {
         FileReadOutcome::Ok(bytes) => bytes,
         FileReadOutcome::NotFound => return Err("kernel file not found"),
@@ -2450,7 +2465,28 @@ fn load_and_verify_kernel_bytes(
         return Err("ELF missing section headers required for PIE/KASLR");
     }
 
-    Ok(data)
+    // Use the same image-relative offsets as the copy loop. Even disjoint
+    // R-X and RW segments can share one physical page after placement.
+    let mut page_permissions = Vec::new();
+    page_permissions
+        .try_reserve_exact(pages)
+        .map_err(|_| "kernel page-permission allocation failed")?;
+    page_permissions.resize(pages, 0);
+    for ph in elf.program_iter() {
+        if ph.get_type() == Ok(Type::Load) && ph.virtual_addr() >= KERNEL_VIRT_BASE {
+            boot_config::record_load_permissions(
+                &mut page_permissions,
+                ph.virtual_addr() - min_addr,
+                ph.mem_size(),
+                ph.flags().is_write(),
+                ph.flags().is_execute(),
+            )?;
+        }
+    }
+    Ok(VerifiedKernel {
+        data,
+        page_permissions,
+    })
 }
 
 struct BootCandidate {
@@ -2464,7 +2500,7 @@ struct BootCandidate {
     cmdline_truncated: bool,
     decrement_tries: Option<(String, u8)>,
     prune_ids: Vec<String>,
-    is_fallback: bool,
+    fallback_policy: Option<FallbackPolicy>,
 }
 
 /// 内存映射信息，传递给内核
@@ -2617,11 +2653,6 @@ fn range_overlaps_any(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
     ranges.iter().any(|&(lo, hi)| lo < end && start < hi)
 }
 
-const KERNEL_PAGE_SIZE: u64 = 4096;
-const KERNEL_PAGE_EXECUTABLE: u8 = 1 << 0;
-const KERNEL_PAGE_WRITABLE: u8 = 1 << 1;
-const KERNEL_PAGE_CLAIMED: u8 = 1 << 2;
-
 struct KernelPagePermissions {
     phys_base: u64,
     pages: Vec<u8>,
@@ -2646,10 +2677,10 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     info!("Initializing...");
 
     let (uefi_extra_len, uefi_extra_buf) = read_uefi_load_options(handle, &system_table);
-    let extra_trimmed_len = core::str::from_utf8(&uefi_extra_buf[..uefi_extra_len])
+    let load_options = core::str::from_utf8(&uefi_extra_buf[..uefi_extra_len])
         .unwrap_or("")
-        .trim()
-        .len();
+        .trim();
+    let extra_trimmed_len = load_options.len();
     let max_menu_bytes = if extra_trimmed_len == 0 {
         MAX_CMDLINE_BYTES
     } else {
@@ -2694,6 +2725,12 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
     let (candidates, has_boot_cfg): (Vec<BootCandidate>, bool) = if let Some(ref cfg) = boot_cfg {
         let (idx, cmd, cmd_truncated) = run_boot_menu(&mut system_table, cfg, max_menu_bytes);
+        if let Err(err) = system_table
+            .boot_services()
+            .set_watchdog_timer(300, 0x10000, None)
+        {
+            warn!("Failed to re-arm firmware watchdog: {:?}", err.status());
+        }
         let entry = &cfg.entries[idx];
         info!("Selected boot entry [{}]: {}", idx + 1, entry.title);
 
@@ -2719,6 +2756,10 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             boot_volume_ids
         };
 
+        let fallback_policy = entry.inherited_policy.unwrap_or_default().after_failure(
+            &cmd,
+            entry.kernel_sha256.is_some() || entry.initramfs_sha256.is_some(),
+        );
         let mut list = Vec::new();
         list.push(BootCandidate {
             label: entry.title.clone(),
@@ -2727,18 +2768,18 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             initramfs_path: entry.initramfs.clone(),
             initramfs_sha256: entry.initramfs_sha256,
             fs_handle: entry.fs_handle,
-            cmdline: Some(cmd),
+            cmdline: Some(cmd.clone()),
             cmdline_truncated: cmd_truncated,
             decrement_tries,
             prune_ids: cand_prune_ids,
-            is_fallback: false,
+            fallback_policy: entry.inherited_policy,
         });
 
         // Helper: validate that a fallback candidate's configured cmdline fits
         // within `max_menu_bytes` without dropping any token; strip any stale
         // `nilix.rollback_from=` marker and append the new marker only if it fits.
         let build_rollback_cmdline = |base: &str| -> (String, bool) {
-            let stripped = boot_config::strip_rollback_marker(base);
+            let stripped = boot_config::fallback_cmdline(&cmd, base);
             match clamp_cmdline_tokens_checked(&stripped, max_menu_bytes) {
                 Err(_) => (String::new(), true),
                 Ok(intact_base) => {
@@ -2771,7 +2812,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 cmdline_truncated: kg_truncated,
                 decrement_tries: None,
                 prune_ids: Vec::new(),
-                is_fallback: true,
+                fallback_policy: Some(fallback_policy),
             });
         } else if entry.fs_handle.is_none() {
             if let Some(kg_idx) = cfg.known_good_index {
@@ -2789,7 +2830,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         cmdline_truncated: kg_truncated,
                         decrement_tries: None,
                         prune_ids: Vec::new(),
-                        is_fallback: true,
+                        fallback_policy: Some(fallback_policy),
                     });
                 }
             }
@@ -2801,12 +2842,16 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 .iter()
                 .any(|c| c.fs_handle.is_none() && c.kernel_path == fb_path)
             {
-                let (fb_cmd, fb_truncated) =
-                    build_rollback_cmdline("console=ttyS0 selftest=0 nilix.mode=recovery");
+                let (fb_cmd, fb_truncated) = build_rollback_cmdline(RECOVERY_CMDLINE);
                 list.push(BootCandidate {
                     label: format!("emergency fallback (\\{})", fb_path),
                     kernel_path: fb_path.to_string(),
-                    kernel_sha256: None,
+                    // Only a configured pin for this path on the boot volume applies.
+                    kernel_sha256: cfg
+                        .entries
+                        .iter()
+                        .filter(|e| e.fs_handle.is_none() && e.kernel == fb_path)
+                        .find_map(|e| e.kernel_sha256),
                     initramfs_path: None,
                     initramfs_sha256: None,
                     fs_handle: None,
@@ -2814,7 +2859,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                     cmdline_truncated: fb_truncated,
                     decrement_tries: None,
                     prune_ids: Vec::new(),
-                    is_fallback: true,
+                    fallback_policy: Some(fallback_policy),
                 });
             }
         }
@@ -2833,7 +2878,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 cmdline_truncated: false,
                 decrement_tries: None,
                 prune_ids: Vec::new(),
-                is_fallback: false,
+                fallback_policy: None,
             }],
             false,
         )
@@ -2854,7 +2899,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         menu_cmdline_truncated,
     ) = {
         let boot_services = system_table.boot_services();
-        let mut loaded: Option<(Vec<u8>, u64, u64, Option<String>, bool)> = None;
+        let mut loaded = None;
 
         for cand in &candidates {
             if cand.cmdline_truncated {
@@ -2864,7 +2909,18 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 );
                 continue;
             }
-            if cand.is_fallback {
+            if let Some(policy) = cand.fallback_policy {
+                if !policy.allows(
+                    cand.cmdline.as_deref().unwrap_or(""),
+                    load_options,
+                    cand.kernel_sha256,
+                ) {
+                    error!(
+                        "Refusing automatic fallback '{}': missing required kernel SHA-256",
+                        cand.label
+                    );
+                    continue;
+                }
                 warn!(
                     "P0 fail-safe rollback: attempting {} (\\{})",
                     cand.label, cand.kernel_path
@@ -2927,7 +2983,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             }
 
             info!("Loading kernel \\{}...", cand.kernel_path);
-            let kernel_data = match load_and_verify_kernel_bytes(
+            let verified = match load_and_verify_kernel_bytes(
                 &mut root_dir,
                 &cand.kernel_path,
                 cand.kernel_sha256,
@@ -2962,9 +3018,9 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 (0u64, 0u64)
             };
 
-            info!("Kernel loaded: {} bytes", kernel_data.len());
+            info!("Kernel loaded: {} bytes", verified.data.len());
             loaded = Some((
-                kernel_data,
+                verified,
                 initrd_base,
                 initrd_size,
                 cand.cmdline.clone(),
@@ -2974,7 +3030,10 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         }
 
         let (
-            kernel_data,
+            VerifiedKernel {
+                data: kernel_data,
+                page_permissions,
+            },
             initramfs_phys_base,
             initramfs_phys_size,
             final_cmdline,
@@ -3097,12 +3156,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         if !actual_phys_base.is_multiple_of(KERNEL_PAGE_SIZE) {
             panic!("UEFI kernel allocation is not page aligned");
         }
-        let mut page_permissions = Vec::new();
-        page_permissions
-            .try_reserve_exact(pages)
-            .expect("kernel page-permission allocation failed");
-        page_permissions.resize(pages, 0);
-        let mut kernel_permissions = KernelPagePermissions {
+        let kernel_permissions = KernelPagePermissions {
             phys_base: actual_phys_base,
             pages: page_permissions,
         };
@@ -3177,53 +3231,6 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 || segment_file_end > image_end
             {
                 panic!("ELF LOAD destination exceeds allocated image");
-            }
-
-            // Classify final permissions at the architectural 4 KiB page
-            // granularity.  The kernel's legitimate text/data boundary can
-            // share a 2 MiB bucket, especially with a 64 KiB KASLR slide; a
-            // huge-page-only classifier would reject that image or force the
-            // whole bucket W+X.  Mixed buckets are split into 4 KiB leaves
-            // when the new page tables are built below.
-            let first_page = usize::try_from(
-                phys_addr
-                    .checked_sub(actual_phys_base)
-                    .expect("ELF LOAD starts below kernel allocation")
-                    / KERNEL_PAGE_SIZE,
-            )
-            .expect("ELF LOAD first page index overflow");
-            let last_page = usize::try_from(
-                segment_mem_end
-                    .saturating_sub(1)
-                    .checked_sub(actual_phys_base)
-                    .expect("ELF LOAD ends below kernel allocation")
-                    / KERNEL_PAGE_SIZE,
-            )
-            .expect("ELF LOAD last page index overflow");
-            if last_page >= kernel_permissions.pages.len() {
-                panic!("ELF LOAD permission range exceeds allocated image");
-            }
-            let segment_executable = program_header.flags().is_execute();
-            let segment_writable = program_header.flags().is_write();
-            let segment_permissions = KERNEL_PAGE_CLAIMED
-                | if segment_executable {
-                    KERNEL_PAGE_EXECUTABLE
-                } else {
-                    0
-                }
-                | if segment_writable {
-                    KERNEL_PAGE_WRITABLE
-                } else {
-                    0
-                };
-            for page_index in first_page..=last_page {
-                let current = kernel_permissions.pages[page_index];
-                if (segment_executable && current & KERNEL_PAGE_WRITABLE != 0)
-                    || (segment_writable && current & KERNEL_PAGE_EXECUTABLE != 0)
-                {
-                    panic!("ELF LOAD segments require a writable/executable 4 KiB page");
-                }
-                kernel_permissions.pages[page_index] = current | segment_permissions;
             }
 
             // 清零整个段内存区域（包括.bss）
@@ -3922,6 +3929,8 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // 退出 UEFI 引导服务，获取最终的内存映射
     // 这必须在页表设置之后、跳转之前完成
     let memory_map = unsafe {
+        // Even a failed first ExitBootServices attempt restricts boot services.
+        BOOT_SERVICES_EXITED.store(true, Ordering::Release);
         let (_runtime_system_table, memory_map) =
             system_table.exit_boot_services(MemoryType::LOADER_DATA);
         memory_map
@@ -4022,19 +4031,28 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     }
 }
 
+static BOOT_SERVICES_EXITED: AtomicBool = AtomicBool::new(false);
+
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    log::error!("BOOTLOADER PANIC: {}", info);
-
-    // 在屏幕上显示 panic
-    unsafe {
-        let vga = 0xb8000 as *mut u8;
-        let msg = b"BOOT PANIC!";
-        for (i, &byte) in msg.iter().enumerate() {
-            *vga.offset(i as isize * 2) = byte;
-            *vga.offset(i as isize * 2 + 1) = 0x4F;
+    if !BOOT_SERVICES_EXITED.load(Ordering::Acquire) {
+        if let Some(table) = uefi::table::system_table_boot() {
+            error!("BOOTLOADER PANIC: {}", info);
+            table.boot_services().stall(3_000_000);
+            table
+                .runtime_services()
+                .reset(ResetType::COLD, Status::ABORTED, None);
         }
     }
 
-    loop {}
+    // No console, allocator or Stall during/after ExitBootServices.
+    for _ in 0..1_000_000 {
+        core::hint::spin_loop();
+    }
+    if let Some(table) = uefi::table::system_table_runtime() {
+        // SAFETY: firmware mappings remain active until the noreturn CR3 stub.
+        unsafe { table.runtime_services() }.reset(ResetType::COLD, Status::ABORTED, None);
+    }
+    // A missing runtime table violates the UEFI entry contract.
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }

@@ -27,6 +27,104 @@ pub const MAX_BOOT_TRIES: u8 = 9;
 /// Default boot attempts assigned to a `role staged` entry if `tries` is omitted.
 pub const DEFAULT_STAGED_TRIES: u8 = 3;
 
+pub const KERNEL_PAGE_SIZE: u64 = 4096;
+pub const KERNEL_PAGE_EXECUTABLE: u8 = 1 << 0;
+pub const KERNEL_PAGE_WRITABLE: u8 = 1 << 1;
+pub const KERNEL_PAGE_CLAIMED: u8 = 1 << 2;
+
+/// Merge a high-half PT_LOAD's memory extent (including .bss) into the
+/// image-relative permission map used for the final 4 KiB leaves.
+pub fn record_load_permissions(
+    pages: &mut [u8],
+    offset: u64,
+    mem_size: u64,
+    writable: bool,
+    executable: bool,
+) -> Result<(), &'static str> {
+    if mem_size == 0 {
+        return Ok(());
+    }
+    let last = offset
+        .checked_add(mem_size - 1)
+        .ok_or("ELF LOAD range overflow")?;
+    let first_page = usize::try_from(offset / KERNEL_PAGE_SIZE).map_err(|_| "ELF page overflow")?;
+    let last_page = usize::try_from(last / KERNEL_PAGE_SIZE).map_err(|_| "ELF page overflow")?;
+    let extent = pages
+        .get_mut(first_page..=last_page)
+        .ok_or("ELF LOAD permission range exceeds image")?;
+    let mut flags = KERNEL_PAGE_CLAIMED;
+    if writable {
+        flags |= KERNEL_PAGE_WRITABLE;
+    }
+    if executable {
+        flags |= KERNEL_PAGE_EXECUTABLE;
+    }
+    for page in extent {
+        *page |= flags;
+        if *page & KERNEL_PAGE_WRITABLE != 0 && *page & KERNEL_PAGE_EXECUTABLE != 0 {
+            return Err("ELF LOAD segments require a writable/executable 4 KiB page");
+        }
+    }
+    Ok(())
+}
+
+pub const RECOVERY_CMDLINE: &str = "console=ttyS0 selftest=0 nilix.mode=recovery";
+
+fn profile_value(token: &str) -> Option<&str> {
+    let (key, value) = token.split_once('=')?;
+    key.eq_ignore_ascii_case("profile").then_some(value)
+}
+
+/// Match the kernel's case-insensitive secure profile aliases.
+fn requests_secure_profile(cmdline: &str) -> bool {
+    cmdline
+        .split_ascii_whitespace()
+        .filter_map(profile_value)
+        .any(|value| {
+            ["secure", "strict", "hardened"]
+                .iter()
+                .any(|alias| value.eq_ignore_ascii_case(alias))
+        })
+}
+
+/// Automatic rollback can happen before the menu (exhausted tries) or
+/// after selection. Never substitute the failed image's hash for another's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FallbackPolicy {
+    require_digest: bool,
+}
+
+impl FallbackPolicy {
+    pub fn after_failure(self, cmdline: &str, pinned: bool) -> Self {
+        Self {
+            require_digest: self.require_digest || pinned || requests_secure_profile(cmdline),
+        }
+    }
+
+    pub fn allows(self, cmdline: &str, load_options: &str, digest: Option<[u8; 32]>) -> bool {
+        digest.is_some()
+            || !(self.require_digest
+                || requests_secure_profile(cmdline)
+                || requests_secure_profile(load_options))
+    }
+}
+
+/// Keep the complete profile sequence (the kernel rejects malformed tokens
+/// and uses the last valid value). Replace conflicting fallback profiles.
+/// Keep the full result until the caller checks its effective menu budget.
+pub fn fallback_cmdline(selected: &str, base: &str) -> String {
+    let profiles = selected
+        .split_ascii_whitespace()
+        .filter(|token| profile_value(token).is_some());
+    let inherit = profiles.clone().next().is_some();
+    base.split_ascii_whitespace()
+        .filter(|token| !token.starts_with("nilix.rollback_from="))
+        .filter(|token| !inherit || profile_value(token).is_none())
+        .chain(profiles)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Role classification for a `\loader\nilix.cfg` v2 boot entry.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BootRole {
@@ -76,6 +174,7 @@ pub struct ParsedBootEntry {
     pub initramfs_sha256: Option<[u8; 32]>,
     pub tries: Option<u8>,
     pub cmdline: String,
+    pub inherited_policy: Option<FallbackPolicy>,
 }
 
 /// Parsed representation of `\loader\nilix.cfg` (Schema v1 & v2).
@@ -320,6 +419,7 @@ pub fn parse_boot_config(raw: &[u8]) -> Option<ParsedBootConfig> {
                         initramfs_sha256: None,
                         tries: None,
                         cmdline: String::new(),
+                        inherited_policy: None,
                     });
                     active_entry = Some(idx);
                 } else {
@@ -727,7 +827,11 @@ pub fn apply_boot_tries_policy_with_limit(
 
     cfg.default_index = kg_idx;
     let rollback_tok = format!("nilix.rollback_from={}", failed_id);
-    let base_without_stale_rb = strip_rollback_marker(&cfg.entries[kg_idx].cmdline);
+    let base_without_stale_rb = fallback_cmdline(&def_entry.cmdline, &cfg.entries[kg_idx].cmdline);
+    cfg.entries[kg_idx].inherited_policy = Some(FallbackPolicy::default().after_failure(
+        &def_entry.cmdline,
+        def_entry.kernel_sha256.is_some() || def_entry.initramfs_sha256.is_some(),
+    ));
     let default_enabled: Vec<bool> = cfg.components.iter().map(|c| c.default_enabled).collect();
     let updated_ok =
         try_append_cmdline_token(&base_without_stale_rb, &rollback_tok, max_cmdline_bytes)
@@ -756,6 +860,97 @@ mod tests {
 
     const SAMPLE_SHA_A: &str = "4d9c8e12f0a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabb";
     const SAMPLE_SHA_B: &str = "9b2a7c34e1f0d9c8b7a69584736251403f2e1d0c9b8a7968574635241302f1e0";
+
+    #[test]
+    fn shared_page_wx_fails_in_either_load_order() {
+        for write_first in [false, true] {
+            let mut pages = [0; 2];
+            // Disjoint byte ranges meet in the middle of the second page.
+            record_load_permissions(&mut pages, 0, 0x1800, write_first, !write_first).unwrap();
+            assert!(
+                record_load_permissions(&mut pages, 0x1800, 1, !write_first, write_first).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn load_permissions_respect_boundaries_and_zero_length_segments() {
+        let mut pages = [0; 2];
+        record_load_permissions(&mut pages, 0, 4096, false, true).unwrap();
+        record_load_permissions(&mut pages, 4095, 0, true, false).unwrap();
+        record_load_permissions(&mut pages, 4095, 2, false, false).unwrap();
+        record_load_permissions(&mut pages, 4096, 4096, true, false).unwrap();
+        assert_eq!(
+            pages,
+            [
+                KERNEL_PAGE_CLAIMED | KERNEL_PAGE_EXECUTABLE,
+                KERNEL_PAGE_CLAIMED | KERNEL_PAGE_WRITABLE
+            ]
+        );
+        assert!(record_load_permissions(&mut pages, 8192, 1, true, false).is_err());
+        assert!(record_load_permissions(&mut pages, u64::MAX, 2, true, false).is_err());
+    }
+
+    #[test]
+    fn fallback_inherits_only_profiles_and_rejects_overflow() {
+        let selected = "root=bad profile=balanced PROFILE=secure selftest=1";
+        let recovery = fallback_cmdline(selected, RECOVERY_CMDLINE);
+        assert_eq!(
+            recovery,
+            format!("{RECOVERY_CMDLINE} profile=balanced PROFILE=secure")
+        );
+        assert!(clamp_cmdline_tokens_checked(&recovery, recovery.len() - 1).is_err());
+        assert_eq!(
+            fallback_cmdline(
+                "profile=performance",
+                "root=ok PROFILE=balanced nilix.rollback_from=old"
+            ),
+            "root=ok profile=performance"
+        );
+        assert_eq!(
+            fallback_cmdline("quiet", "profile=secure"),
+            "profile=secure"
+        );
+    }
+
+    #[test]
+    fn automatic_fallback_requires_its_own_digest_for_secure_or_pinned_selection() {
+        let recovery = FallbackPolicy::default();
+        assert!(recovery.allows(RECOVERY_CMDLINE, "", None));
+        assert!(!recovery.allows(RECOVERY_CMDLINE, "PROFILE=Secure", None));
+        assert!(!recovery.allows("profile=secure", "", None));
+        for (selected, pinned) in [
+            ("profile=secure", false),
+            ("PROFILE=Strict", false),
+            ("profile=hardened", false),
+            ("profile=balanced", true),
+        ] {
+            let policy = recovery.after_failure(selected, pinned);
+            assert!(!policy.allows(RECOVERY_CMDLINE, "", None));
+            assert!(policy.allows(RECOVERY_CMDLINE, "", Some([42; 32])));
+            assert!(!policy
+                .after_failure("quiet", false)
+                .allows(RECOVERY_CMDLINE, "", None));
+        }
+    }
+
+    #[test]
+    fn exhausted_tries_preserve_policy_through_known_good_and_recovery() {
+        let mut cfg = parse_boot_config(
+            b"schema 2\ndefault new\nknown_good old\nentry New\n id new\n tries 1\n cmdline profile=secure\nentry Stable\n id old\n cmdline root=ok profile=balanced\n",
+        ).unwrap();
+        let state = BootTriesState::parse_strict(b"new 0\n").unwrap();
+        assert_eq!(
+            apply_boot_tries_policy(&mut cfg, &state).as_deref(),
+            Some("new")
+        );
+        let kg = &cfg.entries[cfg.default_index];
+        assert_eq!(kg.cmdline, "root=ok profile=secure nilix.rollback_from=new");
+        assert!(!kg
+            .inherited_policy
+            .unwrap()
+            .allows(&kg.cmdline, "", kg.kernel_sha256));
+    }
 
     #[test]
     fn parse_v1_backward_compat() {
