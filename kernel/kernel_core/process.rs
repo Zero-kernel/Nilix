@@ -4194,9 +4194,12 @@ pub struct MmState {
     /// non-shared lazy-anon VMAs in `mmap_regions` so `reserve_shared_fault_pt`
     /// and `reclaim_empty_shared_fault_pt_capacity` run in O(1) on hot
     /// `mmap`/`munmap` loops instead of scanning `mmap_regions`.
+    /// Stored as `u32` (48-bit x86-64 user VA spans at most ~64M PT frames) so
+    /// adding `secret_locked_vm_bytes` keeps `MmState`/`MmLock` within the 1x
+    /// boot `CoreProcess` budget.
     pub(crate) lazy_anon_cache_valid: bool,
-    pub(crate) lazy_anon_region_count: usize,
-    pub(crate) lazy_pt_bound_slots: usize,
+    pub(crate) lazy_anon_region_count: u32,
+    pub(crate) lazy_pt_bound_slots: u32,
 
     /// Linux 6.3+ `prctl(PR_SET_MDWE)` / `prctl(PR_GET_MDWE)` address-space
     /// Memory-Deny-Write-Execute flags (`MMF_VM_MDWE` / `MMF_VM_MDWE_NO_INHERIT`).
@@ -5752,9 +5755,14 @@ impl MmState {
             return;
         }
         if length > 0 {
-            if let Some(bound) = Self::shared_pt_bound(base, length) {
-                if let Some(next_slots) = self.lazy_pt_bound_slots.checked_add(bound) {
-                    self.lazy_anon_region_count += 1;
+            if let Some(bound) =
+                Self::shared_pt_bound(base, length).and_then(|b| u32::try_from(b).ok())
+            {
+                if let (Some(next_count), Some(next_slots)) = (
+                    self.lazy_anon_region_count.checked_add(1),
+                    self.lazy_pt_bound_slots.checked_add(bound),
+                ) {
+                    self.lazy_anon_region_count = next_count;
                     self.lazy_pt_bound_slots = next_slots;
                     return;
                 }
@@ -5769,7 +5777,9 @@ impl MmState {
             return;
         }
         if length > 0 {
-            if let Some(bound) = Self::shared_pt_bound(base, length) {
+            if let Some(bound) =
+                Self::shared_pt_bound(base, length).and_then(|b| u32::try_from(b).ok())
+            {
                 if self.lazy_anon_region_count > 0 && self.lazy_pt_bound_slots >= bound {
                     self.lazy_anon_region_count -= 1;
                     self.lazy_pt_bound_slots -= bound;
@@ -5784,16 +5794,16 @@ impl MmState {
         if self.lazy_anon_cache_valid {
             return Ok(());
         }
-        let mut count = 0usize;
-        let mut slots = 0usize;
+        let mut count = 0u32;
+        let mut slots = 0u32;
         for (&base, &entry) in self.mmap_regions.iter() {
             if entry.is_lazy_anon() && !entry.is_prot_none() && !entry.is_shared() {
                 let length = entry.len();
                 if length > 0 {
-                    slots = slots
-                        .checked_add(Self::shared_pt_bound(base, length).ok_or(())?)
-                        .ok_or(())?;
-                    count += 1;
+                    let bound = u32::try_from(Self::shared_pt_bound(base, length).ok_or(())?)
+                        .map_err(|_| ())?;
+                    slots = slots.checked_add(bound).ok_or(())?;
+                    count = count.checked_add(1).ok_or(())?;
                 }
             }
         }
@@ -5822,7 +5832,7 @@ impl MmState {
     ) -> Result<(), ()> {
         self.sync_lazy_anon_cache()?;
         let mut additional = extra_slots
-            .checked_add(self.lazy_pt_bound_slots)
+            .checked_add(self.lazy_pt_bound_slots as usize)
             .ok_or(())?;
         for (&base, region) in self.shared_regions.iter() {
             let length = region.page_count.checked_mul(0x1000).ok_or(())?;
@@ -36786,6 +36796,10 @@ mod process_hotpath_tests {
         assert!(
             core::mem::size_of::<SharedCredentials>() <= 160,
             "SharedCredentials size must stay within the 160-byte 1x boot CoreProcess budget"
+        );
+        assert!(
+            core::mem::size_of::<MmState>() <= 888,
+            "MmState size must stay within the 888-byte 1x boot CoreProcess budget"
         );
     }
 
