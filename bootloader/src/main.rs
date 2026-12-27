@@ -12,7 +12,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use boot_config::{
-    apply_boot_tries_policy_with_limit, apply_components_to_cmdline_checked,
+    apply_boot_tries_policy_with_options, apply_components_to_cmdline_checked,
     clamp_cmdline_tokens_checked, effective_tries_for, parse_boot_config, try_append_cmdline_token,
     BootComponent, BootRole, BootTriesState, FallbackPolicy, ParsedBootConfig, KERNEL_PAGE_CLAIMED,
     KERNEL_PAGE_EXECUTABLE, KERNEL_PAGE_SIZE, KERNEL_PAGE_WRITABLE, MAX_BOOT_CFG_SIZE,
@@ -837,6 +837,7 @@ pub(crate) struct BootEntry {
     pub(crate) tries: Option<u8>,
     pub(crate) effective_tries: Option<u8>,
     pub(crate) cmdline: String,
+    base_cmdline: String,
     inherited_policy: Option<FallbackPolicy>,
     /// Optional foreign `SimpleFileSystem` handle (e.g. an installed local-disk
     /// ESP detected when booting from Live ISO/USB media). `None` loads from
@@ -859,10 +860,18 @@ pub(crate) struct BootConfig {
     pub(crate) entries: Vec<BootEntry>,
     pub(crate) components: Vec<BootComponent>,
     pub(crate) warning: Option<String>,
+    /// Boot-volume `(kernel_path, sha256)` pins captured before live-media menu
+    /// truncation so emergency recovery never loses configured digests.
+    boot_volume_digests: Vec<(String, [u8; 32])>,
 }
 
 impl BootConfig {
     fn from_parsed(parsed: ParsedBootConfig, tries_state: &BootTriesState) -> Self {
+        let boot_volume_digests: Vec<(String, [u8; 32])> = parsed
+            .entries
+            .iter()
+            .filter_map(|e| e.kernel_sha256.map(|d| (e.kernel.clone(), d)))
+            .collect();
         let entries = parsed
             .entries
             .into_iter()
@@ -879,6 +888,7 @@ impl BootConfig {
                     tries: e.tries,
                     effective_tries,
                     cmdline: e.cmdline,
+                    base_cmdline: e.base_cmdline,
                     inherited_policy: e.inherited_policy,
                     fs_handle: None,
                     fallback_entry: None,
@@ -894,6 +904,7 @@ impl BootConfig {
             entries,
             components: parsed.components,
             warning: parsed.warning,
+            boot_volume_digests,
         }
     }
 }
@@ -1045,10 +1056,15 @@ fn parse_and_apply_boot_config(
     tries_state: &BootTriesState,
     prefix_warning: Option<&str>,
     max_cmdline_bytes: usize,
+    load_options: &str,
 ) -> Option<BootConfig> {
     let mut parsed = parse_boot_config(raw)?;
-    let rolled_back_from =
-        apply_boot_tries_policy_with_limit(&mut parsed, tries_state, max_cmdline_bytes);
+    let rolled_back_from = apply_boot_tries_policy_with_options(
+        &mut parsed,
+        tries_state,
+        max_cmdline_bytes,
+        load_options,
+    );
     if let Some(ref failed) = rolled_back_from {
         warn!(
             "P0 auto-rollback triggered: {} exhausted tries, switching default to entry [{}]",
@@ -1102,6 +1118,7 @@ fn synthesize_emergency_fallback_config(
             // No parseable selection survives here. Firmware LoadOptions
             // still apply at handoff and in the automatic digest check.
             cmdline: RECOVERY_CMDLINE.to_string(),
+            base_cmdline: RECOVERY_CMDLINE.to_string(),
             inherited_policy: Some(FallbackPolicy::default()),
             fs_handle: None,
             fallback_entry: None,
@@ -1109,6 +1126,7 @@ fn synthesize_emergency_fallback_config(
         }],
         components: Vec::new(),
         warning: Some(reason.to_string()),
+        boot_volume_digests: Vec::new(),
     })
 }
 
@@ -1121,15 +1139,20 @@ fn synthesize_emergency_fallback_config(
 fn try_read_boot_config_failsafe(
     root_dir: &mut Directory,
     max_cmdline_bytes: usize,
+    load_options: &str,
 ) -> (Option<BootConfig>, BootTriesState) {
     let tries_state = read_boot_tries_from_volume(root_dir);
 
     let primary_missing = match read_bounded_file(root_dir, "loader\\nilix.cfg", MAX_BOOT_CFG_SIZE)
     {
         FileReadOutcome::Ok(bytes) => {
-            if let Some(cfg) =
-                parse_and_apply_boot_config(&bytes, &tries_state, None, max_cmdline_bytes)
-            {
+            if let Some(cfg) = parse_and_apply_boot_config(
+                &bytes,
+                &tries_state,
+                None,
+                max_cmdline_bytes,
+                load_options,
+            ) {
                 return (Some(cfg), tries_state);
             }
             warn!("Primary \\loader\\nilix.cfg is malformed; attempting \\loader\\nilix.cfg.bak");
@@ -1157,6 +1180,7 @@ fn try_read_boot_config_failsafe(
                 &tries_state,
                 Some(warn_msg),
                 max_cmdline_bytes,
+                load_options,
             ) {
                 warn!("{}", warn_msg);
                 return (Some(cfg), tries_state);
@@ -1185,13 +1209,14 @@ fn try_read_boot_config_failsafe(
 fn try_read_boot_config_best_effort(
     root_dir: &mut Directory,
     max_cmdline_bytes: usize,
+    load_options: &str,
 ) -> Option<BootConfig> {
     let tries_state = read_boot_tries_from_volume(root_dir);
     if let FileReadOutcome::Ok(bytes) =
         read_bounded_file(root_dir, "loader\\nilix.cfg", MAX_BOOT_CFG_SIZE)
     {
         if let Some(cfg) =
-            parse_and_apply_boot_config(&bytes, &tries_state, None, max_cmdline_bytes)
+            parse_and_apply_boot_config(&bytes, &tries_state, None, max_cmdline_bytes, load_options)
         {
             return Some(cfg);
         }
@@ -1204,6 +1229,7 @@ fn try_read_boot_config_best_effort(
             &tries_state,
             Some("WARN: local disk nilix.cfg corrupt, using .bak"),
             max_cmdline_bytes,
+            load_options,
         ) {
             return Some(cfg);
         }
@@ -1281,6 +1307,7 @@ fn discover_installed_os_entry(
     boot_image_handle: Handle,
     boot_services: &BootServices,
     max_cmdline_bytes: usize,
+    load_options: &str,
 ) -> Option<BootEntry> {
     let boot_dev_handle = boot_services
         .open_protocol_exclusive::<LoadedImage>(boot_image_handle)
@@ -1304,7 +1331,8 @@ fn discover_installed_os_entry(
         let Ok(mut root_dir) = fs.open_volume() else {
             continue;
         };
-        let Some(other_cfg) = try_read_boot_config_best_effort(&mut root_dir, max_cmdline_bytes)
+        let Some(other_cfg) =
+            try_read_boot_config_best_effort(&mut root_dir, max_cmdline_bytes, load_options)
         else {
             continue;
         };
@@ -1370,6 +1398,7 @@ fn discover_installed_os_entry(
                 tries: kg.tries,
                 effective_tries: kg.effective_tries,
                 cmdline: kg.cmdline.clone(),
+                base_cmdline: kg.base_cmdline.clone(),
                 inherited_policy: kg.inherited_policy,
                 fs_handle: Some(fs_handle),
                 fallback_entry: None,
@@ -1387,6 +1416,7 @@ fn discover_installed_os_entry(
             tries: entry.tries,
             effective_tries: entry.effective_tries,
             cmdline: entry.cmdline.clone(),
+            base_cmdline: entry.base_cmdline.clone(),
             inherited_policy: entry.inherited_policy,
             fs_handle: Some(fs_handle),
             fallback_entry,
@@ -2695,13 +2725,13 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         let boot_services = system_table.boot_services();
         let mut fs = open_boot_fs(handle, boot_services);
         let mut root_dir = fs.open_volume().expect("Failed to open root directory");
-        try_read_boot_config_failsafe(&mut root_dir, max_menu_bytes)
+        try_read_boot_config_failsafe(&mut root_dir, max_menu_bytes, load_options)
     };
     if let Some(ref mut cfg) = boot_cfg {
         if is_live_boot_config(cfg) {
             let boot_services = system_table.boot_services();
             if let Some(installed) =
-                discover_installed_os_entry(handle, boot_services, max_menu_bytes)
+                discover_installed_os_entry(handle, boot_services, max_menu_bytes, load_options)
             {
                 info!(
                     "Detected installed Nilix OS on local disk; defaulting boot entry [1] to {}",
@@ -2758,6 +2788,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
         let fallback_policy = entry.inherited_policy.unwrap_or_default().after_failure(
             &cmd,
+            load_options,
             entry.kernel_sha256.is_some() || entry.initramfs_sha256.is_some(),
         );
         let mut list = Vec::new();
@@ -2800,7 +2831,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         // Candidate 2: rollback target on the SAME volume (`fallback_entry` for a
         // discovered foreign local disk, or `cfg.known_good_index` for boot volume).
         if let Some(ref foreign_kg) = entry.fallback_entry {
-            let (kg_cmd, kg_truncated) = build_rollback_cmdline(&foreign_kg.cmdline);
+            let (kg_cmd, kg_truncated) = build_rollback_cmdline(&foreign_kg.base_cmdline);
             list.push(BootCandidate {
                 label: format!("local-disk known_good ({})", foreign_kg.title),
                 kernel_path: foreign_kg.kernel.clone(),
@@ -2818,7 +2849,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             if let Some(kg_idx) = cfg.known_good_index {
                 if kg_idx != idx && kg_idx < cfg.entries.len() {
                     let kg = &cfg.entries[kg_idx];
-                    let (kg_cmd, kg_truncated) = build_rollback_cmdline(&kg.cmdline);
+                    let (kg_cmd, kg_truncated) = build_rollback_cmdline(&kg.base_cmdline);
                     list.push(BootCandidate {
                         label: format!("known_good ({})", kg.title),
                         kernel_path: kg.kernel.clone(),
@@ -2838,20 +2869,31 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
         // Candidates 3 & 4: emergency fallback kernels on the boot volume.
         for fb_path in ["nilix\\fallback\\kernel.elf", "kernel.elf"] {
-            if !list
-                .iter()
-                .any(|c| c.fs_handle.is_none() && c.kernel_path == fb_path)
-            {
+            let fb_digest = boot_config::lookup_fat_digest(&cfg.boot_volume_digests, fb_path);
+            let existing_boot_volume = list.iter().filter(|c| c.fs_handle.is_none()).map(|c| {
+                boot_config::EmergencyCandidateView {
+                    kernel_path: c.kernel_path.as_str(),
+                    kernel_sha256: c.kernel_sha256,
+                    cmdline: c.cmdline.as_deref().unwrap_or(""),
+                    cmdline_truncated: c.cmdline_truncated,
+                    has_initramfs: c.initramfs_path.is_some(),
+                    requires_tries_persistence: c.decrement_tries.is_some(),
+                    fallback_policy: c.fallback_policy,
+                }
+            });
+            if boot_config::should_add_emergency_candidate(
+                existing_boot_volume,
+                load_options,
+                fb_path,
+                fb_digest,
+            ) {
                 let (fb_cmd, fb_truncated) = build_rollback_cmdline(RECOVERY_CMDLINE);
                 list.push(BootCandidate {
                     label: format!("emergency fallback (\\{})", fb_path),
                     kernel_path: fb_path.to_string(),
-                    // Only a configured pin for this path on the boot volume applies.
-                    kernel_sha256: cfg
-                        .entries
-                        .iter()
-                        .filter(|e| e.fs_handle.is_none() && e.kernel == fb_path)
-                        .find_map(|e| e.kernel_sha256),
+                    // Only a configured pin for this path on the boot volume applies
+                    // (captured before live-media menu truncation, matched case-insensitively).
+                    kernel_sha256: fb_digest,
                     initramfs_path: None,
                     initramfs_sha256: None,
                     fs_handle: None,
@@ -4032,10 +4074,13 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 }
 
 static BOOT_SERVICES_EXITED: AtomicBool = AtomicBool::new(false);
+static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    if !BOOT_SERVICES_EXITED.load(Ordering::Acquire) {
+    if !BOOT_SERVICES_EXITED.load(Ordering::Acquire)
+        && !PANIC_IN_PROGRESS.swap(true, Ordering::AcqRel)
+    {
         if let Some(table) = uefi::table::system_table_boot() {
             error!("BOOTLOADER PANIC: {}", info);
             table.boot_services().stall(3_000_000);
