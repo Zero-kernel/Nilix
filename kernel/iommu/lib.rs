@@ -236,9 +236,14 @@ static IOMMU_UNIT_COUNT: AtomicU32 = AtomicU32::new(0);
 static IOMMU_UNITS: Lazy<RwLock<AdmittedVec<Arc<VtdUnit>>>> =
     Lazy::new(|| RwLock::new(AdmittedVec::new(HeapClass::Device)));
 
-/// IRQ and crash readers cannot acquire the registry's blocking RwLock.
-/// Publish stable addresses once permanently retained for shutdown, then
-/// release the count to IRQ readers only after translation succeeds.
+/// Crash shutdown must reach pinned units even when initialization fails
+/// after issuing hardware commands. IRQ readers must only see ready units.
+static SHUTDOWN_UNIT_PTRS: [AtomicPtr<VtdUnit>; MAX_IOMMU_UNITS] =
+    [const { AtomicPtr::new(ptr::null_mut()) }; MAX_IOMMU_UNITS];
+
+/// IRQ readers cannot acquire the unit registry's blocking RwLock. Unit Arcs
+/// are retained for the kernel lifetime, so publish their stable pointee
+/// addresses once initialization is complete and never mutate this snapshot.
 static FAULT_UNIT_PTRS: [AtomicPtr<VtdUnit>; MAX_IOMMU_UNITS] =
     [const { AtomicPtr::new(ptr::null_mut()) }; MAX_IOMMU_UNITS];
 static FAULT_UNIT_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -753,10 +758,21 @@ fn publish_fault_unit_snapshot(units: &[Arc<VtdUnit>]) -> IommuResult<usize> {
     if published == 0 || units.iter().any(|unit| !unit.translation_enabled()) {
         return Err(IommuError::HardwareInitFailed);
     }
+    for (slot, unit) in FAULT_UNIT_PTRS.iter().zip(units) {
+        slot.store(Arc::as_ptr(unit).cast_mut(), Ordering::Relaxed);
+    }
     // Release publishes every preceding pointer store. Readers acquire the
     // count before dereferencing any slot.
     FAULT_UNIT_COUNT.store(published, Ordering::Release);
     Ok(published)
+}
+
+/// Register only permanently retained units. Each slot is independently
+/// visible to crash shutdown, even before the IRQ view is published.
+fn publish_shutdown_units(units: &[Arc<VtdUnit>]) {
+    for (slot, unit) in SHUTDOWN_UNIT_PTRS.iter().zip(units) {
+        slot.store(Arc::as_ptr(unit).cast_mut(), Ordering::Release);
+    }
 }
 
 /// Best-effort terminal shutdown for kexec, including partial initialization.
@@ -768,7 +784,7 @@ fn publish_fault_unit_snapshot(units: &[Arc<VtdUnit>]) -> IommuResult<usize> {
 /// The caller must not resume kernel execution or release the retained tables.
 #[export_name = "nilix_iommu_shutdown"]
 pub unsafe extern "C" fn shutdown() {
-    for slot in &FAULT_UNIT_PTRS {
+    for slot in &SHUTDOWN_UNIT_PTRS {
         // SAFETY: these pointers are published only once the units are pinned
         // for the remainder of this boot. Avoid even lazy registry locks here.
         if let Some(unit) = unsafe { slot.load(Ordering::Acquire).as_ref() } {
@@ -1031,12 +1047,9 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
         }
     }
 
-    // From here even failed init retains all units. Publish their addresses
-    // for crash shutdown before the first hardware mutation. IRQ readers
-    // still require FAULT_UNIT_COUNT and successful translation setup.
-    for (slot, unit) in FAULT_UNIT_PTRS.iter().zip(units.iter()) {
-        slot.store(Arc::as_ptr(unit).cast_mut(), Ordering::Release);
-    }
+    // From here even failed init retains all units. Register them for
+    // shutdown before takeover, leaving the fault snapshot unpublished.
+    publish_shutdown_units(units.as_slice());
     for (idx, unit) in units.iter().enumerate() {
         if let Err(error) = unit.take_over() {
             klog!(Error, "[IOMMU] Unit {} takeover failed: {:?}", idx, error);

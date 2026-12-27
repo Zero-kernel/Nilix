@@ -52,15 +52,18 @@ fn mock_unit(regs: &mut [u64; 512]) -> VtdUnit {
 #[test]
 fn shutdown_disables_all_engines_with_locks_held() {
     let mut regs = [0; 512];
-    let unit = mock_unit(&mut regs);
+    let unit = Arc::new(mock_unit(&mut regs));
     let _table = unit.table_lock.lock();
     let _queue = unit.qi_queue.lock();
     let _cmd = unit.cmd_lock.lock();
-    let slot = &crate::FAULT_UNIT_PTRS[0];
-    slot.store(core::ptr::from_ref(&unit).cast_mut(), Ordering::Release);
-    // Only this test publishes a unit. No devices or peer CPUs use it.
+    // Simulate a late init failure with no IRQ snapshot. Keep the unit
+    // alive until shutdown has finished and the test slot is cleared.
+    crate::publish_shutdown_units(core::slice::from_ref(&unit));
+    assert_eq!(crate::FAULT_UNIT_COUNT.load(Ordering::Acquire), 0);
+    assert!(crate::FAULT_UNIT_PTRS[0].load(Ordering::Acquire).is_null());
+    // SAFETY: only this test publishes a unit. No devices or peers use it.
     unsafe { crate::shutdown() };
-    slot.store(core::ptr::null_mut(), Ordering::Release);
+    crate::SHUTDOWN_UNIT_PTRS[0].store(core::ptr::null_mut(), Ordering::Release);
     assert_eq!(
         unsafe { VtdUnit::read_reg32(unit.reg_base, VTD_REG_GSTS) },
         0
