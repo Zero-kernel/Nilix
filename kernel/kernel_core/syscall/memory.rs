@@ -575,17 +575,7 @@ mod res_2_mremap_tests {
         }
         let _serial = crate::HOSTED_IMA_MODE_TEST_LOCK.lock();
         let _restore = Restore(lsm::ima_mode());
-        let subject = || {
-            Some(lsm::ProcessCtx {
-                pid: 7,
-                tgid: 7,
-                uid: 0,
-                gid: 0,
-                euid: 0,
-                egid: 0,
-                cap: None,
-            })
-        };
+        let subject = || Some(lsm::ProcessCtx::new(7, 7, 0, 0, 0, 0));
         let id = lsm::hash_ima_path("/lib/appraisal-test.so");
         let image: MappingBacking = Arc::new(Image(id, 0));
         let changed: MappingBacking = Arc::new(Image(id, 1));
@@ -6183,9 +6173,12 @@ pub(super) fn sys_mmap(
     if !lsm::is_permissive_noop() {
         let proc = held_proc.as_ref().expect("held_proc initialized");
         let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
+        let (audit_uid, audit_gid, audit_user_ns_id) =
+            crate::process::host_audit_ids_from_creds(&creds, &proc.user_ns);
         let ctx = lsm::ProcessCtx::from_fresh_credentials(
             proc.pid, proc.tgid, creds.uid, creds.gid, creds.euid, creds.egid,
         )
+        .map(|c| c.with_audit_ids(audit_uid, audit_gid, audit_user_ns_id))
         .ok_or(SyscallError::EPERM)?;
         drop(creds);
         if lsm::hook_memory_mmap(&ctx, addr as u64, length as u64, prot as u32, flags as u32)

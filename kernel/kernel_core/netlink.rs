@@ -3606,8 +3606,8 @@ fn handle_audit_request(
             let pid = crate::process::current_pid()
                 .and_then(|p| crate::process::get_process(p).map(|arc| arc.lock().tgid as u32))
                 .unwrap_or(port_id);
-            let (uid, gid) = crate::process::current_host_euid_egid().unwrap_or((0, 0));
-            let subject = audit::AuditSubject::new(pid, uid, gid, None);
+            let mut subject = crate::process::current_audit_subject();
+            subject.pid = pid;
             audit::emit_user_message(t, subject, body, crate::time::get_ticks()).map_err(
                 |err| match err {
                     audit::AuditError::Uninitialized => SyscallError::ECONNREFUSED,

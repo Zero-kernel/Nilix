@@ -149,7 +149,7 @@ fn uring_audit_preserves_submission_time_creds_and_refreshes_sqpoll_batch() {
     //    record to the submission-time snapshot (1500:1500), NOT 0:0.
     assert_eq!(
         resolve_io_uring_audit_subject(Some(&submitted_owner)),
-        (4302, 1500, 1500)
+        (4302, 1500, 1500, audit::AuditSubject::ROOT_USER_NS_ID)
     );
 
     // 2. Starting a new SQPOLL submission batch refreshes the subject to the
