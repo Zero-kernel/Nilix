@@ -785,13 +785,30 @@ fn read_raw_bytes(
     if sec_sz < 512 || sec_sz > 4096 || !sec_sz.is_power_of_two() {
         return Err(FsError::Invalid);
     }
+    // Full sectors go straight into the caller's buffer. Only the two
+    // possible partial sectors need scratch space.
+    let max_sectors =
+        (dev.max_sectors_per_bio().max(1) as usize).min(block::MAX_BIO_BYTES / sec_sz);
     let mut sector_buf = [0u8; 4096];
     let mut cur_off = offset;
     let mut written = 0usize;
     while written < dst.len() {
         let lba = cur_off / sector_size;
         let in_sec = (cur_off % sector_size) as usize;
-        let to_copy = (sec_sz - in_sec).min(dst.len() - written);
+        let remaining = dst.len() - written;
+        if in_sec == 0 && remaining >= sec_sz {
+            let chunk = (remaining / sec_sz).min(max_sectors) * sec_sz;
+            let n = dev
+                .read_sync(lba, &mut dst[written..written + chunk])
+                .map_err(map_block_error)?;
+            if n != chunk {
+                return Err(FsError::Io);
+            }
+            cur_off += chunk as u64;
+            written += chunk;
+            continue;
+        }
+        let to_copy = (sec_sz - in_sec).min(remaining);
         let n = dev
             .read_sync(lba, &mut sector_buf[..sec_sz])
             .map_err(map_block_error)?;
@@ -1240,12 +1257,31 @@ struct MetaCursor {
     byte_off: usize,
 }
 
+/// Position before the next real entry, including a partially read header group.
+#[derive(Clone, Copy)]
+struct DirCursor {
+    meta: MetaCursor,
+    bytes_left: u32,
+    index: usize,
+    group_left: u32,
+    inode_block: u32,
+    ino_base: u32,
+}
+
+struct DirRecord<'a> {
+    name: &'a str,
+    ino: u64,
+    inode_ref: u64,
+    file_type: FileType,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum SquashFsInodeKind {
     Dir {
         start_block: u32,
         offset: u16,
         dir_size: u32,
+        parent_inode: u32,
     },
     File {
         blocks_start: u64,
@@ -1262,11 +1298,29 @@ enum SquashFsInodeKind {
     Special,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct SquashFsExportHandle {
+/// A live directory pins only its own immutable ancestry. No mount-wide
+/// history, references back to children, or on-disk export table required.
+struct DirParent {
     inode_ref: u64,
-    parent_ref: u64,
-    parent_ino: u64,
+    meta: ParsedInode,
+    parent: Option<Arc<DirParent>>,
+    _charge: HeapCharge,
+}
+
+impl Drop for DirParent {
+    fn drop(&mut self) {
+        // Releasing a deep, unshared path must not recurse on the kernel stack.
+        let mut link = self.parent.take();
+        while let Some(mut node) = link.and_then(Arc::into_inner) {
+            link = node.parent.take();
+        }
+    }
+}
+
+struct SquashFsExportHandle {
+    fs_id: u64,
+    inode_ref: u64,
+    parent: Option<Arc<DirParent>>,
     meta: ParsedInode,
 }
 
@@ -1310,7 +1364,8 @@ pub struct SquashFs {
     dev_capacity: u64,
     sb: SquashFsSuper,
     caches: Arc<SquashFsCaches>,
-    dir_parents: Mutex<AdmittedMap<u64, (u64, u64)>>,
+    #[cfg(test)]
+    parsed_records: AtomicU64,
     cached_inodes: Mutex<AdmittedMap<u64, ()>>,
     self_ref: Mutex<Option<Weak<SquashFs>>>,
     root_inode: Mutex<Option<Arc<SquashFsInode>>>,
@@ -1333,8 +1388,8 @@ pub struct SquashFsInode {
     fs: Weak<SquashFs>,
     fs_id: u64,
     inode_ref: u64,
-    parent_ref: u64,
-    parent_ino: u64,
+    parent: Option<Arc<DirParent>>,
+    last_dir_pos: Mutex<Option<DirCursor>>,
     meta: ParsedInode,
     /// Cached `(blk_idx, phys_off, block_sizes_cursor)` avoiding O(N^2)
     /// block-list re-walks across sequential reads on large files.
@@ -1386,7 +1441,8 @@ impl SquashFs {
             dev_capacity,
             sb,
             caches,
-            dir_parents: Mutex::new(AdmittedMap::new(HeapClass::Vfs)),
+            #[cfg(test)]
+            parsed_records: AtomicU64::new(0),
             cached_inodes: Mutex::new(AdmittedMap::new(HeapClass::Vfs)),
             self_ref: Mutex::new(None),
             root_inode: Mutex::new(None),
@@ -1406,8 +1462,8 @@ impl SquashFs {
             fs: Arc::downgrade(&fs),
             fs_id,
             inode_ref: sb.root_inode_ref,
-            parent_ref: sb.root_inode_ref,
-            parent_ino: root_meta.ino,
+            parent: None,
+            last_dir_pos: Mutex::new(None),
             meta: root_meta,
             last_blk_pos: Mutex::new(None),
         })
@@ -1867,6 +1923,7 @@ impl SquashFs {
                         start_block,
                         offset,
                         dir_size,
+                        parent_inode: read_u32_le(&body, 12)?,
                     },
                 })
             }
@@ -1890,6 +1947,7 @@ impl SquashFs {
                         start_block,
                         offset,
                         dir_size,
+                        parent_inode: read_u32_le(&body, 12)?,
                     },
                 })
             }
@@ -2015,115 +2073,121 @@ impl SquashFs {
         }
     }
 
-    /// Stream directory entries from the directory table without allocating strings for
-    /// skipped entries. Invokes `on_entry(idx, name, ino, inode_ref, file_type)` for each
-    /// entry and stops early as soon as `on_entry` returns `Ok(true)`.
-    fn scan_dir_entries<F>(
-        &self,
-        start_block: u32,
-        offset: u16,
-        dir_size: u32,
-        mut on_entry: F,
-    ) -> Result<(), FsError>
-    where
-        F: FnMut(usize, &str, u64, u64, FileType) -> Result<bool, FsError>,
-    {
-        if dir_size == 0 {
-            return Ok(());
-        }
-        if usize::from(offset) >= SQUASHFS_METADATA_SIZE {
-            return Err(FsError::Invalid);
-        }
-        let disk_off = self
-            .sb
-            .directory_table_start
-            .checked_add(u64::from(start_block))
-            .ok_or(FsError::Invalid)?;
-        if disk_off >= self.sb.bytes_used {
-            return Err(FsError::Invalid);
-        }
-
-        let mut cursor = MetaCursor {
-            block_disk_off: disk_off,
-            byte_off: usize::from(offset),
+    fn dir_start(&self, kind: SquashFsInodeKind) -> Result<DirCursor, FsError> {
+        let SquashFsInodeKind::Dir {
+            start_block,
+            offset,
+            dir_size,
+            ..
+        } = kind
+        else {
+            return Err(FsError::NotDir);
         };
-        let mut consumed = 0u32;
-        let mut entry_idx = 0usize;
-        while consumed < dir_size {
-            if dir_size - consumed < 12 {
+        // Empty directories need no valid directory-table address.
+        let disk_off = if dir_size == 0 {
+            0
+        } else {
+            let off = self
+                .sb
+                .directory_table_start
+                .checked_add(u64::from(start_block))
+                .ok_or(FsError::Invalid)?;
+            if off >= self.sb.bytes_used || usize::from(offset) >= SQUASHFS_METADATA_SIZE {
                 return Err(FsError::Invalid);
             }
+            off
+        };
+        Ok(DirCursor {
+            meta: MetaCursor {
+                block_disk_off: disk_off,
+                byte_off: usize::from(offset),
+            },
+            bytes_left: dir_size,
+            index: 0,
+            group_left: 0,
+            inode_block: 0,
+            ino_base: 0,
+        })
+    }
+
+    /// Decode one record without allocating a name. Callers discard the
+    /// local cursor on errors, including a truncated final header group.
+    fn next_dir_entry<'a>(
+        &self,
+        pos: &mut DirCursor,
+        name_raw: &'a mut [u8; SQUASHFS_MAX_NAME_LEN],
+    ) -> Result<Option<DirRecord<'a>>, FsError> {
+        if pos.group_left == 0 {
+            if pos.bytes_left == 0 {
+                return Ok(None);
+            }
+            pos.bytes_left = pos.bytes_left.checked_sub(12).ok_or(FsError::Invalid)?;
             let mut hdr = [0u8; 12];
-            self.read_meta_bytes(&mut cursor, &mut hdr)?;
-            consumed += 12;
-
+            self.read_meta_bytes(&mut pos.meta, &mut hdr)?;
             let count_raw = read_u32_le(&hdr, 0)?;
-            let count = count_raw.checked_add(1).ok_or(FsError::Invalid)?;
-            if count > SQUASHFS_MAX_DIR_HDR_COUNT {
+            if count_raw >= SQUASHFS_MAX_DIR_HDR_COUNT {
                 return Err(FsError::Invalid);
             }
-            let hdr_start_block = read_u32_le(&hdr, 4)?;
-            let hdr_ino_base = read_u32_le(&hdr, 8)?;
-
-            for _ in 0..count {
-                if entry_idx >= SQUASHFS_MAX_DIR_ENTRIES {
-                    return Err(FsError::Invalid);
-                }
-                if dir_size - consumed < 8 {
-                    return Err(FsError::Invalid);
-                }
-                let mut ent = [0u8; 8];
-                self.read_meta_bytes(&mut cursor, &mut ent)?;
-                consumed += 8;
-
-                let ent_offset = read_u16_le(&ent, 0)?;
-                let ino_delta = read_i16_le(&ent, 2)?;
-                let ent_type = read_u16_le(&ent, 4)?;
-                let name_len = usize::from(read_u16_le(&ent, 6)?) + 1;
-                if name_len > SQUASHFS_MAX_NAME_LEN || (dir_size - consumed) < name_len as u32 {
-                    return Err(FsError::Invalid);
-                }
-
-                let mut name_raw = [0u8; SQUASHFS_MAX_NAME_LEN];
-                self.read_meta_bytes(&mut cursor, &mut name_raw[..name_len])?;
-                consumed += name_len as u32;
-
-                let name_str =
-                    core::str::from_utf8(&name_raw[..name_len]).map_err(|_| FsError::Invalid)?;
-                if name_str.is_empty()
-                    || name_str == "."
-                    || name_str == ".."
-                    || name_str.bytes().any(|b| b == b'/' || b == 0)
-                {
-                    return Err(FsError::Invalid);
-                }
-
-                let target_ino = i64::from(hdr_ino_base)
-                    .checked_add(i64::from(ino_delta))
-                    .ok_or(FsError::Invalid)?;
-                if target_ino <= 0 || target_ino > i64::from(self.sb.inodes) {
-                    return Err(FsError::Invalid);
-                }
-
-                let file_type = match ent_type {
-                    SQUASHFS_DIR_TYPE | SQUASHFS_LDIR_TYPE => FileType::Directory,
-                    SQUASHFS_REG_TYPE | SQUASHFS_LREG_TYPE => FileType::Regular,
-                    SQUASHFS_SYMLINK_TYPE | SQUASHFS_LSYMLINK_TYPE => FileType::Symlink,
-                    SQUASHFS_BLKDEV_TYPE | SQUASHFS_LBLKDEV_TYPE => FileType::BlockDevice,
-                    SQUASHFS_CHRDEV_TYPE | SQUASHFS_LCHRDEV_TYPE => FileType::CharDevice,
-                    SQUASHFS_FIFO_TYPE | SQUASHFS_LFIFO_TYPE => FileType::Fifo,
-                    SQUASHFS_SOCKET_TYPE | SQUASHFS_LSOCKET_TYPE => FileType::Socket,
-                    _ => return Err(FsError::Invalid),
-                };
-
-                let inode_ref = (u64::from(hdr_start_block) << 16) | u64::from(ent_offset);
-                if on_entry(entry_idx, name_str, target_ino as u64, inode_ref, file_type)? {
-                    return Ok(());
-                }
-                entry_idx += 1;
-            }
+            pos.group_left = count_raw + 1;
+            pos.inode_block = read_u32_le(&hdr, 4)?;
+            pos.ino_base = read_u32_le(&hdr, 8)?;
         }
-        Ok(())
+        if pos.index >= SQUASHFS_MAX_DIR_ENTRIES {
+            return Err(FsError::Invalid);
+        }
+        pos.bytes_left = pos.bytes_left.checked_sub(8).ok_or(FsError::Invalid)?;
+        let mut ent = [0u8; 8];
+        self.read_meta_bytes(&mut pos.meta, &mut ent)?;
+        let ent_offset = read_u16_le(&ent, 0)?;
+        let ino_delta = read_i16_le(&ent, 2)?;
+        let ent_type = read_u16_le(&ent, 4)?;
+        let name_len = usize::from(read_u16_le(&ent, 6)?) + 1;
+        if name_len > SQUASHFS_MAX_NAME_LEN || pos.bytes_left < name_len as u32 {
+            return Err(FsError::Invalid);
+        }
+
+        self.read_meta_bytes(&mut pos.meta, &mut name_raw[..name_len])?;
+        pos.bytes_left -= name_len as u32;
+
+        let name_str = core::str::from_utf8(&name_raw[..name_len]).map_err(|_| FsError::Invalid)?;
+        if name_str.is_empty()
+            || name_str == "."
+            || name_str == ".."
+            || name_str.bytes().any(|b| b == b'/' || b == 0)
+        {
+            return Err(FsError::Invalid);
+        }
+
+        let target_ino = i64::from(pos.ino_base)
+            .checked_add(i64::from(ino_delta))
+            .ok_or(FsError::Invalid)?;
+        if target_ino <= 0 || target_ino > i64::from(self.sb.inodes) {
+            return Err(FsError::Invalid);
+        }
+
+        let file_type = match ent_type {
+            SQUASHFS_DIR_TYPE | SQUASHFS_LDIR_TYPE => FileType::Directory,
+            SQUASHFS_REG_TYPE | SQUASHFS_LREG_TYPE => FileType::Regular,
+            SQUASHFS_SYMLINK_TYPE | SQUASHFS_LSYMLINK_TYPE => FileType::Symlink,
+            SQUASHFS_BLKDEV_TYPE | SQUASHFS_LBLKDEV_TYPE => FileType::BlockDevice,
+            SQUASHFS_CHRDEV_TYPE | SQUASHFS_LCHRDEV_TYPE => FileType::CharDevice,
+            SQUASHFS_FIFO_TYPE | SQUASHFS_LFIFO_TYPE => FileType::Fifo,
+            SQUASHFS_SOCKET_TYPE | SQUASHFS_LSOCKET_TYPE => FileType::Socket,
+            _ => return Err(FsError::Invalid),
+        };
+
+        let inode_ref = (u64::from(pos.inode_block) << 16) | u64::from(ent_offset);
+        pos.index += 1;
+        pos.group_left -= 1;
+        #[cfg(test)]
+        // lint-fetch-add: allow (test-only parser work counter)
+        self.parsed_records.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(DirRecord {
+            name: name_str,
+            ino: target_ino as u64,
+            inode_ref,
+            file_type,
+        }))
     }
 
     /// Read (and LRU-cache) one decompressed data or fragment block from disk.
@@ -2485,9 +2549,9 @@ impl FileSystem for SquashFs {
             return Ok(None);
         };
         let payload: Arc<dyn Any + Send + Sync> = Arc::try_new(SquashFsExportHandle {
+            fs_id: self.fs_id,
             inode_ref: sq.inode_ref,
-            parent_ref: sq.parent_ref,
-            parent_ino: sq.parent_ino,
+            parent: sq.parent.clone(),
             meta: sq.meta,
         })
         .map_err(|_| FsError::NoMem)?;
@@ -2505,7 +2569,7 @@ impl FileSystem for SquashFs {
         let Some(tok) = token.downcast_ref::<SquashFsExportHandle>() else {
             return Ok(None);
         };
-        if tok.meta.ino != ino {
+        if tok.fs_id != self.fs_id || tok.meta.ino != ino {
             return Ok(None);
         }
         if tok.inode_ref == self.sb.root_inode_ref {
@@ -2516,8 +2580,8 @@ impl FileSystem for SquashFs {
             fs: weak_self,
             fs_id: self.fs_id,
             inode_ref: tok.inode_ref,
-            parent_ref: tok.parent_ref,
-            parent_ino: tok.parent_ino,
+            parent: tok.parent.clone(),
+            last_dir_pos: Mutex::new(None),
             meta: tok.meta,
             last_blk_pos: Mutex::new(None),
         })
@@ -2533,15 +2597,9 @@ impl FileSystem for SquashFs {
             .as_any()
             .downcast_ref::<SquashFsInode>()
             .ok_or(FsError::Invalid)?;
-        let SquashFsInodeKind::Dir {
-            start_block,
-            offset,
-            dir_size,
-        } = parent_sq.meta.kind
-        else {
+        if !parent_sq.is_dir() {
             return Err(FsError::NotDir);
-        };
-
+        }
         if name.is_empty() {
             return Err(FsError::NotFound);
         }
@@ -2552,65 +2610,49 @@ impl FileSystem for SquashFs {
             if parent_sq.inode_ref == self.sb.root_inode_ref {
                 return Ok(self.root_inode());
             }
-            if parent_sq.parent_ref == self.sb.root_inode_ref {
+            let link = parent_sq.parent.as_ref().ok_or(FsError::Invalid)?;
+            if link.inode_ref == self.sb.root_inode_ref {
                 return Ok(self.root_inode());
             }
-            let pmeta = self.parse_inode_ref(parent_sq.parent_ref)?;
-            let cached_gp = self.dir_parents.lock().get(&parent_sq.parent_ref).copied();
-            let (gp_ref, gp_ino) =
-                cached_gp.unwrap_or_else(|| (self.sb.root_inode_ref, self.root_inode().ino()));
-            let weak_self = self.self_ref.lock().clone().ok_or(FsError::Io)?;
-            return Arc::try_new(SquashFsInode {
-                fs: weak_self,
-                fs_id: self.fs_id,
-                inode_ref: parent_sq.parent_ref,
-                parent_ref: gp_ref,
-                parent_ino: gp_ino,
-                meta: pmeta,
-                last_blk_pos: Mutex::new(None),
-            })
-            .map(|a| a as Arc<dyn Inode>)
-            .map_err(|_| FsError::NoMem);
+            return parent_sq.new_inode(link.inode_ref, link.meta, link.parent.clone());
         }
 
-        let mut matched_ref: Option<u64> = None;
-        self.scan_dir_entries(
-            start_block,
-            offset,
-            dir_size,
-            |_idx, ename, _ino, iref, _ft| {
-                if ename == name {
-                    matched_ref = Some(iref);
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            },
-        )?;
-        let entry_inode_ref = matched_ref.ok_or(FsError::NotFound)?;
-        let child_meta = self.parse_inode_ref(entry_inode_ref)?;
-        if matches!(child_meta.kind, SquashFsInodeKind::Dir { .. })
-            && entry_inode_ref != self.sb.root_inode_ref
-            && entry_inode_ref != parent_sq.inode_ref
-        {
-            let mut parents = self.dir_parents.lock();
-            if parents.get(&entry_inode_ref).is_none() && parents.len() < SQUASHFS_MAX_DIR_PARENTS {
-                let _ =
-                    parents.try_insert(entry_inode_ref, (parent_sq.inode_ref, parent_sq.meta.ino));
+        let mut pos = self.dir_start(parent_sq.meta.kind)?;
+        let mut name_buf = [0; SQUASHFS_MAX_NAME_LEN];
+        while let Some(entry) = self.next_dir_entry(&mut pos, &mut name_buf)? {
+            if entry.name != name {
+                continue;
             }
+            let meta = self.parse_inode_ref(entry.inode_ref)?;
+            if meta.ino != entry.ino || meta.mode.file_type != entry.file_type {
+                return Err(FsError::Invalid);
+            }
+            let parent_link = if let SquashFsInodeKind::Dir { parent_inode, .. } = meta.kind {
+                if u64::from(parent_inode) != parent_sq.meta.ino
+                    || meta.ino == parent_sq.meta.ino
+                    || entry.inode_ref == self.sb.root_inode_ref
+                {
+                    return Err(FsError::Invalid);
+                }
+                let bytes = arc_charge_bytes::<DirParent>().map_err(|_| FsError::NoMem)?;
+                let charge = try_reserve_heap(HeapClass::Vfs, bytes)
+                    .and_then(|r| r.commit())
+                    .map_err(|_| FsError::NoMem)?;
+                Some(
+                    Arc::try_new(DirParent {
+                        inode_ref: parent_sq.inode_ref,
+                        meta: parent_sq.meta,
+                        parent: parent_sq.parent.clone(),
+                        _charge: charge,
+                    })
+                    .map_err(|_| FsError::NoMem)?,
+                )
+            } else {
+                None
+            };
+            return parent_sq.new_inode(entry.inode_ref, meta, parent_link);
         }
-        let weak_self = self.self_ref.lock().clone().ok_or(FsError::Io)?;
-        let child = Arc::try_new(SquashFsInode {
-            fs: weak_self,
-            fs_id: self.fs_id,
-            inode_ref: entry_inode_ref,
-            parent_ref: parent_sq.inode_ref,
-            parent_ino: parent_sq.meta.ino,
-            meta: child_meta,
-            last_blk_pos: Mutex::new(None),
-        })
-        .map_err(|_| FsError::NoMem)?;
-        Ok(child)
+        Err(FsError::NotFound)
     }
 
     fn directory_parent(&self, inode: &Arc<dyn Inode>) -> Result<Option<DirectoryParent>, FsError> {
@@ -2632,34 +2674,21 @@ impl FileSystem for SquashFs {
             .as_any()
             .downcast_ref::<SquashFsInode>()
             .ok_or(FsError::Invalid)?;
-        let SquashFsInodeKind::Dir {
-            start_block,
-            offset,
-            dir_size,
-        } = parent_sq.meta.kind
-        else {
-            return Err(FsError::NotDir);
-        };
-        let mut found_name: Option<String> = None;
-        self.scan_dir_entries(
-            start_block,
-            offset,
-            dir_size,
-            |_idx, ename, _ino, iref, _ft| {
-                if iref == sq.inode_ref {
-                    found_name = Some(try_dirent_name(ename)?);
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            },
-        )?;
-        let name = found_name.ok_or(FsError::NotFound)?;
-        Ok(Some(DirectoryParent {
-            inode: parent_arc,
-            name,
-            attached: true,
-        }))
+        let mut pos = self.dir_start(parent_sq.meta.kind)?;
+        let mut name_buf = [0; SQUASHFS_MAX_NAME_LEN];
+        while let Some(entry) = self.next_dir_entry(&mut pos, &mut name_buf)? {
+            if entry.inode_ref == sq.inode_ref
+                && entry.ino == sq.meta.ino
+                && entry.file_type == FileType::Directory
+            {
+                return Ok(Some(DirectoryParent {
+                    inode: parent_arc,
+                    name: try_dirent_name(entry.name)?,
+                    attached: true,
+                }));
+            }
+        }
+        Err(FsError::NotFound)
     }
 
     fn create(
@@ -2742,6 +2771,111 @@ impl FileSystem for SquashFs {
     }
 }
 
+impl SquashFsInode {
+    fn new_inode(
+        &self,
+        inode_ref: u64,
+        meta: ParsedInode,
+        parent: Option<Arc<DirParent>>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        Arc::try_new(Self {
+            fs: self.fs.clone(),
+            fs_id: self.fs_id,
+            inode_ref,
+            parent,
+            meta,
+            last_dir_pos: Mutex::new(None),
+            last_blk_pos: Mutex::new(None),
+        })
+        .map(|node| node as Arc<dyn Inode>)
+        .map_err(|_| FsError::NoMem)
+    }
+
+    /// Cookies remain entry indices (including the two synthetic entries).
+    /// Take a copy of the hint so no spinlock spans I/O or the caller's emit.
+    /// A rewind or retry at an earlier cookie simply restarts the parser.
+    fn with_dir_entry<T>(
+        &self,
+        fs: &SquashFs,
+        offset: usize,
+        emit: impl FnOnce(&str, u64, FileType) -> Result<T, FsError>,
+    ) -> Result<Option<T>, FsError> {
+        if !self.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        if offset == 0 {
+            return emit(".", self.meta.ino, FileType::Directory).map(Some);
+        }
+        if offset == 1 {
+            let ino = if self.inode_ref == fs.sb.root_inode_ref {
+                self.meta.ino
+            } else {
+                self.parent.as_ref().ok_or(FsError::Invalid)?.meta.ino
+            };
+            return emit("..", ino, FileType::Directory).map(Some);
+        }
+        let index = offset - 2;
+        let hint = *self.last_dir_pos.lock();
+        let mut pos = match hint {
+            Some(pos) if pos.index <= index => pos,
+            _ => fs.dir_start(self.meta.kind)?,
+        };
+        let mut name_buf = [0; SQUASHFS_MAX_NAME_LEN];
+        while let Some(entry) = fs.next_dir_entry(&mut pos, &mut name_buf)? {
+            if pos.index - 1 == index {
+                let result = emit(entry.name, entry.ino, entry.file_type)?;
+                *self.last_dir_pos.lock() = Some(pos);
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+
+    fn readdir_wire_batch(
+        &self,
+        mut offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+        legacy: bool,
+    ) -> Result<(usize, usize), FsError> {
+        const HEADER: usize = kernel_core::syscall::LINUX_DIRENT64_NAME_OFFSET;
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let mut written = 0;
+        loop {
+            let result = self.with_dir_entry(&fs, offset, |name, ino, ty| {
+                // Both ABIs have the same size. Legacy puts d_type at the end.
+                let len = (HEADER + name.len() + 1).next_multiple_of(8);
+                let rec = dst[written..].get_mut(..len).ok_or(FsError::Invalid)?;
+                rec[..8].write_copy_of_slice(&ino.to_le_bytes());
+                // Only real entries reach here, so the directory entry limit
+                // bounds the next cookie, even after a seek to usize::MAX.
+                rec[8..16].write_copy_of_slice(&((offset + 1) as u64).to_le_bytes());
+                rec[16..18].write_copy_of_slice(&(len as u16).to_le_bytes());
+                let start = if legacy { 18 } else { HEADER };
+                let end = start + name.len();
+                rec[start..end].write_copy_of_slice(name.as_bytes());
+                rec[end..].fill(core::mem::MaybeUninit::new(0));
+                rec[if legacy { len - 1 } else { 18 }].write((ty.to_mode_bits() >> 12) as u8);
+                Ok(len)
+            });
+            match result {
+                Ok(Some(len)) => {
+                    written += len;
+                    offset += 1;
+                    if dst.len() - written < 24 {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                // Publish only complete records. Retry the failing entry on
+                // the next call, including when it did not fit this buffer.
+                Err(_) if written > 0 => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok((written, offset))
+    }
+}
+
 impl Inode for SquashFsInode {
     fn ino(&self) -> u64 {
         self.meta.ino
@@ -2786,7 +2920,13 @@ impl Inode for SquashFsInode {
             return Err(FsError::ReadOnly);
         }
         let seekable = matches!(self.meta.kind, SquashFsInodeKind::File { .. });
-        let inode: Arc<dyn Inode> = self;
+        // Independent opens (especially of the shared root) must not evict
+        // each other's sequential readdir hints.
+        let inode: Arc<dyn Inode> = if self.is_dir() {
+            self.new_inode(self.inode_ref, self.meta, self.parent.clone())?
+        } else {
+            self
+        };
         Ok(prepared.finalize(inode, flags, seekable))
     }
 
@@ -2809,56 +2949,47 @@ impl Inode for SquashFsInode {
         }
     }
 
+    fn open_dir_scan(&self, _pin: &Arc<dyn Inode>) -> Result<Arc<dyn Inode>, FsError> {
+        self.new_inode(self.inode_ref, self.meta, self.parent.clone())
+    }
+
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        let SquashFsInodeKind::Dir {
-            start_block,
-            offset: dir_off,
-            dir_size,
-        } = self.meta.kind
-        else {
-            return Err(FsError::NotDir);
-        };
-        if offset == 0 {
-            return Ok(Some((
-                1,
-                DirEntry {
-                    name: try_dirent_name(".")?,
-                    ino: self.meta.ino,
-                    file_type: FileType::Directory,
-                },
-            )));
-        }
-        if offset == 1 {
-            return Ok(Some((
-                2,
-                DirEntry {
-                    name: try_dirent_name("..")?,
-                    ino: self.parent_ino,
-                    file_type: FileType::Directory,
-                },
-            )));
-        }
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
-        let idx = offset - 2;
-        let mut matched: Option<DirEntry> = None;
-        fs.scan_dir_entries(
-            start_block,
-            dir_off,
-            dir_size,
-            |cur_idx, ename, ino, _iref, ft| {
-                if cur_idx == idx {
-                    matched = Some(DirEntry {
-                        name: try_dirent_name(ename)?,
-                        ino,
-                        file_type: ft,
-                    });
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            },
-        )?;
-        Ok(matched.map(|entry| (offset + 1, entry)))
+        self.with_dir_entry(&fs, offset, |name, ino, file_type| {
+            Ok((
+                offset + 1,
+                DirEntry {
+                    name: try_dirent_name(name)?,
+                    ino,
+                    file_type,
+                },
+            ))
+        })
+    }
+
+    fn supports_dirent64_batch(&self) -> bool {
+        self.is_dir()
+    }
+
+    fn supports_dirent64_leaf_fast(&self) -> bool {
+        // Metadata misses can block on device I/O.
+        false
+    }
+
+    fn readdir_dirent64_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        Some(self.readdir_wire_batch(start_offset, dst, false))
+    }
+
+    fn readdir_dirent_legacy_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        Some(self.readdir_wire_batch(start_offset, dst, true))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -3046,6 +3177,8 @@ mod tests {
     struct MemBlockDev {
         name: String,
         data: Mutex<Vec<u8>>,
+        // (single-sector requests, multi-sector requests)
+        reads: Mutex<(usize, usize)>,
     }
 
     impl MemBlockDev {
@@ -3056,6 +3189,7 @@ mod tests {
             Arc::new(Self {
                 name: String::from(name),
                 data: Mutex::new(data),
+                reads: Mutex::new((0, 0)),
             })
         }
     }
@@ -3078,7 +3212,18 @@ mod tests {
             Err(BlockError::NotSupported)
         }
 
+        fn max_sectors_per_bio(&self) -> u32 {
+            256
+        }
+
         fn read_sync(&self, lba: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+            assert_eq!(buf.len() % 512, 0);
+            assert!(buf.len() / 512 <= self.max_sectors_per_bio() as usize);
+            if buf.len() == 512 {
+                self.reads.lock().0 += 1;
+            } else {
+                self.reads.lock().1 += 1;
+            }
             let off = (lba as usize).checked_mul(512).ok_or(BlockError::Invalid)?;
             let data = self.data.lock();
             let end = off.checked_add(buf.len()).ok_or(BlockError::Invalid)?;
@@ -3461,6 +3606,273 @@ mod tests {
         sb[88..96].copy_from_slice(&SQUASHFS_INVALID_BLK.to_le_bytes());
 
         img
+    }
+
+    fn dir_name(ino: usize) -> String {
+        crate::types::try_dirent_name_from_u64(10_000 + ino as u64).unwrap()
+    }
+
+    /// Breadth-first numbering with 32-byte basic directories. A nonzero
+    /// fanout adds a second level and one final child at depth three.
+    fn directory_image(width: usize, fanout: usize) -> Vec<u8> {
+        const BLOCK: usize = SQUASHFS_METADATA_SIZE;
+        let block_off = |pos: usize| ((pos / BLOCK) * (BLOCK + 2)) as u32;
+        let last = 1 + width + width * fanout;
+        let count = last + usize::from(fanout != 0);
+        let mut inodes = Vec::new();
+        let mut dirs = Vec::new();
+        inodes.try_reserve_exact(32 * count).unwrap();
+        dirs.try_reserve_exact(25 * count).unwrap();
+        for ino in 1..=count {
+            let (parent, mut child, children) = if ino == 1 {
+                (1, 2, width)
+            } else if ino <= width + 1 {
+                (1, width + 2 + (ino - 2) * fanout, fanout)
+            } else if ino <= last {
+                (
+                    2 + (ino - width - 2) / fanout,
+                    last + 1,
+                    usize::from(ino == last),
+                )
+            } else {
+                (last, 0, 0)
+            };
+            let start = dirs.len();
+            let end = child + children;
+            while child < end {
+                // A header covers at most one inode metadata block.
+                let base = child;
+                let group = (end - child).min(256 - (child - 1) % 256);
+                dirs.extend_from_slice(&((group - 1) as u32).to_le_bytes());
+                dirs.extend_from_slice(&block_off((child - 1) * 32).to_le_bytes());
+                dirs.extend_from_slice(&(base as u32).to_le_bytes());
+                for _ in 0..group {
+                    let name = dir_name(child);
+                    let off = ((child - 1) * 32 % BLOCK) as u16;
+                    dirs.extend_from_slice(&off.to_le_bytes());
+                    dirs.extend_from_slice(&((child - base) as i16).to_le_bytes());
+                    dirs.extend_from_slice(&SQUASHFS_DIR_TYPE.to_le_bytes());
+                    dirs.extend_from_slice(&((name.len() - 1) as u16).to_le_bytes());
+                    dirs.extend_from_slice(name.as_bytes());
+                    child += 1;
+                }
+            }
+            let mut raw = [0u8; 32];
+            raw[0..2].copy_from_slice(&SQUASHFS_DIR_TYPE.to_le_bytes());
+            raw[2..4].copy_from_slice(&0o755u16.to_le_bytes());
+            raw[12..16].copy_from_slice(&(ino as u32).to_le_bytes());
+            raw[16..20].copy_from_slice(&block_off(start).to_le_bytes());
+            raw[20..24].copy_from_slice(&((children + 2) as u32).to_le_bytes());
+            raw[24..26].copy_from_slice(&((dirs.len() - start + 3) as u16).to_le_bytes());
+            raw[26..28].copy_from_slice(&((start % BLOCK) as u16).to_le_bytes());
+            raw[28..32].copy_from_slice(&(parent as u32).to_le_bytes());
+            inodes.extend_from_slice(&raw);
+        }
+
+        let mut img = Vec::new();
+        img.try_reserve_exact(4096 + count * 60).unwrap();
+        img.resize(SQUASHFS_SUPER_LEN, 0);
+        for chunk in inodes.chunks(BLOCK) {
+            emit_meta_block(&mut img, chunk, false);
+        }
+        let dir_table = img.len() as u64;
+        for chunk in dirs.chunks(BLOCK) {
+            emit_meta_block(&mut img, chunk, false);
+        }
+        let ids = emit_meta_block(&mut img, &[0; 4], false);
+        let id_table = img.len() as u64;
+        img.extend_from_slice(&ids.to_le_bytes());
+        let used = img.len() as u64;
+        img[0..4].copy_from_slice(&SQUASHFS_MAGIC.to_le_bytes());
+        img[4..8].copy_from_slice(&(count as u32).to_le_bytes());
+        img[12..16].copy_from_slice(&4096u32.to_le_bytes());
+        img[20..22].copy_from_slice(&SQUASHFS_COMP_GZIP.to_le_bytes());
+        img[22..24].copy_from_slice(&12u16.to_le_bytes());
+        img[26..28].copy_from_slice(&1u16.to_le_bytes());
+        img[28..30].copy_from_slice(&SQUASHFS_MAJOR.to_le_bytes());
+        img[40..48].copy_from_slice(&used.to_le_bytes());
+        img[48..56].copy_from_slice(&id_table.to_le_bytes());
+        img[56..64].fill(0xff);
+        img[64..72].copy_from_slice(&(SQUASHFS_SUPER_LEN as u64).to_le_bytes());
+        img[72..80].copy_from_slice(&dir_table.to_le_bytes());
+        img[80..96].fill(0xff);
+        img
+    }
+
+    #[test]
+    fn squashfs_sequential_readdir_and_both_batches_parse_linearly() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        const N: usize = 2500;
+        let fs = SquashFs::mount(MemBlockDev::new("sqwide", directory_image(N, 0))).unwrap();
+        let root = fs.root_inode();
+        assert!(root.supports_dirent64_batch());
+        assert!(!root.supports_dirent64_leaf_fast());
+        let mut offset = 2;
+        while let Some((next, entry)) = root.readdir(offset).unwrap() {
+            assert_eq!(next, offset + 1);
+            assert_eq!(entry.ino, offset as u64);
+            assert_eq!(entry.name, dir_name(offset));
+            offset = next;
+        }
+        assert_eq!(offset, N + 2);
+        assert_eq!(fs.parsed_records.load(Ordering::Relaxed), N as u64);
+        assert_eq!(root.readdir(258).unwrap().unwrap().1.name, dir_name(258));
+        assert_eq!(root.readdir(2).unwrap().unwrap().1.name, dir_name(2));
+        assert!(root.readdir(usize::MAX).unwrap().is_none());
+
+        for legacy in [false, true] {
+            let scan = root.open_dir_scan(&root).unwrap();
+            let batch = |off, dst: &mut [core::mem::MaybeUninit<u8>]| {
+                if legacy {
+                    scan.readdir_dirent_legacy_batch(off, dst)
+                } else {
+                    scan.readdir_dirent64_batch(off, dst)
+                }
+                .unwrap()
+            };
+            let mut buf = [core::mem::MaybeUninit::new(0xa5); 120];
+            assert_eq!(batch(2, &mut buf[..31]), Err(FsError::Invalid));
+            fs.parsed_records.store(0, Ordering::Relaxed);
+            let mut cookie = 0;
+            loop {
+                let (written, next) = batch(cookie, &mut buf).unwrap();
+                if written == 0 {
+                    assert_eq!(cookie, N + 2);
+                    assert_eq!(next, cookie);
+                    break;
+                }
+                // Every byte was initialized to a sentinel before serialization.
+                let bytes = buf.map(|b| unsafe { b.assume_init() });
+                let mut pos = 0;
+                while pos < written {
+                    let rec = &bytes[pos..written];
+                    let len = read_u16_le(rec, 16).unwrap() as usize;
+                    let name = match cookie {
+                        0 => try_dirent_name(".").unwrap(),
+                        1 => try_dirent_name("..").unwrap(),
+                        _ => dir_name(cookie),
+                    };
+                    assert_eq!(len, if cookie < 2 { 24 } else { 32 });
+                    assert_eq!(read_u64_le(rec, 0).unwrap(), cookie.max(1) as u64);
+                    assert_eq!(read_u64_le(rec, 8).unwrap(), (cookie + 1) as u64);
+                    assert_eq!(rec[if legacy { len - 1 } else { 18 }], 4);
+                    let start = if legacy { 18 } else { 19 };
+                    let end = start + name.len();
+                    assert_eq!(&rec[start..end], name.as_bytes());
+                    assert!(rec[end..len - usize::from(legacy)].iter().all(|&b| b == 0));
+                    cookie += 1;
+                    pos += len;
+                }
+                assert_eq!((pos, cookie), (written, next));
+            }
+            // At most one extra parse per short buffer, never a prefix rescan.
+            assert!(fs.parsed_records.load(Ordering::Relaxed) <= 2 * N as u64);
+        }
+    }
+
+    #[test]
+    fn squashfs_late_directory_retains_ancestors_across_handle_export() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SquashFs::mount(MemBlockDev::new("sqdeep", directory_image(50, 100))).unwrap();
+        let root = fs.root_inode();
+        let mut late = None;
+        let mut ino = 52;
+        for group in 2..=51 {
+            let dir = fs.lookup(&root, &dir_name(group)).unwrap();
+            for _ in 0..100 {
+                late = Some(fs.lookup(&dir, &dir_name(ino)).unwrap());
+                ino += 1;
+            }
+        }
+        assert!(ino > SQUASHFS_MAX_DIR_PARENTS);
+        let leaf = fs.lookup(&late.unwrap(), &dir_name(5052)).unwrap();
+        assert_eq!(leaf.readdir(1).unwrap().unwrap().1.ino, 5051);
+        let parent = fs.lookup(&leaf, "..").unwrap();
+        assert_eq!(parent.ino(), 5051);
+        assert_eq!(fs.lookup(&parent, "..").unwrap().ino(), 51);
+        drop(parent);
+        let token = fs.encode_file_handle(&leaf).unwrap().unwrap();
+        drop(leaf);
+        let leaf = fs
+            .decode_file_handle(5052, token.payload.as_ref())
+            .unwrap()
+            .unwrap();
+        let first = fs.directory_parent(&leaf).unwrap().unwrap();
+        assert_eq!(first.name, dir_name(5052));
+        assert_eq!(first.inode.ino(), 5051);
+        let second = fs.directory_parent(&first.inode).unwrap().unwrap();
+        assert_eq!(second.name, dir_name(5051));
+        assert_eq!(second.inode.ino(), 51);
+        assert_eq!(fs.lookup(&second.inode, "..").unwrap().ino(), 1);
+        assert!(fs.directory_parent(&root).unwrap().is_none());
+
+        // Simulate losing a link. Neither upward API may substitute the root.
+        let sq = leaf.as_any().downcast_ref::<SquashFsInode>().unwrap();
+        let orphan = sq.new_inode(sq.inode_ref, sq.meta, None).unwrap();
+        assert!(matches!(fs.lookup(&orphan, ".."), Err(FsError::Invalid)));
+        assert!(matches!(
+            fs.directory_parent(&orphan),
+            Err(FsError::Invalid)
+        ));
+        assert!(matches!(orphan.readdir(1), Err(FsError::Invalid)));
+    }
+
+    #[test]
+    fn squashfs_rejects_inconsistent_disk_parent() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut img = directory_image(1, 1);
+        // Inode 3 claims root instead of inode 2 as its parent.
+        let off = SQUASHFS_SUPER_LEN + 2 + 2 * 32 + 28;
+        img[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
+        let fs = SquashFs::mount(MemBlockDev::new("sqbadparent", img)).unwrap();
+        let dir = fs.lookup(&fs.root_inode(), &dir_name(2)).unwrap();
+        assert!(matches!(
+            fs.lookup(&dir, &dir_name(3)),
+            Err(FsError::Invalid)
+        ));
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn squashfs_uncompressed_megabyte_uses_bounded_multi_sector_reads() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let _restore = ScaleRestore(mm::admission_scale());
+        mm::heap_admission::set_scale_for_host_test(8);
+        const SIZE: usize = 1024 * 1024;
+        let mut img = directory_image(1, 0);
+        let start = img.len().next_multiple_of(512);
+        let end = start + SIZE;
+        img.try_reserve_exact(end - img.len()).unwrap();
+        img.resize(end, 0);
+        for (i, b) in img[start..].iter_mut().enumerate() {
+            *b = (i ^ (i >> 9) ^ (i >> 17)) as u8;
+        }
+        img[12..16].copy_from_slice(&(SIZE as u32).to_le_bytes());
+        img[22..24].copy_from_slice(&20u16.to_le_bytes());
+        img[40..48].copy_from_slice(&(end as u64).to_le_bytes());
+        let dev = MemBlockDev::new("sqbulk", img);
+        let fs = SquashFs::mount(dev.clone()).unwrap();
+        *dev.reads.lock() = (0, 0);
+        let block = fs
+            .read_data_block(
+                start as u64,
+                SQUASHFS_DATA_UNCOMPRESSED_BIT | SIZE as u32,
+                SIZE,
+                SIZE,
+                true,
+            )
+            .unwrap();
+        assert_eq!(*dev.reads.lock(), (0, 8));
+        assert_eq!(block.as_slice(), &dev.data.lock()[start..end]);
+
+        *dev.reads.lock() = (0, 0);
+        let mut partial = [0; 2048];
+        fs.read_disk(start as u64 + 97, &mut partial).unwrap();
+        assert_eq!(*dev.reads.lock(), (2, 1));
+        assert_eq!(&partial, &block.as_slice()[97..97 + partial.len()]);
     }
 
     #[test]
