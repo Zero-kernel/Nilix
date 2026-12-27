@@ -3091,7 +3091,7 @@ fn emit_user_fault(args: core::fmt::Arguments) {
     // console locks. Keep IRQs enabled throughout the call, then restore
     // the handler's IF=0 contract before resuming fault processing.
     x86_interrupts::enable();
-    klog::_klog_print(args);
+    klog::nonblocking_print(args);
     x86_interrupts::disable();
 }
 
