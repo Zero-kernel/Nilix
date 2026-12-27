@@ -18,8 +18,9 @@ use mm::{
 };
 use spin::{Mutex, RwLock};
 
+use crate::pid_namespace::{owning_namespace, pid_in_namespace, PidNamespaceArc};
 use crate::poll::PollStatus;
-use crate::process::{current_pid, get_process, FileDescriptor};
+use crate::process::{current_pid, get_process, try_get_process, FileDescriptor, ProcessId};
 use crate::syscall::{get_vfs_xattr_notify_callbacks, FdPublicationReservation, SyscallError};
 use crate::wait_key::{self, WaitKey};
 
@@ -1645,6 +1646,45 @@ struct FanotifyInner {
     closed: bool,
 }
 
+struct FanotifyCreator {
+    tgid: ProcessId,
+    group_id: u64,
+    pid_ns: PidNamespaceArc,
+}
+
+impl FanotifyCreator {
+    fn current() -> Option<Self> {
+        let task = get_process(current_pid()?)?;
+        let proc = task.lock();
+        Some(Self {
+            tgid: proc.tgid,
+            group_id: proc.thread_group.id(),
+            pid_ns: owning_namespace(&proc.pid_ns_chain)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FanotifyEmitter {
+    tid: ProcessId,
+    tgid: ProcessId,
+    group_id: u64,
+}
+
+impl FanotifyEmitter {
+    fn current() -> Option<Self> {
+        // VFS callbacks may run under locks. Never wait for a PCB to disclose a PID.
+        let tid = current_pid()?;
+        let task = try_get_process(tid)??;
+        let proc = task.try_lock()?;
+        Some(Self {
+            tid,
+            tgid: proc.tgid,
+            group_id: proc.thread_group.id(),
+        })
+    }
+}
+
 pub struct FanotifyInstance {
     pub id: u64,
     quota_principal: ResourcePrincipal,
@@ -1653,6 +1693,7 @@ pub struct FanotifyInstance {
     /// True if created without `CAP_SYS_ADMIN` in root user_ns (unprivileged
     /// `FAN_CLASS_NOTIF | FAN_REPORT_FID` group). Restricts marks to inode-only.
     pub unprivileged: bool,
+    creator: Option<FanotifyCreator>,
     nonblock: AtomicBool,
     refcount: AtomicUsize,
     rx_seq: AtomicU64,
@@ -1698,6 +1739,22 @@ pub(crate) fn create_fanotify_for_principal(
     unprivileged: bool,
     principal: ResourcePrincipal,
 ) -> Result<u64, SyscallError> {
+    create_fanotify_with_creator(
+        flags,
+        event_f_flags,
+        unprivileged,
+        principal,
+        FanotifyCreator::current(),
+    )
+}
+
+fn create_fanotify_with_creator(
+    flags: u32,
+    event_f_flags: u32,
+    unprivileged: bool,
+    principal: ResourcePrincipal,
+    creator: Option<FanotifyCreator>,
+) -> Result<u64, SyscallError> {
     if (flags & !FAN_VALID_INIT_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -1720,6 +1777,7 @@ pub(crate) fn create_fanotify_for_principal(
         flags,
         event_f_flags,
         unprivileged,
+        creator,
         nonblock: AtomicBool::new((flags & FAN_NONBLOCK) != 0),
         refcount: AtomicUsize::new(1),
         rx_seq: AtomicU64::new(0),
@@ -2021,15 +2079,35 @@ impl FanotifyInstance {
         }
     }
 
+    fn event_pid(&self, emitter: Option<FanotifyEmitter>) -> i32 {
+        let (Some(creator), Some(emitter)) = (&self.creator, emitter) else {
+            return 0;
+        };
+        // A passed group fd can outlive its creator and the numeric TGID can be reused.
+        if self.unprivileged
+            && (creator.tgid != emitter.tgid || creator.group_id != emitter.group_id)
+        {
+            return 0;
+        }
+        let pid = if self.flags & FAN_REPORT_TID_BIT != 0 {
+            emitter.tid
+        } else {
+            emitter.tgid
+        };
+        pid_in_namespace(&creator.pid_ns, pid).unwrap_or(0) as i32
+    }
+
     fn handle_fs_event(
         &self,
         fs_id: u64,
         mount_id: u64,
         target_ino: u64,
         fan_mask: u64,
-        pid: i32,
+        emitter: Option<FanotifyEmitter>,
         object: Option<&Arc<dyn Any + Send + Sync>>,
     ) -> bool {
+        // Resolve before taking the queue lock and before the emitter can exit.
+        let pid = self.event_pid(emitter);
         let mut fired = false;
         let fid_mode = self.is_fid_mode();
         {
@@ -2381,9 +2459,10 @@ fn emit_vfs_event_slow(
         let _ = inst.handle_fs_event(fs_id, target_ino, parent_ino, in_mask, cookie, name);
     });
     if fan_mask != 0 {
-        let pid = crate::process::current_pid().unwrap_or(0) as i32;
+        let mut emitter = None;
         for_each_fanotify_target(fs_id, mount_id, target_ino, true, |inst| {
-            let _ = inst.handle_fs_event(fs_id, mount_id, target_ino, fan_mask, pid, object);
+            let emitter = *emitter.get_or_insert_with(FanotifyEmitter::current);
+            let _ = inst.handle_fs_event(fs_id, mount_id, target_ino, fan_mask, emitter, object);
         });
     }
 }
@@ -2391,6 +2470,90 @@ fn emit_vfs_event_slow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pid_test_group(unprivileged: bool, ns: PidNamespaceArc) -> Arc<FanotifyInstance> {
+        let id = create_fanotify_with_creator(
+            FAN_CLASS_NOTIF | FAN_REPORT_FID_BIT | FAN_NONBLOCK,
+            0,
+            unprivileged,
+            ResourcePrincipal::effective_host_uid(51_012, true),
+            Some(FanotifyCreator {
+                tgid: 4100,
+                group_id: 7,
+                pid_ns: ns,
+            }),
+        )
+        .unwrap();
+        let group = get_fanotify(id).unwrap();
+        group
+            .apply_mark(FAN_MARK_ADD, FAN_MODIFY, 88_012, 0, 10)
+            .unwrap();
+        group
+    }
+
+    fn read_event_pid(group: &FanotifyInstance, emitter: FanotifyEmitter) -> i32 {
+        assert!(group.handle_fs_event(88_012, 0, 10, FAN_MODIFY, Some(emitter), None));
+        let mut pid = None;
+        group
+            .read_with_commit(FANOTIFY_FID_RECORD_SIZE, |buf| {
+                pid = Some(i32::from_ne_bytes(buf[20..24].try_into().unwrap()));
+                Ok(())
+            })
+            .unwrap();
+        pid.unwrap()
+    }
+
+    #[test]
+    fn fanotify_unprivileged_only_reports_creator_thread_group() {
+        use crate::pid_namespace::{PidNamespace, ROOT_PID_NAMESPACE};
+
+        let ns = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).unwrap();
+        let own = ns.alloc_pid(4100).unwrap();
+        ns.alloc_pid(4101).unwrap();
+        ns.alloc_pid(4200).unwrap();
+        let group = pid_test_group(true, ns);
+        let sibling = FanotifyEmitter {
+            tid: 4101,
+            tgid: 4100,
+            group_id: 7,
+        };
+        let other = FanotifyEmitter {
+            tid: 4200,
+            tgid: 4200,
+            group_id: 8,
+        };
+        let reused = FanotifyEmitter {
+            group_id: 9,
+            ..sibling
+        };
+        assert_eq!(read_event_pid(&group, other), 0);
+        assert_eq!(read_event_pid(&group, sibling), own as i32);
+        assert_eq!(read_event_pid(&group, reused), 0);
+        close_fanotify(group.id);
+    }
+
+    #[test]
+    fn fanotify_privileged_reports_only_namespace_visible_pids() {
+        use crate::pid_namespace::{PidNamespace, ROOT_PID_NAMESPACE};
+
+        let ns = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).unwrap();
+        ns.alloc_pid(4100).unwrap();
+        let local = ns.alloc_pid(4200).unwrap();
+        let group = pid_test_group(false, ns);
+        let visible = FanotifyEmitter {
+            tid: 4200,
+            tgid: 4200,
+            group_id: 8,
+        };
+        let outside = FanotifyEmitter {
+            tid: 4300,
+            tgid: 4300,
+            group_id: 9,
+        };
+        assert_eq!(read_event_pid(&group, visible), local as i32);
+        assert_eq!(read_event_pid(&group, outside), 0);
+        close_fanotify(group.id);
+    }
 
     /// Regression test for #444 (`kc-fs-syscalls-3`): per-host-UID inotify and
     /// fanotify instance quotas (with root reserve and unmapped userns isolation)
