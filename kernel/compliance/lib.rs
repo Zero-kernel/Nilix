@@ -1153,6 +1153,7 @@ mod boot_profile_tests {
                 capacity * core::mem::size_of::<Option<audit::AuditEvent>>()
                     <= mm::AUDIT_RING_HARD_BYTES
             );
+            assert!(audit::ring_storage_bytes(capacity) <= mm::AUDIT_RING_HARD_BYTES);
         }
     }
 
