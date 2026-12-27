@@ -453,6 +453,23 @@ pub fn enforce_nx_for_kernel(
     }
 }
 
+#[inline]
+fn relro_phys_start(relro: &SectionRange) -> Result<u64, HardeningError> {
+    const KERNEL_IMAGE_WINDOW_BYTES: u64 = 1u64 << 30;
+    let window_end = page_table::KERNEL_VIRT_BASE.saturating_add(KERNEL_IMAGE_WINDOW_BYTES);
+    if (relro.start & 0xFFF) != 0
+        || (relro.end & 0xFFF) != 0
+        || relro.end < relro.start
+        || relro.end > window_end
+    {
+        return Err(HardeningError::InvalidAddress);
+    }
+    relro
+        .start
+        .checked_sub(page_table::KERNEL_VIRT_BASE)
+        .ok_or(HardeningError::InvalidAddress)
+}
+
 /// The image window maps KERNEL_VIRT_BASE + physical address even under
 /// KASLR: the bootloader slides the physical and virtual bases together.
 fn protect_relro_alias(
@@ -460,10 +477,7 @@ fn protect_relro_alias(
     phys_offset: VirtAddr,
     frame_allocator: &mut FrameAllocator,
 ) -> Result<(), HardeningError> {
-    let phys_start = relro
-        .start
-        .checked_sub(page_table::KERNEL_VIRT_BASE)
-        .ok_or(HardeningError::InvalidAddress)?;
+    let phys_start = relro_phys_start(relro)?;
     let alias = phys_offset + phys_start;
     // SAFETY: pre-SMP, with the bootloader's active kernel mappings.
     unsafe {
@@ -1093,5 +1107,54 @@ mod tests {
             Err(HardeningError::UnsafeOperation(_))
         ));
         assert_eq!(pd[7].flags(), flags);
+    }
+
+    #[test]
+    fn relro_empty_section_leaves_neighbors_unchanged() {
+        let mut pd = PageTable::new();
+        let mut pt = PageTable::new();
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+        let offset = VirtAddr::from_ptr(&mut pt);
+        pd[7].set_addr(PhysAddr::new(0), PageTableFlags::PRESENT);
+        pt[0].set_addr(PhysAddr::new(0), flags);
+        let base = pd_base_vaddr(7);
+        let empty_relro = SectionRange::new(base, base);
+        let summary = apply_test_layout(&mut pd, offset, empty_relro).unwrap();
+        assert_eq!(pt[0].flags(), flags | PageTableFlags::NO_EXECUTE);
+        assert_eq!(summary.ro_pages, 0);
+        assert_eq!(summary.data_nx_pages, 1);
+    }
+
+    #[test]
+    fn relro_phys_start_validates_alignment_and_kernel_window() {
+        let valid = SectionRange::new(
+            page_table::KERNEL_VIRT_BASE + 0x00d3_0000,
+            page_table::KERNEL_VIRT_BASE + 0x00d8_e000,
+        );
+        assert!(matches!(relro_phys_start(&valid), Ok(0x00d3_0000)));
+
+        let unaligned = SectionRange {
+            start: page_table::KERNEL_VIRT_BASE + 0x00d3_0010,
+            end: page_table::KERNEL_VIRT_BASE + 0x00d8_e000,
+        };
+        assert!(matches!(
+            relro_phys_start(&unaligned),
+            Err(HardeningError::InvalidAddress)
+        ));
+
+        let low = SectionRange::new(0x1000, 0x2000);
+        assert!(matches!(
+            relro_phys_start(&low),
+            Err(HardeningError::InvalidAddress)
+        ));
+
+        let past_window = SectionRange::new(
+            page_table::KERNEL_VIRT_BASE + (1u64 << 30) - 4096,
+            page_table::KERNEL_VIRT_BASE + (1u64 << 30) + 4096,
+        );
+        assert!(matches!(
+            relro_phys_start(&past_window),
+            Err(HardeningError::InvalidAddress)
+        ));
     }
 }
