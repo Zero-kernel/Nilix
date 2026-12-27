@@ -367,6 +367,9 @@ pub(super) fn sys_sched_setaffinity_self_fast_on_cpu(
     if cpusetsize < core::mem::size_of::<u64>() {
         return Some(Err(SyscallError::EINVAL));
     }
+    if crate::cgroup::has_active_cpuset_overrides() {
+        return None;
+    }
     let is_self = target_pid == 0
         || (target_pid > 0
             && (target_pid as u64 == ns_tid || (ns_tgid != 0 && target_pid as u64 == ns_tgid)));
@@ -442,6 +445,10 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
     // Global CBS admission covers all online CPUs; disallow narrowing a
     // SCHED_DEADLINE task's affinity below the online CPU set (matching Linux).
     let online_mask = crate::process::sched_online_cpu_mask();
+    let cg_cpus = crate::cgroup::effective_cpuset_cpus(proc.cgroup_id, online_mask);
+    if cg_cpus == 0 || (new_mask & cg_cpus) == 0 {
+        return Err(SyscallError::EINVAL);
+    }
     if proc.sched_policy == SCHED_DEADLINE
         && online_mask != 0
         && (new_mask & online_mask) != online_mask
@@ -465,8 +472,8 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
     // idle if no local peer exists) and pushes the task to an allowed CPU.
     if target_pid == caller_pid && is_on_cpu {
         let cpu_id = current_cpu_id();
-        // new_mask is never 0 here (normalize_affinity_mask rejects it)
-        let cpu_still_allowed = cpu_id < 64 && (new_mask & (1u64 << cpu_id)) != 0;
+        let effective_mask = new_mask & cg_cpus;
+        let cpu_still_allowed = cpu_id < 64 && (effective_mask & (1u64 << cpu_id)) != 0;
         if !cpu_still_allowed {
             current_cpu().set_need_resched();
         }
@@ -507,11 +514,19 @@ pub(super) fn sys_sched_getaffinity_self_fast(
         return Err(SyscallError::EINVAL);
     }
     let usable = usable_cpu_mask();
-    let affinity = if allowed_cpus == 0 {
+    let mut affinity = if allowed_cpus == 0 {
         usable
     } else {
         allowed_cpus & usable
     };
+    if crate::cgroup::has_active_cpuset_overrides() {
+        let cg_cpus =
+            crate::cgroup::effective_cpuset_cpus(crate::process::current_cgroup_id_fast(), usable);
+        if cg_cpus != 0 {
+            let eff = affinity & cg_cpus;
+            affinity = if eff != 0 { eff } else { cg_cpus };
+        }
+    }
     crate::usercopy::copy_to_user_safe(mask, &affinity.to_ne_bytes())
         .map_err(|_| SyscallError::EFAULT)?;
     Ok(size_of::<u64>())
@@ -548,10 +563,13 @@ pub(super) fn sys_sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u8) 
 
     // Resolve target PID through namespace translation.
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let mut affinity = if pid == 0 {
+    let (mut affinity, target_cgroup_id) = if pid == 0 {
         // Self query: always permitted, single lock via `with_process_ref` (zero Arc clone).
-        crate::process::with_process_ref(caller_pid, |proc_arc| proc_arc.lock().allowed_cpus)
-            .ok_or(SyscallError::ESRCH)?
+        crate::process::with_process_ref(caller_pid, |proc_arc| {
+            let proc = proc_arc.lock();
+            (proc.allowed_cpus, proc.cgroup_id)
+        })
+        .ok_or(SyscallError::ESRCH)?
     } else {
         let caller_ns = {
             let proc_arc = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
@@ -567,8 +585,8 @@ pub(super) fn sys_sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u8) 
         // Permission check (permissive - just verify process exists + namespace visibility)
         can_get_affinity(target_pid)?;
         let proc_arc = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
-        let allowed = proc_arc.lock().allowed_cpus;
-        allowed
+        let proc = proc_arc.lock();
+        (proc.allowed_cpus, proc.cgroup_id)
     };
 
     // Normalize the mask to the system's usable CPUs
@@ -581,6 +599,13 @@ pub(super) fn sys_sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u8) 
     } else {
         // Normalize: mask off every currently offline CPU ID.
         affinity &= usable;
+    }
+    if crate::cgroup::has_active_cpuset_overrides() {
+        let cg_cpus = crate::cgroup::effective_cpuset_cpus(target_cgroup_id, usable);
+        if cg_cpus != 0 {
+            let eff = affinity & cg_cpus;
+            affinity = if eff != 0 { eff } else { cg_cpus };
+        }
     }
 
     // Copy mask to userspace

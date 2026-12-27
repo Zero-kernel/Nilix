@@ -593,13 +593,101 @@ static SERIAL_TX_MISSED_LOCK: AtomicBool = AtomicBool::new(false);
 /// the mandatory LAPIC quiet interval.
 static SERIAL_TX_YIELD_DEFER_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Monotonic drain progress counter updated under `SERIAL_OWNER_CPU` whenever
-/// bytes leave `SERIAL_TX_RING` to the UART (used by the BSP timer backstop).
+/// Monotonic sequence bumped each time bytes leave `SERIAL_TX_RING` or a
+/// synchronous backpressure turn finishes (used by the BSP timer backstop and
+/// race-free wait-queue sleeps).
 static SERIAL_TX_DRAIN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Why a user console write stopped early before accepting the full input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleStop {
+    /// Interrupted by a deliverable or fatal signal while waiting for UART space.
+    Interrupted,
+    /// Non-blocking write (`O_NONBLOCK` / `SPLICE_F_NONBLOCK`) found no user TX headroom.
+    WouldBlock,
+}
+
+/// Bytes of `SERIAL_TX_RING` reserved exclusively for kernel diagnostics and
+/// the kernel shell so queued user TTY writes never stall `print!`/`klog`.
+const SERIAL_USER_KERNEL_RESERVE: usize = 4 * 1024;
+
+/// Lock-free IRQ4 callback registered by `kernel_core::tty` to wake sleeping
+/// user console writers when `serial_tx_irq_drain()` or a backstop drain frees
+/// ring space.
+static SERIAL_TX_SPACE_WAKER: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Process-context blocking wait callback registered by `kernel_core::tty`:
+/// receives the observed `SERIAL_TX_DRAIN_SEQ` and sleeps on a wait queue until
+/// UART space frees up or a signal interrupts (`false` => interrupted).
+static CONSOLE_TX_WAITER: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Register the IRQ-safe callback invoked after releasing all serial locks
+/// whenever UART TX bytes are drained or kernel backpressure completes.
+pub fn register_serial_tx_space_waker(waker: fn()) {
+    SERIAL_TX_SPACE_WAKER.store(waker as *mut (), Ordering::Release);
+}
+
+/// Register the process-context waiter invoked by `ConsoleWrite` when the user
+/// portion of `SERIAL_TX_RING` is full.
+pub fn register_console_tx_waiter(waiter: fn(u64) -> bool) {
+    CONSOLE_TX_WAITER.store(waiter as *mut (), Ordering::Release);
+}
+
+#[inline]
+fn notify_serial_tx_space_waker() {
+    let ptr = SERIAL_TX_SPACE_WAKER.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: only non-null function pointers from `register_serial_tx_space_waker`.
+        let waker: fn() = unsafe { core::mem::transmute(ptr) };
+        waker();
+    }
+}
+
+#[inline]
+fn call_console_tx_waiter(observed_seq: u64) -> Option<bool> {
+    let ptr = CONSOLE_TX_WAITER.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: only non-null function pointers from `register_console_tx_waiter`.
+    let waiter: fn(u64) -> bool = unsafe { core::mem::transmute(ptr) };
+    Some(waiter(observed_seq))
+}
+
+/// Snapshot the monotonic UART drain sequence for race-free wait-queue sleep.
+#[inline]
+pub fn serial_tx_drain_seq() -> u64 {
+    SERIAL_TX_DRAIN_SEQ.load(Ordering::Acquire)
+}
+
+/// Returns `true` when user console writes can immediately enqueue at least one
+/// full UTF-8 character (up to 4 bytes plus an optional stream-separating
+/// newline) without encroaching on `SERIAL_USER_KERNEL_RESERVE` or competing
+/// with an active kernel backpressure waiter.
+#[inline]
+pub fn serial_tx_user_space_available() -> bool {
+    if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire) || PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+        return true;
+    }
+    if backpressure_queue_active() {
+        return false;
+    }
+    let pending = SERIAL_TX_PENDING.load(Ordering::Acquire);
+    SERIAL_TX_BUF_CAP.saturating_sub(pending) >= SERIAL_USER_KERNEL_RESERVE + 5
+}
 
 /// BSP timer-tick backstop state (accessed only on CPU 0 in timer IRQ).
 static SERIAL_TX_LAST_TICK_PENDING: AtomicBool = AtomicBool::new(false);
 static SERIAL_TX_LAST_TICK_SEQ: AtomicU64 = AtomicU64::new(0);
+static SERIAL_TX_STALL_TICKS: AtomicU64 = AtomicU64::new(0);
+/// Consecutive fallback timer ticks where `LSR_THRE` stayed 0. A real 115200-baud
+/// 16-byte FIFO clears `THRE` in ~1.4 ms (<= 2 ticks), so forcing a drain only
+/// after `SERIAL_TX_STUCK_THRE_TICKS` avoids FIFO overruns on functioning UARTs
+/// with masked IRQ4 while guaranteeing progress if COM1 hardware is stuck/absent.
+static SERIAL_TX_NOT_READY_TICKS: AtomicU64 = AtomicU64::new(0);
+const SERIAL_TX_STUCK_THRE_TICKS: u64 = 20;
 
 /// Strict FIFO ticket queue for async TX ring backpressure.
 ///
@@ -765,8 +853,7 @@ impl SerialTxRing {
     fn sync_pending_and_seq(&self, drained: usize) {
         SERIAL_TX_PENDING.store(self.len, Ordering::Release);
         if drained > 0 {
-            let seq = SERIAL_TX_DRAIN_SEQ.load(Ordering::Relaxed).wrapping_add(1);
-            SERIAL_TX_DRAIN_SEQ.store(seq, Ordering::Relaxed);
+            SERIAL_TX_DRAIN_SEQ.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -1033,6 +1120,43 @@ fn drain_ring_under_uart_blocking(owner: usize, limit: usize, force_on_not_ready
     drained
 }
 
+/// Non-blocking variant of [`drain_ring_under_uart_blocking`] for BSP timer-tick
+/// fallback when IRQ4 is permanently masked or COM1 is absent. Never spins on
+/// `SERIAL_OWNER_CPU` while IRQs are disabled.
+fn drain_ring_under_uart_nonblocking(
+    owner: usize,
+    limit: usize,
+    force_on_not_ready: bool,
+) -> usize {
+    let mut drained = 0usize;
+    let mut batch_buf = [0u8; SERIAL_TX_FIFO_DEPTH];
+
+    while drained < limit {
+        let ready = unsafe { serial_tx_ready() };
+        if !ready && (!force_on_not_ready || drained > 0) {
+            break;
+        }
+        if !try_acquire_ring_lock(owner) {
+            break;
+        }
+        let max_take = SERIAL_TX_FIFO_DEPTH.min(limit - drained);
+        // SAFETY: `SERIAL_OWNER_CPU` is exclusively held with IRQs masked.
+        let batch_len =
+            unsafe { (&mut *SERIAL_TX_RING.0.get()).pop_batch(&mut batch_buf, max_take) };
+        SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
+
+        if batch_len == 0 {
+            break;
+        }
+        unsafe { serial_outsb(SERIAL_PORT, &batch_buf[..batch_len]) };
+        drained += batch_len;
+        if !ready {
+            break;
+        }
+    }
+    drained
+}
+
 /// Arm COM1 TX-empty IRQ (`THRI`) after an async ring push observed
 /// `!tx_irq_armed && !tx_irq_deferred`.
 ///
@@ -1155,6 +1279,11 @@ pub fn serial_tx_irq_drain(yield_to_lapic: bool) {
     }
 
     if finalized {
+        if drained > 0 {
+            SERIAL_TX_STALL_TICKS.store(0, Ordering::Relaxed);
+            SERIAL_TX_NOT_READY_TICKS.store(0, Ordering::Relaxed);
+            notify_serial_tx_space_waker();
+        }
         return;
     }
 
@@ -1173,6 +1302,11 @@ pub fn serial_tx_irq_drain(yield_to_lapic: bool) {
         // observe `SERIAL_UART_OWNER` released when arming `THRI`.
         SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
         SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
+        if drained > 0 {
+            SERIAL_TX_STALL_TICKS.store(0, Ordering::Relaxed);
+            SERIAL_TX_NOT_READY_TICKS.store(0, Ordering::Relaxed);
+            notify_serial_tx_space_waker();
+        }
         return;
     }
 
@@ -1192,6 +1326,11 @@ pub fn serial_tx_irq_drain(yield_to_lapic: bool) {
         SERIAL_TX_MISSED_LOCK.store(true, Ordering::Release);
     }
     SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
+    if drained > 0 {
+        SERIAL_TX_STALL_TICKS.store(0, Ordering::Relaxed);
+        SERIAL_TX_NOT_READY_TICKS.store(0, Ordering::Relaxed);
+        notify_serial_tx_space_waker();
+    }
 }
 
 /// Finalize `THRI` / LAPIC deferral state and `TD-SERIAL-1` stats at the end
@@ -1270,6 +1409,9 @@ fn finalize_irq_drain_locked(
 ///    RX data holds the shared UART INTR line high.
 /// 3. Lost-edge backstop: if bytes remain queued across two consecutive ticks
 ///    with zero drain progress, pulses `IER = 0x00 -> 0x03`.
+/// 4. Absent-UART / masked-IRQ4 backstop: if pulsing `IER` still yields zero
+///    IRQ4 progress on the following tick, drains one bounded burst directly
+///    and wakes sleeping console writers so user writes never hang permanently.
 pub fn serial_tx_kick_if_pending() {
     let deferred = SERIAL_TX_IRQ_DEFERRED.load(Ordering::Acquire);
     let pending = SERIAL_TX_PENDING.load(Ordering::Relaxed);
@@ -1279,10 +1421,12 @@ pub fn serial_tx_kick_if_pending() {
     {
         SERIAL_TX_LAST_TICK_PENDING.store(false, Ordering::Relaxed);
         SERIAL_TX_MISSED_LOCK.store(false, Ordering::Relaxed);
+        SERIAL_TX_STALL_TICKS.store(0, Ordering::Relaxed);
+        SERIAL_TX_NOT_READY_TICKS.store(0, Ordering::Relaxed);
         return;
     }
 
-    let seq = SERIAL_TX_DRAIN_SEQ.load(Ordering::Relaxed);
+    let seq = SERIAL_TX_DRAIN_SEQ.load(Ordering::Acquire);
     let missed_lock = SERIAL_TX_MISSED_LOCK.load(Ordering::Acquire);
     let unarmed = !SERIAL_TX_IRQ_ARMED.load(Ordering::Acquire);
 
@@ -1294,9 +1438,27 @@ pub fn serial_tx_kick_if_pending() {
     {
         SERIAL_TX_LAST_TICK_PENDING.store(true, Ordering::Relaxed);
         SERIAL_TX_LAST_TICK_SEQ.store(seq, Ordering::Relaxed);
+        SERIAL_TX_STALL_TICKS.store(0, Ordering::Relaxed);
+        SERIAL_TX_NOT_READY_TICKS.store(0, Ordering::Relaxed);
         return;
     }
 
+    let stalled_no_irq = !deferred
+        && !missed_lock
+        && !unarmed
+        && SERIAL_TX_LAST_TICK_PENDING.load(Ordering::Relaxed)
+        && SERIAL_TX_LAST_TICK_SEQ.load(Ordering::Relaxed) == seq;
+    let stall_ticks = if stalled_no_irq {
+        let next = SERIAL_TX_STALL_TICKS
+            .load(Ordering::Relaxed)
+            .saturating_add(1);
+        SERIAL_TX_STALL_TICKS.store(next, Ordering::Relaxed);
+        next
+    } else {
+        0
+    };
+
+    let mut fallback_drained = 0usize;
     let owner = console_owner_token();
     if SERIAL_UART_OWNER
         .compare_exchange(NO_SERIAL_OWNER, owner, Ordering::Acquire, Ordering::Relaxed)
@@ -1311,9 +1473,70 @@ pub fn serial_tx_kick_if_pending() {
                 // Preserve the quiet tick interval even when `ring.len == 0` so an
                 // AP write right after an empty-ring yield cannot defeat cooldown.
                 ring.defer_quiet_ticks -= 1;
+                SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
+                SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
             } else if ring.len == 0 {
                 if ring.tx_irq_armed || ring.tx_irq_deferred {
                     ring.disarm_tx_irq_clear_deferral();
+                }
+                SERIAL_TX_STALL_TICKS.store(0, Ordering::Relaxed);
+                SERIAL_TX_NOT_READY_TICKS.store(0, Ordering::Relaxed);
+                SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
+                SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
+            } else if stall_ticks >= 2 {
+                // Previous tick's IER pulse produced zero IRQ4 drain (absent COM1
+                // or permanently masked IRQ4). Release `SERIAL_OWNER_CPU` before
+                // port I/O, respect `LSR_THRE` so functioning 115200-baud UARTs
+                // never suffer FIFO overrun, and only force a single FIFO batch
+                // if `LSR_THRE` stays stuck 0 for `SERIAL_TX_STUCK_THRE_TICKS`.
+                SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
+                fallback_drained =
+                    drain_ring_under_uart_nonblocking(owner, SERIAL_TX_IRQ_MAX_BURST, false);
+                if fallback_drained > 0 {
+                    SERIAL_TX_NOT_READY_TICKS.store(0, Ordering::Relaxed);
+                } else {
+                    let stuck = SERIAL_TX_NOT_READY_TICKS
+                        .load(Ordering::Relaxed)
+                        .saturating_add(1);
+                    if stuck >= SERIAL_TX_STUCK_THRE_TICKS {
+                        SERIAL_TX_NOT_READY_TICKS.store(0, Ordering::Relaxed);
+                        fallback_drained =
+                            drain_ring_under_uart_nonblocking(owner, SERIAL_TX_FIFO_DEPTH, true);
+                    } else {
+                        SERIAL_TX_NOT_READY_TICKS.store(stuck, Ordering::Relaxed);
+                    }
+                }
+                if try_acquire_ring_lock(owner) {
+                    let ring = unsafe { &mut *SERIAL_TX_RING.0.get() };
+                    ring.apply_pending_yield_deferral();
+                    if ring.len == 0 {
+                        if ring.tx_irq_armed || ring.tx_irq_deferred {
+                            ring.disarm_tx_irq_clear_deferral();
+                        }
+                        SERIAL_TX_LAST_TICK_PENDING.store(false, Ordering::Relaxed);
+                        SERIAL_TX_STALL_TICKS.store(0, Ordering::Relaxed);
+                        SERIAL_TX_NOT_READY_TICKS.store(0, Ordering::Relaxed);
+                    } else {
+                        ring.tx_irq_deferred = false;
+                        ring.defer_quiet_ticks = 0;
+                        ring.tx_irq_armed = true;
+                        SERIAL_TX_IRQ_DEFERRED.store(false, Ordering::Release);
+                        SERIAL_TX_IRQ_ARMED.store(true, Ordering::Release);
+                        unsafe { serial_pulse_all_irqs_for_tx() };
+                        // Record the post-fallback sequence while keeping
+                        // `SERIAL_TX_STALL_TICKS >= 2` so subsequent timer ticks
+                        // keep checking THRE every tick until real IRQ4 recovers.
+                        let after_seq = SERIAL_TX_DRAIN_SEQ.load(Ordering::Acquire);
+                        SERIAL_TX_LAST_TICK_PENDING.store(true, Ordering::Relaxed);
+                        SERIAL_TX_LAST_TICK_SEQ.store(after_seq, Ordering::Relaxed);
+                    }
+                    SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
+                    SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
+                } else {
+                    let after_seq = SERIAL_TX_DRAIN_SEQ.load(Ordering::Acquire);
+                    SERIAL_TX_LAST_TICK_PENDING.store(true, Ordering::Relaxed);
+                    SERIAL_TX_LAST_TICK_SEQ.store(after_seq, Ordering::Relaxed);
+                    SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
                 }
             } else {
                 ring.tx_irq_deferred = false;
@@ -1326,12 +1549,16 @@ pub fn serial_tx_kick_if_pending() {
                 unsafe { serial_pulse_all_irqs_for_tx() };
                 SERIAL_TX_LAST_TICK_PENDING.store(true, Ordering::Relaxed);
                 SERIAL_TX_LAST_TICK_SEQ.store(seq, Ordering::Relaxed);
+                SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
+                SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
             }
-            SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
-            SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
         } else {
             SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
         }
+    }
+
+    if fallback_drained > 0 {
+        notify_serial_tx_space_waker();
     }
 }
 
@@ -1435,6 +1662,9 @@ fn flush_serial_impl(stop_async: bool) {
             done = true;
         }
         irq_restore(irqs_enabled);
+        if drained > 0 {
+            notify_serial_tx_space_waker();
+        }
 
         if done {
             break;
@@ -1645,14 +1875,22 @@ impl BackpressureWaiterGuard {
 
 impl Drop for BackpressureWaiterGuard {
     fn drop(&mut self) {
+        let mut wake_user_waiters = false;
         if self.has_turn {
             let next = self.ticket.wrapping_add(1);
             BACKPRESSURE_SERVING_TICKET.store(next, Ordering::SeqCst);
             self.has_turn = false;
+            if !backpressure_queue_active() {
+                SERIAL_TX_DRAIN_SEQ.fetch_add(1, Ordering::AcqRel);
+                wake_user_waiters = true;
+            }
         }
         if self.owner_entered {
             leave_backpressure_owner(self.owner);
             self.owner_entered = false;
+        }
+        if wake_user_waiters {
+            notify_serial_tx_space_waker();
         }
     }
 }
@@ -2085,6 +2323,9 @@ fn serial_emit_impl(stream: SerialStream, chunk: &[u8], abort_on_panic: bool) ->
             } else {
                 SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
                 irq_restore(irqs_enabled);
+                if drained > 0 {
+                    notify_serial_tx_space_waker();
+                }
                 return if abort_on_panic {
                     chunk.len().saturating_sub(sync_sent)
                 } else {
@@ -2092,6 +2333,9 @@ fn serial_emit_impl(stream: SerialStream, chunk: &[u8], abort_on_panic: bool) ->
                 };
             }
             irq_restore(irqs_enabled);
+            if drained > 0 {
+                notify_serial_tx_space_waker();
+            }
         } else {
             // Synchronous mode (early boot, post-shutdown, or panic fallback):
             // preserve strict FIFO ordering by draining any queued ring bytes
@@ -2115,6 +2359,9 @@ fn serial_emit_impl(stream: SerialStream, chunk: &[u8], abort_on_panic: bool) ->
                         SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
                         SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::Release);
                         irq_restore(irqs_enabled);
+                        if drained > 0 {
+                            notify_serial_tx_space_waker();
+                        }
                         if made_progress {
                             ready_wait_spins = 0;
                         } else {
@@ -2130,11 +2377,17 @@ fn serial_emit_impl(stream: SerialStream, chunk: &[u8], abort_on_panic: bool) ->
                 } else {
                     SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::Release);
                     irq_restore(irqs_enabled);
+                    if drained > 0 {
+                        notify_serial_tx_space_waker();
+                    }
                     return if abort_on_panic {
                         chunk.len().saturating_sub(sync_sent)
                     } else {
                         0
                     };
+                }
+                if drained > 0 {
+                    notify_serial_tx_space_waker();
                 }
             }
 
@@ -2412,17 +2665,169 @@ impl ChunkSink for SerialSink {
     }
 }
 
-/// User TTY data: the display copy and the serial copy, chunk by chunk, so
-/// neither lock is held for a whole (up to 1 MiB) write.
-struct ConsoleSink(SerialStream);
+/// Non-spinning async ring push for user TTY streams (`ConsoleWrite`).
+///
+/// Acquires ONLY the brief pure-RAM `SERIAL_OWNER_CPU` lock (never entering
+/// `BackpressureWaiterGuard` or spinning on `SERIAL_UART_OWNER`) and leaves
+/// `SERIAL_USER_KERNEL_RESERVE` bytes free for kernel diagnostics. When
+/// `preserve_utf8` is `true`, partial admission never splits a multi-byte UTF-8
+/// character so both serial and display receive intact scalars. Returns the
+/// number of payload bytes accepted (`0` when user ring headroom is insufficient).
+fn try_serial_emit_user(stream: SerialStream, chunk: &[u8], preserve_utf8: bool) -> usize {
+    if chunk.is_empty() {
+        return 0;
+    }
+    if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire) || PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+        serial_emit(stream, chunk);
+        return chunk.len();
+    }
 
-impl ChunkSink for ConsoleSink {
-    fn emit(&mut self, chunk: &[u8]) {
-        // Chunks hold whole characters of `&str` input, so this always holds.
-        if let Ok(text) = core::str::from_utf8(chunk) {
-            write_display(format_args!("{}", text));
+    let mut accepted = 0usize;
+    let mut need_arm_tx_irq = false;
+    let _ = with_serial(|owner, locked| {
+        if !locked {
+            for &byte in chunk {
+                unsafe { serial_outb(SERIAL_PORT, byte) };
+            }
+            accepted = chunk.len();
+            return;
         }
-        serial_emit(self.0, chunk);
+        if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire)
+            || PANIC_CLAIM_STARTED.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let start = read_tsc();
+        let id = stream.id(owner);
+        let open = SERIAL_OPEN_LINE.load(Ordering::Relaxed);
+        // SAFETY: `SERIAL_OWNER_CPU` is exclusively held with IRQs masked.
+        let ring = unsafe { &mut *SERIAL_TX_RING.0.get() };
+        ring.apply_pending_yield_deferral();
+        let need_newline = open != NO_OPEN_LINE && open != id;
+        // Reserve `SERIAL_USER_KERNEL_RESERVE` bytes for kernel diagnostics so
+        // `print!`/`klog` always bypasses queued user writers.
+        let user_free = ring.free_space().saturating_sub(SERIAL_USER_KERNEL_RESERVE);
+        let payload_cap = user_free.saturating_sub(usize::from(need_newline));
+        if !backpressure_queue_active() && payload_cap > 0 {
+            let mut take = chunk.len().min(payload_cap);
+            if take < chunk.len() {
+                if let Some(nl) = chunk[..take].iter().rposition(|&b| b == b'\n') {
+                    take = nl + 1;
+                } else if preserve_utf8 {
+                    // Never split a multi-byte UTF-8 sequence across emits so
+                    // display rendering stays valid UTF-8 and an intervening
+                    // kernel newline cannot corrupt a multi-byte serial char.
+                    while take > 0 && (chunk[take] & 0b1100_0000) == 0b1000_0000 {
+                        take -= 1;
+                    }
+                }
+            }
+            if take > 0 {
+                if need_newline {
+                    ring.push_byte(b'\n');
+                }
+                ring.push_slice(&chunk[..take]);
+                SERIAL_TX_PENDING.store(ring.len, Ordering::Release);
+                need_arm_tx_irq = !ring.tx_irq_armed && !ring.tx_irq_deferred && ring.len > 0;
+                let next_open = match chunk[..take].last() {
+                    Some(b'\n') => NO_OPEN_LINE,
+                    Some(_) => id,
+                    None => open,
+                };
+                SERIAL_OPEN_LINE.store(next_open, Ordering::Relaxed);
+                let held = read_tsc().wrapping_sub(start);
+                record_serial_hold(held, take, true);
+                accepted = take;
+            } else {
+                need_arm_tx_irq = !ring.tx_irq_armed && !ring.tx_irq_deferred && ring.len > 0;
+            }
+        } else {
+            need_arm_tx_irq = !ring.tx_irq_armed && !ring.tx_irq_deferred && ring.len > 0;
+        }
+    });
+
+    if need_arm_tx_irq {
+        arm_serial_tx_irq_if_needed();
+    }
+    accepted
+}
+
+/// User TTY data: the display copy and the serial copy, chunk by chunk, so
+/// neither lock is held for a whole (up to 1 MiB) write. Uses the non-spinning
+/// `try_serial_emit_user()` path plus the wait-queue callback when the ring is
+/// full so large user writes never monopolize CPUs or block kernel diagnostics.
+struct ConsoleSink {
+    stream: SerialStream,
+    nonblock: bool,
+    stop: Option<ConsoleStop>,
+    emitted_in_bytes: usize,
+}
+
+impl ConsoleSink {
+    fn new(stream: SerialStream, nonblock: bool) -> Self {
+        Self {
+            stream,
+            nonblock,
+            stop: None,
+            emitted_in_bytes: 0,
+        }
+    }
+
+    fn emit_tracked(
+        &mut self,
+        chunk: &[u8],
+        in_deltas: &[u8],
+        preserve_utf8: bool,
+        mut wait_fn: Option<&mut dyn FnMut(u64) -> bool>,
+    ) -> usize {
+        if self.stop.is_some() || chunk.is_empty() {
+            return 0;
+        }
+        if !self.nonblock
+            && wait_fn.is_none()
+            && CONSOLE_TX_WAITER.load(Ordering::Acquire).is_null()
+        {
+            // Early boot or hosted tests without a registered process waiter:
+            // preserve legacy direct behavior.
+            if let Ok(text) = core::str::from_utf8(chunk) {
+                write_display(format_args!("{}", text));
+            }
+            serial_emit(self.stream, chunk);
+            let in_n: usize = in_deltas[..chunk.len()].iter().map(|&d| d as usize).sum();
+            self.emitted_in_bytes = self.emitted_in_bytes.saturating_add(in_n);
+            return chunk.len();
+        }
+
+        let mut sent = 0usize;
+        while sent < chunk.len() {
+            // Capture drain sequence BEFORE attempting admission so any drain
+            // racing with `try_serial_emit_user` returning 0 is observed by the
+            // waiter rather than lost.
+            let seq = serial_tx_drain_seq();
+            let n = try_serial_emit_user(self.stream, &chunk[sent..], preserve_utf8);
+            if n > 0 {
+                if let Ok(text) = core::str::from_utf8(&chunk[sent..sent + n]) {
+                    write_display(format_args!("{}", text));
+                }
+                let in_n: usize = in_deltas[sent..sent + n].iter().map(|&d| d as usize).sum();
+                self.emitted_in_bytes = self.emitted_in_bytes.saturating_add(in_n);
+                sent += n;
+                continue;
+            }
+            if self.nonblock {
+                self.stop = Some(ConsoleStop::WouldBlock);
+                break;
+            }
+            let retry = match wait_fn.as_deref_mut() {
+                Some(f) => f(seq),
+                None => call_console_tx_waiter(seq).unwrap_or(false),
+            };
+            if !retry {
+                self.stop = Some(ConsoleStop::Interrupted);
+                break;
+            }
+        }
+        sent
     }
 }
 
@@ -2567,20 +2972,246 @@ pub fn shell_serial_write(bytes: &[u8]) {
 /// `SERIAL_CHUNK` bytes, each under one hold; one session keeps musl's
 /// `writev({line}, {"\n"})` together. Whatever is buffered is written when the
 /// session is dropped.
-pub struct ConsoleWrite(SerialChunker<ConsoleSink>);
+pub struct ConsoleWrite {
+    buf: [u8; SERIAL_CHUNK],
+    in_deltas: [u8; SERIAL_CHUNK],
+    len: usize,
+    sink: ConsoleSink,
+}
 
 impl ConsoleWrite {
-    /// Start a write by task `task` (its lines are kept apart from other
-    /// writers' lines on the UART).
+    /// Start a blocking write by task `task` (its lines are kept apart from
+    /// other writers' lines on the UART).
     pub fn begin(task: usize) -> Self {
-        Self(SerialChunker::new(
-            false,
-            ConsoleSink(SerialStream::User(task)),
-        ))
+        Self::begin_opt_nonblock(task, false)
+    }
+
+    /// Start a write by task `task` with explicit non-blocking control
+    /// (`O_NONBLOCK` / `SPLICE_F_NONBLOCK`).
+    pub fn begin_opt_nonblock(task: usize, nonblock: bool) -> Self {
+        Self {
+            buf: [0; SERIAL_CHUNK],
+            in_deltas: [0; SERIAL_CHUNK],
+            len: 0,
+            sink: ConsoleSink::new(SerialStream::User(task), nonblock),
+        }
+    }
+
+    fn push_encoded(&mut self, encoded: &[u8], src_len: usize) {
+        if self.sink.stop.is_some() || encoded.is_empty() {
+            return;
+        }
+        debug_assert!(encoded.len() <= SERIAL_CHUNK && src_len <= u8::MAX as usize);
+        while self.len + encoded.len() > SERIAL_CHUNK {
+            let end = match self.buf[..self.len].iter().rposition(|&b| b == b'\n') {
+                Some(newline) => newline + 1,
+                None => self.len,
+            };
+            let _ = self
+                .sink
+                .emit_tracked(&self.buf[..end], &self.in_deltas[..end], true, None);
+            if self.sink.stop.is_some() {
+                // Discard unemitted tail bytes so `Drop` will not block again.
+                self.len = 0;
+                return;
+            }
+            self.buf.copy_within(end..self.len, 0);
+            self.in_deltas.copy_within(end..self.len, 0);
+            self.len -= end;
+        }
+        let start = self.len;
+        let end = start + encoded.len();
+        self.buf[start..end].copy_from_slice(encoded);
+        for slot in &mut self.in_deltas[start..end - 1] {
+            *slot = 0;
+        }
+        self.in_deltas[end - 1] = src_len as u8;
+        self.len = end;
     }
 
     pub fn write_str(&mut self, s: &str) {
-        self.0.push_str(s);
+        if self.sink.stop.is_some() {
+            return;
+        }
+        let mut utf8 = [0u8; 4];
+        for ch in s.chars() {
+            let enc = ch.encode_utf8(&mut utf8).as_bytes();
+            self.push_encoded(enc, enc.len());
+            if self.sink.stop.is_some() {
+                break;
+            }
+        }
+    }
+
+    /// Push UTF-8 lossy bytes: valid spans map 1:1 to their UTF-8 byte lengths,
+    /// while each invalid UTF-8 sequence maps `\u{FFFD}` to its exact source
+    /// `bad_len` input bytes so `finish_checked()` always reports exact caller
+    /// byte counts even on partial interruption or `EAGAIN`.
+    pub fn write_lossy_bytes(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while !rest.is_empty() && self.sink.stop.is_none() {
+            match core::str::from_utf8(rest) {
+                Ok(valid) => {
+                    self.write_str(valid);
+                    break;
+                }
+                Err(error) => {
+                    let (valid, invalid) = rest.split_at(error.valid_up_to());
+                    if !valid.is_empty() {
+                        if let Ok(valid) = core::str::from_utf8(valid) {
+                            self.write_str(valid);
+                            if self.sink.stop.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    let bad_len = error.error_len().unwrap_or(1).min(invalid.len());
+                    self.push_encoded("\u{FFFD}".as_bytes(), bad_len);
+                    rest = &invalid[bad_len..];
+                }
+            }
+        }
+    }
+
+    /// Push valid UTF-8 as-is, or non-UTF-8 bytes via Latin-1 codepoints while
+    /// tracking each source byte as `1` input byte so `finish_checked()` never
+    /// over-reports progress on partial writes or interruption.
+    pub fn write_latin1_or_utf8_bytes(&mut self, bytes: &[u8]) {
+        if self.sink.stop.is_some() {
+            return;
+        }
+        if let Ok(valid) = core::str::from_utf8(bytes) {
+            self.write_str(valid);
+        } else {
+            let mut utf8 = [0u8; 4];
+            for &b in bytes {
+                let enc = (b as char).encode_utf8(&mut utf8).as_bytes();
+                self.push_encoded(enc, 1);
+                if self.sink.stop.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Flush any remaining buffered bytes, returning exact accepted input bytes
+    /// or `Err(stop)` if stopped (`Interrupted` / `WouldBlock`) before any byte
+    /// was actually emitted to the UART/display.
+    pub fn finish_checked(mut self) -> Result<usize, ConsoleStop> {
+        if self.len != 0 && self.sink.stop.is_none() {
+            let n = self.len;
+            self.len = 0;
+            let _ = self
+                .sink
+                .emit_tracked(&self.buf[..n], &self.in_deltas[..n], true, None);
+        } else {
+            self.len = 0;
+        }
+        if self.sink.emitted_in_bytes > 0 {
+            Ok(self.sink.emitted_in_bytes)
+        } else if let Some(stop) = self.sink.stop {
+            Err(stop)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Stream bytes through the non-spinning user serial path using an explicit
+    /// wait closure (`wait_fn(observed_drain_seq) -> retry`). Preserves UTF-8
+    /// boundaries when `bytes` is valid UTF-8 and returns exact accepted bytes.
+    pub fn write_bytes_with_wait(
+        &mut self,
+        bytes: &[u8],
+        mut wait_fn: impl FnMut(u64) -> bool,
+    ) -> Result<usize, ConsoleStop> {
+        if let Some(stop) = self.sink.stop {
+            return Err(stop);
+        }
+        // Flush any previously buffered prefix FIRST, before snapshotting
+        // `emitted_in_bytes` for `bytes`, so prefix bytes are never credited
+        // against this call's return count.
+        if self.len != 0 {
+            let prefix_len = self.len;
+            let mut prefix = [0u8; SERIAL_CHUNK];
+            let mut prefix_deltas = [0u8; SERIAL_CHUNK];
+            prefix[..prefix_len].copy_from_slice(&self.buf[..prefix_len]);
+            prefix_deltas[..prefix_len].copy_from_slice(&self.in_deltas[..prefix_len]);
+            self.len = 0;
+            let _ = self.sink.emit_tracked(
+                &prefix[..prefix_len],
+                &prefix_deltas[..prefix_len],
+                true,
+                Some(&mut wait_fn),
+            );
+            if let Some(stop) = self.sink.stop {
+                return Err(stop);
+            }
+        }
+
+        let before = self.sink.emitted_in_bytes;
+
+        let ones = [1u8; SERIAL_CHUNK];
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let take = if rest.len() <= SERIAL_CHUNK {
+                rest.len()
+            } else if core::str::from_utf8(rest).is_ok() {
+                let mut end = SERIAL_CHUNK;
+                while end > 0 && (rest[end] & 0b1100_0000) == 0b1000_0000 {
+                    end -= 1;
+                }
+                end.max(1)
+            } else {
+                SERIAL_CHUNK
+            };
+            let chunk = &rest[..take];
+            let preserve_utf8 = core::str::from_utf8(chunk).is_ok();
+            let sent = self.sink.emit_tracked(
+                chunk,
+                &ones[..chunk.len()],
+                preserve_utf8,
+                Some(&mut wait_fn),
+            );
+            rest = &rest[sent..];
+            if let Some(stop) = self.sink.stop {
+                let delta = self.sink.emitted_in_bytes.saturating_sub(before);
+                return if delta > 0 { Ok(delta) } else { Err(stop) };
+            }
+            if sent < chunk.len() {
+                break;
+            }
+        }
+        Ok(self.sink.emitted_in_bytes.saturating_sub(before))
+    }
+
+    /// Returns `true` if a signal interrupted this write session.
+    #[inline]
+    pub fn is_interrupted(&self) -> bool {
+        self.sink.stop == Some(ConsoleStop::Interrupted)
+    }
+
+    /// Returns `true` if this session stopped early (`Interrupted` or `WouldBlock`).
+    #[inline]
+    pub fn is_stopped(&self) -> bool {
+        self.sink.stop.is_some()
+    }
+
+    /// Returns `true` if any input bytes have been buffered or emitted in this session.
+    #[inline]
+    pub fn has_pending_or_emitted(&self) -> bool {
+        self.len > 0 || self.sink.emitted_in_bytes > 0
+    }
+}
+
+impl Drop for ConsoleWrite {
+    fn drop(&mut self) {
+        if self.len != 0 && self.sink.stop.is_none() {
+            let n = self.len;
+            self.len = 0;
+            let _ = self
+                .sink
+                .emit_tracked(&self.buf[..n], &self.in_deltas[..n], true, None);
+        }
     }
 }
 
@@ -2708,8 +3339,9 @@ mod tests {
 
     /// Reset the lock word, line state, async ring, and port log; return the
     /// guard that keeps the other lock tests out.
-    fn serial_test_state() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn serial_test_state() -> std::sync::MutexGuard<'static, ()> {
         let guard = SERIAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        disable_text_display();
         SERIAL_UART_OWNER.store(NO_SERIAL_OWNER, Ordering::SeqCst);
         SERIAL_OWNER_CPU.store(NO_SERIAL_OWNER, Ordering::SeqCst);
         SERIAL_OPEN_LINE.store(NO_OPEN_LINE, Ordering::SeqCst);
@@ -2721,8 +3353,12 @@ mod tests {
         SERIAL_TX_MISSED_LOCK.store(false, Ordering::SeqCst);
         SERIAL_TX_YIELD_DEFER_PENDING.store(false, Ordering::SeqCst);
         SERIAL_TX_DRAIN_SEQ.store(0, Ordering::SeqCst);
+        SERIAL_TX_SPACE_WAKER.store(core::ptr::null_mut(), Ordering::SeqCst);
+        CONSOLE_TX_WAITER.store(core::ptr::null_mut(), Ordering::SeqCst);
         SERIAL_TX_LAST_TICK_PENDING.store(false, Ordering::SeqCst);
         SERIAL_TX_LAST_TICK_SEQ.store(0, Ordering::SeqCst);
+        SERIAL_TX_STALL_TICKS.store(0, Ordering::SeqCst);
+        SERIAL_TX_NOT_READY_TICKS.store(0, Ordering::SeqCst);
         SERIAL_KLOG_DROPPED_BYTES.store(0, Ordering::SeqCst);
         BACKPRESSURE_NEXT_TICKET.store(1, Ordering::SeqCst);
         BACKPRESSURE_SERVING_TICKET.store(1, Ordering::SeqCst);
@@ -2749,7 +3385,7 @@ mod tests {
         guard
     }
 
-    fn port_log() -> Vec<u8> {
+    pub(super) fn port_log() -> Vec<u8> {
         PORT_LOG.lock().unwrap().clone()
     }
 
@@ -3503,6 +4139,97 @@ mod tests {
     }
 
     #[test]
+    fn user_console_large_write_waits_without_blocking_kernel_or_ignoring_sigkill() {
+        static WAKE_COUNT: AtomicUsize = AtomicUsize::new(0);
+        fn test_waker() {
+            WAKE_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let _guard = serial_test_state();
+        WAKE_COUNT.store(0, Ordering::SeqCst);
+        enable_serial_tx_irq();
+        register_serial_tx_space_waker(test_waker);
+
+        // 1. Fill the user budget with a large write (> SERIAL_TX_BUF_CAP).
+        //    User writers must yield to the wait callback without touching the
+        //    spinning FIFO backpressure ticket queue, and kernel diagnostics
+        //    must bypass immediately via SERIAL_USER_KERNEL_RESERVE.
+        let total_len = SERIAL_TX_BUF_CAP + 4096;
+        let payload = alloc::vec![b'U'; total_len];
+        let mut session = ConsoleWrite::begin(42);
+        let mut wait_calls = 0usize;
+        let mut kernel_bypassed = false;
+
+        let written = session
+            .write_bytes_with_wait(&payload, |seq| {
+                wait_calls += 1;
+                // User writer must NEVER spin on the kernel backpressure ticket queue.
+                assert_eq!(
+                    BACKPRESSURE_NEXT_TICKET.load(Ordering::SeqCst),
+                    BACKPRESSURE_SERVING_TICKET.load(Ordering::SeqCst),
+                    "user console write must not enter spinning FIFO backpressure queue"
+                );
+                // While user writer is blocked on a full user ring, a kernel
+                // diagnostic must bypass immediately using SERIAL_USER_KERNEL_RESERVE.
+                if !kernel_bypassed {
+                    serial_emit(SerialStream::Kernel, b"[kern] bypass\n");
+                    assert_eq!(
+                        BACKPRESSURE_NEXT_TICKET.load(Ordering::SeqCst),
+                        BACKPRESSURE_SERVING_TICKET.load(Ordering::SeqCst),
+                        "kernel diagnostic must bypass queued user writers via headroom reserve"
+                    );
+                    kernel_bypassed = true;
+                }
+                // Simulate UART IRQ draining one bounded burst while other tasks run.
+                let wakes_before = WAKE_COUNT.load(Ordering::Acquire);
+                serial_tx_irq_drain(false);
+                assert!(
+                    WAKE_COUNT.load(Ordering::Acquire) > wakes_before,
+                    "serial_tx_irq_drain must wake console TX waiters when space frees"
+                );
+                assert_ne!(
+                    serial_tx_drain_seq(),
+                    seq,
+                    "drain sequence must advance after UART progress"
+                );
+                true
+            })
+            .expect("completing large user write");
+
+        assert_eq!(written, total_len);
+        assert!(
+            wait_calls > 0,
+            "large write must yield through wait callback"
+        );
+        assert!(kernel_bypassed);
+
+        // 2. Simulate SIGKILL mid-write on a second large writer while ring is full:
+        //    must exit immediately with a short write or EINTR rather than spinning.
+        let mut killed_session = ConsoleWrite::begin(99);
+        let mut kill_waits = 0usize;
+        let res = killed_session.write_bytes_with_wait(&payload, |_seq| {
+            kill_waits += 1;
+            // Deliver SIGKILL on the first wait -> abort immediately.
+            false
+        });
+        assert_eq!(kill_waits, 1, "SIGKILL must abort on the very first wait");
+        assert!(killed_session.is_interrupted());
+        match res {
+            Ok(n) => assert!(n < total_len, "killed writer must return short write"),
+            Err(ConsoleStop::Interrupted) => {}
+            Err(other) => panic!("expected Interrupted on SIGKILL, got {other:?}"),
+        }
+
+        flush_serial_sync();
+        assert!(
+            port_log()
+                .windows(b"[kern] bypass\n".len())
+                .any(|w| w == b"[kern] bypass\n"),
+            "kernel bypass message must reach the UART"
+        );
+    }
+
+    #[test]
     fn nonblocking_klog_emit_drops_with_counter_when_tx_ring_full() {
         let _guard = serial_test_state();
         enable_serial_tx_irq();
@@ -3523,6 +4250,10 @@ mod tests {
         flush_serial_sync();
     }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/serial_console_waitqueue.rs"]
+mod serial_console_waitqueue_regression_tests;
 
 // 简单的测试函数
 pub fn print_something() {

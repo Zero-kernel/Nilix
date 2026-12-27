@@ -161,8 +161,8 @@ fn fs_notify_zero_alloc_dispatch_and_teardown_exceeding_inline_chunk() {
     for &fan_id in &fan_ids {
         close_fanotify(fan_id);
     }
-    assert_eq!(INOTIFY_UID_WATCHES.lock().count(uid), 0);
-    assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid), 0);
+    assert_eq!(inotify_uid_watch_count(uid), 0);
+    assert_eq!(fanotify_uid_mark_count(uid), 0);
 
     // Exercise multi-batch (>32) zero-allocation FAN_MARK_FLUSH with a
     // non-matching mount mark present and verify scope isolation + clean uncharge.
@@ -188,16 +188,16 @@ fn fs_notify_zero_alloc_dispatch_and_teardown_exceeding_inline_chunk() {
             .apply_mark(FAN_MARK_ADD, FAN_MODIFY, fs_id, 0, ino)
             .expect("add flush mark");
     }
-    assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid), 41);
+    assert_eq!(fanotify_uid_mark_count(uid), 41);
     flush_fan
         .apply_mark(FAN_MARK_FLUSH, 0, 0, 0, 0)
         .expect("flush inode marks");
-    assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid), 1);
+    assert_eq!(fanotify_uid_mark_count(uid), 1);
     assert_eq!(flush_fan.inner.lock().marks.len(), 1);
     flush_fan
         .apply_mark(FAN_MARK_FLUSH | FAN_MARK_MOUNT, 0, 0, 0, 0)
         .expect("flush mount marks");
-    assert_eq!(FANOTIFY_UID_MARKS.lock().count(uid), 0);
+    assert_eq!(fanotify_uid_mark_count(uid), 0);
     assert!(flush_fan.inner.lock().marks.is_empty());
     drop(flush_fan);
     close_fanotify(flush_id);
