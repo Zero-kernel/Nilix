@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use block::BlockDevice;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use drivers::drm_virtio_gpu::DrmPrimeBuffer;
 use kernel_core::FileDescriptor;
 use mm::fallible_map::FallibleOrderedMap;
 use mm::{arc_charge_bytes, try_reserve_heap, vec_charge_bytes, HeapCharge, HeapClass};
@@ -1865,6 +1866,26 @@ impl Inode for DrmRenderInode {
 
 static NEXT_DMABUF_INO: AtomicU64 = AtomicU64::new(0x1_0000_0001);
 
+/// A PRIME reference that can outlive every GEM handle and framebuffer.
+/// Arm this before fallible fd setup and for temporary scanout flushes too.
+struct CachedPrime(Option<DrmPrimeBuffer>);
+
+impl core::ops::Deref for CachedPrime {
+    type Target = DrmPrimeBuffer;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("PRIME reference taken only on drop")
+    }
+}
+
+impl Drop for CachedPrime {
+    fn drop(&mut self) {
+        if let Some((offset, size)) = self.0.take().and_then(DrmPrimeBuffer::release) {
+            invalidate_drm_dumb_pages(offset, size);
+        }
+    }
+}
+
 /// Linux `dma-buf` anonymous file descriptor backing `DRM_IOCTL_PRIME_HANDLE_TO_FD`
 /// and `DRM_IOCTL_PRIME_FD_TO_HANDLE`. Maps the exact same page-cache pages in
 /// `DRM_CARD_PAGE_CACHE_ID` as `/dev/dri/card0` and `/dev/dri/renderD128` for
@@ -1872,15 +1893,7 @@ static NEXT_DMABUF_INO: AtomicU64 = AtomicU64::new(0x1_0000_0001);
 pub(crate) struct DmaBufInode {
     fs_id: u64,
     ino: u64,
-    prime: drivers::drm_virtio_gpu::DrmPrimeBuffer,
-}
-
-impl Drop for DmaBufInode {
-    fn drop(&mut self) {
-        if self.prime.strong_count() == 1 {
-            invalidate_drm_dumb_pages(self.prime.mmap_base_offset(), self.prime.size());
-        }
-    }
+    prime: CachedPrime,
 }
 
 impl Inode for DmaBufInode {
@@ -1908,7 +1921,7 @@ impl Inode for DmaBufInode {
         let abs_page_index = abs_off / mm::PAGE_SIZE as u64;
         let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
         let alloc_pfn = mm::page_cache::alloc_page_cache_pfn;
-        let prime = self.prime.clone();
+        let prime = &self.prime;
         let page = mm::page_cache::read_page(
             DRM_CARD_PAGE_CACHE_ID,
             abs_page_index,
@@ -2026,10 +2039,11 @@ impl Inode for DmaBufInode {
 }
 
 pub(crate) fn create_dmabuf_file_descriptor(
-    prime: drivers::drm_virtio_gpu::DrmPrimeBuffer,
+    prime: DrmPrimeBuffer,
     rdwr: bool,
     _cloexec: bool,
 ) -> Result<FileDescriptor, FsError> {
+    let prime = CachedPrime(Some(prime));
     let devfs = crate::manager::VFS.devfs_arc().ok_or(FsError::NoDevice)?;
     let fs_id = devfs.fs_id();
     let ino = NEXT_DMABUF_INO
@@ -2052,9 +2066,7 @@ pub(crate) fn is_dmabuf_inode(inode: &dyn Inode) -> bool {
     inode.as_any().is::<DmaBufInode>()
 }
 
-pub(crate) fn extract_dmabuf_prime(
-    inode: &dyn Inode,
-) -> Option<drivers::drm_virtio_gpu::DrmPrimeBuffer> {
+pub(crate) fn extract_dmabuf_prime(inode: &dyn Inode) -> Option<DrmPrimeBuffer> {
     inode
         .as_any()
         .downcast_ref::<DmaBufInode>()
@@ -2063,7 +2075,7 @@ pub(crate) fn extract_dmabuf_prime(
 
 /// Synchronize any resident `MAP_SHARED` page-cache pages for a PRIME dma-buf
 /// back into its shared pixel backing store (`DMA_BUF_IOCTL_SYNC`).
-pub(crate) fn flush_drm_prime_pages(prime: &drivers::drm_virtio_gpu::DrmPrimeBuffer) {
+pub(crate) fn flush_drm_prime_pages(prime: &DrmPrimeBuffer) {
     let base = prime.mmap_base_offset();
     let size = prime.size();
     if size == 0 {
@@ -2415,6 +2427,7 @@ pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
     }) else {
         return;
     };
+    let prime = CachedPrime(Some(prime));
     let base_off = prime.mmap_base_offset();
     let first_page = offset / mm::PAGE_SIZE as u64;
     let last_page = offset.saturating_add(size).saturating_sub(1) / mm::PAGE_SIZE as u64;
@@ -2449,6 +2462,9 @@ pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
 /// Mirrors `PageCache::retire_inode`: clears obsolete dirty state under the page I/O lock
 /// and drops our cloned `Arc` BEFORE `remove_from_cache` so the strong refcount reaches 2.
 pub(crate) fn invalidate_drm_dumb_pages(offset: u64, size: u64) {
+    #[cfg(all(test, feature = "host_harness"))]
+    prime_close_tests::record_invalidation(offset, size);
+
     if size == 0 {
         return;
     }
@@ -2466,6 +2482,90 @@ pub(crate) fn invalidate_drm_dumb_pages(offset: u64, size: u64) {
         match page_index.checked_add(1) {
             Some(n) if n <= last_page => next = n,
             _ => break,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+mod prime_close_tests {
+    extern crate std;
+
+    use super::*;
+    use drivers::drm_virtio_gpu as drm;
+    use std::sync::Barrier;
+
+    static INVALIDATION: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+    pub(super) fn record_invalidation(offset: u64, size: u64) {
+        assert!(drm::GLOBAL_DRM_DEVICE.try_lock().is_some());
+        assert!(INVALIDATION.lock().replace((offset, size)).is_none());
+    }
+
+    #[test]
+    fn concurrent_prime_and_gem_or_fb_close_evict_exactly_once() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        const OWNER: u64 = 42;
+        for round in 0..128 {
+            let buf = drm::create_dumb_owned_global(OWNER, 64, 32, 32).unwrap();
+            let prime = drm::with_drm_device(|dev| {
+                dev.export_prime_backing_owned(OWNER, buf.handle).unwrap()
+            });
+            let offset = prime.mmap_base_offset();
+            let inode = DmaBufInode {
+                fs_id: 1,
+                ino: 1,
+                prime: CachedPrime(Some(prime)),
+            };
+            let first = offset / mm::PAGE_SIZE as u64;
+            let end = first + buf.size / mm::PAGE_SIZE as u64;
+            // Seed dirty pages plus a clean sentinel just outside the range.
+            for index in first..=end {
+                let page = mm::page_cache::find_or_create_page(
+                    DRM_CARD_PAGE_CACHE_ID,
+                    index,
+                    0,
+                    |_, _| true,
+                    |_, _| {},
+                    || Some(0x6100 + index - first),
+                )
+                .unwrap();
+                page.set_state(mm::page_cache::PageState::Uptodate);
+                if index < end {
+                    mm::PAGE_CACHE.mark_dirty(&page);
+                }
+            }
+
+            let fb = (round % 2 == 1).then(|| {
+                let id = drm::with_drm_device(|dev| {
+                    dev.add_fb_owned(OWNER, buf.handle, buf.width, buf.height, buf.pitch, 32)
+                        .unwrap()
+                });
+                assert_eq!(drm::destroy_dumb_owned_global(OWNER, buf.handle), Ok(None));
+                id
+            });
+            let start = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    drop(inode);
+                });
+                start.wait();
+                let range = match fb {
+                    Some(id) => drm::rm_fb_owned_global(OWNER, id),
+                    None => drm::destroy_dumb_owned_global(OWNER, buf.handle),
+                }
+                .unwrap();
+                if let Some((off, size)) = range {
+                    invalidate_drm_dumb_pages(off, size);
+                }
+            });
+
+            assert_eq!(INVALIDATION.lock().take(), Some((offset, buf.size)));
+            assert!(mm::PAGE_CACHE
+                .next_inode_page(DRM_CARD_PAGE_CACHE_ID, first, end - 1)
+                .is_none());
+            assert!(mm::PAGE_CACHE.remove_from_cache(DRM_CARD_PAGE_CACHE_ID, end));
         }
     }
 }

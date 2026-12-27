@@ -595,8 +595,12 @@ impl DrmPrimeBuffer {
         self.backing.meta
     }
 
-    pub fn strong_count(&self) -> usize {
-        Arc::strong_count(&self.backing)
+    /// Consume a PRIME reference outside the device lock. Like GEM and FB
+    /// teardown, atomically claim the eviction range only on the last release.
+    #[must_use]
+    pub fn release(self) -> Option<(u64, u64)> {
+        let range = (self.mmap_base_offset(), self.size());
+        Arc::into_inner(self.backing).map(|_| range)
     }
 
     pub fn read_at(&self, rel: usize, dst: &mut [u8]) -> usize {
@@ -2429,7 +2433,7 @@ pub fn rm_fb_owned_global(owner_id: u64, fb_id: u32) -> Result<Option<(u64, u64)
         let _present = DRM_PRESENT_LOCK.lock();
         with_drm_device(|drm| drm.rm_fb_owned_deferred(owner_id, fb_id))?
     };
-    if let Ok(backing) = Arc::try_unwrap(dropped) {
+    if let Some(backing) = Arc::into_inner(dropped) {
         drop(backing);
         Ok(Some(range))
     } else {
@@ -2843,8 +2847,7 @@ mod tests {
         assert_eq!(drm.destroy_dumb_owned(200, imp_h1).unwrap(), None);
         assert!(drm.owns_mmap_offset(200, off_p1));
         assert_eq!(drm.destroy_dumb_owned(200, imp_h1).unwrap(), None);
-        assert_eq!(prime.strong_count(), 1);
-        drop(prime);
+        assert_eq!(prime.release(), Some((off_p1, p1.size)));
 
         let blob_id = drm.create_prop_blob_owned(100, &[0x42u8; 68]).unwrap();
         assert_eq!(drm.get_prop_blob(blob_id).unwrap().len(), 68);
