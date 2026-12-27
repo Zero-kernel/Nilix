@@ -2200,15 +2200,7 @@ mod tests {
     };
 
     fn test_ctx(pid: usize) -> lsm::ProcessCtx {
-        lsm::ProcessCtx {
-            pid,
-            tgid: pid,
-            uid: 1000,
-            gid: 1000,
-            euid: 1000,
-            egid: 1000,
-            cap: None,
-        }
+        lsm::ProcessCtx::new(pid, pid, 1000, 1000, 1000, 1000)
     }
 
     fn test_cred(pid: usize) -> UnixPeerCred {

@@ -11,7 +11,7 @@
 //! # Security Design
 //!
 //! 1. **Hash Chain**: Each event includes `prev_hash` and `hash` fields (32 bytes each).
-//!    The chain uses SHA-256 with domain separation ("AUDIT-SHA256-V1") and allows
+//!    The chain uses SHA-256 with domain separation ("AUDIT-SHA256-V2") and allows
 //!    verification that no events were inserted, deleted, or modified between any
 //!    two points.
 //!
@@ -686,10 +686,10 @@ pub mod crypto {
 }
 
 /// Maximum serialized size of domain separator + prev_hash + AuditEvent:
-/// 20 ("AUDIT-HMAC-SHA256-V1") + 32 (prev_hash) + 8 (id) + 8 (ts) + 1 (kind)
-/// + 1 (outcome) + 4 (pid) + 4 (uid) + 4 (gid) + 8 (cap_id) + 1 (arg_count)
-/// + 56 (7 * u64 args) + 4 (errno) + 8 (dropped) + 26 (largest AuditObject)
-/// = 185 bytes.
+/// 20 ("AUDIT-HMAC-SHA256-V2") + 32 (prev_hash) + 8 (id) + 8 (ts) + 1 (kind)
+/// + 1 (outcome) + 4 (pid) + 4 (uid) + 4 (gid) + 8 (cap_id) + 8 (user_ns_id)
+/// + 1 (arg_count) + 56 (7 * u64 args) + 4 (errno) + 8 (dropped)
+/// + 26 (largest AuditObject) = 193 bytes.
 const MAX_SERIALIZED_EVENT_BYTES: usize = 256;
 
 /// Stack-backed contiguous serializer for audit hash payloads.
@@ -722,7 +722,7 @@ impl PreSerializedKeyedEvent {
     #[inline]
     fn new_reusable() -> Self {
         let mut buf = [0u8; MAX_SERIALIZED_EVENT_BYTES];
-        buf[..20].copy_from_slice(b"AUDIT-HMAC-SHA256-V1");
+        buf[..20].copy_from_slice(b"AUDIT-HMAC-SHA256-V2");
         Self {
             buf,
             padded_len: 0,
@@ -743,7 +743,7 @@ impl PreSerializedKeyedEvent {
     #[inline]
     fn fill_from_event(&mut self, event: &AuditEvent) {
         let len =
-            serialize_event_payload_raw(&mut self.buf, b"AUDIT-HMAC-SHA256-V1", [0u8; 32], event);
+            serialize_event_payload_raw(&mut self.buf, b"AUDIT-HMAC-SHA256-V2", [0u8; 32], event);
         let arg_count = core::cmp::min(event.arg_count as usize, MAX_ARGS);
         // prefix(20) + prev_hash(32) + header(47) + args(8*arg_count) + errno(4)
         self.dropped_offset = 20 + 32 + 47 + arg_count * 8 + 4;
@@ -1207,10 +1207,10 @@ fn hash_event(prev_hash: [u8; 32], event: &AuditEvent) -> [u8; 32] {
 /// This function supports two modes:
 ///
 /// - **Keyless mode** (`key=None`): Uses domain-separated SHA-256 with
-///   "AUDIT-SHA256-V1" prefix. Suitable for tamper-evidence without secrets.
+///   "AUDIT-SHA256-V2" prefix. Suitable for tamper-evidence without secrets.
 ///
 /// - **Keyed mode** (`key=Some(k)`): Uses proper HMAC-SHA256 per RFC 2104/FIPS 198-1
-///   with "AUDIT-HMAC-SHA256-V1" domain separator in the message. Provides both
+///   with "AUDIT-HMAC-SHA256-V2" domain separator in the message. Provides both
 ///   tamper-evidence and authenticity verification.
 ///
 /// # Security Properties
@@ -1234,14 +1234,14 @@ fn hash_event_prefixed(prev_hash: [u8; 32], event: &AuditEvent, key: Option<&[u8
     match key {
         Some(k) => {
             // HMAC-SHA256 mode: proper keyed authentication
-            let payload = serialize_event_payload(b"AUDIT-HMAC-SHA256-V1", prev_hash, event);
+            let payload = serialize_event_payload(b"AUDIT-HMAC-SHA256-V2", prev_hash, event);
             hmac_sha256(k, |hasher| {
                 hasher.write_bytes(payload.as_bytes());
             })
         }
         None => {
             // Plain SHA-256 mode: domain-separated hash chain
-            let payload = serialize_event_payload(b"AUDIT-SHA256-V1", prev_hash, event);
+            let payload = serialize_event_payload(b"AUDIT-SHA256-V2", prev_hash, event);
             Sha256::digest(payload.as_bytes())
         }
     }
@@ -1323,7 +1323,7 @@ impl HmacKey {
     fn hash_event(&self, prev_hash: [u8; 32], event: &AuditEvent) -> [u8; 32] {
         debug_assert!(self.is_set());
         let mut buf = [0u8; MAX_SERIALIZED_EVENT_BYTES];
-        let len = serialize_event_payload_raw(&mut buf, b"AUDIT-HMAC-SHA256-V1", prev_hash, event);
+        let len = serialize_event_payload_raw(&mut buf, b"AUDIT-HMAC-SHA256-V2", prev_hash, event);
         Sha256::hmac_from_midstates(&self.ipad_state, &self.opad_state, &buf[..len])
     }
 }
@@ -2080,7 +2080,8 @@ pub const AUDIT_EXPORT_MAGIC: u32 = u32::from_le_bytes(*b"ZAUD");
 /// - v1: Initial format (48-byte header)
 /// - v2: Added ring_usage + dropped_since_cursor for remote delivery (64-byte header)
 /// - v3: Added batch_first_prev_hash + backpressure_high_water_bps (96-byte header)
-pub const AUDIT_EXPORT_VERSION: u16 = 3;
+/// - v4: Added `user_ns_id` to `AuditExportRecord` (136-byte records)
+pub const AUDIT_EXPORT_VERSION: u16 = 4;
 
 /// Default high-water mark for userspace backpressure polling (basis points).
 ///
@@ -2184,7 +2185,7 @@ impl AuditExportHeader {
 // Compile-time size assertion.
 const _: [(); AuditExportHeader::SIZE] = [(); core::mem::size_of::<AuditExportHeader>()];
 
-/// Fixed-size export record (128 bytes) for a single audit event.
+/// Fixed-size export record (136 bytes) for a single audit event.
 ///
 /// Designed for a stable userspace ABI and efficient bulk transfer. Truncated
 /// hash fields (8 bytes of the full 32-byte SHA-256) provide enough entropy
@@ -2204,9 +2205,9 @@ pub struct AuditExportRecord {
     _pad0: [u8; 2],
     /// Subject PID.
     pub pid: u32,
-    /// Subject UID.
+    /// Subject UID (host-mapped).
     pub uid: u32,
-    /// Subject GID.
+    /// Subject GID (host-mapped).
     pub gid: u32,
     /// Capability ID used (0 if none).
     pub cap_id: u64,
@@ -2224,14 +2225,15 @@ pub struct AuditExportRecord {
     /// Number of events dropped before this one.
     pub dropped: u64,
     /// Seventh operation argument.  This occupies the historical reserved
-    /// slot so the fixed 128-byte ABI can carry all seven `AuditEvent` args
-    /// without changing record size.
+    /// slot so the ABI carries all seven `AuditEvent` args.
     pub reserved: [u8; 8],
+    /// Subject user namespace ID (`0` = root/initial user namespace).
+    pub user_ns_id: u64,
 }
 
 impl AuditExportRecord {
     /// Serialized size in bytes.
-    pub const SIZE: usize = 128;
+    pub const SIZE: usize = 136;
 
     /// Map an `AuditObject` to its discriminant byte.
     #[inline]
@@ -2301,6 +2303,7 @@ impl AuditExportRecord {
             hash_trunc,
             dropped: event.dropped,
             reserved: seventh.to_le_bytes(),
+            user_ns_id: event.subject.user_ns_id,
         }
     }
 
@@ -2345,6 +2348,8 @@ impl AuditExportRecord {
         out[o..o + 8].copy_from_slice(&self.dropped.to_le_bytes());
         o += 8;
         out[o..o + 8].copy_from_slice(&self.reserved);
+        o += 8;
+        out[o..o + 8].copy_from_slice(&self.user_ns_id.to_le_bytes());
         out
     }
 }
@@ -6925,3 +6930,7 @@ mod tests {
         *AUDIT_RING.lock() = prev_ring;
     }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/audit_host_uid_ns.rs"]
+mod audit_host_uid_ns_regression_tests;

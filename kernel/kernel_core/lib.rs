@@ -559,7 +559,7 @@ fn lsm_get_credentials() -> Option<lsm::Credentials> {
     })
 }
 
-/// Adapter: Get current subject (pid, tgid, credentials) in one PCB lock for LSM
+/// Adapter: Get current subject (pid, tgid, credentials, host audit IDs) in one PCB lock for LSM
 fn lsm_get_subject() -> Option<lsm::SubjectSnapshot> {
     process::current_subject_snapshot().map(|s| lsm::SubjectSnapshot {
         pid: s.pid,
@@ -568,6 +568,9 @@ fn lsm_get_subject() -> Option<lsm::SubjectSnapshot> {
         gid: s.creds.gid,
         euid: s.creds.euid,
         egid: s.creds.egid,
+        audit_uid: s.audit_uid,
+        audit_gid: s.audit_gid,
+        user_ns_id: s.user_ns_id,
     })
 }
 

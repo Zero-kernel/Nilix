@@ -3596,9 +3596,12 @@ pub fn lsm_process_ctx_from_credentials(
     proc: &crate::process::Process,
     creds: &crate::process::Credentials,
 ) -> lsm::ProcessCtx {
+    let (audit_uid, audit_gid, audit_user_ns_id) =
+        crate::process::host_audit_ids_from_creds(creds, &proc.user_ns);
     lsm::ProcessCtx::new(
         proc.pid, proc.tgid, creds.uid, creds.gid, creds.euid, creds.egid,
     )
+    .with_audit_ids(audit_uid, audit_gid, audit_user_ns_id)
 }
 
 /// Enforce task_fork LSM hook after fork/clone succeeds.

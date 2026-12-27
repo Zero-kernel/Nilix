@@ -17,8 +17,8 @@ use crate::AuditEvent;
 
 /// Magic header (`"AUDT"` in little-endian) identifying a durable audit wire frame.
 pub const AUDIT_FRAME_MAGIC: u32 = 0x5444_5541;
-/// Wire format version for durable audit frames (v2 carries all HMAC-covered fields).
-pub const AUDIT_FRAME_VERSION: u16 = 2;
+/// Wire format version for durable audit frames (v3 carries all V2-hashed fields including `user_ns_id`).
+pub const AUDIT_FRAME_VERSION: u16 = 3;
 /// Fixed size in bytes of a serialized durable audit record frame.
 ///
 /// Sized at 256 bytes so every field covered by the HMAC-SHA256 integrity chain
@@ -569,7 +569,8 @@ mod tests {
         }
         assert_eq!(prev_id, 6);
 
-        // Verify v2 wire frame preserves cap_id, user_ns_id, arg_count, args[0..7], and AuditObject.
+        // Verify v3 wire frame preserves cap_id, user_ns_id, arg_count, args[0..7], and AuditObject,
+        // and rejects legacy v2 frame headers.
         let mut rich = make_chained_event(99, prev);
         rich.subject.cap_id = Some(0xdead_beef_cafe_1234);
         rich.subject.user_ns_id = 0x42;
@@ -577,6 +578,10 @@ mod tests {
         rich.args[4] = 0x1122_3344_5566_7788;
         rich.object = crate::AuditObject::Capability { cap_id: 0x9999 };
         let frame = encode_audit_event_frame(&rich);
+        assert_eq!(u16::from_le_bytes([frame[4], frame[5]]), 3);
+        let mut legacy_v2 = frame;
+        legacy_v2[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert!(decode_audit_frame_chain(&legacy_v2).is_none());
         assert_eq!(
             u64::from_le_bytes(frame[48..56].try_into().unwrap()),
             0xdead_beef_cafe_1234

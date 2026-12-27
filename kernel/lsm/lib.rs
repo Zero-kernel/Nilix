@@ -418,6 +418,9 @@ pub struct SubjectSnapshot {
     pub gid: u32,
     pub euid: u32,
     pub egid: u32,
+    pub audit_uid: u32,
+    pub audit_gid: u32,
+    pub user_ns_id: u64,
 }
 
 /// Callback type for getting current process ID
@@ -570,6 +573,14 @@ pub struct SyscallCtx {
     pub args: [u64; 6],
     /// Capability used for this operation (if any).
     pub cap: Option<CapId>,
+    /// Host-mapped effective UID for audit attribution.
+    pub audit_uid: u32,
+    /// Host-mapped effective GID for audit attribution.
+    pub audit_gid: u32,
+    /// Owning user namespace ID (`0` = root/initial user namespace).
+    pub user_ns_id: u64,
+    /// True when `(audit_uid, audit_gid, user_ns_id)` was explicitly resolved from credentials.
+    pub audit_ids_explicit: bool,
 }
 
 impl SyscallCtx {
@@ -588,11 +599,24 @@ impl SyscallCtx {
                 }),
                 syscall_nr,
                 args,
-            );
+            )
+            .map(|ctx| {
+                ctx.with_audit_ids(subject.audit_uid, subject.audit_gid, subject.user_ns_id)
+            });
         }
         let creds = current_credentials()?;
         let pid = current_pid()?;
         Self::from_snapshot(pid, current_tgid(pid), Some(creds), syscall_nr, args)
+    }
+
+    /// Attach explicit host-mapped audit identity to this syscall context.
+    #[inline]
+    pub const fn with_audit_ids(mut self, audit_uid: u32, audit_gid: u32, user_ns_id: u64) -> Self {
+        self.audit_uid = audit_uid;
+        self.audit_gid = audit_gid;
+        self.user_ns_id = user_ns_id;
+        self.audit_ids_explicit = true;
+        self
     }
 
     /// Create a syscall context from an already-captured subject snapshot.
@@ -622,6 +646,10 @@ impl SyscallCtx {
             syscall_nr,
             args: *args,
             cap: None,
+            audit_uid: creds.euid,
+            audit_gid: creds.egid,
+            user_ns_id: 0,
+            audit_ids_explicit: false,
         })
     }
 }
@@ -643,6 +671,14 @@ pub struct ProcessCtx {
     pub egid: u32,
     /// Capability used for this operation (if any).
     pub cap: Option<CapId>,
+    /// Host-mapped effective UID for audit attribution.
+    pub audit_uid: u32,
+    /// Host-mapped effective GID for audit attribution.
+    pub audit_gid: u32,
+    /// Owning user namespace ID (`0` = root/initial user namespace).
+    pub user_ns_id: u64,
+    /// True when `(audit_uid, audit_gid, user_ns_id)` was explicitly resolved from credentials.
+    pub audit_ids_explicit: bool,
 }
 
 /// A task is running but its LSM subject cannot be built.
@@ -652,27 +688,41 @@ pub struct MissingSubject;
 impl ProcessCtx {
     /// Create a process context from current process state.
     pub fn from_current() -> Option<Self> {
-        let (pid, tgid, uid, gid, euid, egid) = if let Some(subject) = current_subject() {
-            let s = subject?;
-            (s.pid, s.tgid, s.uid, s.gid, s.euid, s.egid)
-        } else {
-            let creds = current_credentials()?;
-            let pid = current_pid()?;
-            (
-                pid,
-                current_tgid(pid),
-                creds.uid,
-                creds.gid,
-                creds.euid,
-                creds.egid,
-            )
-        };
+        let (pid, tgid, uid, gid, euid, egid, explicit_audit) =
+            if let Some(subject) = current_subject() {
+                let s = subject?;
+                (
+                    s.pid,
+                    s.tgid,
+                    s.uid,
+                    s.gid,
+                    s.euid,
+                    s.egid,
+                    Some((s.audit_uid, s.audit_gid, s.user_ns_id)),
+                )
+            } else {
+                let creds = current_credentials()?;
+                let pid = current_pid()?;
+                (
+                    pid,
+                    current_tgid(pid),
+                    creds.uid,
+                    creds.gid,
+                    creds.euid,
+                    creds.egid,
+                    None,
+                )
+            };
         // The guest oracle's missing-subject arm.
         #[cfg(feature = "syscall_test")]
         if syscall_test::take_lost_subject(pid) {
             return None;
         }
 
+        let (audit_uid, audit_gid, user_ns_id, audit_ids_explicit) = match explicit_audit {
+            Some((au, ag, ns)) => (au, ag, ns, true),
+            None => (euid, egid, 0, false),
+        };
         Some(Self {
             pid,
             tgid,
@@ -681,7 +731,21 @@ impl ProcessCtx {
             euid,
             egid,
             cap: None,
+            audit_uid,
+            audit_gid,
+            user_ns_id,
+            audit_ids_explicit,
         })
+    }
+
+    /// Attach explicit host-mapped audit identity to this process context.
+    #[inline]
+    pub const fn with_audit_ids(mut self, audit_uid: u32, audit_gid: u32, user_ns_id: u64) -> Self {
+        self.audit_uid = audit_uid;
+        self.audit_gid = audit_gid;
+        self.user_ns_id = user_ns_id;
+        self.audit_ids_explicit = true;
+        self
     }
 
     /// Build a `ProcessCtx` from a freshly-read credential guard at a syscall's
@@ -708,6 +772,10 @@ impl ProcessCtx {
             euid,
             egid,
             cap: None,
+            audit_uid: euid,
+            audit_gid: egid,
+            user_ns_id: 0,
+            audit_ids_explicit: false,
         })
     }
 
@@ -735,6 +803,10 @@ impl ProcessCtx {
             euid,
             egid,
             cap: None,
+            audit_uid: euid,
+            audit_gid: egid,
+            user_ns_id: 0,
+            audit_ids_explicit: false,
         }
     }
 }
@@ -876,25 +948,70 @@ pub struct NetControlCtx {
 // Audit Helpers (LSM feature only)
 // ============================================================================
 
-/// Convert LSM context to audit subject, resolving host-mapped `(uid, gid, user_ns_id)`
-/// when a kernel audit-subject resolver is registered.
+/// Convert LSM context fields to an audit subject, preferring explicit host-mapped
+/// identity captured at the authorization boundary, falling back to the registered
+/// kernel resolver, and failing closed to `AuditSubject::UNKNOWN_ID` (never raw
+/// namespace-local uid 0) if the resolver cannot read credentials under lock contention.
 #[cfg(feature = "lsm")]
 #[inline]
-fn audit_subject_from_ctx(pid: ProcessId, uid: u32, gid: u32, cap: Option<CapId>) -> AuditSubject {
+#[allow(clippy::too_many_arguments)]
+fn resolve_audit_subject(
+    pid: ProcessId,
+    fallback_uid: u32,
+    fallback_gid: u32,
+    cap: Option<CapId>,
+    audit_uid: u32,
+    audit_gid: u32,
+    user_ns_id: u64,
+    audit_ids_explicit: bool,
+) -> AuditSubject {
+    let cap_raw = cap.map(|c| c.raw());
+    if audit_ids_explicit {
+        return AuditSubject::new_in_user_ns(pid as u32, audit_uid, audit_gid, cap_raw, user_ns_id);
+    }
     let ptr = CTX_GET_AUDIT_SUBJECT.load(core::sync::atomic::Ordering::Acquire);
     if ptr != 0 {
         let resolver: GetAuditSubjectCallback = unsafe { core::mem::transmute(ptr) };
-        if let Some((host_uid, host_gid, user_ns_id)) = resolver(pid) {
-            return AuditSubject::new_in_user_ns(
-                pid as u32,
-                host_uid,
-                host_gid,
-                cap.map(|c| c.raw()),
-                user_ns_id,
-            );
+        if let Some((host_uid, host_gid, ns_id)) = resolver(pid) {
+            return AuditSubject::new_in_user_ns(pid as u32, host_uid, host_gid, cap_raw, ns_id);
         }
+        if pid != 0 {
+            return AuditSubject::unknown_creds(pid as u32, AuditSubject::ROOT_USER_NS_ID)
+                .with_cap_id(cap_raw);
+        }
+        return AuditSubject::kernel().with_cap_id(cap_raw);
     }
-    AuditSubject::new(pid as u32, uid, gid, cap.map(|c| c.raw()))
+    AuditSubject::new(pid as u32, fallback_uid, fallback_gid, cap_raw)
+}
+
+#[cfg(feature = "lsm")]
+#[inline]
+fn audit_subject_from_process_ctx(ctx: &ProcessCtx) -> AuditSubject {
+    resolve_audit_subject(
+        ctx.pid,
+        ctx.euid,
+        ctx.egid,
+        ctx.cap,
+        ctx.audit_uid,
+        ctx.audit_gid,
+        ctx.user_ns_id,
+        ctx.audit_ids_explicit,
+    )
+}
+
+#[cfg(feature = "lsm")]
+#[inline]
+fn audit_subject_from_syscall_ctx(ctx: &SyscallCtx) -> AuditSubject {
+    resolve_audit_subject(
+        ctx.pid,
+        ctx.euid,
+        ctx.egid,
+        ctx.cap,
+        ctx.audit_uid,
+        ctx.audit_gid,
+        ctx.user_ns_id,
+        ctx.audit_ids_explicit,
+    )
 }
 
 /// Map LsmError to AuditLsmReason.
@@ -1187,7 +1304,7 @@ pub fn hook_syscall_enter(ctx: &SyscallCtx) -> LsmResult {
         }
         let res = policy().syscall_enter(ctx);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(ctx.pid, ctx.uid, ctx.gid, ctx.cap);
+            let subject = audit_subject_from_syscall_ctx(ctx);
             emit_denial_audit(subject, AuditObject::None, "syscall_enter", err);
         }
         res
@@ -1213,7 +1330,7 @@ pub fn hook_syscall_exit(ctx: &SyscallCtx, ret: isize) -> LsmResult {
             // Route them through the same denial→audit bridge as entry and
             // mutation hooks so a policy cannot silently hide an enforcement
             // result during teardown/return.
-            let subject = audit_subject_from_ctx(ctx.pid, ctx.uid, ctx.gid, ctx.cap);
+            let subject = audit_subject_from_syscall_ctx(ctx);
             emit_denial_audit(subject, AuditObject::None, "syscall_exit", err);
         }
         res
@@ -1232,7 +1349,7 @@ pub fn hook_task_fork(parent: &ProcessCtx, child: &ProcessCtx) -> LsmResult {
     {
         let res = policy().task_fork(parent, child);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(parent.pid, parent.uid, parent.gid, parent.cap);
+            let subject = audit_subject_from_process_ctx(parent);
             let object = AuditObject::Process {
                 pid: child.pid as u32,
                 signal: None,
@@ -1262,7 +1379,7 @@ pub fn hook_task_exec(task: &ProcessCtx, path_hash: u64) -> LsmResult {
     {
         let res = policy().task_exec(task, path_hash);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: 0,
                 mode: 0,
@@ -1287,7 +1404,7 @@ pub fn hook_task_exit(task: &ProcessCtx, code: i32) -> LsmResult {
         let res = policy().task_exit(task, code);
         if let Err(ref err) = res {
             // Preserve an audit trail for denied task exits.
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "task_exit", err);
         }
         res
@@ -1306,7 +1423,7 @@ pub fn hook_task_setuid(task: &ProcessCtx, new_uid: u32, new_gid: u32) -> LsmRes
     {
         let res = policy().task_setuid(task, new_uid, new_gid);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "task_setuid", err);
         }
         res
@@ -1326,7 +1443,7 @@ pub fn hook_task_setresuid(task: &ProcessCtx, ruid: u32, euid: u32, suid: u32) -
         let res = policy().task_setresuid(task, ruid, euid, suid);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "task_setresuid", err);
         }
         res
@@ -1346,7 +1463,7 @@ pub fn hook_task_setgroups(task: &ProcessCtx, groups: &[u32]) -> LsmResult {
         let res = policy().task_setgroups(task, groups);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "task_setgroups", err);
         }
         res
@@ -1366,7 +1483,7 @@ pub fn hook_task_prctl(task: &ProcessCtx, option: i32, arg2: u64) -> LsmResult {
         let res = policy().task_prctl(task, option, arg2);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "task_prctl", err);
         }
         res
@@ -1390,7 +1507,7 @@ pub fn hook_task_set_self_attr(
     {
         let res = policy().task_set_self_attr(task, attr, lsm_id, value);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "task_set_self_attr", err);
         }
         res
@@ -1409,7 +1526,7 @@ pub fn hook_task_unshare(task: &ProcessCtx, flags: u64) -> LsmResult {
     {
         let res = policy().task_unshare(task, flags);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "task_unshare", err);
         }
         res
@@ -1428,7 +1545,7 @@ pub fn hook_task_setns(task: &ProcessCtx, nstype: u64, target_ns_id: u64) -> Lsm
     {
         let res = policy().task_setns(task, nstype, target_ns_id);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "task_setns", err);
         }
         res
@@ -1448,7 +1565,7 @@ pub fn hook_task_cap_modify(task: &ProcessCtx, cap_id: CapId, op: u32) -> LsmRes
         let res = policy().task_cap_modify(task, cap_id, op);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "task_cap_modify", err);
         }
         res
@@ -1468,7 +1585,7 @@ pub fn hook_file_lookup(task: &ProcessCtx, parent_inode: u64, name_hash: u64) ->
         let res = policy().file_lookup(task, parent_inode, name_hash);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: parent_inode,
                 mode: 0,
@@ -1492,7 +1609,7 @@ pub fn hook_file_open(task: &ProcessCtx, inode: u64, flags: OpenFlags, ctx: &Fil
     {
         let res = policy().file_open(task, inode, flags, ctx);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: ctx.inode,
                 mode: ctx.mode,
@@ -1521,7 +1638,7 @@ pub fn hook_file_create(
     {
         let res = policy().file_create(task, parent_inode, name_hash, mode);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: parent_inode,
                 mode,
@@ -1545,7 +1662,7 @@ pub fn hook_file_mmap(task: &ProcessCtx, inode: u64, prot: u32, flags: u32) -> L
     {
         let res = policy().file_mmap(task, inode, prot, flags);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             // Use Memory object for mmap denials
             let object = AuditObject::Memory {
                 vaddr: 0,
@@ -1570,7 +1687,7 @@ pub fn hook_file_chmod(task: &ProcessCtx, inode: u64, mode: u32) -> LsmResult {
     {
         let res = policy().file_chmod(task, inode, mode);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode,
                 mode,
@@ -1594,7 +1711,7 @@ pub fn hook_file_chown(task: &ProcessCtx, inode: u64, uid: u32, gid: u32) -> Lsm
     {
         let res = policy().file_chown(task, inode, uid, gid);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode,
                 mode: 0,
@@ -1618,7 +1735,7 @@ pub fn hook_file_unlink(task: &ProcessCtx, parent_inode: u64, name_hash: u64) ->
     {
         let res = policy().file_unlink(task, parent_inode, name_hash);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: parent_inode,
                 mode: 0,
@@ -1649,7 +1766,7 @@ pub fn hook_file_rename(
         let res = policy().file_rename(task, old_parent, old_name_hash, new_parent, new_name_hash);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: old_parent,
                 mode: 0,
@@ -1674,7 +1791,7 @@ pub fn hook_file_link(task: &ProcessCtx, inode: u64, new_parent: u64, name_hash:
         let res = policy().file_link(task, inode, new_parent, name_hash);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode,
                 mode: 0,
@@ -1704,7 +1821,7 @@ pub fn hook_file_symlink(
         let res = policy().file_symlink(task, parent_inode, name_hash, target_hash);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: parent_inode,
                 mode: 0,
@@ -1734,7 +1851,7 @@ pub fn hook_file_mkdir(
         let res = policy().file_mkdir(task, parent_inode, name_hash, mode);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: parent_inode,
                 mode,
@@ -1759,7 +1876,7 @@ pub fn hook_file_rmdir(task: &ProcessCtx, parent_inode: u64, name_hash: u64) -> 
         let res = policy().file_rmdir(task, parent_inode, name_hash);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: parent_inode,
                 mode: 0,
@@ -1784,7 +1901,7 @@ pub fn hook_file_truncate(task: &ProcessCtx, inode: u64, size: u64) -> LsmResult
         let res = policy().file_truncate(task, inode, size);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode,
                 mode: 0,
@@ -1809,7 +1926,7 @@ pub fn hook_file_permission(task: &ProcessCtx, inode: u64, access_mask: u32) -> 
         let res = policy().file_permission(task, inode, access_mask);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode,
                 mode: access_mask,
@@ -1840,7 +1957,7 @@ pub fn hook_file_mount(
         let res = policy().file_mount(task, source_hash, target_hash, fstype_hash, flags);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: 0,
                 mode: 0,
@@ -1865,7 +1982,7 @@ pub fn hook_file_umount(task: &ProcessCtx, target_hash: u64, flags: u64) -> LsmR
         let res = policy().file_umount(task, target_hash, flags);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: 0,
                 mode: 0,
@@ -1908,7 +2025,7 @@ pub fn hook_memory_mmap(
     {
         let res = policy().memory_mmap(task, addr, len, prot, flags);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Memory {
                 vaddr: addr,
                 size: len,
@@ -1934,7 +2051,7 @@ pub fn hook_memory_mprotect(task: &ProcessCtx, addr: u64, len: u64, prot: u32) -
     {
         let res = policy().memory_mprotect(task, addr, len, prot);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Memory {
                 vaddr: addr,
                 size: len,
@@ -1960,7 +2077,7 @@ pub fn hook_memory_brk(task: &ProcessCtx, new_brk: u64) -> LsmResult {
     {
         let res = policy().memory_brk(task, new_brk);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Memory {
                 vaddr: new_brk,
                 size: 0,
@@ -1987,7 +2104,7 @@ pub fn hook_memory_munmap(task: &ProcessCtx, addr: u64, len: u64) -> LsmResult {
     {
         let res = policy().memory_munmap(task, addr, len);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Memory {
                 vaddr: addr,
                 size: len,
@@ -2012,7 +2129,7 @@ pub fn hook_ipc_send(task: &ProcessCtx, ctx: &IpcCtx) -> LsmResult {
         let res = policy().ipc_send(task, ctx);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "ipc_send", err);
         }
         res
@@ -2032,7 +2149,7 @@ pub fn hook_ipc_recv(task: &ProcessCtx, ctx: &IpcCtx) -> LsmResult {
         let res = policy().ipc_recv(task, ctx);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "ipc_recv", err);
         }
         res
@@ -2052,7 +2169,7 @@ pub fn hook_ipc_pipe(task: &ProcessCtx) -> LsmResult {
         let res = policy().ipc_pipe(task);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "ipc_pipe", err);
         }
         res
@@ -2072,7 +2189,7 @@ pub fn hook_ipc_futex(task: &ProcessCtx, addr: usize, op: u32) -> LsmResult {
         let res = policy().ipc_futex(task, addr, op);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Memory {
                 vaddr: addr as u64,
                 size: 0,
@@ -2097,7 +2214,7 @@ pub fn hook_ipc_shm(task: &ProcessCtx, shm_id: u64, size: usize, rights: CapRigh
         let res = policy().ipc_shm(task, shm_id, size, rights);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Memory {
                 vaddr: 0,
                 size: size as u64,
@@ -2121,7 +2238,7 @@ pub fn hook_signal_send(task: &ProcessCtx, ctx: &SignalCtx) -> LsmResult {
     {
         let res = policy().signal_send(task, ctx);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Process {
                 pid: ctx.target_pid as u32,
                 signal: Some(ctx.sig as u32),
@@ -2147,7 +2264,7 @@ pub fn hook_ptrace(tracer: &ProcessCtx, target: &ProcessCtx, op: u32) -> LsmResu
     {
         let res = policy().ptrace(tracer, target, op);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(tracer.pid, tracer.uid, tracer.gid, tracer.cap);
+            let subject = audit_subject_from_process_ctx(tracer);
             let object = AuditObject::Process {
                 pid: target.pid as u32,
                 signal: None,
@@ -2170,7 +2287,7 @@ pub fn hook_net_socket(task: &ProcessCtx, ctx: &NetCtx) -> LsmResult {
     {
         let res = policy().net_socket(task, ctx);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "net_socket", err);
         }
         res
@@ -2189,7 +2306,7 @@ pub fn hook_net_bind(task: &ProcessCtx, ctx: &NetCtx) -> LsmResult {
     {
         let res = policy().net_bind(task, ctx);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "net_bind", err);
         }
         res
@@ -2208,7 +2325,7 @@ pub fn hook_net_connect(task: &ProcessCtx, ctx: &NetCtx) -> LsmResult {
     {
         let res = policy().net_connect(task, ctx);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "net_connect", err);
         }
         res
@@ -2228,7 +2345,7 @@ pub fn hook_net_listen(task: &ProcessCtx, ctx: &NetCtx, backlog: u32) -> LsmResu
         let res = policy().net_listen(task, ctx, backlog);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "net_listen", err);
         }
         res
@@ -2248,7 +2365,7 @@ pub fn hook_net_accept(task: &ProcessCtx, ctx: &NetCtx) -> LsmResult {
         let res = policy().net_accept(task, ctx);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "net_accept", err);
         }
         res
@@ -2268,7 +2385,7 @@ pub fn hook_net_setsockopt(task: &ProcessCtx, ctx: &NetCtx, level: i32, optname:
         let res = policy().net_setsockopt(task, ctx, level, optname);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "net_setsockopt", err);
         }
         res
@@ -2288,7 +2405,7 @@ pub fn hook_net_send(task: &ProcessCtx, ctx: &NetCtx, bytes: usize) -> LsmResult
         let res = policy().net_send(task, ctx, bytes);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "net_send", err);
         }
         res
@@ -2308,7 +2425,7 @@ pub fn hook_net_recv(task: &ProcessCtx, ctx: &NetCtx, bytes: usize) -> LsmResult
         let res = policy().net_recv(task, ctx, bytes);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "net_recv", err);
         }
         res
@@ -2328,7 +2445,7 @@ pub fn hook_net_shutdown(task: &ProcessCtx, ctx: &NetCtx, how: i32) -> LsmResult
         let res = policy().net_shutdown(task, ctx, how);
         // Add denial audit
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "net_shutdown", err);
         }
         res
@@ -2413,7 +2530,7 @@ pub fn hook_net_device_move(
         // from specific namespaces, or require explicit device allowlists).
         let res = policy().net_device_move(task, device_idx, from_ns_id, to_ns_id);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "net_device_move", err);
         }
         res
@@ -2447,7 +2564,7 @@ pub fn hook_sched_cpuset(task: &ProcessCtx, op: u32, cpuset_id: u64, cpus: u64) 
     {
         let res = policy().sched_cpuset(task, op, cpuset_id, cpus);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "sched_cpuset", err);
         }
         res
@@ -2474,7 +2591,7 @@ pub fn hook_kpatch_load(task: &ProcessCtx, patch_len: usize) -> LsmResult {
     {
         let res = policy().kpatch_load(task, patch_len);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "kpatch_load", err);
         }
         res
@@ -2493,7 +2610,7 @@ pub fn hook_kpatch_enable(task: &ProcessCtx, patch_id: u64) -> LsmResult {
     {
         let res = policy().kpatch_enable(task, patch_id);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "kpatch_enable", err);
         }
         res
@@ -2512,7 +2629,7 @@ pub fn hook_kpatch_disable(task: &ProcessCtx, patch_id: u64) -> LsmResult {
     {
         let res = policy().kpatch_disable(task, patch_id);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "kpatch_disable", err);
         }
         res
@@ -2531,7 +2648,7 @@ pub fn hook_kpatch_unload(task: &ProcessCtx, patch_id: u64) -> LsmResult {
     {
         let res = policy().kpatch_unload(task, patch_id);
         if let Err(ref err) = res {
-            let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
+            let subject = audit_subject_from_process_ctx(task);
             emit_denial_audit(subject, AuditObject::None, "kpatch_unload", err);
         }
         res
@@ -2651,15 +2768,7 @@ mod syscall_fastpath_tests {
         set_policy(&DENY_ALL);
         assert!(ACTIVE_HAS_SYSCALL_HOOKS.load(Ordering::Acquire));
         assert_eq!(hook_syscall_enter(&ctx), Err(LsmError::Denied));
-        let subject = ProcessCtx {
-            pid: 7,
-            tgid: 7,
-            uid: 0,
-            gid: 0,
-            euid: 0,
-            egid: 0,
-            cap: None,
-        };
+        let subject = ProcessCtx::new(7, 7, 0, 0, 0, 0);
         assert_eq!(hook_file_mmap(&subject, 42, 4, 2), Err(LsmError::Denied));
 
         init();
@@ -2669,3 +2778,7 @@ mod syscall_fastpath_tests {
         assert_eq!(hook_file_mmap(&subject, 42, 4, 2), Ok(()));
     }
 }
+
+#[cfg(all(test, feature = "lsm"))]
+#[path = "regression_tests/audit_host_uid_ns.rs"]
+mod audit_host_uid_ns_regression_tests;

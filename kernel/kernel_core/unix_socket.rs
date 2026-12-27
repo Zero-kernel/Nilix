@@ -4534,15 +4534,7 @@ mod tests {
     static RIGHTS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_ctx(pid: usize) -> lsm::ProcessCtx {
-        lsm::ProcessCtx {
-            pid,
-            tgid: pid,
-            uid: 1000,
-            gid: 1000,
-            euid: 1000,
-            egid: 1000,
-            cap: None,
-        }
+        lsm::ProcessCtx::new(pid, pid, 1000, 1000, 1000, 1000)
     }
 
     fn payload(bytes: &[u8]) -> AdmittedVec<u8> {

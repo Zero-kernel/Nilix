@@ -183,10 +183,9 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         };
         let creds = proc.try_credentials_read()?;
         let uid = creds.uid;
-        let euid = creds.euid;
-        let egid = creds.egid;
+        let (audit_uid, audit_gid, audit_user_ns_id) =
+            crate::process::host_audit_ids_from_creds(&creds, &proc.user_ns);
         drop(creds);
-        let non_root_user_ns = (!proc.user_ns.is_root()).then(|| proc.user_ns.clone());
         proc.saved_frame_ptr = entry_fp;
         proc.saved_frame_owner = entry_owner;
         let visible_pid = if proc.ns_tgid != 0 {
@@ -205,9 +204,9 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
             sa_mask,
             restorer,
             uid,
-            euid,
-            egid,
-            non_root_user_ns,
+            audit_uid,
+            audit_gid,
+            audit_user_ns_id,
             proc.tgid,
             visible_pid,
             proc.sigaltstack,
@@ -224,9 +223,9 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         sa_mask,
         restorer,
         uid,
-        euid,
-        egid,
-        non_root_user_ns,
+        audit_uid,
+        audit_gid,
+        audit_user_ns_id,
         tgid,
         visible_pid,
         altstack,
@@ -379,10 +378,6 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
     }
 
     let clean_args = super::mask_audited_syscall_args(62, *args);
-    let (audit_uid, audit_gid, audit_user_ns_id) = match non_root_user_ns.as_ref() {
-        Some(ns) => crate::process::map_audit_ids_for_user_ns(ns, euid, egid),
-        None => (euid, egid, audit::AuditSubject::ROOT_USER_NS_ID),
-    };
     let _ = audit::emit_syscall_fast_in_user_ns(
         62,
         &clean_args,
