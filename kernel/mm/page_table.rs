@@ -7616,10 +7616,10 @@ unsafe fn ensure_pte_level_on_root_no_flush(
     root_phys: u64,
     page: Page<Size4KiB>,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
-) -> Result<bool, MapError> {
+    mutated: &mut bool,
+) -> Result<(), MapError> {
     let phys_offset = get_phys_offset();
     let pml4 = table_at(root_phys);
-    let mut mutated = false;
 
     let pml4e = &mut pml4[page.p4_index()];
     if pml4e.is_unused() {
@@ -7630,7 +7630,7 @@ unsafe fn ensure_pte_level_on_root_no_flush(
     let pdpte = &mut pdpt[page.p3_index()];
     if pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
         split_1g_entry(pdpte, frame_allocator)?;
-        mutated = true;
+        *mutated = true;
     }
     if pdpte.is_unused() {
         let pd_frame = frame_allocator
@@ -7642,14 +7642,14 @@ unsafe fn ensure_pte_level_on_root_no_flush(
             pd_frame.start_address(),
             PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
         );
-        mutated = true;
+        *mutated = true;
     }
 
     let pd = &mut *(phys_offset + pdpte.addr().as_u64()).as_mut_ptr::<PageTable>();
     let pde = &mut pd[page.p2_index()];
     if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
         split_2m_entry(pde, frame_allocator)?;
-        mutated = true;
+        *mutated = true;
     } else if pde.is_unused() {
         let pt_frame = frame_allocator
             .allocate_frame()
@@ -7660,9 +7660,9 @@ unsafe fn ensure_pte_level_on_root_no_flush(
             pt_frame.start_address(),
             PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
         );
-        mutated = true;
+        *mutated = true;
     }
-    Ok(mutated)
+    Ok(())
 }
 
 #[cfg(target_os = "none")]
@@ -7864,11 +7864,11 @@ const BOOT_ID_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 pub(crate) trait DirectMapBatchOps {
     fn direct_map_limit(&self) -> u64;
     fn has_boot_root(&self) -> bool;
-    fn ensure_direct_4k(&mut self, phys: PhysAddr) -> Result<bool, MapError>;
+    fn ensure_direct_4k(&mut self, phys: PhysAddr, mutated: &mut bool) -> Result<(), MapError>;
     fn is_low_alias_present(&self, phys: PhysAddr) -> bool;
-    fn ensure_low_alias_4k(&mut self, phys: PhysAddr) -> Result<bool, MapError>;
+    fn ensure_low_alias_4k(&mut self, phys: PhysAddr, mutated: &mut bool) -> Result<(), MapError>;
     fn is_boot_id_present(&self, phys: PhysAddr) -> bool;
-    fn ensure_boot_id_4k(&mut self, phys: PhysAddr) -> Result<bool, MapError>;
+    fn ensure_boot_id_4k(&mut self, phys: PhysAddr, mutated: &mut bool) -> Result<(), MapError>;
     fn unmap_direct_4k(&mut self, phys: PhysAddr) -> Result<(), MapError>;
     fn unmap_low_alias_4k(&mut self, phys: PhysAddr) -> Result<(), MapError>;
     fn unmap_boot_id_4k(&mut self, phys: PhysAddr) -> Result<(), MapError>;
@@ -7910,23 +7910,17 @@ pub(crate) fn unmap_direct_map_pages_locked<B: DirectMapBatchOps>(
     for (idx, &phys) in phys_pages.iter().enumerate() {
         let phys_u64 = phys.as_u64();
         let step_res = (|| -> Result<u8, MapError> {
-            if ops.ensure_direct_4k(phys)? {
-                mutated = true;
-            }
+            ops.ensure_direct_4k(phys, &mut mutated)?;
 
             let mut unmapped_low = false;
             if phys_u64 < DEFAULT_DIRECT_MAP_LIMIT && ops.is_low_alias_present(phys) {
-                if ops.ensure_low_alias_4k(phys)? {
-                    mutated = true;
-                }
+                ops.ensure_low_alias_4k(phys, &mut mutated)?;
                 unmapped_low = true;
             }
 
             let mut unmapped_boot_id = false;
             if has_boot_root && phys_u64 < BOOT_ID_LIMIT && ops.is_boot_id_present(phys) {
-                if ops.ensure_boot_id_4k(phys)? {
-                    mutated = true;
-                }
+                ops.ensure_boot_id_4k(phys, &mut mutated)?;
                 unmapped_boot_id = true;
             }
 
@@ -7981,18 +7975,24 @@ pub(crate) fn unmap_direct_map_pages_locked<B: DirectMapBatchOps>(
 }
 
 /// Core batched direct-map remap state machine (lock-held phase).
+///
+/// Returns `(restored, mutated_pt)`. Restores each page atomically across its
+/// writable aliases (rolling back `direct_4k` if `low_alias` restoration fails
+/// so an unscrubbed secret frame is never left exposed), and signals
+/// `mutated_pt = true` whenever any PTE write occurred so the caller still
+/// issues a global TLB shootdown even if a page had to be rolled back.
 #[cfg(any(target_os = "none", test))]
 pub(crate) fn remap_direct_map_pages_locked<B: DirectMapBatchOps>(
     ops: &mut B,
     phys_pages: &[PhysAddr],
     alias_masks: &[u8],
     remapped_ok: &mut [bool],
-) -> usize {
+) -> (usize, bool) {
     if phys_pages.len() != alias_masks.len() || phys_pages.len() != remapped_ok.len() {
-        return 0;
+        return (0, false);
     }
     if phys_pages.is_empty() {
-        return 0;
+        return (0, false);
     }
     for ok in remapped_ok.iter_mut() {
         *ok = false;
@@ -8000,15 +8000,20 @@ pub(crate) fn remap_direct_map_pages_locked<B: DirectMapBatchOps>(
 
     let has_boot_root = ops.has_boot_root();
     let mut restored = 0usize;
+    let mut mutated = false;
     for (idx, &phys) in phys_pages.iter().enumerate() {
         if (phys.as_u64() & 0xfff) != 0 {
             continue;
         }
         let alias_mask = alias_masks[idx];
-        if (alias_mask & SECRET_ALIAS_LOW) != 0 && ops.restore_low_alias_4k(phys).is_err() {
+        if ops.restore_direct_4k(phys).is_err() {
             continue;
         }
-        if ops.restore_direct_4k(phys).is_err() {
+        mutated = true;
+        if (alias_mask & SECRET_ALIAS_LOW) != 0 && ops.restore_low_alias_4k(phys).is_err() {
+            // Roll back direct-map restore so this unscrubbed secret frame cannot
+            // remain exposed via a partial writable alias.
+            let _ = ops.unmap_direct_4k(phys);
             continue;
         }
         if (alias_mask & SECRET_ALIAS_BOOT_ID) != 0 && has_boot_root {
@@ -8017,7 +8022,7 @@ pub(crate) fn remap_direct_map_pages_locked<B: DirectMapBatchOps>(
         remapped_ok[idx] = true;
         restored += 1;
     }
-    restored
+    (restored, mutated)
 }
 
 #[cfg(target_os = "none")]
@@ -8040,13 +8045,14 @@ impl DirectMapBatchOps for KernelDirectMapOps {
         self.boot_root != 0
     }
 
-    fn ensure_direct_4k(&mut self, phys: PhysAddr) -> Result<bool, MapError> {
+    fn ensure_direct_4k(&mut self, phys: PhysAddr, mutated: &mut bool) -> Result<(), MapError> {
         let direct_va = phys_to_virt(phys);
         unsafe {
             ensure_pte_level_on_root_no_flush(
                 self.root_phys,
                 Page::<Size4KiB>::containing_address(direct_va),
                 &mut self.frame_alloc,
+                mutated,
             )
         }
     }
@@ -8056,13 +8062,14 @@ impl DirectMapBatchOps for KernelDirectMapOps {
         unsafe { is_va_mapped_present_on_root(self.root_phys, low_alias_va) }
     }
 
-    fn ensure_low_alias_4k(&mut self, phys: PhysAddr) -> Result<bool, MapError> {
+    fn ensure_low_alias_4k(&mut self, phys: PhysAddr, mutated: &mut bool) -> Result<(), MapError> {
         let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys.as_u64());
         unsafe {
             ensure_pte_level_on_root_no_flush(
                 self.root_phys,
                 Page::<Size4KiB>::containing_address(low_alias_va),
                 &mut self.frame_alloc,
+                mutated,
             )
         }
     }
@@ -8072,12 +8079,13 @@ impl DirectMapBatchOps for KernelDirectMapOps {
             && unsafe { is_va_mapped_present_on_root(self.boot_root, VirtAddr::new(phys.as_u64())) }
     }
 
-    fn ensure_boot_id_4k(&mut self, phys: PhysAddr) -> Result<bool, MapError> {
+    fn ensure_boot_id_4k(&mut self, phys: PhysAddr, mutated: &mut bool) -> Result<(), MapError> {
         unsafe {
             ensure_pte_level_on_root_no_flush(
                 self.boot_root,
                 Page::<Size4KiB>::containing_address(VirtAddr::new(phys.as_u64())),
                 &mut self.frame_alloc,
+                mutated,
             )
         }
     }
@@ -8255,7 +8263,7 @@ pub fn remap_direct_map_pages(
 
     #[cfg(target_os = "none")]
     {
-        let count = interrupts::without_interrupts(|| {
+        let (count, mutated) = interrupts::without_interrupts(|| {
             let _pt_guard = lock_kernel_pt();
             let mut ops = KernelDirectMapOps {
                 root_phys: edit_root(kpti_root_pair()),
@@ -8265,7 +8273,7 @@ pub fn remap_direct_map_pages(
             };
             remap_direct_map_pages_locked(&mut ops, phys_pages, alias_masks, remapped_ok)
         });
-        if count > 0 {
+        if count > 0 || mutated {
             crate::tlb_shootdown::flush_all_address_spaces();
             DIRECT_MAP_BATCH_FLUSHES.fetch_add(1, Ordering::Relaxed);
         }

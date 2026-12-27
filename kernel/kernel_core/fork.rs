@@ -8094,6 +8094,20 @@ fn clone_shared_regions_for_fork(
 /// `try_lock` by the page-fault path and is never taken under PT_LOCK by
 /// teardown.  The retained heap charges keep metadata admission symmetric with
 /// the existing VMA maps.
+/// RAII SysV SHM detach guard embedded in [`SharedAnonRegion`] so the region
+/// itself has no custom `Drop` impl and callers can move `backing` out for
+/// atomic `Arc::into_inner` preemptible teardown.
+#[derive(Debug)]
+struct ShmDetachGuard(Option<i32>);
+
+impl Drop for ShmDetachGuard {
+    fn drop(&mut self) {
+        if let Some(shm_id) = self.0 {
+            crate::ipc_sysv::shm_on_detach(shm_id);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SharedAnonRegion {
     pub base: usize,
@@ -8104,8 +8118,9 @@ pub struct SharedAnonRegion {
     /// shared-anonymous mappings have no SysV attachment grant.
     shm_max_prot: Option<i32>,
     backing: Arc<SharedAnonPages>,
-    /// Set for SysV SHM attachments (`shmat`); `Drop` calls `shm_on_detach`.
+    /// Set for SysV SHM attachments (`shmat`); `_shm_detach` calls `shm_on_detach` on drop.
     pub shm_id: Option<i32>,
+    _shm_detach: ShmDetachGuard,
 }
 
 impl SharedAnonRegion {
@@ -8189,6 +8204,7 @@ impl SharedAnonRegion {
             shm_max_prot: shm_id.map(|_| prot),
             backing,
             shm_id,
+            _shm_detach: ShmDetachGuard(shm_id),
         })
         .map_err(|_| ())
     }
@@ -8205,6 +8221,7 @@ impl SharedAnonRegion {
             shm_max_prot: self.shm_max_prot,
             backing: Arc::clone(&self.backing),
             shm_id: self.shm_id,
+            _shm_detach: ShmDetachGuard(self.shm_id),
         })
         .map_err(|_| ())?;
         if let Some(id) = self.shm_id {
@@ -8238,34 +8255,49 @@ impl SharedAnonRegion {
         self.backing.is_secret()
     }
 
-    /// Return the mandatory `RLIMIT_MEMLOCK` byte charge owned by this region's
-    /// backing if it is charged to `counter` and this region holds the sole
-    /// strong reference to both the region and its backing.
+    /// If this region is uniquely owned (`Arc::strong_count(self) == 1`) and its
+    /// secret backing is charged to `counter`, return
+    /// `Some((backing_identity, backing_strong_count, charge_bytes))` so
+    /// `MAP_FIXED` displacement can credit a backing once when the displaced
+    /// regions collectively hold all remaining strong references.
     #[inline]
-    pub(crate) fn sole_owner_secret_memlock_bytes(
+    pub(crate) fn displaced_secret_memlock_info(
         self: &Arc<Self>,
         counter: &Arc<core::sync::atomic::AtomicU64>,
-    ) -> u64 {
-        if self.backing.is_secret()
-            && Arc::strong_count(self) == 1
-            && Arc::strong_count(&self.backing) == 1
-        {
-            self.backing.memlock_bytes_for_counter(counter)
-        } else {
-            0
+    ) -> Option<(usize, usize, u64)> {
+        if !self.backing.is_secret() || Arc::strong_count(self) != 1 {
+            return None;
         }
+        let bytes = self.backing.memlock_bytes_for_counter(counter);
+        if bytes == 0 {
+            return None;
+        }
+        Some((
+            Arc::as_ptr(&self.backing) as usize,
+            Arc::strong_count(&self.backing),
+            bytes,
+        ))
     }
 
     /// Preemptible teardown helper for callers holding zero spinlocks (e.g.
-    /// `sys_munmap` / `MAP_FIXED` eviction): when this region holds the sole
-    /// strong reference to a secretmem backing, drain its frames with
-    /// `cond_resched()` between chunks before dropping the `Arc`.
+    /// `sys_munmap` / `MAP_FIXED` eviction): atomically acquires exclusive
+    /// ownership of the secret backing via `Arc::into_inner` (preventing any
+    /// concurrent `Weak::upgrade` from cgroup reparenting) before draining its
+    /// frames with `cond_resched()` between chunks.
     pub(crate) fn drop_preemptible(region: Arc<Self>) {
         if let Some(inner) = Arc::into_inner(region) {
-            if inner.backing.is_secret() && Arc::strong_count(&inner.backing) == 1 {
-                inner.backing.drain_secret_pages(true);
+            let SharedAnonRegion {
+                backing,
+                _shm_detach,
+                ..
+            } = inner;
+            drop(_shm_detach);
+            if backing.is_secret() {
+                if let Some(pages) = Arc::into_inner(backing) {
+                    pages.drain_secret_pages(true);
+                    drop(pages);
+                }
             }
-            drop(inner);
         }
     }
 
@@ -8359,14 +8391,6 @@ impl SharedAnonRegion {
 
     pub fn resident_pages(&self) -> usize {
         self.backing.resident_pages()
-    }
-}
-
-impl Drop for SharedAnonRegion {
-    fn drop(&mut self) {
-        if let Some(shm_id) = self.shm_id {
-            crate::ipc_sysv::shm_on_detach(shm_id);
-        }
     }
 }
 

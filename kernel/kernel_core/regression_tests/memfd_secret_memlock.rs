@@ -10,8 +10,9 @@ use crate::process::{
     DEFAULT_MMAP_BASE, RLIMIT_MEMLOCK, RLIM_INFINITY,
 };
 use crate::syscall::memory::{
-    commit_shared_anon_prot_none, mmap_prot_to_flags, reserve_secretmem_memlock, MmapEntry,
-    MMAP_REGION_FLAG_MLOCKED, MMAP_REGION_FLAG_SHARED, PROT_READ, PROT_WRITE,
+    commit_shared_anon_prot_none, mmap_prot_to_flags, reserve_secretmem_memlock,
+    verify_current_mlock_within_limit, MmapEntry, MMAP_REGION_FLAG_MLOCKED,
+    MMAP_REGION_FLAG_SHARED, PROT_READ, PROT_WRITE,
 };
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -292,6 +293,17 @@ fn secretmem_rlimit_memlock_lifecycle_and_map_fixed_displacement() {
     let fixed_charge = reserve_secretmem_memlock(&proc, 0x4000, Some((fixed_base, 0x4000)))
         .expect("MAP_FIXED replacing equal mlocked VMA must succeed");
     assert_eq!(proc.lock().mm.lock().secret_locked_vm_bytes(), 0x4000);
+    // If a racing thread moved the displaced mlocked VMA away instead of letting
+    // eviction release it, post-eviction ceiling verification MUST reject commit
+    // with ENOMEM so the reservation is rolled back cleanly.
+    {
+        let p = proc.lock();
+        let mm = p.mm.lock();
+        assert_eq!(
+            verify_current_mlock_within_limit(&p, &mm).unwrap_err(),
+            SyscallError::ENOMEM
+        );
+    }
     drop(fixed_charge);
     assert_eq!(proc.lock().mm.lock().secret_locked_vm_bytes(), 0);
 
@@ -337,6 +349,74 @@ fn secretmem_rlimit_memlock_lifecycle_and_map_fixed_displacement() {
     };
     SharedAnonRegion::drop_preemptible(removed);
     assert_eq!(proc.lock().mm.lock().secret_locked_vm_bytes(), 0);
+
+    // 4b. MAP_FIXED replacement spanning TWO adjacent slices of the SAME secret
+    //     backing credits the backing once when all remaining references are displaced,
+    //     and does NOT credit it while an extra reference (e.g. open fd) remains live.
+    let (multi_proc, _) = make_test_process(0x2000, false);
+    let multi_charge =
+        reserve_secretmem_memlock(&multi_proc, 0x2000, None).expect("8 KiB secret charge");
+    let multi_backing =
+        SharedAnonPages::try_new_secret_charged(0x2000, multi_charge).expect("8 KiB backing");
+    let slice_a = SharedAnonRegion::try_new_from_backing_slice(
+        fixed_base,
+        0,
+        1,
+        PROT_READ | PROT_WRITE,
+        Arc::clone(&multi_backing),
+        None,
+    )
+    .expect("slice a");
+    let slice_b = SharedAnonRegion::try_new_from_backing_slice(
+        fixed_base + 0x1000,
+        1,
+        1,
+        PROT_READ | PROT_WRITE,
+        Arc::clone(&multi_backing),
+        None,
+    )
+    .expect("slice b");
+    {
+        let p = multi_proc.lock();
+        let mut mm = p.mm.lock();
+        let entry = MmapEntry::from_len_flags(
+            0x1000,
+            mmap_prot_to_flags(PROT_READ | PROT_WRITE) | MMAP_REGION_FLAG_SHARED,
+        );
+        mm.mmap_regions.try_insert(fixed_base, entry).unwrap();
+        mm.mmap_regions
+            .try_insert(fixed_base + 0x1000, entry)
+            .unwrap();
+        mm.shared_regions.try_insert(fixed_base, slice_a).unwrap();
+        mm.shared_regions
+            .try_insert(fixed_base + 0x1000, slice_b)
+            .unwrap();
+    }
+    // While `multi_backing` (simulating an open fd) is still held (strong_count == 3),
+    // replacing both VMAs will NOT free the backing, so reservation must fail with ENOMEM.
+    assert_eq!(
+        reserve_secretmem_memlock(&multi_proc, 0x2000, Some((fixed_base, 0x2000))).unwrap_err(),
+        SyscallError::ENOMEM
+    );
+    // Drop the open-fd reference so the two VMAs collectively own all remaining refs (2 == 2).
+    drop(multi_backing);
+    let multi_replacement =
+        reserve_secretmem_memlock(&multi_proc, 0x2000, Some((fixed_base, 0x2000)))
+            .expect("MAP_FIXED replacing all aliases of a closed-fd secret backing must succeed");
+    drop(multi_replacement);
+    let (rem_a, rem_b) = {
+        let p = multi_proc.lock();
+        let mut mm = p.mm.lock();
+        mm.mmap_regions.remove(&fixed_base);
+        mm.mmap_regions.remove(&(fixed_base + 0x1000));
+        (
+            mm.shared_regions.remove(&fixed_base).unwrap(),
+            mm.shared_regions.remove(&(fixed_base + 0x1000)).unwrap(),
+        )
+    };
+    SharedAnonRegion::drop_preemptible(rem_a);
+    SharedAnonRegion::drop_preemptible(rem_b);
+    assert_eq!(multi_proc.lock().mm.lock().secret_locked_vm_bytes(), 0);
 
     // 5. RLIM_INFINITY permits arbitrary valid allocations while still tracking bytes.
     let (inf_proc, _) = make_test_process(RLIM_INFINITY, false);

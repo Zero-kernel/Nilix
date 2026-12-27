@@ -12232,14 +12232,20 @@ pub(super) fn mmap_secretmem_fd(
                 .ensure_all_secret_pages_allocated(owner_cgroup)
                 .is_err()
             {
-                created.drain_secret_pages(true);
-                drop(created);
+                if let Some(pages) = Arc::into_inner(created) {
+                    pages.drain_secret_pages(true);
+                    drop(pages);
+                }
                 return Err(SyscallError::ENOMEM);
             }
 
             // Retain `created` on our stack across attachment so a failed attach
             // never drops the final backing reference under Process/MmState locks.
-            let base = match super::memory::mmap_attach_shared_backing_slice(
+            // When `MAP_FIXED` displacement credit was used (`remap == true`),
+            // revalidate the combined memlock ceiling post-eviction under `MmState`
+            // lock so a concurrent `mremap` moving the displaced VMA away cannot
+            // push combined usage over `RLIMIT_MEMLOCK`.
+            let base = match super::memory::mmap_attach_secret_backing_slice(
                 addr,
                 length_aligned,
                 prot,
@@ -12247,12 +12253,14 @@ pub(super) fn mmap_secretmem_fd(
                 remap,
                 Arc::clone(&created),
                 page_offset,
-                None,
+                remap,
             ) {
                 Ok(base) => base,
                 Err(e) => {
-                    created.drain_secret_pages(true);
-                    drop(created);
+                    if let Some(pages) = Arc::into_inner(created) {
+                        pages.drain_secret_pages(true);
+                        drop(pages);
+                    }
                     return Err(e);
                 }
             };
