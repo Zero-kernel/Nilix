@@ -132,6 +132,9 @@ pub(crate) struct ForkCloneConfig {
     pub new_cgroup_ns: Option<Arc<crate::cgroup_namespace::CgroupNamespace>>,
     pub new_net_ns: Option<Arc<crate::net_namespace::NetNamespace>>,
     pub new_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
+    /// Parent credential generation observed when `new_user_ns` was created,
+    /// so `fork` verifies creator metadata and child credentials match.
+    pub new_user_ns_cred_gen: Option<u64>,
 }
 
 impl Default for ForkCloneConfig {
@@ -156,6 +159,7 @@ impl Default for ForkCloneConfig {
             new_cgroup_ns: None,
             new_net_ns: None,
             new_user_ns: None,
+            new_user_ns_cred_gen: None,
         }
     }
 }
@@ -567,9 +571,14 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         parent_ns,
         parent_exe,
         parent_mm,
-        parent_nproc_admission,
+        parent_creds_arc,
+        parent_thread_group,
+        parent_user_ns,
+        parent_rlim_nproc,
+        child_allowed_cpus,
+        child_cpuset_id,
     ) = {
-        let mut parent = parent_process.lock();
+        let parent = parent_process.lock();
         // N-2: Reject fork() / non-CLONE_VM clone() while a seccomp TSYNC
         // installation is in progress on this thread group so a sibling cannot
         // spawn an unfiltered child inside the install window.
@@ -589,7 +598,6 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         if !crate::cgroup::check_fork_allowed(check_cg) {
             return Err(ForkError::CgroupPidsLimitExceeded);
         }
-        let nproc_admission = parent.snapshot_nproc_admission();
         let root = if parent.memory_space == 0 {
             let (cr3, _) = Cr3::read();
             cr3.start_address().as_u64() as usize
@@ -613,18 +621,47 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             (child_pid_ns, child_mount_ns),
             parent.exe_path.clone(),
             Arc::clone(&parent.mm),
-            nproc_admission,
+            parent.shared_credentials(),
+            Arc::clone(&parent.thread_group),
+            Arc::clone(&parent.user_ns),
+            parent.rlimits[crate::process::RLIMIT_NPROC].rlim_cur,
+            parent.allowed_cpus,
+            parent.cpuset_id,
         )
     };
 
-    // Enforce per-(user_ns, uid) RLIMIT_NPROC strictly BEFORE PID allocation.
-    // The RAII charge rolls back automatically if any subsequent step fails.
-    let nproc_charge = crate::process::NprocCharge::try_acquire(
-        parent_nproc_admission.0,
-        parent_nproc_admission.1,
-        parent_nproc_admission.2,
-    )
-    .map_err(|_| ForkError::NprocLimitExceeded)?;
+    // Single-snapshot credential preparation + hierarchical RLIMIT_NPROC
+    // admission strictly BEFORE PID allocation. Holds the short-lived
+    // nonblocking credential read guard across `new_user_ns_cred_gen`,
+    // credential clone, host real UID / capability check, epoch capture, and
+    // NPROC reservation so concurrent `set*uid` cannot interleave between
+    // credential snapshot and accounting reservation, then drops it before
+    // PCB allocation and PIDFD preparation.
+    let child_nproc_user_ns = clone_config
+        .new_user_ns
+        .as_ref()
+        .map(Arc::clone)
+        .unwrap_or_else(|| Arc::clone(&parent_user_ns));
+    let PreparedForkIdentity {
+        child_credentials,
+        child_host_uid,
+        parent_ctx_ids,
+        nproc_reservation,
+        parent_admission_epoch,
+    } = prepare_fork_credentials_and_nproc(
+        &parent_creds_arc,
+        &parent_thread_group,
+        &parent_user_ns,
+        child_nproc_user_ns,
+        parent_rlim_nproc,
+        clone_config.new_user_ns_cred_gen,
+    )?;
+    // Clear caller's `PF_NPROC_EXCEEDED` on every passing admission (including
+    // capability-exempt ones, matching Linux `copy_process`), guarded by
+    // `parent_admission_epoch` so a concurrent newer `set*uid` is never clobbered.
+    parent_process
+        .lock()
+        .clear_nproc_exceeded_if_epoch_matches_locked(parent_admission_epoch);
 
     // 创建子进程（此时未持有父进程锁，避免死锁），复用父进程 Arc 与命名空间快照
     let set_tid_slice = &clone_config.set_tid[..clone_config.set_tid_len];
@@ -635,36 +672,46 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         &parent_process,
         parent_ns,
         set_tid_slice,
+        crate::process::NprocAdmission::Reserved(nproc_reservation, 0),
     )
     .map_err(|e| match e {
         crate::process::ProcessCreateError::PidAlreadyExists => ForkError::PidAlreadyExists,
         crate::process::ProcessCreateError::InvalidPid => ForkError::InvalidPid,
         _ => ForkError::ProcessCreationFailed,
     })?;
-    child_process.lock().nproc_charge = Some(nproc_charge);
 
-    // PREPARE: policy, PID-namespace visibility, and scheduler placement
-    // inputs are snapshotted in ONE parent PCB lock before any cgroup charge or
-    // page-table mutation.
-    let (
-        parent_ctx,
-        child_ctx,
-        parent_view_pid,
-        child_credentials,
-        child_host_uid,
-        child_allowed_cpus,
-        child_cpuset_id,
-    ) = prepare_fork_identity_or_cleanup(&parent_process, child_pid)?;
-    // If a sibling changed real UID during PCB creation, align the new
-    // owner's principal with the same snapshot as the private credentials.
-    if let Some(uid) = child_host_uid {
+    // Align the child's heap principal with the exact snapshotted host UID used
+    // for credentials and NPROC admission.
+    {
         let owner = Arc::clone(&child_process.lock().thread_group.heap_owner);
-        if owner.try_rebind_host_uid(uid).is_err() {
+        if owner.try_rebind_host_uid(child_host_uid).is_err() {
             parent_process.lock().remove_child(child_pid);
             cleanup_partial_child(child_pid);
             return Err(ForkError::CredentialBusy);
         }
     }
+    let parent_ctx = lsm::ProcessCtx::new(
+        parent_pid,
+        parent_tgid,
+        parent_ctx_ids.0,
+        parent_ctx_ids.1,
+        parent_ctx_ids.2,
+        parent_ctx_ids.3,
+    );
+    let child_ctx = lsm::ProcessCtx::new(
+        child_pid,
+        child_pid,
+        child_credentials.uid,
+        child_credentials.gid,
+        child_credentials.euid,
+        child_credentials.egid,
+    );
+    let parent_view_pid = {
+        let parent = parent_process.lock();
+        crate::pid_namespace::owning_namespace(&parent.pid_ns_chain)
+            .map(|ns| crate::pid_namespace::pid_in_namespace(&ns, child_pid))
+            .unwrap_or(Some(child_pid))
+    };
     let Some(parent_view_pid) = parent_view_pid else {
         parent_process.lock().remove_child(child_pid);
         cleanup_partial_child(child_pid);
@@ -1098,72 +1145,70 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             .expect("CLONE_PIDFD prepared FD publication invariant failed");
         let _ = grant.audit();
     }
-    child_process.lock().files.lock().fds_charged_count = child_fd_count;
+    {
+        let mut child = child_process.lock();
+        child.files.lock().fds_charged_count = child_fd_count;
+        child.commit_pending_nproc_locked();
+    }
     charge_guard.commit();
     crate::process::notify_cpuset_task_joined(child_cpuset_id);
     scheduler_permit.commit();
     Ok((child_pid, parent_view_pid, ptrace_plan))
 }
 
-/// A published child already exists here. Credential contention and
-/// admission failure must release the parent guard before unlinking/teardown,
-/// just like the later namespace/LSM/scheduler rejection paths.
-fn prepare_fork_identity_or_cleanup(
-    parent_process: &ProcessArc,
-    child_pid: ProcessId,
-) -> Result<
-    (
-        lsm::ProcessCtx,
-        lsm::ProcessCtx,
-        Option<ProcessId>,
-        crate::process::Credentials,
-        Option<u32>,
-        u64,
-        u32,
-    ),
-    ForkError,
-> {
-    let result = (|| {
-        let parent = parent_process.lock();
-        let visible_pid = crate::pid_namespace::owning_namespace(&parent.pid_ns_chain)
-            .map(|ns| crate::pid_namespace::pid_in_namespace(&ns, child_pid))
-            .unwrap_or(Some(child_pid));
-        let parent_creds = parent
-            .try_credentials_read()
-            .ok_or(ForkError::CredentialBusy)?;
-        let parent_ctx = lsm::ProcessCtx::new(
-            parent.pid,
-            parent.tgid,
-            parent_creds.uid,
-            parent_creds.gid,
-            parent_creds.euid,
-            parent_creds.egid,
-        );
-        let child_credentials = crate::process::Credentials::try_clone_from(&parent_creds)
-            .map_err(|_| ForkError::MemoryAllocationFailed)?;
-        let child_ctx = lsm::ProcessCtx::new(
-            child_pid,
-            child_pid,
-            child_credentials.uid,
-            child_credentials.gid,
-            child_credentials.euid,
-            child_credentials.egid,
-        );
-        Ok((
-            parent_ctx,
-            child_ctx,
-            visible_pid,
-            child_credentials,
-            parent.thread_group.heap_owner.host_uid(),
-            parent.allowed_cpus,
-            parent.cpuset_id,
-        ))
-    })();
-    if result.is_err() {
-        parent_process.lock().remove_child(child_pid);
-        cleanup_partial_child(child_pid);
+struct PreparedForkIdentity {
+    child_credentials: crate::process::Credentials,
+    child_host_uid: u32,
+    parent_ctx_ids: (u32, u32, u32, u32),
+    nproc_reservation: crate::process::NprocReservation,
+    parent_admission_epoch: u32,
+}
+
+/// Snapshot parent credentials and acquire the child's standalone NPROC
+/// reservation atomically under one short-lived nonblocking credential read.
+fn prepare_fork_credentials_and_nproc(
+    parent_creds_arc: &Arc<crate::process::SharedCredentials>,
+    parent_thread_group: &Arc<crate::process::ThreadGroup>,
+    parent_user_ns: &Arc<crate::user_namespace::UserNamespace>,
+    child_nproc_user_ns: Arc<crate::user_namespace::UserNamespace>,
+    parent_rlim_nproc: u64,
+    new_user_ns_cred_gen: Option<u64>,
+) -> Result<PreparedForkIdentity, ForkError> {
+    let parent_creds = parent_creds_arc
+        .try_read()
+        .ok_or(ForkError::CredentialBusy)?;
+    if new_user_ns_cred_gen.is_some_and(|expected| expected != parent_creds_arc.generation()) {
+        return Err(ForkError::CredentialBusy);
     }
-    result
+    let child_credentials = crate::process::Credentials::try_clone_from(&parent_creds)
+        .map_err(|_| ForkError::MemoryAllocationFailed)?;
+    let child_host_uid = parent_creds
+        .host_real_ids(parent_user_ns)
+        .0
+        .ok_or(ForkError::CredentialBusy)?;
+    let bypass = crate::process::nproc_bypass_allowed(&parent_creds, parent_user_ns);
+    let parent_ctx_ids = (
+        parent_creds.uid,
+        parent_creds.gid,
+        parent_creds.euid,
+        parent_creds.egid,
+    );
+    let parent_admission_epoch = parent_thread_group.nproc_uid_epoch();
+    let nproc_identity = crate::process::NprocIdentity::new(child_nproc_user_ns, child_host_uid);
+    let nproc_reservation = crate::process::NprocReservation::try_acquire_standalone(
+        nproc_identity,
+        parent_rlim_nproc,
+        bypass,
+    )
+    .map_err(|_| ForkError::NprocLimitExceeded)?;
+    drop(parent_creds);
+    Ok(PreparedForkIdentity {
+        child_credentials,
+        child_host_uid,
+        parent_ctx_ids,
+        nproc_reservation,
+        parent_admission_epoch,
+    })
 }
 
 #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
@@ -1246,12 +1291,54 @@ mod credential_preparation_tests {
     fn credential_lifecycle_fork_contention_cleanup() {
         let fixture = Fixture::new();
         let (_, child_pid) = fixture.pids();
-        let credentials = fixture.parent.lock().shared_credentials();
+        let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        let iso_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_ns))
+            .expect("isolated child user_ns");
+        let iso_ns_id = iso_ns.id().raw();
+        let (credentials, parent_group, parent_rlim) = {
+            let p = fixture.parent.lock();
+            (
+                p.shared_credentials(),
+                Arc::clone(&p.thread_group),
+                p.rlimits[crate::process::RLIMIT_NPROC].rlim_cur,
+            )
+        };
+        // 1. Exercise the real production pre-PID fork credential+NPROC gate under
+        //    pending-writer contention: rejects with CredentialBusy and leaks zero NPROC.
         let result = credentials.with_hosted_pending_writer(|| {
-            prepare_fork_identity_or_cleanup(&fixture.parent, child_pid)
+            prepare_fork_credentials_and_nproc(
+                &credentials,
+                &parent_group,
+                &root_ns,
+                Arc::clone(&iso_ns),
+                parent_rlim,
+                None,
+            )
         });
         assert!(matches!(result, Err(ForkError::CredentialBusy)));
+        assert_eq!(crate::process::nproc_count_for((iso_ns_id, 0)), 0);
+
+        // 2. Exercise late rollback of a published child holding an attached
+        //    provisional standalone NPROC reservation (`cleanup_partial_child`).
+        let pending_res = crate::process::NprocReservation::try_acquire_standalone(
+            crate::process::NprocIdentity::new(Arc::clone(&iso_ns), 0),
+            crate::process::RLIM_INFINITY,
+            false,
+        )
+        .expect("standalone pending reservation");
+        {
+            let mut c = fixture.child.lock();
+            c.user_ns = Arc::clone(&iso_ns);
+            let disarmed = pending_res.attach_to_pcb_locked(&mut c, 0);
+            drop(disarmed);
+        }
+        assert_eq!(crate::process::nproc_count_for((iso_ns_id, 0)), 1);
+        assert_eq!(crate::process::nproc_committed_for((iso_ns_id, 0)), 0);
+        fixture.parent.lock().remove_child(child_pid);
+        cleanup_partial_child(child_pid);
         fixture.assert_child_removed();
+        assert_eq!(crate::process::nproc_count_for((iso_ns_id, 0)), 0);
+        assert_eq!(crate::process::nproc_committed_for((iso_ns_id, 0)), 0);
     }
 }
 
@@ -3123,6 +3210,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
         pid_ns_chain,
         fds_to_drop,
         process_to_drop,
+        nproc_release,
     ): (
         Option<(VirtAddr, PhysFrame<Size4KiB>, crate::rcu::RcuCallbackPermit)>,
         usize,
@@ -3131,12 +3219,14 @@ fn cleanup_partial_child(child_pid: ProcessId) {
         mm::AdmittedVec<crate::pid_namespace::PidNamespaceMembership>,
         AdmittedMap<i32, FileDescriptor>,
         Option<ProcessArc>,
+        Option<crate::process::NprocReleaseGuard>,
     ) = {
         let mut table = PROCESS_TABLE.lock();
         if let Some(slot) = table.get_mut(child_pid) {
             if let Some(process) = slot.take() {
                 crate::process::note_process_table_remove_locked();
                 let mut proc = process.lock();
+                let nproc_release = proc.detach_nproc_for_release_locked();
                 // Take the table contents under its own lock.
                 let extracted_fds = core::mem::replace(
                     &mut proc.files.lock().fd_table,
@@ -3180,6 +3270,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
                     // publication takes those locks before PROCESS_TABLE, so the
                     // final PCB drop must never occur under PROCESS_TABLE.
                     Some(Arc::clone(&process)),
+                    Some(nproc_release),
                 )
             } else {
                 (
@@ -3189,6 +3280,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
                     None,
                     mm::AdmittedVec::new(HeapClass::CoreProcess),
                     AdmittedMap::new(HeapClass::CoreProcess),
+                    None,
                     None,
                 )
             }
@@ -3201,9 +3293,13 @@ fn cleanup_partial_child(child_pid: ProcessId) {
                 mm::AdmittedVec::new(HeapClass::CoreProcess),
                 AdmittedMap::new(HeapClass::CoreProcess),
                 None,
+                None,
             )
         }
     };
+    // Release the rolled-back child's RLIMIT_NPROC charge immediately outside
+    // PROCESS_TABLE and PCB locks, independent of any surviving ProcessArc.
+    drop(nproc_release);
     let retired_process_table = {
         let mut table = PROCESS_TABLE.lock();
         crate::process::reclaim_empty_process_table(&mut table)

@@ -417,6 +417,17 @@ pub struct UserNamespace {
     owner_parent_uid: Option<u32>,
     owner_parent_gid: Option<u32>,
 
+    /// Creator's canonical host real UID at `CLONE_NEWUSER` / `unshare(CLONE_NEWUSER)`
+    /// time for hierarchical `RLIMIT_NPROC` creator-chain accounting (`#450`).
+    /// `None` for the root user namespace and synthetic ownerless test fixtures.
+    creator_host_uid: Option<u32>,
+
+    /// Creator's enforced `RLIMIT_NPROC` ceiling at namespace creation time
+    /// (Linux `user_namespace.rlimit_max[UCOUNT_RLIMIT_NPROC]`). `u64::MAX`
+    /// (`RLIM_INFINITY`) for root, privileged creators (`CAP_SYS_RESOURCE` /
+    /// `CAP_SYS_ADMIN` in root user_ns), and synthetic test fixtures.
+    parent_nproc_limit: u64,
+
     _count_permit: Option<NamespaceCountPermit>,
 
     /// Exact heap charge for the namespace Arc allocation.
@@ -454,6 +465,8 @@ impl UserNamespace {
             setgroups_denied: AtomicBool::new(false),
             owner_parent_uid: None,
             owner_parent_gid: None,
+            creator_host_uid: None,
+            parent_nproc_limit: u64::MAX,
             _count_permit: None,
             _arc_heap_charge: None,
         }
@@ -474,9 +487,11 @@ impl UserNamespace {
     /// * `MaxDepthExceeded` - Maximum nesting depth reached
     /// * `MaxNamespaces` - System-wide namespace limit reached
     pub fn new_child(parent: Arc<UserNamespace>) -> Result<Arc<Self>, UserNsError> {
-        Self::new_child_with_owner_and_context(
+        Self::new_child_with_owner_and_nproc_context(
             parent,
             None,
+            None,
+            u64::MAX,
             &NamespaceCreateContext::new(&USER_NS_COUNT, &NEXT_USER_NS_ID, MAX_USER_NS_COUNT),
         )
     }
@@ -488,9 +503,29 @@ impl UserNamespace {
         parent: Arc<UserNamespace>,
         owner_parent_ids: Option<(u32, u32)>,
     ) -> Result<Arc<Self>, UserNsError> {
-        Self::new_child_with_owner_and_context(
+        let creator_host_uid = owner_parent_ids.and_then(|(uid, _)| parent.map_uid_from_ns(uid));
+        Self::new_child_with_owner_and_nproc_context(
             parent,
             owner_parent_ids,
+            creator_host_uid,
+            u64::MAX,
+            &NamespaceCreateContext::new(&USER_NS_COUNT, &NEXT_USER_NS_ID, MAX_USER_NS_COUNT),
+        )
+    }
+
+    /// Create a new child user namespace recording both owner IDs and the
+    /// creator's hierarchical `RLIMIT_NPROC` accounting identity and ceiling.
+    pub fn new_child_with_owner_and_nproc(
+        parent: Arc<UserNamespace>,
+        owner_parent_ids: Option<(u32, u32)>,
+        creator_host_uid: Option<u32>,
+        parent_nproc_limit: u64,
+    ) -> Result<Arc<Self>, UserNsError> {
+        Self::new_child_with_owner_and_nproc_context(
+            parent,
+            owner_parent_ids,
+            creator_host_uid,
+            parent_nproc_limit,
             &NamespaceCreateContext::new(&USER_NS_COUNT, &NEXT_USER_NS_ID, MAX_USER_NS_COUNT),
         )
     }
@@ -499,12 +534,14 @@ impl UserNamespace {
         parent: Arc<UserNamespace>,
         context: &NamespaceCreateContext,
     ) -> Result<Arc<Self>, UserNsError> {
-        Self::new_child_with_owner_and_context(parent, None, context)
+        Self::new_child_with_owner_and_nproc_context(parent, None, None, u64::MAX, context)
     }
 
-    fn new_child_with_owner_and_context(
+    fn new_child_with_owner_and_nproc_context(
         parent: Arc<UserNamespace>,
         owner_parent_ids: Option<(u32, u32)>,
+        creator_host_uid: Option<u32>,
+        parent_nproc_limit: u64,
         context: &NamespaceCreateContext,
     ) -> Result<Arc<Self>, UserNsError> {
         // Check depth limit
@@ -541,6 +578,8 @@ impl UserNamespace {
                 setgroups_denied: AtomicBool::new(parent.is_setgroups_denied()),
                 owner_parent_uid: owner_parent_ids.map(|(uid, _)| uid),
                 owner_parent_gid: owner_parent_ids.map(|(_, gid)| gid),
+                creator_host_uid,
+                parent_nproc_limit,
                 _count_permit: Some(count_permit),
                 _arc_heap_charge: None,
             })
@@ -577,6 +616,25 @@ impl UserNamespace {
     #[inline]
     pub fn parent(&self) -> Option<Arc<UserNamespace>> {
         self.parent.clone()
+    }
+
+    /// Borrow parent namespace without cloning its `Arc`.
+    #[inline]
+    pub(crate) fn parent_ref(&self) -> Option<&UserNamespace> {
+        self.parent.as_deref()
+    }
+
+    /// Creator's canonical host real UID recorded for hierarchical `RLIMIT_NPROC`
+    /// ancestor accounting (`None` for root or synthetic ownerless fixtures).
+    #[inline]
+    pub(crate) fn creator_host_uid(&self) -> Option<u32> {
+        self.creator_host_uid
+    }
+
+    /// Creator's captured `RLIMIT_NPROC` ceiling for ancestor admission checks.
+    #[inline]
+    pub(crate) fn parent_nproc_limit(&self) -> u64 {
+        self.parent_nproc_limit
     }
 
     /// Get nesting level.
@@ -1323,6 +1381,20 @@ pub fn clone_user_namespace_with_owner(
     owner_parent_ids: Option<(u32, u32)>,
 ) -> Result<Arc<UserNamespace>, UserNsError> {
     UserNamespace::new_child_with_owner(parent, owner_parent_ids)
+}
+
+pub fn clone_user_namespace_with_owner_and_nproc(
+    parent: Arc<UserNamespace>,
+    owner_parent_ids: Option<(u32, u32)>,
+    creator_host_uid: Option<u32>,
+    parent_nproc_limit: u64,
+) -> Result<Arc<UserNamespace>, UserNsError> {
+    UserNamespace::new_child_with_owner_and_nproc(
+        parent,
+        owner_parent_ids,
+        creator_host_uid,
+        parent_nproc_limit,
+    )
 }
 
 /// Get the root user namespace.

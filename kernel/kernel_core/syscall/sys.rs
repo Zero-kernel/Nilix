@@ -87,6 +87,29 @@ pub(super) fn sys_setrlimit(
     )
 }
 
+/// Check whether `pid` refers to the calling task/process itself in its
+/// owning PID namespace (matching `sys_getpid()` semantics: `pid == 0`, the
+/// namespace-visible TGID for both leaders and non-leader threads, or the
+/// caller's own namespace-visible TID). Never locks a foreign PCB.
+fn prlimit64_pid_matches_self_locked(
+    proc: &crate::process::Process,
+    pid: ProcessId,
+) -> Result<bool, SyscallError> {
+    if pid == 0 {
+        return Ok(true);
+    }
+    let ns_tid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+        .ok_or(SyscallError::EFAULT)?;
+    if proc.tgid != proc.pid {
+        if proc.ns_tgid == 0 {
+            return Err(SyscallError::EFAULT);
+        }
+        Ok(pid == proc.ns_tgid || pid == ns_tid)
+    } else {
+        Ok(pid == ns_tid)
+    }
+}
+
 /// prlimit64(pid, resource, *new, *old) — the modern interface musl/glibc route
 /// get/setrlimit through. SELF-ONLY (never locks a foreign PCB).
 pub(super) fn sys_prlimit64(
@@ -126,16 +149,16 @@ pub(super) fn sys_prlimit64(
         }
     };
 
-    // SELF-ONLY: accept pid==0 (self) or pid == the caller's NAMESPACE-visible pid
-    // (what getpid() returns — Codex Fix: raw current_pid() would wrongly EPERM a
-    // legitimate prlimit64(getpid(), ...)). A foreign pid => EPERM; never lock another PCB.
+    // SELF-ONLY: accept pid==0 (self), pid == caller's namespace-visible TGID
+    // (what getpid() returns for both leaders and non-leader threads), or
+    // caller's own namespace-visible TID. A foreign pid => EPERM; never lock
+    // another PCB.
     if pid != 0 {
-        let ns_pid = {
+        let is_self = {
             let proc = self_proc.lock();
-            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
-                .ok_or(SyscallError::EFAULT)?
+            prlimit64_pid_matches_self_locked(&proc, pid)?
         };
-        if pid != ns_pid {
+        if !is_self {
             return Err(SyscallError::EPERM);
         }
     }
@@ -195,7 +218,14 @@ pub(super) fn sys_prlimit64(
         };
         let stored = validate_rlimit_change(old, nv, can_raise_max)?;
         if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
-            proc.rlimits[idx] = stored;
+            if idx == crate::process::RLIMIT_NPROC {
+                // Materialize any pending group real-UID transition against
+                // `old.rlim_cur` under `thread_group.nproc` BEFORE installing
+                // the new soft limit (`#450`).
+                proc.update_rlimit_nproc_locked(old.rlim_cur, stored);
+            } else {
+                proc.rlimits[idx] = stored;
+            }
             crate::process::bump_syscall_slow_event_seq();
         }
         old
@@ -4078,5 +4108,63 @@ mod sysinfo_rusage_priority_tests {
             sys_sched_setattr(0, 0x1000 as *mut u8, 1),
             Err(SyscallError::EINVAL)
         );
+    }
+
+    #[test]
+    fn prlimit64_self_pid_accepts_nonleader_tgid_and_rejects_foreign() {
+        mm::publish_heap_budgets();
+        let root_pid_ns = crate::pid_namespace::ROOT_PID_NAMESPACE.clone();
+        let leader = crate::process::Process::try_new_pcb(
+            9971,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("prlim-leader", ""),
+            120,
+        )
+        .expect("leader pcb");
+        {
+            let mut p = leader.lock();
+            p.pid_ns_chain
+                .try_push(crate::pid_namespace::PidNamespaceMembership {
+                    ns: Arc::clone(&root_pid_ns),
+                    pid: 9971,
+                })
+                .expect("leader pid_ns_chain");
+            assert_eq!(prlimit64_pid_matches_self_locked(&p, 0), Ok(true));
+            assert_eq!(prlimit64_pid_matches_self_locked(&p, 9971), Ok(true));
+            assert_eq!(prlimit64_pid_matches_self_locked(&p, 9972), Ok(false));
+        }
+
+        let thread = crate::process::Process::try_new_pcb(
+            9972,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("prlim-thread", ""),
+            120,
+        )
+        .expect("thread pcb");
+        {
+            let mut t = thread.lock();
+            t.tgid = 9971;
+            t.is_thread = true;
+            t.pid_ns_chain
+                .try_push(crate::pid_namespace::PidNamespaceMembership {
+                    ns: Arc::clone(&root_pid_ns),
+                    pid: 9972,
+                })
+                .expect("thread pid_ns_chain");
+            // Missing ns_tgid translation fails closed with EFAULT (matching sys_getpid).
+            t.ns_tgid = 0;
+            assert_eq!(
+                prlimit64_pid_matches_self_locked(&t, 9971),
+                Err(SyscallError::EFAULT)
+            );
+            // Once ns_tgid is populated, both getpid() (ns_tgid) and gettid() (ns_tid)
+            // match self while foreign PIDs are rejected.
+            t.ns_tgid = 42;
+            assert_eq!(prlimit64_pid_matches_self_locked(&t, 0), Ok(true));
+            assert_eq!(prlimit64_pid_matches_self_locked(&t, 42), Ok(true));
+            assert_eq!(prlimit64_pid_matches_self_locked(&t, 9972), Ok(true));
+            assert_eq!(prlimit64_pid_matches_self_locked(&t, 9971), Ok(false));
+            assert_eq!(prlimit64_pid_matches_self_locked(&t, 12345), Ok(false));
+        }
     }
 }
