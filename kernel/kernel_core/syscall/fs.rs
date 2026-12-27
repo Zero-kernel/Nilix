@@ -779,17 +779,14 @@ fn classify_positioned_fd(fd: i32) -> Result<PositionedFd, SyscallError> {
 
 #[inline]
 fn fallback_pwrite_pinned(
-    fd: i32,
     file: &crate::process::FileDescriptor,
     data: &[u8],
     offset: u64,
 ) -> Result<usize, SyscallError> {
-    if let Some(res) = file.pwrite_file(offset, data) {
-        res
-    } else {
-        let pwrite_fn = get_vfs_pwrite_callback().ok_or(SyscallError::ENOSYS)?;
-        pwrite_fn(fd, data, offset)
-    }
+    // VFS handles implement pwrite_file. Other descriptor types are not
+    // seekable: a numeric VFS callback could instead find a replacement file.
+    file.pwrite_file(offset, data)
+        .unwrap_or(Err(SyscallError::ESPIPE))
 }
 
 #[inline]
@@ -981,7 +978,7 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
             let res = match &target {
                 PositionedFd::Direct(direct) => direct.pwrite(cur_off, &tmp.as_slice()[..chunk]),
                 PositionedFd::Fallback(file) => {
-                    fallback_pwrite_pinned(fd, file, &tmp.as_slice()[..chunk], cur_off)
+                    fallback_pwrite_pinned(file, &tmp.as_slice()[..chunk], cur_off)
                 }
             };
             match res {
@@ -1020,7 +1017,7 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
     let res = match target {
         PositionedFd::Direct(direct) => direct.pwrite(offset as u64, tmp.as_slice()),
         PositionedFd::Fallback(ref file) => {
-            fallback_pwrite_pinned(fd, file, tmp.as_slice(), offset as u64)
+            fallback_pwrite_pinned(file, tmp.as_slice(), offset as u64)
         }
     };
     if matches!(res, Ok(n) if n > 0) {
@@ -1225,7 +1222,6 @@ fn sys_preadv_common(
 
 #[inline(never)]
 fn pwritev_small_buffered(
-    fd: i32,
     iovs: &[Iovec],
     total_req: usize,
     offset: u64,
@@ -1252,7 +1248,7 @@ fn pwritev_small_buffered(
             if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
                 return Err(SyscallError::EOPNOTSUPP);
             }
-            let n = fallback_pwrite_pinned(fd, file, tmp.as_slice(), offset)?.min(total_req);
+            let n = fallback_pwrite_pinned(file, tmp.as_slice(), offset)?.min(total_req);
             if n > 0 {
                 fallback_fsync_pinned(file, rwf_flags)?;
             }
@@ -1264,7 +1260,6 @@ fn pwritev_small_buffered(
 
 #[inline(never)]
 fn pwritev_stream_iovecs(
-    fd: i32,
     iovs: &[Iovec],
     total_req: usize,
     offset: u64,
@@ -1319,7 +1314,7 @@ fn pwritev_stream_iovecs(
                     if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
                         Err(SyscallError::EOPNOTSUPP)
                     } else {
-                        fallback_pwrite_pinned(fd, file, &buf.as_slice()[..copied], cur_off)
+                        fallback_pwrite_pinned(file, &buf.as_slice()[..copied], cur_off)
                     }
                 }
             };
@@ -1391,9 +1386,9 @@ fn sys_pwritev_common(
     }
 
     let res = if total_req <= SMALL_IO_STACK_BUF {
-        pwritev_small_buffered(fd, &iov_array, total_req, offset as u64, target, rwf_flags)
+        pwritev_small_buffered(&iov_array, total_req, offset as u64, target, rwf_flags)
     } else {
-        pwritev_stream_iovecs(fd, &iov_array, total_req, offset as u64, target, rwf_flags)
+        pwritev_stream_iovecs(&iov_array, total_req, offset as u64, target, rwf_flags)
     };
     if matches!(res, Ok(n) if n > 0) {
         crate::bdi_flush::balance_dirty_pages();
@@ -1607,77 +1602,174 @@ fn write_direct_buffered(
     Ok(n)
 }
 
-#[inline(never)]
-fn write_slow_buffered(
-    fd: i32,
-    buf: *const u8,
-    count: usize,
-    console: Option<crate::process::ConsoleFile>,
-    direct_rw: Option<crate::poll::OwnedDirectRw>,
-    entry_proc: Option<&ProcessArc>,
-) -> SyscallResult {
-    // Keep aggregate admission through copyin and any blocking
-    // pipe/socket write callback. Small transfers (<= SMALL_IO_STACK_BUF) use
-    // stack storage without redundant pre-zeroing and consume zero heap bytes.
-    let tmp = IoScratchBuffer::try_from_user(buf, count)?;
+enum PinnedWrite {
+    Direct(crate::poll::OwnedDirectRw),
+    File(crate::process::FileDescriptor),
+    Console(crate::process::ConsoleFile),
+}
 
-    // stdout(1)/stderr(2): 直接打印
-    // Accept non-UTF-8 bytes (POSIX write(2) is byte-oriented).
-    // Display valid UTF-8 as text; replace invalid sequences with U+FFFD.
-    if let Some(console) = console {
-        if console.readable {
-            return Err(SyscallError::EBADF);
-        }
-        if crate::tty::has_tostop() {
-            crate::pty::check_console_write_job_control()?;
-        }
-        #[cfg(feature = "kcov")]
-        {
-            coverage::trace_pc(1011); // sys_write stdout/stderr path
-        }
-        // One console write session for the whole call.
-        let mut session = console_write_session();
-        session.write_lossy_bytes(tmp.as_slice());
-        let written = session
-            .finish_checked()
-            .map_err(console_stop_to_syscall_err)?;
-        // F11 diagnostic: console output is the stress runner's progress.
-        #[cfg(feature = "stall_dump")]
-        crate::process::LAST_CONSOLE_WRITE_TICK
-            .store(crate::get_ticks(), core::sync::atomic::Ordering::Relaxed);
-        Ok(written)
-    } else if let Some(direct) = direct_rw {
-        #[cfg(feature = "kcov")]
-        {
-            coverage::trace_pc(1013); // sys_write fd callback path
-        }
-        let bytes_written = write_direct_checked(&direct, tmp.as_slice())?.min(count);
-        if bytes_written > 0 && direct.is_buffered_file() {
-            crate::bdi_flush::balance_dirty_pages();
-        }
-        // Z-4 安全修复：将回调返回值 clamp 到请求的大小
-        Ok(bytes_written)
-    } else {
-        #[cfg(feature = "kcov")]
-        {
-            coverage::trace_pc(1013); // sys_write fd callback path
-        }
-        // 获取回调函数指针（无锁原子读取）
-        let write_fn = get_fd_write_callback().ok_or(SyscallError::EBADF)?;
-
-        // 在锁外执行写入
-        let bytes_written = write_fn(fd, tmp.as_slice(), entry_proc)
-            .inspect_err(|&e| {
-                deliver_sigpipe_if_epipe(e);
-            })?
-            .min(count);
-        if bytes_written > 0 {
-            crate::bdi_flush::balance_dirty_pages();
-        }
-
-        // Z-4 安全修复：将回调返回值 clamp 到请求的大小
-        Ok(bytes_written)
+fn pin_write_file(
+    file: &crate::process::FileDescriptor,
+) -> Result<crate::process::FileDescriptor, SyscallError> {
+    // Other carries no handle. Revalidate the kind under the table guard
+    // before cloning, so a racing direct file cannot bypass O_DIRECT checks.
+    if !file.supports_write_file() || file.direct_rw_arm().is_some() {
+        return Err(SyscallError::EBADF);
     }
+    file.try_clone_box().map_err(|_| SyscallError::ENOMEM)
+}
+
+fn pin_write_fallback(
+    fd: i32,
+    entry_proc: Option<&ProcessArc>,
+) -> Result<crate::process::FileDescriptor, SyscallError> {
+    let pin = |p: &ProcessArc| {
+        let proc = p.lock();
+        let file = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        pin_write_file(&file)
+    };
+    match entry_proc {
+        Some(p) => pin(p),
+        None => crate::process::with_process_ref(current_pid().ok_or(SyscallError::ESRCH)?, pin)
+            .ok_or(SyscallError::ESRCH)?,
+    }
+}
+
+fn write_console_chunk(console: &crate::process::ConsoleFile, data: &[u8]) -> SyscallResult {
+    if console.readable {
+        return Err(SyscallError::EBADF);
+    }
+    if crate::tty::has_tostop() {
+        crate::pty::check_console_write_job_control()?;
+    }
+    #[cfg(feature = "kcov")]
+    {
+        coverage::trace_pc(1011); // sys_write stdout/stderr path
+    }
+    let mut session = console_write_session();
+    session.write_lossy_bytes(data);
+    let written = session
+        .finish_checked()
+        .map_err(console_stop_to_syscall_err)?;
+    // F11 diagnostic: console output is the stress runner's progress.
+    #[cfg(feature = "stall_dump")]
+    crate::process::LAST_CONSOLE_WRITE_TICK
+        .store(crate::get_ticks(), core::sync::atomic::Ordering::Relaxed);
+    Ok(written)
+}
+
+// The writer captures an open description, never an fd number. Ordinary
+// writes up to 64 KiB stay whole (including device records). Larger writes
+// yield between 32 KiB chunks to respect BlockingIo admission limits.
+const WRITE_CHUNK_TRIGGER: usize = 64 * 1024;
+const WRITE_CHUNK_BYTES: usize = 32 * 1024;
+
+fn write_segments(
+    iovs: &[Iovec],
+    single_limit: usize,
+    mut write: impl FnMut(*const u8, usize) -> SyscallResult,
+) -> SyscallResult {
+    let mut total = 0usize;
+    let mut entries = iovs.iter().filter(|v| v.iov_len != 0).peekable();
+    while let Some(entry) = entries.next() {
+        let len = entry.iov_len.min(MAX_RW_SIZE);
+        if let Err(e) = validate_user_ptr(entry.iov_base, len) {
+            return if total == 0 { Err(e) } else { Ok(total) };
+        }
+        let limit = if len > single_limit {
+            WRITE_CHUNK_BYTES
+        } else {
+            len
+        };
+        let mut offset = 0;
+        while offset < len {
+            let chunk = (len - offset).min(limit);
+            let n = match write(entry.iov_base.wrapping_add(offset), chunk) {
+                Ok(n) => n.min(chunk),
+                Err(e) if total == 0 => return Err(e),
+                Err(_) => return Ok(total),
+            };
+            total = total.checked_add(n).ok_or(SyscallError::EOVERFLOW)?;
+            offset += n;
+            if n < chunk {
+                return Ok(total);
+            }
+            if offset < len || (total >= WRITE_CHUNK_TRIGGER && entries.peek().is_some()) {
+                crate::scheduler_hook::cond_resched();
+                if current_pid()
+                    .and_then(crate::signal::pending_fatal_signal)
+                    .is_some()
+                {
+                    return Ok(total);
+                }
+            }
+        }
+        if len < entry.iov_len {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+#[inline(never)]
+fn write_pinned_buffers(
+    target: &PinnedWrite,
+    iovs: &[Iovec],
+    rwf_flags: u32,
+    mut stage: impl FnMut(*const u8, usize) -> Result<IoScratchBuffer, SyscallError>,
+) -> SyscallResult {
+    // Short FIFO vectors have already been gathered into one record.
+    let atomic_limit = match target {
+        PinnedWrite::File(file) => file.atomic_write_limit(),
+        _ => 0,
+    };
+    let large_fifo = atomic_limit > 0 && !matches!(iovs, [v] if v.iov_len <= atomic_limit);
+    let limit = if large_fifo || rwf_flags & (RWF_SYNC | RWF_DSYNC) != 0 {
+        WRITE_CHUNK_BYTES
+    } else {
+        WRITE_CHUNK_TRIGGER
+    };
+    let written = write_segments(iovs, limit, |ptr, len| {
+        let tmp = stage(ptr, len)?;
+        let data = tmp.as_slice();
+        #[cfg(feature = "kcov")]
+        if !matches!(target, PinnedWrite::Console(_)) {
+            coverage::trace_pc(1013);
+        }
+        // Current-offset operations preserve shared file_pos, O_APPEND and
+        // O_NONBLOCK at each write. Never synthesize offsets between chunks.
+        let (n, buffered) = match target {
+            PinnedWrite::Console(console) => return write_console_chunk(console, data),
+            PinnedWrite::Direct(direct) => (
+                write_direct_checked(direct, data)?,
+                direct.is_buffered_file(),
+            ),
+            PinnedWrite::File(file) => {
+                if file.is_vfs_dir() == Some(true) {
+                    return Err(SyscallError::EISDIR);
+                }
+                let result = if large_fifo {
+                    file.write_file_nonatomic(data)
+                } else {
+                    file.write_file(data)
+                };
+                let n = result
+                    .ok_or(SyscallError::EBADF)?
+                    .inspect_err(|&e| deliver_sigpipe_if_epipe(e))?;
+                (n, atomic_limit == 0)
+            }
+        };
+        if n > 0 && buffered {
+            crate::bdi_flush::balance_dirty_pages();
+        }
+        Ok(n)
+    })?;
+    if written > 0 {
+        if let PinnedWrite::File(file) = target {
+            fallback_fsync_pinned(file, rwf_flags)?;
+        }
+    }
+    Ok(written)
 }
 
 pub(super) fn sys_read(
@@ -2064,9 +2156,14 @@ fn sys_write_inner(
     // stay on the 40-byte `FastRwLookup` fast path; sockets, consoles, and
     // other descriptors populate `slow_slot` under the same `Process` lock.
     let mut slow_slot = core::mem::MaybeUninit::<RwFdLookup>::uninit();
-    if let Some(fast) =
-        classify_rw_fd_fast_or_slow(fd, count, 64 * 1024, entry_proc, true, &mut slow_slot)?
-    {
+    if let Some(fast) = classify_rw_fd_fast_or_slow(
+        fd,
+        count,
+        WRITE_CHUNK_TRIGGER,
+        entry_proc,
+        true,
+        &mut slow_slot,
+    )? {
         validate_user_ptr(buf, count)?;
         match fast {
             FastRwLookup::Direct(direct) => {
@@ -2148,8 +2245,8 @@ fn sys_write_inner(
     // 预先验证用户缓冲区，避免在分配后发现指针无效
     validate_user_ptr(buf, count)?;
 
-    let (console, direct_rw) = match fd_kind {
-        RwFdLookup::Console(c) => (Some(c), None),
+    let target = match fd_kind {
+        RwFdLookup::Console(c) => PinnedWrite::Console(c),
         RwFdLookup::Socket(resolved) => {
             // POSIX: write() on a socket fd is equivalent to send(fd, buf, count, 0).
             return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
@@ -2157,7 +2254,7 @@ fn sys_write_inner(
         RwFdLookup::Vsock(resolved) => {
             return super::vsock_sock::sys_vsock_sendto(&resolved, buf, count, 0);
         }
-        RwFdLookup::Direct(direct) => (None, Some(direct)),
+        RwFdLookup::Direct(direct) => PinnedWrite::Direct(direct),
         RwFdLookup::EventFd { id, rights, cached } => {
             if !rights.contains(cap::CapRights::WRITE) {
                 return Err(SyscallError::EACCES);
@@ -2176,10 +2273,10 @@ fn sys_write_inner(
         RwFdLookup::TimerFd { .. } | RwFdLookup::SignalFd { .. } | RwFdLookup::PidFd => {
             return Err(SyscallError::EINVAL);
         }
-        RwFdLookup::Other { .. } => (None, None),
+        RwFdLookup::Other { .. } => PinnedWrite::File(pin_write_fallback(fd, entry_proc)?),
     };
 
-    if let Some(ref direct) = direct_rw {
+    if let PinnedWrite::Direct(ref direct) = target {
         if let Some(align) = direct.direct_io_align() {
             if orig_count > 0
                 && (!(buf as usize).is_multiple_of(align) || !orig_count.is_multiple_of(align))
@@ -2189,82 +2286,11 @@ fn sys_write_inner(
         }
     }
 
-    // For large standard userspace writes (> 64 KiB, e.g. GNU coreutils
-    // 256 KiB IO_BUFSIZE or >512 KiB compiler/linker writes), stream in 32 KiB
-    // chunks with cond_resched() between chunks so a single write stays well
-    // below the 128 KiB per-thread-group / 256 KiB per-UID BlockingIo ceiling.
-    const POSIX_WRITE_CHUNK_TRIGGER: usize = 64 * 1024;
-    const POSIX_WRITE_CHUNK_BYTES: usize = 32 * 1024;
-    if count > POSIX_WRITE_CHUNK_TRIGGER {
-        drop(direct_rw);
-        let mut total_written = 0usize;
-        while total_written < count {
-            let chunk = (count - total_written).min(POSIX_WRITE_CHUNK_BYTES);
-            let ptr = (buf as usize)
-                .checked_add(total_written)
-                .ok_or(SyscallError::EFAULT)? as *const u8;
-            match sys_write(fd, ptr, chunk, entry_proc) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total_written += n;
-                    if n < chunk {
-                        break;
-                    }
-                    if total_written < count {
-                        crate::scheduler_hook::cond_resched();
-                    }
-                }
-                Err(e) => {
-                    if total_written > 0 {
-                        return Ok(total_written);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        return Ok(total_written);
-    }
-
-    // Fast small-stack path (<= 64 bytes, e.g. 1-byte pipe RTT) avoiding the
-    // 4 KiB `IoScratchBuffer` stack enum.
-    if count <= 64 && console.is_none() {
-        let mut small = [core::mem::MaybeUninit::<u8>::uninit(); 64];
-        crate::usercopy::copy_from_user_uninit(&mut small[..count], buf)
-            .map_err(|_| SyscallError::EFAULT)?;
-        // SAFETY: `copy_from_user_uninit` initialized all `count` bytes above.
-        // lint-repr-c-copy: allow (initialized u8 byte slice)
-        let slice = unsafe { core::slice::from_raw_parts(small.as_ptr().cast::<u8>(), count) };
-        let (bytes_written, is_buffered) = if let Some(direct) = direct_rw {
-            #[cfg(feature = "kcov")]
-            {
-                coverage::trace_pc(1013);
-            }
-            (
-                write_direct_checked(&direct, slice)?.min(count),
-                direct.is_buffered_file(),
-            )
-        } else {
-            #[cfg(feature = "kcov")]
-            {
-                coverage::trace_pc(1013);
-            }
-            let write_fn = get_fd_write_callback().ok_or(SyscallError::EBADF)?;
-            (
-                write_fn(fd, slice, entry_proc)
-                    .inspect_err(|&e| {
-                        deliver_sigpipe_if_epipe(e);
-                    })?
-                    .min(count),
-                true,
-            )
-        };
-        if bytes_written > 0 && is_buffered {
-            crate::bdi_flush::balance_dirty_pages();
-        }
-        return Ok(bytes_written);
-    }
-
-    write_slow_buffered(fd, buf, count, console, direct_rw, entry_proc)
+    let entry = Iovec {
+        iov_base: buf,
+        iov_len: count,
+    };
+    write_pinned_buffers(&target, &[entry], 0, IoScratchBuffer::try_from_user)
 }
 
 /// iovec 结构，用于 writev/readv 分散-聚集 I/O
@@ -2534,19 +2560,10 @@ fn sys_writev_with_flags(
             // Standard libfuse daemons submit replies via `writev(fuse_fd, [hdr, payload])`.
             // Gather all iovecs into one contiguous FUSE reply frame so `write_reply`
             // receives header + payload atomically instead of splitting per iovec.
-            let fuse_lookup = current_pid().and_then(|pid| {
-                crate::process::with_process_ref(pid, |p| {
-                    let proc = p.lock();
-                    let desc = proc.get_fd(fd)?;
-                    let ep = desc.fuse_dev_endpoint()?;
-                    let flags = desc.status_flags().ok()?;
-                    let accmode = flags & 0x3;
-                    let writable = accmode == 1 || accmode == 2; // O_WRONLY | O_RDWR
-                    Some((ep, writable))
-                })
-                .flatten()
-            });
-            if let Some((fuse_ep, writable)) = fuse_lookup {
+            let file = pin_write_fallback(fd, None)?;
+            if let Some(fuse_ep) = file.fuse_dev_endpoint() {
+                let accmode = file.status_flags()? & 0x3;
+                let writable = accmode == 1 || accmode == 2;
                 if !writable {
                     return Err(SyscallError::EBADF);
                 }
@@ -2571,192 +2588,87 @@ fn sys_writev_with_flags(
                 }
                 return fuse_ep.write(kbuf.as_slice());
             }
-        }
-        RwFdLookup::Socket(_)
-        | RwFdLookup::Vsock(_)
-        | RwFdLookup::EventFd { .. }
-        | RwFdLookup::TimerFd { .. }
-        | RwFdLookup::SignalFd { .. }
-        | RwFdLookup::PidFd => {}
-    }
-
-    // Pin the open description across a durability barrier or a FIFO vectored
-    // write (both short atomic records and large multi-iovec writes). A
-    // concurrent dup2 must not retarget the staged record or chunks.
-    let needs_sync = rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0;
-    let pinned_fallback_fd: Option<crate::process::FileDescriptor> = if needs_sync
-        || (total_req > 0 && matches!(fd_kind, RwFdLookup::Other { .. }))
-    {
-        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-        crate::process::with_process_ref(pid, |p| {
-            let proc = p.lock();
-            let res = match proc.get_fd(fd) {
-                Some(desc) if needs_sync || (total_req > 0 && desc.atomic_write_limit() > 0) => {
-                    desc.try_clone_box()
-                        .map(Some)
-                        .map_err(|_| SyscallError::ENOMEM)
+            let atomic_limit = file.atomic_write_limit();
+            if total_req <= atomic_limit {
+                // A short FIFO writev is one record. Complete all fallible usercopy
+                // before publishing any prefix to a reader.
+                for entry in iov_array.iter().filter(|v| v.iov_len != 0) {
+                    validate_user_ptr(entry.iov_base, entry.iov_len)?;
                 }
-                _ => Ok(None),
-            };
-            res
-        })
-        .ok_or(SyscallError::ESRCH)??
-    } else {
-        None
-    };
-
-    let atomic_limit = pinned_fallback_fd
-        .as_ref()
-        .map_or(0, |f| f.atomic_write_limit());
-    if let Some(file) = pinned_fallback_fd
-        .as_ref()
-        .filter(|_| total_req > 0 && atomic_limit > 0 && total_req <= atomic_limit)
-    {
-        // A short FIFO writev is one record. Complete all fallible usercopy
-        // before publishing any prefix to a reader.
-        for entry in iov_array.iter().filter(|v| v.iov_len != 0) {
-            validate_user_ptr(entry.iov_base, entry.iov_len)?;
-        }
-        let record = IoScratchBuffer::try_from_user_iovecs(&iov_array, total_req)?;
-        let written = match file
-            .write_file(record.as_slice())
-            .ok_or(SyscallError::EIO)?
-        {
-            Ok(w) => w,
-            Err(e) => {
-                deliver_sigpipe_if_epipe(e);
-                return Err(e);
-            }
-        };
-        if written > 0 {
-            fallback_fsync_pinned(file, rwf_flags)?;
-        }
-        return Ok(written);
-    }
-    let large_nonatomic_write = atomic_limit > 0 && total_req > atomic_limit;
-
-    // 逐个写入每个缓冲区
-    const FALLBACK_WRITEV_CHUNK: usize = 32 * 1024;
-    let fallback_buf_cap = total_req.min(FALLBACK_WRITEV_CHUNK);
-    let mut chunk_buf = None;
-    let mut use_pinned_write = pinned_fallback_fd
-        .as_ref()
-        .is_some_and(|f| f.supports_write_file());
-    let mut total_written: usize = 0;
-    'iovs: for entry in iov_array.iter() {
-        if entry.iov_len == 0 {
-            continue;
-        }
-
-        if use_pinned_write {
-            if let Some(ref file) = pinned_fallback_fd {
-                // Match `sys_write_inner` short-write clamping for oversized buffers
-                // (`MAX_RW_SIZE`), stopping after the accepted prefix so the requested
-                // durability barrier still runs before returning the short count.
-                let clamped_len = entry.iov_len.min(MAX_RW_SIZE);
-                let truncated_entry = clamped_len < entry.iov_len;
-                let clamped_iov = Iovec {
-                    iov_base: entry.iov_base,
-                    iov_len: clamped_len,
+                let record = IoScratchBuffer::try_from_user_iovecs(&iov_array, total_req)?;
+                let written = match file
+                    .write_file(record.as_slice())
+                    .ok_or(SyscallError::EIO)?
+                {
+                    Ok(w) => w,
+                    Err(e) => {
+                        deliver_sigpipe_if_epipe(e);
+                        return Err(e);
+                    }
                 };
-                if let Err(e) = validate_user_ptr(clamped_iov.iov_base, clamped_iov.iov_len) {
-                    if total_written > 0 {
-                        break 'iovs;
-                    }
-                    return Err(e);
+                if written > 0 {
+                    fallback_fsync_pinned(&file, rwf_flags)?;
                 }
-                let buf = match chunk_buf.as_mut() {
-                    Some(b) => b,
-                    None => chunk_buf.insert(try_admitted_zeroed_io_buffer(fallback_buf_cap)?),
+                return Ok(written);
+            }
+            write_pinned_buffers(
+                &PinnedWrite::File(file),
+                &iov_array,
+                rwf_flags,
+                IoScratchBuffer::try_from_user,
+            )
+        }
+        RwFdLookup::Socket(ResolvedSocketFd::Inet {
+            cap_id,
+            entry,
+            socket,
+            nonblock,
+            ctx,
+        }) => {
+            // sendto consumes its argument. Copy the checked capability snapshot
+            // and retain the same socket for every send, including UDP.
+            write_segments(&iov_array, MAX_RW_SIZE, |ptr, len| {
+                let resolved = ResolvedSocketFd::Inet {
+                    cap_id,
+                    entry: cap::CapEntry::with_flags(
+                        entry.object.clone(),
+                        entry.rights,
+                        entry.flags,
+                    ),
+                    socket: socket.clone(),
+                    nonblock,
+                    ctx,
                 };
-                let mut iter = UserIovIter::new(core::slice::from_ref(&clamped_iov))?;
-                let mut fell_back_to_fd = false;
-                while !iter.is_empty() {
-                    let chunk = iter.remaining().min(fallback_buf_cap);
-                    let copied = match iter.copy_from_iter(&mut buf.as_mut_slice()[..chunk]) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            if total_written > 0 {
-                                break 'iovs;
-                            }
-                            return Err(e);
-                        }
-                    };
-                    let write_res = if large_nonatomic_write {
-                        file.write_file_nonatomic(&buf.as_slice()[..copied])
-                    } else {
-                        file.write_file(&buf.as_slice()[..copied])
-                    };
-                    match write_res {
-                        Some(Ok(w)) => {
-                            let w = w.min(copied);
-                            total_written = total_written
-                                .checked_add(w)
-                                .ok_or(SyscallError::EOVERFLOW)?;
-                            if w < copied {
-                                break 'iovs;
-                            }
-                            if total_written >= 65536 {
-                                crate::scheduler_hook::cond_resched();
-                            }
-                        }
-                        Some(Err(e)) => {
-                            deliver_sigpipe_if_epipe(e);
-                            if total_written > 0 {
-                                break 'iovs;
-                            }
-                            return Err(e);
-                        }
-                        None => {
-                            use_pinned_write = false;
-                            fell_back_to_fd = true;
-                            break;
-                        }
-                    }
-                }
-                if !fell_back_to_fd {
-                    if truncated_entry {
-                        break 'iovs;
-                    }
-                    continue;
-                }
-            }
+                sys_sendto_resolved(resolved, ptr, len, 0, core::ptr::null(), 0)
+            })
         }
-
-        // 验证并写入单个缓冲区
-        match sys_write(fd, entry.iov_base, entry.iov_len, None) {
-            Ok(written) => {
-                // Use checked_add to prevent silent usize wrap-around
-                // when a malicious/buggy iov list accumulates > usize::MAX bytes.
-                total_written = total_written
-                    .checked_add(written)
-                    .ok_or(SyscallError::EOVERFLOW)?;
-
-                // Stop on short write (written < iov_len).
-                if written < entry.iov_len {
-                    break;
+        RwFdLookup::Vsock(resolved) => write_segments(&iov_array, MAX_RW_SIZE, |ptr, len| {
+            super::vsock_sock::sys_vsock_sendto(&resolved, ptr, len, 0)
+        }),
+        RwFdLookup::EventFd { id, rights, cached } => {
+            let mut pinned = cached;
+            write_segments(&iov_array, MAX_RW_SIZE, |ptr, len| {
+                if !rights.contains(cap::CapRights::WRITE) {
+                    return Err(SyscallError::EACCES);
                 }
-                // Voluntary preemption point across large multi-iovec writes.
-                if total_written >= 65536 {
-                    crate::scheduler_hook::cond_resched();
+                if len < 8 {
+                    return Err(SyscallError::EINVAL);
                 }
-            }
-            Err(e) => {
-                // 如果已写入部分数据，先执行请求的持久化屏障再返回已写入字节数
-                if total_written > 0 {
-                    break;
-                }
-                return Err(e);
-            }
+                let mut value = [0; 8];
+                copy_from_user(&mut value, ptr)?;
+                let event = match pinned.as_ref() {
+                    Some(event) => event,
+                    None => {
+                        pinned.insert(crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?)
+                    }
+                };
+                event.write(&value)
+            })
+        }
+        RwFdLookup::TimerFd { .. } | RwFdLookup::SignalFd { .. } | RwFdLookup::PidFd => {
+            write_segments(&iov_array, MAX_RW_SIZE, |_, _| Err(SyscallError::EINVAL))
         }
     }
-
-    if total_written > 0 {
-        if let Some(ref file) = pinned_fallback_fd {
-            fallback_fsync_pinned(file, rwf_flags)?;
-        }
-    }
-    Ok(total_written)
 }
 
 /// A console write session for the calling task (blocking).
@@ -11597,6 +11509,158 @@ pub(super) fn sys_getcwd_fast(buf: *mut u8, size: usize) -> Option<SyscallResult
 #[cfg(test)]
 mod vfs_abi_tests {
     use super::*;
+
+    #[derive(Clone)]
+    struct WriteProbe {
+        data: Arc<spin::Mutex<Vec<u8>>>,
+        direct: bool,
+    }
+
+    impl crate::process::FileOps for WriteProbe {
+        fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+            crate::process::FileDescriptor::try_new(self.clone(), mm::HeapClass::Vfs)
+        }
+
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+            self
+        }
+
+        fn type_name(&self) -> &'static str {
+            "WriteProbe"
+        }
+
+        fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+            self.direct
+                .then(|| crate::poll::OwnedDirectRw::from_inline_ops(self.clone()))
+        }
+
+        fn supports_write_file(&self) -> bool {
+            !self.direct
+        }
+
+        fn write_file(&self, data: &[u8]) -> Option<SyscallResult> {
+            assert!(!self.direct);
+            Some(crate::poll::DirectRwInline::write(self, data))
+        }
+    }
+
+    impl crate::poll::DirectRwInline for WriteProbe {
+        fn read_with_commit(
+            &self,
+            _: &mut [u8],
+            _: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+        ) -> SyscallResult {
+            Err(SyscallError::EBADF)
+        }
+
+        fn write(&self, data: &[u8]) -> SyscallResult {
+            self.data.lock().extend_from_slice(data);
+            Ok(data.len())
+        }
+    }
+
+    fn check_write_rebind(direct: bool, lengths: &[usize], first_write: usize) {
+        use crate::process::FileOps;
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let table = crate::process::FilesTable::new();
+        let probe = || WriteProbe {
+            data: Arc::new(spin::Mutex::new(Vec::new())),
+            direct,
+        };
+        let original = probe();
+        let replacement = probe();
+        table
+            .lock()
+            .fd_table
+            .try_insert(7, original.clone_box().unwrap())
+            .unwrap();
+        let target = {
+            let files = table.lock();
+            let file = files.get_fd_direct(7).unwrap();
+            match file.direct_rw_arm() {
+                Some(handle) => PinnedWrite::Direct(handle),
+                None => PinnedWrite::File(pin_write_file(file).unwrap()),
+            }
+        };
+
+        // Model usercopy with distinct bytes at each offset. Rebind the real
+        // table slot after the first write, before staging the next buffer.
+        let input: Vec<u8> = (0..lengths.iter().sum::<usize>())
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut offset = 0;
+        let iovs: Vec<Iovec> = lengths
+            .iter()
+            .map(|&len| {
+                let base = input.as_ptr().wrapping_add(offset);
+                offset += len;
+                Iovec {
+                    iov_base: base,
+                    iov_len: len,
+                }
+            })
+            .collect();
+        let mut rebound = false;
+        let result = write_pinned_buffers(&target, &iovs, 0, |ptr, len| {
+            let start = ptr as usize - input.as_ptr() as usize;
+            if start != 0 && !rebound {
+                assert_eq!(start, first_write);
+                assert_eq!(original.data.lock().len(), first_write);
+                let new = replacement.clone_box().unwrap();
+                let old = table.lock().fd_table.try_insert(7, new).unwrap().unwrap();
+                drop(old);
+                rebound = true;
+            }
+            let mut tmp = IoScratchBuffer::try_zeroed(len)?;
+            tmp.as_mut_slice()
+                .copy_from_slice(&input[start..start + len]);
+            Ok(tmp)
+        });
+        assert!(rebound);
+        assert_eq!(result, Ok(input.len()));
+        assert!(replacement.data.lock().is_empty());
+        assert_eq!(*original.data.lock(), input);
+    }
+
+    #[test]
+    fn large_write_stays_pinned_after_fd_rebind() {
+        check_write_rebind(true, &[64 * 1024 + 17], 32 * 1024);
+    }
+
+    #[test]
+    fn writev_fallback_stays_pinned_after_fd_rebind() {
+        check_write_rebind(false, &[13, 0, 29, 11], 13);
+    }
+
+    #[test]
+    fn write_segments_stops_on_short_write_or_error() {
+        let iovs = [Iovec {
+            iov_base: crate::usercopy::MMAP_MIN_ADDR as *const u8,
+            iov_len: 64 * 1024 + 1,
+        }];
+        for (second, accepted) in [(Ok(7), 7), (Ok(0), 0), (Err(SyscallError::EAGAIN), 0)] {
+            let mut calls = 0;
+            let result = write_segments(&iovs, WRITE_CHUNK_TRIGGER, |_, len| {
+                calls += 1;
+                match calls {
+                    1 => Ok(len),
+                    2 => second,
+                    _ => panic!("write continued after a short transfer"),
+                }
+            });
+            assert_eq!(result, Ok(32 * 1024 + accepted));
+            assert_eq!(calls, 2);
+        }
+        assert_eq!(
+            write_segments(&iovs, WRITE_CHUNK_TRIGGER, |_, _| Err(SyscallError::EINTR)),
+            Err(SyscallError::EINTR)
+        );
+    }
 
     #[test]
     fn statx_and_statfs_wire_layouts_match_linux_x86_64() {
