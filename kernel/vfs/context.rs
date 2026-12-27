@@ -472,7 +472,8 @@ impl OperationContext {
                     }
                 }
                 let subject =
-                    lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, creds.euid, creds.egid);
+                    lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, creds.euid, creds.egid)
+                        .with_audit_ids(creds.euid, creds.egid, 0);
                 (
                     uid,
                     gid,
@@ -513,6 +514,11 @@ impl OperationContext {
                     real_gid.unwrap_or(OVERFLOW_ID),
                     uid.unwrap_or(OVERFLOW_ID),
                     gid.unwrap_or(OVERFLOW_ID),
+                )
+                .with_audit_ids(
+                    uid.unwrap_or(OVERFLOW_ID),
+                    gid.unwrap_or(OVERFLOW_ID),
+                    uns.id().raw(),
                 );
                 (
                     uid,

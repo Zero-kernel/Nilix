@@ -799,6 +799,7 @@ impl RuntimeTest for OomGracefulHandlingTest {
             tgid: 100,
             uid: 1000,
             gid: 1000,
+            user_ns_id: 0,
             rss_pages: 64,
             nice: 0,
             oom_score_adj: 0,
