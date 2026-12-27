@@ -17739,6 +17739,18 @@ fn query_bpf_attachments(
     Ok((out_attach_flags, results))
 }
 
+fn is_bpf_link_attached(link_id: u32, target: BpfAttachTarget) -> bool {
+    let reg = BPF_ATTACHMENTS.read();
+    let list = match target {
+        BpfAttachTarget::Xdp { .. } => &reg.xdp,
+        BpfAttachTarget::CgroupInet { .. } => &reg.cgroup,
+        BpfAttachTarget::Tracing { .. } => &reg.tracing,
+    };
+    list.as_slice()
+        .iter()
+        .any(|e| e.link_id == Some(link_id) && e.target == target)
+}
+
 fn update_bpf_link_prog(
     link_id: u32,
     target: BpfAttachTarget,
@@ -17754,7 +17766,7 @@ fn update_bpf_link_prog(
         if let Some(entry) = list
             .as_mut_slice()
             .iter_mut()
-            .find(|e| e.link_id == Some(link_id))
+            .find(|e| e.link_id == Some(link_id) && e.target == target)
         {
             Some(core::mem::replace(&mut entry.prog, new_prog))
         } else {
@@ -17775,10 +17787,73 @@ pub struct BpfLinkState {
 }
 
 impl BpfLinkState {
+    fn is_attached(&self) -> bool {
+        !self.detached.load(Ordering::Acquire) && is_bpf_link_attached(self.id, self.target)
+    }
+
     fn detach(&self) {
         if !self.detached.swap(true, Ordering::AcqRel) {
             let _ = detach_bpf_link(self.id, self.target);
         }
+    }
+
+    fn fill_link_info(&self) -> [u8; 32] {
+        // Linux `struct bpf_link_info`: type(0), id(4), prog_id(8), union(16..32)
+        let mut info = [0u8; 32];
+        info[0..4].copy_from_slice(&self.link_type.to_ne_bytes());
+        info[4..8].copy_from_slice(&self.id.to_ne_bytes());
+        info[8..12].copy_from_slice(&self.prog.read().id.to_ne_bytes());
+        match self.target {
+            BpfAttachTarget::CgroupInet {
+                cgroup_id,
+                attach_type,
+            } => {
+                info[16..24].copy_from_slice(&cgroup_id.to_ne_bytes());
+                info[24..28].copy_from_slice(&attach_type.to_ne_bytes());
+            }
+            BpfAttachTarget::Xdp { ifindex, .. } => {
+                // Linux `bpf_xdp_link_fill_link_info` reports `ifindex = 0`
+                // once the link is detached explicitly or via netdev teardown.
+                let reported_ifindex = if self.is_attached() { ifindex } else { 0 };
+                info[16..20].copy_from_slice(&reported_ifindex.to_ne_bytes());
+            }
+            BpfAttachTarget::Tracing { attach_type, .. } => {
+                info[16..20].copy_from_slice(&attach_type.to_ne_bytes());
+            }
+        }
+        info
+    }
+
+    fn update_prog(
+        &self,
+        new_prog: Arc<BpfProgState>,
+        expected_old_id: Option<u32>,
+    ) -> Result<(), SyscallError> {
+        if !self.is_attached() {
+            self.detached.store(true, Ordering::Release);
+            return Err(SyscallError::EINVAL);
+        }
+        let result = {
+            let mut cur_prog = self.prog.write();
+            if let Some(old_id) = expected_old_id {
+                if cur_prog.id != old_id {
+                    Err(SyscallError::EPERM)
+                } else if !update_bpf_link_prog(self.id, self.target, Arc::clone(&new_prog)) {
+                    self.detached.store(true, Ordering::Release);
+                    Err(SyscallError::EINVAL)
+                } else {
+                    Ok(core::mem::replace(&mut *cur_prog, new_prog))
+                }
+            } else if !update_bpf_link_prog(self.id, self.target, Arc::clone(&new_prog)) {
+                self.detached.store(true, Ordering::Release);
+                Err(SyscallError::EINVAL)
+            } else {
+                Ok(core::mem::replace(&mut *cur_prog, new_prog))
+            }
+        };
+        let old_prog = result?;
+        drop(old_prog);
+        Ok(())
     }
 }
 
@@ -18973,13 +19048,22 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 } => {
                     let net_ns = crate::net_namespace::lookup_net_ns(net_ns_id)
                         .ok_or(SyscallError::ENODEV)?;
+                    // Keep `prog` owned outside the lock so error returns cannot
+                    // drop the final `Arc<BpfProgState>` (and its JIT image) under
+                    // `eth0_config_lock`.
                     let displaced = net_ns.with_eth0_config_lock(|| {
                         if !net_ns.has_physical_eth0() {
                             return Err(SyscallError::ENODEV);
                         }
-                        attach_bpf_entry_returning_displaced(target, prog, None, attach_flags)
+                        attach_bpf_entry_returning_displaced(
+                            target,
+                            Arc::clone(&prog),
+                            None,
+                            attach_flags,
+                        )
                     })?;
                     drop(displaced);
+                    drop(prog);
                 }
                 BpfAttachTarget::Xdp { net_ns_id, ifindex }
                     if net::vlan::is_vlan_ifindex(ifindex) =>
@@ -18987,12 +19071,35 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     let net_ns = crate::net_namespace::lookup_net_ns(net_ns_id)
                         .ok_or(SyscallError::ENODEV)?;
                     let displaced = net_ns.with_eth0_config_lock(|| {
-                        if net::vlan::lookup_vlan_by_index(net_ns_id, ifindex).is_err() {
-                            return Err(SyscallError::ENODEV);
-                        }
-                        attach_bpf_entry_returning_displaced(target, prog, None, attach_flags)
+                        net::with_virtual_iface_admin_lock(|| {
+                            if !net::vlan::vlan_exists_in_ns(net_ns_id, ifindex) {
+                                return Err(SyscallError::ENODEV);
+                            }
+                            attach_bpf_entry_returning_displaced(
+                                target,
+                                Arc::clone(&prog),
+                                None,
+                                attach_flags,
+                            )
+                        })
                     })?;
                     drop(displaced);
+                    drop(prog);
+                }
+                BpfAttachTarget::Xdp { net_ns_id, ifindex } if net::is_virtual_ifindex(ifindex) => {
+                    let displaced = net::with_virtual_iface_admin_lock(|| {
+                        if !net::virtual_ifindex_exists_in_ns(net_ns_id, ifindex) {
+                            return Err(SyscallError::ENODEV);
+                        }
+                        attach_bpf_entry_returning_displaced(
+                            target,
+                            Arc::clone(&prog),
+                            None,
+                            attach_flags,
+                        )
+                    })?;
+                    drop(displaced);
+                    drop(prog);
                 }
                 _ => attach_bpf_entry(target, prog, None, attach_flags)?,
             }
@@ -19140,7 +19247,23 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     let net_ns = crate::net_namespace::lookup_net_ns(net_ns_id)
                         .ok_or(SyscallError::ENODEV)?;
                     let displaced = net_ns.with_eth0_config_lock(|| {
-                        if net::vlan::lookup_vlan_by_index(net_ns_id, ifindex).is_err() {
+                        net::with_virtual_iface_admin_lock(|| {
+                            if !net::vlan::vlan_exists_in_ns(net_ns_id, ifindex) {
+                                return Err(SyscallError::ENODEV);
+                            }
+                            attach_bpf_entry_returning_displaced(
+                                target,
+                                Arc::clone(&prog),
+                                Some(link_id),
+                                link_flags,
+                            )
+                        })
+                    })?;
+                    drop(displaced);
+                }
+                BpfAttachTarget::Xdp { net_ns_id, ifindex } if net::is_virtual_ifindex(ifindex) => {
+                    let displaced = net::with_virtual_iface_admin_lock(|| {
+                        if !net::virtual_ifindex_exists_in_ns(net_ns_id, ifindex) {
                             return Err(SyscallError::ENODEV);
                         }
                         attach_bpf_entry_returning_displaced(
@@ -19217,7 +19340,8 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             } else {
                 None
             };
-            if link_state.detached.load(Ordering::Acquire) {
+            if !link_state.is_attached() {
+                link_state.detached.store(true, Ordering::Release);
                 return Err(SyscallError::EINVAL);
             }
             let expected_type = match link_state.target {
@@ -19235,19 +19359,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if new_prog.prog_type != expected_type {
                 return Err(SyscallError::EINVAL);
             }
-            let old_prog = {
-                let mut cur_prog = link_state.prog.write();
-                if let Some(old_id) = expected_old_id {
-                    if cur_prog.id != old_id {
-                        return Err(SyscallError::EPERM);
-                    }
-                }
-                if !update_bpf_link_prog(link_state.id, link_state.target, Arc::clone(&new_prog)) {
-                    return Err(SyscallError::ENOENT);
-                }
-                core::mem::replace(&mut *cur_prog, new_prog)
-            };
-            drop(old_prog);
+            link_state.update_prog(new_prog, expected_old_id)?;
             Ok(0)
         }
         BPF_LINK_DETACH => {
@@ -19368,26 +19480,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     Ok(0)
                 }
                 BpfObj::Link(l) => {
-                    // Linux `struct bpf_link_info`: type(0), id(4), prog_id(8), union(16..32)
-                    let mut info = [0u8; 32];
-                    info[0..4].copy_from_slice(&l.link_type.to_ne_bytes());
-                    info[4..8].copy_from_slice(&l.id.to_ne_bytes());
-                    info[8..12].copy_from_slice(&l.prog.read().id.to_ne_bytes());
-                    match l.target {
-                        BpfAttachTarget::CgroupInet {
-                            cgroup_id,
-                            attach_type,
-                        } => {
-                            info[16..24].copy_from_slice(&cgroup_id.to_ne_bytes());
-                            info[24..28].copy_from_slice(&attach_type.to_ne_bytes());
-                        }
-                        BpfAttachTarget::Xdp { ifindex, .. } => {
-                            info[16..20].copy_from_slice(&ifindex.to_ne_bytes());
-                        }
-                        BpfAttachTarget::Tracing { attach_type, .. } => {
-                            info[16..20].copy_from_slice(&attach_type.to_ne_bytes());
-                        }
-                    }
+                    let info = l.fill_link_info();
                     let copy_n = info_len.min(info.len());
                     if copy_n > 0 {
                         copy_to_user(info_ptr, &info[..copy_n])?;
@@ -23079,6 +23172,256 @@ mod uring_wave4_tests {
             ),
             "namespace teardown must drain all remaining XDP entries"
         );
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn virtual_link_delete_move_and_peer_drain_detach_xdp_and_validate_routes() {
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_a = crate::net_namespace::NetNamespace::new_child(Arc::clone(
+            &crate::net_namespace::ROOT_NET_NAMESPACE,
+        ))
+        .expect("create ns_a");
+        let ns_b = crate::net_namespace::NetNamespace::new_child(Arc::clone(
+            &crate::net_namespace::ROOT_NET_NAMESPACE,
+        ))
+        .expect("create ns_b");
+        let id_a = ns_a.id().0;
+        let id_b = ns_b.id().0;
+
+        let make_xdp_prog = |id: u32, owner_ns: u64| -> Arc<BpfProgState> {
+            // mov r0, XDP_PASS (2); exit
+            let prog_raw: [[u8; 8]; 2] = [
+                [0xb7, 0x00, 0, 0, net::XDP_PASS as u8, 0, 0, 0],
+                [0x95, 0x00, 0, 0, 0, 0, 0, 0],
+            ];
+            let verified = crate::ebpf::verify_ebpf_program_with_options(
+                &prog_raw,
+                |_| Err(SyscallError::EBADF),
+                None,
+                false,
+                true,
+            )
+            .expect("verify simple XDP pass");
+            Arc::try_new(BpfProgState {
+                id,
+                prog_type: BPF_PROG_TYPE_XDP,
+                insn_cnt: prog_raw.len() as u32,
+                name: [0u8; 16],
+                verified,
+                bound_maps: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                jited_image: None,
+                jited_len: 0,
+                expected_attach_type: 0,
+                attach_btf_id: 0,
+                owner_net_ns_id: owner_ns,
+                trampoline_site: None,
+            })
+            .expect("xdp prog")
+        };
+
+        let prog_a = make_xdp_prog(9610, id_a);
+        let has_xdp = |ns_id: u64, ifindex: u32| -> bool {
+            let target = BpfAttachTarget::Xdp {
+                net_ns_id: ns_id,
+                ifindex,
+            };
+            BPF_ATTACHMENTS
+                .read()
+                .xdp
+                .as_slice()
+                .iter()
+                .any(|e| e.target == target)
+        };
+
+        // 1. Veth delete detaches XDP and removes routes; subsequent route add fails.
+        let (v1, _v2) =
+            net::veth::create_veth_pair(id_a, "xdpv0", id_a, "xdpv1").expect("create veth1");
+        let route_v1 = net::Ipv4RouteEntry {
+            dst: net::Ipv4Addr([10, 221, 0, 0]),
+            prefix_len: 24,
+            gateway: None,
+            ifindex: v1,
+            metric: 0,
+            flags: net::RTF_UP,
+        };
+        ns_a.add_v4_route(route_v1).expect("add v1 route");
+        attach_bpf_entry(
+            BpfAttachTarget::Xdp {
+                net_ns_id: id_a,
+                ifindex: v1,
+            },
+            Arc::clone(&prog_a),
+            None,
+            0,
+        )
+        .expect("attach xdp on v1");
+        assert!(has_xdp(id_a, v1));
+
+        let deleted = net::veth::delete_veth_link(id_a, v1).expect("delete v1");
+        ns_a.cleanup_deleted_ifindex(deleted.local_ifindex);
+        ns_a.cleanup_deleted_ifindex(deleted.peer_ifindex);
+        drop(deleted);
+        assert!(!has_xdp(id_a, v1));
+        assert!(
+            !ns_a
+                .list_v4_routes()
+                .expect("list routes")
+                .iter()
+                .any(|r| r.ifindex == v1),
+            "previously installed route on deleted veth must be removed"
+        );
+        assert_eq!(ns_a.add_v4_route(route_v1), Err(net::RouteError::NotFound));
+
+        // 2. Veth move detaches XDP in source namespace.
+        let (m1, m2) =
+            net::veth::create_veth_pair(id_a, "xdpm0", id_a, "xdpm1").expect("create move veth");
+        attach_bpf_entry(
+            BpfAttachTarget::Xdp {
+                net_ns_id: id_a,
+                ifindex: m2,
+            },
+            Arc::clone(&prog_a),
+            None,
+            0,
+        )
+        .expect("attach xdp on m2 before move");
+        assert!(has_xdp(id_a, m2));
+        let (_vlans, _move_guard) = net::veth::move_veth_to_ns(id_a, m2, id_b).expect("move m2");
+        ns_a.cleanup_deleted_ifindex(m2);
+        drop(_move_guard);
+        assert!(!has_xdp(id_a, m2));
+
+        // 3. Dropping peer namespace `ns_b` tears down surviving peer `m1` AND its
+        //    cascading VLAN in `ns_a`, removing both routes and XDP attachments.
+        let m1_vlan = net::vlan::create_vlan(id_a, "m1v10", m1, 10, net::EthAddr::ZERO, 1500)
+            .expect("create vlan on surviving peer m1");
+        let vlan_route = net::Ipv4RouteEntry {
+            dst: net::Ipv4Addr([10, 222, 0, 0]),
+            prefix_len: 24,
+            gateway: None,
+            ifindex: m1_vlan,
+            metric: 0,
+            flags: net::RTF_UP,
+        };
+        ns_a.add_v4_route(vlan_route).expect("add m1_vlan route");
+        attach_bpf_entry(
+            BpfAttachTarget::Xdp {
+                net_ns_id: id_a,
+                ifindex: m1,
+            },
+            Arc::clone(&prog_a),
+            None,
+            0,
+        )
+        .expect("attach xdp on surviving peer m1");
+        attach_bpf_entry(
+            BpfAttachTarget::Xdp {
+                net_ns_id: id_a,
+                ifindex: m1_vlan,
+            },
+            Arc::clone(&prog_a),
+            None,
+            0,
+        )
+        .expect("attach xdp on cascading vlan");
+        assert!(has_xdp(id_a, m1));
+        assert!(has_xdp(id_a, m1_vlan));
+        drop(ns_b);
+        assert!(
+            !has_xdp(id_a, m1),
+            "peer namespace teardown must detach surviving peer XDP attachment"
+        );
+        assert!(
+            !has_xdp(id_a, m1_vlan),
+            "peer namespace teardown must detach cascading VLAN XDP attachment"
+        );
+        assert!(
+            !ns_a
+                .list_v4_routes()
+                .expect("list routes after peer drain")
+                .iter()
+                .any(|r| r.ifindex == m1_vlan),
+            "peer namespace teardown must remove cascading VLAN routes"
+        );
+        // 4. R13: Retained XDP `BpfLinkState` reflects detachment (`ifindex == 0`,
+        //    update rejected with `EINVAL`) after interface delete and cannot
+        //    interfere with a replacement attachment on a recycled ifindex.
+        let prog_b = make_xdp_prog(9611, id_a);
+        let (lk_a, _lk_b) =
+            net::veth::create_veth_pair(id_a, "xdpl0", id_a, "xdpl1").expect("create link veth");
+        let old_link_id = 96_501u32;
+        let old_target = BpfAttachTarget::Xdp {
+            net_ns_id: id_a,
+            ifindex: lk_a,
+        };
+        attach_bpf_entry(old_target, Arc::clone(&prog_a), Some(old_link_id), 0)
+            .expect("attach old xdp link");
+        let old_link = Arc::try_new(BpfLinkState {
+            id: old_link_id,
+            link_type: BPF_LINK_TYPE_XDP,
+            target: old_target,
+            prog: spin::RwLock::new(Arc::clone(&prog_a)),
+            detached: AtomicBool::new(false),
+        })
+        .expect("old link state");
+        let link_info_ifindex = |link: &BpfLinkState| -> u32 {
+            let info = link.fill_link_info();
+            u32::from_ne_bytes([info[16], info[17], info[18], info[19]])
+        };
+        assert_eq!(link_info_ifindex(&old_link), lk_a);
+        assert!(old_link.update_prog(Arc::clone(&prog_b), None).is_ok());
+
+        let deleted_lk = net::veth::delete_veth_link(id_a, lk_a).expect("delete link veth");
+        ns_a.cleanup_deleted_ifindex(deleted_lk.local_ifindex);
+        ns_a.cleanup_deleted_ifindex(deleted_lk.peer_ifindex);
+        drop(deleted_lk);
+
+        assert!(
+            !old_link.is_attached(),
+            "deleted interface must detach retained XDP link"
+        );
+        assert_eq!(
+            link_info_ifindex(&old_link),
+            0,
+            "detached XDP link must report ifindex 0"
+        );
+        assert_eq!(
+            old_link.update_prog(Arc::clone(&prog_a), None),
+            Err(SyscallError::EINVAL),
+            "BPF_LINK_UPDATE on interface-detached XDP link must fail with EINVAL"
+        );
+
+        // Attach a replacement XDP link on the same `(id_a, lk_a)` target
+        // (simulating ifindex reuse); old link must stay detached and dropping
+        // it must not disturb the replacement link.
+        let new_link_id = 96_502u32;
+        attach_bpf_entry(old_target, Arc::clone(&prog_a), Some(new_link_id), 0)
+            .expect("attach replacement xdp link");
+        let new_link = Arc::try_new(BpfLinkState {
+            id: new_link_id,
+            link_type: BPF_LINK_TYPE_XDP,
+            target: old_target,
+            prog: spin::RwLock::new(Arc::clone(&prog_a)),
+            detached: AtomicBool::new(false),
+        })
+        .expect("new link state");
+        assert_eq!(link_info_ifindex(&old_link), 0);
+        assert_eq!(
+            old_link.update_prog(Arc::clone(&prog_b), None),
+            Err(SyscallError::EINVAL)
+        );
+        drop(old_link);
+        assert!(
+            new_link.is_attached(),
+            "dropping stale XDP link must not detach replacement link"
+        );
+        assert_eq!(link_info_ifindex(&new_link), lk_a);
+        drop(new_link);
+        assert!(!has_xdp(id_a, lk_a));
+        drop(ns_a);
     }
 
     #[cfg(feature = "host_harness")]

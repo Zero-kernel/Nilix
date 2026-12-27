@@ -115,13 +115,28 @@ pub mod virtio_net;
 pub mod vlan;
 
 /// Serializes control-plane create/delete/move/enslave mutations across
-/// `veth`, `bridge`, and `tuntap` registries so interface names are globally
-/// unique within every network namespace without nesting registry `RwLock`s.
-/// NEVER acquired on packet RX/TX fast paths.
+/// `veth`, `bridge`, `vlan`, and `tuntap` registries so interface names are
+/// globally unique within every network namespace without nesting registry
+/// `RwLock`s. NEVER acquired on packet RX/TX fast paths.
 pub(crate) static VIRTUAL_IFACE_ADMIN_LOCK: Mutex<()> = Mutex::new(());
 
+/// Execute `f` while holding the virtual-interface control-plane admin lock.
+///
+/// Used by control-plane publication paths (route insertion, XDP attachment,
+/// socket/packet-socket bindings, multicast joins) to validate virtual-link
+/// ownership atomically against concurrent delete/move operations.
+///
+/// # Lock ordering
+/// Never acquire `eth0_config_lock`, `MLD_STATE_CHANGE_EMIT_LOCK`, or drop
+/// `Arc<NetNamespace>` / `SocketArc` / `DetachedBpfEntry` inside `f`.
+/// Callers needing `eth0_config_lock` must acquire it BEFORE calling this.
+pub fn with_virtual_iface_admin_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _admin = VIRTUAL_IFACE_ADMIN_LOCK.lock();
+    f()
+}
+
 /// Returns `true` iff `ifindex` belongs to any dynamic virtual interface
-/// (`veth`, `bridge`, or `tuntap`).
+/// (`veth`, `bridge`, `tuntap`, or `vlan`).
 #[inline]
 pub const fn is_virtual_ifindex(ifindex: u32) -> bool {
     veth::is_veth_ifindex(ifindex)
@@ -130,16 +145,414 @@ pub const fn is_virtual_ifindex(ifindex: u32) -> bool {
         || vlan::is_vlan_ifindex(ifindex)
 }
 
-/// Invalidate cached interface-index references across NAT, AF_PACKET sockets,
-/// and IGMP/MLD multicast tables when a virtual link is deleted or leaves
-/// `net_ns_id`.
+/// Allocation-free check whether virtual interface `ifindex` currently exists
+/// inside `ns_id` (regardless of administrative `IFF_UP` state).
+#[inline]
+pub fn virtual_ifindex_exists_in_ns(ns_id: u64, ifindex: u32) -> bool {
+    if veth::is_veth_ifindex(ifindex) {
+        veth::veth_exists_in_ns(ns_id, ifindex)
+    } else if bridge::is_bridge_ifindex(ifindex) {
+        bridge::bridge_exists_in_ns(ns_id, ifindex)
+    } else if tuntap::is_tuntap_ifindex(ifindex) {
+        tuntap::tuntap_exists_in_ns(ns_id, ifindex)
+    } else if vlan::is_vlan_ifindex(ifindex) {
+        vlan::vlan_exists_in_ns(ns_id, ifindex)
+    } else {
+        false
+    }
+}
+
+/// Virtual-link registry category for two-phase `ifindex` retirement tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetireKind {
+    Veth,
+    Bridge,
+    Vlan,
+    TunTap,
+}
+
+const MAX_RETIRING_MOVES: usize = 64;
+
+#[derive(Clone, Copy)]
+struct RetiringSlot {
+    ifindex: u32,
+    quota_owner: Option<u32>,
+    net_ns_id: u64,
+    token: u64,
+}
+
+impl RetiringSlot {
+    const EMPTY: Self = Self {
+        ifindex: 0,
+        quota_owner: None,
+        net_ns_id: 0,
+        token: 0,
+    };
+}
+
+/// Pure-leaf, allocation-free table of virtual `ifindex` values currently in
+/// Phase 2 retirement cleanup (after registry removal, before all `net` and
+/// `kernel_core` references such as sockets, routes, and XDP attachments have
+/// been purged).
 ///
-/// Must be called after the link has been removed from its registry so that
-/// any subsequent wrap-around recycle of `ifindex` starts with clean state.
+/// Capacity invariant: every `create_*` checks `live + retiring <= MAX_*` and
+/// accounts retiring non-root / per-owner reservations in tenant quota checks
+/// under `VIRTUAL_IFACE_ADMIN_LOCK`, so reserving a deleted-retiring slot
+/// during teardown is mathematically guaranteed to succeed without heap
+/// allocation and tenant teardowns cannot erode root reserves.
+///
+/// Lock order: strict leaf lock (never acquires any other lock).
+struct RetiringIfindexTable {
+    next_token: u64,
+    veth: [RetiringSlot; veth::MAX_VETH_ENDPOINTS],
+    veth_len: usize,
+    bridge: [RetiringSlot; bridge::MAX_BRIDGES],
+    bridge_len: usize,
+    vlan: [RetiringSlot; vlan::MAX_VLANS_TOTAL],
+    vlan_len: usize,
+    tuntap: [RetiringSlot; tuntap::MAX_TUNTAP_DEVICES],
+    tuntap_len: usize,
+    /// `(old_ns_id, ifindex, token)` for in-flight `move_veth_to_ns` cleanups.
+    moves: [(u64, u32, u64); MAX_RETIRING_MOVES],
+    moves_len: usize,
+}
+
+impl RetiringIfindexTable {
+    const fn new() -> Self {
+        Self {
+            next_token: 1,
+            veth: [RetiringSlot::EMPTY; veth::MAX_VETH_ENDPOINTS],
+            veth_len: 0,
+            bridge: [RetiringSlot::EMPTY; bridge::MAX_BRIDGES],
+            bridge_len: 0,
+            vlan: [RetiringSlot::EMPTY; vlan::MAX_VLANS_TOTAL],
+            vlan_len: 0,
+            tuntap: [RetiringSlot::EMPTY; tuntap::MAX_TUNTAP_DEVICES],
+            tuntap_len: 0,
+            moves: [(0, 0, 0); MAX_RETIRING_MOVES],
+            moves_len: 0,
+        }
+    }
+
+    fn alloc_token(&mut self) -> u64 {
+        let mut t = self.next_token;
+        if t == 0 {
+            t = 1;
+        }
+        self.next_token = t.wrapping_add(1);
+        if self.next_token == 0 {
+            self.next_token = 1;
+        }
+        t
+    }
+
+    fn active_slice(&self, kind: RetireKind) -> &[RetiringSlot] {
+        match kind {
+            RetireKind::Veth => &self.veth[..self.veth_len],
+            RetireKind::Bridge => &self.bridge[..self.bridge_len],
+            RetireKind::Vlan => &self.vlan[..self.vlan_len],
+            RetireKind::TunTap => &self.tuntap[..self.tuntap_len],
+        }
+    }
+
+    fn count_for_kind(&self, kind: RetireKind) -> usize {
+        self.active_slice(kind).len()
+    }
+
+    fn count_for_kind_in_ns(&self, kind: RetireKind, net_ns_id: u64) -> usize {
+        self.active_slice(kind)
+            .iter()
+            .filter(|slot| slot.net_ns_id == net_ns_id)
+            .count()
+    }
+
+    fn share_counts(&self, kind: RetireKind, additions: [Option<u32>; 2]) -> (usize, [usize; 2]) {
+        let mut non_root = 0usize;
+        let mut owner_counts = [0usize; 2];
+        for slot in self.active_slice(kind) {
+            if let Some(owner) = slot.quota_owner {
+                non_root += 1;
+                for (i, target) in additions.iter().enumerate() {
+                    if *target == Some(owner) {
+                        owner_counts[i] += 1;
+                    }
+                }
+            }
+        }
+        (non_root, owner_counts)
+    }
+
+    fn tuntap_ns_and_non_root_counts(&self, ns_id: u64) -> (usize, usize) {
+        let mut ns_count = 0usize;
+        let mut non_root = 0usize;
+        for slot in &self.tuntap[..self.tuntap_len] {
+            if slot.net_ns_id != 0 {
+                non_root += 1;
+                if slot.net_ns_id == ns_id {
+                    ns_count += 1;
+                }
+            }
+        }
+        (ns_count, non_root)
+    }
+
+    fn reserve_deleted(
+        &mut self,
+        kind: RetireKind,
+        ifindex: u32,
+        net_ns_id: u64,
+        quota_owner: Option<u32>,
+        token: u64,
+    ) {
+        if ifindex == 0 || token == 0 {
+            return;
+        }
+        let slot = RetiringSlot {
+            ifindex,
+            quota_owner,
+            net_ns_id,
+            token,
+        };
+        match kind {
+            RetireKind::Veth => {
+                if self.veth_len < self.veth.len() {
+                    self.veth[self.veth_len] = slot;
+                    self.veth_len += 1;
+                }
+            }
+            RetireKind::Bridge => {
+                if self.bridge_len < self.bridge.len() {
+                    self.bridge[self.bridge_len] = slot;
+                    self.bridge_len += 1;
+                }
+            }
+            RetireKind::Vlan => {
+                if self.vlan_len < self.vlan.len() {
+                    self.vlan[self.vlan_len] = slot;
+                    self.vlan_len += 1;
+                }
+            }
+            RetireKind::TunTap => {
+                if self.tuntap_len < self.tuntap.len() {
+                    self.tuntap[self.tuntap_len] = slot;
+                    self.tuntap_len += 1;
+                }
+            }
+        }
+    }
+
+    fn try_reserve_move(&mut self, ns_id: u64, ifindex: u32, token: u64) -> bool {
+        if ifindex == 0 || token == 0 {
+            return true;
+        }
+        if self.moves_len >= self.moves.len() {
+            return false;
+        }
+        self.moves[self.moves_len] = (ns_id, ifindex, token);
+        self.moves_len += 1;
+        true
+    }
+
+    fn is_ifindex_retiring(&self, ifindex: u32) -> bool {
+        if self.moves_len > 0
+            && self.moves[..self.moves_len]
+                .iter()
+                .any(|&(_, i, _)| i == ifindex)
+        {
+            return true;
+        }
+        if veth::is_veth_ifindex(ifindex) {
+            self.veth_len > 0
+                && self.veth[..self.veth_len]
+                    .iter()
+                    .any(|s| s.ifindex == ifindex)
+        } else if bridge::is_bridge_ifindex(ifindex) {
+            self.bridge_len > 0
+                && self.bridge[..self.bridge_len]
+                    .iter()
+                    .any(|s| s.ifindex == ifindex)
+        } else if vlan::is_vlan_ifindex(ifindex) {
+            self.vlan_len > 0
+                && self.vlan[..self.vlan_len]
+                    .iter()
+                    .any(|s| s.ifindex == ifindex)
+        } else if tuntap::is_tuntap_ifindex(ifindex) {
+            self.tuntap_len > 0
+                && self.tuntap[..self.tuntap_len]
+                    .iter()
+                    .any(|s| s.ifindex == ifindex)
+        } else {
+            false
+        }
+    }
+
+    fn is_move_retiring_in_ns(&self, ns_id: u64, ifindex: u32) -> bool {
+        self.moves_len > 0
+            && self.moves[..self.moves_len]
+                .iter()
+                .any(|&(n, i, _)| n == ns_id && i == ifindex)
+    }
+
+    fn release_token(&mut self, token: u64) {
+        if token == 0 {
+            return;
+        }
+        fn swap_remove_token(slice: &mut [RetiringSlot], len: &mut usize, token: u64) {
+            let mut i = 0;
+            while i < *len {
+                if slice[i].token == token {
+                    *len -= 1;
+                    slice[i] = slice[*len];
+                    slice[*len] = RetiringSlot::EMPTY;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if self.veth_len > 0 {
+            swap_remove_token(&mut self.veth, &mut self.veth_len, token);
+        }
+        if self.bridge_len > 0 {
+            swap_remove_token(&mut self.bridge, &mut self.bridge_len, token);
+        }
+        if self.vlan_len > 0 {
+            swap_remove_token(&mut self.vlan, &mut self.vlan_len, token);
+        }
+        if self.tuntap_len > 0 {
+            swap_remove_token(&mut self.tuntap, &mut self.tuntap_len, token);
+        }
+        if self.moves_len > 0 {
+            let mut i = 0;
+            while i < self.moves_len {
+                if self.moves[i].2 == token {
+                    self.moves_len -= 1;
+                    self.moves[i] = self.moves[self.moves_len];
+                    self.moves[self.moves_len] = (0, 0, 0);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+static RETIRING_IFINDICES: Mutex<RetiringIfindexTable> = Mutex::new(RetiringIfindexTable::new());
+
+/// RAII token keeping retired virtual `ifindex` values unavailable for reuse
+/// (or return namespace migration) until all Phase 2 cleanup (`net` state,
+/// `kernel_core` routes, XDP attachments) finishes and this guard is dropped.
+#[must_use = "keep IfindexRetireGuard alive until route and XDP cleanup finishes"]
+#[derive(Debug)]
+pub struct IfindexRetireGuard {
+    token: u64,
+}
+
+impl IfindexRetireGuard {
+    /// Inert guard that owns no retiring reservation.
+    pub const EMPTY: Self = Self { token: 0 };
+
+    pub(crate) fn new_token() -> Self {
+        let token = RETIRING_IFINDICES.lock().alloc_token();
+        Self { token }
+    }
+
+    #[inline]
+    pub(crate) fn token(&self) -> u64 {
+        self.token
+    }
+
+    #[inline]
+    pub(crate) fn reserve_deleted(
+        &self,
+        kind: RetireKind,
+        ifindex: u32,
+        net_ns_id: u64,
+        quota_owner: Option<u32>,
+    ) {
+        if self.token != 0 && ifindex != 0 {
+            RETIRING_IFINDICES.lock().reserve_deleted(
+                kind,
+                ifindex,
+                net_ns_id,
+                quota_owner,
+                self.token,
+            );
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_reserve_move(&self, ns_id: u64, ifindex: u32) -> bool {
+        if self.token == 0 || ifindex == 0 {
+            return true;
+        }
+        RETIRING_IFINDICES
+            .lock()
+            .try_reserve_move(ns_id, ifindex, self.token)
+    }
+}
+
+impl Drop for IfindexRetireGuard {
+    fn drop(&mut self) {
+        if self.token != 0 {
+            RETIRING_IFINDICES.lock().release_token(self.token);
+            self.token = 0;
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn retiring_count_for_kind(kind: RetireKind) -> usize {
+    RETIRING_IFINDICES.lock().count_for_kind(kind)
+}
+
+#[inline]
+pub(crate) fn retiring_count_for_kind_in_ns(kind: RetireKind, net_ns_id: u64) -> usize {
+    RETIRING_IFINDICES
+        .lock()
+        .count_for_kind_in_ns(kind, net_ns_id)
+}
+
+#[inline]
+pub(crate) fn retiring_share_counts(
+    kind: RetireKind,
+    additions: [Option<u32>; 2],
+) -> (usize, [usize; 2]) {
+    RETIRING_IFINDICES.lock().share_counts(kind, additions)
+}
+
+#[inline]
+pub(crate) fn retiring_tuntap_counts(ns_id: u64) -> (usize, usize) {
+    RETIRING_IFINDICES
+        .lock()
+        .tuntap_ns_and_non_root_counts(ns_id)
+}
+
+#[inline]
+pub(crate) fn is_ifindex_retiring(ifindex: u32) -> bool {
+    RETIRING_IFINDICES.lock().is_ifindex_retiring(ifindex)
+}
+
+#[inline]
+pub(crate) fn is_move_retiring_in_ns(ns_id: u64, ifindex: u32) -> bool {
+    RETIRING_IFINDICES
+        .lock()
+        .is_move_retiring_in_ns(ns_id, ifindex)
+}
+
+/// Invalidate cached interface-index references across sockets, NAT, AF_PACKET
+/// sockets, and IGMP/MLD multicast tables when a virtual link is deleted or
+/// leaves `net_ns_id`.
+///
+/// Must be called outside `VIRTUAL_IFACE_ADMIN_LOCK` and virtual-link registry
+/// locks while an [`IfindexRetireGuard`] keeps `ifindex` reserved against reuse.
 pub(crate) fn purge_deleted_ifindex_refs(net_ns_id: u64, ifindex: u32) {
     if ifindex == 0 {
         return;
     }
+    // Purge socket-owned multicast vectors and IPv6 interface selections FIRST
+    // so a later socket leave/close cannot decrement a replacement link's
+    // IGMP/MLD refcount.
+    socket::socket_table().purge_ifindex(net_ns_id, ifindex);
     nat::nat_purge_ifindex(net_ns_id, ifindex);
     packet_sock::purge_ifindex(net_ns_id, ifindex);
     igmp::purge_ifindex(net_ns_id, ifindex);

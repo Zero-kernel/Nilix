@@ -182,6 +182,13 @@ impl BridgeRegistry {
     /// `self.next_ifindex_hint`, wrapping cleanly across
     /// `[IFINDEX_BRIDGE_BASE, IFINDEX_BRIDGE_END)`.
     fn alloc_ifindex(&mut self) -> Result<u32, BridgeError> {
+        self.alloc_ifindex_with(crate::is_ifindex_retiring)
+    }
+
+    fn alloc_ifindex_with(
+        &mut self,
+        is_retiring: impl Fn(u32) -> bool,
+    ) -> Result<u32, BridgeError> {
         let range_len = IFINDEX_BRIDGE_END - IFINDEX_BRIDGE_BASE;
         let mut candidate = if self.next_ifindex_hint >= IFINDEX_BRIDGE_BASE
             && self.next_ifindex_hint < IFINDEX_BRIDGE_END
@@ -191,7 +198,7 @@ impl BridgeRegistry {
             IFINDEX_BRIDGE_BASE
         };
         for _ in 0..range_len {
-            if !self.bridges.contains_key(&candidate) {
+            if !self.bridges.contains_key(&candidate) && !is_retiring(candidate) {
                 self.next_ifindex_hint = if candidate + 1 < IFINDEX_BRIDGE_END {
                     candidate + 1
                 } else {
@@ -296,15 +303,24 @@ pub fn create_bridge(ns_id: u64, name: &str) -> Result<u32, BridgeError> {
     }
 
     let mut reg = BRIDGE_REGISTRY.write();
-    if reg.bridges.len() >= MAX_BRIDGES {
+    if reg
+        .bridges
+        .len()
+        .saturating_add(crate::retiring_count_for_kind(crate::RetireKind::Bridge))
+        >= MAX_BRIDGES
+    {
         return Err(BridgeError::TableFull);
     }
     let quota_owner = crate::socket::quota_owner(ns_id);
-    if !crate::socket::link_share_fits(
+    let (retiring_tenants, retiring_counts) =
+        crate::retiring_share_counts(crate::RetireKind::Bridge, [quota_owner, None]);
+    if !crate::socket::link_share_fits_with_retiring(
         reg.bridges.values().map(|br| br.quota_owner),
         [quota_owner, None],
         MAX_BRIDGES_PER_NS,
         MAX_BRIDGES - BRIDGE_ROOT_RESERVE,
+        retiring_tenants,
+        retiring_counts,
     ) {
         return Err(BridgeError::TableFull);
     }
@@ -341,18 +357,23 @@ pub fn create_bridge(ns_id: u64, name: &str) -> Result<u32, BridgeError> {
 
 /// Delete a bridge in `ns_id`, detaching all enslaved ports and clearing its
 /// IPv4 addresses from the NAT local-IP cache.
-pub fn delete_bridge(ns_id: u64, ifindex: u32) -> Result<crate::vlan::DrainedVlans, BridgeError> {
+pub fn delete_bridge(
+    ns_id: u64,
+    ifindex: u32,
+) -> Result<(crate::vlan::DrainedVlans, crate::IfindexRetireGuard), BridgeError> {
     let mut local_ips = [Ipv4Addr::UNSPECIFIED; MAX_BRIDGE_ADDRS];
     let mut local_ip_len = 0usize;
 
-    let cascade_vlans = {
+    let (cascade_vlans, guard) = {
         let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
-        {
+        let guard = {
             let mut reg = BRIDGE_REGISTRY.write();
-            match reg.bridges.get(&ifindex) {
-                Some(br) if br.net_ns_id == ns_id => {}
+            let quota_owner = match reg.bridges.get(&ifindex) {
+                Some(br) if br.net_ns_id == ns_id => br.quota_owner,
                 _ => return Err(BridgeError::NotFound),
-            }
+            };
+            let guard = crate::IfindexRetireGuard::new_token();
+            guard.reserve_deleted(crate::RetireKind::Bridge, ifindex, ns_id, quota_owner);
             let br = reg.bridges.remove(&ifindex).ok_or(BridgeError::NotFound)?;
             for &port_ifindex in br.ports.as_slice() {
                 reg.port_master.remove(&port_ifindex);
@@ -363,15 +384,18 @@ pub fn delete_bridge(ns_id: u64, ifindex: u32) -> Result<crate::vlan::DrainedVla
                     local_ip_len += 1;
                 }
             }
-        }
-        crate::vlan::delete_vlans_for_parent(ns_id, ifindex)
+            guard
+        };
+        let vlans = crate::vlan::remove_vlans_for_parent_locked(ns_id, ifindex);
+        (vlans, guard)
     };
 
     crate::purge_deleted_ifindex_refs(ns_id, ifindex);
+    crate::vlan::purge_drained_vlan_refs(ns_id, &cascade_vlans);
     for &ip in &local_ips[..local_ip_len] {
         crate::nat::nat_purge_ip(ns_id, ip);
     }
-    Ok(cascade_vlans)
+    Ok((cascade_vlans, guard))
 }
 
 /// Enslave a member port (`veth` or `TAP`) to `bridge_ifindex` within `ns_id`.
@@ -698,6 +722,16 @@ pub fn bridge_primary_ip(ns_id: u64, ifindex: u32) -> Option<Ipv4Addr> {
     br.addrs.as_slice().first().map(|a| a.addr)
 }
 
+/// Allocation-free check whether bridge `ifindex` currently exists in `ns_id`.
+#[inline]
+pub fn bridge_exists_in_ns(ns_id: u64, ifindex: u32) -> bool {
+    BRIDGE_REGISTRY
+        .read()
+        .bridges
+        .get(&ifindex)
+        .is_some_and(|b| b.net_ns_id == ns_id)
+}
+
 /// Return the MAC address of bridge `ifindex` in `ns_id`.
 pub fn bridge_mac(ns_id: u64, ifindex: u32) -> Option<EthAddr> {
     let reg = BRIDGE_REGISTRY.read();
@@ -810,6 +844,11 @@ pub fn bridge_forward_decision(
         .bridges
         .get_mut(&bridge_ifindex)
         .filter(|b| b.net_ns_id == ns_id)?;
+    if let Some(port) = ingress_port {
+        if !br.ports.as_slice().contains(&port) {
+            return None;
+        }
+    }
 
     let bridge_up = (br.admin_flags & IFF_UP) != 0;
     if !bridge_up {
@@ -935,6 +974,7 @@ pub fn bridge_forward_decision(
 /// Drain all bridges owned by a dying namespace `ns_id`.
 pub fn bridge_drain_ns(ns_id: u64) -> DrainedBridges {
     let mut drained = DrainedBridges::empty();
+    let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
     let mut reg = BRIDGE_REGISTRY.write();
     for (&ifindex, br) in reg.bridges.iter() {
         if br.net_ns_id == ns_id && drained.len < MAX_BRIDGES {
@@ -1059,8 +1099,11 @@ mod tests {
         mm::publish_heap_budgets();
         let mut reg = BridgeRegistry::new();
         reg.next_ifindex_hint = IFINDEX_BRIDGE_END - 1;
-        assert_eq!(reg.alloc_ifindex(), Ok(IFINDEX_BRIDGE_END - 1));
-        assert_eq!(reg.alloc_ifindex(), Ok(IFINDEX_BRIDGE_BASE));
+        assert_eq!(
+            reg.alloc_ifindex_with(|_| false),
+            Ok(IFINDEX_BRIDGE_END - 1)
+        );
+        assert_eq!(reg.alloc_ifindex_with(|_| false), Ok(IFINDEX_BRIDGE_BASE));
 
         let occupied = IFINDEX_BRIDGE_BASE + 1;
         let br = BridgeDevice {
@@ -1081,10 +1124,56 @@ mod tests {
             rx_bytes: 0,
         };
         reg.bridges.try_insert(occupied, br).unwrap();
-        assert_eq!(reg.alloc_ifindex(), Ok(IFINDEX_BRIDGE_BASE + 2));
+        assert_eq!(
+            reg.alloc_ifindex_with(|_| false),
+            Ok(IFINDEX_BRIDGE_BASE + 2)
+        );
 
         reg.bridges.remove(&occupied);
         reg.next_ifindex_hint = occupied;
-        assert_eq!(reg.alloc_ifindex(), Ok(occupied));
+        assert_eq!(reg.alloc_ifindex_with(|_| false), Ok(occupied));
+    }
+
+    #[test]
+    fn bridge_forward_decision_rejects_detached_ingress_port_and_prevents_fdb_relearn() {
+        mm::publish_heap_budgets();
+        let ns = 906_101;
+        let br = create_bridge(ns, "brdet0").expect("create bridge");
+        set_bridge_flags(ns, br, IFF_UP, IFF_UP).expect("bridge up");
+        let (v1, v2) = crate::veth::create_veth_pair(ns, "bvdet0", ns, "bvdet1").expect("veth");
+        add_bridge_port(ns, br, v1).expect("add v1");
+        add_bridge_port(ns, br, v2).expect("add v2");
+
+        // Detach `v1` and verify an in-flight forwarding decision referencing `v1`
+        // is rejected instead of re-learning a stale FDB entry.
+        detach_bridge_port_in_ns(ns, v1);
+        let stale_mac = EthAddr([0x02, 0xde, 0xad, 0xbe, 0xef, 0x01]);
+        assert!(bridge_forward_decision(
+            ns,
+            br,
+            Some(v1),
+            stale_mac,
+            EthAddr::BROADCAST,
+            64,
+            1_000,
+        )
+        .is_none());
+
+        // A frame from enslaved `v2` addressed to `stale_mac` must NOT unicast to
+        // detached `v1` (proving `stale_mac` was never re-learned).
+        let plan = bridge_forward_decision(
+            ns,
+            br,
+            Some(v2),
+            EthAddr([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            stale_mac,
+            64,
+            1_001,
+        )
+        .expect("v2 still enslaved");
+        assert!(!plan.egress_slice().contains(&v1));
+
+        let _ = delete_bridge(ns, br);
+        let _ = crate::veth::delete_veth_link(ns, v1);
     }
 }

@@ -18818,6 +18818,7 @@ mod tests {
         // egress / TCP path MTU capped when the namespace's eth0 MTU is lowered
         // to 1200.
         let _mtu_guard = TEST_ETH0_MTU_LOCK.lock();
+        let _root_vlan_guard = crate::vlan::ROOT_VLAN_TEST_LOCK.lock();
         struct RestoreMtu(u32);
         impl Drop for RestoreMtu {
             fn drop(&mut self) {

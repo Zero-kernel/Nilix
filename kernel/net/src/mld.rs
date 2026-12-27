@@ -443,6 +443,23 @@ impl MldMulticastTable {
 
 static MLD_MULTICAST_TABLE: Mutex<MldMulticastTable> = Mutex::new(MldMulticastTable::new());
 
+/// Allocation-free check whether `ifindex` is valid for MLD timer/state
+/// updates in `net_ns_id`.
+///
+/// For virtual links, checks live registry ownership (compatible with lock
+/// order `MLD_MULTICAST_TABLE -> virtual_registry.read()`, since deletion
+/// always drops virtual registry locks before invoking `mld::purge_ifindex`).
+/// Note: prevents delayed leave/query callbacks from recreating state after
+/// deletion; distinguishing a completely recycled replacement link after full
+/// retirement requires generation-tagged deferred work (deferred follow-up).
+#[inline]
+fn ifindex_live_for_mld(net_ns_id: u64, ifindex: u32) -> bool {
+    if ifindex == 0 {
+        return false;
+    }
+    !crate::is_virtual_ifindex(ifindex) || crate::virtual_ifindex_exists_in_ns(net_ns_id, ifindex)
+}
+
 /// Atomically validate that an unsolicited MLD state-change announcement
 /// (`is_leave`) still matches the current authoritative membership state for
 /// `(net_ns_id, ifindex, group)` and arm its RFC 3810 §6.1 Robustness Variable
@@ -458,6 +475,9 @@ pub fn begin_mld_state_change_announce(
     now_ms: u64,
 ) -> bool {
     let mut tbl = MLD_MULTICAST_TABLE.lock();
+    if !ifindex_live_for_mld(net_ns_id, ifindex) {
+        return false;
+    }
     let member_key = (net_ns_id, group.to_u128(), ifindex);
     let is_member = tbl.entries.contains_key(&member_key);
     if (is_leave && is_member) || (!is_leave && !is_member) {
@@ -563,6 +583,9 @@ pub fn schedule_mld_query_reply(
     sources: &[Ipv6Addr],
 ) -> bool {
     let mut tbl = MLD_MULTICAST_TABLE.lock();
+    if !ifindex_live_for_mld(net_ns_id, ifindex) {
+        return false;
+    }
     let key = (net_ns_id, ifindex, group.to_u128());
     let whole_group = group.is_unspecified() || sources.is_empty() || !is_v2;
     if let Some(entry) = tbl.pending_reports.get_mut(&key) {
@@ -664,6 +687,9 @@ pub fn drain_next_due_mld_report(now_ms: u64) -> Option<PendingMldReport> {
 /// stay rate-limited).
 pub fn allow_mld_query_reply(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, now_ms: u64) -> bool {
     let mut tbl = MLD_MULTICAST_TABLE.lock();
+    if !ifindex_live_for_mld(net_ns_id, ifindex) {
+        return false;
+    }
     let key = (net_ns_id, ifindex, group.to_u128());
     if let Some((win_start, count)) = tbl.query_rl.get_mut(&key) {
         if now_ms.saturating_sub(*win_start) >= 1000 {
@@ -696,6 +722,9 @@ pub fn allow_mld_query_reply(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, now_
 pub fn note_mld_v1_querier(net_ns_id: u64, ifindex: u32, now_ms: u64) {
     let expiry = now_ms.saturating_add(MLD_V1_COMPAT_TIMEOUT_MS);
     let mut tbl = MLD_MULTICAST_TABLE.lock();
+    if !ifindex_live_for_mld(net_ns_id, ifindex) {
+        return;
+    }
     let key = (net_ns_id, ifindex);
     if let Some(cur) = tbl.v1_compat_until.get_mut(&key) {
         *cur = (*cur).max(expiry);

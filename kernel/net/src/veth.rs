@@ -58,6 +58,7 @@ pub enum VethError {
     NameExists,
     AddrExists,
     NotFound,
+    Busy,
     TableFull,
     NoMemory,
 }
@@ -100,7 +101,11 @@ pub struct VethTxPeer {
 }
 
 /// Result of deleting a `veth` link (both endpoints are torn down).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Non-`Copy`: holds an [`crate::IfindexRetireGuard`] keeping both endpoints'
+/// `ifindex` values (along with `local_vlans` and `peer_vlans`) reserved
+/// against recycling until external route and XDP cleanup finishes.
+#[derive(Debug)]
 pub struct DeletedVethPair {
     pub local_ns_id: u64,
     pub local_ifindex: u32,
@@ -113,6 +118,7 @@ pub struct DeletedVethPair {
     pub peer_flags: u16,
     pub local_vlans: crate::vlan::DrainedVlans,
     pub peer_vlans: crate::vlan::DrainedVlans,
+    _retire_guard: crate::IfindexRetireGuard,
 }
 
 impl DeletedVethPair {
@@ -159,6 +165,14 @@ impl VethRegistry {
     /// `[IFINDEX_VETH_BASE, IFINDEX_VETH_END)` so create/delete loops recycle
     /// deleted indices without exhausting the global space.
     fn alloc_ifindex(&mut self, exclude: Option<u32>) -> Result<u32, VethError> {
+        self.alloc_ifindex_with(exclude, crate::is_ifindex_retiring)
+    }
+
+    fn alloc_ifindex_with(
+        &mut self,
+        exclude: Option<u32>,
+        is_retiring: impl Fn(u32) -> bool,
+    ) -> Result<u32, VethError> {
         let range_len = IFINDEX_VETH_END - IFINDEX_VETH_BASE;
         let mut candidate = if self.next_ifindex_hint >= IFINDEX_VETH_BASE
             && self.next_ifindex_hint < IFINDEX_VETH_END
@@ -168,7 +182,10 @@ impl VethRegistry {
             IFINDEX_VETH_BASE
         };
         for _ in 0..range_len {
-            if Some(candidate) != exclude && !self.endpoints.contains_key(&candidate) {
+            if Some(candidate) != exclude
+                && !self.endpoints.contains_key(&candidate)
+                && !is_retiring(candidate)
+            {
                 self.next_ifindex_hint = if candidate + 1 < IFINDEX_VETH_END {
                     candidate + 1
                 } else {
@@ -314,16 +331,26 @@ pub fn create_veth_pair(
     }
 
     let mut reg = VETH_REGISTRY.write();
-    if reg.endpoints.len().saturating_add(2) > MAX_VETH_ENDPOINTS {
+    if reg
+        .endpoints
+        .len()
+        .saturating_add(crate::retiring_count_for_kind(crate::RetireKind::Veth))
+        .saturating_add(2)
+        > MAX_VETH_ENDPOINTS
+    {
         return Err(VethError::TableFull);
     }
     let owner_a = crate::socket::quota_owner(ns_a);
     let owner_b = crate::socket::quota_owner(ns_b);
-    if !crate::socket::link_share_fits(
+    let (retiring_tenants, retiring_counts) =
+        crate::retiring_share_counts(crate::RetireKind::Veth, [owner_a, owner_b]);
+    if !crate::socket::link_share_fits_with_retiring(
         reg.endpoints.values().map(|ep| ep.quota_owner),
         [owner_a, owner_b],
         MAX_VETH_ENDPOINTS_PER_NS,
         MAX_VETH_ENDPOINTS - VETH_ROOT_RESERVE,
+        retiring_tenants,
+        retiring_counts,
     ) {
         return Err(VethError::TableFull);
     }
@@ -388,10 +415,22 @@ pub fn delete_veth_link(ns_id: u64, ifindex: u32) -> Result<DeletedVethPair, Vet
         let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
         let deleted = {
             let mut reg = VETH_REGISTRY.write();
-            let peer_ifindex = match reg.endpoints.get(&ifindex) {
-                Some(ep) if ep.net_ns_id == ns_id => ep.peer_ifindex,
+            let (peer_ifindex, local_owner) = match reg.endpoints.get(&ifindex) {
+                Some(ep) if ep.net_ns_id == ns_id => (ep.peer_ifindex, ep.quota_owner),
                 _ => return Err(VethError::NotFound),
             };
+            let guard = crate::IfindexRetireGuard::new_token();
+            guard.reserve_deleted(crate::RetireKind::Veth, ifindex, ns_id, local_owner);
+            if peer_ifindex != ifindex {
+                if let Some(peer_ep) = reg.endpoints.get(&peer_ifindex) {
+                    guard.reserve_deleted(
+                        crate::RetireKind::Veth,
+                        peer_ifindex,
+                        peer_ep.net_ns_id,
+                        peer_ep.quota_owner,
+                    );
+                }
+            }
             let local = reg.endpoints.remove(&ifindex).ok_or(VethError::NotFound)?;
             for a in local.addrs.as_slice() {
                 if local_ip_len < local_ips.len() {
@@ -434,25 +473,28 @@ pub fn delete_veth_link(ns_id: u64, ifindex: u32) -> Result<DeletedVethPair, Vet
                 peer_flags,
                 local_vlans: crate::vlan::DrainedVlans::EMPTY,
                 peer_vlans: crate::vlan::DrainedVlans::EMPTY,
+                _retire_guard: guard,
             }
         };
-        // Detach deleted veth endpoints from any master bridge and cascade-delete
+        // Detach deleted veth endpoints from any master bridge and cascade-remove
         // any VLAN sub-interfaces under VIRTUAL_IFACE_ADMIN_LOCK
         // (after releasing VETH_REGISTRY, preserving strict admin -> leaf lock ordering).
-        crate::bridge::detach_bridge_port(deleted.local_ifindex);
-        crate::bridge::detach_bridge_port(deleted.peer_ifindex);
+        crate::bridge::detach_bridge_port_in_ns(deleted.local_ns_id, deleted.local_ifindex);
+        crate::bridge::detach_bridge_port_in_ns(deleted.peer_ns_id, deleted.peer_ifindex);
         let mut deleted = deleted;
         deleted.local_vlans =
-            crate::vlan::delete_vlans_for_parent(deleted.local_ns_id, deleted.local_ifindex);
+            crate::vlan::remove_vlans_for_parent_locked(deleted.local_ns_id, deleted.local_ifindex);
         deleted.peer_vlans =
-            crate::vlan::delete_vlans_for_parent(deleted.peer_ns_id, deleted.peer_ifindex);
+            crate::vlan::remove_vlans_for_parent_locked(deleted.peer_ns_id, deleted.peer_ifindex);
         deleted
     };
     crate::purge_deleted_ifindex_refs(deleted.local_ns_id, deleted.local_ifindex);
+    crate::vlan::purge_drained_vlan_refs(deleted.local_ns_id, &deleted.local_vlans);
     for &ip in &local_ips[..local_ip_len] {
         crate::nat::nat_purge_ip(deleted.local_ns_id, ip);
     }
     crate::purge_deleted_ifindex_refs(deleted.peer_ns_id, deleted.peer_ifindex);
+    crate::vlan::purge_drained_vlan_refs(deleted.peer_ns_id, &deleted.peer_vlans);
     for &ip in &peer_ips[..peer_ip_len] {
         crate::nat::nat_purge_ip(deleted.peer_ns_id, ip);
     }
@@ -464,14 +506,16 @@ pub fn delete_veth_link(ns_id: u64, ifindex: u32) -> Result<DeletedVethPair, Vet
 /// Mirrors Linux `dev_change_net_namespace`: rejects name collision in
 /// `target_ns_id`, clears IPv4 addresses assigned in the old namespace, and
 /// transitions `net_ns_id` atomically while preserving the peer linkage.
+/// Returns `(cascade_vlans, retire_guard)`; callers must keep `retire_guard`
+/// alive until external route and XDP cleanup in `cur_ns_id` completes.
 pub fn move_veth_to_ns(
     cur_ns_id: u64,
     ifindex: u32,
     target_ns_id: u64,
-) -> Result<crate::vlan::DrainedVlans, VethError> {
+) -> Result<(crate::vlan::DrainedVlans, crate::IfindexRetireGuard), VethError> {
     let mut old_ips = [Ipv4Addr::UNSPECIFIED; MAX_VETH_ADDRS_PER_LINK];
     let mut old_ip_len = 0usize;
-    let cascade_vlans = {
+    let (cascade_vlans, guard) = {
         let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
         // Read the endpoint name first so we can check bridge/tuntap collisions without nesting locks.
         let mut name_buf = [0u8; MAX_IFNAME_LEN];
@@ -480,7 +524,10 @@ pub fn move_veth_to_ns(
             match reg.endpoints.get(&ifindex) {
                 Some(ep) if ep.net_ns_id == cur_ns_id => {
                     if cur_ns_id == target_ns_id {
-                        return Ok(crate::vlan::DrainedVlans::EMPTY);
+                        return Ok((
+                            crate::vlan::DrainedVlans::EMPTY,
+                            crate::IfindexRetireGuard::EMPTY,
+                        ));
                     }
                     let bytes = ep.name.as_str().as_bytes();
                     let n = bytes.len().min(MAX_IFNAME_LEN);
@@ -490,6 +537,9 @@ pub fn move_veth_to_ns(
                 _ => return Err(VethError::NotFound),
             }
         };
+        if crate::is_move_retiring_in_ns(target_ns_id, ifindex) {
+            return Err(VethError::Busy);
+        }
         let name_str = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
         if crate::bridge::bridge_name_exists_in_ns(target_ns_id, name_str)
             || crate::tuntap::tuntap_name_exists_in_ns(target_ns_id, name_str)
@@ -497,10 +547,12 @@ pub fn move_veth_to_ns(
         {
             return Err(VethError::NameExists);
         }
-        {
+        let guard = {
             let mut reg = VETH_REGISTRY.write();
             let quota_owner = crate::socket::quota_owner(target_ns_id);
-            if !crate::socket::link_share_fits(
+            let (retiring_tenants, retiring_counts) =
+                crate::retiring_share_counts(crate::RetireKind::Veth, [quota_owner, None]);
+            if !crate::socket::link_share_fits_with_retiring(
                 reg.endpoints
                     .iter()
                     .filter(|(idx, _)| **idx != ifindex)
@@ -508,11 +560,17 @@ pub fn move_veth_to_ns(
                 [quota_owner, None],
                 MAX_VETH_ENDPOINTS_PER_NS,
                 MAX_VETH_ENDPOINTS - VETH_ROOT_RESERVE,
+                retiring_tenants,
+                retiring_counts,
             ) {
                 return Err(VethError::TableFull);
             }
             if reg.has_name_in_ns(target_ns_id, name_str) {
                 return Err(VethError::NameExists);
+            }
+            let guard = crate::IfindexRetireGuard::new_token();
+            if !guard.try_reserve_move(cur_ns_id, ifindex) {
+                return Err(VethError::Busy);
             }
             if let Some(ep) = reg.endpoints.get_mut(&ifindex) {
                 for a in ep.addrs.as_slice() {
@@ -530,16 +588,19 @@ pub fn move_veth_to_ns(
             } else {
                 return Err(VethError::NotFound);
             }
-        }
-        // Detach from any bridge and cascade-delete VLAN sub-interfaces in `cur_ns_id`.
+            guard
+        };
+        // Detach from any bridge and cascade-remove VLAN sub-interfaces in `cur_ns_id`.
         crate::bridge::detach_bridge_port_in_ns(cur_ns_id, ifindex);
-        crate::vlan::delete_vlans_for_parent(cur_ns_id, ifindex)
+        let vlans = crate::vlan::remove_vlans_for_parent_locked(cur_ns_id, ifindex);
+        (vlans, guard)
     };
     crate::purge_deleted_ifindex_refs(cur_ns_id, ifindex);
+    crate::vlan::purge_drained_vlan_refs(cur_ns_id, &cascade_vlans);
     for &ip in &old_ips[..old_ip_len] {
         crate::nat::nat_purge_ip(cur_ns_id, ip);
     }
-    Ok(cascade_vlans)
+    Ok((cascade_vlans, guard))
 }
 
 /// Update administrative flags (currently `IFF_UP`) on a `veth` endpoint.
@@ -790,6 +851,7 @@ where
         let mut peer_ip_len = 0usize;
         let mut drained_vlans = crate::vlan::DrainedVlans::EMPTY;
         let mut drained_any = false;
+        let mut _guard = crate::IfindexRetireGuard::EMPTY;
 
         {
             let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
@@ -801,8 +863,28 @@ where
                     .find(|(_, ep)| ep.net_ns_id == ns_id)
                     .map(|(&idx, _)| idx);
                 if let Some(idx) = next_idx {
+                    let (peer_idx, local_owner) = reg
+                        .endpoints
+                        .get(&idx)
+                        .map(|ep| (Some(ep.peer_ifindex), ep.quota_owner))
+                        .unwrap_or((None, None));
+                    let guard = crate::IfindexRetireGuard::new_token();
+                    guard.reserve_deleted(crate::RetireKind::Veth, idx, ns_id, local_owner);
+                    if let Some(pidx) = peer_idx {
+                        if pidx != idx {
+                            if let Some(peer_ep) = reg.endpoints.get(&pidx) {
+                                guard.reserve_deleted(
+                                    crate::RetireKind::Veth,
+                                    pidx,
+                                    peer_ep.net_ns_id,
+                                    peer_ep.quota_owner,
+                                );
+                            }
+                        }
+                    }
                     if let Some(ep) = reg.endpoints.remove(&idx) {
                         drained_any = true;
+                        _guard = guard;
                         if let Some(peer) = reg.endpoints.remove(&ep.peer_ifindex) {
                             if peer.net_ns_id != ns_id {
                                 peer_info = Some((peer.net_ns_id, peer.ifindex));
@@ -817,19 +899,20 @@ where
                     }
                 }
             }
-            // Detach the peer port from any surviving bridge and cascade-delete
+            // Detach the peer port from any surviving bridge and cascade-remove
             // its VLANs under VIRTUAL_IFACE_ADMIN_LOCK before releasing the lock.
             if let Some((peer_ns_id, peer_ifindex)) = peer_info {
                 crate::bridge::detach_bridge_port_in_ns(peer_ns_id, peer_ifindex);
-                drained_vlans = crate::vlan::delete_vlans_for_parent(peer_ns_id, peer_ifindex);
+                drained_vlans =
+                    crate::vlan::remove_vlans_for_parent_locked(peer_ns_id, peer_ifindex);
             }
         }
 
         if let Some((peer_ns_id, peer_ifindex)) = peer_info {
             crate::purge_deleted_ifindex_refs(peer_ns_id, peer_ifindex);
+            crate::vlan::purge_drained_vlan_refs(peer_ns_id, &drained_vlans);
             on_removed(peer_ns_id, peer_ifindex);
             for &vidx in drained_vlans.as_slice() {
-                crate::purge_deleted_ifindex_refs(peer_ns_id, vidx);
                 on_removed(peer_ns_id, vidx);
             }
             for &ip in &peer_ips[..peer_ip_len] {
@@ -938,12 +1021,16 @@ mod tests {
     fn veth_ifindex_wraps_recycles_and_purges_cached_refs() {
         mm::publish_heap_budgets();
 
-        // 1. Registry-level wrap-around and live-slot skipping.
+        // 1. Registry-level wrap-around and live-slot skipping (isolated from global retiring table).
         let mut reg = VethRegistry::new();
         reg.next_ifindex_hint = IFINDEX_VETH_END - 1;
-        let first = reg.alloc_ifindex(None).expect("alloc last id");
+        let first = reg
+            .alloc_ifindex_with(None, |_| false)
+            .expect("alloc last id");
         assert_eq!(first, IFINDEX_VETH_END - 1);
-        let second = reg.alloc_ifindex(Some(first)).expect("wrap to base");
+        let second = reg
+            .alloc_ifindex_with(Some(first), |_| false)
+            .expect("wrap to base");
         assert_eq!(second, IFINDEX_VETH_BASE);
 
         // Insert a live endpoint at IFINDEX_VETH_BASE + 1 and verify it is skipped.
@@ -964,13 +1051,15 @@ mod tests {
             rx_bytes: 0,
         };
         reg.endpoints.try_insert(occupied, ep).unwrap();
-        let third = reg.alloc_ifindex(None).expect("skip occupied slot");
+        let third = reg
+            .alloc_ifindex_with(None, |_| false)
+            .expect("skip occupied slot");
         assert_eq!(third, IFINDEX_VETH_BASE + 2);
 
         // Removing the live endpoint allows a later wrap to recycle its id.
         reg.endpoints.remove(&occupied);
         reg.next_ifindex_hint = occupied;
-        assert_eq!(reg.alloc_ifindex(None), Ok(occupied));
+        assert_eq!(reg.alloc_ifindex_with(None, |_| false), Ok(occupied));
 
         // 2. End-to-end delete purges packet_sock, IGMP, and MLD bindings.
         let ns = 901_002;
@@ -996,5 +1085,544 @@ mod tests {
         assert!(!crate::igmp::is_member(ns, mcast_v4));
         assert!(!crate::mld::is_explicit_member_v6(ns, a_idx, mcast_v6));
         crate::packet_sock::close_packet_socket(psock);
+    }
+
+    #[test]
+    fn veth_delete_purges_socket_multicast_ipv6_refs_and_protects_recycled_link() {
+        mm::publish_heap_budgets();
+        let ns = 905_101;
+        let (a_idx, b_idx) = create_veth_pair(ns, "vsck0", ns, "vsck1").expect("create veth pair");
+        set_veth_flags(ns, a_idx, IFF_UP, IFF_UP).expect("bring veth a up");
+        set_veth_flags(ns, b_idx, IFF_UP, IFF_UP).expect("bring veth b up");
+
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = crate::socket::SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let sock_v4 = crate::socket::socket_table()
+            .create_udp_socket(label, cap::NamespaceId(ns))
+            .expect("create udp4");
+        let sock_v6 = crate::socket::socket_table()
+            .create_udp_socket_in_domain(
+                crate::socket::SocketDomain::Inet6,
+                label,
+                cap::NamespaceId(ns),
+            )
+            .expect("create udp6");
+        let sock_keep = crate::socket::socket_table()
+            .create_udp_socket(label, cap::NamespaceId(ns))
+            .expect("create keep udp4");
+        let sock_lo_v6 = crate::socket::socket_table()
+            .create_udp_socket_in_domain(
+                crate::socket::SocketDomain::Inet6,
+                label,
+                cap::NamespaceId(ns),
+            )
+            .expect("create loopback udp6");
+
+        let mcast_v4 = Ipv4Addr::new(239, 55, 1, 1);
+        let mcast_keep = Ipv4Addr::new(239, 55, 1, 2);
+        let mcast_v6 =
+            crate::ipv6::Ipv6Addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55, 0x01]);
+        let ll_peer =
+            crate::ipv6::Ipv6Addr([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x02]);
+
+        assert_eq!(sock_v4.join_multicast_group(mcast_v4, a_idx), Ok(true));
+        assert_eq!(
+            sock_keep.join_multicast_group(mcast_keep, crate::route::IFINDEX_LO),
+            Ok(true)
+        );
+        assert_eq!(
+            sock_v6.join_ipv6_multicast_group(mcast_v6, a_idx),
+            Ok((true, a_idx))
+        );
+        assert_eq!(sock_v6.try_set_ipv6_multicast_if(a_idx), Ok(()));
+        assert_eq!(
+            crate::socket::socket_table().connect_udp_v6_scoped(
+                &sock_v6,
+                &ctx,
+                cap::CapId::INVALID,
+                ll_peer,
+                9901,
+                a_idx,
+            ),
+            Ok(())
+        );
+        // R14: Initial SYN-cookie route helper sets an unset route, does not
+        // overwrite a newer learned route, and rejects deleted virtual links.
+        let mac_a = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        let mac_b = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xff];
+        sock_v6.init_v6_egress_route_if_unset(b_idx, mac_b);
+        assert_eq!(sock_v6.v6_egress_route_snapshot(), Some((b_idx, mac_b)));
+        sock_v6.set_v6_egress_route(a_idx, mac_a);
+        assert_eq!(sock_v6.v6_egress_route_snapshot(), Some((a_idx, mac_a)));
+        sock_v6.init_v6_egress_route_if_unset(b_idx, mac_b);
+        assert_eq!(
+            sock_v6.v6_egress_route_snapshot(),
+            Some((a_idx, mac_a)),
+            "delayed initial route must not overwrite a newer refreshed route"
+        );
+
+        // R4: A loopback IPv6 UDP socket carrying an irrelevant nonzero scope `a_idx`
+        // must NOT be invalidated when `a_idx` is deleted.
+        assert_eq!(
+            crate::socket::socket_table().connect_udp_v6_scoped(
+                &sock_lo_v6,
+                &ctx,
+                cap::CapId::INVALID,
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+                9902,
+                a_idx,
+            ),
+            Ok(())
+        );
+
+        // Populate MLD compatibility, rate-limiter, and pending query timers for `a_idx`.
+        crate::mld::note_mld_v1_querier(ns, a_idx, 10_000);
+        assert!(crate::mld::is_mld_v1_compat(ns, a_idx, 10_001));
+        assert!(crate::mld::allow_mld_query_reply(
+            ns, a_idx, mcast_v6, 10_000
+        ));
+        assert!(crate::mld::schedule_mld_query_reply(
+            ns,
+            a_idx,
+            mcast_v6,
+            10_500,
+            true,
+            &[],
+        ));
+
+        // Hold `deleted` (and its `IfindexRetireGuard`) across inspection.
+        let deleted = delete_veth_link(ns, a_idx).expect("delete veth");
+
+        // While guard is alive, `a_idx` is retiring and skipped by allocators.
+        assert!(crate::is_ifindex_retiring(a_idx));
+        let mut probe_reg = VethRegistry::new();
+        probe_reg.next_ifindex_hint = a_idx;
+        assert_ne!(
+            probe_reg.alloc_ifindex(None).expect("alloc skips retiring"),
+            a_idx
+        );
+
+        // B1: Socket-owned multicast vectors AND global tables are purged.
+        assert!(!sock_v4.is_joined_multicast(mcast_v4));
+        assert!(!sock_v6.is_joined_ipv6_multicast(mcast_v6, a_idx));
+        assert!(!crate::igmp::is_member(ns, mcast_v4));
+        assert!(!crate::mld::is_explicit_member_v6(ns, a_idx, mcast_v6));
+        assert!(!crate::mld::is_mld_v1_compat(ns, a_idx, 10_001));
+
+        // Unrelated socket membership on `lo` is untouched.
+        assert!(sock_keep.is_joined_multicast(mcast_keep));
+        assert!(crate::igmp::is_member(ns, mcast_keep));
+
+        // R2 + R14: Cached `v6_egress_route` is cleared AND cannot be republished
+        // via either `set_v6_egress_route` or `init_v6_egress_route_if_unset`.
+        assert_eq!(sock_v6.v6_egress_route_snapshot(), None);
+        sock_v6.set_v6_egress_route(a_idx, mac_a);
+        assert_eq!(sock_v6.v6_egress_route_snapshot(), None);
+        sock_v6.init_v6_egress_route_if_unset(a_idx, mac_a);
+        assert_eq!(sock_v6.v6_egress_route_snapshot(), None);
+
+        // R4: Loopback UDPv6 connection with unrelated scope `a_idx` stays valid.
+        assert_eq!(
+            sock_lo_v6.remote_v6_for_send(),
+            Some((crate::ipv6::Ipv6Addr::LOOPBACK.0, 9902, a_idx, false))
+        );
+
+        // B4: Linux ABI preserves configured getters while blocking stale transmits.
+        assert_eq!(sock_v6.ipv6_multicast_if(), a_idx);
+        assert_eq!(
+            sock_v6.ipv6_multicast_if_live(),
+            Err(crate::socket::SocketError::DeviceNotFound)
+        );
+        assert_eq!(
+            sock_v6.remote_v6_with_scope(),
+            Some((ll_peer.0, 9901, a_idx))
+        );
+        assert_eq!(
+            crate::socket::socket_table().send_udp_v6_loopback_opts(
+                &sock_v6,
+                &ctx,
+                cap::CapId::INVALID,
+                ll_peer,
+                9901,
+                crate::socket::UdpV6SendOpts {
+                    scope_id: None,
+                    connected_scope: false,
+                    src_ip6: None,
+                    out_ifindex: None,
+                    hop_limit: None,
+                    tclass: None,
+                    gso_size: None,
+                },
+                b"stale",
+            ),
+            Err(crate::socket::SocketError::DeviceNotFound)
+        );
+        // R12: Stale `IPV6_MULTICAST_IF` with an explicit `IPV6_PKTINFO` source
+        // override propagates `DeviceNotFound` (`ENODEV`), not `Ok(false)` (`EADDRNOTAVAIL`),
+        // while a live per-message `out_ifindex_override` or explicit scope still
+        // takes precedence over the stale socket option.
+        let (live_a, live_b) =
+            create_veth_pair(ns, "mco0", ns, "mco1").expect("create live override veth");
+        set_veth_flags(ns, live_a, crate::route::IFF_UP, crate::route::IFF_UP).expect("up live_a");
+        set_veth_flags(ns, live_b, crate::route::IFF_UP, crate::route::IFF_UP).expect("up live_b");
+        let ll_live_a =
+            crate::stack::resolve_ipv6_link_local_for_if(ns, live_a).expect("ll live_a");
+        let ll_live_b =
+            crate::stack::resolve_ipv6_link_local_for_if(ns, live_b).expect("ll live_b");
+        let global_mcast_v6 =
+            crate::ipv6::Ipv6Addr([0xff, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42]);
+        assert_eq!(
+            crate::socket::socket_table().is_valid_ipv6_src_for_send(
+                &sock_v6,
+                global_mcast_v6,
+                Some(0),
+                false,
+                None,
+                ll_live_a,
+            ),
+            Err(crate::socket::SocketError::DeviceNotFound)
+        );
+        assert_eq!(
+            crate::socket::socket_table().is_valid_ipv6_src_for_send(
+                &sock_v6,
+                global_mcast_v6,
+                Some(0),
+                false,
+                Some(live_a),
+                ll_live_a,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            crate::socket::socket_table().is_valid_ipv6_src_for_send(
+                &sock_v6,
+                mcast_v6,
+                Some(live_a),
+                false,
+                None,
+                ll_live_b,
+            ),
+            Ok(false)
+        );
+        let _ = delete_veth_link(ns, live_a);
+        // Resetting `IPV6_MULTICAST_IF` to 0 clears invalidation.
+        assert_eq!(sock_v6.try_set_ipv6_multicast_if(0), Ok(()));
+        assert_eq!(sock_v6.ipv6_multicast_if_live(), Ok(0));
+
+        // B6 + B7: Publication & MLD timers reject deleted virtual `a_idx`.
+        assert_eq!(
+            sock_v4.join_multicast_group(mcast_v4, a_idx),
+            Err(crate::socket::SocketError::DeviceNotFound)
+        );
+        assert_eq!(
+            sock_v6.join_ipv6_multicast_group(mcast_v6, a_idx),
+            Err(crate::socket::SocketError::DeviceNotFound)
+        );
+        assert_eq!(
+            sock_v6.try_set_ipv6_multicast_if(a_idx),
+            Err(crate::socket::SocketError::DeviceNotFound)
+        );
+        assert_eq!(
+            crate::nat::nat_add_rule(
+                ns,
+                crate::nat::NatRule::Masquerade {
+                    src_net: Ipv4Addr::new(10, 55, 0, 0),
+                    prefix_len: 24,
+                    out_ifindex: a_idx,
+                },
+            ),
+            Err(crate::nat::NatError::InvalidArgument)
+        );
+        let psock = crate::packet_sock::create_packet_socket(
+            ns,
+            crate::packet_sock::PacketSockKind::PacketRaw,
+            crate::packet_sock::ETH_P_ALL,
+        )
+        .expect("create packet sock");
+        assert_eq!(
+            crate::packet_sock::bind_packet_ll(psock, a_idx, 0),
+            Err(crate::packet_sock::PacketSockError::NoDevice)
+        );
+        crate::packet_sock::close_packet_socket(psock);
+        assert!(!crate::mld::begin_mld_state_change_announce(
+            ns, a_idx, mcast_v6, true, 10_010
+        ));
+        assert!(!crate::mld::schedule_mld_query_reply(
+            ns,
+            a_idx,
+            mcast_v6,
+            10_500,
+            true,
+            &[],
+        ));
+        assert!(!crate::mld::allow_mld_query_reply(
+            ns, a_idx, mcast_v6, 10_010
+        ));
+        crate::mld::note_mld_v1_querier(ns, a_idx, 10_010);
+        assert!(!crate::mld::is_mld_v1_compat(ns, a_idx, 10_011));
+
+        // R7: Retiring tenant reservations continue counting against tenant share
+        // so root reserve cannot be eroded while guards remain alive.
+        let (ret_tenants, ret_owner_counts) = crate::retiring_share_counts(
+            crate::RetireKind::Veth,
+            [crate::socket::quota_owner(ns), None],
+        );
+        assert!(ret_tenants >= 2);
+        assert!(ret_owner_counts[0] >= 2);
+        assert!(!crate::socket::link_share_fits_with_retiring(
+            core::iter::empty(),
+            [crate::socket::quota_owner(ns), None],
+            2,
+            2,
+            ret_tenants,
+            ret_owner_counts,
+        ));
+        assert!(crate::socket::link_share_fits_with_retiring(
+            core::iter::empty(),
+            [None, None],
+            2,
+            2,
+            ret_tenants,
+            ret_owner_counts,
+        ));
+
+        // Dropping `deleted` releases the retiring reservation.
+        drop(deleted);
+        assert!(!crate::is_ifindex_retiring(a_idx));
+
+        // R6: Retained `SocketArc` cannot join multicast after socket close.
+        crate::socket::socket_table().close(sock_v4.id);
+        assert_eq!(
+            sock_v4.join_multicast_group(mcast_v4, crate::route::IFINDEX_LO),
+            Err(crate::socket::SocketError::Closed)
+        );
+        crate::socket::socket_table().close(sock_v6.id);
+        assert_eq!(
+            sock_v6.join_ipv6_multicast_group(mcast_v6, crate::route::IFINDEX_LO),
+            Err(crate::socket::SocketError::Closed)
+        );
+
+        // Closing old sockets produces zero leaves on `a_idx` (cannot decrement
+        // a replacement link's global IGMP/MLD refcount after recycling).
+        let (_, v4_leaves) = sock_v4.leave_all_multicast_groups();
+        assert_eq!(v4_leaves, 0);
+        let (_, v6_leaves) = sock_v6.leave_all_ipv6_multicast_groups();
+        assert_eq!(v6_leaves, 0);
+
+        crate::socket::socket_table().close(sock_keep.id);
+        crate::socket::socket_table().close(sock_lo_v6.id);
+        crate::igmp::cleanup_namespace(ns);
+        crate::mld::cleanup_namespace_v6(ns);
+    }
+
+    #[test]
+    fn veth_move_retire_guard_and_alloc_boundaries() {
+        mm::publish_heap_budgets();
+
+        // A3 + R10: Boundary conditions for `VethRegistry::alloc_ifindex_with`
+        // isolated from global concurrent retiring reservations.
+        let mut reg = VethRegistry::new();
+        // Hint below base clamps to IFINDEX_VETH_BASE.
+        reg.next_ifindex_hint = 0;
+        assert_eq!(
+            reg.alloc_ifindex_with(None, |_| false),
+            Ok(IFINDEX_VETH_BASE)
+        );
+        // Hint >= exclusive upper bound clamps to IFINDEX_VETH_BASE.
+        reg.next_ifindex_hint = IFINDEX_VETH_END;
+        assert_eq!(
+            reg.alloc_ifindex_with(None, |_| false),
+            Ok(IFINDEX_VETH_BASE)
+        );
+        // Hint equal to excluded index skips excluded index.
+        reg.next_ifindex_hint = IFINDEX_VETH_BASE + 5;
+        assert_eq!(
+            reg.alloc_ifindex_with(Some(IFINDEX_VETH_BASE + 5), |_| false),
+            Ok(IFINDEX_VETH_BASE + 6)
+        );
+        // Consecutive occupied entries spanning the wrap boundary.
+        let mk_ep = |idx: u32| VethEndpoint {
+            quota_owner: None,
+            ifindex: idx,
+            peer_ifindex: idx,
+            net_ns_id: 905_200,
+            name: AdmittedString::try_from_str(HeapClass::NetnsConfig, "wrap0").unwrap(),
+            mac: mac_for_ifindex(idx),
+            admin_flags: IFF_BROADCAST,
+            mtu: DEFAULT_ETH_MTU,
+            addrs: AdmittedVec::new(HeapClass::NetnsConfig),
+            tx_packets: 0,
+            tx_bytes: 0,
+            rx_packets: 0,
+            rx_bytes: 0,
+        };
+        reg.endpoints
+            .try_insert(IFINDEX_VETH_END - 1, mk_ep(IFINDEX_VETH_END - 1))
+            .unwrap();
+        reg.endpoints
+            .try_insert(IFINDEX_VETH_BASE, mk_ep(IFINDEX_VETH_BASE))
+            .unwrap();
+        reg.next_ifindex_hint = IFINDEX_VETH_END - 1;
+        assert_eq!(
+            reg.alloc_ifindex_with(None, |_| false),
+            Ok(IFINDEX_VETH_BASE + 1)
+        );
+
+        // B1 + B2: Move-retire guard blocks return move into source namespace until
+        // dropped, and returning the veth to `ns_a` + closing the old socket in `ns_a`
+        // cannot decrement a new socket's multicast membership on the returned `a_idx`.
+        let ns_a = 905_201;
+        let ns_b = 905_202;
+        let (a_idx, b_idx) =
+            create_veth_pair(ns_a, "mvg0", ns_a, "mvg1").expect("create move pair");
+        set_veth_flags(ns_a, a_idx, crate::route::IFF_UP, crate::route::IFF_UP).expect("up a");
+        set_veth_flags(ns_a, b_idx, crate::route::IFF_UP, crate::route::IFF_UP).expect("up b");
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = crate::socket::SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let old_sock = crate::socket::socket_table()
+            .create_udp_socket(label, cap::NamespaceId(ns_a))
+            .expect("old sock");
+        let grp = Ipv4Addr::new(239, 55, 2, 1);
+        assert_eq!(old_sock.join_multicast_group(grp, a_idx), Ok(true));
+
+        // R11: Snapshot a connected link-local multicast peer before move-away
+        // and return; connected send using that snapshot must still return
+        // `DeviceNotFound` (`ENODEV`) until the socket explicitly reconnects.
+        let conn_v6 = crate::socket::socket_table()
+            .create_udp_socket_in_domain(
+                crate::socket::SocketDomain::Inet6,
+                label,
+                cap::NamespaceId(ns_a),
+            )
+            .expect("conn v6 sock");
+        let mcast_ll =
+            crate::ipv6::Ipv6Addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55]);
+        assert_eq!(
+            crate::socket::socket_table().connect_udp_v6_scoped(
+                &conn_v6,
+                &ctx,
+                cap::CapId::INVALID,
+                mcast_ll,
+                9911,
+                a_idx,
+            ),
+            Ok(())
+        );
+        let (snap_ip6, snap_port, snap_scope, snap_stale) = conn_v6
+            .remote_v6_for_send()
+            .expect("connected peer snapshot");
+        assert_eq!(snap_ip6, mcast_ll.0);
+        assert_eq!(snap_port, 9911);
+        assert_eq!(snap_scope, a_idx);
+        assert!(!snap_stale);
+
+        let (_vlans, move_guard) = move_veth_to_ns(ns_a, a_idx, ns_b).expect("move a_idx to ns_b");
+        assert!(crate::is_move_retiring_in_ns(ns_a, a_idx));
+        assert!(crate::is_ifindex_retiring(a_idx));
+        assert!(matches!(
+            move_veth_to_ns(ns_b, a_idx, ns_a),
+            Err(VethError::Busy)
+        ));
+
+        // Dropping the move guard lifts the reservation and allows moving back.
+        drop(move_guard);
+        assert!(!crate::is_move_retiring_in_ns(ns_a, a_idx));
+        let (_vlans2, _guard2) =
+            move_veth_to_ns(ns_b, a_idx, ns_a).expect("return move after guard drop");
+        drop(_guard2);
+        set_veth_flags(ns_a, a_idx, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("up returned a");
+        let ll_a = crate::stack::resolve_ipv6_link_local_for_if(ns_a, a_idx).expect("ll_a");
+
+        // Pre-move snapshot must be rejected even after `a_idx` returns and is UP.
+        assert_eq!(
+            crate::socket::socket_table().is_valid_ipv6_src_for_send(
+                &conn_v6,
+                mcast_ll,
+                Some(snap_scope),
+                true,
+                None,
+                ll_a,
+            ),
+            Err(crate::socket::SocketError::DeviceNotFound)
+        );
+        assert_eq!(
+            crate::socket::socket_table().send_udp_v6_loopback_opts(
+                &conn_v6,
+                &ctx,
+                cap::CapId::INVALID,
+                mcast_ll,
+                snap_port,
+                crate::socket::UdpV6SendOpts {
+                    scope_id: Some(snap_scope),
+                    connected_scope: true,
+                    ..crate::socket::UdpV6SendOpts::default()
+                },
+                b"stale-snap",
+            ),
+            Err(crate::socket::SocketError::DeviceNotFound)
+        );
+        // Reconnecting clears the stale bit and restores connected sends.
+        assert_eq!(
+            crate::socket::socket_table().connect_udp_v6_scoped(
+                &conn_v6,
+                &ctx,
+                cap::CapId::INVALID,
+                mcast_ll,
+                9911,
+                a_idx,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            crate::socket::socket_table().is_valid_ipv6_src_for_send(
+                &conn_v6,
+                mcast_ll,
+                Some(snap_scope),
+                true,
+                None,
+                ll_a,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            crate::socket::socket_table().send_udp_v6_loopback_opts(
+                &conn_v6,
+                &ctx,
+                cap::CapId::INVALID,
+                mcast_ll,
+                snap_port,
+                crate::socket::UdpV6SendOpts {
+                    scope_id: Some(snap_scope),
+                    connected_scope: true,
+                    ..crate::socket::UdpV6SendOpts::default()
+                },
+                b"fresh-snap",
+            ),
+            Ok(10)
+        );
+        crate::socket::socket_table().close(conn_v6.id);
+
+        // Replacement socket joins `grp` on returned `a_idx`; closing `old_sock`
+        // must NOT decrement or drop the replacement socket's global IGMP membership.
+        let new_sock = crate::socket::socket_table()
+            .create_udp_socket(label, cap::NamespaceId(ns_a))
+            .expect("new sock");
+        assert_eq!(new_sock.join_multicast_group(grp, a_idx), Ok(true));
+        crate::socket::socket_table().close(old_sock.id);
+        assert!(
+            crate::igmp::is_member(ns_a, grp),
+            "closing pre-move socket must not drop replacement membership on returned ifindex"
+        );
+        crate::socket::socket_table().close(new_sock.id);
+
+        let _ = delete_veth_link(ns_a, a_idx);
+        crate::igmp::cleanup_namespace(ns_a);
     }
 }
