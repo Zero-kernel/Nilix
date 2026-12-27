@@ -167,6 +167,7 @@ fn signal_zero_uses_the_same_budget_for_every_target() {
         for (event, (nr, args, ns)) in batch.events.iter().zip(probes) {
             assert_eq!(event.subject.user_ns_id, ns);
             assert_eq!(event.args[..4], [nr, args[0], args[1], args[2]]);
+            assert_eq!(event.arg_count, if nr == 234 { 4 } else { 3 });
             assert!(event.is_routine());
             assert_eq!(event.dropped, 0);
         }
@@ -176,6 +177,68 @@ fn signal_zero_uses_the_same_budget_for_every_target() {
         );
         assert!(verify_chain_hmac(&batch.events, &KEY));
     });
+}
+
+#[test]
+fn signal_width_matches_dispatch_and_preserves_raw_evidence() {
+    const HIGH: u64 = 1u64 << 32;
+    for (nr, signal_index) in [(62, 1), (200, 1), (234, 2)] {
+        with_test_ring(|baseline| {
+            let send = |target, signal, now| {
+                let mut args = [target, target, 0, 0, 0, 0];
+                args[signal_index] = signal;
+                emit_syscall_fast(
+                    nr,
+                    &args,
+                    false,
+                    AuditOutcome::Success,
+                    0,
+                    ACTOR.pid,
+                    ACTOR.uid,
+                    ACTOR.gid,
+                    now,
+                )
+                .unwrap();
+            };
+            syscall(&[59], AuditOutcome::Denied, -13, 1);
+            let denial = export(0, 1).unwrap().events[0];
+            // Vary targets so only the UID budget can stop this burst.
+            for target in 1..=10_000 {
+                send(target, HIGH, 2);
+            }
+            // Both real signals must survive exhaustion and repeat filtering.
+            send(42, HIGH | 9, 2);
+            send(42, HIGH | 9, 2);
+            let burst = export(0, 64).unwrap();
+            assert_eq!(burst.events[0], denial);
+            assert_eq!(
+                stats().unwrap().suppressed_syscalls - baseline,
+                10_000 - UID_BURST
+            );
+            let (probes, signals) = burst.events[1..].split_at(UID_BURST as usize);
+            assert_eq!(signals.len(), 2);
+            for event in probes.iter().chain(signals) {
+                assert_eq!(event.arg_count as usize, signal_index + 2);
+                assert_eq!(event.args[0], nr);
+            }
+            assert!(probes
+                .iter()
+                .all(|e| e.is_routine() && e.args[signal_index + 1] == HIGH));
+            assert!(signals
+                .iter()
+                .all(|e| !e.is_routine() && e.args[signal_index + 1] == (HIGH | 9)));
+
+            // Refill between calls to exercise the ring's own eviction policy.
+            for i in 1..=128 {
+                send(i, HIGH, 2 + i * REFILL_MS);
+            }
+            let after = export(0, 64).unwrap();
+            assert_eq!(&after.events[..burst.events.len()], burst.events.as_slice());
+            assert_eq!(after.dropped_since_cursor, 0);
+            assert!(stats().unwrap().dropped_events > 0);
+            assert!(verify_chain_hmac(&after.events, &KEY));
+        });
+    }
 }
 
 #[test]

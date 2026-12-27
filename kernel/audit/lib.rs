@@ -523,9 +523,10 @@ fn is_routine(kind: AuditKind, outcome: AuditOutcome, errno: i32, args: &[u64]) 
         return false;
     };
     match nr {
-        62 | 200 => params.get(1) == Some(&0), // kill, tkill
-        234 => params.get(2) == Some(&0),      // tgkill
-        302 if params.len() < 3 => false,      // missing prlimit64 new_limit
+        // Dispatch reads the signal as i32. Keep all 64 bits in the signed record.
+        62 | 200 => params.get(1).is_some_and(|&sig| sig as i32 == 0), // kill, tkill
+        234 => params.get(2).is_some_and(|&sig| sig as i32 == 0),      // tgkill
+        302 if params.len() < 3 => false, // missing prlimit64 new_limit
         _ => !is_security_relevant_syscall(
             nr,
             params.first().copied().unwrap_or(0),
