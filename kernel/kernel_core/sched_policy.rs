@@ -45,6 +45,8 @@ pub const MIN_SLICE_NS: u64 = 1_000_000;
 pub const MAX_SLICE_NS: u64 = 100_000_000;
 /// Fixed `SCHED_RR` round-robin quantum in 1 ms ticks (100 ms, matching `sched_rr_get_interval`).
 pub const RR_TIMESLICE_TICKS: u32 = 100;
+/// Exact `SCHED_RR` round-robin quantum in nanoseconds (100 ms).
+pub const RR_QUANTUM_NS: u64 = (RR_TIMESLICE_TICKS as u64) * 1_000_000;
 /// Default cgroup v2 `cpu.weight` neutral baseline (`100` == 1.0x).
 pub const CGROUP_WEIGHT_BASELINE: u64 = 100;
 /// Maximum clamped hierarchical cgroup weight scale (100x baseline).
@@ -771,6 +773,39 @@ pub fn clamp_wakeup_lag(vlag: i64, slice_ns: u64, weight: u64) -> i64 {
     vlag.clamp(-limit, limit)
 }
 
+/// Explicit ownership state for the shared per-task execution clock.
+///
+/// Separates genuinely active on-CPU execution from parked (in-place HLT/sleep)
+/// and inactive (off-CPU / terminal) intervals so a zero timestamp never
+/// fabricates a fallback tick for a parked or waking task.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecClockState {
+    /// Off-CPU, newly created, or terminal.
+    Inactive = 0,
+    /// Parked in-place on-CPU (sleeping/blocking/halted); ticks must bill zero.
+    Parked = 1,
+    /// Actively executing on-CPU, dispatched while monotonic clock was unavailable (`0`).
+    ActiveUnclocked = 2,
+    /// Actively executing on-CPU with a valid monotonic `exec_start_ns` anchor.
+    Active = 3,
+}
+
+/// Reason a task is being dequeued from active execution for EEVDF lag/burst classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DequeueReason {
+    /// Voluntary sleep or blocking wait (may re-arm `short_burst` if < half slice used).
+    VoluntaryBlock,
+    /// Throttled by cgroup `cpu.max`, RT bandwidth, or CBS (never grants `short_burst`).
+    Throttle,
+    /// Stopped by signal/ptrace (never grants `short_burst`).
+    Stop,
+    /// Cross-CPU migration while off-CPU (never grants `short_burst`).
+    Migration,
+    /// Process termination (never grants `short_burst`).
+    Exit,
+}
+
 /// Per-task EEVDF and real-time scheduling entity stored in `Process`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EevdfEntity {
@@ -782,7 +817,8 @@ pub struct EevdfEntity {
     pub vlag: i64,
     /// Requested scheduling slice duration in nanoseconds.
     pub slice_ns: u64,
-    /// Remaining wall-clock nanoseconds in the current EEVDF slice.
+    /// Remaining wall-clock nanoseconds in the current EEVDF slice (or exact
+    /// remaining `SCHED_RR` quantum in nanoseconds when `sched_policy == SCHED_RR`).
     pub slice_remaining_ns: u64,
     /// Cached effective EEVDF load weight (nice * hierarchical cgroup weight).
     pub weight: u64,
@@ -793,7 +829,7 @@ pub struct EevdfEntity {
     pub needs_vruntime_place: bool,
     /// Monotonic clock timestamp (ns) when this task last began or accounted
     /// uninterrupted on-CPU execution across all scheduling classes (`0` while
-    /// off-CPU, parked in sleep/block, or uninitialized).
+    /// off-CPU, parked in sleep/block, or unclocked).
     pub exec_start_ns: u64,
     /// Sub-tick execution nanosecond remainder carried into whole `Process::cpu_time` ticks.
     pub exec_rem_ns: u32,
@@ -802,7 +838,14 @@ pub struct EevdfEntity {
     /// (`MIN_SLICE_NS`) without altering fair `vruntime` share, and clears as
     /// soon as any slice expires without blocking.
     pub short_burst: bool,
+    /// Explicit execution-clock ownership state (fits in existing trailing padding).
+    pub exec_clock_state: ExecClockState,
+    /// Latched `true` when any fair slice expires during the current wakeup burst
+    /// so an immediately following block cannot regain `short_burst` after slice renewal.
+    pub burst_slice_expired: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<EevdfEntity>() == 72);
 
 impl EevdfEntity {
     /// Construct a fresh scheduling entity for a newly created task.
@@ -820,6 +863,8 @@ impl EevdfEntity {
             exec_start_ns: 0,
             exec_rem_ns: 0,
             short_burst: true,
+            exec_clock_state: ExecClockState::Inactive,
+            burst_slice_expired: false,
         }
     }
 
@@ -842,8 +887,22 @@ impl EevdfEntity {
         self.weight = new_weight.max(1);
     }
 
+    /// Recompute `vdeadline` from the entity's actual residual
+    /// `slice_remaining_ns` after a weight or Fair-class parameter update
+    /// without inflating a nearly-spent slice up to `MIN_SLICE_NS`.
+    #[inline]
+    pub fn recompute_vdeadline_for_remaining(&mut self) {
+        let rem = self.slice_remaining_ns.min(MAX_SLICE_NS);
+        let vslice = calc_delta_fair(rem, self.weight).min((i64::MAX / 4) as u64) as i64;
+        self.vdeadline = self.vruntime.wrapping_add(vslice);
+    }
+
     /// Place a newly spawned, waking, or migrated entity onto a CPU whose
     /// weighted average virtual time is `avg_vruntime`.
+    ///
+    /// Deliberately does NOT touch execution-clock ownership (`exec_start_ns` /
+    /// `exec_clock_state`) so re-placing a running task after a policy/nice
+    /// update preserves its live execution anchor.
     #[inline]
     pub fn place(&mut self, avg_vruntime: i64, is_new_task: bool) {
         if is_new_task {
@@ -857,57 +916,161 @@ impl EevdfEntity {
         self.vdeadline = calc_vdeadline(self.vruntime, self.slice_ns, self.weight);
         self.slice_remaining_ns = self.slice_ns;
         self.needs_vruntime_place = false;
-        self.exec_start_ns = 0;
+        self.burst_slice_expired = false;
     }
 
-    /// Snapshot and clamp the entity's virtual lag before leaving a CPU (sleep
-    /// or cross-CPU migration) so the target CPU can re-anchor `vruntime`.
+    /// Snapshot and clamp the entity's virtual lag before leaving a CPU (sleep,
+    /// throttle, stop, or cross-CPU migration) so the target CPU can re-anchor
+    /// `vruntime`. Only `DequeueReason::VoluntaryBlock` before half a slice has
+    /// elapsed (with no prior slice expiry in this burst) may re-arm `short_burst`.
+    ///
+    /// Deliberately does NOT mutate execution-clock ownership; the scheduler
+    /// explicitly calls `park_exec()` or `disarm_exec()`.
     #[inline]
-    pub fn save_lag(&mut self, avg_vruntime: i64) {
+    pub fn save_lag_for_reason(&mut self, avg_vruntime: i64, reason: DequeueReason) {
         if !self.needs_vruntime_place {
             let raw_lag = avg_vruntime.wrapping_sub(self.vruntime);
             self.vlag = clamp_wakeup_lag(raw_lag, self.slice_ns, self.weight);
-            // Tasks that yield/block before consuming half of their slice are
+            // Tasks that voluntarily block before consuming half of their slice
+            // (and without exhausting a full slice in this wakeup burst) are
             // short-burst interactive waiters and keep/re-arm `short_burst`.
-            if self.slice_remaining_ns >= self.slice_ns / 2 {
+            if reason == DequeueReason::VoluntaryBlock
+                && !self.burst_slice_expired
+                && self.slice_remaining_ns >= self.slice_ns / 2
+            {
                 self.short_burst = true;
             }
         }
         self.needs_vruntime_place = true;
-        self.exec_start_ns = 0;
     }
 
-    /// Consume elapsed monotonic nanoseconds since `exec_start_ns` without
+    /// Convenience wrapper preserving voluntary-block lag semantics.
+    #[inline]
+    pub fn save_lag(&mut self, avg_vruntime: i64) {
+        self.save_lag_for_reason(avg_vruntime, DequeueReason::VoluntaryBlock);
+    }
+
+    /// Arm the shared execution clock as actively executing on-CPU.
+    #[inline]
+    pub fn arm_exec(&mut self, now_mono_ns: u64) {
+        if now_mono_ns != 0 {
+            self.exec_start_ns = now_mono_ns;
+            self.exec_clock_state = ExecClockState::Active;
+        } else {
+            self.exec_start_ns = 0;
+            self.exec_clock_state = ExecClockState::ActiveUnclocked;
+        }
+    }
+
+    /// Mark the execution clock parked in-place (sleeping/halted while still `on_cpu`).
+    #[inline]
+    pub fn park_exec(&mut self) {
+        self.exec_start_ns = 0;
+        self.exec_clock_state = ExecClockState::Parked;
+    }
+
+    /// Mark the execution clock inactive (off-CPU or terminal).
+    #[inline]
+    pub fn disarm_exec(&mut self) {
+        self.exec_start_ns = 0;
+        self.exec_clock_state = ExecClockState::Inactive;
+    }
+
+    /// Returns `true` when the execution clock represents active on-CPU execution.
+    #[inline]
+    pub const fn is_exec_active(&self) -> bool {
+        matches!(
+            self.exec_clock_state,
+            ExecClockState::Active | ExecClockState::ActiveUnclocked
+        )
+    }
+
+    /// Returns `true` when the task is explicitly parked in-place (sleep/halt).
+    #[inline]
+    pub const fn is_exec_parked(&self) -> bool {
+        matches!(self.exec_clock_state, ExecClockState::Parked)
+    }
+
+    /// Consume exact elapsed monotonic nanoseconds since `exec_start_ns` without
     /// modifying fair `vruntime` (shared across Fair/Idle/RT/DEADLINE).
+    ///
+    /// Never clamps to `MAX_SLICE_NS`, never implicitly arms an inactive or parked
+    /// clock, and never moves `exec_start_ns` backwards on equal/regressed readings.
     #[inline]
     pub fn take_elapsed_ns(&mut self, now_mono_ns: u64) -> u64 {
         if now_mono_ns == 0 {
             return 0;
         }
-        if self.exec_start_ns != 0 && now_mono_ns > self.exec_start_ns {
-            let delta = (now_mono_ns - self.exec_start_ns).min(MAX_SLICE_NS);
-            self.exec_start_ns = now_mono_ns;
-            delta
-        } else {
-            self.exec_start_ns = now_mono_ns;
-            0
+        match self.exec_clock_state {
+            ExecClockState::Inactive | ExecClockState::Parked => 0,
+            ExecClockState::ActiveUnclocked => {
+                self.exec_start_ns = now_mono_ns;
+                self.exec_clock_state = ExecClockState::Active;
+                0
+            }
+            ExecClockState::Active => {
+                let start = self.exec_start_ns;
+                if start != 0 && now_mono_ns > start {
+                    self.exec_start_ns = now_mono_ns;
+                    now_mono_ns - start
+                } else {
+                    0
+                }
+            }
         }
     }
 
     /// Consume elapsed monotonic nanoseconds since `exec_start_ns`, falling back
-    /// to `fallback_delta_ns` on early boot or host harnesses where `now_mono_ns == 0`
-    /// or `exec_start_ns` was not armed yet.
+    /// to `fallback_delta_ns` ONLY when actively executing without a monotonic
+    /// clock (`ExecClockState::ActiveUnclocked`).
+    ///
+    /// `Inactive` and `Parked` tasks always return `0`. Valid equal or regressed
+    /// monotonic readings return `0` without fabricating a whole tick or moving
+    /// the anchor backwards.
     #[inline]
     pub fn take_elapsed_or_fallback(&mut self, now_mono_ns: u64, fallback_delta_ns: u64) -> u64 {
-        if now_mono_ns != 0 && self.exec_start_ns != 0 && now_mono_ns > self.exec_start_ns {
-            let delta = (now_mono_ns - self.exec_start_ns).min(MAX_SLICE_NS);
-            self.exec_start_ns = now_mono_ns;
-            delta
-        } else {
-            if now_mono_ns != 0 {
-                self.exec_start_ns = now_mono_ns;
+        match self.exec_clock_state {
+            ExecClockState::Inactive | ExecClockState::Parked => 0,
+            ExecClockState::ActiveUnclocked => {
+                if now_mono_ns != 0 {
+                    // Establish the first monotonic baseline after early-boot ticks.
+                    self.exec_start_ns = now_mono_ns;
+                    self.exec_clock_state = ExecClockState::Active;
+                }
+                fallback_delta_ns
             }
-            fallback_delta_ns
+            ExecClockState::Active => {
+                if now_mono_ns == 0 {
+                    return 0;
+                }
+                let start = self.exec_start_ns;
+                if start != 0 && now_mono_ns > start {
+                    self.exec_start_ns = now_mono_ns;
+                    now_mono_ns - start
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// Account exact `delta_ns` of `SCHED_RR` service against `slice_remaining_ns`
+    /// with overshoot carry-over. Returns `true` if the 100 ms RR quantum expired.
+    #[inline]
+    pub fn account_rr_exec(&mut self, delta_ns: u64) -> bool {
+        if self.slice_remaining_ns == 0 || self.slice_remaining_ns > RR_QUANTUM_NS {
+            self.slice_remaining_ns = RR_QUANTUM_NS;
+        }
+        if delta_ns == 0 {
+            return false;
+        }
+        if delta_ns >= self.slice_remaining_ns {
+            let overshoot = delta_ns - self.slice_remaining_ns;
+            self.slice_remaining_ns = RR_QUANTUM_NS - (overshoot % RR_QUANTUM_NS);
+            true
+        } else {
+            self.slice_remaining_ns -= delta_ns;
+            false
         }
     }
 
@@ -968,6 +1131,7 @@ impl EevdfEntity {
         self.slice_remaining_ns = self.slice_remaining_ns.saturating_sub(delta_ns);
         if self.slice_remaining_ns == 0 || vruntime_before_or_eq(self.vdeadline, self.vruntime) {
             self.short_burst = false;
+            self.burst_slice_expired = true;
             self.slice_remaining_ns = self.slice_ns;
             self.vdeadline = calc_vdeadline(self.vruntime, self.slice_ns, self.weight);
             true
@@ -1176,6 +1340,15 @@ impl PerCpuDeadlineTracker {
         }
         min_deadline
     }
+
+    #[cfg(test)]
+    pub fn reset_for_test(&self) {
+        for slot in &self.slots {
+            slot.store(0, AtomicOrdering::Release);
+        }
+        self.overflow.store(false, AtomicOrdering::Release);
+        self.overflow_epoch.store(0, AtomicOrdering::Release);
+    }
 }
 
 impl Default for PerCpuDeadlineTracker {
@@ -1342,22 +1515,105 @@ pub fn should_preempt_current(
     }
 }
 
+/// Execution-clock disposition after settling a running interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecDisarmMode {
+    /// Keep the execution clock armed at the new timestamp (continuing execution).
+    KeepArmed,
+    /// Park the execution clock in-place (sleeping/blocking/halted while `on_cpu`).
+    Park,
+    /// Disarm the execution clock completely (off-CPU or terminal).
+    Disarm,
+}
+
 /// Outcome of charging exact on-CPU execution `delta_ns` against cgroup
-/// `cpuacct`/`cpu.max`, local RT bandwidth, and `SCHED_DEADLINE` CBS runtime.
+/// `cpuacct`/`cpu.max`, local RT bandwidth, `SCHED_DEADLINE` CBS runtime,
+/// exact `SCHED_RR` quantum, and EEVDF fair virtual runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecBudgetResult {
+    /// Scheduling class that actually executed during the charged interval.
+    pub charged_class: SchedClass,
+    /// Effective scheduling class AFTER any RT bandwidth throttling from this charge.
     pub running_class: SchedClass,
+    /// Cgroup ID against which cgroup usage/quota was charged.
+    pub charged_cgid: crate::cgroup::CgroupId,
+    /// True if cgroup quota enforcement requires preempting/excluding this task
+    /// (always `false` when `proc.needs_exit_progress()` is true, even though
+    /// execution is still charged to the cgroup ledger).
     pub preempted_by_quota: bool,
+    /// True if cgroup usage+quota charging hit lock contention and was deferred
+    /// into `proc.cpu_quota_debt_ns`.
+    pub quota_contention_deferred: bool,
+    /// True if this charge exhausted the local CPU's RT bandwidth window.
     pub rt_throttled: bool,
+    /// True if this charge exhausted `SCHED_DEADLINE` CBS runtime.
     pub dl_throttled: bool,
+    /// Non-zero CBS replenishment timestamp (ns) when throttled.
     pub dl_replenish_ns: u64,
+    /// True if exact `SCHED_RR` quantum expired and rotated `rt_enqueue_seq = 0`.
+    pub rr_expired: bool,
+    /// True if EEVDF fair/idle slice expired and graduated/renewed `vdeadline`.
+    pub fair_slice_expired: bool,
+}
+
+/// Unified fair/idle EEVDF execution update with immediate slice graduation
+/// (`short_burst` -> base slice) and mirrored `time_slice` synchronization.
+#[inline]
+pub fn account_fair_slice_update(
+    proc: &mut crate::process::Process,
+    delta_ns: u64,
+    tick_ns: u64,
+) -> bool {
+    if delta_ns == 0 {
+        return false;
+    }
+    proc.refresh_eevdf_weight();
+    let slice_expired = proc.eevdf.account_fair_exec(delta_ns);
+    if slice_expired {
+        proc.refresh_eevdf_weight();
+        proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
+        proc.eevdf.vdeadline =
+            calc_vdeadline(proc.eevdf.vruntime, proc.eevdf.slice_ns, proc.eevdf.weight);
+    }
+    let ticks_div = tick_ns.max(1);
+    proc.time_slice = (proc.eevdf.slice_remaining_ns / ticks_div).max(1) as u32;
+    slice_expired
+}
+
+/// Retry ONLY unsettled cgroup execution debt (`cpuacct` + `cpu.max`) without
+/// recharging `cpu_time`, RT bandwidth, CBS, RR, or EEVDF.
+///
+/// Safe to invoke with IRQs masked under `proc`'s PCB lock during candidate
+/// admission (`probe_only == false`).
+pub fn retry_cgroup_exec_debt_locked(
+    proc: &mut crate::process::Process,
+    now_ns: u64,
+) -> crate::cgroup::CpuQuotaStatus {
+    if proc.cpu_quota_debt_ns == 0 {
+        return crate::cgroup::CpuQuotaStatus::Allowed;
+    }
+    if proc.cpu_quota_debt_cgid != proc.cgroup_id {
+        proc.cpu_quota_debt_ns = 0;
+        return crate::cgroup::CpuQuotaStatus::Allowed;
+    }
+    let debt_ns = proc.cpu_quota_debt_ns;
+    match crate::cgroup::charge_cgroup_exec(proc.cgroup_id, debt_ns, now_ns) {
+        status @ crate::cgroup::CpuQuotaStatus::ContentionDeferred(_) => status,
+        status @ (crate::cgroup::CpuQuotaStatus::Throttled(_)
+        | crate::cgroup::CpuQuotaStatus::Allowed
+        | crate::cgroup::CpuQuotaStatus::Unlimited) => {
+            proc.cpu_quota_debt_ns = 0;
+            status
+        }
+    }
 }
 
 /// Charge exact on-CPU execution (`delta_ns`) for `proc` on `cpu_id`.
 ///
-/// Called from both `on_clock_tick` and `prepare_switch` (switch-out, idle
-/// handoff, and sleep-in-place) while holding the local IRQ mask and `proc`'s
-/// PCB lock. Tick sampling remains responsible only for the user/system split.
+/// Called from `on_clock_tick`, `drain_tick_debt_before_switch`, `prepare_switch`,
+/// park-before-halt, exit teardown, and local ownership transitions while holding
+/// the local IRQ mask and `proc`'s PCB lock. Tick sampling remains responsible
+/// only for the user/system split and `/proc/stat`.
 pub fn charge_task_exec_budgets(
     proc: &mut crate::process::Process,
     cpu_id: usize,
@@ -1369,26 +1625,30 @@ pub fn charge_task_exec_budgets(
     if whole_ticks > 0 {
         proc.cpu_time = proc.cpu_time.saturating_add(whole_ticks);
     }
-    crate::cgroup::account_cpu_time(proc.cgroup_id, delta_ns);
 
-    let debt_ns = if proc.cpu_quota_debt_cgid == proc.cgroup_id {
+    let charged_cgid = proc.cgroup_id;
+    let debt_ns = if proc.cpu_quota_debt_cgid == charged_cgid {
         proc.cpu_quota_debt_ns
     } else {
         proc.cpu_quota_debt_ns = 0;
         0
     };
+    let enforce_quota = !proc.needs_exit_progress();
     let mut preempted_by_quota = false;
+    let mut quota_contention_deferred = false;
     let total_charge_ns = delta_ns.saturating_add(debt_ns);
-    if !proc.needs_exit_progress() && total_charge_ns > 0 {
-        match crate::cgroup::charge_cpu_quota(proc.cgroup_id, total_charge_ns, now_ns) {
+    if total_charge_ns > 0 {
+        match crate::cgroup::charge_cgroup_exec(charged_cgid, total_charge_ns, now_ns) {
             crate::cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
                 proc.cpu_quota_debt_ns = total_charge_ns;
-                proc.cpu_quota_debt_cgid = proc.cgroup_id;
-                preempted_by_quota = true;
+                proc.cpu_quota_debt_cgid = charged_cgid;
+                quota_contention_deferred = true;
+                preempted_by_quota = enforce_quota;
+                record_deferred_cgroup_debt(cpu_id, proc.pid);
             }
             crate::cgroup::CpuQuotaStatus::Throttled(_) => {
                 proc.cpu_quota_debt_ns = 0;
-                preempted_by_quota = true;
+                preempted_by_quota = enforce_quota;
             }
             crate::cgroup::CpuQuotaStatus::Allowed | crate::cgroup::CpuQuotaStatus::Unlimited => {
                 proc.cpu_quota_debt_ns = 0;
@@ -1396,22 +1656,33 @@ pub fn charge_task_exec_budgets(
         }
     }
 
-    let class = dispatch_class(proc.sched_policy, proc.sched_class(), cpu_id, now_ns)
+    let charged_class = dispatch_class(proc.sched_policy, proc.sched_class(), cpu_id, now_ns)
         .unwrap_or(SchedClass::RealTime);
     let rt_throttled = if delta_ns > 0 {
-        rt_bandwidth_account(cpu_id, now_ns, class, delta_ns)
+        rt_bandwidth_account(cpu_id, now_ns, charged_class, delta_ns)
     } else {
         false
     };
     let running_class = if rt_throttled {
         classify_task(proc.sched_policy, false)
     } else {
-        class
+        charged_class
     };
 
+    let terminal = matches!(
+        proc.state,
+        crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+    );
     let mut dl_throttled = false;
     let mut dl_replenish_ns = 0u64;
-    if delta_ns > 0 && proc.sched_policy == SCHED_DEADLINE {
+    if delta_ns > 0
+        && !terminal
+        && proc.sched_policy == SCHED_DEADLINE
+        && proc.sched_runtime > 0
+        && proc.sched_deadline > 0
+        && proc.sched_period > 0
+        && (proc.dl.reserved_bw_units != 0 || proc.dl.abs_deadline_ns != 0)
+    {
         let (dl_rt, dl_dl, dl_per) = (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
         if proc.dl.account_exec(delta_ns, now_ns, dl_rt, dl_dl, dl_per) {
             dl_throttled = true;
@@ -1421,13 +1692,594 @@ pub fn charge_task_exec_budgets(
         }
     }
 
+    let mut rr_expired = false;
+    let mut fair_slice_expired = false;
+    if delta_ns > 0 && !terminal {
+        if proc.sched_policy == SCHED_RR {
+            rr_expired = proc.eevdf.account_rr_exec(delta_ns);
+            let ticks_div = tick_ns.max(1);
+            proc.time_slice = proc.eevdf.slice_remaining_ns.div_ceil(ticks_div).max(1) as u32;
+            if rr_expired {
+                proc.eevdf.rt_enqueue_seq = 0;
+            }
+        } else if matches!(charged_class, SchedClass::Fair | SchedClass::Idle)
+            && !proc.eevdf.needs_vruntime_place
+        {
+            fair_slice_expired = account_fair_slice_update(proc, delta_ns, tick_ns);
+        }
+    }
+
     ExecBudgetResult {
+        charged_class,
         running_class,
+        charged_cgid,
         preempted_by_quota,
+        quota_contention_deferred,
         rt_throttled,
         dl_throttled,
         dl_replenish_ns,
+        rr_expired,
+        fair_slice_expired,
     }
+}
+
+/// Returns `true` when an execution-budget settlement requires a local
+/// scheduling pass (quota preemption, RT throttling, CBS exhaustion, RR
+/// quantum rotation, or EEVDF slice expiry).
+#[inline]
+pub const fn should_resched_after_budget_settlement(out: &ExecBudgetResult) -> bool {
+    out.preempted_by_quota
+        || out.quota_contention_deferred
+        || out.rt_throttled
+        || out.dl_throttled
+        || out.rr_expired
+        || out.fair_slice_expired
+}
+
+/// Scheduler follow-up actions derived from settling an execution interval on
+/// the currently executing task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecSettlementActions {
+    /// Whether the current CPU must assert `need_resched`.
+    pub set_need_resched: bool,
+    /// Whether this settlement committed a hard enforcement throttle/exhaustion
+    /// (cgroup quota, quota contention deferral, RT bandwidth, or CBS) that
+    /// requires persistent mandatory descheduling across lock contention.
+    pub mandatory_desched: bool,
+    /// Optional throttle-retry expiry timestamp (ns) to arm when cgroup quota
+    /// charging was transiently deferred by lock contention.
+    pub throttle_retry_ns: Option<u64>,
+}
+
+/// Compute scheduler follow-up actions after settling execution on `current`.
+///
+/// Applies to BOTH resumable modes (`KeepArmed` and `Park`) so budget
+/// exhaustion or contention deferral committed right before an aborted halt
+/// or early wait-loop exit is never silently discarded before returning to
+/// userspace.
+#[inline]
+pub const fn exec_settlement_actions(
+    out: &ExecBudgetResult,
+    disarm_mode: ExecDisarmMode,
+    needs_exit_progress: bool,
+    now_budget_ns: u64,
+    tick_ns: u64,
+) -> ExecSettlementActions {
+    if matches!(disarm_mode, ExecDisarmMode::Disarm) || !should_resched_after_budget_settlement(out)
+    {
+        return ExecSettlementActions {
+            set_need_resched: false,
+            mandatory_desched: false,
+            throttle_retry_ns: None,
+        };
+    }
+    let mandatory_desched = out.preempted_by_quota
+        || out.rt_throttled
+        || out.dl_throttled
+        || (out.quota_contention_deferred && !needs_exit_progress);
+    let throttle_retry_ns = if out.quota_contention_deferred && !needs_exit_progress {
+        Some(now_budget_ns.saturating_add(tick_ns))
+    } else {
+        None
+    };
+    ExecSettlementActions {
+        set_need_resched: true,
+        mandatory_desched,
+        throttle_retry_ns,
+    }
+}
+
+/// Apply computed settlement follow-up actions on `cpu_id` without invoking
+/// the scheduler (safe under a held PCB lock and `IF=0`).
+#[inline]
+pub fn apply_exec_settlement_actions(actions: ExecSettlementActions, cpu_id: usize) {
+    if actions.mandatory_desched {
+        crate::scheduler_hook::mark_mandatory_desched_retry();
+    } else if actions.set_need_resched {
+        cpu_local::current_cpu().set_need_resched();
+    }
+    if let Some(retry_ns) = actions.throttle_retry_ns {
+        crate::cgroup::note_throttle_expiry_on_cpu(cpu_id, retry_ns);
+    }
+}
+
+/// Fixed slot count per CPU for lock-free tracking of tasks carrying deferred
+/// cgroup execution debt (`cpu_quota_debt_ns > 0`).
+pub const DEFERRED_DEBT_SLOTS: usize = 8;
+
+/// Lock-free per-CPU tracker for PIDs whose cgroup execution charge was
+/// transiently deferred due to cgroup lock contention.
+///
+/// Uses an epoch-guarded overflow latch (`overflow_epoch` vs
+/// `overflow_cleared_epoch`) so an independent bounded recovery scan running
+/// BEFORE `SCHED_DEADLINE` early-return selection can make bounded progress
+/// across blocked/overflowed debtors and cleanly clear overflow once an entire
+/// uncontended pass finishes without masking concurrent new overflows.
+pub struct DeferredCgroupDebtTracker {
+    slots: [core::sync::atomic::AtomicUsize; DEFERRED_DEBT_SLOTS],
+    overflow_epoch: AtomicU64,
+    overflow_cleared_epoch: AtomicU64,
+}
+
+impl DeferredCgroupDebtTracker {
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { core::sync::atomic::AtomicUsize::new(0) }; DEFERRED_DEBT_SLOTS],
+            overflow_epoch: AtomicU64::new(0),
+            overflow_cleared_epoch: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record_pid(&self, pid: usize) {
+        if pid == 0 {
+            return;
+        }
+        for slot in &self.slots {
+            if slot.load(AtomicOrdering::Acquire) == pid {
+                return;
+            }
+        }
+        for slot in &self.slots {
+            if slot
+                .compare_exchange(0, pid, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let _ = self.overflow_epoch.fetch_update(
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+            |v| Some(v.wrapping_add(1).max(1)),
+        );
+    }
+
+    pub fn overflow_epoch(&self) -> u64 {
+        self.overflow_epoch.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn is_overflow_active(&self) -> bool {
+        self.overflow_epoch.load(AtomicOrdering::Acquire)
+            != self.overflow_cleared_epoch.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.is_overflow_active()
+            || self
+                .slots
+                .iter()
+                .any(|s| s.load(AtomicOrdering::Acquire) != 0)
+    }
+
+    pub fn take_batch(&self, out: &mut [usize; DEFERRED_DEBT_SLOTS]) -> (usize, bool, u64) {
+        let mut count = 0usize;
+        for slot in &self.slots {
+            let pid = slot.swap(0, AtomicOrdering::AcqRel);
+            if pid != 0 && count < DEFERRED_DEBT_SLOTS {
+                out[count] = pid;
+                count += 1;
+            }
+        }
+        let epoch = self.overflow_epoch.load(AtomicOrdering::Acquire);
+        let overflow_active = epoch != self.overflow_cleared_epoch.load(AtomicOrdering::Acquire);
+        (count, overflow_active, epoch)
+    }
+
+    /// Clear overflow ONLY if no newer overflow occurred since `started_epoch`
+    /// was captured at the beginning of the recovery pass.
+    pub fn finish_overflow_recovery(&self, started_epoch: u64) -> bool {
+        if started_epoch == 0 {
+            return false;
+        }
+        if self.overflow_epoch.load(AtomicOrdering::Acquire) == started_epoch {
+            self.overflow_cleared_epoch
+                .store(started_epoch, AtomicOrdering::Release);
+            // Re-check after store so a concurrent `record_pid` overflow is
+            // never masked.
+            self.overflow_epoch.load(AtomicOrdering::Acquire) == started_epoch
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub fn reset(&self) {
+        for slot in &self.slots {
+            slot.store(0, AtomicOrdering::Release);
+        }
+        self.overflow_epoch.store(0, AtomicOrdering::Release);
+        self.overflow_cleared_epoch
+            .store(0, AtomicOrdering::Release);
+    }
+}
+
+static DEFERRED_CGROUP_DEBT: [DeferredCgroupDebtTracker; cpu_local::MAX_CPUS] =
+    [const { DeferredCgroupDebtTracker::new() }; cpu_local::MAX_CPUS];
+
+/// Outcome of draining per-CPU deferred cgroup execution debt slots before selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeferredDebtDrainOutcome {
+    pub drained_pids: usize,
+    /// True only when an actual slot repayment encountered contention during this pass.
+    pub any_deferred_or_contended: bool,
+    /// True when pre-existing overflow requires bounded recovery progression.
+    pub overflow_active: bool,
+    /// Snapshot of `overflow_epoch` at drain time for epoch-safe recovery clearing.
+    pub overflow_epoch: u64,
+}
+
+/// Record `pid` for bounded non-blocking cgroup debt repayment on `cpu_id`.
+#[inline]
+pub fn record_deferred_cgroup_debt(cpu_id: usize, pid: usize) {
+    if cpu_id < cpu_local::MAX_CPUS && pid != 0 {
+        DEFERRED_CGROUP_DEBT[cpu_id].record_pid(pid);
+    }
+}
+
+/// Drain pending deferred cgroup debt slots on `cpu_id` using non-blocking
+/// `try_get_process` / `try_lock`.
+///
+/// Arms a one-tick throttle retry expiry when slot repayment encounters
+/// contention; overflow retry publication is managed by the caller's bounded
+/// recovery cursor so an uncontended recovery pass that clears overflow stops
+/// publishing retries immediately.
+pub fn drain_deferred_cgroup_debt_for_cpu(
+    cpu_id: usize,
+    now_ns: u64,
+    tick_ns: u64,
+) -> DeferredDebtDrainOutcome {
+    drain_deferred_cgroup_debt_with_lookup(cpu_id, now_ns, tick_ns, crate::process::try_get_process)
+}
+
+fn drain_deferred_cgroup_debt_with_lookup<Lookup>(
+    cpu_id: usize,
+    now_ns: u64,
+    tick_ns: u64,
+    mut try_lookup: Lookup,
+) -> DeferredDebtDrainOutcome
+where
+    Lookup: FnMut(crate::process::ProcessId) -> Option<Option<crate::process::ProcessArc>>,
+{
+    if cpu_id >= cpu_local::MAX_CPUS {
+        return DeferredDebtDrainOutcome {
+            drained_pids: 0,
+            any_deferred_or_contended: false,
+            overflow_active: false,
+            overflow_epoch: 0,
+        };
+    }
+    let tracker = &DEFERRED_CGROUP_DEBT[cpu_id];
+    if !tracker.has_pending() {
+        return DeferredDebtDrainOutcome {
+            drained_pids: 0,
+            any_deferred_or_contended: false,
+            overflow_active: false,
+            overflow_epoch: 0,
+        };
+    }
+    let mut batch = [0usize; DEFERRED_DEBT_SLOTS];
+    let (count, overflow_active, overflow_epoch) = tracker.take_batch(&mut batch);
+    let mut any_deferred_or_contended = false;
+    for &pid in &batch[..count] {
+        match try_lookup(pid) {
+            None => {
+                tracker.record_pid(pid);
+                any_deferred_or_contended = true;
+            }
+            Some(None) => {}
+            Some(Some(pcb)) => match pcb.try_lock() {
+                None => {
+                    tracker.record_pid(pid);
+                    any_deferred_or_contended = true;
+                }
+                Some(mut proc) => {
+                    if proc.cpu_quota_debt_ns > 0 {
+                        match retry_cgroup_exec_debt_locked(&mut proc, now_ns) {
+                            crate::cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
+                                tracker.record_pid(pid);
+                                any_deferred_or_contended = true;
+                            }
+                            crate::cgroup::CpuQuotaStatus::Throttled(until) => {
+                                crate::cgroup::note_throttle_expiry_on_cpu(cpu_id, until);
+                            }
+                            crate::cgroup::CpuQuotaStatus::Allowed
+                            | crate::cgroup::CpuQuotaStatus::Unlimited => {}
+                        }
+                    }
+                }
+            },
+        }
+    }
+    if any_deferred_or_contended {
+        crate::cgroup::note_throttle_expiry_on_cpu(cpu_id, now_ns.saturating_add(tick_ns));
+    }
+    DeferredDebtDrainOutcome {
+        drained_pids: count,
+        any_deferred_or_contended,
+        overflow_active,
+        overflow_epoch,
+    }
+}
+
+/// Outcome of inspecting/retrying a task's deferred cgroup execution debt
+/// (`cpu_quota_debt_ns`) while holding its PCB lock during ready-queue migration
+/// (R7-01 / R7-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MigrationDebtState {
+    /// `true` iff `proc.cpu_quota_debt_ns > 0` still remains after retrying
+    /// (transient cgroup lock contention) and MUST be published to the
+    /// destination (or rollback source) CPU's deferred-debt tracker.
+    pub has_deferred_debt: bool,
+    /// Throttle expiry returned if retrying the debt just throttled the cgroup.
+    pub throttle_until: Option<u64>,
+}
+
+/// Retry any pending `cpu_quota_debt_ns` on an off-CPU task about to migrate
+/// between ready queues, without double-charging CBS, RT, RR, or `cpuacct`.
+///
+/// Called under the task's PCB lock (`READY_QUEUE -> PCB -> CGROUP_REGISTRY`
+/// non-blocking order). If the cgroup lock is transiently contended, returns
+/// `has_deferred_debt = true` so the migration explicitly transfers recovery
+/// responsibility to the destination CPU (or back to the source CPU on rollback).
+pub fn settle_or_capture_migration_debt_locked(
+    proc: &mut crate::process::Process,
+    now_ns: u64,
+) -> MigrationDebtState {
+    if proc.cpu_quota_debt_ns == 0 {
+        return MigrationDebtState::default();
+    }
+    match retry_cgroup_exec_debt_locked(proc, now_ns) {
+        crate::cgroup::CpuQuotaStatus::ContentionDeferred(_) => MigrationDebtState {
+            has_deferred_debt: proc.cpu_quota_debt_ns > 0,
+            throttle_until: None,
+        },
+        crate::cgroup::CpuQuotaStatus::Throttled(until) => MigrationDebtState {
+            has_deferred_debt: proc.cpu_quota_debt_ns > 0,
+            throttle_until: Some(until),
+        },
+        crate::cgroup::CpuQuotaStatus::Allowed | crate::cgroup::CpuQuotaStatus::Unlimited => {
+            MigrationDebtState {
+                has_deferred_debt: proc.cpu_quota_debt_ns > 0,
+                throttle_until: None,
+            }
+        }
+    }
+}
+
+/// Publish transferred deferred-debt and/or throttle-expiry tracking onto
+/// `cpu_id` after a ready-queue migration commit, rejection, or rollback
+/// (R7-01 / R7-2).
+#[inline]
+pub fn publish_migrated_debt_tracking(
+    cpu_id: usize,
+    pid: crate::process::ProcessId,
+    debt: MigrationDebtState,
+    now_ns: u64,
+    tick_ns: u64,
+) {
+    if debt.has_deferred_debt {
+        record_deferred_cgroup_debt(cpu_id, pid);
+        crate::cgroup::note_throttle_expiry_on_cpu(cpu_id, now_ns.saturating_add(tick_ns));
+    }
+    if let Some(until_ns) = debt.throttle_until {
+        if until_ns != u64::MAX {
+            crate::cgroup::note_throttle_expiry_on_cpu(cpu_id, until_ns);
+        }
+    }
+}
+
+/// Publish transferred deferred-debt and/or throttle-expiry tracking onto
+/// `cpu_id` **while still holding the destination (or rollback source) ready
+/// queue lock** (R8-1 / R8-01).
+///
+/// Lock-free (atomics only): calling this before releasing the queue guard
+/// guarantees that any subsequent `select_next_with_cursor_in_queue` on
+/// `cpu_id` sees the transferred debtor in `DEFERRED_CGROUP_DEBT[cpu_id]`
+/// before scanning `SCHED_DEADLINE` siblings, even if the migrating CPU stalls
+/// on source-queue cleanup.
+#[inline]
+pub fn publish_migrated_debt_under_queue_lock(
+    cpu_id: usize,
+    pid: crate::process::ProcessId,
+    debt: Option<(MigrationDebtState, u64)>,
+    tick_ns: u64,
+) {
+    if let Some((debt_state, debt_now_ns)) = debt {
+        publish_migrated_debt_tracking(cpu_id, pid, debt_state, debt_now_ns, tick_ns);
+    }
+}
+
+/// Bounded non-wrapping overflow-recovery cursor state separating forward
+/// traversal progress from sweep certification (R6-01 / R6-02 / R7-04).
+///
+/// - `after`: non-wrapping position strictly advancing toward the highest key;
+///   NEVER reset mid-sweep on queue mutations or overflow-epoch increments so
+///   high-key blocked debtors cannot starve under continuous queue churn.
+///   On a static queue of `N` entries, a full pass completes in `ceil(N / budget)`
+///   steps (`budget = 16`); under live churn, each step strictly advances across
+///   up to `budget` distinct keys `> after` (visiting any keys inserted strictly
+///   between `after` and a target key monotonically without restarting at 0).
+/// - `certifiable`: remains `true` only when the entire pass from `None` to
+///   end-of-queue ran without skips, queue mutations, or newer overflow epochs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeferredDebtRecoveryState<K: Copy> {
+    pub after: Option<K>,
+    pub sweep_overflow_epoch: u64,
+    pub sweep_queue_epoch: u64,
+    pub certifiable: bool,
+}
+
+impl<K: Copy> DeferredDebtRecoveryState<K> {
+    pub const fn new() -> Self {
+        Self {
+            after: None,
+            sweep_overflow_epoch: 0,
+            sweep_queue_epoch: 0,
+            certifiable: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.after = None;
+        self.sweep_overflow_epoch = 0;
+        self.sweep_queue_epoch = 0;
+        self.certifiable = false;
+    }
+}
+
+/// Outcome of one bounded non-wrapping overflow-recovery step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredDebtRecoveryStep {
+    /// More entries remain strictly after `state.after`; schedule next step.
+    InProgress,
+    /// Reached end-of-queue cleanly with zero skips/mutations/newer overflows;
+    /// caller may clear overflow via `finish_deferred_cgroup_debt_overflow(cpu, epoch)`.
+    SweepCertified(u64),
+    /// Reached end-of-queue, but skips, queue churn, or newer overflows
+    /// invalidated certification; `state.after` has wrapped cleanly to `None`
+    /// for a fresh certification sweep.
+    SweepCompletedNeedsRecert,
+}
+
+/// Advance one bounded, strictly non-wrapping overflow-recovery step of up to
+/// `budget` entries using `next_gt(after)` (which MUST return the smallest
+/// entry strictly greater than `after`, or `None` at end-of-queue — never
+/// wrapping back to the beginning).
+pub fn advance_non_wrapping_recovery<K, V, Next, Visit>(
+    state: &mut DeferredDebtRecoveryState<K>,
+    live_overflow_epoch: u64,
+    live_queue_epoch: u64,
+    budget: usize,
+    mut next_gt: Next,
+    mut visit: Visit,
+) -> DeferredDebtRecoveryStep
+where
+    K: Copy,
+    Next: FnMut(Option<K>) -> Option<(K, V)>,
+    Visit: FnMut(K, V) -> bool,
+{
+    if state.after.is_none() {
+        state.sweep_overflow_epoch = live_overflow_epoch;
+        state.sweep_queue_epoch = live_queue_epoch;
+        state.certifiable = true;
+    } else if state.sweep_overflow_epoch != live_overflow_epoch
+        || state.sweep_queue_epoch != live_queue_epoch
+    {
+        // Queue churn or newer overflow invalidates certification of THIS pass
+        // without resetting `state.after`, guaranteeing forward progress to
+        // high-key debtors before restarting certification at `None`.
+        state.certifiable = false;
+    }
+
+    let mut visited = 0usize;
+    let mut reached_end = false;
+    while visited < budget {
+        let Some((key, val)) = next_gt(state.after) else {
+            reached_end = true;
+            break;
+        };
+        state.after = Some(key);
+        visited += 1;
+        if !visit(key, val) {
+            state.certifiable = false;
+        }
+    }
+    if !reached_end && next_gt(state.after).is_none() {
+        reached_end = true;
+    }
+
+    if reached_end {
+        let started_epoch = state.sweep_overflow_epoch;
+        let can_certify = state.certifiable
+            && started_epoch == live_overflow_epoch
+            && state.sweep_queue_epoch == live_queue_epoch;
+        state.reset();
+        if can_certify {
+            DeferredDebtRecoveryStep::SweepCertified(started_epoch)
+        } else {
+            DeferredDebtRecoveryStep::SweepCompletedNeedsRecert
+        }
+    } else {
+        DeferredDebtRecoveryStep::InProgress
+    }
+}
+
+/// Complete an uncontended bounded overflow recovery pass on `cpu_id`, clearing
+/// overflow if and only if no newer overflow occurred after `started_epoch`.
+#[inline]
+pub fn finish_deferred_cgroup_debt_overflow(cpu_id: usize, started_epoch: u64) -> bool {
+    if cpu_id < cpu_local::MAX_CPUS {
+        DEFERRED_CGROUP_DEBT[cpu_id].finish_overflow_recovery(started_epoch)
+    } else {
+        false
+    }
+}
+
+/// Reset per-CPU deferred cgroup debt trackers between hosted tests.
+#[cfg(test)]
+pub fn reset_deferred_cgroup_debt_for_test() {
+    for tracker in &DEFERRED_CGROUP_DEBT {
+        tracker.reset();
+    }
+}
+
+/// Settle any outstanding execution interval on the currently executing task
+/// while holding its PCB lock with local IRQs masked.
+///
+/// Consumes `take_elapsed_ns(now_mono_ns)` once, charges all budgets (including
+/// any existing cgroup debt), publishes CBS replenishment deadlines, and applies
+/// `disarm_mode` (`KeepArmed`, `Park`, or `Disarm`).
+pub fn settle_current_exec_locked(
+    proc: &mut crate::process::Process,
+    cpu_id: usize,
+    now_mono_ns: u64,
+    now_budget_ns: u64,
+    tick_ns: u64,
+    disarm_mode: ExecDisarmMode,
+) -> Option<ExecBudgetResult> {
+    let delta_ns = proc.eevdf.take_elapsed_ns(now_mono_ns);
+    let has_debt = proc.cpu_quota_debt_ns > 0 && proc.cpu_quota_debt_cgid == proc.cgroup_id;
+    let result = if delta_ns > 0 || has_debt {
+        let out = charge_task_exec_budgets(proc, cpu_id, now_budget_ns, delta_ns, tick_ns);
+        if out.dl_replenish_ns > 0 {
+            crate::process::note_dl_replenish_ns(cpu_id, out.dl_replenish_ns);
+        }
+        Some(out)
+    } else {
+        None
+    };
+    match disarm_mode {
+        ExecDisarmMode::KeepArmed => {}
+        ExecDisarmMode::Park => {
+            proc.eevdf.park_exec();
+            crate::process::set_current_cpu_exec_parked(cpu_id, true);
+        }
+        ExecDisarmMode::Disarm => {
+            proc.eevdf.disarm_exec();
+            crate::process::set_current_cpu_exec_parked(cpu_id, false);
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1435,6 +2287,8 @@ static RT_BW_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     #[test]
@@ -1868,7 +2722,7 @@ mod tests {
     fn sub_ms_account_elapsed_enables_immediate_wakeup_preemption_and_no_double_bill() {
         let mut spinner = EevdfEntity::new_initial(NICE_0_LOAD);
         spinner.place(10_000_000, true);
-        spinner.exec_start_ns = 1_000_000;
+        spinner.arm_exec(1_000_000);
 
         // Spinner runs 50 us before a peer wakes on the same CPU.
         let (charged, expired) = spinner.account_elapsed_ns(1_050_000);
@@ -1945,13 +2799,43 @@ mod tests {
         assert_eq!(task.adaptive_slice_ns(DEFAULT_SLICE_NS), MIN_SLICE_NS);
     }
 
+    fn retry_hosted_sched_contention<T>(mut op: impl FnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(val) = op() {
+                return val;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "persistent hosted cgroup lock contention"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn drain_cgroup_debt_bounded(
+        proc: &mut crate::process::Process,
+        now_ns: u64,
+    ) -> crate::cgroup::CpuQuotaStatus {
+        retry_hosted_sched_contention(|| {
+            if proc.cpu_quota_debt_ns == 0 {
+                return Some(crate::cgroup::CpuQuotaStatus::Allowed);
+            }
+            let status = retry_cgroup_exec_debt_locked(proc, now_ns);
+            (!matches!(status, crate::cgroup::CpuQuotaStatus::ContentionDeferred(_)))
+                .then_some(status)
+        })
+    }
+
     #[test]
     fn switch_out_exact_exec_charges_cgroup_quota_cpuacct_dl_and_rt_without_ticks() {
         use crate::cgroup::{self, CgroupControllers, CgroupLimits, CpuQuotaStatus};
         use crate::process::{Process, ProcessNameSnapshot};
 
         const TICK_NS: u64 = 1_000_000;
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
         let _rt_guard = RT_BW_TEST_LOCK.lock();
+        cgroup::reset_throttle_trackers_for_test();
         reset_rt_bandwidth_for_test();
 
         // 1. Sub-ms switch-out after 700 us charges exact 700 us to cgroup cpuacct,
@@ -1975,16 +2859,20 @@ mod tests {
         {
             let mut proc = pcb.lock();
             proc.cgroup_id = cgid;
-            proc.eevdf.exec_start_ns = 1_000_000;
+            proc.eevdf.arm_exec(1_000_000);
 
             // Switch-out at +700 us without any 1 ms tick firing.
             let delta = proc.eevdf.take_elapsed_ns(1_700_000);
             assert_eq!(delta, 700_000);
-            let mut res = charge_task_exec_budgets(&mut proc, 2, 1_000_000, delta, TICK_NS);
-            while proc.cpu_quota_debt_ns != 0 {
-                res = charge_task_exec_budgets(&mut proc, 2, 1_000_000, 0, TICK_NS);
+            let res = charge_task_exec_budgets(&mut proc, 2, 1_000_000, delta, TICK_NS);
+            let mut throttled_now = res.preempted_by_quota && !res.quota_contention_deferred;
+            if proc.cpu_quota_debt_ns != 0 {
+                throttled_now |= matches!(
+                    drain_cgroup_debt_bounded(&mut proc, 1_000_000),
+                    CpuQuotaStatus::Throttled(_)
+                );
             }
-            assert!(!res.preempted_by_quota);
+            assert!(!throttled_now);
             assert_eq!(
                 cg.get_stats().cpu_time_ns,
                 700_000,
@@ -1995,8 +2883,8 @@ mod tests {
             let tick_delta = proc.eevdf.take_elapsed_or_fallback(2_000_000, TICK_NS);
             assert_eq!(tick_delta, 300_000);
             let _ = charge_task_exec_budgets(&mut proc, 2, 2_000_000, tick_delta, TICK_NS);
-            while proc.cpu_quota_debt_ns != 0 {
-                let _ = charge_task_exec_budgets(&mut proc, 2, 2_000_000, 0, TICK_NS);
+            if proc.cpu_quota_debt_ns != 0 {
+                let _ = drain_cgroup_debt_bounded(&mut proc, 2_000_000);
             }
             assert_eq!(
                 cg.get_stats().cpu_time_ns,
@@ -2005,23 +2893,40 @@ mod tests {
             );
             assert_eq!(proc.cpu_time, 1);
 
+            // Sub-microsecond bursts (1000 x 500 ns) accumulate with zero truncation loss.
+            let mut sub_clock = 2_000_000u64;
+            for _ in 0..1_000u64 {
+                sub_clock += 500;
+                let d = proc.eevdf.take_elapsed_ns(sub_clock);
+                assert_eq!(d, 500);
+                let _ = charge_task_exec_budgets(&mut proc, 2, 2_000_000, d, TICK_NS);
+                if proc.cpu_quota_debt_ns != 0 {
+                    let _ = drain_cgroup_debt_bounded(&mut proc, 2_000_000);
+                }
+            }
+            assert_eq!(cg.get_stats().cpu_time_ns, 1_500_000);
+
             // Tick-evasion loop: compute 800 us and sleep across every 1 ms tick
-            // (zero ticks ever hit while running). After 12 iterations (9.6 ms + 1 ms = 10.6 ms > 10 ms)
+            // (zero ticks ever hit while running). After 11 iterations (8.8 ms + 1.5 ms = 10.3 ms > 10 ms)
             // cpu.max must throttle the cgroup and increment nr_throttled.
             let mut throttled = false;
             let mut clock_mono = 3_100_000u64;
             for step in 0..13u64 {
-                proc.eevdf.exec_start_ns = clock_mono;
+                proc.eevdf.arm_exec(clock_mono);
                 clock_mono += 800_000; // 800 us compute
                 let d = proc.eevdf.take_elapsed_ns(clock_mono);
                 assert_eq!(d, 800_000);
-                proc.eevdf.exec_start_ns = 0; // parked across tick
+                proc.eevdf.park_exec(); // parked across tick
                 let period_now = (3 + step).saturating_mul(TICK_NS);
-                let mut out = charge_task_exec_budgets(&mut proc, 2, period_now, d, TICK_NS);
-                while proc.cpu_quota_debt_ns != 0 {
-                    out = charge_task_exec_budgets(&mut proc, 2, period_now, 0, TICK_NS);
+                let out = charge_task_exec_budgets(&mut proc, 2, period_now, d, TICK_NS);
+                let mut hit = out.preempted_by_quota && !out.quota_contention_deferred;
+                if proc.cpu_quota_debt_ns != 0 {
+                    hit |= matches!(
+                        drain_cgroup_debt_bounded(&mut proc, period_now),
+                        CpuQuotaStatus::Throttled(_)
+                    );
                 }
-                if out.preempted_by_quota {
+                if hit {
                     throttled = true;
                     break;
                 }
@@ -2035,13 +2940,16 @@ mod tests {
                 cg.get_stats().cpu_nr_throttled >= 1,
                 "nr_throttled must increment on sub-ms switch-out quota exhaustion"
             );
-            loop {
+            let status = retry_hosted_sched_contention(|| {
                 match cgroup::charge_cpu_quota(cgid, 1, 20_000_000) {
-                    CpuQuotaStatus::ContentionDeferred(_) => core::hint::spin_loop(),
-                    CpuQuotaStatus::Throttled(_) => break,
-                    other => panic!("expected Throttled until period replenishment, got {other:?}"),
+                    CpuQuotaStatus::ContentionDeferred(_) => None,
+                    other => Some(other),
                 }
-            }
+            });
+            assert!(
+                matches!(status, CpuQuotaStatus::Throttled(_)),
+                "expected Throttled until period replenishment, got {status:?}"
+            );
             assert!(
                 proc.cpu_time >= 10,
                 "process cpu_time must reflect sub-ms accumulated execution"
@@ -2063,7 +2971,7 @@ mod tests {
             proc.sched_deadline = 10_000_000;
             proc.sched_period = 10_000_000;
             proc.dl.init_cbs(5_000_000, 1_000_000, 10_000_000);
-            proc.eevdf.exec_start_ns = 5_000_000;
+            proc.eevdf.arm_exec(5_000_000);
 
             let d1 = proc.eevdf.take_elapsed_ns(5_700_000);
             let out1 = charge_task_exec_budgets(&mut proc, 2, 5_000_000, d1, TICK_NS);
@@ -2090,7 +2998,7 @@ mod tests {
             let mut proc = rt_pcb.lock();
             proc.sched_policy = SCHED_FIFO;
             proc.priority = 50;
-            proc.eevdf.exec_start_ns = 10_000_000;
+            proc.eevdf.arm_exec(10_000_000);
 
             let d1 = proc.eevdf.take_elapsed_ns(10_700_000);
             assert_eq!(d1, 700_000);
@@ -2104,5 +3012,1507 @@ mod tests {
 
         let _ = cgroup::delete_cgroup(cgid);
         reset_rt_bandwidth_for_test();
+        cgroup::reset_throttle_trackers_for_test();
+    }
+
+    #[test]
+    fn exec_clock_states_preserve_long_deltas_reject_parked_and_equal_fabrication() {
+        let mut entity = EevdfEntity::new_initial(NICE_0_LOAD);
+        // Inactive with valid clock must not implicitly arm or fabricate a tick.
+        assert_eq!(entity.take_elapsed_ns(5_000_000), 0);
+        assert_eq!(entity.exec_start_ns, 0);
+        assert_eq!(entity.take_elapsed_or_fallback(5_000_000, 1_000_000), 0);
+
+        // Parked in-place task must always return 0 even on fallback tick (remote signal wake race).
+        entity.arm_exec(5_000_000);
+        entity.park_exec();
+        assert!(entity.is_exec_parked());
+        assert_eq!(entity.take_elapsed_ns(8_000_000), 0);
+        assert_eq!(entity.take_elapsed_or_fallback(8_000_000, 1_000_000), 0);
+        assert_eq!(entity.take_elapsed_or_fallback(0, 1_000_000), 0);
+
+        // ActiveUnclocked (early boot) uses fallback until monotonic clock becomes nonzero.
+        entity.arm_exec(0);
+        assert_eq!(entity.exec_clock_state, ExecClockState::ActiveUnclocked);
+        assert_eq!(entity.take_elapsed_or_fallback(0, 1_000_000), 1_000_000);
+        assert_eq!(
+            entity.take_elapsed_or_fallback(10_000_000, 1_000_000),
+            1_000_000
+        );
+        assert_eq!(entity.exec_clock_state, ExecClockState::Active);
+        assert_eq!(entity.exec_start_ns, 10_000_000);
+
+        // Equal and regressed monotonic timestamps must return 0 and NEVER move anchor backwards.
+        assert_eq!(entity.take_elapsed_ns(10_000_000), 0);
+        assert_eq!(entity.take_elapsed_or_fallback(10_000_000, 1_000_000), 0);
+        assert_eq!(entity.take_elapsed_ns(9_500_000), 0);
+        assert_eq!(entity.take_elapsed_or_fallback(9_500_000, 1_000_000), 0);
+        assert_eq!(entity.exec_start_ns, 10_000_000);
+
+        // Long interval (> MAX_SLICE_NS = 100 ms) must NOT be clamped/discarded.
+        assert_eq!(entity.take_elapsed_ns(260_000_000), 250_000_000);
+        assert_eq!(entity.exec_start_ns, 260_000_000);
+
+        // EEVDF place() and save_lag_for_reason() must NOT clear an active execution clock.
+        entity.place(50_000_000, false);
+        assert_eq!(entity.exec_start_ns, 260_000_000);
+        assert_eq!(entity.exec_clock_state, ExecClockState::Active);
+        entity.save_lag_for_reason(50_000_000, DequeueReason::Throttle);
+        assert_eq!(entity.exec_start_ns, 260_000_000);
+        assert_eq!(entity.exec_clock_state, ExecClockState::Active);
+    }
+
+    #[test]
+    fn shared_cgroup_and_rt_exhaustion_blocks_siblings_and_tracks_overrun_usage() {
+        use crate::cgroup::{
+            self, CgroupControllers, CgroupLimits, CpuQuotaEligibility, CpuQuotaStatus,
+        };
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        const TICK_NS: u64 = 1_000_000;
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        let _rt_guard = RT_BW_TEST_LOCK.lock();
+        cgroup::reset_throttle_trackers_for_test();
+        reset_rt_bandwidth_for_test();
+
+        // Shared parent (2 ms quota / 100 ms) with unlimited child containing tasks A and B.
+        let parent = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("create parent");
+        parent
+            .set_limit(CgroupLimits {
+                cpu_max: Some((2_000, 100_000)),
+                ..Default::default()
+            })
+            .expect("set parent quota");
+        let child =
+            cgroup::create_cgroup(parent.id(), CgroupControllers::CPU).expect("create child");
+
+        let pcb_a = Process::try_new_pcb(
+            910_011,
+            0,
+            ProcessNameSnapshot::from_parts("sib_a", ""),
+            120,
+        )
+        .expect("pcb a");
+        {
+            let mut a = pcb_a.lock();
+            a.cgroup_id = child.id();
+            a.eevdf.arm_exec(10_000_000);
+            // Exhaust parent's 2 ms quota in one 2.5 ms burst.
+            let d = a.eevdf.take_elapsed_ns(12_500_000);
+            let out = charge_task_exec_budgets(&mut a, 3, 10_000_000, d, TICK_NS);
+            let mut hit = out.preempted_by_quota && !out.quota_contention_deferred;
+            if a.cpu_quota_debt_ns != 0 {
+                hit |= matches!(
+                    drain_cgroup_debt_bounded(&mut a, 10_000_000),
+                    CpuQuotaStatus::Throttled(_)
+                );
+            }
+            assert!(hit);
+            // Sibling in the same unlimited child immediately sees parent throttling.
+            let elig = retry_hosted_sched_contention(|| {
+                let e =
+                    cgroup::check_cpu_quota_eligibility_for_cpu(child.id(), 11_000_000, Some(3));
+                (e != CpuQuotaEligibility::Contended).then_some(e)
+            });
+            assert!(matches!(elig, CpuQuotaEligibility::ThrottledUntil(_)));
+            // Additional execution while already throttled still records cpuacct without inflating nr_throttled.
+            let throttled_before = parent.get_stats().cpu_nr_throttled;
+            let _ = charge_task_exec_budgets(&mut a, 3, 12_000_000, 500_000, TICK_NS);
+            if a.cpu_quota_debt_ns != 0 {
+                let _ = drain_cgroup_debt_bounded(&mut a, 12_000_000);
+            }
+            assert_eq!(child.get_stats().cpu_time_ns, 3_000_000);
+            assert_eq!(parent.get_stats().cpu_time_ns, 3_000_000);
+            assert_eq!(parent.get_stats().cpu_nr_throttled, throttled_before);
+        }
+
+        // RT bandwidth exhaustion by FIFO A rejects native RT peer B and falls back PI-boosted Fair to Fair.
+        let pcb_rt = Process::try_new_pcb(
+            910_012,
+            0,
+            ProcessNameSnapshot::from_parts("fifo_a", ""),
+            10,
+        )
+        .expect("pcb rt");
+        {
+            let mut rt = pcb_rt.lock();
+            rt.sched_policy = SCHED_FIFO;
+            rt.priority = 10;
+            rt.eevdf.arm_exec(20_000_000);
+            let d = rt.eevdf.take_elapsed_ns(970_000_000);
+            assert_eq!(d, 950_000_000); // > 100 ms, must not be clamped!
+            let out = charge_task_exec_budgets(&mut rt, 3, 20_000_000, d, TICK_NS);
+            assert!(out.rt_throttled);
+            // Native RT peer is ineligible; PI-boosted Fair owner falls back to Fair.
+            assert_eq!(
+                dispatch_class(SCHED_FIFO, SchedClass::RealTime, 3, 20_000_000),
+                None
+            );
+            assert_eq!(
+                dispatch_class(SCHED_OTHER, SchedClass::RealTime, 3, 20_000_000),
+                Some(SchedClass::Fair)
+            );
+        }
+
+        let _ = cgroup::delete_cgroup(child.id());
+        let _ = cgroup::delete_cgroup(parent.id());
+        reset_rt_bandwidth_for_test();
+        cgroup::reset_throttle_trackers_for_test();
+    }
+
+    #[test]
+    fn exit_charges_cgroup_quota_and_never_resurrects_released_cbs_entity() {
+        use crate::cgroup::{self, CgroupControllers, CgroupLimits, CpuQuotaStatus};
+        use crate::process::{Process, ProcessNameSnapshot, ProcessState};
+
+        const TICK_NS: u64 = 1_000_000;
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        let _rt_guard = RT_BW_TEST_LOCK.lock();
+        cgroup::reset_throttle_trackers_for_test();
+        reset_rt_bandwidth_for_test();
+
+        let cg = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("create exit cg");
+        cg.set_limit(CgroupLimits {
+            cpu_max: Some((1_000, 100_000)),
+            ..Default::default()
+        })
+        .expect("set quota");
+
+        let pcb = Process::try_new_pcb(
+            910_021,
+            0,
+            ProcessNameSnapshot::from_parts("short_exit", ""),
+            120,
+        )
+        .expect("exit pcb");
+        {
+            let mut proc = pcb.lock();
+            proc.cgroup_id = cg.id();
+            // Simulate teardown_claimed already set before terminal settlement.
+            proc.teardown_claimed.store(true, AtomicOrdering::Release);
+            assert!(proc.needs_exit_progress());
+
+            let out = charge_task_exec_budgets(&mut proc, 4, 5_000_000, 1_500_000, TICK_NS);
+            if proc.cpu_quota_debt_ns != 0 {
+                let _ = drain_cgroup_debt_bounded(&mut proc, 5_000_000);
+            }
+            // Exit progress is NOT preempted, yet the cgroup IS charged and throttled!
+            assert!(!out.preempted_by_quota);
+            assert_eq!(cg.get_stats().cpu_time_ns, 1_500_000);
+            assert!(cg.get_stats().cpu_nr_throttled >= 1);
+            let status = retry_hosted_sched_contention(|| {
+                match cgroup::charge_cpu_quota(cg.id(), 1, 6_000_000) {
+                    CpuQuotaStatus::ContentionDeferred(_) => None,
+                    other => Some(other),
+                }
+            });
+            assert!(
+                matches!(status, CpuQuotaStatus::Throttled(_)),
+                "expected Throttled after exit charge, got {status:?}"
+            );
+        }
+
+        // Released CBS entity on a Zombie must never be re-initialized by charge_task_exec_budgets.
+        let dl_pcb = Process::try_new_pcb(
+            910_022,
+            0,
+            ProcessNameSnapshot::from_parts("zombie_dl", ""),
+            0,
+        )
+        .expect("zombie dl pcb");
+        {
+            let mut proc = dl_pcb.lock();
+            proc.sched_policy = SCHED_DEADLINE;
+            proc.sched_runtime = 1_000_000;
+            proc.sched_deadline = 10_000_000;
+            proc.sched_period = 10_000_000;
+            proc.dl.init_cbs(5_000_000, 1_000_000, 10_000_000);
+            proc.state = ProcessState::Zombie;
+            proc.dl.release_bandwidth();
+            assert_eq!(proc.dl.abs_deadline_ns, 0);
+
+            let out = charge_task_exec_budgets(&mut proc, 4, 6_000_000, 500_000, TICK_NS);
+            assert!(!out.dl_throttled);
+            assert_eq!(out.dl_replenish_ns, 0);
+            assert_eq!(proc.dl.abs_deadline_ns, 0);
+            assert_eq!(proc.dl.remaining_runtime_ns, 0);
+        }
+
+        let _ = cgroup::delete_cgroup(cg.id());
+        reset_rt_bandwidth_for_test();
+        cgroup::reset_throttle_trackers_for_test();
+    }
+
+    #[test]
+    fn exact_rr_quantum_overshoot_quota_preempt_fair_progress_and_short_burst_reasons() {
+        use crate::cgroup::{self, CgroupControllers, CgroupLimits};
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        const TICK_NS: u64 = 1_000_000;
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        let _rt_guard = RT_BW_TEST_LOCK.lock();
+        cgroup::reset_throttle_trackers_for_test();
+        reset_rt_bandwidth_for_test();
+
+        // 1. Exact RR quantum with overshoot carry-over and preservation across reset_time_slice().
+        let rr_pcb = Process::try_new_pcb(
+            910_031,
+            0,
+            ProcessNameSnapshot::from_parts("rr_exact", ""),
+            20,
+        )
+        .expect("rr pcb");
+        {
+            let mut rr = rr_pcb.lock();
+            rr.sched_policy = SCHED_RR;
+            rr.priority = 20;
+            rr.init_rr_quantum();
+            rr.eevdf.rt_enqueue_seq = 42;
+
+            let out1 = charge_task_exec_budgets(&mut rr, 5, 10_000_000, 60_000_000, TICK_NS);
+            assert!(!out1.rr_expired);
+            assert_eq!(rr.eevdf.slice_remaining_ns, 40_000_000);
+            assert_eq!(rr.time_slice, 40);
+            assert_eq!(rr.eevdf.rt_enqueue_seq, 42);
+
+            // reset_time_slice() (e.g., no-op setparam or PI recompute) preserves remaining RR quantum.
+            rr.reset_time_slice();
+            assert_eq!(rr.eevdf.slice_remaining_ns, 40_000_000);
+            assert_eq!(rr.time_slice, 40);
+
+            // Second burst of 40.5 ms expires RR quantum, clears rt_enqueue_seq, and carries 0.5 ms overshoot.
+            let out2 = charge_task_exec_budgets(&mut rr, 5, 50_000_000, 40_500_000, TICK_NS);
+            assert!(out2.rr_expired);
+            assert_eq!(rr.eevdf.rt_enqueue_seq, 0);
+            assert_eq!(rr.eevdf.slice_remaining_ns, 99_500_000);
+            assert_eq!(rr.time_slice, 100);
+        }
+
+        // 2. Fair task hitting cgroup quota preemption STILL advances vruntime/slice, and
+        //    throttling or post-expiry blocking does NOT re-arm short_burst.
+        let cg = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("fair quota cg");
+        cg.set_limit(CgroupLimits {
+            cpu_max: Some((500, 100_000)),
+            ..Default::default()
+        })
+        .expect("set tight quota");
+        let fair_pcb = Process::try_new_pcb(
+            910_032,
+            0,
+            ProcessNameSnapshot::from_parts("fair_q", ""),
+            120,
+        )
+        .expect("fair pcb");
+        {
+            let mut fair = fair_pcb.lock();
+            fair.cgroup_id = cg.id();
+            fair.refresh_eevdf_weight();
+            fair.eevdf.place(10_000_000, true);
+            let vr_before = fair.eevdf.vruntime;
+
+            // 1 ms burst exhausts both 500 us quota AND 1 ms short-burst slice.
+            let out = charge_task_exec_budgets(&mut fair, 5, 10_000_000, 1_000_000, TICK_NS);
+            if fair.cpu_quota_debt_ns != 0 {
+                let _ = drain_cgroup_debt_bounded(&mut fair, 10_000_000);
+            }
+            assert!(out.preempted_by_quota);
+            assert!(out.fair_slice_expired);
+            assert!(
+                fair.eevdf.vruntime > vr_before,
+                "quota-preempted fair task must still advance vruntime"
+            );
+            assert!(!fair.eevdf.short_burst);
+            assert!(fair.eevdf.burst_slice_expired);
+
+            // Blocking right after slice expiry (even with renewed full slice_remaining_ns)
+            // must NOT immediately re-arm short_burst.
+            let vr = fair.eevdf.vruntime;
+            fair.eevdf
+                .save_lag_for_reason(vr, DequeueReason::VoluntaryBlock);
+            assert!(!fair.eevdf.short_burst);
+
+            // Re-placing starts a fresh burst, but Throttle dequeue must never grant short_burst.
+            fair.eevdf.place(vr, false);
+            assert!(!fair.eevdf.burst_slice_expired);
+            let vr2 = fair.eevdf.vruntime;
+            fair.eevdf.save_lag_for_reason(vr2, DequeueReason::Throttle);
+            assert!(!fair.eevdf.short_burst);
+        }
+
+        let _ = cgroup::delete_cgroup(cg.id());
+        reset_rt_bandwidth_for_test();
+        cgroup::reset_throttle_trackers_for_test();
+    }
+
+    #[test]
+    fn inactive_clock_strictness_unclocked_fallback_and_park_resume_transitions() {
+        let mut entity = EevdfEntity::new_initial(NICE_0_LOAD);
+        // Even if a stale non-zero `exec_start_ns` were left behind while
+        // `Inactive`, `Inactive` is authoritative and must never bill or fabricate.
+        entity.exec_start_ns = 1_000_000;
+        entity.exec_clock_state = ExecClockState::Inactive;
+        assert_eq!(entity.take_elapsed_ns(5_000_000), 0);
+        assert_eq!(entity.take_elapsed_or_fallback(5_000_000, 1_000_000), 0);
+        assert_eq!(entity.exec_clock_state, ExecClockState::Inactive);
+
+        // `ActiveUnclocked` preserves deferred fallback execution when the
+        // monotonic clock transitions from 0 -> non-zero (e.g., blocked-tick
+        // drain or first live tick), then charges exact deltas thereafter.
+        entity.arm_exec(0);
+        assert_eq!(entity.exec_clock_state, ExecClockState::ActiveUnclocked);
+        assert_eq!(
+            entity.take_elapsed_or_fallback(20_000_000, 2_000_000),
+            2_000_000
+        );
+        assert_eq!(entity.exec_clock_state, ExecClockState::Active);
+        assert_eq!(entity.exec_start_ns, 20_000_000);
+        assert_eq!(
+            entity.take_elapsed_or_fallback(20_600_000, 1_000_000),
+            600_000
+        );
+
+        // Physical park (`Parked`) bills zero across halt/aborted-halt ticks,
+        // and explicit resume (`arm_exec`) immediately restores exact accounting.
+        entity.park_exec();
+        assert!(entity.is_exec_parked());
+        assert_eq!(entity.take_elapsed_or_fallback(25_000_000, 1_000_000), 0);
+        entity.arm_exec(25_000_000);
+        assert!(entity.is_exec_active());
+        assert_eq!(entity.take_elapsed_ns(25_400_000), 400_000);
+    }
+
+    #[test]
+    fn settlement_resched_decision_and_pre_delete_debt_flush_preserve_hierarchy() {
+        use crate::cgroup::{self, CgroupControllers, CgroupLimits};
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        let _rt_guard = RT_BW_TEST_LOCK.lock();
+        cgroup::reset_throttle_trackers_for_test();
+        reset_rt_bandwidth_for_test();
+
+        // 1. Verify `should_resched_after_budget_settlement` covers every budget trigger.
+        let base = ExecBudgetResult {
+            running_class: SchedClass::Fair,
+            charged_class: SchedClass::Fair,
+            charged_cgid: 0,
+            preempted_by_quota: false,
+            quota_contention_deferred: false,
+            rt_throttled: false,
+            dl_throttled: false,
+            dl_replenish_ns: 0,
+            rr_expired: false,
+            fair_slice_expired: false,
+        };
+        assert!(!should_resched_after_budget_settlement(&base));
+        assert!(should_resched_after_budget_settlement(&ExecBudgetResult {
+            preempted_by_quota: true,
+            ..base
+        }));
+        assert!(should_resched_after_budget_settlement(&ExecBudgetResult {
+            quota_contention_deferred: true,
+            ..base
+        }));
+        assert!(should_resched_after_budget_settlement(&ExecBudgetResult {
+            rt_throttled: true,
+            ..base
+        }));
+        assert!(should_resched_after_budget_settlement(&ExecBudgetResult {
+            dl_throttled: true,
+            ..base
+        }));
+        assert!(should_resched_after_budget_settlement(&ExecBudgetResult {
+            rr_expired: true,
+            ..base
+        }));
+        assert!(should_resched_after_budget_settlement(&ExecBudgetResult {
+            fair_slice_expired: true,
+            ..base
+        }));
+
+        // 2. Flushing deferred cgroup debt BEFORE migration + leaf deletion
+        //    guarantees surviving parent and root receive exact cpuacct + quota once.
+        let parent = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("create parent");
+        parent
+            .set_limit(CgroupLimits {
+                cpu_max: Some((5_000, 100_000)),
+                ..Default::default()
+            })
+            .expect("set parent quota");
+        let leaf = cgroup::create_cgroup(parent.id(), CgroupControllers::CPU).expect("create leaf");
+        let root_before = cgroup::root_cgroup().get_stats().cpu_time_ns;
+
+        let pcb = Process::try_new_pcb(
+            910_041,
+            0,
+            ProcessNameSnapshot::from_parts("mig_flush", ""),
+            120,
+        )
+        .expect("mig pcb");
+        {
+            let mut proc = pcb.lock();
+            proc.cgroup_id = leaf.id();
+            proc.cpu_quota_debt_cgid = leaf.id();
+            proc.cpu_quota_debt_ns = 3_000_000;
+
+            // Flush before removing membership / deleting `leaf`.
+            let cgid = proc.cpu_quota_debt_cgid;
+            let debt = core::mem::take(&mut proc.cpu_quota_debt_ns);
+            proc.cpu_quota_debt_cgid = 0;
+            assert_eq!(cgid, leaf.id());
+            assert_eq!(debt, 3_000_000);
+            cgroup::flush_cpu_quota_debt(cgid, debt, 10_000_000);
+            proc.cgroup_id = parent.id();
+        }
+        // Leaf can now be deleted cleanly while parent & root retain exact usage.
+        let _ = cgroup::delete_cgroup(leaf.id());
+        assert_eq!(parent.get_stats().cpu_time_ns, 3_000_000);
+        assert!(cgroup::root_cgroup().get_stats().cpu_time_ns >= root_before + 3_000_000);
+
+        // 3. Fair-to-Fair nice/cgroup reweight updates cached weight cleanly without
+        //    discarding accumulated vruntime or remaining slice.
+        let rw_pcb = Process::try_new_pcb(
+            910_042,
+            0,
+            ProcessNameSnapshot::from_parts("reweight_f", ""),
+            120,
+        )
+        .expect("reweight pcb");
+        {
+            let mut proc = rw_pcb.lock();
+            proc.cgroup_id = parent.id();
+            proc.eevdf.short_burst = false;
+            proc.refresh_eevdf_weight();
+            proc.eevdf.place(50_000_000, false);
+            assert!(!proc.eevdf.account_fair_exec(1_500_000));
+            let vr_before = proc.eevdf.vruntime;
+            let rem_before = proc.eevdf.slice_remaining_ns;
+            proc.nice = 5;
+            proc.refresh_eevdf_weight();
+            assert_eq!(proc.eevdf.vruntime, vr_before);
+            assert_eq!(proc.eevdf.slice_remaining_ns, rem_before);
+            assert!(!proc.eevdf.needs_vruntime_place);
+        }
+
+        assert!(cgroup::delete_cgroup(parent.id()).is_ok());
+        reset_rt_bandwidth_for_test();
+        cgroup::reset_throttle_trackers_for_test();
+    }
+
+    #[test]
+    fn park_settlement_propagates_resched_and_reweight_preserves_sub_ms_vdeadline() {
+        use crate::cgroup;
+        use crate::process::{
+            is_current_cpu_exec_parked, set_current_cpu_exec_parked, Process, ProcessNameSnapshot,
+        };
+
+        const TICK_NS: u64 = 1_000_000;
+        const TEST_CPU: usize = 6;
+        let _cpu_ctx_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        let _rt_guard = RT_BW_TEST_LOCK.lock();
+        cgroup::reset_throttle_trackers_for_test();
+        reset_rt_bandwidth_for_test();
+        crate::scheduler_hook::clear_mandatory_desched_retry();
+        set_current_cpu_exec_parked(TEST_CPU, false);
+
+        // 1. Park settlement exhausting CBS runtime before an aborted halt
+        //    must still emit `set_need_resched == true` (R4-1 / R4-03), while
+        //    setting the physical-park mirror and clearing it on resume.
+        let dl_pcb = Process::try_new_pcb(
+            910_051,
+            0,
+            ProcessNameSnapshot::from_parts("park_dl", ""),
+            0,
+        )
+        .expect("dl pcb");
+        {
+            let mut proc = dl_pcb.lock();
+            proc.sched_policy = SCHED_DEADLINE;
+            proc.sched_runtime = 500_000;
+            proc.sched_deadline = 10_000_000;
+            proc.sched_period = 10_000_000;
+            proc.dl.init_cbs(5_000_000, 500_000, 10_000_000);
+            proc.eevdf.arm_exec(5_000_000);
+
+            let out = settle_current_exec_locked(
+                &mut proc,
+                TEST_CPU,
+                5_600_000,
+                5_000_000,
+                TICK_NS,
+                ExecDisarmMode::Park,
+            )
+            .expect("park settlement produced budget result");
+            assert!(out.dl_throttled);
+            assert!(proc.eevdf.is_exec_parked());
+            assert!(is_current_cpu_exec_parked(TEST_CPU));
+
+            let park_actions = exec_settlement_actions(
+                &out,
+                ExecDisarmMode::Park,
+                proc.needs_exit_progress(),
+                5_000_000,
+                TICK_NS,
+            );
+            assert!(
+                park_actions.set_need_resched,
+                "Park settlement must propagate CBS exhaustion to need_resched"
+            );
+            assert_eq!(park_actions.throttle_retry_ns, None);
+
+            // Disarm (terminal exit) suppresses resched propagation.
+            let disarm_actions = exec_settlement_actions(
+                &out,
+                ExecDisarmMode::Disarm,
+                proc.needs_exit_progress(),
+                5_000_000,
+                TICK_NS,
+            );
+            assert!(!disarm_actions.set_need_resched);
+            assert_eq!(disarm_actions.throttle_retry_ns, None);
+
+            // Simulate aborted halt resuming without intervening IRQ: applying
+            // park actions leaves BOTH `need_resched` and `mandatory_desched` armed.
+            let _ = cpu_local::current_cpu().clear_need_resched();
+            crate::scheduler_hook::clear_mandatory_desched_retry();
+            assert!(park_actions.mandatory_desched);
+            apply_exec_settlement_actions(park_actions, TEST_CPU);
+            proc.eevdf.arm_exec(5_600_000);
+            set_current_cpu_exec_parked(TEST_CPU, false);
+            assert!(cpu_local::current_cpu().clear_need_resched());
+            assert!(crate::scheduler_hook::is_mandatory_desched_pending());
+            crate::scheduler_hook::clear_mandatory_desched_retry();
+            assert!(!is_current_cpu_exec_parked(TEST_CPU));
+        }
+
+        // 2. Park settlement with RR quantum expiry and deferred quota contention
+        //    both propagate `set_need_resched` and retry expiry (for non-exiting).
+        let rr_pcb = Process::try_new_pcb(
+            910_052,
+            0,
+            ProcessNameSnapshot::from_parts("park_rr", ""),
+            20,
+        )
+        .expect("rr pcb");
+        {
+            let mut rr = rr_pcb.lock();
+            rr.sched_policy = SCHED_RR;
+            rr.priority = 20;
+            rr.init_rr_quantum();
+            rr.eevdf.slice_remaining_ns = 300_000;
+            rr.eevdf.rt_enqueue_seq = 77;
+            rr.eevdf.arm_exec(10_000_000);
+
+            let out = settle_current_exec_locked(
+                &mut rr,
+                TEST_CPU,
+                10_400_000,
+                10_000_000,
+                TICK_NS,
+                ExecDisarmMode::Park,
+            )
+            .expect("rr park settlement");
+            assert!(out.rr_expired);
+            assert_eq!(rr.eevdf.rt_enqueue_seq, 0);
+            let actions =
+                exec_settlement_actions(&out, ExecDisarmMode::Park, false, 10_000_000, TICK_NS);
+            assert!(actions.set_need_resched);
+        }
+
+        let deferred_out = ExecBudgetResult {
+            charged_class: SchedClass::Fair,
+            running_class: SchedClass::Fair,
+            charged_cgid: 1,
+            preempted_by_quota: true,
+            quota_contention_deferred: true,
+            rt_throttled: false,
+            dl_throttled: false,
+            dl_replenish_ns: 0,
+            rr_expired: false,
+            fair_slice_expired: false,
+        };
+        let deferred_actions = exec_settlement_actions(
+            &deferred_out,
+            ExecDisarmMode::Park,
+            false,
+            20_000_000,
+            TICK_NS,
+        );
+        assert!(deferred_actions.set_need_resched);
+        assert_eq!(deferred_actions.throttle_retry_ns, Some(21_000_000));
+        // Exiting tasks still do not arm a throttle-retry deadline on contention.
+        let exit_deferred_actions = exec_settlement_actions(
+            &deferred_out,
+            ExecDisarmMode::Park,
+            true,
+            20_000_000,
+            TICK_NS,
+        );
+        assert_eq!(exit_deferred_actions.throttle_retry_ns, None);
+
+        // 3. Fair-to-Fair reweight with sub-ms residual slice (100 us < MIN_SLICE_NS)
+        //    must compute vdeadline from exact 100 us, never inflating to 1 ms (R4-07).
+        let mut fair = EevdfEntity::new_initial(NICE_0_LOAD);
+        fair.short_burst = false;
+        fair.slice_ns = DEFAULT_SLICE_NS;
+        fair.place(50_000_000, false);
+        assert!(!fair.account_fair_exec(DEFAULT_SLICE_NS - 100_000));
+        assert_eq!(fair.slice_remaining_ns, 100_000);
+        let vr = fair.vruntime;
+        let heavier = base_fair_weight(SCHED_OTHER, -5);
+        fair.update_weight(heavier);
+        fair.recompute_vdeadline_for_remaining();
+        let expected_vslice = calc_delta_fair(100_000, heavier) as i64;
+        let inflated_vslice = calc_delta_fair(MIN_SLICE_NS, heavier) as i64;
+        assert_eq!(fair.vdeadline, vr.wrapping_add(expected_vslice));
+        assert!(
+            fair.vdeadline < vr.wrapping_add(inflated_vslice),
+            "residual 100 us slice must not be inflated to MIN_SLICE_NS on reweight"
+        );
+
+        set_current_cpu_exec_parked(TEST_CPU, false);
+        crate::scheduler_hook::clear_mandatory_desched_retry();
+        reset_rt_bandwidth_for_test();
+        cgroup::reset_throttle_trackers_for_test();
+    }
+
+    #[test]
+    fn deferred_cgroup_debt_tracker_dedups_retains_overflow_and_mandatory_desched_retry() {
+        use crate::scheduler_hook::{
+            clear_mandatory_desched_retry, is_mandatory_desched_pending,
+            mandatory_desched_next_action, mark_mandatory_desched_retry, MandatoryDeschedNext,
+            ReschedAttemptResult,
+        };
+
+        let _cpu_ctx_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        // 1. DeferredCgroupDebtTracker deduplicates PIDs, drains in bounded batches,
+        //    preserves overflow across drains, clears cleanly via matching epoch,
+        //    and refuses to clear if a concurrent overflow advances the epoch (R5-2 / R5-02).
+        let tracker = DeferredCgroupDebtTracker::new();
+        assert!(!tracker.has_pending());
+
+        tracker.record_pid(101);
+        tracker.record_pid(101); // dedup
+        tracker.record_pid(102);
+        assert!(tracker.has_pending());
+
+        let mut batch = [0usize; DEFERRED_DEBT_SLOTS];
+        let (count, overflow, epoch) = tracker.take_batch(&mut batch);
+        assert_eq!(count, 2);
+        assert!(!overflow);
+        assert_eq!(epoch, 0);
+        assert_eq!(&batch[..2], &[101, 102]);
+        assert!(!tracker.has_pending());
+
+        // Fill all 8 slots plus 2 overflow PIDs (9th & 10th) -> overflow_epoch == 2.
+        for pid in 200..(200 + DEFERRED_DEBT_SLOTS + 2) {
+            tracker.record_pid(pid);
+        }
+        let (count2, overflow2, epoch2) = tracker.take_batch(&mut batch);
+        assert_eq!(count2, DEFERRED_DEBT_SLOTS);
+        assert!(overflow2);
+        assert_eq!(epoch2, 2);
+        assert!(tracker.is_overflow_active());
+
+        // Concurrent new overflow while recovery pass is in flight prevents stale clear!
+        for pid in 300..(300 + DEFERRED_DEBT_SLOTS + 1) {
+            tracker.record_pid(pid);
+        }
+        assert!(
+            !tracker.finish_overflow_recovery(epoch2),
+            "stale recovery epoch must not clear a newer concurrent overflow"
+        );
+        assert!(tracker.is_overflow_active());
+
+        // Drain the newer batch and finish an uncontended recovery pass at the live epoch:
+        // overflow clears cleanly and `has_pending()` drops to false!
+        let (count3, overflow3, epoch3) = tracker.take_batch(&mut batch);
+        assert_eq!(count3, DEFERRED_DEBT_SLOTS);
+        assert!(overflow3);
+        assert!(epoch3 > epoch2);
+        assert!(tracker.finish_overflow_recovery(epoch3));
+        assert!(!tracker.is_overflow_active());
+        assert!(!tracker.has_pending());
+
+        // 2. Persistent mandatory descheduling obligation survives ANY number of
+        //    consecutive Phase-2 -> Phase-1 -> Phase-1 contention failures across
+        //    both process context and IRQ-return boundaries (R5-1 / R5-01).
+        clear_mandatory_desched_retry();
+        let _ = cpu_local::current_cpu().clear_need_resched();
+        assert!(!is_mandatory_desched_pending());
+
+        mark_mandatory_desched_retry();
+        assert!(cpu_local::current_cpu().clear_need_resched());
+        assert!(is_mandatory_desched_pending());
+
+        // Consecutive contended attempts in process context keep retrying.
+        assert_eq!(
+            mandatory_desched_next_action(
+                is_mandatory_desched_pending(),
+                ReschedAttemptResult::Contended,
+                true,
+                true,
+            ),
+            MandatoryDeschedNext::RetryInProcessCtx
+        );
+        assert!(is_mandatory_desched_pending());
+        assert_eq!(
+            mandatory_desched_next_action(
+                is_mandatory_desched_pending(),
+                ReschedAttemptResult::Contended,
+                true,
+                true,
+            ),
+            MandatoryDeschedNext::RetryInProcessCtx
+        );
+        assert!(is_mandatory_desched_pending());
+
+        // Consecutive contended attempts under IF=0 IRQ return preserve obligation
+        // across multiple `iretq` boundary retries until switched or verified eligible.
+        assert_eq!(
+            mandatory_desched_next_action(
+                is_mandatory_desched_pending(),
+                ReschedAttemptResult::Contended,
+                true,
+                false,
+            ),
+            MandatoryDeschedNext::ReturnForIrqBoundaryRetry
+        );
+        assert!(is_mandatory_desched_pending());
+        assert_eq!(
+            mandatory_desched_next_action(
+                is_mandatory_desched_pending(),
+                ReschedAttemptResult::Contended,
+                true,
+                false,
+            ),
+            MandatoryDeschedNext::ReturnForIrqBoundaryRetry
+        );
+        assert!(is_mandatory_desched_pending());
+
+        // Non-preemptible caller defers safely without spinning, keeping flag armed.
+        assert_eq!(
+            mandatory_desched_next_action(
+                is_mandatory_desched_pending(),
+                ReschedAttemptResult::Contended,
+                false,
+                true,
+            ),
+            MandatoryDeschedNext::Done
+        );
+        assert!(is_mandatory_desched_pending());
+
+        // Verified switch or verified continuation clears and terminates the loop.
+        clear_mandatory_desched_retry();
+        assert_eq!(
+            mandatory_desched_next_action(
+                is_mandatory_desched_pending(),
+                ReschedAttemptResult::Switched,
+                true,
+                false,
+            ),
+            MandatoryDeschedNext::Done
+        );
+        assert!(!is_mandatory_desched_pending());
+
+        // 3. Newly published mandatory obligation arriving after `VerifiedContinue`
+        //    or `Switched` (e.g. timer IRQ right after IRQ unmask) takes precedence (R6-3 / R6-04).
+        mark_mandatory_desched_retry();
+        assert_eq!(
+            mandatory_desched_next_action(
+                is_mandatory_desched_pending(),
+                ReschedAttemptResult::VerifiedContinue,
+                true,
+                true,
+            ),
+            MandatoryDeschedNext::RetryInProcessCtx
+        );
+        assert_eq!(
+            mandatory_desched_next_action(
+                is_mandatory_desched_pending(),
+                ReschedAttemptResult::Switched,
+                true,
+                false,
+            ),
+            MandatoryDeschedNext::ReturnForIrqBoundaryRetry
+        );
+        clear_mandatory_desched_retry();
+        let _ = cpu_local::current_cpu().clear_need_resched();
+
+        // 4. Exercise the ACTUAL production non-wrapping recovery traversal across
+        //    nonempty queues of sizes 0, 1, 9, 10, 16, 17, 33, plus queue churn
+        //    with a high-key blocked debtor (R6-01 / R6-02).
+        use alloc::collections::BTreeMap;
+        use core::cell::Cell;
+        use core::ops::Bound;
+
+        let run_uncontended_sweep = |n: usize, budget: usize| -> (usize, usize) {
+            let map: BTreeMap<usize, Cell<bool>> = (1..=n).map(|k| (k, Cell::new(true))).collect();
+            let tracker = DeferredCgroupDebtTracker::new();
+            for pid in 1..=(DEFERRED_DEBT_SLOTS + 1) {
+                tracker.record_pid(pid);
+            }
+            let mut batch = [0usize; DEFERRED_DEBT_SLOTS];
+            let (_, ov, epoch) = tracker.take_batch(&mut batch);
+            assert!(ov);
+            let mut rec = DeferredDebtRecoveryState::new();
+            let mut steps = 0usize;
+            let mut visited = 0usize;
+            loop {
+                steps += 1;
+                assert!(steps <= n + 2, "non-wrapping recovery must terminate");
+                let step = advance_non_wrapping_recovery(
+                    &mut rec,
+                    tracker.overflow_epoch(),
+                    10,
+                    budget,
+                    |after| match after {
+                        Some(k) => map
+                            .range((Bound::Excluded(k), Bound::Unbounded))
+                            .next()
+                            .map(|(&k, v)| (k, v)),
+                        None => map.range(..).next().map(|(&k, v)| (k, v)),
+                    },
+                    |_k, v| {
+                        visited += 1;
+                        v.set(false);
+                        true
+                    },
+                );
+                match step {
+                    DeferredDebtRecoveryStep::InProgress => {}
+                    DeferredDebtRecoveryStep::SweepCertified(ep) => {
+                        assert_eq!(ep, epoch);
+                        assert!(tracker.finish_overflow_recovery(ep));
+                        assert!(!tracker.is_overflow_active());
+                        assert!(!tracker.has_pending());
+                        break;
+                    }
+                    DeferredDebtRecoveryStep::SweepCompletedNeedsRecert => {
+                        panic!("uncontended static queue sweep must certify immediately");
+                    }
+                }
+            }
+            assert!(map.values().all(|debt_remaining| !debt_remaining.get()));
+            (steps, visited)
+        };
+
+        assert_eq!(run_uncontended_sweep(0, 16), (1, 0));
+        assert_eq!(run_uncontended_sweep(1, 16), (1, 1));
+        assert_eq!(run_uncontended_sweep(9, 16), (1, 9));
+        assert_eq!(run_uncontended_sweep(10, 16), (1, 10));
+        assert_eq!(run_uncontended_sweep(16, 16), (1, 16));
+        assert_eq!(run_uncontended_sweep(17, 16), (2, 17));
+        assert_eq!(run_uncontended_sweep(33, 16), (3, 33));
+
+        // High-key blocked debtor (key 25 of 30) MUST still be visited even when
+        // `queue_epoch` mutates between bounded steps, and certification succeeds
+        // on the subsequent clean sweep (R6-02).
+        let churn_map: BTreeMap<usize, Cell<bool>> =
+            (1..=30).map(|k| (k, Cell::new(k == 25))).collect();
+        let churn_tracker = DeferredCgroupDebtTracker::new();
+        for pid in 1..=(DEFERRED_DEBT_SLOTS + 1) {
+            churn_tracker.record_pid(pid);
+        }
+        let mut tmp = [0usize; DEFERRED_DEBT_SLOTS];
+        let _ = churn_tracker.take_batch(&mut tmp);
+        let mut rec = DeferredDebtRecoveryState::new();
+
+        // Step 1 visits 1..=16 at queue_epoch=1.
+        let s1 = advance_non_wrapping_recovery(
+            &mut rec,
+            churn_tracker.overflow_epoch(),
+            1,
+            16,
+            |after| match after {
+                Some(k) => churn_map
+                    .range((Bound::Excluded(k), Bound::Unbounded))
+                    .next()
+                    .map(|(&k, v)| (k, v)),
+                None => churn_map.range(..).next().map(|(&k, v)| (k, v)),
+            },
+            |_k, v| {
+                v.set(false);
+                true
+            },
+        );
+        assert_eq!(s1, DeferredDebtRecoveryStep::InProgress);
+        assert_eq!(rec.after, Some(16));
+        assert!(churn_map[&25].get(), "debtor 25 not visited yet");
+
+        // Queue mutates (`queue_epoch = 2`) before Step 2: cursor MUST NOT reset to 0!
+        // Step 2 continues from 17..=30 and repays debtor 25, then requests clean recert.
+        let s2 = advance_non_wrapping_recovery(
+            &mut rec,
+            churn_tracker.overflow_epoch(),
+            2,
+            16,
+            |after| match after {
+                Some(k) => churn_map
+                    .range((Bound::Excluded(k), Bound::Unbounded))
+                    .next()
+                    .map(|(&k, v)| (k, v)),
+                None => churn_map.range(..).next().map(|(&k, v)| (k, v)),
+            },
+            |_k, v| {
+                v.set(false);
+                true
+            },
+        );
+        assert_eq!(s2, DeferredDebtRecoveryStep::SweepCompletedNeedsRecert);
+        assert!(
+            !churn_map[&25].get(),
+            "high-key debtor 25 MUST be repaid despite queue mutation"
+        );
+        assert!(churn_tracker.is_overflow_active());
+
+        // Subsequent unmutated clean sweep (Steps 3 & 4 at queue_epoch=2) certifies and clears overflow.
+        let mut certified = false;
+        for _ in 0..2 {
+            let step = advance_non_wrapping_recovery(
+                &mut rec,
+                churn_tracker.overflow_epoch(),
+                2,
+                16,
+                |after| match after {
+                    Some(k) => churn_map
+                        .range((Bound::Excluded(k), Bound::Unbounded))
+                        .next()
+                        .map(|(&k, v)| (k, v)),
+                    None => churn_map.range(..).next().map(|(&k, v)| (k, v)),
+                },
+                |_, _| true,
+            );
+            if let DeferredDebtRecoveryStep::SweepCertified(ep) = step {
+                assert!(churn_tracker.finish_overflow_recovery(ep));
+                certified = true;
+            }
+        }
+        assert!(certified);
+        assert!(!churn_tracker.is_overflow_active());
+    }
+
+    #[test]
+    fn migrated_overflowed_debtor_transfers_and_recovers_before_dl_and_on_rollback() {
+        use crate::cgroup::{self, CgroupControllers, CgroupLimits, CpuQuotaEligibility};
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        const TICK_NS: u64 = 1_000_000;
+        const SRC_CPU: usize = 4;
+        const DST_CPU: usize = 5;
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        cgroup::reset_throttle_trackers_for_test();
+
+        // Reset test CPU trackers cleanly before starting.
+        let mut flush_buf = [0usize; DEFERRED_DEBT_SLOTS];
+        for cpu in [SRC_CPU, DST_CPU] {
+            let (_, ov, ep) = DEFERRED_CGROUP_DEBT[cpu].take_batch(&mut flush_buf);
+            if ov {
+                let _ = finish_deferred_cgroup_debt_overflow(cpu, ep);
+            }
+        }
+
+        // Shared ancestor cgroup (2 ms / 100 ms quota) with child shared by a
+        // Fair debtor (migrated to DST_CPU) and a SCHED_DEADLINE peer on DST_CPU.
+        let parent = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("create parent");
+        parent
+            .set_limit(CgroupLimits {
+                cpu_max: Some((2_000, 100_000)),
+                ..Default::default()
+            })
+            .expect("set parent quota");
+        let child =
+            cgroup::create_cgroup(parent.id(), CgroupControllers::CPU).expect("create child");
+
+        // 1. Overflow SRC_CPU's 8-slot tracker so the 9th debtor (`pid9`) has no
+        //    individual slot on SRC_CPU.
+        let pid9 = 920_009usize;
+        for pid in 920_001..=pid9 {
+            record_deferred_cgroup_debt(SRC_CPU, pid);
+        }
+        assert!(DEFERRED_CGROUP_DEBT[SRC_CPU].is_overflow_active());
+
+        let pcb9 = Process::try_new_pcb(
+            pid9,
+            0,
+            ProcessNameSnapshot::from_parts("mig_debtor", ""),
+            120,
+        )
+        .expect("pcb9");
+        {
+            let mut proc = pcb9.lock();
+            proc.cgroup_id = child.id();
+            proc.cpu_quota_debt_cgid = child.id();
+            proc.cpu_quota_debt_ns = 3_000_000; // 3 ms pending debt (> 2 ms ancestor quota)
+        }
+
+        // 2. Migrate `pid9` off SRC_CPU to DST_CPU while cgroup contention prevents
+        //    immediate settlement: `publish_migrated_debt_tracking` transfers the
+        //    debt obligation to DST_CPU.
+        let migrated_debt = MigrationDebtState {
+            has_deferred_debt: true,
+            throttle_until: None,
+        };
+        publish_migrated_debt_tracking(DST_CPU, pid9, migrated_debt, 10_000_000, TICK_NS);
+
+        // SRC_CPU completes a clean sweep of its remaining residents and clears overflow.
+        let (_, src_ov, src_ep) = DEFERRED_CGROUP_DEBT[SRC_CPU].take_batch(&mut flush_buf);
+        assert!(src_ov);
+        assert!(finish_deferred_cgroup_debt_overflow(SRC_CPU, src_ep));
+        assert!(!DEFERRED_CGROUP_DEBT[SRC_CPU].has_pending());
+
+        // 3. On DST_CPU (even under continuous DL competition), pre-DL recovery
+        //    (`drain_deferred_cgroup_debt_with_lookup`) drains `pid9`, charges
+        //    shared `cpu.max` + hierarchical `cpuacct` ONCE without executing `pid9`,
+        //    and immediately throttles the shared ancestor for DST_CPU's DL peer.
+        let mut drained = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !drained {
+            let outcome =
+                drain_deferred_cgroup_debt_with_lookup(DST_CPU, 10_000_000, TICK_NS, |pid| {
+                    if pid == pid9 {
+                        Some(Some(alloc::sync::Arc::clone(&pcb9)))
+                    } else {
+                        Some(None)
+                    }
+                });
+            if !outcome.any_deferred_or_contended && pcb9.lock().cpu_quota_debt_ns == 0 {
+                drained = true;
+            } else {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "DST_CPU drain stalled"
+                );
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(pcb9.lock().cpu_quota_debt_ns, 0);
+        assert_eq!(child.get_stats().cpu_time_ns, 3_000_000);
+        assert_eq!(parent.get_stats().cpu_time_ns, 3_000_000);
+        assert!(parent.get_stats().cpu_nr_throttled >= 1);
+        let dl_elig = retry_hosted_sched_contention(|| {
+            let e =
+                cgroup::check_cpu_quota_eligibility_for_cpu(child.id(), 11_000_000, Some(DST_CPU));
+            (e != CpuQuotaEligibility::Contended).then_some(e)
+        });
+        assert!(
+            matches!(dl_elig, CpuQuotaEligibility::ThrottledUntil(_)),
+            "DL sibling on DST_CPU must observe shared ancestor throttle from migrated debtor"
+        );
+
+        // 4. Subsequent uncontended migration settle charges 0 (exact-once guarantee).
+        {
+            let mut proc = pcb9.lock();
+            let settled = settle_or_capture_migration_debt_locked(&mut proc, 12_000_000);
+            assert!(!settled.has_deferred_debt);
+            assert_eq!(settled.throttle_until, None);
+        }
+        assert_eq!(child.get_stats().cpu_time_ns, 3_000_000);
+        assert_eq!(parent.get_stats().cpu_time_ns, 3_000_000);
+
+        // 5. Rollback path: debtor incurs 1 ms new debt, is detached from SRC_CPU
+        //    (SRC_CPU clears overflow while detached), and migration rollback
+        //    re-publishes to SRC_CPU -> charged exactly once on SRC_CPU drain!
+        {
+            let mut proc = pcb9.lock();
+            proc.cpu_quota_debt_cgid = child.id();
+            proc.cpu_quota_debt_ns = 1_000_000;
+        }
+        publish_migrated_debt_tracking(
+            SRC_CPU,
+            pid9,
+            MigrationDebtState {
+                has_deferred_debt: true,
+                throttle_until: None,
+            },
+            15_000_000,
+            TICK_NS,
+        );
+        let mut rolled_back_drained = false;
+        let rb_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !rolled_back_drained {
+            let out = drain_deferred_cgroup_debt_with_lookup(SRC_CPU, 15_000_000, TICK_NS, |pid| {
+                if pid == pid9 {
+                    Some(Some(alloc::sync::Arc::clone(&pcb9)))
+                } else {
+                    Some(None)
+                }
+            });
+            if !out.any_deferred_or_contended && pcb9.lock().cpu_quota_debt_ns == 0 {
+                rolled_back_drained = true;
+            } else {
+                assert!(
+                    std::time::Instant::now() < rb_deadline,
+                    "SRC_CPU rollback drain stalled"
+                );
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(child.get_stats().cpu_time_ns, 4_000_000);
+        assert_eq!(parent.get_stats().cpu_time_ns, 4_000_000);
+
+        // 6. Uncontended `settle_or_capture_migration_debt_locked` settles debt
+        //    in-place and surfaces `throttle_until` without leaving deferred debt.
+        {
+            let mut proc = pcb9.lock();
+            proc.cpu_quota_debt_cgid = child.id();
+            proc.cpu_quota_debt_ns = 2_500_000;
+        }
+        let settled_in_place = retry_hosted_sched_contention(|| {
+            let mut proc = pcb9.lock();
+            let st = settle_or_capture_migration_debt_locked(&mut proc, 200_000_000);
+            (!st.has_deferred_debt).then_some(st)
+        });
+        assert!(!settled_in_place.has_deferred_debt);
+        assert!(settled_in_place.throttle_until.is_some());
+        assert_eq!(pcb9.lock().cpu_quota_debt_ns, 0);
+        assert_eq!(child.get_stats().cpu_time_ns, 6_500_000);
+
+        // Clean up trackers and cgroups.
+        for cpu in [SRC_CPU, DST_CPU] {
+            let (_, ov, ep) = DEFERRED_CGROUP_DEBT[cpu].take_batch(&mut flush_buf);
+            if ov {
+                let _ = finish_deferred_cgroup_debt_overflow(cpu, ep);
+            }
+        }
+        let _ = cgroup::delete_cgroup(child.id());
+        let _ = cgroup::delete_cgroup(parent.id());
+        cgroup::reset_throttle_trackers_for_test();
+    }
+
+    #[test]
+    fn advance_non_wrapping_recovery_handles_structural_insert_and_remove_churn() {
+        use alloc::collections::BTreeMap;
+        use core::cell::Cell;
+        use core::ops::Bound;
+
+        // Build a sparse 24-entry queue with a high-key debtor at key 240.
+        let mut map: BTreeMap<usize, Cell<bool>> =
+            (1..=24).map(|i| (i * 10, Cell::new(i == 24))).collect();
+        let tracker = DeferredCgroupDebtTracker::new();
+        for pid in 1..=(DEFERRED_DEBT_SLOTS + 1) {
+            tracker.record_pid(pid);
+        }
+        let mut tmp = [0usize; DEFERRED_DEBT_SLOTS];
+        let _ = tracker.take_batch(&mut tmp);
+        let mut rec = DeferredDebtRecoveryState::new();
+
+        // Step 1 (queue_epoch = 1): visits keys 10..=160 (16 entries).
+        let s1 = advance_non_wrapping_recovery(
+            &mut rec,
+            tracker.overflow_epoch(),
+            1,
+            16,
+            |after| match after {
+                Some(k) => map
+                    .range((Bound::Excluded(k), Bound::Unbounded))
+                    .next()
+                    .map(|(&k, v)| (k, v)),
+                None => map.range(..).next().map(|(&k, v)| (k, v)),
+            },
+            |_k, v| {
+                v.set(false);
+                true
+            },
+        );
+        assert_eq!(s1, DeferredDebtRecoveryStep::InProgress);
+        assert_eq!(rec.after, Some(160));
+        assert!(map[&240].get());
+
+        // Real structural churn between windows:
+        // - Remove previously visited keys AND the saved `after` key (160) itself.
+        // - Insert new keys both below `after` (5, 155) and between `after` and 240 (165, 175).
+        map.remove(&10);
+        map.remove(&160);
+        map.insert(5, Cell::new(false));
+        map.insert(155, Cell::new(false));
+        map.insert(165, Cell::new(false));
+        map.insert(175, Cell::new(false));
+
+        // Step 2 (queue_epoch = 2): MUST continue strictly > 160 without resetting
+        // to key 5, visiting 165, 170, 175, 180..=240 (10 entries), repaying debtor 240,
+        // and requesting a fresh clean certification pass.
+        let mut visited_step2 = alloc::vec::Vec::new();
+        let s2 = advance_non_wrapping_recovery(
+            &mut rec,
+            tracker.overflow_epoch(),
+            2,
+            16,
+            |after| match after {
+                Some(k) => map
+                    .range((Bound::Excluded(k), Bound::Unbounded))
+                    .next()
+                    .map(|(&k, v)| (k, v)),
+                None => map.range(..).next().map(|(&k, v)| (k, v)),
+            },
+            |k, v| {
+                visited_step2.push(k);
+                v.set(false);
+                true
+            },
+        );
+        assert_eq!(s2, DeferredDebtRecoveryStep::SweepCompletedNeedsRecert);
+        assert_eq!(
+            visited_step2,
+            alloc::vec![165, 170, 175, 180, 190, 200, 210, 220, 230, 240]
+        );
+        assert!(!map[&240].get());
+        assert!(tracker.is_overflow_active());
+
+        // Subsequent static pass at queue_epoch = 2 certifies cleanly and clears overflow.
+        let mut certified = false;
+        for _ in 0..3 {
+            let step = advance_non_wrapping_recovery(
+                &mut rec,
+                tracker.overflow_epoch(),
+                2,
+                16,
+                |after| match after {
+                    Some(k) => map
+                        .range((Bound::Excluded(k), Bound::Unbounded))
+                        .next()
+                        .map(|(&k, v)| (k, v)),
+                    None => map.range(..).next().map(|(&k, v)| (k, v)),
+                },
+                |_, _| true,
+            );
+            if let DeferredDebtRecoveryStep::SweepCertified(ep) = step {
+                assert!(tracker.finish_overflow_recovery(ep));
+                certified = true;
+                break;
+            }
+        }
+        assert!(certified);
+        assert!(!tracker.is_overflow_active());
+    }
+
+    #[test]
+    fn self_affinity_exclusion_arms_mandatory_desched_surviving_contention() {
+        use crate::scheduler_hook::{
+            clear_mandatory_desched_retry, is_mandatory_desched_pending,
+            mandatory_desched_next_action, mark_mandatory_desched_retry, syscall_return_is_idle,
+            MandatoryDeschedNext, ReschedAttemptResult,
+        };
+
+        let _cpu_ctx_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        clear_mandatory_desched_retry();
+        let _ = cpu_local::current_cpu().clear_need_resched();
+
+        // Simulate `sys_sched_setaffinity` excluding the current CPU: it publishes
+        // a persistent mandatory descheduling obligation before syscall return.
+        mark_mandatory_desched_retry();
+        assert!(is_mandatory_desched_pending());
+        assert!(
+            !syscall_return_is_idle(),
+            "mandatory affinity obligation must prevent fast-idle syscall return skip"
+        );
+
+        // Even if ordinary `need_resched` is consumed and both Phase-1 PCB lock
+        // and Phase-2 cpuset lock contend before affinity inspection completes,
+        // the mandatory obligation survives and forces process-context retries.
+        assert!(cpu_local::current_cpu().clear_need_resched());
+        assert!(!syscall_return_is_idle());
+        assert_eq!(
+            mandatory_desched_next_action(
+                is_mandatory_desched_pending(),
+                ReschedAttemptResult::Contended,
+                true,
+                true,
+            ),
+            MandatoryDeschedNext::RetryInProcessCtx
+        );
+        assert_eq!(
+            mandatory_desched_next_action(
+                is_mandatory_desched_pending(),
+                ReschedAttemptResult::Contended,
+                true,
+                true,
+            ),
+            MandatoryDeschedNext::RetryInProcessCtx
+        );
+
+        // Clean teardown so subsequent hosted tests see a clean CPU-0 state.
+        clear_mandatory_desched_retry();
+        let _ = cpu_local::current_cpu().clear_need_resched();
+        assert!(!is_mandatory_desched_pending());
+    }
+
+    #[test]
+    fn migrated_debt_visible_before_destination_queue_unlock_and_rollback() {
+        use crate::cgroup::{self, CgroupControllers, CgroupLimits, CpuQuotaEligibility};
+        use crate::process::{Process, ProcessNameSnapshot};
+        use alloc::collections::BTreeMap;
+
+        const TICK_NS: u64 = 1_000_000;
+        const SRC_CPU: usize = 6;
+        const DST_CPU: usize = 7;
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        cgroup::reset_throttle_trackers_for_test();
+
+        let mut flush_buf = [0usize; DEFERRED_DEBT_SLOTS];
+        for cpu in [SRC_CPU, DST_CPU] {
+            let (_, ov, ep) = DEFERRED_CGROUP_DEBT[cpu].take_batch(&mut flush_buf);
+            if ov {
+                let _ = finish_deferred_cgroup_debt_overflow(cpu, ep);
+            }
+        }
+
+        let parent = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("create parent");
+        parent
+            .set_limit(CgroupLimits {
+                cpu_max: Some((2_000, 100_000)),
+                ..Default::default()
+            })
+            .expect("set parent quota");
+        let child =
+            cgroup::create_cgroup(parent.id(), CgroupControllers::CPU).expect("create child");
+
+        let pid9 = 930_009usize;
+        let pcb9 = Process::try_new_pcb(
+            pid9,
+            0,
+            ProcessNameSnapshot::from_parts("mig_order", ""),
+            120,
+        )
+        .expect("pcb9");
+        {
+            let mut proc = pcb9.lock();
+            proc.cgroup_id = child.id();
+            proc.cpu_quota_debt_cgid = child.id();
+            proc.cpu_quota_debt_ns = 3_000_000;
+        }
+
+        let dst_queue: spin::Mutex<BTreeMap<usize, crate::process::ProcessArc>> =
+            spin::Mutex::new(BTreeMap::new());
+        let debt = MigrationDebtState {
+            has_deferred_debt: true,
+            throttle_until: None,
+        };
+
+        // 1. Destination insertion commits queue entry AND publishes deferred debt
+        //    BEFORE releasing `dst_queue`'s lock (matching `insert_ready_detached_with_debt`).
+        let mut source_cleanup_completed = false;
+        {
+            let mut q = dst_queue.lock();
+            q.insert(pid9, alloc::sync::Arc::clone(&pcb9));
+            publish_migrated_debt_under_queue_lock(
+                DST_CPU,
+                pid9,
+                Some((debt, 10_000_000)),
+                TICK_NS,
+            );
+        }
+        // Immediately after `dst_queue` unlock — BEFORE source cleanup runs —
+        // `DST_CPU` acquires `dst_queue` and runs pre-DL debt drain.
+        assert!(!source_cleanup_completed);
+        {
+            let q = dst_queue.lock();
+            assert!(q.contains_key(&pid9));
+            assert!(
+                DEFERRED_CGROUP_DEBT[DST_CPU].has_pending(),
+                "transferred debt MUST already be visible on DST_CPU immediately upon queue unlock"
+            );
+            let mut drained = false;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !drained {
+                let out =
+                    drain_deferred_cgroup_debt_with_lookup(DST_CPU, 10_000_000, TICK_NS, |pid| {
+                        Some(q.get(&pid).cloned())
+                    });
+                if !out.any_deferred_or_contended && pcb9.lock().cpu_quota_debt_ns == 0 {
+                    drained = true;
+                } else {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+            }
+        }
+        assert!(!source_cleanup_completed);
+        let dl_elig = retry_hosted_sched_contention(|| {
+            let e =
+                cgroup::check_cpu_quota_eligibility_for_cpu(child.id(), 11_000_000, Some(DST_CPU));
+            (e != CpuQuotaEligibility::Contended).then_some(e)
+        });
+        assert!(
+            matches!(dl_elig, CpuQuotaEligibility::ThrottledUntil(_)),
+            "DL sibling on DST_CPU must see ancestor throttle before source cleanup completes"
+        );
+        source_cleanup_completed = true;
+        assert!(source_cleanup_completed);
+        assert_eq!(child.get_stats().cpu_time_ns, 3_000_000);
+        assert_eq!(parent.get_stats().cpu_time_ns, 3_000_000);
+
+        // 1b. Destination with an ALREADY-FULL 8-slot tracker: under-lock
+        //     publication MUST set overflow on `DST_CPU` so bounded overflow
+        //     recovery visits the migrated debtor immediately upon unlock (R9-04).
+        for filler in 931_001..=(931_000 + DEFERRED_DEBT_SLOTS) {
+            record_deferred_cgroup_debt(DST_CPU, filler);
+        }
+        assert!(!DEFERRED_CGROUP_DEBT[DST_CPU].is_overflow_active());
+        {
+            let mut q = dst_queue.lock();
+            q.insert(pid9, alloc::sync::Arc::clone(&pcb9));
+            publish_migrated_debt_under_queue_lock(
+                DST_CPU,
+                pid9,
+                Some((debt, 12_000_000)),
+                TICK_NS,
+            );
+        }
+        assert!(
+            DEFERRED_CGROUP_DEBT[DST_CPU].is_overflow_active(),
+            "migrating a debtor onto a full destination tracker must immediately arm overflow"
+        );
+
+        // 2. Rollback to `SRC_CPU` publishes debt BEFORE releasing `src_queue` lock.
+        let src_queue: spin::Mutex<BTreeMap<usize, crate::process::ProcessArc>> =
+            spin::Mutex::new(BTreeMap::new());
+        {
+            let mut proc = pcb9.lock();
+            proc.cpu_quota_debt_cgid = child.id();
+            proc.cpu_quota_debt_ns = 1_500_000;
+        }
+        {
+            let mut sq = src_queue.lock();
+            sq.insert(pid9, alloc::sync::Arc::clone(&pcb9));
+            publish_migrated_debt_under_queue_lock(
+                SRC_CPU,
+                pid9,
+                Some((debt, 15_000_000)),
+                TICK_NS,
+            );
+        }
+        {
+            let sq = src_queue.lock();
+            assert!(DEFERRED_CGROUP_DEBT[SRC_CPU].has_pending());
+            let mut drained = false;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !drained {
+                let out =
+                    drain_deferred_cgroup_debt_with_lookup(SRC_CPU, 15_000_000, TICK_NS, |pid| {
+                        Some(sq.get(&pid).cloned())
+                    });
+                if !out.any_deferred_or_contended && pcb9.lock().cpu_quota_debt_ns == 0 {
+                    drained = true;
+                } else {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+            }
+        }
+        assert_eq!(child.get_stats().cpu_time_ns, 4_500_000);
+        assert_eq!(parent.get_stats().cpu_time_ns, 4_500_000);
+
+        for cpu in [SRC_CPU, DST_CPU] {
+            let (_, ov, ep) = DEFERRED_CGROUP_DEBT[cpu].take_batch(&mut flush_buf);
+            if ov {
+                let _ = finish_deferred_cgroup_debt_overflow(cpu, ep);
+            }
+        }
+        let _ = cgroup::delete_cgroup(child.id());
+        let _ = cgroup::delete_cgroup(parent.id());
+        cgroup::reset_throttle_trackers_for_test();
     }
 }

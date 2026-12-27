@@ -1879,6 +1879,16 @@ pub fn finish_throttle_full_scan(cpu: usize, start_epoch: u64) {
     THROTTLE_EXPIRY_TRACKERS[cpu].finish_full_scan(start_epoch);
 }
 
+#[cfg(test)]
+pub(crate) static THROTTLE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn reset_throttle_trackers_for_test() {
+    for tracker in &THROTTLE_EXPIRY_TRACKERS {
+        tracker.reset_for_test();
+    }
+}
+
 /// Lock-free timer-tick poll returning `true` when any tracked cgroup CPU-quota
 /// throttle window on the current CPU has elapsed (or overflow fallback is active).
 #[inline]
@@ -5133,14 +5143,13 @@ pub fn get_effective_cpu_weight(cgroup_id: CgroupId) -> u32 {
 /// Walks from `cgroup_id` up through its non-root ancestors (bounded by
 /// `MAX_CGROUP_DEPTH`), multiplying each CPU-controller node's relative weight
 /// (`weight / 100`) so nested cgroups inherit ancestor weight ratios cleanly.
-/// Returns a fixed-point scale where `100` == 1.0x, clamped to `[1, 10_000]`.
-pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
+/// Returns `None` if the cgroup table cannot be locked without blocking, or
+/// `Some(scale)` where `100` == 1.0x, clamped to `[1, 10_000]`.
+pub fn try_effective_cpu_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
     if cgroup_id == 0 {
-        return 100;
+        return Some(100);
     }
-    let Some(origin) = try_lookup_cgroup(cgroup_id) else {
-        return 100;
-    };
+    let origin = try_lookup_cgroup(cgroup_id)?;
     // Dyadic fixed-point `(mant * 2^exp2)` avoids `u128` overflow across
     // `MAX_CGROUP_DEPTH = 32` without floating-point instructions or premature
     // clamping on deep hierarchies.
@@ -5172,17 +5181,23 @@ pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
         cursor = cgroup.parent();
     }
     if exp2 >= 64 {
-        return 10_000;
+        return Some(10_000);
     }
     if exp2 <= -64 || mant == 0 {
-        return 1;
+        return Some(1);
     }
     let scaled = if exp2 >= 0 {
         mant.checked_shl(exp2 as u32).unwrap_or(u128::MAX)
     } else {
         mant >> ((-exp2) as u32)
     };
-    scaled.clamp(1, 10_000) as u64
+    Some(scaled.clamp(1, 10_000) as u64)
+}
+
+/// Compute effective hierarchical CPU weight scale for a cgroup, defaulting to
+/// `100` (1.0x) on root or transient lookup failure.
+pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
+    try_effective_cpu_weight_scale(cgroup_id).unwrap_or(100)
 }
 
 /// Checks if a task can be forked based on cgroup pids.max limit.
@@ -6993,6 +7008,37 @@ pub fn record_io_completion(cgroup_id: CgroupId, bytes: u64, op: IoDirection) {
 /// * `Allowed` - Quota available, time has been charged
 /// * `Throttled(until_ns)` - Quota exceeded/coasting; the delta was accumulated
 /// * `ContentionDeferred(retry_ns)` - lock contention; NOTHING was accumulated
+/// Atomically charge both hierarchical `cpuacct` (`cpu_time_ns`) and `cpu.max`
+/// quota for `delta_ns` in a single non-blocking IRQ-safe transaction.
+///
+/// If `CGROUP_REGISTRY`, any ancestor `limits`, or any finite-quota node lock
+/// is contended, returns `CpuQuotaStatus::ContentionDeferred` with **zero**
+/// mutations to either `cpu_time_ns` or `period_usage_ns` so the caller can
+/// accumulate `delta_ns` into `Process::cpu_quota_debt_ns` and retry/flush
+/// both statistics and quota exactly once without loss or duplication.
+pub fn charge_cgroup_exec(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQuotaStatus {
+    if delta_ns == 0 {
+        return CpuQuotaStatus::Allowed;
+    }
+
+    if cgroup_id == 0 {
+        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, now_ns, true);
+    }
+
+    let Some(registry) = CGROUP_REGISTRY.try_read() else {
+        return CpuQuotaStatus::ContentionDeferred(
+            now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
+        );
+    };
+    let Some(origin) = registry.get(&cgroup_id) else {
+        return CpuQuotaStatus::ContentionDeferred(
+            now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
+        );
+    };
+
+    charge_cgroup_exec_borrowed(Some(&registry), origin, delta_ns, now_ns, true)
+}
+
 pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQuotaStatus {
     if delta_ns == 0 {
         return CpuQuotaStatus::Allowed;
@@ -7001,7 +7047,7 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
     // Fast path for root cgroup (id=0): borrow `&ROOT_CGROUP` directly without
     // touching `CGROUP_REGISTRY` or cloning/dropping any `CgroupArc`.
     if cgroup_id == 0 {
-        return charge_cpu_quota_borrowed(None, &ROOT_CGROUP, delta_ns, now_ns);
+        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, now_ns, false);
     }
 
     // Phase A (R169-2 FIX, D1-CGROUP-IRQ-L5): hold `CGROUP_REGISTRY.try_read()`
@@ -7019,7 +7065,7 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         );
     };
 
-    charge_cpu_quota_borrowed(Some(&registry), origin, delta_ns, now_ns)
+    charge_cgroup_exec_borrowed(Some(&registry), origin, delta_ns, now_ns, false)
 }
 
 // Keep the snapshot/charge phases separate from registry admission. This also
@@ -7027,17 +7073,21 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
 // registry writer obscuring which phase is exercised.
 const LOCK_CONTENTION_THROTTLE_NS: u64 = 10_000_000; // 10ms retry hint
 
-fn charge_cpu_quota_borrowed(
+fn charge_cgroup_exec_borrowed(
     registry: Option<&AdmittedMap<CgroupId, CgroupArc>>,
     origin: &CgroupNode,
     delta_ns: u64,
     now_ns: u64,
+    include_cpuacct: bool,
 ) -> CpuQuotaStatus {
-    // Phase B: collect the quota-bearing chain, detect hierarchical freeze, and
-    // snapshot every cpu.max BEFORE any accumulation. Fixed-size stack storage —
-    // IRQ context, no heap, zero `CgroupArc` refcount mutations.
+    // Phase B: collect the usage and quota-bearing chains, detect hierarchical
+    // freeze, and snapshot every cpu.max BEFORE any accumulation. Fixed-size
+    // stack storage — IRQ context, no heap, zero `CgroupArc` refcount mutations.
     let any_frozen = ANY_CGROUP_FROZEN.load(Ordering::Acquire) != 0;
     let mut is_frozen = false;
+    let mut usage_chain: [Option<&CgroupNode>; (MAX_CGROUP_DEPTH as usize) + 1] =
+        [None; (MAX_CGROUP_DEPTH as usize) + 1];
+    let mut usage_len: usize = 0;
     let mut chain: [Option<(&CgroupNode, u64, u64)>; (MAX_CGROUP_DEPTH as usize) + 1] =
         [None; (MAX_CGROUP_DEPTH as usize) + 1];
     let mut chain_len: usize = 0;
@@ -7047,6 +7097,12 @@ fn charge_cpu_quota_borrowed(
         while let Some(cgroup) = cur {
             if any_frozen && cgroup.frozen.load(Ordering::Acquire) {
                 is_frozen = true;
+            }
+            if include_cpuacct
+                && (cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::CPU))
+            {
+                usage_chain[usage_len] = Some(cgroup);
+                usage_len += 1;
             }
             if cgroup.controllers.contains(CgroupControllers::CPU) {
                 // IRQ-safe: try_lock (R83-5 fail-direction now lives in the
@@ -7081,6 +7137,11 @@ fn charge_cpu_quota_borrowed(
     }
 
     if chain_len == 0 {
+        if include_cpuacct {
+            for cgroup in usage_chain.iter().take(usage_len).flatten() {
+                cgroup.stats.add_cpu_time(delta_ns);
+            }
+        }
         return if is_frozen {
             CpuQuotaStatus::Throttled(u64::MAX)
         } else {
@@ -7108,6 +7169,13 @@ fn charge_cpu_quota_borrowed(
         }
     }
 
+    // All locks acquired: commit hierarchical cpuacct and quota together.
+    if include_cpuacct {
+        for cgroup in usage_chain.iter().take(usage_len).flatten() {
+            cgroup.stats.add_cpu_time(delta_ns);
+        }
+    }
+
     let mut overall_throttle_until: u64 = 0;
     for (idx, slot) in chain.iter().take(chain_len).enumerate() {
         let (Some((cgroup, _max_us, _period_us)), Some(inner)) = (slot, guards[idx].as_mut())
@@ -7116,7 +7184,7 @@ fn charge_cpu_quota_borrowed(
         };
         let until = cgroup
             .cpu_quota
-            .charge_under_guard(inner, delta_ns, now_ns, false);
+            .charge_under_guard(inner, delta_ns, now_ns, true);
         if until != 0 {
             note_throttle_expiry(until);
             overall_throttle_until = overall_throttle_until.max(until);
@@ -7225,7 +7293,7 @@ fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) ->
         };
         let until = cgroup
             .cpu_quota
-            .charge_under_guard(inner, delta_ns, now_ns, false);
+            .charge_under_guard(inner, delta_ns, now_ns, true);
         if until != 0 {
             note_throttle_expiry(until);
             overall_throttle_until = overall_throttle_until.max(until);
@@ -7264,6 +7332,9 @@ pub fn flush_cpu_quota_debt(cgroup_id: CgroupId, debt_ns: u64, now_ns: u64) {
     let mut depth: u32 = 0;
     let mut cursor = lookup_cgroup(cgroup_id);
     while let Some(cgroup) = cursor {
+        if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::CPU) {
+            cgroup.stats.add_cpu_time(debt_ns);
+        }
         if cgroup.controllers.contains(CgroupControllers::CPU) {
             let until = cgroup.cpu_quota.charge_blocking_debt(debt_ns, now_ns);
             if until != 0 {
@@ -7275,6 +7346,37 @@ pub fn flush_cpu_quota_debt(cgroup_id: CgroupId, debt_ns: u64, now_ns: u64) {
         }
         depth = depth.saturating_add(1);
         cursor = cgroup.parent();
+    }
+}
+
+/// Scheduler-facing quota eligibility probe distinguishing confirmed eligibility
+/// from registry contention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuQuotaEligibility {
+    Eligible,
+    ThrottledUntil(u64),
+    Contended,
+}
+
+/// Non-blocking scheduler eligibility check that distinguishes confirmed
+/// eligibility from transient `CGROUP_REGISTRY` contention.
+pub fn check_cpu_quota_eligibility_for_cpu(
+    cgroup_id: CgroupId,
+    now_ns: u64,
+    note_cpu: Option<usize>,
+) -> CpuQuotaEligibility {
+    let any_frozen = ANY_CGROUP_FROZEN.load(Ordering::Acquire) != 0;
+    match try_cpu_quota_is_throttled_for_cpu(cgroup_id, now_ns, note_cpu, any_frozen) {
+        Ok(Some(until)) => CpuQuotaEligibility::ThrottledUntil(until),
+        Ok(None) => CpuQuotaEligibility::Eligible,
+        Err(()) if any_frozen => {
+            let retry = now_ns.saturating_add(1_000_000);
+            if let Some(cpu) = note_cpu {
+                note_throttle_expiry_on_cpu(cpu, retry);
+            }
+            CpuQuotaEligibility::ThrottledUntil(retry)
+        }
+        Err(()) => CpuQuotaEligibility::Contended,
     }
 }
 
@@ -10395,7 +10497,62 @@ mod cgroup_limit_tests {
         delete_cgroup(id).expect("delete soft-pt test cgroup");
     }
 
-    static THROTTLE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+    #[test]
+    fn charge_cgroup_exec_atomic_under_limits_contention_and_flush_credits_cpuacct() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
+        reset_throttle_trackers_for_test();
+        mm::publish_heap_budgets();
+        init();
+
+        let parent = create_cgroup(0, CgroupControllers::CPU).expect("create atomic parent");
+        let child =
+            create_cgroup(parent.id(), CgroupControllers::CPU).expect("create atomic child");
+        parent
+            .set_limit(CgroupLimits {
+                cpu_max: Some((10_000, 100_000)),
+                ..Default::default()
+            })
+            .expect("set parent quota");
+
+        let root_before = root_cgroup().get_stats().cpu_time_ns;
+        // Hold parent's limits lock to force ContentionDeferred: ZERO cpuacct or quota mutation.
+        {
+            let _held = parent.limits.lock();
+            assert!(matches!(
+                charge_cgroup_exec(child.id(), 700_000, 10_000_000),
+                CpuQuotaStatus::ContentionDeferred(_)
+            ));
+        }
+        assert_eq!(child.get_stats().cpu_time_ns, 0);
+        assert_eq!(parent.get_stats().cpu_time_ns, 0);
+        assert_eq!(parent.cpu_quota.inner.lock().period_usage_ns, 0);
+
+        // Retry lands both cpuacct (including unlimited child + limited parent + root) and quota once.
+        let status =
+            retry_hosted_contention(
+                || match charge_cgroup_exec(child.id(), 700_000, 10_000_000) {
+                    CpuQuotaStatus::ContentionDeferred(_) => None,
+                    other => Some(other),
+                },
+            );
+        assert_eq!(status, CpuQuotaStatus::Allowed);
+        assert_eq!(child.get_stats().cpu_time_ns, 700_000);
+        assert_eq!(parent.get_stats().cpu_time_ns, 700_000);
+        assert!(root_cgroup().get_stats().cpu_time_ns >= root_before + 700_000);
+        assert_eq!(parent.cpu_quota.inner.lock().period_usage_ns, 700_000);
+
+        // Blocking debt flush (used on migration/exit) also lands both cpuacct and quota.
+        flush_cpu_quota_debt(child.id(), 300_000, 11_000_000);
+        assert_eq!(child.get_stats().cpu_time_ns, 1_000_000);
+        assert_eq!(parent.get_stats().cpu_time_ns, 1_000_000);
+        assert_eq!(parent.cpu_quota.inner.lock().period_usage_ns, 1_000_000);
+
+        let _ = delete_cgroup(child.id());
+        let _ = delete_cgroup(parent.id());
+        reset_throttle_trackers_for_test();
+    }
+
+    use super::THROTTLE_TEST_LOCK;
 
     // A preflight try_lookup cannot guarantee the subsequent IRQ-style lookup
     // succeeds: hosted OwnerCpuRwLock readers may race a pending writer. Retry
@@ -10585,12 +10742,10 @@ mod cgroup_limit_tests {
 
         // Hierarchical CPU time accounting propagates to parent and root.
         let root_before = root_cgroup().get_stats().cpu_time_ns;
-        while child.get_stats().cpu_time_ns == 0 {
+        retry_hosted_contention(|| {
             account_cpu_time(child.id(), 15_000_000);
-            if child.get_stats().cpu_time_ns == 0 {
-                thread::yield_now();
-            }
-        }
+            (child.get_stats().cpu_time_ns > 0).then_some(())
+        });
         assert_eq!(child.get_stats().cpu_time_ns, 15_000_000);
         assert_eq!(parent.get_stats().cpu_time_ns, 15_000_000);
         assert!(root_cgroup().get_stats().cpu_time_ns >= root_before + 15_000_000);

@@ -146,6 +146,7 @@ pub fn syscall_return_is_idle() -> bool {
     let per_cpu = current_cpu();
     cpu_local::deferred_work_bits_raw() == 0
         && !per_cpu.need_resched.load(Ordering::Acquire)
+        && !is_mandatory_desched_pending()
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
 }
@@ -159,6 +160,7 @@ pub fn syscall_return_is_idle_gs_fast() -> bool {
     };
     cpu_local::deferred_work_bits_raw() == 0
         && !per_cpu.need_resched.load(Ordering::Acquire)
+        && !is_mandatory_desched_pending()
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
 }
@@ -540,6 +542,7 @@ pub fn reschedule_if_needed_syscall_return() {
     let per_cpu = current_cpu();
     if cpu_local::deferred_work_bits_raw() == 0
         && !per_cpu.need_resched.load(Ordering::Acquire)
+        && !is_mandatory_desched_pending()
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
     {
@@ -856,6 +859,106 @@ pub(crate) const fn should_cond_resched(
 ///   leaving `need_resched` armed for the next safe boundary.
 /// - **Slow path** (reschedule pending and safe): drains process-context deferred
 ///   work and invokes the scheduler via [`reschedule_if_needed`].
+/// Per-CPU persistent mandatory descheduling obligation set when an active
+/// task commits budget exhaustion (CBS/quota/RT), deferred quota contention,
+/// voluntary DL surrender, affinity disallow, or terminal exit.
+///
+/// Cleared ONLY when `prepare_switch` commits a context switch / idle handoff
+/// OR re-locks `old` and verifies it is genuinely eligible to continue (or
+/// when idle has no current task). Preserved across ANY number of consecutive
+/// lock-contention failures so an exhausted task cannot slip back to Ring 3.
+static MANDATORY_DESCHED_RETRY: [AtomicBool; MAX_CPUS] =
+    [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// Result of one non-blocking scheduling attempt under `IF=0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReschedAttemptResult {
+    /// Context switch (or idle handoff) completed.
+    Switched,
+    /// Outgoing task was locked and verified eligible to continue (or CPU idle).
+    VerifiedContinue,
+    /// Inconclusive transient lock contention (`CURRENT_PROCESS`, `READY_QUEUE`,
+    /// `PROCESS_TABLE`, `PCB`, tick debt, or `finish_pending_prev`).
+    Contended,
+}
+
+/// Follow-up action for `reschedule_now()` / IRQ-return after one attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MandatoryDeschedNext {
+    /// Obligation satisfied (or non-preemptible caller must defer to safe exit).
+    Done,
+    /// Process-context caller (`IF=1` on entry) must drop locks, spin briefly
+    /// with IRQs unmasked, and retry immediately (converting `VoluntaryYield`
+    /// to `Process`).
+    RetryInProcessCtx,
+    /// `IF=0` IRQ-return caller must return to the Ring-3 `iretq` boundary with
+    /// the persistent obligation still armed so it can briefly unmask IRQs and
+    /// retry.
+    ReturnForIrqBoundaryRetry,
+}
+
+/// Pure decision helper governing persistence of mandatory descheduling across
+/// consecutive lock-contention attempts AND newly arriving timer-IRQ
+/// obligations.
+///
+/// Successful switching (`Switched`) and locked eligibility verification
+/// (`VerifiedContinue`) already clear the obligation under `IF=0`. Therefore,
+/// if `mandatory_pending` is observed `true` after restoring interrupts, a
+/// live unsatisfied obligation exists (either preserved across contention or
+/// freshly published by an intervening timer IRQ) and takes precedence.
+#[inline]
+pub const fn mandatory_desched_next_action(
+    mandatory_pending: bool,
+    _attempt: ReschedAttemptResult,
+    preemptible: bool,
+    entry_if_enabled: bool,
+) -> MandatoryDeschedNext {
+    if !mandatory_pending || !preemptible {
+        return MandatoryDeschedNext::Done;
+    }
+    if entry_if_enabled {
+        MandatoryDeschedNext::RetryInProcessCtx
+    } else {
+        MandatoryDeschedNext::ReturnForIrqBoundaryRetry
+    }
+}
+
+/// Request immediate rescheduling on the current CPU at the next safe point.
+#[inline]
+pub fn set_need_resched() {
+    current_cpu().set_need_resched();
+}
+
+/// Assert the persistent mandatory-descheduling obligation on the current CPU
+/// along with `need_resched`.
+#[inline]
+pub fn mark_mandatory_desched_retry() {
+    let cpu = current_cpu_id();
+    if cpu < MAX_CPUS {
+        MANDATORY_DESCHED_RETRY[cpu].store(true, Ordering::Release);
+    }
+    current_cpu().set_need_resched();
+}
+
+/// Return whether the current CPU still has an unsatisfied mandatory
+/// descheduling obligation (does NOT consume the obligation).
+#[inline]
+pub fn is_mandatory_desched_pending() -> bool {
+    let cpu = current_cpu_id();
+    cpu < MAX_CPUS && MANDATORY_DESCHED_RETRY[cpu].load(Ordering::Acquire)
+}
+
+/// Clear the current CPU's mandatory descheduling obligation after either a
+/// committed switch/idle-handoff or locked revalidation proving continuation
+/// eligibility.
+#[inline]
+pub fn clear_mandatory_desched_retry() {
+    let cpu = current_cpu_id();
+    if cpu < MAX_CPUS {
+        MANDATORY_DESCHED_RETRY[cpu].store(false, Ordering::Release);
+    }
+}
+
 /// Arm `PREEMPT_LAZY` on the current CPU (consumed by [`cond_resched`] and
 /// syscall returns, matching Linux 6.12 `TIF_NEED_RESCHED_LAZY`).
 #[inline]

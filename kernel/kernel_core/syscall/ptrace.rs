@@ -693,6 +693,28 @@ pub fn take_current_syscall_iretq() -> Option<(u64, u64, u64)> {
     proc.ptrace_irq_rip_rflags.take_syscall()
 }
 
+/// Non-blocking variant of [`take_current_syscall_iretq`] safe to call with
+/// interrupts disabled (`IF=0`) at the final syscall-return boundary.
+///
+/// Returns `Ok(Some(...))` if an overlay was taken, `Ok(None)` if this task
+/// has no pending syscall IRETQ overlay, or `Err(())` if `PROCESS_TABLE` or
+/// the PCB lock was transiently contended (caller must briefly unmask IRQs and
+/// retry).
+pub fn try_take_current_syscall_iretq() -> Result<Option<(u64, u64, u64)>, ()> {
+    let Some(pid) = current_pid() else {
+        return Ok(None);
+    };
+    let proc_arc = match crate::process::try_get_process(pid) {
+        Some(Some(arc)) => arc,
+        Some(None) => return Ok(None),
+        None => return Err(()),
+    };
+    let Some(mut proc) = proc_arc.try_lock() else {
+        return Err(());
+    };
+    Ok(proc.ptrace_irq_rip_rflags.take_syscall())
+}
+
 /// Translate a sender's global PID (`sender_global_tgid`) into the tracee's
 /// owning PID namespace, matching Linux `send_signal_locked` (`task_tgid_nr_ns`).
 ///

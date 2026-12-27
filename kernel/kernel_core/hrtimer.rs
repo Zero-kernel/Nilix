@@ -926,13 +926,22 @@ impl HrTimerSleepGuard {
 
     fn set_sleep_until_ns(&self, deadline_mono_ns: u64) {
         if let Some(pid) = self.pid {
+            let is_current = crate::process::current_pid() == Some(pid);
             let _ = crate::process::with_process_ref(pid, |proc_arc| {
                 let mut proc = proc_arc.lock();
                 proc.sleep_until_ns
                     .store(deadline_mono_ns, Ordering::Release);
-                if deadline_mono_ns == 0 && !proc.is_sleep_armed() && proc.eevdf.exec_start_ns == 0
+                if deadline_mono_ns == 0
+                    && is_current
+                    && proc.on_cpu.load(Ordering::Acquire)
+                    && !proc.is_sleep_armed()
+                    && matches!(
+                        proc.state,
+                        crate::process::ProcessState::Running | crate::process::ProcessState::Ready
+                    )
+                    && !proc.eevdf.is_exec_active()
                 {
-                    proc.eevdf.exec_start_ns = crate::time::monotonic_ns();
+                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
                 }
             });
         }

@@ -468,7 +468,10 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
         // new_mask is never 0 here (normalize_affinity_mask rejects it)
         let cpu_still_allowed = cpu_id < 64 && (new_mask & (1u64 << cpu_id)) != 0;
         if !cpu_still_allowed {
-            current_cpu().set_need_resched();
+            // Persist mandatory descheduling across any transient Phase-1/2 PCB
+            // or cpuset lock contention so `sched_setaffinity` cannot return to
+            // userspace while still executing on an excluded CPU (R7-02).
+            crate::scheduler_hook::mark_mandatory_desched_retry();
         }
     } else if target_pid != caller_pid && old_mask != new_mask {
         // Another task may be running, or queued, on a CPU it may no
@@ -1826,6 +1829,10 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
                 }
                 let mut changed = false;
                 if p.nice != new_nice {
+                    crate::process::settle_self_exec_locked(
+                        &mut p,
+                        crate::sched_policy::ExecDisarmMode::KeepArmed,
+                    );
                     p.nice = new_nice;
                     let sched_prio = sched_compute_effective_priority(
                         p.sched_policy,
@@ -1836,6 +1843,11 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
                     p.base_dynamic_priority = sched_prio;
                     p.recompute_effective_priority();
                     p.refresh_eevdf_weight();
+                    if p.sched_class() == crate::sched_policy::SchedClass::Fair
+                        && !p.eevdf.needs_vruntime_place
+                    {
+                        p.eevdf.recompute_vdeadline_for_remaining();
+                    }
                     crate::process::bump_syscall_slow_event_seq();
                     changed = true;
                 }
@@ -1902,6 +1914,10 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
             continue;
         }
         if p.nice != new_nice {
+            crate::process::settle_self_exec_locked(
+                &mut p,
+                crate::sched_policy::ExecDisarmMode::KeepArmed,
+            );
             any_changed = true;
             p.nice = new_nice;
             let sched_prio =
@@ -1910,6 +1926,11 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
             p.base_dynamic_priority = sched_prio;
             p.recompute_effective_priority();
             p.refresh_eevdf_weight();
+            if p.sched_class() == crate::sched_policy::SchedClass::Fair
+                && !p.eevdf.needs_vruntime_place
+            {
+                p.eevdf.recompute_vdeadline_for_remaining();
+            }
             if changed_len < changed_pids.len() {
                 changed_pids[changed_len] = p.pid;
                 changed_len += 1;
@@ -2290,6 +2311,12 @@ pub(super) fn sys_sched_setparam(pid: i32, param: *const i32) -> SyscallResult {
             false,
         )?;
         let changed = t.sched_rt_priority != u_prio;
+        if changed {
+            crate::process::settle_self_exec_locked(
+                &mut t,
+                crate::sched_policy::ExecDisarmMode::KeepArmed,
+            );
+        }
         t.sched_rt_priority = u_prio;
         let eff = sched_compute_effective_priority(t.sched_policy, u_prio, t.nice);
         t.priority = eff;
@@ -2354,11 +2381,18 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
             reset_on_fork,
             false,
         )?;
-        let was_rt = crate::sched_policy::is_rt_class_policy(t.sched_policy);
-        let changed = t.sched_policy != base_policy
+        let old_policy = t.sched_policy;
+        let was_rt = crate::sched_policy::is_rt_class_policy(old_policy);
+        let changed = old_policy != base_policy
             || t.sched_rt_priority != u_prio
             || t.sched_reset_on_fork != reset_on_fork;
-        let policy_or_prio_changed = t.sched_policy != base_policy || t.sched_rt_priority != u_prio;
+        let policy_or_prio_changed = old_policy != base_policy || t.sched_rt_priority != u_prio;
+        if policy_or_prio_changed {
+            crate::process::settle_self_exec_locked(
+                &mut t,
+                crate::sched_policy::ExecDisarmMode::KeepArmed,
+            );
+        }
         t.sched_policy = base_policy;
         t.sched_rt_priority = u_prio;
         t.sched_reset_on_fork = reset_on_fork;
@@ -2370,22 +2404,39 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
         t.priority = eff;
         t.base_dynamic_priority = eff;
         t.recompute_effective_priority();
-        t.reset_time_slice();
+        if base_policy == SCHED_RR && old_policy != SCHED_RR {
+            t.init_rr_quantum();
+        } else {
+            t.reset_time_slice();
+        }
         t.refresh_eevdf_weight();
         if policy_or_prio_changed {
+            let old_base_class = crate::sched_policy::classify_task(old_policy, false);
+            let new_base_class = crate::sched_policy::classify_task(base_policy, false);
             if crate::sched_policy::is_rt_class_policy(base_policy) {
                 t.eevdf.rt_enqueue_seq = 0;
-            } else {
+            } else if was_rt || old_base_class != new_base_class {
                 if was_rt {
                     t.eevdf.vlag = 0;
                 }
                 t.eevdf.needs_vruntime_place = true;
+            } else if !t.eevdf.needs_vruntime_place {
+                // Class-preserving Fair-to-Fair transition (SCHED_OTHER <-> SCHED_BATCH):
+                // preserve accumulated `vruntime` and residual slice, matching `sched_setattr`.
+                t.eevdf.slice_remaining_ns = t.eevdf.slice_remaining_ns.min(t.eevdf.slice_ns);
+                t.eevdf.recompute_vdeadline_for_remaining();
+                t.time_slice = (t.eevdf.slice_remaining_ns / 1_000_000).max(1) as u32;
             }
         }
         changed
     };
     if changed {
         crate::process::bump_syscall_slow_event_seq();
+        if crate::process::current_pid() == Some(target_pid)
+            && crate::sched_policy::is_rt_class_policy(base_policy)
+        {
+            crate::scheduler_hook::mark_mandatory_desched_retry();
+        }
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)
@@ -2542,7 +2593,7 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
     let nice_changed = crate::process::with_current_process_locked_on_cpu(
         cpu,
         pid,
-        |t| -> Result<(bool, bool), SyscallError> {
+        |t| -> Result<(bool, bool, bool), SyscallError> {
             if matches!(
                 t.state,
                 crate::process::ProcessState::Provisioning
@@ -2667,6 +2718,7 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                 || t.sched_rt_priority != new_rt_prio
                 || old_nice != new_nice
                 || dl_params_changed;
+            let old_policy = t.sched_policy;
             if new_policy == SCHED_DEADLINE {
                 let online_mask = crate::process::sched_online_cpu_mask();
                 if online_mask != 0 && (t.allowed_cpus & online_mask) != online_mask {
@@ -2683,6 +2735,12 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                     .map_err(|()| SyscallError::EBUSY)?;
                     t.dl.reserved_bw_units = new_bw;
                 }
+                if policy_or_prio_changed || old_nice != new_nice || dl_params_changed {
+                    crate::process::settle_self_exec_locked(
+                        t,
+                        crate::sched_policy::ExecDisarmMode::KeepArmed,
+                    );
+                }
                 if !was_dl {
                     let now_ns = crate::time::get_ticks().saturating_mul(1_000_000);
                     t.dl.init_cbs(now_ns, new_runtime, new_deadline);
@@ -2694,6 +2752,12 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                             .min(new_runtime.min(i64::MAX as u64) as i64);
                 }
             } else {
+                if policy_or_prio_changed || old_nice != new_nice || dl_params_changed {
+                    crate::process::settle_self_exec_locked(
+                        t,
+                        crate::sched_policy::ExecDisarmMode::KeepArmed,
+                    );
+                }
                 t.dl.release_bandwidth();
             }
             t.sched_policy = new_policy;
@@ -2709,27 +2773,48 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
             t.priority = eff;
             t.base_dynamic_priority = eff;
             t.recompute_effective_priority();
-            t.reset_time_slice();
+            if new_policy == SCHED_RR && old_policy != SCHED_RR {
+                t.init_rr_quantum();
+            } else {
+                t.reset_time_slice();
+            }
             t.refresh_eevdf_weight();
             if policy_or_prio_changed {
+                let old_base_class = crate::sched_policy::classify_task(old_policy, false);
+                let new_base_class = crate::sched_policy::classify_task(new_policy, false);
                 if crate::sched_policy::is_rt_class_policy(new_policy) {
                     t.eevdf.rt_enqueue_seq = 0;
-                } else {
+                } else if was_rt || old_base_class != new_base_class {
                     if was_rt {
                         t.eevdf.vlag = 0;
                     }
                     t.eevdf.needs_vruntime_place = true;
+                } else if !t.eevdf.needs_vruntime_place {
+                    // Class-preserving Fair-to-Fair transition (nice/uclamp or
+                    // SCHED_OTHER <-> SCHED_BATCH): preserve accumulated
+                    // `vruntime` and residual slice, recomputing `vdeadline`
+                    // from the actual residual duration without a 1 ms floor.
+                    t.eevdf.slice_remaining_ns = t.eevdf.slice_remaining_ns.min(t.eevdf.slice_ns);
+                    t.eevdf.recompute_vdeadline_for_remaining();
+                    t.time_slice = (t.eevdf.slice_remaining_ns / 1_000_000).max(1) as u32;
                 }
             }
-            Ok((old_nice != new_nice, policy_or_prio_changed))
+            Ok((
+                old_nice != new_nice,
+                policy_or_prio_changed,
+                crate::sched_policy::is_rt_class_policy(new_policy) || new_policy == SCHED_DEADLINE,
+            ))
         },
     )?;
     match nice_changed {
-        Ok((nice_delta, sched_delta)) => {
+        Ok((nice_delta, sched_delta, entered_rt_or_dl)) => {
             if nice_delta || sched_delta {
                 crate::process::bump_syscall_slow_event_seq();
             }
             if sched_delta {
+                if entered_rt_or_dl {
+                    crate::scheduler_hook::mark_mandatory_desched_retry();
+                }
                 crate::scheduler_hook::notify_sched_param_changed(pid);
             }
             Some(Ok(0))
@@ -2952,6 +3037,7 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
             || t.sched_rt_priority != new_rt_prio
             || old_nice != new_nice
             || dl_params_changed;
+        let old_policy = t.sched_policy;
         if new_policy == SCHED_DEADLINE {
             let online_mask = crate::process::sched_online_cpu_mask();
             if online_mask != 0 && (t.allowed_cpus & online_mask) != online_mask {
@@ -2968,6 +3054,12 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
                 .map_err(|()| SyscallError::EBUSY)?;
                 t.dl.reserved_bw_units = new_bw;
             }
+            if policy_or_prio_changed || old_nice != new_nice || dl_params_changed {
+                crate::process::settle_self_exec_locked(
+                    &mut t,
+                    crate::sched_policy::ExecDisarmMode::KeepArmed,
+                );
+            }
             if !was_dl {
                 let now_ns = crate::time::get_ticks().saturating_mul(1_000_000);
                 t.dl.init_cbs(now_ns, new_runtime, new_deadline);
@@ -2979,6 +3071,12 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
                         .min(new_runtime.min(i64::MAX as u64) as i64);
             }
         } else {
+            if policy_or_prio_changed || old_nice != new_nice || dl_params_changed {
+                crate::process::settle_self_exec_locked(
+                    &mut t,
+                    crate::sched_policy::ExecDisarmMode::KeepArmed,
+                );
+            }
             t.dl.release_bandwidth();
         }
         t.sched_policy = new_policy;
@@ -2994,24 +3092,45 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
         t.priority = eff;
         t.base_dynamic_priority = eff;
         t.recompute_effective_priority();
-        t.reset_time_slice();
+        if new_policy == SCHED_RR && old_policy != SCHED_RR {
+            t.init_rr_quantum();
+        } else {
+            t.reset_time_slice();
+        }
         t.refresh_eevdf_weight();
         if policy_or_prio_changed {
+            let old_base_class = crate::sched_policy::classify_task(old_policy, false);
+            let new_base_class = crate::sched_policy::classify_task(new_policy, false);
             if crate::sched_policy::is_rt_class_policy(new_policy) {
                 t.eevdf.rt_enqueue_seq = 0;
-            } else {
+            } else if was_rt || old_base_class != new_base_class {
                 if was_rt {
                     t.eevdf.vlag = 0;
                 }
                 t.eevdf.needs_vruntime_place = true;
+            } else if !t.eevdf.needs_vruntime_place {
+                // Class-preserving Fair-to-Fair transition (nice/uclamp or
+                // SCHED_OTHER <-> SCHED_BATCH): preserve accumulated
+                // `vruntime` and residual slice, recomputing `vdeadline`
+                // from the actual residual duration without a 1 ms floor.
+                t.eevdf.slice_remaining_ns = t.eevdf.slice_remaining_ns.min(t.eevdf.slice_ns);
+                t.eevdf.recompute_vdeadline_for_remaining();
+                t.time_slice = (t.eevdf.slice_remaining_ns / 1_000_000).max(1) as u32;
             }
         }
-        (old_nice != new_nice, policy_or_prio_changed)
+        (
+            old_nice != new_nice,
+            policy_or_prio_changed,
+            crate::sched_policy::is_rt_class_policy(new_policy) || new_policy == SCHED_DEADLINE,
+        )
     };
     if nice_changed.0 || nice_changed.1 {
         crate::process::bump_syscall_slow_event_seq();
     }
     if nice_changed.1 {
+        if crate::process::current_pid() == Some(target_pid) && nice_changed.2 {
+            crate::scheduler_hook::mark_mandatory_desched_retry();
+        }
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)

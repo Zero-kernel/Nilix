@@ -482,6 +482,23 @@ pub(super) fn sys_cgroup_attach(
         });
     }
 
+    // Settle any active self-execution interval and flush any accumulated
+    // source cgroup debt BEFORE `migrate_task` releases `from_id`'s membership
+    // freeze so `from_id` cannot be deleted before its deferred cpuacct/quota
+    // charge lands on `from_id` and its surviving ancestors.
+    let is_self = current_pid() == Some(pid);
+    crate::process::settle_self_exec_locked(
+        &mut proc,
+        crate::sched_policy::ExecDisarmMode::KeepArmed,
+    );
+    let quota_debt = (proc.cpu_quota_debt_cgid, proc.cpu_quota_debt_ns);
+    proc.cpu_quota_debt_ns = 0;
+    cgroup::flush_cpu_quota_debt(
+        quota_debt.0,
+        quota_debt.1,
+        crate::current_timestamp_ms().saturating_mul(1_000_000),
+    );
+
     if let Err(error) = cgroup::migrate_task(pid as u64, from_id, cgroup_id) {
         cgroup::uncharge_memory(cgroup_id, total_charged_bytes);
         cgroup::uncharge_fds(cgroup_id, fd_count);
@@ -501,18 +518,13 @@ pub(super) fn sys_cgroup_attach(
     cgroup::commit_memory_peak(cgroup_id);
     cgroup::uncharge_fds(from_id, fd_count);
 
-    // Land any contention-deferred CPU-quota debt on the old cgroup
-    // before re-pointing the PCB.
-    let quota_debt = (proc.cpu_quota_debt_cgid, proc.cpu_quota_debt_ns);
-    proc.cpu_quota_debt_ns = 0;
-    cgroup::flush_cpu_quota_debt(
-        quota_debt.0,
-        quota_debt.1,
-        crate::current_timestamp_ms().saturating_mul(1_000_000),
-    );
-
     proc.set_cgroup_id(cgroup_id);
     drop(proc);
+    if is_self {
+        // Revalidate the destination cgroup's quota/throttle state before
+        // returning to userspace, persisting across transient lock contention.
+        crate::scheduler_hook::mark_mandatory_desched_retry();
+    }
     let _ = audit::emit_cgroup_governance_event(
         get_audit_subject(),
         audit::AuditCgroupGovernanceOp::Attach,

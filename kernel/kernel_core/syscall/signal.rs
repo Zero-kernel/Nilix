@@ -1943,6 +1943,7 @@ pub(super) fn sys_rt_sigtimedwait(
     }
     impl Drop for SigtimedwaitGuard<'_> {
         fn drop(&mut self) {
+            let is_current = current_pid() == Some(self.pid);
             let retarget = {
                 let mut proc = self.proc_arc.lock();
                 proc.sigwait_mask = 0;
@@ -1950,6 +1951,14 @@ pub(super) fn sys_rt_sigtimedwait(
                     .store(0, core::sync::atomic::Ordering::Release);
                 if proc.state == ProcessState::Blocked {
                     proc.enter_ready_at(crate::get_ticks());
+                }
+                if is_current
+                    && proc.on_cpu.load(core::sync::atomic::Ordering::Acquire)
+                    && !proc.is_sleep_armed()
+                    && matches!(proc.state, ProcessState::Running | ProcessState::Ready)
+                    && !proc.eevdf.is_exec_active()
+                {
+                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
                 }
                 let released = proc.recalc_shared_signals_mask(false);
                 (released != 0).then(|| (Arc::clone(&proc.thread_group), released))
@@ -4054,7 +4063,7 @@ pub struct IrqSignalRedirect {
 #[allow(clippy::too_many_arguments)]
 fn try_deliver_signal_on_irq_return_inner(
     pid: u64,
-    mut interrupted_rip: u64,
+    interrupted_rip: &mut u64,
     interrupted_rsp: u64,
     interrupted_rflags: u64,
     interrupted_rax: u64,
@@ -4074,6 +4083,7 @@ fn try_deliver_signal_on_irq_return_inner(
     interrupted_r15: u64,
     fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
     forced_trap: Option<(crate::signal::Signal, crate::signal::SigInfo)>,
+    pending_rseq_commit: &mut Option<(ProcessId, u32)>,
 ) -> Result<Option<IrqSignalRedirect>, IrqRseqFault> {
     // FIX A: try_get_process instead of blocking get_process.
     let proc_arc = match crate::process::try_get_process(pid as usize) {
@@ -4222,6 +4232,10 @@ fn try_deliver_signal_on_irq_return_inner(
     };
     drop(proc_guard);
     // Linux `rseq_signal_deliver()` on IRQ-return signal delivery.
+    // Updates `*interrupted_rip` in place so any computed abort RIP survives
+    // even if subsequent signal-frame commit encounters contention and defers
+    // (R10-02), and records `*pending_rseq_commit` if post-fixup `try_lock()`
+    // contends so the final IRQ gate commits `rseq_last_cpu` (R10-03).
     if let Some((rseq_addr, rseq_sig)) = rseq_info {
         #[cfg(not(any(test, feature = "host_harness")))]
         let cur_cpu = cpu_local::current_cpu_id() as u32;
@@ -4229,10 +4243,12 @@ fn try_deliver_signal_on_irq_return_inner(
         let cur_cpu = 0u32;
         // Return the fault to the architecture exit path. A blocking send
         // here could abandon both proc_arc and mm on a fatal self-signal.
-        super::modern::rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, &mut interrupted_rip)
+        super::modern::rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, interrupted_rip)
             .map_err(|()| super::modern::IrqRseqFault(pid as ProcessId))?;
         if let Some(mut g) = proc_arc.try_lock() {
             g.rseq_last_cpu = cur_cpu;
+        } else {
+            *pending_rseq_commit = Some((pid as ProcessId, cur_cpu));
         }
     }
     let handler = sa.handler;
@@ -4259,7 +4275,7 @@ fn try_deliver_signal_on_irq_return_inner(
         r13: interrupted_r13,
         r14: interrupted_r14,
         r15: interrupted_r15,
-        rip: interrupted_rip,
+        rip: *interrupted_rip,
         rflags: interrupted_rflags,
     };
 
@@ -4503,7 +4519,7 @@ pub fn finish_irq_signal_delivery(
 #[allow(clippy::too_many_arguments)]
 pub fn try_deliver_signal_on_irq_return(
     pid: u64,
-    interrupted_rip: u64,
+    interrupted_rip: &mut u64,
     interrupted_rsp: u64,
     interrupted_rflags: u64,
     interrupted_rax: u64,
@@ -4522,6 +4538,7 @@ pub fn try_deliver_signal_on_irq_return(
     interrupted_r14: u64,
     interrupted_r15: u64,
     fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
+    pending_rseq_commit: &mut Option<(ProcessId, u32)>,
 ) -> Result<Option<IrqSignalRedirect>, IrqRseqFault> {
     try_deliver_signal_on_irq_return_inner(
         pid,
@@ -4545,6 +4562,7 @@ pub fn try_deliver_signal_on_irq_return(
         interrupted_r15,
         fpu_state,
         None,
+        pending_rseq_commit,
     )
 }
 

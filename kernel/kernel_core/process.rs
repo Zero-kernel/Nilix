@@ -12174,29 +12174,49 @@ impl Process {
         self.files.lock().next_available_fd_from(min_fd, limit)
     }
 
+    /// Explicitly initialize a fresh 100 ms `SCHED_RR` nanosecond quantum.
+    #[inline]
+    pub fn init_rr_quantum(&mut self) {
+        self.eevdf.slice_remaining_ns = crate::sched_policy::RR_QUANTUM_NS;
+        self.time_slice = crate::sched_policy::RR_TIMESLICE_TICKS;
+    }
+
     /// 重置时间片
     ///
     /// - `SCHED_FIFO`: unlimited slice (`u32::MAX`, runs until block/yield/higher-RT preempt).
-    /// - `SCHED_RR`: fixed 100 ms quantum (`RR_TIMESLICE_TICKS`, matching `sched_rr_get_interval`).
+    /// - `SCHED_RR`: preserves an active nanosecond quantum in `eevdf.slice_remaining_ns`
+    ///   (initializing to 100 ms only if uninitialized/out-of-range) so PI recomputation or
+    ///   no-op `sched_setparam` calls cannot reset an active RR quantum.
     /// - Fair policies: cgroup-weighted slice alongside EEVDF virtual deadline.
     pub fn reset_time_slice(&mut self) {
         self.time_slice = match self.sched_policy {
             crate::sched_policy::SCHED_FIFO | crate::sched_policy::SCHED_DEADLINE => u32::MAX,
-            crate::sched_policy::SCHED_RR => crate::sched_policy::RR_TIMESLICE_TICKS,
+            crate::sched_policy::SCHED_RR => {
+                if self.eevdf.slice_remaining_ns == 0
+                    || self.eevdf.slice_remaining_ns > crate::sched_policy::RR_QUANTUM_NS
+                {
+                    self.eevdf.slice_remaining_ns = crate::sched_policy::RR_QUANTUM_NS;
+                }
+                self.eevdf.slice_remaining_ns.div_ceil(1_000_000).max(1) as u32
+            }
             _ => calculate_time_slice_with_cgroup(self.dynamic_priority, self.cgroup_id),
         };
     }
 
     /// Recompute cached EEVDF load weight from current policy, nice, and hierarchical cgroup weight.
+    ///
+    /// Preserves the last validated effective weight if `CGROUP_REGISTRY` is
+    /// transiently contended rather than substituting neutral weight 100.
     #[inline]
     pub fn refresh_eevdf_weight(&mut self) {
-        let cg_scale = crate::cgroup::effective_cpu_weight_scale(self.cgroup_id);
-        let weight = crate::sched_policy::effective_fair_weight(
-            self.sched_policy,
-            self.nice.clamp(-20, 19) as i8,
-            cg_scale,
-        );
-        self.eevdf.update_weight(weight);
+        if let Some(cg_scale) = crate::cgroup::try_effective_cpu_weight_scale(self.cgroup_id) {
+            let weight = crate::sched_policy::effective_fair_weight(
+                self.sched_policy,
+                self.nice.clamp(-20, 19) as i8,
+                cg_scale,
+            );
+            self.eevdf.update_weight(weight);
+        }
         let base_slice = crate::sched_policy::uclamp_adjusted_slice_ns(
             crate::sched_policy::DEFAULT_SLICE_NS,
             self.sched_util_min,
@@ -12356,13 +12376,25 @@ impl Process {
         // An RT donor can match a legacy Fair base numerically. A class-only
         // transition still needs the scheduler's re-bucket and reschedule.
         let old_class = self.sched_class();
+        let non_native_rt = !crate::sched_policy::is_rt_class_policy(self.sched_policy);
         match donated {
             Some(priority) => {
                 if let Some(existing) = self.pi_boosts.get_mut(&key) {
                     if *existing == priority {
                         return Ok(false);
                     }
-                    *existing = priority;
+                    let may_change_class = non_native_rt
+                        && (old_class == crate::sched_policy::SchedClass::RealTime
+                            || priority.donates_rt());
+                    if may_change_class {
+                        settle_self_exec_locked(
+                            self,
+                            crate::sched_policy::ExecDisarmMode::KeepArmed,
+                        );
+                    }
+                    if let Some(slot) = self.pi_boosts.get_mut(&key) {
+                        *slot = priority;
+                    }
                     return Ok(
                         self.recompute_effective_priority() || self.sched_class() != old_class
                     );
@@ -12375,6 +12407,12 @@ impl Process {
                     let additional = 1 + usize::from(self.pi_boost_reservation.is_some());
                     self.pi_boosts.try_reserve(additional).map_err(|_| ())?;
                 }
+                if non_native_rt
+                    && priority.donates_rt()
+                    && old_class != crate::sched_policy::SchedClass::RealTime
+                {
+                    settle_self_exec_locked(self, crate::sched_policy::ExecDisarmMode::KeepArmed);
+                }
                 self.pi_boosts.try_insert(key, priority).map_err(|_| ())?;
                 if consumes_reservation {
                     self.pi_boost_reservation = None;
@@ -12383,7 +12421,16 @@ impl Process {
             }
             None => {
                 self.cancel_pi_boost_reservation(&key);
-                if self.pi_boosts.remove(&key).is_some() {
+                if self.pi_boosts.contains_key(&key) {
+                    // Settle local PI-boosted RT execution BEFORE removing the
+                    // donation so boosted work reaches the local RT bandwidth window.
+                    if non_native_rt && old_class == crate::sched_policy::SchedClass::RealTime {
+                        settle_self_exec_locked(
+                            self,
+                            crate::sched_policy::ExecDisarmMode::KeepArmed,
+                        );
+                    }
+                    let _ = self.pi_boosts.remove(&key);
                     Ok(self.recompute_effective_priority() || self.sched_class() != old_class)
                 } else {
                     Ok(false)
@@ -12527,8 +12574,8 @@ impl Process {
         self.state = ProcessState::Running;
         self.wait_ticks = 0;
         self.wait_age_tick = now_tick;
-        if self.eevdf.exec_start_ns == 0 && !self.is_sleep_armed() {
-            self.eevdf.exec_start_ns = crate::time::monotonic_ns();
+        if !self.eevdf.is_exec_active() && !self.is_sleep_armed() {
+            self.eevdf.arm_exec(crate::time::monotonic_ns());
         }
     }
 
@@ -12636,7 +12683,11 @@ impl Process {
             cg_scale,
         );
         self.eevdf = crate::sched_policy::EevdfEntity::new_initial(weight);
-        self.reset_time_slice();
+        if self.sched_policy == crate::sched_policy::SCHED_RR {
+            self.init_rr_quantum();
+        } else {
+            self.reset_time_slice();
+        }
     }
 
     /// 增加等待时间（调度器tick时调用）
@@ -21166,6 +21217,65 @@ fn ptrace_barrier_state(proc: &Process, pid: ProcessId, generation: u64) -> Stop
 /// while stopped or arriving during `PTRACE_LISTEN`, or `SIGCONT` waking
 /// `PTRACE_LISTEN`) before returning to execution.
 ///
+/// Lock-free per-CPU mirror of whether the currently executing task is
+/// physically parked for an in-place `hlt` wait.
+///
+/// Checked by `on_clock_tick` on `PROCESS_TABLE`/`PCB` lock contention so a
+/// timer interrupt during physical `hlt` is immediately credited as idle rather
+/// than deferred into `TickDebt` (which could later charge system time or
+/// `ITIMER_PROF` after rearming).
+static CURRENT_CPU_EXEC_PARKED: [AtomicBool; cpu_local::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; cpu_local::MAX_CPUS];
+
+/// Update the per-CPU physical-park mirror for `cpu_id`.
+#[inline]
+pub fn set_current_cpu_exec_parked(cpu_id: usize, parked: bool) {
+    if cpu_id < cpu_local::MAX_CPUS {
+        CURRENT_CPU_EXEC_PARKED[cpu_id].store(parked, Ordering::Release);
+    }
+}
+
+/// Return whether `cpu_id` is currently inside a physically parked `hlt` wait.
+#[inline]
+pub fn is_current_cpu_exec_parked(cpu_id: usize) -> bool {
+    cpu_id < cpu_local::MAX_CPUS && CURRENT_CPU_EXEC_PARKED[cpu_id].load(Ordering::Acquire)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopBarrierObservation {
+    Resumed,
+    Fatal(i32),
+    /// PCB lock succeeded, task confirmed stopped with no pending tracer/cred
+    /// side-effect, and execution clock is physically parked for `enable_and_hlt`.
+    ParkedForHalt,
+    /// `PROCESS_TABLE`/PCB contended, first pass before scheduling, or pending
+    /// tracer/cred side-effect: must NOT execute `enable_and_hlt` unparked.
+    RetryOrSchedule,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopBarrierStep {
+    ReturnResumed,
+    ReturnFatal(i32),
+    HaltParked,
+    ScheduleOrRetry,
+}
+
+#[inline]
+const fn stop_barrier_step(
+    obs: StopBarrierObservation,
+    attempted_schedule: bool,
+) -> StopBarrierStep {
+    match obs {
+        StopBarrierObservation::Resumed => StopBarrierStep::ReturnResumed,
+        StopBarrierObservation::Fatal(code) => StopBarrierStep::ReturnFatal(code),
+        StopBarrierObservation::ParkedForHalt if attempted_schedule => StopBarrierStep::HaltParked,
+        StopBarrierObservation::ParkedForHalt | StopBarrierObservation::RetryOrSchedule => {
+            StopBarrierStep::ScheduleOrRetry
+        }
+    }
+}
+
 /// Unlike `wait_for_job_control_resume`, returns `Some(exit_code)` on fatal
 /// termination instead of halting directly so callers can unwind and release
 /// any transient `Arc<Process>` references before calling `terminate_self_and_halt`.
@@ -21179,58 +21289,99 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
         assert_eq!(current_pid(), Some(pid));
         let mut notify_tracer: Option<(ProcessId, u8, u8)> = None;
         let mut refresh_uid_creds: Option<Arc<SharedCredentials>> = None;
-        let state = match try_get_process(pid) {
-            None => StopBarrierState::Wait,
+        let obs = match try_get_process(pid) {
+            None => StopBarrierObservation::RetryOrSchedule,
             Some(None) => panic!("executing ptrace-stopped task disappeared"),
-            Some(Some(arc)) => {
-                let observed = match arc.try_lock() {
-                    Some(mut proc) => {
-                        if let Some(tpid) = proc.tracer_pid {
-                            if !proc.pending_kill.load(Ordering::Acquire)
-                                && !proc.ptrace_stopped
-                                && proc.ptrace_request_stop_sig != 0
-                            {
-                                if proc.ptrace_siginfo_uid_pending {
-                                    if let Some(creds) = proc.shared_credentials().try_read() {
-                                        proc.ptrace_siginfo[20..24]
-                                            .copy_from_slice(&creds.uid.to_le_bytes());
-                                        proc.ptrace_siginfo_uid_pending = false;
-                                    } else {
-                                        refresh_uid_creds = Some(proc.shared_credentials());
-                                    }
-                                }
-                                if refresh_uid_creds.is_none() {
-                                    let req_sig =
-                                        core::mem::take(&mut proc.ptrace_request_stop_sig);
-                                    let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
-                                    flush_current_fpu_for_ptrace_stop_locked(&mut proc);
-                                    proc.ptrace_stopped = true;
-                                    proc.ptrace_in_signal_stop = false;
-                                    proc.ptrace_stop_sig = req_sig;
-                                    proc.ptrace_stop_event_code = req_ev;
-                                    proc.ptrace_stop_pending = true;
-                                    proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
-                                    proc.state = ProcessState::Stopped;
-                                    notify_tracer = Some((tpid, req_sig, req_ev));
+            Some(Some(arc)) => match arc.try_lock() {
+                Some(mut proc) => {
+                    if let Some(tpid) = proc.tracer_pid {
+                        if !proc.pending_kill.load(Ordering::Acquire)
+                            && !proc.ptrace_stopped
+                            && proc.ptrace_request_stop_sig != 0
+                        {
+                            if proc.ptrace_siginfo_uid_pending {
+                                if let Some(creds) = proc.shared_credentials().try_read() {
+                                    proc.ptrace_siginfo[20..24]
+                                        .copy_from_slice(&creds.uid.to_le_bytes());
+                                    proc.ptrace_siginfo_uid_pending = false;
+                                } else {
+                                    refresh_uid_creds = Some(proc.shared_credentials());
                                 }
                             }
-                        }
-                        if (proc.ptrace_stopped || proc.ptrace_listening)
-                            && !proc.pending_kill.load(Ordering::Acquire)
-                            && proc.state != ProcessState::Stopped
-                        {
-                            proc.state = ProcessState::Stopped;
-                        }
-                        if refresh_uid_creds.is_some() {
-                            StopBarrierState::Wait
-                        } else {
-                            ptrace_barrier_state(&proc, pid, generation)
+                            if refresh_uid_creds.is_none() {
+                                let req_sig = core::mem::take(&mut proc.ptrace_request_stop_sig);
+                                let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
+                                flush_current_fpu_for_ptrace_stop_locked(&mut proc);
+                                proc.ptrace_stopped = true;
+                                proc.ptrace_in_signal_stop = false;
+                                proc.ptrace_stop_sig = req_sig;
+                                proc.ptrace_stop_event_code = req_ev;
+                                proc.ptrace_stop_pending = true;
+                                proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
+                                proc.state = ProcessState::Stopped;
+                                notify_tracer = Some((tpid, req_sig, req_ev));
+                            }
                         }
                     }
-                    None => StopBarrierState::Wait,
-                };
-                observed
-            }
+                    if (proc.ptrace_stopped || proc.ptrace_listening)
+                        && !proc.pending_kill.load(Ordering::Acquire)
+                        && proc.state != ProcessState::Stopped
+                    {
+                        proc.state = ProcessState::Stopped;
+                    }
+                    if refresh_uid_creds.is_some() {
+                        StopBarrierObservation::RetryOrSchedule
+                    } else {
+                        match ptrace_barrier_state(&proc, pid, generation) {
+                            StopBarrierState::Wait
+                                if attempted_schedule && notify_tracer.is_none() =>
+                            {
+                                // Settle & park under the already-held non-blocking
+                                // PCB guard (IF=0) right before `enable_and_hlt()`.
+                                let cpu_id = cpu_local::current_cpu_id();
+                                let now_budget_ns =
+                                    crate::time::get_ticks().saturating_mul(1_000_000);
+                                if let Some(out) = crate::sched_policy::settle_current_exec_locked(
+                                    &mut proc,
+                                    cpu_id,
+                                    crate::time::monotonic_ns(),
+                                    now_budget_ns,
+                                    1_000_000,
+                                    crate::sched_policy::ExecDisarmMode::Park,
+                                ) {
+                                    let actions = crate::sched_policy::exec_settlement_actions(
+                                        &out,
+                                        crate::sched_policy::ExecDisarmMode::Park,
+                                        proc.needs_exit_progress(),
+                                        now_budget_ns,
+                                        1_000_000,
+                                    );
+                                    crate::sched_policy::apply_exec_settlement_actions(
+                                        actions, cpu_id,
+                                    );
+                                }
+                                StopBarrierObservation::ParkedForHalt
+                            }
+                            StopBarrierState::Wait => StopBarrierObservation::RetryOrSchedule,
+                            StopBarrierState::Resumed => {
+                                if proc.eevdf.is_exec_parked() {
+                                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                                }
+                                set_current_cpu_exec_parked(cpu_local::current_cpu_id(), false);
+                                StopBarrierObservation::Resumed
+                            }
+                            StopBarrierState::Fatal(code) => {
+                                if proc.eevdf.is_exec_parked() {
+                                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                                }
+                                set_current_cpu_exec_parked(cpu_local::current_cpu_id(), false);
+                                StopBarrierObservation::Fatal(code)
+                            }
+                        }
+                    }
+                }
+                None => StopBarrierObservation::RetryOrSchedule,
+            },
         };
         if let Some(creds_arc) = refresh_uid_creds {
             interrupts::enable();
@@ -21249,34 +21400,38 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
             notify_tracer_of_ptrace_event(tpid, pid, stop_sig, stop_ev);
             interrupts::disable();
         }
-        match state {
-            StopBarrierState::Resumed => {
+        match stop_barrier_step(obs, attempted_schedule) {
+            StopBarrierStep::ReturnResumed => {
                 if entered_with_interrupts {
                     interrupts::enable();
                 }
                 return None;
             }
-            StopBarrierState::Fatal(code) => {
+            StopBarrierStep::ReturnFatal(code) => {
                 if entered_with_interrupts {
                     interrupts::enable();
                 }
                 return Some(code);
             }
-            StopBarrierState::Wait => {}
-        }
-        if attempted_schedule {
-            interrupts::enable_and_hlt();
-            attempted_schedule = false;
-        } else {
-            interrupts::enable();
-            if crate::scheduler_hook::process_deferred_work_ready()
-                && !cpu_local::current_cpu().in_irq()
-            {
-                crate::scheduler_hook::drain_and_force_reschedule();
-            } else {
-                crate::scheduler_hook::force_reschedule();
+            StopBarrierStep::HaltParked => {
+                interrupts::enable_and_hlt();
+                // Immediately restore Active clock after physical wake so
+                // subsequent observation, tracer notify, or scheduling runs
+                // with active accounting even if still logically stopped.
+                resume_current_exec_after_halt_process_ctx();
+                attempted_schedule = false;
             }
-            attempted_schedule = true;
+            StopBarrierStep::ScheduleOrRetry => {
+                interrupts::enable();
+                if crate::scheduler_hook::process_deferred_work_ready()
+                    && !cpu_local::current_cpu().in_irq()
+                {
+                    crate::scheduler_hook::drain_and_force_reschedule();
+                } else {
+                    crate::scheduler_hook::force_reschedule();
+                }
+                attempted_schedule = true;
+            }
         }
     }
 }
@@ -21305,75 +21460,119 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
         // are gone before either scheduling, HLT, or local fatal termination.
         let mut notify_tracer: Option<(ProcessId, u8, u8)> = None;
         let mut refresh_uid_creds: Option<Arc<SharedCredentials>> = None;
-        let state = match try_get_process(pid) {
-            None => StopBarrierState::Wait,
+        let obs = match try_get_process(pid) {
+            None => StopBarrierObservation::RetryOrSchedule,
             Some(None) => panic!("executing stopped task disappeared"),
-            Some(Some(arc)) => {
-                let observed = match arc.try_lock() {
-                    Some(mut proc) => {
-                        // Rendezvous with pending PTRACE_ATTACH or
-                        // PTRACE_INTERRUPT while parked in a job-control stop:
-                        // bind our live user frame, publish the ptrace stop,
-                        // preserve `proc.stopped`, and notify the tracer.
-                        if let Some(tpid) = proc.tracer_pid {
-                            if !proc.ptrace_stopped && proc.ptrace_request_stop_sig != 0 {
-                                if proc.ptrace_siginfo_uid_pending {
-                                    if let Some(creds) = proc.shared_credentials().try_read() {
-                                        proc.ptrace_siginfo[20..24]
-                                            .copy_from_slice(&creds.uid.to_le_bytes());
-                                        proc.ptrace_siginfo_uid_pending = false;
-                                    } else {
-                                        refresh_uid_creds = Some(proc.shared_credentials());
-                                    }
-                                }
-                                if refresh_uid_creds.is_none() {
-                                    let (fp, owner) =
-                                        crate::syscall::current_syscall_frame_binding();
-                                    if crate::syscall::is_valid_frame_binding(fp, owner, pid) {
-                                        proc.saved_frame_ptr = fp;
-                                        proc.saved_frame_owner = owner;
-                                    }
-                                    if !proc.ptrace_syscall_orig_valid
-                                        && !proc.ptrace_irq_rip_rflags.is_irq()
-                                        && proc.saved_frame_ptr != 0
-                                        && proc.saved_frame_owner == pid as u64
-                                    {
-                                        // SAFETY: tracee's own live syscall frame under PCB lock.
-                                        let nr = unsafe {
-                                            (*(proc.saved_frame_ptr
-                                                as *const crate::syscall::SyscallFrame))
-                                                .rax
-                                        };
-                                        proc.ptrace_orig_rax = nr;
-                                        proc.ptrace_syscall_orig_valid = true;
-                                    }
-                                    let req_sig =
-                                        core::mem::take(&mut proc.ptrace_request_stop_sig);
-                                    let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
-                                    flush_current_fpu_for_ptrace_stop_locked(&mut proc);
-                                    proc.ptrace_stopped = true;
-                                    proc.ptrace_in_signal_stop = false;
-                                    proc.ptrace_stop_sig = req_sig;
-                                    proc.ptrace_stop_event_code = req_ev;
-                                    proc.ptrace_stop_pending = true;
-                                    proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
-                                    proc.state = ProcessState::Stopped;
-                                    notify_tracer = Some((tpid, req_sig, req_ev));
+            Some(Some(arc)) => match arc.try_lock() {
+                Some(mut proc) => {
+                    // Rendezvous with pending PTRACE_ATTACH or
+                    // PTRACE_INTERRUPT while parked in a job-control stop:
+                    // bind our live user frame, publish the ptrace stop,
+                    // preserve `proc.stopped`, and notify the tracer.
+                    if let Some(tpid) = proc.tracer_pid {
+                        if !proc.ptrace_stopped && proc.ptrace_request_stop_sig != 0 {
+                            if proc.ptrace_siginfo_uid_pending {
+                                if let Some(creds) = proc.shared_credentials().try_read() {
+                                    proc.ptrace_siginfo[20..24]
+                                        .copy_from_slice(&creds.uid.to_le_bytes());
+                                    proc.ptrace_siginfo_uid_pending = false;
+                                } else {
+                                    refresh_uid_creds = Some(proc.shared_credentials());
                                 }
                             }
+                            if refresh_uid_creds.is_none() {
+                                let (fp, owner) = crate::syscall::current_syscall_frame_binding();
+                                if crate::syscall::is_valid_frame_binding(fp, owner, pid) {
+                                    proc.saved_frame_ptr = fp;
+                                    proc.saved_frame_owner = owner;
+                                }
+                                if !proc.ptrace_syscall_orig_valid
+                                    && !proc.ptrace_irq_rip_rflags.is_irq()
+                                    && proc.saved_frame_ptr != 0
+                                    && proc.saved_frame_owner == pid as u64
+                                {
+                                    // SAFETY: tracee's own live syscall frame under PCB lock.
+                                    let nr = unsafe {
+                                        (*(proc.saved_frame_ptr
+                                            as *const crate::syscall::SyscallFrame))
+                                            .rax
+                                    };
+                                    proc.ptrace_orig_rax = nr;
+                                    proc.ptrace_syscall_orig_valid = true;
+                                }
+                                let req_sig = core::mem::take(&mut proc.ptrace_request_stop_sig);
+                                let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
+                                flush_current_fpu_for_ptrace_stop_locked(&mut proc);
+                                proc.ptrace_stopped = true;
+                                proc.ptrace_in_signal_stop = false;
+                                proc.ptrace_stop_sig = req_sig;
+                                proc.ptrace_stop_event_code = req_ev;
+                                proc.ptrace_stop_pending = true;
+                                proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
+                                proc.state = ProcessState::Stopped;
+                                notify_tracer = Some((tpid, req_sig, req_ev));
+                            }
                         }
-                        if (proc.stopped || proc.ptrace_stopped)
-                            && !proc.pending_kill.load(Ordering::Acquire)
-                            && proc.state != ProcessState::Stopped
-                        {
-                            proc.state = ProcessState::Stopped;
-                        }
-                        stop_barrier_state(&proc, pid, generation)
                     }
-                    None => StopBarrierState::Wait,
-                };
-                observed
-            }
+                    if (proc.stopped || proc.ptrace_stopped)
+                        && !proc.pending_kill.load(Ordering::Acquire)
+                        && proc.state != ProcessState::Stopped
+                    {
+                        proc.state = ProcessState::Stopped;
+                    }
+                    if refresh_uid_creds.is_some() {
+                        StopBarrierObservation::RetryOrSchedule
+                    } else {
+                        match stop_barrier_state(&proc, pid, generation) {
+                            StopBarrierState::Wait
+                                if attempted_schedule && notify_tracer.is_none() =>
+                            {
+                                // Settle & park under the already-held non-blocking
+                                // PCB guard (IF=0) right before `enable_and_hlt()`.
+                                let cpu_id = cpu_local::current_cpu_id();
+                                let now_budget_ns =
+                                    crate::time::get_ticks().saturating_mul(1_000_000);
+                                if let Some(out) = crate::sched_policy::settle_current_exec_locked(
+                                    &mut proc,
+                                    cpu_id,
+                                    crate::time::monotonic_ns(),
+                                    now_budget_ns,
+                                    1_000_000,
+                                    crate::sched_policy::ExecDisarmMode::Park,
+                                ) {
+                                    let actions = crate::sched_policy::exec_settlement_actions(
+                                        &out,
+                                        crate::sched_policy::ExecDisarmMode::Park,
+                                        proc.needs_exit_progress(),
+                                        now_budget_ns,
+                                        1_000_000,
+                                    );
+                                    crate::sched_policy::apply_exec_settlement_actions(
+                                        actions, cpu_id,
+                                    );
+                                }
+                                StopBarrierObservation::ParkedForHalt
+                            }
+                            StopBarrierState::Wait => StopBarrierObservation::RetryOrSchedule,
+                            StopBarrierState::Resumed => {
+                                if proc.eevdf.is_exec_parked() {
+                                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                                }
+                                set_current_cpu_exec_parked(cpu_local::current_cpu_id(), false);
+                                StopBarrierObservation::Resumed
+                            }
+                            StopBarrierState::Fatal(code) => {
+                                if proc.eevdf.is_exec_parked() {
+                                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                                }
+                                set_current_cpu_exec_parked(cpu_local::current_cpu_id(), false);
+                                StopBarrierObservation::Fatal(code)
+                            }
+                        }
+                    }
+                }
+                None => StopBarrierObservation::RetryOrSchedule,
+            },
         };
         if let Some(creds_arc) = refresh_uid_creds {
             interrupts::enable();
@@ -21392,14 +21591,14 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
             notify_tracer_of_ptrace_event(tpid, pid, stop_sig, stop_ev);
             interrupts::disable();
         }
-        match state {
-            StopBarrierState::Resumed => {
+        match stop_barrier_step(obs, attempted_schedule) {
+            StopBarrierStep::ReturnResumed => {
                 if entered_with_interrupts {
                     interrupts::enable();
                 }
                 return;
             }
-            StopBarrierState::Fatal(code) => {
+            StopBarrierStep::ReturnFatal(code) => {
                 if defer_fatal {
                     if entered_with_interrupts {
                         interrupts::enable();
@@ -21408,24 +21607,26 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
                 }
                 terminate_self_and_halt(pid, code);
             }
-            StopBarrierState::Wait => {}
-        }
-        if attempted_schedule {
-            // A scheduler attempt may have returned on contention or no runnable
-            // candidate. The atomic STI/HLT pair admits pending timer/IPI work;
-            // every wake repeats the identity/fatal/stop observation.
-            interrupts::enable_and_hlt();
-            attempted_schedule = false;
-        } else {
-            interrupts::enable();
-            if crate::scheduler_hook::process_deferred_work_ready()
-                && !cpu_local::current_cpu().in_irq()
-            {
-                crate::scheduler_hook::drain_and_force_reschedule();
-            } else {
-                crate::scheduler_hook::force_reschedule();
+            StopBarrierStep::HaltParked => {
+                // A scheduler attempt may have returned on contention or no runnable
+                // candidate. The atomic STI/HLT pair admits pending timer/IPI work;
+                // immediately restore active accounting upon physical wake before
+                // repeating the identity/fatal/stop observation.
+                interrupts::enable_and_hlt();
+                resume_current_exec_after_halt_process_ctx();
+                attempted_schedule = false;
             }
-            attempted_schedule = true;
+            StopBarrierStep::ScheduleOrRetry => {
+                interrupts::enable();
+                if crate::scheduler_hook::process_deferred_work_ready()
+                    && !cpu_local::current_cpu().in_irq()
+                {
+                    crate::scheduler_hook::drain_and_force_reschedule();
+                } else {
+                    crate::scheduler_hook::force_reschedule();
+                }
+                attempted_schedule = true;
+            }
         }
     }
 }
@@ -21750,11 +21951,146 @@ pub fn try_defer_pending_process_exit(pid: ProcessId) -> IrqExitDefer {
     // The queue's NONRUNNABLE claim already excludes scheduler admission.
     // Only after that claim succeeds may the IRQ path consume the request and
     // publish the provisional lifecycle state used by deferred teardown.
+    // Settle any final active execution interval before clearing CBS state.
+    settle_self_exec_locked(&mut proc, crate::sched_policy::ExecDisarmMode::Disarm);
     proc.state = ProcessState::Zombie;
     proc.dl.release_bandwidth();
     proc.exit_code = Some(exit_code);
     proc.pending_kill.store(false, Ordering::Release);
     IrqExitDefer::Queued
+}
+
+/// Settle outstanding execution on `proc` while its PCB lock is already held,
+/// strictly when `proc` is the currently executing task on THIS CPU.
+///
+/// Masks local interrupts only around the CPU-local nonblocking accounting
+/// mutation (never around `PROCESS_TABLE` or blocking PCB acquisition).
+/// For `KeepArmed` (continuing local execution across policy/PI/cgroup
+/// transitions), propagates any budget exhaustion or quantum rotation by
+/// asserting `need_resched` (never invoking the scheduler under the PCB lock).
+pub fn settle_self_exec_locked(
+    proc: &mut Process,
+    disarm_mode: crate::sched_policy::ExecDisarmMode,
+) {
+    if current_pid() != Some(proc.pid) || !proc.on_cpu.load(Ordering::Acquire) {
+        return;
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu_id = cpu_local::current_cpu_id();
+        let now_mono_ns = crate::time::monotonic_ns();
+        let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+        if let Some(out) = crate::sched_policy::settle_current_exec_locked(
+            proc,
+            cpu_id,
+            now_mono_ns,
+            now_budget_ns,
+            1_000_000,
+            disarm_mode,
+        ) {
+            let actions = crate::sched_policy::exec_settlement_actions(
+                &out,
+                disarm_mode,
+                proc.needs_exit_progress(),
+                now_budget_ns,
+                1_000_000,
+            );
+            crate::sched_policy::apply_exec_settlement_actions(actions, cpu_id);
+        }
+    });
+}
+
+/// Process-context helper called right before an in-place `hlt` wait.
+///
+/// Acquires `PROCESS_TABLE` and the current PCB with interrupts ENABLED (never
+/// blocking under `IF=0`), then briefly masks interrupts around the CPU-local
+/// settlement and transitions `exec_clock_state` to `Parked` so halted sleep
+/// time can never be charged even if a prior `force_reschedule()` aborted on
+/// lock contention or a remote signal clears the sleep deadline before wake.
+pub fn settle_current_exec_for_park_process_ctx() {
+    if !x86_64::instructions::interrupts::are_enabled() {
+        return;
+    }
+    let Some(pid) = current_pid() else {
+        return;
+    };
+    let Some(pcb) = get_process(pid) else {
+        return;
+    };
+    let mut proc = pcb.lock();
+    if current_pid() == Some(pid) && proc.on_cpu.load(Ordering::Acquire) {
+        settle_self_exec_locked(&mut proc, crate::sched_policy::ExecDisarmMode::Park);
+    }
+}
+
+/// Process-context helper paired with `settle_current_exec_for_park_process_ctx()`
+/// immediately after an in-place `hlt` returns (or when a planned halt aborts
+/// with `SeqMoved` / `WorkPending`).
+///
+/// Unconditionally restores `Parked -> Active` for the physically running
+/// on-CPU task (even if still logically `Blocked` or `is_sleep_armed()` during
+/// wait-loop continuation), so post-halt kernel execution and adaptive polling
+/// are never lost while halted intervals remain excluded.
+pub fn resume_current_exec_after_halt_process_ctx() {
+    if !x86_64::instructions::interrupts::are_enabled() {
+        return;
+    }
+    let Some(pid) = current_pid() else {
+        return;
+    };
+    let Some(pcb) = get_process(pid) else {
+        return;
+    };
+    let mut proc = pcb.lock();
+    if current_pid() == Some(pid)
+        && proc.on_cpu.load(Ordering::Acquire)
+        && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        && proc.eevdf.is_exec_parked()
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            if proc.eevdf.is_exec_parked() {
+                proc.eevdf.arm_exec(crate::time::monotonic_ns());
+            }
+            set_current_cpu_exec_parked(cpu_local::current_cpu_id(), false);
+        });
+    }
+}
+
+/// Process-context helper called when resuming active execution after an
+/// in-place sleep/block wait without a hardware context switch.
+pub fn rearm_current_exec_clock_process_ctx() {
+    if !x86_64::instructions::interrupts::are_enabled() {
+        return;
+    }
+    let Some(pid) = current_pid() else {
+        return;
+    };
+    let Some(pcb) = get_process(pid) else {
+        return;
+    };
+    let mut proc = pcb.lock();
+    if current_pid() == Some(pid)
+        && proc.on_cpu.load(Ordering::Acquire)
+        && !proc.is_sleep_armed()
+        && matches!(proc.state, ProcessState::Running | ProcessState::Ready)
+        && !proc.eevdf.is_exec_active()
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            if !proc.eevdf.is_exec_active() && !proc.is_sleep_armed() {
+                proc.eevdf.arm_exec(crate::time::monotonic_ns());
+            }
+            set_current_cpu_exec_parked(cpu_local::current_cpu_id(), false);
+        });
+    }
+}
+
+/// Execute an ordinary process-context in-place `hlt` with balanced execution
+/// parking and resumption so halted wait time is never charged and resumed
+/// execution immediately restarts accounting.
+#[inline]
+pub fn halt_in_place_parked_process_ctx(halt_op: impl FnOnce()) {
+    settle_current_exec_for_park_process_ctx();
+    halt_op();
+    resume_current_exec_after_halt_process_ctx();
 }
 
 /// 设置当前进程ID
@@ -27868,6 +28204,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 crate::probes::cleanup_uprobes_for_tgid(tgid);
                 proc = process.lock();
             }
+            // Settle any final active execution interval BEFORE releasing CBS
+            // bandwidth (`publish_zombie_locked`) and extracting `quota_debt`
+            // so short-lived exiting tasks charge cpuacct/cpu.max/RT/CBS once
+            // and never charge subsequent terminal retry `hlt` intervals.
+            settle_self_exec_locked(&mut proc, crate::sched_policy::ExecDisarmMode::Disarm);
             publish_zombie_locked(&mut proc, exit_code);
             parent_pid = proc.ppid;
             vfork_parent = proc.vfork_parent.take();
@@ -36271,5 +36612,40 @@ mod cap_clone_reconcile_tests {
         stop.store(true, Ordering::Release);
         mutator.join().expect("join mutator");
         drop(shared_cap_table);
+    }
+
+    #[test]
+    fn stop_barrier_step_refuses_unparked_halt_on_contention() {
+        // Contended PCB/table lookup or pending tracer/cred side-effect MUST NOT
+        // execute `enable_and_hlt()` even after `attempted_schedule == true` (R4-2 / R4-02).
+        assert_eq!(
+            stop_barrier_step(StopBarrierObservation::RetryOrSchedule, false),
+            StopBarrierStep::ScheduleOrRetry
+        );
+        assert_eq!(
+            stop_barrier_step(StopBarrierObservation::RetryOrSchedule, true),
+            StopBarrierStep::ScheduleOrRetry
+        );
+
+        // Only a confirmed, successfully parked observation after scheduling
+        // permits `HaltParked`.
+        assert_eq!(
+            stop_barrier_step(StopBarrierObservation::ParkedForHalt, false),
+            StopBarrierStep::ScheduleOrRetry
+        );
+        assert_eq!(
+            stop_barrier_step(StopBarrierObservation::ParkedForHalt, true),
+            StopBarrierStep::HaltParked
+        );
+
+        // Resumed / Fatal always exit the barrier regardless of `attempted_schedule`.
+        assert_eq!(
+            stop_barrier_step(StopBarrierObservation::Resumed, true),
+            StopBarrierStep::ReturnResumed
+        );
+        assert_eq!(
+            stop_barrier_step(StopBarrierObservation::Fatal(137), false),
+            StopBarrierStep::ReturnFatal(137)
+        );
     }
 }

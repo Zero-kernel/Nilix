@@ -842,6 +842,7 @@ pub(super) fn poll_wait_loop(
                     && !wait_should_abort(pid)
                     && !crate::signal::has_deliverable_signal(pid)
                 {
+                    crate::process::settle_current_exec_for_park_process_ctx();
                     x86_64::instructions::interrupts::disable();
                     if crate::time::monotonic_ns() < step_dl {
                         hr_guard.ensure_armed_on_current_cpu_irq_disabled(step_dl, slack_ns);
@@ -855,6 +856,7 @@ pub(super) fn poll_wait_loop(
                     } else {
                         x86_64::instructions::interrupts::enable();
                     }
+                    crate::process::resume_current_exec_after_halt_process_ctx();
                 }
                 drop(hr_guard);
                 continue;
@@ -862,11 +864,23 @@ pub(super) fn poll_wait_loop(
             struct PollFallbackSleepGuard(ProcessId);
             impl Drop for PollFallbackSleepGuard {
                 fn drop(&mut self) {
+                    let is_current = current_pid() == Some(self.0);
                     let _ = crate::process::with_process_ref(self.0, |proc_arc| {
-                        proc_arc
-                            .lock()
-                            .sleep_until_tick
+                        let mut proc = proc_arc.lock();
+                        proc.sleep_until_tick
                             .store(0, core::sync::atomic::Ordering::Release);
+                        if is_current
+                            && proc.on_cpu.load(core::sync::atomic::Ordering::Acquire)
+                            && !proc.is_sleep_armed()
+                            && matches!(
+                                proc.state,
+                                crate::process::ProcessState::Running
+                                    | crate::process::ProcessState::Ready
+                            )
+                            && !proc.eevdf.is_exec_active()
+                        {
+                            proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                        }
                     });
                 }
             }
@@ -894,9 +908,15 @@ pub(super) fn poll_wait_loop(
                 && !wait_should_abort(pid)
                 && !crate::signal::has_deliverable_signal(pid)
             {
-                unsafe {
-                    core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-                }
+                crate::process::halt_in_place_parked_process_ctx(|| {
+                    if crate::time::get_ticks() < wake_tick
+                        && deadline_mono.is_none_or(|dl| crate::time::monotonic_ns() < dl)
+                    {
+                        unsafe {
+                            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+                        }
+                    }
+                });
             }
         }
     }

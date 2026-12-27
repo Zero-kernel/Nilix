@@ -90,6 +90,8 @@ mod ns;
 mod packet_sock;
 mod poll;
 mod proc;
+#[cfg(test)]
+pub(crate) use proc::zombie_wait_event_wstatus_for_test;
 pub(crate) mod ptrace;
 
 /// Register core syscall entrypoints as symbolic kprobe targets.
@@ -261,14 +263,17 @@ pub use memory::{
 pub(crate) use memory::{
     release_contiguous_2m_huge_span, split_huge_pages_in_range, split_huge_pages_in_range_gen,
 };
-pub use modern::{try_rseq_on_irq_return, IrqRseqFault};
+pub use modern::{
+    any_rseq_registered_fast, refresh_current_rseq_after_syscall_resched, try_commit_rseq_last_cpu,
+    try_rseq_on_irq_return, try_rseq_on_irq_return_detailed, IrqRseqFault, IrqRseqOutcome,
+};
 pub use poll::run_poll_socket_arm_self_test;
 pub(crate) use ptrace::read_tracee_regs;
 pub use ptrace::{
     handle_ptrace_breakpoint_trap, handle_ptrace_debug_trap, handle_ptrace_fault_trap,
     handle_ptrace_first_user_entry_stop, handle_ptrace_irq_stop, has_pending_ptrace_wait_stop,
     proc_mem_open_snapshot, proc_mem_read, proc_mem_write, should_interrupt_blocking_wait,
-    take_current_syscall_iretq, ProcMemSnapshot, PtraceTrapOutcome,
+    take_current_syscall_iretq, try_take_current_syscall_iretq, ProcMemSnapshot, PtraceTrapOutcome,
 };
 pub(crate) use ptrace::{
     make_ptrace_siginfo_with_code, maybe_handle_ptrace_stop_in_wait, WaitPtraceAction,
@@ -918,6 +923,7 @@ pub fn try_dispatch_tier0_leaf(
         || per_cpu
             .need_resched
             .load(core::sync::atomic::Ordering::Acquire)
+        || crate::scheduler_hook::is_mandatory_desched_pending()
         || per_cpu
             .sched_pending_flags
             .load(core::sync::atomic::Ordering::Acquire)

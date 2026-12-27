@@ -1261,6 +1261,11 @@ struct SelectionCursorState {
     throttle_scan_epoch: u64,
     dl_scan_epoch: u64,
     scan_epochs_valid: bool,
+    /// Independent bounded non-wrapping overflow-recovery cursor for deferred
+    /// cgroup debt that advances BEFORE `SCHED_DEADLINE` early-return selection
+    /// so overflowed debtors cannot starve and overflow clears cleanly after
+    /// one uncontended sweep (R6-01 / R6-02).
+    debt_recovery: sched_policy::DeferredDebtRecoveryState<(Priority, Pid)>,
 }
 impl SelectionCursorState {
     const fn new() -> Self {
@@ -1273,6 +1278,7 @@ impl SelectionCursorState {
             throttle_scan_epoch: 0,
             dl_scan_epoch: 0,
             scan_epochs_valid: false,
+            debt_recovery: sched_policy::DeferredDebtRecoveryState::new(),
         }
     }
 }
@@ -1396,20 +1402,6 @@ fn dispatch_class(proc: &Process, cpu: usize, now_ns: u64) -> Option<SchedClass>
     sched_policy::dispatch_class(proc.sched_policy, proc.sched_class(), cpu, now_ns)
 }
 
-/// Both callers hold this CPU's IRQ mask and the PCB. Charge before
-/// policy-specific slice handling, including when a cgroup also preempts.
-/// Native RT that has not yet switched away still requests rescheduling.
-/// A throttled PI owner runs on its Fair/Idle budget until replenishment.
-#[inline]
-fn account_rt_tick(proc: &Process, cpu: usize, now_ns: u64, delta_ns: u64) -> SchedClass {
-    let class = dispatch_class(proc, cpu, now_ns).unwrap_or(SchedClass::RealTime);
-    if sched_policy::rt_bandwidth_account(cpu, now_ns, class, delta_ns) {
-        current_cpu().set_need_resched();
-        return sched_policy::classify_task(proc.sched_policy, false);
-    }
-    class
-}
-
 #[inline]
 fn build_sched_candidate(proc: &Process, class: SchedClass) -> SchedCandidate {
     SchedCandidate {
@@ -1424,12 +1416,45 @@ fn build_sched_candidate(proc: &Process, class: SchedClass) -> SchedCandidate {
     }
 }
 
+/// Settled fair/idle virtual-time contribution of the currently running task,
+/// folded into the EEVDF eligibility average during candidate ranking (without
+/// including `old_pid` in the challenger set).
+#[derive(Clone, Copy, Debug)]
+struct CurrentFairContribution {
+    class: SchedClass,
+    vruntime: i64,
+    weight: u64,
+}
+
+/// Result of draining per-CPU deferred tick debt before `prepare_switch`.
+#[derive(Clone, Copy, Debug)]
+struct DrainTickDebtOutcome {
+    ready: bool,
+    dl_exhausted: bool,
+}
+
+enum PrepareSwitchOutcome {
+    Switch(PreparedSwitch),
+    /// Outgoing task was locked and verified eligible to continue (or CPU idle).
+    VerifiedContinue,
+    /// Inconclusive lock contention before switching or verifying eligibility;
+    /// any persistent mandatory-descheduling obligation remains armed.
+    Contended,
+}
+
 struct SelectionResult {
     candidate: Option<(Pid, ProcessControlBlock, Priority)>,
     selected_candidate: Option<SchedCandidate>,
     avg_vruntime: i64,
     idle_avg_vruntime: i64,
-    fair_total_weight: u64,
+    /// Weighted average virtual runtime of waiting Fair peers (excluding `current`).
+    peer_fair_avg: i64,
+    /// Total load weight of waiting Fair peers (excluding `current`).
+    peer_fair_weight: u64,
+    /// Weighted average virtual runtime of waiting Idle peers (excluding `current`).
+    peer_idle_avg: i64,
+    /// Total load weight of waiting Idle peers (excluding `current`).
+    peer_idle_weight: u64,
     visited: usize,
     complete_cycle: bool,
     /// C3 (#90): some visited entry was rejected for a reason that can end
@@ -1486,11 +1511,27 @@ impl SelectReject {
     }
 }
 
+/// Stolen task bundle carried from a source queue to the stealing CPU.
+type StolenTask = (
+    Pid,
+    ProcessControlBlock,
+    Priority,
+    usize,
+    Priority,
+    sched_policy::MigrationDebtState,
+    u64,
+);
+
 /// What one hold of a source queue's lock gave a thief (C3, #90).
 struct StealHold {
     /// The task removed from the queue, with the priority of the bucket that
     /// held it.
     stolen: Option<(Pid, ProcessControlBlock, Priority, Priority)>,
+    /// Transferred deferred cgroup execution-debt state captured under the
+    /// victim's PCB lock before removal (R7-01 / R7-2).
+    stolen_debt: sched_policy::MigrationDebtState,
+    /// Tick-derived timestamp (`now_ns`) associated with `stolen_debt`.
+    stolen_now_ns: u64,
     /// Entries visited in this hold.
     visited: usize,
     /// Nothing was a candidate, every entry was visited, and none was
@@ -1574,7 +1615,7 @@ fn take_current_tick_debt(pid: Pid, generation: u64) -> (u64, u64) {
 ///
 /// A false return means the identity is still live but contended. The caller
 /// must not switch and overwrite the single per-CPU debt slot in that case.
-fn drain_tick_debt_before_switch() -> bool {
+fn drain_tick_debt_before_switch() -> DrainTickDebtOutcome {
     let cpu_id = current_cpu_id();
     let slot = unsafe { &mut *TICK_DEBT[cpu_id].0.get() };
     let (pid, generation, user_ticks, sys_ticks) = *slot;
@@ -1582,12 +1623,18 @@ fn drain_tick_debt_before_switch() -> bool {
     if pid == 0 || ticks == 0 {
         TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
         current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
-        return true;
+        return DrainTickDebtOutcome {
+            ready: true,
+            dl_exhausted: false,
+        };
     }
     let pcb = match process::try_get_process(pid) {
         None => {
             current_cpu().set_need_resched();
-            return false;
+            return DrainTickDebtOutcome {
+                ready: false,
+                dl_exhausted: false,
+            };
         }
         Some(None) => {
             *slot = (0, 0, 0, 0);
@@ -1595,13 +1642,19 @@ fn drain_tick_debt_before_switch() -> bool {
             current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
             process::note_cpu_user_ticks(cpu_id, user_ticks, false);
             process::note_cpu_system_ticks(cpu_id, sys_ticks);
-            return true;
+            return DrainTickDebtOutcome {
+                ready: true,
+                dl_exhausted: false,
+            };
         }
         Some(Some(pcb)) => pcb,
     };
     let Some(mut proc) = pcb.try_lock() else {
         current_cpu().set_need_resched();
-        return false;
+        return DrainTickDebtOutcome {
+            ready: false,
+            dl_exhausted: false,
+        };
     };
     if proc.generation != generation
         || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
@@ -1611,47 +1664,86 @@ fn drain_tick_debt_before_switch() -> bool {
         current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
         process::note_cpu_user_ticks(cpu_id, user_ticks, proc.nice > 0);
         process::note_cpu_system_ticks(cpu_id, sys_ticks);
-        return true;
+        return DrainTickDebtOutcome {
+            ready: true,
+            dl_exhausted: false,
+        };
     }
     if proc.is_sleep_armed()
         || proc.is_sched_stopped()
         || !matches!(proc.state, ProcessState::Running | ProcessState::Ready)
+        || proc.eevdf.is_exec_parked()
     {
         *slot = (0, 0, 0, 0);
         TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
         current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
-        // Any deferred Ring-3 user ticks definitely interrupted user execution
-        // before the task armed sleep/blocked; only deferred Ring-0 sys ticks
-        // may have fired while parked in sleep/block and are credited as idle.
+        // Deferred Ring-3 user ticks interrupted user execution before parking;
+        // deferred Ring-0 sys ticks are credited as idle in `/proc/stat`.
+        // Resource budgets consume the exact elapsed execution interval once
+        // (never fabricating whole ticks when the monotonic clock is live, and
+        // never dropping pre-block execution when `user_ticks == 0`).
+        let user_ns = TICK_NS.saturating_mul(user_ticks);
+        let sys_ns = TICK_NS.saturating_mul(sys_ticks);
         if user_ticks > 0 {
-            let user_ns = TICK_NS.saturating_mul(user_ticks);
             process::note_cpu_user_ticks(cpu_id, user_ticks, proc.nice > 0);
-            proc.cpu_time = proc.cpu_time.saturating_add(user_ticks);
             proc.thread_group
                 .account_cpu_itimer_tick(proc.tgid, user_ns, 0);
-            cgroup::account_cpu_time(proc.cgroup_id, user_ns);
-            if !proc.needs_exit_progress()
-                && (proc.cpu_quota_debt_ns == 0 || proc.cpu_quota_debt_cgid == proc.cgroup_id)
-            {
-                proc.cpu_quota_debt_cgid = proc.cgroup_id;
-                proc.cpu_quota_debt_ns = proc.cpu_quota_debt_ns.saturating_add(user_ns);
-            }
-            let now_ns = kernel_core::get_ticks().saturating_mul(TICK_NS);
-            account_rt_tick(&proc, cpu_id, now_ns, user_ns);
-            if proc.sched_policy == sched_policy::SCHED_DEADLINE {
-                let (dl_rt, dl_dl, dl_per) =
-                    (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
-                if proc.dl.account_exec(user_ns, now_ns, dl_rt, dl_dl, dl_per)
-                    && proc.dl.throttled
-                    && proc.dl.replenish_ns > 0
-                {
-                    process::note_dl_replenish_ns(cpu_id, proc.dl.replenish_ns);
-                }
-            }
         }
-        proc.eevdf.exec_start_ns = 0;
-        process::note_cpu_idle_ticks(cpu_id, sys_ticks);
-        return true;
+        // Any deferred Ring-0 tick in `TICK_DEBT` was captured while the CPU
+        // was physically active (`on_clock_tick` credits parked HLT ticks as
+        // idle directly), so preserve its system and `ITIMER_PROF` attribution.
+        if sys_ticks > 0 {
+            process::note_cpu_system_ticks(cpu_id, sys_ticks);
+            proc.thread_group
+                .account_cpu_itimer_tick(proc.tgid, 0, sys_ns);
+        }
+        let physically_parked = proc.eevdf.is_exec_parked()
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated);
+
+        let now_mono_ns = kernel_core::time::monotonic_ns();
+        let now_ns = kernel_core::get_ticks().saturating_mul(TICK_NS);
+        let exec_delta_ns = if physically_parked {
+            0
+        } else {
+            proc.eevdf.take_elapsed_or_fallback(now_mono_ns, user_ns)
+        };
+        let mut dl_exhausted = false;
+        let has_debt = proc.cpu_quota_debt_ns > 0 && proc.cpu_quota_debt_cgid == proc.cgroup_id;
+        if exec_delta_ns > 0 || has_debt {
+            let prev_cpu_time = proc.cpu_time;
+            let budget = sched_policy::charge_task_exec_budgets(
+                &mut proc,
+                cpu_id,
+                now_ns,
+                exec_delta_ns,
+                TICK_NS,
+            );
+            if !physically_parked && sys_ticks > 0 {
+                let credited = proc.cpu_time.saturating_sub(prev_cpu_time);
+                let sys_add = sys_ticks.min(credited).min(u32::MAX as u64) as u32;
+                proc.sys_ticks = proc.sys_ticks.saturating_add(sys_add);
+            }
+            if budget.preempted_by_quota
+                || budget.rt_throttled
+                || budget.dl_throttled
+                || (budget.quota_contention_deferred && !proc.needs_exit_progress())
+            {
+                kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+            } else if sched_policy::should_resched_after_budget_settlement(&budget) {
+                current_cpu().set_need_resched();
+            }
+            if budget.quota_contention_deferred && !proc.needs_exit_progress() {
+                cgroup::note_throttle_expiry_on_cpu(cpu_id, now_ns.saturating_add(TICK_NS));
+            }
+            if budget.dl_replenish_ns > 0 {
+                process::note_dl_replenish_ns(cpu_id, budget.dl_replenish_ns);
+            }
+            dl_exhausted = budget.dl_throttled;
+        }
+        return DrainTickDebtOutcome {
+            ready: true,
+            dl_exhausted,
+        };
     }
     // Consume only after identity and lifecycle validation. Nothing below may
     // re-resolve the PID or resurrect a teardown state.
@@ -1659,99 +1751,85 @@ fn drain_tick_debt_before_switch() -> bool {
     TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
     current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
     let ns = TICK_NS.saturating_mul(ticks);
+    let now_tick = kernel_core::get_ticks();
+    let now_ns = now_tick.saturating_mul(TICK_NS);
     let now_mono_ns = kernel_core::time::monotonic_ns();
+    let prev_cpu_time = proc.cpu_time;
     let exec_delta_ns = proc.eevdf.take_elapsed_or_fallback(now_mono_ns, ns);
     process::note_cpu_user_ticks(cpu_id, user_ticks, proc.nice > 0);
     process::note_cpu_system_ticks(cpu_id, sys_ticks);
-    let whole_ticks = proc.eevdf.credit_cpu_time_ticks(exec_delta_ns, TICK_NS);
-    proc.cpu_time = proc.cpu_time.saturating_add(whole_ticks);
-    proc.sys_ticks = proc
-        .sys_ticks
-        .saturating_add(sys_ticks.min(u32::MAX as u64) as u32)
-        .min(proc.cpu_time.min(u32::MAX as u64) as u32);
     proc.thread_group.account_cpu_itimer_tick(
         proc.tgid,
         TICK_NS.saturating_mul(user_ticks),
         TICK_NS.saturating_mul(sys_ticks),
     );
-    cgroup::account_cpu_time(proc.cgroup_id, exec_delta_ns);
-    if !proc.needs_exit_progress()
-        && (proc.cpu_quota_debt_ns == 0 || proc.cpu_quota_debt_cgid == proc.cgroup_id)
-    {
-        proc.cpu_quota_debt_cgid = proc.cgroup_id;
-        proc.cpu_quota_debt_ns = proc.cpu_quota_debt_ns.saturating_add(exec_delta_ns);
+    let budget =
+        sched_policy::charge_task_exec_budgets(&mut proc, cpu_id, now_ns, exec_delta_ns, TICK_NS);
+    // Preserve monotonic derived user ticks (`cpu_time - sys_ticks`): sys_ticks
+    // may grow by at most the whole ticks newly credited to `cpu_time`.
+    let credited = proc.cpu_time.saturating_sub(prev_cpu_time);
+    let sys_add = sys_ticks.min(credited).min(u32::MAX as u64) as u32;
+    proc.sys_ticks = proc.sys_ticks.saturating_add(sys_add);
+
+    if budget.preempted_by_quota {
+        if proc.state == ProcessState::Running {
+            proc.enter_ready_at(now_tick);
+        }
+        kernel_core::scheduler_hook::mark_mandatory_desched_retry();
     }
-    let now_tick = kernel_core::get_ticks();
-    let now_ns = now_tick.saturating_mul(TICK_NS);
-    let running_class = account_rt_tick(&proc, cpu_id, now_ns, exec_delta_ns);
-    match proc.sched_policy {
-        sched_policy::SCHED_FIFO => {
-            // Strict SCHED_FIFO: never expires a fair quantum or degrades priority.
+    if budget.quota_contention_deferred {
+        if !proc.needs_exit_progress() {
+            cgroup::note_throttle_expiry_on_cpu(cpu_id, now_ns.saturating_add(TICK_NS));
+            kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+        } else {
+            current_cpu().set_need_resched();
         }
-        sched_policy::SCHED_DEADLINE => {
-            let (dl_rt, dl_dl, dl_per) =
-                (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
-            if proc
-                .dl
-                .account_exec(exec_delta_ns, now_ns, dl_rt, dl_dl, dl_per)
-            {
-                if proc.dl.throttled && proc.dl.replenish_ns > 0 {
-                    process::note_dl_replenish_ns(cpu_id, proc.dl.replenish_ns);
-                }
-                if proc.state == ProcessState::Running {
-                    proc.enter_ready_at(now_tick);
-                }
-                if proc.state == ProcessState::Ready {
-                    current_cpu().set_need_resched();
-                }
-            }
+    }
+    if budget.rt_throttled {
+        kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+    }
+    if budget.dl_throttled {
+        if budget.dl_replenish_ns > 0 {
+            process::note_dl_replenish_ns(cpu_id, budget.dl_replenish_ns);
         }
-        sched_policy::SCHED_RR => {
-            proc.time_slice = proc
-                .time_slice
-                .saturating_sub(ticks.min(u32::MAX as u64) as u32);
-            if proc.time_slice == 0 {
-                if proc.state == ProcessState::Running {
-                    proc.enter_ready_at(kernel_core::get_ticks());
-                }
-                proc.time_slice = sched_policy::RR_TIMESLICE_TICKS;
-                proc.eevdf.rt_enqueue_seq = 0;
-                if proc.state == ProcessState::Ready {
-                    current_cpu().set_need_resched();
-                }
-            }
+        if proc.state == ProcessState::Running {
+            proc.enter_ready_at(now_tick);
         }
-        _ => {
-            proc.refresh_eevdf_weight();
-            let slice_expired = proc.eevdf.account_fair_exec(exec_delta_ns);
-            if slice_expired {
-                // Immediately graduate `slice_ns` (e.g. short_burst -> base slice)
-                // on expiry instead of delaying one full slice.
-                proc.refresh_eevdf_weight();
-                proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
-                proc.eevdf.vdeadline = sched_policy::calc_vdeadline(
-                    proc.eevdf.vruntime,
-                    proc.eevdf.slice_ns,
-                    proc.eevdf.weight,
-                );
-            }
-            match running_class {
+        if proc.state == ProcessState::Ready {
+            kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+        }
+    }
+    if budget.rr_expired {
+        if proc.state == ProcessState::Running {
+            proc.enter_ready_at(now_tick);
+        }
+        if proc.state == ProcessState::Ready {
+            current_cpu().set_need_resched();
+        }
+    }
+    if matches!(budget.charged_class, SchedClass::Fair | SchedClass::Idle) {
+        let has_local_peers = Scheduler::published_queue_len(cpu_id) > 1
+            && !Scheduler::local_no_peer_verified(cpu_id);
+        if !has_local_peers {
+            match budget.charged_class {
                 SchedClass::Fair => advance_avg_vruntime_atomic(cpu_id, proc.eevdf.vruntime),
                 SchedClass::Idle => advance_idle_avg_vruntime_atomic(cpu_id, proc.eevdf.vruntime),
                 SchedClass::Deadline | SchedClass::RealTime => {}
             }
-            proc.time_slice = (proc.eevdf.slice_remaining_ns / TICK_NS).max(1) as u32;
-            if slice_expired {
-                if proc.state == ProcessState::Running {
-                    proc.enter_ready_at(kernel_core::get_ticks());
-                }
-                if proc.state == ProcessState::Ready {
-                    current_cpu().set_need_resched();
-                }
+        }
+        if budget.fair_slice_expired {
+            if proc.state == ProcessState::Running {
+                proc.enter_ready_at(now_tick);
+            }
+            if proc.state == ProcessState::Ready {
+                current_cpu().set_need_resched();
             }
         }
     }
-    true
+    DrainTickDebtOutcome {
+        ready: true,
+        dl_exhausted: budget.dl_throttled,
+    }
 }
 
 /// Set on CPU0 by the timer tick when the 64-tick load-balance interval elapses;
@@ -1888,6 +1966,7 @@ impl Scheduler {
             queue_epoch,
             visit_budget,
             false,
+            None,
         )
     }
 
@@ -1901,6 +1980,7 @@ impl Scheduler {
         queue_epoch: u64,
         visit_budget: usize,
         probe_only: bool,
+        current_fair: Option<CurrentFairContribution>,
     ) -> SelectionResult {
         let now_tick = kernel_core::get_ticks();
         let now_ns = now_tick.saturating_mul(TICK_NS);
@@ -1958,6 +2038,81 @@ impl Scheduler {
         let mut overflow_best: Option<(SchedCandidate, ProcessControlBlock)> = None;
         let note_throttle_cpu = if probe_only { None } else { queue_cpu };
 
+        // Drain any per-CPU deferred cgroup execution debt BEFORE the
+        // `SCHED_DEADLINE` early-return scan so a higher-priority DL sibling
+        // sharing a constrained ancestor never bypasses uncommitted quota
+        // consumption from a blocked or sleeping peer, and run a bounded
+        // independent overflow recovery pass whenever the 8-slot tracker has
+        // overflowed so overflow clears cleanly after one uncontended sweep.
+        if let Some(cpu) = note_throttle_cpu {
+            let debt_drain = sched_policy::drain_deferred_cgroup_debt_for_cpu(cpu, now_ns, TICK_NS);
+            if debt_drain.any_deferred_or_contended {
+                transient_reject = true;
+                cursor.scan_epochs_valid = false;
+            }
+            if debt_drain.overflow_active {
+                let rec_step = sched_policy::advance_non_wrapping_recovery(
+                    &mut cursor.debt_recovery,
+                    debt_drain.overflow_epoch,
+                    queue_epoch,
+                    SELECT_VISIT_BUDGET,
+                    |after| match after {
+                        Some(after_key) => queue
+                            .entries
+                            .range((Bound::Excluded(after_key), Bound::Unbounded))
+                            .next()
+                            .map(|(&k, pcb)| (k, pcb)),
+                        None => queue.entries.range(..).next().map(|(&k, pcb)| (k, pcb)),
+                    },
+                    |key, pcb| match pcb.try_lock() {
+                        None => false,
+                        Some(mut proc) => {
+                            if proc.cpu_quota_debt_ns > 0 {
+                                match sched_policy::retry_cgroup_exec_debt_locked(&mut proc, now_ns)
+                                {
+                                    cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
+                                        sched_policy::record_deferred_cgroup_debt(cpu, key.1);
+                                        false
+                                    }
+                                    cgroup::CpuQuotaStatus::Throttled(until) => {
+                                        cgroup::note_throttle_expiry_on_cpu(cpu, until);
+                                        true
+                                    }
+                                    cgroup::CpuQuotaStatus::Allowed
+                                    | cgroup::CpuQuotaStatus::Unlimited => true,
+                                }
+                            } else {
+                                true
+                            }
+                        }
+                    },
+                );
+                match rec_step {
+                    sched_policy::DeferredDebtRecoveryStep::SweepCertified(started_epoch) => {
+                        if !sched_policy::finish_deferred_cgroup_debt_overflow(cpu, started_epoch) {
+                            transient_reject = true;
+                            cursor.scan_epochs_valid = false;
+                            cgroup::note_throttle_expiry_on_cpu(
+                                cpu,
+                                now_ns.saturating_add(TICK_NS),
+                            );
+                        }
+                    }
+                    sched_policy::DeferredDebtRecoveryStep::SweepCompletedNeedsRecert => {
+                        transient_reject = true;
+                        cursor.scan_epochs_valid = false;
+                        cgroup::note_throttle_expiry_on_cpu(cpu, now_ns.saturating_add(TICK_NS));
+                    }
+                    sched_policy::DeferredDebtRecoveryStep::InProgress => {
+                        transient_reject = true;
+                        cgroup::note_throttle_expiry_on_cpu(cpu, now_ns.saturating_add(TICK_NS));
+                    }
+                }
+            } else {
+                cursor.debt_recovery.reset();
+            }
+        }
+
         // P2-2: Bounded global EDF across exclusive bucket 0 (`SCHED_DEADLINE`).
         // Fast-path skips this loop entirely (`dl_total_bw_units() == 0`) when
         // no `SCHED_DEADLINE` tasks exist in the system. Scanning up to
@@ -1992,6 +2147,33 @@ impl Scheduler {
                     cursor.scan_epochs_valid = false;
                     return true;
                 };
+                // Retry deferred cgroup debt even for blocked/sleeping tasks so
+                // their cgroup's cpuacct & quota settle without waiting for wakeup.
+                let mut debt_throttled = false;
+                if !probe_only && proc.cpu_quota_debt_ns > 0 {
+                    match sched_policy::retry_cgroup_exec_debt_locked(&mut proc, now_ns) {
+                        cgroup::CpuQuotaStatus::Throttled(until) => {
+                            if let Some(cpu) = note_throttle_cpu {
+                                cgroup::note_throttle_expiry_on_cpu(cpu, until);
+                            }
+                            debt_throttled = true;
+                        }
+                        cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
+                            transient_reject = true;
+                            cursor.scan_epochs_valid = false;
+                            if let Some(cpu) = note_throttle_cpu {
+                                cgroup::note_throttle_expiry_on_cpu(
+                                    cpu,
+                                    now_ns.saturating_add(TICK_NS),
+                                );
+                            }
+                            if !proc.needs_exit_progress() {
+                                return true;
+                            }
+                        }
+                        cgroup::CpuQuotaStatus::Allowed | cgroup::CpuQuotaStatus::Unlimited => {}
+                    }
+                }
                 if proc.state != ProcessState::Ready
                     || proc.is_sched_stopped()
                     || proc.on_cpu.load(Ordering::Acquire)
@@ -2025,15 +2207,31 @@ impl Scheduler {
                 if !Self::cpu_allowed(target_cpu, effective_mask) {
                     return true;
                 }
-                if !proc.needs_exit_progress()
-                    && cgroup::cpu_quota_is_throttled_for_cpu(
+                if debt_throttled && !proc.needs_exit_progress() {
+                    return true;
+                }
+                if !proc.needs_exit_progress() {
+                    match cgroup::check_cpu_quota_eligibility_for_cpu(
                         proc.cgroup_id,
                         now_ns,
                         note_throttle_cpu,
-                    )
-                    .is_some()
-                {
-                    return true;
+                    ) {
+                        cgroup::CpuQuotaEligibility::ThrottledUntil(_) => return true,
+                        cgroup::CpuQuotaEligibility::Contended => {
+                            transient_reject = true;
+                            cursor.scan_epochs_valid = false;
+                            if !probe_only {
+                                if let Some(cpu) = note_throttle_cpu {
+                                    cgroup::note_throttle_expiry_on_cpu(
+                                        cpu,
+                                        now_ns.saturating_add(TICK_NS),
+                                    );
+                                }
+                                return true;
+                            }
+                        }
+                        cgroup::CpuQuotaEligibility::Eligible => {}
+                    }
                 }
                 if proc.sched_policy != sched_policy::SCHED_DEADLINE {
                     return true;
@@ -2126,7 +2324,10 @@ impl Scheduler {
                     selected_candidate: Some(cand),
                     avg_vruntime: fallback_avg,
                     idle_avg_vruntime: fallback_idle_avg,
-                    fair_total_weight: 0,
+                    peer_fair_avg: fallback_avg,
+                    peer_fair_weight: 0,
+                    peer_idle_avg: fallback_idle_avg,
+                    peer_idle_weight: 0,
                     visited: dl_visited,
                     complete_cycle: false,
                     transient_reject: transient_reject || dl_truncated,
@@ -2156,6 +2357,31 @@ impl Scheduler {
             let Some(mut proc) = pcb.try_lock() else {
                 return Err(SelectReject::PcbContended);
             };
+            // Retry deferred cgroup debt even for blocked/sleeping tasks so
+            // their cgroup's cpuacct & quota settle without waiting for wakeup.
+            let mut debt_throttled = false;
+            if !probe_only && proc.cpu_quota_debt_ns > 0 {
+                match sched_policy::retry_cgroup_exec_debt_locked(&mut proc, now_ns) {
+                    cgroup::CpuQuotaStatus::Throttled(until) => {
+                        if let Some(cpu) = note_throttle_cpu {
+                            cgroup::note_throttle_expiry_on_cpu(cpu, until);
+                        }
+                        debt_throttled = true;
+                    }
+                    cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
+                        if let Some(cpu) = note_throttle_cpu {
+                            cgroup::note_throttle_expiry_on_cpu(
+                                cpu,
+                                now_ns.saturating_add(TICK_NS),
+                            );
+                        }
+                        if !proc.needs_exit_progress() {
+                            return Err(SelectReject::CpusetUnavailable);
+                        }
+                    }
+                    cgroup::CpuQuotaStatus::Allowed | cgroup::CpuQuotaStatus::Unlimited => {}
+                }
+            }
             if proc.state != ProcessState::Ready
                 || proc.is_sched_stopped()
                 || proc.on_cpu.load(Ordering::Acquire)
@@ -2189,11 +2415,30 @@ impl Scheduler {
             if !Self::cpu_allowed(target_cpu, effective_mask) {
                 return Err(SelectReject::NotAllowed);
             }
-            if !proc.needs_exit_progress()
-                && cgroup::cpu_quota_is_throttled_for_cpu(proc.cgroup_id, now_ns, note_throttle_cpu)
-                    .is_some()
-            {
+            if debt_throttled && !proc.needs_exit_progress() {
                 return Err(SelectReject::Throttled);
+            }
+            if !proc.needs_exit_progress() {
+                match cgroup::check_cpu_quota_eligibility_for_cpu(
+                    proc.cgroup_id,
+                    now_ns,
+                    note_throttle_cpu,
+                ) {
+                    cgroup::CpuQuotaEligibility::ThrottledUntil(_) => {
+                        return Err(SelectReject::Throttled);
+                    }
+                    cgroup::CpuQuotaEligibility::Contended if !probe_only => {
+                        if let Some(cpu) = note_throttle_cpu {
+                            cgroup::note_throttle_expiry_on_cpu(
+                                cpu,
+                                now_ns.saturating_add(TICK_NS),
+                            );
+                        }
+                        return Err(SelectReject::CpusetUnavailable);
+                    }
+                    cgroup::CpuQuotaEligibility::Eligible
+                    | cgroup::CpuQuotaEligibility::Contended => {}
+                }
             }
             let mut effective_dl_deadline = proc.dl.abs_deadline_ns;
             if proc.sched_policy == sched_policy::SCHED_DEADLINE {
@@ -2378,10 +2623,24 @@ impl Scheduler {
             cursor.scan_epochs_valid = false;
         }
 
-        // Compute monotonic weighted average virtual clocks (never roll backward
-        // when `skip_pid` is excluded from the window).
+        // Compute monotonic weighted average virtual clocks, including the
+        // settled current fair/idle task's contribution when runnable so
+        // waiting challengers are ranked against the true eligibility domain.
         let mut avg_vruntime =
             sched_policy::compute_weighted_avg_vruntime(&placed_fair[..placed_len], fallback_avg);
+        if let Some(cur) = current_fair.filter(|c| c.class == SchedClass::Fair) {
+            let placed_weight: u64 = placed_fair[..placed_len]
+                .iter()
+                .fold(0u64, |acc, &(_, w)| acc.saturating_add(w.max(1)));
+            avg_vruntime = if placed_weight > 0 {
+                sched_policy::compute_weighted_avg_vruntime(
+                    &[(avg_vruntime, placed_weight), (cur.vruntime, cur.weight)],
+                    avg_vruntime,
+                )
+            } else {
+                cur.vruntime
+            };
+        }
         if sched_policy::vruntime_before(avg_vruntime, fallback_avg) {
             avg_vruntime = fallback_avg;
         }
@@ -2389,16 +2648,36 @@ impl Scheduler {
             &placed_idle[..placed_idle_len],
             fallback_idle_avg,
         );
+        if let Some(cur) = current_fair.filter(|c| c.class == SchedClass::Idle) {
+            let placed_idle_weight: u64 = placed_idle[..placed_idle_len]
+                .iter()
+                .fold(0u64, |acc, &(_, w)| acc.saturating_add(w.max(1)));
+            idle_avg_vruntime = if placed_idle_weight > 0 {
+                sched_policy::compute_weighted_avg_vruntime(
+                    &[
+                        (idle_avg_vruntime, placed_idle_weight),
+                        (cur.vruntime, cur.weight),
+                    ],
+                    idle_avg_vruntime,
+                )
+            } else {
+                cur.vruntime
+            };
+        }
         if sched_policy::vruntime_before(idle_avg_vruntime, fallback_idle_avg) {
             idle_avg_vruntime = fallback_idle_avg;
         }
 
         // Place freshly woken, spawned, or migrated fair/idle entities relative to
-        // their class virtual clock. If placement cannot lock the PCB transiently,
-        // skip the unplaced candidate rather than dispatching it with stale `vruntime = 0`.
-        let mut fair_total_weight: u64 = 0;
+        // their class virtual clock. Revalidate live dispatch class under the PCB
+        // lock so a concurrent Fair -> RT/RR policy change never has its quantum
+        // clobbered by `place()`.
+        let mut peer_fair_weight: u64 = 0;
         let mut all_fair: [(i64, u64); SELECT_VISIT_BUDGET] = [(0, 0); SELECT_VISIT_BUDGET];
         let mut all_fair_len = 0usize;
+        let mut peer_idle_weight: u64 = 0;
+        let mut all_idle: [(i64, u64); SELECT_VISIT_BUDGET] = [(0, 0); SELECT_VISIT_BUDGET];
+        let mut all_idle_len = 0usize;
         for slot in observed.iter_mut().take(observed_len) {
             let mut drop_contended = false;
             if let Some((cand, pcb, needs_place)) = slot.as_mut() {
@@ -2412,12 +2691,18 @@ impl Scheduler {
                     };
                     if !probe_only {
                         if let Some(mut proc) = pcb.try_lock() {
-                            if proc.eevdf.needs_vruntime_place {
-                                proc.eevdf.place(target_avg, false);
+                            let live_class = dispatch_class(&proc, target_cpu, now_ns);
+                            if live_class != Some(cand.class) {
+                                transient_reject = true;
+                                drop_contended = true;
+                            } else {
+                                if proc.eevdf.needs_vruntime_place {
+                                    proc.eevdf.place(target_avg, false);
+                                }
+                                cand.vruntime = proc.eevdf.vruntime;
+                                cand.vdeadline = proc.eevdf.vdeadline;
+                                *needs_place = false;
                             }
-                            cand.vruntime = proc.eevdf.vruntime;
-                            cand.vdeadline = proc.eevdf.vdeadline;
-                            *needs_place = false;
                         } else {
                             transient_reject = true;
                             drop_contended = true;
@@ -2431,11 +2716,23 @@ impl Scheduler {
                         );
                     }
                 }
-                if !drop_contended && cand.class == SchedClass::Fair {
-                    fair_total_weight = fair_total_weight.saturating_add(cand.weight);
-                    if all_fair_len < SELECT_VISIT_BUDGET {
-                        all_fair[all_fair_len] = (cand.vruntime, cand.weight);
-                        all_fair_len += 1;
+                if !drop_contended {
+                    match cand.class {
+                        SchedClass::Fair => {
+                            peer_fair_weight = peer_fair_weight.saturating_add(cand.weight);
+                            if all_fair_len < SELECT_VISIT_BUDGET {
+                                all_fair[all_fair_len] = (cand.vruntime, cand.weight);
+                                all_fair_len += 1;
+                            }
+                        }
+                        SchedClass::Idle => {
+                            peer_idle_weight = peer_idle_weight.saturating_add(cand.weight);
+                            if all_idle_len < SELECT_VISIT_BUDGET {
+                                all_idle[all_idle_len] = (cand.vruntime, cand.weight);
+                                all_idle_len += 1;
+                            }
+                        }
+                        SchedClass::Deadline | SchedClass::RealTime => {}
                     }
                 }
             }
@@ -2443,29 +2740,75 @@ impl Scheduler {
                 *slot = None;
             }
         }
-        let post_place_avg = if all_fair_len > 0 {
+        let peer_fair_avg = if all_fair_len > 0 {
             sched_policy::compute_weighted_avg_vruntime(&all_fair[..all_fair_len], avg_vruntime)
         } else {
             fallback_avg
         };
+        let mut included_current_fair = false;
+        let mut post_place_avg = peer_fair_avg;
+        if let Some(cur) = current_fair.filter(|c| c.class == SchedClass::Fair) {
+            included_current_fair = true;
+            post_place_avg = if peer_fair_weight > 0 {
+                sched_policy::compute_weighted_avg_vruntime(
+                    &[
+                        (peer_fair_avg, peer_fair_weight),
+                        (cur.vruntime, cur.weight),
+                    ],
+                    peer_fair_avg,
+                )
+            } else {
+                cur.vruntime
+            };
+        }
+        if sched_policy::vruntime_before(post_place_avg, fallback_avg) {
+            post_place_avg = fallback_avg;
+        }
+        let peer_idle_avg = if all_idle_len > 0 {
+            sched_policy::compute_weighted_avg_vruntime(
+                &all_idle[..all_idle_len],
+                idle_avg_vruntime,
+            )
+        } else {
+            fallback_idle_avg
+        };
+        let mut post_place_idle_avg = peer_idle_avg;
+        if let Some(cur) = current_fair.filter(|c| c.class == SchedClass::Idle) {
+            post_place_idle_avg = if peer_idle_weight > 0 {
+                sched_policy::compute_weighted_avg_vruntime(
+                    &[
+                        (peer_idle_avg, peer_idle_weight),
+                        (cur.vruntime, cur.weight),
+                    ],
+                    peer_idle_avg,
+                )
+            } else {
+                cur.vruntime
+            };
+        }
+        if sched_policy::vruntime_before(post_place_idle_avg, fallback_idle_avg) {
+            post_place_idle_avg = fallback_idle_avg;
+        }
 
         if !probe_only {
             if let Some(cpu) = queue_cpu.filter(|&c| c < max_cpus()) {
                 let rq = unsafe { &mut *EEVDF_RQ_STATE[cpu].0.get() };
-                if placed_len > 0 && sched_policy::vruntime_before(rq.avg_vruntime, avg_vruntime) {
-                    rq.avg_vruntime = avg_vruntime;
+                if (all_fair_len > 0 || included_current_fair)
+                    && sched_policy::vruntime_before(rq.avg_vruntime, post_place_avg)
+                {
+                    rq.avg_vruntime = post_place_avg;
                     EEVDF_AVG_VRUNTIME_ATOMIC[cpu]
                         .0
-                        .store(avg_vruntime, Ordering::Release);
+                        .store(post_place_avg, Ordering::Release);
                 }
-                if placed_idle_len > 0
-                    && sched_policy::vruntime_before(rq.idle_avg_vruntime, idle_avg_vruntime)
+                if (all_idle_len > 0 || current_fair.is_some_and(|c| c.class == SchedClass::Idle))
+                    && sched_policy::vruntime_before(rq.idle_avg_vruntime, post_place_idle_avg)
                 {
-                    rq.idle_avg_vruntime = idle_avg_vruntime;
-                    fallback_idle_avg = idle_avg_vruntime;
+                    rq.idle_avg_vruntime = post_place_idle_avg;
+                    fallback_idle_avg = post_place_idle_avg;
                     EEVDF_IDLE_AVG_VRUNTIME_ATOMIC[cpu]
                         .0
-                        .store(idle_avg_vruntime, Ordering::Release);
+                        .store(post_place_idle_avg, Ordering::Release);
                 }
             }
         }
@@ -2476,9 +2819,9 @@ impl Scheduler {
                 continue;
             };
             let cmp_avg = if cand.class == SchedClass::Idle {
-                idle_avg_vruntime
+                post_place_idle_avg
             } else {
-                avg_vruntime
+                post_place_avg
             };
             let better = match best.as_ref() {
                 None => true,
@@ -2515,12 +2858,17 @@ impl Scheduler {
             candidate,
             selected_candidate,
             avg_vruntime: post_place_avg,
-            idle_avg_vruntime: if placed_idle_len > 0 {
-                idle_avg_vruntime
+            idle_avg_vruntime: if all_idle_len > 0
+                || current_fair.is_some_and(|c| c.class == SchedClass::Idle)
+            {
+                post_place_idle_avg
             } else {
                 fallback_idle_avg
             },
-            fair_total_weight,
+            peer_fair_avg,
+            peer_fair_weight,
+            peer_idle_avg,
+            peer_idle_weight,
             visited,
             complete_cycle,
             transient_reject,
@@ -2548,6 +2896,7 @@ impl Scheduler {
             queue_epoch,
             visit_budget,
             true,
+            None,
         );
         if result.candidate.is_some() {
             *cursor = before;
@@ -2588,6 +2937,7 @@ impl Scheduler {
         queue_cpu: usize,
         target_cpu: usize,
         skip_pid: Option<Pid>,
+        current_fair: Option<CurrentFairContribution>,
     ) -> SelectionResult {
         debug_assert!(queue_cpu < max_cpus());
         let cursor = unsafe { &mut *OWNER_SELECTION_CURSOR[queue_cpu].0.get() };
@@ -2601,6 +2951,7 @@ impl Scheduler {
             queue_epoch,
             SELECT_VISIT_BUDGET,
             false,
+            current_fair,
         );
         if let Some((_pid, _, _)) = result.candidate.as_ref() {
             sched_debug!(
@@ -2623,7 +2974,7 @@ impl Scheduler {
         target_cpu: usize,
         skip_pid: Option<Pid>,
     ) -> Option<(Pid, ProcessControlBlock, Priority)> {
-        Self::select_next_result_locked(queue, queue_cpu, target_cpu, skip_pid).candidate
+        Self::select_next_result_locked(queue, queue_cpu, target_cpu, skip_pid, None).candidate
     }
 
     fn select_next_for_migration_locked(
@@ -2644,6 +2995,7 @@ impl Scheduler {
             queue_epoch,
             SELECT_VISIT_BUDGET,
             true,
+            None,
         )
         .candidate
     }
@@ -3080,10 +3432,16 @@ impl Scheduler {
                 }
                 let now_tick = kernel_core::get_ticks();
                 let now_ns = now_tick.saturating_mul(TICK_NS);
-                let throttle_until = if proc.needs_exit_progress() {
+                let debt_state =
+                    sched_policy::settle_or_capture_migration_debt_locked(&mut proc, now_ns);
+                let existing_throttle_until = if proc.needs_exit_progress() {
                     None
                 } else {
                     cgroup::cpu_quota_is_throttled_for_cpu(proc.cgroup_id, now_ns, None)
+                };
+                let throttle_until = match (debt_state.throttle_until, existing_throttle_until) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
                 };
                 let dl_replenish = if proc.sched_policy == sched_policy::SCHED_DEADLINE
                     && proc.dl.is_throttled_at(now_ns)
@@ -3093,6 +3451,18 @@ impl Scheduler {
                     None
                 };
                 if !allow_throttled && (throttle_until.is_some() || dl_replenish.is_some()) {
+                    if debt_state.throttle_until.is_some() {
+                        sched_policy::publish_migrated_debt_tracking(
+                            src_cpu,
+                            pid,
+                            sched_policy::MigrationDebtState {
+                                has_deferred_debt: false,
+                                throttle_until: debt_state.throttle_until,
+                            },
+                            now_ns,
+                            TICK_NS,
+                        );
+                    }
                     return None;
                 }
                 let sleep_deadline = proc.active_sleep_deadline(now_tick);
@@ -3101,7 +3471,8 @@ impl Scheduler {
                 } else {
                     read_avg_vruntime_atomic(src_cpu)
                 };
-                proc.eevdf.save_lag(src_avg);
+                proc.eevdf
+                    .save_lag_for_reason(src_avg, sched_policy::DequeueReason::Migration);
                 if proc.sched_class() == SchedClass::RealTime {
                     proc.eevdf.rt_enqueue_seq = 0;
                 }
@@ -3111,10 +3482,19 @@ impl Scheduler {
                     sleep_deadline,
                     throttle_until,
                     dl_replenish,
+                    debt_state,
+                    now_ns,
                 ))
             });
-            let Some((membership_priority, eff_prio, sleep_deadline, throttle_until, dl_replenish)) =
-                found
+            let Some((
+                membership_priority,
+                eff_prio,
+                sleep_deadline,
+                throttle_until,
+                dl_replenish,
+                debt_state,
+                debt_now_ns,
+            )) = found
             else {
                 return false;
             };
@@ -3129,6 +3509,8 @@ impl Scheduler {
                     sleep_deadline,
                     throttle_until,
                     dl_replenish,
+                    debt_state,
+                    debt_now_ns,
                 ))
             } else {
                 None
@@ -3142,12 +3524,25 @@ impl Scheduler {
             sleep_deadline,
             throttle_until,
             dl_replenish,
+            debt_state,
+            debt_now_ns,
         )) = removed
         else {
             return false;
         };
 
-        match Self::try_insert_ready(dst_queue, dst_cpu, eff_prio, pid, Arc::clone(&pcb)) {
+        let merged_debt = sched_policy::MigrationDebtState {
+            has_deferred_debt: debt_state.has_deferred_debt,
+            throttle_until,
+        };
+        match Self::try_insert_ready_with_debt(
+            dst_queue,
+            dst_cpu,
+            eff_prio,
+            pid,
+            Arc::clone(&pcb),
+            Some((merged_debt, debt_now_ns)),
+        ) {
             Ok(()) => {
                 let retired = {
                     src_queue
@@ -3156,15 +3551,11 @@ impl Scheduler {
                 };
                 drop(retired);
                 drop(pcb);
-                // Re-arm sleep / throttle / DL wakeup trackers on `dst_cpu` so a
-                // migrated sleeping or throttled task cannot lose its deadline.
+                // Re-arm sleep / DL wakeup trackers on `dst_cpu` (deferred-debt
+                // and throttle-expiry tracking were already published atomically
+                // before `dst_queue`'s lock was released — R8-1 / R8-01).
                 if let Some(wake_tick) = sleep_deadline {
                     process::note_sleep_wake_tick(dst_cpu, wake_tick);
-                }
-                if let Some(until_ns) = throttle_until {
-                    if until_ns != u64::MAX {
-                        cgroup::note_throttle_expiry_on_cpu(dst_cpu, until_ns);
-                    }
                 }
                 if let Some(dl_ns) = dl_replenish {
                     process::note_dl_replenish_ns(dst_cpu, dl_ns);
@@ -3174,16 +3565,17 @@ impl Scheduler {
                 true
             }
             Err(_) => {
-                Self::restore_to_source(src_cpu, membership_priority, pid, pcb);
-                // Re-note deadlines on `src_cpu` in case a full scan cleared
-                // overflow while this task was temporarily detached in flight.
+                Self::restore_to_source_with_debt(
+                    src_cpu,
+                    membership_priority,
+                    pid,
+                    pcb,
+                    Some((merged_debt, debt_now_ns)),
+                );
+                // Re-note sleep / DL deadlines on `src_cpu` in case a full scan
+                // cleared overflow while this task was detached in flight.
                 if let Some(wake_tick) = sleep_deadline {
                     process::note_sleep_wake_tick(src_cpu, wake_tick);
-                }
-                if let Some(until_ns) = throttle_until {
-                    if until_ns != u64::MAX {
-                        cgroup::note_throttle_expiry_on_cpu(src_cpu, until_ns);
-                    }
                 }
                 if let Some(dl_ns) = dl_replenish {
                     process::note_dl_replenish_ns(src_cpu, dl_ns);
@@ -3540,7 +3932,28 @@ impl Scheduler {
         if !interrupts::are_enabled() {
             return Err(process::SchedulerAddError::Unavailable);
         }
-        Self::insert_ready_detached(queue_ref, queue_cpu, priority, pid, pcb)
+        Self::insert_ready_detached_with_debt(queue_ref, queue_cpu, priority, pid, pcb, None)
+    }
+
+    fn try_insert_ready_with_debt(
+        queue_ref: &Mutex<ReadyQueues>,
+        queue_cpu: usize,
+        priority: Priority,
+        pid: Pid,
+        pcb: ProcessControlBlock,
+        migrated_debt: Option<(sched_policy::MigrationDebtState, u64)>,
+    ) -> Result<(), process::SchedulerAddError> {
+        if !interrupts::are_enabled() {
+            return Err(process::SchedulerAddError::Unavailable);
+        }
+        Self::insert_ready_detached_with_debt(
+            queue_ref,
+            queue_cpu,
+            priority,
+            pid,
+            pcb,
+            migrated_debt,
+        )
     }
 
     /// The body of `try_insert_ready`. Every production caller goes through
@@ -3553,6 +3966,17 @@ impl Scheduler {
         priority: Priority,
         pid: Pid,
         pcb: ProcessControlBlock,
+    ) -> Result<(), process::SchedulerAddError> {
+        Self::insert_ready_detached_with_debt(queue_ref, queue_cpu, priority, pid, pcb, None)
+    }
+
+    fn insert_ready_detached_with_debt(
+        queue_ref: &Mutex<ReadyQueues>,
+        queue_cpu: usize,
+        priority: Priority,
+        pid: Pid,
+        pcb: ProcessControlBlock,
+        migrated_debt: Option<(sched_policy::MigrationDebtState, u64)>,
     ) -> Result<(), process::SchedulerAddError> {
         let mut value = Some(pcb);
         let mut prepared: Option<PreparedReadyBacking<ProcessControlBlock>> = None;
@@ -3619,6 +4043,16 @@ impl Scheduler {
                 }
                 Self::mark_queue_mutated(queue_cpu);
                 Self::note_enqueued(&queue, queue_cpu, pid);
+                // Publish transferred deferred cgroup debt and throttle expiry
+                // BEFORE releasing the destination queue lock so a remote
+                // selector cannot admit a shared-cgroup DL sibling against
+                // stale quota eligibility before source cleanup runs (R8-1 / R8-01).
+                sched_policy::publish_migrated_debt_under_queue_lock(
+                    queue_cpu,
+                    pid,
+                    migrated_debt,
+                    TICK_NS,
+                );
                 Ok(None)
             })();
 
@@ -3799,9 +4233,7 @@ impl Scheduler {
     /// held. Under multi-threaded TCG each wait for one of these locks went
     /// through QEMU's global lock, and at 16 vCPUs 86% of the kernel's PAUSEs
     /// were such waits.
-    fn steal_one(
-        current_pid: Option<Pid>,
-    ) -> Option<(Pid, ProcessControlBlock, Priority, usize, Priority)> {
+    fn steal_one(current_pid: Option<Pid>) -> Option<StolenTask> {
         let local_cpu = current_cpu_id();
         if cpu_local::online_cpu_mask().count_ones() < 2 {
             return None;
@@ -3827,7 +4259,7 @@ impl Scheduler {
         candidates: impl Iterator<Item = usize>,
         current_pid: Option<Pid>,
         all_sources: bool,
-    ) -> Option<(Pid, ProcessControlBlock, Priority, usize, Priority)> {
+    ) -> Option<StolenTask> {
         let hint = steal_hint::hint();
         let full_pass = all_sources && hint.full_pass_due(local_cpu);
 
@@ -3894,10 +4326,7 @@ impl Scheduler {
         source_cpu: usize,
         local_cpu: usize,
         current_pid: Option<Pid>,
-    ) -> (
-        ScanOutcome,
-        Option<(Pid, ProcessControlBlock, Priority, usize, Priority)>,
-    ) {
+    ) -> (ScanOutcome, Option<StolenTask>) {
         let Some(queue) = Self::ready_queue_for_cpu(source_cpu) else {
             return (ScanOutcome::Inconclusive, None);
         };
@@ -3915,10 +4344,20 @@ impl Scheduler {
         // Stealing is a Ready-to-Ready migration. The normal
         // local selection transaction claims Running/on_cpu only after
         // destination publication has completed.
+        let stolen_debt = hold.stolen_debt;
+        let stolen_now_ns = hold.stolen_now_ns;
         let stolen = hold
             .stolen
             .map(|(pid, pcb, priority, membership_priority)| {
-                (pid, pcb, priority, source_cpu, membership_priority)
+                (
+                    pid,
+                    pcb,
+                    priority,
+                    source_cpu,
+                    membership_priority,
+                    stolen_debt,
+                    stolen_now_ns,
+                )
             });
         (outcome, stolen)
     }
@@ -3990,6 +4429,7 @@ impl Scheduler {
                 queue_epoch,
                 budget,
                 true,
+                None,
             );
             visited = visited.saturating_add(selection.visited);
             conclusive &= !selection.transient_reject;
@@ -4017,12 +4457,16 @@ impl Scheduler {
             };
             let now_tick = kernel_core::get_ticks();
             let now_ns = now_tick.saturating_mul(TICK_NS);
+            let debt_state =
+                sched_policy::settle_or_capture_migration_debt_locked(&mut pcb, now_ns);
+            let newly_throttled = !pcb.needs_exit_progress() && debt_state.throttle_until.is_some();
             if pcb.state != ProcessState::Ready
                 || pcb.on_cpu.load(Ordering::Acquire) // Outgoing save not yet durable
                 || pcb.is_sched_stopped() // Also skip job-control/ptrace stopped processes
                 || process::is_pending_irq_kill(pid) // don't steal IRQ-killed tasks
                 || !Self::cpu_allowed(local_cpu, effective_mask)
                 || pcb.is_sleeping_at(now_tick)
+                || newly_throttled
                 || (!pcb.needs_exit_progress()
                     && cgroup::cpu_quota_is_throttled_for_cpu(pcb.cgroup_id, now_ns, queue_cpu)
                         .is_some())
@@ -4030,6 +4474,11 @@ impl Scheduler {
                     && pcb.dl.is_throttled_at(now_ns))
                 || dispatch_class(&pcb, local_cpu, now_ns).is_none()
             {
+                if let (Some(src_cpu), Some(until)) = (queue_cpu, debt_state.throttle_until) {
+                    if until != u64::MAX {
+                        cgroup::note_throttle_expiry_on_cpu(src_cpu, until);
+                    }
+                }
                 continue;
             }
             let priority = pcb.sched_queue_bucket();
@@ -4040,7 +4489,8 @@ impl Scheduler {
                     read_avg_vruntime_atomic(c)
                 }
             });
-            pcb.eevdf.save_lag(src_avg);
+            pcb.eevdf
+                .save_lag_for_reason(src_avg, sched_policy::DequeueReason::Migration);
             if pcb.sched_class() == SchedClass::RealTime {
                 pcb.eevdf.rt_enqueue_seq = 0;
             }
@@ -4054,12 +4504,16 @@ impl Scheduler {
                 .expect("selected steal candidate disappeared under its queue lock");
             return StealHold {
                 stolen: Some((pid, stolen, priority, membership_priority)),
+                stolen_debt: debt_state,
+                stolen_now_ns: now_ns,
                 visited,
                 conclusive: false,
             };
         }
         StealHold {
             stolen: None,
+            stolen_debt: sched_policy::MigrationDebtState::default(),
+            stolen_now_ns: 0,
             visited,
             conclusive: conclusive && visited >= residents,
         }
@@ -4073,13 +4527,24 @@ impl Scheduler {
         pid: Pid,
         pcb: ProcessControlBlock,
     ) {
+        Self::restore_to_source_with_debt(source_cpu, source_priority, pid, pcb, None);
+    }
+
+    fn restore_to_source_with_debt(
+        source_cpu: usize,
+        source_priority: Priority,
+        pid: Pid,
+        pcb: ProcessControlBlock,
+        migrated_debt: Option<(sched_policy::MigrationDebtState, u64)>,
+    ) {
         // Check before locking `source` whether the rolled-back task is
-        // disallowed on `source_cpu`. A concurrent affinity drain on
+        // disallowed on `source_cpu` or still carries pending cgroup execution
+        // debt. A concurrent affinity drain or overflow-debt recovery sweep on
         // `source_cpu` may have observed `queue_cpu(pid) == None` while the
-        // aborted migration was in flight and cleared its pending bit.
-        let needs_affinity_rearm = match pcb.try_lock() {
+        // aborted migration was in flight and cleared its pending/overflow bit.
+        let (needs_affinity_rearm, needs_debt_rearm) = match pcb.try_lock() {
             Some(proc) => {
-                proc.state == ProcessState::Ready
+                let affinity_rearm = proc.state == ProcessState::Ready
                     && !proc.is_sched_stopped()
                     && !proc.on_cpu.load(Ordering::Acquire)
                     && match try_effective_allowed_cpus_state_inner(&proc) {
@@ -4089,9 +4554,24 @@ impl Scheduler {
                         }
                         EffectiveMaskLookup::Contended => true,
                         EffectiveMaskLookup::Empty => false,
-                    }
+                    };
+                (affinity_rearm, proc.cpu_quota_debt_ns > 0)
             }
-            None => true,
+            None => (true, true),
+        };
+        let combined_debt = match (migrated_debt, needs_debt_rearm) {
+            (Some((mut debt, now_ns)), rearm) => {
+                debt.has_deferred_debt |= rearm;
+                Some((debt, now_ns))
+            }
+            (None, true) => Some((
+                sched_policy::MigrationDebtState {
+                    has_deferred_debt: true,
+                    throttle_until: None,
+                },
+                kernel_core::get_ticks().saturating_mul(TICK_NS),
+            )),
+            (None, false) => None,
         };
         {
             let source = Self::ready_queue_for_cpu(source_cpu)
@@ -4104,6 +4584,15 @@ impl Scheduler {
             );
             Self::mark_queue_mutated(source_cpu);
             Self::note_enqueued(&source, source_cpu, pid);
+            // Publish restored debt and throttle expiry BEFORE releasing the
+            // source queue lock so `source_cpu` sees it atomically on its next
+            // scheduling pass (R8-1 / R8-01).
+            sched_policy::publish_migrated_debt_under_queue_lock(
+                source_cpu,
+                pid,
+                combined_debt,
+                TICK_NS,
+            );
         }
         if needs_affinity_rearm {
             if let Some(slot) = PENDING_AFFINITY_MIGRATE.get_cpu(source_cpu) {
@@ -4148,11 +4637,22 @@ impl Scheduler {
         }
 
         let stolen = Self::steal_one(current_pid);
-        let Some((pid, pcb, priority, source_cpu, source_priority)) = stolen else {
+        let Some((pid, pcb, priority, source_cpu, source_priority, debt_state, debt_now_ns)) =
+            stolen
+        else {
             return false;
         };
 
-        if Self::try_insert_ready(local, local_cpu, priority, pid, Arc::clone(&pcb)).is_ok() {
+        if Self::try_insert_ready_with_debt(
+            local,
+            local_cpu,
+            priority,
+            pid,
+            Arc::clone(&pcb),
+            Some((debt_state, debt_now_ns)),
+        )
+        .is_ok()
+        {
             let retired = {
                 Self::ready_queue_for_cpu(source_cpu)
                     .expect("steal source queue disappeared after publication")
@@ -4165,7 +4665,13 @@ impl Scheduler {
             Self::arm_ready_cpu(local_cpu);
             true
         } else {
-            Self::restore_to_source(source_cpu, source_priority, pid, pcb);
+            Self::restore_to_source_with_debt(
+                source_cpu,
+                source_priority,
+                pid,
+                pcb,
+                Some((debt_state, debt_now_ns)),
+            );
             false
         }
     }
@@ -4246,27 +4752,41 @@ impl Scheduler {
                 Self::restore_to_source(src_cpu, _priority, pid, pcb);
                 return;
             };
+            let now_ns = kernel_core::get_ticks().saturating_mul(TICK_NS);
+            let debt_state =
+                sched_policy::settle_or_capture_migration_debt_locked(&mut proc, now_ns);
+            let newly_throttled =
+                !proc.needs_exit_progress() && debt_state.throttle_until.is_some();
             let eff_prio = proc.sched_queue_bucket();
             let still_ready = proc.state == ProcessState::Ready
                 && !proc.is_sched_stopped()
                 && !proc.on_cpu.load(Ordering::Acquire);
-            if still_ready && Self::cpu_allowed(dst_cpu, allowed_cpus) {
+            if still_ready && !newly_throttled && Self::cpu_allowed(dst_cpu, allowed_cpus) {
                 let src_avg = if proc.sched_class() == SchedClass::Idle {
                     read_idle_avg_vruntime_atomic(src_cpu)
                 } else {
                     read_avg_vruntime_atomic(src_cpu)
                 };
-                proc.eevdf.save_lag(src_avg);
+                proc.eevdf
+                    .save_lag_for_reason(src_avg, sched_policy::DequeueReason::Migration);
                 if proc.sched_class() == SchedClass::RealTime {
                     proc.eevdf.rt_enqueue_seq = 0;
                 }
             }
             drop(proc);
 
-            // Check if destination CPU is allowed by effective mask
-            if !still_ready || !Self::cpu_allowed(dst_cpu, allowed_cpus) {
-                // Put the task back in its original retained-capacity bucket.
-                Self::restore_to_source(src_cpu, _priority, pid, pcb);
+            // Check if destination CPU is allowed by effective mask (and task did
+            // not just become quota-throttled during pre-migration debt retry).
+            if !still_ready || newly_throttled || !Self::cpu_allowed(dst_cpu, allowed_cpus) {
+                // Put the task back in its original retained-capacity bucket and
+                // publish debt/throttle expiry atomically under the source lock.
+                Self::restore_to_source_with_debt(
+                    src_cpu,
+                    _priority,
+                    pid,
+                    pcb,
+                    Some((debt_state, now_ns)),
+                );
                 return;
             }
 
@@ -4274,7 +4794,14 @@ impl Scheduler {
                 Some(target) => (target, dst_cpu),
                 None => (Self::current_ready_queue(), current_cpu_id()),
             };
-            match Self::try_insert_ready(target, target_cpu, eff_prio, pid, Arc::clone(&pcb)) {
+            match Self::try_insert_ready_with_debt(
+                target,
+                target_cpu,
+                eff_prio,
+                pid,
+                Arc::clone(&pcb),
+                Some((debt_state, now_ns)),
+            ) {
                 Ok(()) => {
                     let retired = { src_queue.lock().commit_migration_removal(_priority) };
                     drop(retired);
@@ -4282,7 +4809,15 @@ impl Scheduler {
                     process::note_task_migration(target_cpu);
                     Self::arm_ready_cpu(target_cpu);
                 }
-                Err(_) => Self::restore_to_source(src_cpu, _priority, pid, pcb),
+                Err(_) => {
+                    Self::restore_to_source_with_debt(
+                        src_cpu,
+                        _priority,
+                        pid,
+                        pcb,
+                        Some((debt_state, now_ns)),
+                    );
+                }
             }
         }
     }
@@ -4817,7 +5352,11 @@ impl Scheduler {
             let in_user_mode = kernel_core::current_tick_in_user_mode();
             let current_pcb = current_pid.and_then(|pid| process::try_get_process(pid).flatten());
             if current_pid.is_some() && current_pcb.is_none() {
-                defer_current_tick(current_pid.unwrap(), in_user_mode, tick_delta);
+                if !in_user_mode && process::is_current_cpu_exec_parked(cpu_id) {
+                    process::note_cpu_idle_ticks(cpu_id, tick_delta);
+                } else {
+                    defer_current_tick(current_pid.unwrap(), in_user_mode, tick_delta);
+                }
                 return;
             }
             if let Some(pcb) = current_pcb {
@@ -4835,7 +5374,11 @@ impl Scheduler {
                 let mut proc = match pcb.try_lock() {
                     Some(guard) => guard,
                     None => {
-                        defer_current_tick(current_pid.unwrap(), in_user_mode, tick_delta);
+                        if !in_user_mode && process::is_current_cpu_exec_parked(cpu_id) {
+                            process::note_cpu_idle_ticks(cpu_id, tick_delta);
+                        } else {
+                            defer_current_tick(current_pid.unwrap(), in_user_mode, tick_delta);
+                        }
                         return;
                     }
                 };
@@ -4844,16 +5387,32 @@ impl Scheduler {
                 // with timer interrupts enabled from boot CR3. Its PCB remains
                 // current/on-CPU but is already Zombie. Never let repeated ticks
                 // expire that stale time slice and resurrect it through
-                // enter_ready_at(). Blocked/stopped and stale-current tasks use
-                // the same fail-closed path.
-                if !Self::current_task_may_consume_tick(&proc) {
-                    if !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-                        && proc.eevdf.exec_start_ns != 0
-                    {
+                // enter_ready_at(). Blocked/stopped, parked, and stale-current
+                // tasks use the same fail-closed path.
+                if !Self::current_task_may_consume_tick(&proc) || proc.eevdf.is_exec_parked() {
+                    // Drain any deferred tick samples for this task so a later
+                    // debt drain can never double-bill them after residual
+                    // settlement here.
+                    let (debt_user, debt_sys) = take_current_tick_debt(proc.pid, proc.generation);
+                    if debt_user > 0 {
+                        let user_ns = TICK_NS.saturating_mul(debt_user);
+                        process::note_cpu_user_ticks(cpu_id, debt_user, proc.nice > 0);
+                        proc.thread_group
+                            .account_cpu_itimer_tick(proc.tgid, user_ns, 0);
+                    }
+                    let physically_active = proc.on_cpu.load(Ordering::Acquire)
+                        && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                        && !proc.eevdf.is_exec_parked();
+                    if physically_active {
                         let now_mono_ns = kernel_core::time::monotonic_ns();
-                        let residual_ns = proc.eevdf.take_elapsed_ns(now_mono_ns);
-                        if residual_ns > 0 {
-                            let pre_class = dispatch_class(&proc, cpu_id, now_ns);
+                        let residual_ns = proc.eevdf.take_elapsed_or_fallback(
+                            now_mono_ns,
+                            TICK_NS.saturating_mul(debt_user),
+                        );
+                        let has_debt = proc.cpu_quota_debt_ns > 0
+                            && proc.cpu_quota_debt_cgid == proc.cgroup_id;
+                        let prev_cpu_time = proc.cpu_time;
+                        if residual_ns > 0 || has_debt {
                             let outcome = sched_policy::charge_task_exec_budgets(
                                 &mut proc,
                                 cpu_id,
@@ -4861,17 +5420,49 @@ impl Scheduler {
                                 residual_ns,
                                 TICK_NS,
                             );
+                            if outcome.preempted_by_quota
+                                || outcome.rt_throttled
+                                || outcome.dl_throttled
+                                || (outcome.quota_contention_deferred
+                                    && !proc.needs_exit_progress())
+                            {
+                                kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                            }
+                            if outcome.quota_contention_deferred && !proc.needs_exit_progress() {
+                                cgroup::note_throttle_expiry_on_cpu(
+                                    cpu_id,
+                                    now_ns.saturating_add(TICK_NS),
+                                );
+                            }
                             if outcome.dl_replenish_ns > 0 {
                                 process::note_dl_replenish_ns(cpu_id, outcome.dl_replenish_ns);
                             }
-                            if matches!(pre_class, Some(SchedClass::Fair | SchedClass::Idle)) {
-                                proc.refresh_eevdf_weight();
-                                let _ = proc.eevdf.account_fair_exec(residual_ns);
-                            }
                         }
-                        proc.eevdf.exec_start_ns = 0;
+                        let sys_total = debt_sys.saturating_add(tick_delta);
+                        let credited = proc.cpu_time.saturating_sub(prev_cpu_time);
+                        let sys_add = sys_total.min(credited).min(u32::MAX as u64) as u32;
+                        proc.sys_ticks = proc.sys_ticks.saturating_add(sys_add);
+                        process::note_cpu_system_ticks(cpu_id, sys_total);
+                        proc.thread_group.account_cpu_itimer_tick(
+                            proc.tgid,
+                            0,
+                            TICK_NS.saturating_mul(sys_total),
+                        );
+                    } else {
+                        // Any deferred Ring-0 ticks in `TICK_DEBT` were captured
+                        // while physically active before parking; preserve their
+                        // system/profiling attribution and credit only this
+                        // halted tick as idle.
+                        if debt_sys > 0 {
+                            process::note_cpu_system_ticks(cpu_id, debt_sys);
+                            proc.thread_group.account_cpu_itimer_tick(
+                                proc.tgid,
+                                0,
+                                TICK_NS.saturating_mul(debt_sys),
+                            );
+                        }
+                        process::note_cpu_idle_ticks(cpu_id, tick_delta);
                     }
-                    process::note_cpu_idle_ticks(cpu_id, tick_delta);
                     current_cpu().set_need_resched();
                     return;
                 }
@@ -4884,13 +5475,14 @@ impl Scheduler {
                 let accounted_ticks = accounted_user.saturating_add(accounted_sys);
                 let accounted_ns = TICK_NS.saturating_mul(accounted_ticks);
                 let now_mono_ns = kernel_core::time::monotonic_ns();
+                let prev_cpu_time = proc.cpu_time;
                 let exec_delta_ns = proc
                     .eevdf
                     .take_elapsed_or_fallback(now_mono_ns, accounted_ns);
 
                 // Tick sampling provides the user/nice/system split for `/proc/stat`,
                 // sys_ticks, and CPU itimers; exact monotonic execution delta charges
-                // cpu_time, cgroup cpuacct/cpu.max, RT bandwidth, and CBS runtime.
+                // cpu_time, cgroup cpuacct/cpu.max, RT bandwidth, CBS, RR, and EEVDF.
                 process::note_cpu_user_ticks(cpu_id, accounted_user, proc.nice > 0);
                 process::note_cpu_system_ticks(cpu_id, accounted_sys);
                 proc.thread_group.account_cpu_itimer_tick(
@@ -4906,18 +5498,27 @@ impl Scheduler {
                     exec_delta_ns,
                     TICK_NS,
                 );
-                proc.sys_ticks = proc
-                    .sys_ticks
-                    .saturating_add(accounted_sys.min(u32::MAX as u64) as u32)
-                    .min(proc.cpu_time.min(u32::MAX as u64) as u32);
+                // Preserve monotonic derived user ticks (`cpu_time - sys_ticks`):
+                // sys_ticks may grow by at most the whole ticks newly credited.
+                let credited = proc.cpu_time.saturating_sub(prev_cpu_time);
+                let sys_add = accounted_sys.min(credited).min(u32::MAX as u64) as u32;
+                proc.sys_ticks = proc.sys_ticks.saturating_add(sys_add);
 
                 let preempted_by_quota = budget.preempted_by_quota;
                 if preempted_by_quota {
                     proc.enter_ready_at(now_tick);
-                    current_cpu().set_need_resched();
+                    kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                }
+                if budget.quota_contention_deferred {
+                    if !proc.needs_exit_progress() {
+                        cgroup::note_throttle_expiry_on_cpu(cpu_id, now_ns.saturating_add(TICK_NS));
+                        kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                    } else {
+                        current_cpu().set_need_resched();
+                    }
                 }
                 if budget.rt_throttled {
-                    current_cpu().set_need_resched();
+                    kernel_core::scheduler_hook::mark_mandatory_desched_retry();
                 }
 
                 let running_class = budget.running_class;
@@ -4928,8 +5529,10 @@ impl Scheduler {
                 };
                 let running_rt_prio = proc.effective_priority();
 
-                // Always charge CBS runtime on `SCHED_DEADLINE` tasks even when
-                // cgroup quota preempted the task on this same tick.
+                // CBS runtime, exact RR quantum, and EEVDF virtual runtime were
+                // already charged in `charge_task_exec_budgets` (including when
+                // cgroup quota preempted on this same tick). Apply scheduler
+                // preemption / rotation notifications here.
                 if proc.sched_policy == sched_policy::SCHED_DEADLINE {
                     if budget.dl_throttled {
                         if budget.dl_replenish_ns > 0 {
@@ -4938,73 +5541,47 @@ impl Scheduler {
                         if proc.state == ProcessState::Running {
                             proc.enter_ready_at(now_tick);
                         }
+                        kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                    }
+                } else if proc.sched_policy == sched_policy::SCHED_RR {
+                    if budget.rr_expired {
+                        if proc.state == ProcessState::Running {
+                            proc.enter_ready_at(now_tick);
+                        }
                         current_cpu().set_need_resched();
                     }
-                } else if !preempted_by_quota {
-                    match proc.sched_policy {
-                        sched_policy::SCHED_FIFO => {}
-                        sched_policy::SCHED_RR => {
-                            proc.time_slice = proc
-                                .time_slice
-                                .saturating_sub(accounted_ticks.min(u32::MAX as u64) as u32);
-                            if proc.time_slice == 0 {
-                                proc.enter_ready_at(now_tick);
-                                proc.time_slice = sched_policy::RR_TIMESLICE_TICKS;
-                                proc.eevdf.rt_enqueue_seq = 0;
-                                current_cpu().set_need_resched();
+                } else if matches!(budget.charged_class, SchedClass::Fair | SchedClass::Idle) {
+                    let has_local_peers = Self::published_queue_len(cpu_id) > 1
+                        && !Self::local_no_peer_verified(cpu_id);
+                    if !has_local_peers {
+                        match budget.charged_class {
+                            SchedClass::Fair => {
+                                advance_avg_vruntime_atomic(cpu_id, proc.eevdf.vruntime);
                             }
+                            SchedClass::Idle => {
+                                advance_idle_avg_vruntime_atomic(cpu_id, proc.eevdf.vruntime);
+                            }
+                            SchedClass::Deadline | SchedClass::RealTime => {}
                         }
-                        _ => {
-                            // EEVDF virtual-runtime fair scheduling (no MLFQ priority decay).
-                            // Uses the exact `exec_delta_ns` already consumed above so sub-ms
-                            // updates in `prepare_switch` are never double-charged on the tick.
-                            proc.refresh_eevdf_weight();
-                            let slice_expired = proc.eevdf.account_fair_exec(exec_delta_ns);
-                            if slice_expired {
-                                proc.refresh_eevdf_weight();
-                                proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
-                                proc.eevdf.vdeadline = sched_policy::calc_vdeadline(
-                                    proc.eevdf.vruntime,
-                                    proc.eevdf.slice_ns,
-                                    proc.eevdf.weight,
-                                );
-                            }
-                            let has_local_peers = Self::published_queue_len(cpu_id) > 1
-                                && !Self::local_no_peer_verified(cpu_id);
-                            if !has_local_peers {
-                                match running_class {
-                                    SchedClass::Fair => {
-                                        advance_avg_vruntime_atomic(cpu_id, proc.eevdf.vruntime);
-                                    }
-                                    SchedClass::Idle => {
-                                        advance_idle_avg_vruntime_atomic(
-                                            cpu_id,
-                                            proc.eevdf.vruntime,
-                                        );
-                                    }
-                                    SchedClass::Deadline | SchedClass::RealTime => {}
-                                }
-                            }
-                            proc.time_slice =
-                                (proc.eevdf.slice_remaining_ns / TICK_NS).max(1) as u32;
-                            if slice_expired {
-                                proc.enter_ready_at(now_tick);
+                    }
+                    if !preempted_by_quota {
+                        if budget.fair_slice_expired {
+                            proc.enter_ready_at(now_tick);
+                            current_cpu().set_need_resched();
+                        } else if has_local_peers && running_class == SchedClass::Fair {
+                            // Linux EEVDF `entity_tick()`: when runnable peers
+                            // may be waiting on this CPU and `current` has
+                            // outrun the runqueue virtual clock (becoming
+                            // ineligible), trigger immediate preemption on
+                            // this 1 ms tick instead of waiting 4-5 ms for
+                            // full slice expiry.
+                            let rq_avg = read_avg_vruntime_atomic(cpu_id);
+                            if !sched_policy::is_eligible(proc.eevdf.vruntime, rq_avg) {
                                 current_cpu().set_need_resched();
-                            } else if has_local_peers && running_class == SchedClass::Fair {
-                                // Linux EEVDF `entity_tick()`: when runnable peers
-                                // may be waiting on this CPU and `current` has
-                                // outrun the runqueue virtual clock (becoming
-                                // ineligible), trigger immediate preemption on
-                                // this 1 ms tick instead of waiting 4-5 ms for
-                                // full slice expiry.
-                                let rq_avg = read_avg_vruntime_atomic(cpu_id);
-                                if !sched_policy::is_eligible(proc.eevdf.vruntime, rq_avg) {
-                                    current_cpu().set_need_resched();
-                                } else if proc.eevdf.slice_remaining_ns <= proc.eevdf.slice_ns / 2 {
-                                    // PREEMPT_LAZY: arm voluntary preemption for long Ring-0
-                                    // `cond_resched()` loops when peers are waiting on this CPU.
-                                    current_cpu().set_need_resched_lazy();
-                                }
+                            } else if proc.eevdf.slice_remaining_ns <= proc.eevdf.slice_ns / 2 {
+                                // PREEMPT_LAZY: arm voluntary preemption for long Ring-0
+                                // `cond_resched()` loops when peers are waiting on this CPU.
+                                current_cpu().set_need_resched_lazy();
                             }
                         }
                     }
@@ -5207,34 +5784,218 @@ impl Scheduler {
     /// Every potentially contended lock is therefore try-only. A failed
     /// acquisition leaves all task/current publications unchanged and rearms
     /// the level-triggered reschedule request.
-    fn prepare_switch(origin: kernel_core::ReschedOrigin) -> Option<PreparedSwitch> {
+    fn prepare_switch(
+        origin: kernel_core::ReschedOrigin,
+        debt_dl_exhausted: bool,
+    ) -> PrepareSwitchOutcome {
         let current_slot = Self::current_process_slot();
         let Some(mut current_guard) = current_slot.try_lock() else {
             current_cpu().set_need_resched();
-            return None;
+            return PrepareSwitchOutcome::Contended;
         };
         let old_pid = *current_guard;
         let local_cpu = current_cpu_id();
         let queue_ref = Self::current_ready_queue();
-        let queue = Self::lock_ready_queue_or_defer(queue_ref)?;
+        let Some(queue) = Self::lock_ready_queue_or_defer(queue_ref) else {
+            return PrepareSwitchOutcome::Contended;
+        };
 
         let old_pcb = match old_pid {
             Some(pid) => match process::try_get_process(pid) {
                 None => {
                     current_cpu().set_need_resched();
-                    return None;
+                    return PrepareSwitchOutcome::Contended;
                 }
                 Some(Some(pcb)) => Some(pcb),
                 Some(None) => {
                     current_cpu().set_need_resched();
-                    return None;
+                    return PrepareSwitchOutcome::Contended;
                 }
             },
             None => None,
         };
 
+        // Pre-selection settlement: charge the outgoing task's exact elapsed
+        // execution against cgroup cpuacct/cpu.max, local RT bandwidth, CBS,
+        // RR quantum, and EEVDF BEFORE selecting a successor so siblings in a
+        // newly-throttled cgroup or RT peers on an exhausted RT window cannot
+        // be admitted using stale pre-charge eligibility.
+        //
+        // Release `old`'s PCB lock before `select_next_result_locked` so the
+        // selector's wake-hint `try_get_process()` lookup never nests under a
+        // held PCB lock (preserving canonical PROCESS_TABLE -> PCB order).
+        let voluntary_yield = origin == kernel_core::ReschedOrigin::VoluntaryYield;
+        let settle_tick = kernel_core::get_ticks();
+        let settle_now_ns = settle_tick.saturating_mul(TICK_NS);
+        let settle_mono_ns = kernel_core::time::monotonic_ns();
+        let mut current_fair_contrib: Option<CurrentFairContribution> = None;
+        let mut old_quota_deferred = false;
+        let mut old_quota_deferred_cgid: cgroup::CgroupId = 0;
+        let mut old_must_desched = debt_dl_exhausted;
+
+        if let Some(old_pcb_ref) = old_pcb.as_ref() {
+            let Some(mut old) = old_pcb_ref.try_lock() else {
+                current_cpu().set_need_resched();
+                return PrepareSwitchOutcome::Contended;
+            };
+            let old_terminal = terminal_needs_idle(
+                old.state,
+                old.teardown_done.load(Ordering::Acquire),
+                process::is_pending_irq_kill(old.pid),
+            );
+            let pre_class = dispatch_class(&old, local_cpu, settle_now_ns);
+            if !old_terminal
+                && matches!(pre_class, Some(SchedClass::Fair | SchedClass::Idle))
+                && old.eevdf.needs_vruntime_place
+                && local_cpu < max_cpus()
+            {
+                // Place an unplaced running Fair/Idle entity BEFORE charging so
+                // its fair execution delta is neither lost nor overwritten later.
+                let rq = unsafe { &mut *EEVDF_RQ_STATE[local_cpu].0.get() };
+                let atomic_avg = read_avg_vruntime_atomic(local_cpu);
+                if sched_policy::vruntime_before(rq.avg_vruntime, atomic_avg) {
+                    rq.avg_vruntime = atomic_avg;
+                }
+                let atomic_idle_avg = read_idle_avg_vruntime_atomic(local_cpu);
+                if sched_policy::vruntime_before(rq.idle_avg_vruntime, atomic_idle_avg) {
+                    rq.idle_avg_vruntime = atomic_idle_avg;
+                }
+                let target_avg = if pre_class == Some(SchedClass::Idle) {
+                    rq.idle_avg_vruntime
+                } else {
+                    rq.avg_vruntime
+                };
+                old.refresh_eevdf_weight();
+                old.eevdf.place(target_avg, false);
+            }
+
+            let old_delta_ns = old.eevdf.take_elapsed_ns(settle_mono_ns);
+            let has_debt = old.cpu_quota_debt_ns > 0 && old.cpu_quota_debt_cgid == old.cgroup_id;
+            let mut dl_exhausted = debt_dl_exhausted;
+            if old_delta_ns > 0 || has_debt {
+                let outcome = sched_policy::charge_task_exec_budgets(
+                    &mut old,
+                    local_cpu,
+                    settle_now_ns,
+                    old_delta_ns,
+                    TICK_NS,
+                );
+                if outcome.rt_throttled {
+                    current_cpu().set_need_resched();
+                }
+                if outcome.dl_replenish_ns > 0 {
+                    process::note_dl_replenish_ns(local_cpu, outcome.dl_replenish_ns);
+                }
+                if outcome.quota_contention_deferred && !old.needs_exit_progress() {
+                    old_quota_deferred = true;
+                    old_quota_deferred_cgid = outcome.charged_cgid;
+                    cgroup::note_throttle_expiry_on_cpu(
+                        local_cpu,
+                        settle_now_ns.saturating_add(TICK_NS),
+                    );
+                    current_cpu().set_need_resched();
+                }
+                dl_exhausted |= outcome.dl_throttled;
+            }
+
+            if old_terminal {
+                old.eevdf.disarm_exec();
+                old_must_desched = true;
+                kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+            } else {
+                // Reconcile expired CBS throttle, and apply voluntary DEADLINE
+                // yield strictly once (never double-surrendering a second period
+                // when `account_exec` already exhausted this period).
+                let mut old_dl_throttled_phase1 = false;
+                if old.sched_policy == sched_policy::SCHED_DEADLINE {
+                    if old.dl.throttled && settle_now_ns >= old.dl.replenish_ns {
+                        let (dl_rt, dl_dl) = (old.sched_runtime, old.sched_deadline);
+                        old.dl.replenish(settle_now_ns, dl_rt, dl_dl);
+                    }
+                    if voluntary_yield
+                        && !dl_exhausted
+                        && !old.dl.throttled
+                        && old.dl.remaining_runtime_ns > 0
+                    {
+                        let (dl_rt, dl_dl, dl_per) =
+                            (old.sched_runtime, old.sched_deadline, old.sched_period);
+                        old.dl.yield_period(settle_now_ns, dl_rt, dl_dl, dl_per);
+                    }
+                    if old.dl.is_throttled_at(settle_now_ns) {
+                        old_dl_throttled_phase1 = true;
+                        process::note_dl_replenish_ns(local_cpu, old.dl.replenish_ns);
+                    }
+                }
+
+                let post_class = dispatch_class(&old, local_cpu, settle_now_ns);
+                let old_allowed = match try_effective_allowed_cpus_state_inner(&old) {
+                    EffectiveMaskLookup::Allowed(mask) => Self::cpu_allowed(local_cpu, mask),
+                    EffectiveMaskLookup::Empty => true,
+                    EffectiveMaskLookup::Contended => {
+                        // Since `effective = cpuset ∩ allowed_cpus ⊆ allowed_cpus`,
+                        // a task mask excluding `local_cpu` while allowing another
+                        // online CPU already proves `local_cpu` is disallowed even
+                        // when the cpuset registry lock is contended (R7-02).
+                        let online = Self::ready_online_cpu_mask();
+                        Self::cpu_allowed(local_cpu, old.allowed_cpus)
+                            || (old.allowed_cpus & online) == 0
+                    }
+                };
+                let old_quota_throttled_phase1 = old_quota_deferred
+                    || (!old.needs_exit_progress()
+                        && !matches!(
+                            cgroup::check_cpu_quota_eligibility_for_cpu(
+                                old.cgroup_id,
+                                settle_now_ns,
+                                Some(local_cpu),
+                            ),
+                            cgroup::CpuQuotaEligibility::Eligible
+                        ));
+                let old_runnable_state =
+                    matches!(old.state, ProcessState::Running | ProcessState::Ready)
+                        && !old.is_sched_stopped()
+                        && !old.is_sleeping_at(settle_tick);
+                if old_runnable_state
+                    && (old_dl_throttled_phase1
+                        || post_class.is_none()
+                        || old_quota_throttled_phase1
+                        || !old_allowed)
+                {
+                    old_must_desched = true;
+                }
+                if old_must_desched {
+                    // Persist mandatory descheduling obligation BEFORE releasing
+                    // `old`'s PCB lock so consecutive Phase-2 / Phase-1 lock
+                    // contention retries cannot lose it (R5-1 / R5-01).
+                    kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                }
+                let old_runnable_for_avg = old_runnable_state
+                    && !process::is_pending_irq_kill(old.pid)
+                    && old_allowed
+                    && !old_dl_throttled_phase1
+                    && !old_quota_throttled_phase1;
+                if old_runnable_for_avg {
+                    if let Some(class @ (SchedClass::Fair | SchedClass::Idle)) = post_class {
+                        old.refresh_eevdf_weight();
+                        current_fair_contrib = Some(CurrentFairContribution {
+                            class,
+                            vruntime: old.eevdf.vruntime,
+                            weight: old.eevdf.weight,
+                        });
+                    }
+                }
+            }
+            drop(old);
+        }
+
         let local_wake_seq = steal_hint::hint().wake_seq(local_cpu);
-        let selection = Self::select_next_result_locked(&queue, local_cpu, local_cpu, old_pid);
+        let selection = Self::select_next_result_locked(
+            &queue,
+            local_cpu,
+            local_cpu,
+            old_pid,
+            current_fair_contrib,
+        );
         // G8: a task ended at a timer interrupt is terminated, and an
         // exited non-leader thread is reaped, by deferred drains that run only
         // in process context (syscall return, nanosleep, blocked waits, the idle
@@ -5263,7 +6024,122 @@ impl Scheduler {
         } else {
             selection.candidate
         };
-        let Some((next_pid, next_pcb, _priority)) = candidate else {
+        // Validate `candidate` before choosing between switching to `next` and
+        // evaluating outgoing continuation / idle handoff. If a selected
+        // candidate is transiently contended or became ineligible, fall through
+        // to the outgoing handoff path so an already-throttled/terminal `old`
+        // still hands off to bootstrap idle instead of running while throttled.
+        let mut candidate_rejected = false;
+        let next_pcb_holder = candidate.map(|(next_pid, next_pcb, _priority)| (next_pid, next_pcb));
+        let mut validated_next = None;
+        if let Some((next_pid, next_pcb)) = next_pcb_holder.as_ref() {
+            let next_pid = *next_pid;
+            if let Some(mut next) = next_pcb.try_lock() {
+                let now_tick = kernel_core::get_ticks();
+                let now_ns = now_tick.saturating_mul(TICK_NS);
+                let mut valid = true;
+                let mut repush_hint = false;
+
+                let effective_mask = match Self::try_effective_allowed_cpus(&next) {
+                    Some(mask) => Some(mask),
+                    None => {
+                        valid = false;
+                        repush_hint = true;
+                        None
+                    }
+                };
+                let next_class = if valid {
+                    match dispatch_class(&next, local_cpu, now_ns) {
+                        Some(c) => Some(c),
+                        None => {
+                            valid = false;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if valid && next.cpu_quota_debt_ns > 0 {
+                    match sched_policy::retry_cgroup_exec_debt_locked(&mut next, now_ns) {
+                        cgroup::CpuQuotaStatus::Throttled(until) => {
+                            cgroup::note_throttle_expiry_on_cpu(local_cpu, until);
+                            if !next.needs_exit_progress() {
+                                valid = false;
+                            }
+                        }
+                        cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
+                            cgroup::note_throttle_expiry_on_cpu(
+                                local_cpu,
+                                now_ns.saturating_add(TICK_NS),
+                            );
+                            if !next.needs_exit_progress() {
+                                valid = false;
+                            }
+                        }
+                        cgroup::CpuQuotaStatus::Allowed | cgroup::CpuQuotaStatus::Unlimited => {}
+                    }
+                }
+                if valid {
+                    let next_quota_blocked = if next.needs_exit_progress() {
+                        false
+                    } else {
+                        match cgroup::check_cpu_quota_eligibility_for_cpu(
+                            next.cgroup_id,
+                            now_ns,
+                            Some(local_cpu),
+                        ) {
+                            cgroup::CpuQuotaEligibility::Eligible => false,
+                            cgroup::CpuQuotaEligibility::ThrottledUntil(_) => true,
+                            cgroup::CpuQuotaEligibility::Contended => {
+                                cgroup::note_throttle_expiry_on_cpu(
+                                    local_cpu,
+                                    now_ns.saturating_add(TICK_NS),
+                                );
+                                true
+                            }
+                        }
+                    };
+                    let mask_ok = effective_mask
+                        .map(|m| Self::cpu_allowed(local_cpu, m))
+                        .unwrap_or(false);
+                    if next.state != ProcessState::Ready
+                        || next.is_sched_stopped()
+                        || next.on_cpu.load(Ordering::Acquire)
+                        || process::is_pending_irq_kill(next_pid)
+                        || !mask_ok
+                        || next.is_sleeping_at(now_tick)
+                        || next_quota_blocked
+                        || (next.sched_policy == sched_policy::SCHED_DEADLINE
+                            && next.dl.is_throttled_at(now_ns))
+                    {
+                        valid = false;
+                    }
+                }
+
+                if valid {
+                    validated_next = Some((
+                        next_pid,
+                        next,
+                        next_class.expect("valid candidate has dispatch class"),
+                        now_tick,
+                        now_ns,
+                    ));
+                } else {
+                    drop(next);
+                    if repush_hint && queue.len() > SELECT_VISIT_BUDGET {
+                        steal_hint::hint().repush_wake_hint(local_cpu, next_pid);
+                    }
+                    candidate_rejected = true;
+                }
+            } else {
+                if queue.len() > SELECT_VISIT_BUDGET {
+                    steal_hint::hint().repush_wake_hint(local_cpu, next_pid);
+                }
+                candidate_rejected = true;
+            }
+        }
+
+        let Some((next_pid, next, next_class, now_tick, now_ns)) = validated_next else {
             if let Some(old_pcb) = old_pcb {
                 if let Some(mut old) = old_pcb.try_lock() {
                     if terminal_needs_idle(
@@ -5275,25 +6151,7 @@ impl Scheduler {
                         // stack. Keep on_cpu set until a real restore returns
                         // to this CPU's permanently parked no-process frame.
                         assert!(old.on_cpu.load(Ordering::Acquire));
-                        let now_ns = kernel_core::get_ticks().saturating_mul(TICK_NS);
-                        let now_mono_ns = kernel_core::time::monotonic_ns();
-                        let old_delta_ns = old.eevdf.take_elapsed_ns(now_mono_ns);
-                        if old_delta_ns > 0 || old.cpu_quota_debt_ns > 0 {
-                            let outcome = sched_policy::charge_task_exec_budgets(
-                                &mut old,
-                                local_cpu,
-                                now_ns,
-                                old_delta_ns,
-                                TICK_NS,
-                            );
-                            if outcome.rt_throttled {
-                                current_cpu().set_need_resched();
-                            }
-                            if outcome.dl_replenish_ns > 0 {
-                                process::note_dl_replenish_ns(local_cpu, outcome.dl_replenish_ns);
-                            }
-                        }
-                        old.eevdf.exec_start_ns = 0;
+                        old.eevdf.disarm_exec();
                         let bootstrap = bootstrap_context()
                             .target()
                             .expect("terminal idle handoff lacks a saved kernel context");
@@ -5314,7 +6172,7 @@ impl Scheduler {
                         process::set_current_pid(None);
                         kernel_core::syscall::publish_syscall_frame_binding(0, 0);
                         process::note_context_switch(local_cpu);
-                        if !selection.complete_cycle || candidate_deferred {
+                        if !selection.complete_cycle || candidate_deferred || candidate_rejected {
                             current_cpu().set_need_resched();
                         }
                         record_sched_stat_switch(local_cpu);
@@ -5326,7 +6184,9 @@ impl Scheduler {
                         if old_spec_ib {
                             security_switch_flags |= SWITCH_FLAG_PREV_OR_NEXT_SPEC_IB;
                         }
-                        return Some(PreparedSwitch {
+                        process::set_current_cpu_exec_parked(local_cpu, false);
+                        kernel_core::scheduler_hook::clear_mandatory_desched_retry();
+                        return PrepareSwitchOutcome::Switch(PreparedSwitch {
                             old_pid,
                             old_generation,
                             old_space,
@@ -5351,35 +6211,17 @@ impl Scheduler {
                     let old_on_cpu = old.on_cpu.load(Ordering::Acquire);
                     let now_tick = kernel_core::get_ticks();
                     let now_ns = now_tick.saturating_mul(TICK_NS);
-                    let now_mono_ns = kernel_core::time::monotonic_ns();
-                    let pre_charge_class = dispatch_class(&old, local_cpu, now_ns);
-                    let old_delta_ns = old.eevdf.take_elapsed_ns(now_mono_ns);
-                    if old_delta_ns > 0 || old.cpu_quota_debt_ns > 0 {
-                        let outcome = sched_policy::charge_task_exec_budgets(
-                            &mut old,
-                            local_cpu,
-                            now_ns,
-                            old_delta_ns,
-                            TICK_NS,
-                        );
-                        if outcome.rt_throttled {
-                            current_cpu().set_need_resched();
-                        }
-                        if outcome.dl_replenish_ns > 0 {
-                            process::note_dl_replenish_ns(local_cpu, outcome.dl_replenish_ns);
-                        }
-                    }
-                    if old_delta_ns > 0
-                        && matches!(pre_charge_class, Some(SchedClass::Fair | SchedClass::Idle))
-                    {
-                        old.refresh_eevdf_weight();
-                        let _ = old.eevdf.account_fair_exec(old_delta_ns);
-                    }
                     let old_class = dispatch_class(&old, local_cpu, now_ns);
+                    let old_still_quota_deferred = old_quota_deferred
+                        && !old.needs_exit_progress()
+                        && old.cgroup_id == old_quota_deferred_cgid
+                        && old.cpu_quota_debt_ns > 0;
+                    let mut old_affinity_contended = false;
                     if old_runnable && !old.is_sched_stopped() && old_on_cpu {
                         let need_affinity_idle = match try_effective_allowed_cpus_state_inner(&old)
                         {
                             EffectiveMaskLookup::Contended => {
+                                old_affinity_contended = true;
                                 current_cpu().set_need_resched();
                                 false
                             }
@@ -5395,13 +6237,7 @@ impl Scheduler {
                                 )
                             }
                         };
-                        if origin == kernel_core::ReschedOrigin::VoluntaryYield
-                            && old.sched_policy == sched_policy::SCHED_DEADLINE
-                        {
-                            let (dl_rt, dl_dl, dl_per) =
-                                (old.sched_runtime, old.sched_deadline, old.sched_period);
-                            old.dl.yield_period(now_ns, dl_rt, dl_dl, dl_per);
-                        } else if old.sched_policy == sched_policy::SCHED_DEADLINE
+                        if old.sched_policy == sched_policy::SCHED_DEADLINE
                             && old.dl.throttled
                             && now_ns >= old.dl.replenish_ns
                         {
@@ -5411,16 +6247,30 @@ impl Scheduler {
                         let old_dl_throttled = old.sched_policy == sched_policy::SCHED_DEADLINE
                             && old.dl.is_throttled_at(now_ns);
                         if old_dl_throttled {
+                            // Re-publish after selection so a complete scan that
+                            // skipped `old_pid` cannot clear overflow prematurely.
                             process::note_dl_replenish_ns(local_cpu, old.dl.replenish_ns);
                         }
                         let old_rt_throttled = old_class.is_none();
-                        let old_cgroup_throttled = !old.needs_exit_progress()
-                            && cgroup::cpu_quota_is_throttled_for_cpu(
+                        let old_cgroup_elig = if old.needs_exit_progress() {
+                            cgroup::CpuQuotaEligibility::Eligible
+                        } else {
+                            cgroup::check_cpu_quota_eligibility_for_cpu(
                                 old.cgroup_id,
                                 now_ns,
                                 Some(local_cpu),
                             )
-                            .is_some();
+                        };
+                        let old_cgroup_contended =
+                            matches!(old_cgroup_elig, cgroup::CpuQuotaEligibility::Contended);
+                        if old_cgroup_contended {
+                            cgroup::note_throttle_expiry_on_cpu(
+                                local_cpu,
+                                now_ns.saturating_add(TICK_NS),
+                            );
+                        }
+                        let old_cgroup_throttled = old_still_quota_deferred
+                            || !matches!(old_cgroup_elig, cgroup::CpuQuotaEligibility::Eligible);
                         if need_affinity_idle
                             || disallowed_drain_handoff
                             || old_dl_throttled
@@ -5442,7 +6292,7 @@ impl Scheduler {
                                     old.saved_frame_owner = owner;
                                 }
                                 Self::save_outgoing_tls_and_fpu(old_pid, &mut old);
-                                old.eevdf.exec_start_ns = 0;
+                                old.eevdf.disarm_exec();
                                 old.enter_ready_at(kernel_core::get_ticks());
                                 if queue.len() > SELECT_VISIT_BUDGET
                                     && disallowed_drain_handoff
@@ -5465,7 +6315,10 @@ impl Scheduler {
                                 process::note_context_switch(local_cpu);
                                 if !selection.complete_cycle
                                     || candidate_deferred
+                                    || candidate_rejected
                                     || disallowed_drain_handoff
+                                    || old_still_quota_deferred
+                                    || old_cgroup_contended
                                 {
                                     current_cpu().set_need_resched();
                                 }
@@ -5478,7 +6331,9 @@ impl Scheduler {
                                 if old_spec_ib {
                                     security_switch_flags |= SWITCH_FLAG_PREV_OR_NEXT_SPEC_IB;
                                 }
-                                return Some(PreparedSwitch {
+                                process::set_current_cpu_exec_parked(local_cpu, false);
+                                kernel_core::scheduler_hook::clear_mandatory_desched_retry();
+                                return PrepareSwitchOutcome::Switch(PreparedSwitch {
                                     old_pid,
                                     old_generation,
                                     old_space,
@@ -5500,13 +6355,21 @@ impl Scheduler {
                             }
                         }
                     }
-                    if !old_runnable || old.is_sched_stopped() || old.is_sleep_armed() {
-                        // Task is parking in-place (sleep/block/stop); clear exec_start_ns
-                        // so HLT sleep time is never charged as CPU work.
-                        old.eevdf.exec_start_ns = 0;
-                    }
-                    if old.state == ProcessState::Ready && old_on_cpu {
-                        old.enter_running_at(kernel_core::get_ticks());
+                    if old_on_cpu {
+                        if old_runnable && !old.is_sched_stopped() && !old.is_sleep_armed() {
+                            if old.state == ProcessState::Ready {
+                                old.enter_running_at(kernel_core::get_ticks());
+                            } else if !old.eevdf.is_exec_active() {
+                                old.eevdf.arm_exec(settle_mono_ns);
+                            }
+                            process::set_current_cpu_exec_parked(local_cpu, false);
+                        } else if !old.eevdf.is_exec_active() && !old.eevdf.is_exec_parked() {
+                            // Task is still physically executing on-CPU (e.g.
+                            // adaptive poll or wait/stop prologue before HLT).
+                            // Only physical HLT sites transition to `Parked`.
+                            old.eevdf.arm_exec(settle_mono_ns);
+                            process::set_current_cpu_exec_parked(local_cpu, false);
+                        }
                     }
                     if old_class == Some(SchedClass::RealTime)
                         && old.eevdf.rt_enqueue_seq == 0
@@ -5517,6 +6380,7 @@ impl Scheduler {
                     } else if selection.complete_cycle
                         && !selection.transient_reject
                         && !force_idle_for_drain
+                        && !candidate_rejected
                         && local_cpu < max_cpus()
                     {
                         // Confirmed sole runnable task on this CPU (even when
@@ -5535,16 +6399,29 @@ impl Scheduler {
                             SchedClass::Deadline | SchedClass::RealTime => {}
                         }
                     }
+                    if old_affinity_contended {
+                        LOCAL_NO_PEER_SEEN_SEQ[local_cpu]
+                            .0
+                            .store(0, Ordering::Release);
+                        current_cpu().set_need_resched();
+                        return PrepareSwitchOutcome::Contended;
+                    }
                 } else {
                     LOCAL_NO_PEER_SEEN_SEQ[local_cpu]
                         .0
                         .store(0, Ordering::Release);
-                    current_cpu().set_need_resched();
-                    return None;
+                    if old_must_desched || force_idle_for_drain {
+                        kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                    } else {
+                        current_cpu().set_need_resched();
+                    }
+                    return PrepareSwitchOutcome::Contended;
                 }
             }
             if old_pid.is_some()
                 && !force_idle_for_drain
+                && !old_quota_deferred
+                && !candidate_rejected
                 && selection.complete_cycle
                 && !selection.transient_reject
                 && selection.visited >= queue.len()
@@ -5557,146 +6434,91 @@ impl Scheduler {
                     .0
                     .store(0, Ordering::Release);
             }
-            if !selection.complete_cycle {
+            if !selection.complete_cycle || candidate_rejected {
                 current_cpu().set_need_resched();
             }
-            return None;
+            kernel_core::scheduler_hook::clear_mandatory_desched_retry();
+            return PrepareSwitchOutcome::VerifiedContinue;
         };
 
-        let Some(mut next) = next_pcb.try_lock() else {
-            if queue.len() > SELECT_VISIT_BUDGET {
-                steal_hint::hint().repush_wake_hint(local_cpu, next_pid);
-            }
-            current_cpu().set_need_resched();
-            return None;
-        };
+        let mut next = next;
         let mut old = match old_pcb.as_ref() {
             Some(old_pcb) => match old_pcb.try_lock() {
                 Some(old) => Some(old),
                 None => {
+                    drop(next);
                     if queue.len() > SELECT_VISIT_BUDGET {
                         steal_hint::hint().repush_wake_hint(local_cpu, next_pid);
                     }
-                    current_cpu().set_need_resched();
-                    return None;
+                    if old_must_desched || force_idle_for_drain {
+                        kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                    } else {
+                        current_cpu().set_need_resched();
+                    }
+                    return PrepareSwitchOutcome::Contended;
                 }
             },
             None => None,
         };
 
-        let Some(effective_mask) = Self::try_effective_allowed_cpus(&next) else {
-            if queue.len() > SELECT_VISIT_BUDGET {
-                steal_hint::hint().repush_wake_hint(local_cpu, next_pid);
-            }
-            current_cpu().set_need_resched();
-            return None;
-        };
-        let now_tick = kernel_core::get_ticks();
-        let now_ns = now_tick.saturating_mul(TICK_NS);
-        let now_mono_ns = kernel_core::time::monotonic_ns();
-        let Some(next_class) = dispatch_class(&next, local_cpu, now_ns) else {
-            current_cpu().set_need_resched();
-            return None;
-        };
-        if next.state != ProcessState::Ready
-            || next.is_sched_stopped()
-            || next.on_cpu.load(Ordering::Acquire)
-            || process::is_pending_irq_kill(next_pid)
-            || !Self::cpu_allowed(local_cpu, effective_mask)
-            || next.is_sleeping_at(now_tick)
-            || (!next.needs_exit_progress()
-                && cgroup::cpu_quota_is_throttled_for_cpu(next.cgroup_id, now_ns, Some(local_cpu))
-                    .is_some())
-            || (next.sched_policy == sched_policy::SCHED_DEADLINE
-                && next.dl.is_throttled_at(now_ns))
-        {
-            current_cpu().set_need_resched();
-            return None;
-        }
-
         // Strict RT & EEVDF preemption check when `old` is still runnable on this CPU.
-        let voluntary_yield = origin == kernel_core::ReschedOrigin::VoluntaryYield;
+        // Outgoing execution was already settled before selection; revalidate `old`'s
+        // live policy, cgroup, quota, CBS, and affinity state after reacquiring its PCB.
         let mut combined_avg = selection.avg_vruntime;
         let mut combined_idle_avg = selection.idle_avg_vruntime;
-        let mut old_class = old
+        let old_class = old
             .as_ref()
             .and_then(|proc| dispatch_class(proc, local_cpu, now_ns));
         if let Some(old_ref) = old.as_mut() {
-            let old_delta_ns = old_ref.eevdf.take_elapsed_ns(now_mono_ns);
-            if old_delta_ns > 0 || old_ref.cpu_quota_debt_ns > 0 {
-                let outcome = sched_policy::charge_task_exec_budgets(
-                    old_ref,
-                    local_cpu,
-                    now_ns,
-                    old_delta_ns,
-                    TICK_NS,
-                );
-                if outcome.rt_throttled {
-                    current_cpu().set_need_resched();
-                }
-                if outcome.dl_replenish_ns > 0 {
-                    process::note_dl_replenish_ns(local_cpu, outcome.dl_replenish_ns);
-                }
-            }
-            if old_delta_ns > 0
-                && matches!(old_class, Some(SchedClass::Fair | SchedClass::Idle))
-                && !old_ref.eevdf.needs_vruntime_place
-            {
-                // Sub-millisecond EEVDF `update_curr()`: bill `old_ref` for
-                // its exact elapsed execution since `exec_start_ns` before
-                // computing `combined_avg` so waking interactive tasks and
-                // newly forked children become strictly eligible immediately.
-                old_ref.refresh_eevdf_weight();
-                let slice_expired = old_ref.eevdf.account_fair_exec(old_delta_ns);
-                if slice_expired {
-                    old_ref.refresh_eevdf_weight();
-                    old_ref.eevdf.slice_remaining_ns = old_ref.eevdf.slice_ns;
-                    old_ref.eevdf.vdeadline = sched_policy::calc_vdeadline(
-                        old_ref.eevdf.vruntime,
-                        old_ref.eevdf.slice_ns,
-                        old_ref.eevdf.weight,
-                    );
-                }
-                old_ref.time_slice = (old_ref.eevdf.slice_remaining_ns / TICK_NS).max(1) as u32;
-            }
-            old_class = dispatch_class(old_ref, local_cpu, now_ns);
-
-            let old_allowed = match try_effective_allowed_cpus_state_inner(old_ref) {
-                EffectiveMaskLookup::Allowed(mask) => Self::cpu_allowed(local_cpu, mask),
-                _ => true,
-            };
-            if voluntary_yield && old_ref.sched_policy == sched_policy::SCHED_DEADLINE {
-                let (dl_rt, dl_dl, dl_per) = (
-                    old_ref.sched_runtime,
-                    old_ref.sched_deadline,
-                    old_ref.sched_period,
-                );
-                old_ref.dl.yield_period(now_ns, dl_rt, dl_dl, dl_per);
-                if old_ref.dl.throttled && old_ref.dl.replenish_ns > 0 {
-                    process::note_dl_replenish_ns(local_cpu, old_ref.dl.replenish_ns);
-                }
-            } else if old_ref.sched_policy == sched_policy::SCHED_DEADLINE
+            let (old_allowed, old_affinity_contended) =
+                match try_effective_allowed_cpus_state_inner(old_ref) {
+                    EffectiveMaskLookup::Allowed(mask) => {
+                        (Self::cpu_allowed(local_cpu, mask), false)
+                    }
+                    EffectiveMaskLookup::Contended => (true, true),
+                    EffectiveMaskLookup::Empty => (true, false),
+                };
+            if old_ref.sched_policy == sched_policy::SCHED_DEADLINE
                 && old_ref.dl.throttled
                 && now_ns >= old_ref.dl.replenish_ns
             {
                 let (dl_rt, dl_dl) = (old_ref.sched_runtime, old_ref.sched_deadline);
                 old_ref.dl.replenish(now_ns, dl_rt, dl_dl);
             }
+            let old_still_quota_deferred = old_quota_deferred
+                && !old_ref.needs_exit_progress()
+                && old_ref.cgroup_id == old_quota_deferred_cgid
+                && old_ref.cpu_quota_debt_ns > 0;
+            let old_quota_blocked = old_still_quota_deferred
+                || if old_ref.needs_exit_progress() {
+                    false
+                } else {
+                    match cgroup::check_cpu_quota_eligibility_for_cpu(
+                        old_ref.cgroup_id,
+                        now_ns,
+                        Some(local_cpu),
+                    ) {
+                        cgroup::CpuQuotaEligibility::Eligible => false,
+                        cgroup::CpuQuotaEligibility::ThrottledUntil(_) => true,
+                        cgroup::CpuQuotaEligibility::Contended => {
+                            cgroup::note_throttle_expiry_on_cpu(
+                                local_cpu,
+                                now_ns.saturating_add(TICK_NS),
+                            );
+                            true
+                        }
+                    }
+                };
+            let old_dl_throttled = old_ref.sched_policy == sched_policy::SCHED_DEADLINE
+                && old_ref.dl.is_throttled_at(now_ns);
             let old_still_runnable =
                 matches!(old_ref.state, ProcessState::Running | ProcessState::Ready)
                     && !old_ref.is_sched_stopped()
                     && !process::is_pending_irq_kill(old_ref.pid)
                     && old_allowed
                     && !old_ref.is_sleeping_at(now_tick)
-                    && !(old_ref.sched_policy == sched_policy::SCHED_DEADLINE
-                        && old_ref.dl.is_throttled_at(now_ns))
-                    && (old_ref.needs_exit_progress()
-                        || cgroup::cpu_quota_is_throttled_for_cpu(
-                            old_ref.cgroup_id,
-                            now_ns,
-                            Some(local_cpu),
-                        )
-                        .is_none());
+                    && !old_dl_throttled
+                    && !old_quota_blocked;
 
             if let Some(class) = old_class.filter(|_| old_still_runnable) {
                 old_ref.refresh_eevdf_weight();
@@ -5708,24 +6530,27 @@ impl Scheduler {
                     && old_ref.eevdf.needs_vruntime_place
                 {
                     let target_avg = if class == SchedClass::Idle {
-                        combined_idle_avg
+                        selection.peer_idle_avg
                     } else {
-                        combined_avg
+                        selection.peer_fair_avg
                     };
                     old_ref.eevdf.place(target_avg, false);
                 }
                 if class == SchedClass::Fair {
-                    if selection.fair_total_weight > 0 {
-                        combined_avg = sched_policy::compute_weighted_avg_vruntime(
+                    // Recompute weighted average from waiting peers + live `old`
+                    // so any weight/vruntime/policy change while `old` was
+                    // unlocked cannot leave a stale `current_fair_contrib`.
+                    combined_avg = if selection.peer_fair_weight > 0 {
+                        sched_policy::compute_weighted_avg_vruntime(
                             &[
-                                (selection.avg_vruntime, selection.fair_total_weight),
+                                (selection.peer_fair_avg, selection.peer_fair_weight),
                                 (old_ref.eevdf.vruntime, old_ref.eevdf.weight),
                             ],
-                            selection.avg_vruntime,
-                        );
+                            selection.peer_fair_avg,
+                        )
                     } else {
-                        combined_avg = old_ref.eevdf.vruntime;
-                    }
+                        old_ref.eevdf.vruntime
+                    };
                     let rq = unsafe { &mut *EEVDF_RQ_STATE[local_cpu].0.get() };
                     if sched_policy::vruntime_before(combined_avg, rq.avg_vruntime) {
                         combined_avg = rq.avg_vruntime;
@@ -5735,10 +6560,18 @@ impl Scheduler {
                         .0
                         .store(combined_avg, Ordering::Release);
                 } else if class == SchedClass::Idle {
+                    combined_idle_avg = if selection.peer_idle_weight > 0 {
+                        sched_policy::compute_weighted_avg_vruntime(
+                            &[
+                                (selection.peer_idle_avg, selection.peer_idle_weight),
+                                (old_ref.eevdf.vruntime, old_ref.eevdf.weight),
+                            ],
+                            selection.peer_idle_avg,
+                        )
+                    } else {
+                        old_ref.eevdf.vruntime
+                    };
                     let rq = unsafe { &mut *EEVDF_RQ_STATE[local_cpu].0.get() };
-                    if sched_policy::vruntime_before(combined_idle_avg, old_ref.eevdf.vruntime) {
-                        combined_idle_avg = old_ref.eevdf.vruntime;
-                    }
                     if sched_policy::vruntime_before(combined_idle_avg, rq.idle_avg_vruntime) {
                         combined_idle_avg = rq.idle_avg_vruntime;
                     }
@@ -5765,12 +6598,20 @@ impl Scheduler {
                     if queue.len() > SELECT_VISIT_BUDGET {
                         steal_hint::hint().repush_wake_hint(local_cpu, next_pid);
                     }
-                    if old_ref.state == ProcessState::Ready
-                        && old_ref.on_cpu.load(Ordering::Acquire)
-                    {
-                        old_ref.enter_running_at(now_tick);
+                    if old_ref.on_cpu.load(Ordering::Acquire) {
+                        if old_ref.state == ProcessState::Ready {
+                            old_ref.enter_running_at(now_tick);
+                        } else if !old_ref.eevdf.is_exec_active() && !old_ref.is_sleep_armed() {
+                            old_ref.eevdf.arm_exec(settle_mono_ns);
+                        }
+                        process::set_current_cpu_exec_parked(local_cpu, false);
                     }
-                    return None;
+                    if old_affinity_contended {
+                        current_cpu().set_need_resched();
+                        return PrepareSwitchOutcome::Contended;
+                    }
+                    kernel_core::scheduler_hook::clear_mandatory_desched_retry();
+                    return PrepareSwitchOutcome::VerifiedContinue;
                 }
             }
         }
@@ -5887,20 +6728,29 @@ impl Scheduler {
                 old.saved_frame_owner = owner;
             }
             let class = old_class.unwrap_or(SchedClass::RealTime);
+            let old_still_quota_deferred = old_quota_deferred
+                && !old.needs_exit_progress()
+                && old.cgroup_id == old_quota_deferred_cgid
+                && old.cpu_quota_debt_ns > 0;
+            let old_quota_throttled = old_still_quota_deferred
+                || (!old.needs_exit_progress()
+                    && !matches!(
+                        cgroup::check_cpu_quota_eligibility_for_cpu(
+                            old.cgroup_id,
+                            now_ns,
+                            Some(local_cpu),
+                        ),
+                        cgroup::CpuQuotaEligibility::Eligible
+                    ));
+            let old_dl_throttled =
+                old.sched_policy == sched_policy::SCHED_DEADLINE && old.dl.is_throttled_at(now_ns);
             let old_is_runnable_stay =
                 matches!(old.state, ProcessState::Running | ProcessState::Ready)
                     && !old.is_sched_stopped()
                     && !old.is_sleeping_at(now_tick)
-                    && !(old.sched_policy == sched_policy::SCHED_DEADLINE
-                        && old.dl.is_throttled_at(now_ns))
+                    && !old_dl_throttled
                     && old_class.is_some()
-                    && (old.needs_exit_progress()
-                        || cgroup::cpu_quota_is_throttled_for_cpu(
-                            old.cgroup_id,
-                            now_ns,
-                            Some(local_cpu),
-                        )
-                        .is_none());
+                    && !old_quota_throttled;
             if old_is_runnable_stay {
                 if voluntary_yield {
                     match class {
@@ -5919,7 +6769,7 @@ impl Scheduler {
                         }
                     }
                 }
-                old.eevdf.exec_start_ns = 0;
+                old.eevdf.disarm_exec();
                 old.enter_ready_at(now_tick);
                 if queue.len() > SELECT_VISIT_BUDGET {
                     steal_hint::hint().repush_wake_hint(local_cpu, old.pid);
@@ -5927,8 +6777,20 @@ impl Scheduler {
             } else {
                 // Blocking, stopping, sleeping (`nanosleep`), or throttled:
                 // - RT tasks clear `rt_enqueue_seq` so wakeup joins the tail of their priority list.
-                // - Fair/Idle tasks account exact sub-ms exec time and save clamped virtual lag
-                //   so wakeup/migration re-anchors cleanly with accurate interactive credit.
+                // - Fair/Idle tasks save clamped virtual lag using an explicit dequeue reason so
+                //   throttled/stopped/exiting tasks never earn voluntary short-burst credit.
+                let dequeue_reason =
+                    if matches!(old.state, ProcessState::Zombie | ProcessState::Terminated)
+                        || old.needs_exit_progress()
+                    {
+                        sched_policy::DequeueReason::Exit
+                    } else if old.is_sched_stopped() {
+                        sched_policy::DequeueReason::Stop
+                    } else if old_quota_throttled || old_dl_throttled || old_class.is_none() {
+                        sched_policy::DequeueReason::Throttle
+                    } else {
+                        sched_policy::DequeueReason::VoluntaryBlock
+                    };
                 match class {
                     SchedClass::Deadline => {
                         if old.dl.throttled && old.dl.replenish_ns > 0 {
@@ -5939,16 +6801,25 @@ impl Scheduler {
                         old.eevdf.rt_enqueue_seq = 0;
                     }
                     SchedClass::Fair | SchedClass::Idle => {
-                        // Exact elapsed execution was already accounted above;
-                        // compute pre-dequeue weighted average INCLUDING `old`
-                        // before saving lag so short interactive tasks do not
-                        // incur doubled negative lag.
+                        // Exact elapsed execution was already accounted in
+                        // pre-selection settlement; compute pre-dequeue
+                        // weighted average INCLUDING `old` before saving lag.
                         let target_avg = if class == SchedClass::Idle {
-                            combined_idle_avg
-                        } else if selection.fair_total_weight > 0 {
+                            if selection.peer_idle_weight > 0 {
+                                sched_policy::compute_weighted_avg_vruntime(
+                                    &[
+                                        (selection.peer_idle_avg, selection.peer_idle_weight),
+                                        (old.eevdf.vruntime, old.eevdf.weight),
+                                    ],
+                                    combined_idle_avg,
+                                )
+                            } else {
+                                old.eevdf.vruntime
+                            }
+                        } else if selection.peer_fair_weight > 0 {
                             sched_policy::compute_weighted_avg_vruntime(
                                 &[
-                                    (selection.avg_vruntime, selection.fair_total_weight),
+                                    (selection.peer_fair_avg, selection.peer_fair_weight),
                                     (old.eevdf.vruntime, old.eevdf.weight),
                                 ],
                                 combined_avg,
@@ -5956,10 +6827,10 @@ impl Scheduler {
                         } else {
                             old.eevdf.vruntime
                         };
-                        old.eevdf.save_lag(target_avg);
+                        old.eevdf.save_lag_for_reason(target_avg, dequeue_reason);
                     }
                 }
-                old.eevdf.exec_start_ns = 0;
+                old.eevdf.disarm_exec();
                 if let Some(wake_tick) = old.active_sleep_deadline(now_tick) {
                     process::note_sleep_wake_tick(local_cpu, wake_tick);
                 }
@@ -5987,9 +6858,12 @@ impl Scheduler {
         ) {
             next.time_slice = u32::MAX;
         } else if next.sched_policy == sched_policy::SCHED_RR {
-            if next.time_slice == 0 || next.time_slice > sched_policy::RR_TIMESLICE_TICKS {
-                next.time_slice = sched_policy::RR_TIMESLICE_TICKS;
+            if next.eevdf.slice_remaining_ns == 0
+                || next.eevdf.slice_remaining_ns > sched_policy::RR_QUANTUM_NS
+            {
+                next.eevdf.slice_remaining_ns = sched_policy::RR_QUANTUM_NS;
             }
+            next.time_slice = next.eevdf.slice_remaining_ns.div_ceil(TICK_NS).max(1) as u32;
         } else {
             next.refresh_eevdf_weight();
             if next.eevdf.slice_remaining_ns == 0 {
@@ -5997,9 +6871,11 @@ impl Scheduler {
             }
             next.time_slice = (next.eevdf.slice_remaining_ns / TICK_NS).max(1) as u32;
         }
-        // Arm the shared per-task execution timestamp for ALL scheduling classes
-        // (DEADLINE, RT, Fair, Idle) so switch-out and tick accounting share one clock.
-        next.eevdf.exec_start_ns = now_mono_ns;
+        // Sample a fresh monotonic timestamp right before committing the switch
+        // so selector scan overhead is not billed to `next`, and arm across ALL
+        // scheduling classes (DEADLINE, RT, Fair, Idle).
+        next.eevdf.arm_exec(kernel_core::time::monotonic_ns());
+        process::set_current_cpu_exec_parked(local_cpu, false);
 
         drop(old);
         drop(next);
@@ -6014,8 +6890,9 @@ impl Scheduler {
         kernel_core::syscall::publish_syscall_frame_binding(0, next_pid as u64);
         process::note_context_switch(local_cpu);
         record_sched_stat_switch(local_cpu);
+        kernel_core::scheduler_hook::clear_mandatory_desched_retry();
 
-        Some(PreparedSwitch {
+        PrepareSwitchOutcome::Switch(PreparedSwitch {
             old_pid: old_pid.unwrap_or(0),
             old_generation,
             old_space,
@@ -6268,6 +7145,7 @@ impl Scheduler {
         // `clear_need_resched()` on the dominant syscall-return path.
         if !force
             && !current_cpu().need_resched.load(Ordering::Acquire)
+            && !kernel_core::scheduler_hook::is_mandatory_desched_pending()
             && !TICK_DEBT_PENDING[current_cpu_id()].load(Ordering::Acquire)
             && PENDING_PREV_ON_CPU.with(|s| s.pid.load(Ordering::Acquire) == 0)
         {
@@ -6278,34 +7156,84 @@ impl Scheduler {
         // the IRQ-disabled scheduler switch path.
         kernel_core::scheduler_hook::assert_kernel_entry_state();
 
-        interrupts::without_interrupts(|| {
-            if !drain_tick_debt_before_switch() || !finish_pending_prev() {
-                current_cpu().set_need_resched();
-                return;
-            }
-            if !force && !current_cpu().clear_need_resched() {
-                return;
-            }
-            if !current_cpu().preemptible() {
-                current_cpu().set_need_resched();
-                return;
-            }
-            current_cpu().need_resched.store(false, Ordering::SeqCst);
-            if let Some(prepared) = Self::prepare_switch(origin) {
-                // F6: these locals live on the outgoing task's own stack,
-                // so after execute_switch returns they name the task that was
-                // just resumed here, whichever CPU resumed it.
-                let sentinel = SwitchSentinel::departing(prepared.old_pid, prepared.old_generation);
-                Self::execute_switch(prepared);
-                sentinel.verify_resumed();
-                // This line runs on the restored task/bootstrap stack, after
-                // the outgoing save has completed. It is now safe to release
-                // the previous task's on_cpu gate and finish its reaper wake.
-                if !finish_pending_prev() {
+        let entry_if_enabled = interrupts::are_enabled();
+        let mut attempt_origin = origin;
+        let mut attempt_force = force;
+        loop {
+            let mut attempt_result =
+                kernel_core::scheduler_hook::ReschedAttemptResult::VerifiedContinue;
+            let mut attempt_preemptible = true;
+            interrupts::without_interrupts(|| {
+                let debt = drain_tick_debt_before_switch();
+                if !debt.ready || !finish_pending_prev() {
                     current_cpu().set_need_resched();
+                    attempt_result = kernel_core::scheduler_hook::ReschedAttemptResult::Contended;
+                    return;
+                }
+                let mandatory = kernel_core::scheduler_hook::is_mandatory_desched_pending();
+                if !attempt_force && !mandatory && !current_cpu().clear_need_resched() {
+                    attempt_result =
+                        kernel_core::scheduler_hook::ReschedAttemptResult::VerifiedContinue;
+                    return;
+                }
+                if !current_cpu().preemptible() {
+                    current_cpu().set_need_resched();
+                    attempt_preemptible = false;
+                    attempt_result = kernel_core::scheduler_hook::ReschedAttemptResult::Contended;
+                    return;
+                }
+                current_cpu().need_resched.store(false, Ordering::SeqCst);
+                match Self::prepare_switch(attempt_origin, debt.dl_exhausted) {
+                    PrepareSwitchOutcome::Switch(prepared) => {
+                        // F6: these locals live on the outgoing task's own stack,
+                        // so after execute_switch returns they name the task that was
+                        // just resumed here, whichever CPU resumed it.
+                        let sentinel =
+                            SwitchSentinel::departing(prepared.old_pid, prepared.old_generation);
+                        Self::execute_switch(prepared);
+                        sentinel.verify_resumed();
+                        // This line runs on the restored task/bootstrap stack, after
+                        // the outgoing save has completed. It is now safe to release
+                        // the previous task's on_cpu gate and finish its reaper wake.
+                        if !finish_pending_prev() {
+                            current_cpu().set_need_resched();
+                        }
+                        attempt_result =
+                            kernel_core::scheduler_hook::ReschedAttemptResult::Switched;
+                    }
+                    PrepareSwitchOutcome::VerifiedContinue => {
+                        attempt_result =
+                            kernel_core::scheduler_hook::ReschedAttemptResult::VerifiedContinue;
+                    }
+                    PrepareSwitchOutcome::Contended => {
+                        attempt_result =
+                            kernel_core::scheduler_hook::ReschedAttemptResult::Contended;
+                    }
+                }
+            });
+            match kernel_core::scheduler_hook::mandatory_desched_next_action(
+                kernel_core::scheduler_hook::is_mandatory_desched_pending(),
+                attempt_result,
+                attempt_preemptible,
+                entry_if_enabled,
+            ) {
+                kernel_core::scheduler_hook::MandatoryDeschedNext::Done
+                | kernel_core::scheduler_hook::MandatoryDeschedNext::ReturnForIrqBoundaryRetry => {
+                    break;
+                }
+                kernel_core::scheduler_hook::MandatoryDeschedNext::RetryInProcessCtx => {
+                    // Process context (IF=1 outside `without_interrupts`): all
+                    // scheduler locks are released and IRQs are unmasked so
+                    // remote PCB lock holders / TLB shootdowns complete without
+                    // deadlocking. Never re-apply voluntary DL yield on retry.
+                    if attempt_origin == kernel_core::ReschedOrigin::VoluntaryYield {
+                        attempt_origin = kernel_core::ReschedOrigin::Process;
+                    }
+                    attempt_force = true;
+                    core::hint::spin_loop();
                 }
             }
-        });
+        }
 
         if matches!(
             origin,
@@ -7307,7 +8235,15 @@ fn steal_hint_probe() -> Result<(), &'static str> {
     const PROBE_PID: Pid = steal_hint::PROBE_PID;
     const PASSES: usize = 16;
 
-    type Stolen = (Pid, ProcessControlBlock, Priority, usize, Priority);
+    type Stolen = (
+        Pid,
+        ProcessControlBlock,
+        Priority,
+        usize,
+        Priority,
+        sched_policy::MigrationDebtState,
+        u64,
+    );
 
     let thief = current_cpu_id();
     let Some(source) = Scheduler::online_cpu_ids().find(|&cpu_id| cpu_id != thief) else {
@@ -7345,7 +8281,7 @@ fn steal_hint_probe() -> Result<(), &'static str> {
     };
     let pass = || Scheduler::steal_pass(thief, core::iter::once(source), None, false);
     let give_back = |stolen: Stolen| {
-        let (pid, pcb, _, source_cpu, source_priority) = stolen;
+        let (pid, pcb, _, source_cpu, source_priority, _, _) = stolen;
         Scheduler::restore_to_source(source_cpu, source_priority, pid, pcb);
     };
 
@@ -7428,7 +8364,7 @@ fn steal_hint_probe() -> Result<(), &'static str> {
             }
             give_back(stolen);
         }
-        let (pid, stolen, priority, source_cpu, source_priority) =
+        let (pid, stolen, priority, source_cpu, source_priority, _, _) =
             carried.ok_or("a task given back to its queue was not taken again")?;
         stolen.lock().enter_blocked_at(kernel_core::get_ticks());
         if Scheduler::insert_ready_detached(local_queue, thief, priority, pid, Arc::clone(&stolen))
@@ -7507,8 +8443,16 @@ fn work_stealing_on_cpu_gate_probe() -> Result<(), &'static str> {
         .map_err(|_| "failed to enqueue on_cpu gate probe")?;
 
     let pass = || Scheduler::steal_pass(thief, core::iter::once(source), None, false);
-    let give_back = |stolen: (Pid, ProcessControlBlock, Priority, usize, Priority)| {
-        let (pid, pcb, _, source_cpu, source_priority) = stolen;
+    let give_back = |stolen: (
+        Pid,
+        ProcessControlBlock,
+        Priority,
+        usize,
+        Priority,
+        sched_policy::MigrationDebtState,
+        u64,
+    )| {
+        let (pid, pcb, _, source_cpu, source_priority, _, _) = stolen;
         Scheduler::restore_to_source(source_cpu, source_priority, pid, pcb);
     };
 

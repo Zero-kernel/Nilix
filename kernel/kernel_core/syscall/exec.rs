@@ -589,7 +589,9 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
 pub(super) fn yield_and_halt() {
     yield_with_deferred_work();
     if x86_64::instructions::interrupts::are_enabled() {
-        x86_64::instructions::hlt();
+        crate::process::halt_in_place_parked_process_ctx(|| {
+            x86_64::instructions::hlt();
+        });
     } else {
         core::hint::spin_loop();
     }

@@ -1324,23 +1324,100 @@ extern "C" fn syscall_get_kernel_rsp0() -> u64 {
     gdt::get_kernel_stack().as_u64()
 }
 
+/// Outcome of the final IRQ-masked syscall-return boundary check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyscallExitCommit {
+    /// Commit via normal `SYSRETQ` (or `RFLAGS.TF` `IRETQ`) with `IF=0`.
+    NormalOrTf,
+    /// Commit via pending `PtraceRipRflags::Syscall` `IRETQ` with `IF=0`.
+    PendingIretq {
+        user_rip: u64,
+        user_rflags: u64,
+        frame_ptr: u64,
+    },
+}
+
+/// Final interrupt-disabled syscall-exit boundary protocol for BOTH `SYSRETQ`
+/// and `IRETQ` returns (R7-1 / R7-03).
+///
+/// Closes the Ring-0 interrupt window between the process-context scheduler's
+/// last observation (and `rseq_on_syscall_return`) and the hardware return to
+/// userspace:
+/// - Disables interrupts (`disable_irqs`) before checking `is_mandatory_pending`.
+/// - If a mandatory descheduling obligation arrived late (e.g., timer IRQ
+///   exhausting CBS/RT/cgroup budget while still in Ring 0), re-enables
+///   interrupts, runs `resched_and_rseq` (preserving any `ptrace_irq_rip_rflags`
+///   overlay across migration), and rechecks with `IF=0`.
+/// - If a syscall-specific `IRETQ` overlay is pending, takes it via non-blocking
+///   `try_take_iretq` while `IF=0`; on transient lock contention (`Err(())`),
+///   briefly unmasks IRQs + `spin_loop()` and loops back to recheck mandatory
+///   obligations with `IF=0`.
+/// - Always returns with `IF=0` STILL disabled so no Ring-0 timer IRQ can fire
+///   before `SYSRETQ` / `IRETQ` atomically restores user `RFLAGS`.
+#[inline]
+fn finalize_syscall_exit_irq_off<Disable, Enable, IsPending, Resched, HasIretq, TryTakeIretq>(
+    mut disable_irqs: Disable,
+    mut enable_irqs: Enable,
+    mut is_mandatory_pending: IsPending,
+    mut resched_and_rseq: Resched,
+    mut has_pending_iretq: HasIretq,
+    mut try_take_iretq: TryTakeIretq,
+) -> SyscallExitCommit
+where
+    Disable: FnMut(),
+    Enable: FnMut(),
+    IsPending: FnMut() -> bool,
+    Resched: FnMut(),
+    HasIretq: FnMut() -> bool,
+    TryTakeIretq: FnMut() -> Result<Option<(u64, u64, u64)>, ()>,
+{
+    loop {
+        disable_irqs();
+        if is_mandatory_pending() {
+            enable_irqs();
+            resched_and_rseq();
+            continue;
+        }
+        if has_pending_iretq() {
+            match try_take_iretq() {
+                Ok(Some((user_rip, user_rflags, frame_ptr))) => {
+                    return SyscallExitCommit::PendingIretq {
+                        user_rip,
+                        user_rflags,
+                        frame_ptr,
+                    };
+                }
+                Ok(None) => return SyscallExitCommit::NormalOrTf,
+                Err(()) => {
+                    enable_irqs();
+                    core::hint::spin_loop();
+                    continue;
+                }
+            }
+        }
+        return SyscallExitCommit::NormalOrTf;
+    }
+}
+
 #[cold]
 #[inline(never)]
-extern "C" fn syscall_return_pending_iretq_cold(ret: i64, fp: u64) -> i64 {
-    if let Some((user_rip, user_rflags, frame_ptr)) =
-        kernel_core::syscall::take_current_syscall_iretq()
-    {
-        // SAFETY: still executing on this task's syscall kernel stack with the
-        // task-owned `SyscallFrame` pointer carried across any reschedule
-        // (unlike `gs:[PERCPU_FRAME_PTR_OFFSET]`, which `switch_context` clears
-        // on voluntary yield/preemption). Returning via `IRETQ` restores all 15
-        // GPRs (including independent RCX and R11) plus RIP and RFLAGS without
-        // touching `syscall_entry_stub`'s static layout.
-        unsafe {
-            syscall_return_via_iretq(ret as u64, user_rip, user_rflags, frame_ptr);
-        }
-    }
-    syscall_return_check_tf_inline(ret, fp)
+fn syscall_exit_mandatory_or_iretq_cold(fp: u64) -> SyscallExitCommit {
+    finalize_syscall_exit_irq_off(
+        x86_64::instructions::interrupts::disable,
+        x86_64::instructions::interrupts::enable,
+        kernel_core::scheduler_hook::is_mandatory_desched_pending,
+        || {
+            kernel_core::scheduler_hook::reschedule_if_needed_syscall_return();
+            // SAFETY: `fp` was captured from `gs:[PERCPU_FRAME_PTR_OFFSET]` on
+            // syscall entry before `sti` and points to this task's live
+            // kernel-stack `SyscallFrame` until `SYSRETQ`/`IRETQ`.
+            unsafe {
+                kernel_core::syscall::refresh_current_rseq_after_syscall_resched(fp);
+            }
+        },
+        kernel_core::process::has_pending_syscall_iretq,
+        kernel_core::syscall::try_take_current_syscall_iretq,
+    )
 }
 
 #[cold]
@@ -1410,8 +1487,29 @@ extern "C" fn syscall_dispatcher_bridge_slow(
         arg4,
         arg5,
     );
-    if kernel_core::process::has_pending_syscall_iretq() {
-        return syscall_return_pending_iretq_cold(ret, fp);
+    // Final interrupt-disabled mandatory-desched and pending-IRETQ gate
+    // (R7-1 / R7-03 / R8-2 / R8-03). `interrupts::disable()` omits `nomem`,
+    // providing the full compiler memory barrier before inspecting
+    // `is_mandatory_desched_pending()`, and leaves `IF=0` all the way into
+    // `syscall_return_via_iretq` or `syscall_entry_stub`'s `SYSRETQ` epilogue
+    // without modifying `syscall_entry_stub`'s closed branch set.
+    x86_64::instructions::interrupts::disable();
+    if kernel_core::scheduler_hook::is_mandatory_desched_pending()
+        || kernel_core::process::has_pending_syscall_iretq()
+    {
+        if let SyscallExitCommit::PendingIretq {
+            user_rip,
+            user_rflags,
+            frame_ptr,
+        } = syscall_exit_mandatory_or_iretq_cold(fp)
+        {
+            // SAFETY: still executing on this task's syscall kernel stack with
+            // `IF=0`, no unsatisfied mandatory descheduling obligation, and the
+            // task-owned `SyscallFrame` pointer carried across any reschedule.
+            unsafe {
+                syscall_return_via_iretq(ret as u64, user_rip, user_rflags, frame_ptr);
+            }
+        }
     }
     syscall_return_check_tf_inline(ret, fp)
 }
@@ -1497,7 +1595,7 @@ unsafe fn syscall_return_via_iretq(
     user_rflags: u64,
     frame_ptr: u64,
 ) -> ! {
-    asm!("cli", options(nomem, nostack, preserves_flags));
+    x86_64::instructions::interrupts::disable();
     asm!(
         "mov qword ptr gs:[{off_fp}], 0",
         "mov qword ptr gs:[{off_active}], 0",
@@ -2150,5 +2248,103 @@ mod tests {
             crate::gdt::kpti_user_entry_stack_top(crate::gdt::MAX_CPUS),
             0
         );
+    }
+
+    #[test]
+    fn syscall_exit_boundary_enforces_late_mandatory_desched_for_sysret_and_iretq() {
+        use core::cell::Cell;
+
+        // 1. Normal SYSRET path: late mandatory obligation arrives after the
+        //    process-context scheduler's last observation, AND a second late
+        //    timer IRQ fires during the rseq refresh after the first retry.
+        //    Must never commit until `IF=0` AND `!mandatory_pending`.
+        let irqs_enabled = Cell::new(true);
+        let mandatory_pending = Cell::new(true);
+        let late_irq_remaining = Cell::new(1usize);
+        let resched_calls = Cell::new(0usize);
+
+        let commit_sysret = finalize_syscall_exit_irq_off(
+            || irqs_enabled.set(false),
+            || irqs_enabled.set(true),
+            || {
+                assert!(!irqs_enabled.get(), "mandatory check must run with IF=0");
+                mandatory_pending.get()
+            },
+            || {
+                assert!(irqs_enabled.get(), "reschedule + rseq must run with IF=1");
+                resched_calls.set(resched_calls.get() + 1);
+                if late_irq_remaining.get() > 0 {
+                    late_irq_remaining.set(late_irq_remaining.get() - 1);
+                    // Simulate another timer IRQ arriving during rseq fixup.
+                    mandatory_pending.set(true);
+                } else {
+                    mandatory_pending.set(false);
+                }
+            },
+            || false,
+            || Ok(None),
+        );
+        assert_eq!(commit_sysret, SyscallExitCommit::NormalOrTf);
+        assert!(!irqs_enabled.get(), "SYSRET commit must return with IF=0");
+        assert!(!mandatory_pending.get());
+        assert_eq!(resched_calls.get(), 2);
+
+        // 2. Syscall-specific IRETQ path: late mandatory obligation + transient
+        //    lock contention on `try_take_iretq` (during which another late IRQ
+        //    re-arms mandatory desched). Must keep the ptrace overlay intact
+        //    across reschedule retries and only commit `PendingIretq` with IF=0
+        //    and `!mandatory_pending`.
+        let irqs_enabled = Cell::new(true);
+        let mandatory_pending = Cell::new(true);
+        let overlay = Cell::new(Some((0x401000u64, 0x202u64, 0x7000u64)));
+        let iretq_contend_once = Cell::new(true);
+        let iretq_resched_calls = Cell::new(0usize);
+
+        let commit_iretq = finalize_syscall_exit_irq_off(
+            || irqs_enabled.set(false),
+            || irqs_enabled.set(true),
+            || {
+                assert!(!irqs_enabled.get(), "mandatory check must run with IF=0");
+                mandatory_pending.get()
+            },
+            || {
+                assert!(irqs_enabled.get(), "reschedule + rseq must run with IF=1");
+                assert!(
+                    overlay.get().is_some(),
+                    "ptrace IRETQ overlay must remain intact during reschedule/rseq"
+                );
+                iretq_resched_calls.set(iretq_resched_calls.get() + 1);
+                mandatory_pending.set(false);
+            },
+            || {
+                assert!(
+                    !irqs_enabled.get(),
+                    "pending IRETQ check must run with IF=0"
+                );
+                overlay.get().is_some()
+            },
+            || {
+                assert!(!irqs_enabled.get(), "try_take_iretq must run with IF=0");
+                if iretq_contend_once.get() {
+                    iretq_contend_once.set(false);
+                    // Simulate a late timer IRQ firing during the contention retry window.
+                    mandatory_pending.set(true);
+                    return Err(());
+                }
+                Ok(overlay.take())
+            },
+        );
+        assert_eq!(
+            commit_iretq,
+            SyscallExitCommit::PendingIretq {
+                user_rip: 0x401000,
+                user_rflags: 0x202,
+                frame_ptr: 0x7000,
+            }
+        );
+        assert!(!irqs_enabled.get(), "IRETQ commit must return with IF=0");
+        assert!(!mandatory_pending.get());
+        assert!(overlay.get().is_none());
+        assert_eq!(iretq_resched_calls.get(), 2);
     }
 }

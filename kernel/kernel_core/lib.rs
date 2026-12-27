@@ -465,10 +465,12 @@ pub use user_namespace::{
 pub use cgroup::{
     account_cpu_time,
     cgroup_count,
-    // CPU quota (cpu.max) enforcement
+    // CPU quota (cpu.max) + cpuacct enforcement
+    charge_cgroup_exec,
     charge_cpu_quota,
     // IO throttling (io.max) enforcement
     charge_io,
+    check_cpu_quota_eligibility_for_cpu,
     check_fork_allowed,
     check_memory_allowed,
     cpu_quota_is_throttled,
@@ -498,6 +500,7 @@ pub use cgroup::{
     CgroupStats,
     CgroupStatsSnapshot,
     CgroupWeak,
+    CpuQuotaEligibility,
     CpuQuotaStatus,
     IoDirection,
     IoThrottleStatus,

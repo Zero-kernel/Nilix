@@ -393,6 +393,32 @@ pub(super) fn rseq_fixup_user_ip(
 /// Phase-1 syscall return lock.
 #[cold]
 pub(super) fn rseq_on_syscall_return(pid: ProcessId) {
+    rseq_on_syscall_return_with_frame(pid, 0);
+}
+
+/// Refresh the current thread's `rseq` state after a late mandatory reschedule
+/// at the architecture syscall-return boundary (R7-1 / R7-03).
+///
+/// Uses `fallback_frame_ptr` (the task-owned `SyscallFrame` captured on the
+/// kernel stack at syscall entry) whenever `proc.saved_frame_ptr` was not
+/// bound (e.g. fast clean-tail syscalls) and no `ptrace_irq_rip_rflags`
+/// overlay is present. Fast-returns immediately when `rseq_addr == 0` or the
+/// thread did not migrate CPUs.
+///
+/// # Safety
+///
+/// `fallback_frame_ptr` must be either `0` or a valid, properly aligned pointer
+/// to the current task's live kernel-stack [`SyscallFrame`] that remains valid
+/// and exclusively owned by this task's syscall return for the duration of the
+/// call.
+#[cold]
+pub unsafe fn refresh_current_rseq_after_syscall_resched(fallback_frame_ptr: u64) {
+    if let Some(pid) = current_pid() {
+        rseq_on_syscall_return_with_frame(pid, fallback_frame_ptr);
+    }
+}
+
+fn rseq_on_syscall_return_with_frame(pid: ProcessId, fallback_frame_ptr: u64) {
     let Some(proc_arc) = get_process(pid) else {
         return;
     };
@@ -410,8 +436,18 @@ pub(super) fn rseq_on_syscall_return(pid: ProcessId) {
         .ptrace_irq_rip_rflags
         .rip_rflags()
         .map(|(r, _)| r);
-    let Some(mut user_rip) =
-        overlay_rip.or_else(|| with_current_syscall_frame_mut(pid, |frame, _| frame.rcx))
+    let Some(mut user_rip) = overlay_rip
+        .or_else(|| with_current_syscall_frame_mut(pid, |frame, _| frame.rcx))
+        .or_else(|| {
+            if fallback_frame_ptr != 0 {
+                // SAFETY: `fallback_frame_ptr` is this task's live kernel-stack
+                // `SyscallFrame`, captured at syscall entry and valid until
+                // `SYSRETQ`/`IRETQ`.
+                Some(unsafe { (*(fallback_frame_ptr as *const SyscallFrame)).rcx })
+            } else {
+                None
+            }
+        })
     else {
         return;
     };
@@ -424,9 +460,17 @@ pub(super) fn rseq_on_syscall_return(pid: ProcessId) {
                     *ov_rip = user_rip;
                 } else {
                     drop(proc);
-                    let _ = with_current_syscall_frame_mut(pid, |frame, _| {
+                    let updated = with_current_syscall_frame_mut(pid, |frame, _| {
                         frame.rcx = user_rip;
-                    });
+                    })
+                    .is_some();
+                    if !updated && fallback_frame_ptr != 0 {
+                        // SAFETY: `fallback_frame_ptr` is this task's live
+                        // kernel-stack `SyscallFrame`.
+                        unsafe {
+                            (*(fallback_frame_ptr as *mut SyscallFrame)).rcx = user_rip;
+                        }
+                    }
                     proc_arc.lock().rseq_last_cpu = cur_cpu;
                     return;
                 }
@@ -455,6 +499,116 @@ impl IrqRseqFault {
     }
 }
 
+/// Detailed outcome of a non-blocking IRQ-return `rseq(2)` reconciliation
+/// under `IF=0` (R8-02 / R9-01).
+#[derive(Debug)]
+pub enum IrqRseqOutcome {
+    /// No `rseq` registration, no migration, or CPU-ID updated & `rseq_last_cpu`
+    /// committed.
+    NoAction,
+    /// Active critical section aborted on cross-CPU migration AND
+    /// `rseq_last_cpu` committed; redirect RIP.
+    Aborted(u64),
+    /// `PROCESS_TABLE` or PCB lock was transiently contended while `IF=0`
+    /// BEFORE user-memory fixup ran; caller should briefly unmask IRQs and
+    /// retry (rechecking mandatory scheduling obligations).
+    Contended,
+    /// User-memory `rseq_fixup_user_ip` ALREADY updated userspace to
+    /// `committed_cpu` (and optionally computed `aborted_rip`, clearing
+    /// `rseq_cs`), but committing `proc.rseq_last_cpu = committed_cpu` hit
+    /// transient PCB lock contention (R9-01).
+    ///
+    /// Caller MUST immediately apply `aborted_rip` (if `Some`) so the abort
+    /// decision is preserved across retries, briefly unmask IRQs, commit
+    /// `rseq_last_cpu` via [`try_commit_rseq_last_cpu`], and re-verify `rseq`
+    /// + mandatory scheduling obligations with `IF=0`.
+    CommitPending {
+        pid: ProcessId,
+        committed_cpu: u32,
+        aborted_rip: Option<u64>,
+    },
+    /// Invalid or corrupt user `rseq` area; caller must unmask IRQs and deliver
+    /// thread-directed `SIGSEGV`.
+    Fault(IrqRseqFault),
+}
+
+/// Lock-free fast check for whether ANY thread in the system has registered
+/// `rseq(2)` (single relaxed atomic load — R9-02).
+#[inline(always)]
+pub fn any_rseq_registered_fast() -> bool {
+    ANY_RSEQ_REGISTERED.load(Ordering::Relaxed)
+}
+
+/// Non-blocking commit of `proc.rseq_last_cpu = committed_cpu` after
+/// [`IrqRseqOutcome::CommitPending`] (R9-01).
+///
+/// Safe under `IF=0`: uses `try_get_process` + `try_lock`. Returns `Ok(())`
+/// when `rseq_last_cpu` is committed (or the process/registration no longer
+/// exists), or `Err(())` on transient lock contention.
+pub fn try_commit_rseq_last_cpu(pid: ProcessId, committed_cpu: u32) -> Result<(), ()> {
+    let proc_arc = match crate::process::try_get_process(pid) {
+        Some(Some(arc)) => arc,
+        Some(None) => return Ok(()),
+        None => return Err(()),
+    };
+    let Some(mut proc) = proc_arc.try_lock() else {
+        return Err(());
+    };
+    if proc.rseq_addr != 0 {
+        proc.rseq_last_cpu = committed_cpu;
+    }
+    Ok(())
+}
+
+/// Non-blocking IRQ-return `rseq(2)` hook distinguishing pre-fixup contention,
+/// post-fixup `rseq_last_cpu` commit contention, abort, and fault (R8-02 / R9-01).
+///
+/// Uses an all-`try_lock` call graph (safe under `IF=0`) and short-circuits
+/// with a single relaxed atomic load when no thread has registered `rseq`.
+pub fn try_rseq_on_irq_return_detailed(pid: ProcessId, mut user_rip: u64) -> IrqRseqOutcome {
+    if !ANY_RSEQ_REGISTERED.load(Ordering::Relaxed) {
+        return IrqRseqOutcome::NoAction;
+    }
+    let proc_arc = match crate::process::try_get_process(pid) {
+        Some(Some(arc)) => arc,
+        Some(None) => return IrqRseqOutcome::NoAction,
+        None => return IrqRseqOutcome::Contended,
+    };
+    let cur_cpu = current_rseq_cpu_id();
+    let (rseq_addr, rseq_sig) = {
+        let Some(proc) = proc_arc.try_lock() else {
+            return IrqRseqOutcome::Contended;
+        };
+        if proc.rseq_addr == 0
+            || proc.rseq_last_cpu == cur_cpu
+            || proc.exec_in_progress
+            || proc.pending_kill.load(Ordering::Acquire)
+        {
+            return IrqRseqOutcome::NoAction;
+        }
+        (proc.rseq_addr, proc.rseq_sig)
+    };
+    let aborted = match rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, &mut user_rip) {
+        Ok(aborted) => aborted,
+        Err(()) => return IrqRseqOutcome::Fault(IrqRseqFault(pid)),
+    };
+    let outcome = if let Some(mut proc) = proc_arc.try_lock() {
+        proc.rseq_last_cpu = cur_cpu;
+        if aborted {
+            IrqRseqOutcome::Aborted(user_rip)
+        } else {
+            IrqRseqOutcome::NoAction
+        }
+    } else {
+        IrqRseqOutcome::CommitPending {
+            pid,
+            committed_cpu: cur_cpu,
+            aborted_rip: aborted.then_some(user_rip),
+        }
+    };
+    outcome
+}
+
 /// Non-blocking IRQ-return `rseq(2)` hook for pure Ring-3 threads that
 /// migrated CPUs on timer preemption without issuing a syscall or receiving a
 /// signal.
@@ -463,36 +617,13 @@ impl IrqRseqFault {
 /// with a single relaxed atomic load when no thread has registered `rseq`.
 /// Returns `Ok(Some(new_rip))` if an active critical section was aborted.
 /// An invalid rseq area requires SIGSEGV once the caller restores IRQs.
-pub fn try_rseq_on_irq_return(
-    pid: ProcessId,
-    mut user_rip: u64,
-) -> Result<Option<u64>, IrqRseqFault> {
-    if !ANY_RSEQ_REGISTERED.load(Ordering::Relaxed) {
-        return Ok(None);
+pub fn try_rseq_on_irq_return(pid: ProcessId, user_rip: u64) -> Result<Option<u64>, IrqRseqFault> {
+    match try_rseq_on_irq_return_detailed(pid, user_rip) {
+        IrqRseqOutcome::NoAction | IrqRseqOutcome::Contended => Ok(None),
+        IrqRseqOutcome::Aborted(new_rip) => Ok(Some(new_rip)),
+        IrqRseqOutcome::CommitPending { aborted_rip, .. } => Ok(aborted_rip),
+        IrqRseqOutcome::Fault(fault) => Err(fault),
     }
-    let Some(Some(proc_arc)) = crate::process::try_get_process(pid) else {
-        return Ok(None);
-    };
-    let cur_cpu = current_rseq_cpu_id();
-    let (rseq_addr, rseq_sig) = {
-        let Some(proc) = proc_arc.try_lock() else {
-            return Ok(None);
-        };
-        if proc.rseq_addr == 0
-            || proc.rseq_last_cpu == cur_cpu
-            || proc.exec_in_progress
-            || proc.pending_kill.load(Ordering::Acquire)
-        {
-            return Ok(None);
-        }
-        (proc.rseq_addr, proc.rseq_sig)
-    };
-    let aborted = rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, &mut user_rip)
-        .map_err(|()| IrqRseqFault(pid))?;
-    if let Some(mut proc) = proc_arc.try_lock() {
-        proc.rseq_last_cpu = cur_cpu;
-    }
-    Ok(aborted.then_some(user_rip))
 }
 
 #[cfg(test)]

@@ -1257,12 +1257,24 @@ fn sleep_current_uninterruptible_step(
         }
 
         fn disarm(&self) {
+            let is_current = current_pid() == Some(self.pid);
             let _ = crate::process::with_process_ref(self.pid, |proc_arc| {
-                let proc = proc_arc.lock();
+                let mut proc = proc_arc.lock();
                 proc.sleep_until_tick
                     .store(0, core::sync::atomic::Ordering::Release);
                 proc.sleep_uninterruptible
                     .store(false, core::sync::atomic::Ordering::Release);
+                if is_current
+                    && proc.on_cpu.load(core::sync::atomic::Ordering::Acquire)
+                    && !proc.is_sleep_armed()
+                    && matches!(
+                        proc.state,
+                        crate::process::ProcessState::Running | crate::process::ProcessState::Ready
+                    )
+                    && !proc.eevdf.is_exec_active()
+                {
+                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                }
             });
         }
     }
@@ -3732,9 +3744,9 @@ fn finish_tcp_v4_connect_tx_and_wait(
         // (yields CPU until next IRQ, typically the 1kHz timer). Defense-in-depth against lost-SYN
         // scenarios not yet covered by TCP RTO logic.
         crate::reschedule_if_needed();
-        unsafe {
+        crate::process::halt_in_place_parked_process_ctx(|| unsafe {
             core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-        }
+        });
     }
 }
 

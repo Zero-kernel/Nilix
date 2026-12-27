@@ -1784,6 +1784,23 @@ impl CgroupCtrlInode {
                     });
                 }
 
+                // Settle any active self-execution interval and synchronously
+                // flush deferred source debt BEFORE `migrate_task` releases
+                // `from_id`'s membership freeze so a concurrent rmdir cannot
+                // drop the source cgroup before its cpuacct/quota debt lands.
+                let is_self = kernel_core::process::current_pid() == Some(pid);
+                kernel_core::process::settle_self_exec_locked(
+                    &mut proc_guard,
+                    kernel_core::sched_policy::ExecDisarmMode::KeepArmed,
+                );
+                let quota_debt = (proc_guard.cpu_quota_debt_cgid, proc_guard.cpu_quota_debt_ns);
+                proc_guard.cpu_quota_debt_ns = 0;
+                cgroup::flush_cpu_quota_debt(
+                    quota_debt.0,
+                    quota_debt.1,
+                    kernel_core::current_timestamp_ms().saturating_mul(1_000_000),
+                );
+
                 if let Err(error) = cgroup::migrate_task(pid_num, from_id, self.cgroup_id) {
                     cgroup::uncharge_memory(self.cgroup_id, total_charged_bytes);
                     cgroup::uncharge_fds(self.cgroup_id, fd_count);
@@ -1804,25 +1821,17 @@ impl CgroupCtrlInode {
                 cgroup::commit_memory_peak(self.cgroup_id);
                 cgroup::uncharge_fds(from_id, fd_count);
 
-                // This `cgroup.procs` write is the THIRD live
-                // `cgroup_id` re-point (alongside sys_cgroup_attach and exit);
-                // land any contention-deferred CPU-quota debt on the OLD
-                // cgroup BEFORE re-pointing (take under the held proc_guard,
-                // then flush). Without this, the next tick's tag-mismatch
-                // branch would silently discard the source cgroup's deferred
-                // charge — a narrowed re-opening of the R170-3 evasion.
-                let quota_debt = (proc_guard.cpu_quota_debt_cgid, proc_guard.cpu_quota_debt_ns);
-                proc_guard.cpu_quota_debt_ns = 0;
-                cgroup::flush_cpu_quota_debt(
-                    quota_debt.0,
-                    quota_debt.1,
-                    kernel_core::current_timestamp_ms().saturating_mul(1_000_000),
-                );
-
                 // Update process's cgroup_id in PCB to keep state synchronized.
                 // Still under process lock — no window for concurrent memory ops
                 // to charge against the wrong cgroup.
                 proc_guard.set_cgroup_id(self.cgroup_id);
+                drop(proc_guard);
+                if is_self {
+                    // Revalidate the destination cgroup's quota/throttle state
+                    // before returning to userspace, persisting across transient
+                    // scheduler lock contention.
+                    kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                }
                 Ok(())
             }
             CtrlKind::SubtreeControl => {

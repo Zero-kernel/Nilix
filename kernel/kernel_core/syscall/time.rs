@@ -101,12 +101,22 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                 return;
             }
             if let Some(pid) = self.pid {
+                let is_current = current_pid() == Some(pid);
                 let _ = crate::process::with_process_ref(pid, |proc_arc| {
                     let mut proc = proc_arc.lock();
                     proc.sleep_until_tick
                         .store(0, core::sync::atomic::Ordering::Release);
-                    if !proc.is_sleep_armed() && proc.eevdf.exec_start_ns == 0 {
-                        proc.eevdf.exec_start_ns = crate::time::monotonic_ns();
+                    if is_current
+                        && proc.on_cpu.load(core::sync::atomic::Ordering::Acquire)
+                        && !proc.is_sleep_armed()
+                        && matches!(
+                            proc.state,
+                            crate::process::ProcessState::Running
+                                | crate::process::ProcessState::Ready
+                        )
+                        && !proc.eevdf.is_exec_active()
+                    {
+                        proc.eevdf.arm_exec(crate::time::monotonic_ns());
                     }
                 });
             }
@@ -190,6 +200,14 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                 break;
             }
         }
+        // Guarantee pre-halt execution is settled and parked with IF=1 even if
+        // `force_reschedule()` above returned early on transient lock contention,
+        // and immediately resume accounting once the CPU returns from `hlt`.
+        crate::process::settle_current_exec_for_park_process_ctx();
+        if crate::time::monotonic_ns() >= deadline_mono {
+            crate::process::resume_current_exec_after_halt_process_ctx();
+            break;
+        }
         if highres {
             x86_64::instructions::interrupts::disable();
             if crate::time::monotonic_ns() < deadline_mono {
@@ -205,6 +223,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                 core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
             }
         }
+        crate::process::resume_current_exec_after_halt_process_ctx();
     }
     drop(hr_guard);
     drop(sleep_guard);
@@ -732,12 +751,22 @@ pub(super) fn sys_clock_nanosleep(
                 return;
             }
             if let Some(pid) = self.pid {
+                let is_current = current_pid() == Some(pid);
                 let _ = crate::process::with_process_ref(pid, |proc_arc| {
                     let mut proc = proc_arc.lock();
                     proc.sleep_until_tick
                         .store(0, core::sync::atomic::Ordering::Release);
-                    if !proc.is_sleep_armed() && proc.eevdf.exec_start_ns == 0 {
-                        proc.eevdf.exec_start_ns = crate::time::monotonic_ns();
+                    if is_current
+                        && proc.on_cpu.load(core::sync::atomic::Ordering::Acquire)
+                        && !proc.is_sleep_armed()
+                        && matches!(
+                            proc.state,
+                            crate::process::ProcessState::Running
+                                | crate::process::ProcessState::Ready
+                        )
+                        && !proc.eevdf.is_exec_active()
+                    {
+                        proc.eevdf.arm_exec(crate::time::monotonic_ns());
                     }
                 });
             }
@@ -823,6 +852,11 @@ pub(super) fn sys_clock_nanosleep(
             x86_64::instructions::interrupts::are_enabled(),
             "clock_nanosleep loop must hlt with IRQs enabled"
         );
+        crate::process::settle_current_exec_for_park_process_ctx();
+        if crate::time::monotonic_ns() >= deadline_mono {
+            crate::process::resume_current_exec_after_halt_process_ctx();
+            break;
+        }
         if highres {
             x86_64::instructions::interrupts::disable();
             if crate::time::monotonic_ns() < deadline_mono {
@@ -838,6 +872,7 @@ pub(super) fn sys_clock_nanosleep(
                 core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
             }
         }
+        crate::process::resume_current_exec_after_halt_process_ctx();
     }
     drop(hr_guard);
     drop(sleep_guard);

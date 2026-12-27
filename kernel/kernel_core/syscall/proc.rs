@@ -3962,6 +3962,11 @@ fn zombie_wait_event_locked(child: &crate::process::Process) -> WaitEventKind {
     WaitEventKind::Exited(child.exit_code.unwrap_or(0))
 }
 
+#[cfg(test)]
+pub(crate) fn zombie_wait_event_wstatus_for_test(child: &crate::process::Process) -> i32 {
+    zombie_wait_event_locked(child).encode_wstatus()
+}
+
 /// Resource-usage snapshot captured from a waited-for child before cleanup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct WaitChildRusage {
