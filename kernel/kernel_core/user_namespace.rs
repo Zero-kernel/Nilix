@@ -54,7 +54,8 @@ use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 use spin::{Lazy, RwLock};
 
 use crate::mount_namespace::namespace_accounting::{
-    NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError, NamespaceCreateStage,
+    NamespaceChargeSet, NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError,
+    NamespaceCreateStage, NamespaceKind,
 };
 use crate::{FileDescriptor, FileOps, SyscallError, VfsStat};
 
@@ -474,10 +475,17 @@ impl UserNamespace {
     /// * `MaxDepthExceeded` - Maximum nesting depth reached
     /// * `MaxNamespaces` - System-wide namespace limit reached
     pub fn new_child(parent: Arc<UserNamespace>) -> Result<Arc<Self>, UserNsError> {
+        let charge_set = NamespaceChargeSet::for_owner_user_ns(&parent);
         Self::new_child_with_owner_and_context(
             parent,
             None,
-            &NamespaceCreateContext::new(&USER_NS_COUNT, &NEXT_USER_NS_ID, MAX_USER_NS_COUNT),
+            &NamespaceCreateContext::with_quota(
+                &USER_NS_COUNT,
+                &NEXT_USER_NS_ID,
+                MAX_USER_NS_COUNT,
+                NamespaceKind::User,
+                charge_set,
+            ),
         )
     }
 
@@ -488,10 +496,21 @@ impl UserNamespace {
         parent: Arc<UserNamespace>,
         owner_parent_ids: Option<(u32, u32)>,
     ) -> Result<Arc<Self>, UserNsError> {
+        let creator_host_uid = match owner_parent_ids {
+            Some((uid, _)) => parent.map_uid_from_ns(uid).unwrap_or(u32::MAX),
+            None => crate::mount_namespace::namespace_accounting::current_effective_host_uid(),
+        };
+        let charge_set = NamespaceChargeSet::from_user_ns(&parent, creator_host_uid);
         Self::new_child_with_owner_and_context(
             parent,
             owner_parent_ids,
-            &NamespaceCreateContext::new(&USER_NS_COUNT, &NEXT_USER_NS_ID, MAX_USER_NS_COUNT),
+            &NamespaceCreateContext::with_quota(
+                &USER_NS_COUNT,
+                &NEXT_USER_NS_ID,
+                MAX_USER_NS_COUNT,
+                NamespaceKind::User,
+                charge_set,
+            ),
         )
     }
 
@@ -515,6 +534,7 @@ impl UserNamespace {
         let (count_permit, id) = context.reserve_id().map_err(|error| match error {
             NamespaceCreateError::MaxCount => UserNsError::MaxNamespaces,
             NamespaceCreateError::IdOverflow => UserNsError::NamespaceIdOverflow,
+            NamespaceCreateError::OutOfMemory => UserNsError::OutOfMemory,
         })?;
 
         context

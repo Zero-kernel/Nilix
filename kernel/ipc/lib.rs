@@ -239,12 +239,13 @@ fn resolve_current_process(
 
 fn pipe_create_callback(
     flags: u32,
+    copyout: &mut dyn FnMut(i32, i32) -> Result<(), SyscallError>,
     entry_proc: Option<&process::ProcessArc>,
 ) -> Result<(i32, i32), SyscallError> {
+    let process = resolve_current_process(entry_proc)?;
     // MAC-mediate pipe creation (both pipe and pipe2 land here)
     // before any pipe object, capability or descriptor exists.
     if !lsm::is_permissive_noop() {
-        let process = resolve_current_process(entry_proc)?;
         let subject = kernel_core::lsm_process_ctx_from(&process.lock())?;
         lsm::hook_ipc_pipe(&subject).map_err(kernel_core::lsm_error_to_syscall)?;
     }
@@ -254,7 +255,9 @@ fn pipe_create_callback(
         nonblock: flags & process::FILE_STATUS_NONBLOCK != 0,
         cloexec: flags & 0x80000 != 0,
     };
-    let (read_handle, write_handle) = create_pipe(pipe_flags).map_err(pipe_error_to_syscall)?;
+    let (mut read_handle, mut write_handle) =
+        create_pipe(pipe_flags).map_err(pipe_error_to_syscall)?;
+    let pipe_id = read_handle.pipe_id();
 
     // Admit and physically allocate both exact-lifetime descriptor owners
     // before any cap/fd state is created. Finalization below is infallible.
@@ -275,96 +278,95 @@ fn pipe_create_callback(
             return Err(SyscallError::ENOMEM);
         }
     };
-    let mut read_handle = Some(read_handle);
-    let mut write_handle = Some(write_handle);
-    let mut read_prepared = Some(read_prepared);
-    let mut write_prepared = Some(write_prepared);
 
-    // Every rollback object is bound
-    // OUTSIDE the lock scope so its Drop (PipeHandle close → wake paths)
-    // never runs while the Process lock is held — mirroring the sys_close
-    // extract-then-drop pattern in `fd_close_callback` below. The
-    // `remove_fd` uncharge itself stays under the lock (it reverses THIS
-    // call's charge); only the object teardown is deferred.
-    let mut rollback_outside: [Option<PipeHandle>; 2] = [None, None];
-    let mut install_on_proc = |proc: &mut process::Process| -> Result<(i32, i32), SyscallError> {
-        // Keep the exact credential identity read-locked
-        // through mediation and both cap/FD publications, and route every raw
-        // production-table mutation through the kernel-core broker.
-        let credentials = proc.shared_credentials();
-        let read_authorization = credentials
-            .try_begin_authorization()
-            .ok_or(kernel_core::SyscallError::EAGAIN)?;
-        let write_authorization = read_authorization.derive();
-        let pipe_id = read_handle.as_ref().expect("private read handle").pipe_id();
+    // Reserve both FD slots and both capability identities under the Process
+    // lock, then release the Process lock and copy `[read_fd, write_fd]` to
+    // user space BEFORE publishing either capability or descriptor (matching
+    // `sys_socketpair`). If copyout faults, neither FD was ever visible to any
+    // `CLONE_FILES` sibling, so cancelling the reservations cannot race with
+    // sibling close/reuse.
+    let (cap_authority, credentials) = {
+        let proc = process.lock();
+        (proc.capability_table_authority(), proc.shared_credentials())
+    };
+    let read_authorization = credentials
+        .try_begin_authorization()
+        .ok_or(kernel_core::SyscallError::EAGAIN)?;
+    let write_authorization = read_authorization.derive();
 
-        // Reserve both admitted FD-table slots and files.max charges under ONE
-        // `FilesTable` lock before allocating either capability. Both later
-        // publications are therefore allocation-free and cannot partially fail.
+    let (read_fd, write_fd, read_capability, write_capability) = {
+        let mut proc = process.lock();
         let Some((read_fd, write_fd)) = proc.reserve_fd_pair_with_cloexec(pipe_flags.cloexec)
         else {
-            rollback_outside[0] = read_handle.take();
-            rollback_outside[1] = write_handle.take();
+            drop(proc);
+            drop(write_authorization);
+            drop(read_authorization);
+            drop(read_prepared);
+            drop(write_prepared);
+            drop(read_handle);
+            drop(write_handle);
             return Err(SyscallError::EMFILE);
         };
-
-        // Reserve BOTH capability identities before either becomes visible.
-        // Each reservation owns its exact credential authorization and rolls
-        // back by RAII, so a second-reservation failure can never leave an
-        // orphaned first CapId or rely on arbitrary-id revocation.
-        let cap_authority = proc.capability_table_authority();
-        let (read_capability, write_capability) = match prepare_pipe_capability_pair(
+        match prepare_pipe_capability_pair(
             || {
                 kernel_core::prepare_process_cap_allocation_authorized(
-                    proc,
+                    &proc,
                     &cap_authority,
                     read_authorization,
                 )
             },
             || {
                 kernel_core::prepare_process_cap_allocation_authorized(
-                    proc,
+                    &proc,
                     &cap_authority,
                     write_authorization,
                 )
             },
         ) {
-            Ok(reservations) => reservations,
+            Ok((read_cap_res, write_cap_res)) => (read_fd, write_fd, read_cap_res, write_cap_res),
             Err(e) => {
-                cancel_pipe_fd_pair(proc, read_fd, write_fd);
-                rollback_outside[0] = read_handle.take();
-                rollback_outside[1] = write_handle.take();
+                cancel_pipe_fd_pair(&mut proc, read_fd, write_fd);
+                drop(proc);
+                drop(read_prepared);
+                drop(write_prepared);
+                drop(read_handle);
+                drop(write_handle);
                 return Err(e);
             }
-        };
-        let read_cap = read_capability.cap_id();
-        let write_cap = write_capability.cap_id();
+        }
+    };
 
-        // Attach the CapIds BEFORE install (CRITICAL-7: from the moment an fd
-        // carries the cap, the remove_fd funnel is its ONLY teardown edge).
-        read_handle
-            .as_mut()
-            .expect("private read handle")
-            .set_cap_id(read_cap);
-        write_handle
-            .as_mut()
-            .expect("private write handle")
-            .set_cap_id(write_cap);
+    if let Err(e) = copyout(read_fd, write_fd) {
+        drop(read_capability);
+        drop(write_capability);
+        {
+            let mut proc = process.lock();
+            cancel_pipe_fd_pair(&mut proc, read_fd, write_fd);
+        }
+        drop(read_prepared);
+        drop(write_prepared);
+        drop(read_handle);
+        drop(write_handle);
+        return Err(e);
+    }
 
-        let read_descriptor = read_prepared
-            .take()
-            .expect("prepared read descriptor")
-            .finalize(read_handle.take().expect("private read handle"));
-        let write_descriptor = write_prepared
-            .take()
-            .expect("prepared write descriptor")
-            .finalize(write_handle.take().expect("private write handle"));
+    let read_cap = read_capability.cap_id();
+    let write_cap = write_capability.cap_id();
 
-        proc.install_reserved_fd_pair(read_fd, read_descriptor, write_fd, write_descriptor);
+    // Attach the CapIds BEFORE install (CRITICAL-7: from the moment an fd
+    // carries the cap, the remove_fd funnel is its ONLY teardown edge).
+    read_handle.set_cap_id(read_cap);
+    write_handle.set_cap_id(write_cap);
 
-        // Both descriptor publications are complete and all remaining work is
-        // allocation-free. Publish both reserved capabilities, then audit both
-        // grants while their credential authorization tokens are still owned.
+    let read_descriptor = read_prepared.finalize(read_handle);
+    let write_descriptor = write_prepared.finalize(write_handle);
+
+    // Publish both reserved capabilities strictly BEFORE installing the
+    // pipe FDs (which is infallible) so a concurrent sibling close() or
+    // fork() can never observe published pipe FDs whose CapIds are absent
+    // from CapTable.
+    {
+        let mut proc = process.lock();
         let read_grant = read_capability.install(cap::CapEntry::new(
             cap::CapObject::Pipe(cap::Pipe {
                 pipe_id,
@@ -379,35 +381,12 @@ fn pipe_create_callback(
             }),
             cap::CapRights::WRITE,
         ));
+        proc.install_reserved_fd_pair(read_fd, read_descriptor, write_fd, write_descriptor);
         let audited_read_cap = read_grant.audit();
         let audited_write_cap = write_grant.audit();
         debug_assert_eq!(audited_read_cap, read_cap);
         debug_assert_eq!(audited_write_cap, write_cap);
-
-        Ok((read_fd, write_fd))
-    };
-    let alloc_result: Result<(i32, i32), SyscallError> = match entry_proc {
-        Some(proc_arc) => {
-            let mut proc = proc_arc.lock();
-            install_on_proc(&mut proc)
-        }
-        None => {
-            let pid = process::current_pid().ok_or(SyscallError::ESRCH)?;
-            match process::with_current_process_locked(pid, |proc| install_on_proc(proc)) {
-                Some(res) => res,
-                None => {
-                    let proc_arc = process::get_process(pid).ok_or(SyscallError::ESRCH)?;
-                    let mut proc = proc_arc.lock();
-                    install_on_proc(&mut proc)
-                }
-            }
-        }
-    };
-    // Process lock released — rollback PipeHandles (if any) drop HERE.
-    drop(rollback_outside);
-    drop(read_prepared);
-    drop(write_prepared);
-    let (read_fd, write_fd) = alloc_result?;
+    }
 
     kprintln!(
         "sys_pipe: created pipe (read_fd={}, write_fd={})",

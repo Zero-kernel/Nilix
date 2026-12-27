@@ -3044,11 +3044,18 @@ pub(crate) fn parent_still_contains_child(
     if parent_dir.fs_id() != child_fs_id {
         return false;
     }
+    if let Some(found) = parent_dir.contains_child_ino(child_ino) {
+        return found;
+    }
+    let Ok(scan_dir) = parent_dir.open_dir_scan(parent_dir) else {
+        return false;
+    };
     let mut offset = 0usize;
+    let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
     loop {
-        match parent_dir.readdir(offset) {
+        match scan_dir.readdir(offset) {
             Ok(Some((next_off, entry))) => {
-                if next_off <= offset {
+                if !cycle.step(offset, next_off) {
                     break;
                 }
                 offset = next_off;
@@ -3075,6 +3082,19 @@ pub(crate) fn walk_landlock_ancestors(
     view: &MountView,
     eval: &mut kernel_core::syscall::LandlockFsEvaluator<'_>,
 ) {
+    walk_landlock_ancestors_until(target, target_parent, view, eval, 0);
+}
+
+/// Walk the Landlock ancestor chain from `target` up through mounts and parent
+/// directories, stopping early as soon as `stop_when_access != 0` is granted in
+/// every active layer.
+pub(crate) fn walk_landlock_ancestors_until(
+    target: &ResolvedPath,
+    target_parent: Option<&ResolvedPath>,
+    view: &MountView,
+    eval: &mut kernel_core::syscall::LandlockFsEvaluator<'_>,
+    stop_when_access: u64,
+) {
     let mut last_seen = (
         target.inode.fs_id(),
         target.inode.ino(),
@@ -3082,6 +3102,9 @@ pub(crate) fn walk_landlock_ancestors(
     );
     if let Some(gen) = last_seen.2 {
         eval.visit_ancestor(last_seen.0, last_seen.1, gen);
+        if stop_when_access != 0 && eval.permits(stop_when_access) {
+            return;
+        }
     }
 
     let mut cur = if target.inode.is_dir() {
@@ -3102,6 +3125,9 @@ pub(crate) fn walk_landlock_ancestors(
         if key != last_seen {
             if let Some(gen) = key.2 {
                 eval.visit_ancestor(key.0, key.1, gen);
+                if stop_when_access != 0 && eval.permits(stop_when_access) {
+                    return;
+                }
             }
             last_seen = key;
         }
@@ -3145,6 +3171,9 @@ pub(crate) fn walk_landlock_ancestors(
             if key != last_seen {
                 if let Some(gen) = key.2 {
                     eval.visit_ancestor(key.0, key.1, gen);
+                    if stop_when_access != 0 && eval.permits(stop_when_access) {
+                        return;
+                    }
                 }
                 last_seen = key;
             }
@@ -3174,6 +3203,9 @@ pub(crate) fn walk_landlock_ancestors(
         if key != last_seen {
             if let Some(gen) = key.2 {
                 eval.visit_ancestor(key.0, key.1, gen);
+                if stop_when_access != 0 && eval.permits(stop_when_access) {
+                    return;
+                }
             }
             last_seen = key;
         }
@@ -4904,6 +4936,30 @@ fn resolve_at_inner(
             // directory traversal, releasable target `stat`, and reopening regular/
             // FIFO/device targets) or a non-symlink special/anonymous inode (e.g.
             // `memfd_create` for `runc` `execve("/proc/self/fd/N")`, pipes, PTYs).
+            // Unwrap any per-open directory wrapper (e.g. FUSE/VirtIO-FS)
+            // strictly INSIDE the lock-free `with_released_if` closure so
+            // dropping the last strong reference to the wrapper can never
+            // issue a blocking `FUSE_RELEASEDIR` while topology or mount-view
+            // locks are held.
+            let unwrap_magic_target = |target: crate::devfs::DevFdMagicTarget| match target {
+                crate::devfs::DevFdMagicTarget::VfsPath {
+                    mount,
+                    inode,
+                    parent_dir,
+                } => {
+                    let inode = inode.persistent_inode().unwrap_or(inode);
+                    let parent_dir = parent_dir.map(|p| p.persistent_inode().unwrap_or(p));
+                    crate::devfs::DevFdMagicTarget::VfsPath {
+                        mount,
+                        inode,
+                        parent_dir,
+                    }
+                }
+                crate::devfs::DevFdMagicTarget::Special(special) => {
+                    let special = special.persistent_inode().unwrap_or(special);
+                    crate::devfs::DevFdMagicTarget::Special(special)
+                }
+            };
             let magic_fd_target = if let Some(dev_fd) =
                 next.inode
                     .as_any()
@@ -4912,7 +4968,9 @@ fn resolve_at_inner(
                 if flags.beneath() || flags.in_root() {
                     return Err(FsError::CrossDev);
                 }
-                Some(locks.with_released_if(true, || dev_fd.resolve_magic_target())?)
+                Some(locks.with_released_if(true, || {
+                    dev_fd.resolve_magic_target().map(unwrap_magic_target)
+                })?)
             } else if let Some(proc_fd) = next
                 .inode
                 .as_any()
@@ -4921,7 +4979,9 @@ fn resolve_at_inner(
                 if flags.beneath() || flags.in_root() {
                     return Err(FsError::CrossDev);
                 }
-                Some(locks.with_released_if(true, || proc_fd.resolve_magic_target())?)
+                Some(locks.with_released_if(true, || {
+                    proc_fd.resolve_magic_target().map(unwrap_magic_target)
+                })?)
             } else {
                 None
             };

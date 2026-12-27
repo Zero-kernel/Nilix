@@ -23,6 +23,7 @@ SECTIONS {
     .text : AT(KERNEL_PHYS_BASE) {
         PROVIDE(text_start = .);
         *(.text._start)  /* 确保 _start 在最前面 */
+        *(.text.kprobe_selftest)  /* 独立于 probe/arch/livepatch 黑名单区间 */
         *(.text .text.*)
         . = ALIGN(4096);  /* 页对齐 */
         PROVIDE(text_end = .);

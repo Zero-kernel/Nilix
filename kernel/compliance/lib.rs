@@ -17,9 +17,16 @@
 //!
 //! Once enabled, FIPS mode is **sticky** and cannot be disabled until reboot.
 //! In FIPS mode:
-//! - Non-FIPS algorithms (ChaCha20) are blocked or replaced
-//! - Cryptographic operations are logged to audit
-//! - Self-tests may be required before crypto use
+//! - Cryptographic Known Answer Tests (SHA-256 including SHA-NI, HMAC-SHA256
+//!   including midstate SHA-NI and software batch paths, and ECDSA P-256) run
+//!   before entering `Enabled`
+//! - Non-FIPS algorithms (ChaCha20 RNG / keystream, non-FIPS kdump fallback)
+//!   are blocked or replaced with FIPS-approved hardware entropy in `Enabled`,
+//!   and fail closed in `Failed`
+//! - FIPS state transitions (enable success / failure) are logged to audit
+//! - If FIPS enters `Failed`, fail-closed enforcement refuses `livepatch`
+//!   signature verification and `lsm::ima` enforce-mode appraisal while keeping
+//!   the audit log chain available so failure records are not dropped
 
 #![no_std]
 #![allow(clippy::should_implement_trait)]
@@ -474,15 +481,26 @@ pub fn enable_fips_mode_for(subject: audit::AuditSubject) -> Result<(), FipsErro
         FipsState::Disabled => {}
     }
 
-    // Run self-tests (placeholder - real implementation would test crypto)
+    // Run FIPS Known Answer Tests covering SHA-256 (software + SHA-NI),
+    // HMAC-SHA256 (streaming + midstate SHA-NI + midstate SW batch), and ECDSA P-256.
     if !run_fips_self_tests() {
-        security::fips::set_fips_state(FipsState::Failed);
+        // Ensure any faulty hardware SHA-NI path is disabled BEFORE emitting the
+        // failure audit record so the audit chain executes on portable software SHA-256.
+        audit::crypto::disable_sha_ni();
+        let _ = security::fips::set_fips_state(FipsState::Failed);
         emit_fips_audit_event(subject, false);
         return Err(FipsError::SelfTestFailed);
     }
 
-    // Enable FIPS mode (sticky)
-    security::fips::set_fips_state(FipsState::Enabled);
+    // Enable FIPS mode (sticky) and verify the actually published state:
+    // `security::fips::GLOBAL_FIPS` writes directly to the canonical
+    // `kernel_crypto::fips` atomic, so `Failed` publishes atomically to
+    // `security`, `livepatch`, and `lsm::ima` with zero race window.
+    let resulting = security::fips::set_fips_state(FipsState::Enabled);
+    if resulting != FipsState::Enabled {
+        emit_fips_audit_event(subject, false);
+        return Err(FipsError::EnableFailed);
+    }
     emit_fips_audit_event(subject, true);
 
     Ok(())
@@ -666,8 +684,7 @@ mod fips_kat {
             return false;
         }
 
-        // Test 3: Long message (streaming, no heap allocation)
-        // Uses 64-byte blocks to match SHA-256 block size
+        // Test 3a: Long message (streaming, 64-byte blocks -> exercises portable compressor)
         let mut hasher = crypto::StreamingSha256::new();
         let block = [b'a'; 64];
         let mut remaining = 1_000_000usize;
@@ -682,7 +699,44 @@ mod fips_kat {
             return false;
         }
 
+        // Test 3b: Long message fed in 4096-byte slices -> crosses the 128-byte
+        // threshold and exercises hardware `sha_ni::try_compress_blocks` when
+        // SHA-NI is active (and multi-block `compress_blocks_sw` otherwise).
+        static A_SLICE_4096: [u8; 4096] = [b'a'; 4096];
+        let mut hw_hasher = crypto::RawSha256::new();
+        let mut used_hw = false;
+        let mut rem_4k = 1_000_000usize;
+        while rem_4k >= A_SLICE_4096.len() {
+            used_hw |= hw_hasher.update_report_hw(&A_SLICE_4096);
+            rem_4k -= A_SLICE_4096.len();
+        }
+        if rem_4k != 0 {
+            used_hw |= hw_hasher.update_report_hw(&A_SLICE_4096[..rem_4k]);
+        }
+        if crypto::sha_ni_active() && !used_hw {
+            crypto::disable_sha_ni();
+            return false;
+        }
+        if !ct_eq(&hw_hasher.finalize(), &EXPECT_1M_A) {
+            if used_hw {
+                crypto::disable_sha_ni();
+            }
+            return false;
+        }
+
         true
+    }
+
+    #[inline]
+    fn with_kat_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::without_interrupts(f)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            f()
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -690,6 +744,14 @@ mod fips_kat {
     // ------------------------------------------------------------------------
 
     /// HMAC-SHA256 Known Answer Tests using NIST CSRC example values.
+    ///
+    /// Exercises ALL production HMAC-SHA256 code paths:
+    /// - Streaming `audit::crypto::hmac_sha256_digest`
+    /// - Midstate hardware SHA-NI `with_sha_ni_batch_irqs_disabled` +
+    ///   `try_hmac_from_midstates_padded_into` (fails KAT if `sha_ni_active()`
+    ///   is true yet hardware execution did not occur)
+    /// - Midstate batched software `hmac_from_midstates_padded_with_session_sw_batch`
+    ///   with token `None`
     ///
     /// Test vectors from NIST CSRC HMAC_SHA256.pdf:
     /// - Key length = block length (64 bytes)
@@ -721,35 +783,115 @@ mod fips_kat {
             0x1b, 0x78, 0x37, 0x8d,
         ];
 
-        // Test 1: Key length = block length (64 bytes)
         let mut key_64 = [0u8; 64];
         for (i, b) in key_64.iter_mut().enumerate() {
             *b = i as u8;
         }
-        let mac = crypto::hmac_sha256_digest(&key_64, b"Sample message for keylen=blocklen");
-        if !ct_eq(&mac, &EXPECTED_HMAC_KEY_EQ_BLOCK) {
-            return false;
-        }
-
-        // Test 2: Key length < block length (32 bytes)
         let mut key_32 = [0u8; 32];
         for (i, b) in key_32.iter_mut().enumerate() {
             *b = i as u8;
         }
-        let mac = crypto::hmac_sha256_digest(&key_32, b"Sample message for keylen<blocklen");
-        if !ct_eq(&mac, &EXPECTED_HMAC_KEY_LT_BLOCK) {
-            return false;
-        }
-
-        // Test 3: Key length > block length (100 bytes)
-        // This exercises the HMAC key hashing path
         let mut key_100 = [0u8; 100];
         for (i, b) in key_100.iter_mut().enumerate() {
             *b = i as u8;
         }
-        let mac = crypto::hmac_sha256_digest(&key_100, b"Sample message for keylen=blocklen");
-        if !ct_eq(&mac, &EXPECTED_HMAC_KEY_GT_BLOCK) {
-            return false;
+
+        let vectors: [(&[u8], &[u8], &[u8; 32]); 3] = [
+            (
+                &key_64,
+                b"Sample message for keylen=blocklen",
+                &EXPECTED_HMAC_KEY_EQ_BLOCK,
+            ),
+            (
+                &key_32,
+                b"Sample message for keylen<blocklen",
+                &EXPECTED_HMAC_KEY_LT_BLOCK,
+            ),
+            (
+                &key_100,
+                b"Sample message for keylen=blocklen",
+                &EXPECTED_HMAC_KEY_GT_BLOCK,
+            ),
+        ];
+
+        let sha_ni_expected = crypto::sha_ni_active();
+        let mut sw_scratch = crypto::SwHmacBatchScratch::new();
+
+        for (key, msg, expected) in vectors {
+            // 1) Streaming path
+            let mac = crypto::hmac_sha256_digest(key, msg);
+            if !ct_eq(&mac, expected) {
+                return false;
+            }
+
+            // Derive RFC 2104 ipad/opad midstates and 64-byte padded inner block.
+            let mut key_block = [0u8; 64];
+            if key.len() > 64 {
+                let kh = crypto::sha256_digest(key);
+                key_block[..32].copy_from_slice(&kh);
+            } else {
+                key_block[..key.len()].copy_from_slice(key);
+            }
+            let mut ipad_blk = [0x36u8; 64];
+            let mut opad_blk = [0x5cu8; 64];
+            for i in 0..64 {
+                ipad_blk[i] ^= key_block[i];
+                opad_blk[i] ^= key_block[i];
+            }
+            let mut ipad_state = [0u32; 8];
+            let mut opad_state = [0u32; 8];
+            crypto::RawSha256::compute_block_midstate(&ipad_blk, &mut ipad_state);
+            crypto::RawSha256::compute_block_midstate(&opad_blk, &mut opad_state);
+
+            let mut padded = [0u8; 64];
+            padded[..msg.len()].copy_from_slice(msg);
+            padded[msg.len()] = 0x80;
+            let inner_bits = (64u64 + msg.len() as u64) * 8;
+            padded[56..64].copy_from_slice(&inner_bits.to_be_bytes());
+
+            // 2) Hardware SHA-NI midstate batch path (under without_interrupts)
+            let mut hw_mac = [0u8; 32];
+            let mut sha_scratch = crypto::ShaNiScratch::uninit();
+            let used_hw = with_kat_irqs_disabled(|| {
+                // SAFETY: Interrupts are masked on bare metal and the closure
+                // performs only pure in-memory SHA-NI HMAC instructions.
+                unsafe {
+                    crypto::with_sha_ni_batch_irqs_disabled(|token| match token {
+                        Some(t) => t.try_hmac_from_midstates_padded_into(
+                            &ipad_state,
+                            &opad_state,
+                            &padded,
+                            &mut hw_mac,
+                            &mut sha_scratch,
+                        ),
+                        None => false,
+                    })
+                }
+            });
+            if used_hw {
+                crypto::ShaNiScratch::scrub(&mut sha_scratch);
+                if !ct_eq(&hw_mac, expected) {
+                    crypto::disable_sha_ni();
+                    return false;
+                }
+            } else if sha_ni_expected {
+                crypto::disable_sha_ni();
+                return false;
+            }
+
+            // 3) Batched software midstate path with token = None
+            let (sw_mac, sw_used_hw) =
+                crypto::RawSha256::hmac_from_midstates_padded_with_session_sw_batch(
+                    &ipad_state,
+                    &opad_state,
+                    &padded,
+                    None,
+                    &mut sha_scratch,
+                    &mut sw_scratch,
+                );
+            if sw_used_hw || !ct_eq(&sw_mac, expected) {
+                return false;
+            }
         }
 
         true
@@ -983,6 +1125,21 @@ pub fn parse_boot_profile(
 #[cfg(test)]
 mod boot_profile_tests {
     use super::*;
+    use spin::Mutex;
+
+    static FIPS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct FipsTestResetGuard;
+    impl Drop for FipsTestResetGuard {
+        fn drop(&mut self) {
+            audit::crypto::set_sha_ni_compress_fault_for_test(false);
+            audit::crypto::set_sha_ni_hmac_fault_for_test(false);
+            audit::crypto::reset_sha_ni_state_for_test();
+            security::fips::reset_fips_state_for_test();
+            audit::crypto::reset_fips_state_for_test();
+        }
+    }
+
     #[test]
     fn malformed_profiles_cannot_fall_back_to_balanced() {
         for input in [
@@ -1008,6 +1165,11 @@ mod boot_profile_tests {
 
     #[test]
     fn fips_policy_only_permits_kat_verified_algorithms() {
+        let _lock = FIPS_TEST_LOCK.lock();
+        let _reset = FipsTestResetGuard;
+        security::fips::reset_fips_state_for_test();
+        audit::crypto::reset_fips_state_for_test();
+
         assert_eq!(enable_fips_mode(), Ok(()));
         assert!(is_algorithm_permitted(CryptoAlgorithm::Sha256));
         assert!(is_algorithm_permitted(CryptoAlgorithm::HmacSha256));
@@ -1029,5 +1191,70 @@ mod boot_profile_tests {
                 unverified
             );
         }
+    }
+
+    #[test]
+    fn fips_kat_catches_sha_ni_compress_and_hmac_bit_flips() {
+        let _lock = FIPS_TEST_LOCK.lock();
+        let _reset = FipsTestResetGuard;
+
+        // Warm up SHA-NI detection with fault hooks disabled.
+        let active = audit::crypto::sha_ni_active();
+        assert!(fips_kat::run_all(), "baseline FIPS KAT must pass");
+        if !active {
+            return;
+        }
+
+        audit::crypto::set_sha_ni_compress_fault_for_test(true);
+        assert!(
+            !fips_kat::run_all(),
+            "run_all() must return false when try_compress_blocks flips a bit"
+        );
+        assert!(
+            !audit::crypto::sha_ni_active(),
+            "SHA-NI must be disabled after a compress KAT failure"
+        );
+        audit::crypto::set_sha_ni_compress_fault_for_test(false);
+        audit::crypto::reset_sha_ni_state_for_test();
+        assert!(audit::crypto::sha_ni_active());
+
+        audit::crypto::set_sha_ni_hmac_fault_for_test(true);
+        assert!(
+            !fips_kat::run_all(),
+            "run_all() must return false when hmac_from_midstates_padded_asm_into flips a bit"
+        );
+        assert!(
+            !audit::crypto::sha_ni_active(),
+            "SHA-NI must be disabled after an HMAC KAT failure"
+        );
+        audit::crypto::set_sha_ni_hmac_fault_for_test(false);
+        audit::crypto::reset_sha_ni_state_for_test();
+
+        assert!(fips_kat::run_all(), "KAT must pass again once faults clear");
+    }
+
+    #[test]
+    fn enable_fips_mode_returns_enable_failed_when_state_drains_to_failed() {
+        let _lock = FIPS_TEST_LOCK.lock();
+        let _reset = FipsTestResetGuard;
+        security::fips::reset_fips_state_for_test();
+        audit::crypto::reset_fips_state_for_test();
+
+        security::fips::set_gate_spin_limit_for_test(64);
+        let active_guard = security::fips::acquire_non_fips_guard_for_test()
+            .expect("must acquire active non-FIPS guard while Disabled");
+
+        // Self-tests pass, then set_fips_state(Enabled) times out draining the
+        // held guard and publishes Failed; enable_fips_mode must report EnableFailed.
+        assert_eq!(enable_fips_mode(), Err(FipsError::EnableFailed));
+        assert_eq!(fips_state(), FipsState::Failed);
+        assert!(audit::crypto::is_fips_failed());
+        assert!(!is_algorithm_permitted(CryptoAlgorithm::Sha256));
+        assert!(!is_algorithm_permitted(CryptoAlgorithm::HmacSha256));
+        assert!(!is_algorithm_permitted(CryptoAlgorithm::EcdsaP256));
+
+        // Subsequent calls also observe Failed and return EnableFailed.
+        assert_eq!(enable_fips_mode(), Err(FipsError::EnableFailed));
+        drop(active_guard);
     }
 }

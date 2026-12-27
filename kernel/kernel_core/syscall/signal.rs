@@ -375,9 +375,10 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         return None;
     }
 
+    let clean_args = super::mask_audited_syscall_args(62, *args);
     let _ = audit::emit_syscall_fast(
         62,
-        args,
+        &clean_args,
         false,
         AuditOutcome::Success,
         0,
@@ -4500,6 +4501,51 @@ pub fn finish_irq_signal_delivery(
 /// Attempt handler delivery with IRQs masked. Contention defers delivery
 /// with `Ok(None)`. A failed rseq fixup must be signalled after restoring
 /// IRQs, without attempting another rseq fixup on the same return.
+/// Non-blocking IRQ-context pre-check for whether `pid` currently has any
+/// unblocked deliverable signal (or tracer-approved injected signal).
+///
+/// Returns:
+/// - `Some(true)`: at least one unblocked signal may be deliverable (caller
+///   should capture FPU state and invoke [`try_deliver_signal_on_irq_return`]).
+/// - `Some(false)`: definitely no deliverable signal right now (caller can
+///   skip FPU `XSAVE`/capture on this tick).
+/// - `None`: `PROCESS_TABLE` or the PCB lock was contended (caller should
+///   defer delivery and request reschedule rather than fabricating state).
+pub fn try_has_deliverable_irq_signal(pid: u64) -> Option<bool> {
+    let Some(proc_opt) = try_get_process(pid as ProcessId) else {
+        return None;
+    };
+    let Some(proc_arc) = proc_opt else {
+        return Some(false);
+    };
+    let Some(proc_guard) = proc_arc.try_lock() else {
+        return None;
+    };
+    if proc_guard
+        .pending_kill
+        .load(core::sync::atomic::Ordering::Acquire)
+        || proc_guard.pid as u64 != pid
+        || matches!(
+            proc_guard.state,
+            ProcessState::Zombie | ProcessState::Terminated
+        )
+        || proc_guard.exec_in_progress
+    {
+        return Some(false);
+    }
+    let blocked = proc_guard.blocked & !crate::signal::uncatchable_mask();
+    if let Some(approved) = proc_guard.ptrace_injected_sig {
+        if blocked & approved.bit() == 0 {
+            return Some(true);
+        }
+    }
+    if proc_guard.tracer_pid.is_some() {
+        return Some(false);
+    }
+    let pending = proc_guard.pending_bits() & !crate::signal::uncatchable_mask();
+    Some((pending & !blocked) != 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn try_deliver_signal_on_irq_return(
     pid: u64,

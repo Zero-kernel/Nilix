@@ -40,6 +40,8 @@ pub mod oom_killer;
 pub mod page_cache;
 pub mod page_table;
 pub mod reclaim;
+/// S7: Shared resource accounting ledger (per-UID / per-namespace / cgroup quotas).
+pub mod resource_ledger;
 /// Sharded O(1) physical reverse-mapping (`rmap`) table.
 pub mod rmap;
 /// buddy-backed slab + large-page kernel heap allocator.
@@ -56,11 +58,13 @@ pub use admitted::{
     RetiredAdmittedVecCapacity,
 };
 pub use buddy_allocator::{
-    alloc_2m_huge_frame_as_order0, compute_low_watermark_pages, low_watermark_pages,
-    low_watermark_reclaim_stats, register_low_watermark_reclaim_hook,
-    try_alloc_2m_huge_frame_as_order0_nonblocking, LowWatermarkReclaimHook,
-    LowWatermarkReclaimOutcome, LowWatermarkReclaimStats, HUGE_PAGE_2M_ORDER, HUGE_PAGE_2M_PAGES,
-    HUGE_PAGE_2M_SIZE,
+    alloc_2m_huge_frame_as_order0, compute_low_watermark_pages, compute_min_watermark_pages,
+    low_watermark_pages, low_watermark_reclaim_stats, min_watermark_pages,
+    register_emergency_alloc_hook, register_low_watermark_reclaim_hook,
+    try_alloc_2m_huge_frame_as_order0_nonblocking, try_alloc_physical_pages_with_class,
+    try_alloc_zeroed_order0_nonblocking_with_class, AllocClass, EmergencyAllocHook,
+    LowWatermarkReclaimHook, LowWatermarkReclaimOutcome, LowWatermarkReclaimStats,
+    HUGE_PAGE_2M_ORDER, HUGE_PAGE_2M_PAGES, HUGE_PAGE_2M_SIZE,
 };
 pub use capabilities::{
     run_memory_capability_self_test, NumaAllocation, NumaAllocator, NumaError, SlabCache,
@@ -129,6 +133,11 @@ pub use page_table::{
     DIRECT_MAP_PML4_INDEX, KERNEL_VIRT_BASE, KPATCH_EXEC_REGION_BASE, KPATCH_EXEC_REGION_END,
     KPATCH_EXEC_REGION_PAGES, KSTACK_REGION_BASE, KSTACK_REGION_END, MAX_BPF_JIT_PAGES,
     MAX_DIRECT_MAP_LIMIT, MAX_KPATCH_EXEC_PAGES, PHYSICAL_MEMORY_OFFSET, TEXT_POKE_WINDOW_VA,
+};
+pub use resource_ledger::{
+    BoundedLedgerGuard, BoundedResourceLedger, LedgerError, LedgerGuard, MultiOwnerLedgerGuard,
+    OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger, ResourcePrincipal, StaticAtomicLedger,
+    StaticLedgerGuard, TransferPolicy, STATIC_SLOT_UNCHARGED, UNMAPPED_HOST_UID,
 };
 pub use rmap::{
     rmap_add, rmap_clone_from_parent_batch, rmap_collect_for_frame, rmap_collect_for_frame_checked,

@@ -42,14 +42,6 @@ const MAX_CGROUP_NAMES: usize = 4096;
 static CGROUP_NAMES: Mutex<AdmittedVec<(CgroupId, CgroupId, AdmittedString)>> =
     Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
 
-/// Bounded per-cgroup `cpuset.cpus` bitmask overrides (0 means inherit from parent).
-static CGROUP_CPUSET_CPUS: Mutex<AdmittedVec<(CgroupId, u64)>> =
-    Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
-
-/// Bounded per-cgroup `cpuset.mems` bitmask overrides (0 means inherit from parent).
-static CGROUP_CPUSET_MEMS: Mutex<AdmittedVec<(CgroupId, u64)>> =
-    Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
-
 fn online_cpu_mask() -> u64 {
     let raw = kernel_core::online_cpu_mask();
     if raw == 0 {
@@ -142,86 +134,6 @@ fn format_cpulist(mask: u64) -> Result<AdmittedString, FsError> {
     }
     out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
     Ok(out)
-}
-
-fn get_cpuset_override(
-    table: &Mutex<AdmittedVec<(CgroupId, u64)>>,
-    cgroup_id: CgroupId,
-) -> Option<u64> {
-    table
-        .lock()
-        .as_slice()
-        .iter()
-        .find(|(cid, _)| *cid == cgroup_id)
-        .map(|(_, mask)| *mask)
-}
-
-fn set_cpuset_override(
-    table: &Mutex<AdmittedVec<(CgroupId, u64)>>,
-    cgroup_id: CgroupId,
-    mask: u64,
-) -> Result<(), FsError> {
-    let mut guard = table.lock();
-    if mask == 0 {
-        if let Some(pos) = guard
-            .as_slice()
-            .iter()
-            .position(|(cid, _)| *cid == cgroup_id)
-        {
-            guard.remove(pos);
-        }
-        return Ok(());
-    }
-    if let Some((_, existing)) = guard
-        .as_mut_slice()
-        .iter_mut()
-        .find(|(cid, _)| *cid == cgroup_id)
-    {
-        *existing = mask;
-        return Ok(());
-    }
-    if guard.len() >= MAX_CGROUP_NAMES {
-        return Err(FsError::NoSpace);
-    }
-    guard
-        .try_push((cgroup_id, mask))
-        .map_err(|_| FsError::NoMem)?;
-    Ok(())
-}
-
-fn effective_cpuset_mask(
-    table: &Mutex<AdmittedVec<(CgroupId, u64)>>,
-    cgroup: &CgroupArc,
-    root_default: u64,
-) -> u64 {
-    // Collect ancestor chain leaf -> root on the stack, then intersect top-down
-    // so a child cgroup can never widen its effective cpuset beyond its parent.
-    let mut chain = [0 as CgroupId; 64];
-    let mut len = 0usize;
-    let mut cur = Some(Arc::clone(cgroup));
-    while let Some(cg) = cur {
-        if len >= chain.len() {
-            break;
-        }
-        chain[len] = cg.id();
-        len += 1;
-        cur = cg.parent();
-    }
-    let mut eff = root_default;
-    for &cid in chain[..len].iter().rev() {
-        if let Some(mask) = get_cpuset_override(table, cid) {
-            let next = eff & mask;
-            if next != 0 {
-                eff = next;
-            }
-        }
-    }
-    eff
-}
-
-fn cleanup_cgroup_metadata(cgroup_id: CgroupId) {
-    let _ = set_cpuset_override(&CGROUP_CPUSET_CPUS, cgroup_id, 0);
-    let _ = set_cpuset_override(&CGROUP_CPUSET_MEMS, cgroup_id, 0);
 }
 
 fn register_cgroup_name(
@@ -906,7 +818,6 @@ impl FileSystem for CgroupFs {
         match cgroup::delete_cgroup(child_id) {
             Ok(()) => {
                 unregister_cgroup_name(child_id);
-                cleanup_cgroup_metadata(child_id);
                 Ok(())
             }
             // Cgroup rmdir of a non-empty cgroup is EBUSY in Linux (NOT
@@ -1359,162 +1270,225 @@ impl CgroupCtrlInode {
                 );
                 Some(w.len)
             }
+            CtrlKind::Procs | CtrlKind::Threads => {
+                let stats = cgroup.get_stats();
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!("# {} tasks attached\n", stats.pids_current),
+                );
+                Some(w.len)
+            }
+            CtrlKind::Controllers | CtrlKind::SubtreeControl => {
+                let controllers = cgroup.controllers();
+                let mut first = true;
+                for (flag, name) in [
+                    (CgroupControllers::CPU, "cpu"),
+                    (CgroupControllers::MEMORY, "memory"),
+                    (CgroupControllers::PIDS, "pids"),
+                    (CgroupControllers::IO, "io"),
+                    (CgroupControllers::FILES, "files"),
+                    (CgroupControllers::NET, "net"),
+                ] {
+                    if controllers.contains(flag) {
+                        if !first {
+                            let _ = core::fmt::Write::write_str(&mut w, " ");
+                        }
+                        let _ = core::fmt::Write::write_str(&mut w, name);
+                        first = false;
+                    }
+                }
+                let _ = core::fmt::Write::write_str(&mut w, "\n");
+                Some(w.len)
+            }
+            CtrlKind::CpuWeight => {
+                let limits = cgroup.limits();
+                let weight = limits.cpu_weight.unwrap_or(100);
+                let _ = core::fmt::write(&mut w, format_args!("{}\n", weight));
+                Some(w.len)
+            }
+            CtrlKind::CpuMax => {
+                let limits = cgroup.limits();
+                match limits.cpu_max {
+                    Some((quota, period)) if quota == u64::MAX => {
+                        let _ = core::fmt::write(&mut w, format_args!("max {}\n", period));
+                    }
+                    Some((quota, period)) => {
+                        let _ = core::fmt::write(&mut w, format_args!("{} {}\n", quota, period));
+                    }
+                    None => {
+                        let _ = core::fmt::Write::write_str(&mut w, "max 100000\n");
+                    }
+                }
+                Some(w.len)
+            }
+            CtrlKind::MemoryMax => {
+                let limits = cgroup.limits();
+                match limits.memory_max {
+                    Some(max) if max != u64::MAX => {
+                        let _ = core::fmt::write(&mut w, format_args!("{}\n", max));
+                    }
+                    _ => {
+                        let _ = core::fmt::Write::write_str(&mut w, "max\n");
+                    }
+                }
+                Some(w.len)
+            }
+            CtrlKind::MemoryHigh => {
+                let limits = cgroup.limits();
+                match limits.memory_high {
+                    Some(high) if high != u64::MAX => {
+                        let _ = core::fmt::write(&mut w, format_args!("{}\n", high));
+                    }
+                    _ => {
+                        let _ = core::fmt::Write::write_str(&mut w, "max\n");
+                    }
+                }
+                Some(w.len)
+            }
+            CtrlKind::MemoryCurrent => {
+                let stats = cgroup.get_stats();
+                let _ = core::fmt::write(&mut w, format_args!("{}\n", stats.memory_current));
+                Some(w.len)
+            }
+            CtrlKind::PidsMax => {
+                let limits = cgroup.limits();
+                match limits.pids_max {
+                    Some(max) if max != u64::MAX => {
+                        let _ = core::fmt::write(&mut w, format_args!("{}\n", max));
+                    }
+                    _ => {
+                        let _ = core::fmt::Write::write_str(&mut w, "max\n");
+                    }
+                }
+                Some(w.len)
+            }
+            CtrlKind::PidsCurrent => {
+                let stats = cgroup.get_stats();
+                let _ = core::fmt::write(&mut w, format_args!("{}\n", stats.pids_current));
+                Some(w.len)
+            }
+            CtrlKind::IoMax => {
+                let limits = cgroup.limits();
+                match (limits.io_max_bytes_per_sec, limits.io_max_iops_per_sec) {
+                    (Some(bps), Some(iops)) => {
+                        let _ = core::fmt::write(
+                            &mut w,
+                            format_args!(
+                                "rbps={} wbps={} riops={} wiops={}\n",
+                                bps, bps, iops, iops
+                            ),
+                        );
+                    }
+                    (Some(bps), None) => {
+                        let _ =
+                            core::fmt::write(&mut w, format_args!("rbps={} wbps={}\n", bps, bps));
+                    }
+                    (None, Some(iops)) => {
+                        let _ = core::fmt::write(
+                            &mut w,
+                            format_args!("riops={} wiops={}\n", iops, iops),
+                        );
+                    }
+                    (None, None) => {
+                        let _ = core::fmt::Write::write_str(&mut w, "default\n");
+                    }
+                }
+                Some(w.len)
+            }
+            CtrlKind::IoStat => {
+                let stats = cgroup.get_stats();
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!(
+                        "rbytes={} wbytes={} rios={} wios={} throttle_events={}\n",
+                        stats.io_read_bytes,
+                        stats.io_write_bytes,
+                        stats.io_read_ios,
+                        stats.io_write_ios,
+                        stats.io_throttle_events
+                    ),
+                );
+                Some(w.len)
+            }
+            CtrlKind::FilesMax => {
+                let limits = cgroup.limits();
+                match limits.fds_max {
+                    Some(max) if max != u64::MAX => {
+                        let _ = core::fmt::write(&mut w, format_args!("{}\n", max));
+                    }
+                    _ => {
+                        let _ = core::fmt::Write::write_str(&mut w, "max\n");
+                    }
+                }
+                Some(w.len)
+            }
+            CtrlKind::FilesCurrent => {
+                let stats = cgroup.get_stats();
+                let _ = core::fmt::write(&mut w, format_args!("{}\n", stats.fds_current));
+                Some(w.len)
+            }
+            CtrlKind::PortsMax => {
+                let limits = cgroup.limits();
+                match limits.ports_max {
+                    Some(max) if max != u64::MAX => {
+                        let _ = core::fmt::write(&mut w, format_args!("{}\n", max));
+                    }
+                    _ => {
+                        let _ = core::fmt::Write::write_str(&mut w, "max\n");
+                    }
+                }
+                Some(w.len)
+            }
+            CtrlKind::PortsCurrent => {
+                let stats = cgroup.get_stats();
+                let _ = core::fmt::write(&mut w, format_args!("{}\n", stats.ports_current));
+                Some(w.len)
+            }
+            CtrlKind::VfsDirMax => {
+                let limits = cgroup.limits();
+                match limits.vfs_dir_max {
+                    Some(max) if max != u64::MAX => {
+                        let _ = core::fmt::write(&mut w, format_args!("{}\n", max));
+                    }
+                    _ => {
+                        let _ = core::fmt::Write::write_str(&mut w, "max\n");
+                    }
+                }
+                Some(w.len)
+            }
+            CtrlKind::VfsDirCurrent => {
+                let stats = cgroup.get_stats();
+                let _ = core::fmt::write(&mut w, format_args!("{}\n", stats.vfs_dir_current));
+                Some(w.len)
+            }
+            CtrlKind::Kill | CtrlKind::MemoryReclaim => Some(0),
             _ => None,
         }
     }
 
     /// Formatting only; callers must authorize before exposing these values.
     fn format_content(&self, cgroup: &CgroupArc) -> String {
-        let limits = cgroup.limits();
-        let stats = cgroup.get_stats();
+        let mut stack_buf = [0u8; 512];
+        if let Some(len) = self.format_control_stack(cgroup, &mut stack_buf) {
+            let mut s = String::new();
+            if s.try_reserve_exact(len).is_ok() {
+                if let Ok(text) = core::str::from_utf8(&stack_buf[..len]) {
+                    s.push_str(text);
+                }
+            }
+            return s;
+        }
 
         match self.kind {
-            CtrlKind::Procs | CtrlKind::Threads => {
-                // List attached task PIDs
-                let mut pids = String::new();
-                // Note: We don't have direct access to process list here
-                // In a full implementation, we'd query the cgroup's processes
-                // For now, return empty or stats.pids_current as placeholder
-                format!("# {} tasks attached\n", stats.pids_current)
-            }
-            CtrlKind::Controllers => controllers_string(cgroup.controllers()),
-            // Same as controllers for now (no separate subtree_control field).
-            CtrlKind::SubtreeControl => controllers_string(cgroup.controllers()),
-            CtrlKind::CpuWeight => {
-                let weight = limits.cpu_weight.unwrap_or(100);
-                format!("{}\n", weight)
-            }
-            CtrlKind::CpuMax => {
-                // CF-5 FIX: Display "max" instead of u64::MAX for unlimited quota
-                match limits.cpu_max {
-                    Some((quota, period)) => {
-                        let quota_display = if quota == u64::MAX {
-                            String::from("max")
-                        } else {
-                            // lint-fallible: BOUNDED(u64 decimal, <=20 bytes)
-                            quota.to_string()
-                        };
-                        format!("{} {}\n", quota_display, period)
-                    }
-                    None => String::from("max 100000\n"),
-                }
-            }
-            CtrlKind::MemoryMax => {
-                // CF-5 FIX: Display "max" instead of u64::MAX for unlimited
-                match limits.memory_max {
-                    Some(max) if max == u64::MAX => String::from("max\n"),
-                    Some(max) => format!("{}\n", max),
-                    None => String::from("max\n"),
-                }
-            }
-            CtrlKind::MemoryHigh => {
-                // CF-5 FIX: Display "max" instead of u64::MAX for unlimited
-                match limits.memory_high {
-                    Some(high) if high == u64::MAX => String::from("max\n"),
-                    Some(high) => format!("{}\n", high),
-                    None => String::from("max\n"),
-                }
-            }
-            CtrlKind::MemoryCurrent => {
-                format!("{}\n", stats.memory_current)
-            }
-            CtrlKind::PidsMax => {
-                // CF-5 FIX: Display "max" instead of u64::MAX for unlimited
-                match limits.pids_max {
-                    Some(max) if max == u64::MAX => String::from("max\n"),
-                    Some(max) => format!("{}\n", max),
-                    None => String::from("max\n"),
-                }
-            }
-            CtrlKind::PidsCurrent => {
-                format!("{}\n", stats.pids_current)
-            }
-            CtrlKind::IoMax => {
-                let mut parts = Vec::new();
-                if let Some(bps) = limits.io_max_bytes_per_sec {
-                    // lint-fallible: BOUNDED(<=2 io.max parts: static keys + u64 values)
-                    parts.push(format!("rbps={} wbps={}", bps, bps));
-                }
-                if let Some(iops) = limits.io_max_iops_per_sec {
-                    // lint-fallible: BOUNDED(<=2 io.max parts: static keys + u64 values)
-                    parts.push(format!("riops={} wiops={}", iops, iops));
-                }
-                if parts.is_empty() {
-                    String::from("default\n")
-                } else {
-                    // lint-fallible: BOUNDED(<=2 parts joined)
-                    parts.join(" ") + "\n"
-                }
-            }
-            CtrlKind::IoStat => {
-                format!(
-                    "rbytes={} wbytes={} rios={} wios={} throttle_events={}\n",
-                    stats.io_read_bytes,
-                    stats.io_write_bytes,
-                    stats.io_read_ios,
-                    stats.io_write_ios,
-                    stats.io_throttle_events
-                )
-            }
-            // Files.max — unlimited (None or u64::MAX) prints "max".
-            CtrlKind::FilesMax => match limits.fds_max {
-                Some(max) if max == u64::MAX => String::from("max\n"),
-                Some(max) => format!("{}\n", max),
-                None => String::from("max\n"),
-            },
-            CtrlKind::FilesCurrent => format!("{}\n", stats.fds_current),
-            // Ports.max — unlimited (None or u64::MAX) prints "max".
-            CtrlKind::PortsMax => match limits.ports_max {
-                Some(max) if max == u64::MAX => String::from("max\n"),
-                Some(max) => format!("{}\n", max),
-                None => String::from("max\n"),
-            },
-            CtrlKind::PortsCurrent => format!("{}\n", stats.ports_current),
-            // vfs_dir.max — unlimited (None or u64::MAX) prints "max".
-            CtrlKind::VfsDirMax => match limits.vfs_dir_max {
-                Some(max) if max == u64::MAX => String::from("max\n"),
-                Some(max) => format!("{}\n", max),
-                None => String::from("max\n"),
-            },
-            CtrlKind::VfsDirCurrent => format!("{}\n", stats.vfs_dir_current),
-            CtrlKind::CpuStat
-            | CtrlKind::Events
-            | CtrlKind::Freeze
-            | CtrlKind::Type
-            | CtrlKind::MemoryEvents
-            | CtrlKind::PidsEvents
-            | CtrlKind::Stat
-            | CtrlKind::CpuPressure
-            | CtrlKind::MemoryPressure
-            | CtrlKind::IoPressure
-            | CtrlKind::MemoryStat
-            | CtrlKind::MemoryPeak
-            | CtrlKind::MemoryMin
-            | CtrlKind::MemoryLow
-            | CtrlKind::MemoryOomGroup
-            | CtrlKind::PidsPeak
-            | CtrlKind::CpuWeightNice => {
-                let mut stack_buf = [0u8; 512];
-                let len = self
-                    .format_control_stack(cgroup, &mut stack_buf)
-                    .unwrap_or(0);
-                let mut s = String::new();
-                if s.try_reserve_exact(len).is_ok() {
-                    if let Ok(text) = core::str::from_utf8(&stack_buf[..len]) {
-                        s.push_str(text);
-                    }
-                }
-                s
-            }
             CtrlKind::CpusetCpus => {
-                let mask =
-                    get_cpuset_override(&CGROUP_CPUSET_CPUS, self.cgroup_id).unwrap_or_else(|| {
-                        if self.cgroup_id == 0 {
-                            online_cpu_mask()
-                        } else {
-                            0
-                        }
-                    });
+                let configured = cgroup.cpuset_cpus_configured();
+                let mask = if configured != 0 {
+                    configured
+                } else if self.cgroup_id == 0 {
+                    online_cpu_mask()
+                } else {
+                    0
+                };
                 format_cpulist(mask)
                     .map(|s| {
                         // lint-fallible: BOUNDED(<=256 bytes cpulist formatting)
@@ -1523,7 +1497,7 @@ impl CgroupCtrlInode {
                     .unwrap_or_else(|_| String::from("\n"))
             }
             CtrlKind::CpusetCpusEffective => {
-                let mask = effective_cpuset_mask(&CGROUP_CPUSET_CPUS, &cgroup, online_cpu_mask());
+                let mask = cgroup.effective_cpuset_cpus_mask(online_cpu_mask());
                 format_cpulist(mask)
                     .map(|s| {
                         // lint-fallible: BOUNDED(<=256 bytes cpulist formatting)
@@ -1532,8 +1506,14 @@ impl CgroupCtrlInode {
                     .unwrap_or_else(|_| String::from("0\n"))
             }
             CtrlKind::CpusetMems => {
-                let mask = get_cpuset_override(&CGROUP_CPUSET_MEMS, self.cgroup_id)
-                    .unwrap_or(if self.cgroup_id == 0 { 1 } else { 0 });
+                let configured = cgroup.cpuset_mems_configured();
+                let mask = if configured != 0 {
+                    configured
+                } else if self.cgroup_id == 0 {
+                    1
+                } else {
+                    0
+                };
                 format_cpulist(mask)
                     .map(|s| {
                         // lint-fallible: BOUNDED(<=256 bytes mems list formatting)
@@ -1542,7 +1522,7 @@ impl CgroupCtrlInode {
                     .unwrap_or_else(|_| String::from("\n"))
             }
             CtrlKind::CpusetMemsEffective => {
-                let mask = effective_cpuset_mask(&CGROUP_CPUSET_MEMS, &cgroup, 1);
+                let mask = cgroup.effective_cpuset_mems_mask();
                 format_cpulist(mask)
                     .map(|s| {
                         // lint-fallible: BOUNDED(<=256 bytes mems list formatting)
@@ -1550,7 +1530,7 @@ impl CgroupCtrlInode {
                     })
                     .unwrap_or_else(|_| String::from("0\n"))
             }
-            CtrlKind::Kill | CtrlKind::MemoryReclaim => String::new(),
+            _ => String::new(),
         }
     }
 
@@ -1823,6 +1803,11 @@ impl CgroupCtrlInode {
                 // Still under process lock — no window for concurrent memory ops
                 // to charge against the wrong cgroup.
                 proc_guard.set_cgroup_id(self.cgroup_id);
+                drop(proc_guard);
+                cgroup::notify_task_migrated_cpuset(
+                    self.cgroup_id,
+                    process::current_pid() == Some(pid),
+                );
                 Ok(())
             }
             CtrlKind::SubtreeControl => {
@@ -2109,17 +2094,24 @@ impl CgroupCtrlInode {
                     return Err(FsError::Invalid);
                 }
                 let mask = parse_cpulist(data)?;
-                set_cpuset_override(&CGROUP_CPUSET_CPUS, self.cgroup_id, mask)
+                cgroup::set_cpuset_cpus(self.cgroup_id, mask, online_cpu_mask()).map_err(
+                    |e| match e {
+                        CgroupError::NotFound => FsError::NotFound,
+                        CgroupError::PermissionDenied => FsError::PermDenied,
+                        _ => FsError::Invalid,
+                    },
+                )
             }
             CtrlKind::CpusetMems => {
                 if self.cgroup_id == 0 {
                     return Err(FsError::Invalid);
                 }
                 let mask = parse_cpulist(data)?;
-                if mask != 0 && (mask & !1u64) != 0 {
-                    return Err(FsError::Invalid);
-                }
-                set_cpuset_override(&CGROUP_CPUSET_MEMS, self.cgroup_id, mask)
+                cgroup::set_cpuset_mems(self.cgroup_id, mask).map_err(|e| match e {
+                    CgroupError::NotFound => FsError::NotFound,
+                    CgroupError::PermissionDenied => FsError::PermDenied,
+                    _ => FsError::Invalid,
+                })
             }
             _ => Err(FsError::NotSupported),
         }
@@ -2391,29 +2383,6 @@ fn apply_limit(
 /// file's visibility is advertised here, otherwise `files.max`/`ports.max`/
 /// `vfs_dir.max` would appear in a directory whose controller is unlisted.
 // lint-fallible-fn: BOUNDED(<=6 static controller names + one join; CgroupControllers is a fixed bitflag set)
-fn controllers_string(controllers: CgroupControllers) -> String {
-    let mut parts = Vec::new();
-    if controllers.contains(CgroupControllers::CPU) {
-        parts.push("cpu");
-    }
-    if controllers.contains(CgroupControllers::MEMORY) {
-        parts.push("memory");
-    }
-    if controllers.contains(CgroupControllers::PIDS) {
-        parts.push("pids");
-    }
-    if controllers.contains(CgroupControllers::IO) {
-        parts.push("io");
-    }
-    if controllers.contains(CgroupControllers::FILES) {
-        parts.push("files");
-    }
-    if controllers.contains(CgroupControllers::NET) {
-        parts.push("net");
-    }
-    parts.join(" ") + "\n"
-}
-
 /// J.2 cgroupfs ABI self-test (wired into the kernel boot integration suite).
 ///
 /// Verifies the control-file surface exposing the FILES / NET / MEMORY-vfs_dir
@@ -2683,5 +2652,68 @@ mod tests {
         assert!(parse_memory_reclaim_bytes("").is_err());
         assert!(parse_memory_reclaim_bytes("-4096").is_err());
         assert!(parse_memory_reclaim_bytes("12X").is_err());
+    }
+
+    #[test]
+    fn test_cgroupfs_cpuset_enforces_parent_mask_and_cleans_up_on_delete() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let before = cgroup::active_cpuset_override_count();
+        let cg = cgroup::create_cgroup(0, CgroupControllers::all()).expect("create cgroup");
+        let cg_id = cg.id();
+        let cpus_inode = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(cg_id, CtrlKind::CpusetCpus.index()),
+            cgroup_id: cg_id,
+            kind: CtrlKind::CpusetCpus,
+            _heap_charge: None,
+        };
+        let cpus_eff_inode = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(cg_id, CtrlKind::CpusetCpusEffective.index()),
+            cgroup_id: cg_id,
+            kind: CtrlKind::CpusetCpusEffective,
+            _heap_charge: None,
+        };
+        let mems_inode = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(cg_id, CtrlKind::CpusetMems.index()),
+            cgroup_id: cg_id,
+            kind: CtrlKind::CpusetMems,
+            _heap_charge: None,
+        };
+        let mems_eff_inode = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(cg_id, CtrlKind::CpusetMemsEffective.index()),
+            cgroup_id: cg_id,
+            kind: CtrlKind::CpusetMemsEffective,
+            _heap_charge: None,
+        };
+
+        // Updating cpuset.cpus on CgroupNode updates effective mask and cgroupfs formatting.
+        cgroup::set_cpuset_cpus(cg_id, 1, online_cpu_mask()).expect("set cpuset.cpus=0");
+        assert_eq!(cgroup::effective_cpuset_cpus(cg_id, online_cpu_mask()), 1);
+        assert_eq!(cgroup::active_cpuset_override_count(), before + 1);
+        assert_eq!(cpus_inode.format_content(&cg), "0\n");
+        assert_eq!(cpus_eff_inode.format_content(&cg), "0\n");
+
+        // Writing a CPU mask with no online CPU in common with parent must fail.
+        assert_eq!(
+            cgroup::set_cpuset_cpus(cg_id, 1u64 << 63, online_cpu_mask()),
+            Err(CgroupError::InvalidLimit)
+        );
+
+        // cpuset.mems accepts node 0 and rejects offline node 1.
+        cgroup::set_cpuset_mems(cg_id, 1).expect("set cpuset.mems=0");
+        assert_eq!(mems_inode.format_content(&cg), "0\n");
+        assert_eq!(mems_eff_inode.format_content(&cg), "0\n");
+        assert_eq!(
+            cgroup::set_cpuset_mems(cg_id, 0b10),
+            Err(CgroupError::InvalidLimit)
+        );
+
+        // Syscall-style delete_cgroup cleans up override state with zero leakage (vfs-pseudofs-8).
+        drop(cg);
+        cgroup::delete_cgroup(cg_id).expect("delete cgroup");
+        assert_eq!(cgroup::active_cpuset_override_count(), before);
     }
 }
