@@ -17,7 +17,8 @@
 //!
 //! 2. **Overflow Handling**: Routine traffic can only evict a routine head.
 //!    A protected head pins the contiguous chain against routine overflow.
-//!    Loss is reported in the next record and snapshot/statistics counters.
+//!    The next record covers ring loss. Statistics account separately for
+//!    routine syscalls filtered before staging.
 //!
 //! 3. **Subject/Object Model**: Events capture WHO (subject: pid/uid/gid/cap)
 //!    did WHAT (kind: syscall/fs/ipc) to WHOM (object: path/endpoint/socket).
@@ -500,7 +501,7 @@ pub struct AuditEvent {
     pub arg_count: u8,
     /// Error number (if outcome is Error)
     pub errno: i32,
-    /// Number of events dropped before this one
+    /// Ring losses since the preceding finalized record, excluding producer filtering.
     pub dropped: u64,
     /// Hash of the previous event (for chain verification) - SHA-256
     pub prev_hash: [u8; 32],
@@ -508,21 +509,37 @@ pub struct AuditEvent {
     pub hash: [u8; 32],
 }
 
-/// Security helpers (including capability activity), boot policy, and all
-/// denials bypass both routine limits. Syscall dispatch normally maps EPERM
-/// and EACCES to Denied, but some paths report Error. Ordinary errors such
-/// as ESRCH from probing a nonexistent PID must not unlock the reserve.
+/// Shared by producer admission, ring insertion, head eviction and resize.
+/// Each syscall record starts with its number followed by the raw arguments.
+/// A namespace-local target cannot establish identity with the audit PID.
+/// Only a successful probe with an explicit zero signal is an exception to
+/// the security policy. Protect incomplete records when in doubt.
 #[inline]
-fn is_routine(kind: AuditKind, outcome: AuditOutcome, errno: i32) -> bool {
-    !matches!(kind, AuditKind::Security | AuditKind::Internal)
-        && outcome != AuditOutcome::Denied
-        && !matches!(errno, -1 | -13 | 1 | 13)
-        && (outcome != AuditOutcome::Error || kind == AuditKind::Syscall)
+fn is_routine(kind: AuditKind, outcome: AuditOutcome, errno: i32, args: &[u64]) -> bool {
+    if kind != AuditKind::Syscall || outcome != AuditOutcome::Success || errno != 0 {
+        return false;
+    }
+    let Some((&nr, params)) = args.split_first() else {
+        return false;
+    };
+    match nr {
+        62 | 200 => params.get(1) == Some(&0), // kill, tkill
+        234 => params.get(2) == Some(&0),      // tgkill
+        302 if params.len() < 3 => false,      // missing prlimit64 new_limit
+        _ => !is_security_relevant_syscall(
+            nr,
+            params.first().copied().unwrap_or(0),
+            params.get(2).copied().unwrap_or(0),
+            errno,
+        ),
+    }
 }
 
 impl AuditEvent {
     fn is_routine(&self) -> bool {
-        is_routine(self.kind, self.outcome, self.errno)
+        self.args
+            .get(..self.arg_count as usize)
+            .is_some_and(|args| is_routine(self.kind, self.outcome, self.errno, args))
     }
 
     /// Create a new event (id, dropped, prev_hash, hash filled by ring buffer)
@@ -1507,15 +1524,6 @@ impl AuditRing {
         self.dropped_pending = self.dropped_pending.saturating_add(count);
     }
 
-    // Producer-side filtering has no event ID. Sample its aggregate before
-    // finalization (including quiet reads), without dirtying a global cache
-    // line on every uncontended drain when there was no loss.
-    fn collect_suppressed(&mut self) {
-        if SUPPRESSED_SYSCALLS.load(Ordering::Relaxed) != 0 {
-            self.record_loss(SUPPRESSED_SYSCALLS.swap(0, Ordering::Relaxed));
-        }
-    }
-
     /// Reserve one eighth for security records. Even on tiny rings, routine
     /// traffic must never displace a protected head. Removing an interior
     /// record would break already-exported HMAC links, so when pinned we drop
@@ -1695,9 +1703,12 @@ impl AuditRing {
             self.push(pending.into_audit_event());
             return false;
         }
-        let Some(tail) =
-            self.reserve_slot(is_routine(pending.kind, pending.outcome, pending.errno))
-        else {
+        let Some(tail) = self.reserve_slot(is_routine(
+            pending.kind,
+            pending.outcome,
+            pending.errno,
+            &pending.args[..pending.arg_count as usize],
+        )) else {
             return false;
         };
 
@@ -2023,6 +2034,7 @@ impl AuditRing {
             total_events: self.next_id,
             buffered_events: self.len as u64,
             dropped_events: self.dropped_total,
+            suppressed_syscalls: SUPPRESSED_SYSCALLS.load(Ordering::Relaxed),
             capacity: self.buf.len() as u64,
             tail_hash: self.prev_hash,
         }
@@ -2037,7 +2049,7 @@ impl AuditRing {
 pub struct AuditSnapshot {
     /// Drained events
     pub events: Vec<AuditEvent>,
-    /// Number of events dropped since last snapshot
+    /// Ring losses since last snapshot, excluding producer filtering.
     pub dropped: u64,
     /// Hash of the last event in the chain (SHA-256)
     pub tail_hash: [u8; 32],
@@ -2050,8 +2062,11 @@ pub struct AuditStats {
     pub total_events: u64,
     /// Events currently in buffer
     pub buffered_events: u64,
-    /// Events lost to overflow, routine throttling, or coalescing
+    /// Ring losses from eviction, protected-head overflow and backlog shrink.
     pub dropped_events: u64,
+    /// Cumulative routine syscall throttles and coalesced repeats since boot.
+    /// These have no acceptance sequence and never enter the signed loss count.
+    pub suppressed_syscalls: u64,
     /// Buffer capacity
     pub capacity: u64,
     /// Current tail hash (SHA-256)
@@ -2244,7 +2259,7 @@ pub struct AuditExportRecord {
     pub prev_hash_trunc: [u8; 8],
     /// Truncated `hash` (first 8 bytes of SHA-256).
     pub hash_trunc: [u8; 8],
-    /// Number of events dropped before this one.
+    /// Ring losses since the preceding finalized record, excluding producer filtering.
     pub dropped: u64,
     /// Seventh operation argument.  This occupies the historical reserved
     /// slot so the ABI carries all seven `AuditEvent` args.
@@ -2718,7 +2733,8 @@ fn ensure_hmac_key_authorized() -> Result<(), AuditError> {
 ///   records from the bounded `AuditRing`.
 /// - `All`: selects every dispatched syscall (one-way sticky once `audit::init`
 ///   has completed, honoring `R35-AUDIT-1` no-downgrade semantics).
-/// Both modes apply routine flood control after selection.
+/// Both modes limit only successful ordinary calls and successful signal-zero
+/// probes. Selected denials, errors and other security operations bypass limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SyscallAuditMode {
@@ -2788,7 +2804,6 @@ fn transition_syscall_audit_mode(
 /// Upgrading `SecurityRelevant -> All` is always permitted; downgrading
 /// `All -> SecurityRelevant` after `audit::init()` is rejected with
 /// `AuditError::AccessDenied` (matching `R35-AUDIT-1` no-downgrade semantics).
-/// Both modes apply routine flood control after selection.
 ///
 /// Serialization: all mode transitions lock `AUDIT_RING` (with IRQs disabled
 /// on bare-metal, the exact lock held by `audit::init()` when publishing
@@ -2820,7 +2835,7 @@ pub fn set_syscall_audit_mode(mode: SyscallAuditMode) -> Result<(), AuditError> 
 /// all privilege/credential/sandbox/DAC/mount/namespace/admin/exec/process-creation,
 /// signal-sending, mutating `prctl`/`prlimit64`, and Zero-OS governance/patching/KCOV
 /// syscalls. Signal-sending syscalls always pass this selection step. The emitter
-/// handles successful self probes once all arguments and the subject are known.
+/// classifies signal-zero probes once the signal and outcome are known.
 #[inline]
 pub const fn is_security_relevant_syscall(
     syscall_nr: u64,
@@ -2836,7 +2851,7 @@ pub const fn is_security_relevant_syscall(
         // Process creation, image execution, tracing, cross-process VM access, process-group/session/priority/sched/rlimit/pidfd_getfd changes
         56 | 57 | 58 | 59 | 101 | 109 | 112 | 141 | 142 | 144 | 160 | 310 | 311 | 314 | 322
         | 435 | 438 | 517 => true,
-        // Always select signal syscalls here, before outcome and subject are available.
+        // Always select signal syscalls here, before the signal and outcome are available.
         62 | 129 | 200 | 234 | 297 | 424 => true,
         // Mutating prlimit64 (arg2 = new_limit != NULL)
         302 => arg2 != 0,
@@ -3685,7 +3700,6 @@ fn drain_all_per_cpu_with_token_until_cutoff(
     clear_if_empty: bool,
     cutoff_seq: u64,
 ) -> (bool, usize, bool) {
-    ring.collect_suppressed();
     let mut active_mask = PENDING_CPU_MASK.load(Ordering::SeqCst);
     if active_mask == 0 || max_events == 0 {
         return (false, 0, true);
@@ -4119,8 +4133,6 @@ fn drain_all_per_cpu_locked_bounded_ex(
     max_events: usize,
     clear_if_empty: bool,
 ) -> (bool, usize, bool) {
-    // A quiet queue can still have coalesced repeats since the last drain.
-    ring.collect_suppressed();
     let active_mask = PENDING_CPU_MASK.load(Ordering::Acquire);
     if active_mask == 0 || max_events == 0 {
         return (false, 0, true);
@@ -4504,11 +4516,7 @@ fn admit_in_shard(shard: &mut UidShard, event: PendingAuditEvent) -> bool {
     true
 }
 
-/// Called once before staging, never on retries. Only suppress explicit
-/// successful, positive self probes. In particular tgkill must match BOTH
-/// IDs: no inference about another thread from its group alone. The audit
-/// API supplies a numeric PID, not a PID namespace or separate TID/TGID.
-/// These comparisons cannot resolve namespace aliases.
+/// Apply the UID budget once before staging, never on retries.
 fn admit_syscall(
     subject: AuditSubject,
     object: AuditObject,
@@ -4517,21 +4525,8 @@ fn admit_syscall(
     errno: i32,
     timestamp: u64,
 ) -> bool {
-    if !is_routine(AuditKind::Syscall, outcome, errno) {
+    if !is_routine(AuditKind::Syscall, outcome, errno, args) {
         return true;
-    }
-    let pid = u64::from(subject.pid);
-    if outcome == AuditOutcome::Success
-        && errno == 0
-        && object == AuditObject::None
-        && (1..=i32::MAX as u64).contains(&pid)
-        && match args {
-            [62 | 200, target, 0, ..] => *target == pid,
-            [234, group, target, 0, ..] => *group == pid && *target == pid,
-            _ => false,
-        }
-    {
-        return false;
     }
 
     // TSC fallback timestamps are cycles, not milliseconds. Before timer
@@ -4553,8 +4548,8 @@ fn admit_syscall(
     let shard = &SYSCALL_BUCKETS[subject.uid as usize % UID_SHARDS];
     let admitted = without_interrupts_if_bare_metal(|| admit_in_shard(&mut shard.lock(), event));
     if !admitted {
-        // Fold coalesced repeats and throttling into the existing loss
-        // accounting at drain time, without rewriting signed history.
+        // A later suppression can precede the drain of an earlier record.
+        // Keep it entirely separate from the ring's ordered loss accounting.
         let _ = SUPPRESSED_SYSCALLS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             Some(n.saturating_add(1))
         });
@@ -4651,9 +4646,8 @@ pub fn emit_syscall_fast_in_user_ns(
     };
     let subject = AuditSubject::new_in_user_ns(pid, uid, gid, None, user_ns_id);
 
-    // Compact trailing-zero arg count (min 1 for `syscall_num`): avoids hashing
-    // a 3rd inner SHA-256 block for 0-arg/all-zero-arg syscalls while keeping
-    // every non-zero argument verbatim in `args[..arg_count]`.
+    // Keep explicit zero signals and prlimit64 new_limit in the signed
+    // payload. Admission and later eviction must see the same arguments.
     let (arg_buf, arg_count) = if zero_arg {
         ([syscall_num, 0, 0, 0, 0, 0, 0], 1u8)
     } else {
@@ -4667,7 +4661,12 @@ pub fn emit_syscall_fast_in_user_ns(
             args[5],
         ];
         let mut n = 7u8;
-        while n > 1 && buf[(n - 1) as usize] == 0 {
+        let min_count = match syscall_num {
+            62 | 200 => 3,
+            234 | 302 => 4,
+            _ => 1,
+        };
+        while n > min_count && buf[(n - 1) as usize] == 0 {
             n -= 1;
         }
         (buf, n)
@@ -4676,7 +4675,7 @@ pub fn emit_syscall_fast_in_user_ns(
     if !admit_syscall(
         subject,
         AuditObject::None,
-        &arg_buf,
+        &arg_buf[..arg_count as usize],
         outcome,
         errno,
         timestamp,
@@ -4799,13 +4798,13 @@ pub fn emit(
         timestamp
     };
 
-    // Fast path: stage routine syscall audit events and routine successful
+    // Fast path: stage syscall successes and errors, plus successful
     // capability allocations/revocations (e.g. open/close FD lifecycle) into
     // the current CPU's cache-line-isolated circular buffer (zero global
     // AUDIT_RING lock contention, zero CR0.TS/XMM churn on 63/64 events) while
     // stamping a global `SeqCst` acceptance sequence so cross-CPU drains
     // preserve exact happens-before ordering in the HMAC chain.
-    // All denied/error security events, delegations, LSM/seccomp/cgroup/control
+    // Denied syscalls, security errors, delegations and LSM/seccomp/cgroup/control
     // events bypass staging and flush immediately, and every ring reader
     // (`snapshot`/`export`/`verify`/`stats`/`tail_hash`) drains first.
     let cpu = current_audit_cpu();
@@ -6751,7 +6750,7 @@ mod tests {
     #[test]
     fn test_security_relevant_syscall_filter_policy() {
         // Routine read-only / data-plane syscalls on success are filtered out
-        // so they cannot flood/evict forensic records from the 256-entry ring.
+        // so they cannot flood/evict forensic records from the bounded ring.
         assert!(!is_security_relevant_syscall(39, 0, 0, 0)); // getpid
         assert!(!is_security_relevant_syscall(0, 3, 0, 0)); // read
         assert!(!is_security_relevant_syscall(1, 3, 0, 0)); // write
