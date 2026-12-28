@@ -9233,6 +9233,13 @@ pub struct ExecAcctExt {
     /// (used only during the brief IRQ-disabled window before staged `pub_mono_ns`
     /// is published).
     pub unresolved_weight_len: u8,
+    /// Intrusive FIFO head/tail (1-based index into `sched_policy::UNRESOLVED_WEIGHT_OVERFLOW`,
+    /// `0` = empty) for lossless overflow beyond the 4 inline `unresolved_segs`
+    /// slots. Fits inside existing 5-byte alignment padding before `unresolved_segs`
+    /// (0 bytes added to `ExecAcctExt` and 0 bytes added to `Process` —
+    /// `A22-1 / B22-01 / C22-M2`).
+    pub unresolved_overflow_head: u16,
+    pub unresolved_overflow_tail: u16,
     /// Self-contained Fair/Idle execution segments buffered before staged
     /// `pub_mono_ns` becomes visible (A8-MAJOR-01 / A9-MAJOR-02..05 / A10-MAJOR-02..03).
     pub unresolved_segs: [UnresolvedWeightSeg; MAX_UNRESOLVED_WEIGHT_SEGS],
@@ -9304,6 +9311,8 @@ impl ExecAcctExt {
             mode_peeked_sys_samples: 0,
             committed_cg_scale: 0,
             unresolved_weight_len: 0,
+            unresolved_overflow_head: 0,
+            unresolved_overflow_tail: 0,
             unresolved_segs: [UnresolvedWeightSeg::zeroed(); MAX_UNRESOLVED_WEIGHT_SEGS],
             pending_commit_gen: 0,
             pending_commit_seq: 0,
@@ -9324,7 +9333,9 @@ impl ExecAcctExt {
 
     #[inline]
     pub const fn has_unresolved_weight_work(&self) -> bool {
-        self.unresolved_weight_len > 0 || self.pending_commit_gen != 0
+        self.unresolved_weight_len > 0
+            || self.unresolved_overflow_head != 0
+            || self.pending_commit_gen != 0
     }
 
     #[inline]
@@ -9340,6 +9351,9 @@ impl ExecAcctExt {
     pub fn reset(&mut self) {
         if self.has_unresolved_weight_work() {
             crate::sched_policy::dec_unresolved_weight_pending();
+        }
+        if self.unresolved_overflow_head != 0 {
+            crate::sched_policy::release_unresolved_weight_overflow(self.unresolved_overflow_head);
         }
         if self.exec_pi_fallback_rt_epoch != 0 {
             crate::sched_policy::release_pi_fallback_handle(self.exec_pi_fallback_rt_epoch);
@@ -14223,6 +14237,10 @@ impl Process {
             ext.unresolved_segs[..len]
                 .iter()
                 .any(|s| s.cgroup_id == self.cgroup_id)
+                || crate::sched_policy::unresolved_weight_overflow_has_cgroup(
+                    ext.unresolved_overflow_head,
+                    self.cgroup_id,
+                )
                 || (ext.pending_commit_gen != 0 && ext.pending_commit_cgid == self.cgroup_id)
         };
         if has_unresolved_for_self {

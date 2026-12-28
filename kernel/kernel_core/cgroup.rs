@@ -1878,7 +1878,7 @@ fn record_weight_gen_pub_mono_locked(
                 .store(prev.pub_mono_ns, Ordering::Relaxed);
             slot.prev_pub_seq.store(prev.pub_seq, Ordering::Relaxed);
             slot.prev_committed.store(1, Ordering::Relaxed);
-        } else {
+        } else if !(committed && prev.gen == gen) {
             slot.prev_gen.store(0, Ordering::Relaxed);
             slot.prev_pub_mono_ns.store(0, Ordering::Relaxed);
             slot.prev_pub_seq.store(0, Ordering::Relaxed);
@@ -1942,7 +1942,7 @@ fn read_weight_gen_pub_info_checked(gen: u64) -> Result<Option<(u64, u64, bool)>
             if g == gen {
                 return Ok(Some((mono, pub_seq, committed != 0)));
             }
-            if committed == 0 && pg == gen && pcom != 0 {
+            if pg == gen && pcom != 0 {
                 return Ok(Some((pmono, pseq, true)));
             }
             return Ok(None);
@@ -2244,22 +2244,10 @@ fn record_weight_transition_locked(cgroup_id: CgroupId, gen: u64, new_scale: u64
 }
 
 fn clear_weight_hist_undo_locked() {
-    let mut undo = WEIGHT_HIST_UNDO.lock();
-    for i in 0..undo.len {
-        let entry = undo.entries[i];
-        if (entry.prev_len as usize) >= WEIGHT_HIST_PER_CG_CAP {
-            let slot = &WEIGHT_HIST_SLOTS[entry.slot_idx as usize];
-            let s = slot.seq.load(Ordering::Acquire);
-            slot.seq.store(s.wrapping_add(1), Ordering::Release);
-            core::sync::atomic::fence(Ordering::Release);
-            slot.staged_for_gen.store(0, Ordering::Relaxed);
-            slot.staged_evicted_gen.store(0, Ordering::Relaxed);
-            slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
-            slot.staged_evicted_scale.store(0, Ordering::Relaxed);
-            slot.seq.store(s.wrapping_add(2), Ordering::Release);
-        }
-    }
-    undo.len = 0;
+    // Keep per-slot `staged_evicted_*` shadows intact after commit so buffered
+    // pre-sample work (and Phase-2 replay) can still observe the immediately
+    // evicted committed entry until a subsequent ring wrap replaces it (`A22-2`).
+    WEIGHT_HIST_UNDO.lock().len = 0;
 }
 
 /// Restore every `WEIGHT_HIST_SLOTS` ring entry mutated during an aborted Phase-1
@@ -2411,8 +2399,11 @@ pub fn try_collect_weight_transitions_after(
         if cid != cgroup_id {
             return Err(());
         }
-        let has_shadow =
-            staged_for_gen != 0 && staged_for_gen > up_to_gen && staged_evicted_gen != 0;
+        // Preserve the immediately evicted committed entry both while
+        // `staged_for_gen` is staged AND after it commits (until a subsequent
+        // wrap replaces it), preventing Phase-2 / post-commit replay loss
+        // (`B21-03 / A22-2`).
+        let has_shadow = staged_for_gen != 0 && staged_evicted_gen != 0;
         let effective_evicted_max = if has_shadow {
             staged_prev_evicted_max
         } else {
