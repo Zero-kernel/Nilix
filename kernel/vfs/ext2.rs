@@ -8626,6 +8626,9 @@ pub(crate) struct BlockMountLease {
     /// Optional mounted partition `BlockDevice` handle whose open/mount holder
     /// count prevents concurrent `BLKRRPART` retirement until unmount.
     part_holder: Option<Arc<dyn BlockDevice>>,
+    /// Whether dropping this lease notifies loop autoclear (`true` for real
+    /// mounts/rescans; `false` for transient loop configuration guards).
+    notify_on_drop: bool,
 }
 
 static ACTIVE_BLOCK_MOUNTS: Mutex<[(usize, usize); 64]> = Mutex::new([(0usize, 0usize); 64]);
@@ -8640,6 +8643,34 @@ impl BlockMountLease {
         exclude_single_self_writer: bool,
     ) -> Result<Self, FsError> {
         Self::acquire_inner(key, 0, None, None, exclude_single_self_writer)
+    }
+
+    /// Acquire a transient mount-exclusion lease for a loop device control
+    /// transition (`LOOP_SET_FD`, `LOOP_CONFIGURE`, `LOOP_SET_STATUS64`,
+    /// `LOOP_SET_CAPACITY`, `LOOP_SET_BLOCK_SIZE`, loop `BLKRRPART`).
+    ///
+    /// Rejects any mounted filesystem on `key` or its child partitions while
+    /// permitting the caller's own `O_RDWR` loop control descriptor, and does
+    /// not spuriously trigger `LO_FLAGS_AUTOCLEAR` on drop.
+    pub(crate) fn acquire_for_loop_transition(key: usize) -> Result<Self, FsError> {
+        if key == 0 {
+            return Err(FsError::Invalid);
+        }
+        let mut slots = ACTIVE_BLOCK_MOUNTS.lock();
+        if Self::slots_contain_tree(&slots, key) {
+            return Err(FsError::Busy);
+        }
+        let Some(empty) = slots.iter_mut().find(|slot| slot.0 == 0) else {
+            return Err(FsError::NoMem);
+        };
+        *empty = (key, 0);
+        Ok(Self {
+            key,
+            parent_key: 0,
+            dm_holder: None,
+            part_holder: None,
+            notify_on_drop: false,
+        })
     }
 
     pub(crate) fn acquire_with_parent(key: usize, parent_key: usize) -> Result<Self, FsError> {
@@ -8768,6 +8799,7 @@ impl BlockMountLease {
             parent_key,
             dm_holder,
             part_holder,
+            notify_on_drop: true,
         })
     }
 
@@ -8817,7 +8849,9 @@ impl Drop for BlockMountLease {
         // loop autoclear so `try_begin_retire()` observes zero holders on the
         // just-unmounted partition.
         Self::release_holders(&self.dm_holder, &self.part_holder);
-        crate::loopdev::on_block_mount_released(self.key, self.parent_key);
+        if self.notify_on_drop {
+            crate::loopdev::on_block_mount_released(self.key, self.parent_key);
+        }
     }
 }
 
