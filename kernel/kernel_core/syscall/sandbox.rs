@@ -346,7 +346,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
 
             let thread_count = crate::process::thread_group_size(tgid);
             if thread_count > 1 {
-                klog!(
+                klog_ratelimited!(
                     Warn,
                     "[sys_seccomp] PID={} STRICT mode REJECTED: threads={} (multi-threaded)",
                     pid,
@@ -358,7 +358,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             let pure_vm_siblings =
                 crate::process::non_thread_group_vm_share_count(memory_space, tgid);
             if pure_vm_siblings > 0 {
-                klog!(
+                klog_ratelimited!(
                     Warn,
                     "[sys_seccomp] PID={} STRICT mode REJECTED: {} CLONE_VM siblings",
                     pid,
@@ -406,13 +406,17 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             proc.seccomp_installing = true;
 
             // failure-atomic install — run try_add_prepared FIRST and drop any
-            // rejected PreparedSeccompFilter strictly OUTSIDE `proc` lock.
-            if let Err(rejected) = proc.seccomp_state.try_add_prepared(prepared_filter) {
-                proc.seccomp_installing = false;
-                drop(proc);
-                drop(rejected);
-                return Err(SyscallError::ENOMEM);
-            }
+            // rejected PreparedSeccompFilter or previous chain snapshot strictly
+            // OUTSIDE `proc` lock.
+            let prev_chain = match proc.seccomp_state.try_add_prepared(prepared_filter) {
+                Ok(prev) => prev,
+                Err(rejected) => {
+                    proc.seccomp_installing = false;
+                    drop(proc);
+                    drop(rejected);
+                    return Err(SyscallError::ENOMEM);
+                }
+            };
 
             // Installing any filter sets no_new_privs (sticky, one-way)
             proc.seccomp_state.no_new_privs = true;
@@ -426,6 +430,8 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
 
             // Mark installation complete
             proc.seccomp_installing = false;
+            drop(proc);
+            drop(prev_chain);
 
             klog!(Info, "[sys_seccomp] PID={} installed STRICT mode", pid);
             Ok(0)
@@ -498,7 +504,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
 
             // Reject if multi-threaded without TSYNC (partial sandboxing)
             if thread_count > 1 && !tsync_requested {
-                klog!(
+                klog_ratelimited!(
                     Warn,
                     "[sys_seccomp] PID={} REJECTED: threads={} without TSYNC",
                     pid,
@@ -510,7 +516,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // If pure CLONE_VM siblings exist, reject regardless of TSYNC.
             // TSYNC only synchronizes CLONE_THREAD siblings (same tgid), not CLONE_VM processes.
             if pure_vm_siblings > 0 {
-                klog!(Warn,
+                klog_ratelimited!(Warn,
                     "[sys_seccomp] PID={} REJECTED: {} CLONE_VM siblings (different tgid) present; \
                     seccomp cannot secure shared address space",
                     pid, pure_vm_siblings
@@ -584,6 +590,21 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             let prepared_filter = seccomp::PreparedSeccompFilter::try_new(filter)
                 .map_err(|_| SyscallError::ENOMEM)?;
 
+            // Pre-reserve TSYNC sibling rollback storage BEFORE locking the
+            // caller or publishing any filter / sticky speculation flags, so an
+            // OOM here fails cleanly with zero caller side effects.
+            let mut synced_prev: mm::AdmittedVec<(
+                usize,
+                Option<seccomp::SeccompChainSnapshot>,
+                bool,
+                bool,
+            )> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if let Some(ref siblings) = tsync_siblings {
+                synced_prev
+                    .try_reserve_exact(siblings.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+
             let mut proc = {
                 let mut attempts = 0usize;
                 loop {
@@ -636,12 +657,15 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             let prev_no_new_privs = proc.seccomp_state.no_new_privs;
             let prev_log_violations = proc.seccomp_state.log_violations;
 
-            if let Err(rejected) = proc.seccomp_state.try_add_prepared(prepared_filter) {
-                proc.seccomp_installing = false;
-                drop(proc);
-                drop(rejected);
-                return Err(SyscallError::ENOMEM);
-            }
+            let prev_chain = match proc.seccomp_state.try_add_prepared(prepared_filter) {
+                Ok(prev) => prev,
+                Err(rejected) => {
+                    proc.seccomp_installing = false;
+                    drop(proc);
+                    drop(rejected);
+                    return Err(SyscallError::ENOMEM);
+                }
+            };
 
             // Installing a filter sets no_new_privs (sticky, one-way).
             proc.seccomp_state.no_new_privs = true;
@@ -655,9 +679,11 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 match proc.seccomp_state.try_clone() {
                     Ok(snap) => Some(snap),
                     Err(_) => {
-                        let rolled_back = proc.seccomp_state.pop_last_filter();
-                        proc.seccomp_state.no_new_privs = prev_no_new_privs;
-                        proc.seccomp_state.log_violations = prev_log_violations;
+                        let rolled_back = proc.seccomp_state.restore_snapshot(
+                            prev_chain,
+                            prev_no_new_privs,
+                            prev_log_violations,
+                        );
                         proc.seccomp_installing = false;
                         drop(proc);
                         drop(rolled_back);
@@ -680,9 +706,11 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 match fd_res.install_with_guard(&mut proc, desc) {
                     Ok(fd) => (Some(fd), None),
                     Err(desc) => {
-                        let rolled_back = proc.seccomp_state.pop_last_filter();
-                        proc.seccomp_state.no_new_privs = prev_no_new_privs;
-                        proc.seccomp_state.log_violations = prev_log_violations;
+                        let rolled_back = proc.seccomp_state.restore_snapshot(
+                            prev_chain,
+                            prev_no_new_privs,
+                            prev_log_violations,
+                        );
                         proc.seccomp_installing = false;
                         drop(proc);
                         drop(rolled_back);
@@ -710,9 +738,6 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
 
             // Synchronize sibling threads outside caller PCB lock (zero nested PCB locks).
             if let (Some(siblings), Some(ref post_state)) = (tsync_siblings, tsync_post) {
-                let mut synced_prev_lens: mm::AdmittedVec<(usize, usize)> =
-                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-                let _ = synced_prev_lens.try_reserve_exact(siblings.len());
                 let mut tsync_err: Option<Result<usize, SyscallError>> = None;
                 for (sib_idx, sib_arc) in siblings.as_slice().iter().enumerate() {
                     let mut sib = sib_arc.lock();
@@ -729,44 +754,54 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                             });
                             break;
                         }
-                        let prev_len = sib.seccomp_state.filter_count();
-                        if sib.seccomp_state.sync_from(post_state).is_err() {
-                            drop(sib);
-                            tsync_err = Some(Err(SyscallError::ENOMEM));
-                            break;
-                        }
-                        let _ = synced_prev_lens.try_push((sib_idx, prev_len));
+                        let prev_sib_nnp = sib.seccomp_state.no_new_privs;
+                        let prev_sib_log = sib.seccomp_state.log_violations;
+                        let prev_sib_chain = match sib.seccomp_state.sync_from(post_state) {
+                            Ok(prev) => prev,
+                            Err(()) => {
+                                drop(sib);
+                                tsync_err = Some(Err(SyscallError::ENOMEM));
+                                break;
+                            }
+                        };
                         sib.sync_seccomp_or_pledge_flag();
                         sib.seccomp_generation = sib.seccomp_generation.saturating_add(1);
+                        drop(sib);
+                        if synced_prev
+                            .push_reserved((sib_idx, prev_sib_chain, prev_sib_nnp, prev_sib_log))
+                            .is_err()
+                        {
+                            unreachable!("synced_prev reserved for siblings.len()");
+                        }
                     }
                 }
                 if let Some(err_outcome) = tsync_err {
-                    // Roll back only the exact filters appended to live synced siblings
-                    // and the caller, dropping every popped filter strictly outside PCB locks.
-                    for &(sib_idx, prev_len) in synced_prev_lens.as_slice() {
+                    // Roll back every synced sibling and the caller to their exact
+                    // prior immutable chain snapshots and flags, dropping replaced
+                    // snapshots strictly outside PCB locks.
+                    while let Some((sib_idx, prev_sib_chain, prev_sib_nnp, prev_sib_log)) =
+                        synced_prev.pop()
+                    {
                         let sib_arc = &siblings.as_slice()[sib_idx];
-                        loop {
-                            let popped = {
-                                let mut sib = sib_arc.lock();
-                                if sib.seccomp_state.filter_count() > prev_len {
-                                    let r = sib.seccomp_state.pop_last_filter();
-                                    sib.sync_seccomp_or_pledge_flag();
-                                    r
-                                } else {
-                                    None
-                                }
-                            };
-                            if popped.is_none() {
-                                break;
-                            }
-                            drop(popped);
-                        }
+                        let replaced = {
+                            let mut sib = sib_arc.lock();
+                            let r = sib.seccomp_state.restore_snapshot(
+                                prev_sib_chain,
+                                prev_sib_nnp,
+                                prev_sib_log,
+                            );
+                            sib.sync_seccomp_or_pledge_flag();
+                            r
+                        };
+                        drop(replaced);
                     }
                     let caller_rolled = {
                         let mut p = proc_arc.lock();
-                        let r = p.seccomp_state.pop_last_filter();
-                        p.seccomp_state.no_new_privs = prev_no_new_privs;
-                        p.seccomp_state.log_violations = prev_log_violations;
+                        let r = p.seccomp_state.restore_snapshot(
+                            prev_chain,
+                            prev_no_new_privs,
+                            prev_log_violations,
+                        );
                         p.sync_seccomp_or_pledge_flag();
                         r
                     };
@@ -774,7 +809,9 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                     drop(deferred_listener_staging);
                     return err_outcome;
                 }
+                drop(synced_prev);
             }
+            drop(prev_chain);
 
             let final_listener_fd = if let Some(fd) = installed_listener_fd {
                 Some(fd)

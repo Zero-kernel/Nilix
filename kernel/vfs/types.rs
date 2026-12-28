@@ -306,6 +306,8 @@ pub enum FsError {
     Again,
     /// No such device or address (ENXIO, e.g., /dev/tty without a controlling terminal).
     NoDevice,
+    /// No such device (ENODEV, e.g., /dev/ptmx without a sibling devpts mount).
+    NoSuchDevice,
     /// Interrupted system call (EINTR, e.g., blocking FIFO open/read/write).
     Interrupted,
     /// Operation not supported on this object/flag combination (EOPNOTSUPP).
@@ -342,6 +344,7 @@ impl FsError {
             FsError::Seek => -29,         // ESPIPE
             FsError::Again => -11,        // EAGAIN
             FsError::NoDevice => -6,      // ENXIO
+            FsError::NoSuchDevice => -19, // ENODEV
             FsError::Interrupted => -4,   // EINTR
             FsError::OpNotSupp => -95,    // EOPNOTSUPP
             FsError::Range => -34,        // ERANGE
@@ -419,6 +422,7 @@ impl From<FsError> for SyscallError {
             FsError::Invalid | FsError::Seek => SyscallError::EINVAL,
             FsError::Again => SyscallError::EAGAIN,
             FsError::NoDevice => SyscallError::ENXIO,
+            FsError::NoSuchDevice => SyscallError::ENODEV,
             FsError::Interrupted => SyscallError::EINTR,
             FsError::OpNotSupp => SyscallError::EOPNOTSUPP,
             FsError::Range => SyscallError::ERANGE,

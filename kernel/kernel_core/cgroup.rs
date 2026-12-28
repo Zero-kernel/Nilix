@@ -100,6 +100,7 @@ struct CgroupCreateFault {
     fail_registry_prepare: bool,
     fail_children_prepare: bool,
     fail_after_children_insert: bool,
+    fail_parent_leaf_full: bool,
     interleave_sibling_once: bool,
     check_prepare_unlocked: bool,
     check_deallocate_unlocked: bool,
@@ -1335,6 +1336,84 @@ pub fn nice_from_cpu_weight(weight: u32) -> i32 {
 /// Fast-path count of currently frozen cgroups (`0` => zero overhead on scheduler hot path).
 static ANY_CGROUP_FROZEN: AtomicU32 = AtomicU32::new(0);
 
+/// Fast-path count of cgroups with a finite `cpu.max` configured (`0` => zero
+/// lock/registry overhead on tick charging and scheduler throttle probes).
+static ACTIVE_CPU_QUOTA_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Monotonic generation bumped whenever any cgroup's `cpu.weight` changes or a
+/// cgroup is deleted, validating the lock-free hierarchical weight cache.
+static CGROUP_WEIGHT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+const CGROUP_WEIGHT_CACHE_SLOTS: usize = 256;
+const CGROUP_WEIGHT_ID48_LIMIT: u64 = 1u64 << 48;
+
+/// Lock-free direct-mapped hierarchical `cpu.weight` cache slot using a
+/// full 64-bit generation (no 24-bit wrap collision) and a non-blocking
+/// seqlock (`seq` odd = writer active, even = quiescent).
+struct WeightCacheSlot {
+    seq: AtomicU64,
+    gen: AtomicU64,
+    /// Packed `(cgroup_id_48 << 16) | (scale_16 & 0xFFFF)`.
+    id_and_scale: AtomicU64,
+}
+
+impl WeightCacheSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            gen: AtomicU64::new(0),
+            id_and_scale: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free direct-mapped hierarchical `cpu.weight` scale cache (`cgroup_id < 2^48`).
+///
+/// Readers validate the seqlock sequence and full 64-bit generation atomically,
+/// so `set_limit(cpu_weight)` and `delete_cgroup` invalidate every cached entry in
+/// one atomic increment without locking, zeroing, or 24-bit generation wrap.
+static CGROUP_WEIGHT_SCALE_CACHE: [WeightCacheSlot; CGROUP_WEIGHT_CACHE_SLOTS] =
+    [const { WeightCacheSlot::new() }; CGROUP_WEIGHT_CACHE_SLOTS];
+
+#[cfg(test)]
+mod hotpath_test_counters {
+    extern crate std;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static REGISTRY_READS: Cell<u64> = const { Cell::new(0) };
+        static QUOTA_LOCKS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn inc_registry_reads() {
+        REGISTRY_READS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(super) fn inc_quota_locks() {
+        QUOTA_LOCKS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(super) fn registry_reads() -> u64 {
+        REGISTRY_READS.with(|c| c.get())
+    }
+
+    pub(super) fn quota_locks() -> u64 {
+        QUOTA_LOCKS.with(|c| c.get())
+    }
+}
+
+/// Returns the current cgroup hierarchical `cpu.weight` cache generation.
+#[inline]
+pub fn cpu_weight_generation() -> u64 {
+    CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire)
+}
+
+#[inline]
+fn bump_cpu_weight_generation() {
+    // lint-fetch-add: allow (monotonic cgroup weight cache generation)
+    CGROUP_WEIGHT_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
 // ============================================================================
 // Statistics
 // ============================================================================
@@ -1928,6 +2007,10 @@ struct CpuQuotaInner {
     configured_max_ns: Option<u64>,
     /// Authoritative configured period in nanoseconds.
     configured_period_ns: u64,
+    /// Set by `clear_on_delete()` under `self.inner.lock()` so a concurrent
+    /// `apply_limit()` holding an existing `CgroupArc` can never re-register
+    /// this deleted cgroup in `ACTIVE_CPU_QUOTA_COUNT`.
+    deleted: bool,
 }
 
 impl CpuQuotaInner {
@@ -1945,6 +2028,7 @@ impl CpuQuotaInner {
             throttled_ns: 0,
             configured_max_ns: None,
             configured_period_ns: 100_000_000,
+            deleted: false,
         }
     }
 
@@ -1996,7 +2080,9 @@ impl CpuQuotaInner {
         if !self.throttled_in_period {
             self.throttled_in_period = true;
             self.nr_throttled = self.nr_throttled.saturating_add(1);
-            self.throttled_start_ns = now_ns;
+        }
+        if self.throttled_start_ns == 0 {
+            self.throttled_start_ns = now_ns.max(self.period_start_ns);
         }
     }
 }
@@ -2007,8 +2093,21 @@ struct CpuQuotaState {
     /// updates, and `cpu.stat` reads. Always acquired with IRQs disabled (or
     /// via `try_lock()` in IRQ/scheduler context); never nests any other lock.
     inner: Mutex<CpuQuotaInner>,
-    /// Lock-free mirror of `inner.throttled_until_ns` for contended scheduler probes.
+    /// Lock-free mirror of `inner.configured_max_ns.is_some()` so unlimited
+    /// nodes skip both `limits.try_lock()` and `inner.try_lock()` on hot paths.
+    has_finite_limit: AtomicBool,
+    /// Lock-free mirror of `inner.throttled_until_ns` for lock-free scheduler probes.
     cached_throttled_until_ns: AtomicU64,
+}
+
+impl Drop for CpuQuotaState {
+    fn drop(&mut self) {
+        if self.has_finite_limit.swap(false, Ordering::AcqRel) {
+            let _ = ACTIVE_CPU_QUOTA_COUNT.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
+        }
+    }
 }
 
 #[inline]
@@ -2028,33 +2127,129 @@ impl CpuQuotaState {
     const fn new() -> Self {
         Self {
             inner: Mutex::new(CpuQuotaInner::new()),
+            has_finite_limit: AtomicBool::new(false),
             cached_throttled_until_ns: AtomicU64::new(0),
         }
     }
 
-    /// Synchronize configured `(max_us, period_us)` from `set_limit` under IRQ-off
-    /// leaf lock. Returns `true` if an active throttle was cleared so the caller
-    /// can kick parked CPUs after dropping `limits`.
-    fn apply_limit(&self, max_us: u64, period_us: u64, now_ns: u64) -> bool {
+    #[inline]
+    fn has_finite_limit(&self) -> bool {
+        self.has_finite_limit.load(Ordering::Acquire)
+    }
+
+    /// Clear any active quota registration on cgroup deletion, finalizing any
+    /// in-progress throttle interval inside `self.inner.lock()` with a fresh
+    /// timestamp so concurrent `cpu.stat` readers never observe `throttled_usec`
+    /// decrease.
+    fn clear_on_delete(&self) {
         with_quota_irq_lock(|| {
             let mut inner = self.inner.lock();
-            inner.configured_period_ns = period_us.saturating_mul(1_000).max(1);
+            let now_ns = crate::get_ticks().saturating_mul(1_000_000);
+            inner.deleted = true;
+            inner.configured_max_ns = None;
+            if inner.period_started {
+                inner.nr_periods = inner.nr_periods.saturating_add(1);
+                inner.period_started = false;
+            }
+            inner.period_start_ns = 0;
+            inner.period_usage_ns = 0;
+            inner.finalize_throttle_segment(now_ns);
+            inner.throttled_in_period = false;
+            self.cached_throttled_until_ns.store(0, Ordering::Release);
+            if self.has_finite_limit.swap(false, Ordering::AcqRel) {
+                let _ =
+                    ACTIVE_CPU_QUOTA_COUNT.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub(1))
+                    });
+            }
+        });
+    }
+
+    /// Synchronize configured `(max_us, period_us)` from `set_limit` under IRQ-off
+    /// leaf lock. Samples `now_ns` strictly inside `self.inner.lock()` so
+    /// concurrent `cpu.stat` readers never observe a later timestamp than a
+    /// subsequent window refresh/finalization. Returns `true` if an active
+    /// throttle was cleared or moved earlier so the caller can kick parked CPUs
+    /// after dropping `limits`.
+    fn apply_limit(&self, max_us: u64, period_us: u64) -> bool {
+        with_quota_irq_lock(|| {
+            let mut inner = self.inner.lock();
+            if inner.deleted {
+                return false;
+            }
+            let now_ns = crate::get_ticks().saturating_mul(1_000_000);
+            let old_period_ns = inner.configured_period_ns;
+            let new_period_ns = period_us.saturating_mul(1_000).max(1);
             if max_us == u64::MAX {
+                inner.configured_period_ns = new_period_ns;
                 inner.configured_max_ns = None;
+                if inner.period_started {
+                    inner.nr_periods = inner.nr_periods.saturating_add(1);
+                    inner.period_started = false;
+                }
+                inner.period_start_ns = 0;
+                inner.period_usage_ns = 0;
                 let was_throttled = inner.throttled_until_ns != 0;
                 inner.finalize_throttle_segment(now_ns);
                 inner.throttled_in_period = false;
                 self.cached_throttled_until_ns.store(0, Ordering::Release);
+                if self.has_finite_limit.swap(false, Ordering::AcqRel) {
+                    let _ = ACTIVE_CPU_QUOTA_COUNT.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                        |v| Some(v.saturating_sub(1)),
+                    );
+                }
                 was_throttled
             } else {
+                // Refresh any already-expired window under the previous period
+                // before installing the new period so stale usage never carries
+                // over when `cpu.max` lengthens the period after an unthrottled
+                // fast-path probe skipped locking.
+                if inner.configured_max_ns.is_some() && inner.period_started {
+                    inner.refresh_window_locked(now_ns, old_period_ns);
+                }
+                inner.configured_period_ns = new_period_ns;
                 let new_max_ns = max_us.saturating_mul(1_000);
                 inner.configured_max_ns = Some(new_max_ns);
-                if inner.throttled_until_ns != 0 && inner.period_usage_ns <= new_max_ns {
-                    inner.finalize_throttle_segment(now_ns);
-                    inner.throttled_in_period = false;
-                    self.cached_throttled_until_ns.store(0, Ordering::Release);
-                    true
+                if !self.has_finite_limit.swap(true, Ordering::AcqRel) {
+                    let _ = ACTIVE_CPU_QUOTA_COUNT.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                        |v| Some(v.saturating_add(1)),
+                    );
+                }
+                if inner.throttled_until_ns != 0 {
+                    let old_deadline = inner.throttled_until_ns;
+                    // Refresh again against `new_period_ns` in case shortening
+                    // `period_us` caused the active window to have elapsed.
+                    inner.refresh_window_locked(now_ns, new_period_ns);
+                    if inner.throttled_until_ns == 0 {
+                        self.cached_throttled_until_ns.store(0, Ordering::Release);
+                        true
+                    } else if inner.period_usage_ns <= new_max_ns {
+                        // Preserve `throttled_in_period` for the remainder of
+                        // this period so re-exceeding the raised quota in the
+                        // same period does not double-count `nr_throttled`.
+                        inner.finalize_throttle_segment(now_ns);
+                        self.cached_throttled_until_ns.store(0, Ordering::Release);
+                        true
+                    } else {
+                        // Synchronize the throttle deadline with the updated
+                        // period end (both when shortening and when restoring
+                        // a longer period before expiry), and kick rescheduling
+                        // whenever the deadline moved earlier.
+                        let new_deadline = inner
+                            .period_start_ns
+                            .saturating_add(new_period_ns)
+                            .max(now_ns.saturating_add(1));
+                        inner.throttled_until_ns = new_deadline;
+                        self.cached_throttled_until_ns
+                            .store(new_deadline, Ordering::Release);
+                        new_deadline < old_deadline
+                    }
                 } else {
+                    self.cached_throttled_until_ns.store(0, Ordering::Release);
                     false
                 }
             }
@@ -2106,6 +2301,7 @@ impl CpuQuotaState {
     fn charge_blocking_debt(&self, debt_ns: u64, now_ns: u64) -> u64 {
         with_quota_irq_lock(|| {
             let mut inner = self.inner.lock();
+            let now_ns = now_ns.max(crate::get_ticks().saturating_mul(1_000_000));
             let Some(max_ns) = inner.configured_max_ns else {
                 self.cached_throttled_until_ns.store(0, Ordering::Release);
                 return 0;
@@ -2130,9 +2326,26 @@ impl CpuQuotaState {
         })
     }
 
-    /// IRQ-safe non-blocking throttle check (`try_lock` with lock-free mirror fallback).
+    /// IRQ-safe non-blocking throttle check.
+    ///
+    /// Reads lock-free mirrors (`has_finite_limit`, `cached_throttled_until_ns`)
+    /// first so unthrottled nodes and still-active throttle windows take ZERO
+    /// locks. Only acquires `inner.try_lock()` once a throttle deadline has
+    /// elapsed and the quota window must be refreshed.
     #[inline]
     fn try_check_throttled(&self, now_ns: u64) -> Option<u64> {
+        if !self.has_finite_limit.load(Ordering::Acquire) {
+            return None;
+        }
+        let cached_until = self.cached_throttled_until_ns.load(Ordering::Acquire);
+        if cached_until == 0 {
+            return None;
+        }
+        if now_ns < cached_until {
+            return Some(cached_until);
+        }
+        #[cfg(test)]
+        hotpath_test_counters::inc_quota_locks();
         if let Some(mut inner) = self.inner.try_lock() {
             let Some(_max_ns) = inner.configured_max_ns else {
                 self.cached_throttled_until_ns.store(0, Ordering::Release);
@@ -2159,10 +2372,13 @@ impl CpuQuotaState {
     }
 
     /// Monotonic, race-free `cpu.stat` snapshot under the leaf quota lock.
+    /// Samples `now_ns` strictly inside `self.inner.lock()` so it is totally
+    /// ordered with `apply_limit` and `clear_on_delete`.
     #[inline]
-    fn snapshot_stats(&self, now_ns: u64) -> (u64, u64, u64) {
+    fn snapshot_stats(&self) -> (u64, u64, u64) {
         with_quota_irq_lock(|| {
             let inner = self.inner.lock();
+            let now_ns = crate::get_ticks().saturating_mul(1_000_000);
             let mut periods = inner.nr_periods;
             if inner.period_started {
                 periods = periods.saturating_add(1);
@@ -2579,6 +2795,15 @@ pub struct CgroupNode {
     /// Serializes `self.frozen`, `self.deleted` check, and `ANY_CGROUP_FROZEN` updates
     /// against concurrent `set_frozen()` and `delete_cgroup()` calls (leaf lock).
     freeze_lock: Mutex<()>,
+
+    /// Configured `cpuset.cpus` override mask (`0` = inherit parent).
+    cpuset_cpus_configured: AtomicU64,
+    /// Cached effective `cpuset.cpus` mask (`0` = unrestricted / all online CPUs).
+    cpuset_cpus_effective: AtomicU64,
+    /// Configured `cpuset.mems` override mask (`0` = inherit parent).
+    cpuset_mems_configured: AtomicU64,
+    /// Cached effective `cpuset.mems` mask (default `1` = memory node 0).
+    cpuset_mems_effective: AtomicU64,
 }
 
 impl CgroupNode {
@@ -2615,6 +2840,10 @@ impl CgroupNode {
                 io_throttle: IoThrottleState::new(), // IO throttle state
                 frozen: AtomicBool::new(false),
                 freeze_lock: Mutex::new(()),
+                cpuset_cpus_configured: AtomicU64::new(0),
+                cpuset_cpus_effective: AtomicU64::new(0),
+                cpuset_mems_configured: AtomicU64::new(0),
+                cpuset_mems_effective: AtomicU64::new(1),
             },
             allocator,
         ) {
@@ -2957,6 +3186,35 @@ impl CgroupNode {
         self.processes.lock().contains(&task)
     }
 
+    /// Snapshot the directly attached global task IDs of this cgroup.
+    ///
+    /// Reserves capacity strictly outside `self.processes` so Level-4 heap
+    /// admission never executes under a Level-5 cgroup mutex, retrying if tasks
+    /// attach concurrently.
+    pub fn snapshot_tasks(&self) -> Result<AdmittedVec<TaskId>, CgroupError> {
+        let mut pids: AdmittedVec<TaskId> = AdmittedVec::new(HeapClass::Cgroup);
+        let mut needed = self.processes.lock().len();
+        loop {
+            if needed != 0 && pids.capacity() < needed {
+                let prepared = PreparedAdmittedVecCapacity::try_new(HeapClass::Cgroup, needed)
+                    .map_err(|_| CgroupError::OutOfMemory)?;
+                pids.install_prepared(prepared)
+                    .map_err(|_| CgroupError::OutOfMemory)?;
+            }
+            let procs = self.processes.lock();
+            if procs.len() > pids.capacity() {
+                needed = procs.len();
+                drop(procs);
+                continue;
+            }
+            for &tid in procs.iter() {
+                pids.push_reserved(tid)
+                    .map_err(|_| CgroupError::OutOfMemory)?;
+            }
+            return Ok(pids);
+        }
+    }
+
     /// Creates a new child cgroup under this parent.
     ///
     /// # Arguments
@@ -3039,6 +3297,14 @@ impl CgroupNode {
                 io_throttle: IoThrottleState::new(), // IO throttle state
                 frozen: AtomicBool::new(false),
                 freeze_lock: Mutex::new(()),
+                cpuset_cpus_configured: AtomicU64::new(0),
+                cpuset_cpus_effective: AtomicU64::new(
+                    parent.cpuset_cpus_effective.load(Ordering::Acquire),
+                ),
+                cpuset_mems_configured: AtomicU64::new(0),
+                cpuset_mems_effective: AtomicU64::new(
+                    parent.cpuset_mems_effective.load(Ordering::Acquire),
+                ),
             },
             allocator,
         ) {
@@ -3062,6 +3328,7 @@ impl CgroupNode {
                 retired_registry: Option<RetiredAdmittedMapCapacity<CgroupId, CgroupArc>>,
                 retired_children: Option<RetiredAdmittedSetCapacity<CgroupId>>,
                 rejected_node: Option<CgroupArc>,
+                error: CgroupError,
             },
         }
 
@@ -3167,12 +3434,19 @@ impl CgroupNode {
                         .unwrap_or_else(|_| panic!("prepared cgroup child slot vanished"));
 
                     let mut rejected_node = None;
+                    let mut fail_error = CgroupError::OutOfMemory;
                     let publication_failed = if fault.fail_after_children_insert {
+                        true
+                    } else if fault.fail_parent_leaf_full
+                        || try_record_cgroup_parent_leaf(id, parent.id).is_err()
+                    {
+                        fail_error = CgroupError::CgroupLimit;
                         true
                     } else {
                         match registry.insert_unique_reserved(id, node.clone()) {
                             Ok(()) => false,
                             Err((_id, rejected)) => {
+                                remove_cgroup_parent_leaf(id);
                                 rejected_node = Some(rejected);
                                 true
                             }
@@ -3200,6 +3474,7 @@ impl CgroupNode {
                             retired_registry,
                             retired_children,
                             rejected_node,
+                            error: fail_error,
                         }
                     } else {
                         PublishOutcome::Published {
@@ -3280,19 +3555,33 @@ impl CgroupNode {
                     drop(prepared_children.take());
                     drop(retired_registry);
                     drop(retired_children);
+                    {
+                        let _cpuset_guard = CGROUP_CPUSET_CONFIG_LOCK.lock();
+                        if !node.deleted.load(Ordering::Acquire) {
+                            node.cpuset_cpus_effective.store(
+                                parent.cpuset_cpus_effective.load(Ordering::Acquire),
+                                Ordering::Release,
+                            );
+                            node.cpuset_mems_effective.store(
+                                parent.cpuset_mems_effective.load(Ordering::Acquire),
+                                Ordering::Release,
+                            );
+                        }
+                    }
                     return Ok(node);
                 }
                 PublishOutcome::Failed {
                     retired_registry,
                     retired_children,
                     rejected_node,
+                    error,
                 } => {
                     drop(prepared_registry.take());
                     drop(prepared_children.take());
                     drop(retired_registry);
                     drop(retired_children);
                     drop(rejected_node);
-                    return Err(CgroupError::OutOfMemory);
+                    return Err(error);
                 }
             }
         }
@@ -3672,11 +3961,11 @@ impl CgroupNode {
             if let Some(v) = updated.cpu_weight {
                 limits.cpu_weight = Some(v);
                 self.cpu_weight_atomic.store(v, Ordering::Release);
+                bump_cpu_weight_generation();
             }
             if let Some(v) = updated.cpu_max {
                 limits.cpu_max = Some(v);
-                let now_ns = crate::get_ticks().saturating_mul(1_000_000);
-                wake_unthrottled = self.cpu_quota.apply_limit(v.0, v.1, now_ns);
+                wake_unthrottled = self.cpu_quota.apply_limit(v.0, v.1);
             }
             if let Some(v) = updated.memory_max {
                 limits.memory_max = Some(v);
@@ -3738,8 +4027,7 @@ impl CgroupNode {
     /// Returns a snapshot of current statistics (including live CPU quota stats).
     pub fn get_stats(&self) -> CgroupStatsSnapshot {
         let mut snap = self.stats.snapshot();
-        let now_ns = crate::get_ticks().saturating_mul(1_000_000);
-        let (nr_periods, nr_throttled, throttled_ns) = self.cpu_quota.snapshot_stats(now_ns);
+        let (nr_periods, nr_throttled, throttled_ns) = self.cpu_quota.snapshot_stats();
         snap.cpu_nr_periods = nr_periods;
         snap.cpu_nr_throttled = nr_throttled;
         snap.cpu_throttled_ns = throttled_ns;
@@ -4295,47 +4583,142 @@ pub fn try_lookup_cgroup(id: CgroupId) -> Option<CgroupArc> {
 /// Creates a new child cgroup under the specified parent.
 ///
 /// This is a convenience wrapper around `CgroupNode::new_child()`.
-/// Fixed-size leaf mirror of `(child_cgroup_id, parent_cgroup_id)` pairs so
-/// Level-8 net dataplane hooks (`BPF_CGROUP_INET_INGRESS` / `EGRESS`) can walk
-/// a socket's cgroup ancestor chain WITHOUT ever acquiring Level-5 `CGROUP_REGISTRY`.
+/// Fixed-size Level-8 leaf hash mirror of `(child_cgroup_id, parent_cgroup_id)`
+/// pairs so net dataplane hooks (`BPF_CGROUP_INET_INGRESS` / `EGRESS`) can walk
+/// a socket's cgroup ancestor chain in O(depth) WITHOUT ever acquiring Level-5
+/// `CGROUP_REGISTRY`.
+///
+/// Updates are performed strictly while holding `CGROUP_REGISTRY.write()` inside
+/// `CgroupNode::new_child()` and `delete_cgroup()` so create/delete races can
+/// never leave permanent stale rows, and a full table fails creation closed with
+/// `CgroupError::CgroupLimit`.
 const CGROUP_PARENT_LEAF_CAP: usize = MAX_CGROUPS;
-static CGROUP_PARENT_LEAF: spin::RwLock<[(u64, u64); CGROUP_PARENT_LEAF_CAP]> =
-    spin::RwLock::new([(0, 0); CGROUP_PARENT_LEAF_CAP]);
+const CGROUP_PARENT_LEAF_SLOTS: usize = MAX_CGROUPS * 2;
+const CGROUP_PARENT_LEAF_MASK: usize = CGROUP_PARENT_LEAF_SLOTS - 1;
+const _: () = assert!(CGROUP_PARENT_LEAF_SLOTS.is_power_of_two());
+
+struct CgroupParentLeafTable {
+    slots: [(u64, u64); CGROUP_PARENT_LEAF_SLOTS],
+    len: usize,
+}
+
+impl CgroupParentLeafTable {
+    const fn new() -> Self {
+        Self {
+            slots: [(0, 0); CGROUP_PARENT_LEAF_SLOTS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    const fn hash_slot(id: u64) -> usize {
+        ((id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 51) as usize & CGROUP_PARENT_LEAF_MASK
+    }
+
+    #[inline]
+    fn lookup(&self, child_id: u64) -> Option<u64> {
+        if child_id == 0 {
+            return None;
+        }
+        let mut idx = Self::hash_slot(child_id);
+        for _ in 0..CGROUP_PARENT_LEAF_SLOTS {
+            let (cid, pid) = self.slots[idx];
+            if cid == 0 {
+                return None;
+            }
+            if cid == child_id {
+                return Some(pid);
+            }
+            idx = (idx + 1) & CGROUP_PARENT_LEAF_MASK;
+        }
+        None
+    }
+
+    fn insert(&mut self, child_id: u64, parent_id: u64) -> Result<(), CgroupError> {
+        if child_id == 0 {
+            return Ok(());
+        }
+        let mut idx = Self::hash_slot(child_id);
+        for _ in 0..CGROUP_PARENT_LEAF_SLOTS {
+            let (cid, pid) = &mut self.slots[idx];
+            if *cid == child_id {
+                *pid = parent_id;
+                return Ok(());
+            }
+            if *cid == 0 {
+                if self.len >= CGROUP_PARENT_LEAF_CAP {
+                    return Err(CgroupError::CgroupLimit);
+                }
+                *cid = child_id;
+                *pid = parent_id;
+                self.len += 1;
+                return Ok(());
+            }
+            idx = (idx + 1) & CGROUP_PARENT_LEAF_MASK;
+        }
+        Err(CgroupError::CgroupLimit)
+    }
+
+    fn remove(&mut self, child_id: u64) -> bool {
+        if child_id == 0 {
+            return false;
+        }
+        let mut idx = Self::hash_slot(child_id);
+        for _ in 0..CGROUP_PARENT_LEAF_SLOTS {
+            let cid = self.slots[idx].0;
+            if cid == 0 {
+                return false;
+            }
+            if cid == child_id {
+                // Backward-shift deletion preserves probe chains with zero
+                // tombstones across arbitrary create/delete churn.
+                let mut hole = idx;
+                let mut cur = (hole + 1) & CGROUP_PARENT_LEAF_MASK;
+                loop {
+                    let entry = self.slots[cur];
+                    if entry.0 == 0 {
+                        self.slots[hole] = (0, 0);
+                        break;
+                    }
+                    let natural = Self::hash_slot(entry.0);
+                    let dist_cur = cur.wrapping_sub(natural) & CGROUP_PARENT_LEAF_MASK;
+                    let dist_hole = hole.wrapping_sub(natural) & CGROUP_PARENT_LEAF_MASK;
+                    if dist_hole < dist_cur {
+                        self.slots[hole] = entry;
+                        hole = cur;
+                    }
+                    cur = (cur + 1) & CGROUP_PARENT_LEAF_MASK;
+                }
+                self.len -= 1;
+                return true;
+            }
+            idx = (idx + 1) & CGROUP_PARENT_LEAF_MASK;
+        }
+        false
+    }
+}
+
+static CGROUP_PARENT_LEAF: spin::RwLock<CgroupParentLeafTable> =
+    spin::RwLock::new(CgroupParentLeafTable::new());
+
+pub(crate) fn try_record_cgroup_parent_leaf(
+    child_id: CgroupId,
+    parent_id: CgroupId,
+) -> Result<(), CgroupError> {
+    CGROUP_PARENT_LEAF.write().insert(child_id, parent_id)
+}
 
 pub(crate) fn record_cgroup_parent_leaf(child_id: CgroupId, parent_id: CgroupId) {
-    if child_id == 0 {
-        return;
-    }
-    let mut table = CGROUP_PARENT_LEAF.write();
-    for slot in table.iter_mut() {
-        if slot.0 == child_id {
-            slot.1 = parent_id;
-            return;
-        }
-    }
-    for slot in table.iter_mut() {
-        if slot.0 == 0 {
-            *slot = (child_id, parent_id);
-            return;
-        }
-    }
+    let _ = try_record_cgroup_parent_leaf(child_id, parent_id);
 }
 
 pub(crate) fn remove_cgroup_parent_leaf(child_id: CgroupId) {
-    if child_id == 0 {
-        return;
-    }
-    let mut table = CGROUP_PARENT_LEAF.write();
-    for slot in table.iter_mut() {
-        if slot.0 == child_id {
-            *slot = (0, 0);
-            return;
-        }
-    }
+    let _ = CGROUP_PARENT_LEAF.write().remove(child_id);
 }
 
 /// Populate `out` with `[cgroup_id, parent, ..., 0]` (up to `MAX_CGROUP_DEPTH + 1` = 9
-/// entries) using strictly the Level-8 leaf mirror (never locks `CGROUP_REGISTRY`).
+/// entries) using strictly the Level-8 leaf hash mirror (O(depth), never locks
+/// `CGROUP_REGISTRY`).
 pub(crate) fn cgroup_ancestor_chain_leaf(
     cgroup_id: CgroupId,
     out: &mut [u64; MAX_CGROUP_DEPTH as usize + 1],
@@ -4349,13 +4732,7 @@ pub(crate) fn cgroup_ancestor_chain_leaf(
     let table = CGROUP_PARENT_LEAF.read();
     let mut cur = cgroup_id;
     while cur != 0 && len < out.len() {
-        let mut parent = 0u64;
-        for &(cid, pid) in table.iter() {
-            if cid == cur {
-                parent = pid;
-                break;
-            }
-        }
+        let parent = table.lookup(cur).unwrap_or(0);
         out[len] = parent;
         len += 1;
         if parent == cur {
@@ -4371,9 +4748,7 @@ pub fn create_cgroup(
     controllers: CgroupControllers,
 ) -> Result<CgroupArc, CgroupError> {
     let parent = lookup_cgroup(parent_id).ok_or(CgroupError::NotFound)?;
-    let child = CgroupNode::new_child(&parent, controllers)?;
-    record_cgroup_parent_leaf(child.id, parent_id);
-    Ok(child)
+    CgroupNode::new_child(&parent, controllers)
 }
 
 /// Delegate management of a cgroup subtree to `uid`.
@@ -4672,6 +5047,10 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
             return Err(CgroupError::NotFound);
         }
     };
+    // Remove the Level-8 parent-mirror row atomically under CGROUP_REGISTRY.write()
+    // (same critical section as registry removal) so concurrent create/delete
+    // sequences can never leave permanent stale rows behind.
+    remove_cgroup_parent_leaf(id);
     let retired_children = children.take_empty_capacity();
     let retired_registry = registry.take_empty_capacity();
     drop(children);
@@ -4688,13 +5067,392 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
             });
         }
     }
+    {
+        // Symmetric cleanup for per-cgroup cpuset overrides so syscall and
+        // cgroupfs deletion never leak entries or keep overrides active.
+        let _cpuset_guard = CGROUP_CPUSET_CONFIG_LOCK.lock();
+        if node.cpuset_cpus_configured.swap(0, Ordering::AcqRel) != 0 {
+            let _ = ACTIVE_CGROUP_CPUSET_OVERRIDES.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+                |v| Some(v.saturating_sub(1)),
+            );
+        }
+        node.cpuset_mems_configured.store(0, Ordering::Release);
+    }
+    node.cpu_quota.clear_on_delete();
+    bump_cpu_weight_generation();
     drop(retired_children);
     drop(retired_registry);
     drop(removed);
     drop(parent);
     drop(node);
-    remove_cgroup_parent_leaf(id);
     Ok(())
+}
+
+/// Global count of live cgroups with an explicit non-zero `cpuset.cpus` override.
+/// Allows the scheduler and affinity fast paths to skip registry lookups when 0.
+static ACTIVE_CGROUP_CPUSET_OVERRIDES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Serializes cgroup `cpuset.cpus`/`cpuset.mems` hierarchy updates, child
+/// inheritance sync on creation, and deletion cleanup (ordered strictly outside
+/// `CGROUP_REGISTRY.read()` and never taken under `CGROUP_REGISTRY.write()`).
+static CGROUP_CPUSET_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
+/// Online memory-node mask for `cpuset.mems` (single NUMA node 0).
+const CGROUP_ONLINE_MEMS_MASK: u64 = 1;
+
+impl CgroupNode {
+    /// Configured `cpuset.cpus` override bitmask (`0` = inherit from parent).
+    #[inline]
+    pub fn cpuset_cpus_configured(&self) -> u64 {
+        self.cpuset_cpus_configured.load(Ordering::Acquire)
+    }
+
+    /// Effective `cpuset.cpus` bitmask intersected with `online`.
+    #[inline]
+    pub fn effective_cpuset_cpus_mask(&self, online: u64) -> u64 {
+        let online = if online == 0 { 1 } else { online };
+        let eff = self.cpuset_cpus_effective.load(Ordering::Acquire);
+        if eff == 0 {
+            online
+        } else {
+            eff & online
+        }
+    }
+
+    /// Configured `cpuset.mems` override bitmask (`0` = inherit from parent).
+    #[inline]
+    pub fn cpuset_mems_configured(&self) -> u64 {
+        self.cpuset_mems_configured.load(Ordering::Acquire)
+    }
+
+    /// Effective `cpuset.mems` bitmask.
+    #[inline]
+    pub fn effective_cpuset_mems_mask(&self) -> u64 {
+        let eff = self.cpuset_mems_effective.load(Ordering::Acquire);
+        if eff == 0 {
+            CGROUP_ONLINE_MEMS_MASK
+        } else {
+            eff & CGROUP_ONLINE_MEMS_MASK
+        }
+    }
+}
+
+/// Returns `true` if any live cgroup has an active `cpuset.cpus` override.
+#[inline]
+pub fn has_active_cpuset_overrides() -> bool {
+    ACTIVE_CGROUP_CPUSET_OVERRIDES.load(Ordering::Acquire) != 0
+}
+
+/// Returns the current number of active `cpuset.cpus` overrides (diagnostic/test helper).
+#[inline]
+pub fn active_cpuset_override_count() -> usize {
+    ACTIVE_CGROUP_CPUSET_OVERRIDES.load(Ordering::Acquire)
+}
+
+/// Blocking lookup of a cgroup's effective `cpuset.cpus` mask intersected with `online`.
+#[inline]
+pub fn effective_cpuset_cpus(cgroup_id: CgroupId, online: u64) -> u64 {
+    let online = if online == 0 { 1 } else { online };
+    if cgroup_id == 0 || !has_active_cpuset_overrides() {
+        return online;
+    }
+    let registry = CGROUP_REGISTRY.read();
+    registry
+        .get(&cgroup_id)
+        .map(|node| node.effective_cpuset_cpus_mask(online))
+        .unwrap_or(0)
+}
+
+/// Nonblocking IRQ-safe lookup of a cgroup's effective `cpuset.cpus` mask.
+/// Returns `None` on registry lock contention so callers skip/retry rather than escaping.
+#[inline]
+pub fn try_effective_cpuset_cpus(cgroup_id: CgroupId, online: u64) -> Option<u64> {
+    let online = if online == 0 { 1 } else { online };
+    if cgroup_id == 0 || !has_active_cpuset_overrides() {
+        return Some(online);
+    }
+    let registry = CGROUP_REGISTRY.try_read()?;
+    Some(
+        registry
+            .get(&cgroup_id)
+            .map(|node| node.effective_cpuset_cpus_mask(online))
+            .unwrap_or(0),
+    )
+}
+
+fn validate_descendant_cpuset_cpus(
+    registry: &AdmittedMap<CgroupId, CgroupArc>,
+    node: &CgroupNode,
+    parent_eff_online: u64,
+    online: u64,
+    depth: u32,
+) -> Result<(), CgroupError> {
+    if depth >= MAX_CGROUP_DEPTH {
+        return Ok(());
+    }
+    let children = node.children.lock();
+    for &child_id in children.iter() {
+        if let Some(child) = registry.get(&child_id) {
+            let cfg = child.cpuset_cpus_configured.load(Ordering::Acquire);
+            let child_eff_online = if cfg == 0 {
+                parent_eff_online
+            } else {
+                let intersected = parent_eff_online & cfg;
+                if intersected == 0 {
+                    return Err(CgroupError::InvalidLimit);
+                }
+                intersected
+            };
+            validate_descendant_cpuset_cpus(registry, child, child_eff_online, online, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn propagate_descendant_cpuset_cpus(
+    registry: &AdmittedMap<CgroupId, CgroupArc>,
+    node: &CgroupNode,
+    parent_eff_raw: u64,
+    online: u64,
+    depth: u32,
+    removed_online: &mut u64,
+) {
+    if depth >= MAX_CGROUP_DEPTH {
+        return;
+    }
+    let parent_eff_online = if parent_eff_raw == 0 {
+        online
+    } else {
+        parent_eff_raw & online
+    };
+    let children = node.children.lock();
+    for &child_id in children.iter() {
+        if let Some(child) = registry.get(&child_id) {
+            let cfg = child.cpuset_cpus_configured.load(Ordering::Acquire);
+            let child_new_raw = if cfg == 0 {
+                parent_eff_raw
+            } else {
+                parent_eff_online & cfg
+            };
+            let old_raw = child
+                .cpuset_cpus_effective
+                .swap(child_new_raw, Ordering::AcqRel);
+            let old_online = if old_raw == 0 {
+                online
+            } else {
+                old_raw & online
+            };
+            let new_online = if child_new_raw == 0 {
+                online
+            } else {
+                child_new_raw & online
+            };
+            *removed_online |= old_online & !new_online;
+            propagate_descendant_cpuset_cpus(
+                registry,
+                child,
+                child_new_raw,
+                online,
+                depth + 1,
+                removed_online,
+            );
+        }
+    }
+}
+
+/// Update `cpuset.cpus` for `cgroup_id` (`mask == 0` clears the override to inherit parent).
+///
+/// Rejects masks with no online CPU in common with the parent cgroup or that would
+/// strand any descendant cgroup with an empty effective CPU set. Publishes steal hints
+/// and kicks excluded online CPUs so running tasks are evicted immediately.
+pub fn set_cpuset_cpus(cgroup_id: CgroupId, mask: u64, online: u64) -> Result<(), CgroupError> {
+    if cgroup_id == 0 {
+        return Err(CgroupError::InvalidLimit);
+    }
+    let online = if online == 0 { 1 } else { online };
+    let mut removed_online = 0u64;
+    {
+        let _config_guard = CGROUP_CPUSET_CONFIG_LOCK.lock();
+        let registry = CGROUP_REGISTRY.read();
+        let node = registry.get(&cgroup_id).ok_or(CgroupError::NotFound)?;
+        if node.deleted.load(Ordering::Acquire) {
+            return Err(CgroupError::NotFound);
+        }
+        let parent_id = node.parent_id.ok_or(CgroupError::NotFound)?;
+        let parent = registry.get(&parent_id).ok_or(CgroupError::NotFound)?;
+        let parent_eff_raw = parent.cpuset_cpus_effective.load(Ordering::Acquire);
+        let parent_eff_online = if parent_eff_raw == 0 {
+            online
+        } else {
+            parent_eff_raw & online
+        };
+
+        let (new_eff_raw, new_eff_online) = if mask == 0 {
+            (parent_eff_raw, parent_eff_online)
+        } else {
+            let intersected = parent_eff_online & mask;
+            if intersected == 0 {
+                return Err(CgroupError::InvalidLimit);
+            }
+            (intersected, intersected)
+        };
+
+        // Fail closed before mutating anything if any descendant would lose all CPUs.
+        validate_descendant_cpuset_cpus(&registry, node, new_eff_online, online, node.depth)?;
+
+        let old_cfg = node.cpuset_cpus_configured.swap(mask, Ordering::AcqRel);
+        if old_cfg == 0 && mask != 0 {
+            let _ = ACTIVE_CGROUP_CPUSET_OVERRIDES.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+                |v| v.checked_add(1),
+            );
+        } else if old_cfg != 0 && mask == 0 {
+            let _ = ACTIVE_CGROUP_CPUSET_OVERRIDES.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+                |v| Some(v.saturating_sub(1)),
+            );
+        }
+
+        let old_raw = node
+            .cpuset_cpus_effective
+            .swap(new_eff_raw, Ordering::AcqRel);
+        let old_online = if old_raw == 0 {
+            online
+        } else {
+            old_raw & online
+        };
+        removed_online |= old_online & !new_eff_online;
+
+        propagate_descendant_cpuset_cpus(
+            &registry,
+            node,
+            new_eff_raw,
+            online,
+            node.depth,
+            &mut removed_online,
+        );
+    }
+
+    crate::steal_hint::hint().publish_all();
+    crate::process::bump_syscall_slow_event_seq();
+    if removed_online != 0 {
+        crate::process::notify_cpuset_kick_cpus(removed_online);
+    }
+    Ok(())
+}
+
+fn validate_descendant_cpuset_mems(
+    registry: &AdmittedMap<CgroupId, CgroupArc>,
+    node: &CgroupNode,
+    parent_eff: u64,
+    depth: u32,
+) -> Result<(), CgroupError> {
+    if depth >= MAX_CGROUP_DEPTH {
+        return Ok(());
+    }
+    let children = node.children.lock();
+    for &child_id in children.iter() {
+        if let Some(child) = registry.get(&child_id) {
+            let cfg = child.cpuset_mems_configured.load(Ordering::Acquire);
+            let child_eff = if cfg == 0 {
+                parent_eff
+            } else {
+                let intersected = parent_eff & cfg;
+                if intersected == 0 {
+                    return Err(CgroupError::InvalidLimit);
+                }
+                intersected
+            };
+            validate_descendant_cpuset_mems(registry, child, child_eff, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn propagate_descendant_cpuset_mems(
+    registry: &AdmittedMap<CgroupId, CgroupArc>,
+    node: &CgroupNode,
+    parent_eff: u64,
+    depth: u32,
+) {
+    if depth >= MAX_CGROUP_DEPTH {
+        return;
+    }
+    let children = node.children.lock();
+    for &child_id in children.iter() {
+        if let Some(child) = registry.get(&child_id) {
+            let cfg = child.cpuset_mems_configured.load(Ordering::Acquire);
+            let child_eff = if cfg == 0 {
+                parent_eff
+            } else {
+                parent_eff & cfg
+            };
+            child
+                .cpuset_mems_effective
+                .store(child_eff, Ordering::Release);
+            propagate_descendant_cpuset_mems(registry, child, child_eff, depth + 1);
+        }
+    }
+}
+
+/// Update `cpuset.mems` for `cgroup_id` (`mask == 0` clears the override to inherit parent).
+pub fn set_cpuset_mems(cgroup_id: CgroupId, mask: u64) -> Result<(), CgroupError> {
+    if cgroup_id == 0 {
+        return Err(CgroupError::InvalidLimit);
+    }
+    if mask != 0 && (mask & !CGROUP_ONLINE_MEMS_MASK) != 0 {
+        return Err(CgroupError::InvalidLimit);
+    }
+    let _config_guard = CGROUP_CPUSET_CONFIG_LOCK.lock();
+    let registry = CGROUP_REGISTRY.read();
+    let node = registry.get(&cgroup_id).ok_or(CgroupError::NotFound)?;
+    if node.deleted.load(Ordering::Acquire) {
+        return Err(CgroupError::NotFound);
+    }
+    let parent_id = node.parent_id.ok_or(CgroupError::NotFound)?;
+    let parent = registry.get(&parent_id).ok_or(CgroupError::NotFound)?;
+    let parent_eff = parent.effective_cpuset_mems_mask();
+    let new_eff = if mask == 0 {
+        parent_eff
+    } else {
+        let intersected = parent_eff & mask;
+        if intersected == 0 {
+            return Err(CgroupError::InvalidLimit);
+        }
+        intersected
+    };
+    validate_descendant_cpuset_mems(&registry, node, new_eff, node.depth)?;
+    node.cpuset_mems_configured.store(mask, Ordering::Release);
+    node.cpuset_mems_effective.store(new_eff, Ordering::Release);
+    propagate_descendant_cpuset_mems(&registry, node, new_eff, node.depth);
+    Ok(())
+}
+
+/// Evict/reschedule after a task migrates into `target_cgroup_id` if the target
+/// cgroup's effective `cpuset.cpus` excludes any online CPU.
+pub fn notify_task_migrated_cpuset(target_cgroup_id: CgroupId, migrated_self: bool) {
+    if target_cgroup_id == 0 || !has_active_cpuset_overrides() {
+        return;
+    }
+    let raw_online = crate::process::sched_online_cpu_mask();
+    let online = if raw_online == 0 { 1 } else { raw_online };
+    let allowed = effective_cpuset_cpus(target_cgroup_id, online);
+    let disallowed = online & !allowed;
+    if disallowed != 0 {
+        crate::steal_hint::hint().publish_all();
+        crate::process::notify_cpuset_kick_cpus(disallowed);
+        if migrated_self {
+            let cur_cpu = cpu_local::current_cpu_id();
+            if cur_cpu < 64 && (allowed & (1u64 << cur_cpu)) == 0 {
+                cpu_local::current_cpu().set_need_resched();
+            }
+        }
+    }
 }
 
 /// Returns the root cgroup.
@@ -5138,16 +5896,38 @@ pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
     if cgroup_id == 0 {
         return 100;
     }
-    let Some(origin) = try_lookup_cgroup(cgroup_id) else {
+    let cacheable = cgroup_id < CGROUP_WEIGHT_ID48_LIMIT;
+    let cache_idx = (cgroup_id as usize) & (CGROUP_WEIGHT_CACHE_SLOTS - 1);
+    let gen_before = CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire);
+    if cacheable && gen_before != 0 {
+        let slot = &CGROUP_WEIGHT_SCALE_CACHE[cache_idx];
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) == 0 {
+            let slot_gen = slot.gen.load(Ordering::Relaxed);
+            let id_scale = slot.id_and_scale.load(Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Relaxed);
+            if s1 == s2 && slot_gen == gen_before && (id_scale >> 16) == cgroup_id {
+                return (id_scale & 0xFFFF) as u64;
+            }
+        }
+    }
+    #[cfg(test)]
+    hotpath_test_counters::inc_registry_reads();
+    let Some(registry) = CGROUP_REGISTRY.try_read() else {
+        return 100;
+    };
+    let Some(origin) = registry.get(&cgroup_id) else {
         return 100;
     };
     // Dyadic fixed-point `(mant * 2^exp2)` avoids `u128` overflow across
     // `MAX_CGROUP_DEPTH = 32` without floating-point instructions or premature
-    // clamping on deep hierarchies.
+    // clamping on deep hierarchies. Walk borrowed `&CgroupNode` references under
+    // the held registry read guard to avoid `Arc::clone` / `Weak::upgrade` churn.
     let mut mant: u128 = 100u128 << 50;
     let mut exp2: i32 = -50;
     let mut depth: u32 = 0;
-    let mut cursor = Some(origin);
+    let mut cursor: Option<&CgroupNode> = Some(&**origin);
     while let Some(cgroup) = cursor {
         if cgroup.depth > 0 && cgroup.controllers.contains(CgroupControllers::CPU) {
             let w = cgroup
@@ -5169,20 +5949,44 @@ pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
             break;
         }
         depth = depth.saturating_add(1);
-        cursor = cgroup.parent();
+        cursor = match cgroup.parent_id {
+            Some(0) => Some(&ROOT_CGROUP),
+            Some(pid) => registry.get(&pid).map(|arc| &**arc),
+            None => None,
+        };
     }
-    if exp2 >= 64 {
-        return 10_000;
-    }
-    if exp2 <= -64 || mant == 0 {
-        return 1;
-    }
-    let scaled = if exp2 >= 0 {
-        mant.checked_shl(exp2 as u32).unwrap_or(u128::MAX)
+    drop(registry);
+    let scale = if exp2 >= 64 {
+        10_000
+    } else if exp2 <= -64 || mant == 0 {
+        1
     } else {
-        mant >> ((-exp2) as u32)
+        let scaled = if exp2 >= 0 {
+            mant.checked_shl(exp2 as u32).unwrap_or(u128::MAX)
+        } else {
+            mant >> ((-exp2) as u32)
+        };
+        scaled.clamp(1, 10_000) as u64
     };
-    scaled.clamp(1, 10_000) as u64
+    if cacheable && gen_before != 0 {
+        let gen_after = CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire);
+        if gen_after == gen_before {
+            let slot = &CGROUP_WEIGHT_SCALE_CACHE[cache_idx];
+            let s = slot.seq.load(Ordering::Acquire);
+            if (s & 1) == 0
+                && slot
+                    .seq
+                    .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                slot.gen.store(gen_before, Ordering::Relaxed);
+                slot.id_and_scale
+                    .store((cgroup_id << 16) | (scale & 0xFFFF), Ordering::Relaxed);
+                slot.seq.store(s.wrapping_add(2), Ordering::Release);
+            }
+        }
+    }
+    scale
 }
 
 /// Checks if a task can be forked based on cgroup pids.max limit.
@@ -6998,6 +7802,14 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         return CpuQuotaStatus::Allowed;
     }
 
+    // Global lock-free fast path (sched-4): when no cgroup on the host has a
+    // finite `cpu.max` and none is frozen, skip registry and node locks entirely.
+    if ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire) == 0
+        && ANY_CGROUP_FROZEN.load(Ordering::Acquire) == 0
+    {
+        return CpuQuotaStatus::Unlimited;
+    }
+
     // Fast path for root cgroup (id=0): borrow `&ROOT_CGROUP` directly without
     // touching `CGROUP_REGISTRY` or cloning/dropping any `CgroupArc`.
     if cgroup_id == 0 {
@@ -7008,6 +7820,8 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
     // across the entire IRQ-context quota walk so every `&CgroupNode` stays
     // pinned in the registry with ZERO `Arc::clone`, `Weak::upgrade`, or
     // `CgroupArc::drop` (avoiding `CgroupArcAllocator::deallocate` in ISR).
+    #[cfg(test)]
+    hotpath_test_counters::inc_registry_reads();
     let Some(registry) = CGROUP_REGISTRY.try_read() else {
         return CpuQuotaStatus::ContentionDeferred(
             now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
@@ -7033,12 +7847,13 @@ fn charge_cpu_quota_borrowed(
     delta_ns: u64,
     now_ns: u64,
 ) -> CpuQuotaStatus {
-    // Phase B: collect the quota-bearing chain, detect hierarchical freeze, and
-    // snapshot every cpu.max BEFORE any accumulation. Fixed-size stack storage —
-    // IRQ context, no heap, zero `CgroupArc` refcount mutations.
+    // Phase B: collect the quota-bearing chain and detect hierarchical freeze
+    // using lock-free atomic mirrors (`has_finite_limit` / `frozen`) BEFORE any
+    // accumulation or mutex acquisition. Fixed-size stack storage — IRQ context,
+    // no heap, zero `limits.try_lock()`, zero `CgroupArc` refcount mutations.
     let any_frozen = ANY_CGROUP_FROZEN.load(Ordering::Acquire) != 0;
     let mut is_frozen = false;
-    let mut chain: [Option<(&CgroupNode, u64, u64)>; (MAX_CGROUP_DEPTH as usize) + 1] =
+    let mut chain: [Option<&CgroupNode>; (MAX_CGROUP_DEPTH as usize) + 1] =
         [None; (MAX_CGROUP_DEPTH as usize) + 1];
     let mut chain_len: usize = 0;
     {
@@ -7048,25 +7863,11 @@ fn charge_cpu_quota_borrowed(
             if any_frozen && cgroup.frozen.load(Ordering::Acquire) {
                 is_frozen = true;
             }
-            if cgroup.controllers.contains(CgroupControllers::CPU) {
-                // IRQ-safe: try_lock (R83-5 fail-direction now lives in the
-                // ContentionDeferred contract — the caller preempts AND defers
-                // the delta instead of dropping it).
-                let cpu_max = match cgroup.limits.try_lock() {
-                    Some(limits) => limits.cpu_max,
-                    None => {
-                        return CpuQuotaStatus::ContentionDeferred(
-                            now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
-                        );
-                    }
-                };
-                if let Some((max_us, period_us)) = cpu_max {
-                    // u64::MAX means "max" (no quota) - mirrors Linux semantics
-                    if max_us != u64::MAX {
-                        chain[chain_len] = Some((cgroup, max_us, period_us));
-                        chain_len += 1;
-                    }
-                }
+            if cgroup.controllers.contains(CgroupControllers::CPU)
+                && cgroup.cpu_quota.has_finite_limit()
+            {
+                chain[chain_len] = Some(cgroup);
+                chain_len += 1;
             }
             if depth >= MAX_CGROUP_DEPTH {
                 break;
@@ -7094,9 +7895,11 @@ fn charge_cpu_quota_borrowed(
     let mut guards: [Option<spin::MutexGuard<'_, CpuQuotaInner>>; (MAX_CGROUP_DEPTH as usize) + 1] =
         core::array::from_fn(|_| None);
     for (idx, slot) in chain.iter().take(chain_len).enumerate() {
-        let Some((cgroup, _max_us, _period_us)) = slot else {
+        let Some(cgroup) = slot else {
             continue;
         };
+        #[cfg(test)]
+        hotpath_test_counters::inc_quota_locks();
         match cgroup.cpu_quota.inner.try_lock() {
             Some(g) => guards[idx] = Some(g),
             None => {
@@ -7110,8 +7913,7 @@ fn charge_cpu_quota_borrowed(
 
     let mut overall_throttle_until: u64 = 0;
     for (idx, slot) in chain.iter().take(chain_len).enumerate() {
-        let (Some((cgroup, _max_us, _period_us)), Some(inner)) = (slot, guards[idx].as_mut())
-        else {
+        let (Some(cgroup), Some(inner)) = (slot, guards[idx].as_mut()) else {
             continue;
         };
         let until = cgroup
@@ -7146,12 +7948,12 @@ fn charge_cpu_quota_borrowed(
 
 #[cfg(test)]
 fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) -> CpuQuotaStatus {
-    // Phase B: collect the quota-bearing chain, detect hierarchical freeze, and
-    // snapshot every cpu.max BEFORE any accumulation. Fixed-size stack storage —
-    // IRQ context, no heap. Slots [0..chain_len) are Some.
+    // Phase B: collect the quota-bearing chain and detect hierarchical freeze
+    // using lock-free atomic mirrors (`has_finite_limit` / `frozen`) BEFORE any
+    // accumulation or mutex acquisition.
     let any_frozen = ANY_CGROUP_FROZEN.load(Ordering::Acquire) != 0;
     let mut is_frozen = false;
-    let mut chain: [Option<(CgroupArc, u64, u64)>; (MAX_CGROUP_DEPTH as usize) + 1] =
+    let mut chain: [Option<CgroupArc>; (MAX_CGROUP_DEPTH as usize) + 1] =
         core::array::from_fn(|_| None);
     let mut chain_len: usize = 0;
     {
@@ -7161,25 +7963,11 @@ fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) ->
             if any_frozen && cgroup.frozen.load(Ordering::Acquire) {
                 is_frozen = true;
             }
-            if cgroup.controllers.contains(CgroupControllers::CPU) {
-                // IRQ-safe: try_lock (R83-5 fail-direction now lives in the
-                // ContentionDeferred contract — the caller preempts AND defers
-                // the delta instead of dropping it).
-                let cpu_max = match cgroup.limits.try_lock() {
-                    Some(limits) => limits.cpu_max,
-                    None => {
-                        return CpuQuotaStatus::ContentionDeferred(
-                            now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
-                        );
-                    }
-                };
-                if let Some((max_us, period_us)) = cpu_max {
-                    // u64::MAX means "max" (no quota) - mirrors Linux semantics
-                    if max_us != u64::MAX {
-                        chain[chain_len] = Some((cgroup.clone(), max_us, period_us));
-                        chain_len += 1;
-                    }
-                }
+            if cgroup.controllers.contains(CgroupControllers::CPU)
+                && cgroup.cpu_quota.has_finite_limit()
+            {
+                chain[chain_len] = Some(cgroup.clone());
+                chain_len += 1;
             }
             if depth >= MAX_CGROUP_DEPTH {
                 break;
@@ -7203,7 +7991,7 @@ fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) ->
     let mut guards: [Option<spin::MutexGuard<'_, CpuQuotaInner>>; (MAX_CGROUP_DEPTH as usize) + 1] =
         core::array::from_fn(|_| None);
     for (idx, slot) in chain.iter().take(chain_len).enumerate() {
-        let Some((cgroup, _max_us, _period_us)) = slot else {
+        let Some(cgroup) = slot else {
             continue;
         };
         match cgroup.cpu_quota.inner.try_lock() {
@@ -7219,8 +8007,7 @@ fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) ->
 
     let mut overall_throttle_until: u64 = 0;
     for (idx, slot) in chain.iter().take(chain_len).enumerate() {
-        let (Some((cgroup, _max_us, _period_us)), Some(inner)) = (slot, guards[idx].as_mut())
-        else {
+        let (Some(cgroup), Some(inner)) = (slot, guards[idx].as_mut()) else {
             continue;
         };
         let until = cgroup
@@ -7314,35 +8101,52 @@ fn try_cpu_quota_is_throttled_for_cpu(
     note_cpu: Option<usize>,
     any_frozen: bool,
 ) -> Result<Option<u64>, ()> {
-    let mut cursor = if cgroup_id == 0 {
-        Some(ROOT_CGROUP.clone())
-    } else {
-        CGROUP_REGISTRY
-            .try_read()
-            .ok_or(())?
-            .get(&cgroup_id)
-            .cloned()
-    };
+    // Global lock-free fast path (sched-4): when no cgroup has a finite
+    // `cpu.max` and none is frozen, zero locks and zero refcount touches.
+    if ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire) == 0 && !any_frozen {
+        return Ok(None);
+    }
 
-    let mut depth: u32 = 0;
     let mut is_frozen = false;
     let mut finite_until: u64 = 0;
 
-    while let Some(cgroup) = cursor {
-        if any_frozen && cgroup.frozen.load(Ordering::Acquire) {
+    if cgroup_id == 0 {
+        // Borrow `&ROOT_CGROUP` directly without `Arc::clone` or registry lock.
+        if any_frozen && ROOT_CGROUP.frozen.load(Ordering::Acquire) {
             is_frozen = true;
         }
-        if cgroup.controllers.contains(CgroupControllers::CPU) {
-            if let Some(until) = cgroup.cpu_quota.try_check_throttled(now_ns) {
+        if ROOT_CGROUP.controllers.contains(CgroupControllers::CPU) {
+            if let Some(until) = ROOT_CGROUP.cpu_quota.try_check_throttled(now_ns) {
                 finite_until = finite_until.max(until);
             }
         }
+    } else {
+        #[cfg(test)]
+        hotpath_test_counters::inc_registry_reads();
+        let registry = CGROUP_REGISTRY.try_read().ok_or(())?;
+        let mut cursor: Option<&CgroupNode> = registry.get(&cgroup_id).map(|arc| &**arc);
+        let mut depth: u32 = 0;
 
-        if depth >= MAX_CGROUP_DEPTH {
-            break;
+        while let Some(cgroup) = cursor {
+            if any_frozen && cgroup.frozen.load(Ordering::Acquire) {
+                is_frozen = true;
+            }
+            if cgroup.controllers.contains(CgroupControllers::CPU) {
+                if let Some(until) = cgroup.cpu_quota.try_check_throttled(now_ns) {
+                    finite_until = finite_until.max(until);
+                }
+            }
+
+            if depth >= MAX_CGROUP_DEPTH {
+                break;
+            }
+            depth = depth.saturating_add(1);
+            cursor = match cgroup.parent_id {
+                Some(0) => Some(&ROOT_CGROUP),
+                Some(pid) => registry.get(&pid).map(|arc| &**arc),
+                None => None,
+            };
         }
-        depth = depth.saturating_add(1);
-        cursor = cgroup.parent();
     }
 
     Ok(if finite_until != 0 {
@@ -10237,6 +11041,7 @@ mod cgroup_limit_tests {
     extern crate std;
 
     use super::*;
+    use crate::retry_hosted_contention;
     use core::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc as StdArc;
     use std::thread;
@@ -10397,23 +11202,6 @@ mod cgroup_limit_tests {
 
     static THROTTLE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
-    // A preflight try_lookup cannot guarantee the subsequent IRQ-style lookup
-    // succeeds: hosted OwnerCpuRwLock readers may race a pending writer. Retry
-    // only explicit, side-effect-free deferrals, never an unexpected result.
-    fn retry_hosted_contention<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Some(result) = attempt() {
-                return result;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "persistent cgroup lock contention in hosted test"
-            );
-            thread::yield_now();
-        }
-    }
-
     fn charge_with_retry(id: CgroupId, delta: u64, now: u64) -> CpuQuotaStatus {
         retry_hosted_contention(|| match charge_cpu_quota(id, delta, now) {
             CpuQuotaStatus::ContentionDeferred(_) => None,
@@ -10472,15 +11260,9 @@ mod cgroup_limit_tests {
         assert_eq!(status, expected);
         assert_usage(0);
 
-        // Phase B: hold the ancestor limits lock. Invoke the real post-lookup
-        // path so an unrelated registry writer cannot satisfy this assertion.
-        let status = {
-            let _limits = parent.limits.lock();
-            charge_cpu_quota_for_origin(child.clone(), delta, now)
-        };
-        assert_eq!(status, expected);
-        assert_usage(0);
-
+        // Phase B (sched-4): holding an ancestor `limits` lock no longer stalls
+        // tick quota charging because `has_finite_limit` is mirrored atomically
+        // and `CpuQuotaInner` holds the authoritative quota parameters.
         // Phase C: the child quota lock is acquired before the parent lock;
         // failure to acquire the latter must not partially charge the child.
         let status = {
@@ -10490,8 +11272,12 @@ mod cgroup_limit_tests {
         assert_eq!(status, expected);
         assert_usage(0);
 
-        // The deferred delta must land exactly once at both hierarchy levels.
-        let status = charge_with_retry(child.id(), delta, now);
+        // The deferred delta must land exactly once at both hierarchy levels,
+        // even while an ancestor `limits` mutex is held concurrently.
+        let status = {
+            let _limits = parent.limits.lock();
+            charge_cpu_quota_for_origin(child.clone(), delta, now)
+        };
         assert_eq!(status, CpuQuotaStatus::Allowed);
         assert_usage(delta);
 
@@ -11019,6 +11805,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn cgroup_effective_cpu_weight_scale_handles_32_level_deep_hierarchy() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
         assert_eq!(MAX_CGROUP_DEPTH, 32);
@@ -11051,17 +11838,163 @@ mod cgroup_limit_tests {
         for node in &chain {
             node.cpu_weight_atomic.store(10_000, Ordering::Release);
         }
+        bump_cpu_weight_generation();
         assert_eq!(weight_scale_with_retry(leaf_id), 10_000);
 
         // Set all 32 levels to min weight (1): must saturate cleanly to 1.
         for node in &chain {
             node.cpu_weight_atomic.store(1, Ordering::Release);
         }
+        bump_cpu_weight_generation();
         assert_eq!(weight_scale_with_retry(leaf_id), 1);
 
         while let Some(node) = chain.pop() {
             delete_cgroup(node.id()).expect("delete deep cgroup");
         }
+    }
+
+    #[test]
+    fn sched4_unlimited_charge_and_root_throttle_probes_take_no_global_locks() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        init();
+
+        let unlimited_child =
+            create_cgroup(0, CgroupControllers::CPU).expect("create unlimited child");
+        let limited_sibling =
+            create_cgroup(0, CgroupControllers::CPU).expect("create limited sibling");
+        limited_sibling
+            .set_limit(CgroupLimits {
+                cpu_max: Some((20_000, 100_000)),
+                ..Default::default()
+            })
+            .expect("arm finite quota on unrelated sibling");
+
+        // Holding ROOT_CGROUP.limits (and child.limits) while charging a task with
+        // no cpu.max in its chain must return Unlimited, never ContentionDeferred.
+        // Use `charge_cpu_quota_for_origin` for the child so an unrelated parallel
+        // registry writer cannot introduce a spurious `ContentionDeferred`.
+        {
+            let _root_limits = ROOT_CGROUP.limits.lock();
+            let _child_limits = unlimited_child.limits.lock();
+            assert_eq!(
+                charge_cpu_quota(0, 1_000_000, 10_000_000),
+                CpuQuotaStatus::Unlimited
+            );
+            assert_eq!(
+                charge_cpu_quota_for_origin(unlimited_child.clone(), 1_000_000, 10_000_000),
+                CpuQuotaStatus::Unlimited
+            );
+        }
+
+        // Probing 16 root-cgroup candidates must take zero CGROUP_REGISTRY reads
+        // and zero CpuQuotaInner locks even while an unrelated sibling has an
+        // active cpu.max.
+        let reg_before = hotpath_test_counters::registry_reads();
+        let quota_before = hotpath_test_counters::quota_locks();
+        for _ in 0..16 {
+            assert_eq!(cpu_quota_is_throttled_for_cpu(0, 10_000_000, None), None);
+            assert_eq!(effective_cpu_weight_scale(0), 100);
+        }
+        assert_eq!(
+            hotpath_test_counters::registry_reads(),
+            reg_before,
+            "root cgroup scheduler probes must not touch CGROUP_REGISTRY"
+        );
+        assert_eq!(
+            hotpath_test_counters::quota_locks(),
+            quota_before,
+            "root cgroup scheduler probes must not acquire CpuQuotaInner"
+        );
+
+        delete_cgroup(limited_sibling.id()).expect("delete limited sibling");
+        delete_cgroup(unlimited_child.id()).expect("delete unlimited child");
+    }
+
+    #[test]
+    fn sched4_weight_generation_caches_hierarchical_weight_in_pcb() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        init();
+
+        let parent = create_cgroup(0, CgroupControllers::CPU).expect("create weight parent");
+        let child =
+            create_cgroup(parent.id(), CgroupControllers::CPU).expect("create weight child");
+        parent
+            .set_limit(CgroupLimits {
+                cpu_weight: Some(200),
+                ..Default::default()
+            })
+            .expect("set parent weight");
+        child
+            .set_limit(CgroupLimits {
+                cpu_weight: Some(150),
+                ..Default::default()
+            })
+            .expect("set child weight");
+
+        let mut proc = crate::process::Process::new(9001, 1, alloc::string::String::from("w"), 120);
+        proc.cgroup_id = child.id();
+        // Retry if an unrelated parallel test temporarily contended
+        // `CGROUP_REGISTRY.try_read()` or bumped `CGROUP_WEIGHT_GENERATION`.
+        let expected_initial = crate::sched_policy::effective_fair_weight(0, 0, 300);
+        let mut verified_cached = false;
+        for _ in 0..32 {
+            // Wait for any concurrent CGROUP_REGISTRY writer (such as
+            // `uncharge_ports_waits_for_registry_writer`) before sampling.
+            drop(CGROUP_REGISTRY.read());
+            let gen_before = cpu_weight_generation();
+            proc.refresh_eevdf_weight();
+            if proc.eevdf.weight != expected_initial {
+                core::hint::spin_loop();
+                continue;
+            }
+            let reg_before = hotpath_test_counters::registry_reads();
+            for _ in 0..16 {
+                proc.refresh_eevdf_weight();
+            }
+            if cpu_weight_generation() == gen_before {
+                assert_eq!(
+                    hotpath_test_counters::registry_reads(),
+                    reg_before,
+                    "cached refresh_eevdf_weight must not re-walk CGROUP_REGISTRY"
+                );
+                verified_cached = true;
+                break;
+            }
+        }
+        assert!(
+            verified_cached,
+            "failed to observe stable cached refresh_eevdf_weight window"
+        );
+
+        // Updating an ancestor's cpu.weight bumps CGROUP_WEIGHT_GENERATION and
+        // invalidates the weight cache automatically.
+        parent
+            .set_limit(CgroupLimits {
+                cpu_weight: Some(400),
+                ..Default::default()
+            })
+            .expect("bump parent weight");
+        let expected_updated = crate::sched_policy::effective_fair_weight(0, 0, 600);
+        let mut observed_updated = false;
+        for _ in 0..32 {
+            drop(CGROUP_REGISTRY.read());
+            proc.refresh_eevdf_weight();
+            if proc.eevdf.weight == expected_updated {
+                observed_updated = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        assert!(
+            observed_updated,
+            "expected weight {} after parent update, got {}",
+            expected_updated, proc.eevdf.weight
+        );
+
+        delete_cgroup(child.id()).expect("delete weight child");
+        delete_cgroup(parent.id()).expect("delete weight parent");
     }
 
     #[test]
@@ -11112,14 +12045,16 @@ mod cgroup_limit_tests {
         let shared =
             crate::fork::SharedAnonRegion::try_new(0x1000_0000, 0x2000, 3).expect("shared anon");
         try_charge_memory(c_id, 0x1000).expect("charge C shared anon");
-        shared.with_slots(|slots| {
-            slots[0] = Some(crate::fork::SharedPage {
+        shared.with_slot_mut(0, |slot| {
+            *slot = Some(crate::fork::SharedPage {
                 phys_addr: 0x0,
                 owner: c_id,
                 secret_aliases: 0,
                 is_alias: false,
             });
-            slots[1] = Some(crate::fork::SharedPage {
+        });
+        shared.with_slot_mut(1, |slot| {
+            *slot = Some(crate::fork::SharedPage {
                 phys_addr: 0x0,
                 owner: c_id,
                 secret_aliases: 0,
@@ -11190,5 +12125,215 @@ mod cgroup_limit_tests {
 
         // 6. Unbacked synthetic charges must still be rejected fail-closed.
         run_cgroup_mem_pinned_delete_gate_self_test();
+    }
+
+    #[test]
+    fn cgroup_cpuset_hierarchy_validation_and_delete_cleanup() {
+        let _serial = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let online = 0b1111u64; // 4 simulated online CPUs (0..=3)
+        let before_overrides = active_cpuset_override_count();
+
+        let parent = create_cgroup(0, CgroupControllers::all()).expect("create parent cgroup");
+        let child =
+            create_cgroup(parent.id(), CgroupControllers::all()).expect("create child cgroup");
+
+        // Root cannot be modified.
+        assert_eq!(
+            set_cpuset_cpus(0, 0b0010, online),
+            Err(CgroupError::InvalidLimit)
+        );
+        assert_eq!(set_cpuset_mems(0, 1), Err(CgroupError::InvalidLimit));
+
+        // Parent narrows to CPUs 1..=2; child inherits 1..=2 automatically.
+        set_cpuset_cpus(parent.id(), 0b0110, online).expect("set parent cpuset.cpus");
+        assert_eq!(effective_cpuset_cpus(parent.id(), online), 0b0110);
+        assert_eq!(effective_cpuset_cpus(child.id(), online), 0b0110);
+        assert_eq!(try_effective_cpuset_cpus(child.id(), online), Some(0b0110));
+        assert_eq!(active_cpuset_override_count(), before_overrides + 1);
+
+        // Disjoint mask on child (CPU 0 only) has no CPU in common with parent -> EINVAL.
+        assert_eq!(
+            set_cpuset_cpus(child.id(), 0b0001, online),
+            Err(CgroupError::InvalidLimit)
+        );
+        assert_eq!(effective_cpuset_cpus(child.id(), online), 0b0110);
+
+        // Child narrows to CPU 1.
+        set_cpuset_cpus(child.id(), 0b0010, online).expect("set child cpuset.cpus=1");
+        assert_eq!(effective_cpuset_cpus(child.id(), online), 0b0010);
+        assert_eq!(active_cpuset_override_count(), before_overrides + 2);
+
+        // Narrowing parent to CPU 2 would strand child (CPU 1) with empty mask -> rejected!
+        assert_eq!(
+            set_cpuset_cpus(parent.id(), 0b0100, online),
+            Err(CgroupError::InvalidLimit)
+        );
+        assert_eq!(effective_cpuset_cpus(parent.id(), online), 0b0110);
+        assert_eq!(effective_cpuset_cpus(child.id(), online), 0b0010);
+
+        // Clearing child override (0) restores inheritance from parent.
+        set_cpuset_cpus(child.id(), 0, online).expect("clear child override");
+        assert_eq!(effective_cpuset_cpus(child.id(), online), 0b0110);
+        assert_eq!(active_cpuset_override_count(), before_overrides + 1);
+
+        // Re-set child override and verify delete_cgroup cleans up active override count (vfs-pseudofs-8).
+        set_cpuset_cpus(child.id(), 0b0010, online).expect("re-set child override");
+        assert_eq!(active_cpuset_override_count(), before_overrides + 2);
+
+        // cpuset.mems validates against online node 0.
+        set_cpuset_mems(child.id(), 1).expect("set cpuset.mems=0");
+        assert_eq!(child.effective_cpuset_mems_mask(), 1);
+        assert_eq!(
+            set_cpuset_mems(child.id(), 0b10),
+            Err(CgroupError::InvalidLimit)
+        );
+
+        let child_id = child.id();
+        let parent_id = parent.id();
+        drop(child);
+        drop(parent);
+        delete_cgroup(child_id).expect("delete child cgroup");
+        assert_eq!(active_cpuset_override_count(), before_overrides + 1);
+        delete_cgroup(parent_id).expect("delete parent cgroup");
+        assert_eq!(active_cpuset_override_count(), before_overrides);
+    }
+
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    #[test]
+    fn cgroup_parent_leaf_is_atomic_across_concurrent_create_delete_and_rejects_full_table() {
+        extern crate std;
+        use core::sync::atomic::AtomicBool;
+        use std::sync::Arc as StdArc;
+
+        mm::publish_heap_budgets();
+
+        // 1. Multi-level ancestor walk works for `create_cgroup` and clears
+        //    parent rows atomically on delete.
+        let p = create_cgroup(0, CgroupControllers::all()).expect("create parent");
+        let c = create_cgroup(p.id, CgroupControllers::all()).expect("create child");
+        let mut chain = [0u64; MAX_CGROUP_DEPTH as usize + 1];
+        let len = cgroup_ancestor_chain_leaf(c.id, &mut chain);
+        assert_eq!(&chain[..len], &[c.id, p.id, 0]);
+        assert_eq!(CGROUP_PARENT_LEAF.read().lookup(c.id), Some(p.id));
+        assert_eq!(CGROUP_PARENT_LEAF.read().lookup(p.id), Some(0));
+
+        delete_cgroup(c.id).expect("delete child");
+        assert_eq!(CGROUP_PARENT_LEAF.read().lookup(c.id), None);
+
+        // 2. Hammer concurrent creation and immediate deletion strictly scoped to
+        //    children of `p` (zero interference with sibling parallel tests):
+        //    no deleted ID may ever leave a stale row in CGROUP_PARENT_LEAF.
+        let created_ids = StdArc::new(spin::Mutex::new(alloc::vec::Vec::new()));
+        let done = StdArc::new(AtomicBool::new(false));
+        let p_id = p.id;
+        let p_for_deleter = Arc::clone(&p);
+        let created_prod = StdArc::clone(&created_ids);
+        let done_prod = StdArc::clone(&done);
+        let producer = std::thread::spawn(move || {
+            for _ in 0..128 {
+                if let Ok(child) = create_cgroup(p_id, CgroupControllers::all()) {
+                    created_prod.lock().push(child.id);
+                }
+            }
+            done_prod.store(true, Ordering::Release);
+        });
+        let done_del = StdArc::clone(&done);
+        let deleter = std::thread::spawn(move || {
+            while !done_del.load(Ordering::Acquire) {
+                let target = p_for_deleter.children.lock().iter().next().copied();
+                if let Some(cid) = target {
+                    let _ = delete_cgroup(cid);
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        producer.join().expect("producer join");
+        deleter.join().expect("deleter join");
+
+        let all_ids = core::mem::take(&mut *created_ids.lock());
+        for &cid in &all_ids {
+            let _ = delete_cgroup(cid);
+        }
+        {
+            let table = CGROUP_PARENT_LEAF.read();
+            for &cid in &all_ids {
+                assert_eq!(
+                    table.lookup(cid),
+                    None,
+                    "stale parent-table row survived concurrent create/delete for cgroup {cid}"
+                );
+            }
+        }
+
+        // 3. Standalone CgroupParentLeafTable full-table rejection and
+        //    backward-shift tombstone-free deletion under full capacity churn.
+        let mut local_table = alloc::boxed::Box::new(CgroupParentLeafTable::new());
+        for i in 1..=(CGROUP_PARENT_LEAF_CAP as u64) {
+            local_table
+                .insert(i, i.saturating_sub(1))
+                .expect("insert up to cap");
+        }
+        assert_eq!(local_table.len, CGROUP_PARENT_LEAF_CAP);
+        assert_eq!(
+            local_table.insert((CGROUP_PARENT_LEAF_CAP as u64) + 1, 0),
+            Err(CgroupError::CgroupLimit)
+        );
+        // Delete every odd ID and verify every even ID stays reachable via O(1) lookup.
+        for i in (1..=(CGROUP_PARENT_LEAF_CAP as u64)).step_by(2) {
+            assert!(local_table.remove(i));
+        }
+        assert_eq!(local_table.len, CGROUP_PARENT_LEAF_CAP / 2);
+        for i in 1..=(CGROUP_PARENT_LEAF_CAP as u64) {
+            if i % 2 == 1 {
+                assert_eq!(local_table.lookup(i), None);
+            } else {
+                assert_eq!(local_table.lookup(i), Some(i - 1));
+            }
+        }
+        // Refill freed slots with fresh IDs to prove zero tombstone exhaustion.
+        for i in 1..=((CGROUP_PARENT_LEAF_CAP / 2) as u64) {
+            let fresh = 1_000_000 + i;
+            local_table
+                .insert(fresh, 42)
+                .expect("refill freed slot after churn");
+            assert_eq!(local_table.lookup(fresh), Some(42));
+        }
+        assert_eq!(local_table.len, CGROUP_PARENT_LEAF_CAP);
+
+        // 4. Full-table failure inside `CgroupNode::new_child_with_fault` must
+        //    fail closed with CgroupError::CgroupLimit and cleanly roll back
+        //    CGROUP_REGISTRY and `p.children` without polluting global state.
+        let children_before = p.children.lock().len();
+        let next_id_before = NEXT_CGROUP_ID.load(Ordering::Relaxed);
+        let err = CgroupNode::new_child_with_fault(
+            &p,
+            CgroupControllers::all(),
+            CgroupCreateFault {
+                fail_parent_leaf_full: true,
+                ..CgroupCreateFault::default()
+            },
+        )
+        .expect_err("creation must fail closed when CGROUP_PARENT_LEAF is full");
+        assert_eq!(err, CgroupError::CgroupLimit);
+        assert_eq!(
+            p.children.lock().len(),
+            children_before,
+            "failed creation must roll back parent.children"
+        );
+        {
+            let reg = CGROUP_REGISTRY.read();
+            let leaf = CGROUP_PARENT_LEAF.read();
+            assert!(
+                reg.get(&next_id_before).is_none_or(|other| {
+                    other.parent_id != Some(p.id) && leaf.lookup(next_id_before).is_some()
+                }),
+                "rolled-back cgroup ID must not leak into CGROUP_REGISTRY"
+            );
+        }
+
+        delete_cgroup(p.id).expect("delete parent");
+        assert_eq!(CGROUP_PARENT_LEAF.read().lookup(p.id), None);
     }
 }

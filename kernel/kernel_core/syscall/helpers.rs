@@ -1974,9 +1974,13 @@ where
 
 /// 管道创建回调类型
 ///
-/// 由 ipc 模块注册，返回 (read_fd, write_fd) 或错误
-pub type PipeCreateCallback =
-    fn(flags: u32, entry_proc: Option<&ProcessArc>) -> Result<(i32, i32), SyscallError>;
+/// 由 ipc 模块注册：在预留 FD 与能力后、发布描述符前调用 `copyout(read_fd, write_fd)`，
+/// 写回失败时直接取消预留，避免发布后再按 FD 号回滚误关并发兄弟线程复用的描述符。
+pub type PipeCreateCallback = fn(
+    flags: u32,
+    copyout: &mut dyn FnMut(i32, i32) -> Result<(), SyscallError>,
+    entry_proc: Option<&ProcessArc>,
+) -> Result<(i32, i32), SyscallError>;
 
 /// 文件描述符读取回调类型
 ///
@@ -2740,11 +2744,16 @@ static VFS_POSIX_LOCK_CALLBACKS: spin::Once<VfsPosixLockCallbacks> = spin::Once:
 pub struct VfsLeaseHandleCallbacks {
     /// Handle `F_SETLEASE` (1024) or `F_GETLEASE` (1025) on `(fd, cmd, arg)`.
     pub fcntl_lease: fn(i32, i32, i32) -> Result<usize, SyscallError>,
-    /// Export `(fs_id, ino, mnt_id)` for `(dfd, path, follow, empty_path)`.
-    pub name_to_handle: fn(i32, Option<&str>, bool, bool) -> Result<(u64, u64, i32), SyscallError>,
-    /// Reopen an exported `(fs_id, ino)` handle relative to `mount_fd` with `open_flags`.
+    /// Export `(fs_id, ino, handle_gen, mnt_id)` for `(dfd, path, follow, empty_path, register)`.
+    /// When `register == false` (caller buffer smaller than required handle size),
+    /// validates the path and returns its identity without inserting into the
+    /// handle table.
+    pub name_to_handle:
+        fn(i32, Option<&str>, bool, bool, bool) -> Result<(u64, u64, u64, i32), SyscallError>,
+    /// Reopen an exported `(fs_id, ino, handle_gen)` handle relative to `mount_fd` with `open_flags`.
     pub open_by_handle: fn(
         i32,
+        u64,
         u64,
         u64,
         u32,
@@ -3447,20 +3456,13 @@ pub(super) fn validate_user_ptr_mut(ptr: *mut u8, len: usize) -> Result<(), Sysc
 
 /// Get audit subject from current process context
 ///
-/// Returns AuditSubject with pid, uid, gid from current process credentials.
-/// Falls back to kernel subject (pid 0) if no current process.
+/// Returns AuditSubject with host-mapped euid/egid (65534 if unmapped) and
+/// `user_ns_id`. Uses `AuditSubject::UNKNOWN_ID` when credentials cannot be read
+/// (never defaulting to host uid 0) and `AuditSubject::kernel()` only when there
+/// is no current process.
 #[inline]
 pub(super) fn get_audit_subject() -> AuditSubject {
-    if let Some(pid) = current_pid() {
-        if let Some(creds) = crate::process::current_credentials() {
-            AuditSubject::new(pid as u32, creds.euid, creds.egid, None)
-        } else {
-            // Process exists but credentials unavailable
-            AuditSubject::new(pid as u32, 0, 0, None)
-        }
-    } else {
-        AuditSubject::kernel()
-    }
+    crate::process::current_audit_subject()
 }
 
 // ============================================================================
@@ -3519,6 +3521,8 @@ pub(super) fn socket_error_to_syscall(err: net::SocketError) -> SyscallError {
         net::SocketError::NotBound => SyscallError::EDESTADDRREQ,
         net::SocketError::Closed | net::SocketError::NotFound => SyscallError::EBADF,
         net::SocketError::Timeout | net::SocketError::ConnectionTimedOut => SyscallError::ETIMEDOUT,
+        net::SocketError::ConnectionRefused => SyscallError::ECONNREFUSED,
+        net::SocketError::ConnectionReset => SyscallError::ECONNRESET,
         net::SocketError::MessageTooLarge => SyscallError::EMSGSIZE,
         net::SocketError::NoProcess => SyscallError::ESRCH,
         net::SocketError::AlreadyConnected => SyscallError::EISCONN,
@@ -3533,6 +3537,7 @@ pub(super) fn socket_error_to_syscall(err: net::SocketError) -> SyscallError {
         net::SocketError::IdExhausted => SyscallError::ENOSPC,
         net::SocketError::Lsm(e) => lsm_error_to_syscall(e),
         net::SocketError::NoMemory => SyscallError::ENOMEM,
+        net::SocketError::DeviceNotFound => SyscallError::ENODEV,
         // A blocking socket op interrupted by a pending kill -> EINTR.
         net::SocketError::Interrupted => SyscallError::EINTR,
         net::SocketError::Tx(e) => tx_error_to_syscall(e),
@@ -3592,9 +3597,12 @@ pub fn lsm_process_ctx_from_credentials(
     proc: &crate::process::Process,
     creds: &crate::process::Credentials,
 ) -> lsm::ProcessCtx {
+    let (audit_uid, audit_gid, audit_user_ns_id) =
+        crate::process::host_audit_ids_from_creds(creds, &proc.user_ns);
     lsm::ProcessCtx::new(
         proc.pid, proc.tgid, creds.uid, creds.gid, creds.euid, creds.egid,
     )
+    .with_audit_ids(audit_uid, audit_gid, audit_user_ns_id)
 }
 
 /// Enforce task_fork LSM hook after fork/clone succeeds.
