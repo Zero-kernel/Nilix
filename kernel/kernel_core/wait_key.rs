@@ -461,8 +461,10 @@ static IO_URING_DEFERRED_WAIT_KEY_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Register the global `io_uring` async-poll notification callback invoked by
 /// [`notify_wait_key`] whenever at least one async `IORING_OP_POLL_ADD` is armed.
+/// The second `u64` argument carries the originating publication-time cutoff
+/// (`0` when ordinary/untagged so unfiltered behavior is preserved).
 #[inline]
-pub fn register_io_uring_wait_key_hook(hook: fn(WaitKey)) {
+pub fn register_io_uring_wait_key_hook(hook: fn(WaitKey, u64)) {
     IO_URING_WAIT_KEY_HOOK.store(hook as usize, Ordering::Release);
 }
 
@@ -540,8 +542,8 @@ fn dispatch_io_uring_wait_key_hook_with_ep<const TRY: bool>(
     } else {
         let fn_ptr = IO_URING_WAIT_KEY_HOOK.load(Ordering::Acquire);
         if fn_ptr != 0 {
-            let hook: fn(WaitKey) = unsafe { core::mem::transmute(fn_ptr) };
-            hook(key);
+            let hook: fn(WaitKey, u64) = unsafe { core::mem::transmute(fn_ptr) };
+            hook(key, origin_cutoff);
         }
     }
 }

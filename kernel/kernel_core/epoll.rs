@@ -295,10 +295,6 @@ impl EpollProbeScan {
         }
     }
 
-    pub(crate) fn new_fallible() -> Self {
-        Self::new_fallible_for_caller(None)
-    }
-
     pub(crate) fn new_fallible_for_caller(caller_pid_gen: Option<(ProcessId, u64)>) -> Self {
         Self {
             inline: [None; 8],
@@ -805,6 +801,34 @@ impl EpollDedupCache {
         }
     }
 
+    /// Best-effort shrink of `self.overflow` after an `epoll_ctl_add` rollback
+    /// so a failed add cannot permanently retain enlarged `HeapClass::SocketObject`
+    /// capacity when an ancestor already held >8 tracked sources.
+    fn shrink_overflow_to_fit_best_effort(&mut self) {
+        if self.overflow.is_empty() {
+            self.overflow = AdmittedVec::new(HeapClass::SocketObject);
+            return;
+        }
+        let len = self.overflow.len();
+        let cap = self.overflow.capacity();
+        let target_cap = len.next_power_of_two();
+        if cap > target_cap {
+            let mut shrunk = AdmittedVec::new(HeapClass::SocketObject);
+            if shrunk.try_reserve_exact(target_cap).is_ok() {
+                let mut ok = true;
+                for &entry in self.overflow.as_slice() {
+                    if shrunk.push_reserved(entry).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    self.overflow = shrunk;
+                }
+            }
+        }
+    }
+
     fn dec_ref(&mut self, source_key: (u8, u64), delta: u32, allow_shrink: bool) {
         if source_key.0 == 0 || delta == 0 {
             return;
@@ -1272,13 +1296,6 @@ impl EpollInstance {
         EpollProbeScan::new(None)
             .poll(self)
             .expect("standalone readiness cannot abort")
-    }
-
-    /// Fallible readiness probe for asynchronous consumers (`io_uring` `POLL_ADD`):
-    /// propagates `Err(SyscallError::ENOMEM)` if snapshot allocation fails under
-    /// memory pressure so callers can restore pending state and retry.
-    pub(crate) fn try_poll_readiness(&self) -> Result<PollStatus, SyscallError> {
-        self.try_poll_readiness_for_caller(None)
     }
 
     /// Submitter-aware fallible readiness probe for background `io_uring`
@@ -3058,6 +3075,10 @@ pub(crate) static DEDUP_OOM_FALLBACK_VISITS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 pub(crate) static DEDUP_OOM_FALLBACK_EDGE_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
+pub(crate) static DEDUP_ADD_SUBTREE_VISITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static DEDUP_ADD_SUBTREE_EDGE_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
 pub(crate) static TEST_EPOLL_CTL_ADD_AFTER_INSERT_HOOK: Mutex<Option<fn(u64)>> = Mutex::new(None);
 
 /// Bounded, non-recursive, strictly zero-allocation level-by-level DAG
@@ -3355,42 +3376,90 @@ fn dec_dedup_for_removed_watch_locked(ep: &Arc<EpollInstance>, wait_key: WaitKey
     }
 }
 
-/// Resolve the authoritative terminal retirement `notif_id` (`0` if still live)
-/// for `WaitKey::PerfEvent(event_id)` anywhere inside `root`'s bounded nested
-/// subtree (caller holds `EPOLL_GRAPH_LOCK`; locks at most one `inner` at a
-/// time with zero heap allocations).
-fn resolve_subtree_perf_terminal_notif(
-    root: &EpollInstance,
-    event_id: u64,
-    depth_remaining: usize,
-) -> u64 {
-    let target_wk = WaitKey::PerfEvent(event_id);
-    let mut last_watch_id: u64 = 0;
-    loop {
-        let mut child_ids = [0u64; 16];
-        let mut child_cnt = 0usize;
-        let mut found_terminal = 0u64;
-        let mut more = false;
-        {
-            let inner = root.inner.lock();
-            if inner.closed {
-                return 0;
-            }
-            let slice = inner.watches.as_slice();
-            for (idx, w) in slice.iter().enumerate() {
-                if w.watch_id <= last_watch_id {
-                    continue;
+/// Resolve authoritative seqlock-coherent terminal retirement watermarks
+/// (`term_notif != 0`) for ALL unresolved `WaitKey::PerfEvent(_)` entries in
+/// `child_sources` using ONE visited-deduplicated BFS over `child_ep`'s
+/// reachable epoll DAG (caller holds `EPOLL_GRAPH_LOCK`; locks at most one
+/// `inner` at a time and never acquires `EPOLL_TABLE` while holding `inner`).
+///
+/// Exact complexity: `O(V_sub + E_sub * log V + W_perf * log S)` — every
+/// reachable epoll node in `child_ep`'s subtree is visited AT MOST ONCE
+/// regardless of path multiplicity or the number of live perf sources `S`.
+fn resolve_subtree_perf_terminal_notifs(
+    child_ep: &Arc<EpollInstance>,
+    child_sources: &mut [((u8, u64), u32, u64)],
+) -> Result<(), SyscallError> {
+    let perf_tag = WaitKey::PerfEvent(0).encode_tag_id().0;
+    let mut unresolved = child_sources
+        .iter()
+        .filter(|&&(src_key, _, term_notif)| src_key.0 == perf_tag && term_notif == 0)
+        .count();
+    if unresolved == 0 {
+        return Ok(());
+    }
+
+    child_sources.sort_unstable_by_key(|e| e.0);
+
+    let gen = EPOLL_DEDUP_WALK_GEN
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.wrapping_add(1).max(1))
+        })
+        .unwrap_or(1);
+
+    let mut queue: AdmittedVec<Arc<EpollInstance>> = AdmittedVec::new(HeapClass::BlockingIo);
+    child_ep.dedup_walk_gen.store(gen, Ordering::Relaxed);
+    queue
+        .try_push(Arc::clone(child_ep))
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    let mut head = 0usize;
+    while head < queue.len() && unresolved > 0 {
+        let cur_ep = Arc::clone(&queue.as_slice()[head]);
+        head += 1;
+
+        #[cfg(test)]
+        // lint-fetch-add: allow (test-only visited-node counter)
+        DEDUP_ADD_SUBTREE_VISITS.fetch_add(1, Ordering::Relaxed);
+
+        let mut last_watch_id: u64 = 0;
+        loop {
+            let mut child_ids = [0u64; 32];
+            let mut child_cnt = 0usize;
+            let mut more = false;
+            {
+                let inner = cur_ep.inner.lock();
+                if inner.closed {
+                    break;
                 }
-                last_watch_id = w.watch_id;
-                if w.wait_key == target_wk {
-                    if let EpollTarget::Dyn { ref probe, .. } = w.target {
-                        if probe.terminal_retire_gen().is_some() {
-                            found_terminal = probe.latest_notif_id();
-                            break;
-                        }
+                let slice = inner.watches.as_slice();
+                for (idx, w) in slice.iter().enumerate() {
+                    if w.watch_id <= last_watch_id {
+                        continue;
                     }
-                } else if depth_remaining > 0 {
-                    if let EpollTarget::Epoll { epoll_id: cid } = w.target {
+                    last_watch_id = w.watch_id;
+                    if let WaitKey::PerfEvent(event_id) = w.wait_key {
+                        if let Ok(pos) =
+                            child_sources.binary_search_by_key(&(perf_tag, event_id), |e| e.0)
+                        {
+                            if child_sources[pos].2 == 0 {
+                                if let EpollTarget::Dyn { ref probe, .. } = w.target {
+                                    if let Some((_, term_notif)) = probe.terminal_retire_snapshot()
+                                    {
+                                        if term_notif != 0 {
+                                            child_sources[pos].2 = term_notif;
+                                            unresolved -= 1;
+                                            if unresolved == 0 {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let EpollTarget::Epoll { epoll_id: cid } = w.target {
+                        #[cfg(test)]
+                        // lint-fetch-add: allow (test-only edge-lookup counter)
+                        DEDUP_ADD_SUBTREE_EDGE_LOOKUPS.fetch_add(1, Ordering::Relaxed);
                         child_ids[child_cnt] = cid;
                         child_cnt += 1;
                         if child_cnt == child_ids.len() {
@@ -3400,24 +3469,23 @@ fn resolve_subtree_perf_terminal_notif(
                     }
                 }
             }
-        }
-        if found_terminal != 0 {
-            return found_terminal;
-        }
-        for &cid in &child_ids[..child_cnt] {
-            if let Some(child_ep) = get_epoll_instance(cid) {
-                let term =
-                    resolve_subtree_perf_terminal_notif(&child_ep, event_id, depth_remaining - 1);
-                if term != 0 {
-                    return term;
+            if unresolved == 0 {
+                break;
+            }
+            for &cid in &child_ids[..child_cnt] {
+                if let Some(next_ep) = get_epoll_instance(cid) {
+                    if next_ep.dedup_walk_gen.load(Ordering::Relaxed) != gen {
+                        next_ep.dedup_walk_gen.store(gen, Ordering::Relaxed);
+                        queue.try_push(next_ep).map_err(|_| SyscallError::ENOMEM)?;
+                    }
                 }
             }
-        }
-        if !more {
-            break;
+            if !more {
+                break;
+            }
         }
     }
-    0
+    Ok(())
 }
 
 /// Add a new watch `(fd, wait_key)` to `ep` (`EPOLL_CTL_ADD`).
@@ -3498,8 +3566,8 @@ pub fn epoll_ctl_add(
 
     let (admitted_already_retired, admitted_terminal_notif) = if is_perf_target {
         if let EpollTarget::Dyn { ref probe, .. } = target {
-            if probe.terminal_retire_gen().is_some() {
-                (true, probe.latest_notif_id())
+            if let Some((_, term_notif)) = probe.terminal_retire_snapshot() {
+                (true, term_notif)
             } else {
                 (false, 0)
             }
@@ -3535,7 +3603,9 @@ pub fn epoll_ctl_add(
                     admitted_terminal_notif,
                 ) {
                     for (rb_ep, rb_mult) in &ancestors.as_slice()[..committed] {
-                        rb_ep.dedup.lock().dec_ref(src_key, *rb_mult, false);
+                        let mut cache = rb_ep.dedup.lock();
+                        cache.dec_ref(src_key, *rb_mult, false);
+                        cache.shrink_overflow_to_fit_best_effort();
                     }
                     return Err(err);
                 }
@@ -3547,18 +3617,13 @@ pub fn epoll_ctl_add(
     } else if let Some(ref child_ep) = pinned_child_ep {
         let mut child_sources = child_ep.dedup.lock().snapshot_sources_fallible()?;
         if !child_sources.is_empty() {
-            // Resolve authoritative terminal retirement watermarks for any perf
-            // source in `child_ep`'s subtree that was originally admitted while
-            // live (and therefore still has `terminal_notif == 0` in `child_ep`)
-            // so newly-receiving parents/ancestors initialize their watermarks
-            // coherently and never replay stale retirement overflow recovery.
-            let perf_tag = WaitKey::PerfEvent(0).encode_tag_id().0;
-            for &mut (src_key, _, ref mut term_notif) in child_sources.as_mut_slice() {
-                if src_key.0 == perf_tag && *term_notif == 0 {
-                    *term_notif =
-                        resolve_subtree_perf_terminal_notif(child_ep, src_key.1, EPOLL_MAX_DEPTH);
-                }
-            }
+            // Resolve authoritative seqlock-coherent terminal retirement
+            // watermarks for any perf source in `child_ep`'s subtree that was
+            // originally admitted while live (`terminal_notif == 0`) via ONE
+            // visited-deduplicated BFS so newly-receiving parents/ancestors
+            // initialize their watermarks coherently without exponential path
+            // amplification.
+            resolve_subtree_perf_terminal_notifs(child_ep, child_sources.as_mut_slice())?;
             let ancestors = collect_epoll_ancestors_with_mult_locked(ep, true)?;
             let mut done_anc = 0usize;
             for (anc_ep, mult) in ancestors.as_slice() {
@@ -3583,6 +3648,7 @@ pub fn epoll_ctl_add(
                         for &(src_key, src_rc, _) in &child_sources.as_slice()[..done_src] {
                             cache.dec_ref(src_key, src_rc.saturating_mul(*mult), false);
                         }
+                        cache.shrink_overflow_to_fit_best_effort();
                     }
                 }
                 if let Some(err) = fail_err {
@@ -3591,6 +3657,7 @@ pub fn epoll_ctl_add(
                         for &(src_key, src_rc, _) in child_sources.as_slice() {
                             cache.dec_ref(src_key, src_rc.saturating_mul(*rb_mult), false);
                         }
+                        cache.shrink_overflow_to_fit_best_effort();
                     }
                     return Err(err);
                 }
@@ -3611,14 +3678,19 @@ pub fn epoll_ctl_add(
                     for &(src_key, src_rc, _) in sources.as_slice() {
                         cache.dec_ref(src_key, src_rc.saturating_mul(*mult), false);
                     }
+                    cache.shrink_overflow_to_fit_best_effort();
                 }
             } else if single_src.0 != 0 {
                 for (anc_ep, mult) in ancestors.as_slice() {
-                    anc_ep.dedup.lock().dec_ref(single_src, *mult, false);
+                    let mut cache = anc_ep.dedup.lock();
+                    cache.dec_ref(single_src, *mult, false);
+                    cache.shrink_overflow_to_fit_best_effort();
                 }
             }
         } else if single_src.0 != 0 {
-            ep.dedup.lock().dec_ref(single_src, 1, false);
+            let mut cache = ep.dedup.lock();
+            cache.dec_ref(single_src, 1, false);
+            cache.shrink_overflow_to_fit_best_effort();
         }
     };
 

@@ -501,18 +501,12 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
     }
 }
 
-/// Fallible readiness probe for asynchronous consumers (`io_uring` `POLL_ADD`):
-/// propagates `Err(SyscallError::ENOMEM)` when an `FdKind::Epoll` readiness
-/// snapshot allocation fails under memory pressure instead of silently
-/// reporting `0` and losing a pending notification edge.
-pub(crate) fn try_poll_probe(kind: &FdKind) -> Result<i16, SyscallError> {
-    try_poll_probe_for_caller(kind, None)
-}
-
-/// Submitter-aware readiness probe for background `io_uring` async poll
-/// workers: evaluates controlling-terminal console ownership against the
+/// Submitter-aware fallible readiness probe for asynchronous consumers
+/// (`io_uring` `POLL_ADD`): propagates `Err(SyscallError::ENOMEM)` when an
+/// `FdKind::Epoll` readiness snapshot allocation fails under memory pressure,
+/// and evaluates controlling-terminal console ownership against the
 /// generation-validated `(pid, generation)` of the submitting task rather than
-/// the workqueue thread (including through nested `EpollTarget::Console`
+/// a background workqueue thread (including through nested `EpollTarget::Console`
 /// watches).
 pub(crate) fn try_poll_probe_for_caller(
     kind: &FdKind,

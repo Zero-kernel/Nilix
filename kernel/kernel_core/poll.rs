@@ -100,6 +100,7 @@ pub struct OwnedPollProbe {
     readiness_snapshot_with_notif: Option<unsafe fn(*const ()) -> (PollStatus, u64, u64)>,
     latest_notif_id: Option<unsafe fn(*const ()) -> u64>,
     terminal_retire_gen: Option<unsafe fn(*const ()) -> Option<u64>>,
+    terminal_retire_snapshot: Option<unsafe fn(*const ()) -> Option<(u64, u64)>>,
     arm_retire_poll_overflow_pass: Option<unsafe fn(*const (), u64) -> bool>,
     retire_poll_overflow_matches_pass: Option<unsafe fn(*const (), u64) -> Option<u64>>,
     clear_retire_poll_overflow_pass: Option<unsafe fn(*const (), u64)>,
@@ -141,6 +142,7 @@ impl OwnedPollProbe {
             readiness_snapshot_with_notif: None,
             latest_notif_id: None,
             terminal_retire_gen: None,
+            terminal_retire_snapshot: None,
             arm_retire_poll_overflow_pass: None,
             retire_poll_overflow_matches_pass: None,
             clear_retire_poll_overflow_pass: None,
@@ -179,6 +181,7 @@ impl OwnedPollProbe {
             readiness_snapshot_with_notif: None,
             latest_notif_id: None,
             terminal_retire_gen: None,
+            terminal_retire_snapshot: None,
             arm_retire_poll_overflow_pass: None,
             retire_poll_overflow_matches_pass: None,
             clear_retire_poll_overflow_pass: None,
@@ -273,6 +276,7 @@ impl OwnedPollProbe {
     pub unsafe fn with_retire_overflow_hooks(
         mut self,
         terminal_retire_gen: unsafe fn(*const ()) -> Option<u64>,
+        terminal_retire_snapshot: unsafe fn(*const ()) -> Option<(u64, u64)>,
         arm_retire_poll_overflow_pass: unsafe fn(*const (), u64) -> bool,
         retire_poll_overflow_matches_pass: unsafe fn(*const (), u64) -> Option<u64>,
         clear_retire_poll_overflow_pass: unsafe fn(*const (), u64),
@@ -280,6 +284,7 @@ impl OwnedPollProbe {
         clear_retire_uring_overflow: unsafe fn(*const (), u64),
     ) -> Self {
         self.terminal_retire_gen = Some(terminal_retire_gen);
+        self.terminal_retire_snapshot = Some(terminal_retire_snapshot);
         self.arm_retire_poll_overflow_pass = Some(arm_retire_poll_overflow_pass);
         self.retire_poll_overflow_matches_pass = Some(retire_poll_overflow_matches_pass);
         self.clear_retire_poll_overflow_pass = Some(clear_retire_poll_overflow_pass);
@@ -328,6 +333,16 @@ impl OwnedPollProbe {
     #[inline]
     pub fn terminal_retire_gen(&self) -> Option<u64> {
         self.terminal_retire_gen
+            .and_then(|f| unsafe { f(self.ptr) })
+    }
+
+    /// Seqlock-consistent `(terminal_retire_gen, latest_notif_id)` snapshot
+    /// returning `Some((gen, notif_id))` iff the target has reached terminal
+    /// retirement, guaranteeing `gen` and `notif_id` come from ONE coherent
+    /// publication without inspecting ring buffers.
+    #[inline]
+    pub fn terminal_retire_snapshot(&self) -> Option<(u64, u64)> {
+        self.terminal_retire_snapshot
             .and_then(|f| unsafe { f(self.ptr) })
     }
 
@@ -394,6 +409,7 @@ impl Clone for OwnedPollProbe {
             readiness_snapshot_with_notif: self.readiness_snapshot_with_notif,
             latest_notif_id: self.latest_notif_id,
             terminal_retire_gen: self.terminal_retire_gen,
+            terminal_retire_snapshot: self.terminal_retire_snapshot,
             arm_retire_poll_overflow_pass: self.arm_retire_poll_overflow_pass,
             retire_poll_overflow_matches_pass: self.retire_poll_overflow_matches_pass,
             clear_retire_poll_overflow_pass: self.clear_retire_poll_overflow_pass,
