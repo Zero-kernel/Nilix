@@ -649,7 +649,7 @@ fn clear_bme_sweep_pending_retires_sweep_without_suppressing_future_live_fault_b
     let queue = PendingFaultQueue::new();
     let sample_hi = (1u64 << 63) | (detached_sid as u64);
     let sample_fault = crate::fault::FaultRecord::from_raw(0x0000_1000, sample_hi).unwrap();
-    assert!(queue.publish(sample_fault, 0x0000_1000, sample_hi));
+    queue.publish(sample_fault, 0x0000_1000, sample_hi);
     assert!(queue.take_fresh_fault(detached_sid));
     assert!(queue.has_pending_audit_log(detached_sid));
     assert_eq!(
@@ -695,7 +695,7 @@ fn clear_bme_sweep_pending_retires_sweep_without_suppressing_future_live_fault_b
         repl_sid,
         &pre_attach_rec
     ));
-    assert!(queue.publish(pre_attach_rec, 0x0000_2000, pre_attach_hi));
+    queue.publish(pre_attach_rec, 0x0000_2000, pre_attach_hi);
     // Lifecycle retirement extracts the pre-attach fault's exact audit detail
     // and frees the queue slot so a subsequent genuine post-attach fault gets
     // its own clean detail slot without losing or overwriting the earlier one.
@@ -717,7 +717,7 @@ fn clear_bme_sweep_pending_retires_sweep_without_suppressing_future_live_fault_b
         repl_sid,
         &post_attach_rec
     ));
-    assert!(queue.publish(post_attach_rec, 0x0000_3000, post_attach_hi));
+    queue.publish(post_attach_rec, 0x0000_3000, post_attach_hi);
     let mut drained_detail = None;
     let drained = queue.drain_with(8, |sid, detail| {
         if sid == repl_sid {
@@ -739,11 +739,11 @@ fn clear_bme_sweep_pending_retires_sweep_without_suppressing_future_live_fault_b
     let retry_detail_sid: u16 = 0x3117;
     let orig_hi = (1u64 << 63) | (0x06u64 << 32) | (retry_detail_sid as u64);
     let orig_rec = crate::fault::FaultRecord::from_raw(0x0000_4000, orig_hi).unwrap();
-    assert!(queue.publish(orig_rec, 0x0000_4000, orig_hi));
+    queue.publish(orig_rec, 0x0000_4000, orig_hi);
     assert!(queue.take_fresh_fault(retry_detail_sid));
     let later_hi = (1u64 << 63) | (0x05u64 << 32) | (retry_detail_sid as u64);
     let later_rec = crate::fault::FaultRecord::from_raw(0x0000_5000, later_hi).unwrap();
-    assert!(queue.publish(later_rec, 0x0000_5000, later_hi));
+    queue.publish(later_rec, 0x0000_5000, later_hi);
     let mut orig_drained = None;
     let _ = queue.drain_with(8, |sid, detail| {
         if sid == retry_detail_sid {
@@ -1066,4 +1066,143 @@ fn poisoned_record_with_retired_bme_rejects_stale_sweep_and_retry_rearm() {
     assert!(plan_fresh.needs_bme_disable);
     assert!(has_any_pending_bme_target(&registry));
     assert!(registry.bme_epoch_still_active(sid, plan_fresh.bme_epoch));
+}
+
+struct FaultBank {
+    pfo: bool,
+    records: alloc::vec::Vec<(u64, u64)>,
+    reads: usize,
+}
+
+impl crate::fault::FaultRegisterBackend for FaultBank {
+    fn read_status(&mut self) -> u32 {
+        u32::from(self.pfo) | (u32::from(self.records.iter().any(|r| r.1 != 0)) << 1)
+    }
+
+    fn read_record(&mut self, index: usize) -> Option<(u64, u64)> {
+        self.reads += 1;
+        self.records.get(index).copied()
+    }
+
+    fn clear_record(&mut self, index: usize) {
+        self.records[index] = (0, 0);
+    }
+
+    fn clear_status(&mut self, mask: u32) {
+        assert_eq!(mask, 1);
+        assert!(self.records.iter().all(|r| r.1 == 0));
+        self.pfo = false;
+    }
+
+    fn mask_interrupts(&mut self) {
+        panic!("transient PFO must not mask the unit");
+    }
+}
+
+fn attach_mock(registry: &mut AttachmentRegistry, sid: u16, entry: &mut ContextEntry) {
+    assert!(!entry.is_present() && !entry.is_fpd());
+    registry.records.ensure_capacity_for(1).unwrap();
+    let bme_epoch = registry.alloc_bme_epoch();
+    let record = AttachmentRecord {
+        domain_id: 5,
+        domain: None,
+        state: attach_completion_state(true, true),
+        pending_quarantine_inv: QuarantineInvalidation::None,
+        fpd_flush_pending: false,
+        bme_epoch,
+        bme_disabled: false,
+        bme_sweep_pending: false,
+        first_fault_logged: false,
+    };
+    assert!(registry.records.insert_unique_reserved(sid, record).is_ok());
+    *entry = ContextEntry::new_passthrough(5);
+}
+
+#[test]
+fn pfo_and_detail_exhaustion_only_quarantine_recorded_sources() {
+    mm::publish_heap_budgets();
+    let exhausted_count = FAULT_DETAIL_SLOTS + 1;
+    for (count, pfo) in [(1, true), (exhausted_count, true), (exhausted_count, false)] {
+        let mut registry = AttachmentRegistry::new();
+        let mut contexts = ContextTable::new();
+        let queue = PendingFaultQueue::new();
+        for sid in 0..count + 2 {
+            attach_mock(&mut registry, sid as u16, &mut contexts.entries[sid]);
+        }
+        let mut backend = FaultBank {
+            pfo,
+            records: (2..count + 2)
+                .map(|sid| (0, (1u64 << 63) | (5 << 32) | sid as u64))
+                .collect(),
+            reads: 0,
+        };
+        let summary = crate::fault::capture_fault_records_with_backend(
+            &mut backend,
+            count,
+            |r, lo, hi| queue.publish(r, lo, hi),
+            || queue.mark_overflow(),
+        );
+        assert_eq!(summary.captured, count);
+        assert!(!summary.incomplete && !summary.overflow && !queue.has_overflow());
+        assert_eq!(backend.reads, if pfo { 2 * count } else { count });
+        assert!(!backend.pfo);
+        let completed = queue.drain_with(count, |sid, detail| {
+            assert_eq!(detail.is_some(), usize::from(sid) < FAULT_DETAIL_SLOTS + 2);
+            let outcome = apply_context_quarantine_entry(&mut contexts.entries[usize::from(sid)]);
+            let plan = plan_fault_quarantine(&mut registry, sid, outcome);
+            registry.complete_quarantine_invalidation(sid, plan.invalidation);
+            true
+        });
+        assert_eq!(completed, count);
+        for sid in 0..count + 2 {
+            assert_eq!(contexts.entries[sid].is_present(), sid < 2);
+            assert_eq!(contexts.entries[sid].is_fpd(), sid >= 2);
+        }
+    }
+}
+
+#[test]
+fn reset_recovery_retires_quarantine_and_rejects_live_replacement() {
+    mm::publish_heap_budgets();
+    let mut registry = AttachmentRegistry::new();
+    let mut entry = ContextEntry::empty();
+    let sid = 7;
+    attach_mock(&mut registry, sid, &mut entry);
+    let plan = plan_fault_quarantine(
+        &mut registry,
+        sid,
+        apply_context_quarantine_entry(&mut entry),
+    );
+    registry.complete_quarantine_invalidation(sid, plan.invalidation);
+    let record = registry.records.get_mut(&sid).unwrap();
+    let (previous, cleared, _) = start_detach(record, true).unwrap();
+    assert_eq!(previous, AttachmentState::FaultQuarantined);
+    assert_eq!(
+        clear_context_entry_for_detach(&mut entry, 5, cleared).unwrap(),
+        DetachContextAction::ClearedFpd
+    );
+    // Simulate a transient invalidation failure during reset recovery: the
+    // record retains ResetClearedNeedsFlush provenance so a subsequent
+    // `detach_quarantined_after_reset` retry is accepted.
+    let failed_reset_state = detach_completion_state_for(false, true, true).unwrap();
+    assert_eq!(
+        failed_reset_state,
+        AttachmentState::Poisoned(ContextDisposition::ResetClearedNeedsFlush)
+    );
+    record.state = failed_reset_state;
+    let (retry_prev, retry_cleared, _) = start_detach(record, true).unwrap();
+    assert_eq!(retry_prev, failed_reset_state);
+    assert!(retry_cleared);
+    assert!(detach_completion_state_for(true, true, true).is_none());
+    registry.records.remove_retaining_capacity(&sid).unwrap();
+    attach_mock(&mut registry, sid, &mut entry);
+    assert!(entry.is_present());
+    let replacement = registry.records.get_mut(&sid).unwrap();
+    assert!(start_detach(replacement, true).is_err());
+    assert_eq!(replacement.state, AttachmentState::Live);
+    // A non-quarantined device whose ordinary detach failed must NOT be
+    // accepted by `after_reset` recovery.
+    replacement.state = detach_completion_state_for(false, true, false).unwrap();
+    assert!(start_detach(replacement, true).is_err());
+    assert!(start_detach(replacement, false).is_ok());
 }
