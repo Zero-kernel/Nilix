@@ -646,14 +646,18 @@ pub trait FileSystem: Send + Sync {
         self.sync()
     }
 
-    /// Terminal post-finalization teardown hook invoked strictly OUTSIDE all
-    /// VFS locks (topology, mount-view, and `fs_registry`) once this filesystem
-    /// reaches irreversible `FINALIZED(0)` state.
+    /// Terminal finalization teardown hook invoked strictly OUTSIDE all VFS
+    /// locks (topology, mount-view, and `fs_registry`), after `shutdown_sync()`
+    /// completes and strictly BEFORE transitioning `FINALIZING(0) ->
+    /// FINALIZED(0)` and waking waiters.
     ///
-    /// Stackable filesystems (such as OverlayFS) override this to release
-    /// pinned backing `Arc<Mount>` references and writer guards immediately
-    /// upon terminal unmount, even if transient `Arc<dyn FileSystem>` snapshots
-    /// (`sync(2)`, writeback, diagnostics) outlive finalization (B-R25-1).
+    /// Stackable filesystems (such as OverlayFS) override this to mark
+    /// themselves permanently shut down (`is_shutdown() == true`, preventing
+    /// fresh lifecycle readmission via retained snapshots) and release pinned
+    /// backing `Arc<Mount>` references and writer guards immediately upon
+    /// terminal unmount, even if transient `Arc<dyn FileSystem>` snapshots
+    /// (`sync(2)`, writeback, diagnostics) outlive finalization (B-R25-1 /
+    /// A-R26-2 / B-R26-3).
     fn on_finalized(&self) {}
 
     /// True if this filesystem instance has undergone irreversible terminal

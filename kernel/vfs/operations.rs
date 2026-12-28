@@ -698,6 +698,8 @@ static TEST_ALL_MOUNTED_MID_HOOK: spin::Mutex<Option<fn(&Vfs)>> = spin::Mutex::n
 #[cfg(test)]
 static TEST_UMOUNT_PHASE2_AFTER_DRAIN_HOOK: spin::Mutex<Option<fn(&Vfs)>> = spin::Mutex::new(None);
 #[cfg(test)]
+static TEST_DETACH_POST_RELEASE_HOOK: spin::Mutex<Option<fn(&Vfs)>> = spin::Mutex::new(None);
+#[cfg(test)]
 static TEST_PROPAGATED_DETACH_SCANS: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
@@ -2244,9 +2246,9 @@ impl Vfs {
                 );
             }
         }
+        fs.on_finalized();
         lifecycle.complete_finalizing();
         self.remove_finalized_registry_entry(fs, lifecycle);
-        fs.on_finalized();
         lifecycle.notify_waiters();
     }
 
@@ -2287,9 +2289,9 @@ impl Vfs {
                     );
                 }
             }
+            fs.on_finalized();
             lifecycle.complete_finalizing();
             self.remove_finalized_registry_entry(&fs, &lifecycle);
-            fs.on_finalized();
             lifecycle.notify_waiters();
             drop(fs);
         }
@@ -2343,9 +2345,9 @@ impl Vfs {
                             );
                         }
                     }
+                    fs.on_finalized();
                     lifecycle.complete_finalizing();
                     self.remove_finalized_registry_entry(fs, lifecycle);
-                    fs.on_finalized();
                     lifecycle.notify_waiters();
                     break;
                 }
@@ -5272,7 +5274,8 @@ impl Vfs {
         //     check each unplanned candidate in `O(log(k + G))`, giving strict
         //     `O(M log M)` total work across all specs and candidates.
         //   * General-graph fallback (`!is_forest`): generation-stamped dense
-        //     multi-source BFS in `O(G + E)` per unique active `ChildSpec`.
+        //     multi-source BFS in `O(k log G + G + E)` per unique active
+        //     `ChildSpec` (`k` = distinct seed groups for that spec).
         //   * Because `children_by_spec` excludes `init_plan_keys` and stores
         //     each unplanned mount once, each reachable candidate is appended
         //     directly with zero secondary membership-set maintenance.
@@ -5600,8 +5603,9 @@ impl Vfs {
                         .map_err(|_| FsError::NoMem)?;
                 }
             } else if glen > 0 {
-                // General-graph fallback: O(G + E) dense-index generation-stamped
-                // multi-source BFS once per unique active `ChildSpec`.
+                // General-graph fallback: O(k log G + G + E) dense-index
+                // generation-stamped multi-source BFS once per unique active
+                // `ChildSpec` (`k` = seed groups for this spec).
                 if bfs_stamp == u32::MAX {
                     for s in bfs_visited.as_mut_slice() {
                         *s = 0;
@@ -6399,12 +6403,16 @@ impl Vfs {
                 let is_idle = Arc::strong_count(tm) == 1 && Arc::strong_count(&tm.state) == 1;
                 if !is_idle {
                     // Internal helper preserves permissive removal for retained
-                    // cwd/FD handles: keep `owner` armed so deferred shutdown
-                    // runs once the last retained handle drops.
+                    // cwd/FD handles: mark the removed mount detached under
+                    // `topology::write()` (so `attached_owners` stays accurate)
+                    // while keeping its logical owner armed so deferred
+                    // shutdown runs once the last retained handle drops
+                    // (A-R26-3 / B-R26-2).
                     let removed = view
                         .mounts
                         .remove(&target_mount_id)
                         .ok_or(FsError::NotFound)?;
+                    removed.state.owner.mark_detached();
                     view.recompute_covered_bloom();
                     drop(view);
                     self.retire_removed_peer_groups_under_write(core::slice::from_ref(&removed));
@@ -6474,8 +6482,6 @@ impl Vfs {
                         self.retire_removed_peer_groups_under_write(core::slice::from_ref(m));
                     }
                     table.dec_unmounting();
-                    target_lifecycle.complete_finalizing();
-                    self.remove_finalized_registry_entry(&target_fs, &target_lifecycle);
                     Ok(removed)
                 }
                 Err(error) => {
@@ -6505,18 +6511,19 @@ impl Vfs {
                 }
             }
         };
-        if removed_opt.is_ok() {
-            target_fs.on_finalized();
-        }
-        target_lifecycle.notify_waiters();
         match removed_opt {
             Ok(removed) => {
                 drop(removed);
+                target_fs.on_finalized();
+                target_lifecycle.complete_finalizing();
+                self.remove_finalized_registry_entry(&target_fs, &target_lifecycle);
+                target_lifecycle.notify_waiters();
                 drop(target_fs);
                 invalidate_exec_image_cache_all();
                 Ok(())
             }
             Err(error) => {
+                target_lifecycle.notify_waiters();
                 drop(target_fs);
                 Err(error)
             }
@@ -9886,15 +9893,42 @@ impl Vfs {
                         }
                     }
                 }
+                // Step 1: Mark EVERY removed mount in this detach batch
+                // detached FIRST (decrementing `attached_owners` while keeping
+                // every `FsOwnerGuard` armed and `owner_count >= batch_mounts`).
+                // Step 2: Acquire unattached ancestor ordering barriers BEFORE
+                // releasing any batch logical owners via
+                // `try_claim_or_release_detach_batch()`, eliminating any race
+                // where a previously detached alias's FD closes between
+                // `NonFinal` release and hold installation (A-R26-1 / B-R26-1).
+                for m in detached.as_slice() {
+                    m.state.owner.mark_detached();
+                }
+                for entry in ordered_lcs.as_mut_slice() {
+                    if entry.has_descendant {
+                        entry.order_hold = entry
+                            .lifecycle
+                            .try_acquire_detach_order_hold_if_unattached();
+                    }
+                }
+                // Step 3: Claim idle finalizers (passing our own `self_holds`
+                // count so our pre-acquired order hold does not suppress our
+                // own `ClaimedFinalizer`) or release idle `NonFinal` owners.
+                // On `ClaimedFinalizer`, drop our now-redundant `order_hold`
+                // since `FINALIZING(0)` itself prevents stealing.
                 for ord_lc_id in 0..ulen {
                     let cnt = idle_lc_owners.as_slice()[ord_lc_id];
                     if cnt > 0 {
+                        let self_holds =
+                            u32::from(ordered_lcs.as_slice()[ord_lc_id].order_hold.is_some());
                         match ordered_lcs.as_slice()[ord_lc_id]
                             .lifecycle
-                            .try_claim_or_release_detach_batch(cnt)
+                            .try_claim_or_release_detach_batch(cnt, self_holds)
                         {
                             path::DetachBatchClaim::ClaimedFinalizer => {
-                                ordered_lcs.as_mut_slice()[ord_lc_id].claimed_finalizer = true;
+                                let entry = &mut ordered_lcs.as_mut_slice()[ord_lc_id];
+                                entry.claimed_finalizer = true;
+                                drop(entry.order_hold.take());
                                 disarm_lc.as_mut_slice()[ord_lc_id] = true;
                             }
                             path::DetachBatchClaim::NonFinal => {
@@ -9904,39 +9938,17 @@ impl Vfs {
                         }
                     }
                 }
+                // Step 4: Disarm idle mounts whose logical owners were already
+                // accounted for in Step 3 (`mark_detached()` already
+                // decremented `attached_owners` in Step 1).
                 for (slot_i, m) in detached.as_slice().iter().enumerate() {
                     let orig_idx = detached_plan_idx.as_slice()[slot_i];
-                    let disarmed = if is_idle_detach.as_slice()[orig_idx] {
+                    if is_idle_detach.as_slice()[orig_idx] {
                         if let Some(ord_lc_id) = plan_to_ordered_lc.as_slice()[orig_idx] {
-                            disarm_lc.as_slice()[ord_lc_id]
-                        } else {
-                            false
+                            if disarm_lc.as_slice()[ord_lc_id] {
+                                m.state.owner.disarm();
+                            }
                         }
-                    } else {
-                        false
-                    };
-                    if disarmed {
-                        m.state.owner.disarm();
-                    } else {
-                        m.state.owner.mark_detached();
-                    }
-                }
-                // Acquire zero-owner-impact ancestor ordering barriers AFTER
-                // every removed mount in this batch has been disarmed or marked
-                // detached, and ONLY for lifecycles that now have zero live
-                // attached mounts or attachable `PinnedMountTree`s
-                // (`attached_owners == 0`, Dekker-synchronized with
-                // `try_acquire_owner()`). This blocks background
-                // `drain_pending_fs_shutdowns()` and reboot `ClaimedPending`
-                // from stealing busy or internally-pinned ancestors ahead of
-                // their detached descendants (A-R25-2 / B-R25-2) while
-                // structurally preventing AB-BA deadlocks across concurrent
-                // `MNT_DETACH` calls on cross-mounted bind aliases.
-                for entry in ordered_lcs.as_mut_slice() {
-                    if !entry.claimed_finalizer && entry.has_descendant {
-                        entry.order_hold = entry
-                            .lifecycle
-                            .try_acquire_detach_order_hold_if_unattached();
                     }
                 }
                 self.retire_removed_peer_groups_under_write(detached.as_slice());
@@ -9967,13 +9979,22 @@ impl Vfs {
                 }
             }
             drop(detach_release_hold);
+            #[cfg(test)]
+            {
+                let hook = *TEST_DETACH_POST_RELEASE_HOOK.lock();
+                if let Some(hook) = hook {
+                    hook(self);
+                }
+            }
             // Finalize detached lifecycles in exact pre-computed SCC-condensed
             // topological descendant-before-ancestor order outside all locks
-            // and holds (B-R22-2 / A-R23-MAJOR-1 / B-R23-1 / B-R23-3 / B-R24-1
-            // / B-R24-3 / A-R25-1 / A-R25-2 / B-R25-2). Consume `ordered_lcs`
-            // by value so every completed filesystem `Arc` is dropped
-            // immediately before advancing to the next potentially blocking
-            // finalizer!
+            // and the released retirement hold (while intentionally retaining
+            // each pending ancestor's `DetachOrderHoldGuard` until every
+            // earlier descendant in `ordered_lcs` completes: B-R22-2 /
+            // A-R23-MAJOR-1 / B-R23-1 / B-R23-3 / B-R24-1 / B-R24-3 / A-R25-1 /
+            // A-R25-2 / B-R25-2 / C-MINOR-3). Consume `ordered_lcs` by value so
+            // every completed filesystem `Arc` is dropped immediately before
+            // advancing to the next potentially blocking finalizer!
             for mut entry in ordered_lcs {
                 // Every descendant strictly before this entry has finished;
                 // release our ancestor ordering barrier BEFORE claiming or
@@ -9992,30 +10013,36 @@ impl Vfs {
                 } else {
                     loop {
                         if entry.lifecycle.is_pending() {
-                            match entry.lifecycle.try_claim_pending() {
-                                path::PendingClaim::Claimed => {
-                                    let fs_opt = {
-                                        let registry = self.fs_registry.read();
-                                        registry
-                                            .get(&entry.fs_identity)
-                                            .filter(|e| Arc::ptr_eq(&e.lifecycle, &entry.lifecycle))
-                                            .map(|e| Arc::clone(&e.fs))
-                                    };
-                                    if let Some(fs) = fs_opt {
+                            // Verify registry ownership BEFORE claiming
+                            // `PENDING(0)` so we never claim and silently skip
+                            // `shutdown_sync()` / `on_finalized()` if this
+                            // lifecycle belongs to another `Vfs` instance
+                            // (A-R26-4), and drop `fs` before any blocking wait.
+                            let fs_opt = {
+                                let registry = self.fs_registry.read();
+                                registry
+                                    .get(&entry.fs_identity)
+                                    .filter(|e| Arc::ptr_eq(&e.lifecycle, &entry.lifecycle))
+                                    .map(|e| Arc::clone(&e.fs))
+                            };
+                            if let Some(fs) = fs_opt {
+                                match entry.lifecycle.try_claim_pending() {
+                                    path::PendingClaim::Claimed => {
                                         self.finalize_claimed_lifecycle(&fs, &entry.lifecycle);
                                         drop(fs);
-                                    } else {
-                                        entry.lifecycle.complete_finalizing();
-                                        entry.lifecycle.notify_waiters();
+                                        break;
                                     }
-                                    break;
+                                    path::PendingClaim::WaitBusy => {
+                                        drop(fs);
+                                        entry.lifecycle.wait_until_not_finalizing_or_rebooting();
+                                        continue;
+                                    }
+                                    path::PendingClaim::AlreadyDone
+                                    | path::PendingClaim::StillActive => {
+                                        drop(fs);
+                                        break;
+                                    }
                                 }
-                                path::PendingClaim::WaitBusy => {
-                                    entry.lifecycle.wait_until_not_finalizing_or_rebooting();
-                                    continue;
-                                }
-                                path::PendingClaim::AlreadyDone
-                                | path::PendingClaim::StillActive => break,
                             }
                         }
                         if entry.lifecycle.is_finalizing() {
@@ -10341,8 +10368,6 @@ impl Vfs {
                     for dt in distinct_tables.as_slice() {
                         dt.dec_unmounting();
                     }
-                    target_lifecycle.complete_finalizing();
-                    self.remove_finalized_registry_entry(&target_fs, &target_lifecycle);
                     Ok(())
                 }
                 Err(err) => {
@@ -10381,11 +10406,13 @@ impl Vfs {
                 }
             }
         };
+        drop(removed_mounts);
         if final_res.is_ok() {
             target_fs.on_finalized();
+            target_lifecycle.complete_finalizing();
+            self.remove_finalized_registry_entry(&target_fs, &target_lifecycle);
         }
         target_lifecycle.notify_waiters();
-        drop(removed_mounts);
         drop(target_fs);
         final_res
     }
@@ -52947,6 +52974,12 @@ mod tests {
             p_release.store(true, Ordering::Release);
             // lint-fallible: INFALLIBLE-OK(std::thread::JoinHandle::join in host test)
             let det_res = det_handle.join().expect("join 31 detach");
+            let ovl_fs = Arc::clone(
+                snap_all
+                    .iter()
+                    .find(|f| f.fs_id() == ovl_fs_id)
+                    .expect("31 snap_all holds overlay fs"),
+            );
             drop((snap_all, snap_try_all, snap_vis));
 
             assert!(saw_p, "parent P must enter shutdown_sync()");
@@ -52964,6 +52997,22 @@ mod tests {
                 "ordinary umount2 /r25_ovl_b while P is blocked MUST observe Finalizer and report EIO"
             );
             det_res.expect("MNT_DETACH /r25_ovl_p must succeed");
+            // A-R26-2 / B-R26-3: Once finalized, a retained OverlayFs snapshot
+            // MUST report `is_shutdown() == true` and refuse fresh lifecycle
+            // readmission via `mount_in_namespace()` (never remounting without
+            // backing pins or writer guards).
+            assert!(
+                ovl_fs.is_shutdown(),
+                "finalized OverlayFs snapshot must report is_shutdown() == true"
+            );
+            vfs.create_trusted("/r25_ovl_remount", FileMode::directory(0o755))
+                .expect("mkdir 31 remount");
+            assert_eq!(
+                vfs.mount_in_namespace(&ns, "/r25_ovl_remount", Arc::clone(&ovl_fs)),
+                Err(FsError::Io),
+                "finalized OverlayFs snapshot must reject mount_in_namespace() readmission with FsError::Io"
+            );
+            drop(ovl_fs);
             vfs.umount2_syscall_with_context("/r25_ovl_b", 0, true, Some(root_ctx()))
                 .expect("retry umount2 /r25_ovl_b must succeed");
             assert!(a_lc.is_finalized() && p_lc.is_finalized());
@@ -53545,6 +53594,19 @@ mod tests {
                 .lifecycle(),
             );
 
+            let ovl_weak = {
+                let m = vfs
+                    .lookup_using(
+                        "/r26_a1/o1",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup 33 O1")
+                    .mount;
+                Arc::downgrade(&m.fs)
+            };
+
             vfs.umount2_syscall_with_context("/r26_a1/a", MNT_DETACH_R26, true, Some(root_ctx()))
                 .expect("detach 33 A");
             assert_eq!(a_lc.owner_count_for_test(), 2);
@@ -53572,11 +53634,13 @@ mod tests {
                 std::thread::yield_now();
             }
             let mut umount_o2_res = None;
+            let mut ovl_dropped_while_y_blocked = false;
             let mut owners_after_o2 = u64::MAX;
             let mut umount_b_err = None;
             if saw_y {
                 umount_o2_res =
                     Some(vfs.umount2_syscall_with_context("/r26_a1/o2", 0, true, Some(ctx_o2)));
+                ovl_dropped_while_y_blocked = ovl_weak.upgrade().is_none();
                 owners_after_o2 = a_lc.owner_count_for_test();
                 umount_b_err = vfs
                     .umount2_syscall_with_context("/r26_a1/b", 0, true, Some(ctx_b))
@@ -53595,6 +53659,10 @@ mod tests {
                 .expect("umount /r26_a1/o2 ran")
                 .expect("ordinary umount2 /r26_a1/o2 must finalize O cleanly while Y is blocked");
             assert!(o_lc.is_finalized());
+            assert!(
+                ovl_dropped_while_y_blocked,
+                "unclaimed NonFinal O in ordered_lcs MUST drop its Arc<dyn FileSystem> before Y blocks (C-MINOR-1)"
+            );
             assert_eq!(
                 owners_after_o2, 1,
                 "unclaimed NonFinal O in ordered_lcs MUST drop Arc<O> before Y blocks so backing A has 1 owner"
@@ -53693,10 +53761,213 @@ mod tests {
                 .expect("open 34 X/pin");
 
             let vfs_det = Arc::clone(&vfs);
+            let vfs_reb = Arc::clone(&vfs);
             let ctx_det = root_ctx();
             let det_handle = std::thread::spawn(move || {
                 vfs_det.umount2_syscall_with_context(
                     "/r26_b2/x",
+                    MNT_DETACH_R26,
+                    true,
+                    Some(ctx_det),
+                )
+            });
+
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut saw_y = false;
+            while std::time::Instant::now() < dl {
+                if y_entered.load(Ordering::Acquire) {
+                    saw_y = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            // C-MINOR-2: While X is ACTIVE(1) with `open_pin` still held and
+            // `detach_order_hold` active, `try_acquire_owner()` MUST reject
+            // fresh owner acquisition with `FsError::Busy`.
+            let acquire_while_held = if saw_y {
+                Some(x_lc.try_acquire_owner().err())
+            } else {
+                None
+            };
+            drop(open_pin);
+            let mut x_pending_held = false;
+            let mut x_calls_after_drain = usize::MAX;
+            let mut saw_x_reboot_wait = false;
+            let mut x_calls_during_reboot_wait = usize::MAX;
+            let x_wait_before = x_lc.reboot_wait_count_for_test();
+            let reb_handle = if saw_y {
+                x_pending_held = x_lc.is_pending() && x_lc.has_detach_order_hold();
+                vfs.drain_pending_fs_shutdowns();
+                x_calls_after_drain = fs_x.calls.load(Ordering::Acquire);
+                let h = std::thread::spawn(move || {
+                    vfs_reb.shutdown_sync_all_filesystems();
+                });
+                let dl_reb = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < dl_reb {
+                    if x_lc.reboot_wait_count_for_test() > x_wait_before {
+                        saw_x_reboot_wait = true;
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                x_calls_during_reboot_wait = fs_x.calls.load(Ordering::Acquire);
+                Some(h)
+            } else {
+                None
+            };
+            y_release.store(true, Ordering::Release);
+            // lint-fallible: INFALLIBLE-OK(std::thread::JoinHandle::join in host test)
+            let det_join = det_handle.join();
+            let reb_join = reb_handle.map(|h| {
+                // lint-fallible: INFALLIBLE-OK(std::thread::JoinHandle::join in host test)
+                h.join()
+            });
+            let det_res = det_join.expect("join 34 detach");
+            if let Some(rj) = reb_join {
+                rj.expect("join 34 reboot");
+            }
+
+            assert!(saw_y, "child Y must enter shutdown_sync()");
+            assert!(
+                !y_timed_out.load(Ordering::Acquire),
+                "34 Y gate must not time out"
+            );
+            assert_eq!(
+                acquire_while_held,
+                Some(Some(FsError::Busy)),
+                "try_acquire_owner() MUST reject ACTIVE lifecycle under detach_order_hold with FsError::Busy (C-MINOR-2)"
+            );
+            assert!(
+                x_pending_held,
+                "closing last FD on X while Y is blocked must leave X PENDING(0) with active detach order hold"
+            );
+            assert_eq!(
+                x_calls_after_drain, 0,
+                "drain_pending_fs_shutdowns() MUST NOT steal held ancestor X while child Y is still finalizing"
+            );
+            assert!(
+                saw_x_reboot_wait,
+                "shutdown_sync_all_filesystems() MUST enter RebootSyncClaim::Wait on held PENDING(0) ancestor X (C-MINOR-2)"
+            );
+            assert_eq!(
+                x_calls_during_reboot_wait, 0,
+                "reboot sweep MUST NOT finalize held PENDING(0) ancestor X while child Y is still blocked"
+            );
+            det_res.expect("MNT_DETACH /r26_b2/x must succeed");
+            assert!(x_lc.is_finalized() && y_lc.is_finalized());
+            assert!(!vfs.has_pending_fs_shutdowns());
+            assert_eq!(
+                order_log.lock().as_slice(),
+                &["Y", "X"],
+                "child Y must finalize strictly before busy detached ancestor X"
+            );
+        }
+
+        // (34b) A-R26-1 / B-R26-1 + A-R26-3 / B-R26-2: Busy bind alias `X0`
+        //       removed via permissive `umount_using()` (while holding an open
+        //       FD) MUST call `mark_detached()`, and subsequent `MNT_DETACH` of
+        //       idle `X1 -> Y` MUST pre-acquire `X`'s order hold BEFORE
+        //       releasing `X1`'s logical owner via `NonFinal`, so closing
+        //       `X0`'s FD while `Y` is blocked still prevents
+        //       `drain_pending_fs_shutdowns()` from stealing `X`.
+        {
+            let vfs = Arc::try_new(fixture()).expect("alloc r26 34b vfs");
+            let root_ctx = || context_at(&vfs, "/", "/", 0);
+            let ns = Arc::clone(root_ctx().mount_namespace());
+            let order_log =
+                Arc::try_new(spin::Mutex::new(alloc::vec::Vec::new())).expect("alloc 34b log");
+            let y_entered =
+                Arc::try_new(core::sync::atomic::AtomicBool::new(false)).expect("alloc 34b y_ent");
+            let y_release =
+                Arc::try_new(core::sync::atomic::AtomicBool::new(false)).expect("alloc 34b y_rel");
+            let y_timed_out =
+                Arc::try_new(core::sync::atomic::AtomicBool::new(false)).expect("alloc 34b y_to");
+
+            let fs_x = Arc::try_new(R26GatedFs {
+                inner: RamFs::try_new().expect("34b fs_x"),
+                tag: "X",
+                log: Arc::clone(&order_log),
+                calls: core::sync::atomic::AtomicUsize::new(0),
+                entered: None,
+                release: None,
+                timed_out: None,
+                eio_first: false,
+            })
+            .expect("alloc 34b fs_x");
+            let fs_y = Arc::try_new(R26GatedFs {
+                inner: RamFs::try_new().expect("34b fs_y"),
+                tag: "Y",
+                log: Arc::clone(&order_log),
+                calls: core::sync::atomic::AtomicUsize::new(0),
+                entered: Some(Arc::clone(&y_entered)),
+                release: Some(Arc::clone(&y_release)),
+                timed_out: Some(Arc::clone(&y_timed_out)),
+                eio_first: false,
+            })
+            .expect("alloc 34b fs_y");
+
+            for d in ["/r26_b2b", "/r26_b2b/x0", "/r26_b2b/x1"] {
+                vfs.create_trusted(d, FileMode::directory(0o755))
+                    .expect("mkdir 34b");
+            }
+            vfs.mount_in_namespace(&ns, "/r26_b2b/x0", Arc::clone(&fs_x) as Arc<dyn FileSystem>)
+                .expect("mount 34b X0");
+            vfs.create_trusted("/r26_b2b/x0/pin", FileMode::regular(0o644))
+                .expect("create 34b pin");
+            vfs.create_trusted("/r26_b2b/x0/y", FileMode::directory(0o755))
+                .expect("mkdir 34b y");
+            vfs.mount_syscall_with_context(
+                Some("/r26_b2b/x0"),
+                "/r26_b2b/x1",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind 34b X0 -> X1");
+            vfs.mount_in_namespace(
+                &ns,
+                "/r26_b2b/x1/y",
+                Arc::clone(&fs_y) as Arc<dyn FileSystem>,
+            )
+            .expect("mount 34b Y");
+
+            let x_lc = Arc::clone(
+                vfs.lookup_using(
+                    "/r26_b2b/x1",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup 34b X")
+                .mount
+                .lifecycle(),
+            );
+            let y_lc = Arc::clone(
+                vfs.lookup_using(
+                    "/r26_b2b/x1/y",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup 34b Y")
+                .mount
+                .lifecycle(),
+            );
+            let open_pin = vfs
+                .open_trusted("/r26_b2b/x0/pin", OpenFlags::new(OpenFlags::O_RDONLY), 0)
+                .expect("open 34b X0/pin");
+            // Permissive busy `umount_using()` MUST mark `X0` detached so
+            // `attached_owners` drops from 2 -> 1 (only live `X1` remains).
+            vfs.umount_using("/r26_b2b/x0", root_ctx())
+                .expect("umount_using busy X0");
+
+            let vfs_det = Arc::clone(&vfs);
+            let ctx_det = root_ctx();
+            let det_handle = std::thread::spawn(move || {
+                vfs_det.umount2_syscall_with_context(
+                    "/r26_b2b/x1",
                     MNT_DETACH_R26,
                     true,
                     Some(ctx_det),
@@ -53722,28 +53993,28 @@ mod tests {
             }
             y_release.store(true, Ordering::Release);
             // lint-fallible: INFALLIBLE-OK(std::thread::JoinHandle::join in host test)
-            let det_res = det_handle.join().expect("join 34 detach");
+            let det_res = det_handle.join().expect("join 34b detach");
 
-            assert!(saw_y, "child Y must enter shutdown_sync()");
+            assert!(saw_y, "34b child Y must enter shutdown_sync()");
             assert!(
                 !y_timed_out.load(Ordering::Acquire),
-                "34 Y gate must not time out"
+                "34b Y gate must not time out"
             );
             assert!(
                 x_pending_held,
-                "closing last FD on X while Y is blocked must leave X PENDING(0) with active detach order hold"
+                "after busy umount_using(X0) + NonFinal detach(X1->Y), closing X0's FD while Y is blocked must leave X PENDING(0) with active detach order hold"
             );
             assert_eq!(
                 x_calls_after_drain, 0,
-                "drain_pending_fs_shutdowns() MUST NOT steal held ancestor X while child Y is still finalizing"
+                "drain_pending_fs_shutdowns() MUST NOT steal X while Y is blocked"
             );
-            det_res.expect("MNT_DETACH /r26_b2/x must succeed");
+            det_res.expect("MNT_DETACH /r26_b2b/x1 must succeed");
             assert!(x_lc.is_finalized() && y_lc.is_finalized());
             assert!(!vfs.has_pending_fs_shutdowns());
             assert_eq!(
                 order_log.lock().as_slice(),
                 &["Y", "X"],
-                "child Y must finalize strictly before busy detached ancestor X"
+                "34b child Y must finalize strictly before ancestor X"
             );
         }
 
@@ -53903,11 +54174,53 @@ mod tests {
             );
         }
 
-        // (36) Deadlock-freedom regression: Concurrent `MNT_DETACH` on
-        //      cross-mounted bind aliases (`X1 -> Y1` and `Y2 -> X2`) MUST NOT
-        //      AB-BA deadlock on `order_hold` / `FINALIZING`, and must finalize
-        //      both `X` and `Y` cleanly.
+        // (36) Deadlock-freedom regression (C-MAJOR-1): Deterministically
+        //      interleave concurrent `MNT_DETACH` on cross-mounted bind aliases
+        //      (`X1 -> Y1` and `Y2 -> X2`). Pause `h1` (`/r26_cyc/x1`) right
+        //      after `drop(detach_release_hold)` via a scoped test hook, verify
+        //      neither still-attached lifecycle (`X`, `Y`) acquired an order
+        //      hold, and verify `h2` (`/r26_cyc/y2`) completes cleanly WHILE
+        //      `h1` remains paused (with bounded deadlines and unconditional
+        //      release/join so a regression never hangs `HEAP_TEST_LOCK`).
         {
+            static R36_HOOK_ARMED: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            static R36_H1_PAUSED: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            static R36_H1_RELEASE: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            static R36_H1_TIMED_OUT: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+
+            fn r36_pause_first_detach(_vfs: &Vfs) {
+                if R36_HOOK_ARMED.swap(false, Ordering::AcqRel) {
+                    R36_H1_PAUSED.store(true, Ordering::Release);
+                    let dl = std::time::Instant::now() + std::time::Duration::from_secs(4);
+                    while !R36_H1_RELEASE.load(Ordering::Acquire) {
+                        if std::time::Instant::now() >= dl {
+                            R36_H1_TIMED_OUT.store(true, Ordering::Release);
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }
+
+            struct R36HookGuard;
+            impl Drop for R36HookGuard {
+                fn drop(&mut self) {
+                    R36_HOOK_ARMED.store(false, Ordering::Release);
+                    R36_H1_RELEASE.store(true, Ordering::Release);
+                    *TEST_DETACH_POST_RELEASE_HOOK.lock() = None;
+                }
+            }
+
+            R36_HOOK_ARMED.store(true, Ordering::Release);
+            R36_H1_PAUSED.store(false, Ordering::Release);
+            R36_H1_RELEASE.store(false, Ordering::Release);
+            R36_H1_TIMED_OUT.store(false, Ordering::Release);
+            let _hook_guard = R36HookGuard;
+
             let vfs = Arc::try_new(fixture()).expect("alloc r26 36 vfs");
             let root_ctx = || context_at(&vfs, "/", "/", 0);
             let ns = Arc::clone(root_ctx().mount_namespace());
@@ -53996,16 +54309,72 @@ mod tests {
             let vfs2 = Arc::clone(&vfs);
             let ctx1 = root_ctx();
             let ctx2 = root_ctx();
+            let h2_done =
+                Arc::try_new(core::sync::atomic::AtomicBool::new(false)).expect("alloc h2_done");
+            let h2_done_worker = Arc::clone(&h2_done);
+
+            *TEST_DETACH_POST_RELEASE_HOOK.lock() = Some(r36_pause_first_detach);
             let h1 = std::thread::spawn(move || {
                 vfs1.umount2_syscall_with_context("/r26_cyc/x1", MNT_DETACH_R26, true, Some(ctx1))
             });
+
+            let dl1 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut saw_h1_paused = false;
+            while std::time::Instant::now() < dl1 {
+                if R36_H1_PAUSED.load(Ordering::Acquire) {
+                    saw_h1_paused = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+
+            let x_held_while_h1_paused = x_lc.has_detach_order_hold();
+            let y_held_while_h1_paused = y_lc.has_detach_order_hold();
+
             let h2 = std::thread::spawn(move || {
-                vfs2.umount2_syscall_with_context("/r26_cyc/y2", MNT_DETACH_R26, true, Some(ctx2))
+                let res = vfs2.umount2_syscall_with_context(
+                    "/r26_cyc/y2",
+                    MNT_DETACH_R26,
+                    true,
+                    Some(ctx2),
+                );
+                h2_done_worker.store(true, Ordering::Release);
+                res
             });
+
+            let dl2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut h2_done_while_h1_paused = false;
+            while std::time::Instant::now() < dl2 {
+                if h2_done.load(Ordering::Acquire) {
+                    h2_done_while_h1_paused = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+
+            R36_H1_RELEASE.store(true, Ordering::Release);
+            *TEST_DETACH_POST_RELEASE_HOOK.lock() = None;
             // lint-fallible: INFALLIBLE-OK(std::thread::JoinHandle::join in host test)
             let j1 = h1.join();
             // lint-fallible: INFALLIBLE-OK(std::thread::JoinHandle::join in host test)
             let j2 = h2.join();
+
+            assert!(
+                saw_h1_paused,
+                "first detach h1 must pause at post-release hook before h2 runs"
+            );
+            assert!(
+                !R36_H1_TIMED_OUT.load(Ordering::Acquire),
+                "h1 pause hook must not hit safety timeout"
+            );
+            assert!(
+                !x_held_while_h1_paused && !y_held_while_h1_paused,
+                "still-attached cross-mounted lifecycles X and Y must NOT acquire detach_order_hold in h1"
+            );
+            assert!(
+                h2_done_while_h1_paused,
+                "second detach h2 MUST complete cleanly while h1 is paused (no AB-BA deadlock)"
+            );
             j1.expect("join 36 h1").expect("MNT_DETACH /r26_cyc/x1");
             j2.expect("join 36 h2").expect("MNT_DETACH /r26_cyc/y2");
             assert!(x_lc.is_finalized() && y_lc.is_finalized());

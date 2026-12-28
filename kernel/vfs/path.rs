@@ -226,8 +226,10 @@ pub(crate) enum DetachBatchClaim {
     /// `shutdown_sync()`.
     ClaimedFinalizer,
     /// The lifecycle was not in `ACTIVE` with `>= idle_owners` (e.g., already
-    /// transitioning or busy); leave detached mounts' `FsOwnerGuard`s armed so
-    /// dropping them handles any remaining release cleanly.
+    /// transitioning or busy), or an external `MNT_DETACH` ancestor ordering
+    /// barrier (`detach_defer_count > self_order_holds`) is active; leave
+    /// detached mounts' `FsOwnerGuard`s armed so dropping them handles any
+    /// remaining release cleanly.
     DeferToDrop,
 }
 
@@ -670,14 +672,22 @@ impl FsLifecycle {
 
     /// Atomically claim exclusive `FINALIZING(0)` ownership for a lazy-detach
     /// (`MNT_DETACH`) batch when `idle_owners` accounts for all remaining
-    /// logical owners (preserving any active `REBOOT_BIT` so the caller waits
-    /// for an in-flight reboot flush before issuing final `shutdown_sync()`),
-    /// or release `idle_owners` in place when other owners survive (`NonFinal`).
+    /// logical owners and no external ancestor ordering barrier is held
+    /// (`detach_defer_count <= self_order_holds`, preserving any active
+    /// `REBOOT_BIT` so the caller waits for an in-flight reboot flush before
+    /// issuing final `shutdown_sync()`), release `idle_owners` in place when
+    /// other owners survive (`NonFinal`), or return `DeferToDrop` if not
+    /// `ACTIVE` with `>= idle_owners` or blocked by an external order hold.
     ///
     /// Prevents a concurrent `drain_pending_fs_shutdowns()` or reboot sweep
     /// from claiming a detached parent filesystem before its detached children
-    /// have completed `shutdown_sync()` (A-R23-MAJOR-1 / B-R23-1 / B-R24-1).
-    pub(crate) fn try_claim_or_release_detach_batch(&self, idle_owners: u64) -> DetachBatchClaim {
+    /// have completed `shutdown_sync()` (A-R23-MAJOR-1 / B-R23-1 / B-R24-1 /
+    /// A-R26-1 / B-R26-1).
+    pub(crate) fn try_claim_or_release_detach_batch(
+        &self,
+        idle_owners: u64,
+        self_order_holds: u32,
+    ) -> DetachBatchClaim {
         debug_assert!(idle_owners > 0);
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
@@ -701,14 +711,14 @@ impl FsLifecycle {
                 }
             } else {
                 // Sole remaining logical owners belong to this idle detach
-                // batch. If another `MNT_DETACH` holds an ancestor ordering
-                // barrier on this lifecycle while finalizing its descendants,
-                // defer to drop (`PENDING(0)`) so we wait until that barrier
-                // releases. Otherwise transition directly to
-                // `FINALIZING(0) | reboot_bit` so neither
+                // batch. If another `MNT_DETACH` holds an external ancestor
+                // ordering barrier (`detach_defer_count > self_order_holds`)
+                // while finalizing its descendants, defer to drop (`PENDING(0)`)
+                // so we wait until that barrier releases. Otherwise transition
+                // directly to `FINALIZING(0) | reboot_bit` so neither
                 // `drain_pending_fs_shutdowns()` nor a finishing reboot sweep
                 // can steal finalization out of topological order.
-                if self.has_detach_order_hold() {
+                if self.detach_defer_count.load(Ordering::Acquire) > self_order_holds {
                     return DetachBatchClaim::DeferToDrop;
                 }
                 let next = LIFECYCLE_PHASE_FINALIZING | reboot_bit | published_bit;

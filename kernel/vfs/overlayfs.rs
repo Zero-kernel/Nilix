@@ -199,6 +199,11 @@ pub struct OverlayFs {
     /// Pinned backing mounts and writer guards, cleared on terminal
     /// [`FileSystem::on_finalized`] outside all VFS locks.
     backing_pins: spin::Mutex<Option<OverlayBackingPins>>,
+    /// Set to `true` in [`FileSystem::on_finalized`] strictly before releasing
+    /// `backing_pins` and before `FINALIZED(0)` is published, preventing any
+    /// retained `Arc<OverlayFs>` snapshot from being remounted without its
+    /// backing pins and writer guards (A-R26-2 / B-R26-3).
+    finalized: AtomicBool,
     /// Whether this OverlayFS instance was mounted inside a non-root user
     /// namespace. When true, copy-up strips setuid/setgid bits and assigns the
     /// mounter's mapped UID/GID rather than preserving arbitrary lower ownership.
@@ -1107,6 +1112,7 @@ impl OverlayFs {
             root,
             self_weak: spin::Once::new(),
             backing_pins,
+            finalized: AtomicBool::new(false),
             unpriv_userns: AtomicBool::new(false),
             mounter_uid: AtomicU32::new(0),
             mounter_gid: AtomicU32::new(0),
@@ -4695,8 +4701,13 @@ impl FileSystem for OverlayFs {
     }
 
     fn on_finalized(&self) {
+        self.finalized.store(true, Ordering::Release);
         let pins = self.backing_pins.lock().take();
         drop(pins);
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.finalized.load(Ordering::Acquire)
     }
 
     fn check_io_health(&self) -> Result<(), FsError> {
