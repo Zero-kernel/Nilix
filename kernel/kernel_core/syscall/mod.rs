@@ -267,8 +267,8 @@ pub(crate) use memory::{
 };
 pub use modern::{
     any_rseq_registered_fast, refresh_current_rseq_after_syscall_resched, try_commit_rseq_last_cpu,
-    try_rseq_fixup_process_ctx, try_rseq_on_irq_return, try_rseq_on_irq_return_detailed,
-    IrqRseqFault, IrqRseqOutcome,
+    try_rseq_fixup_process_ctx, try_rseq_fixup_process_ctx_forced, try_rseq_on_irq_return,
+    try_rseq_on_irq_return_detailed, IrqRseqFault, IrqRseqOutcome,
 };
 pub use poll::run_poll_socket_arm_self_test;
 pub(crate) use ptrace::read_tracee_regs;
@@ -289,7 +289,7 @@ pub use signal::{
     run_exec_signal_safepoint_self_test, run_irq_signal_delivery_self_test,
     run_sigframe_stack_locator_self_test, sanitize_fxsave_for_export,
     try_deliver_signal_on_irq_return, try_has_deliverable_irq_signal, ExceptionSignalOutcome,
-    IrqSignalRedirect,
+    IrqSignalDeliveryError, IrqSignalRedirect,
 };
 pub use socket::{
     check_socket_timeouts, drain_socket_waiter_cleanup, register_cgroup_port_hooks,

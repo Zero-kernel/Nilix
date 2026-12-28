@@ -491,11 +491,12 @@ pub(super) fn sys_cgroup_attach(
     // charge lands on `from_id` and its surviving ancestors.
     let is_self = current_pid() == Some(pid);
     let remote_cpu = crate::process::settle_exec_for_cgroup_migrate_locked(&mut proc);
-    let quota_debt = (proc.cpu_quota_debt_cgid, proc.cpu_quota_debt_ns);
-    proc.cpu_quota_debt_ns = 0;
+    let (debt_cgid, quota_debt_ns, usage_debt_ns) =
+        crate::process::take_cgroup_debts_locked(&mut proc);
+    cgroup::flush_cpu_usage_debt(debt_cgid, usage_debt_ns);
     cgroup::flush_cpu_quota_debt(
-        quota_debt.0,
-        quota_debt.1,
+        debt_cgid,
+        quota_debt_ns,
         crate::current_timestamp_ms().saturating_mul(1_000_000),
     );
 

@@ -2331,10 +2331,7 @@ pub(super) fn sys_sched_setparam(pid: i32, param: *const i32) -> SyscallResult {
         )?;
         let changed = t.sched_rt_priority != u_prio;
         if changed {
-            crate::process::settle_self_exec_locked(
-                &mut t,
-                crate::sched_policy::ExecDisarmMode::KeepArmed,
-            );
+            let _ = crate::process::settle_exec_for_sched_param_locked(&mut t);
         }
         t.sched_rt_priority = u_prio;
         let eff = sched_compute_effective_priority(t.sched_policy, u_prio, t.nice);
@@ -2433,10 +2430,12 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
             let new_base_class = crate::sched_policy::classify_task(base_policy, false);
             if crate::sched_policy::is_rt_class_policy(base_policy) {
                 t.eevdf.rt_enqueue_seq = 0;
+                t.unplaced_fair_exec_ns = 0;
             } else if was_rt || old_base_class != new_base_class {
                 if was_rt {
                     t.eevdf.vlag = 0;
                 }
+                t.unplaced_fair_exec_ns = 0;
                 t.eevdf.needs_vruntime_place = true;
             } else if !t.eevdf.needs_vruntime_place {
                 // Class-preserving Fair-to-Fair transition (SCHED_OTHER <-> SCHED_BATCH):
@@ -2462,6 +2461,30 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
     Ok(0)
 }
 
+/// Compute the Linux 6.12-equivalent `sched_rr_get_interval(2)` timespec
+/// `(tv_sec, tv_nsec)` for a Fair-class task given its effective EEVDF slice
+/// (`fair_slice_ns`) and a coherent snapshot of its target runqueue's runnable
+/// fair load (`rq_fair_load`).
+///
+/// Mirrors Linux `get_rr_interval_fair()` + `sched_rr_get_interval()`:
+/// returns `(0, 0)` when the target runqueue has zero fair load, and otherwise
+/// quantizes `fair_slice_ns` through scheduler jiffies (`HZ = 1000` => 1 ms
+/// jiffies via `NS_TO_JIFFIES` truncating division) before converting to
+/// `(tv_sec, tv_nsec)`.
+#[inline]
+pub(crate) const fn fair_rr_interval_timespec(fair_slice_ns: u64, rq_fair_load: u64) -> (i64, i64) {
+    if rq_fair_load == 0 {
+        return (0, 0);
+    }
+    const JIFFY_NS: u64 = 1_000_000; // HZ = 1000
+    let jiffies = fair_slice_ns / JIFFY_NS;
+    let ns_quantized = jiffies.saturating_mul(JIFFY_NS);
+    (
+        (ns_quantized / 1_000_000_000) as i64,
+        (ns_quantized % 1_000_000_000) as i64,
+    )
+}
+
 /// `sched_rr_get_interval(pid, tp)` (Linux x86_64 syscall 148).
 pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult {
     if pid < 0 {
@@ -2471,7 +2494,7 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
         return Err(SyscallError::EFAULT);
     }
     let (_gid, target_arc) = sched_resolve_target(pid)?;
-    let (policy, fair_slice_ns) = {
+    let (policy, fair_slice_ns, target_cpu, self_fair_load) = {
         let t = target_arc.lock();
         let slice = if t.eevdf.slice_ns > 0 {
             t.eevdf.slice_ns
@@ -2482,21 +2505,74 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
                 t.sched_util_max,
             )
         };
-        (t.sched_policy, slice)
+        let self_runnable = t.on_cpu.load(core::sync::atomic::Ordering::Acquire)
+            || matches!(
+                t.state,
+                crate::process::ProcessState::Running | crate::process::ProcessState::Ready
+            );
+        let self_load = if self_runnable && t.sched_class() == crate::sched_policy::SchedClass::Fair
+        {
+            t.eevdf.weight.max(1)
+        } else {
+            0
+        };
+        (t.sched_policy, slice, t.last_cpu as usize, self_load)
     };
     let (tv_sec, tv_nsec): (i64, i64) = match policy {
         SCHED_FIFO | SCHED_DEADLINE => (0, 0),
         SCHED_RR => (0, SCHED_RR_DEFAULT_QUANTUM_NS),
-        _ => (
-            (fair_slice_ns / 1_000_000_000) as i64,
-            (fair_slice_ns % 1_000_000_000) as i64,
-        ),
+        _ => {
+            let rq_fair_load =
+                crate::scheduler_hook::query_rq_fair_load(target_cpu).unwrap_or(self_fair_load);
+            fair_rr_interval_timespec(fair_slice_ns, rq_fair_load)
+        }
     };
     let mut out = [0u8; 16];
     out[0..8].copy_from_slice(&tv_sec.to_ne_bytes());
     out[8..16].copy_from_slice(&tv_nsec.to_ne_bytes());
     crate::usercopy::copy_to_user_safe(tp, &out).map_err(|_| SyscallError::EFAULT)?;
     Ok(0)
+}
+
+/// Apply post-parameter-mutation queue-order and EEVDF state transitions for
+/// `sched_setattr(2)` on `t` under its held PCB lock.
+///
+/// Crucially distinguishes `rt_order_changed` (policy or RT priority changed)
+/// from clamp-only updates so equal-priority `SCHED_FIFO` / `SCHED_RR` tasks
+/// preserve their `rt_enqueue_seq` queue order on utilization-clamp-only updates
+/// (A-MAJOR-06 / B2-08) while Fair tasks recompute residual `vdeadline`.
+#[inline]
+fn apply_sched_setattr_queue_transition(
+    t: &mut crate::process::Process,
+    old_policy: u32,
+    new_policy: u32,
+    rt_order_changed: bool,
+    was_rt: bool,
+) {
+    let old_base_class = crate::sched_policy::classify_task(old_policy, false);
+    let new_base_class = crate::sched_policy::classify_task(new_policy, false);
+    if crate::sched_policy::is_rt_class_policy(new_policy) {
+        if rt_order_changed {
+            t.eevdf.rt_enqueue_seq = 0;
+        }
+        t.unplaced_fair_exec_ns = 0;
+    } else if new_policy == SCHED_DEADLINE {
+        t.unplaced_fair_exec_ns = 0;
+    } else if was_rt || old_base_class != new_base_class {
+        if was_rt {
+            t.eevdf.vlag = 0;
+        }
+        t.unplaced_fair_exec_ns = 0;
+        t.eevdf.needs_vruntime_place = true;
+    } else if !t.eevdf.needs_vruntime_place {
+        // Class-preserving Fair-to-Fair transition (nice/uclamp or
+        // SCHED_OTHER <-> SCHED_BATCH): preserve accumulated `vruntime` and
+        // residual slice, recomputing `vdeadline` from the actual residual
+        // duration without a 1 ms floor.
+        t.eevdf.slice_remaining_ns = t.eevdf.slice_remaining_ns.min(t.eevdf.slice_ns);
+        t.eevdf.recompute_vdeadline_for_remaining();
+        t.time_slice = (t.eevdf.slice_remaining_ns / 1_000_000).max(1) as u32;
+    }
 }
 
 /// Fast-leaf `sched_getscheduler(0)` (145) using `with_current_process_locked_on_cpu`.
@@ -2750,13 +2826,12 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                 || t.sched_runtime != new_runtime
                 || t.sched_deadline != new_deadline
                 || t.sched_period != new_period;
+            let rt_order_changed =
+                t.sched_policy != new_policy || t.sched_rt_priority != new_rt_prio;
             let uclamp_changed =
                 t.sched_util_min != new_util_min || t.sched_util_max != new_util_max;
-            let policy_or_prio_changed = t.sched_policy != new_policy
-                || t.sched_rt_priority != new_rt_prio
-                || old_nice != new_nice
-                || dl_params_changed
-                || uclamp_changed;
+            let policy_or_prio_changed =
+                rt_order_changed || old_nice != new_nice || dl_params_changed || uclamp_changed;
             let old_policy = t.sched_policy;
             if new_policy == SCHED_DEADLINE {
                 let online_mask = crate::process::sched_online_cpu_mask();
@@ -2813,24 +2888,13 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
             }
             t.refresh_eevdf_weight();
             if policy_or_prio_changed {
-                let old_base_class = crate::sched_policy::classify_task(old_policy, false);
-                let new_base_class = crate::sched_policy::classify_task(new_policy, false);
-                if crate::sched_policy::is_rt_class_policy(new_policy) {
-                    t.eevdf.rt_enqueue_seq = 0;
-                } else if was_rt || old_base_class != new_base_class {
-                    if was_rt {
-                        t.eevdf.vlag = 0;
-                    }
-                    t.eevdf.needs_vruntime_place = true;
-                } else if !t.eevdf.needs_vruntime_place {
-                    // Class-preserving Fair-to-Fair transition (nice/uclamp or
-                    // SCHED_OTHER <-> SCHED_BATCH): preserve accumulated
-                    // `vruntime` and residual slice, recomputing `vdeadline`
-                    // from the actual residual duration without a 1 ms floor.
-                    t.eevdf.slice_remaining_ns = t.eevdf.slice_remaining_ns.min(t.eevdf.slice_ns);
-                    t.eevdf.recompute_vdeadline_for_remaining();
-                    t.time_slice = (t.eevdf.slice_remaining_ns / 1_000_000).max(1) as u32;
-                }
+                apply_sched_setattr_queue_transition(
+                    t,
+                    old_policy,
+                    new_policy,
+                    rt_order_changed,
+                    was_rt,
+                );
             }
             Ok((
                 old_nice != new_nice,
@@ -3066,12 +3130,10 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
             || t.sched_runtime != new_runtime
             || t.sched_deadline != new_deadline
             || t.sched_period != new_period;
+        let rt_order_changed = t.sched_policy != new_policy || t.sched_rt_priority != new_rt_prio;
         let uclamp_changed = t.sched_util_min != new_util_min || t.sched_util_max != new_util_max;
-        let policy_or_prio_changed = t.sched_policy != new_policy
-            || t.sched_rt_priority != new_rt_prio
-            || old_nice != new_nice
-            || dl_params_changed
-            || uclamp_changed;
+        let policy_or_prio_changed =
+            rt_order_changed || old_nice != new_nice || dl_params_changed || uclamp_changed;
         let old_policy = t.sched_policy;
         if new_policy == SCHED_DEADLINE {
             let online_mask = crate::process::sched_online_cpu_mask();
@@ -3128,24 +3190,13 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
         }
         t.refresh_eevdf_weight();
         if policy_or_prio_changed {
-            let old_base_class = crate::sched_policy::classify_task(old_policy, false);
-            let new_base_class = crate::sched_policy::classify_task(new_policy, false);
-            if crate::sched_policy::is_rt_class_policy(new_policy) {
-                t.eevdf.rt_enqueue_seq = 0;
-            } else if was_rt || old_base_class != new_base_class {
-                if was_rt {
-                    t.eevdf.vlag = 0;
-                }
-                t.eevdf.needs_vruntime_place = true;
-            } else if !t.eevdf.needs_vruntime_place {
-                // Class-preserving Fair-to-Fair transition (nice/uclamp or
-                // SCHED_OTHER <-> SCHED_BATCH): preserve accumulated
-                // `vruntime` and residual slice, recomputing `vdeadline`
-                // from the actual residual duration without a 1 ms floor.
-                t.eevdf.slice_remaining_ns = t.eevdf.slice_remaining_ns.min(t.eevdf.slice_ns);
-                t.eevdf.recompute_vdeadline_for_remaining();
-                t.time_slice = (t.eevdf.slice_remaining_ns / 1_000_000).max(1) as u32;
-            }
+            apply_sched_setattr_queue_transition(
+                &mut t,
+                old_policy,
+                new_policy,
+                rt_order_changed,
+                was_rt,
+            );
         }
         let nice_changed = (
             old_nice != new_nice,
@@ -4234,5 +4285,53 @@ mod sysinfo_rusage_priority_tests {
             sys_sched_setattr(0, 0x1000 as *mut u8, 1),
             Err(SyscallError::EINVAL)
         );
+    }
+
+    #[test]
+    fn fair_rr_interval_matches_linux_jiffies_and_zero_load_semantics() {
+        // Zero fair load on target runqueue (e.g. sleeping fair task on idle rq) -> (0, 0).
+        assert_eq!(fair_rr_interval_timespec(4_000_000, 0), (0, 0));
+        assert_eq!(fair_rr_interval_timespec(3_500_000, 0), (0, 0));
+
+        // Nonzero fair load: quantizes via NS_TO_JIFFIES at HZ=1000 (1 ms jiffies).
+        assert_eq!(fair_rr_interval_timespec(4_000_000, 1024), (0, 4_000_000));
+        // 4 ms base slice with uclamp_min=640 produces 3.5 ms raw slice -> 3 jiffies (3 ms).
+        let raw_3_5ms = crate::sched_policy::uclamp_adjusted_slice_ns(4_000_000, 640, 1024);
+        assert_eq!(fair_rr_interval_timespec(raw_3_5ms, 1024), (0, 3_000_000));
+        assert_eq!(
+            fair_rr_interval_timespec(1_250_500_000, 1024),
+            (1, 250_000_000)
+        );
+    }
+
+    #[test]
+    fn rt_clamp_only_update_preserves_fifo_and_rr_enqueue_seq() {
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        mm::publish_heap_budgets();
+        let pcb = Process::try_new_pcb(
+            910_301,
+            0,
+            ProcessNameSnapshot::from_parts("rt_clamp", ""),
+            10,
+        )
+        .expect("rt clamp pcb");
+        let mut proc = pcb.lock();
+        proc.sched_policy = SCHED_FIFO;
+        proc.sched_rt_priority = 50;
+        proc.eevdf.rt_enqueue_seq = 10;
+
+        // Clamp-only update (`rt_order_changed == false`): MUST preserve `rt_enqueue_seq = 10`.
+        proc.sched_util_min = 512;
+        apply_sched_setattr_queue_transition(&mut proc, SCHED_FIFO, SCHED_FIFO, false, true);
+        assert_eq!(
+            proc.eevdf.rt_enqueue_seq, 10,
+            "FIFO queue position must not rotate on clamp-only update"
+        );
+
+        // Actual RT priority change (`rt_order_changed == true`): resets `rt_enqueue_seq = 0`.
+        proc.sched_rt_priority = 60;
+        apply_sched_setattr_queue_transition(&mut proc, SCHED_FIFO, SCHED_FIFO, true, true);
+        assert_eq!(proc.eevdf.rt_enqueue_seq, 0);
     }
 }

@@ -11451,6 +11451,16 @@ pub struct Process {
     /// (`sys_cgroup_attach`, cgroupfs `cgroup.procs`) and at
     /// `terminate_process`, so the tag below can never go stale.
     pub cpu_quota_debt_ns: u64,
+    /// Usage-only (`cpuacct`) debt (ns) deferred while the host had zero active
+    /// finite quotas and zero frozen cgroups (`UsageContentionDeferred`). Repaid
+    /// exclusively through hierarchical cpuacct accounting (`try_charge_cgroup_usage_only` /
+    /// `flush_cpu_usage_debt`) so a subsequently installed `cpu.max` quota is
+    /// never retroactively charged for historical unlimited execution.
+    pub cpu_usage_debt_ns: u64,
+    /// Fair/Idle execution nanoseconds consumed while `eevdf.needs_vruntime_place`
+    /// was still true (e.g. remote or non-tick settlement immediately after an
+    /// RT/DEADLINE -> Fair transition), reconciled as soon as the entity is placed.
+    pub unplaced_fair_exec_ns: u64,
     /// The cgroup id the deferred debt was accrued against (the
     /// tag). On a tag/cgroup_id mismatch the tick handler drops the debt
     /// defensively rather than mis-charge — unreachable while the three
@@ -12410,6 +12420,8 @@ impl Process {
                 exec_in_progress: _,
                 procfs_unpublished: _,
                 cpu_quota_debt_ns: _,
+                cpu_usage_debt_ns: _,
+                unplaced_fair_exec_ns: _,
                 cpu_quota_debt_cgid: _,
                 seccomp_state: _,
                 pledge_state: _,
@@ -12572,6 +12584,8 @@ impl Process {
         addr_of_mut!((*dst).pending_sys_samples).write(0);
         // No deferred quota debt at birth.
         addr_of_mut!((*dst).cpu_quota_debt_ns).write(0);
+        addr_of_mut!((*dst).cpu_usage_debt_ns).write(0);
+        addr_of_mut!((*dst).unplaced_fair_exec_ns).write(0);
         addr_of_mut!((*dst).cpu_quota_debt_cgid).write(0);
         addr_of_mut!((*dst).wait_ticks).write(0); // Initialize starvation counter
         addr_of_mut!((*dst).wait_age_tick).write(crate::get_ticks());
@@ -16345,6 +16359,8 @@ fn try_pop_recycled_pcb_for_fork(
                 exec_in_progress: _,
                 procfs_unpublished: _,
                 cpu_quota_debt_ns: _,
+                cpu_usage_debt_ns: _,
+                unplaced_fair_exec_ns: _,
                 cpu_quota_debt_cgid: _,
                 seccomp_state: _,
                 pledge_state: _,
@@ -16484,6 +16500,8 @@ fn try_pop_recycled_pcb_for_fork(
         proc.ptrace_exited_to_parent = false;
         proc.pending_sys_samples = 0;
         proc.cpu_quota_debt_ns = 0;
+        proc.cpu_usage_debt_ns = 0;
+        proc.unplaced_fair_exec_ns = 0;
         proc.cpu_quota_debt_cgid = 0;
         proc.wait_ticks = 0;
         proc.wait_age_tick = crate::get_ticks();
@@ -23425,11 +23443,27 @@ pub fn try_defer_pending_process_exit(pid: ProcessId) -> IrqExitDefer {
     IrqExitDefer::Queued
 }
 
+/// Take and zero both quota-bearing (`cpu_quota_debt_ns`) and usage-only
+/// (`cpu_usage_debt_ns`) deferred cgroup debts atomically under the held PCB
+/// lock, returning `(origin_cgid, quota_debt_ns, usage_debt_ns)`.
+#[inline]
+pub fn take_cgroup_debts_locked(proc: &mut Process) -> (crate::cgroup::CgroupId, u64, u64) {
+    let cgid = proc.cpu_quota_debt_cgid;
+    let quota_debt = proc.cpu_quota_debt_ns;
+    let usage_debt = proc.cpu_usage_debt_ns;
+    proc.cpu_quota_debt_ns = 0;
+    proc.cpu_usage_debt_ns = 0;
+    (cgid, quota_debt, usage_debt)
+}
+
 /// Settle outstanding execution on `proc` while its PCB lock is already held,
 /// strictly when `proc` is the currently executing task on THIS CPU.
 ///
 /// Masks local interrupts only around the CPU-local nonblocking accounting
 /// mutation (never around `PROCESS_TABLE` or blocking PCB acquisition).
+/// Consumes any matching per-CPU deferred `TICK_DEBT` samples before settling
+/// so pre-park Ring-0 system samples are reconciled with the exact elapsed
+/// execution and never discarded across parking.
 /// For `KeepArmed` (continuing local execution across policy/PI/cgroup
 /// transitions), propagates any budget exhaustion or quantum rotation by
 /// asserting `need_resched` (never invoking the scheduler under the PCB lock).
@@ -23440,16 +23474,46 @@ pub fn settle_self_exec_locked(
     if current_pid() != Some(proc.pid) || !proc.on_cpu.load(Ordering::Acquire) {
         return;
     }
-    x86_64::instructions::interrupts::without_interrupts(|| {
+    #[inline(always)]
+    fn without_irqs_local<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            x86_64::instructions::interrupts::without_interrupts(f)
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        {
+            f()
+        }
+    }
+    without_irqs_local(|| {
         let cpu_id = cpu_local::current_cpu_id();
+        let (debt_user, debt_sys) =
+            crate::scheduler_hook::take_current_tick_debt_for_self(proc.pid, proc.generation);
+        if debt_user > 0 {
+            note_cpu_user_ticks(cpu_id, debt_user, proc.nice > 0);
+            proc.thread_group.account_cpu_itimer_tick(
+                proc.tgid,
+                debt_user.saturating_mul(1_000_000),
+                0,
+            );
+        }
+        if debt_sys > 0 {
+            note_cpu_system_ticks(cpu_id, debt_sys);
+            proc.thread_group.account_cpu_itimer_tick(
+                proc.tgid,
+                0,
+                debt_sys.saturating_mul(1_000_000),
+            );
+        }
         let now_mono_ns = crate::time::monotonic_ns();
         let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
-        if let Some(out) = crate::sched_policy::settle_current_exec_locked(
+        if let Some(out) = crate::sched_policy::settle_current_exec_locked_with_sys(
             proc,
             cpu_id,
             now_mono_ns,
             now_budget_ns,
             1_000_000,
+            debt_sys,
             disarm_mode,
         ) {
             let actions = crate::sched_policy::exec_settlement_actions(
@@ -30039,7 +30103,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let cgroup_id: crate::cgroup::CgroupId;
         // (tag, ns) of any contention-deferred CPU-quota debt, taken
         // (read + zero) under the PCB lock below and flushed after it drops.
-        let quota_debt: (crate::cgroup::CgroupId, u64);
+        let quota_debt: (crate::cgroup::CgroupId, u64, u64);
         // Save watchdog handle for unregistration
         let watchdog_handle: Option<WatchdogHandle>;
         // The group to end with this task, if its exit is fatal.
@@ -30377,8 +30441,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // CPU serializes on this PCB lock, so it can never re-fold the ns
             // taken here (any ticks it folds AFTER this point are dropped:
             // bounded by the [take → deschedule] window of a dying task).
-            quota_debt = (proc.cpu_quota_debt_cgid, proc.cpu_quota_debt_ns);
-            proc.cpu_quota_debt_ns = 0;
+            quota_debt = take_cgroup_debts_locked(&mut proc);
             // Take watchdog handle (process no longer needs it)
             watchdog_handle = proc.watchdog_handle.take();
             fatal_group =
@@ -30448,8 +30511,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             exit_session_keyring,
         );
 
-        // Land the taken contention-deferred quota debt on its
+        // Land the taken contention-deferred usage-only and quota debts on their
         // origin cgroup (process context — the blocking walk is legal here).
+        if quota_debt.2 > 0 {
+            crate::cgroup::flush_cpu_usage_debt(quota_debt.0, quota_debt.2);
+        }
         if quota_debt.1 > 0 {
             crate::cgroup::flush_cpu_quota_debt(
                 quota_debt.0,

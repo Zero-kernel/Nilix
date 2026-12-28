@@ -1912,11 +1912,12 @@ impl CgroupCtrlInode {
                 let is_self = kernel_core::process::current_pid() == Some(pid);
                 let remote_cpu =
                     kernel_core::process::settle_exec_for_cgroup_migrate_locked(&mut proc_guard);
-                let quota_debt = (proc_guard.cpu_quota_debt_cgid, proc_guard.cpu_quota_debt_ns);
-                proc_guard.cpu_quota_debt_ns = 0;
+                let (debt_cgid, quota_debt_ns, usage_debt_ns) =
+                    kernel_core::process::take_cgroup_debts_locked(&mut proc_guard);
+                cgroup::flush_cpu_usage_debt(debt_cgid, usage_debt_ns);
                 cgroup::flush_cpu_quota_debt(
-                    quota_debt.0,
-                    quota_debt.1,
+                    debt_cgid,
+                    quota_debt_ns,
                     kernel_core::current_timestamp_ms().saturating_mul(1_000_000),
                 );
 
@@ -3484,5 +3485,131 @@ mod tests {
         drop(cg);
         cgroup::delete_cgroup(cg_id).expect("delete cgroup");
         assert_eq!(cgroup::active_cpuset_override_count(), before);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn cgroup_procs_remote_exec_migration_settles_active_delta_and_separates_usage_debt() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let mut fx = PidNsCgroupFixture::new();
+        let parent = fx.create_cgroup(0);
+        cgroup::delegate_cgroup(parent.id(), Some(65534), true).expect("delegate parent");
+        let src = fx.create_cgroup(parent.id());
+        let dst = fx.create_cgroup(parent.id());
+        // Set a 300 us quota (< 400 us historical usage-only debt): if usage-only
+        // debt were wrongly billed against quota, `src` would immediately throttle!
+        src.set_limit(CgroupLimits {
+            cpu_max: Some((300, 100_000)),
+            ..Default::default()
+        })
+        .expect("set finite source quota");
+
+        let base = fx.reserve_pids(2);
+        let caller = base;
+        let worker = base + 1;
+        fx.spawn_task(
+            caller,
+            Some((kernel_core::ROOT_PID_NAMESPACE.clone(), caller)),
+            Some(&src),
+        );
+        let worker_arc = fx.spawn_task(
+            worker,
+            Some((kernel_core::ROOT_PID_NAMESPACE.clone(), worker)),
+            Some(&src),
+        );
+
+        // Put `worker` in remote active execution on CPU 1 with BOTH historical
+        // usage-only debt (400 us, accrued before quota existed) AND quota-bearing
+        // debt (150 us), plus an active execution clock.
+        {
+            let mut pcb = worker_arc.lock();
+            pcb.state = ProcessState::Running;
+            pcb.last_cpu = 1;
+            pcb.on_cpu
+                .store(true, core::sync::atomic::Ordering::Release);
+            pcb.cpu_quota_debt_cgid = src.id();
+            pcb.cpu_usage_debt_ns = 400_000;
+            pcb.cpu_quota_debt_ns = 150_000;
+            let now_mono = kernel_core::time::monotonic_ns();
+            if now_mono > 50_000 {
+                pcb.eevdf.arm_exec(now_mono - 50_000);
+            } else {
+                pcb.eevdf.arm_exec(1);
+            }
+        }
+
+        process::set_current_pid(Some(caller));
+        let dst_procs = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(dst.id(), CtrlKind::Procs.index()),
+            cgroup_id: dst.id(),
+            kind: CtrlKind::Procs,
+            _heap_charge: None,
+        };
+        let mut buf = [0u8; 32];
+        let pid_str = {
+            use core::fmt::Write;
+            let mut s = alloc::string::String::new();
+            let _ = write!(&mut s, "{worker}\n");
+            let n = s.len().min(buf.len());
+            buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+            n
+        };
+        dst_procs
+            .write_at(0, &buf[..pid_str])
+            .expect("remote worker migration via cgroup.procs must succeed");
+
+        // Source cgroup received usage-only debt (400 us) + quota debt (150 us)
+        // + any settled active delta on cpuacct, while destination starts at 0.
+        let src_cpu = src.get_stats().cpu_time_ns;
+        assert!(
+            src_cpu >= 550_000,
+            "source cgroup must receive usage + quota + active exec delta (got {src_cpu})"
+        );
+        assert_eq!(dst.get_stats().cpu_time_ns, 0);
+        // Both PCB debt fields are cleared and membership moved to `dst`.
+        {
+            let pcb = worker_arc.lock();
+            assert_eq!(pcb.cgroup_id, dst.id());
+            assert_eq!(pcb.cpu_quota_debt_ns, 0);
+            assert_eq!(pcb.cpu_usage_debt_ns, 0);
+        }
+        // Historical 400 us usage-only debt must NOT have been charged against
+        // source's 300 us finite quota window (`src` remains unthrottled with
+        // `cpu_nr_throttled == 0`!).
+        assert_eq!(
+            src.get_stats().cpu_nr_throttled,
+            0,
+            "400 us usage-only debt must never trip the 300 us finite quota (cpuacct={src_cpu})"
+        );
+
+        // Migration failure rollback: target pids.max = 0 rejects moving worker
+        // into `blocked_dst` while preserving worker in `dst` and zeroing debt cleanly.
+        let blocked_dst = fx.create_cgroup(parent.id());
+        blocked_dst
+            .set_limit(CgroupLimits {
+                pids_max: Some(0),
+                ..Default::default()
+            })
+            .expect("set pids.max=0");
+        {
+            let mut pcb = worker_arc.lock();
+            pcb.cpu_quota_debt_cgid = dst.id();
+            pcb.cpu_usage_debt_ns = 120_000;
+        }
+        let blocked_procs = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(blocked_dst.id(), CtrlKind::Procs.index()),
+            cgroup_id: blocked_dst.id(),
+            kind: CtrlKind::Procs,
+            _heap_charge: None,
+        };
+        assert_eq!(
+            blocked_procs.write_at(0, &buf[..pid_str]),
+            Err(FsError::NoSpace)
+        );
+        assert_eq!(worker_arc.lock().cgroup_id, dst.id());
+        assert_eq!(dst.get_stats().cpu_time_ns, 120_000);
+        assert_eq!(blocked_dst.get_stats().cpu_time_ns, 0);
     }
 }

@@ -320,32 +320,37 @@ pub(super) enum RseqFixupError {
     InvalidAbi,
 }
 
-/// Update `rseq` CPU-ID fields and perform critical-section IP abort fixup on
-/// signal delivery or CPU migration / preemption.
-///
-/// Must be invoked with NO spinlocks held (performs faultable usercopy).
-/// Returns `Ok(true)` if `*user_rip` was redirected to `abort_ip`, `Ok(false)`
-/// if no redirect was needed, or `Err(RseqFixupError)` on user-memory fault or
-/// ABI validation failure.
-pub(super) fn rseq_fixup_user_ip(
+/// Core `rseq` critical-section fixup logic parameterized by user-memory
+/// `read_user` and `write_user` closures so unit tests can deterministically
+/// inject residency faults at every step (including the abort-signature read)
+/// and verify that `rseq.rseq_cs` is NEVER cleared before all descriptor and
+/// signature reads and validations succeed (B2-01 / C-B1).
+fn rseq_fixup_user_ip_with_io<R, W>(
     rseq_addr: u64,
     rseq_sig: u32,
     cur_cpu: u32,
     user_rip: &mut u64,
-) -> Result<bool, RseqFixupError> {
-    write_rseq_cpu_fields(rseq_addr, cur_cpu).map_err(|_| RseqFixupError::UserAccessFault)?;
+    mut read_user: R,
+    mut write_user: W,
+) -> Result<bool, RseqFixupError>
+where
+    R: FnMut(u64, &mut [u8]) -> Result<(), ()>,
+    W: FnMut(u64, &[u8]) -> Result<(), ()>,
+{
+    let cpu_bytes = cur_cpu.to_ne_bytes();
+    write_user(rseq_addr, &cpu_bytes).map_err(|()| RseqFixupError::UserAccessFault)?;
+    write_user(rseq_addr + 4, &cpu_bytes).map_err(|()| RseqFixupError::UserAccessFault)?;
 
     // Check `rseq.flags` (offset 16): Linux 6.x rejects deprecated/unknown flags.
     let mut rseq_flags_bytes = [0u8; 4];
-    crate::usercopy::copy_from_user_safe(&mut rseq_flags_bytes, (rseq_addr + 16) as *const u8)
+    read_user(rseq_addr + 16, &mut rseq_flags_bytes)
         .map_err(|()| RseqFixupError::UserAccessFault)?;
     if u32::from_ne_bytes(rseq_flags_bytes) != 0 {
         return Err(RseqFixupError::InvalidAbi);
     }
 
     let mut cs_ptr_bytes = [0u8; 8];
-    crate::usercopy::copy_from_user_safe(&mut cs_ptr_bytes, (rseq_addr + 8) as *const u8)
-        .map_err(|()| RseqFixupError::UserAccessFault)?;
+    read_user(rseq_addr + 8, &mut cs_ptr_bytes).map_err(|()| RseqFixupError::UserAccessFault)?;
     let cs_ptr = u64::from_ne_bytes(cs_ptr_bytes);
     if cs_ptr == 0 {
         return Ok(false);
@@ -364,8 +369,7 @@ pub(super) fn rseq_fixup_user_ip(
     }
 
     let mut cs_raw = [0u8; core::mem::size_of::<RseqCs>()];
-    crate::usercopy::copy_from_user_safe(&mut cs_raw, cs_ptr as *const u8)
-        .map_err(|()| RseqFixupError::UserAccessFault)?;
+    read_user(cs_ptr, &mut cs_raw).map_err(|()| RseqFixupError::UserAccessFault)?;
     let cs = RseqCs {
         version: u32::from_ne_bytes([cs_raw[0], cs_raw[1], cs_raw[2], cs_raw[3]]),
         flags: u32::from_ne_bytes([cs_raw[4], cs_raw[5], cs_raw[6], cs_raw[7]]),
@@ -385,25 +389,53 @@ pub(super) fn rseq_fixup_user_ip(
 
     let decision = evaluate_rseq_cs(&cs, *user_rip).map_err(|()| RseqFixupError::InvalidAbi)?;
 
-    // Always clear `rseq.rseq_cs = 0` on resume/preemption/signal (Linux `clear_rseq_cs`).
+    // Validate the abort signature BEFORE clearing `rseq.rseq_cs = 0` so a
+    // recoverable IF=0 residency fault on `abort_ip - 4` leaves `rseq_cs`
+    // intact for the IF=1 process-context retry (B2-01 / C-B1).
+    if let RseqCsDecision::AbortTo(abort_ip) = decision {
+        let mut sig_bytes = [0u8; 4];
+        read_user(abort_ip - 4, &mut sig_bytes).map_err(|()| RseqFixupError::UserAccessFault)?;
+        let found_sig = u32::from_ne_bytes(sig_bytes);
+        if found_sig != rseq_sig {
+            return Err(RseqFixupError::InvalidAbi);
+        }
+    }
+
+    // Final fallible user operation: clear `rseq.rseq_cs = 0` (Linux `clear_rseq_cs`).
+    // Once this succeeds, RIP redirection below is infallible.
     let zero = [0u8; 8];
-    crate::usercopy::copy_to_user_safe((rseq_addr + 8) as *mut u8, &zero)
-        .map_err(|()| RseqFixupError::UserAccessFault)?;
+    write_user(rseq_addr + 8, &zero).map_err(|()| RseqFixupError::UserAccessFault)?;
 
     match decision {
         RseqCsDecision::Outside => Ok(false),
         RseqCsDecision::AbortTo(abort_ip) => {
-            let mut sig_bytes = [0u8; 4];
-            crate::usercopy::copy_from_user_safe(&mut sig_bytes, (abort_ip - 4) as *const u8)
-                .map_err(|()| RseqFixupError::UserAccessFault)?;
-            let found_sig = u32::from_ne_bytes(sig_bytes);
-            if found_sig != rseq_sig {
-                return Err(RseqFixupError::InvalidAbi);
-            }
             *user_rip = abort_ip;
             Ok(true)
         }
     }
+}
+
+/// Update `rseq` CPU-ID fields and perform critical-section IP abort fixup on
+/// signal delivery or CPU migration / preemption.
+///
+/// Must be invoked with NO spinlocks held (performs faultable usercopy).
+/// Returns `Ok(true)` if `*user_rip` was redirected to `abort_ip`, `Ok(false)`
+/// if no redirect was needed, or `Err(RseqFixupError)` on user-memory fault or
+/// ABI validation failure.
+pub(super) fn rseq_fixup_user_ip(
+    rseq_addr: u64,
+    rseq_sig: u32,
+    cur_cpu: u32,
+    user_rip: &mut u64,
+) -> Result<bool, RseqFixupError> {
+    rseq_fixup_user_ip_with_io(
+        rseq_addr,
+        rseq_sig,
+        cur_cpu,
+        user_rip,
+        |addr, dst| crate::usercopy::copy_from_user_safe(dst, addr as *const u8),
+        |addr, src| crate::usercopy::copy_to_user_safe(addr as *mut u8, src),
+    )
 }
 
 /// Refresh a thread's `rseq` state at syscall return when the thread migrated
@@ -610,7 +642,21 @@ pub fn try_commit_rseq_last_cpu(
 /// interrupts enabled.
 pub fn try_rseq_fixup_process_ctx(
     pid: ProcessId,
+    user_rip: u64,
+) -> Result<Option<u64>, IrqRseqFault> {
+    try_rseq_fixup_process_ctx_forced(pid, user_rip, false)
+}
+
+/// Process-context (`IF=1`) `rseq(2)` reconciliation with optional forced
+/// execution regardless of `(rseq_last_cpu, rseq_preempt_seq)` equality.
+///
+/// `force_reconcile == true` is required when IRQ-return signal delivery hit a
+/// recoverable `UserAccessFault` on a task that stayed on the same CPU with no
+/// intervening context switch (B2-02 / C-M6).
+pub fn try_rseq_fixup_process_ctx_forced(
+    pid: ProcessId,
     mut user_rip: u64,
+    force_reconcile: bool,
 ) -> Result<Option<u64>, IrqRseqFault> {
     if !ANY_RSEQ_REGISTERED.load(Ordering::Relaxed) {
         return Ok(None);
@@ -622,7 +668,8 @@ pub fn try_rseq_fixup_process_ctx(
     let (rseq_addr, rseq_sig, snap_preempt_seq) = {
         let proc = proc_arc.lock();
         if proc.rseq_addr == 0
-            || (proc.rseq_last_cpu == cur_cpu
+            || (!force_reconcile
+                && proc.rseq_last_cpu == cur_cpu
                 && proc.rseq_preempt_seq == proc.rseq_handled_preempt_seq)
             || proc.exec_in_progress
             || proc.pending_kill.load(Ordering::Acquire)
@@ -876,6 +923,20 @@ mod modern_syscall_tests {
         extern crate std;
         use crate::process::{Process, ProcessNameSnapshot, PROCESS_TABLE};
 
+        struct RseqFixture {
+            pid: ProcessId,
+            saved_any: bool,
+        }
+        impl Drop for RseqFixture {
+            fn drop(&mut self) {
+                let mut table = PROCESS_TABLE.lock();
+                if self.pid < table.len() {
+                    let _ = table[self.pid].take();
+                }
+                ANY_RSEQ_REGISTERED.store(self.saved_any, Ordering::Release);
+            }
+        }
+
         let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let saved_any = ANY_RSEQ_REGISTERED.swap(true, Ordering::AcqRel);
@@ -906,15 +967,13 @@ mod modern_syscall_tests {
             table[idx] = Some(pcb);
             idx
         };
+        let _fixture = RseqFixture { pid, saved_any };
 
         let run_uncontended = |rip: u64| {
-            for _ in 0..128 {
-                match try_rseq_on_irq_return_detailed(pid, rip) {
-                    IrqRseqOutcome::Contended => std::thread::yield_now(),
-                    other => return other,
-                }
-            }
-            try_rseq_on_irq_return_detailed(pid, rip)
+            crate::retry_hosted_contention(|| match try_rseq_on_irq_return_detailed(pid, rip) {
+                IrqRseqOutcome::Contended => None,
+                other => Some(other),
+            })
         };
 
         // 1. Same CPU with matching handled_preempt_seq -> NoAction.
@@ -923,7 +982,20 @@ mod modern_syscall_tests {
             IrqRseqOutcome::NoAction
         ));
 
-        // 2. Same-CPU context switch-out bumps rseq_preempt_seq -> MUST NOT skip!
+        // 2. Forced process-context reconciliation (used by signal-time residency
+        //    retry, B2-02 / C-M6) MUST NOT skip even when CPU and seq match!
+        //    In host_harness usercopy fails on unmapped 0x4000_0000 -> Err(IrqRseqFault(pid)),
+        //    whereas unforced returns Ok(None).
+        assert!(matches!(
+            try_rseq_fixup_process_ctx(pid, 0x40_1004),
+            Ok(None)
+        ));
+        assert!(matches!(
+            try_rseq_fixup_process_ctx_forced(pid, 0x40_1004, true),
+            Err(IrqRseqFault(p)) if p == pid
+        ));
+
+        // 3. Same-CPU context switch-out bumps rseq_preempt_seq -> MUST NOT skip!
         //    In host_harness usercopy faults on unmapped 0x4000_0000, classifying
         //    under IF=0 as `ResidencyRetry` (B-06) rather than immediate ABI fault.
         {
@@ -935,22 +1007,158 @@ mod modern_syscall_tests {
             IrqRseqOutcome::ResidencyRetry
         ));
 
-        // 3. Committing seq 2 updates rseq_handled_preempt_seq and restores NoAction.
-        let mut committed = false;
-        for _ in 0..128 {
-            if try_commit_rseq_last_cpu(pid, current_rseq_cpu_id(), 2).is_ok() {
-                committed = true;
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert!(committed);
+        // 4. Committing seq 2 updates rseq_handled_preempt_seq and restores NoAction.
+        crate::retry_hosted_contention(|| {
+            try_commit_rseq_last_cpu(pid, current_rseq_cpu_id(), 2).ok()
+        });
         assert!(matches!(
             run_uncontended(0x40_1004),
             IrqRseqOutcome::NoAction
         ));
+    }
 
-        let _ = PROCESS_TABLE.lock()[pid].take();
-        ANY_RSEQ_REGISTERED.store(saved_any, Ordering::Release);
+    #[test]
+    fn rseq_signature_residency_fault_preserves_rseq_cs_for_retry_and_rejects_bad_sig() {
+        // B2-01 / C-B1 regression: a recoverable UserAccessFault reading the
+        // abort signature at `abort_ip - 4` MUST leave `rseq.rseq_cs` intact
+        // so the subsequent IF=1 process-context retry observes `rseq_cs != 0`,
+        // validates the signature, clears `rseq_cs = 0`, and redirects `rip`.
+        const RSEQ_ADDR: u64 = 0x4000_1000;
+        const CS_ADDR: u64 = 0x4000_2000; // 32-byte aligned
+        const START_IP: u64 = 0x4000_3000;
+        const ABORT_IP: u64 = 0x4000_3100;
+        const SIG: u32 = 0x5305_3053;
+
+        let rseq_mem = core::cell::RefCell::new([0u8; 32]);
+        rseq_mem.borrow_mut()[8..16].copy_from_slice(&CS_ADDR.to_ne_bytes());
+
+        let mut cs_mem = [0u8; 32];
+        cs_mem[8..16].copy_from_slice(&START_IP.to_ne_bytes());
+        cs_mem[16..24].copy_from_slice(&0x40u64.to_ne_bytes());
+        cs_mem[24..32].copy_from_slice(&ABORT_IP.to_ne_bytes());
+
+        let mut sig_mem = SIG.to_ne_bytes();
+
+        // Phase 1 (IF=0): signature page nonresident -> UserAccessFault;
+        // `rseq.rseq_cs` MUST NOT have been cleared!
+        let mut rip = START_IP + 0x10;
+        let res1 = rseq_fixup_user_ip_with_io(
+            RSEQ_ADDR,
+            SIG,
+            2,
+            &mut rip,
+            |addr, dst| {
+                if addr >= RSEQ_ADDR && addr + dst.len() as u64 <= RSEQ_ADDR + 32 {
+                    let off = (addr - RSEQ_ADDR) as usize;
+                    dst.copy_from_slice(&rseq_mem.borrow()[off..off + dst.len()]);
+                    Ok(())
+                } else if addr == CS_ADDR && dst.len() == 32 {
+                    dst.copy_from_slice(&cs_mem);
+                    Ok(())
+                } else if addr == ABORT_IP - 4 {
+                    // Simulated nonresident abort-signature page under IF=0!
+                    Err(())
+                } else {
+                    Err(())
+                }
+            },
+            |addr, src| {
+                if addr >= RSEQ_ADDR && addr + src.len() as u64 <= RSEQ_ADDR + 32 {
+                    let off = (addr - RSEQ_ADDR) as usize;
+                    rseq_mem.borrow_mut()[off..off + src.len()].copy_from_slice(src);
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            },
+        );
+        assert_eq!(res1, Err(RseqFixupError::UserAccessFault));
+        assert_eq!(
+            rip,
+            START_IP + 0x10,
+            "RIP must be unchanged on residency fault"
+        );
+        assert_eq!(
+            u64::from_ne_bytes(rseq_mem.borrow()[8..16].try_into().unwrap()),
+            CS_ADDR,
+            "rseq.rseq_cs MUST stay intact when signature read faults"
+        );
+
+        // Phase 2 (IF=1 retry): signature page now resident -> aborts cleanly
+        // to `ABORT_IP` and clears `rseq.rseq_cs = 0`.
+        let res2 = rseq_fixup_user_ip_with_io(
+            RSEQ_ADDR,
+            SIG,
+            2,
+            &mut rip,
+            |addr, dst| {
+                if addr >= RSEQ_ADDR && addr + dst.len() as u64 <= RSEQ_ADDR + 32 {
+                    let off = (addr - RSEQ_ADDR) as usize;
+                    dst.copy_from_slice(&rseq_mem.borrow()[off..off + dst.len()]);
+                    Ok(())
+                } else if addr == CS_ADDR && dst.len() == 32 {
+                    dst.copy_from_slice(&cs_mem);
+                    Ok(())
+                } else if addr == ABORT_IP - 4 && dst.len() == 4 {
+                    dst.copy_from_slice(&sig_mem);
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            },
+            |addr, src| {
+                if addr >= RSEQ_ADDR && addr + src.len() as u64 <= RSEQ_ADDR + 32 {
+                    let off = (addr - RSEQ_ADDR) as usize;
+                    rseq_mem.borrow_mut()[off..off + src.len()].copy_from_slice(src);
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            },
+        );
+        assert_eq!(res2, Ok(true));
+        assert_eq!(rip, ABORT_IP);
+        assert_eq!(
+            u64::from_ne_bytes(rseq_mem.borrow()[8..16].try_into().unwrap()),
+            0
+        );
+
+        // Phase 3: permanently wrong signature -> `InvalidAbi` (fatal SIGSEGV)
+        // without clearing `rseq_cs` or mutating `rip`.
+        rseq_mem.borrow_mut()[8..16].copy_from_slice(&CS_ADDR.to_ne_bytes());
+        sig_mem = (SIG ^ 0xDEAD).to_ne_bytes();
+        let mut rip3 = START_IP + 0x10;
+        let res3 = rseq_fixup_user_ip_with_io(
+            RSEQ_ADDR,
+            SIG,
+            2,
+            &mut rip3,
+            |addr, dst| {
+                if addr >= RSEQ_ADDR && addr + dst.len() as u64 <= RSEQ_ADDR + 32 {
+                    let off = (addr - RSEQ_ADDR) as usize;
+                    dst.copy_from_slice(&rseq_mem.borrow()[off..off + dst.len()]);
+                    Ok(())
+                } else if addr == CS_ADDR && dst.len() == 32 {
+                    dst.copy_from_slice(&cs_mem);
+                    Ok(())
+                } else if addr == ABORT_IP - 4 && dst.len() == 4 {
+                    dst.copy_from_slice(&sig_mem);
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            },
+            |addr, src| {
+                if addr >= RSEQ_ADDR && addr + src.len() as u64 <= RSEQ_ADDR + 32 {
+                    let off = (addr - RSEQ_ADDR) as usize;
+                    rseq_mem.borrow_mut()[off..off + src.len()].copy_from_slice(src);
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            },
+        );
+        assert_eq!(res3, Err(RseqFixupError::InvalidAbi));
+        assert_eq!(rip3, START_IP + 0x10);
     }
 }

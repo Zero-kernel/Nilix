@@ -4103,6 +4103,19 @@ pub struct IrqSignalRedirect {
     pub promote_frame: Option<crate::signal_frame::SignalFrameRecord>,
 }
 
+/// Error outcome returned by [`try_deliver_signal_on_irq_return`] when
+/// signal-time `rseq(2)` reconciliation fails under `IF=0`.
+#[derive(Debug)]
+pub enum IrqSignalDeliveryError {
+    /// Permanent rseq ABI fault requiring fatal thread-directed `SIGSEGV`.
+    RseqFault(IrqRseqFault),
+    /// Recoverable `IF=0` usercopy fault on a registered `rseq` page: the
+    /// architecture IRQ-return path MUST run forced `IF=1` process-context
+    /// rseq reconciliation (even if CPU and preemption sequence match) and
+    /// retry signal delivery while preserving any abort RIP (B2-02 / C-M6).
+    RseqResidencyRetry,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_deliver_signal_on_irq_return_inner(
     pid: u64,
@@ -4127,7 +4140,7 @@ fn try_deliver_signal_on_irq_return_inner(
     fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
     forced_trap: Option<(crate::signal::Signal, crate::signal::SigInfo)>,
     pending_rseq_commit: &mut Option<(ProcessId, u32, u16)>,
-) -> Result<Option<IrqSignalRedirect>, IrqRseqFault> {
+) -> Result<Option<IrqSignalRedirect>, IrqSignalDeliveryError> {
     // FIX A: try_get_process instead of blocking get_process.
     let proc_arc = match crate::process::try_get_process(pid as usize) {
         Some(Some(arc)) => arc,
@@ -4287,14 +4300,19 @@ fn try_deliver_signal_on_irq_return_inner(
         let cur_cpu = cpu_local::current_cpu_id() as u32;
         #[cfg(any(test, feature = "host_harness"))]
         let cur_cpu = 0u32;
-        // Return permanent ABI faults to the architecture exit path, and defer
-        // IRQ-disabled user-access faults (`Ok(None)`) so the IRQ exit path can
-        // retry residency recovery with interrupts enabled (B-06).
+        // Return permanent ABI faults to the architecture exit path, and
+        // propagate an explicit `RseqResidencyRetry` on IF=0 user-access faults
+        // so the IRQ exit path forces IF=1 process-context recovery even when
+        // CPU and preemption sequence are unchanged (B2-02 / C-M6).
         match super::modern::rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, interrupted_rip) {
             Ok(_) => {}
-            Err(super::modern::RseqFixupError::UserAccessFault) => return Ok(None),
+            Err(super::modern::RseqFixupError::UserAccessFault) => {
+                return Err(IrqSignalDeliveryError::RseqResidencyRetry);
+            }
             Err(super::modern::RseqFixupError::InvalidAbi) => {
-                return Err(super::modern::IrqRseqFault(pid as ProcessId));
+                return Err(IrqSignalDeliveryError::RseqFault(IrqRseqFault(
+                    pid as ProcessId,
+                )));
             }
         }
         if let Some(mut g) = proc_arc.try_lock() {
@@ -4638,7 +4656,7 @@ pub fn try_deliver_signal_on_irq_return(
     interrupted_r15: u64,
     fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
     pending_rseq_commit: &mut Option<(ProcessId, u32, u16)>,
-) -> Result<Option<IrqSignalRedirect>, IrqRseqFault> {
+) -> Result<Option<IrqSignalRedirect>, IrqSignalDeliveryError> {
     try_deliver_signal_on_irq_return_inner(
         pid,
         interrupted_rip,

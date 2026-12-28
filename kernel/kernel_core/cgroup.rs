@@ -8544,89 +8544,78 @@ fn charge_cgroup_exec_borrowed(
 
 #[cfg(test)]
 fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) -> CpuQuotaStatus {
-    // Phase B: collect the quota-bearing chain and detect hierarchical freeze
-    // using lock-free atomic mirrors (`has_finite_limit` / `frozen`) BEFORE any
-    // accumulation or mutex acquisition.
-    let any_frozen = ANY_CGROUP_FROZEN.load(Ordering::Acquire) != 0;
-    let mut is_frozen = false;
-    let mut chain: [Option<CgroupArc>; (MAX_CGROUP_DEPTH as usize) + 1] =
-        core::array::from_fn(|_| None);
-    let mut chain_len: usize = 0;
-    {
-        let mut depth: u32 = 0;
-        let mut cursor = Some(origin.clone());
-        while let Some(cgroup) = cursor {
-            if any_frozen && cgroup.frozen.load(Ordering::Acquire) {
-                is_frozen = true;
-            }
-            if cgroup.controllers.contains(CgroupControllers::CPU)
-                && cgroup.cpu_quota.has_finite_limit()
-            {
-                chain[chain_len] = Some(cgroup.clone());
-                chain_len += 1;
-            }
-            if depth >= MAX_CGROUP_DEPTH {
-                break;
-            }
-            depth = depth.saturating_add(1);
-            cursor = cgroup.parent();
-        }
+    // Delegate directly to the production borrowed charging path under a
+    // blocking registry read guard so tests exercise the exact production
+    // lock-preacquisition and rollback semantics without unrelated parallel
+    // registry writers obscuring the leaf quota-lock phase.
+    if origin.id() == 0 {
+        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, now_ns, false);
     }
+    let registry = CGROUP_REGISTRY.read();
+    charge_cgroup_exec_borrowed(Some(&registry), &origin, delta_ns, now_ns, false)
+}
 
-    if chain_len == 0 {
-        return if is_frozen {
-            CpuQuotaStatus::Throttled(u64::MAX)
-        } else {
-            CpuQuotaStatus::Unlimited
+/// Non-blocking hierarchical `cpuacct` (`cpu_time_ns`) charge ONLY, touching
+/// zero `cpu.max` quota buckets or freeze state.
+///
+/// Used to repay historical `Process::cpu_usage_debt_ns` accrued while the host
+/// had no finite quotas (`UsageContentionDeferred`) without ever charging a
+/// subsequently installed `cpu.max` quota. Returns `true` if committed, or
+/// `false` if `CGROUP_REGISTRY.try_read()` contended (or cgroup absent).
+pub fn try_charge_cgroup_usage_only(cgroup_id: CgroupId, delta_ns: u64) -> bool {
+    if delta_ns == 0 {
+        return true;
+    }
+    if cgroup_id == 0 {
+        ROOT_CGROUP.stats.add_cpu_time(delta_ns);
+        return true;
+    }
+    let Some(registry) = CGROUP_REGISTRY.try_read() else {
+        return false;
+    };
+    let Some(origin) = registry.get(&cgroup_id) else {
+        return false;
+    };
+    let mut depth: u32 = 0;
+    let mut cur: Option<&CgroupNode> = Some(&**origin);
+    while let Some(cgroup) = cur {
+        if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::CPU) {
+            cgroup.stats.add_cpu_time(delta_ns);
+        }
+        if depth >= MAX_CGROUP_DEPTH {
+            break;
+        }
+        depth = depth.saturating_add(1);
+        cur = match cgroup.parent_id {
+            Some(0) => Some(&ROOT_CGROUP),
+            Some(pid) => registry.get(&pid).map(|arc| &**arc),
+            None => None,
         };
     }
+    true
+}
 
-    // Phase C: pre-acquire ALL `chain_len` leaf `CpuQuotaState::inner` locks
-    // in child-to-parent order before mutating any node. Any contention drops
-    // all guards with ZERO partial accumulation and returns `ContentionDeferred`.
-    let mut guards: [Option<spin::MutexGuard<'_, CpuQuotaInner>>; (MAX_CGROUP_DEPTH as usize) + 1] =
-        core::array::from_fn(|_| None);
-    for (idx, slot) in chain.iter().take(chain_len).enumerate() {
-        let Some(cgroup) = slot else {
-            continue;
-        };
-        match cgroup.cpu_quota.inner.try_lock() {
-            Some(g) => guards[idx] = Some(g),
-            None => {
-                drop(guards);
-                return CpuQuotaStatus::ContentionDeferred(
-                    now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
-                );
-            }
-        }
+/// Synchronously land historical usage-only (`cpuacct`) debt on its origin
+/// cgroup hierarchy WITHOUT touching any `cpu.max` quota buckets.
+///
+/// PROCESS-CONTEXT ONLY (blocking `lookup_cgroup`). Called alongside
+/// [`flush_cpu_quota_debt`] at cgroup migration and exit so historical unlimited
+/// execution is never retroactively billed to a newly installed quota.
+pub fn flush_cpu_usage_debt(cgroup_id: CgroupId, usage_debt_ns: u64) {
+    if usage_debt_ns == 0 {
+        return;
     }
-
-    let mut overall_throttle_until: u64 = 0;
-    for (idx, slot) in chain.iter().take(chain_len).enumerate() {
-        let (Some(cgroup), Some(inner)) = (slot, guards[idx].as_mut()) else {
-            continue;
-        };
-        let until = cgroup
-            .cpu_quota
-            .charge_under_guard(inner, delta_ns, now_ns, true);
-        if until != 0 {
-            note_throttle_expiry(until);
-            overall_throttle_until = overall_throttle_until.max(until);
+    let mut depth: u32 = 0;
+    let mut cursor = lookup_cgroup(cgroup_id);
+    while let Some(cgroup) = cursor {
+        if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::CPU) {
+            cgroup.stats.add_cpu_time(usage_debt_ns);
         }
-    }
-    drop(guards);
-
-    if overall_throttle_until != 0 {
-        record_psi_stall_hierarchical(&origin, PsiResource::Cpu, delta_ns, delta_ns);
-        CpuQuotaStatus::Throttled(if is_frozen {
-            u64::MAX
-        } else {
-            overall_throttle_until
-        })
-    } else if is_frozen {
-        CpuQuotaStatus::Throttled(u64::MAX)
-    } else {
-        CpuQuotaStatus::Allowed
+        if depth >= MAX_CGROUP_DEPTH {
+            break;
+        }
+        depth = depth.saturating_add(1);
+        cursor = cgroup.parent();
     }
 }
 
@@ -11683,6 +11672,7 @@ mod cgroup_limit_tests {
     /// the old lost-accounting behavior deterministically.
     #[test]
     fn uncharge_ports_waits_for_registry_writer() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
 
@@ -11920,7 +11910,7 @@ mod cgroup_limit_tests {
             })
             .expect("weight c");
 
-            let got = retry_hosted_contention(|| try_effective_cpu_weight_scale(c.id()));
+            let got = weight_scale_with_retry(c.id());
             assert_eq!(
                 got, expected,
                 "hierarchical weight product {weights:?} must equal exact {expected}"
@@ -11942,65 +11932,124 @@ mod cgroup_limit_tests {
     fn unlimited_cgroup_exec_registry_contention_defers_usage_without_mandatory_preempt() {
         use crate::process::{Process, ProcessNameSnapshot};
 
+        struct CgroupTestCleanup {
+            ids: [Option<CgroupId>; 4],
+        }
+        impl Drop for CgroupTestCleanup {
+            fn drop(&mut self) {
+                for id in self.ids.iter().rev().flatten().copied() {
+                    let _ = delete_cgroup(id);
+                }
+                crate::sched_policy::reset_deferred_cgroup_debt_for_test();
+                reset_throttle_trackers_for_test();
+            }
+        }
+
         let _throttle_serial = THROTTLE_TEST_LOCK.lock();
         reset_throttle_trackers_for_test();
         crate::sched_policy::reset_deferred_cgroup_debt_for_test();
         mm::publish_heap_budgets();
         init();
 
-        // Ensure no active finite quotas or freezes exist under THROTTLE_TEST_LOCK.
-        if ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire) == 0
-            && ANY_CGROUP_FROZEN.load(Ordering::Acquire) == 0
-        {
-            let cg = create_cgroup(0, CgroupControllers::CPU).expect("create unlimited cg");
-            let pcb = Process::try_new_pcb(
-                910_201,
-                0,
-                ProcessNameSnapshot::from_parts("unlim_contend", ""),
-                120,
-            )
-            .expect("unlim pcb");
-            let mut proc = pcb.lock();
-            proc.cgroup_id = cg.id();
-            {
-                let _writer = CGROUP_REGISTRY.write();
-                assert_eq!(
-                    charge_cgroup_exec(cg.id(), 500_000, 10_000_000),
-                    CpuQuotaStatus::UsageContentionDeferred
-                );
-                let out = crate::sched_policy::charge_task_exec_budgets(
-                    &mut proc, 1, 10_000_000, 500_000, 1_000_000,
-                );
-                assert!(
-                    !out.preempted_by_quota,
-                    "unlimited cgroup accounting contention must not force quota preemption"
-                );
-                assert!(
-                    !out.quota_contention_deferred,
-                    "unlimited cgroup accounting contention must not arm mandatory desched"
-                );
-                assert_eq!(proc.cpu_quota_debt_ns, 500_000);
-                assert_eq!(proc.cpu_quota_debt_cgid, cg.id());
-            }
-            // Retry after writer drops lands exact cpuacct once.
-            let retry_status =
-                retry_hosted_contention(
-                    || match crate::sched_policy::retry_cgroup_exec_debt_locked(
-                        &mut proc, 10_000_000,
-                    ) {
-                        CpuQuotaStatus::ContentionDeferred(_)
-                        | CpuQuotaStatus::UsageContentionDeferred => None,
-                        other => Some(other),
-                    },
-                );
-            assert_eq!(retry_status, CpuQuotaStatus::Unlimited);
-            assert_eq!(proc.cpu_quota_debt_ns, 0);
-            assert_eq!(cg.get_stats().cpu_time_ns, 500_000);
+        assert_eq!(
+            ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire),
+            0,
+            "precondition: THROTTLE_TEST_LOCK must own an unlimited host with 0 active quotas"
+        );
+        assert_eq!(
+            ANY_CGROUP_FROZEN.load(Ordering::Acquire),
+            0,
+            "precondition: THROTTLE_TEST_LOCK must own an unfrozen host"
+        );
 
-            let _ = delete_cgroup(cg.id());
+        let parent = create_cgroup(0, CgroupControllers::CPU).expect("create unlimited parent");
+        let cg = create_cgroup(parent.id(), CgroupControllers::CPU).expect("create unlimited cg");
+        let mut cleanup = CgroupTestCleanup {
+            ids: [Some(parent.id()), Some(cg.id()), None, None],
+        };
+
+        let pcb = Process::try_new_pcb(
+            910_201,
+            0,
+            ProcessNameSnapshot::from_parts("unlim_contend", ""),
+            120,
+        )
+        .expect("unlim pcb");
+        let mut proc = pcb.lock();
+        proc.cgroup_id = cg.id();
+        {
+            let _writer = CGROUP_REGISTRY.write();
+            assert_eq!(
+                charge_cgroup_exec(cg.id(), 500_000, 10_000_000),
+                CpuQuotaStatus::UsageContentionDeferred
+            );
+            let out = crate::sched_policy::charge_task_exec_budgets(
+                &mut proc, 1, 10_000_000, 500_000, 1_000_000,
+            );
+            assert!(
+                !out.preempted_by_quota,
+                "unlimited cgroup accounting contention must not force quota preemption"
+            );
+            assert!(
+                !out.quota_contention_deferred,
+                "unlimited cgroup accounting contention must not arm mandatory desched"
+            );
+            assert_eq!(proc.cpu_quota_debt_ns, 0);
+            assert_eq!(proc.cpu_usage_debt_ns, 500_000);
+            assert_eq!(proc.cpu_quota_debt_cgid, cg.id());
         }
-        crate::sched_policy::reset_deferred_cgroup_debt_for_test();
-        reset_throttle_trackers_for_test();
+
+        // Install a tight finite quota (300 us < 500 us historical usage) on
+        // `parent` BEFORE repayment! Historical usage-only debt MUST land on
+        // cpuacct WITHOUT consuming the newly installed quota or throttling.
+        parent
+            .set_limit(CgroupLimits {
+                cpu_max: Some((300, 100_000)),
+                ..Default::default()
+            })
+            .expect("install finite quota after deferral");
+
+        let retry_status = retry_hosted_contention(|| {
+            match crate::sched_policy::retry_cgroup_exec_debt_locked(&mut proc, 10_000_000) {
+                CpuQuotaStatus::ContentionDeferred(_) | CpuQuotaStatus::UsageContentionDeferred => {
+                    wait_for_registry_quiesce_for_test();
+                    None
+                }
+                other => Some(other),
+            }
+        });
+        assert_eq!(retry_status, CpuQuotaStatus::Allowed);
+        assert_eq!(proc.cpu_usage_debt_ns, 0);
+        assert_eq!(proc.cpu_quota_debt_ns, 0);
+        assert_eq!(cg.get_stats().cpu_time_ns, 500_000);
+        assert_eq!(parent.get_stats().cpu_time_ns, 500_000);
+        assert_eq!(
+            parent.cpu_quota.inner.lock().period_usage_ns,
+            0,
+            "historical usage-only debt must NEVER be retroactively charged to a newly installed quota"
+        );
+
+        // Blocking flush path (used at migration and exit) must likewise flush
+        // usage-only debt exclusively into cpuacct without touching quota.
+        proc.cpu_usage_debt_ns = 400_000;
+        proc.cpu_quota_debt_ns = 100_000;
+        proc.cpu_quota_debt_cgid = cg.id();
+        let (cgid, q_debt, u_debt) = crate::process::take_cgroup_debts_locked(&mut proc);
+        flush_cpu_usage_debt(cgid, u_debt);
+        flush_cpu_quota_debt(cgid, q_debt, 10_000_000);
+        assert_eq!(cg.get_stats().cpu_time_ns, 1_000_000);
+        assert_eq!(parent.get_stats().cpu_time_ns, 1_000_000);
+        assert_eq!(
+            parent.cpu_quota.inner.lock().period_usage_ns,
+            100_000,
+            "only quota-bearing debt (100 us) may charge the finite quota; 400 us usage-only debt must not"
+        );
+
+        drop(proc);
+        delete_cgroup(cg.id()).expect("delete unlimited test child");
+        cleanup.ids[1] = None;
+        delete_cgroup(parent.id()).expect("delete unlimited test parent");
+        cleanup.ids[0] = None;
     }
 
     use super::THROTTLE_TEST_LOCK;

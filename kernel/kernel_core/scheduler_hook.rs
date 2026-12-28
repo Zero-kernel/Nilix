@@ -100,6 +100,43 @@ static SCHED_PARAM_CHANGED_CB: Once<fn(usize)> = Once::new();
 /// resumed-task and first-user-task switch tails).
 static KTHREAD_ENTRY_TAIL_CB: Once<fn()> = Once::new();
 
+/// IRQ-safe lock-free callback registered by `sched` to take matching per-CPU
+/// deferred tick samples `(user_ticks, sys_ticks)` for `(pid, generation)` on
+/// the current CPU before pre-park / local execution settlement.
+static TAKE_CURRENT_TICK_DEBT_CB: Once<fn(usize, u64) -> (u64, u64)> = Once::new();
+
+/// Callback registered by `sched` to query a coherent snapshot of the target
+/// CPU runqueue's runnable fair load (`0` when no fair task is runnable/running
+/// on that CPU) for Linux-parity `sched_rr_get_interval(2)`.
+static RQ_FAIR_LOAD_CB: Once<fn(usize) -> u64> = Once::new();
+
+/// Register the IRQ-safe per-CPU deferred tick-debt drain callback (call once from sched init).
+pub fn register_take_current_tick_debt_callback(cb: fn(usize, u64) -> (u64, u64)) {
+    let _ = TAKE_CURRENT_TICK_DEBT_CB.call_once(|| cb);
+}
+
+/// Consume any deferred tick samples `(user_ticks, sys_ticks)` recorded for
+/// `(pid, generation)` on the current CPU. Caller MUST have local IRQs masked.
+#[inline]
+pub fn take_current_tick_debt_for_self(pid: usize, generation: u64) -> (u64, u64) {
+    TAKE_CURRENT_TICK_DEBT_CB
+        .get()
+        .copied()
+        .map_or((0, 0), |cb| cb(pid, generation))
+}
+
+/// Register the target-CPU fair-load snapshot callback (call once from sched init).
+pub fn register_rq_fair_load_callback(cb: fn(usize) -> u64) {
+    let _ = RQ_FAIR_LOAD_CB.call_once(|| cb);
+}
+
+/// Query a coherent snapshot of runnable fair load on `cpu`, returning `None`
+/// if the scheduler callback has not been registered yet (e.g. hosted unit tests).
+#[inline]
+pub fn query_rq_fair_load(cpu: usize) -> Option<u64> {
+    RQ_FAIR_LOAD_CB.get().copied().map(|cb| cb(cpu))
+}
+
 /// Register the post-switch tail invoked by `kthread_entry_trampoline`.
 pub fn register_kthread_entry_tail_callback(cb: fn()) {
     let _ = KTHREAD_ENTRY_TAIL_CB.call_once(|| cb);
