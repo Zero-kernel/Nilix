@@ -20160,6 +20160,7 @@ impl FileSystem for Ext2Fs {
                     Some(&src_removed),
                 ) {
                     if src_removed.load(Ordering::Acquire) {
+                        context.mark_source_removed();
                         context.mark_rename_committed();
                     } else {
                         let rb_removed = AtomicBool::new(false);
@@ -20377,6 +20378,7 @@ impl FileSystem for Ext2Fs {
                     ) {
                         Ok(()) => {}
                         Err(failure) if failure.committed => {
+                            context.mark_source_removed();
                             context.mark_rename_committed();
                             *raw_guard = new_parent_inode;
                             if failure.poison {
@@ -20440,6 +20442,7 @@ impl FileSystem for Ext2Fs {
             Some(&src_removed),
         ) {
             if src_removed.load(Ordering::Acquire) {
+                context.mark_source_removed();
                 context.mark_rename_committed();
             } else {
                 let rb_removed = AtomicBool::new(false);

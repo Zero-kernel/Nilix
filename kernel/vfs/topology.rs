@@ -313,8 +313,19 @@ pub(crate) enum PostPublishCleanup {
     },
 }
 
+#[cfg(test)]
+pub(crate) static TEST_POST_PUBLISH_CLEANUP_HOOK: Mutex<
+    Option<alloc::boxed::Box<dyn FnMut() + Send>>,
+> = Mutex::new(None);
+
 impl PostPublishCleanup {
     pub(crate) fn run(self) {
+        #[cfg(test)]
+        {
+            if let Some(cb) = TEST_POST_PUBLISH_CLEANUP_HOOK.lock().as_mut() {
+                cb();
+            }
+        }
         match self {
             Self::FuseReservedForget {
                 reservation,
@@ -371,6 +382,10 @@ pub struct MutationContext<'a> {
     /// destination/victim removal so partial-failure error paths know
     /// authoritatively without an allocating recovery lookup.
     target_removed: AtomicBool,
+    /// Set by backends immediately after committing removal of the rename
+    /// source entry so error-path reconciliation knows authoritatively without
+    /// an allocating recovery lookup even under heap exhaustion.
+    source_removed: AtomicBool,
     /// Set by backends when an overwrite/rename transaction committed on disk
     /// before a post-commit journal error so error-path reconciliation updates
     /// both destination detaches and moved-source covered entries/exec handles.
@@ -407,6 +422,16 @@ impl MutationContext<'_> {
     #[inline]
     pub(crate) fn target_removed(&self) -> bool {
         self.target_removed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_source_removed(&self) {
+        self.source_removed.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn source_removed(&self) -> bool {
+        self.source_removed.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -472,6 +497,7 @@ impl WriteGuard {
             gid: authority.fsgid.unwrap_or(65534),
             mapped: authority.fsuid.is_some() && authority.fsgid.is_some(),
             target_removed: AtomicBool::new(false),
+            source_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
@@ -496,6 +522,7 @@ impl WriteGuard {
             gid,
             mapped: true,
             target_removed: AtomicBool::new(false),
+            source_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
@@ -526,6 +553,7 @@ impl WriteGuard {
             gid,
             mapped: true,
             target_removed: AtomicBool::new(false),
+            source_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
@@ -542,6 +570,7 @@ impl WriteGuard {
             gid,
             mapped: true,
             target_removed: AtomicBool::new(false),
+            source_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),

@@ -902,7 +902,7 @@ impl ForeignDetachGuard {
             }
         }
         if let Some(head) = self.intrusive_detached_head.take() {
-            Vfs::finish_intrusive_detached_list_with_flags(Some(head), true, true);
+            Vfs::finish_intrusive_detached_list(Some(head));
         }
     }
 
@@ -3328,17 +3328,12 @@ impl Vfs {
         let mut prop_err: Option<FsError> = None;
         let origin_parent_root_ino = origin_parent.root_inode().ino();
         let created_entry = root_created.covered_entry();
-        let created_is_stacked = root_created.is_covered_stacked();
         let created_dir_entry = root_created.covered_dir_entry();
         let created_root_src = root_created.root_source_entry();
         let created_leaf_track = root_created.covered_leaf_track();
-        let created_entry_ref = if created_is_stacked {
-            None
-        } else {
-            created_entry
-                .as_ref()
-                .map(|e| (e.parent_ino, e.name.as_str()))
-        };
+        let raw_created_entry_ref = created_entry
+            .as_ref()
+            .map(|e| (e.parent_ino, e.name.as_str()));
 
         'outer: for (&ns_key, other_table) in registry.iter() {
             let mut other_view = other_table.write_view();
@@ -3386,6 +3381,10 @@ impl Vfs {
                                 (None, None) => origin_parent_root_ino == peer_root_ino,
                                 _ => false,
                             }
+                        } else if !m.root_inode().is_dir() {
+                            // A regular-file peer root whose inode differs from
+                            // `covered_inode` cannot contain any descendant inode.
+                            false
                         } else if peer_root_ino == origin_parent_root_ino
                             || peer_root_ino == fs_root_ino
                         {
@@ -3422,12 +3421,14 @@ impl Vfs {
                 }
             }
             for peer_mount in matching_peers.iter() {
-                let peer_is_stacked =
-                    created_is_stacked || covered_inode.ino() == peer_mount.root_inode().ino();
+                // Determine stacking independently relative to each receiving peer:
+                // a mount stacked on an origin file-root or subdir-bind peer is NOT
+                // stacked when propagated into an ancestor directory-rooted peer.
+                let peer_is_stacked = covered_inode.ino() == peer_mount.root_inode().ino();
                 let peer_entry_ref = if peer_is_stacked {
                     None
                 } else {
-                    created_entry_ref
+                    raw_created_entry_ref
                 };
                 let already_covered = other_view.mounts.values().any(|c| {
                     c.parent_id == peer_mount.id
@@ -3620,11 +3621,8 @@ impl Vfs {
         let Some(shared) = self.shared_if_init() else {
             return;
         };
-        let cov_entry_ref = if covered_is_stacked {
-            None
-        } else {
-            covered_entry.map(|e| (e.parent_ino, e.name.as_str()))
-        };
+        let _ = covered_is_stacked;
+        let raw_cov_entry_ref = covered_entry.map(|e| (e.parent_ino, e.name.as_str()));
         let registry = shared.mount_tables.read();
         for other_table in registry.values() {
             let mut other_view = other_table.write_view();
@@ -3642,21 +3640,45 @@ impl Vfs {
                 if Some(m.id) == other_view.root {
                     continue;
                 }
-                if !m.matches_covered_entry(covered_fs_id, covered_ino, cov_entry_ref)
-                    || m.fs.fs_id() != target_fs_id
-                    || m.root_inode().ino() != target_root_ino
+                if m.fs.fs_id() != target_fs_id || m.root_inode().ino() != target_root_ino {
+                    continue;
+                }
+                let Some(parent_m) = m.parent.as_ref() else {
+                    continue;
+                };
+                if parent_m.peer_group() != parent_pg
+                    || !matches!(
+                        parent_m.propagation(),
+                        crate::path::MOUNT_PROP_SHARED | crate::path::MOUNT_PROP_SLAVE
+                    )
                 {
                     continue;
                 }
-                let parent_matches = m.parent.as_ref().is_some_and(|p| {
-                    p.peer_group() == parent_pg
-                        && matches!(
-                            p.propagation(),
-                            crate::path::MOUNT_PROP_SHARED | crate::path::MOUNT_PROP_SLAVE
-                        )
-                });
-                if !parent_matches {
+                // Normalize coverage identity relative to each receiving peer
+                // (symmetric with `propagate_mount_subtree_to_peers`) so unmounting
+                // through a file-root peer propagates back to directory-rooted peers
+                // and vice versa, without unmounting unrelated hardlink peers.
+                let peer_is_stacked = parent_m.root_inode().ino() == covered_ino;
+                let peer_cov_entry_ref = if peer_is_stacked {
+                    None
+                } else {
+                    raw_cov_entry_ref
+                };
+                if !m.matches_covered_entry(covered_fs_id, covered_ino, peer_cov_entry_ref) {
                     continue;
+                }
+                if peer_is_stacked && !m.covered.as_ref().is_some_and(|i| i.is_dir()) {
+                    let peer_src = m.covered_entry().or_else(|| parent_m.root_source_entry());
+                    if let (Some(pe), Some(ce)) = (peer_src.as_ref(), covered_entry) {
+                        let name_eq = if ce.case_insensitive || pe.case_insensitive {
+                            pe.name.as_str().eq_ignore_ascii_case(ce.name.as_str())
+                        } else {
+                            pe.name.as_str() == ce.name.as_str()
+                        };
+                        if pe.parent_ino != ce.parent_ino || !name_eq {
+                            continue;
+                        }
+                    }
                 }
                 if !detach {
                     let has_children = other_view
@@ -5641,6 +5663,8 @@ impl Vfs {
                 // `MountWriterGuard` can ever drop while `topology` is locked.
                 let mut ovl_fs_keepalive: Option<Arc<dyn FileSystem>> = None;
                 let mut ovl_rollback: Option<Arc<Mount>> = None;
+                let mut ovl_up_guard_keepalive: Option<crate::path::MountWriterGuard> = None;
+                let mut ovl_wk_guard_keepalive: Option<crate::path::MountWriterGuard> = None;
                 let ovl_res: Result<(), SyscallError> = (|| {
                     let topology = topology::write();
                     let mutation = topology.context(&context);
@@ -5706,135 +5730,128 @@ impl Vfs {
                             .map_err(|_| SyscallError::ENOMEM)?;
                     }
 
-                    let (resolved_upper, resolved_work, upper_guard, work_guard) =
-                        match pre_upper_work {
-                            Some((
-                                (up_str, pre_up, up_blocking),
-                                (wk_str, pre_wk, wk_blocking),
-                            )) => {
-                                let up_path = if up_blocking {
-                                    view.canonical_same_mount(&pre_up)
-                                        .map_err(crate::manager::fs_error_to_syscall)?
-                                } else {
-                                    let cur = path::resolve(
-                                        &context,
-                                        &view,
-                                        up_str,
-                                        ResolveFlags::empty(),
-                                        FinalLink::Follow,
-                                        false,
-                                    )
-                                    .and_then(|r| r.found())
-                                    .map_err(crate::manager::fs_error_to_syscall)?;
-                                    if !cur.same(&pre_up) {
-                                        return Err(SyscallError::EAGAIN);
-                                    }
-                                    cur
-                                };
-                                let wk_path = if wk_blocking {
-                                    view.canonical_same_mount(&pre_wk)
-                                        .map_err(crate::manager::fs_error_to_syscall)?
-                                } else {
-                                    let cur = path::resolve(
-                                        &context,
-                                        &view,
-                                        wk_str,
-                                        ResolveFlags::empty(),
-                                        FinalLink::Follow,
-                                        false,
-                                    )
-                                    .and_then(|r| r.found())
-                                    .map_err(crate::manager::fs_error_to_syscall)?;
-                                    if !cur.same(&pre_wk) {
-                                        return Err(SyscallError::EAGAIN);
-                                    }
-                                    cur
-                                };
-                                if !up_path.inode.is_dir() || !wk_path.inode.is_dir() {
-                                    return Err(SyscallError::ENOTDIR);
+                    let (resolved_upper, resolved_work) = match pre_upper_work.as_ref() {
+                        Some(((up_str, pre_up, up_blocking), (wk_str, pre_wk, wk_blocking))) => {
+                            let up_path = if *up_blocking {
+                                view.canonical_same_mount(pre_up)
+                                    .map_err(crate::manager::fs_error_to_syscall)?
+                            } else {
+                                let cur = path::resolve(
+                                    &context,
+                                    &view,
+                                    up_str,
+                                    ResolveFlags::empty(),
+                                    FinalLink::Follow,
+                                    false,
+                                )
+                                .and_then(|r| r.found())
+                                .map_err(crate::manager::fs_error_to_syscall)?;
+                                if !cur.same(pre_up) {
+                                    return Err(SyscallError::EAGAIN);
                                 }
-                                if up_path.mount.fs.is_userspace_blocking()
-                                    || wk_path.mount.fs.is_userspace_blocking()
-                                {
-                                    return Err(SyscallError::EINVAL);
+                                cur
+                            };
+                            let wk_path = if *wk_blocking {
+                                view.canonical_same_mount(pre_wk)
+                                    .map_err(crate::manager::fs_error_to_syscall)?
+                            } else {
+                                let cur = path::resolve(
+                                    &context,
+                                    &view,
+                                    wk_str,
+                                    ResolveFlags::empty(),
+                                    FinalLink::Follow,
+                                    false,
+                                )
+                                .and_then(|r| r.found())
+                                .map_err(crate::manager::fs_error_to_syscall)?;
+                                if !cur.same(pre_wk) {
+                                    return Err(SyscallError::EAGAIN);
                                 }
-                                if up_path.mount.is_readonly() || wk_path.mount.is_readonly() {
-                                    return Err(SyscallError::EROFS);
-                                }
-                                let up_stat = up_path
-                                    .inode
-                                    .stat()
-                                    .map_err(crate::manager::fs_error_to_syscall)?;
-                                let wk_stat = wk_path
-                                    .inode
-                                    .stat()
-                                    .map_err(crate::manager::fs_error_to_syscall)?;
-                                // Enforce full read+write+search DAC permission on both upperdir
-                                // and workdir so unprivileged overlay mounts can never target
-                                // root-owned directories (e.g. `/etc`) for copy-up writes.
-                                if !context.permits(&up_stat, true, true, true)
-                                    || !context.permits(&wk_stat, true, true, true)
+                                cur
+                            };
+                            if !up_path.inode.is_dir() || !wk_path.inode.is_dir() {
+                                return Err(SyscallError::ENOTDIR);
+                            }
+                            if up_path.mount.fs.is_userspace_blocking()
+                                || wk_path.mount.fs.is_userspace_blocking()
+                            {
+                                return Err(SyscallError::EINVAL);
+                            }
+                            if up_path.mount.is_readonly() || wk_path.mount.is_readonly() {
+                                return Err(SyscallError::EROFS);
+                            }
+                            let up_stat = up_path
+                                .inode
+                                .stat()
+                                .map_err(crate::manager::fs_error_to_syscall)?;
+                            let wk_stat = wk_path
+                                .inode
+                                .stat()
+                                .map_err(crate::manager::fs_error_to_syscall)?;
+                            // Enforce full read+write+search DAC permission on both upperdir
+                            // and workdir so unprivileged overlay mounts can never target
+                            // root-owned directories (e.g. `/etc`) for copy-up writes.
+                            if !context.permits(&up_stat, true, true, true)
+                                || !context.permits(&wk_stat, true, true, true)
+                            {
+                                return Err(SyscallError::EACCES);
+                            }
+                            if unpriv_userns {
+                                let user_ns = context.user_namespace();
+                                if user_ns.map_uid_to_ns(up_stat.uid).is_none()
+                                    || user_ns.map_gid_to_ns(up_stat.gid).is_none()
+                                    || user_ns.map_uid_to_ns(wk_stat.uid).is_none()
+                                    || user_ns.map_gid_to_ns(wk_stat.gid).is_none()
                                 {
                                     return Err(SyscallError::EACCES);
                                 }
-                                if unpriv_userns {
-                                    let user_ns = context.user_namespace();
-                                    if user_ns.map_uid_to_ns(up_stat.uid).is_none()
-                                        || user_ns.map_gid_to_ns(up_stat.gid).is_none()
-                                        || user_ns.map_uid_to_ns(wk_stat.uid).is_none()
-                                        || user_ns.map_gid_to_ns(wk_stat.gid).is_none()
-                                    {
-                                        return Err(SyscallError::EACCES);
-                                    }
-                                }
-                                mount_flags |=
-                                    up_path.mount.flags() & OVERLAY_INHERIT_RESTRICTIVE_FLAGS;
-                                mount_flags |=
-                                    wk_path.mount.flags() & OVERLAY_INHERIT_RESTRICTIVE_FLAGS;
-                                if up_path.inode.fs_id() != wk_path.inode.fs_id() {
-                                    return Err(SyscallError::EINVAL);
-                                }
-                                if !crate::overlayfs::is_directory_empty(&wk_path.inode)
-                                    .map_err(crate::manager::fs_error_to_syscall)?
-                                {
-                                    return Err(SyscallError::ENOTEMPTY);
-                                }
-                                let up_guard =
-                                    crate::path::MountWriterGuard::try_acquire(&up_path.mount)
-                                        .map_err(crate::manager::fs_error_to_syscall)?;
-                                let wk_guard = if !Arc::ptr_eq(&up_path.mount, &wk_path.mount) {
-                                    Some(
-                                        crate::path::MountWriterGuard::try_acquire(&wk_path.mount)
-                                            .map_err(crate::manager::fs_error_to_syscall)?,
-                                    )
-                                } else {
-                                    None
-                                };
-                                (
-                                    Some(crate::overlayfs::OverlayLayer::pinned(
-                                        Arc::clone(&up_path.mount.fs),
-                                        Arc::clone(&up_path.inode),
-                                        Arc::clone(&up_path.mount),
-                                    )),
-                                    Some(crate::overlayfs::OverlayLayer::pinned(
-                                        Arc::clone(&wk_path.mount.fs),
-                                        Arc::clone(&wk_path.inode),
-                                        Arc::clone(&wk_path.mount),
-                                    )),
-                                    Some(up_guard),
-                                    wk_guard,
-                                )
                             }
-                            None => (None, None, None, None),
-                        };
+                            mount_flags |=
+                                up_path.mount.flags() & OVERLAY_INHERIT_RESTRICTIVE_FLAGS;
+                            mount_flags |=
+                                wk_path.mount.flags() & OVERLAY_INHERIT_RESTRICTIVE_FLAGS;
+                            if up_path.inode.fs_id() != wk_path.inode.fs_id() {
+                                return Err(SyscallError::EINVAL);
+                            }
+                            if !crate::overlayfs::is_directory_empty(&wk_path.inode)
+                                .map_err(crate::manager::fs_error_to_syscall)?
+                            {
+                                return Err(SyscallError::ENOTEMPTY);
+                            }
+                            ovl_up_guard_keepalive = Some(
+                                crate::path::MountWriterGuard::try_acquire(&up_path.mount)
+                                    .map_err(crate::manager::fs_error_to_syscall)?,
+                            );
+                            if !Arc::ptr_eq(&up_path.mount, &wk_path.mount) {
+                                ovl_wk_guard_keepalive = Some(
+                                    crate::path::MountWriterGuard::try_acquire(&wk_path.mount)
+                                        .map_err(crate::manager::fs_error_to_syscall)?,
+                                );
+                            }
+                            (
+                                Some(crate::overlayfs::OverlayLayer::pinned(
+                                    Arc::clone(&up_path.mount.fs),
+                                    Arc::clone(&up_path.inode),
+                                    Arc::clone(&up_path.mount),
+                                )),
+                                Some(crate::overlayfs::OverlayLayer::pinned(
+                                    Arc::clone(&wk_path.mount.fs),
+                                    Arc::clone(&wk_path.inode),
+                                    Arc::clone(&wk_path.mount),
+                                )),
+                            )
+                        }
+                        None => (None, None),
+                    };
 
                     let overlay_fs = crate::overlayfs::OverlayFs::try_new_with_config_and_guards(
                         resolved_lowers,
                         resolved_upper,
                         resolved_work,
                         overlay_config,
-                        upper_guard,
-                        work_guard,
+                        ovl_up_guard_keepalive.take(),
+                        ovl_wk_guard_keepalive.take(),
                     )
                     .map_err(crate::manager::fs_error_to_syscall)?;
                     ovl_fs_keepalive = Some(Arc::clone(&overlay_fs) as Arc<dyn FileSystem>);
@@ -5934,6 +5951,8 @@ impl Vfs {
                 })();
                 Self::finish_intrusive_detached_list_with_flags(ovl_rollback, false, false);
                 drop(ovl_fs_keepalive);
+                drop(ovl_up_guard_keepalive);
+                drop(ovl_wk_guard_keepalive);
                 return ovl_res;
             }
             "ext2" | "ext3" | "ext4" => {
@@ -12499,11 +12518,14 @@ impl Vfs {
                     // fully as an unlink (exported handle, foreign mounts,
                     // exec handles, and caller IN_DELETE) if the old entry
                     // was already deleted.
-                    let source_gone = match old_parent.mount.fs.lookup(&old_parent.inode, old_name)
-                    {
-                        Err(FsError::NotFound) => true,
-                        Ok(cur) => cur.fs_id() != source.fs_id() || cur.ino() != source.ino(),
-                        Err(_) => false,
+                    let source_gone = if mutation.source_removed() {
+                        true
+                    } else {
+                        match old_parent.mount.fs.lookup(&old_parent.inode, old_name) {
+                            Err(FsError::NotFound) => true,
+                            Ok(cur) => cur.fs_id() != source.fs_id() || cur.ino() != source.ino(),
+                            Err(_) => false,
+                        }
                     };
                     if source_gone {
                         crate::manager::evict_exported_file_handle_on_unlink(
@@ -35418,7 +35440,22 @@ mod tests {
                 .add_watch(fuse_fs_id, 1, kernel_core::fs_notify::IN_CREATE)
                 .unwrap();
 
-            let inst_daemon = Arc::clone(&inst);
+            let inst_hook = Arc::clone(&inst);
+            let saw_create_before_forget = Arc::try_new(AtomicBool::new(false)).unwrap();
+            let saw_hook = Arc::clone(&saw_create_before_forget);
+            *crate::topology::TEST_POST_PUBLISH_CLEANUP_HOOK.lock() = Some(
+                alloc::boxed::Box::try_new(move || {
+                    let evs = drain_events(&inst_hook);
+                    if evs.len() == 1
+                        && evs[0].0 == wd
+                        && (evs[0].1 & kernel_core::fs_notify::IN_CREATE) != 0
+                        && evs[0].2 == "mknod_bad"
+                    {
+                        saw_hook.store(true, Ordering::Release);
+                    }
+                })
+                .unwrap(),
+            );
             let daemon = std::thread::spawn(move || {
                 const FUSE_LOOKUP_OP: u32 = 1;
                 const FUSE_GETATTR_OP: u32 = 3;
@@ -35502,15 +35539,6 @@ mod tests {
                                 1,
                                 "compensating FUSE_FORGET must carry exact nlookup == 1"
                             );
-                            let evs = drain_events(&inst_daemon);
-                            assert_eq!(
-                                evs.len(),
-                                1,
-                                "IN_CREATE must already be published BEFORE FUSE_FORGET is delivered"
-                            );
-                            assert_eq!(evs[0].0, wd);
-                            assert_ne!(evs[0].1 & kernel_core::fs_notify::IN_CREATE, 0);
-                            assert_eq!(evs[0].2, "mknod_bad");
                             break;
                         }
                         other => panic!("unexpected FUSE opcode {} in ordering test", other),
@@ -35525,6 +35553,11 @@ mod tests {
             );
             assert_eq!(res.err(), Some(FsError::Io));
             daemon.join().expect("FUSE ordering daemon thread");
+            *crate::topology::TEST_POST_PUBLISH_CLEANUP_HOOK.lock() = None;
+            assert!(
+                saw_create_before_forget.load(Ordering::Acquire),
+                "IN_CREATE must be synchronously visible BEFORE PostPublishCleanup enqueues FUSE_FORGET"
+            );
             ch.abort();
             drop(inst);
             kernel_core::fs_notify::close_inotify(nid);

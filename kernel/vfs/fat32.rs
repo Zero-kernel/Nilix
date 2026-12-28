@@ -2698,19 +2698,19 @@ impl Fat32Fs {
         };
 
         // If we are about to write at or past the old end-of-directory sentinel,
-        // pre-write the new `0x00` sentinel at `start_slot + needed` BEFORE
-        // modifying any live directory slots so stale entries beyond `old_eod`
-        // can never become visible on crash or rollback, and a sentinel write
-        // error rolls back cleanly before any directory slots are dirtied.
+        // pre-zero ALL intervening slots `(old_eod + 1)..=last_prezero_slot`
+        // (including `next_slot` when within the current chain) BEFORE modifying
+        // `old_eod` or any live directory slots so stale records beyond `old_eod`
+        // can NEVER become visible on crash or multi-slot LFN rollback. Any
+        // write error preserves the error and rolls back appended clusters.
         let next_slot = start_slot + needed;
         if let Some(old_eod) = eod_slot {
-            if next_slot > old_eod && next_slot < chain.len() * slots_per_cluster {
+            if next_slot > old_eod {
+                let chain_slots = chain.len() * slots_per_cluster;
+                let last_prezero = next_slot.min(chain_slots.saturating_sub(1));
                 let zero_slot = [0u8; 32];
-                if let Err(e) = self.write_dir_slot(chain, next_slot, &zero_slot) {
-                    if !self
-                        .read_dir_slot(chain, next_slot)
-                        .is_ok_and(|v| v[0] == 0x00)
-                    {
+                for zslot in (old_eod + 1)..=last_prezero {
+                    if let Err(e) = self.write_dir_slot(chain, zslot, &zero_slot) {
                         if let Some(first_c) = first_new {
                             let (fat0_ok, tail_res) =
                                 self.write_fat_entry_report_fat0(prev_tail, FAT32_EOC_WRITE);
@@ -3104,6 +3104,9 @@ impl Fat32Fs {
             st.inodes
                 .try_insert(ino, Arc::downgrade(&inode))
                 .map_err(|_| FsError::NoMem)?;
+            if let Some(di) = st.dir_info.get_mut(&target_cluster) {
+                di.ino = ino;
+            }
             inode.published.store(true, Ordering::Release);
             return Ok(inode);
         }
@@ -4630,7 +4633,9 @@ impl FileSystem for Fat32Fs {
                         .is_ok_and(|v| v[0] != 0xE5 && v[0] != 0x00),
                     SlotDeleteOutcome::Deleted => false,
                 };
-                if dest_confirmed_live {
+                let dest_shadowed =
+                    replacing_dst.is_some_and(|(_, dst_short, _, _, _)| dst_short < new_short_slot);
+                if dest_confirmed_live && !dest_shadowed {
                     _context.mark_create_committed(src_ino);
                 }
                 if !dotdot_restored || rb_outcome != SlotDeleteOutcome::Deleted || rb_res.is_err() {
@@ -4673,7 +4678,9 @@ impl FileSystem for Fat32Fs {
                         .is_ok_and(|v| v[0] != 0xE5 && v[0] != 0x00),
                     SlotDeleteOutcome::Deleted => false,
                 };
-                if dest_confirmed_live {
+                let dest_shadowed =
+                    replacing_dst.is_some_and(|(_, dst_short, _, _, _)| dst_short < new_short_slot);
+                if dest_confirmed_live && !dest_shadowed {
                     _context.mark_create_committed(src_ino);
                 }
                 if !dotdot_restored || rb_outcome != SlotDeleteOutcome::Deleted || rb_res.is_err() {
@@ -4685,11 +4692,16 @@ impl FileSystem for Fat32Fs {
                 // Indeterminate source deletion: freeze filesystem fail-closed
                 // so neither alias can be reused, overwritten, or freed.
                 self.mark_io_faulted();
-                _context.mark_create_committed(src_ino);
+                let dest_shadowed =
+                    replacing_dst.is_some_and(|(_, dst_short, _, _, _)| dst_short < new_short_slot);
+                if !dest_shadowed {
+                    _context.mark_create_committed(src_ino);
+                }
                 return Err(src_del_res.err().unwrap_or(FsError::Io));
             }
             SlotDeleteOutcome::Deleted => {}
         }
+        _context.mark_source_removed();
         _context.mark_rename_committed();
         let mut post_commit_err: Option<FsError> = src_del_res.err();
 
