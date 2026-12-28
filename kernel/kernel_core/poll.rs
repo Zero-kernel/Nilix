@@ -103,7 +103,7 @@ pub struct OwnedPollProbe {
     arm_retire_poll_overflow_pass: Option<unsafe fn(*const (), u64) -> bool>,
     retire_poll_overflow_matches_pass: Option<unsafe fn(*const (), u64) -> Option<u64>>,
     clear_retire_poll_overflow_pass: Option<unsafe fn(*const (), u64)>,
-    retire_uring_overflow_pending: Option<unsafe fn(*const ()) -> bool>,
+    retire_uring_overflow_cutoff: Option<unsafe fn(*const ()) -> u64>,
     clear_retire_uring_overflow: Option<unsafe fn(*const ())>,
     lockfree: bool,
 }
@@ -144,7 +144,7 @@ impl OwnedPollProbe {
             arm_retire_poll_overflow_pass: None,
             retire_poll_overflow_matches_pass: None,
             clear_retire_poll_overflow_pass: None,
-            retire_uring_overflow_pending: None,
+            retire_uring_overflow_cutoff: None,
             clear_retire_uring_overflow: None,
             lockfree: false,
         }
@@ -182,7 +182,7 @@ impl OwnedPollProbe {
             arm_retire_poll_overflow_pass: None,
             retire_poll_overflow_matches_pass: None,
             clear_retire_poll_overflow_pass: None,
-            retire_uring_overflow_pending: None,
+            retire_uring_overflow_cutoff: None,
             clear_retire_uring_overflow: None,
             lockfree: true,
         }
@@ -276,14 +276,14 @@ impl OwnedPollProbe {
         arm_retire_poll_overflow_pass: unsafe fn(*const (), u64) -> bool,
         retire_poll_overflow_matches_pass: unsafe fn(*const (), u64) -> Option<u64>,
         clear_retire_poll_overflow_pass: unsafe fn(*const (), u64),
-        retire_uring_overflow_pending: unsafe fn(*const ()) -> bool,
+        retire_uring_overflow_cutoff: unsafe fn(*const ()) -> u64,
         clear_retire_uring_overflow: unsafe fn(*const ()),
     ) -> Self {
         self.terminal_retire_gen = Some(terminal_retire_gen);
         self.arm_retire_poll_overflow_pass = Some(arm_retire_poll_overflow_pass);
         self.retire_poll_overflow_matches_pass = Some(retire_poll_overflow_matches_pass);
         self.clear_retire_poll_overflow_pass = Some(clear_retire_poll_overflow_pass);
-        self.retire_uring_overflow_pending = Some(retire_uring_overflow_pending);
+        self.retire_uring_overflow_cutoff = Some(retire_uring_overflow_cutoff);
         self.clear_retire_uring_overflow = Some(clear_retire_uring_overflow);
         self
     }
@@ -351,9 +351,9 @@ impl OwnedPollProbe {
     }
 
     #[inline]
-    pub fn retire_uring_overflow_pending(&self) -> bool {
-        self.retire_uring_overflow_pending
-            .is_some_and(|f| unsafe { f(self.ptr) })
+    pub fn retire_uring_overflow_cutoff(&self) -> u64 {
+        self.retire_uring_overflow_cutoff
+            .map_or(0, |f| unsafe { f(self.ptr) })
     }
 
     #[inline]
@@ -397,7 +397,7 @@ impl Clone for OwnedPollProbe {
             arm_retire_poll_overflow_pass: self.arm_retire_poll_overflow_pass,
             retire_poll_overflow_matches_pass: self.retire_poll_overflow_matches_pass,
             clear_retire_poll_overflow_pass: self.clear_retire_poll_overflow_pass,
-            retire_uring_overflow_pending: self.retire_uring_overflow_pending,
+            retire_uring_overflow_cutoff: self.retire_uring_overflow_cutoff,
             clear_retire_uring_overflow: self.clear_retire_uring_overflow,
             lockfree: self.lockfree,
         }

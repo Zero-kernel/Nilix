@@ -237,14 +237,18 @@ static EVDEV_GRAB_LOCK: Mutex<()> = Mutex::new(());
 static EVDEV_READERS: WaitQueue = WaitQueue::new_const();
 
 /// Deferred wakeup bitmask set in IRQ context and drained in process context.
-/// Splits direct `io_uring` delivery from fallible `epoll`/`poll` delivery so
-/// contention on epoll hub locks never replays a completed root `io_uring` wake.
+/// Splits direct `io_uring` delivery from fallible `epoll`/`poll` delivery AND
+/// carries a monotonic `EVDEV_PENDING_EPOLL_NOTIF` token across epoll retries
+/// so neither root `io_uring` nor already-notified derived epoll subscribers
+/// replay on partial contention.
 const EVDEV_WAKE_READERS_BIT: u8 = 1 << 0;
 const EVDEV_WAKE_URING_BIT: u8 = 1 << 1;
 const EVDEV_WAKE_EPOLL_BIT: u8 = 1 << 2;
 const EVDEV_WAKE_ALL_BITS: u8 =
     EVDEV_WAKE_READERS_BIT | EVDEV_WAKE_URING_BIT | EVDEV_WAKE_EPOLL_BIT;
 static EVDEV_WAKE_PENDING_BITS: AtomicU8 = AtomicU8::new(0);
+static EVDEV_EPOLL_NOTIF_SEQ: AtomicU64 = AtomicU64::new(1);
+static EVDEV_PENDING_EPOLL_NOTIF: AtomicU64 = AtomicU64::new(0);
 
 /// PS/2 Set 1 extended scancode prefix state (`0xE0` = 1, `0xE1` skip count = 2..3).
 static PS2_EXTENDED_STATE: AtomicU32 = AtomicU32::new(0);
@@ -767,6 +771,12 @@ fn push_event_pair_raw(first: InputEvent, second: InputEvent) {
 #[inline]
 fn schedule_evdev_wake_irq() {
     wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
+    let notif = EVDEV_EPOLL_NOTIF_SEQ
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.wrapping_add(1).max(1))
+        })
+        .unwrap_or(1);
+    EVDEV_PENDING_EPOLL_NOTIF.fetch_max(notif, Ordering::AcqRel);
     EVDEV_WAKE_PENDING_BITS.fetch_or(EVDEV_WAKE_ALL_BITS, Ordering::Release);
     crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
     crate::request_resched_from_irq();
@@ -775,6 +785,11 @@ fn schedule_evdev_wake_irq() {
 #[cfg(test)]
 pub(crate) fn schedule_evdev_wake_irq_for_test() {
     schedule_evdev_wake_irq();
+}
+
+#[cfg(test)]
+pub(crate) fn lock_evdev_test() -> spin::MutexGuard<'static, ()> {
+    tests::EVDEV_TEST_LOCK.lock()
 }
 
 /// Notify all `evdev` waiters directly in safe process context.
@@ -886,6 +901,7 @@ pub fn drain_deferred_evdev_wakes() {
     if bits == 0 {
         return;
     }
+    let epoll_notif = EVDEV_PENDING_EPOLL_NOTIF.load(Ordering::Acquire);
     if (bits & EVDEV_WAKE_READERS_BIT) != 0 {
         EVDEV_READERS.wake_all();
     }
@@ -893,7 +909,7 @@ pub fn drain_deferred_evdev_wakes() {
         wait_key::dispatch_io_uring_root_irq(WaitKey::Evdev(0));
     }
     if (bits & EVDEV_WAKE_EPOLL_BIT) != 0
-        && !wait_key::try_notify_wait_key_epoll_only(WaitKey::Evdev(0))
+        && !wait_key::try_notify_wait_key_no_epoch_dedup(WaitKey::Evdev(0), epoll_notif)
     {
         EVDEV_WAKE_PENDING_BITS.fetch_or(EVDEV_WAKE_EPOLL_BIT, Ordering::Release);
         crate::scheduler_hook::notify_deferred_work(

@@ -7,7 +7,7 @@ use super::*;
 // ============================================================================
 
 pub(super) use alloc::collections::VecDeque;
-pub(super) use core::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
+pub(super) use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 
 /// stdin 等待队列 (`(pid, wait_gen)` tokens matched against `Process::active_stdin_wait_gen`)
 ///
@@ -69,6 +69,8 @@ const STDIN_WAKE_WAITERS_BIT: u8 = 1 << 2;
 const STDIN_WAKE_ALL_BITS: u8 =
     STDIN_WAKE_URING_BIT | STDIN_WAKE_EPOLL_BIT | STDIN_WAKE_WAITERS_BIT;
 pub(super) static STDIN_WAKE_PENDING_BITS: AtomicU8 = AtomicU8::new(0);
+static STDIN_EPOLL_NOTIF_SEQ: AtomicU64 = AtomicU64::new(1);
+static STDIN_PENDING_EPOLL_NOTIF: AtomicU64 = AtomicU64::new(0);
 
 /// 准备等待 stdin 输入（第一阶段）
 ///
@@ -303,6 +305,18 @@ pub(super) fn stdin_finish_wait() -> bool {
     false
 }
 
+#[inline]
+fn with_irq_disabled<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(f)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f()
+    }
+}
+
 /// Wake all currently blocked console stdin waiters after a controlling
 /// terminal or foreground process group handoff (`TIOCSCTTY`, `TIOCNOTTY`,
 /// `TIOCSPGRP`) so stale waiters re-validate `console_input_allowed()` and
@@ -311,14 +325,13 @@ pub(super) fn stdin_finish_wait() -> bool {
 /// Called from syscall context with NO `Process`, `PROCESS_TABLE`, or
 /// `STDIN_WAITERS` lock held.
 pub(crate) fn wake_all_stdin_waiters_on_handoff() {
-    crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::ConsoleStdin);
-    let _ = crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::ConsoleStdin);
+    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::ConsoleStdin);
 
     let now = crate::get_ticks();
     loop {
         let mut batch = [(0usize, 0u64); 64];
         let mut count = 0usize;
-        x86_64::instructions::interrupts::without_interrupts(|| {
+        with_irq_disabled(|| {
             let mut waiters = STDIN_WAITERS.lock();
             while count < batch.len() {
                 let Some(entry) = waiters.pop_front() else {
@@ -353,6 +366,12 @@ pub(crate) fn wake_all_stdin_waiters_on_handoff() {
 /// `drain_deferred_stdin_wakes()` in process context.
 pub fn wake_stdin_waiters() {
     crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::ConsoleStdin);
+    let notif = STDIN_EPOLL_NOTIF_SEQ
+        .fetch_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |v| {
+            Some(v.wrapping_add(1).max(1))
+        })
+        .unwrap_or(1);
+    STDIN_PENDING_EPOLL_NOTIF.fetch_max(notif, AtomicOrdering::AcqRel);
     STDIN_WAKE_PENDING_BITS.fetch_or(STDIN_WAKE_ALL_BITS, AtomicOrdering::Release);
     crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
 }
@@ -378,6 +397,7 @@ pub fn drain_deferred_stdin_wakes() {
     if bits == 0 {
         return;
     }
+    let epoll_notif = STDIN_PENDING_EPOLL_NOTIF.load(AtomicOrdering::Acquire);
 
     // Dispatch direct root `io_uring` `POLL_ADD` subscriptions under an
     // independent completion bit so contention on epoll hub locks or
@@ -387,9 +407,14 @@ pub fn drain_deferred_stdin_wakes() {
     }
 
     // Notify event-driven poll/select and epoll watchers of ConsoleStdin
-    // using non-blocking try_lock semantics (re-arm ONLY the epoll bit if contended).
+    // using non-blocking try_lock semantics with a stable monotonic
+    // `epoll_notif` token so partial contention retries never replay
+    // already-delivered epoll subscribers or derived `io_uring` wakes.
     if (bits & STDIN_WAKE_EPOLL_BIT) != 0
-        && !crate::wait_key::try_notify_wait_key_epoll_only(crate::wait_key::WaitKey::ConsoleStdin)
+        && !crate::wait_key::try_notify_wait_key_no_epoch_dedup(
+            crate::wait_key::WaitKey::ConsoleStdin,
+            epoll_notif,
+        )
     {
         STDIN_WAKE_PENDING_BITS.fetch_or(STDIN_WAKE_EPOLL_BIT, AtomicOrdering::Release);
         crate::scheduler_hook::notify_deferred_work(

@@ -502,12 +502,13 @@ fn dispatch_io_uring_wait_key_hook_with_ep<const TRY: bool>(
     }
     let use_deferred = TRY || !can_run_sync_io_uring_hook();
     if use_deferred {
+        let pub_cutoff = crate::syscall::uring_security::current_uring_poll_sub_gen();
         let epoll_latched = if let WaitKey::Epoll(ep_id) = key {
             if let Some(ep) = pinned_ep {
-                ep.mark_uring_deferred_pending();
+                ep.mark_uring_deferred_pending(pub_cutoff);
                 true
             } else {
-                crate::epoll::try_mark_epoll_uring_deferred_pending(ep_id)
+                crate::epoll::try_mark_epoll_uring_deferred_pending(ep_id, pub_cutoff)
             }
         } else {
             true
@@ -1358,16 +1359,16 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool, bump_epoch: bool
                     if sub.exclusive && exclusive_woken {
                         continue;
                     }
-                    let source_id = if notif_id != 0 {
-                        key.encode_tag_id().1
+                    let source_key = if notif_id != 0 {
+                        key.encode_tag_id()
                     } else {
-                        0
+                        (0, 0)
                     };
                     let (woke_waiter, pinned_ep) = if let Some(ep) = sub.ep {
                         let (w, _) = crate::epoll::notify_epoll_instance_ref_dedup(
                             &ep,
                             sub.exclusive,
-                            source_id,
+                            source_key,
                             notif_id,
                         );
                         (w, Some(ep))
@@ -1375,7 +1376,7 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool, bump_epoch: bool
                         let (ep_opt, w, _) = crate::epoll::notify_epoll_instance_dedup_with_ref(
                             sub.epoll_id,
                             sub.exclusive,
-                            source_id,
+                            source_key,
                             notif_id,
                         );
                         (w, ep_opt)
@@ -1390,7 +1391,7 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool, bump_epoch: bool
                     // already advanced `ep.watch_epoch` once on first delivery.
                     if invoke_uring_hook {
                         let should_dispatch = pinned_ep.as_deref().map_or(true, |ep| {
-                            ep.claim_uring_dedup_inner::<false>(source_id, notif_id)
+                            ep.claim_uring_dedup_inner::<false>(source_key, notif_id)
                                 .unwrap_or(true)
                         });
                         if should_dispatch {
@@ -1406,15 +1407,15 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool, bump_epoch: bool
         }
     }
 
-    let source_id = if notif_id != 0 {
-        key.encode_tag_id().1
+    let source_key = if notif_id != 0 {
+        key.encode_tag_id()
     } else {
-        0
+        (0, 0)
     };
     if invoke_uring_hook {
-        notify_wait_key_nested_slow::<false, true, 16>(key, source_id, notif_id);
+        notify_wait_key_nested_slow::<false, true, 16>(key, source_key, notif_id);
     } else {
-        notify_wait_key_nested_slow::<false, false, 16>(key, source_id, notif_id);
+        notify_wait_key_nested_slow::<false, false, 16>(key, source_key, notif_id);
     }
 }
 
@@ -1491,7 +1492,7 @@ fn read_subscribers<const TRY: bool, R>(f: impl FnOnce(&EpollSubTable) -> R) -> 
 fn notify_subscribers<const TRY: bool, const CALL_IO_URING: bool>(
     key: WaitKey,
     track_nested: bool,
-    source_id: u64,
+    source_key: (u8, u64),
     notif_id: u64,
     mut enqueue: impl FnMut(u64) -> bool,
 ) -> bool {
@@ -1522,14 +1523,14 @@ fn notify_subscribers<const TRY: bool, const CALL_IO_URING: bool>(
             }
             let (ep_opt, woke, first_epoch_delivery) = if TRY {
                 let Some(res) = crate::epoll::try_notify_epoll_instance_dedup(
-                    id, exclusive, source_id, notif_id,
+                    id, exclusive, source_key, notif_id,
                 ) else {
                     return false;
                 };
                 res
             } else {
                 crate::epoll::notify_epoll_instance_dedup_with_ref(
-                    id, exclusive, source_id, notif_id,
+                    id, exclusive, source_key, notif_id,
                 )
             };
             exclusive_woken |= exclusive && woke;
@@ -1546,13 +1547,13 @@ fn notify_subscribers<const TRY: bool, const CALL_IO_URING: bool>(
             }
             // Dispatch derived `io_uring` notification BEFORE fallible
             // `wake_poll_slots_for::<TRY>(ep_key)` using the already-pinned
-            // `Arc<EpollInstance>`, applying per-source `(source_id, notif_id)`
+            // `Arc<EpollInstance>`, applying per-source `(source_key, notif_id)`
             // deduplication in BOTH `TRY` and process-context fanout so diamond
             // epoll graphs never trigger duplicate multishot CQEs.
             if CALL_IO_URING {
                 if let Some(ref ep) = ep_opt {
                     let Some(should_dispatch) =
-                        ep.claim_uring_dedup_inner::<TRY>(source_id, notif_id)
+                        ep.claim_uring_dedup_inner::<TRY>(source_key, notif_id)
                     else {
                         return false;
                     };
@@ -1594,7 +1595,7 @@ fn notify_subscribers<const TRY: bool, const CALL_IO_URING: bool>(
 fn notify_marked_nested_levels<const TRY: bool, const CALL_IO_URING: bool>(
     start_depth: usize,
     gen_base: u64,
-    source_id: u64,
+    source_key: (u8, u64),
     notif_id: u64,
 ) -> bool {
     for depth in start_depth..=EPOLL_MAX_WAKE_DEPTH {
@@ -1638,7 +1639,7 @@ fn notify_marked_nested_levels<const TRY: bool, const CALL_IO_URING: bool>(
                 if !notify_subscribers::<TRY, CALL_IO_URING>(
                     WaitKey::Epoll(id),
                     track_nested,
-                    source_id,
+                    source_key,
                     notif_id,
                     |parent_id| {
                         let Some(ok) = crate::epoll::mark_epoll_nested_wake_gen::<TRY>(
@@ -1672,7 +1673,7 @@ fn notify_marked_nested_levels<const TRY: bool, const CALL_IO_URING: bool>(
 #[inline(never)]
 fn notify_wait_key_nested_slow<const TRY: bool, const CALL_IO_URING: bool, const N: usize>(
     key: WaitKey,
-    source_id: u64,
+    source_key: (u8, u64),
     notif_id: u64,
 ) -> bool {
     let mut frontier = SmallEpollIdSet::<N>::new();
@@ -1691,7 +1692,7 @@ fn notify_wait_key_nested_slow<const TRY: bool, const CALL_IO_URING: bool, const
             if !notify_subscribers::<TRY, CALL_IO_URING>(
                 current,
                 track_nested,
-                source_id,
+                source_key,
                 notif_id,
                 |id| {
                     if let Some((_, gen_base)) = overflow_guard.as_ref() {
@@ -1746,7 +1747,7 @@ fn notify_wait_key_nested_slow<const TRY: bool, const CALL_IO_URING: bool, const
         // Only lock contention may ask a deferred caller to re-arm.
         if let Some((_guard, gen_base)) = overflow_guard {
             return notify_marked_nested_levels::<TRY, CALL_IO_URING>(
-                next_depth, gen_base, source_id, notif_id,
+                next_depth, gen_base, source_key, notif_id,
             );
         }
         if next.as_slice().is_empty() {
@@ -1837,15 +1838,6 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
     try_notify_wait_key_inner::<true, true>(key, 0)
 }
 
-/// Non-blocking, IRQ-safe epoll + `poll(2)` wake delivery for callers (such as
-/// `evdev` and console `stdin` softirq drains) that already bumped the source
-/// epoch in IRQ context and dispatched direct root `io_uring` notifications
-/// under an independent completion bit so epoll contention retries never replay
-/// root `io_uring` wakes.
-pub fn try_notify_wait_key_epoll_only(key: WaitKey) -> bool {
-    try_notify_wait_key_inner::<false, false>(key, 0)
-}
-
 /// Lock-free, non-blocking direct root `io_uring` notification for deferred
 /// softirq callers tracking root `io_uring` completion independently of
 /// fallible epoll and legacy wait-queue locks.
@@ -1895,10 +1887,10 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool, const DISPATCH_ROOT_URING: 
         return true;
     }
 
-    let source_id = if notif_id != 0 {
-        key.encode_tag_id().1
+    let source_key = if notif_id != 0 {
+        key.encode_tag_id()
     } else {
-        0
+        (0, 0)
     };
 
     if NESTED_EPOLL_SUBS.load(Ordering::SeqCst) == 0
@@ -1939,7 +1931,7 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool, const DISPATCH_ROOT_URING: 
                 }
                 let Some((ep_opt, woke, first_epoch_delivery)) =
                     crate::epoll::try_notify_epoll_instance_dedup(
-                        epoll_id, exclusive, source_id, notif_id,
+                        epoll_id, exclusive, source_key, notif_id,
                     )
                 else {
                     return false;
@@ -1953,7 +1945,7 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool, const DISPATCH_ROOT_URING: 
                 let _ = first_epoch_delivery;
                 if let Some(ref ep) = ep_opt {
                     let Some(should_dispatch) =
-                        ep.claim_uring_dedup_inner::<true>(source_id, notif_id)
+                        ep.claim_uring_dedup_inner::<true>(source_key, notif_id)
                     else {
                         return false;
                     };
@@ -1969,7 +1961,7 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool, const DISPATCH_ROOT_URING: 
         }
     }
 
-    let ok = notify_wait_key_nested_slow::<true, true, TRY_FRONTIER_CAP>(key, source_id, notif_id);
+    let ok = notify_wait_key_nested_slow::<true, true, TRY_FRONTIER_CAP>(key, source_key, notif_id);
     if ok && DISPATCH_ROOT_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
         dispatch_io_uring_wait_key_hook::<true>(key);
     }

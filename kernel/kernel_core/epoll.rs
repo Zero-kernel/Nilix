@@ -273,8 +273,8 @@ pub fn poll_status_to_epoll_bits(st: &PollStatus) -> u32 {
 /// share both readiness and the epoch sampled before the first probe. Later
 /// notifications belong to the next scan and cannot consume an unseen edge.
 pub(crate) struct EpollProbeScan {
-    inline: [Option<((u64, usize), (u64, bool, u64, u64))>; 8],
-    overflow: AdmittedMap<(u64, usize), (u64, bool, u64, u64)>,
+    inline: [Option<((u64, usize), (u64, bool, (u8, u64), u64))>; 8],
+    overflow: AdmittedMap<(u64, usize), (u64, bool, (u8, u64), u64)>,
     pid: Option<ProcessId>,
     report_oom: bool,
     probes: usize,
@@ -319,7 +319,7 @@ impl EpollProbeScan {
         self.error.map_or(Ok(()), Err)
     }
 
-    fn observation(&self, key: (u64, usize)) -> Option<(u64, bool, u64, u64)> {
+    fn observation(&self, key: (u64, usize)) -> Option<(u64, bool, (u8, u64), u64)> {
         self.inline
             .iter()
             .flatten()
@@ -633,13 +633,27 @@ impl EpollInner {
     }
 }
 
+#[inline]
+const fn tracks_dedup_key(key: WaitKey) -> bool {
+    matches!(
+        key,
+        WaitKey::PerfEvent(_) | WaitKey::Evdev(_) | WaitKey::ConsoleStdin
+    )
+}
+
 #[derive(Clone, Copy, Default)]
 struct SourceDedupEntry {
-    source_id: u64,
+    /// Canonical `(tag, id)` from `WaitKey::encode_tag_id()` (`(0, 0)` = empty).
+    source_key: (u8, u64),
     /// Exact multiplicity of active direct + transitive watch paths from this
-    /// `EpollInstance` to `WaitKey::PerfEvent(source_id)` maintained under
-    /// `EPOLL_GRAPH_LOCK`. Reclaimed immediately when `refcount` reaches 0.
+    /// `EpollInstance` to `source_key` maintained under `EPOLL_GRAPH_LOCK`.
+    /// Reclaimed immediately when `refcount` reaches 0.
     refcount: u32,
+    /// Immutable terminal retirement `notif_id` recorded when this source was
+    /// admitted after terminal retirement so newly attached epoll instances and
+    /// nested parents initialize their watermarks cleanly and never replay
+    /// pre-retirement overflow wakes.
+    terminal_notif: u64,
     epoch_notif: u64,
     committed_watch_epoch: u64,
     notify_notif: u64,
@@ -674,58 +688,90 @@ impl EpollDedupCache {
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.overflow.is_empty() && self.inline.iter().all(|e| e.source_id == 0)
+        self.overflow.is_empty() && self.inline.iter().all(|e| e.source_key.0 == 0)
     }
 
     #[cfg(test)]
     fn stats(&self) -> (usize, usize) {
-        let inline_used = self.inline.iter().filter(|e| e.source_id != 0).count();
+        let inline_used = self.inline.iter().filter(|e| e.source_key.0 != 0).count();
         (inline_used + self.overflow.len(), self.overflow.capacity())
     }
 
-    fn try_inc_ref(&mut self, source_id: u64, delta: u32) -> Result<(), SyscallError> {
-        if source_id == 0 || delta == 0 {
+    fn try_inc_ref_with_terminal(
+        &mut self,
+        source_key: (u8, u64),
+        delta: u32,
+        terminal_notif: u64,
+    ) -> Result<(), SyscallError> {
+        if source_key.0 == 0 || delta == 0 {
             return Ok(());
         }
-        if let Some(entry) = self.inline.iter_mut().find(|e| e.source_id == source_id) {
+        if let Some(entry) = self.inline.iter_mut().find(|e| e.source_key == source_key) {
             entry.refcount = entry
                 .refcount
                 .checked_add(delta)
                 .ok_or(SyscallError::ENOMEM)?;
+            if terminal_notif > entry.terminal_notif {
+                entry.terminal_notif = terminal_notif;
+            }
             return Ok(());
         }
         if let Some(entry) = self
             .overflow
             .as_mut_slice()
             .iter_mut()
-            .find(|e| e.source_id == source_id)
+            .find(|e| e.source_key == source_key)
         {
             entry.refcount = entry
                 .refcount
                 .checked_add(delta)
                 .ok_or(SyscallError::ENOMEM)?;
+            if terminal_notif > entry.terminal_notif {
+                entry.terminal_notif = terminal_notif;
+            }
             return Ok(());
         }
-        if let Some(slot) = self.inline.iter_mut().find(|e| e.source_id == 0) {
-            *slot = SourceDedupEntry {
-                source_id,
-                refcount: delta,
-                ..SourceDedupEntry::default()
-            };
+        let fresh = SourceDedupEntry {
+            source_key,
+            refcount: delta,
+            terminal_notif,
+            epoch_notif: terminal_notif,
+            committed_watch_epoch: 0,
+            notify_notif: terminal_notif,
+            uring_notif: terminal_notif,
+        };
+        if let Some(slot) = self.inline.iter_mut().find(|e| e.source_key.0 == 0) {
+            *slot = fresh;
             return Ok(());
         }
         self.overflow
-            .try_push(SourceDedupEntry {
-                source_id,
-                refcount: delta,
-                ..SourceDedupEntry::default()
-            })
+            .try_push(fresh)
             .map_err(|_| SyscallError::ENOMEM)
     }
 
-    fn maybe_reclaim_overflow(&mut self) {
+    fn set_committed_epoch_if_zero(
+        &mut self,
+        source_key: (u8, u64),
+        expected_notif: u64,
+        watch_epoch: u64,
+    ) {
+        if source_key.0 == 0 || expected_notif == 0 {
+            return;
+        }
+        if let Some(entry) = self.find_slot(source_key) {
+            if entry.epoch_notif == expected_notif && entry.committed_watch_epoch == 0 {
+                entry.committed_watch_epoch = watch_epoch;
+            }
+        }
+    }
+
+    fn maybe_reclaim_overflow(&mut self, allow_shrink: bool) {
         if self.overflow.is_empty() {
+            // Zero allocations: drops the empty overflow buffer immediately.
             self.overflow = AdmittedVec::new(HeapClass::SocketObject);
+            return;
+        }
+        if !allow_shrink {
             return;
         }
         let len = self.overflow.len();
@@ -748,11 +794,11 @@ impl EpollDedupCache {
         }
     }
 
-    fn dec_ref(&mut self, source_id: u64, delta: u32) {
-        if source_id == 0 || delta == 0 {
+    fn dec_ref(&mut self, source_key: (u8, u64), delta: u32, allow_shrink: bool) {
+        if source_key.0 == 0 || delta == 0 {
             return;
         }
-        if let Some(pos) = self.inline.iter().position(|e| e.source_id == source_id) {
+        if let Some(pos) = self.inline.iter().position(|e| e.source_key == source_key) {
             self.inline[pos].refcount = self.inline[pos].refcount.saturating_sub(delta);
             if self.inline[pos].refcount == 0 {
                 if let Some(moved) = self.overflow.pop() {
@@ -760,7 +806,7 @@ impl EpollDedupCache {
                 } else {
                     self.inline[pos] = SourceDedupEntry::default();
                 }
-                self.maybe_reclaim_overflow();
+                self.maybe_reclaim_overflow(allow_shrink);
             }
             return;
         }
@@ -768,7 +814,7 @@ impl EpollDedupCache {
             .overflow
             .as_slice()
             .iter()
-            .position(|e| e.source_id == source_id)
+            .position(|e| e.source_key == source_key)
         {
             let slice = self.overflow.as_mut_slice();
             slice[pos].refcount = slice[pos].refcount.saturating_sub(delta);
@@ -778,15 +824,19 @@ impl EpollDedupCache {
                     slice.swap(pos, last);
                 }
                 let _ = self.overflow.pop();
-                self.maybe_reclaim_overflow();
+                self.maybe_reclaim_overflow(allow_shrink);
             }
         }
     }
 
-    /// Snapshot up to `out.len()` active `(source_id, refcount)` pairs starting
-    /// at logical index `start_idx` (`0..8` inline, `8..` overflow). Returns
+    /// Snapshot up to `out.len()` active `(source_key, refcount)` pairs starting
+    /// at logical index `idx` (`0..8` inline, `8..` overflow). Returns
     /// `(written, next_idx)` with zero heap allocation.
-    fn snapshot_sources_chunk(&self, mut idx: usize, out: &mut [(u64, u32)]) -> (usize, usize) {
+    fn snapshot_sources_chunk(
+        &self,
+        mut idx: usize,
+        out: &mut [((u8, u64), u32)],
+    ) -> (usize, usize) {
         let mut written = 0usize;
         let total = self.inline.len() + self.overflow.len();
         while idx < total && written < out.len() {
@@ -796,16 +846,19 @@ impl EpollDedupCache {
                 self.overflow.as_slice()[idx - self.inline.len()]
             };
             idx += 1;
-            if entry.source_id != 0 && entry.refcount != 0 {
-                out[written] = (entry.source_id, entry.refcount);
+            if entry.source_key.0 != 0 && entry.refcount != 0 {
+                out[written] = (entry.source_key, entry.refcount);
                 written += 1;
             }
         }
         (written, idx)
     }
 
-    fn snapshot_sources_fallible(&self) -> Result<AdmittedVec<(u64, u32)>, SyscallError> {
-        let count = self.inline.iter().filter(|e| e.source_id != 0).count() + self.overflow.len();
+    fn snapshot_sources_fallible(
+        &self,
+    ) -> Result<AdmittedVec<((u8, u64), u32, u64)>, SyscallError> {
+        let count =
+            self.inline.iter().filter(|e| e.source_key.0 != 0).count() + self.overflow.len();
         let mut out = AdmittedVec::new(HeapClass::BlockingIo);
         if count == 0 {
             return Ok(out);
@@ -813,14 +866,14 @@ impl EpollDedupCache {
         out.try_reserve_exact(count)
             .map_err(|_| SyscallError::ENOMEM)?;
         for &e in &self.inline {
-            if e.source_id != 0 && e.refcount != 0 {
-                out.push_reserved((e.source_id, e.refcount))
+            if e.source_key.0 != 0 && e.refcount != 0 {
+                out.push_reserved((e.source_key, e.refcount, e.terminal_notif))
                     .map_err(|_| SyscallError::ENOMEM)?;
             }
         }
         for &e in self.overflow.as_slice() {
-            if e.source_id != 0 && e.refcount != 0 {
-                out.push_reserved((e.source_id, e.refcount))
+            if e.source_key.0 != 0 && e.refcount != 0 {
+                out.push_reserved((e.source_key, e.refcount, e.terminal_notif))
                     .map_err(|_| SyscallError::ENOMEM)?;
             }
         }
@@ -828,15 +881,15 @@ impl EpollDedupCache {
     }
 
     #[inline]
-    fn find_slot(&mut self, source_id: u64) -> Option<&mut SourceDedupEntry> {
-        if let Some(pos) = self.inline.iter().position(|e| e.source_id == source_id) {
+    fn find_slot(&mut self, source_key: (u8, u64)) -> Option<&mut SourceDedupEntry> {
+        if let Some(pos) = self.inline.iter().position(|e| e.source_key == source_key) {
             return Some(&mut self.inline[pos]);
         }
         if let Some(pos) = self
             .overflow
             .as_slice()
             .iter()
-            .position(|e| e.source_id == source_id)
+            .position(|e| e.source_key == source_key)
         {
             return Some(&mut self.overflow.as_mut_slice()[pos]);
         }
@@ -866,13 +919,19 @@ pub struct EpollInstance {
     /// descendants level-by-level in child-before-parent order with zero heap.
     nested_wake_gen: [AtomicU64; 2],
     /// Pure-leaf per-source deduplication table atomically serializing
-    /// `(source_id, epoch_notif, committed_watch_epoch, notify_notif, uring_notif)`
+    /// `(source_key, epoch_notif, committed_watch_epoch, notify_notif, uring_notif)`
     /// with `watch_epoch` increments.
     dedup: Mutex<EpollDedupCache>,
-    /// Per-instance pending latch set when a deferred softirq wake targets this
-    /// epoll while `io_uring` polls are active, isolating `io_uring` derived-
-    /// epoll overflow recovery strictly to notified instances.
-    uring_deferred_pending: core::sync::atomic::AtomicBool,
+    /// Scratch fields owned exclusively by `EPOLL_GRAPH_LOCK` for bounded,
+    /// non-recursive, zero-allocation OOM-safe level-by-level DAG multiplicity
+    /// aggregation during `dec_dedup_ancestors_zero_alloc_fallback`.
+    dedup_walk_gen: AtomicU64,
+    dedup_walk_cur_mult: core::sync::atomic::AtomicU32,
+    dedup_walk_next_mult: core::sync::atomic::AtomicU32,
+    /// Per-instance publication-time `URING_POLL_SUB_GEN_SEQ` cutoff (`0` =
+    /// none pending; `> 0` = max eligible cutoff) set when a deferred softirq
+    /// wake targets this epoll while `io_uring` polls are active.
+    uring_deferred_cutoff: AtomicU64,
     wait_q: net::WaitQueue,
     inner: Mutex<EpollInner>,
     _arc_charge: HeapCharge,
@@ -893,7 +952,10 @@ impl EpollInstance {
             watch_epoch: AtomicU64::new(0),
             nested_wake_gen: [AtomicU64::new(0), AtomicU64::new(0)],
             dedup: Mutex::new(EpollDedupCache::new()),
-            uring_deferred_pending: core::sync::atomic::AtomicBool::new(false),
+            dedup_walk_gen: AtomicU64::new(0),
+            dedup_walk_cur_mult: core::sync::atomic::AtomicU32::new(0),
+            dedup_walk_next_mult: core::sync::atomic::AtomicU32::new(0),
+            uring_deferred_cutoff: AtomicU64::new(0),
             wait_q: net::WaitQueue::new(HeapClass::SocketObject),
             inner: Mutex::new(EpollInner::new()),
             _arc_charge: charge,
@@ -922,21 +984,23 @@ impl EpollInstance {
     }
 
     #[inline]
-    pub(crate) fn mark_uring_deferred_pending(&self) {
-        self.uring_deferred_pending.store(true, Ordering::Release);
+    pub(crate) fn mark_uring_deferred_pending(&self, pub_cutoff: u64) {
+        self.uring_deferred_cutoff
+            .fetch_max(pub_cutoff.max(1), Ordering::AcqRel);
     }
 
     /// Atomically claim derived `io_uring` notification delivery for
-    /// `(source_id, notif_id)` on this pinned `EpollInstance`. Returns
+    /// `(source_key, notif_id)` on this pinned `EpollInstance`. Returns
     /// `Some(true)` iff this caller is the sole claimant (or untagged),
-    /// `Some(false)` if already claimed, or `None` on `TRY` lock contention.
+    /// `Some(false)` if already claimed or source no longer watched, or `None`
+    /// on `TRY` lock contention.
     #[inline]
     pub(crate) fn claim_uring_dedup_inner<const TRY: bool>(
         &self,
-        source_id: u64,
+        source_key: (u8, u64),
         notif_id: u64,
     ) -> Option<bool> {
-        if notif_id == 0 || source_id == 0 {
+        if notif_id == 0 || source_key.0 == 0 {
             return Some(true);
         }
         let mut cache = if TRY {
@@ -944,7 +1008,7 @@ impl EpollInstance {
         } else {
             self.dedup.lock()
         };
-        let Some(entry) = cache.find_slot(source_id) else {
+        let Some(entry) = cache.find_slot(source_key) else {
             return Some(false);
         };
         if entry.uring_notif < notif_id {
@@ -957,16 +1021,16 @@ impl EpollInstance {
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn claim_uring_dedup(&self, source_id: u64, notif_id: u64) -> bool {
-        self.claim_uring_dedup_inner::<false>(source_id, notif_id)
+    pub(crate) fn claim_uring_dedup(&self, source_key: (u8, u64), notif_id: u64) -> bool {
+        self.claim_uring_dedup_inner::<false>(source_key, notif_id)
             .unwrap_or(false)
     }
 
     #[cfg(test)]
-    pub(crate) fn register_dedup_source_for_test(&self, source_id: u64) {
+    pub(crate) fn register_dedup_source_for_test(&self, wait_key: WaitKey) {
         self.dedup
             .lock()
-            .try_inc_ref(source_id, 1)
+            .try_inc_ref_with_terminal(wait_key.encode_tag_id(), 1, 0)
             .expect("register dedup source for test");
     }
 
@@ -976,23 +1040,23 @@ impl EpollInstance {
     }
 
     /// Atomically synchronize `self.watch_epoch` with an eagerly observed
-    /// `(source_id, obs_notif)` readiness snapshot under `self.dedup`:
+    /// `(source_key, obs_notif)` readiness snapshot under `self.dedup`:
     /// - If `obs_notif > entry.epoch_notif`: claims `obs_notif`, advances
     ///   `watch_epoch`, records `committed_watch_epoch`, and returns it.
     /// - If `obs_notif == entry.epoch_notif`: a concurrent notifier already
-    ///   claimed this exact `(source_id, obs_notif)` and recorded its exact
+    ///   claimed this exact `(source_key, obs_notif)` and recorded its exact
     ///   `committed_watch_epoch` under this same lock; return that exact epoch
     ///   so the parent commits it without adopting any unrelated newer epoch.
     /// - If `obs_notif < entry.epoch_notif`: a strictly newer notification for
     ///   the SAME source already advanced `watch_epoch`; return `None` so the
     ///   parent does not consume the newer unobserved transition.
     #[inline]
-    fn sync_dedup_watch_epoch(&self, source_id: u64, obs_notif: u64) -> Option<u64> {
-        if source_id == 0 || obs_notif == 0 {
+    fn sync_dedup_watch_epoch(&self, source_key: (u8, u64), obs_notif: u64) -> Option<u64> {
+        if source_key.0 == 0 || obs_notif == 0 {
             return None;
         }
         let mut cache = self.dedup.lock();
-        let entry = cache.find_slot(source_id)?;
+        let entry = cache.find_slot(source_key)?;
         if entry.epoch_notif < obs_notif {
             entry.epoch_notif = obs_notif;
             let new_ep = self.bump_watch_epoch();
@@ -1008,6 +1072,12 @@ impl EpollInstance {
     #[cfg(test)]
     pub(crate) fn with_inner_locked_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
         let _g = self.inner.lock();
+        f()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dedup_locked_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _g = self.dedup.lock();
         f()
     }
 
@@ -1039,7 +1109,7 @@ impl EpollInstance {
         &self,
         depth_remaining: usize,
         scan: &mut EpollProbeScan,
-    ) -> (bool, Option<u64>, u64, u64) {
+    ) -> (bool, Option<u64>, (u8, u64), u64) {
         struct ProbeItem {
             wait_key: WaitKey,
             target: EpollTarget,
@@ -1054,13 +1124,13 @@ impl EpollInstance {
         {
             let inner = self.inner.lock();
             if inner.closed || inner.watches.is_empty() {
-                return (false, None, 0, 0);
+                return (false, None, (0, 0), 0);
             }
             if items.try_reserve_exact(inner.watches.len()).is_err() {
                 if scan.report_oom {
                     scan.error = Some(SyscallError::ENOMEM);
                 }
-                return (false, None, 0, 0);
+                return (false, None, (0, 0), 0);
             }
             #[cfg(test)]
             if scan.report_oom
@@ -1069,7 +1139,7 @@ impl EpollInstance {
                     .is_ok()
             {
                 scan.error = Some(SyscallError::ENOMEM);
-                return (false, None, 0, 0);
+                return (false, None, (0, 0), 0);
             }
             for w in inner.watches.as_slice() {
                 let _ = items.try_push(ProbeItem {
@@ -1086,7 +1156,7 @@ impl EpollInstance {
 
         for item in items.as_slice() {
             if scan.step().is_err() {
-                return (false, None, 0, 0);
+                return (false, None, (0, 0), 0);
             }
             if item.oneshot_disabled {
                 continue;
@@ -1100,9 +1170,9 @@ impl EpollInstance {
                         probe.poll_status_read_with_epoch_and_notif()
                     {
                         let src = if notif_id != 0 {
-                            item.wait_key.encode_tag_id().1
+                            item.wait_key.encode_tag_id()
                         } else {
-                            0
+                            (0, 0)
                         };
                         (
                             exact_epoch,
@@ -1122,7 +1192,7 @@ impl EpollInstance {
                             depth_remaining,
                             Some((scan, ep)),
                         );
-                        (ep, bits, 0, 0)
+                        (ep, bits, (0, 0), 0)
                     }
                 }
                 EpollTarget::Epoll { epoll_id } => {
@@ -1137,7 +1207,7 @@ impl EpollInstance {
                     let (obs_ep, child_src, child_notif) = depth_remaining
                         .checked_sub(1)
                         .and_then(|d| scan.observation((*epoll_id, d)))
-                        .map_or((ep, 0, 0), |(e, _, s, n)| (ep.max(e), s, n));
+                        .map_or((ep, (0, 0), 0), |(e, _, s, n)| (ep.max(e), s, n));
                     (obs_ep, bits, child_src, child_notif)
                 }
                 _ => {
@@ -1149,7 +1219,7 @@ impl EpollInstance {
                     );
                     let bits =
                         probe_epoll_target_visited(&item.target, depth_remaining, Some((scan, ep)));
-                    (ep, bits, 0, 0)
+                    (ep, bits, (0, 0), 0)
                 }
             };
             let masked = mask_epoll_events(item.events, computed);
@@ -1181,7 +1251,7 @@ impl EpollInstance {
             let synced_epoch = self.sync_dedup_watch_epoch(obs_source, obs_notif);
             return (true, synced_epoch, obs_source, obs_notif);
         }
-        (false, None, 0, 0)
+        (false, None, (0, 0), 0)
     }
 
     /// Poll status for `poll(2)` / `select(2)` when called directly on an epoll fd.
@@ -2161,7 +2231,10 @@ fn try_pop_recycled_epoll(id: u64, host_uid: u32) -> Option<Arc<EpollInstance>> 
         *inst.nested_wake_gen[0].get_mut() = 0;
         *inst.nested_wake_gen[1].get_mut() = 0;
         inst.dedup.get_mut().reset();
-        *inst.uring_deferred_pending.get_mut() = false;
+        *inst.dedup_walk_gen.get_mut() = 0;
+        *inst.dedup_walk_cur_mult.get_mut() = 0;
+        *inst.dedup_walk_next_mult.get_mut() = 0;
+        *inst.uring_deferred_cutoff.get_mut() = 0;
         let inner = inst.inner.get_mut();
         inner.closed = false;
         return Some(ep);
@@ -2337,7 +2410,7 @@ pub fn close_epoll_instance(id: u64) {
         // overflow allocation immediately.
         if !ep.dedup.lock().is_empty() {
             let mut idx = 0usize;
-            let mut chunk = [(0u64, 0u32); 16];
+            let mut chunk = [((0u8, 0u64), 0u32); 16];
             loop {
                 let (written, next_idx) = ep.dedup.lock().snapshot_sources_chunk(idx, &mut chunk);
                 if written == 0 {
@@ -2379,10 +2452,10 @@ pub(crate) static TEST_NESTED_EPOLL_BEFORE_PROBE_HOOK: Mutex<Option<fn(u64)>> = 
 pub(crate) fn notify_epoll_instance_ref_dedup_inner<const TRY: bool>(
     ep: &EpollInstance,
     exclusive: bool,
-    source_id: u64,
+    source_key: (u8, u64),
     notif_id: u64,
 ) -> Option<(bool, bool)> {
-    let (first_epoch_delivery, first_notify_delivery) = if notif_id == 0 || source_id == 0 {
+    let (first_epoch_delivery, first_notify_delivery) = if notif_id == 0 || source_key.0 == 0 {
         let _ = ep.bump_watch_epoch();
         (true, true)
     } else {
@@ -2391,7 +2464,7 @@ pub(crate) fn notify_epoll_instance_ref_dedup_inner<const TRY: bool>(
         } else {
             ep.dedup.lock()
         };
-        let Some(entry) = cache.find_slot(source_id) else {
+        let Some(entry) = cache.find_slot(source_key) else {
             return Some((false, false));
         };
         let first_epoch = entry.epoch_notif < notif_id;
@@ -2426,19 +2499,34 @@ pub(crate) fn notify_epoll_instance_ref_dedup_inner<const TRY: bool>(
 }
 
 #[inline]
+fn notify_epoll_instance_ref_returning_epoch(ep: &EpollInstance, exclusive: bool) -> u64 {
+    let new_ep = ep.bump_watch_epoch();
+    ep.bump_notify_seq();
+    let had_waiter = ep.waiters_count.load(Ordering::SeqCst) > 0;
+    if had_waiter {
+        if exclusive {
+            ep.wait_q.wake_one();
+        } else {
+            ep.wait_q.wake_all();
+        }
+    }
+    new_ep
+}
+
+#[inline]
 pub(crate) fn notify_epoll_instance_ref_dedup(
     ep: &EpollInstance,
     exclusive: bool,
-    source_id: u64,
+    source_key: (u8, u64),
     notif_id: u64,
 ) -> (bool, bool) {
-    notify_epoll_instance_ref_dedup_inner::<false>(ep, exclusive, source_id, notif_id)
+    notify_epoll_instance_ref_dedup_inner::<false>(ep, exclusive, source_key, notif_id)
         .unwrap_or((false, false))
 }
 
 #[inline]
 pub fn notify_epoll_instance_ref(ep: &EpollInstance, exclusive: bool) -> bool {
-    notify_epoll_instance_ref_dedup(ep, exclusive, 0, 0).0
+    notify_epoll_instance_ref_dedup(ep, exclusive, (0, 0), 0).0
 }
 
 /// Called by `wait_key::notify_wait_key` to advance `epoll_id`'s monotonic
@@ -2450,33 +2538,33 @@ pub fn notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
 }
 
 /// Variant of [`notify_epoll_instance`] that returns the pinned
-/// `Arc<EpollInstance>` so callers can atomically publish `uring_deferred_pending`
+/// `Arc<EpollInstance>` so callers can atomically publish `uring_deferred_cutoff`
 /// without a second fallible `EPOLL_TABLE` lookup.
 pub(crate) fn notify_epoll_instance_with_ref(
     epoll_id: u64,
     exclusive: bool,
 ) -> (bool, Option<Arc<EpollInstance>>) {
-    let (ep_opt, woke, _) = notify_epoll_instance_dedup_with_ref(epoll_id, exclusive, 0, 0);
+    let (ep_opt, woke, _) = notify_epoll_instance_dedup_with_ref(epoll_id, exclusive, (0, 0), 0);
     (woke, ep_opt)
 }
 
-/// Blocking epoll notification with per-source `(source_id, notif_id)`
+/// Blocking epoll notification with per-source `(source_key, notif_id)`
 /// deduplication (matching [`try_notify_epoll_instance_dedup`]). Bumps
-/// `watch_epoch` atomically under `ep.dedup` when `source_id` has not yet
+/// `watch_epoch` atomically under `ep.dedup` when `source_key` has not yet
 /// observed `notif_id`, and bumps `notify_seq` before loading `waiters_count`
 /// (preserving Dekker wakeup soundness) on the first notification delivery for
-/// `(source_id, notif_id)` while suppressing duplicate retries.
+/// `(source_key, notif_id)` while suppressing duplicate retries.
 pub(crate) fn notify_epoll_instance_dedup_with_ref(
     epoll_id: u64,
     exclusive: bool,
-    source_id: u64,
+    source_key: (u8, u64),
     notif_id: u64,
 ) -> (Option<Arc<EpollInstance>>, bool, bool) {
     let Some(ep) = get_epoll_instance(epoll_id) else {
         return (None, false, false);
     };
     let (woke, first_epoch_delivery) =
-        notify_epoll_instance_ref_dedup(&ep, exclusive, source_id, notif_id);
+        notify_epoll_instance_ref_dedup(&ep, exclusive, source_key, notif_id);
     (Some(ep), woke, first_epoch_delivery)
 }
 
@@ -2529,21 +2617,21 @@ pub(crate) fn epoll_instance_notify_seq(epoll_id: u64) -> u64 {
 /// Returns `None` when `EPOLL_TABLE` is write-locked so callers can re-arm
 /// their deferred wake flag instead of silently dropping the wakeup.
 pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> Option<bool> {
-    try_notify_epoll_instance_dedup(epoll_id, exclusive, 0, 0).map(|(_, woke, _)| woke)
+    try_notify_epoll_instance_dedup(epoll_id, exclusive, (0, 0), 0).map(|(_, woke, _)| woke)
 }
 
-/// Non-blocking IRQ-safe epoll notification with per-source `(source_id, notif_id)`
+/// Non-blocking IRQ-safe epoll notification with per-source `(source_key, notif_id)`
 /// epoch/waiter deduplication, returning the pinned `Arc<EpollInstance>` so
-/// the caller can atomically claim `ep.claim_uring_dedup_inner::<true>(source_id, notif_id)`
-/// and set `ep.mark_uring_deferred_pending()` directly on `ep` without any
-/// second fallible `EPOLL_TABLE.try_read()` lookup.
+/// the caller can atomically claim `ep.claim_uring_dedup_inner::<true>(source_key, notif_id)`
+/// and set `ep.mark_uring_deferred_pending(pub_cutoff)` directly on `ep` without
+/// any second fallible `EPOLL_TABLE.try_read()` lookup.
 ///
 /// Returns `None` on `EPOLL_TABLE` or `ep.dedup` contention; otherwise returns
 /// `Some((ep_opt, woke_waiter, first_epoch_delivery))`.
 pub(crate) fn try_notify_epoll_instance_dedup(
     epoll_id: u64,
     exclusive: bool,
-    source_id: u64,
+    source_key: (u8, u64),
     notif_id: u64,
 ) -> Option<(Option<Arc<EpollInstance>>, bool, bool)> {
     let table = EPOLL_TABLE.try_read()?;
@@ -2556,40 +2644,32 @@ pub(crate) fn try_notify_epoll_instance_dedup(
     };
     drop(table);
     let (woke, first_epoch_delivery) =
-        notify_epoll_instance_ref_dedup_inner::<true>(&ep, exclusive, source_id, notif_id)?;
+        notify_epoll_instance_ref_dedup_inner::<true>(&ep, exclusive, source_key, notif_id)?;
     Some((Some(ep), woke, first_epoch_delivery))
 }
 
-/// Mark `EpollInstance::uring_deferred_pending` on `epoll_id` without blocking
-/// (used when a softirq/BH notification routes a derived `WaitKey::Epoll` to
-/// the deferred `io_uring` hook).
-pub(crate) fn try_mark_epoll_uring_deferred_pending(epoll_id: u64) -> bool {
+/// Record `pub_cutoff` on `EpollInstance::uring_deferred_cutoff` without
+/// blocking (used when a softirq/BH notification routes a derived
+/// `WaitKey::Epoll` to the deferred `io_uring` hook).
+pub(crate) fn try_mark_epoll_uring_deferred_pending(epoll_id: u64, pub_cutoff: u64) -> bool {
     let Some(table) = EPOLL_TABLE.try_read() else {
         return false;
     };
     if let Some(entry) = table.instances.get(&epoll_id) {
-        entry
-            .inst
-            .uring_deferred_pending
-            .store(true, Ordering::Release);
+        entry.inst.mark_uring_deferred_pending(pub_cutoff);
     }
     true
 }
 
-/// Atomically consume the pending deferred `io_uring` derived-wake latch on
-/// `epoll_id`, returning `true` iff this epoll has an unconsumed deferred
-/// readiness notification (prevents unrelated continuously readable epoll
-/// instances from receiving spurious multishot `io_uring` completions on
-/// deferred-queue overflow).
-pub(crate) fn take_epoll_uring_deferred_pending(epoll_id: u64) -> bool {
+/// Atomically consume the pending deferred `io_uring` derived-wake cutoff on
+/// `epoll_id`, returning `0` if none is pending or the max publication-time
+/// `URING_POLL_SUB_GEN_SEQ` cutoff published for this epoll.
+pub(crate) fn take_epoll_uring_deferred_cutoff(epoll_id: u64) -> u64 {
     let table = EPOLL_TABLE.read();
     let Some(entry) = table.instances.get(&epoll_id) else {
-        return false;
+        return 0;
     };
-    entry
-        .inst
-        .uring_deferred_pending
-        .swap(false, Ordering::AcqRel)
+    entry.inst.uring_deferred_cutoff.swap(0, Ordering::AcqRel)
 }
 
 /// Mark `epoll_id` as reachable at overflow level parity `parity` for `gen`.
@@ -2946,67 +3026,143 @@ fn collect_epoll_ancestors_with_mult_locked(
     Ok(total)
 }
 
-/// Zero-allocation depth-bounded fallback used ONLY if heap admission fails
-/// during watch deletion / detachment / close, guaranteeing refcounts on
-/// ancestor `EpollDedupCache`s are ALWAYS reclaimed even under extreme OOM.
+static EPOLL_DEDUP_WALK_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+pub(crate) static FORCE_DEDUP_ANCESTOR_OOM: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static DEDUP_OOM_FALLBACK_VISITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Bounded, non-recursive, strictly zero-allocation level-by-level DAG
+/// multiplicity aggregation fallback used ONLY if heap admission fails during
+/// watch deletion / detachment / close (caller holds `EPOLL_GRAPH_LOCK`).
+///
+/// Visits each live `EpollInstance` at most once per nesting level
+/// (`O(EPOLL_MAX_DEPTH * (V + E))`, zero recursion, zero exponential path
+/// expansion, indexed `range()` cursor traversal, and `allow_shrink = false` so
+/// zero heap allocations occur under `EPOLL_GRAPH_LOCK` / `ep.dedup`).
 fn dec_dedup_ancestors_zero_alloc_fallback(
-    cur_id: u64,
-    cur_mult: u32,
-    sources: &[(u64, u32)],
-    depth: usize,
+    root_ep: &Arc<EpollInstance>,
+    sources: &[((u8, u64), u32)],
 ) {
-    if depth >= EPOLL_MAX_DEPTH {
-        return;
-    }
-    let cur_key = WaitKey::Epoll(cur_id);
-    let mut cursor: Option<u64> = None;
-    loop {
-        let next_ep = {
-            let table = EPOLL_TABLE.read();
-            let mut found = None;
-            for (&id, entry) in table.instances.iter() {
-                if let Some(prev) = cursor {
-                    if id <= prev {
-                        continue;
+    use core::ops::Bound;
+
+    let gen = EPOLL_DEDUP_WALK_GEN
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.wrapping_add(1).max(1))
+        })
+        .unwrap_or(1);
+
+    root_ep.dedup_walk_gen.store(gen, Ordering::Relaxed);
+    root_ep.dedup_walk_cur_mult.store(1, Ordering::Relaxed);
+    root_ep.dedup_walk_next_mult.store(0, Ordering::Relaxed);
+
+    const BATCH: usize = 32;
+    for _round in 0..EPOLL_MAX_DEPTH {
+        let mut any_next = false;
+        let mut cursor: Option<u64> = None;
+        loop {
+            let mut batch: [Option<(u64, Arc<EpollInstance>, u32)>; BATCH] =
+                [const { None }; BATCH];
+            let mut n = 0usize;
+            {
+                let table = EPOLL_TABLE.read();
+                let start = match cursor {
+                    None => Bound::Unbounded,
+                    Some(prev) => Bound::Excluded(prev),
+                };
+                for (&parent_id, entry) in table.instances.range((start, Bound::Unbounded)) {
+                    cursor = Some(parent_id);
+                    #[cfg(test)]
+                    // lint-fetch-add: allow (test-only visit counter)
+                    DEDUP_OOM_FALLBACK_VISITS.fetch_add(1, Ordering::Relaxed);
+                    let parent_ep = &entry.inst;
+                    let added_mult = {
+                        let inner = parent_ep.inner.lock();
+                        if inner.closed {
+                            0u32
+                        } else {
+                            let mut sum = 0u32;
+                            for w in inner.watches.as_slice() {
+                                if let EpollTarget::Epoll { epoll_id: child_id } = w.target {
+                                    let child_mult = if child_id == root_ep.id {
+                                        if root_ep.dedup_walk_gen.load(Ordering::Relaxed) == gen {
+                                            root_ep.dedup_walk_cur_mult.load(Ordering::Relaxed)
+                                        } else {
+                                            0
+                                        }
+                                    } else if let Some(child_entry) = table.instances.get(&child_id)
+                                    {
+                                        if child_entry.inst.dedup_walk_gen.load(Ordering::Relaxed)
+                                            == gen
+                                        {
+                                            child_entry
+                                                .inst
+                                                .dedup_walk_cur_mult
+                                                .load(Ordering::Relaxed)
+                                        } else {
+                                            0
+                                        }
+                                    } else {
+                                        0
+                                    };
+                                    sum = sum.saturating_add(child_mult);
+                                }
+                            }
+                            sum
+                        }
+                    };
+                    if added_mult > 0 {
+                        if parent_ep.dedup_walk_gen.load(Ordering::Relaxed) != gen {
+                            parent_ep.dedup_walk_cur_mult.store(0, Ordering::Relaxed);
+                            parent_ep
+                                .dedup_walk_next_mult
+                                .store(added_mult, Ordering::Relaxed);
+                            parent_ep.dedup_walk_gen.store(gen, Ordering::Relaxed);
+                        } else {
+                            let prev = parent_ep.dedup_walk_next_mult.load(Ordering::Relaxed);
+                            parent_ep
+                                .dedup_walk_next_mult
+                                .store(prev.saturating_add(added_mult), Ordering::Relaxed);
+                        }
+                        any_next = true;
+                        batch[n] = Some((parent_id, Arc::clone(parent_ep), added_mult));
+                        n += 1;
+                        if n == BATCH {
+                            break;
+                        }
                     }
                 }
-                found = Some((id, Arc::clone(&entry.inst)));
+            }
+            for slot in batch.iter_mut().take(n) {
+                if let Some((_, parent_ep, added_mult)) = slot.take() {
+                    let mut cache = parent_ep.dedup.lock();
+                    for &(src_key, src_rc) in sources {
+                        cache.dec_ref(src_key, src_rc.saturating_mul(added_mult), false);
+                    }
+                }
+            }
+            if n < BATCH {
                 break;
             }
-            found
-        };
-        let Some((parent_id, parent_ep)) = next_ep else {
+        }
+        if !any_next {
             break;
-        };
-        cursor = Some(parent_id);
-        if parent_id == cur_id {
-            continue;
         }
-        let edge_mult = {
-            let inner = parent_ep.inner.lock();
-            if inner.closed {
-                0u32
-            } else {
-                inner
-                    .watches
-                    .as_slice()
-                    .iter()
-                    .filter(|w| w.wait_key == cur_key)
-                    .count()
-                    .min(u32::MAX as usize) as u32
-            }
-        };
-        if edge_mult == 0 {
-            continue;
+        // Promote `next_mult -> cur_mult` for all marked instances (zero alloc).
+        if root_ep.dedup_walk_gen.load(Ordering::Relaxed) == gen {
+            let next = root_ep.dedup_walk_next_mult.swap(0, Ordering::Relaxed);
+            root_ep.dedup_walk_cur_mult.store(next, Ordering::Relaxed);
         }
-        let added_mult = cur_mult.saturating_mul(edge_mult);
-        {
-            let mut cache = parent_ep.dedup.lock();
-            for &(src_id, src_rc) in sources {
-                cache.dec_ref(src_id, src_rc.saturating_mul(added_mult));
+        let table = EPOLL_TABLE.read();
+        for (_, entry) in table.instances.iter() {
+            let inst = &entry.inst;
+            if inst.dedup_walk_gen.load(Ordering::Relaxed) == gen {
+                let next = inst.dedup_walk_next_mult.swap(0, Ordering::Relaxed);
+                inst.dedup_walk_cur_mult.store(next, Ordering::Relaxed);
             }
         }
-        dec_dedup_ancestors_zero_alloc_fallback(parent_id, added_mult, sources, depth + 1);
     }
 }
 
@@ -3015,7 +3171,7 @@ fn dec_dedup_ancestors_zero_alloc_fallback(
 fn dec_dedup_sources_on_graph_locked(
     root_ep: &Arc<EpollInstance>,
     include_self: bool,
-    sources: &[(u64, u32)],
+    sources: &[((u8, u64), u32)],
 ) {
     if sources.is_empty() {
         return;
@@ -3023,58 +3179,64 @@ fn dec_dedup_sources_on_graph_locked(
     if !NESTED_EPOLL_USED.load(Ordering::Acquire) {
         if include_self {
             let mut cache = root_ep.dedup.lock();
-            for &(src_id, src_rc) in sources {
-                cache.dec_ref(src_id, src_rc);
+            for &(src_key, src_rc) in sources {
+                cache.dec_ref(src_key, src_rc, true);
             }
         }
         return;
     }
-    match collect_epoll_ancestors_with_mult_locked(root_ep, include_self) {
+    #[cfg(test)]
+    let force_oom = FORCE_DEDUP_ANCESTOR_OOM.load(Ordering::Acquire);
+    #[cfg(not(test))]
+    let force_oom = false;
+
+    let anc_res = if force_oom {
+        Err(SyscallError::ENOMEM)
+    } else {
+        collect_epoll_ancestors_with_mult_locked(root_ep, include_self)
+    };
+    match anc_res {
         Ok(ancestors) => {
             for (anc_ep, mult) in ancestors.as_slice() {
                 let mut cache = anc_ep.dedup.lock();
-                for &(src_id, src_rc) in sources {
-                    cache.dec_ref(src_id, src_rc.saturating_mul(*mult));
+                for &(src_key, src_rc) in sources {
+                    cache.dec_ref(src_key, src_rc.saturating_mul(*mult), true);
                 }
             }
         }
         Err(_) => {
             if include_self {
                 let mut cache = root_ep.dedup.lock();
-                for &(src_id, src_rc) in sources {
-                    cache.dec_ref(src_id, src_rc);
+                for &(src_key, src_rc) in sources {
+                    cache.dec_ref(src_key, src_rc, false);
                 }
             }
-            dec_dedup_ancestors_zero_alloc_fallback(root_ep.id, 1, sources, 0);
+            dec_dedup_ancestors_zero_alloc_fallback(root_ep, sources);
         }
     }
 }
 
-/// Decrement dedup refcounts for a single removed `PerfEvent` or nested `Epoll`
-/// watch on `ep` and all its ancestors (caller holds `EPOLL_GRAPH_LOCK`).
+/// Decrement dedup refcounts for a single removed tracked source or nested
+/// `Epoll` watch on `ep` and all its ancestors (caller holds `EPOLL_GRAPH_LOCK`).
 fn dec_dedup_for_removed_watch_locked(ep: &Arc<EpollInstance>, wait_key: WaitKey) {
-    match wait_key {
-        WaitKey::PerfEvent(ev_id) => {
-            dec_dedup_sources_on_graph_locked(ep, true, &[(ev_id, 1)]);
-        }
-        WaitKey::Epoll(child_id) => {
-            if let Some(child_ep) = get_epoll_instance(child_id) {
-                let mut idx = 0usize;
-                let mut chunk = [(0u64, 0u32); 16];
-                loop {
-                    let (written, next_idx) = child_ep
-                        .dedup
-                        .lock()
-                        .snapshot_sources_chunk(idx, &mut chunk);
-                    if written == 0 {
-                        break;
-                    }
-                    dec_dedup_sources_on_graph_locked(ep, true, &chunk[..written]);
-                    idx = next_idx;
+    if tracks_dedup_key(wait_key) {
+        dec_dedup_sources_on_graph_locked(ep, true, &[(wait_key.encode_tag_id(), 1)]);
+    } else if let WaitKey::Epoll(child_id) = wait_key {
+        if let Some(child_ep) = get_epoll_instance(child_id) {
+            let mut idx = 0usize;
+            let mut chunk = [((0u8, 0u64), 0u32); 16];
+            loop {
+                let (written, next_idx) = child_ep
+                    .dedup
+                    .lock()
+                    .snapshot_sources_chunk(idx, &mut chunk);
+                if written == 0 {
+                    break;
                 }
+                dec_dedup_sources_on_graph_locked(ep, true, &chunk[..written]);
+                idx = next_idx;
             }
         }
-        _ => {}
     }
 }
 
@@ -3092,6 +3254,7 @@ pub fn epoll_ctl_add(
     let is_nested_epoll = matches!(target, EpollTarget::Epoll { .. });
     let is_uring_target = matches!(wait_key, WaitKey::IoUring(_));
     let is_perf_target = matches!(wait_key, WaitKey::PerfEvent(_));
+    let is_dedup_target = tracks_dedup_key(wait_key);
 
     if exclusive {
         if is_nested_epoll
@@ -3106,17 +3269,25 @@ pub fn epoll_ctl_add(
     // acquiring `EPOLL_GRAPH_LOCK` so Rust's reverse drop order ALWAYS releases
     // `EPOLL_GRAPH_LOCK` before any `Arc<IoUringState>` (whose `Drop` can call
     // `kthread_stop()` / `cancel_work_sync()`) is dropped, including on early
-    // error returns (`ELOOP`, `ENOMEM`, `EEXIST`).
+    // error returns (`ELOOP`, `ENOMEM`, `EEXIST`, `EBADF`).
     let mut ring_pins = crate::syscall::uring_security::MixedGraphRingPins::new();
     let mut dropped_watch: Option<EpollWatch> = None;
 
-    let mut graph_guard = if is_nested_epoll || is_uring_target || is_perf_target {
+    let mut graph_guard = if is_nested_epoll || is_uring_target || is_dedup_target {
         Some(EPOLL_GRAPH_LOCK.lock())
     } else {
         None
     };
 
+    let mut pinned_child_ep: Option<Arc<EpollInstance>> = None;
     if let EpollTarget::Epoll { epoll_id: child_id } = target {
+        // Validate and pin the child epoll STRICTLY while holding
+        // `EPOLL_GRAPH_LOCK` so a concurrent `close_epoll_instance(child_id)`
+        // cannot race past admission and leave a dead watch in `ep`.
+        let child_ep = get_epoll_instance(child_id).ok_or(SyscallError::EBADF)?;
+        if child_ep.inner.lock().closed {
+            return Err(SyscallError::EBADF);
+        }
         let scratch = graph_guard
             .as_deref_mut()
             .expect("EPOLL_GRAPH_LOCK held for nested epoll");
@@ -3132,6 +3303,7 @@ pub fn epoll_ctl_add(
             return Err(SyscallError::ELOOP);
         }
         NESTED_EPOLL_USED.store(true, Ordering::Release);
+        pinned_child_ep = Some(child_ep);
     } else if let WaitKey::IoUring(ring_id) = wait_key {
         if wait_key::has_active_io_uring_polls()
             && crate::syscall::uring_security::mixed_graph_reaches(
@@ -3144,96 +3316,117 @@ pub fn epoll_ctl_add(
         }
     }
 
+    let (admitted_already_retired, admitted_terminal_notif) = if is_perf_target {
+        if let EpollTarget::Dyn { ref probe, .. } = target {
+            if probe.terminal_retire_gen().is_some() {
+                (true, probe.latest_notif_id())
+            } else {
+                (false, 0)
+            }
+        } else {
+            (false, 0)
+        }
+    } else {
+        (false, 0)
+    };
+
     // Reserve exact per-source dedup storage on `ep` and EVERY live ancestor
     // epoll under `EPOLL_GRAPH_LOCK` BEFORE subscribing in `WAIT_KEY_HUB`, with
     // full `ENOMEM` and error rollback so softirq/TRY paths never allocate or
     // evict active source watermarks.
     let mut dedup_ancestors: Option<AdmittedVec<(Arc<EpollInstance>, u32)>> = None;
-    let mut dedup_sources: Option<AdmittedVec<(u64, u32)>> = None;
-    let mut dedup_single_source: u64 = 0;
+    let mut dedup_sources: Option<AdmittedVec<((u8, u64), u32, u64)>> = None;
+    let mut dedup_single_source: (u8, u64) = (0, 0);
 
-    if let WaitKey::PerfEvent(ev_id) = wait_key {
+    if is_dedup_target {
+        let src_key = wait_key.encode_tag_id();
         if !NESTED_EPOLL_USED.load(Ordering::Acquire) {
-            ep.dedup.lock().try_inc_ref(ev_id, 1)?;
-            dedup_single_source = ev_id;
+            ep.dedup
+                .lock()
+                .try_inc_ref_with_terminal(src_key, 1, admitted_terminal_notif)?;
+            dedup_single_source = src_key;
         } else {
             let ancestors = collect_epoll_ancestors_with_mult_locked(ep, true)?;
             let mut committed = 0usize;
             for (anc_ep, mult) in ancestors.as_slice() {
-                if let Err(err) = anc_ep.dedup.lock().try_inc_ref(ev_id, *mult) {
+                if let Err(err) = anc_ep.dedup.lock().try_inc_ref_with_terminal(
+                    src_key,
+                    *mult,
+                    admitted_terminal_notif,
+                ) {
                     for (rb_ep, rb_mult) in &ancestors.as_slice()[..committed] {
-                        rb_ep.dedup.lock().dec_ref(ev_id, *rb_mult);
+                        rb_ep.dedup.lock().dec_ref(src_key, *rb_mult, false);
                     }
                     return Err(err);
                 }
                 committed += 1;
             }
-            dedup_single_source = ev_id;
+            dedup_single_source = src_key;
             dedup_ancestors = Some(ancestors);
         }
-    } else if let EpollTarget::Epoll { epoll_id: child_id } = target {
-        if let Some(child_ep) = get_epoll_instance(child_id) {
-            let child_sources = child_ep.dedup.lock().snapshot_sources_fallible()?;
-            if !child_sources.is_empty() {
-                let ancestors = collect_epoll_ancestors_with_mult_locked(ep, true)?;
-                let mut done_anc = 0usize;
-                for (anc_ep, mult) in ancestors.as_slice() {
-                    let mut done_src = 0usize;
-                    let mut fail_err = None;
-                    {
-                        let mut cache = anc_ep.dedup.lock();
-                        for &(src_id, src_rc) in child_sources.as_slice() {
-                            let Some(delta) = src_rc.checked_mul(*mult) else {
-                                fail_err = Some(SyscallError::ENOMEM);
-                                break;
-                            };
-                            if let Err(err) = cache.try_inc_ref(src_id, delta) {
-                                fail_err = Some(err);
-                                break;
-                            }
-                            done_src += 1;
+    } else if let Some(ref child_ep) = pinned_child_ep {
+        let child_sources = child_ep.dedup.lock().snapshot_sources_fallible()?;
+        if !child_sources.is_empty() {
+            let ancestors = collect_epoll_ancestors_with_mult_locked(ep, true)?;
+            let mut done_anc = 0usize;
+            for (anc_ep, mult) in ancestors.as_slice() {
+                let mut done_src = 0usize;
+                let mut fail_err = None;
+                {
+                    let mut cache = anc_ep.dedup.lock();
+                    for &(src_key, src_rc, term_notif) in child_sources.as_slice() {
+                        let Some(delta) = src_rc.checked_mul(*mult) else {
+                            fail_err = Some(SyscallError::ENOMEM);
+                            break;
+                        };
+                        if let Err(err) =
+                            cache.try_inc_ref_with_terminal(src_key, delta, term_notif)
+                        {
+                            fail_err = Some(err);
+                            break;
                         }
-                        if fail_err.is_some() {
-                            for &(src_id, src_rc) in &child_sources.as_slice()[..done_src] {
-                                cache.dec_ref(src_id, src_rc.saturating_mul(*mult));
-                            }
+                        done_src += 1;
+                    }
+                    if fail_err.is_some() {
+                        for &(src_key, src_rc, _) in &child_sources.as_slice()[..done_src] {
+                            cache.dec_ref(src_key, src_rc.saturating_mul(*mult), false);
                         }
                     }
-                    if let Some(err) = fail_err {
-                        for (rb_ep, rb_mult) in &ancestors.as_slice()[..done_anc] {
-                            let mut cache = rb_ep.dedup.lock();
-                            for &(src_id, src_rc) in child_sources.as_slice() {
-                                cache.dec_ref(src_id, src_rc.saturating_mul(*rb_mult));
-                            }
-                        }
-                        return Err(err);
-                    }
-                    done_anc += 1;
                 }
-                dedup_ancestors = Some(ancestors);
-                dedup_sources = Some(child_sources);
+                if let Some(err) = fail_err {
+                    for (rb_ep, rb_mult) in &ancestors.as_slice()[..done_anc] {
+                        let mut cache = rb_ep.dedup.lock();
+                        for &(src_key, src_rc, _) in child_sources.as_slice() {
+                            cache.dec_ref(src_key, src_rc.saturating_mul(*rb_mult), false);
+                        }
+                    }
+                    return Err(err);
+                }
+                done_anc += 1;
             }
+            dedup_ancestors = Some(ancestors);
+            dedup_sources = Some(child_sources);
         }
     }
 
     let rollback_dedup = |anc_opt: &Option<AdmittedVec<(Arc<EpollInstance>, u32)>>,
-                          src_opt: &Option<AdmittedVec<(u64, u32)>>,
-                          single_src: u64| {
+                          src_opt: &Option<AdmittedVec<((u8, u64), u32, u64)>>,
+                          single_src: (u8, u64)| {
         if let Some(ancestors) = anc_opt {
             if let Some(sources) = src_opt {
                 for (anc_ep, mult) in ancestors.as_slice() {
                     let mut cache = anc_ep.dedup.lock();
-                    for &(src_id, src_rc) in sources.as_slice() {
-                        cache.dec_ref(src_id, src_rc.saturating_mul(*mult));
+                    for &(src_key, src_rc, _) in sources.as_slice() {
+                        cache.dec_ref(src_key, src_rc.saturating_mul(*mult), false);
                     }
                 }
-            } else if single_src != 0 {
+            } else if single_src.0 != 0 {
                 for (anc_ep, mult) in ancestors.as_slice() {
-                    anc_ep.dedup.lock().dec_ref(single_src, *mult);
+                    anc_ep.dedup.lock().dec_ref(single_src, *mult, false);
                 }
             }
-        } else if single_src != 0 {
-            ep.dedup.lock().dec_ref(single_src, 1);
+        } else if single_src.0 != 0 {
+            ep.dedup.lock().dec_ref(single_src, 1, false);
         }
     };
 
@@ -3256,16 +3449,6 @@ pub fn epoll_ctl_add(
             return Err(e);
         }
     }
-
-    let admitted_already_retired = if is_perf_target {
-        if let EpollTarget::Dyn { ref probe, .. } = target {
-            probe.terminal_retire_gen().is_some()
-        } else {
-            false
-        }
-    } else {
-        false
-    };
 
     let insert_res = {
         let mut inner = ep.inner.lock();
@@ -3326,22 +3509,37 @@ pub fn epoll_ctl_add(
         rollback_dedup(&dedup_ancestors, &dedup_sources, dedup_single_source);
     }
 
-    drop(dedup_sources);
+    drop(pinned_child_ep);
     drop(dedup_ancestors);
     drop(graph_guard);
     drop(dropped_watch);
     drop(ring_pins);
 
     if let Err(e) = insert_res {
+        drop(dedup_sources);
         return Err(e);
     }
 
     // Wake any blocked epoll_wait in case the newly added FD is already ready.
-    // Use `notify_epoll_instance_ref` (which advances `watch_epoch` ONCE and
-    // checks `ep.waiters_count`, the Dekker partner of `wait_for_events`), then
-    // propagate via `notify_wait_key_no_epoch` so nested `EPOLLET` parents do
-    // not observe a synthetic second `watch_epoch` increment.
-    let _ = notify_epoll_instance_ref(ep, false);
+    // Record the ADD `watch_epoch` on any brand-new already-retired perf entry
+    // so eager nested `EPOLLET` parent scans commit this exact epoch without
+    // re-bumping or losing the initial readiness edge.
+    let add_epoch = notify_epoll_instance_ref_returning_epoch(ep, false);
+    if admitted_terminal_notif != 0 && dedup_single_source.0 != 0 {
+        ep.dedup.lock().set_committed_epoch_if_zero(
+            dedup_single_source,
+            admitted_terminal_notif,
+            add_epoch,
+        );
+    } else if let Some(ref sources) = dedup_sources {
+        let mut cache = ep.dedup.lock();
+        for &(src_key, _, term_notif) in sources.as_slice() {
+            if term_notif != 0 {
+                cache.set_committed_epoch_if_zero(src_key, term_notif, add_epoch);
+            }
+        }
+    }
+    drop(dedup_sources);
     if NESTED_EPOLL_USED.load(Ordering::Acquire) || wait_key::has_active_poll_or_uring_waiters() {
         wait_key::notify_wait_key_no_epoch(WaitKey::Epoll(ep.id));
     }
@@ -3469,7 +3667,7 @@ pub fn epoll_ctl_del_for_target(
     write_end: bool,
     evdev_client_id: Option<u64>,
 ) -> Result<(), SyscallError> {
-    let track_dedup = matches!(wait_key, WaitKey::PerfEvent(_) | WaitKey::Epoll(_));
+    let track_dedup = tracks_dedup_key(wait_key) || matches!(wait_key, WaitKey::Epoll(_));
     let removed = {
         let _graph_guard = if track_dedup {
             Some(EPOLL_GRAPH_LOCK.lock())
@@ -3592,7 +3790,7 @@ fn detach_watches_for_key_matching(
     wait_key: WaitKey,
     mut predicate: impl FnMut(&EpollWatch) -> bool,
 ) {
-    let track_dedup = matches!(wait_key, WaitKey::PerfEvent(_) | WaitKey::Epoll(_));
+    let track_dedup = tracks_dedup_key(wait_key) || matches!(wait_key, WaitKey::Epoll(_));
     wait_key::for_each_subscribed_epoll(wait_key, |ep_id, ep_opt| {
         let Some(ep) = ep_opt.or_else(|| get_epoll_instance(ep_id)) else {
             return;
