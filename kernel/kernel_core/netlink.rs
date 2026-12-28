@@ -3269,6 +3269,30 @@ fn handle_genl_request(
 // NETLINK_AUDIT Request Dispatch
 // ============================================================================
 
+/// Prepare a replacement audit ring backlog buffer and acquire a full-budget
+/// transient heap reservation strictly outside `AUDIT_NETLINK_STATE` / `AUDIT_RING`.
+///
+/// Reserving the full runtime audit-ring allowance (`mm::runtime_audit_ring_bytes()`)
+/// ensures that even when multiple resizes overlap (one caller holding a large
+/// displaced ring while another installs a new ring and releases its reservation),
+/// live ring storage never exceeds `fixed_floor + sum(active reservations)`.
+fn prepare_audit_backlog_replacement(
+    backlog_limit: u32,
+) -> Result<(audit::PreparedAuditBacklogBuffer, mm::HeapReservation), SyscallError> {
+    let ring_budget_bytes = mm::runtime_audit_ring_bytes();
+    let max_cap = audit::max_capacity_for_bytes(ring_budget_bytes).max(1);
+    let effective_cap = if backlog_limit == 0 {
+        max_cap
+    } else {
+        (backlog_limit as usize).clamp(1, max_cap)
+    };
+    let peak_res = mm::try_reserve_heap(mm::HeapClass::CoreProcess, ring_budget_bytes)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let (buf, _effective_cap) =
+        audit::prepare_backlog_buffer(effective_cap, max_cap).map_err(|_| SyscallError::ENOMEM)?;
+    Ok((buf, peak_res))
+}
+
 fn handle_audit_request(
     sock: &NetlinkSocketState,
     hdr: &ParsedNlHdr,
@@ -3332,9 +3356,10 @@ fn handle_audit_request(
                 | AUDIT_STATUS_RATE_LIMIT
                 | AUDIT_STATUS_BACKLOG_LIMIT;
 
-            // Validate all requested fields BEFORE allocating or mutating state
-            // so a failed `AUDIT_SET` is completely atomic (e.g. cannot lock
-            // `enabled = 2` on EINVAL, EOPNOTSUPP, or ENOMEM).
+            // Validate all requested fields and pre-allocate replacement storage
+            // plus any ACK payload BEFORE mutating `AUDIT_NETLINK_STATE` or the
+            // audit ring so validation/allocation failures never partially commit.
+            // Final socket enqueue (`enqueue_response`) remains fallible after commit.
             if (mask & AUDIT_STATUS_ENABLED) != 0 && enabled > 2 {
                 return Err(SyscallError::EINVAL);
             }
@@ -3351,19 +3376,23 @@ fn handle_audit_request(
                 return Err(SyscallError::EOPNOTSUPP);
             }
 
-            // Pre-allocate audit ring backlog buffer strictly OUTSIDE
-            // `AUDIT_NETLINK_STATE` lock if `AUDIT_STATUS_BACKLOG_LIMIT` is requested.
-            let prepared_backlog = if (mask & AUDIT_STATUS_BACKLOG_LIMIT) != 0 {
-                let max_cap = audit::DEFAULT_CAPACITY
-                    .saturating_mul(mm::heap_admission::admission_scale())
-                    .min(audit::MAX_CAPACITY);
-                let (buf, _effective_cap) =
-                    audit::prepare_backlog_buffer(backlog_limit as usize, max_cap)
-                        .map_err(|_| SyscallError::ENOMEM)?;
-                Some(buf)
+            // Pre-allocate audit ring backlog buffer and optional ACK payload
+            // strictly OUTSIDE `AUDIT_NETLINK_STATE` lock. Acquire a transient
+            // heap reservation covering the simultaneous replacement buffer peak
+            // until the displaced ring buffer is dropped.
+            let prepared_ack = if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                Some(build_nlmsg_error(hdr, 0, port_id)?)
             } else {
                 None
             };
+
+            let (prepared_backlog, backlog_peak_reservation) =
+                if (mask & AUDIT_STATUS_BACKLOG_LIMIT) != 0 {
+                    let (buf, peak_res) = prepare_audit_backlog_replacement(backlog_limit)?;
+                    (Some(buf), Some(peak_res))
+                } else {
+                    (None, None)
+                };
 
             let displaced_backlog = {
                 let mut st = AUDIT_NETLINK_STATE.lock();
@@ -3371,10 +3400,19 @@ fn handle_audit_request(
                     // Immutable locked mode forbids ANY audit configuration mutation until reboot.
                     drop(st);
                     drop(prepared_backlog);
+                    drop(backlog_peak_reservation);
                     return Err(SyscallError::EPERM);
                 }
                 let displaced = if let Some(buf) = prepared_backlog {
-                    audit::install_backlog_buffer(buf)
+                    match audit::install_backlog_buffer(buf) {
+                        Ok(old) => Some(old),
+                        Err((_err, unused)) => {
+                            drop(st);
+                            drop(unused);
+                            drop(backlog_peak_reservation);
+                            return Err(SyscallError::ECONNREFUSED);
+                        }
+                    }
                 } else {
                     None
                 };
@@ -3384,8 +3422,8 @@ fn handle_audit_request(
                 displaced
             };
             drop(displaced_backlog);
-            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
-                let ack = build_nlmsg_error(hdr, 0, port_id)?;
+            drop(backlog_peak_reservation);
+            if let Some(ack) = prepared_ack {
                 sock.enqueue_response(ack)?;
             }
             Ok(())
@@ -5219,6 +5257,9 @@ fn handle_rtm_delroute(
 }
 
 #[cfg(test)]
+pub(crate) static AUDIT_RING_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::net_namespace::ROOT_NET_NAMESPACE;
@@ -6773,6 +6814,7 @@ mod tests {
     #[test]
     fn netlink_audit_records_user_login_reports_live_stats_and_rejects_unimplemented_set() {
         const AUDIT_USER_LOGIN: u16 = 1112;
+        let _audit_guard = super::AUDIT_RING_TEST_LOCK.lock();
 
         mm::publish_heap_budgets();
         let _ = audit::init(audit::DEFAULT_CAPACITY);
@@ -6933,6 +6975,63 @@ mod tests {
             0
         );
         close_netlink_socket(sock.id);
+    }
+
+    #[test]
+    fn overlapping_audit_backlog_replacements_stay_covered_by_heap_accounting() {
+        let _audit_guard = super::AUDIT_RING_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let _ = audit::init(audit::DEFAULT_CAPACITY);
+        let budget = mm::runtime_audit_ring_bytes();
+
+        // Start from a full-budget ring (64 KiB at 1x) via the production helper.
+        let (init_buf, init_res) =
+            super::prepare_audit_backlog_replacement(audit::DEFAULT_CAPACITY as u32)
+                .expect("prepare initial full ring");
+        let old_init = audit::install_backlog_buffer(init_buf)
+            .ok()
+            .expect("install initial");
+        drop(old_init);
+        drop(init_res);
+
+        // Operation A shrinks to 16 slots (4,032 B slab class) via the production
+        // helper while retaining the displaced 64 KiB buffer across lock release.
+        let (small_buf, res_a) = super::prepare_audit_backlog_replacement(16).expect("prepare A");
+        assert_eq!(res_a.bytes(), budget);
+        let displaced_a = audit::install_backlog_buffer(small_buf)
+            .ok()
+            .expect("install A");
+
+        // Operation B concurrently installs a full-sized ring (64 KiB) via the
+        // production helper, drops its displaced 4,032 B buffer and releases
+        // reservation B while A still holds its displaced 64 KiB buffer.
+        let (large_buf, res_b) =
+            super::prepare_audit_backlog_replacement(audit::DEFAULT_CAPACITY as u32)
+                .expect("prepare B");
+        assert_eq!(res_b.bytes(), budget);
+        let displaced_b = audit::install_backlog_buffer(large_buf)
+            .ok()
+            .expect("install B");
+        drop(displaced_b);
+        drop(res_b);
+
+        // Intermediate boundary: both A's displaced 64 KiB ring AND B's active 64 KiB
+        // ring are live (2 * 64 KiB), strictly covered by fixed floor + res_a.
+        // Assert reservation-local accounting so unrelated parallel tests releasing
+        // their own reservations cannot cause spurious flakes.
+        let active_bytes = audit::ring_capacity_bytes().expect("active ring bytes");
+        let displaced_a_bytes = audit::ring_allocator_charge_bytes(audit::DEFAULT_CAPACITY);
+        let live_total = active_bytes + displaced_a_bytes;
+        let accounted_total = budget + res_a.bytes();
+        assert_eq!(res_a.bytes(), budget);
+        assert!(
+            live_total <= accounted_total,
+            "overlapping replacements exceeded accounting: live={live_total} > accounted={accounted_total}"
+        );
+        assert!(mm::heap_admission_snapshot().reserved_bytes >= budget);
+
+        drop(displaced_a);
+        drop(res_a);
     }
 
     #[test]

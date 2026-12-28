@@ -7795,6 +7795,19 @@ fn finish_syscall(
     )
 }
 
+/// Hosted integration-test entrypoint invoking the production `audit_syscall_exit`
+/// dispatch boundary from an isolated integration binary that owns `AUDIT_RING`.
+#[cfg(feature = "host_harness")]
+pub fn host_test_audit_syscall_exit(
+    syscall_num: u64,
+    args: &[u64; 6],
+    audit_pid: ProcessId,
+    audit_ids: Option<(u32, u32, u64)>,
+    result: &SyscallResult,
+) {
+    audit_syscall_exit(syscall_num, args, audit_pid, audit_ids, None, result);
+}
+
 /// Audit record and LSM exit hook for a dispatched call.
 #[inline]
 fn audit_syscall_exit(
