@@ -4759,11 +4759,20 @@ impl FileSystem for Fat32Fs {
         if let Some((dst_first_slot, dst_short_slot, dst_first_cluster, dst_ino, dst_is_dir)) =
             replacing_dst
         {
-            let (dst_outcome, dst_del_res) = self.mark_slots_deleted_in_chain_tracked(
+            let (mut dst_outcome, dst_del_res) = self.mark_slots_deleted_in_chain_tracked(
                 &new_dir_chain,
                 dst_first_slot,
                 dst_short_slot,
             );
+            if dst_outcome == SlotDeleteOutcome::Unknown {
+                // Retry allocation-free slot verification once before leaving
+                // the destination outcome indeterminate.
+                match self.read_dir_slot(&new_dir_chain, dst_short_slot) {
+                    Ok(v) if v[0] == 0xE5 => dst_outcome = SlotDeleteOutcome::Deleted,
+                    Ok(_) => dst_outcome = SlotDeleteOutcome::Intact,
+                    Err(_) => {}
+                }
+            }
             if dst_outcome == SlotDeleteOutcome::Deleted {
                 _context.mark_target_removed();
                 _context.mark_rename_committed();
@@ -4802,12 +4811,26 @@ impl FileSystem for Fat32Fs {
                 // entry could not be confirmed deleted, leaving competing names
                 // on disk; transition fail-closed to prevent further corruption.
                 self.mark_io_faulted();
+                // On indeterminate (`Unknown`) destination deletion, mark
+                // `rename_committed` WITHOUT `target_removed` or cluster
+                // reclamation so VFS error reconciliation re-probes `new_name`
+                // if reads recover (reconciling the committed rename when the
+                // tombstone actually landed, or falling back to `source_removed`
+                // when the old destination still resolves or reads still fail).
+                if dst_outcome == SlotDeleteOutcome::Unknown {
+                    _context.mark_rename_committed();
+                }
                 if post_commit_err.is_none() {
                     post_commit_err =
                         Some(dst_del_res.as_ref().err().copied().unwrap_or(FsError::Io));
                 }
             }
             if let Err(e) = dst_del_res {
+                if dst_outcome == SlotDeleteOutcome::Deleted {
+                    // Preceding LFN cleanup failed after short-slot deletion;
+                    // fault closed so stale LFN entries cannot be reused.
+                    self.mark_io_faulted();
+                }
                 if post_commit_err.is_none() {
                     post_commit_err = Some(e);
                 }
