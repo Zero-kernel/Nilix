@@ -1425,6 +1425,9 @@ pub fn register_syscall_callbacks() {
         crate::ramfs::reparent_ramfs_cgroup_pages,
         crate::ramfs::has_swapped_ramfs_pages,
     );
+    kernel_core::fuse_channel::register_structural_mutation_complete_hook(
+        crate::topology::notify_unlocked_mutation,
+    );
     kernel_core::syscall::register_vfs_symlink_callback(vfs_symlink_callback);
     kernel_core::syscall::register_vfs_readlink_callback(vfs_readlink_callback);
     kernel_core::syscall::register_vfs_stat_nofollow_callback(vfs_stat_nofollow_callback); // (lstat)

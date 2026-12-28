@@ -40,6 +40,7 @@ static INFLIGHT_UNLOCKED_MUTATIONS: AtomicUsize = AtomicUsize::new(0);
 #[inline]
 pub(crate) fn has_inflight_unlocked_mutations() -> bool {
     INFLIGHT_UNLOCKED_MUTATIONS.load(Ordering::Acquire) != 0
+        || kernel_core::fuse_channel::has_inflight_structural_mutations()
 }
 
 #[inline]

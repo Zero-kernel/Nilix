@@ -655,10 +655,10 @@ fn revalidate_sibling_devpts_mount(
                     continue;
                 }
                 leaf_res.map_err(|err| match err {
-                    FsError::PermDenied => SyscallError::EACCES,
-                    FsError::NoMem => SyscallError::ENOMEM,
-                    FsError::Io => SyscallError::EIO,
-                    _ => SyscallError::ENODEV,
+                    FsError::NoSuchDevice | FsError::NotFound | FsError::NotDir => {
+                        SyscallError::ENODEV
+                    }
+                    other => crate::manager::fs_error_to_syscall(other),
                 })?;
             } else if let Some(ptmx) = ptmx_inode {
                 let Some(track) = ptmx_track else {
@@ -676,10 +676,10 @@ fn revalidate_sibling_devpts_mount(
                     continue;
                 }
                 leaf_res.map_err(|err| match err {
-                    FsError::PermDenied => SyscallError::EACCES,
-                    FsError::NoMem => SyscallError::ENOMEM,
-                    FsError::Io => SyscallError::EIO,
-                    _ => SyscallError::ENODEV,
+                    FsError::NoSuchDevice | FsError::NotFound | FsError::NotDir => {
+                        SyscallError::ENODEV
+                    }
+                    other => crate::manager::fs_error_to_syscall(other),
                 })?;
             }
             let pts_res =
@@ -711,10 +711,10 @@ fn revalidate_sibling_devpts_mount(
                         continue;
                     }
                     recheck.map_err(|err| match err {
-                        FsError::PermDenied => SyscallError::EACCES,
-                        FsError::NoMem => SyscallError::ENOMEM,
-                        FsError::Io => SyscallError::EIO,
-                        _ => SyscallError::ENODEV,
+                        FsError::NoSuchDevice | FsError::NotFound | FsError::NotDir => {
+                            SyscallError::ENODEV
+                        }
+                        other => crate::manager::fs_error_to_syscall(other),
                     })?;
                 } else if let (Some(ptmx), Some(track)) = (ptmx_inode, ptmx_track) {
                     let recheck = verify_tracked_ptmx_leaf(
@@ -729,10 +729,10 @@ fn revalidate_sibling_devpts_mount(
                         continue;
                     }
                     recheck.map_err(|err| match err {
-                        FsError::PermDenied => SyscallError::EACCES,
-                        FsError::NoMem => SyscallError::ENOMEM,
-                        FsError::Io => SyscallError::EIO,
-                        _ => SyscallError::ENODEV,
+                        FsError::NoSuchDevice | FsError::NotFound | FsError::NotDir => {
+                            SyscallError::ENODEV
+                        }
+                        other => crate::manager::fs_error_to_syscall(other),
                     })?;
                 }
             }

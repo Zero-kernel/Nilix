@@ -29513,23 +29513,29 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(exit_fds);
         drop(exit_fs_handle);
         drop(exit_fs_state);
-        if pid == 1 {
+        let pid1_acct_emitted = if pid == 1 {
             // Complete PID 1's exit-time user memory writes (`robust_list`
-            // OWNER_DIED marks and `clear_child_tid` zeroing) BEFORE harvesting
-            // dirty `MAP_SHARED` PTEs and flushing filesystems, while PID 1 is
-            // still `Running` and schedulable (with `teardown_claimed == true`),
-            // so neither user-mode nor kernel-exit writes to shared file
-            // mappings can be stranded after `invoke_vfs_shutdown_sync()`.
+            // OWNER_DIED marks and `clear_child_tid` zeroing), harvest dirty
+            // `MAP_SHARED` PTEs, and emit PID 1's process accounting record
+            // BEFORE flushing filesystems, while PID 1 is still `Running` and
+            // schedulable (with `teardown_claimed == true`), so neither user-mode
+            // writes nor accounting records can be stranded after
+            // `invoke_vfs_shutdown_sync()`.
             run_pid1_pre_zombie_flush_with(
                 &process,
                 pid,
                 tgid,
+                exit_code,
+                crate::acct::is_active(),
                 notify_robust_futex_cleanup,
                 perform_exit_clear_child_tid,
                 harvest_and_stage_dirty_shared_mappings_for_exit,
+                crate::acct::record_process_exit,
                 crate::syscall::invoke_vfs_shutdown_sync,
-            );
-        }
+            )
+        } else {
+            false
+        };
         {
             let mut proc = process.lock();
             // G7 (review D3): group signals this task claimed but never
@@ -29961,8 +29967,10 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 }
                 crate::pty::release_session_ctty(own_group.job());
             }
-            if let Some(info) = acct_exit_info.as_ref() {
-                crate::acct::record_process_exit(info);
+            if !pid1_acct_emitted {
+                if let Some(info) = acct_exit_info.as_ref() {
+                    crate::acct::record_process_exit(info);
+                }
             }
             if tgid == pid {
                 handle_namespace_init_death(pid, &pid_ns_chain);
@@ -34138,15 +34146,19 @@ impl DeferredProcessTeardown {
 /// 2. `clear_child_tid` zeroing + futex wake,
 /// 3. dirty `MAP_SHARED` PTE harvest & page-cache staging,
 /// 4. VFS shutdown durability sweep (`invoke_vfs_shutdown_sync`).
+#[allow(clippy::too_many_arguments)]
 fn run_pid1_pre_zombie_flush_with(
     process: &ProcessArc,
     pid: ProcessId,
     tgid: ProcessId,
+    exit_code: i32,
+    acct_active: bool,
     mut on_robust: impl FnMut(ProcessId, ProcessId, u64, ProcessId),
     mut on_clear_tid: impl FnMut(&ProcessArc, ProcessId, ProcessId, u64, usize),
     mut on_harvest: impl FnMut(&ProcessArc),
+    mut on_acct: impl FnMut(&crate::acct::AcctExitInfo),
     mut on_sync: impl FnMut(),
-) {
+) -> bool {
     let (p1_has_robust, p1_clear_child_tid, p1_gen, p1_owner_tid, p1_mm_space) = {
         let proc = process.lock();
         let owner_tid =
@@ -34167,7 +34179,99 @@ fn run_pid1_pre_zombie_flush_with(
         on_clear_tid(process, pid, tgid, p1_clear_child_tid, p1_mm_space);
     }
     on_harvest(process);
+    // Stage and emit PID 1's accounting record BEFORE `invoke_vfs_shutdown_sync()`
+    // when PID 1 is the last live member of its thread group so the accounting
+    // file write precedes final durability flush and never runs after a FUSE
+    // accounting mount is shut down.
+    let mut acct_emitted = false;
+    if acct_active {
+        let staged = {
+            let proc = process.lock();
+            let is_last_live = !proc.group_live || proc.thread_group.live() <= 1;
+            if is_last_live {
+                let creds = Arc::clone(&proc.credentials);
+                let mut comm = [0u8; 16];
+                let name_bytes = proc.name.as_bytes();
+                let copy_len = name_bytes.len().min(15);
+                comm[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+                let (term_sig, core_dumped) = if proc.tgid == pid && proc.term_sig == 0 {
+                    let (grp_sig, grp_dumped) = proc.thread_group.coredump_outcome();
+                    if grp_sig != 0 {
+                        (grp_sig as u8, grp_dumped)
+                    } else {
+                        (proc.term_sig, proc.core_dumped)
+                    }
+                } else {
+                    (proc.term_sig, proc.core_dumped)
+                };
+                let wait_status = if term_sig != 0 {
+                    (term_sig as i32) | if core_dumped { 0x80 } else { 0 }
+                } else {
+                    (exit_code & 0xff) << 8
+                };
+                Some((
+                    creds,
+                    proc.tgid,
+                    proc.ppid,
+                    wait_status,
+                    term_sig,
+                    core_dumped,
+                    proc.created_at.saturating_mul(1_000_000),
+                    proc.cpu_time
+                        .saturating_sub(proc.sys_ticks as u64)
+                        .saturating_mul(1_000_000),
+                    (proc.sys_ticks as u64).saturating_mul(1_000_000),
+                    comm,
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((
+            creds_arc,
+            acct_pid,
+            acct_ppid,
+            wait_status,
+            term_sig,
+            core_dumped,
+            start_time_ns,
+            user_time_ns,
+            sys_time_ns,
+            comm,
+        )) = staged
+        {
+            let (uid, gid, euid) = {
+                let c = creds_arc.credentials.read();
+                (c.uid, c.gid, c.euid)
+            };
+            let mut ac_flag = 0u8;
+            if euid == 0 {
+                ac_flag |= crate::acct::ASU;
+            }
+            if core_dumped {
+                ac_flag |= crate::acct::ACORE;
+            }
+            if term_sig != 0 {
+                ac_flag |= crate::acct::AXSIG;
+            }
+            let info = crate::acct::AcctExitInfo {
+                pid: acct_pid,
+                ppid: acct_ppid,
+                uid,
+                gid,
+                exit_code: wait_status,
+                flags: ac_flag,
+                start_time_ns,
+                user_time_ns,
+                sys_time_ns,
+                comm,
+            };
+            on_acct(&info);
+            acct_emitted = true;
+        }
+    }
     on_sync();
+    acct_emitted
 }
 
 /// Clear `clear_child_tid` in `process`'s address space and wake one futex
@@ -39022,10 +39126,12 @@ mod cap_clone_reconcile_tests {
 
         let stages: spin::Mutex<alloc::vec::Vec<&'static str>> =
             spin::Mutex::new(alloc::vec::Vec::new());
-        run_pid1_pre_zombie_flush_with(
+        let emitted = run_pid1_pre_zombie_flush_with(
             &pcb,
             1,
             1,
+            7,
+            true,
             |pid, tgid, _gen, owner_tid| {
                 assert_eq!((pid, tgid, owner_tid), (1, 1, 1));
                 assert!(pcb.lock().teardown_claimed.load(Ordering::Acquire));
@@ -39047,17 +39153,49 @@ mod cap_clone_reconcile_tests {
                 assert_eq!(proc_arc.lock().clear_child_tid, 0);
                 stages.lock().push("harvest");
             },
+            |info| {
+                assert_eq!(info.pid, 1);
+                assert_eq!(info.exit_code, 7 << 8);
+                stages.lock().push("acct");
+            },
             || {
                 stages.lock().push("sync");
             },
         );
+        assert!(emitted, "last-live PID 1 must emit accounting before sync");
         assert_eq!(
             stages.lock().as_slice(),
-            &["robust", "clear_tid", "harvest", "sync"],
-            "PID 1 exit-time writes must precede shared-mapping harvest and shutdown sync"
+            &["robust", "clear_tid", "harvest", "acct", "sync"],
+            "PID 1 exit-time writes and accounting must precede shutdown sync"
         );
         assert_eq!(pcb.lock().robust_list_head, 0);
         assert_eq!(pcb.lock().clear_child_tid, 0);
+
+        // Non-last-live sibling thread must NOT emit process accounting early.
+        {
+            let p = pcb.lock();
+            // Test sibling count bump. lint-fetch-add: allow
+            p.thread_group.live.fetch_add(1, Ordering::AcqRel);
+        }
+        let non_last_stages: spin::Mutex<alloc::vec::Vec<&'static str>> =
+            spin::Mutex::new(alloc::vec::Vec::new());
+        let emitted_non_last = run_pid1_pre_zombie_flush_with(
+            &pcb,
+            1,
+            1,
+            7,
+            true,
+            |_, _, _, _| {},
+            |_, _, _, _, _| {},
+            |_| non_last_stages.lock().push("harvest"),
+            |_| non_last_stages.lock().push("acct"),
+            || non_last_stages.lock().push("sync"),
+        );
+        assert!(
+            !emitted_non_last,
+            "non-last-live PID 1 thread must defer accounting to actual last live member"
+        );
+        assert_eq!(non_last_stages.lock().as_slice(), &["harvest", "sync"]);
     }
 }
 

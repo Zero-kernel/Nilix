@@ -2078,12 +2078,15 @@ impl Vfs {
             return Err(FsError::NotSupported);
         }
         let mut cur = candidate.clone();
-        for _ in 0..256 {
+        for _ in 0..4096 {
             if cur.ino() == mount_root_ino {
                 return Ok(false);
             }
             match fs.directory_parent(&cur) {
                 Ok(Some(dp)) => {
+                    if !dp.attached {
+                        return Ok(false);
+                    }
                     if dp.inode.ino() == subdir_ino {
                         return Ok(true);
                     }
@@ -2192,6 +2195,28 @@ impl Vfs {
                 }
             }
             for peer_mount in matching_peers.iter() {
+                let peer_root = peer_mount.root_inode();
+                let peer_fs_root_ino = peer_mount.fs.root_inode().ino();
+                if peer_root.ino() != peer_fs_root_ino
+                    && peer_root.ino() != origin_parent.root_inode().ino()
+                {
+                    let check_dir = if created.root_inode().is_dir() {
+                        Some(Arc::clone(covered_inode))
+                    } else {
+                        created.covered_parent()
+                    };
+                    let contained = match check_dir {
+                        Some(ref dir) if dir.ino() == peer_root.ino() => true,
+                        Some(ref dir) if !peer_mount.fs.is_userspace_blocking() => {
+                            path::is_dir_beneath_root_unlocked(&peer_mount.fs, &peer_root, dir)
+                                .unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                    if !contained {
+                        continue;
+                    }
+                }
                 let already_covered = other_view.mounts.values().any(|c| {
                     c.parent_id == peer_mount.id
                         && c.covered_fs_id == covered_inode.fs_id()
@@ -2439,8 +2464,10 @@ impl Vfs {
         if !context.has_root_cap(kernel_core::process::CAP_SYS_ADMIN) {
             return Err(FsError::PermDenied);
         }
+        let seq_before = topology::structural_sequence();
         let (covered, covered_blocking) =
             self.lookup_using_tracked(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
+        let covered_blocking = covered_blocking || covered.mount.fs.is_userspace_blocking();
         lsm::hook_file_permission(&context.subject, covered.inode.ino(), 1)
             .map_err(|_| FsError::PermDenied)?;
         lsm::hook_file_mount(&context.subject, 0, hash_path(name), 0, 0)
@@ -2454,6 +2481,11 @@ impl Vfs {
         let mut view = table.write_view();
         context.revalidate()?;
         let current = if covered_blocking {
+            if topology.prev_structural_sequence() != seq_before
+                || topology::has_inflight_unlocked_mutations()
+            {
+                return Err(FsError::Again);
+            }
             view.canonical_same_mount(&covered)?
         } else {
             let cur = path::resolve(
@@ -3261,14 +3293,22 @@ impl Vfs {
                         if src_is_mount_root {
                             return Err(SyscallError::EINVAL);
                         }
-                        let Some(cov_inode) = m.covered.as_ref() else {
-                            return Err(SyscallError::EINVAL);
+                        let check_inode = if m.root_inode().is_dir() {
+                            let Some(cov_inode) = m.covered.as_ref() else {
+                                return Err(SyscallError::EINVAL);
+                            };
+                            Arc::clone(cov_inode)
+                        } else {
+                            let Some(pdir) = m.covered_parent() else {
+                                return Err(SyscallError::EINVAL);
+                            };
+                            pdir
                         };
                         match Self::is_inode_under_subdir(
                             &current_src.mount.fs,
                             current_src.inode.ino(),
                             src_root_ino,
-                            cov_inode,
+                            &check_inode,
                         ) {
                             Ok(false) => {}
                             Ok(true) | Err(_) => return Err(SyscallError::EINVAL),
@@ -3364,14 +3404,25 @@ impl Vfs {
                             && !inserted_ids.as_slice().contains(&m.id)
                         {
                             if filter_subdir {
-                                let Some(cov_inode) = m.covered.as_ref() else {
-                                    continue;
+                                let check_inode = if m.root_inode().is_dir() {
+                                    let Some(cov_inode) = m.covered.as_ref() else {
+                                        continue;
+                                    };
+                                    Arc::clone(cov_inode)
+                                } else {
+                                    match m.covered_parent() {
+                                        Some(pdir) => pdir,
+                                        None => {
+                                            clone_err = Some(FsError::NotFound);
+                                            break 'bfs;
+                                        }
+                                    }
                                 };
                                 match Self::is_inode_under_subdir(
                                     &current_src.mount.fs,
                                     src_subdir_ino,
                                     src_mount_root_ino,
-                                    cov_inode,
+                                    &check_inode,
                                 ) {
                                     Ok(false) => continue,
                                     Ok(true) => {}
@@ -3838,6 +3889,10 @@ impl Vfs {
             }
         }
         let mut shared_fs_state: Option<Arc<crate::path::FsWriteState>> = None;
+        let mut pending_fuse_mount: Option<(
+            Arc<crate::fuse::FuseFs>,
+            kernel_core::fuse_channel::PreparedFuseMount,
+        )> = None;
         let fs: Arc<dyn FileSystem> = match fs_name {
             "tmpfs" | "ramfs" => {
                 // Linux `shmem_fill_super` / `ramfs_fill_super` default the root
@@ -4924,8 +4979,11 @@ impl Vfs {
                 }
                 let fuse_end = fh.fuse_endpoint().ok_or(SyscallError::EINVAL)?;
                 let channel = fuse_end.channel();
-                crate::fuse::FuseFs::mount(channel, fuse_opts)
-                    .map_err(crate::manager::fs_error_to_syscall)?
+                let (fuse_fs, prepared) = crate::fuse::FuseFs::prepare(channel, fuse_opts)
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                let fs_dyn: Arc<dyn FileSystem> = Arc::clone(&fuse_fs) as Arc<dyn FileSystem>;
+                pending_fuse_mount = Some((fuse_fs, prepared));
+                fs_dyn
             }
             _ => return Err(SyscallError::ENODEV),
         };
@@ -4996,6 +5054,13 @@ impl Vfs {
                 &retirement,
             )
             .map_err(crate::manager::fs_error_to_syscall)?;
+        if let Some((fuse_fs, prepared)) = pending_fuse_mount.take() {
+            if let Err(err) = fuse_fs.commit_prepared_mount(prepared) {
+                let _ = view.mounts.remove(&created_mount.id);
+                view.recompute_covered_bloom();
+                return Err(crate::manager::fs_error_to_syscall(err));
+            }
+        }
         drop(view);
         self.propagate_mount_to_peers(
             origin_ns_id,
@@ -17456,19 +17521,26 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        // Snapshot bottom-level single-file descendant nodes that live on
-        // blocking parent filesystems BEFORE `topology::write()` so we can
-        // validate their containment, uniqueness, and live covered entries
-        // without holding topology locks across blocking I/O.
+        // Snapshot descendant nodes (BOTH directory descendants and bottom-level
+        // single-file descendants) that live on blocking parent filesystems
+        // BEFORE `topology::write()` so we can validate containment, uniqueness,
+        // and live covered entries without holding topology locks across blocking I/O.
         // Stacked single-file descendants (whose parent node is itself a
         // single-file mount) are validated against their parent's `root_inode`
         // rather than re-looking up the bottom directory entry.
-        struct BlockingDescendantCheck {
-            parent_fs: Arc<dyn FileSystem>,
-            parent_root: Arc<dyn Inode>,
-            parent_dir: Arc<dyn Inode>,
-            covered_inode: Arc<dyn Inode>,
-            track: crate::devpts::ExternalPtmxLeafTrack,
+        enum BlockingDescendantCheck {
+            Dir {
+                parent_fs: Arc<dyn FileSystem>,
+                parent_root: Arc<dyn Inode>,
+                covered_dir: Arc<dyn Inode>,
+            },
+            SingleFile {
+                parent_fs: Arc<dyn FileSystem>,
+                parent_root: Arc<dyn Inode>,
+                parent_dir: Arc<dyn Inode>,
+                covered_inode: Arc<dyn Inode>,
+                track: crate::devpts::ExternalPtmxLeafTrack,
+            },
         }
         let mut blocking_descendants: mm::AdmittedVec<BlockingDescendantCheck> =
             mm::AdmittedVec::new(mm::HeapClass::Vfs);
@@ -17476,9 +17548,6 @@ impl Vfs {
             let nodes_guard = tree.nodes.lock();
             let slice = nodes_guard.as_slice();
             for (idx, node) in slice.iter().enumerate().skip(1) {
-                if node.root_inode.is_dir() {
-                    continue;
-                }
                 let p_idx = node.parent_idx.ok_or(SyscallError::EINVAL)?;
                 if p_idx >= idx {
                     return Err(SyscallError::EINVAL);
@@ -17489,6 +17558,21 @@ impl Vfs {
                     .as_ref()
                     .ok_or(SyscallError::EINVAL)?
                     .clone();
+                if node.root_inode.is_dir() {
+                    if !parent_node.root_inode.is_dir() || !cov_inode.is_dir() {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    if parent_node.fs.is_userspace_blocking() {
+                        blocking_descendants
+                            .try_push(BlockingDescendantCheck::Dir {
+                                parent_fs: parent_node.fs.clone(),
+                                parent_root: Arc::clone(&parent_node.root_inode),
+                                covered_dir: cov_inode,
+                            })
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                    continue;
+                }
                 if !parent_node.root_inode.is_dir() {
                     if cov_inode.fs_id() != parent_node.root_inode.fs_id()
                         || cov_inode.ino() != parent_node.root_inode.ino()
@@ -17508,7 +17592,7 @@ impl Vfs {
                 };
                 if parent_node.fs.is_userspace_blocking() {
                     blocking_descendants
-                        .try_push(BlockingDescendantCheck {
+                        .try_push(BlockingDescendantCheck::SingleFile {
                             parent_fs: parent_node.fs.clone(),
                             parent_root: Arc::clone(&parent_node.root_inode),
                             parent_dir,
@@ -17520,39 +17604,56 @@ impl Vfs {
             }
         }
         let structural_seq_before = topology::structural_sequence();
-        // Pre-validate blocking single-file descendants strictly outside topology locks.
+        // Pre-validate blocking descendants strictly outside topology locks.
         for desc in blocking_descendants.as_slice() {
-            if !path::is_dir_beneath_root_unlocked(
-                &desc.parent_fs,
-                &desc.parent_root,
-                &desc.parent_dir,
-            )
-            .map_err(crate::manager::fs_error_to_syscall)?
-            {
-                return Err(SyscallError::ENOENT);
-            }
-            let Some((_, leaf)) = desc.track.current_leaf_with_gen() else {
-                return Err(SyscallError::ENOENT);
-            };
-            Self::verify_single_file_dest_uniqueness_unlocked(
-                &desc.parent_fs,
-                &desc.parent_root,
-                &desc.covered_inode,
-                Some(&desc.parent_dir),
-                Some(&leaf),
-            )
-            .map_err(crate::manager::fs_error_to_syscall)?;
-            let Some(leaf_str) = leaf.as_str() else {
-                return Err(SyscallError::ENOENT);
-            };
-            match desc.parent_fs.lookup(&desc.parent_dir, leaf_str) {
-                Ok(cur)
-                    if cur.fs_id() == desc.covered_inode.fs_id()
-                        && cur.ino() == desc.covered_inode.ino() => {}
-                Ok(_) | Err(FsError::NotFound | FsError::NotDir) => {
-                    return Err(SyscallError::ENOENT);
+            match desc {
+                BlockingDescendantCheck::Dir {
+                    parent_fs,
+                    parent_root,
+                    covered_dir,
+                } => {
+                    if !path::is_dir_beneath_root_unlocked(parent_fs, parent_root, covered_dir)
+                        .map_err(crate::manager::fs_error_to_syscall)?
+                    {
+                        return Err(SyscallError::ENOENT);
+                    }
                 }
-                Err(err) => return Err(crate::manager::fs_error_to_syscall(err)),
+                BlockingDescendantCheck::SingleFile {
+                    parent_fs,
+                    parent_root,
+                    parent_dir,
+                    covered_inode,
+                    track,
+                } => {
+                    if !path::is_dir_beneath_root_unlocked(parent_fs, parent_root, parent_dir)
+                        .map_err(crate::manager::fs_error_to_syscall)?
+                    {
+                        return Err(SyscallError::ENOENT);
+                    }
+                    let Some((_, leaf)) = track.current_leaf_with_gen() else {
+                        return Err(SyscallError::ENOENT);
+                    };
+                    Self::verify_single_file_dest_uniqueness_unlocked(
+                        parent_fs,
+                        parent_root,
+                        covered_inode,
+                        Some(parent_dir),
+                        Some(&leaf),
+                    )
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                    let Some(leaf_str) = leaf.as_str() else {
+                        return Err(SyscallError::ENOENT);
+                    };
+                    match parent_fs.lookup(parent_dir, leaf_str) {
+                        Ok(cur)
+                            if cur.fs_id() == covered_inode.fs_id()
+                                && cur.ino() == covered_inode.ino() => {}
+                        Ok(_) | Err(FsError::NotFound | FsError::NotDir) => {
+                            return Err(SyscallError::ENOENT);
+                        }
+                        Err(err) => return Err(crate::manager::fs_error_to_syscall(err)),
+                    }
+                }
             }
         }
         let (pre_target, pre_track, target_blocking) = self
@@ -17569,12 +17670,17 @@ impl Vfs {
                         handle.resolved_path(locks.view())?
                     };
                     // Enforce directory/non-directory compatibility BEFORE
-                    // single-file leaf recovery so attaching a single-file tree
-                    // onto `AT_FDCWD` / a directory FD returns `ENOTDIR`.
+                    // connectivity or single-file leaf recovery so attaching a
+                    // mismatched tree onto `AT_FDCWD` / FD returns `ENOTDIR`.
                     if root_is_dir != r.inode.is_dir() {
                         return Err(FsError::NotDir);
                     }
-                    if !root_is_dir && r.mount.covered_leaf_track().is_none() {
+                    if root_is_dir {
+                        if !path::is_inode_beneath_mount_root_locks(&r.mount, &r.inode, locks)? {
+                            return Err(FsError::NotFound);
+                        }
+                        (r, None, None)
+                    } else if r.mount.covered_leaf_track().is_none() {
                         let blocking = r.mount.fs.is_userspace_blocking();
                         // Single-file mounts are keyed by `(parent_mount_id,
                         // covered_fs_id, covered_ino)`, so multi-hard-link
@@ -17673,7 +17779,15 @@ impl Vfs {
                     }
                     let resolved_leaf =
                         leaf.or_else(|| crate::traits::PinnedLeafName::from_path(path_str));
-                    if !root_is_dir && found.mount.covered_leaf_track().is_none() {
+                    if root_is_dir {
+                        if !path::is_inode_beneath_mount_root_locks(
+                            &found.mount,
+                            &found.inode,
+                            locks,
+                        )? {
+                            return Err(FsError::NotFound);
+                        }
+                    } else if found.mount.covered_leaf_track().is_none() {
                         let blocking = found.mount.fs.is_userspace_blocking();
                         let mount_root = found.mount.root_inode();
                         locks.with_released_if(blocking, || {
@@ -17798,7 +17912,17 @@ impl Vfs {
             if !resolved.same(&pre_target) {
                 return Err(SyscallError::EAGAIN);
             }
-            if !root_is_dir && resolved.mount.covered_leaf_track().is_none() {
+            if root_is_dir {
+                if !path::is_inode_beneath_mount_root_locks(
+                    &resolved.mount,
+                    &resolved.inode,
+                    &mut borrowed,
+                )
+                .map_err(crate::manager::fs_error_to_syscall)?
+                {
+                    return Err(SyscallError::ENOENT);
+                }
+            } else if resolved.mount.covered_leaf_track().is_none() {
                 let Some((ref parent_inode, ref track)) = pre_track else {
                     return Err(SyscallError::EAGAIN);
                 };
@@ -17854,7 +17978,18 @@ impl Vfs {
             if !resolved.same(&pre_target) {
                 return Err(SyscallError::EAGAIN);
             }
-            if !root_is_dir && resolved.mount.covered_leaf_track().is_none() {
+            if root_is_dir {
+                let mut borrowed = path::ViewLock::Borrowed(&view);
+                if !path::is_inode_beneath_mount_root_locks(
+                    &resolved.mount,
+                    &resolved.inode,
+                    &mut borrowed,
+                )
+                .map_err(crate::manager::fs_error_to_syscall)?
+                {
+                    return Err(SyscallError::ENOENT);
+                }
+            } else if resolved.mount.covered_leaf_track().is_none() {
                 let Some((ref parent_inode, ref track)) = pre_track else {
                     return Err(SyscallError::EAGAIN);
                 };
@@ -17937,24 +18072,43 @@ impl Vfs {
             (None, None)
         };
         let nodes_guard = tree.nodes.lock();
-        // Validate EVERY cloned single-file descendant node BEFORE mutating
-        // `view.mounts`, rejecting invalidated/unlinked/escaped/multi-link
-        // descendants atomically across the entire detached tree.
+        // Validate EVERY cloned descendant node (both directory descendants and
+        // single-file descendants) BEFORE mutating `view.mounts`, rejecting
+        // invalidated/unlinked/escaped/multi-link descendants atomically across
+        // the entire detached tree.
         // Stacked single-file layers (parent is itself a single-file mount) are
         // validated against their parent's `root_inode` while the bottom layer
         // validates the underlying directory entry, containment, and uniqueness.
         {
             let slice = nodes_guard.as_slice();
             for (idx, node) in slice.iter().enumerate().skip(1) {
-                if node.root_inode.is_dir() {
-                    continue;
-                }
                 let p_idx = node.parent_idx.ok_or(SyscallError::EINVAL)?;
                 if p_idx >= idx {
                     return Err(SyscallError::EINVAL);
                 }
                 let parent_node = slice.get(p_idx).ok_or(SyscallError::EINVAL)?;
                 let cov_inode = node.covered_inode.as_ref().ok_or(SyscallError::EINVAL)?;
+                if node.root_inode.is_dir() {
+                    if !parent_node.root_inode.is_dir() || !cov_inode.is_dir() {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    if parent_node.fs.is_userspace_blocking() {
+                        if topology.prev_structural_sequence() != structural_seq_before
+                            || topology::has_inflight_unlocked_mutations()
+                        {
+                            return Err(SyscallError::EAGAIN);
+                        }
+                    } else if !path::is_dir_beneath_root_unlocked(
+                        &parent_node.fs,
+                        &parent_node.root_inode,
+                        cov_inode,
+                    )
+                    .map_err(crate::manager::fs_error_to_syscall)?
+                    {
+                        return Err(SyscallError::ENOENT);
+                    }
+                    continue;
+                }
                 if !parent_node.root_inode.is_dir() {
                     if cov_inode.fs_id() != parent_node.root_inode.fs_id()
                         || cov_inode.ino() != parent_node.root_inode.ino()
@@ -18191,8 +18345,9 @@ impl Vfs {
             FinalLink::Return
         };
         let structural_seq_before = topology::structural_sequence();
-        let (pre_src, pre_dst, move_blocking) = self
+        let (pre_src, pre_dst, pre_dst_track, move_blocking) = self
             .observe_locks(&context, |locks| {
+                const AT_FDCWD: i32 = -100;
                 let s = Self::resolve_target_in_locks(
                     &context,
                     locks,
@@ -18202,19 +18357,176 @@ impl Vfs {
                     from_final,
                     from_empty,
                 )?;
-                let d = Self::resolve_target_in_locks(
-                    &context,
-                    locks,
-                    to_dfd,
-                    to_base.as_ref(),
-                    to_str,
-                    to_final,
-                    to_empty,
-                )?;
+                let src_is_dir = s.mount.root_inode().is_dir();
+                let (d, dst_parent_inode, dst_leaf) = if to_str.is_empty() {
+                    if !to_empty {
+                        return Err(FsError::NotFound);
+                    }
+                    let r = if to_dfd == AT_FDCWD {
+                        path::handle_path(&context.fs.cwd, locks.view())?
+                    } else {
+                        let handle = to_base.as_ref().ok_or(FsError::BadFd)?;
+                        handle.resolved_path(locks.view())?
+                    };
+                    if src_is_dir != r.inode.is_dir() {
+                        return Err(FsError::NotDir);
+                    }
+                    if src_is_dir {
+                        if !path::is_inode_beneath_mount_root_locks(&r.mount, &r.inode, locks)? {
+                            return Err(FsError::NotFound);
+                        }
+                        (r, None, None)
+                    } else if r.mount.covered_leaf_track().is_none() {
+                        let blocking = r.mount.fs.is_userspace_blocking();
+                        let verified_single_link =
+                            match locks.with_released_if(blocking, || r.inode.stat()) {
+                                Ok(st) if st.nlink == 0 => return Err(FsError::NotFound),
+                                Ok(st) if st.nlink > 1 => return Err(FsError::Invalid),
+                                Ok(_) => true,
+                                Err(FsError::NotFound) => return Err(FsError::NotFound),
+                                Err(FsError::NotSupported) => false,
+                                Err(err) => return Err(err),
+                            };
+                        let saved_parent = to_base
+                            .as_ref()
+                            .and_then(|h| h.offset.parent_dir())
+                            .cloned();
+                        let saved_leaf = to_base
+                            .as_ref()
+                            .and_then(|h| h.offset.parent_leaf())
+                            .and_then(crate::traits::PinnedLeafName::from_path);
+                        let search = locks.with_released_if(blocking, || {
+                            if !verified_single_link {
+                                return path::find_parent_and_leaf_in_mount_unlocked(
+                                    &r.mount, &r.inode,
+                                );
+                            }
+                            if let Some(ref pdir) = saved_parent {
+                                if let Some(sleaf) = saved_leaf {
+                                    if let Some(leaf_str) = sleaf.as_str() {
+                                        match r.mount.fs.lookup(pdir, leaf_str) {
+                                            Ok(cur)
+                                                if cur.fs_id() == r.inode.fs_id()
+                                                    && cur.ino() == r.inode.ino() =>
+                                            {
+                                                return Ok(path::ParentLeafSearch::Found(
+                                                    Arc::clone(pdir),
+                                                    sleaf,
+                                                ));
+                                            }
+                                            Ok(_) | Err(FsError::NotFound) => {}
+                                            Err(err) => return Err(err),
+                                        }
+                                    }
+                                }
+                                match path::find_unique_child_leaf_in_parent_unlocked(
+                                    &r.mount, pdir, &r.inode,
+                                )? {
+                                    path::ParentLeafSearch::NotFound => {
+                                        path::find_parent_and_leaf_in_mount_unlocked(
+                                            &r.mount, &r.inode,
+                                        )
+                                    }
+                                    other => Ok(other),
+                                }
+                            } else {
+                                path::find_parent_and_leaf_in_mount_unlocked(&r.mount, &r.inode)
+                            }
+                        })?;
+                        match search {
+                            path::ParentLeafSearch::Found(parent_dir, found_leaf) => {
+                                (r, Some(parent_dir), Some(found_leaf))
+                            }
+                            path::ParentLeafSearch::NotFound => return Err(FsError::NotFound),
+                            path::ParentLeafSearch::LimitExceeded => return Err(FsError::Again),
+                            path::ParentLeafSearch::Ambiguous => return Err(FsError::Invalid),
+                        }
+                    } else {
+                        (r, None, None)
+                    }
+                } else {
+                    let base = match to_base.as_ref() {
+                        Some(h) => Some(h.resolved_path(locks.view())?),
+                        None => None,
+                    };
+                    let (res, parent_rp, leaf) = path::resolve_at_with_parent_and_leaf_locks(
+                        &context,
+                        locks,
+                        base.as_ref(),
+                        to_str,
+                        ResolveFlags::empty(),
+                        to_final,
+                        false,
+                        !src_is_dir,
+                    )?;
+                    let found = res.found()?;
+                    if src_is_dir != found.inode.is_dir() {
+                        return Err(FsError::NotDir);
+                    }
+                    let resolved_leaf =
+                        leaf.or_else(|| crate::traits::PinnedLeafName::from_path(to_str));
+                    if src_is_dir {
+                        if !path::is_inode_beneath_mount_root_locks(
+                            &found.mount,
+                            &found.inode,
+                            locks,
+                        )? {
+                            return Err(FsError::NotFound);
+                        }
+                    } else if found.mount.covered_leaf_track().is_none() {
+                        let blocking = found.mount.fs.is_userspace_blocking();
+                        let mount_root = found.mount.root_inode();
+                        locks.with_released_if(blocking, || {
+                            Self::verify_single_file_dest_uniqueness_unlocked(
+                                &found.mount.fs,
+                                &mount_root,
+                                &found.inode,
+                                parent_rp.as_ref().map(|p| &p.inode),
+                                resolved_leaf.as_ref(),
+                            )
+                        })?;
+                    }
+                    (found, parent_rp.map(|p| p.inode), resolved_leaf)
+                };
+                let pre_track = if !src_is_dir && d.mount.covered_leaf_track().is_none() {
+                    let (Some(parent_inode), Some(leaf)) = (dst_parent_inode, dst_leaf) else {
+                        return Err(FsError::Invalid);
+                    };
+                    if !path::is_inode_beneath_mount_root_locks(&d.mount, &parent_inode, locks)? {
+                        return Err(FsError::NotFound);
+                    }
+                    let fs_blocking = d.mount.fs.is_userspace_blocking();
+                    let epoch_before = locks.view().epoch;
+                    let track = crate::devpts::register_external_ptmx_tracker(
+                        parent_inode.fs_id(),
+                        parent_inode.ino(),
+                        d.inode.ino(),
+                        Some(leaf),
+                    )?;
+                    match crate::devpts::verify_tracked_ptmx_leaf(
+                        &track,
+                        locks,
+                        fs_blocking,
+                        &d.mount.fs,
+                        &parent_inode,
+                        &d.inode,
+                    ) {
+                        Ok(()) => {
+                            if fs_blocking && locks.view().epoch != epoch_before {
+                                return Err(FsError::Again);
+                            }
+                            Some((parent_inode, track))
+                        }
+                        Err(FsError::NoSuchDevice) => return Err(FsError::Again),
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
+                };
                 let blocking = locks.touched_blocking()
                     || s.mount.fs.is_userspace_blocking()
                     || d.mount.fs.is_userspace_blocking();
-                Ok((s, d, blocking))
+                Ok((s, d, pre_track, blocking))
             })
             .map_err(crate::manager::fs_error_to_syscall)?;
         let table = self
@@ -18234,18 +18546,28 @@ impl Vfs {
             context
                 .revalidate()
                 .map_err(crate::manager::fs_error_to_syscall)?;
+            let src_is_dir = pre_src.mount.root_inode().is_dir();
             let (current_src, current_dst) = if move_blocking {
                 if topology.prev_structural_sequence() != structural_seq_before
                     || topology::has_inflight_unlocked_mutations()
                 {
                     return Err(SyscallError::EAGAIN);
                 }
-                (
-                    view.canonical_same_mount(&pre_src)
-                        .map_err(crate::manager::fs_error_to_syscall)?,
-                    view.canonical_same_mount(&pre_dst)
-                        .map_err(crate::manager::fs_error_to_syscall)?,
-                )
+                let cur_s = view
+                    .canonical_same_mount(&pre_src)
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                let cur_d = view
+                    .canonical_same_mount(&pre_dst)
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                if !src_is_dir && cur_d.mount.covered_leaf_track().is_none() {
+                    let Some((_, ref track)) = pre_dst_track else {
+                        return Err(SyscallError::EAGAIN);
+                    };
+                    if track.current_leaf_with_gen().is_none() {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                }
+                (cur_s, cur_d)
             } else {
                 let cur_s = Self::resolve_target_in_view(
                     &context,
@@ -18257,19 +18579,149 @@ impl Vfs {
                     from_empty,
                 )
                 .map_err(crate::manager::fs_error_to_syscall)?;
-                let cur_d = Self::resolve_target_in_view(
-                    &context,
-                    &view,
-                    to_dfd,
-                    to_base.as_ref(),
-                    to_str,
-                    to_final,
-                    to_empty,
-                )
-                .map_err(crate::manager::fs_error_to_syscall)?;
-                if !cur_s.same(&pre_src) || !cur_d.same(&pre_dst) {
+                if !cur_s.same(&pre_src) {
                     return Err(SyscallError::EAGAIN);
                 }
+                let cur_d = if !to_str.is_empty() {
+                    let base = match to_base.as_ref() {
+                        Some(h) => Some(
+                            h.resolved_path(&view)
+                                .map_err(crate::manager::fs_error_to_syscall)?,
+                        ),
+                        None => None,
+                    };
+                    let mut borrowed = path::ViewLock::Borrowed(&view);
+                    let (res, cur_parent, _cur_leaf) = path::resolve_at_with_parent_and_leaf_locks(
+                        &context,
+                        &mut borrowed,
+                        base.as_ref(),
+                        to_str,
+                        ResolveFlags::empty(),
+                        to_final,
+                        false,
+                        !src_is_dir,
+                    )
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                    let resolved = res.found().map_err(crate::manager::fs_error_to_syscall)?;
+                    if !resolved.same(&pre_dst) {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    if src_is_dir {
+                        if !path::is_inode_beneath_mount_root_locks(
+                            &resolved.mount,
+                            &resolved.inode,
+                            &mut borrowed,
+                        )
+                        .map_err(crate::manager::fs_error_to_syscall)?
+                        {
+                            return Err(SyscallError::ENOENT);
+                        }
+                    } else if resolved.mount.covered_leaf_track().is_none() {
+                        let Some((ref parent_inode, ref track)) = pre_dst_track else {
+                            return Err(SyscallError::EAGAIN);
+                        };
+                        if !cur_parent.as_ref().is_some_and(|p| {
+                            p.inode.fs_id() == parent_inode.fs_id()
+                                && p.inode.ino() == parent_inode.ino()
+                        }) {
+                            return Err(SyscallError::EAGAIN);
+                        }
+                        let cur_live_leaf = track.current_leaf_with_gen().map(|(_, l)| l);
+                        let mount_root = resolved.mount.root_inode();
+                        Self::verify_single_file_dest_uniqueness_unlocked(
+                            &resolved.mount.fs,
+                            &mount_root,
+                            &resolved.inode,
+                            Some(parent_inode),
+                            cur_live_leaf.as_ref(),
+                        )
+                        .map_err(crate::manager::fs_error_to_syscall)?;
+                        if !path::is_inode_beneath_mount_root_locks(
+                            &resolved.mount,
+                            parent_inode,
+                            &mut borrowed,
+                        )
+                        .map_err(crate::manager::fs_error_to_syscall)?
+                        {
+                            return Err(SyscallError::ENOENT);
+                        }
+                        match crate::devpts::verify_tracked_ptmx_leaf(
+                            track,
+                            &mut borrowed,
+                            false,
+                            &resolved.mount.fs,
+                            parent_inode,
+                            &resolved.inode,
+                        ) {
+                            Ok(()) => {}
+                            Err(FsError::NoSuchDevice) => return Err(SyscallError::EAGAIN),
+                            Err(err) => return Err(crate::manager::fs_error_to_syscall(err)),
+                        }
+                    }
+                    resolved
+                } else {
+                    let resolved = Self::resolve_target_in_view(
+                        &context,
+                        &view,
+                        to_dfd,
+                        to_base.as_ref(),
+                        to_str,
+                        to_final,
+                        to_empty,
+                    )
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                    if !resolved.same(&pre_dst) {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    let mut borrowed = path::ViewLock::Borrowed(&view);
+                    if src_is_dir {
+                        if !path::is_inode_beneath_mount_root_locks(
+                            &resolved.mount,
+                            &resolved.inode,
+                            &mut borrowed,
+                        )
+                        .map_err(crate::manager::fs_error_to_syscall)?
+                        {
+                            return Err(SyscallError::ENOENT);
+                        }
+                    } else if resolved.mount.covered_leaf_track().is_none() {
+                        let Some((ref parent_inode, ref track)) = pre_dst_track else {
+                            return Err(SyscallError::EAGAIN);
+                        };
+                        let cur_live_leaf = track.current_leaf_with_gen().map(|(_, l)| l);
+                        let mount_root = resolved.mount.root_inode();
+                        Self::verify_single_file_dest_uniqueness_unlocked(
+                            &resolved.mount.fs,
+                            &mount_root,
+                            &resolved.inode,
+                            Some(parent_inode),
+                            cur_live_leaf.as_ref(),
+                        )
+                        .map_err(crate::manager::fs_error_to_syscall)?;
+                        if !path::is_inode_beneath_mount_root_locks(
+                            &resolved.mount,
+                            parent_inode,
+                            &mut borrowed,
+                        )
+                        .map_err(crate::manager::fs_error_to_syscall)?
+                        {
+                            return Err(SyscallError::ENOENT);
+                        }
+                        match crate::devpts::verify_tracked_ptmx_leaf(
+                            track,
+                            &mut borrowed,
+                            false,
+                            &resolved.mount.fs,
+                            parent_inode,
+                            &resolved.inode,
+                        ) {
+                            Ok(()) => {}
+                            Err(FsError::NoSuchDevice) => return Err(SyscallError::EAGAIN),
+                            Err(err) => return Err(crate::manager::fs_error_to_syscall(err)),
+                        }
+                    }
+                    resolved
+                };
                 (cur_s, cur_d)
             };
 
@@ -18289,9 +18741,20 @@ impl Vfs {
             {
                 return Err(SyscallError::EINVAL);
             }
-            if !current_dst.inode.is_dir() {
+            if current_src.mount.root_inode().is_dir() != current_dst.inode.is_dir() {
                 return Err(SyscallError::ENOTDIR);
             }
+            let (move_root_track, move_root_parent) = if !current_src.mount.root_inode().is_dir() {
+                if let Some(track) = current_dst.mount.covered_leaf_track() {
+                    (Some(track), current_dst.mount.covered_parent())
+                } else if let Some((pdir, track)) = pre_dst_track {
+                    (Some(track), Some(pdir))
+                } else {
+                    return Err(SyscallError::EAGAIN);
+                }
+            } else {
+                (None, None)
+            };
             // Reject moving a mount onto itself or inside its own subtree.
             let mut cursor = Some(current_dst.mount.clone());
             while let Some(m) = cursor {
@@ -18378,7 +18841,21 @@ impl Vfs {
                 }
                 .map_err(crate::manager::fs_error_to_syscall)?;
                 replacement.bind_owner_table(view.ns_id, &table);
-                if idx > 0 {
+                if idx == 0 {
+                    if let Some(ref track) = move_root_track {
+                        replacement.set_covered_leaf_track(track.clone());
+                    }
+                    if let Some(ref pdir) = move_root_parent {
+                        replacement.set_covered_parent(Arc::clone(pdir));
+                    }
+                } else if !old_m.root_inode().is_dir() && !covered_rp.mount.root_inode().is_dir() {
+                    if let Some(track) = covered_rp.mount.covered_leaf_track() {
+                        replacement.set_covered_leaf_track(track);
+                    }
+                    if let Some(pdir) = covered_rp.mount.covered_parent() {
+                        replacement.set_covered_parent(pdir);
+                    }
+                } else {
                     if let Some(track) = old_m.covered_leaf_track() {
                         replacement.set_covered_leaf_track(track);
                     }
@@ -19456,6 +19933,7 @@ impl Vfs {
         H: FnOnce(&OperationContext, &ResolvedPath, &ResolvedPath) -> Result<(), FsError>,
     {
         Self::check_landlock_mount(&context)?;
+        let seq_before = topology::structural_sequence();
         let (new_root, put_old, pivot_blocking) = self.observe_locks(&context, |locks| {
             Self::pivot_pair_locks(&context, locks, new_name, old_name)
         })?;
@@ -19468,6 +19946,11 @@ impl Vfs {
             let mut view = table.write_view();
             context.revalidate()?;
             let (current_new, current_old) = if pivot_blocking {
+                if topology.prev_structural_sequence() != seq_before
+                    || topology::has_inflight_unlocked_mutations()
+                {
+                    return Err(FsError::Again);
+                }
                 let cn = view.canonical_same_mount(&new_root)?;
                 let co = view.canonical_same_mount(&put_old)?;
                 let root = view.root_path()?;
@@ -30774,6 +31257,7 @@ mod tests {
         const MS_BIND: u64 = 4096;
 
         let _serial = crate::HEAP_TEST_LOCK.lock();
+        lsm::init();
         mm::publish_heap_budgets();
         let vfs = Arc::new(fixture());
         let root_ctx = || context_at(&vfs, "/", "/", 0);
@@ -32461,6 +32945,8 @@ mod tests {
             // Mount single-file over `/hl_iso/single`, keeping an underlying FD.
             vfs.create_trusted("/hl_iso/single", FileMode::regular(0o644))
                 .expect("create /hl_iso/single");
+            vfs.create_trusted("/hl_iso/uncovered", FileMode::regular(0o644))
+                .expect("create /hl_iso/uncovered");
             let underlying_fd = vfs
                 .open_trusted("/hl_iso/single", OpenFlags::new(OpenFlags::O_PATH), 0)
                 .expect("open underlying O_PATH /hl_iso/single");
@@ -32474,31 +32960,114 @@ mod tests {
                 Some(root_ctx()),
             )
             .expect("legacy MS_BIND onto single-link /hl_iso/single succeeds");
-            // `fast_link_abs` must not bypass mount crossing to link the underlying inode.
+            // Positive control: `fast_link_abs` with current `syscall_slow_event_seq()`
+            // handles an uncovered same-directory file on the fast path (`Ok(Some(()))`).
+            let ev_seq = kernel_core::process::syscall_slow_event_seq();
             assert_eq!(
-                vfs.fast_link_abs("/hl_iso/single", "/hl_iso/fast_alias", false, 0, 0, 0)
+                vfs.fast_link_abs(
+                    "/hl_iso/uncovered",
+                    "/hl_iso/uncovered_alias",
+                    false,
+                    0,
+                    0,
+                    ev_seq,
+                )
+                .expect("fast_link_abs uncovered positive control"),
+                Some(()),
+                "fast_link_abs must be eligible on uncovered same-dir entry"
+            );
+            // `fast_link_abs` with current `syscall_slow_event_seq()` must NOT
+            // bypass mount crossing to link the underlying covered inode.
+            let ev_seq2 = kernel_core::process::syscall_slow_event_seq();
+            assert_eq!(
+                vfs.fast_link_abs("/hl_iso/single", "/hl_iso/fast_alias", false, 0, 0, ev_seq2,)
                     .expect("fast_link_abs should defer covered same-dir entry"),
                 None,
                 "fast_link_abs must defer covered mountpoint to link_at"
             );
-            // Hard-linking the covered underlying inode directly via `AT_EMPTY_PATH`
-            // must be rejected with `FsError::Busy`.
-            let underlying_rp = underlying_fd
-                .as_any()
-                .downcast_ref::<crate::traits::FileHandle>()
-                .expect("FileHandle")
-                .clone();
+            assert_eq!(
+                vfs.lookup_using(
+                    "/hl_iso/fast_alias",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .err(),
+                Some(FsError::NotFound),
+                "deferred fast_link_abs must not create /hl_iso/fast_alias"
+            );
+            // Hard-linking the covered underlying inode directly via
+            // `link_at(fd, "", AT_FDCWD, "/hl_iso/fd_alias", false, true)`
+            // must be rejected with `FsError::Busy` and leave destination absent.
             {
-                let _topo = topology::read();
-                let tbl = vfs.ensure_namespace_table(&ns).expect("ns table");
-                let view = tbl.view.read();
-                let rp = underlying_rp.resolved_path(&view).expect("resolved_path");
-                assert!(
-                    vfs.covered_in_any_namespace(&rp.inode),
-                    "mounted single-file underlying inode must report covered_in_any_namespace"
+                let [link_pid] = kernel_core::process::reserve_test_pids::<1>();
+                let prev_pid = kernel_core::current_pid();
+                struct CleanupLinkProc {
+                    pid: kernel_core::ProcessId,
+                    proc: kernel_core::process::ProcessArc,
+                    prev: Option<kernel_core::ProcessId>,
+                }
+                impl Drop for CleanupLinkProc {
+                    fn drop(&mut self) {
+                        kernel_core::process::set_current_pid(self.prev);
+                        kernel_core::process::remove_process_for_test(self.pid, &self.proc);
+                    }
+                }
+                let link_proc = kernel_core::process::Process::try_new_pcb(
+                    link_pid,
+                    1,
+                    kernel_core::process::ProcessNameSnapshot::from_parts("hl-linkat", ""),
+                    120,
+                )
+                .expect("alloc hl-linkat pcb");
+                let root_dir = vfs
+                    .lookup_using("/", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+                    .expect("lookup /")
+                    .directory_handle()
+                    .expect("dir handle");
+                {
+                    let creds = link_proc.lock().shared_credentials();
+                    creds.hosted_mutate_credentials(|c| {
+                        *c = kernel_core::process::Credentials::with_ids(0, 0, 0, 0);
+                    });
+                    let mut p = link_proc.lock();
+                    p.state = kernel_core::process::ProcessState::Running;
+                    let _ = p.fs.replace(kernel_core::fs_context::FsContextState {
+                        root: Some(Arc::clone(&root_dir)),
+                        cwd: Some(root_dir),
+                        chrooted: false,
+                        generation: 1,
+                    });
+                }
+                let fd_num = link_proc
+                    .lock()
+                    .allocate_fd_with_cloexec(underlying_fd, false)
+                    .expect("allocate underlying fd");
+                kernel_core::process::insert_process_for_test(link_pid, Arc::clone(&link_proc));
+                kernel_core::process::set_current_pid(Some(link_pid));
+                let _cleanup = CleanupLinkProc {
+                    pid: link_pid,
+                    proc: link_proc,
+                    prev: prev_pid,
+                };
+                assert_eq!(
+                    vfs.link_at(fd_num, "", AT_FDCWD, "/hl_iso/fd_alias", false, true)
+                        .err(),
+                    Some(FsError::Busy),
+                    "link_at(AT_EMPTY_PATH) on covered underlying inode must return Busy"
+                );
+                assert_eq!(
+                    vfs.lookup_using(
+                        "/hl_iso/fd_alias",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .err(),
+                    Some(FsError::NotFound),
+                    "rejected link_at must leave /hl_iso/fd_alias absent"
                 );
             }
-            drop(underlying_fd);
         }
 
         // 8e) A37 / B-R6-6: Subtree bind on a filesystem whose `directory_parent()`
@@ -32758,6 +33327,15 @@ mod tests {
                     name: &str,
                 ) -> Result<Arc<dyn Inode>, FsError> {
                     self.inner.lookup(parent, name)
+                }
+                fn directory_parent(
+                    &self,
+                    inode: &Arc<dyn Inode>,
+                ) -> Result<Option<crate::traits::DirectoryParent>, FsError> {
+                    self.inner.directory_parent(inode)
+                }
+                fn is_inode_unlinked(&self, inode: &Arc<dyn Inode>) -> bool {
+                    self.inner.is_inode_unlinked(inode)
                 }
                 fn create(
                     &self,
@@ -33214,7 +33792,615 @@ mod tests {
                     "legacy MS_MOVE during post-coverage blocking unlink window must return EAGAIN"
                 );
             }
+
+            // (i) A40 / B-R7-5: `Vfs::mount()` on a blocking destination must
+            //     return `FsError::Again` when an unlocked blocking mutation is active.
+            {
+                vfs.create_trusted("/sf_blk/direct_mnt_dst", FileMode::directory(0o755))
+                    .expect("mkdir /sf_blk/direct_mnt_dst");
+                let [mnt_pid] = kernel_core::process::reserve_test_pids::<1>();
+                let prev_pid = kernel_core::current_pid();
+                struct CleanupMntProc {
+                    pid: kernel_core::ProcessId,
+                    proc: kernel_core::process::ProcessArc,
+                    prev: Option<kernel_core::ProcessId>,
+                }
+                impl Drop for CleanupMntProc {
+                    fn drop(&mut self) {
+                        kernel_core::process::set_current_pid(self.prev);
+                        kernel_core::process::remove_process_for_test(self.pid, &self.proc);
+                    }
+                }
+                let mnt_proc = kernel_core::process::Process::try_new_pcb(
+                    mnt_pid,
+                    1,
+                    kernel_core::process::ProcessNameSnapshot::from_parts("blk-mnt", ""),
+                    120,
+                )
+                .expect("alloc blk-mnt pcb");
+                let root_dir = vfs
+                    .lookup_using("/", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+                    .expect("lookup /")
+                    .directory_handle()
+                    .expect("dir handle");
+                {
+                    let creds = mnt_proc.lock().shared_credentials();
+                    creds.hosted_mutate_credentials(|c| {
+                        *c = kernel_core::process::Credentials::with_ids(0, 0, 0, 0);
+                    });
+                    let mut p = mnt_proc.lock();
+                    p.state = kernel_core::process::ProcessState::Running;
+                    let _ = p.fs.replace(kernel_core::fs_context::FsContextState {
+                        root: Some(Arc::clone(&root_dir)),
+                        cwd: Some(root_dir),
+                        chrooted: false,
+                        generation: 1,
+                    });
+                }
+                kernel_core::process::insert_process_for_test(mnt_pid, Arc::clone(&mnt_proc));
+                kernel_core::process::set_current_pid(Some(mnt_pid));
+                let _cleanup = CleanupMntProc {
+                    pid: mnt_pid,
+                    proc: mnt_proc,
+                    prev: prev_pid,
+                };
+                let guard = topology::unlocked_for_userspace_fs();
+                let child_fs: Arc<dyn FileSystem> = RamFs::try_new().expect("child ramfs");
+                assert_eq!(
+                    vfs.mount("/sf_blk/direct_mnt_dst", child_fs).err(),
+                    Some(FsError::Again),
+                    "Vfs::mount() on blocking destination during active mutation must return Again"
+                );
+                drop(guard);
+            }
             drop(sf_tree_blk);
+        }
+
+        // 10) Round 7 topology & edge-case regressions (A39/B-R7-1, B-R7-2, B-R7-3,
+        //     B-R7-4, B-R7-6, B-R7-7, B-R7-8):
+        // (a) A39 / B-R7-1: Recursive detached-tree attachment must reject a
+        //     directory descendant whose underlying directory was rmdir'd OR
+        //     renamed outside a subtree bind root, leaving destination unmounted.
+        {
+            for d in [
+                "/r7_dir_p",
+                "/r7_dir_dst",
+                "/r7_esc_host",
+                "/r7_esc_host/jail",
+                "/r7_esc_host/jail/sub",
+                "/r7_esc_jail",
+                "/r7_esc_dst",
+            ] {
+                vfs.create_trusted(d, FileMode::directory(0o755))
+                    .expect("mkdir r7 dir");
+            }
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r7_dir_p",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /r7_dir_p");
+            vfs.create_trusted("/r7_dir_p/sub", FileMode::directory(0o755))
+                .expect("mkdir /r7_dir_p/sub");
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r7_dir_p/sub",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /r7_dir_p/sub");
+            let r7_dir_tree = vfs
+                .clone_mount_tree_with_context(
+                    &root_ctx(),
+                    AT_FDCWD,
+                    Some("/r7_dir_p"),
+                    true,
+                    false,
+                    true,
+                )
+                .expect("recursive open_tree /r7_dir_p");
+            vfs.umount2_syscall_with_context("/r7_dir_p/sub", 0, true, Some(root_ctx()))
+                .expect("umount /r7_dir_p/sub");
+            vfs.unlink_trusted("/r7_dir_p/sub", Some(true))
+                .expect("rmdir /r7_dir_p/sub");
+            assert_eq!(
+                vfs.attach_mount_tree_with_context(
+                    &root_ctx(),
+                    &r7_dir_tree,
+                    AT_FDCWD,
+                    Some("/r7_dir_dst"),
+                    true,
+                    false,
+                    None,
+                )
+                .err(),
+                Some(kernel_core::SyscallError::ENOENT),
+                "recursive attach with rmdir'd directory descendant must fail with ENOENT"
+            );
+            assert_eq!(
+                vfs.umount2_syscall_with_context("/r7_dir_dst", 0, true, Some(root_ctx()))
+                    .err(),
+                Some(kernel_core::SyscallError::EINVAL),
+                "failed recursive dir attach must leave /r7_dir_dst unmounted"
+            );
+            drop(r7_dir_tree);
+
+            // Bind-root escape variant for directory descendant.
+            vfs.mount_syscall_with_context(
+                Some("/r7_esc_host/jail"),
+                "/r7_esc_jail",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind /r7_esc_host/jail -> /r7_esc_jail");
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r7_esc_jail/sub",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /r7_esc_jail/sub");
+            let r7_esc_tree = vfs
+                .clone_mount_tree_with_context(
+                    &root_ctx(),
+                    AT_FDCWD,
+                    Some("/r7_esc_jail"),
+                    true,
+                    false,
+                    true,
+                )
+                .expect("recursive open_tree /r7_esc_jail");
+            vfs.umount2_syscall_with_context("/r7_esc_jail/sub", 0, true, Some(root_ctx()))
+                .expect("umount /r7_esc_jail/sub");
+            vfs.rename_trusted("/r7_esc_host/jail/sub", "/r7_esc_host/escaped_sub", false)
+                .expect("rename /r7_esc_host/jail/sub outside bind root");
+            assert_eq!(
+                vfs.attach_mount_tree_with_context(
+                    &root_ctx(),
+                    &r7_esc_tree,
+                    AT_FDCWD,
+                    Some("/r7_esc_dst"),
+                    true,
+                    false,
+                    None,
+                )
+                .err(),
+                Some(kernel_core::SyscallError::ENOENT),
+                "recursive attach with bind-root escaped directory descendant must fail with ENOENT"
+            );
+            drop(r7_esc_tree);
+        }
+
+        // (b) B-R7-2: `MOVE_MOUNT_T_EMPTY_PATH` onto an rmdir'd O_PATH directory
+        //     FD must fail with `ENOENT` instead of publishing an unreachable mount.
+        {
+            vfs.create_trusted("/r7_rmdir_dir", FileMode::directory(0o755))
+                .expect("mkdir /r7_rmdir_dir");
+            let dir_fd = vfs
+                .open_trusted("/r7_rmdir_dir", OpenFlags::new(OpenFlags::O_PATH), 0)
+                .expect("open O_PATH /r7_rmdir_dir");
+            let dir_fh = dir_fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .expect("FileHandle")
+                .clone();
+            vfs.unlink_trusted("/r7_rmdir_dir", Some(true))
+                .expect("rmdir /r7_rmdir_dir");
+            let r7_src_tree = vfs
+                .clone_mount_tree_with_context(
+                    &root_ctx(),
+                    AT_FDCWD,
+                    Some("/r7_dir_p"),
+                    true,
+                    false,
+                    false,
+                )
+                .expect("clone /r7_dir_p");
+            assert_eq!(
+                vfs.attach_mount_tree_with_base_handle(
+                    &root_ctx(),
+                    &r7_src_tree,
+                    0,
+                    Some(dir_fh),
+                    Some(""),
+                    true,
+                    true,
+                    None,
+                )
+                .err(),
+                Some(kernel_core::SyscallError::ENOENT),
+                "empty-path attach onto rmdir'd directory FD must fail with ENOENT"
+            );
+            drop(dir_fd);
+            drop(r7_src_tree);
+        }
+
+        // (c) B-R7-3: Live `move_mount_at` on a single-file mount must reject
+        //     file-to-directory with `ENOTDIR` and succeed on file-to-file while
+        //     preserving mount ID and updating destination leaf tracker + parent.
+        {
+            vfs.create_trusted("/r7_mm_dir", FileMode::directory(0o755))
+                .expect("mkdir /r7_mm_dir");
+            vfs.create_trusted("/r7_mm_src", FileMode::regular(0o644))
+                .expect("create /r7_mm_src");
+            vfs.create_trusted("/r7_mm_dst", FileMode::regular(0o644))
+                .expect("create /r7_mm_dst");
+            vfs.mount_syscall_with_context(
+                Some("/sf_src/ptmx"),
+                "/r7_mm_src",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind /sf_src/ptmx -> /r7_mm_src");
+            let orig_mid = vfs
+                .lookup_using(
+                    "/r7_mm_src",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r7_mm_src")
+                .mount
+                .id;
+            let [mm_pid] = kernel_core::process::reserve_test_pids::<1>();
+            let prev_pid = kernel_core::current_pid();
+            struct CleanupMmProc {
+                pid: kernel_core::ProcessId,
+                proc: kernel_core::process::ProcessArc,
+                prev: Option<kernel_core::ProcessId>,
+            }
+            impl Drop for CleanupMmProc {
+                fn drop(&mut self) {
+                    kernel_core::process::set_current_pid(self.prev);
+                    kernel_core::process::remove_process_for_test(self.pid, &self.proc);
+                }
+            }
+            let mm_proc = kernel_core::process::Process::try_new_pcb(
+                mm_pid,
+                1,
+                kernel_core::process::ProcessNameSnapshot::from_parts("r7-mm", ""),
+                120,
+            )
+            .expect("alloc r7-mm pcb");
+            let root_dir = vfs
+                .lookup_using("/", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+                .expect("lookup /")
+                .directory_handle()
+                .expect("dir handle");
+            {
+                let creds = mm_proc.lock().shared_credentials();
+                creds.hosted_mutate_credentials(|c| {
+                    *c = kernel_core::process::Credentials::with_ids(0, 0, 0, 0);
+                });
+                let mut p = mm_proc.lock();
+                p.state = kernel_core::process::ProcessState::Running;
+                let _ = p.fs.replace(kernel_core::fs_context::FsContextState {
+                    root: Some(Arc::clone(&root_dir)),
+                    cwd: Some(root_dir),
+                    chrooted: false,
+                    generation: 1,
+                });
+            }
+            kernel_core::process::insert_process_for_test(mm_pid, Arc::clone(&mm_proc));
+            kernel_core::process::set_current_pid(Some(mm_pid));
+            let _cleanup = CleanupMmProc {
+                pid: mm_pid,
+                proc: mm_proc,
+                prev: prev_pid,
+            };
+            assert_eq!(
+                vfs.move_mount_at(
+                    AT_FDCWD,
+                    Some("/r7_mm_src"),
+                    true,
+                    false,
+                    AT_FDCWD,
+                    Some("/r7_mm_dir"),
+                    true,
+                    false,
+                )
+                .err(),
+                Some(kernel_core::SyscallError::ENOTDIR),
+                "live move_mount_at from single-file onto directory must fail with ENOTDIR"
+            );
+            vfs.move_mount_at(
+                AT_FDCWD,
+                Some("/r7_mm_src"),
+                true,
+                false,
+                AT_FDCWD,
+                Some("/r7_mm_dst"),
+                true,
+                false,
+            )
+            .expect("live move_mount_at from single-file onto single-file must succeed");
+            let moved_rp = vfs
+                .lookup_using(
+                    "/r7_mm_dst",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r7_mm_dst");
+            assert_eq!(
+                moved_rp.mount.id, orig_mid,
+                "move_mount_at preserves mount ID"
+            );
+            assert!(moved_rp.mount.covered_leaf_track().is_some());
+            assert!(moved_rp.mount.covered_parent().is_some());
+            drop(moved_rp);
+        }
+
+        // (d) B-R7-4: Shared propagation must NOT propagate mounts from outside
+        //     a narrower subdirectory peer's bind root (leaving `/prop_q` clean
+        //     and unmountable), while mounts inside its bind root DO propagate.
+        {
+            const MS_SHARED_FLAG: u64 = 1 << 20;
+            for d in ["/prop_p", "/prop_q"] {
+                vfs.create_trusted(d, FileMode::directory(0o755))
+                    .expect("mkdir prop dir");
+            }
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/prop_p",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /prop_p");
+            vfs.mount_syscall_with_context(
+                None,
+                "/prop_p",
+                None,
+                MS_SHARED_FLAG,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("make /prop_p MS_SHARED");
+            for d in ["/prop_p/inside", "/prop_p/inside/sub", "/prop_p/outside"] {
+                vfs.create_trusted(d, FileMode::directory(0o755))
+                    .expect("mkdir prop_p subdir");
+            }
+            vfs.create_trusted("/prop_p/outside/f", FileMode::regular(0o644))
+                .expect("create /prop_p/outside/f");
+            vfs.mount_syscall_with_context(
+                Some("/prop_p/inside"),
+                "/prop_q",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind /prop_p/inside -> /prop_q");
+            // Mount both a directory and a single-file under `/prop_p/outside`:
+            // NEITHER must propagate onto `/prop_q`.
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/prop_p/outside",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /prop_p/outside");
+            vfs.create_trusted("/prop_p/outside_f2", FileMode::regular(0o644))
+                .expect("create /prop_p/outside_f2");
+            vfs.mount_syscall_with_context(
+                Some("/sf_src/ptmx"),
+                "/prop_p/outside_f2",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind single-file on /prop_p/outside_f2");
+            // `/prop_q` must have zero propagated children from outside its bind root,
+            // so ordinary unmount of `/prop_q` succeeds immediately!
+            vfs.umount2_syscall_with_context("/prop_q", 0, true, Some(root_ctx()))
+                .expect("narrower shared peer /prop_q must not receive out-of-root mounts");
+            // Re-bind `/prop_p/inside -> /prop_q` and verify in-root propagation still works.
+            vfs.mount_syscall_with_context(
+                Some("/prop_p/inside"),
+                "/prop_q",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("re-bind /prop_p/inside -> /prop_q");
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/prop_p/inside/sub",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /prop_p/inside/sub");
+            let q_root_id = vfs
+                .lookup_using(
+                    "/prop_q",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /prop_q")
+                .mount
+                .id;
+            let q_sub_id = vfs
+                .lookup_using(
+                    "/prop_q/sub",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /prop_q/sub")
+                .mount
+                .id;
+            assert_ne!(
+                q_sub_id, q_root_id,
+                "in-root mount under /prop_p/inside/sub must propagate onto /prop_q/sub"
+            );
+        }
+
+        // (e) B-R7-6: `MS_BIND | MS_REC` on a subdirectory with single-file binds
+        //     both inside and outside the selected subtree must succeed, cloning
+        //     only the inside single-file bind.
+        {
+            const MS_REC_FLAG: u64 = 16384;
+            for d in ["/r7_rec_src", "/r7_rec_dst"] {
+                vfs.create_trusted(d, FileMode::directory(0o755))
+                    .expect("mkdir r7_rec dir");
+            }
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r7_rec_src",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /r7_rec_src");
+            for d in ["/r7_rec_src/in", "/r7_rec_src/out"] {
+                vfs.create_trusted(d, FileMode::directory(0o755))
+                    .expect("mkdir in/out");
+            }
+            vfs.create_trusted("/r7_rec_src/in/f_in", FileMode::regular(0o644))
+                .expect("create f_in");
+            vfs.create_trusted("/r7_rec_src/out/f_out", FileMode::regular(0o644))
+                .expect("create f_out");
+            vfs.mount_syscall_with_context(
+                Some("/sf_src/ptmx"),
+                "/r7_rec_src/in/f_in",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind f_in");
+            vfs.mount_syscall_with_context(
+                Some("/sf_src/ptmx"),
+                "/r7_rec_src/out/f_out",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind f_out");
+            vfs.mount_syscall_with_context(
+                Some("/r7_rec_src/in"),
+                "/r7_rec_dst",
+                None,
+                MS_BIND | MS_REC_FLAG,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect(
+                "MS_BIND | MS_REC on subdir with single-file binds inside & outside must succeed",
+            );
+            let cloned_fin = vfs
+                .lookup_using(
+                    "/r7_rec_dst/f_in",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r7_rec_dst/f_in");
+            assert!(cloned_fin.mount.covered_leaf_track().is_some());
+            assert!(cloned_fin.mount.covered_parent().is_some());
+            drop(cloned_fin);
+        }
+
+        // (f) B-R7-7: Containment walk must support >256 nested directories
+        //     beneath a subtree bind (matching `MAX_ANCESTORS` = 4096).
+        {
+            let deep_fs: Arc<dyn FileSystem> = RamFs::try_new().expect("deep ramfs");
+            let bind_root = {
+                let topo = topology::write();
+                let setup = topo.setup(0, 0);
+                let sub = deep_fs
+                    .create(
+                        &deep_fs.root_inode(),
+                        "jail",
+                        FileMode::directory(0o755),
+                        &setup,
+                    )
+                    .expect("create jail");
+                let mut cur = Arc::clone(&sub);
+                for _ in 0..265 {
+                    cur = deep_fs
+                        .create(&cur, "d", FileMode::directory(0o755), &setup)
+                        .expect("create deep subdir");
+                }
+                (sub, cur)
+            };
+            assert_eq!(
+                path::is_dir_beneath_root_unlocked(&deep_fs, &bind_root.0, &bind_root.1),
+                Ok(true),
+                "is_dir_beneath_root_unlocked must accept valid 265-deep nested dir beneath subtree bind"
+            );
+        }
+
+        // (g) B-R7-8: `FuseFs::prepare` dropped before `commit_prepared_mount`
+        //     (e.g. on blocking destination `EAGAIN`) must NOT abort the FUSE
+        //     channel, allowing retry on the same channel to succeed.
+        {
+            let ep = kernel_core::fuse_channel::FuseDevEndpoint::open_new()
+                .expect("open fuse endpoint for B-R7-8");
+            let ch = ep.channel();
+            let opts = crate::fuse::FuseMountOptions {
+                fd: 0,
+                root_mode: 0o040755,
+                user_id: 0,
+                group_id: 0,
+                allow_other: true,
+                default_permissions: false,
+                max_read: 0,
+                readonly: false,
+            };
+            let (fuse_fs1, prep1) =
+                crate::fuse::FuseFs::prepare(Arc::clone(&ch), opts).expect("prepare 1");
+            drop(prep1);
+            drop(fuse_fs1);
+            assert!(
+                !ch.is_aborted(),
+                "dropping unpublished FuseFs must not abort its FuseChannel"
+            );
+            let (fuse_fs2, prep2) =
+                crate::fuse::FuseFs::prepare(Arc::clone(&ch), opts).expect("prepare 2");
+            fuse_fs2
+                .commit_prepared_mount(prep2)
+                .expect("retry commit on same FuseChannel must succeed");
+            drop(fuse_fs2);
+            drop(ep);
         }
 
         // Verify exported handle reopen succeeds on pathname-attached, O_PATH

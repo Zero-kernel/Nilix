@@ -3788,10 +3788,12 @@ fn is_dir_reachable_from_root_unlocked(
 /// called outside spinlocks, or for non-blocking filesystems under locks).
 ///
 /// - For full-filesystem mounts (`mount_root == fs.root`), verifies `dir` is
-///   still linked (`stat().nlink > 0`), accepting `Err(FsError::NotSupported)`
-///   when a filesystem does not implement `stat()`.
-/// - For subtree bind mounts (`mount_root != fs.root`), walks `..` via
-///   `fs.directory_parent()` so host-side renames escaping the bind subtree are
+///   still linked (`stat().nlink > 0`, accepting `Err(FsError::NotSupported)`)
+///   and checks `DirectoryParent::attached` when `directory_parent()` returns
+///   `Ok(Some(_))` (accepting `Ok(None)` / `Err(NotSupported)` for FUSE).
+/// - For subtree bind mounts (`mount_root != fs.root`), walks `..` up to
+///   `MAX_ANCESTORS` via `fs.directory_parent()` (requiring `attached == true`)
+///   so unlinked directories and host-side renames escaping the bind subtree are
 ///   rejected; when `directory_parent()` returns `Ok(None)` or
 ///   `Err(FsError::NotSupported)` (e.g., FUSE), falls back to bounded forward
 ///   reachability from `mount_root`.
@@ -3807,6 +3809,9 @@ pub(crate) fn is_dir_beneath_root_unlocked(
     if dir.ino() == mount_root_ino {
         return Ok(true);
     }
+    if fs.is_inode_unlinked(dir) {
+        return Ok(false);
+    }
     match dir.stat() {
         Ok(st) if st.nlink == 0 => return Ok(false),
         Ok(_) | Err(FsError::NotSupported) => {}
@@ -3815,14 +3820,19 @@ pub(crate) fn is_dir_beneath_root_unlocked(
     }
     let fs_root_ino = fs.root_inode().ino();
     if mount_root_ino == fs_root_ino {
-        return Ok(true);
+        return match fs.directory_parent(dir) {
+            Ok(Some(parent)) => Ok(parent.attached),
+            Ok(None) | Err(FsError::NotSupported) => Ok(true),
+            Err(FsError::NotFound) => is_dir_reachable_from_root_unlocked(fs, mount_root, dir),
+            Err(FsError::NotDir) => Ok(false),
+            Err(err) => Err(err),
+        };
     }
-    const MAX_PARENT_STEPS: usize = 256;
     let mut cur = Arc::clone(dir);
-    for _ in 0..MAX_PARENT_STEPS {
+    for _ in 0..MAX_ANCESTORS {
         match fs.directory_parent(&cur) {
             Ok(Some(parent)) => {
-                if parent.inode.fs_id() != fs.fs_id() {
+                if !parent.attached || parent.inode.fs_id() != fs.fs_id() {
                     return Ok(false);
                 }
                 if parent.inode.ino() == mount_root_ino {
@@ -3833,10 +3843,10 @@ pub(crate) fn is_dir_beneath_root_unlocked(
                 }
                 cur = parent.inode;
             }
-            Ok(None) | Err(FsError::NotSupported) => {
+            Ok(None) | Err(FsError::NotSupported | FsError::NotFound) => {
                 return is_dir_reachable_from_root_unlocked(fs, mount_root, dir);
             }
-            Err(FsError::NotFound | FsError::NotDir) => return Ok(false),
+            Err(FsError::NotDir) => return Ok(false),
             Err(err) => return Err(err),
         }
     }

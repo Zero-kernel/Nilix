@@ -299,6 +299,7 @@ pub struct FuseFs {
     self_ref: Mutex<Option<Weak<FuseFs>>>,
     root: Mutex<Option<Arc<FuseInode>>>,
     destroyed: core::sync::atomic::AtomicBool,
+    channel_bound: core::sync::atomic::AtomicBool,
 }
 
 /// A VFS inode representing a remote node served by a FUSE daemon.
@@ -316,17 +317,20 @@ pub struct FuseInode {
 }
 
 impl FuseFs {
-    /// Mount a FUSE filesystem on an already-opened `/dev/fuse` channel.
-    ///
-    /// Enqueues `FUSE_INIT` asynchronously without blocking so single-process
-    /// daemons can enter their `/dev/fuse` read loop immediately after `mount(2)`.
-    pub fn mount(channel: Arc<FuseChannel>, opts: FuseMountOptions) -> Result<Arc<Self>, FsError> {
+    /// Prepare a `FuseFs` and pre-allocate its `FUSE_INIT` request without
+    /// irreversibly marking the `/dev/fuse` channel mounted, so a pre-commit
+    /// retry (`EAGAIN`) can drop the unpublished `FuseFs` without aborting the
+    /// channel.
+    pub fn prepare(
+        channel: Arc<FuseChannel>,
+        opts: FuseMountOptions,
+    ) -> Result<(Arc<Self>, kernel_core::fuse_channel::PreparedFuseMount), FsError> {
         let root_ftype = file_type_from_mode(opts.root_mode).map_err(|_| FsError::Invalid)?;
         if root_ftype != FileType::Directory {
             return Err(FsError::Invalid);
         }
         let fs_id = crate::identity::allocate_fs_id()?;
-        channel.bind_mount().map_err(|e| match e {
+        let prepared = channel.prepare_mount().map_err(|e| match e {
             SyscallError::ENOMEM => FsError::NoMem,
             SyscallError::EBUSY => FsError::Busy,
             _ => FsError::Invalid,
@@ -340,6 +344,7 @@ impl FuseFs {
             self_ref: Mutex::new(None),
             root: Mutex::new(None),
             destroyed: core::sync::atomic::AtomicBool::new(false),
+            channel_bound: core::sync::atomic::AtomicBool::new(false),
         })
         .map_err(|_| FsError::NoMem)?;
         let _ = ACTIVE_FUSE_MOUNTS
@@ -363,6 +368,31 @@ impl FuseFs {
         *fs.self_ref.lock() = Some(Arc::downgrade(&fs));
         *fs.root.lock() = Some(root);
 
+        Ok((fs, prepared))
+    }
+
+    /// Commit a reservation returned by [`Self::prepare`], marking the channel
+    /// mounted and enqueuing `FUSE_INIT`.
+    pub fn commit_prepared_mount(
+        &self,
+        prepared: kernel_core::fuse_channel::PreparedFuseMount,
+    ) -> Result<(), FsError> {
+        self.channel.commit_mount(prepared).map_err(|e| match e {
+            SyscallError::ENOMEM => FsError::NoMem,
+            SyscallError::EBUSY => FsError::Busy,
+            _ => FsError::Invalid,
+        })?;
+        self.channel_bound.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Mount a FUSE filesystem on an already-opened `/dev/fuse` channel.
+    ///
+    /// Enqueues `FUSE_INIT` asynchronously without blocking so single-process
+    /// daemons can enter their `/dev/fuse` read loop immediately after `mount(2)`.
+    pub fn mount(channel: Arc<FuseChannel>, opts: FuseMountOptions) -> Result<Arc<Self>, FsError> {
+        let (fs, prepared) = Self::prepare(channel, opts)?;
+        fs.commit_prepared_mount(prepared)?;
         Ok(fs)
     }
 
@@ -1254,7 +1284,9 @@ impl Drop for FuseFs {
         let _ = ACTIVE_FUSE_MOUNTS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
             Some(c.saturating_sub(1))
         });
-        self.channel.abort();
+        if self.channel_bound.load(Ordering::Acquire) {
+            self.channel.abort();
+        }
     }
 }
 
