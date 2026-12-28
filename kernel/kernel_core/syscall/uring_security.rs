@@ -2747,17 +2747,30 @@ const fn sqe_audit_args(sqe: &IoUringSqe) -> [u64; 6] {
     }
 }
 
-fn resolve_io_uring_audit_subject(owner_ctx: Option<&IoUringOwnerCtx>) -> (u32, u32, u32) {
+fn resolve_io_uring_audit_subject(owner_ctx: Option<&IoUringOwnerCtx>) -> (u32, u32, u32, u64) {
     // Always preserve the submission-time credentials snapshotted on
     // `owner_ctx` rather than substituting completion-time credentials if the
     // process changed UID/GID or user namespace between submit and completion.
+    let extract = |owner: &IoUringOwnerCtx| -> (u32, u32, u32, u64) {
+        let ns_id = if owner.user_ns.is_root() {
+            audit::AuditSubject::ROOT_USER_NS_ID
+        } else {
+            owner.user_ns.id().raw()
+        };
+        (owner.audit_tgid, owner.audit_euid, owner.audit_egid, ns_id)
+    };
     if let Some(owner) = owner_ctx {
-        return (owner.audit_tgid, owner.audit_euid, owner.audit_egid);
+        return extract(owner);
     }
     if let Some(live) = IoUringOwnerCtx::capture_current() {
-        return (live.audit_tgid, live.audit_euid, live.audit_egid);
+        return extract(&live);
     }
-    (0, 0, 0)
+    (
+        0,
+        audit::AuditSubject::UNKNOWN_ID,
+        audit::AuditSubject::UNKNOWN_ID,
+        audit::AuditSubject::ROOT_USER_NS_ID,
+    )
 }
 
 #[cfg(all(test, feature = "host_harness"))]
@@ -2835,7 +2848,7 @@ fn audit_io_uring_sqe_result(
     } else {
         audit::AuditOutcome::Success
     };
-    let (tgid, euid, egid) = resolve_io_uring_audit_subject(owner_ctx);
+    let (tgid, euid, egid, user_ns_id) = resolve_io_uring_audit_subject(owner_ctx);
     #[cfg(all(test, feature = "host_harness"))]
     {
         if let Some(mut log) = TEST_IO_URING_AUDIT_EVENTS.try_lock() {
@@ -2850,7 +2863,7 @@ fn audit_io_uring_sqe_result(
             });
         }
     }
-    let _ = audit::emit_syscall_fast(
+    let _ = audit::emit_syscall_fast_in_user_ns(
         syscall_nr,
         args,
         false,
@@ -2859,6 +2872,7 @@ fn audit_io_uring_sqe_result(
         tgid,
         euid,
         egid,
+        user_ns_id,
         crate::time::get_ticks(),
     );
 }
@@ -5953,10 +5967,12 @@ impl IoWqJob {
     /// successful prefix or an error returned by the user copy itself.
     fn read_once(
         &self,
+        owner: &IoUringOwnerCtx,
         desc: &FileDescriptor,
         direct: &crate::poll::OwnedDirectRw,
         buf: &mut [u8],
         blocked: &mut bool,
+        fanotify_batch_files: &mut Option<Arc<crate::process::FilesTable>>,
         copy: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
     ) -> Result<usize, SyscallError> {
         use crate::wait_key::WaitKey;
@@ -5982,9 +5998,18 @@ impl IoWqJob {
             WaitKey::Inotify(id) => crate::fs_notify::get_inotify(id)
                 .ok_or(SyscallError::EBADF)?
                 .read_with_commit_mode(buf.len(), true, &mut commit),
-            WaitKey::Fanotify(id) => crate::fs_notify::get_fanotify(id)
-                .ok_or(SyscallError::EBADF)?
-                .read_with_commit_mode(buf.len(), true, &mut commit),
+            WaitKey::Fanotify(id) => {
+                let owner_proc = owner.verify_live()?;
+                crate::fs_notify::get_fanotify(id)
+                    .ok_or(SyscallError::EBADF)?
+                    .read_with_commit_for_process_in_files(
+                        buf.len(),
+                        true,
+                        Some(owner_proc),
+                        fanotify_batch_files,
+                        &mut commit,
+                    )
+            }
             WaitKey::Userfaultfd(_) => desc
                 .as_any()
                 .downcast_ref::<crate::userfaultfd::UserfaultfdFile>()
@@ -6151,9 +6176,16 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob, blocked: &mut bool
                 return (SyscallError::ENOMEM as i32, 0);
             };
             let res = if sqe.off == u64::MAX {
-                job.read_once(desc, &direct, tmp.as_mut_slice(), blocked, &mut |chunk| {
-                    owner.copy_to_user_bytes(dst_addr, chunk)
-                })
+                let mut fanotify_batch_files = None;
+                job.read_once(
+                    owner,
+                    desc,
+                    &direct,
+                    tmp.as_mut_slice(),
+                    blocked,
+                    &mut fanotify_batch_files,
+                    &mut |chunk| owner.copy_to_user_bytes(dst_addr, chunk),
+                )
             } else if (sqe.off as i64) < 0 {
                 Err(SyscallError::EINVAL)
             } else {
@@ -6223,6 +6255,7 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob, blocked: &mut bool
             };
             let mut total = 0usize;
             let mut cur_off = sqe.off;
+            let mut fanotify_batch_files = None;
             for &(base, len) in iovecs.as_slice() {
                 if len == 0 {
                     continue;
@@ -6248,9 +6281,15 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob, blocked: &mut bool
                     );
                 };
                 let step = if cur_off == u64::MAX {
-                    job.read_once(desc, &direct, tmp.as_mut_slice(), blocked, &mut |chunk| {
-                        owner.copy_to_user_bytes(base, chunk)
-                    })
+                    job.read_once(
+                        owner,
+                        desc,
+                        &direct,
+                        tmp.as_mut_slice(),
+                        blocked,
+                        &mut fanotify_batch_files,
+                        &mut |chunk| owner.copy_to_user_bytes(base, chunk),
+                    )
                 } else if (cur_off as i64) < 0 {
                     Err(SyscallError::EINVAL)
                 } else {
@@ -12096,33 +12135,48 @@ pub(super) fn try_secretmem_ftruncate_for_process(
 }
 
 /// Extract a cloned `Arc<SecretMemState>` and `owner_cgroup` under PCB lock if
-/// `fd` refers to a `memfd_secret(447)` descriptor.
+/// `fd` refers to a `memfd_secret(447)` descriptor, dropping `FdRef` before
+/// returning so callers never nest the files-table lock with `MmState` locks.
 pub(super) fn extract_secretmem_for_mmap(
     proc: &crate::process::Process,
     fd: i32,
 ) -> Option<(Arc<SecretMemState>, crate::cgroup::CgroupId)> {
-    let desc = proc.get_fd(fd)?;
-    let sm = desc.as_any().downcast_ref::<SecretMemFile>()?;
-    Some((Arc::clone(&sm.state), proc.cgroup_id))
+    let state = {
+        let desc = proc.get_fd(fd)?;
+        let sm = desc.as_any().downcast_ref::<SecretMemFile>()?;
+        Arc::clone(&sm.state)
+    };
+    Some((state, proc.cgroup_id))
 }
 
-/// Validate `mmap()` parameters for a `memfd_secret(447)` descriptor and eagerly
-/// allocate + unmap its backing physical pages from the kernel direct map.
+/// Validate `mmap()` parameters for a `memfd_secret(447)` descriptor, enforce
+/// and reserve `RLIMIT_MEMLOCK` against the full backing size, eagerly
+/// materialize + direct-map-unmap its pages, attach the VMA, and publish the
+/// backing only after attachment succeeds.
 ///
-/// Called outside `Process`/`MmState` locks because direct-map page unmapping
-/// acquires the kernel page-table lock and broadcasts a global TLB shootdown.
-pub(super) fn init_secretmem_mmap_backing(
+/// Called outside `Process`/`MmState` locks so neither `SecretMemState::inner`
+/// nor direct-map TLB shootdowns ever nest with `Process`/`MmState` locks, and
+/// so any rollback or failure drops `SharedAnonPages` strictly outside locks.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mmap_secretmem_fd(
+    process: &crate::process::ProcessArc,
     state: &Arc<SecretMemState>,
     owner_cgroup: crate::cgroup::CgroupId,
-    offset: u64,
+    addr: usize,
     length_aligned: usize,
+    offset: u64,
     is_shared: bool,
     prot: i32,
-) -> Result<(Arc<crate::fork::SharedAnonPages>, usize), SyscallError> {
+    fixed: bool,
+    remap: bool,
+) -> Result<usize, SyscallError> {
     if !is_shared {
         return Err(SyscallError::EINVAL);
     }
     if (offset & 0xfff) != 0 || length_aligned == 0 || (length_aligned & 0xfff) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (fixed || remap) && (addr == 0 || (addr & 0xfff) != 0) {
         return Err(SyscallError::EINVAL);
     }
     // Reject unknown prot bits or PROT_NONE (secretmem must be mapped with real perms).
@@ -12160,8 +12214,23 @@ pub(super) fn init_secretmem_mmap_backing(
         }
     };
 
-    let backing = match existing_or_size {
-        Ok(existing) => existing,
+    match existing_or_size {
+        Ok(existing) => {
+            // Keep `existing` alive on our stack until attachment returns so the
+            // backing can never drop its final reference under Process/MmState locks.
+            let res = super::memory::mmap_attach_shared_backing_slice(
+                addr,
+                length_aligned,
+                prot,
+                fixed,
+                remap,
+                Arc::clone(&existing),
+                page_offset,
+                None,
+            );
+            drop(existing);
+            res
+        }
         Err(size_aligned) => {
             struct CreatingGuard<'a> {
                 state: &'a SecretMemState,
@@ -12179,23 +12248,69 @@ pub(super) fn init_secretmem_mmap_backing(
                 committed: false,
             };
 
+            // Atomically validate and reserve the full backing size against
+            // `RLIMIT_MEMLOCK` BEFORE allocating or unmapping any physical pages.
+            let remap_range = if remap {
+                Some((addr, length_aligned))
+            } else {
+                None
+            };
+            let memlock_charge = super::memory::reserve_secretmem_memlock(
+                process,
+                size_aligned as u64,
+                remap_range,
+            )?;
+
             // Materialize and direct-map-unmap every page BEFORE publishing `backing`,
-            // so OOM drops `created` cleanly without wedging `ftruncate` or leaving a
-            // half-unmapped backing published.
-            let created = crate::fork::SharedAnonPages::try_new_secret(size_aligned)
-                .map_err(|()| SyscallError::ENOMEM)?;
-            created
+            // so OOM or attachment failure tears down `created` cleanly outside locks
+            // and refunds `memlock_charge` without wedging `ftruncate` or leaking RAM.
+            let created =
+                crate::fork::SharedAnonPages::try_new_secret_charged(size_aligned, memlock_charge)
+                    .map_err(|()| SyscallError::ENOMEM)?;
+            if created
                 .ensure_all_secret_pages_allocated(owner_cgroup)
-                .map_err(|()| SyscallError::ENOMEM)?;
+                .is_err()
+            {
+                if let Some(pages) = Arc::into_inner(created) {
+                    pages.drain_secret_pages(true);
+                    drop(pages);
+                }
+                return Err(SyscallError::ENOMEM);
+            }
+
+            // Retain `created` on our stack across attachment so a failed attach
+            // never drops the final backing reference under Process/MmState locks.
+            // When `MAP_FIXED` displacement credit was used (`remap == true`),
+            // revalidate the combined memlock ceiling post-eviction under `MmState`
+            // lock so a concurrent `mremap` moving the displaced VMA away cannot
+            // push combined usage over `RLIMIT_MEMLOCK`.
+            let base = match super::memory::mmap_attach_secret_backing_slice(
+                addr,
+                length_aligned,
+                prot,
+                fixed,
+                remap,
+                Arc::clone(&created),
+                page_offset,
+                remap,
+            ) {
+                Ok(base) => base,
+                Err(e) => {
+                    if let Some(pages) = Arc::into_inner(created) {
+                        pages.drain_secret_pages(true);
+                        drop(pages);
+                    }
+                    return Err(e);
+                }
+            };
 
             let mut guard = state.inner.lock();
-            guard.backing = Some(Arc::clone(&created));
+            guard.backing = Some(created);
             guard.creating = false;
             creating_guard.committed = true;
-            created
+            Ok(base)
         }
-    };
-    Ok((backing, page_offset))
+    }
 }
 
 /// map_shadow_stack(453) - map an Intel CET hardware shadow stack.
@@ -13032,7 +13147,7 @@ impl Drop for PerfEventFdOwner {
                     let _ = crate::probes::remove_int3_kprobe(probe_slot);
                 }
                 PERF_TYPE_UPROBE => {
-                    let _ = crate::probes::remove_int3_uprobe(probe_slot);
+                    crate::probes::remove_int3_uprobe_or_defer(probe_slot);
                 }
                 _ => {}
             }
@@ -21163,6 +21278,10 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
 #[path = "../regression_tests/uring_denial_audit.rs"]
 mod denial_audit_regression_tests;
 
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "../regression_tests/memfd_secret_memlock.rs"]
+mod memfd_secret_memlock_regression_tests;
+
 #[cfg(test)]
 mod uring_wave4_tests {
     use super::*;
@@ -23188,13 +23307,18 @@ mod uring_wave4_tests {
             ..Default::default()
         };
         let mut urflags = crate::probes::RFLAGS_IF | 0x2;
+        let xol_va = crate::probes::handle_uprobe_breakpoint(7777, base + 13, &uregs, &mut urflags)
+            .expect("uprobe #BP returns XOL address");
+        assert_ne!(xol_va, base + 12);
+        // `0xCC` stays armed in user `.text` during out-of-line execution.
         assert_eq!(
-            crate::probes::handle_uprobe_breakpoint(7777, base + 13, &uregs, &mut urflags),
-            Some(base + 12)
+            unsafe { core::ptr::read_volatile((base + 12) as *const u8) },
+            crate::probes::INT3_OPCODE
         );
+        // `48 90` (2-byte REX.W NOP) + trailing `0xCC`: `#BP` at `xol_va + 3` resumes at `base + 14`.
         assert_eq!(
-            crate::probes::handle_uprobe_singlestep(7777, &mut urflags),
-            crate::probes::UprobeStepOutcome::Handled
+            crate::probes::handle_uprobe_breakpoint(7777, xol_va + 3, &uregs, &mut urflags),
+            Some(base + 14)
         );
         assert_eq!(up_state.tp_hits.load(Ordering::Acquire), 1);
         assert!(crate::ebpf::BpfMapRuntime::lookup_copy(
