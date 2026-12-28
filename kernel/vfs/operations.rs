@@ -3292,6 +3292,28 @@ impl Vfs {
         )
     }
 
+    /// Exhaustive hardlink-identity predicate shared by mount and unmount
+    /// propagation for file-root peers: mismatched or one-sided missing
+    /// dentries are rejected so unrelated hardlinks are never matched.
+    fn file_root_entries_match(
+        peer_src: Option<&crate::path::CoveredEntry>,
+        origin_src: Option<&crate::path::CoveredEntry>,
+        same_root_ino: bool,
+    ) -> bool {
+        match (peer_src, origin_src) {
+            (Some(pe), Some(ce)) => {
+                pe.parent_ino == ce.parent_ino
+                    && if ce.case_insensitive || pe.case_insensitive {
+                        pe.name.as_str().eq_ignore_ascii_case(ce.name.as_str())
+                    } else {
+                        pe.name.as_str() == ce.name.as_str()
+                    }
+            }
+            (None, None) => same_root_ino,
+            _ => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn propagate_mount_subtree_to_peers(
         &self,
@@ -3369,21 +3391,19 @@ impl Vfs {
                             } else {
                                 None
                             };
-                            match (peer_src.as_ref(), origin_src_owned.as_ref()) {
-                                (Some(pe), Some(ce)) => {
-                                    pe.parent_ino == ce.parent_ino
-                                        && if ce.case_insensitive || pe.case_insensitive {
-                                            pe.name.as_str().eq_ignore_ascii_case(ce.name.as_str())
-                                        } else {
-                                            pe.name.as_str() == ce.name.as_str()
-                                        }
-                                }
-                                (None, None) => origin_parent_root_ino == peer_root_ino,
-                                _ => false,
-                            }
+                            Self::file_root_entries_match(
+                                peer_src.as_ref(),
+                                origin_src_owned.as_ref(),
+                                origin_parent_root_ino == peer_root_ino,
+                            )
                         } else if !m.root_inode().is_dir() {
                             // A regular-file peer root whose inode differs from
                             // `covered_inode` cannot contain any descendant inode.
+                            false
+                        } else if !covered_inode.is_dir() && created_entry.is_none() {
+                            // Non-stacked regular-file coverage in a directory-rooted
+                            // peer requires a verified dentry identity so unrelated
+                            // hardlinks of the same inode are never matched.
                             false
                         } else if peer_root_ino == origin_parent_root_ino
                             || peer_root_ino == fs_root_ino
@@ -3605,6 +3625,7 @@ impl Vfs {
         &self,
         origin_ns_id: u64,
         parent_pg: u64,
+        origin_parent_root_ino: u64,
         covered_fs_id: u64,
         covered_ino: u64,
         covered_entry: Option<&crate::path::CoveredEntry>,
@@ -3664,20 +3685,23 @@ impl Vfs {
                 } else {
                     raw_cov_entry_ref
                 };
+                if !peer_is_stacked
+                    && !m.covered.as_ref().is_some_and(|i| i.is_dir())
+                    && covered_entry.is_none()
+                {
+                    continue;
+                }
                 if !m.matches_covered_entry(covered_fs_id, covered_ino, peer_cov_entry_ref) {
                     continue;
                 }
                 if peer_is_stacked && !m.covered.as_ref().is_some_and(|i| i.is_dir()) {
                     let peer_src = m.covered_entry().or_else(|| parent_m.root_source_entry());
-                    if let (Some(pe), Some(ce)) = (peer_src.as_ref(), covered_entry) {
-                        let name_eq = if ce.case_insensitive || pe.case_insensitive {
-                            pe.name.as_str().eq_ignore_ascii_case(ce.name.as_str())
-                        } else {
-                            pe.name.as_str() == ce.name.as_str()
-                        };
-                        if pe.parent_ino != ce.parent_ino || !name_eq {
-                            continue;
-                        }
+                    if !Self::file_root_entries_match(
+                        peer_src.as_ref(),
+                        covered_entry,
+                        origin_parent_root_ino == parent_m.root_inode().ino(),
+                    ) {
+                        continue;
                     }
                 }
                 if !detach {
@@ -5850,11 +5874,15 @@ impl Vfs {
                         resolved_upper,
                         resolved_work,
                         overlay_config,
-                        ovl_up_guard_keepalive.take(),
-                        ovl_wk_guard_keepalive.take(),
+                        None,
+                        None,
                     )
                     .map_err(crate::manager::fs_error_to_syscall)?;
                     ovl_fs_keepalive = Some(Arc::clone(&overlay_fs) as Arc<dyn FileSystem>);
+                    overlay_fs.attach_writer_guards(
+                        ovl_up_guard_keepalive.take(),
+                        ovl_wk_guard_keepalive.take(),
+                    );
                     if unpriv_userns {
                         let uid = context.fsuid.ok_or(SyscallError::EOVERFLOW)?;
                         let gid = context.fsgid.ok_or(SyscallError::EOVERFLOW)?;
@@ -6559,6 +6587,7 @@ impl Vfs {
                 if p.propagation() == crate::path::MOUNT_PROP_SHARED && p.peer_group() != 0 {
                     Some((
                         p.peer_group(),
+                        p.root_inode().ino(),
                         tm.covered_fs_id,
                         tm.covered_ino,
                         tm.covered_entry(),
@@ -6589,12 +6618,21 @@ impl Vfs {
             }
             view.recompute_covered_bloom();
             drop(view);
-            if let Some((parent_pg, cov_fs, cov_ino, cov_entry, cov_stacked, tgt_fs, tgt_root)) =
-                umount_prop_info
+            if let Some((
+                parent_pg,
+                origin_parent_root_ino,
+                cov_fs,
+                cov_ino,
+                cov_entry,
+                cov_stacked,
+                tgt_fs,
+                tgt_root,
+            )) = umount_prop_info
             {
                 self.propagate_umount_to_peers(
                     origin_ns_id,
                     parent_pg,
+                    origin_parent_root_ino,
                     cov_fs,
                     cov_ino,
                     cov_entry.as_ref(),
@@ -12607,9 +12645,32 @@ impl Vfs {
                 target_removed = true;
             }
         }
+        let source_removed = mutation.source_removed();
+        if source_removed {
+            crate::manager::evict_exported_file_handle_on_unlink(
+                &old_parent.mount.fs,
+                source.ino(),
+                source.is_dir(),
+            );
+            invalidate_exec_image_cache_ino(source.ino());
+            self.notify_exec_handles_unlinked(old_parent, old_name, Some(source.ino()), guard);
+            if let Some(shared) = self.shared_if_init() {
+                if Self::detach_foreign_mounts_alloc_free_fallback_locked_shared(
+                    shared,
+                    caller_ns_id,
+                    source.fs_id(),
+                    source.ino(),
+                    old_parent.inode.ino(),
+                    old_name,
+                    &mut guard.intrusive_detached_head,
+                ) {
+                    guard.did_detach = true;
+                }
+            }
+        }
         CommittedErrorOutcome {
             target_removed,
-            source_removed: false,
+            source_removed,
             rename_committed: false,
             dest_linked: mutation.created_nodeid().is_some(),
         }

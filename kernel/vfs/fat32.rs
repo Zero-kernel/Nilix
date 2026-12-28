@@ -4605,6 +4605,11 @@ impl FileSystem for Fat32Fs {
         let (new_first_slot, new_short_slot) =
             self.insert_dir_slots_with_chain(&mut st, &mut new_dir_chain, &slots)?;
 
+        let dest_shadowed_by_dst =
+            replacing_dst.is_some_and(|(_, dst_short, _, _, _)| dst_short < new_short_slot);
+        let case_only_shadowed =
+            same_dir && fat_name_eq(old_name, new_name) && src_short_slot < new_short_slot;
+
         // Persist the updated `..` entry BEFORE deleting the source directory
         // entry so a cross-directory move never commits with a stale on-disk
         // parent link. On any `..` write error, restore and verify `old_dotdot`
@@ -4633,9 +4638,13 @@ impl FileSystem for Fat32Fs {
                         .is_ok_and(|v| v[0] != 0xE5 && v[0] != 0x00),
                     SlotDeleteOutcome::Deleted => false,
                 };
-                let dest_shadowed =
-                    replacing_dst.is_some_and(|(_, dst_short, _, _, _)| dst_short < new_short_slot);
-                if dest_confirmed_live && !dest_shadowed {
+                if dest_confirmed_live && !dest_shadowed_by_dst && !case_only_shadowed {
+                    if replacing_dst.is_some() {
+                        // Surviving inserted entry occupies an earlier slot than
+                        // `replacing_dst`, logically displacing it for lookups
+                        // without freeing its still-live on-disk clusters.
+                        _context.mark_target_removed();
+                    }
                     _context.mark_create_committed(src_ino);
                 }
                 if !dotdot_restored || rb_outcome != SlotDeleteOutcome::Deleted || rb_res.is_err() {
@@ -4678,9 +4687,10 @@ impl FileSystem for Fat32Fs {
                         .is_ok_and(|v| v[0] != 0xE5 && v[0] != 0x00),
                     SlotDeleteOutcome::Deleted => false,
                 };
-                let dest_shadowed =
-                    replacing_dst.is_some_and(|(_, dst_short, _, _, _)| dst_short < new_short_slot);
-                if dest_confirmed_live && !dest_shadowed {
+                if dest_confirmed_live && !dest_shadowed_by_dst && !case_only_shadowed {
+                    if replacing_dst.is_some() {
+                        _context.mark_target_removed();
+                    }
                     _context.mark_create_committed(src_ino);
                 }
                 if !dotdot_restored || rb_outcome != SlotDeleteOutcome::Deleted || rb_res.is_err() {
@@ -4692,9 +4702,10 @@ impl FileSystem for Fat32Fs {
                 // Indeterminate source deletion: freeze filesystem fail-closed
                 // so neither alias can be reused, overwritten, or freed.
                 self.mark_io_faulted();
-                let dest_shadowed =
-                    replacing_dst.is_some_and(|(_, dst_short, _, _, _)| dst_short < new_short_slot);
-                if !dest_shadowed {
+                if !dest_shadowed_by_dst && !case_only_shadowed {
+                    if replacing_dst.is_some() {
+                        _context.mark_target_removed();
+                    }
                     _context.mark_create_committed(src_ino);
                 }
                 return Err(src_del_res.err().unwrap_or(FsError::Io));
@@ -4702,7 +4713,15 @@ impl FileSystem for Fat32Fs {
             SlotDeleteOutcome::Deleted => {}
         }
         _context.mark_source_removed();
-        _context.mark_rename_committed();
+        if !dest_shadowed_by_dst {
+            if replacing_dst.is_some() {
+                // New entry already precedes `replacing_dst` in the directory,
+                // so lookups resolve to the moved source even before physical
+                // deletion of the old destination slot completes.
+                _context.mark_target_removed();
+            }
+            _context.mark_rename_committed();
+        }
         let mut post_commit_err: Option<FsError> = src_del_res.err();
 
         // Update in-memory source inode location immediately after source removal
@@ -4747,6 +4766,7 @@ impl FileSystem for Fat32Fs {
             );
             if dst_outcome == SlotDeleteOutcome::Deleted {
                 _context.mark_target_removed();
+                _context.mark_rename_committed();
                 st.loc_to_ino.remove(&DirEntryLoc {
                     parent_cluster: new_dir_cluster,
                     short_slot: dst_short_slot,

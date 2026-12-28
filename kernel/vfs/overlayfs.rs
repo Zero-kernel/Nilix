@@ -188,8 +188,10 @@ pub struct OverlayFs {
     self_weak: spin::Once<Weak<OverlayFs>>,
     /// Active writer guards on `upper` (and `work` when on a distinct bind mount)
     /// so backing mounts cannot be remounted `MS_RDONLY` while mounted writable.
-    _upper_writer_guard: Option<crate::path::MountWriterGuard>,
-    _work_writer_guard: Option<crate::path::MountWriterGuard>,
+    writer_guards: Mutex<(
+        Option<crate::path::MountWriterGuard>,
+        Option<crate::path::MountWriterGuard>,
+    )>,
     /// Whether this OverlayFS instance was mounted inside a non-root user
     /// namespace. When true, copy-up strips setuid/setgid bits and assigns the
     /// mounter's mapped UID/GID rather than preserving arbitrary lower ownership.
@@ -1059,8 +1061,7 @@ impl OverlayFs {
             live_upper_inodes: RwLock::new(AdmittedMap::new(HeapClass::Vfs)),
             root,
             self_weak: spin::Once::new(),
-            _upper_writer_guard: upper_writer_guard,
-            _work_writer_guard: work_writer_guard,
+            writer_guards: Mutex::new((upper_writer_guard, work_writer_guard)),
             unpriv_userns: AtomicBool::new(false),
             mounter_uid: AtomicU32::new(0),
             mounter_gid: AtomicU32::new(0),
@@ -1071,6 +1072,25 @@ impl OverlayFs {
         fs.self_weak.call_once(|| weak_fs.clone());
         fs.root.fs.call_once(|| weak_fs);
         Ok(fs)
+    }
+
+    /// Infallibly attach previously acquired backing mount writer guards after
+    /// `OverlayFs` construction succeeds so constructor OOM never drops guards
+    /// inside a caller's locked topology scope.
+    pub(crate) fn attach_writer_guards(
+        &self,
+        upper_writer_guard: Option<crate::path::MountWriterGuard>,
+        work_writer_guard: Option<crate::path::MountWriterGuard>,
+    ) {
+        let mut slot = self.writer_guards.lock();
+        if upper_writer_guard.is_some() {
+            debug_assert!(slot.0.is_none());
+            slot.0 = upper_writer_guard;
+        }
+        if work_writer_guard.is_some() {
+            debug_assert!(slot.1.is_none());
+            slot.1 = work_writer_guard;
+        }
     }
 
     #[inline]

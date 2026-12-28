@@ -20178,6 +20178,7 @@ impl FileSystem for Ext2Fs {
                     }
                     return Err(err);
                 }
+                context.mark_source_removed();
                 context.mark_rename_committed();
                 return Ok(());
             }
@@ -20395,6 +20396,8 @@ impl FileSystem for Ext2Fs {
                     }
                     // Publish the in-memory parent state recovery will reconstruct.
                     *raw_guard = new_parent_inode;
+                    context.mark_source_removed();
+                    context.mark_rename_committed();
                     return Ok(());
                 }
             }
@@ -20460,6 +20463,7 @@ impl FileSystem for Ext2Fs {
             }
             return Err(err);
         }
+        context.mark_source_removed();
         context.mark_rename_committed();
         Ok(())
     }
