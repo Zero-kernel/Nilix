@@ -361,6 +361,12 @@ pub struct Vfs {
     /// excluded from filesystem visibility snapshots until a single Release
     /// store publishes the entire transaction atomically across all namespaces.
     tx_committed_seq: core::sync::atomic::AtomicU64,
+    /// Redirect map (`retired_peer_group -> upstream_master_group`, or `0` if
+    /// masterless) recorded whenever the last surviving `SHARED` mount leaves a
+    /// peer group via propagation change, ordinary unmount, or lazy detach.
+    /// Allows detached `open_tree` clones to resolve vacated master groups
+    /// accurately at `mount_setattr` / `move_mount` time. Strictly a leaf lock.
+    retired_peer_groups: RwLock<mm::AdmittedMap<u64, u64>>,
 }
 
 impl Vfs {

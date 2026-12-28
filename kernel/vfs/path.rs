@@ -1477,60 +1477,26 @@ impl Mount {
         self.state.propagation.load(Ordering::Acquire)
     }
 
+    /// Promote this mount to `MOUNT_PROP_SHARED`, allocating a fresh peer group
+    /// if it does not already belong to one while preserving any existing
+    /// upstream `master_group` (for Linux shared+slave mounts). Demotion and
+    /// privatization (`MS_SLAVE`, `MS_PRIVATE`, `MS_UNBINDABLE`) are handled
+    /// centrally in `Vfs::apply_propagation_change_under_write`.
     #[inline]
-    pub(crate) fn set_propagation(&self, prop: u32) {
-        match prop {
-            MOUNT_PROP_SHARED => {
-                if self.state.peer_group.load(Ordering::Acquire) == 0 {
-                    if let Ok(pg) = allocate_peer_group_id() {
-                        let _ = self.state.peer_group.compare_exchange(
-                            0,
-                            pg,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                    }
-                }
-                self.state
-                    .propagation
-                    .store(MOUNT_PROP_SHARED, Ordering::Release);
-            }
-            MOUNT_PROP_SLAVE => {
-                // Linux `do_change_type(MS_SLAVE)`: if the mount belongs to a
-                // shared peer group, demote it to slave of that peer group; if
-                // already slave of a master group, keep that master group;
-                // otherwise an already-private mount remains private.
-                let pg = self.state.peer_group.swap(0, Ordering::AcqRel);
-                if pg != 0 {
-                    self.state.master_group.store(pg, Ordering::Release);
-                    self.state
-                        .propagation
-                        .store(MOUNT_PROP_SLAVE, Ordering::Release);
-                } else if self.state.master_group.load(Ordering::Acquire) != 0 {
-                    self.state
-                        .propagation
-                        .store(MOUNT_PROP_SLAVE, Ordering::Release);
-                } else {
-                    self.state
-                        .propagation
-                        .store(MOUNT_PROP_PRIVATE, Ordering::Release);
-                }
-            }
-            MOUNT_PROP_UNBINDABLE => {
-                self.state.peer_group.store(0, Ordering::Release);
-                self.state.master_group.store(0, Ordering::Release);
-                self.state
-                    .propagation
-                    .store(MOUNT_PROP_UNBINDABLE, Ordering::Release);
-            }
-            _ => {
-                self.state.peer_group.store(0, Ordering::Release);
-                self.state.master_group.store(0, Ordering::Release);
-                self.state
-                    .propagation
-                    .store(MOUNT_PROP_PRIVATE, Ordering::Release);
+    pub(crate) fn promote_shared(&self) {
+        if self.state.peer_group.load(Ordering::Acquire) == 0 {
+            if let Ok(pg) = allocate_peer_group_id() {
+                let _ = self.state.peer_group.compare_exchange(
+                    0,
+                    pg,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
             }
         }
+        self.state
+            .propagation
+            .store(MOUNT_PROP_SHARED, Ordering::Release);
     }
 
     #[inline]
