@@ -5184,44 +5184,17 @@ impl FileOps for FileHandle {
 
     fn try_fallocate_fast(
         &self,
-        mode: i32,
-        offset: u64,
-        len: u64,
+        _mode: i32,
+        _offset: u64,
+        _len: u64,
     ) -> Option<Result<(), SyscallError>> {
-        if !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
-            return None;
-        }
-        if self.flags.is_path() || !self.flags.is_writable() {
-            return Some(Err(SyscallError::EBADF));
-        }
-        if self.pinned_mount().is_some_and(|m| m.is_readonly()) {
-            return Some(Err(SyscallError::EROFS));
-        }
-        if self.is_dir_cached() {
-            return Some(Err(SyscallError::EISDIR));
-        }
-        if self.offset.fifo_end().is_some()
-            || self.offset.pty_end().is_some()
-            || self.offset.tuntap_end().is_some()
-            || self.offset.fuse_end().is_some()
-            || self.offset.evdev_end().is_some()
-        {
-            return Some(Err(SyscallError::ESPIPE));
-        }
-        if self.is_active_swap_inode() {
-            return Some(Err(SyscallError::EBUSY));
-        }
-        if inode_has_setid_bits(self.inode.as_ref()) {
-            return None;
-        }
-        let res = self
-            .inode
-            .fallocate(mode, offset, len)
-            .map_err(|e| e.into());
-        if res.is_ok() && (mode & (0x02 | 0x10)) != 0 {
-            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
-        }
-        Some(res)
+        // `fallocate(2)` is never leaf-safe under `FilesTable::lock()`:
+        // RamFS/tmpfs chunking calls `cond_resched()` (requires zero held
+        // spinlocks), checks fatal signals and cgroup IDs (acquires
+        // `Process::lock()`, inverting `Process -> FilesTable`), swaps in
+        // pages, and invalidates shared mmap mappings. Always fall back to
+        // the cloned-handle slow path which drops `FilesTable` first.
+        None
     }
 
     fn try_read_fast_uninit(
@@ -6975,6 +6948,9 @@ mod durability_tests {
             0o0777,
             "write must clear S_ISUID and executable S_ISGID"
         );
+        // `try_fallocate_fast` must still return None even after setid bits are
+        // cleared so `fallocate` never runs under `FilesTable::lock()`.
+        assert!(fh.try_fallocate_fast(0, 0, 16).is_none());
 
         // Non-executable S_ISGID (0o2666, no 0o0010) is preserved on write (Linux parity).
         {
