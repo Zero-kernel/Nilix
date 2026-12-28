@@ -371,28 +371,39 @@ impl FuseFs {
         Ok((fs, prepared))
     }
 
+    /// Exclusively reserve this `FuseFs`'s channel for mount publication
+    /// without making `FUSE_INIT` visible to the daemon yet. Dropping the
+    /// returned reservation cancels cleanly if VFS mount insertion or
+    /// propagation fails.
+    pub fn reserve_prepared_mount(
+        &self,
+        prepared: kernel_core::fuse_channel::PreparedFuseMount,
+    ) -> Result<kernel_core::fuse_channel::ReservedFuseMount, FsError> {
+        self.channel
+            .reserve_mount_commit(prepared)
+            .map_err(|e| match e {
+                SyscallError::ENOMEM => FsError::NoMem,
+                SyscallError::EBUSY => FsError::Busy,
+                _ => FsError::Invalid,
+            })
+    }
+
+    /// Infallibly finalize a reserved mount after VFS publication succeeds,
+    /// marking `channel_bound` and exposing `FUSE_INIT` to the daemon.
+    pub fn finalize_reserved_mount(&self, reserved: kernel_core::fuse_channel::ReservedFuseMount) {
+        self.channel_bound.store(true, Ordering::Release);
+        self.channel.finalize_reserved_mount(reserved);
+    }
+
     /// Commit a reservation returned by [`Self::prepare`], marking the channel
     /// mounted and enqueuing `FUSE_INIT`.
     pub fn commit_prepared_mount(
         &self,
         prepared: kernel_core::fuse_channel::PreparedFuseMount,
     ) -> Result<(), FsError> {
-        self.channel.commit_mount(prepared).map_err(|e| match e {
-            SyscallError::ENOMEM => FsError::NoMem,
-            SyscallError::EBUSY => FsError::Busy,
-            _ => FsError::Invalid,
-        })?;
-        self.channel_bound.store(true, Ordering::Release);
+        let reserved = self.reserve_prepared_mount(prepared)?;
+        self.finalize_reserved_mount(reserved);
         Ok(())
-    }
-
-    /// Roll back a committed reservation when VFS mount insertion fails (e.g.
-    /// `ENOMEM`) before the filesystem was ever published, leaving the channel
-    /// unbound and un-aborted.
-    pub fn rollback_unpublished_mount(&self) {
-        if self.channel_bound.swap(false, Ordering::AcqRel) {
-            self.channel.uncommit_unpublished_mount();
-        }
     }
 
     /// Mount a FUSE filesystem on an already-opened `/dev/fuse` channel.

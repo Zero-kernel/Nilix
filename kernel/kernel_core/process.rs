@@ -29336,7 +29336,6 @@ pub fn terminate_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
 pub fn terminate_process(pid: ProcessId, exit_code: i32) {
     bump_syscall_slow_event_seq();
     bump_fs_ctx_mutation_seq();
-    let mut teardown_completed = false;
     if let Some(process) = get_process(pid) {
         // Claim before even the first possible yield (workqueue retirement
         // or swap/THP quiescence). Otherwise a frozen task can lose the
@@ -29454,7 +29453,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let exit_rt_sigqueue: crate::signal::RtSigQueue;
         let mut exit_shared_rt_sigqueue: Option<crate::signal::RtSigQueue> = None;
         let vfork_parent: Option<ProcessId>;
-        let acct_exit_info: Option<crate::acct::AcctExitInfo>;
         let detached_tracer: Option<(
             ProcessId,
             u64,
@@ -29521,7 +29519,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(exit_fds);
         drop(exit_fs_handle);
         drop(exit_fs_state);
-        let (mut pid1_acct_emitted, mut pid1_sync_done) = if tgid == 1 {
+        let (pid1_acct_emitted, pid1_sync_done) = if tgid == 1 {
             // Complete init thread-group exit-time user memory writes
             // (`robust_list` OWNER_DIED marks and `clear_child_tid` zeroing),
             // harvest dirty `MAP_SHARED` PTEs, and when this task atomically
@@ -29573,23 +29571,24 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             if last_live {
                 drop(proc);
                 crate::probes::cleanup_uprobes_for_tgid(tgid);
-                // If a multi-threaded PID 1 sibling exited in the narrow window
-                // between `try_leave_if_last_live()` failing and `leave_live()`
-                // returning `true`, emit accounting and run shutdown sync here
-                // while still `Running` (before publishing `Zombie`).
-                if tgid == 1 && !pid1_sync_done {
-                    if !pid1_acct_emitted && crate::acct::is_active() {
-                        if let Some(info) = stage_pid1_acct_exit_info(&process, pid, exit_code) {
-                            crate::acct::record_process_exit(&info);
-                            pid1_acct_emitted = true;
-                        }
+                // Emit process accounting for EVERY authoritative last-live
+                // exit strictly BEFORE `publish_zombie_locked()` while the task
+                // is still `Running` and schedulable (with zero PCB locks held),
+                // so blocking accounting filesystems (e.g. FUSE) and sleepable
+                // `AcctWriteGuard` never run in `Zombie` state. For `tgid == 1`,
+                // if a sibling exited in the narrow window between
+                // `try_leave_if_last_live()` and `leave_live()`, run shutdown
+                // sync immediately after accounting.
+                if !pid1_acct_emitted && crate::acct::is_active() {
+                    if let Some(info) = stage_acct_exit_info(&process, pid, exit_code) {
+                        crate::acct::record_process_exit(&info);
                     }
+                }
+                if tgid == 1 && !pid1_sync_done {
                     crate::syscall::invoke_vfs_shutdown_sync();
-                    pid1_sync_done = true;
                 }
                 proc = process.lock();
             }
-            let _ = pid1_sync_done;
             publish_zombie_locked(&mut proc, exit_code);
             parent_pid = proc.ppid;
             vfork_parent = proc.vfork_parent.take();
@@ -29712,44 +29711,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // for wait4/waitid rusage and RUSAGE_CHILDREN.
             let maxrss_kb = proc.mm.lock().sample_hiwater_rss();
             proc.thread_group.record_exit_maxrss_kb(maxrss_kb);
-            acct_exit_info = if crate::acct::is_active() {
-                let mut comm = [0u8; 16];
-                let name_bytes = proc.name.as_bytes();
-                let copy_len = name_bytes.len().min(15);
-                comm[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-                let mut ac_flag = 0u8;
-                if lsm_euid == 0 {
-                    ac_flag |= crate::acct::ASU;
-                }
-                if proc.core_dumped {
-                    ac_flag |= crate::acct::ACORE;
-                }
-                if proc.term_sig != 0 {
-                    ac_flag |= crate::acct::AXSIG;
-                }
-                let wait_status = if proc.term_sig != 0 {
-                    (proc.term_sig as i32) | if proc.core_dumped { 0x80 } else { 0 }
-                } else {
-                    (exit_code & 0xff) << 8
-                };
-                Some(crate::acct::AcctExitInfo {
-                    pid: proc.tgid,
-                    ppid: proc.ppid,
-                    uid: lsm_uid,
-                    gid: lsm_gid,
-                    exit_code: wait_status,
-                    flags: ac_flag,
-                    start_time_ns: proc.created_at.saturating_mul(1_000_000),
-                    user_time_ns: proc
-                        .cpu_time
-                        .saturating_sub(proc.sys_ticks as u64)
-                        .saturating_mul(1_000_000),
-                    sys_time_ns: (proc.sys_ticks as u64).saturating_mul(1_000_000),
-                    comm,
-                })
-            } else {
-                None
-            };
             detached_tracer = tracer_handoff_meta.map(|(tpid, tgen)| {
                 let self_s = proc.sys_ticks as u64;
                 let self_u = proc.cpu_time.saturating_sub(self_s);
@@ -29990,11 +29951,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     crate::tty::deliver_latched_signals_after_hangup(old_fg, drained_bits);
                 }
                 crate::pty::release_session_ctty(own_group.job());
-            }
-            if !pid1_acct_emitted {
-                if let Some(info) = acct_exit_info.as_ref() {
-                    crate::acct::record_process_exit(info);
-                }
             }
             if tgid == pid {
                 handle_namespace_init_death(pid, &pid_ns_chain);
@@ -30360,17 +30316,25 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // `group` and the other locals drop before the caller's
         // terminal switch abandons this stack.
         drop(group);
-        teardown_completed = true;
-    }
-    // EXT-CI: emit only after synchronous teardown, parent notification and
-    // local guard/Arc drops. This is not a scheduler-retirement or global
-    // quiescence claim; the host retains a tail window and final diagnostics.
-    if pid == 1 {
-        if teardown_completed {
-            klog_always!("CI-EXIT pid=1 code={} stage=teardown-complete", exit_code);
+        if tgid == 1 {
+            if pid == 1 {
+                PID1_CI_EXIT_COORDINATOR.note_leader_teardown(exit_code);
+            }
+            if last_live {
+                PID1_CI_EXIT_COORDINATOR.note_group_shutdown();
+            }
         }
+    }
+    // EXT-CI: emit only after BOTH leader teardown AND PID 1's last-live
+    // group accounting/durability shutdown have completed, preserving the
+    // leader's exit status and exactly-once emission even when a multi-threaded
+    // PID 1 leader exits before its last-live sibling.
+    if let Some(leader_code) = PID1_CI_EXIT_COORDINATOR.try_claim_marker() {
+        klog_always!("CI-EXIT pid=1 code={} stage=teardown-complete", leader_code);
         // Drain any IRQ-buffered serial output synchronously before PID 1
         // retires so exit markers and TD-SERIAL-1 diagnostics are never lost.
+        drivers::vga_buffer::flush_serial_sync();
+    } else if pid == 1 {
         drivers::vga_buffer::flush_serial_sync();
     }
 }
@@ -34164,6 +34128,50 @@ impl DeferredProcessTeardown {
     }
 }
 
+/// Coordinates exactly-once emission of PID 1's `CI-EXIT` completion marker
+/// after BOTH leader (`pid == 1`) teardown AND the init thread group's
+/// authoritative last-live accounting + filesystem durability shutdown have
+/// completed.
+struct Pid1CiExitCoordinator {
+    leader_exit_code: core::sync::atomic::AtomicI32,
+    leader_teardown_done: AtomicBool,
+    group_shutdown_done: AtomicBool,
+    marker_emitted: AtomicBool,
+}
+
+impl Pid1CiExitCoordinator {
+    const fn new() -> Self {
+        Self {
+            leader_exit_code: core::sync::atomic::AtomicI32::new(0),
+            leader_teardown_done: AtomicBool::new(false),
+            group_shutdown_done: AtomicBool::new(false),
+            marker_emitted: AtomicBool::new(false),
+        }
+    }
+
+    fn note_leader_teardown(&self, exit_code: i32) {
+        self.leader_exit_code.store(exit_code, Ordering::Release);
+        self.leader_teardown_done.store(true, Ordering::Release);
+    }
+
+    fn note_group_shutdown(&self) {
+        self.group_shutdown_done.store(true, Ordering::Release);
+    }
+
+    fn try_claim_marker(&self) -> Option<i32> {
+        if self.leader_teardown_done.load(Ordering::Acquire)
+            && self.group_shutdown_done.load(Ordering::Acquire)
+            && !self.marker_emitted.swap(true, Ordering::AcqRel)
+        {
+            Some(self.leader_exit_code.load(Ordering::Acquire))
+        } else {
+            None
+        }
+    }
+}
+
+static PID1_CI_EXIT_COORDINATOR: Pid1CiExitCoordinator = Pid1CiExitCoordinator::new();
+
 /// Outcome of [`run_pid1_pre_zombie_flush_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pid1PreZombieOutcome {
@@ -34175,7 +34183,7 @@ struct Pid1PreZombieOutcome {
     acct_emitted: bool,
 }
 
-fn stage_pid1_acct_exit_info(
+fn stage_acct_exit_info(
     process: &ProcessArc,
     pid: ProcessId,
     exit_code: i32,
@@ -34323,7 +34331,7 @@ fn run_pid1_pre_zombie_flush_with(
     let mut acct_emitted = false;
     if claimed_last_live {
         if acct_active {
-            if let Some(info) = stage_pid1_acct_exit_info(process, pid, exit_code) {
+            if let Some(info) = stage_acct_exit_info(process, pid, exit_code) {
                 on_acct(&info);
                 acct_emitted = true;
             }
@@ -39276,6 +39284,34 @@ mod cap_clone_reconcile_tests {
             "non-last-live thread must keep group_live=true for leave_live()"
         );
         assert_eq!(pcb.lock().thread_group.live(), 2);
+
+        // A-MAJOR-4: PID 1 CI-EXIT marker coordinator must wait for BOTH
+        // leader teardown AND last-live group shutdown, emit exactly once, and
+        // preserve the leader's exit status regardless of thread exit order.
+        let coord_leader_first = Pid1CiExitCoordinator::new();
+        coord_leader_first.note_leader_teardown(42);
+        assert_eq!(
+            coord_leader_first.try_claim_marker(),
+            None,
+            "leader exiting before last-live sibling must NOT emit CI-EXIT early"
+        );
+        coord_leader_first.note_group_shutdown();
+        assert_eq!(
+            coord_leader_first.try_claim_marker(),
+            Some(42),
+            "last-live sibling completing shutdown must emit leader's exit code"
+        );
+        assert_eq!(
+            coord_leader_first.try_claim_marker(),
+            None,
+            "CI-EXIT marker must be emitted at most once"
+        );
+
+        let coord_single = Pid1CiExitCoordinator::new();
+        coord_single.note_leader_teardown(0);
+        coord_single.note_group_shutdown();
+        assert_eq!(coord_single.try_claim_marker(), Some(0));
+        assert_eq!(coord_single.try_claim_marker(), None);
     }
 }
 

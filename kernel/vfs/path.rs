@@ -3677,10 +3677,11 @@ fn check_bind_parent(
 }
 
 /// Bounded forward BFS checking whether directory `dir` is reachable beneath
-/// `mount_root` on `fs`. Used as a fallback on subtree bind mounts whose
-/// filesystem does not implement `directory_parent` (such as FUSE, which
-/// intentionally returns `Ok(None)`). Returns `Err(FsError::Again)` if the
-/// bounded directory budget is exhausted without reaching `dir`.
+/// `mount_root` on `fs`. Used as a fallback on both full-filesystem mounts and
+/// subtree bind mounts when `directory_parent()` returns `Ok(None)`,
+/// `Err(FsError::NotSupported)`, or `Err(FsError::NotFound)` (such as FUSE,
+/// DevFs, or test wrappers without `..` metadata). Returns `Err(FsError::Again)`
+/// if the bounded directory budget is exhausted without reaching `dir`.
 fn is_dir_reachable_from_root_unlocked(
     fs: &Arc<dyn FileSystem>,
     mount_root: &Arc<dyn Inode>,
@@ -3787,16 +3788,20 @@ fn is_dir_reachable_from_root_unlocked(
 /// without holding topology/view locks (safe for blocking filesystems when
 /// called outside spinlocks, or for non-blocking filesystems under locks).
 ///
-/// - For full-filesystem mounts (`mount_root == fs.root`), verifies `dir` is
-///   still linked (`stat().nlink > 0`, accepting `Err(FsError::NotSupported)`)
-///   and checks `DirectoryParent::attached` when `directory_parent()` returns
-///   `Ok(Some(_))` (accepting `Ok(None)` / `Err(NotSupported)` for FUSE).
+/// - For full-filesystem mounts (`mount_root == fs.root`), checks
+///   `is_inode_unlinked(dir)`, `stat().nlink > 0` (accepting
+///   `Err(FsError::NotSupported)`), and `DirectoryParent::attached` when
+///   `directory_parent()` returns `Ok(Some(_))`; when `directory_parent()`
+///   returns `Ok(None)`, `Err(FsError::NotSupported)`, or `Err(FsError::NotFound)`,
+///   falls back to bounded forward reachability from `mount_root` (returning
+///   `Err(FsError::Again)` if the scan budget is exhausted).
 /// - For subtree bind mounts (`mount_root != fs.root`), walks `..` up to
 ///   `MAX_ANCESTORS` via `fs.directory_parent()` (requiring `attached == true`)
 ///   so unlinked directories and host-side renames escaping the bind subtree are
-///   rejected; when `directory_parent()` returns `Ok(None)` or
-///   `Err(FsError::NotSupported)` (e.g., FUSE), falls back to bounded forward
-///   reachability from `mount_root`.
+///   rejected; when `directory_parent()` returns `Ok(None)`,
+///   `Err(FsError::NotSupported)`, or `Err(FsError::NotFound)`, falls back to
+///   bounded forward reachability from `mount_root` (returning
+///   `Err(FsError::Again)` if the walk or scan budget is exhausted).
 pub(crate) fn is_dir_beneath_root_unlocked(
     fs: &Arc<dyn FileSystem>,
     mount_root: &Arc<dyn Inode>,
@@ -3857,11 +3862,12 @@ pub(crate) fn is_dir_beneath_root_unlocked(
 /// Verify that directory `dir` remains connected beneath `mount`'s root inode.
 ///
 /// Releases `locks` around blocking filesystem calls via `with_released_if`.
-/// For full-filesystem mounts, checks `stat().nlink > 0` (accepting
-/// `Err(FsError::NotSupported)`); for subtree bind mounts, walks `..` via
-/// `directory_parent()` and falls back to bounded forward reachability from
-/// `mount.root` when `directory_parent()` returns `Ok(None)` or
-/// `Err(FsError::NotSupported)` (such as FUSE).
+/// For both full-filesystem mounts and subtree bind mounts, checks
+/// `is_inode_unlinked()`, `stat().nlink > 0` (accepting
+/// `Err(FsError::NotSupported)`), and `directory_parent()`, falling back to
+/// bounded forward reachability from `mount.root` whenever `directory_parent()`
+/// returns `Ok(None)`, `Err(FsError::NotSupported)`, or `Err(FsError::NotFound)`
+/// (returning `Err(FsError::Again)` if the bounded budget is exhausted).
 pub(crate) fn is_inode_beneath_mount_root_locks(
     mount: &Arc<Mount>,
     dir: &Arc<dyn Inode>,

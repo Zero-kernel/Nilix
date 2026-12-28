@@ -156,10 +156,35 @@ fn release_structural_mutation_barrier(req: &FusePendingRequest, notify_vfs: boo
 
 /// Pre-allocated `FUSE_INIT` mount reservation returned by
 /// [`FuseChannel::prepare_mount`] so VFS can validate mount destination
-/// stability before irreversibly binding the `/dev/fuse` channel.
+/// stability before reserving or binding the `/dev/fuse` channel.
 pub struct PreparedFuseMount {
     req: Arc<FusePendingRequest>,
     unique: u64,
+}
+
+/// Exclusive channel mount reservation returned by
+/// [`FuseChannel::reserve_mount_commit`]. Prevents competing mounts from
+/// binding the same `/dev/fuse` channel while keeping `FUSE_INIT` completely
+/// invisible to the daemon until [`FuseChannel::finalize_reserved_mount`] runs
+/// (after all fallible VFS mount insertion and propagation steps succeed).
+/// Dropping a `ReservedFuseMount` without finalizing automatically releases the
+/// reservation without exposing any `FUSE_INIT` request or aborting the channel.
+pub struct ReservedFuseMount {
+    channel: Arc<FuseChannel>,
+    req: Option<Arc<FusePendingRequest>>,
+    unique: u64,
+    active: bool,
+}
+
+impl Drop for ReservedFuseMount {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut st = self.channel.inner.lock();
+            st.mount_reserved = false;
+            st.reclaim_idle_tracking_capacity();
+        }
+    }
 }
 
 /// Negotiated FUSE session parameters from `FUSE_INIT` handshake.
@@ -986,6 +1011,7 @@ impl AvlAdapter<PendingReleaseNode> for ReleaseUniqueAvlAdapter {
 
 struct FuseChannelInner {
     mounted: bool,
+    mount_reserved: bool,
     aborted: bool,
     dev_open_count: usize,
     init_state: FuseInitState,
@@ -1803,6 +1829,7 @@ impl FuseChannel {
             next_open_id: AtomicU64::new(1),
             inner: Mutex::new(FuseChannelInner {
                 mounted: false,
+                mount_reserved: false,
                 aborted: false,
                 dev_open_count: 1,
                 init_state: FuseInitState::NotStarted,
@@ -1872,7 +1899,7 @@ impl FuseChannel {
 
         {
             let mut st = self.inner.lock();
-            if st.mounted || st.aborted {
+            if st.mounted || st.mount_reserved || st.aborted {
                 return Err(SyscallError::EINVAL);
             }
             let pending_need = st.copyout_inflight + 1;
@@ -1888,12 +1915,18 @@ impl FuseChannel {
         Ok(PreparedFuseMount { req, unique })
     }
 
-    /// Atomically bind this channel using a reservation from [`Self::prepare_mount`]
-    /// and enqueue `FUSE_INIT` without allocating under caller locks.
-    pub fn commit_mount(&self, prepared: PreparedFuseMount) -> Result<(), SyscallError> {
+    /// Exclusively reserve this channel for mount publication WITHOUT enqueuing
+    /// `FUSE_INIT` or waking the daemon yet. Competing concurrent mounts fail
+    /// with `EINVAL`, while a subsequent VFS failure simply drops the returned
+    /// [`ReservedFuseMount`] to release the reservation cleanly with zero
+    /// daemon-visible `FUSE_INIT` requests.
+    pub fn reserve_mount_commit(
+        self: &Arc<Self>,
+        prepared: PreparedFuseMount,
+    ) -> Result<ReservedFuseMount, SyscallError> {
         {
             let mut st = self.inner.lock();
-            if st.mounted || st.aborted {
+            if st.mounted || st.mount_reserved || st.aborted {
                 return Err(SyscallError::EINVAL);
             }
             let pending_need = st.copyout_inflight + 1;
@@ -1905,48 +1938,61 @@ impl FuseChannel {
                 st.reclaim_idle_tracking_capacity();
                 return Err(SyscallError::ENOMEM);
             }
-            st.pending_reqs
-                .push_back_reserved(prepared.req)
-                .unwrap_or_else(|_| unreachable!("pending_reqs capacity reserved above"));
-            st.pending_foreground = st.pending_foreground.saturating_add(1);
-            st.mounted = true;
-            st.init_state = FuseInitState::InFlight(prepared.unique);
+            st.mount_reserved = true;
         }
-        wait_key::notify_wait_key(WaitKey::FuseDev(self.conn_id));
-        Ok(())
+        Ok(ReservedFuseMount {
+            channel: Arc::clone(self),
+            req: Some(prepared.req),
+            unique: prepared.unique,
+            active: true,
+        })
     }
 
-    /// Roll back a `commit_mount` whose VFS mount insertion failed (e.g. `ENOMEM`)
-    /// before publication, clearing `mounted` and removing the still-queued
-    /// `FUSE_INIT` request if the daemon has not yet picked it up.
-    pub fn uncommit_unpublished_mount(&self) {
-        let removed = {
+    /// Infallibly publish a reserved mount: enqueues the pre-allocated
+    /// `FUSE_INIT` into pre-reserved capacity, marks the channel mounted, and
+    /// wakes the daemon.
+    pub fn finalize_reserved_mount(&self, mut reserved: ReservedFuseMount) {
+        debug_assert!(core::ptr::eq(Arc::as_ptr(&reserved.channel), self));
+        if !reserved.active {
+            return;
+        }
+        reserved.active = false;
+        let req = reserved
+            .req
+            .take()
+            .expect("active ReservedFuseMount holds pre-allocated FUSE_INIT");
+        let unique = reserved.unique;
+        let wake = {
             let mut st = self.inner.lock();
-            if !st.mounted || st.aborted {
-                return;
+            st.mount_reserved = false;
+            if st.aborted {
+                false
+            } else {
+                st.pending_reqs
+                    .push_back_reserved(req)
+                    .unwrap_or_else(|_| unreachable!("pending_reqs capacity reserved above"));
+                st.pending_foreground = st.pending_foreground.saturating_add(1);
+                st.mounted = true;
+                st.init_state = FuseInitState::InFlight(unique);
+                true
             }
-            let mut removed = None;
-            if let FuseInitState::InFlight(init_unique) = st.init_state {
-                if let Some(pos) = st
-                    .pending_reqs
-                    .iter()
-                    .position(|req| req.unique == init_unique)
-                {
-                    removed = st.pending_reqs.remove_retaining_capacity(pos);
-                    st.pending_foreground = st.pending_foreground.saturating_sub(1);
-                }
-                st.init_state = FuseInitState::NotStarted;
-            }
-            st.mounted = false;
-            st.reclaim_idle_tracking_capacity();
-            removed
         };
-        drop(removed);
+        if wake {
+            wait_key::notify_wait_key(WaitKey::FuseDev(self.conn_id));
+        }
+    }
+
+    /// Atomically bind this channel using a reservation from [`Self::prepare_mount`]
+    /// and enqueue `FUSE_INIT` without allocating under caller locks.
+    pub fn commit_mount(self: &Arc<Self>, prepared: PreparedFuseMount) -> Result<(), SyscallError> {
+        let reserved = self.reserve_mount_commit(prepared)?;
+        self.finalize_reserved_mount(reserved);
+        Ok(())
     }
 
     /// Mark this channel mounted by a `FuseFs` and enqueue the asynchronous
     /// `FUSE_INIT` request without blocking `mount(2)`.
-    pub fn bind_mount(&self) -> Result<(), SyscallError> {
+    pub fn bind_mount(self: &Arc<Self>) -> Result<(), SyscallError> {
         let prepared = self.prepare_mount()?;
         self.commit_mount(prepared)
     }
@@ -3429,7 +3475,10 @@ impl FuseChannel {
                         dropped_canceled_req = Some(req);
                         ReplyHandled::ReleaseOrCanceled { wake_dev }
                     } else if req.opcode == FUSE_INIT {
-                        if error != 0 {
+                        if !matches!(st.init_state, FuseInitState::InFlight(expected) if expected == unique)
+                        {
+                            *req.outcome.lock() = RequestOutcome::Completed(Err(-22));
+                        } else if error != 0 {
                             st.init_state = FuseInitState::Failed(error);
                             *req.outcome.lock() = RequestOutcome::Completed(Err(error));
                         } else if payload_slice.len() < 8 {
@@ -4181,8 +4230,11 @@ mod tests {
         let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
-        // 1. B-R7-8: Dropping a `PreparedFuseMount` before `commit_mount` must
-        //    leave the `/dev/fuse` channel unbound, un-aborted, and retryable.
+        // 1. B-R7-8 / B-R9-2 / C-MINOR-1: Dropping an uncommitted
+        //    `PreparedFuseMount` or an unfinalized `ReservedFuseMount` must
+        //    keep `FUSE_INIT` invisible to the daemon, reject competing
+        //    reservations while held, and leave the channel un-aborted and
+        //    reusable after cancellation.
         let ep_prep = FuseDevEndpoint::open_new().expect("open fuse endpoint for prepare");
         let ch_prep = ep_prep.channel();
         let prep1 = ch_prep.prepare_mount().expect("first prepare_mount");
@@ -4192,12 +4244,52 @@ mod tests {
             !ch_prep.is_aborted(),
             "dropping uncommitted PreparedFuseMount must not abort channel"
         );
+        let prep_res = ch_prep
+            .prepare_mount()
+            .expect("prepare_mount before reserve");
+        let prep_competing = ch_prep
+            .prepare_mount()
+            .expect("second concurrent prepare_mount");
+        let reserved = ch_prep
+            .reserve_mount_commit(prep_res)
+            .expect("reserve_mount_commit must succeed");
+        assert_eq!(
+            ch_prep.reserve_mount_commit(prep_competing).err(),
+            Some(SyscallError::EINVAL),
+            "competing reserve_mount_commit must fail while channel is reserved"
+        );
+        let mut init_probe_buf = [0u8; 256];
+        assert_eq!(
+            ep_prep.read(&mut init_probe_buf, true).err(),
+            Some(SyscallError::EAGAIN),
+            "FUSE_INIT must remain invisible to daemon before finalize_reserved_mount"
+        );
+        // Simulate failed VFS mount insertion by dropping `reserved` without finalizing.
+        drop(reserved);
+        assert!(
+            !ch_prep.is_aborted(),
+            "dropping unfinalized ReservedFuseMount must not abort channel"
+        );
+        assert_eq!(
+            ep_prep.read(&mut init_probe_buf, true).err(),
+            Some(SyscallError::EAGAIN),
+            "canceled ReservedFuseMount must leave zero queued FUSE_INIT requests"
+        );
         let prep2 = ch_prep
             .prepare_mount()
-            .expect("second prepare_mount after rollback must succeed");
-        ch_prep
-            .commit_mount(prep2)
-            .expect("commit_mount after rollback must succeed");
+            .expect("prepare_mount after reservation rollback must succeed");
+        let reserved2 = ch_prep
+            .reserve_mount_commit(prep2)
+            .expect("reserve_mount_commit after rollback must succeed");
+        ch_prep.finalize_reserved_mount(reserved2);
+        let init_n = ep_prep
+            .read(&mut init_probe_buf, true)
+            .expect("finalized mount must expose FUSE_INIT to daemon");
+        assert!(init_n >= FUSE_IN_HEADER_LEN);
+        assert_eq!(
+            u32::from_le_bytes(init_probe_buf[4..8].try_into().unwrap()),
+            FUSE_INIT
+        );
         assert!(!ch_prep.is_aborted());
         drop(ep_prep);
 

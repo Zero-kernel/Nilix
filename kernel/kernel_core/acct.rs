@@ -51,6 +51,9 @@ static ACCT_TARGET: Mutex<Option<Arc<FileDescriptor>>> = Mutex::new(None);
 /// concurrent exiting processes never interleave partial 64-byte records and
 /// blocking filesystems (e.g. FUSE) never sleep while holding a `spin::Mutex`.
 static ACCT_WRITE_BUSY: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static ACCT_WRITE_CONTENTION_EVENTS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 struct AcctWriteGuard;
 
@@ -62,6 +65,8 @@ impl AcctWriteGuard {
         {
             #[cfg(test)]
             {
+                // Test contention counter. lint-fetch-add: allow
+                ACCT_WRITE_CONTENTION_EVENTS.fetch_add(1, Ordering::AcqRel);
                 extern crate std;
                 std::thread::yield_now();
             }
@@ -73,6 +78,23 @@ impl AcctWriteGuard {
             }
         }
         Self
+    }
+
+    #[cfg(test)]
+    fn try_acquire_until(deadline: crate::acct::tests::InstantAlias) -> Option<Self> {
+        extern crate std;
+        while ACCT_WRITE_BUSY
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            // Test contention counter. lint-fetch-add: allow
+            ACCT_WRITE_CONTENTION_EVENTS.fetch_add(1, Ordering::AcqRel);
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::yield_now();
+        }
+        Some(Self)
     }
 }
 
@@ -264,7 +286,9 @@ pub fn record_process_exit(info: &AcctExitInfo) {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    pub(super) type InstantAlias = std::time::Instant;
 
     #[test]
     fn comp_t_and_acct_v3_layout() {
@@ -314,46 +338,81 @@ mod tests {
         let max_active = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
+        let worker2_completed = Arc::new(AtomicBool::new(false));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        let contention_before = ACCT_WRITE_CONTENTION_EVENTS.load(Ordering::Acquire);
 
         let a1 = Arc::clone(&active);
         let m1 = Arc::clone(&max_active);
         let e1 = Arc::clone(&entered);
         let r1 = Arc::clone(&release);
         let t1 = std::thread::spawn(move || {
-            let _g = AcctWriteGuard::acquire();
+            let Some(_g) = AcctWriteGuard::try_acquire_until(deadline) else {
+                return false;
+            };
             // lint-fetch-add: allow
             let cur = a1.fetch_add(1, Ordering::AcqRel) + 1;
             m1.fetch_max(cur, Ordering::AcqRel);
             e1.store(true, Ordering::Release);
-            while !r1.load(Ordering::Acquire) {
+            while !r1.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
                 std::thread::yield_now();
             }
             a1.fetch_sub(1, Ordering::AcqRel);
+            r1.load(Ordering::Acquire)
         });
 
-        while !entered.load(Ordering::Acquire) {
+        while !entered.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
             std::thread::yield_now();
         }
+        let saw_entered = entered.load(Ordering::Acquire);
+
         let a2 = Arc::clone(&active);
         let m2 = Arc::clone(&max_active);
+        let w2 = Arc::clone(&worker2_completed);
         let t2 = std::thread::spawn(move || {
-            let _g = AcctWriteGuard::acquire();
+            let Some(_g) = AcctWriteGuard::try_acquire_until(deadline) else {
+                return false;
+            };
             // lint-fetch-add: allow
             let cur = a2.fetch_add(1, Ordering::AcqRel) + 1;
             m2.fetch_max(cur, Ordering::AcqRel);
             a2.fetch_sub(1, Ordering::AcqRel);
+            w2.store(true, Ordering::Release);
+            true
         });
-        for _ in 0..8 {
+
+        while ACCT_WRITE_CONTENTION_EVENTS.load(Ordering::Acquire) == contention_before
+            && std::time::Instant::now() < deadline
+        {
             std::thread::yield_now();
         }
+        let saw_contention =
+            ACCT_WRITE_CONTENTION_EVENTS.load(Ordering::Acquire) > contention_before;
+        let max_while_held = max_active.load(Ordering::Acquire);
+        let w2_early = worker2_completed.load(Ordering::Acquire);
+
+        // Unconditionally release worker 1 and join both threads BEFORE any assertions
+        // so an assertion failure can never strand a background worker.
+        release.store(true, Ordering::Release);
+        let t1_res = t1.join();
+        let t2_res = t2.join();
+
+        assert!(saw_entered, "worker 1 failed to enter AcctWriteGuard");
+        assert!(
+            saw_contention,
+            "worker 2 must deterministically contend on AcctWriteGuard while worker 1 holds it"
+        );
         assert_eq!(
-            max_active.load(Ordering::Acquire),
-            1,
+            max_while_held, 1,
             "second writer must wait while first writer holds sleepable AcctWriteGuard"
         );
-        release.store(true, Ordering::Release);
-        t1.join().expect("join acct writer 1");
-        t2.join().expect("join acct writer 2");
+        assert!(
+            !w2_early,
+            "worker 2 must not finish before worker 1 releases AcctWriteGuard"
+        );
+        assert_eq!(t1_res.expect("join acct writer 1"), true);
+        assert_eq!(t2_res.expect("join acct writer 2"), true);
         assert_eq!(active.load(Ordering::Acquire), 0);
         assert_eq!(max_active.load(Ordering::Acquire), 1);
     }

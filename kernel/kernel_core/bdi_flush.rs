@@ -570,8 +570,8 @@ mod tests {
 
         pcb.lock().state = crate::process::ProcessState::Running;
         // Concurrent hosted tests (e.g. epoll) may transiently hold the PCB
-        // lock, causing `current_task_is_runnable()`'s `try_lock()` to defer
-        // legitimately once. Retry with a bounded deadline until drained.
+        // lock, causing `current_task_is_runnable_for_sleepable_drain()`'s
+        // `try_lock()` to defer legitimately once. Retry with a bounded deadline.
         {
             extern crate std;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
