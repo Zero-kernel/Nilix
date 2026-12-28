@@ -2628,6 +2628,23 @@ fn walk_robust_list_with_fault(
     (outcome, processed, None)
 }
 
+/// Predicate deciding whether exit-time robust-futex cleanup may run for the
+/// inspected PCB snapshot (`Zombie`, or `teardown_claimed` for PID 1's
+/// pre-Zombie durability flush).
+#[inline]
+fn exit_robust_futexes_should_run(
+    proc_generation: u64,
+    proc_tgid: ProcessId,
+    proc_state: process::ProcessState,
+    proc_teardown_claimed: bool,
+    expected_generation: u64,
+    expected_tgid: ProcessId,
+) -> bool {
+    proc_generation == expected_generation
+        && proc_tgid == expected_tgid
+        && (proc_state == process::ProcessState::Zombie || proc_teardown_claimed)
+}
+
 /// Exit-time robust-futex cleanup entry point with an explicit owner TID. The
 /// process subsystem captures the namespace-local TID before detaching the
 /// PCB's PID-namespace chain. Normally this runs immediately after publishing
@@ -2653,20 +2670,6 @@ fn walk_robust_list_with_fault(
 /// process context. With IF=0 this CPU could not acknowledge a TLB shootdown
 /// that the holder of one of those locks, directly or through another lock,
 /// waits for. No futex lock is held across a resolving page fault.
-#[inline]
-fn exit_robust_futexes_should_run(
-    proc_generation: u64,
-    proc_tgid: ProcessId,
-    proc_state: process::ProcessState,
-    proc_teardown_claimed: bool,
-    expected_generation: u64,
-    expected_tgid: ProcessId,
-) -> bool {
-    proc_generation == expected_generation
-        && proc_tgid == expected_tgid
-        && (proc_state == process::ProcessState::Zombie || proc_teardown_claimed)
-}
-
 pub(crate) fn exit_robust_futexes_with_tid(
     pid: ProcessId,
     tgid: ProcessId,
@@ -4512,7 +4515,9 @@ enum PiOwnerLiveness {
     /// Alive, but it cannot own a PI state of the futex's key space
     /// ([`pi_owner_in_space`]).
     Foreign,
-    /// Zombie, futex exit work (robust walk and PI hand-off) not yet done.
+    /// Exiting (`teardown_claimed` before `Zombie`, or `Zombie`/`Terminated`
+    /// before `teardown_done`): futex exit work (robust walk and PI hand-off)
+    /// is in progress or not yet complete.
     Exiting,
     /// Gone, recycled, or its exit work is done.
     Dead,
@@ -4628,6 +4633,10 @@ fn pi_owner_liveness(
     };
     if !owner_mm_maps_shared_futex(&owner_mm, backing, key.1) {
         return PiOwnerLiveness::Foreign;
+    }
+    #[cfg(test)]
+    if let Some(cb) = TEST_PI_SHARED_REVALIDATE_HOOK.lock().take() {
+        cb();
     }
     // Re-verify task liveness and that `exec()` did not swap `proc.mm` while
     // `PCB` was released.
@@ -11151,5 +11160,87 @@ mod tests {
             PiOwnerLiveness::Dead,
             "task must classify as Dead after teardown_done"
         );
+
+        // 5) Shared-backing revalidation path: task is Running during the first
+        //    PCB lock, then sets `teardown_claimed` during the unlocked
+        //    `owner_mm_maps_shared_futex` interval; the second PCB re-check
+        //    MUST still classify it as `Exiting` (and `Dead` once `teardown_done`).
+        {
+            let mut p = pcb.lock();
+            p.state = process::ProcessState::Running;
+            p.teardown_claimed.store(false, Ordering::Release);
+            p.teardown_done.store(false, Ordering::Release);
+        }
+        let shared_pages =
+            kernel_core::fork::SharedAnonPages::try_new(0x1000).expect("shared anon pages");
+        let shared_space_id = shared_pages.futex_space_id();
+        let region = kernel_core::fork::SharedAnonRegion::try_new_from_backing_slice(
+            0x2000_0000,
+            0,
+            1,
+            3,
+            Arc::clone(&shared_pages),
+            None,
+        )
+        .expect("shared anon region");
+        pcb.lock()
+            .mm
+            .lock()
+            .shared_regions
+            .try_insert(0x2000_0000, region)
+            .expect("insert shared region");
+        let shared_key: FutexKey = (shared_space_id, 0);
+        let shared_backing = Some(SharedFutexBacking::Anon {
+            space_id: shared_space_id,
+        });
+        assert_eq!(
+            pi_owner_liveness(pid, gen, shared_key, shared_backing),
+            PiOwnerLiveness::Live,
+            "Live shared-backing owner must classify as Live when unclaimed"
+        );
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *TEST_PI_SHARED_REVALIDATE_HOOK.lock() = None;
+            }
+        }
+        {
+            let _clear = ClearHook;
+            let pcb_hook = Arc::clone(&pcb);
+            *TEST_PI_SHARED_REVALIDATE_HOOK.lock() = Some(alloc::boxed::Box::new(move || {
+                pcb_hook
+                    .lock()
+                    .teardown_claimed
+                    .store(true, Ordering::Release);
+            }));
+            assert_eq!(
+                pi_owner_liveness(pid, gen, shared_key, shared_backing),
+                PiOwnerLiveness::Exiting,
+                "shared-backing second PCB revalidation must classify teardown_claimed as Exiting"
+            );
+        }
+        {
+            let _clear = ClearHook;
+            {
+                let p = pcb.lock();
+                p.teardown_claimed.store(false, Ordering::Release);
+                p.teardown_done.store(false, Ordering::Release);
+            }
+            let pcb_hook = Arc::clone(&pcb);
+            *TEST_PI_SHARED_REVALIDATE_HOOK.lock() = Some(alloc::boxed::Box::new(move || {
+                let p = pcb_hook.lock();
+                p.teardown_claimed.store(true, Ordering::Release);
+                p.teardown_done.store(true, Ordering::Release);
+            }));
+            assert_eq!(
+                pi_owner_liveness(pid, gen, shared_key, shared_backing),
+                PiOwnerLiveness::Dead,
+                "shared-backing second PCB revalidation must classify teardown_done as Dead"
+            );
+        }
     }
 }
+
+#[cfg(test)]
+static TEST_PI_SHARED_REVALIDATE_HOOK: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>> =
+    Mutex::new(None);

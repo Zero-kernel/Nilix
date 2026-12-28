@@ -988,6 +988,10 @@ pub(crate) struct Mount {
     /// Live leaf tracker for `covered` inside its parent directory on
     /// single-file bind mounts (`None` for directory mounts).
     covered_leaf_track: spin::Once<crate::devpts::ExternalPtmxLeafTrack>,
+    /// Parent directory inode of `covered` on single-file bind mounts, enabling
+    /// recursive `open_tree` + `move_mount` to revalidate descendant single-file
+    /// mountpoints before publication.
+    covered_parent: spin::Once<Arc<dyn Inode>>,
     /// Live per-namespace mount policy and writer/busy refcount state.
     pub state: Arc<MountState>,
     _charge: HeapCharge,
@@ -1156,6 +1160,7 @@ impl Mount {
             covered_ino,
             move_generation,
             covered_leaf_track: spin::Once::new(),
+            covered_parent: spin::Once::new(),
             state,
             _charge: charge_arc::<Self>()?,
         })
@@ -1170,6 +1175,16 @@ impl Mount {
     #[inline]
     pub(crate) fn covered_leaf_track(&self) -> Option<crate::devpts::ExternalPtmxLeafTrack> {
         self.covered_leaf_track.get().cloned()
+    }
+
+    #[inline]
+    pub(crate) fn set_covered_parent(&self, parent: Arc<dyn Inode>) {
+        self.covered_parent.call_once(|| parent);
+    }
+
+    #[inline]
+    pub(crate) fn covered_parent(&self) -> Option<Arc<dyn Inode>> {
+        self.covered_parent.get().cloned()
     }
 
     #[inline]
@@ -3655,6 +3670,44 @@ fn check_bind_parent(
     Ok(())
 }
 
+/// Verify that directory `dir` remains connected beneath `mount`'s root inode.
+/// For subtree bind mounts (`mount.root != fs.root`), walks `..` via
+/// [`is_beneath_counted`] so a host-side rename moving a directory outside the
+/// bind subtree is rejected; for full-filesystem mounts, verifies `dir` is
+/// still linked (`nlink > 0`) without breaking FUSE mounts whose
+/// `directory_parent` intentionally returns `Ok(None)`.
+pub(crate) fn is_inode_beneath_mount_root_locks(
+    mount: &Arc<Mount>,
+    dir: &Arc<dyn Inode>,
+    locks: &mut ViewLock<'_>,
+) -> Result<bool, FsError> {
+    let mount_root_ino = mount.root_inode().ino();
+    if !dir.is_dir() || dir.fs_id() != mount.fs.fs_id() {
+        return Ok(false);
+    }
+    if dir.ino() == mount_root_ino {
+        return Ok(true);
+    }
+    if mount_root_ino == mount.fs.root_inode().ino() {
+        let blocking = mount.fs.is_userspace_blocking();
+        return match locks.with_released_if(blocking, || dir.stat()) {
+            Ok(st) => Ok(st.nlink > 0),
+            Err(FsError::NotFound) => Ok(false),
+            Err(FsError::NotSupported) => Ok(true),
+            Err(err) => Err(err),
+        };
+    }
+    let epoch = locks.view().epoch;
+    let dir_rp = ResolvedPath {
+        mount: Arc::clone(mount),
+        inode: Arc::clone(dir),
+        epoch,
+    };
+    let mount_root = mount.root(epoch);
+    let mut work = ParentWork::new(false);
+    is_beneath_counted(&mut work, &dir_rp, &mount_root, locks, false)
+}
+
 fn cross_down(
     path: ResolvedPath,
     view: &MountView,
@@ -3950,7 +4003,8 @@ pub(crate) static TEST_PARENT_SEARCH_MAX_DIRS: core::sync::atomic::AtomicUsize =
 
 /// Scan `parent_dir` for a unique verified directory entry resolving to `child`.
 /// Distinguishes a single unambiguous match from `NotFound` and `Ambiguous`
-/// (multiple hard links to `child` inside `parent_dir`).
+/// (multiple hard links to `child` inside `parent_dir`), propagating operational
+/// errors such as `Interrupted`, `Again`, `Io`, `NoMem`, and `PermDenied`.
 pub(crate) fn find_unique_child_leaf_in_parent_unlocked(
     mount: &Arc<Mount>,
     parent_dir: &Arc<dyn Inode>,
@@ -3967,8 +4021,8 @@ pub(crate) fn find_unique_child_leaf_in_parent_unlocked(
     let blocking = mount.fs.is_userspace_blocking();
     let scan_dir = match parent_dir.open_dir_scan(parent_dir) {
         Ok(dir) => dir,
-        Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
-        Err(_) => return Ok(ParentLeafSearch::NotFound),
+        Err(FsError::NotFound | FsError::NotDir) => return Ok(ParentLeafSearch::NotFound),
+        Err(err) => return Err(err),
     };
     let mut offset = 0usize;
     let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
@@ -3998,11 +4052,8 @@ pub(crate) fn find_unique_child_leaf_in_parent_unlocked(
                                 found = Some(leaf);
                             }
                         }
-                        Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => {
-                            return Err(err);
-                        }
                         Err(FsError::NotFound) => continue,
-                        Err(_) => continue,
+                        Err(err) => return Err(err),
                     }
                 }
             }
@@ -4012,8 +4063,8 @@ pub(crate) fn find_unique_child_leaf_in_parent_unlocked(
                     None => ParentLeafSearch::NotFound,
                 });
             }
-            Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
-            Err(_) => return Ok(ParentLeafSearch::NotFound),
+            Err(FsError::NotFound | FsError::NotDir) => return Ok(ParentLeafSearch::NotFound),
+            Err(err) => return Err(err),
         }
     }
 }
@@ -4023,8 +4074,11 @@ pub(crate) fn find_unique_child_leaf_in_parent_unlocked(
 /// disabled) did not retain a valid `(parent_dir, parent_leaf)`.
 ///
 /// Rejects unlinked inodes (`NotFound`), multi-hard-link inodes without a
-/// pinned entry (`Ambiguous`), and search-budget exhaustion (`LimitExceeded`)
-/// so callers never silently publish an untracked or wrongly-aliased mount.
+/// pinned entry (`Ambiguous`), and search-budget exhaustion (`LimitExceeded`),
+/// and propagates operational errors (`Interrupted`, `Again`, `Io`, `NoMem`,
+/// `PermDenied`, etc.). Early-returns on the first match ONLY when `stat()`
+/// explicitly confirmed `nlink == 1` on a non-blocking filesystem; otherwise
+/// scans the full bounded tree to prove uniqueness.
 pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
     mount: &Arc<Mount>,
     child: &Arc<dyn Inode>,
@@ -4038,7 +4092,7 @@ pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
     if !root.is_dir() || root.fs_id() != child_fs_id {
         return Ok(ParentLeafSearch::NotFound);
     }
-    match child.stat() {
+    let verified_single_link = match child.stat() {
         Ok(st) => {
             if st.nlink == 0 {
                 return Ok(ParentLeafSearch::NotFound);
@@ -4046,11 +4100,12 @@ pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
             if st.nlink > 1 {
                 return Ok(ParentLeafSearch::Ambiguous);
             }
+            true
         }
-        Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
         Err(FsError::NotFound) => return Ok(ParentLeafSearch::NotFound),
-        Err(_) => {}
-    }
+        Err(FsError::NotSupported) => false,
+        Err(err) => return Err(err),
+    };
     const DEFAULT_MAX_SCAN_DIRS: usize = 512;
     #[cfg(test)]
     let max_scan_dirs = {
@@ -4077,8 +4132,8 @@ pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
         cursor += 1;
         let scan_dir = match dir.open_dir_scan(&dir) {
             Ok(d) => d,
-            Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
-            Err(_) => continue,
+            Err(FsError::NotFound | FsError::NotDir) => continue,
+            Err(err) => return Err(err),
         };
         let mut offset = 0usize;
         let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
@@ -4116,39 +4171,39 @@ pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
                                     return Ok(ParentLeafSearch::Ambiguous);
                                 }
                                 found = Some((Arc::clone(&dir), leaf));
-                                // When `nlink == 1` was verified on a non-blocking FS,
-                                // a single match is unique and we can return early.
-                                if !blocking {
+                                // Only early-return when `stat()` explicitly
+                                // verified `nlink == 1` on a non-blocking FS.
+                                if verified_single_link && !blocking {
                                     let (p, l) = found.take().unwrap();
                                     return Ok(ParentLeafSearch::Found(p, l));
                                 }
-                            } else if resolved.is_dir() && resolved.fs_id() == child_fs_id {
-                                if !visited.contains(&resolved.ino()) {
-                                    if queue.len() < max_scan_dirs {
-                                        visited
-                                            .try_insert(resolved.ino())
-                                            .map_err(|_| FsError::NoMem)?;
-                                        queue.try_push(resolved).map_err(|_| FsError::NoMem)?;
-                                    } else {
-                                        hit_limit = true;
-                                    }
+                            } else if resolved.is_dir()
+                                && resolved.fs_id() == child_fs_id
+                                && !visited.contains(&resolved.ino())
+                            {
+                                if queue.len() < max_scan_dirs {
+                                    visited
+                                        .try_insert(resolved.ino())
+                                        .map_err(|_| FsError::NoMem)?;
+                                    queue.try_push(resolved).map_err(|_| FsError::NoMem)?;
+                                } else {
+                                    hit_limit = true;
                                 }
                             }
                         }
-                        Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => {
-                            return Err(err);
-                        }
                         Err(FsError::NotFound) => continue,
-                        Err(_) => continue,
+                        Err(err) => return Err(err),
                     }
                 }
                 Ok(None) => break,
-                Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
-                Err(_) => break,
+                Err(FsError::NotFound | FsError::NotDir) => break,
+                Err(err) => return Err(err),
             }
         }
     }
-    if let Some((dir, leaf)) = found {
+    if hit_limit && !verified_single_link {
+        Ok(ParentLeafSearch::LimitExceeded)
+    } else if let Some((dir, leaf)) = found {
         Ok(ParentLeafSearch::Found(dir, leaf))
     } else if hit_limit {
         Ok(ParentLeafSearch::LimitExceeded)

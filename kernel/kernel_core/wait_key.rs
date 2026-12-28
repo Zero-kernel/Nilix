@@ -1938,15 +1938,15 @@ mod tests {
         }
 
         // Only probe competing acquisition if `t_drop` actually paused on
-        // `reused_slot`. On timeout, immediately disarm, release, join, and
-        // fail so the main thread can never deadlock inside a competing drop.
+        // `reused_slot`. Never panic before disarming, releasing, and joining
+        // `t_drop` (so `t_drop` can never be orphaned on any failure).
         let (slot_still_reserved, competing_slot) = if paused_slot == reused_slot {
             let reserved =
                 (FREE_POLL_SLOTS.lock()[reused_slot / 64] & (1u64 << (reused_slot % 64))) == 0;
-            let competing = PollWaitGuard::try_acquire(&[new_key]).expect("acquire competing slot");
-            let cslot = competing.slot;
+            let competing = PollWaitGuard::try_acquire(&[new_key]);
+            let cslot = competing.as_ref().map(|g| g.slot);
             drop(competing);
-            (reserved, Some(cslot))
+            (reserved, cslot)
         } else {
             TEST_DROP_PRE_DRAIN_ARMED.store(false, Ordering::Release);
             (false, None)
@@ -1964,9 +1964,9 @@ mod tests {
             slot_still_reserved,
             "FREE_POLL_SLOTS must keep slot reserved across drain_wakeups()"
         );
+        let competing_slot = competing_slot.expect("acquire competing slot");
         assert_ne!(
-            competing_slot,
-            Some(reused_slot),
+            competing_slot, reused_slot,
             "competing waiter must not reuse slot before old guard drains wakeups"
         );
 
