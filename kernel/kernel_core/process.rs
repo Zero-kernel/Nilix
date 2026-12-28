@@ -2053,12 +2053,11 @@ impl SharedFilePages {
             }
         }
         if flushed_any {
-            // Flush TLB on the current CPU (and peers if multithreaded) so the
-            // next Ring-3 store re-sets hardware `DIRTY` in the leaf PTE.
-            mm::tlb_shootdown::flush_current_as_range(
-                x86_64::VirtAddr::new(clipped_start as u64),
-                clipped_end - clipped_start,
-            );
+            // Flush TLB specifically for `root_phys` (NOT `flush_current_as_range`)
+            // because a self-exiting non-leader thread may have already switched
+            // its local CR3 to boot CR3 during `perform_exit_clear_child_tid()`
+            // while sibling CPUs still execute on `root_phys`.
+            flush_harvested_dirty_range(root_phys, clipped_start, clipped_end - clipped_start);
         }
     }
 
@@ -34715,6 +34714,32 @@ fn perform_exit_clear_child_tid(
     }
 }
 
+#[cfg(test)]
+static TEST_HARVEST_TLB_FLUSH_HOOK: Mutex<Option<fn(u64, usize, usize)>> = Mutex::new(None);
+
+/// Flush TLB translations for `[start, start + len)` strictly in address space
+/// `root_phys` after clearing hardware `DIRTY` PTE bits. Targets `root_phys`
+/// explicitly via [`mm::tlb_shootdown::flush_address_space_range`] so sibling
+/// CPUs running `root_phys` receive the shootdown even when the local CPU has
+/// already switched to boot CR3 (e.g., self-exiting non-leader PID 1 threads).
+#[inline]
+fn flush_harvested_dirty_range(root_phys: u64, start: usize, len: usize) {
+    #[cfg(test)]
+    if let Some(hook) = *TEST_HARVEST_TLB_FLUSH_HOOK.lock() {
+        hook(root_phys, start, len);
+        return;
+    }
+    if let Ok(phys) = x86_64::PhysAddr::try_new(root_phys) {
+        mm::tlb_shootdown::flush_address_space_range(
+            phys,
+            x86_64::VirtAddr::new(start as u64),
+            len,
+        );
+    } else {
+        mm::tlb_shootdown::flush_all_address_spaces();
+    }
+}
+
 /// Harvest and stage all dirty `MAP_SHARED` file-backed pages for `process`
 /// while it is still schedulable (`Running`), strictly outside PCB and `MmLock`
 /// spinlocks and without heap allocation. Used before PID 1's pre-Zombie
@@ -40072,6 +40097,89 @@ mod cap_clone_reconcile_tests {
             "leader finishing teardown after group shutdown must emit leader's exit code"
         );
         assert_eq!(coord_group_first.try_claim_marker(), None);
+
+        // A-R20-MAJOR-2: When a self-exiting non-leader PID 1 thread executes
+        // `clear_child_tid` (switching the local CPU off `PROC_ROOT` to
+        // `BOOT_ROOT` before waking joiners) while a sibling remains live on
+        // `PROC_ROOT`, dirty-PTE harvest MUST flush `PROC_ROOT` via explicit
+        // `flush_address_space_range(PROC_ROOT, ...)` rather than the local
+        // CPU's current boot CR3.
+        {
+            let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            const PROC_ROOT: u64 = 0x2000_0000;
+            const BOOT_ROOT: u64 = 0x1000_0000;
+            const VMA_BASE: usize = 0x0000_7000_0000;
+            let prev_cr3 = mm::tlb_shootdown::current_cpu_cr3();
+            struct RestoreCr3(u64);
+            impl Drop for RestoreCr3 {
+                fn drop(&mut self) {
+                    *TEST_HARVEST_TLB_FLUSH_HOOK.lock() = None;
+                    mm::tlb_shootdown::track_cr3_switch(self.0);
+                }
+            }
+            let _restore = RestoreCr3(prev_cr3);
+            mm::tlb_shootdown::track_cr3_switch(PROC_ROOT);
+
+            static OBSERVED_FLUSH: spin::Mutex<Option<(u64, u64, usize, usize)>> =
+                spin::Mutex::new(None);
+            *OBSERVED_FLUSH.lock() = None;
+            fn record_flush(root_phys: u64, start: usize, len: usize) {
+                let cur_cr3 = mm::tlb_shootdown::current_cpu_cr3();
+                *OBSERVED_FLUSH.lock() = Some((root_phys, cur_cr3, start, len));
+            }
+            *TEST_HARVEST_TLB_FLUSH_HOOK.lock() = Some(record_flush);
+
+            let worker = Process::try_new_pcb(
+                2,
+                0,
+                ProcessNameSnapshot::from_parts("init-worker", ""),
+                120,
+            )
+            .expect("alloc init non-leader test pcb");
+            {
+                let mut p = worker.lock();
+                p.tgid = 1;
+                p.state = ProcessState::Running;
+                p.teardown_claimed.store(true, Ordering::Release);
+                p.memory_space = PROC_ROOT as usize;
+                p.clear_child_tid = 0x7000_1000;
+                p.group_live = true;
+                p.thread_group.live.store(2, Ordering::Release);
+            }
+            let outcome_worker = run_pid1_pre_zombie_flush_with(
+                &worker,
+                2,
+                1,
+                0,
+                || true,
+                |_, _, _, _| {},
+                |proc_arc, pid, tgid, _ctid, _mm_space| {
+                    assert_ne!(tgid, pid);
+                    proc_arc.lock().clear_child_tid = 0;
+                    // Mirror `perform_exit_clear_child_tid()` switching a
+                    // self-exiting non-leader CLONE_VM thread to boot CR3.
+                    mm::tlb_shootdown::track_cr3_switch(BOOT_ROOT);
+                },
+                |proc_arc| {
+                    let root = proc_arc.lock().memory_space as u64;
+                    assert_eq!(root, PROC_ROOT);
+                    assert_eq!(
+                        mm::tlb_shootdown::current_cpu_cr3(),
+                        BOOT_ROOT,
+                        "local CPU must already be on boot CR3 during non-leader harvest"
+                    );
+                    flush_harvested_dirty_range(root, VMA_BASE, 4096);
+                },
+                |_| {},
+                || {},
+            );
+            assert!(!outcome_worker.claimed_last_live && !outcome_worker.acct_emitted);
+            assert_eq!(
+                *OBSERVED_FLUSH.lock(),
+                Some((PROC_ROOT, BOOT_ROOT, VMA_BASE, 4096)),
+                "harvest TLB flush must target PROC_ROOT explicitly even after local CPU switched to BOOT_ROOT"
+            );
+        }
     }
 }
 

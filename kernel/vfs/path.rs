@@ -1083,6 +1083,10 @@ pub(crate) struct Mount {
     covered_parent: spin::Once<Arc<dyn Inode>>,
     /// Live per-namespace mount policy and writer/busy refcount state.
     pub state: Arc<MountState>,
+    /// Intrusive link used strictly during allocation-free O(N) namespace-table
+    /// retirement so non-reserved mounts extracted under `tbl.write_view()` can
+    /// be dropped iteratively outside the view lock with zero heap allocations.
+    pub(crate) retire_next: spin::Mutex<Option<Arc<Mount>>>,
     _charge: HeapCharge,
 }
 
@@ -1251,6 +1255,7 @@ impl Mount {
             covered_leaf_track: spin::Once::new(),
             covered_parent: spin::Once::new(),
             state,
+            retire_next: spin::Mutex::new(None),
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)

@@ -158,6 +158,7 @@ fn release_structural_mutation_barrier(req: &FusePendingRequest, notify_vfs: boo
 /// [`FuseChannel::prepare_mount`] so VFS can validate mount destination
 /// stability before reserving or binding the `/dev/fuse` channel.
 pub struct PreparedFuseMount {
+    channel: Arc<FuseChannel>,
     req: Arc<FusePendingRequest>,
     unique: u64,
 }
@@ -165,7 +166,7 @@ pub struct PreparedFuseMount {
 /// Exclusive channel mount reservation returned by
 /// [`FuseChannel::reserve_mount_commit`]. Prevents competing mounts from
 /// binding the same `/dev/fuse` channel while keeping `FUSE_INIT` completely
-/// invisible to the daemon until [`FuseChannel::finalize_reserved_mount`] runs
+/// invisible to the daemon until [`ReservedFuseMount::finalize`] runs
 /// (after all fallible VFS mount insertion and propagation steps succeed).
 /// Dropping a `ReservedFuseMount` without finalizing automatically releases the
 /// reservation without exposing any `FUSE_INIT` request or aborting the channel.
@@ -174,6 +175,47 @@ pub struct ReservedFuseMount {
     req: Option<Arc<FusePendingRequest>>,
     unique: u64,
     active: bool,
+}
+
+impl ReservedFuseMount {
+    /// Return `true` iff this reservation was created for `channel`.
+    #[inline]
+    pub fn belongs_to(&self, channel: &Arc<FuseChannel>) -> bool {
+        Arc::ptr_eq(&self.channel, channel)
+    }
+
+    /// Infallibly publish this reserved mount on its originating channel:
+    /// enqueues the pre-allocated `FUSE_INIT` into pre-reserved capacity, marks
+    /// the channel mounted, and wakes the daemon.
+    pub fn finalize(mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let req = self
+            .req
+            .take()
+            .expect("active ReservedFuseMount holds pre-allocated FUSE_INIT");
+        let unique = self.unique;
+        let wake = {
+            let mut st = self.channel.inner.lock();
+            st.mount_reserved = false;
+            if st.aborted || st.dev_open_count == 0 {
+                false
+            } else {
+                st.pending_reqs
+                    .push_back_reserved(req)
+                    .unwrap_or_else(|_| unreachable!("pending_reqs capacity reserved above"));
+                st.pending_foreground = st.pending_foreground.saturating_add(1);
+                st.mounted = true;
+                st.init_state = FuseInitState::InFlight(unique);
+                true
+            }
+        };
+        if wake {
+            wait_key::notify_wait_key(WaitKey::FuseDev(self.channel.conn_id));
+        }
+    }
 }
 
 impl Drop for ReservedFuseMount {
@@ -1886,7 +1928,7 @@ impl FuseChannel {
     /// Pre-allocate `FUSE_INIT` and reserve queue capacity without marking the
     /// channel mounted, so a pre-publication retry (`EAGAIN`) leaves the
     /// `/dev/fuse` channel unbound and reusable.
-    pub fn prepare_mount(&self) -> Result<PreparedFuseMount, SyscallError> {
+    pub fn prepare_mount(self: &Arc<Self>) -> Result<PreparedFuseMount, SyscallError> {
         let unique = self.alloc_unique()?;
 
         let mut init_in = [0u8; 64];
@@ -1912,18 +1954,26 @@ impl FuseChannel {
                 return Err(SyscallError::ENOMEM);
             }
         }
-        Ok(PreparedFuseMount { req, unique })
+        Ok(PreparedFuseMount {
+            channel: Arc::clone(self),
+            req,
+            unique,
+        })
     }
 
     /// Exclusively reserve this channel for mount publication WITHOUT enqueuing
-    /// `FUSE_INIT` or waking the daemon yet. Competing concurrent mounts fail
-    /// with `EINVAL`, while a subsequent VFS failure simply drops the returned
+    /// `FUSE_INIT` or waking the daemon yet. Competing concurrent mounts (or a
+    /// `PreparedFuseMount` minted for a different channel) fail with `EINVAL`,
+    /// while a subsequent VFS failure simply drops the returned
     /// [`ReservedFuseMount`] to release the reservation cleanly with zero
     /// daemon-visible `FUSE_INIT` requests.
     pub fn reserve_mount_commit(
         self: &Arc<Self>,
         prepared: PreparedFuseMount,
     ) -> Result<ReservedFuseMount, SyscallError> {
+        if !Arc::ptr_eq(self, &prepared.channel) {
+            return Err(SyscallError::EINVAL);
+        }
         {
             let mut st = self.inner.lock();
             if st.mounted || st.mount_reserved || st.aborted || st.dev_open_count == 0 {
@@ -1948,38 +1998,18 @@ impl FuseChannel {
         })
     }
 
-    /// Infallibly publish a reserved mount: enqueues the pre-allocated
-    /// `FUSE_INIT` into pre-reserved capacity, marks the channel mounted, and
-    /// wakes the daemon.
-    pub fn finalize_reserved_mount(&self, mut reserved: ReservedFuseMount) {
-        debug_assert!(core::ptr::eq(Arc::as_ptr(&reserved.channel), self));
-        if !reserved.active {
-            return;
-        }
-        reserved.active = false;
-        let req = reserved
-            .req
-            .take()
-            .expect("active ReservedFuseMount holds pre-allocated FUSE_INIT");
-        let unique = reserved.unique;
-        let wake = {
-            let mut st = self.inner.lock();
-            st.mount_reserved = false;
-            if st.aborted || st.dev_open_count == 0 {
-                false
-            } else {
-                st.pending_reqs
-                    .push_back_reserved(req)
-                    .unwrap_or_else(|_| unreachable!("pending_reqs capacity reserved above"));
-                st.pending_foreground = st.pending_foreground.saturating_add(1);
-                st.mounted = true;
-                st.init_state = FuseInitState::InFlight(unique);
-                true
-            }
-        };
-        if wake {
-            wait_key::notify_wait_key(WaitKey::FuseDev(self.conn_id));
-        }
+    /// Infallibly publish a reserved mount on its originating channel: enqueues
+    /// the pre-allocated `FUSE_INIT` into pre-reserved capacity, marks the
+    /// channel mounted, and wakes the daemon.
+    ///
+    /// Enforces channel identity in all builds so a mismatched reservation
+    /// cannot corrupt another channel's reservation or queue capacity.
+    pub fn finalize_reserved_mount(&self, reserved: ReservedFuseMount) {
+        assert!(
+            core::ptr::eq(Arc::as_ptr(&reserved.channel), self),
+            "ReservedFuseMount finalized against mismatched FuseChannel"
+        );
+        reserved.finalize();
     }
 
     /// Atomically bind this channel using a reservation from [`Self::prepare_mount`]
@@ -4250,6 +4280,19 @@ mod tests {
         let prep_competing = ch_prep
             .prepare_mount()
             .expect("second concurrent prepare_mount");
+        // A-R20-MINOR-2: A `PreparedFuseMount` minted for one channel must be
+        // rejected with `EINVAL` if passed to a different channel.
+        let ep_other = FuseDevEndpoint::open_new().expect("open second /dev/fuse");
+        let ch_other = ep_other.channel();
+        let prep_other = ch_other
+            .prepare_mount()
+            .expect("prepare_mount on second channel");
+        assert_eq!(
+            ch_prep.reserve_mount_commit(prep_other).err(),
+            Some(SyscallError::EINVAL),
+            "reserve_mount_commit must reject a PreparedFuseMount from another channel"
+        );
+        drop(ep_other);
         let reserved = ch_prep
             .reserve_mount_commit(prep_res)
             .expect("reserve_mount_commit must succeed");

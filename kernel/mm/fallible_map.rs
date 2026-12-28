@@ -350,6 +350,36 @@ impl<K: Ord, V> FallibleOrderedMap<K, V> {
         self.entries.retain(|(key, value)| keep(key, value));
     }
 
+    /// Single-pass O(n) allocation-free in-place extraction: removes every
+    /// entry for which `remove(&k, &v)` returns `true`, passes each removed
+    /// `(K, V)` to `on_removed` (in unspecified order), and compacts all
+    /// retained entries in place preserving strict ascending key order.
+    pub fn extract_where<F, G>(&mut self, mut remove: F, mut on_removed: G)
+    where
+        F: FnMut(&K, &V) -> bool,
+        G: FnMut(K, V),
+    {
+        let len = self.entries.len();
+        let mut write = 0usize;
+        for read in 0..len {
+            let should_remove = {
+                let (k, v) = &self.entries[read];
+                remove(k, v)
+            };
+            if !should_remove {
+                if write != read {
+                    self.entries.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        while self.entries.len() > write {
+            if let Some((k, v)) = self.entries.pop() {
+                on_removed(k, v);
+            }
+        }
+    }
+
     /// Remove all entries whose keys lie within `range`, returning the count
     /// removed. Uses O(log n) binary search on the ordered backing and never
     /// scans keys outside the matching range.

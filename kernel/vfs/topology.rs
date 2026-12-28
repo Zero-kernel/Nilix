@@ -114,6 +114,14 @@ pub(crate) fn try_read() -> Option<ReadGuard> {
     })
 }
 
+#[cfg(test)]
+static TEST_RETIREMENT_WAIT_ENTERED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn test_retirement_wait_entered_count() -> usize {
+    TEST_RETIREMENT_WAIT_ENTERED.load(Ordering::Acquire)
+}
+
 // A long parent walk can give a waiting writer a chance to enter by
 // unwinding its read transaction. Do not block new readers at read()
 // itself: a nested read must still be able to finish under an outer guard.
@@ -598,6 +606,20 @@ impl<T: ?Sized> Retirement<T> {
         state.holds == 0 && !state.draining && state.head.is_none()
     }
 
+    /// Acquire a scoped retirement hold preventing [`Self::is_idle`] from
+    /// reporting idle until the returned [`RetirementHold`] is dropped (used by
+    /// `MNT_DETACH` while dropping temporary unlinked `Arc<Mount>` references
+    /// outside `TOPOLOGY` before any blocking `shutdown_sync()`).
+    pub(crate) fn acquire_hold(self: &Arc<Self>) -> RetirementHold<T>
+    where
+        T: Send + Sync + 'static,
+    {
+        DeferredDrain::hold(&**self);
+        RetirementHold {
+            retirement: Arc::clone(self),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_hold(&self)
     where
@@ -621,6 +643,11 @@ impl<T: ?Sized> Retirement<T> {
     pub(crate) fn wait_until_drained(&self) {
         if self.is_idle() {
             return;
+        }
+        #[cfg(test)]
+        {
+            // lint-fetch-add: allow
+            TEST_RETIREMENT_WAIT_ENTERED.fetch_add(1, Ordering::AcqRel);
         }
         let key = self.wait_key();
         let guard = kernel_core::wait_key::PollWaitGuard::try_acquire(&[key]);
@@ -727,6 +754,19 @@ impl<T: ?Sized + Send + Sync + 'static> DeferredDrain for Retirement<T> {
         } else if became_idle {
             self.notify_idle();
         }
+    }
+}
+
+/// Scoped RAII hold keeping a [`Retirement`] non-idle while a caller drops
+/// unlinked topology objects outside `TOPOLOGY`, releasing and notifying
+/// waiters automatically on drop.
+pub(crate) struct RetirementHold<T: ?Sized + Send + Sync + 'static> {
+    retirement: Arc<Retirement<T>>,
+}
+
+impl<T: ?Sized + Send + Sync + 'static> Drop for RetirementHold<T> {
+    fn drop(&mut self) {
+        DeferredDrain::release(&*self.retirement);
     }
 }
 

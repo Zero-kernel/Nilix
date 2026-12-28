@@ -388,11 +388,16 @@ impl FuseFs {
             })
     }
 
-    /// Infallibly finalize a reserved mount after VFS publication succeeds,
-    /// marking `channel_bound` and exposing `FUSE_INIT` to the daemon.
+    /// Infallibly finalize a reserved mount immediately before VFS lifecycle
+    /// publication, marking `channel_bound` and exposing `FUSE_INIT` to the
+    /// daemon. Enforces channel identity in all builds.
     pub fn finalize_reserved_mount(&self, reserved: kernel_core::fuse_channel::ReservedFuseMount) {
+        assert!(
+            reserved.belongs_to(&self.channel),
+            "FuseFs::finalize_reserved_mount called with reservation from another FuseChannel"
+        );
         self.channel_bound.store(true, Ordering::Release);
-        self.channel.finalize_reserved_mount(reserved);
+        reserved.finalize();
     }
 
     /// Commit a reservation returned by [`Self::prepare`], marking the channel
