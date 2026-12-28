@@ -3247,6 +3247,17 @@ extern "C" fn page_fault_handler(
                         );
                         x86_64::instructions::interrupts::disable();
                         if res.is_ok() {
+                            if let Some(stub_va) = kernel_core::process::try_exec_handoff_stub(pid)
+                            {
+                                stack_frame.instruction_pointer = x86_64::VirtAddr::new(stub_va);
+                                let mut flags = stack_frame.cpu_flags;
+                                flags.remove(
+                                    x86_64::registers::rflags::RFlags::TRAP_FLAG
+                                        | x86_64::registers::rflags::RFlags::ALIGNMENT_CHECK
+                                        | x86_64::registers::rflags::RFlags::DIRECTION_FLAG,
+                                );
+                                stack_frame.cpu_flags = flags;
+                            }
                             return;
                         }
                     }
@@ -3443,6 +3454,17 @@ extern "C" fn page_fault_handler(
                         );
                         x86_64::instructions::interrupts::disable();
                         if res.is_ok() {
+                            if let Some(stub_va) = kernel_core::process::try_exec_handoff_stub(pid)
+                            {
+                                stack_frame.instruction_pointer = x86_64::VirtAddr::new(stub_va);
+                                let mut flags = stack_frame.cpu_flags;
+                                flags.remove(
+                                    x86_64::registers::rflags::RFlags::TRAP_FLAG
+                                        | x86_64::registers::rflags::RFlags::ALIGNMENT_CHECK
+                                        | x86_64::registers::rflags::RFlags::DIRECTION_FLAG,
+                                );
+                                stack_frame.cpu_flags = flags;
+                            }
                             return;
                         }
                     }
@@ -3472,7 +3494,10 @@ extern "C" fn page_fault_handler(
                             Err(kernel_core::fork::ElfDemandFaultError::Bus) => {
                                 demand_file_sigbus = true;
                             }
-                            Err(kernel_core::fork::ElfDemandFaultError::Fatal) => {
+                            Err(
+                                kernel_core::fork::ElfDemandFaultError::OutOfMemory
+                                | kernel_core::fork::ElfDemandFaultError::Fatal,
+                            ) => {
                                 log_user_fault!(
                                     stack_frame,
                                     "MM: demand ELF fault failed at {:#x} (pid {})",
@@ -5357,6 +5382,16 @@ extern "C" fn timer_irq_exit_user(
                 }
             }
         }
+    }
+
+    // If a paced `sch_fq` TX deadline matured while CPU-bound Ring-3 code was
+    // running without syscalls, drain or wake `SoftirqVec::NetTx` now on the
+    // task's own kernel stack (zero kernel locks held, `!in_irq()`) before
+    // returning to user mode.
+    if kernel_core::softirq::has_pending_net_tx_softirq() {
+        x86_interrupts::enable();
+        kernel_core::softirq::drain_or_wake_net_tx_on_user_irq_exit();
+        x86_interrupts::disable();
     }
 
     // Check need_resched with IRQs off immediately before iretq.

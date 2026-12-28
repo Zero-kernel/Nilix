@@ -1971,7 +1971,7 @@ pub fn finish_throttle_full_scan(cpu: usize, start_epoch: u64) {
 }
 
 #[cfg(test)]
-pub(crate) static THROTTLE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+pub(crate) use HOSTED_CGROUP_REGISTRY_TEST_LOCK as THROTTLE_TEST_LOCK;
 
 #[cfg(test)]
 pub(crate) fn reset_throttle_trackers_for_test() {
@@ -4660,7 +4660,7 @@ pub fn try_attach_once_against_kill(
     try_attach_once_against_kill_with_hook(target_cgroup_id, child_pid, strict, || {})
 }
 
-fn try_attach_once_against_kill_with_hook<H>(
+pub(crate) fn try_attach_once_against_kill_with_hook<H>(
     target_cgroup_id: CgroupId,
     child_pid: TaskId,
     strict: bool,
@@ -11656,6 +11656,9 @@ pub fn test_is_initialized() -> bool {
 }
 
 #[cfg(test)]
+pub(crate) static HOSTED_CGROUP_REGISTRY_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+#[cfg(test)]
 mod cgroup_limit_tests {
     extern crate std;
 
@@ -12052,7 +12055,7 @@ mod cgroup_limit_tests {
         cleanup.ids[0] = None;
     }
 
-    use super::THROTTLE_TEST_LOCK;
+    use super::HOSTED_CGROUP_REGISTRY_TEST_LOCK as THROTTLE_TEST_LOCK;
 
     fn charge_with_retry(id: CgroupId, delta: u64, now: u64) -> CpuQuotaStatus {
         retry_hosted_contention(|| match charge_cpu_quota(id, delta, now) {

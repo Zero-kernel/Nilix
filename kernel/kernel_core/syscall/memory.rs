@@ -102,7 +102,7 @@ pub(super) fn probe_user_page_span(
 ///   `EFAULT` on `PROT_READ` / `PROT_NONE` / unmapped pages without modifying data.
 /// - Runs with zero page-table lock acquisitions and interrupts enabled, eliminating
 ///   16-vCPU same-AS `AS_PT_LOCKS` contention on `sys_futex` and thread-creation syscalls.
-pub(super) fn verify_user_memory(
+pub(crate) fn verify_user_memory(
     ptr: *const u8,
     len: usize,
     require_write: bool,
@@ -17280,11 +17280,9 @@ fn madvise_populate_range(
                             )
                         };
                         if let Some(uffd) = uffd_opt {
-                            if crate::userfaultfd::handle_userfault_block(pid, uffd, va, true, true)
-                                .is_err()
-                            {
-                                return Err(SyscallError::EFAULT);
-                            }
+                            crate::userfaultfd::handle_userfault_block_for_syscall(
+                                pid, uffd, va, true, true,
+                            )?;
                             continue;
                         }
                         return Err(SyscallError::EFAULT);
@@ -17345,6 +17343,9 @@ fn madvise_populate_range(
                                 crate::scheduler_hook::force_reschedule();
                                 continue;
                             }
+                            Err(ElfDemandFaultError::OutOfMemory) => {
+                                return Err(SyscallError::ENOMEM);
+                            }
                             Err(ElfDemandFaultError::Fatal | ElfDemandFaultError::Bus) => {
                                 return Err(SyscallError::EFAULT);
                             }
@@ -17356,11 +17357,9 @@ fn madvise_populate_range(
                         is_write: uw,
                         is_wp,
                     } => {
-                        if crate::userfaultfd::handle_userfault_block(pid, uffd, page_va, uw, is_wp)
-                            .is_err()
-                        {
-                            return Err(SyscallError::EFAULT);
-                        }
+                        crate::userfaultfd::handle_userfault_block_for_syscall(
+                            pid, uffd, page_va, uw, is_wp,
+                        )?;
                         continue;
                     }
                     SharedFaultResult::NeedsReclaim => {

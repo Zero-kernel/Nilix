@@ -237,6 +237,7 @@ pub enum ResourceClass {
     DrmBackingBytes,
     VfsXattrBytes,
     SignalPending,
+    RlimitNproc,
     Custom(&'static str),
 }
 
@@ -1492,12 +1493,9 @@ impl<const SLOTS: usize> BoundedLedgerInner<SLOTS> {
     }
 
     fn find_owner(&self, owner: OwnerKey) -> Option<usize> {
-        for idx in 0..self.len {
-            if self.owners[idx].0 == owner {
-                return Some(idx);
-            }
-        }
-        None
+        self.owners[..self.len]
+            .iter()
+            .position(|(slot_owner, _)| *slot_owner == owner)
     }
 
     fn owner_used(&self, owner: OwnerKey) -> u64 {
@@ -1667,6 +1665,552 @@ impl<const SLOTS: usize> Drop for BoundedLedgerGuard<'_, SLOTS> {
     fn drop(&mut self) {
         self.ledger
             .release(self.owner, self.amount, self.charged_owner);
+    }
+}
+
+// ============================================================================
+// S7 Static Hierarchical Composite-Key Ledger (RLIMIT_NPROC — #685 / #450)
+// ============================================================================
+
+/// Maximum number of active `(user_ns_id, host_real_uid)` buckets tracked by
+/// [`StaticHierarchicalLedger`] (50% max load factor in
+/// [`HIERARCHICAL_LEDGER_CAP`] for bounded-capacity, allocation-free IRQ-off
+/// linear probing with backward-shift deletion).
+pub const HIERARCHICAL_LEDGER_MAX_KEYS: usize = 4096;
+/// Fixed slot capacity of [`StaticHierarchicalLedger`] (must be power of two
+/// and `>= 2 * HIERARCHICAL_LEDGER_MAX_KEYS`).
+pub const HIERARCHICAL_LEDGER_CAP: usize = 8192;
+const HIERARCHICAL_LEDGER_MASK: usize = HIERARCHICAL_LEDGER_CAP - 1;
+const _: () = assert!(HIERARCHICAL_LEDGER_CAP.is_power_of_two());
+const _: () = assert!(HIERARCHICAL_LEDGER_MAX_KEYS * 2 <= HIERARCHICAL_LEDGER_CAP);
+
+/// Maximum creator-lineage depth in a single [`HierarchicalChain`]
+/// (`MAX_USER_NS_LEVEL + 1 = 33`).
+pub const HIERARCHICAL_LEDGER_MAX_CHAIN: usize = 33;
+
+/// Unlimited ceiling sentinel matching POSIX `RLIM_INFINITY`.
+pub const HIERARCHICAL_UNLIMITED: u64 = u64::MAX;
+
+/// Canonical composite bucket key for [`StaticHierarchicalLedger`] matching
+/// [`OwnerKey::UserNsUid`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HierarchicalUserNsKey {
+    pub user_ns_id: u64,
+    pub uid: u32,
+}
+
+impl HierarchicalUserNsKey {
+    #[inline]
+    pub const fn new(user_ns_id: u64, uid: u32) -> Self {
+        Self { user_ns_id, uid }
+    }
+
+    #[inline]
+    pub const fn into_owner_key(self) -> OwnerKey {
+        OwnerKey::UserNsUid {
+            user_ns_id: self.user_ns_id,
+            uid: self.uid,
+        }
+    }
+}
+
+/// SplitMix64 hash of a [`HierarchicalUserNsKey`] into
+/// `0..HIERARCHICAL_LEDGER_CAP`.
+#[inline]
+pub const fn hash_hierarchical_key(key: HierarchicalUserNsKey) -> usize {
+    let mut x = key.user_ns_id ^ ((key.uid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((x ^ (x >> 31)) as usize) & HIERARCHICAL_LEDGER_MASK
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HierarchicalAcquireError {
+    /// Current count reached or exceeded the enforced ceiling.
+    LimitExceeded,
+    /// Fixed-capacity ledger reached [`HIERARCHICAL_LEDGER_MAX_KEYS`].
+    RegistryFull,
+}
+
+/// One level in a hierarchical namespace accounting chain.
+#[derive(Clone, Copy, Debug)]
+pub struct HierarchicalChainEntry {
+    pub key: HierarchicalUserNsKey,
+    pub limit: u64,
+}
+
+impl HierarchicalChainEntry {
+    pub const ZERO: Self = Self {
+        key: HierarchicalUserNsKey::new(0, 0),
+        limit: HIERARCHICAL_UNLIMITED,
+    };
+}
+
+/// Stack-allocated hierarchical chain of `(user_ns_id, uid)` buckets (index 0
+/// = leaf, indices `1..len` = ancestor namespaces).
+#[derive(Clone, Copy, Debug)]
+pub struct HierarchicalChain {
+    pub entries: [HierarchicalChainEntry; HIERARCHICAL_LEDGER_MAX_CHAIN],
+    pub len: usize,
+}
+
+impl HierarchicalChain {
+    #[inline]
+    pub const fn single(key: HierarchicalUserNsKey, limit: u64) -> Self {
+        let mut entries = [HierarchicalChainEntry::ZERO; HIERARCHICAL_LEDGER_MAX_CHAIN];
+        entries[0] = HierarchicalChainEntry { key, limit };
+        Self { entries, len: 1 }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[HierarchicalChainEntry] {
+        &self.entries[..self.len]
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: HierarchicalUserNsKey) -> bool {
+        self.as_slice().iter().any(|e| e.key == key)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HierarchicalSlot {
+    key: HierarchicalUserNsKey,
+    committed: u32,
+    reserved: u32,
+    pins: u32,
+}
+
+impl HierarchicalSlot {
+    const EMPTY: Self = Self {
+        key: HierarchicalUserNsKey::new(0, 0),
+        committed: 0,
+        reserved: 0,
+        pins: 0,
+    };
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.committed == 0 && self.reserved == 0 && self.pins == 0
+    }
+
+    #[inline]
+    const fn total(&self) -> u32 {
+        self.committed.saturating_add(self.reserved)
+    }
+}
+
+/// Inner table state of [`StaticHierarchicalLedger`], supporting atomic
+/// hierarchical chain reservations, committed/reserved separation, destination
+/// pinning for infallible transfer, and tombstone-free backward-shift deletion.
+pub struct StaticHierarchicalTable {
+    slots: [HierarchicalSlot; HIERARCHICAL_LEDGER_CAP],
+    used: usize,
+}
+
+impl Default for StaticHierarchicalTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StaticHierarchicalTable {
+    pub const fn new() -> Self {
+        Self {
+            slots: [HierarchicalSlot::EMPTY; HIERARCHICAL_LEDGER_CAP],
+            used: 0,
+        }
+    }
+
+    #[inline]
+    pub fn used_slots(&self) -> usize {
+        self.used
+    }
+
+    #[inline]
+    fn find(&self, key: HierarchicalUserNsKey) -> Option<usize> {
+        let mut idx = hash_hierarchical_key(key);
+        for _ in 0..HIERARCHICAL_LEDGER_CAP {
+            let slot = self.slots[idx];
+            if slot.is_empty() {
+                return None;
+            }
+            if slot.key == key {
+                return Some(idx);
+            }
+            idx = (idx + 1) & HIERARCHICAL_LEDGER_MASK;
+        }
+        None
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: HierarchicalUserNsKey) -> bool {
+        self.find(key).is_some()
+    }
+
+    #[inline]
+    pub fn get_total(&self, key: HierarchicalUserNsKey) -> u32 {
+        self.find(key).map_or(0, |idx| self.slots[idx].total())
+    }
+
+    #[inline]
+    pub fn get_committed(&self, key: HierarchicalUserNsKey) -> u32 {
+        self.find(key).map_or(0, |idx| self.slots[idx].committed)
+    }
+
+    #[inline]
+    pub fn get_pins(&self, key: HierarchicalUserNsKey) -> u32 {
+        self.find(key).map_or(0, |idx| self.slots[idx].pins)
+    }
+
+    #[inline]
+    fn insert_new_unchecked(
+        &mut self,
+        key: HierarchicalUserNsKey,
+        committed: u32,
+        reserved: u32,
+        pins: u32,
+    ) {
+        debug_assert!(committed > 0 || reserved > 0 || pins > 0);
+        debug_assert!(self.used < HIERARCHICAL_LEDGER_MAX_KEYS);
+        let mut idx = hash_hierarchical_key(key);
+        for _ in 0..HIERARCHICAL_LEDGER_CAP {
+            if self.slots[idx].is_empty() {
+                self.slots[idx] = HierarchicalSlot {
+                    key,
+                    committed,
+                    reserved,
+                    pins,
+                };
+                self.used += 1;
+                return;
+            }
+            debug_assert!(self.slots[idx].key != key);
+            idx = (idx + 1) & HIERARCHICAL_LEDGER_MASK;
+        }
+        unreachable!("StaticHierarchicalTable invariant violated: no empty slot");
+    }
+
+    /// Backward-shift deletion preserving linear-probing invariants across
+    /// wraparound boundaries without tombstones.
+    fn remove_slot(&mut self, mut hole: usize) {
+        debug_assert!(self.used > 0);
+        self.slots[hole] = HierarchicalSlot::EMPTY;
+        self.used -= 1;
+        let mut cur = (hole + 1) & HIERARCHICAL_LEDGER_MASK;
+        loop {
+            let slot = self.slots[cur];
+            if slot.is_empty() {
+                break;
+            }
+            let ideal = hash_hierarchical_key(slot.key);
+            let dist_cur = cur.wrapping_sub(ideal) & HIERARCHICAL_LEDGER_MASK;
+            let dist_hole = hole.wrapping_sub(ideal) & HIERARCHICAL_LEDGER_MASK;
+            if dist_hole < dist_cur {
+                self.slots[hole] = slot;
+                self.slots[cur] = HierarchicalSlot::EMPTY;
+                hole = cur;
+            }
+            cur = (cur + 1) & HIERARCHICAL_LEDGER_MASK;
+        }
+    }
+
+    pub fn add_existing_counts_unchecked(
+        &mut self,
+        key: HierarchicalUserNsKey,
+        committed_delta: u32,
+        reserved_delta: u32,
+    ) {
+        if committed_delta == 0 && reserved_delta == 0 {
+            return;
+        }
+        if let Some(idx) = self.find(key) {
+            let new_committed = self.slots[idx]
+                .committed
+                .checked_add(committed_delta)
+                .expect("StaticHierarchicalTable committed overflow on pinned/existing bucket");
+            let new_reserved = self.slots[idx]
+                .reserved
+                .checked_add(reserved_delta)
+                .expect("StaticHierarchicalTable reserved overflow on pinned/existing bucket");
+            new_committed
+                .checked_add(new_reserved)
+                .expect("StaticHierarchicalTable total overflow on pinned/existing bucket");
+            self.slots[idx].committed = new_committed;
+            self.slots[idx].reserved = new_reserved;
+        } else {
+            debug_assert!(
+                false,
+                "StaticHierarchicalTable missing expected pinned/existing bucket"
+            );
+            if self.used < HIERARCHICAL_LEDGER_MAX_KEYS {
+                self.insert_new_unchecked(key, committed_delta, reserved_delta, 0);
+            }
+        }
+    }
+
+    pub fn decrement_counts(
+        &mut self,
+        key: HierarchicalUserNsKey,
+        committed_delta: u32,
+        reserved_delta: u32,
+    ) {
+        if committed_delta == 0 && reserved_delta == 0 {
+            return;
+        }
+        if let Some(idx) = self.find(key) {
+            debug_assert!(
+                self.slots[idx].committed >= committed_delta,
+                "StaticHierarchicalTable committed underflow on {:?}: committed={} < delta={}",
+                key,
+                self.slots[idx].committed,
+                committed_delta
+            );
+            debug_assert!(
+                self.slots[idx].reserved >= reserved_delta,
+                "StaticHierarchicalTable reserved underflow on {:?}: reserved={} < delta={}",
+                key,
+                self.slots[idx].reserved,
+                reserved_delta
+            );
+            self.slots[idx].committed = self.slots[idx].committed.saturating_sub(committed_delta);
+            self.slots[idx].reserved = self.slots[idx].reserved.saturating_sub(reserved_delta);
+            if self.slots[idx].is_empty() {
+                self.remove_slot(idx);
+            }
+        } else {
+            debug_assert!(
+                false,
+                "StaticHierarchicalTable release for missing {:?} (committed_delta={}, reserved_delta={})",
+                key, committed_delta, reserved_delta
+            );
+        }
+    }
+
+    pub fn pin_chain(&mut self, chain: &HierarchicalChain) -> Result<(), HierarchicalAcquireError> {
+        let mut needed_new = 0usize;
+        for entry in chain.as_slice() {
+            if let Some(idx) = self.find(entry.key) {
+                self.slots[idx]
+                    .pins
+                    .checked_add(1)
+                    .ok_or(HierarchicalAcquireError::RegistryFull)?;
+            } else {
+                needed_new += 1;
+            }
+        }
+        if self
+            .used
+            .checked_add(needed_new)
+            .is_none_or(|n| n > HIERARCHICAL_LEDGER_MAX_KEYS)
+        {
+            return Err(HierarchicalAcquireError::RegistryFull);
+        }
+        for entry in chain.as_slice() {
+            if let Some(idx) = self.find(entry.key) {
+                self.slots[idx].pins += 1;
+            } else {
+                self.insert_new_unchecked(entry.key, 0, 0, 1);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unpin_chain(&mut self, chain: &HierarchicalChain) {
+        for entry in chain.as_slice() {
+            if let Some(idx) = self.find(entry.key) {
+                debug_assert!(
+                    self.slots[idx].pins > 0,
+                    "StaticHierarchicalTable unpin underflow"
+                );
+                self.slots[idx].pins = self.slots[idx].pins.saturating_sub(1);
+                if self.slots[idx].is_empty() {
+                    self.remove_slot(idx);
+                }
+            } else {
+                debug_assert!(
+                    false,
+                    "StaticHierarchicalTable unpin missing {:?}",
+                    entry.key
+                );
+            }
+        }
+    }
+
+    fn try_acquire_chain_inner(
+        &mut self,
+        chain: &HierarchicalChain,
+        bypass_limit: bool,
+        as_reserved: bool,
+    ) -> Result<(), HierarchicalAcquireError> {
+        let mut needed_new = 0usize;
+        for entry in chain.as_slice() {
+            if let Some(idx) = self.find(entry.key) {
+                let slot = self.slots[idx];
+                let total = slot.total();
+                if !bypass_limit
+                    && entry.limit != HIERARCHICAL_UNLIMITED
+                    && (total as u64) >= entry.limit
+                {
+                    return Err(HierarchicalAcquireError::LimitExceeded);
+                }
+                total
+                    .checked_add(1)
+                    .ok_or(HierarchicalAcquireError::LimitExceeded)?;
+            } else {
+                if !bypass_limit && entry.limit == 0 {
+                    return Err(HierarchicalAcquireError::LimitExceeded);
+                }
+                needed_new += 1;
+            }
+        }
+        if self
+            .used
+            .checked_add(needed_new)
+            .is_none_or(|n| n > HIERARCHICAL_LEDGER_MAX_KEYS)
+        {
+            return Err(HierarchicalAcquireError::RegistryFull);
+        }
+        for entry in chain.as_slice() {
+            if let Some(idx) = self.find(entry.key) {
+                if as_reserved {
+                    self.slots[idx].reserved += 1;
+                } else {
+                    self.slots[idx].committed += 1;
+                }
+            } else if as_reserved {
+                self.insert_new_unchecked(entry.key, 0, 1, 0);
+            } else {
+                self.insert_new_unchecked(entry.key, 1, 0, 0);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn try_acquire_chain_committed(
+        &mut self,
+        chain: &HierarchicalChain,
+        bypass_limit: bool,
+    ) -> Result<(), HierarchicalAcquireError> {
+        self.try_acquire_chain_inner(chain, bypass_limit, false)
+    }
+
+    pub fn try_acquire_chain_reserved(
+        &mut self,
+        chain: &HierarchicalChain,
+        bypass_limit: bool,
+    ) -> Result<(), HierarchicalAcquireError> {
+        self.try_acquire_chain_inner(chain, bypass_limit, true)
+    }
+
+    pub fn acquire_chain_committed_unconditional(
+        &mut self,
+        chain: &HierarchicalChain,
+    ) -> Result<(), HierarchicalAcquireError> {
+        self.try_acquire_chain_inner(chain, true, false)
+    }
+
+    #[inline]
+    pub fn check_reserved_commit_allowed(
+        &self,
+        chain: &HierarchicalChain,
+        bypass_limit: bool,
+    ) -> bool {
+        if bypass_limit {
+            return true;
+        }
+        for entry in chain.as_slice() {
+            if entry.limit != HIERARCHICAL_UNLIMITED
+                && (self.get_total(entry.key) as u64) > entry.limit
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn commit_reserved_chain(&mut self, chain: &HierarchicalChain) {
+        for entry in chain.as_slice() {
+            if let Some(idx) = self.find(entry.key) {
+                debug_assert!(
+                    self.slots[idx].reserved > 0,
+                    "StaticHierarchicalTable commit_reserved underflow on {:?}",
+                    entry.key
+                );
+                self.slots[idx].reserved = self.slots[idx].reserved.saturating_sub(1);
+                self.slots[idx].committed = self.slots[idx]
+                    .committed
+                    .checked_add(1)
+                    .expect("StaticHierarchicalTable commit_reserved overflow");
+            } else {
+                debug_assert!(
+                    false,
+                    "StaticHierarchicalTable commit_reserved missing {:?}",
+                    entry.key
+                );
+            }
+        }
+    }
+
+    pub fn release_committed_chain(&mut self, chain: &HierarchicalChain, delta: u32) {
+        if delta == 0 {
+            return;
+        }
+        for entry in chain.as_slice() {
+            self.decrement_counts(entry.key, delta, 0);
+        }
+    }
+
+    pub fn release_reserved_chain(&mut self, chain: &HierarchicalChain, delta: u32) {
+        if delta == 0 {
+            return;
+        }
+        for entry in chain.as_slice() {
+            self.decrement_counts(entry.key, 0, delta);
+        }
+    }
+
+    #[inline]
+    pub fn is_chain_over_limit(&self, chain: &HierarchicalChain) -> bool {
+        for entry in chain.as_slice() {
+            if entry.limit != HIERARCHICAL_UNLIMITED
+                && (self.get_committed(entry.key) as u64) > entry.limit
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// S7 IRQ-safe, allocation-free composite-key hierarchical ledger backing
+/// [`OwnerKey::UserNsUid`] resource classes (such as [`ResourceClass::RlimitNproc`]).
+pub struct StaticHierarchicalLedger {
+    class: ResourceClass,
+    inner: Mutex<StaticHierarchicalTable>,
+}
+
+impl StaticHierarchicalLedger {
+    pub const fn new(class: ResourceClass) -> Self {
+        Self {
+            class,
+            inner: Mutex::new(StaticHierarchicalTable::new()),
+        }
+    }
+
+    #[inline]
+    pub const fn class(&self) -> ResourceClass {
+        self.class
+    }
+
+    #[inline]
+    pub fn lock(&self) -> spin::MutexGuard<'_, StaticHierarchicalTable> {
+        self.inner.lock()
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<spin::MutexGuard<'_, StaticHierarchicalTable>> {
+        self.inner.try_lock()
     }
 }
 
@@ -2182,5 +2726,88 @@ mod tests {
         drop((g2, g3));
         assert_eq!(ledger.global_used(), 0);
         assert_eq!(ledger.tracked_owner_count(), 0);
+    }
+
+    #[test]
+    fn s7_static_hierarchical_ledger_wraparound_backward_shift_and_pins() {
+        let mut table = StaticHierarchicalTable::new();
+        let target_a = HIERARCHICAL_LEDGER_CAP - 1; // 8191
+        let target_b = 0usize; // wraps past 8191 -> 0
+
+        let mut keys_at_end = Vec::new();
+        let mut keys_at_zero = Vec::new();
+        let mut uid = 1u32;
+        while keys_at_end.len() < 3 || keys_at_zero.len() < 2 {
+            let k = HierarchicalUserNsKey::new(0x7777_0001, uid);
+            let h = hash_hierarchical_key(k);
+            if h == target_a && keys_at_end.len() < 3 {
+                keys_at_end.push(k);
+            } else if h == target_b && keys_at_zero.len() < 2 {
+                keys_at_zero.push(k);
+            }
+            uid += 1;
+        }
+
+        // Insert a colliding cluster crossing the 8191 -> 0 -> 1 -> 2 -> 3 boundary:
+        // slot 8191: end[0] (ideal 8191)
+        // slot 0:    end[1] (ideal 8191, wrapped!)
+        // slot 1:    zero[0] (ideal 0)
+        // slot 2:    end[2] (ideal 8191, wrapped!)
+        // slot 3:    zero[1] (ideal 0, pinned zero-count!)
+        table
+            .try_acquire_chain_committed(&HierarchicalChain::single(keys_at_end[0], 10), false)
+            .expect("end[0]");
+        table
+            .try_acquire_chain_committed(&HierarchicalChain::single(keys_at_end[1], 10), false)
+            .expect("end[1]");
+        table
+            .try_acquire_chain_committed(&HierarchicalChain::single(keys_at_zero[0], 10), false)
+            .expect("zero[0]");
+        table
+            .try_acquire_chain_reserved(&HierarchicalChain::single(keys_at_end[2], 10), false)
+            .expect("end[2]");
+        table
+            .pin_chain(&HierarchicalChain::single(
+                keys_at_zero[1],
+                HIERARCHICAL_UNLIMITED,
+            ))
+            .expect("pin zero[1]");
+        assert_eq!(table.used_slots(), 5);
+        assert_eq!(table.get_total(keys_at_zero[1]), 0);
+        assert_eq!(table.get_pins(keys_at_zero[1]), 1);
+        assert!(table.contains_key(keys_at_zero[1]));
+
+        // Delete the first element at slot 8191: end[1] MUST wrap backward to 8191,
+        // zero[0] MUST move to 0, end[2] MUST stay reachable, and pinned zero[1] MUST stay reachable!
+        table.release_committed_chain(&HierarchicalChain::single(keys_at_end[0], 10), 1);
+        assert!(!table.contains_key(keys_at_end[0]));
+        assert_eq!(table.used_slots(), 4);
+        assert_eq!(table.get_committed(keys_at_end[1]), 1);
+        assert_eq!(table.get_committed(keys_at_zero[0]), 1);
+        assert_eq!(table.get_total(keys_at_end[2]), 1);
+        assert_eq!(table.get_pins(keys_at_zero[1]), 1);
+
+        // Delete the middle element zero[0]; survivors and pinned zero-count key remain intact.
+        table.release_committed_chain(&HierarchicalChain::single(keys_at_zero[0], 10), 1);
+        assert!(!table.contains_key(keys_at_zero[0]));
+        assert_eq!(table.used_slots(), 3);
+        assert_eq!(table.get_committed(keys_at_end[1]), 1);
+        assert_eq!(table.get_total(keys_at_end[2]), 1);
+        assert_eq!(table.get_pins(keys_at_zero[1]), 1);
+
+        // Reinsert deleted keys and then tear everything down cleanly.
+        table
+            .try_acquire_chain_committed(&HierarchicalChain::single(keys_at_end[0], 10), false)
+            .expect("reinsert end[0]");
+        assert_eq!(table.used_slots(), 4);
+        table.release_committed_chain(&HierarchicalChain::single(keys_at_end[0], 10), 1);
+        table.release_committed_chain(&HierarchicalChain::single(keys_at_end[1], 10), 1);
+        table.release_reserved_chain(&HierarchicalChain::single(keys_at_end[2], 10), 1);
+        table.unpin_chain(&HierarchicalChain::single(
+            keys_at_zero[1],
+            HIERARCHICAL_UNLIMITED,
+        ));
+        assert_eq!(table.used_slots(), 0);
+        assert!(!table.contains_key(keys_at_zero[1]));
     }
 }
